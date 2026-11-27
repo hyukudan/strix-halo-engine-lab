@@ -12,12 +12,14 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <span>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -29,6 +31,7 @@
 #include "strix/device/topology.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/device/set.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/planner.hpp"
 #include "strix/pair/split_plan.hpp"
 #include "strix/pair/tp_inputs.hpp"
@@ -43,6 +46,7 @@
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "../src/core/dense_linear.hpp"
 #include "../src/core/dense_linear_iu4.hpp"
+#include "../src/xport/hip_pipe_staging.hpp"
 #include "../src/xport/tp_gather_hip.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/gguf_reader.hpp"
@@ -206,15 +210,21 @@ int main(int argc, char** argv) try {
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     std::printf("load time %.1f s\n", load_s);
     std::unique_ptr<strix::xport::tp_gather::HipPairGather> tpg;
-    if (tp_rank >= 0) {  // after the load: the peer may load slower; open_pair waits up to its timeout
-        auto opened = strix::dist::open_pair(tp_spec, std::uint32_t(tp_rank));
-        if (!opened.receipt.empty()) std::printf("tp transport: %s\n", opened.receipt.c_str());
+    // The pair link opens after the load (the peer may load slower; open_pair waits up to its timeout). The gather owns
+    // it from make_tpg() on; before that the host transport is free for the layer-split prefill below (one reader).
+    std::optional<strix::dist::OpenedTransport> tp_opened;
+    if (tp_rank >= 0) {
+        tp_opened.emplace(strix::dist::open_pair(tp_spec, std::uint32_t(tp_rank)));
+        if (!tp_opened->receipt.empty()) std::printf("tp transport: %s\n", tp_opened->receipt.c_str());
+    }
+    const auto make_tpg = [&] {
         // largest gather: 16 rows x the widest share (mlp ~I/2), or whole logits rows for --dump-logits
         const std::size_t cap = dump.empty() ? (2U << 20) : (16U << 20);
-        tpg = std::make_unique<strix::xport::tp_gather::HipPairGather>(std::move(opened), std::uint32_t(tp_rank), cap,
+        tpg = std::make_unique<strix::xport::tp_gather::HipPairGather>(std::move(*tp_opened), std::uint32_t(tp_rank), cap,
                                                                        static_cast<hipStream_t>(E->stream_handle()),
                                                                        strix::envcfg::flag("STRIX_TP_CHANNEL", true));
-    }
+        tp_opened.reset();
+    };
     const unsigned V = E->vocab();
     // Speculation: one shared resolver (hip_spec_defaults.hpp). --dump-logits needs every position's logits: one row per step.
     auto plan = resolve_hip_dense_spec(model, spec_args, !dump.empty());
@@ -287,7 +297,126 @@ int main(int argc, char** argv) try {
     std::vector<std::uint32_t> ptop(std::max(E->prefill_rows(), HipEngine::max_rows()));
     std::uint32_t first_top = 0;  // the greedy token after the prompt
     double pf_ms = 0.0;
-    for (unsigned pass = 0; pass < repeat; ++pass) {
+    // Layer-split prefill of the tensor-parallel pair (shared layer pipeline, strix/pair/layer_pipeline.hpp): stage 0 runs
+    // layers [0, L/2), stage 1 the rest, window by window over the pair link (a flow shop: the wall is ~(W + 1) / 2 window
+    // times instead of W), then every layer's state is handed to the other rank and the head stage returns the final
+    // trunk rows the MTP chain reads. Each layer range runs the same launches as the whole range, so the state, the first
+    // token and the drafter feed are the replicated prefill's, bit for bit. STRIX_TP_PREFILL_SPLIT=0 keeps the replicated one.
+    const bool split_prefill = tp_opened && strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true) && repeat == 1U && resumed == 0U &&
+                               state_out.empty() && dump.empty() && !pplan.row_path && pf.tf_rows == 0U && E->config().layers >= 2U &&
+                               strix::pair::layers::pipeline_prefill_wins(pplan.windows.size()) &&
+                               pplan.windows.size() == strix::pair::layers::windows(uprompt.size(), E->prefill_rows()).size();
+    if (tp_opened && !split_prefill) make_tpg();
+    if (split_prefill) {
+        namespace layers = strix::pair::layers;
+        const std::uint32_t L = E->config().layers, cut = L / 2U, width = E->prefill_rows();
+        layers::Placement place{{0U, cut, L}, std::uint32_t(tp_rank)};
+        place.check();
+        const auto wins = layers::windows(uprompt.size(), width);
+        const std::size_t row_bytes = E->hidden_row_bytes();
+        const auto stream = static_cast<hipStream_t>(E->stream_handle());
+        const auto hk = [](hipError_t e, const char* what) { if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e)); };
+        auto* host = tp_opened->host.get();
+        layers::Link peer;
+        peer.send = [host](std::span<const std::byte> b) { host->send(b); };
+        peer.receive = [host](std::span<std::byte> b) { host->receive(b); };
+        const layers::Link* up = place.embeds() ? nullptr : &peer;
+        const layers::Link* down = place.head() ? nullptr : &peer;
+        const std::uint64_t identity = layers::fnv(layers::fnv(14695981039346656037ULL,
+            "qwen35-tp-split|" + std::to_string(std::filesystem::file_size(model)) + "|" + std::to_string(L) + "|" + std::to_string(width)),
+            std::span<const std::uint32_t>(uprompt));
+        if (chain) chain->reset();
+        E->set_stage(place.first(), place.last());
+        E->sync();
+        layers::line_barrier(up, down);   // both ranks start the timed phase together
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        std::vector<std::byte> tail_store;   // head stage: the final trunk rows (post-norm) of every window, for stage 0's chain
+        if (chain && place.head()) tail_store.resize(uprompt.size() * row_bytes);
+        const auto observe = [&](const HipRowsOut& rows, const layers::Window& w) {
+            const bool last = std::size_t(w.start) + w.rows == uprompt.size();
+            chain->observe_prefill(rows, w.rows, uprompt.data() + w.start, last ? first_top : uprompt[w.start + w.rows]);
+        };
+        HipRowsOut o;
+        layers::StageOps ops;
+        ops.row_bytes = row_bytes;
+        ops.forward = [&](std::span<const std::uint32_t> tok, const layers::Window& w, bool head) {
+            o = E->forward_range(place.first(), place.last(), tok.data(), w.rows, head ? LogitRows::last : LogitRows::none);
+            if (!place.head()) return;
+            if (head) E->read_top(o, 1, &first_top);
+            if (!chain) return;
+            observe(o, w);
+            hk(hipMemcpyAsync(tail_store.data() + std::size_t(w.start) * row_bytes, o.hidden_post, std::size_t(w.rows) * row_bytes,
+                              hipMemcpyDeviceToHost, stream), "tail rows copy");
+        };
+        ops.seam = [&](strix::pair::PipeFrame& f, bool save, std::size_t bytes) { f.staging->copy(save, 0, E->hidden_rows(), bytes); };
+        ops.fence = [&] { E->sync(); };
+        const auto make_pipe = [&](unsigned role, std::uint32_t at) {
+            strix::pair::PipeOptions po;
+            po.validate = layers::validator(identity, wins.size(), at, width, row_bytes);
+            po.profile_label = "q35-tp-prefill-split";
+            return std::make_unique<strix::pair::Pipe>(role, wins.size(),
+                [host](std::span<const std::byte> d) { host->send(d); }, [host](std::span<std::byte> d) { host->receive(d); },
+                [host] { host->abort("qwen35 tp prefill split stopped"); }, std::move(po),
+                [&] { return strix::pair::make_hip_pipe_staging(std::size_t(width) * row_bytes, [stream] { return stream; }); });
+        };
+        auto pin = up ? make_pipe(1U, place.first()) : nullptr;
+        auto pout = down ? make_pipe(0U, place.last()) : nullptr;
+        const auto st = layers::prefill(place, uprompt, width, identity, pin.get(), pout.get(), ops);
+        E->sync();
+        pin.reset();
+        pout.reset();
+        const double stage_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+        layers::line_barrier(up, down);   // before the first non-pipe byte: both stages have left their pipes
+        const auto ms_since_pf = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count(); };
+        const double barrier_at = ms_since_pf();
+        // state hand-off: every layer to the other rank (both directions), the first token with it
+        layers::RelayOps rops;
+        rops.save = [&](std::uint32_t layer) {
+            std::vector<std::byte> img(E->state_bytes(layer, layer + 1U));
+            E->export_state(layer, layer + 1U, img.data());
+            return img;
+        };
+        rops.load = [&](std::uint32_t layer, std::span<const std::byte> img) {
+            if (img.size() != E->state_bytes(layer, layer + 1U)) throw std::runtime_error("state hand-off: byte count differs from this engine's layer");
+            E->import_state(layer, layer + 1U, E->committed(), img.data());
+        };
+        rops.checksum = [](std::span<const std::byte> img) { return strix::dist::crc32c(img); };
+        const auto rs = layers::share_state(place, first_top, up, down, rops);
+        first_top = rs.token;
+        const double handoff_at = ms_since_pf();
+        std::uint64_t tail_bytes = 0;
+        double observe_ms = 0.0;   // stage 0: chain feed + upload of the returned rows (the rest of the tail time is waiting for the head)
+        if (chain) {   // stage 0 feeds its chain from the rows the head computed
+            float* dev = nullptr;
+            if (!place.head()) hk(hipMalloc(&dev, std::size_t(width) * row_bytes), "tail rows buffer");
+            layers::TailOps tail;
+            tail.row_bytes = row_bytes;
+            tail.checksum = [](std::span<const std::byte> img) { return strix::dist::crc32c(img); };
+            tail.save = [&](std::uint32_t w, std::span<std::byte> out) { std::memcpy(out.data(), tail_store.data() + std::size_t(wins[w].start) * row_bytes, out.size()); };
+            tail.load = [&](std::uint32_t, const layers::Window& w, std::span<const std::byte> in) {
+                hk(hipMemcpyAsync(dev, in.data(), in.size(), hipMemcpyHostToDevice, stream), "tail rows upload");
+                HipRowsOut rows;
+                rows.hidden_post = dev;
+                rows.hidden_pre = dev;
+                const auto o0 = std::chrono::steady_clock::now();
+                observe(rows, w);
+                E->sync();   // the chain's copy of the rows is enqueued before the buffer is reused
+                observe_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - o0).count();
+            };
+            tail_bytes = layers::return_rows(place, uprompt.size(), width, up, down, tail);
+            if (dev) hk(hipFree(dev), "tail rows buffer free");
+        }
+        E->sync();
+        E->set_stage(0U, L);
+        pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+        std::printf("prefill layer split: stage %u layers [%u, %u) of %u, %zu windows of %u rows: stages %.1f ms (seam wait %.1f, seal %.1f), "
+                    "state hand-off %.1f MB in %llu layer messages %.1f ms (%llu resends), tail rows %.1f MB, total %.1f ms = %.1f tok/s; marks: barrier %.1f, hand-off done %.1f ms, chain feed of the returned rows %.1f ms\n",
+                    place.stage, place.first(), place.last(), L, wins.size(), width, stage_ms, st.wait_ms, st.seal_ms,
+                    double(rs.bytes) / 1e6, static_cast<unsigned long long>(rs.messages), rs.ms, static_cast<unsigned long long>(rs.resends), double(tail_bytes) / 1e6, pf_ms,
+                    double(prompt.size()) * 1000.0 / pf_ms, barrier_at, handoff_at, observe_ms);
+        make_tpg();
+    }
+    for (unsigned pass = 0; pass < (split_prefill ? 0U : repeat); ++pass) {
     if (pass) { E->reset(); dumped.clear(); }
     if (chain) chain->reset();
     const auto t_pf0 = std::chrono::steady_clock::now();
