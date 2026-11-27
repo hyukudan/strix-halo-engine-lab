@@ -30,7 +30,7 @@ void run(std::mt19937& rng, const std::array<std::uint8_t, 8>& table, int base) 
     h.bits = static_cast<std::uint8_t>(Bits);
     h.base = static_cast<std::int8_t>(base);
     h.table = table;
-    std::uint8_t block[S::bytes];
+    alignas(4) std::uint8_t block[S::bytes];
     for (int rep = 0; rep < 50; ++rep) {
         unsigned codes[S::elements];
         std::uint8_t scales[S::groups];

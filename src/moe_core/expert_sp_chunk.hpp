@@ -45,9 +45,11 @@ struct ExpertSpChunk {
     STRIX_EXPERT_SP_HD static unsigned sign_offset(unsigned g) { return Storage::code_bytes - 16U + g * kSignBytes; }
     STRIX_EXPERT_SP_HD static unsigned scale_offset(unsigned g) { return Storage::scale_offset + g; }
 
+    // Little-endian word at p; the payload of a tensor is 4-byte aligned (every plane offset is a multiple of 4).
     STRIX_EXPERT_SP_HD static std::uint32_t load_u32(const std::uint8_t* p) {
-        return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8U) |
-               (static_cast<std::uint32_t>(p[2]) << 16U) | (static_cast<std::uint32_t>(p[3]) << 24U);
+        std::uint32_t v;
+        __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), sizeof v);
+        return v;
     }
 
     STRIX_EXPERT_SP_HD static Chunk load(const std::uint8_t* block, unsigned g) {

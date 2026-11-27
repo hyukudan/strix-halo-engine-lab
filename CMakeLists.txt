@@ -4581,6 +4581,14 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
         set_target_properties(strix-hip-microscaled-r1-bench PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Compile / ISA probe of the Strix pack operand in the streamed expert body (not a ctest, no GPU run).
+        add_executable(strix-hip-microscaled-r1-sp-isa tests/moe_core/microscaled_r1_sp_hip.hip)
+        target_link_libraries(strix-hip-microscaled-r1-sp-isa PRIVATE strix_core)
+        strix_target_warnings(strix-hip-microscaled-r1-sp-isa)
+        target_compile_options(strix-hip-microscaled-r1-sp-isa PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off
+            -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+        set_target_properties(strix-hip-microscaled-r1-sp-isa PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # No-model bench of the expert-union launches against the served rows launch (R = 4 / 8 / 16): bitwise ID lines
         # and TIME lines; not a ctest (needs a GPU).
         add_executable(strix-hip-microscaled-r1-union-bench tests/moe_core/microscaled_r1_union_hip.hip)
