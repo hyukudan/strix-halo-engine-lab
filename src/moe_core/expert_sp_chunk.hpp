@@ -75,14 +75,17 @@ struct ExpertSpChunk {
         return s;
     }
 
-    // Weight j (0..31) of the chunk.
+    // Weight j (0..31) of the chunk. The magnitude is picked by selects on the two index bits (a run-time index into
+    // the 4-entry array would go to scratch on a GPU); the product is the same float.
     STRIX_EXPERT_SP_HD static float value(const Chunk& c, const Scaled& s, unsigned j) {
         const unsigned low = (c.low[j / 16U] >> (2U * (j % 16U))) & 3U;
         if constexpr (Bits == 3U) {
-            const float m = s.magnitude[low];
+            const float lo = (low & 1U) != 0U ? s.magnitude[1] : s.magnitude[0];
+            const float hi = (low & 1U) != 0U ? s.magnitude[3] : s.magnitude[2];
+            const float m = (low & 2U) != 0U ? hi : lo;
             return ((c.sign >> j) & 1U) != 0U ? -m : m;
         } else {
-            const float m = s.magnitude[low & 1U];
+            const float m = (low & 1U) != 0U ? s.magnitude[1] : s.magnitude[0];
             return (low >> 1U) != 0U ? -m : m;
         }
     }

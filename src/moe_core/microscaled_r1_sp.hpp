@@ -66,17 +66,19 @@ template <unsigned Bits, unsigned Outputs, class Input>
 __device__ __forceinline__ void decode_chunk(const SpOperand<Bits>& weights, LaneChunk<SpOperand<Bits>, Outputs>& chunk,
                                              Input input, unsigned k, float (&out)[Outputs]) {
     using Trait = ExpertSpChunk<Bits>;
-    typename Trait::Scaled scaled[Outputs];
+    // The activations of the chunk are read once; each output then decodes its chunk against them (one output's
+    // scaled magnitudes live at a time), every accumulator in ascending K.
+    InputQuad x[Trait::kColumns / 4U];
 #pragma unroll
-    for (unsigned i = 0; i < Outputs; ++i) scaled[i] = Trait::scaled(weights.table, chunk.c[i].scale, weights.base);
+    for (unsigned quad = 0; quad < Trait::kColumns / 4U; ++quad) x[quad] = load_inputs(input, k + quad * 4U);
 #pragma unroll
-    for (unsigned quad = 0; quad < Trait::kColumns / 4U; ++quad) {
-        const auto x = load_inputs(input, k + quad * 4U);
+    for (unsigned i = 0; i < Outputs; ++i) {
+        const auto scaled = Trait::scaled(weights.table, chunk.c[i].scale, weights.base);
 #pragma unroll
-        for (unsigned i = 0; i < Outputs; ++i) {
+        for (unsigned quad = 0; quad < Trait::kColumns / 4U; ++quad) {
 #pragma unroll
             for (unsigned t = 0; t < 4U; ++t) {
-                out[i] = __fmaf_rn(Trait::value(chunk.c[i], scaled[i], quad * 4U + t), x[t], out[i]);
+                out[i] = __fmaf_rn(Trait::value(chunk.c[i], scaled, quad * 4U + t), x[quad][t], out[i]);
             }
         }
     }
