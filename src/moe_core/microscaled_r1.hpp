@@ -333,7 +333,8 @@ inline bool fits_union(const Args& a, unsigned rows, const GridLimits& limits, G
 inline constexpr unsigned kStagedInputPad = 4U;
 inline constexpr unsigned kStagedInputMaxBytes = 32768U;
 STRIX_R1_HD constexpr unsigned staged_input_chunk(packed::MatrixFormat format) {
-    return format == packed::MatrixFormat::nvfp4 ? 32U : 16U;
+    return format == packed::MatrixFormat::nvfp4 ? packed::PackedOperand<packed::MatrixFormat::nvfp4>::kLaneValues
+                                                 : packed::PackedOperand<packed::MatrixFormat::mxfp8>::kLaneValues;
 }
 STRIX_R1_HD constexpr unsigned staged_input_slot(unsigned value, unsigned chunk) {
     return value + kStagedInputPad * (value / chunk);
@@ -410,8 +411,7 @@ STRIX_R1_HD constexpr bool rows_order_launchable(const RowsOrder& order, unsigne
 // Weight bytes one gate_up CTA reads: kWavesPerBlock waves x `columns` gate and up rows of `hidden` values each.
 template <packed::MatrixFormat Format>
 STRIX_R1_HD constexpr std::uint64_t gate_up_cta_bytes(unsigned hidden, unsigned columns) {
-    constexpr bool nv = Format == packed::MatrixFormat::nvfp4;
-    const std::uint64_t row = nv ? hidden / 2U + hidden / 16U : hidden + hidden / 32U;
+    const std::uint64_t row = packed::PackedOperand<Format>::row_bytes(hidden);
     return std::uint64_t{kWavesPerBlock} * 2U * columns * row;
 }
 template <packed::MatrixFormat Format>
@@ -557,7 +557,7 @@ __device__ __forceinline__ InputQuad load_inputs(StagedUnionInput<Chunk> input, 
 // One lane chunk of each row: the 16 code bytes and the chunk's block scale codes, loaded together before any decode.
 template <class Operand, unsigned Outputs>
 struct LaneChunk {
-    static constexpr unsigned kScales = Operand::kNvfp4 ? 2U : 1U;
+    static constexpr unsigned kScales = Operand::kLaneScales;
     CodeChunk codes[Outputs];
     std::uint32_t scales[Outputs];  // block b's scale code in byte b (shifted out, never indexed at run time)
 };
@@ -571,8 +571,8 @@ using ScalePair = std::uint16_t __attribute__((may_alias));
 template <class Operand, unsigned Outputs>
 __device__ __forceinline__ void load_chunk(const typename Operand::Tile16Address (&rows)[Outputs], unsigned k,
                                            LaneChunk<Operand, Outputs>& chunk) {
-    constexpr unsigned values_per_byte = Operand::kNvfp4 ? 2U : 1U;
-    static_assert(LaneChunk<Operand, Outputs>::kScales == (Operand::kNvfp4 ? 2U : 1U));
+    constexpr unsigned values_per_byte = Operand::kValuesPerCodeByte;
+    static_assert(LaneChunk<Operand, Outputs>::kScales == Operand::kLaneScales);
 #pragma unroll
     for (unsigned i = 0; i < Outputs; ++i) {
         chunk.codes[i] = *reinterpret_cast<const CodeChunk*>(rows[i].codes + k / values_per_byte);
@@ -591,7 +591,7 @@ __device__ __forceinline__ void load_chunk(const typename Operand::Tile16Address
 template <class Operand, unsigned Outputs, class Input>
 __device__ __forceinline__ void decode_chunk(const Operand& weights, LaneChunk<Operand, Outputs>& chunk,
                                              Input input, unsigned k, float (&out)[Outputs]) {
-    constexpr unsigned codes_per_pair = Operand::kNvfp4 ? 1U : 2U;
+    constexpr unsigned codes_per_pair = Operand::kCodesPerPair;
     constexpr unsigned values_per_word = 8U / codes_per_pair;
     constexpr unsigned scale_count = LaneChunk<Operand, Outputs>::kScales;
     constexpr unsigned words_per_scale = 4U / scale_count;
@@ -696,7 +696,7 @@ template <bool TailAhead, class Operand, unsigned Columns, unsigned Outputs, cla
 __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRows<Operand, Columns>& row_of,
                                            const typename Operand::Tile16Address (&rows)[Outputs],
                                            Input input, unsigned width, unsigned lane, float (&out)[Outputs]) {
-    constexpr unsigned chunk_values = Operand::kNvfp4 ? 32U : 16U;
+    constexpr unsigned chunk_values = Operand::kLaneValues;
     constexpr unsigned span = chunk_values * kWarp;
     const unsigned full = width / span * span;
     const unsigned rem = (width - full) / chunk_values;
@@ -753,7 +753,7 @@ template <class Operand, unsigned Outputs, unsigned Inputs, class Input>
 __device__ __forceinline__ void decode_chunk_inputs(const Operand& weights, LaneChunk<Operand, Outputs>& chunk,
                                                     const Input (&inputs)[Inputs], unsigned count, unsigned k,
                                                     float (&out)[Inputs][Outputs]) {
-    constexpr unsigned codes_per_pair = Operand::kNvfp4 ? 1U : 2U;
+    constexpr unsigned codes_per_pair = Operand::kCodesPerPair;
     constexpr unsigned values_per_word = 8U / codes_per_pair;
     constexpr unsigned scale_count = LaneChunk<Operand, Outputs>::kScales;
     constexpr unsigned words_per_scale = 4U / scale_count;
@@ -840,7 +840,7 @@ __device__ __forceinline__ void stream_inputs(const Operand& weights, const Wave
                                               const typename Operand::Tile16Address (&rows)[Outputs],
                                               const Input (&inputs)[Inputs], unsigned count, unsigned width,
                                               unsigned lane, float (&out)[Inputs][Outputs]) {
-    constexpr unsigned chunk_values = Operand::kNvfp4 ? 32U : 16U;
+    constexpr unsigned chunk_values = Operand::kLaneValues;
     constexpr unsigned span = chunk_values * kWarp;
     const unsigned full = width / span * span;
     const unsigned rem = (width - full) / chunk_values;
@@ -900,7 +900,7 @@ __device__ __forceinline__ void stream_inputs(const Operand& weights, const Wave
 // sit at any byte (ScalePair comment).
 template <class Operand, class Value>
 __device__ __forceinline__ bool streams(const packed::PackedMatrix& matrix, const Value* input, unsigned width) {
-    constexpr unsigned chunk = Operand::kNvfp4 ? 32U : 16U;
+    constexpr unsigned chunk = Operand::kLaneValues;
     return matrix.columns % chunk == 0U && width % chunk == 0U &&
            reinterpret_cast<std::uintptr_t>(matrix.codes) % alignof(CodeChunk) == 0U &&
            reinterpret_cast<std::uintptr_t>(input) % (4U * sizeof(Value)) == 0U;
@@ -950,7 +950,7 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
     }
 #if defined(__HIPCC__)
     if (staged != nullptr) {
-        stream_rows<TailAhead>(weights, row_of, rows, StagedInput<Operand::kNvfp4 ? 32U : 16U>{staged}, width, lane,
+        stream_rows<TailAhead>(weights, row_of, rows, StagedInput<Operand::kLaneValues>{staged}, width, lane,
                                out);
     } else if (streams<Operand>(matrix, input, width)) {
         stream_rows<TailAhead>(weights, row_of, rows, input, width, lane, out);
@@ -960,7 +960,7 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
         gemv::lane_chunks<2U>(width, lane, [&](unsigned k) {
             const float a0 = input_bf16(input[k]);
             const float a1 = input_bf16(input[k + 1U]);
-            const auto code = Operand::kNvfp4 ? k / 2U : k;
+            const auto code = k / Operand::kValuesPerCodeByte;
             const auto scale = k / Operand::kBlockColumns;
 #pragma unroll
             for (unsigned i = 0; i < Outputs; ++i) {
@@ -1012,7 +1012,7 @@ __device__ __forceinline__ void dot_inputs_streamed(const packed::PackedMatrix& 
 // The weight half of streams (whole chunks, 16-byte code loads): what a staged union input (always aligned) needs.
 template <class Operand>
 __device__ __forceinline__ bool streams_weights(const packed::PackedMatrix& matrix, unsigned width) {
-    constexpr unsigned chunk = Operand::kNvfp4 ? 32U : 16U;
+    constexpr unsigned chunk = Operand::kLaneValues;
     return matrix.columns % chunk == 0U && width % chunk == 0U &&
            reinterpret_cast<std::uintptr_t>(matrix.codes) % alignof(CodeChunk) == 0U;
 }
