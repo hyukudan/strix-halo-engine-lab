@@ -351,12 +351,33 @@ void scoped_fast_route() {
             "STRIX_DENSE_A4W4_LAYERS=none keeps the window alone");
     (void)solo;
 }
+// A --tp-rank run (the pair) prefills the whole prompt on each rank with the same windows as one rank: the FAST window
+// cell resolves there exactly as on one node (the execution spells tp=on; the band receipts bind to it), for every band.
+void tensor_parallel_rank_route() {
+    for (const std::uint64_t prompt : {2048ULL, 8192ULL, 24576ULL, 32500ULL}) {
+        std::string width[2];
+        for (const char* tp : {"off", "on"}) {
+            const auto run = hp::run_regime("gfx1151|fixture:40cu", prompt, prompt + 64U + max_rows, 64U,
+                                            std::string("mtp=off|tp=") + tp);
+            sp::Inputs inputs;
+            inputs.profile = sp::Name::fast;
+            inputs.regime = run.regime(prompt);
+            const auto r = hp::resolve_prefill(hp::App::decode, inputs, {}, max_rows, {true, true});
+            const auto& w = window(r, hp::App::decode);
+            require(w.status == sp::Status::set && w.value == "512" && !w.ladder_reference.empty(),
+                    "FAST resolves the 512-row window on a tensor-parallel rank as on one node");
+            width[tp[1] == 'n' ? 1 : 0] = w.value;
+        }
+        require(width[0] == width[1], "the window of a rank equals the window of one node");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     pending_composite_and_exact_identity();
     promotion_key();
     scoped_fast_route();
+    tensor_parallel_rank_route();
     diagnostic_windows();
     exact_window_receipt();
     if (argc == 2) documentation_receipt(argv[1]);
