@@ -389,6 +389,7 @@ __global__ __launch_bounds__(256) void q8_0_iu4_convert_kernel(const uint8_t* q8
         wq[iu4_weight_byte(g * 64 + j, n, padded)] = uint8_t((uint32_t(q[j]) & 15U) | ((uint32_t(q[j + 1]) & 15U) << 4U));
 }
 } // namespace wmma_tiled
+#include "lowprec_hip/bound_iu4.hpp"
 
 hipError_t query_wmma_iu4_resources(int tile, IU4Resources* resources, bool full_rows, int group) {
     if (!resources) return hipErrorInvalidValue;
@@ -402,21 +403,7 @@ hipError_t query_wmma_iu4_resources(int tile, IU4Resources* resources, bool full
 
 hipError_t launch_wmma_tiled_iu4(const IU4Operands& operands, float* output,
     int inputs, int outputs, int rows, hipStream_t stream, int tile, int32_t* group_sums) {
-    if (tile == -1) tile = iu4_policy_tile(rows);
-    const int group = operands.group;
-    if (!iu4_geometry_ok(inputs, outputs, rows, tile) || !iu4_group_ok(group) || inputs % group ||
-        !operands.a_q || !operands.w_q || !operands.a_scale || !operands.w_scale || !output ||
-        (uintptr_t(operands.a_q) & 15U) || (uintptr_t(operands.w_q) & 15U) ||
-        (uintptr_t(operands.a_scale) & 3U) || (uintptr_t(operands.w_scale) & 1U) ||
-        (uintptr_t(output) & 3U) || (uintptr_t(group_sums) & 3U)) return hipErrorInvalidValue;
-    // The core addresses packed A/W with 32-bit byte offsets.
-    if (uint64_t(rows) * uint64_t(inputs) / 2U > UINT32_MAX || uint64_t(outputs) * uint64_t(inputs) / 2U > UINT32_MAX)
-        return hipErrorNotSupported;
-    switch (group) {
-        case 64: return wmma_tiled::launch_iu4_group<64>(operands, output, inputs, outputs, rows, stream, tile, group_sums);
-        case 128: return wmma_tiled::launch_iu4_group<128>(operands, output, inputs, outputs, rows, stream, tile, group_sums);
-        default: return wmma_tiled::launch_iu4_group<256>(operands, output, inputs, outputs, rows, stream, tile, group_sums);
-    }
+    return enqueue_bound_iu4(operands, output, inputs, outputs, rows, stream, tile, group_sums);
 }
 size_t iu4_grouped_max_tiles(size_t map_rows, int experts, int tile) {
     if (tile < 0 || tile > 2 || experts < 0) return 0;
@@ -441,18 +428,6 @@ hipError_t query_grouped_bits(int tile, bool transform, IU4Resources* resources)
         default: return hipErrorInvalidValue;
     }
 }
-hipError_t launch_grouped_bits(const IU4GroupedOperands& o, const IU4GroupTile* tiles,
-    const uint32_t* ntiles, uint32_t max_tiles, float* output, int inputs, int outputs, hipStream_t stream, int tile) {
-    const bool transform = o.col_scale != nullptr;
-    switch (tile * 2 + int(transform)) {
-        case 0: return wmma_tiled::launch_grouped<0, false>(o, tiles, ntiles, max_tiles, output, inputs, outputs, stream);
-        case 1: return wmma_tiled::launch_grouped<0, true>(o, tiles, ntiles, max_tiles, output, inputs, outputs, stream);
-        case 2: return wmma_tiled::launch_grouped<1, false>(o, tiles, ntiles, max_tiles, output, inputs, outputs, stream);
-        case 3: return wmma_tiled::launch_grouped<1, true>(o, tiles, ntiles, max_tiles, output, inputs, outputs, stream);
-        case 4: return wmma_tiled::launch_grouped<2, false>(o, tiles, ntiles, max_tiles, output, inputs, outputs, stream);
-        default: return wmma_tiled::launch_grouped<2, true>(o, tiles, ntiles, max_tiles, output, inputs, outputs, stream);
-    }
-}
 } // namespace
 hipError_t query_wmma_iu4_grouped_resources(int tile, bool transform, IU4Resources* resources, int group) {
     if (!resources || group != 64 || tile < 0 || tile > 2) return hipErrorInvalidValue;
@@ -461,14 +436,7 @@ hipError_t query_wmma_iu4_grouped_resources(int tile, bool transform, IU4Resourc
 hipError_t launch_wmma_tiled_iu4_grouped(const IU4GroupedOperands& o,
     const IU4GroupTile* tiles, const uint32_t* ntiles, uint32_t max_tiles, float* output,
     int inputs, int outputs, hipStream_t stream, int tile) {
-    if (!iu4_geometry_ok(inputs, outputs, 1, tile) || o.group != 64 || !tiles || !ntiles ||
-        !o.a_q || !o.w_q || !o.a_scale || !o.w_scale || !output || !o.a_mul ||
-        (uintptr_t(o.a_q) & 15U) || (uintptr_t(o.w_q) & 15U) || (o.w_expert_bytes & 15U) ||
-        o.w_expert_bytes < size_t(inputs) * size_t(outputs) / 2U ||
-        o.w_scale_expert < size_t(outputs) * size_t(inputs / 64) ||
-        (uintptr_t(o.a_scale) & 3U) || (uintptr_t(o.w_scale) & 1U) || (uintptr_t(output) & 3U))
-        return hipErrorInvalidValue;
-    return launch_grouped_bits(o, tiles, ntiles, max_tiles, output, inputs, outputs, stream, tile);
+    return enqueue_bound_iu4_grouped(o, tiles, ntiles, max_tiles, output, inputs, outputs, stream, tile);
 }
 hipError_t convert_q8_0_iu4(const uint8_t* q8, int inputs, int outputs, uint8_t* wq, uint16_t* ws, hipStream_t stream, int scale_rule) {
     if (!q8 || !wq || !ws || inputs <= 0 || inputs % 64 || outputs <= 0 || !iu4_scale_rule_valid(scale_rule)) return hipErrorInvalidValue;
