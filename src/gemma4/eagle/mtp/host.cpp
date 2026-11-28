@@ -17,7 +17,6 @@
 
 namespace strix::gemma4::eagle::mtp {
 namespace {
-constexpr auto& drafter_subdirectory = model_data::nemotron_3_5_bolt_e4b::speculation::assistant;
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error("mtp: " + message);
 }
@@ -155,7 +154,7 @@ float builtin_confidence_tau(std::string_view sha) {
 Weights Weights::load(const std::filesystem::path& path, WeightFormat matrices) {
     (void)mtp_format_check(matrices);
     const auto directory = resolve_drafter(path);
-    require(!directory.empty(), "no MTP drafter at " + path.string() + " (model.safetensors or " + drafter_subdirectory + "/)");
+    require(!directory.empty(), "no MTP drafter at " + path.string() + " (model.safetensors or " + std::string(drafter_subdirectory) + "/)");
     ConfidenceKeys confidence;
     if (std::filesystem::exists(directory / "config.json")) {
         const auto cfg = read_json(directory / "config.json");

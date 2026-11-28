@@ -117,7 +117,7 @@ struct Running {
     bool context = false;  // DSpark: the drafter context of this slot is complete
     std::optional<strix::TokenSampler> sampler;
     ds::Prior dspark_prior = ds::Prior::structural_v1;
-    std::optional<ms::BlockChain> chain;
+    std::unique_ptr<ms::BlockChain> chain;  // on the heap: an optional holder of its function member trips maybe-uninitialized
     std::unique_ptr<ms::SpecLane> speculator;
     bool drafted = false;
 };
@@ -1133,7 +1133,7 @@ private:
         r.speculator.reset();
         r.chain.reset();
         if (r.context) {
-            r.chain.emplace([this, &r](std::uint32_t anchor, std::uint64_t pos, std::uint32_t k,
+            r.chain = std::make_unique<ms::BlockChain>([this, &r](std::uint32_t anchor, std::uint64_t pos, std::uint32_t k,
                                         std::vector<std::uint32_t>& out) {
                 Control c;
                 c.command = static_cast<std::uint32_t>(Command::draft);
@@ -1150,7 +1150,7 @@ private:
         auto config = ms::spec_lane_config(kStepRows, copy, lookup_tokens_);
         config.prefer_model = pol_.dspark_mode == ds::Mode::on;
         config.clock_ms = [] { return std::chrono::duration<double, std::milli>(Time::now().time_since_epoch()).count(); };
-        r.speculator = std::make_unique<ms::SpecLane>(config, r.chain ? &*r.chain : nullptr);
+        r.speculator = std::make_unique<ms::SpecLane>(config, r.chain.get());
         r.speculator->start(store_.tokens(r.state), r.last);
     }
     std::array<double, kStepRows + 1> cycle_cost_{};
