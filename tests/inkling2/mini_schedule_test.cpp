@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -238,6 +239,25 @@ int prompt_group_gate() {
     if (packed({4096U, 17U}, 4096U) != Counts{1U, 1U}) return 23;
     if (!packed({40U, 8193U}, 8192U).empty() || !packed({40U, 0U}, 8192U).empty()) return 24;
     if (!packed({}, 8192U).empty()) return 25;
+    // Grouping admission (both backends): a lane count of two or more on the emits-first served route, and none of the
+    // reasons a prompt row would differ from its solo call; the first reason in order wins.
+    MiniGroupFacts facts;
+    facts.emits_first_route = true;
+    facts.decode_rows = 16U;
+    if (mini_group_refusal(facts) != nullptr) return 31;
+    auto refused = [&](auto set) {
+        auto f = facts;
+        set(f);
+        return std::string_view(mini_group_refusal(f) ? mini_group_refusal(f) : "");
+    };
+    if (refused([](auto& f) { f.emits_first_route = false; }) != "held-back-route") return 32;
+    if (refused([](auto& f) { f.decode_rows = 1U; }) != "one-slot") return 33;
+    if (refused([](auto& f) { f.lowbit_timing = true; }) != "per-chunk-lowbit-arithmetic") return 34;
+    if (refused([](auto& f) { f.compact_prompt_weights = true; }) != "compact-prompt-weights") return 35;
+    if (refused([](auto& f) { f.integer_class = true; }) != "integer-prefill-class") return 36;
+    if (refused([](auto& f) { f.narrow_expert_image = true; }) != "narrow-expert-image") return 37;
+    if (refused([](auto& f) { f.draft_taps = true; }) != "draft-taps") return 38;
+    if (refused([](auto& f) { f.emits_first_route = false; f.integer_class = true; }) != "held-back-route") return 39;
     std::size_t total = 0;
     for (const auto n : packed({100U, 200U, 300U, 4000U, 17U, 1000U, 3500U}, 4096U)) total += n;
     return total == 7U ? 0 : 26;

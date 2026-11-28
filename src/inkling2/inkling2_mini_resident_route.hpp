@@ -198,7 +198,7 @@ constexpr bool mini_packed_cohort_rows(bool hip, bool packed_decode, bool served
     return packed_decode && (served_route_rows || !hip);
 }
 
-// Grouped prompt service (HIP, the served route lever): waiting whole prompts run as ONE grouped work, their rows
+// Grouped prompt service (HIP and CUDA, the served route lever): waiting whole prompts run as ONE grouped work, their rows
 // concatenated in passes of at most one call chunk. A prompt of at most kMiniGroupSoloRows rows runs alone: dense BF16
 // rows up to core::gemv_rows::max_rows take the tight-rows body, a pass of more rows the tile body, so the member's own
 // row count decides its bits and only a member the tile body serves in its solo call may share a pass. A member also
@@ -212,6 +212,30 @@ inline constexpr unsigned kMiniGroupPasses = 8U;
 
 // Route class of a prompt of `rows` rows for grouping: 1 = alone only (tight-rows body), 0 = groupable.
 constexpr unsigned mini_group_route_class(unsigned long long rows) noexcept { return rows <= kMiniGroupSoloRows ? 1U : 0U; }
+
+// What decides whether a decoder may group whole prompts (both backends): the served route lever with the emits-first
+// prompt route, a cohort of at least two lanes, and every prompt row being the EXACT BF16 row of the solo call.
+struct MiniGroupFacts {
+    bool emits_first_route = false;       // served route lever admitted and the prompt route emits first
+    unsigned decode_rows = 0;             // cohort lanes
+    bool lowbit_timing = false;           // per-chunk low-bit arithmetic choice
+    bool compact_prompt_weights = false;  // compact weights serve prompt rows
+    bool integer_class = false;           // a lossy integer prefill class is selected (HIP IU4, CUDA W4A4)
+    bool narrow_expert_image = false;
+    bool draft_taps = false;
+};
+
+// Why grouped prompt prefill is off (nullptr: it may group). Same reasons and order on HIP and CUDA.
+constexpr const char* mini_group_refusal(const MiniGroupFacts& facts) noexcept {
+    if (!facts.emits_first_route) return "held-back-route";
+    if (facts.decode_rows < 2U) return "one-slot";
+    if (facts.lowbit_timing) return "per-chunk-lowbit-arithmetic";
+    if (facts.compact_prompt_weights) return "compact-prompt-weights";
+    if (facts.integer_class) return "integer-prefill-class";
+    if (facts.narrow_expert_image) return "narrow-expert-image";
+    if (facts.draft_taps) return "draft-taps";
+    return nullptr;
+}
 
 // Whole members, in order, packed into passes of at most `chunk` rows: the member count of each pass (a pass never
 // splits a member; a member of more than `chunk` rows is refused with an empty result).

@@ -391,7 +391,7 @@ public:
     //  - Score row r of the call is member r's last row (read_slot_logits(r)); a screened pick defers it like a lone pick.
     //  - Refused (capacity members 0) wherever a prompt row is not the EXACT BF16 row of the solo call: a per-chunk low-bit
     //    arithmetic choice, compact prompt weights, the integer prefill class, a narrow expert image, DSpark taps, the
-    //    held-back route; and always off the HIP backend (the CUDA prefill keeps its own route).
+    //    held-back route (mini_group_refusal; the same rule on HIP and CUDA).
     // Route class 2: a whole prompt of `rows` rows whose served prompt policy selects the integer prefill class (TURBO
     // inside its band). Its solo call runs that class, so it is never grouped (rejected_class_mask): a group member is
     // always an EXACT BF16 row, and the policy each member applies before the group call cannot turn the class on.
@@ -416,7 +416,6 @@ public:
     }
     void prefill_group_first(std::span<const unsigned> slots, std::span<const std::span<const unsigned>> prompts,
                              std::span<unsigned> tops) {
-#if defined(__HIPCC__)
         if (const char* why = group_refusal())
             throw std::logic_error(std::string("Inkling 2 Mini: grouped prefill refused: ") + why);
         const std::size_t members = slots.size();
@@ -471,9 +470,16 @@ public:
                 mini_gpu::copy(group_heads_->data() + m * kHiddenWidth, input, std::size_t{kHiddenWidth} * sizeof(float),
                                mini_gpu::device_to_device, stream_.get());
                 if (screened) {
+#if defined(__HIPCC__)
                     greedy_.enqueue_produced([&](HipGreedyRowsReply* reply) {
                         backend_.check(screen_->enqueue(input, reply, stream_.get()));
                     });
+#else
+                    greedy_.enqueue_produced([&](std::uint32_t* device_token) {
+                        return screen_->enqueue(input, ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_token},
+                                                stream_.get());
+                    }, stream_.get());
+#endif
                     note_screened_pick();
                 } else {
                     const auto row_scores = logits_.span().subspan(
@@ -488,10 +494,6 @@ public:
         }
         last_logit_rows_ = static_cast<unsigned>(members);
         if (screened) pending_scores_ = {group_heads_->data(), static_cast<unsigned>(members), logits_.data()};
-#else
-        (void)slots, (void)prompts, (void)tops;
-        throw std::logic_error("Inkling 2 Mini: grouped prompt prefill is a HIP route");
-#endif
     }
     // Admitted tail capacity (serve::CohortBackend::prompt_tail_rows), the cut rule of served pieces and the first
     // chunk of one prefill call (prompt_piece_rule / prompt_call_chunk).
@@ -1695,18 +1697,15 @@ private:
 
     // Why grouped prompt prefill is off for this decoder (nullptr: it may group); see prefill_group_first.
     [[nodiscard]] const char* group_refusal() const noexcept {
-#if defined(__HIPCC__)
-        if (!served_cli_route_ || !prefill_emits_first()) return "held-back-route";
-        if (decode_rows_ < 2U) return "one-slot";
-        if (lowbit_timing_) return "per-chunk-lowbit-arithmetic";
-        if (backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U)) return "compact-prompt-weights";
-        if (backend_.prefill_iu4_selected()) return "integer-prefill-class";
-        if (weight_plan_.narrow_bytes() != 0U) return "narrow-expert-image";
-        if (!draft_taps_.span().empty()) return "draft-taps";
-        return nullptr;
-#else
-        return "hip-only";
-#endif
+        MiniGroupFacts facts;
+        facts.emits_first_route = served_cli_route_ && prefill_emits_first();
+        facts.decode_rows = decode_rows_;
+        facts.lowbit_timing = static_cast<bool>(lowbit_timing_);
+        facts.compact_prompt_weights = backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U);
+        facts.integer_class = backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound();
+        facts.narrow_expert_image = weight_plan_.narrow_bytes() != 0U;
+        facts.draft_taps = !draft_taps_.span().empty();
+        return mini_group_refusal(facts);
     }
 
     // Tail rows one prefill call of `rows` rows absorbs (mini_call_tail_rows within the admitted capacity).

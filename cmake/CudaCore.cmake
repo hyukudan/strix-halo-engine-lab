@@ -326,6 +326,13 @@ if(BUILD_TESTING)
         target_link_libraries(strix-cuda-inkling2-mini-cohort-lanes-test PRIVATE
             strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve strix_spec)
         list(APPEND _cc_mini_verify_target strix-cuda-inkling2-mini-cohort-lanes-test)
+        # Grouped prompt prefill (serve::FixedKvCohort::prefill_group) vs each member's solo prefill, bitwise; needs the
+        # model checkpoint.
+        add_executable(strix-cuda-inkling2-mini-prompt-group-test ${_cc_root}/tests/inkling2/mini_prompt_group_cuda.cu
+            ${_cc_root}/src/serve/cohort_decode.cpp ${_cc_root}/src/serve/step_planner.cpp)
+        target_link_libraries(strix-cuda-inkling2-mini-prompt-group-test PRIVATE
+            strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve strix_spec)
+        list(APPEND _cc_mini_verify_target strix-cuda-inkling2-mini-prompt-group-test)
         # The verify window program vs the eager verify pass, stage by stage (histories, K/V rows, hidden rows, taps,
         # picks; capture, replay at the same and other positions, after commits 0..K); needs the model checkpoint.
         add_executable(strix-cuda-inkling2-mini-window-program-test ${_cc_root}/tests/inkling2/mini_window_program_cuda.cu)
