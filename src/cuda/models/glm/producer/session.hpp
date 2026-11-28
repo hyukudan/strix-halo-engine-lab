@@ -1,6 +1,7 @@
 #pragma once
 #include "../dsa_selection.hpp"
 #include "core/chunk_contract.hpp"
+#include "strix/glm/pair_state.hpp"
 // Host-only single-session decode contract (draft identity glm-dec-rtx-native-v1).
 // One pending token: for logical sequence S of length N, trunk state holds rows
 // S[0..N-2], MTP holds pairs (hidden[j],S[j+1]) for j<N-1, S[N-1] is pending and
@@ -17,14 +18,30 @@ namespace strix::glm::rtxpf::producer {
 inline constexpr const char* decode_identity="glm-dec-rtx-native-v1";
 inline constexpr const char* head_arithmetic="lm_head-k6-fp16-h128-rn16-f32-ascending-fmaf";
 inline constexpr const char* kda_block_policy="b32-open-block-checkpoint-replay";
-inline constexpr unsigned vocab_size=154880,hidden_size=4096,kda_block=32,kda_layer_count=34,dsa_layer_count=12;
-inline constexpr std::uint64_t kda_state_bytes=64ULL*128*128*4,kda_conv_bytes=3ULL*64*128*3*4,kda_row_bytes=4096ULL*4;
+namespace model_data = ::strix::model_data::glm_5_3_flash;
+namespace pair_state = ::strix::pair::state;
+inline constexpr auto& state_pieces = pair_state::decl::glm_pieces;
+inline constexpr unsigned vocab_size = ::strix::model::narrow<unsigned>(model_data::dims::vocab);
+inline constexpr unsigned hidden_size = ::strix::model::narrow<unsigned>(model_data::dims::hidden);
+inline constexpr unsigned kda_block = 32;
+inline constexpr unsigned kda_layer_count = state_pieces[0].layers;
+inline constexpr unsigned dsa_layer_count = state_pieces[2].layers;
+inline constexpr std::uint64_t kda_state_bytes = state_pieces[0].bytes * pair_state::decl::glm.world;
+inline constexpr std::uint64_t kda_conv_bytes = state_pieces[1].bytes * pair_state::decl::glm.world;
+inline constexpr std::uint64_t kda_row_bytes = std::uint64_t{hidden_size} * sizeof(float);
+static_assert(state_pieces[0].name == "kda_s" && state_pieces[1].name == "kda_conv" &&
+              state_pieces[2].name == "dsa_latent");
 inline void session_need(bool b,const char* s){if(!b)throw std::runtime_error(s);}
 inline bool is_kda_layer(unsigned l){return l<45&&l%4!=3;}
 // Dense slot index for per-layer state arrays: KDA 0..33, DSA 0..10 trunk and 11 = MTP.
 inline unsigned kda_slot(unsigned l){session_need(is_kda_layer(l),"not a KDA layer");return l-(l+1)/4;}
 inline unsigned dsa_slot(unsigned l){session_need(l==45||(l<45&&l%4==3),"not a DSA layer");return l==45?11:l/4;}
-inline std::uint64_t dsa_layer_bytes(std::uint64_t capacity){return capacity*1024+2*capacity*256+(capacity/4)*512;}
+inline std::uint64_t dsa_layer_bytes(std::uint64_t capacity) {
+    std::uint64_t bytes = 0;
+    for (const auto& piece : state_pieces)
+        if (piece.extent == pair_state::Extent::rows) bytes += pair_state::piece_bytes(piece, 0, capacity);
+    return bytes;
+}
 struct StateBytes {std::uint64_t kda,dsa,replay,total;};
 // Capacity allocations only (no weights, workspaces or head).
 inline StateBytes session_state_bytes(unsigned capacity){
@@ -33,19 +50,22 @@ inline StateBytes session_state_bytes(unsigned capacity){
     b.total=b.kda+b.dsa;return b;
 }
 // One rank's serialized payload at frontier P (KDA partitioned, DSA replicated).
-inline std::uint64_t export_rank_bytes(std::uint64_t P){
-    return kda_layer_count*(32*65536ULL+32*4608ULL)+dsa_layer_count*(P*1024+2*P*256+(P/4)*512);
+inline std::uint64_t export_rank_bytes(std::uint64_t rows) {
+    std::uint64_t bytes = 0;
+    for (const auto& piece : state_pieces) bytes += piece.layers * pair_state::piece_bytes(piece, 0, rows);
+    return bytes;
 }
 // KDA open block. Fresh prefill of P rows processes absolute B32 blocks; the
 // last (possibly empty) block [P-P%32,P) is the open block. Incremental decode
 // restores the block-start checkpoint and replays open rows plus the new one.
-inline unsigned kda_block_start(unsigned P){return P-P%kda_block;}
-inline unsigned kda_open_rows(unsigned P){return P%kda_block;}
-inline unsigned kda_replay_rows(unsigned P){return P%kda_block+1;}
-inline bool kda_promotes(unsigned P){return P%kda_block==kda_block-1;}
-// chunkinv-attn-state-v1 (src/core/chunk_contract.hpp section 2): a call commits KDA state at the last absolute B32
-// boundary, kda_block_start(P) == plan_call(0, P, kda_block, false).commit_end, and the open block is replayed from
-// that checkpoint (kda.cu enqueue_kda cp->row). Named identity of that contract; B32 also satisfies the K-pair rule.
+inline unsigned kda_block_start(unsigned pos) {
+    return static_cast<unsigned>(chunk_contract::plan_call(0, pos, kda_block, false).commit_end);
+}
+inline unsigned kda_open_rows(unsigned pos) {
+    return static_cast<unsigned>(chunk_contract::plan_call(0, pos, kda_block, false).carry_tokens);
+}
+inline unsigned kda_replay_rows(unsigned pos) { return kda_open_rows(pos) + 1; }
+inline bool kda_promotes(unsigned pos) { return chunk_contract::cacheable_boundary(std::uint64_t{pos} + 1, kda_block); }
 static_assert(kda_block%chunk_contract::kWmmaKPairRows==0,"KDA block must be a WMMA K-pair multiple");
 inline std::string kda_chunk_identity(){return chunk_contract::chunk_contract_tag("glm-kda-b32",kda_block,0);}
 // DSA one-row append at absolute position `first`.
