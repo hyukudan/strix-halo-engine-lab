@@ -326,6 +326,12 @@ struct FollowerDraft {
     std::function<void(std::span<const float>, std::uint32_t, std::uint32_t, std::span<std::uint32_t>)> propose;
 };
 
+// A follow device that returns only the greedy ids of a step (follow_ids: same ids as follow_rows + first_argmax, e.g.
+// through an EXACT screened head). Devices without it keep follow_rows + first_argmax.
+template <class Device>
+concept GreedyIdsDevice = requires(Device& d, const StepInfo& info, std::span<const float> seam,
+                                   std::span<std::uint32_t> ids) { d.follow_ids(info, seam, ids); };
+
 template <class Device, class Link>
 std::uint64_t follow_windows(Device& device, Link& link, const RequestHeader& request, const FollowerDraft& draft,
                              bool model) {
@@ -349,10 +355,15 @@ std::uint64_t follow_windows(Device& device, Link& link, const RequestHeader& re
             {  // the window in one call: the forward and the head are batch invariant (bits of every row = one-row calls)
                 seam.resize(std::size_t{rows} * kFlatFloats);
                 link.receive(std::as_writable_bytes(std::span(seam)));
-                device.follow_rows(StepInfo{request.chat, position, rows, false}, seam, logits);
-                const std::size_t vocab = logits.size() / rows;
-                for (std::uint32_t row = 0; row < rows; ++row)
-                    ids[row] = first_argmax(std::span<const float>(logits).subspan(std::size_t{row} * vocab, vocab));
+                const StepInfo info{request.chat, position, rows, false};
+                if constexpr (GreedyIdsDevice<Device>) {
+                    device.follow_ids(info, seam, std::span(ids).first(rows));
+                } else {
+                    device.follow_rows(info, seam, logits);
+                    const std::size_t vocab = logits.size() / rows;
+                    for (std::uint32_t row = 0; row < rows; ++row)
+                        ids[row] = first_argmax(std::span<const float>(logits).subspan(std::size_t{row} * vocab, vocab));
+                }
                 seam.resize(kFlatFloats);
             }
             link.send(std::as_bytes(std::span(ids).first(rows)));
@@ -420,11 +431,26 @@ std::uint64_t follow(Device& device, Link& link, const FollowerDraft& draft = {}
         ops.allow_early_stop = true;
         unsigned position = h.rows;
         ops.import_row = [&](std::span<const std::byte> bytes) { std::memcpy(seam.data(), bytes.data(), bytes.size()); };
+        // Greedy requests take only the id of each step (follow_ids); sampled ones the logits.
+        const bool sampled = (h.flags & kSample) != 0U;
+        std::array<std::uint32_t, 1> greedy{first_argmax(scores)};
         ops.forward = [&](std::uint32_t, bool) {
-            device.follow_rows(StepInfo{h.chat, position++, 1U, false}, seam, logits);
+            const StepInfo info{h.chat, position++, 1U, false};
+            if constexpr (GreedyIdsDevice<Device>) {
+                if (!sampled) {
+                    device.follow_ids(info, seam, greedy);
+                    return;
+                }
+            }
+            device.follow_rows(info, seam, logits);
             scores = logits;
         };
-        ops.top = [&] { return first_argmax(scores); };
+        ops.top = [&] {
+            if constexpr (GreedyIdsDevice<Device>) {
+                if (!sampled) return greedy[0];
+            }
+            return first_argmax(scores);
+        };
         if ((h.flags & kSample) != 0U) {
             ops.visit_token = [&](std::uint32_t&) {
                 send_value(link, static_cast<std::uint32_t>(scores.size()));

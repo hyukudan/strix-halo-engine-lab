@@ -11,13 +11,17 @@
 //                    (first maximum) on the downloaded logits.
 #include "core/bf16_lm_head.hpp"
 #include "core/hc_collapse_rms.hpp"
+#include "core/hip_screened_head.hpp"
 #include "core/multimax_reference.hpp"
 #include "ernie/hip/device_weights.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
 #include "strix/hc/hc_ref.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -117,21 +121,67 @@ public:
         partial_ = static_cast<float*>(w.allocate(sizeof(float) * hcc::mix_partial_floats<kHeadSpec>(max_rows, kHidden)));
         row_ = static_cast<float*>(w.allocate(sizeof(float) * std::size_t{max_rows} * kHidden));
         logits_ = static_cast<float*>(w.allocate(sizeof(float) * std::size_t{max_rows} * vocab_));
+        build_screen(max_rows);
     }
     [[nodiscard]] unsigned vocab() const { return vocab_; }
     // streams [rows][4][4096] -> logits [rows][vocab] after MultiMax (device, logits()).
     hipError_t rows(const float* streams, unsigned rows, hipStream_t s) const {
         if (rows == 0U || rows > max_rows_) return hipErrorInvalidValue;
-        hipError_t e = hcc::enqueue_mix_collapse_rms<kHeadSpec, hc::Store::bf16, norm::Bf16DeclaredSqrtTraits, kHidden>(
-            streams, fn_, base_, scale_, rows, 0U, kHcEps, kHcEps, gain_, kHcEps, mix_, partial_, row_, s);
+        hipError_t e = prepare(streams, rows, s);
         if (e == hipSuccess) e = linear<true>(lm_head_, row_, logits_, rows, s);
         if (e == hipSuccess) e = core::enqueue_logit_hinges(rows, vocab_, logits_, hinges_, false, s);
         return e;
     }
     [[nodiscard]] const float* logits() const { return logits_; }
 
+    // Greedy ids of `rows` rows (<= screen_lanes()) by the shared EXACT screened head on the BF16 lm_head with the
+    // MultiMax hinges as its unimodal post-transform: the same ids as rows() + first_argmax by construction
+    // (core/screened_head.hpp). Waits for the device. False (ids unset): no screen, too many rows, or a non-finite
+    // status; the caller then runs rows() and first_argmax.
+    bool tokens(const float* streams, unsigned rows, std::span<std::uint32_t> ids, hipStream_t s) const {
+        if (!screen_ || rows == 0U || rows > screen_->max_lanes() || ids.size() < rows) return false;
+        check(prepare(streams, rows, s), "head mix");
+        check(screen_->enqueue_lanes(row_, rows, kHidden, reply_device_, s), "screened head");
+        check(hipStreamSynchronize(s), "screened head sync");
+        for (unsigned r = 0; r < rows; ++r)
+            if (replies_.get()[r].status != 0U) return false;
+        for (unsigned r = 0; r < rows; ++r) ids[r] = replies_.get()[r].token;
+        return true;
+    }
+    [[nodiscard]] unsigned screen_lanes() const { return screen_ ? screen_->max_lanes() : 0U; }
+
 private:
     using Mix = hcc::MixRow<kHeadSpec>;
+    using Screen = core::hip_screened_head::ResidentScreen;
+    struct HostFree {
+        void operator()(HipGreedyRowsReply* p) const noexcept { (void)hipHostFree(p); }
+    };
+
+    hipError_t prepare(const float* streams, unsigned rows, hipStream_t s) const {
+        return hcc::enqueue_mix_collapse_rms<kHeadSpec, hc::Store::bf16, norm::Bf16DeclaredSqrtTraits, kHidden>(
+            streams, fn_, base_, scale_, rows, 0U, kHcEps, kHcEps, gain_, kHcEps, mix_, partial_, row_, s);
+    }
+    // The screen of the BF16 lm_head (8-bit plane, ~0.88 GB) with the hinges as its post-transform; lanes = one pass-1
+    // group of this device (one plane read per call). STRIX_SCREENED_HEAD=0, an unsupported shape or hinges the
+    // unimodal proof refuses: no screen, every step runs the full head.
+    void build_screen(unsigned max_rows) {
+        if (!core::screened_head_plan::enabled() || lm_head_.format != wd::Format::bf16) return;
+        const core::screened_head::HingeTransform t{hinges_.thresholds[0], hinges_.thresholds[1], hinges_.thresholds[2],
+                                                    hinges_.thresholds[3], hinges_.gains[0],      hinges_.gains[1],
+                                                    hinges_.gains[2],      hinges_.gains[3]};
+        const unsigned group = core::hip_screened_head::pass1_lanes(kHidden, core::screened_head_plan::kMaxPass1Lanes);
+        const unsigned lanes = std::min(std::max(group, 1U), max_rows);
+        auto screen = std::make_unique<Screen>(reinterpret_cast<const std::uint16_t*>(lm_head_.view.data), vocab_,
+                                               kHidden, t, nullptr, 8U, lanes);
+        if (!screen->usable()) return;
+        HipGreedyRowsReply* host = nullptr;
+        check(hipHostMalloc(reinterpret_cast<void**>(&host), sizeof(HipGreedyRowsReply) * lanes, hipHostMallocMapped),
+              "screened head replies");
+        replies_.reset(host);
+        check(hipHostGetDevicePointer(reinterpret_cast<void**>(&reply_device_), host, 0), "screened head replies");
+        screen_ = std::move(screen);
+    }
+
     unsigned max_rows_, vocab_ = 0;
     const float* fn_;
     const float* base_;
@@ -143,6 +193,9 @@ private:
     float* partial_ = nullptr;
     float* row_ = nullptr;
     float* logits_ = nullptr;
+    std::unique_ptr<Screen> screen_;
+    std::unique_ptr<HipGreedyRowsReply, HostFree> replies_;
+    HipGreedyRowsReply* reply_device_ = nullptr;
 };
 
 // The host rule of score_next_token: the first maximum.
