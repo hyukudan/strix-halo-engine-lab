@@ -4,6 +4,8 @@
 //   2. rows > 16: 16-row sweeps then a power-of-two tail (unchanged); every call <= 16 rows; calls tile [0, rows)
 //      contiguously with no overlap or gap; no call extends past the window.
 //   3. rows 0: no call.
+//   4. dense_linear::tight_row_chunks (enqueue_tight_row_chunks): whole 16-row chunks + one tail call cover exactly the
+//      calls of the 16-row loop `for (first = 0; first < rows; first += 16) call(first, min(16, rows - first))`.
 #include "core/dense_linear.hpp"
 
 #include <cstdio>
@@ -53,6 +55,16 @@ int main() {
         check(ok && next == rows, "16-row sweeps + power-of-two tail tile the window exactly", rows);
         check(c.size() == power_of_two_passes(rows), "wide windows keep the previous split", rows);
     }
+    namespace dl = strix::core::dense_linear;
+    for (unsigned rows : {0U, 1U, 15U, 16U, 17U, 31U, 32U, 128U, 2047U, 2048U, 2049U, 8192U, 8200U, 16U * dl::kMaxGridY + 5U}) {
+        std::vector<std::pair<unsigned, unsigned>> loop, chunked;
+        for (unsigned first = 0; first < rows; first += 16U) loop.emplace_back(first, rows - first < 16U ? rows - first : 16U);
+        const auto plan = dl::tight_row_chunks(rows);
+        for (unsigned c = 0; c < plan.chunks; ++c) chunked.emplace_back(c * dl::kTightChunkRows, dl::kTightChunkRows);
+        if (plan.tail != 0U) chunked.emplace_back(plan.chunks * dl::kTightChunkRows, plan.tail);
+        check(plan.tail < dl::kTightChunkRows && chunked == loop, "row chunks + tail == the 16-row loop's calls", rows);
+    }
+    static_assert(dl::tight_row_chunks(2048U).chunks == 128U && dl::tight_row_chunks(2048U).tail == 0U);
     if (failures == 0) std::printf("core dense_row_sweeps tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }
