@@ -290,6 +290,18 @@ if '--out' in a:
         self.assertTrue((self.d / "out/pair/prose-0.json").is_file())
         self.assertEqual(load(self.d / "out/pair/prose-0")["client_rc"], 0)
 
+    def test_served_pair_rejects_unreachable_peer_before_starting_server(self):
+        self.shim("ssh", "echo unreachable >&2; exit 255")
+        marker = shlex.quote((self.d / "started").as_posix())
+        r = self.bash(f'export PATH="$(cd {shlex.quote(self.bin.as_posix())} && pwd):$PATH"; '
+                      'bash scripts/bench/common/serve-decode.sh --tag peer-absent --port 1 '
+                      f"--peer-cmd 'echo READY' -- bash -c {shlex.quote(f'touch {marker}; echo READY')}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse((self.d / "started").exists())
+        dest = self.d / "out/peer-absent"
+        self.assertEqual(json.loads((dest / "server/preflight.json").read_text())["failures"], [])
+        self.assertIn("unreachable", (dest / "peer-preflight.json.stderr").read_text())
+
     def test_peer_inputs_fail_fast(self):
         # The mock peer sees this rank's input root under a second root: an input present only on this rank must
         # stop the run before launch and name the path; inputs present on both ranks pass.

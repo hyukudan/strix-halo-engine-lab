@@ -41,6 +41,9 @@ def main(argv=None):
     base = receipt.process_reasons(meta) + receipt.telemetry_reasons(
         rows, args.min_avail_gb, receipt.growth(ev), klog,
         receipt.read_text(os.path.join(sdir, "sampler.error")))
+    preflight = meta.get("host_preflight")
+    if preflight is not None:
+        base.extend(preflight["failures"])
     if not meta.get("intentional_shutdown"):
         base.append("server exited before intentional shutdown")
     if not args.server_up:
@@ -89,6 +92,8 @@ def main(argv=None):
                    gpu_clocks_per_token=None, logits_sha="-", gen_sha="-", identity=None, metrics=metrics,
                    evicted_ms_run=(receipt.growth(ev) if ev else -1), avail_min_gb=(round(min(avail) / 2 ** 20, 1) if avail else -1),
                    klog_events=len(klog), valid=not reasons, invalid_reasons=reasons)
+        if preflight is not None:
+            rec["host_preflight"] = preflight
         dest = os.path.join(args.dir, name)
         os.makedirs(dest, exist_ok=True)
         with open(os.path.join(dest, "receipt.json"), "w") as stream:

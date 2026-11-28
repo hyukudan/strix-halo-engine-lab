@@ -49,9 +49,25 @@ kit_sha() { sha256sum "$1" | cut -c1-16; }
 # kit_peer CMD...: run a command on KIT_PEER (non-interactive, never reads stdin).
 kit_peer() {
     [[ -n ${KIT_PEER:-} ]] || kit_die 'KIT_PEER is not set (ssh alias of the second node)'
-    ssh -n -o BatchMode=yes -o ServerAliveInterval=15 "$KIT_PEER" "$@"
+    ssh -n -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=15 "$KIT_PEER" "$@"
 }
 kit_peer_root() { echo "${KIT_PEER_ROOT:-$KIT_ROOT}"; }
+
+kit_host_guard_env() {
+    printf '%q ' "LC_ALL=C" "KIT_MAX_TCTL_C=${KIT_MAX_TCTL_C:-}" "KIT_MIN_MEM_GIB=${KIT_MIN_MEM_GIB:-}" \
+        "KIT_MAX_SHM_USED_GIB=${KIT_MAX_SHM_USED_GIB:-}" "KIT_BUILD_LOCK=${KIT_BUILD_LOCK:-}"
+}
+
+# Run both admission checks before either process starts. Preserve each rank's diagnostic on failure.
+kit_pair_preflight() {
+    local local_out=$1 peer_out=$2 root guards rc=0
+    root=$(kit_peer_root)
+    guards=$(kit_host_guard_env)
+    LC_ALL=C kit_py host_preflight.py >"$local_out" || { kit_log 'ABORT local pair preflight failed'; rc=2; }
+    kit_peer "cd $(printf %q "$root") && env $guards timeout 5 python3 -I scripts/bench/common/host_preflight.py" \
+        >"$peer_out" 2>"$peer_out.stderr" || { kit_log 'ABORT peer pair preflight failed'; rc=2; }
+    return "$rc"
+}
 
 # kit_peer_inputs ARG...: fail fast, before any GPU time, when the peer rank cannot read an input the local rank
 # reads. Each ARG is a path, NAME=PATH, or a ':'-separated spec (e.g. d:/p/x.u32:128); every absolute field that
@@ -189,7 +205,7 @@ kit_run() {
     rm -rf -- "$dir"; mkdir -p -- "$dir"
     printf '%q ' "$@" >"$dir/cmd.txt"; echo >>"$dir/cmd.txt"
     local mem; mem=$(kit_mem)
-    if ! kit_py host_preflight.py >"$dir/preflight.json"; then
+    if ! LC_ALL=C kit_py host_preflight.py >"$dir/preflight.json"; then
         echo 'kit: host preflight failed' >&2
         kit_py receipt.py meta "$dir" --rc 2 --wall-ms 0 --mem "$mem" --host-tag "${KIT_HOST_TAG:-local}"
         return 0
@@ -238,12 +254,9 @@ kit_pair_arm() {
     local -n peer_cmd=$4 local_cmd=$5
     root=$(kit_peer_root)
     pdir=${KIT_PEER_OUT:-$KIT_OUT}/$(basename "$base")-r1
-    preflight_env=$(printf '%q ' "KIT_MAX_TCTL_C=${KIT_MAX_TCTL_C:-}" "KIT_MIN_MEM_GIB=${KIT_MIN_MEM_GIB:-}" \
-        "KIT_MAX_SHM_USED_GIB=${KIT_MAX_SHM_USED_GIB:-}" "KIT_BUILD_LOCK=${KIT_BUILD_LOCK:-}")
+    preflight_env=$(kit_host_guard_env)
     if [[ -n ${KIT_MAX_TCTL_C:-}${KIT_MIN_MEM_GIB:-}${KIT_MAX_SHM_USED_GIB:-}${KIT_BUILD_LOCK:-} ]]; then
-        kit_py host_preflight.py >"$base-r0.preflight.json" || kit_die 'local pair preflight failed'
-        kit_peer "cd $(printf %q "$root") && env $preflight_env python3 -I scripts/bench/common/host_preflight.py" \
-            >"$base-r1.preflight.json" || kit_die 'peer pair preflight failed'
+        kit_pair_preflight "$base-r0.preflight.json" "$base-r1.preflight.json" || kit_die 'pair preflight failed'
     fi
     kit_peer "cd $(printf %q "$root") && env $preflight_env KIT_TAG=$(printf %q "${KIT_TAG:-x}-r1") KIT_ARM=$(printf %q "${KIT_ARM:-x}@r1") \
         KIT_WORKLOAD=$(printf %q "${KIT_WORKLOAD:-}") KIT_ROUND=${KIT_ROUND:-0} KIT_TOKENS=${KIT_TOKENS:-0} KIT_HOST_TAG=peer KIT_RECEIPT_ARGS=$(printf %q "${KIT_RECEIPT_ARGS:-}") \

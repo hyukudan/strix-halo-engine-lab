@@ -39,6 +39,11 @@ done
 [[ -n $tag && -n $port && $# -gt 0 ]] || kit_die 'need --tag, --port and -- SERVER_CMD'
 out=${KIT_OUT:-bench-out}; d=$out/$tag; sdir=$d/server
 rm -rf -- "$d"; mkdir -p -- "$sdir"
+if [[ -n $peer_cmd ]]; then
+    kit_pair_preflight "$sdir/preflight.json" "$d/peer-preflight.json" || kit_die 'served pair preflight failed'
+elif ! LC_ALL=C kit_py host_preflight.py >"$sdir/preflight.json"; then
+    kit_die 'ABORT server host preflight failed'
+fi
 # Generated long-context classes: <base>ctx from <base>.txt (the run's own prompt directory, recorded with it).
 IFS=, read -ra C <<<"$classes"
 for c in "${C[@]}"; do
@@ -94,8 +99,9 @@ http_ready() (
 ) 2>/dev/null
 if [[ -n $peer_cmd ]]; then
     peer_run_dir=${KIT_PEER_OUT:-$out}/$tag-r1
+    preflight_env=$(kit_host_guard_env)
     timeout -k 1 "$(kit_left)" ssh -n -o BatchMode=yes -o ConnectTimeout=3 "$KIT_PEER" \
-        "cd $(printf %q "$(kit_peer_root)") && KIT_TAG=$(printf %q "$tag-r1") KIT_HOST_TAG=peer KIT_RECEIPT_ARGS='--evict-whole-run --strict-klog' bash scripts/bench/common/run1.sh $(printf %q "$peer_run_dir") $(($(kit_left) - 4)) -- $peer_cmd" >"$d/peer.log" 2>&1 &
+        "cd $(printf %q "$(kit_peer_root)") && env $preflight_env KIT_TAG=$(printf %q "$tag-r1") KIT_HOST_TAG=peer KIT_RECEIPT_ARGS='--evict-whole-run --strict-klog' bash scripts/bench/common/run1.sh $(printf %q "$peer_run_dir") $(($(kit_left) - 4)) -- $peer_cmd" >"$d/peer.log" 2>&1 &
     ppid_=$!
 fi
 mem=$(kit_mem); kit_sampler_start "$sdir"
