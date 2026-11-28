@@ -61,6 +61,7 @@ NATIVE_HEADERS = {
     "src/attn_core/group_select_kernel.hpp",
     "src/attn_core/index_score_band.hpp",
     "src/attn_core/index_score_wmma.hpp",
+    "src/attn_core/kv_publication_device.hpp",  # HIP / CUDA staged FP32 KV publication kernels.
     "src/attn_core/masks.hpp",
     "src/attn_core/prepared_bf16_attention.hpp",
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
@@ -80,6 +81,7 @@ NATIVE_HEADERS = {
     "src/core/decoded_f16_staging.hpp",  # HIP launch of the decoded FP16 row-image staging.
     "src/core/dense_linear.hpp",
     "src/core/dense_linear_iu4.hpp",
+    "src/core/embedding_rows_hip.hpp",  # HIP embedding row gather kernel.
     "src/core/f16_dense_iu4.hpp",
     "src/core/f16_dense_q8a8.hpp",
     "src/core/f16_dense_tall.hpp",

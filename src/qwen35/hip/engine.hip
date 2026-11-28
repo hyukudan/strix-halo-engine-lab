@@ -1466,7 +1466,7 @@ struct HipEngine::Impl {
         return mtp_layer(mtp.ids, hidden_dev, n, pos0, want_top, mtp.top);
     }
     // K/V-only MTP rows (MtpKvEngine): the layer of mtp_layer up to the K/V projections, then the shared prep kernel's k / v
-    // blocks only (attn_core::dense_decode::launch_kv). Same linear() calls on the same operands as mtp_layer, so the cache
+    // blocks only (attn_core::dense_decode::launch_kv). Same projection calls on the same operands as mtp_layer, so the cache
     // bytes are the full step's. Nothing is read back and no output is produced.
     void mtp_kv(const std::uint32_t* next_tokens, const float* hidden_dev, unsigned n, unsigned pos0) {
         if (!mtp.ok) throw std::runtime_error("mtp_kv: no MTP tensors loaded");
