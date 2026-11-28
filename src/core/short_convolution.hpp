@@ -237,34 +237,42 @@ __device__ __forceinline__ void commit_channel(const ShortConvolution& plan, con
                    args.history);
 }
 
+// One channel of `convolve`: the rows row_first, row_first + row_step, ... below args.rows, then (Decode) the history
+// commit. One definition for the kernel below and for fused consumers that convolve channels they own in a block of
+// their own shape.
 template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false>
-__global__ void convolve(const ShortConvolution plan, const Args args, const std::size_t group_width) {
+__device__ __forceinline__ void convolve_channel(const ShortConvolution& plan, const Args& args, std::size_t group_width,
+                                                 std::size_t channel, std::size_t row_first, std::size_t row_step) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
+    std::size_t group = 0;
+    if constexpr (Dynamic) group = channel / group_width;
+    for (std::size_t row = row_first; row < args.rows; row += row_step) {
+        const float* projected_taps = nullptr;
+        if constexpr (Dynamic) projected_taps = args.dynamic_weights + (row * plan.dynamic_groups + group) * plan.taps;
+        const auto sample = [&](std::size_t lag) {
+            return lag <= row ? input_value<RoundInput>(args.input[(row - lag) * plan.channels + channel])
+                : args.history[(plan.taps - 1 - (lag - row)) * plan.channels + channel];
+        };
+        const auto weight = [&](std::size_t lag) {
+            const float value = args.static_weights[lag * plan.channels + channel];
+            if constexpr (Dynamic) return __fadd_rn(value, input_value<RoundInput>(projected_taps[lag]));
+            return value;
+        };
+        const float sum = weighted_taps<true>(plan.taps, sample, weight);
+        const auto index = row * plan.channels + channel;
+        args.output[index] = finish_channel<RoundOutput>(plan, sum, input_value<RoundInput>(args.input[index]));
+    }
+    if constexpr (Decode) commit_channel<RoundInput>(plan, args, channel);
+}
+
+template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false>
+__global__ void convolve(const ShortConvolution plan, const Args args, const std::size_t group_width) {
     const std::size_t first_channel = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t channel_stride = std::size_t(gridDim.x) * blockDim.x;
-    for (std::size_t channel = first_channel; channel < plan.channels; channel += channel_stride) {
-        std::size_t group = 0;
-        if constexpr (Dynamic) group = channel / group_width;
-        for (std::size_t row = blockIdx.y; row < args.rows; row += gridDim.y) {
-            const float* projected_taps = nullptr;
-            if constexpr (Dynamic) projected_taps = args.dynamic_weights + (row * plan.dynamic_groups + group) * plan.taps;
-            const auto sample = [&](std::size_t lag) {
-                return lag <= row ? input_value<RoundInput>(args.input[(row - lag) * plan.channels + channel])
-                    : args.history[(plan.taps - 1 - (lag - row)) * plan.channels + channel];
-            };
-            const auto weight = [&](std::size_t lag) {
-                const float value = args.static_weights[lag * plan.channels + channel];
-                if constexpr (Dynamic) return __fadd_rn(value, input_value<RoundInput>(projected_taps[lag]));
-                return value;
-            };
-            const float sum = weighted_taps<true>(plan.taps, sample, weight);
-            const auto index = row * plan.channels + channel;
-            args.output[index] = finish_channel<RoundOutput>(plan, sum, input_value<RoundInput>(args.input[index]));
-        }
-        if constexpr (Decode) commit_channel<RoundInput>(plan, args, channel);
-    }
+    for (std::size_t channel = first_channel; channel < plan.channels; channel += channel_stride)
+        convolve_channel<Dynamic, Decode, RoundOutput, RoundInput>(plan, args, group_width, channel, blockIdx.y, gridDim.y);
 }
 
 template <bool RoundOutput, bool RoundInput = false>

@@ -250,19 +250,18 @@ __global__ void rmsnorm_strided_kernel(const typename Traits::Input* x, std::siz
 #if defined(__HIPCC__)
 inline constexpr unsigned kWaveRows = 8;
 
+// One row of rmsnorm_wave_rows_kernel computed by one wave32 (`lane` = the lane in the wave: every lane of the wave
+// calls it for the same row; no barrier), the function of the kernel and of fused consumers that norm a row they hold.
 template <class Traits, unsigned J>
-__global__ __launch_bounds__(32U * kWaveRows) void rmsnorm_wave_rows_kernel(
+__device__ __forceinline__ void rmsnorm_wave_row(
     const typename Traits::Input* x, std::size_t x_stride, const typename Traits::Scale* w,
-    typename Traits::ScaleFormat wt, unsigned n, unsigned rows, float eps, typename Traits::Output* y,
-    std::size_t y_stride) {
+    typename Traits::ScaleFormat wt, unsigned n, float eps, typename Traits::Output* y, std::size_t y_stride,
+    std::size_t row, unsigned lane) {
     static_assert(std::is_same_v<typename Traits::Input, float>);
     static_assert(std::is_same_v<typename Traits::Output, float>);
     static_assert(Traits::reduction_order == ReductionOrder::lane_strided_fma_lds_halving);
     static_assert(J > 0U && (J & (J - 1U)) == 0U);
     constexpr bool weighted = !requires(float value, typename Traits::ScaleFormat f) { Traits::finish(value, f); };
-    const unsigned lane = threadIdx.x % 32U;
-    const std::size_t row = std::size_t{blockIdx.x} * kWaveRows + threadIdx.x / 32U;
-    if (row >= rows) return;  // whole waves only: no barrier follows
     const float* xr = x + row * x_stride;
     float v[J], a[J], wv[J];
 #pragma unroll
@@ -299,6 +298,17 @@ __global__ __launch_bounds__(32U * kWaveRows) void rmsnorm_wave_rows_kernel(
         if (i < n) rmsnorm_emit<Traits>(w, wt, yr, row * n, NoStore{}, i, v[j], r, wv[j]);
     }
 }
+
+template <class Traits, unsigned J>
+__global__ __launch_bounds__(32U * kWaveRows) void rmsnorm_wave_rows_kernel(
+    const typename Traits::Input* x, std::size_t x_stride, const typename Traits::Scale* w,
+    typename Traits::ScaleFormat wt, unsigned n, unsigned rows, float eps, typename Traits::Output* y,
+    std::size_t y_stride) {
+    const unsigned lane = threadIdx.x % 32U;
+    const std::size_t row = std::size_t{blockIdx.x} * kWaveRows + threadIdx.x / 32U;
+    if (row >= rows) return;  // whole waves only: no barrier follows
+    rmsnorm_wave_row<Traits, J>(x, x_stride, w, wt, n, eps, y, y_stride, row, lane);
+}
 #endif
 
 // x += r (Residual), then the norm of x into y and store(row * n + i, y) per element. One block per row.
@@ -331,6 +341,36 @@ struct Bf16HeadClipArgs {
     LogPositionScale position;
 };
 
+// The three stages of one clip row, one definition for clip_body and for fused consumers that clip a head they hold
+// (clip_head_lanes): the BF16-rounded, gained input of a lane (0 beyond the width), the factor of the reduced sum of
+// squares, and the clipped, rounded (and position scaled) value.
+__device__ __forceinline__ float clip_head_input(const Bf16HeadClipArgs& args, unsigned group, unsigned lane,
+                                                 std::size_t base) {
+    float value = 0.0F;
+    if (lane < args.width) {
+        const auto gain_offset = std::size_t{group} * args.width + lane;
+        const float gain = args.gain
+            ? weight::scalar_float::u2f(std::uint32_t{args.gain[gain_offset]} << 16U) : 1.0F;
+        value = __fmul_rn(weight::scalar_float::bf16_round(args.input[base + lane]), gain);
+    }
+    return value;
+}
+
+__device__ __forceinline__ float clip_head_factor(const Bf16HeadClipArgs& args, float square) {
+    return fminf(1.0F, __fdiv_rn(args.threshold, __fadd_rn(__fsqrt_rn(square), args.epsilon)));
+}
+
+__device__ __forceinline__ float clip_head_result(const Bf16HeadClipArgs& args, float value, float scale,
+                                                  unsigned absolute) {
+    float clipped = weight::scalar_float::bf16_round(__fmul_rn(value, scale));
+    if (args.position.floor != 0 && absolute >= args.position.floor) {
+        const float ratio = __fdiv_rn(static_cast<float>(absolute + 1U), static_cast<float>(args.position.floor));
+        const float log_scale = __fadd_rn(1.0F, __fmul_rn(args.position.alpha, logf(ratio)));
+        clipped = weight::scalar_float::bf16_round(__fmul_rn(clipped, log_scale));
+    }
+    return clipped;
+}
+
 // Use the shared LDS reduction with an L2 clip epilogue on BF16-rounded inputs. The
 // optional per-head gain follows the BF16 projection boundary and precedes
 // clipping. The clip output rounds to BF16 before optional position scaling.
@@ -344,29 +384,30 @@ __device__ __forceinline__ void clip_body(Bf16HeadClipArgs args, float (&reducti
             if (!binding.valid(row)) continue;
         }
         const auto base = (std::size_t{row} * args.groups + group) * args.width;
-        float value = 0.0F;
-        if (lane < args.width) {
-            const auto gain_offset = std::size_t{group} * args.width + lane;
-            const float gain = args.gain
-                ? weight::scalar_float::u2f(std::uint32_t{args.gain[gain_offset]} << 16U) : 1.0F;
-            value = __fmul_rn(weight::scalar_float::bf16_round(args.input[base + lane]), gain);
-        }
+        const float value = clip_head_input(args, group, lane, base);
         const float square = lds_halving_sum<Threads>(reductions, __fmul_rn(value, value));
-        const float scale = fminf(1.0F, __fdiv_rn(args.threshold, __fadd_rn(__fsqrt_rn(square), args.epsilon)));
+        const float scale = clip_head_factor(args, square);
         if (lane < args.width) {
-            float clipped = weight::scalar_float::bf16_round(__fmul_rn(value, scale));
             const unsigned absolute = [&] {
                 if constexpr (std::is_same_v<RowBinding, std::nullptr_t>) return args.position.first + row;
                 else return binding.position(row);
             }();
-            if (args.position.floor != 0 && absolute >= args.position.floor) {
-                const float ratio = __fdiv_rn(static_cast<float>(absolute + 1U), static_cast<float>(args.position.floor));
-                const float log_scale = __fadd_rn(1.0F, __fmul_rn(args.position.alpha, logf(ratio)));
-                clipped = weight::scalar_float::bf16_round(__fmul_rn(clipped, log_scale));
-            }
-            args.output[base + lane] = clipped;
+            args.output[base + lane] = clip_head_result(args, value, scale, absolute);
         }
     }
+}
+
+// clip_body of ONE (row, group) from a block whose x lanes are not the clip's: `lane` is the virtual lane (< the
+// block's x extent), the tree is the L-lane halving tree (lds_halving_sum_lanes: the bits of clip_body at L threads,
+// L >= width) and every thread of the block must call it (it holds barriers). absolute = args.position.first + row.
+template <unsigned L>
+__device__ __forceinline__ void clip_head_lanes(const Bf16HeadClipArgs& args, unsigned group, unsigned row,
+                                                float* reductions, unsigned lane) {
+    const auto base = (std::size_t{row} * args.groups + group) * args.width;
+    const float value = clip_head_input(args, group, lane, base);
+    const float square = lds_halving_sum_lanes<L>(reductions, __fmul_rn(value, value), lane);
+    const float scale = clip_head_factor(args, square);
+    if (lane < args.width) args.output[base + lane] = clip_head_result(args, value, scale, args.position.first + row);
 }
 
 template <unsigned Threads>
