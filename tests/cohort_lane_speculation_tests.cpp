@@ -351,7 +351,7 @@ void test_one_lane(bool chain_on, bool hybrid, std::uint32_t max_tokens, std::ui
 
 // 1b. Two drafters (CohortBackend::lane_chain_arms) == the command line's continuation under the shared selector: ids,
 // every draft / verify / commit in order, the same arm passes; the receipt names the arms.
-void test_one_lane_arms(std::uint32_t max_tokens, std::uint32_t eos) {
+void test_one_lane_arms(std::uint32_t max_tokens, std::uint32_t eos, bool probes_deep) {
     const std::string name = "one lane, two arms, eos " + std::to_string(eos);
     std::size_t ref_switches = 0;
     std::uint64_t ref_deep = 0;
@@ -370,7 +370,8 @@ void test_one_lane_arms(std::uint32_t max_tokens, std::uint32_t eos) {
     check(got.ids == ref.ids, name + ": ids == the selector continuation");
     check(got.ids == solo(r), name + ": ids == solo");
     check(got.log == ref.log, name + ": every draft, verify and commit == the selector continuation");
-    check(ref_deep > 0, name + ": the reference ran the second arm (the test exercises the selector)");
+    // A long request reaches the selector's first probe (8 passes): the second arm runs (the test exercises it).
+    if (probes_deep) check(ref_deep > 0, name + ": the reference ran the second arm");
     check(be.chain_starts[0] == 1, name + ": the arms started once");
     const auto& receipt = res[1].lane_speculation;
     check(receipt.find("\"arms\":2") != std::string::npos, name + ": the receipt counts two arms");
@@ -498,8 +499,8 @@ int main() {
     test_one_lane(true, true, 120, 11);
     test_one_lane(false, false, 120, 11);
     test_one_lane(true, true, 90, 22);  // the stop id (also the command line's EOS) is reached
-    test_one_lane_arms(160, 11);
-    test_one_lane_arms(90, 22);
+    test_one_lane_arms(160, 11, true);
+    test_one_lane_arms(90, 22, false);  // the stop id ends the request before the first probe
     test_admit_mid_run(true);
     test_admit_mid_run(false);
     test_admit_mid_run(true, true);
