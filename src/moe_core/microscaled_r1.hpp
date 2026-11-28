@@ -487,6 +487,11 @@ static_assert(kThreads == kBlockThreads, "fits_rows checks the grids at kBlockTh
 #if defined(__HIPCC__)
 // HIP launch bounds express the occupancy target in waves per execution unit.
 inline constexpr unsigned kMinWavesPerEu = 8;
+// The one-row down_combine (every Tail form) of NVFP4: at 8 it takes 154 VGPRs = 9 waves per SIMD on gfx1151; at 10
+// it fits 144 VGPRs without scratch (12 spills) and the one-row bench measured the down launch 178 -> 188 GB/s.
+// MXFP8 (100 VGPRs, 12 waves either way) and the other kernels keep kMinWavesPerEu. Same bits (registers only).
+template <packed::MatrixFormat Format>
+inline constexpr unsigned kDownMinWavesPerEu = Format == packed::MatrixFormat::nvfp4 ? 10U : kMinWavesPerEu;
 #endif
 inline constexpr unsigned kGateColumns = kGeometry.gate_columns;
 inline constexpr unsigned kDownColumns = kGeometry.down_columns;
@@ -1628,7 +1633,7 @@ __global__ __launch_bounds__(kThreads) void down_union(Args args, unsigned rows,
 template <packed::MatrixFormat Format, unsigned TopK, unsigned DownColumns = kDownColumns, class Entry = EntryComplete,
           class... Tail>
 #if defined(__HIPCC__)
-__global__ __launch_bounds__(kThreads, kMinWavesPerEu)
+__global__ __launch_bounds__(kThreads, kDownMinWavesPerEu<Format>)
 #else
 __global__ __launch_bounds__(kThreads)
 #endif
