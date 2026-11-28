@@ -707,6 +707,42 @@ void profile_parity() {
         require(off.qualify == nullptr, "STRIX_INK_LOWBIT_HEAD=0 is the off switch in the band too");
         set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     }
+    // The CUDA decode split runs in the decode regime of its kMiniLadder row only (sm_120, one lane, the band of
+    // resident positions): FAST and TURBO (inherited) inside it, the tier below elsewhere, EXACT never; the off switch
+    // stands in the band.
+    {
+        const auto& row = mini::kMiniLadder.back();
+        require(row.lever == mini::kMiniDecodeSplit && row.device == "sm_120", "the split's band row closes the ladder");
+        struct SplitCase {
+            strix::weight::WeightLoadExtent extent;
+            std::string_view device;
+            bool band;
+        };
+        const auto lo = static_cast<std::uint32_t>(row.min_context), hi = static_cast<std::uint32_t>(row.max_context);
+        const SplitCase cases[] = {
+            {{lo, 1U}, "sm_120", true},       {{hi, 1U}, "sm_120", true},     {{(lo + hi) / 2U, 1U}, "sm_120", true},
+            {{lo - 1U, 1U}, "sm_120", false}, {{hi + 1U, 1U}, "sm_120", false}, {{lo, 8U}, "sm_120", false},
+            {{lo, 1U}, "gfx1151", false},     {{lo, 1U}, "", false},
+        };
+        for (const auto* tier : {"exact", "fast", "turbo"}) {
+            selection.arguments.back() = tier;
+            const auto cli = parse_cli(tier, "cuda");
+            for (const auto& c : cases) {
+                const bool split = mini::mini_decode_split_in_regime(cli.weights, c.device, c.extent,
+                    mini::MiniPromptExecution{"sm_120 test product", c.extent.context, 2048U}, false);
+                const bool expected = std::string_view(tier) != "exact" && c.band;
+                require(split == expected, ("the split runs exactly in its measured decode band: " + std::string(tier) +
+                                            " ctx " + std::to_string(c.extent.context) + " lanes " +
+                                            std::to_string(c.extent.lanes) + " dev " + std::string(c.device)).c_str());
+            }
+        }
+        set_env("STRIX_INKLING_DECODE_SPLIT", "0");
+        const auto off = parse_cli("fast", "cuda");
+        require(!mini::mini_decode_split_in_regime(off.weights, "sm_120", {lo, 1U},
+                    mini::MiniPromptExecution{"sm_120 test product", lo, 2048U}, false),
+                "STRIX_INKLING_DECODE_SPLIT=0 is the off switch in the band too");
+        set_env("STRIX_INKLING_DECODE_SPLIT", nullptr);
+    }
     selection.arguments[3] = "hip";
     selection.arguments.back() = "fast";
     for (const char* backend : {"hip", "cuda"}) {

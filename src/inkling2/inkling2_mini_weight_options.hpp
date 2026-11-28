@@ -834,6 +834,21 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
     return *entry;
 }
 
+// The CUDA decode attention split (kMiniDecodeSplit) in the instance's decode regime, the rule of the SP4 column above:
+// the command line and the gate resolve it over their weight extent (prompt + generated positions, one lane); the column
+// runs only where a decode row of kMiniLadder measured a gain on the device, elsewhere the tier below (builtin "0"), the
+// route line saying why. An explicit setting stands. `print`: the route line on stderr.
+inline bool mini_decode_split_in_regime(const MiniWeightOptions& options, std::string_view device,
+                                        weight::WeightLoadExtent extent, const MiniPromptExecution& run,
+                                        bool print = true) {
+    auto inputs = options.tier;
+    inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device, mini_decode_execution(run, extent)};
+    const auto decoded = resolve_mini_weight_profile(options, inputs);
+    if (const auto* entry = decoded.find(kMiniDecodeSplit); print && entry != nullptr && !entry->ladder.empty())
+        std::cerr << entry->ladder << '\n';
+    return mini_decode_split(decoded);
+}
+
 // The decode-regime decision of the SP4 head column as a recorded decline (strix/profile/decline.hpp), for the
 // command line and the server alike. `requested` are the weight options before mini_decode_lowbit_head applied the
 // decided cell; `decided` its entry. Empty when the column ran (or asked for nothing). Otherwise the reason names the

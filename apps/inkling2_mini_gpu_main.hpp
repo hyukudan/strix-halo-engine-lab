@@ -297,8 +297,10 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     std::optional<MiniCudaProgramDecoder> program;
     if (step_program) {
         program.emplace(decoder, epilogue_fusion, mini_latency_forms(latency_forms));
-        // The gate decodes with the run's FAST decode split as the CLI does (route-tap steps: the host-position form).
-        program->select_decode_split(mini_decode_split(options.tier));
+        // The gate decodes with the FAST decode split of its decode regime (the windows' extent, one lane) as the CLI
+        // does (route-tap steps: the host-position form).
+        program->select_decode_split(mini_decode_split_in_regime(options.weights, device, extent,
+            MiniPromptExecution{product, positions, static_cast<std::uint32_t>(max_rows)}));
     }
 #endif
     session::write_load_timing(std::cout, load_start);
@@ -558,10 +560,12 @@ int main(int argc, char** argv) {
                            &options, device = early.scope.device_class, product = early.scope.cost_device,
                            controller_one_plane = mini_controller_one_plane(options.tier),
                            projected_bias = mini_attn_projected_bias(options.tier),
-                           screened_head = mini_screened_head(options.tier),
-                           decode_split = mini_decode_split(options.tier)](const serve::SerialGenerationLoad& load) {
+                           screened_head = mini_screened_head(options.tier)](const serve::SerialGenerationLoad& load) {
+                const MiniPromptExecution run{product, load.positions, load.prefill_chunk};
+                // The decode split in this run's decode regime (prompt + generated positions, one lane).
+                const bool decode_split = mini_decode_split_in_regime(options.weights, device, {load.positions, 1U}, run);
                 return program_load(load, mini_prompt_moe(options.weights, device, load.prompt_tokens, false, &options.tier,
-                                                MiniPromptExecution{product, load.positions, load.prefill_chunk}),
+                                                run),
                                     controller_one_plane, projected_bias, screened_head, decode_split);
             };
         else
@@ -575,7 +579,6 @@ int main(int argc, char** argv) {
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
-                       decode_split = mini_decode_split(options.tier),
                        verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
                           const serve::SerialGenerationLoad& load) {
             // The drafter loads only when this request may draft (the shared CLI's resolved mode).
@@ -590,6 +593,8 @@ int main(int argc, char** argv) {
                 MiniPromptExecution{product, load.positions, load.prefill_chunk},
                 kMiniWeightBackend == strix::weight::Backend::hip);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
+            const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent,
+                MiniPromptExecution{product, load.positions, load.prefill_chunk});
             if (const auto decline = mini_lowbit_row_decline(options.tier.profile, weight_options, kMiniWeightBackend,
                                                              extent);
                 !decline.empty())
