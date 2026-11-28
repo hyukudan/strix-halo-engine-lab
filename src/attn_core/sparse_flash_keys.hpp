@@ -19,6 +19,8 @@
 //                a zero value): normalisation 1 / (l + exp(z - m))
 // Output FP32 [token][kGroups * kHeads][kDim]. Rows of the array are read at slot * kRowStride (16-B aligned rows).
 // Home: shared (attn_core); no model names. Bound by: ERNIE 5.5 HCA (window + pooled rows) and MLA (selected list).
+#include "strix/hip/legacy_intrinsics.hpp"  // the WMMA and launch spellings the sparse flash core expects of its includer
+#include "strix/hip/legacy_launch.hpp"
 #include "attn_core/sparse_flash_wmma.hpp"
 
 #include <cstddef>
