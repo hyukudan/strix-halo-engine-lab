@@ -54,11 +54,10 @@ struct ServiceAssets {
     template<class Engine, class Runner, class Time = std::chrono::steady_clock>
     auto make_lead(Engine& engine, Runner& runner, std::uint64_t max_rows, bool taps,
         std::atomic<bool>& stop,
-        std::function<std::string(const std::vector<std::uint32_t>&)> prompt = {},
         SessionService* service = nullptr) {
         prepare_cache_owner(UINT64_MAX);
         return std::make_unique<lead::Lead<Engine, Runner, Time>>(engine, runner, queue,
-            shared, max_rows, taps, stop, std::move(prompt), service, cache_owner);
+            shared, max_rows, taps, stop, service, cache_owner);
     }
     ObserverInfo info;
     ApiTokenizer tokenizer;

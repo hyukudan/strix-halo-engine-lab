@@ -249,11 +249,13 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
             else if (defaults::product_option(a, next, nullptr)) {}  // --profile NAME, --turbo-weights*: print_or_apply()
             else throw std::invalid_argument("unknown option " + a);
         }
-        if (no_mtp && dspark_mode_value.empty()) dspark_mode_value = "off";  // shared opt-out; --dspark-mode wins
+        if ((no_mtp || strix::session::speculation_environment_requested_off()) &&
+            dspark_mode_value.empty()) dspark_mode_value = "off";  // shared opt-out; --dspark-mode wins
         if (opt.rank > 1) throw std::invalid_argument("--rank: 0 or 1");
         if (opt.capacity == 0 || opt.max_rows == 0) throw std::invalid_argument("capacity and max-rows must be positive");
         const auto dspark_prior = ds::parse_prior(dspark_prior_value.empty() ? std::getenv("STRIX_MM_DSPARK_PRIOR") : dspark_prior_value.c_str());
-        const auto dspark_mode = ds::parse_mode(dspark_mode_value.empty() ? std::getenv("STRIX_MM_SERVE_DSPARK") : dspark_mode_value.c_str());
+        const char* const env_mode = std::getenv("STRIX_MM_SERVE_DSPARK");
+        const auto dspark_mode = ds::parse_mode(dspark_mode_value.empty() ? (env_mode ? env_mode : "auto") : dspark_mode_value);
         if (check_child_layers == 0 || (check_child_layers != ~0U && check_child_layers >= 60))
             throw std::invalid_argument("--resume-check-child-layers: 1..59");
         if ((!check_nested.empty() || check_child_layers != ~0U) && check.empty())

@@ -74,7 +74,12 @@ constexpr const char* exact_scope_files[] = {
     // The MoE input transforms and their local helpers moved out of moe_core.
     "src/hip/weight/trellis_sources.hpp",
     "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
-    "src/serve/engine.cpp", "src/serve/session_runtime.cpp"};
+    "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
+    "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",
+    "include/strix/serve/lane_speculation.hpp", "src/serve/lane_speculation.cpp",
+    "include/strix/spec/arm_selector.hpp", "include/strix/spec/block_drafter.hpp",
+    "include/strix/spec/block_setup.hpp", "include/strix/spec/greedy_prefix.hpp",
+    "include/strix/spec/pair_round.hpp", "src/spec/arm_selector.cpp", "src/spec/block_drafter.cpp"};
 void source_coverage(const fs::path& source_root = fs::path(STRIX_ROUTE_SOURCE_DIR)) {
     const fs::path root = source_root;
     std::set<std::string> found, expected;
@@ -468,7 +473,7 @@ void refreshed_selector_proofs() {
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "TokenMemo::enabled_by_default()"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "tokenizer->encode_marked(tail,true,marks)"},
         // Both pair entry points agree through the shared pair hello, which carries the route and profile fingerprints.
-        {"route-receipt", "apps/minimax_rank_main.cpp", "eng.agree_pair(pair_model_identity, false)"},
+        {"route-receipt", "apps/minimax_rank_main.cpp", "eng.agree_pair(pair_model_identity, false, shared_tail"},
         {"route-receipt", "src/minimax/serve/serve_runtime.cpp", "eng.agree_pair(pair_model_identity, true, dspark_config)"},
         {"route-receipt", "src/minimax/engine/engine.hip", "hello.route = strix::route::fingerprint();"},
         {"route-receipt", "src/minimax/engine/engine.hip", "hello.profile = defaults::profile_resolution(strix::envcfg::text).fingerprint();"},

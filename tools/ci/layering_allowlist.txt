@@ -425,7 +425,7 @@ raw-getenv src/minimax/moe/mmx_moe.hip 17
 raw-getenv src/minimax/moe/mmx_prefill.hip 11
 raw-getenv src/minimax/moe/mmx_prefill_iu4.inc 3
 raw-getenv src/minimax/pfx/pf_exchange.hip 3
-raw-getenv src/minimax/serve/minimax_lead.hpp 3
+raw-getenv src/minimax/serve/minimax_lead.hpp 2
 raw-getenv src/minimax/serve/serve_runner.hpp 1
 raw-getenv src/minimax/serve/serve_runtime.cpp 9
 raw-getenv src/minimax/serve/session_service.cpp 6

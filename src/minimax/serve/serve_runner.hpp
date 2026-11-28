@@ -1,4 +1,5 @@
 #pragma once
+#include "minimax/serve/minimax_device_draft.hpp"
 // Native command execution only. Scheduling and publication belong to Lead's shared runtime.
 #include "minimax/serve/minimax_lead.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -25,7 +26,6 @@ struct Runner {
     strix::dist::Communicator& comm;
     void quiesce() { comm.release_transport(nullptr); }
     ds::DeviceDrafter* dd = nullptr;  // DSpark drafter (both ranks), nullptr = none
-    std::uint32_t v0 = 0, vn = 0;     // this rank's vocabulary half (drafter Markov steps)
 
     bool prefix_reuse = false;
     bool conversation = false;  // both ranks voted: resident prefills may restart mid-chunk at a reply-end frontier
@@ -145,22 +145,11 @@ struct Runner {
         if (eng.prefill_active()) prefill_cancel(eng.prefill_progress().id);
         if (eng.prefill_progress(true).open) prefill_cancel(eng.prefill_progress(true).id);
     }
-    // DSpark block + Markov chain (one 8-byte candidate exchange per step) + confidences, as strix-minimax-rank --spec auto.
+    // DSpark block + Markov chain (one 8-byte candidate exchange per step).
     Drafts draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos) {
         if (slot >= eng.slots() || ((contexts >> slot) & 1U) == 0) throw std::runtime_error("draft: retired drafter context");
         Drafts out;
-        dd->forward_block(slot, eng.embed_row(anchor), eng.embed_row(ds::noise_token), pos, nullptr);
-        const float* logits = eng.head_logits(dd->y(), ds::block);
-        std::array<std::uint32_t, ds::block> prev{};
-        std::uint32_t t = anchor;
-        for (std::uint32_t i = 0; i < ds::block; ++i) {
-            prev[i] = t;
-            const ds::Candidate mine = dd->markov_step_host(t, logits + static_cast<std::size_t>(i) * vn, v0, v0 + vn, nullptr);
-            const auto theirs = eng.peer2(__builtin_bit_cast(std::uint32_t, mine.value), mine.id);
-            t = ds::combine(mine, ds::Candidate{__builtin_bit_cast(float, theirs[0]), theirs[1]}).id;
-            out.tokens[i] = t;
-        }
-        out.confidence = dd->confidence_host(prev, nullptr);
+        out.tokens = ms::draft_block(eng, *dd, slot, anchor, pos, ds::block);
         return out;
     }
     // One step; then each slot of `append` gets its committed rows appended (its anchor + the drafts the target accepted:
@@ -185,11 +174,8 @@ struct Runner {
                 std::size_t i1 = i0 + 1;
                 while (i1 < rows.size() && rows[i1].slot == rows[i0].slot) ++i1;
                 if ((append >> rows[i0].slot) & 1U) {
-                    std::vector<std::uint32_t> d;
-                    for (std::size_t i = i0 + 1; i < i1; ++i) d.push_back(rows[i].token);
-                    const auto v = ds::verify_greedy(d, std::span<const std::uint32_t>(g.data() + i0, i1 - i0));
-                    if (stage) dd->append_deferred(rows[i0].slot, taps + i0 * ds::taps * 6144, v.accepted + 1, rows[i0].pos, nullptr);
-                    else dd->append(rows[i0].slot, taps + i0 * ds::taps * 6144, v.accepted + 1, rows[i0].pos, nullptr);
+                    const auto keep = ms::kept_rows(rows.subspan(i0, i1 - i0), std::span(g).subspan(i0, i1 - i0));
+                    ms::append_draft_taps(*dd, rows[i0], taps + i0 * ds::taps * 6144, keep, stage);
                 }
                 i0 = i1;
             }

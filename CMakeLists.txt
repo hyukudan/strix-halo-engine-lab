@@ -7746,7 +7746,7 @@ if(STRIX_FAMILY_MINIMAX)
             # Host-only spelling of the same rounding operation; no device TU.
             target_compile_definitions(strix-minimax-lead-tests PRIVATE __builtin_rintf=rintf)
         endif()
-        target_link_libraries(strix-minimax-lead-tests PRIVATE strix_lookup strix_session_owner)
+        target_link_libraries(strix-minimax-lead-tests PRIVATE strix_serve strix_lookup strix_session_owner)
         target_include_directories(strix-minimax-lead-tests PRIVATE src include)
         target_compile_features(strix-minimax-lead-tests PRIVATE cxx_std_20)
         strix_target_warnings(strix-minimax-lead-tests)

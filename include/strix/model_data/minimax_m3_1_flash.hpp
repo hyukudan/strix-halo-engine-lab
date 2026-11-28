@@ -33,8 +33,12 @@ inline constexpr std::int64_t vocab = 200064;
 inline constexpr std::int64_t vocab_rank_pad = 100096;
 } // namespace dims
 namespace drafter {
+inline constexpr std::string_view asset_dir = "dspark";
 inline constexpr std::int64_t block = 7;
+inline constexpr std::int64_t inflight = 8;
 inline constexpr std::string_view kind = "block";
+inline constexpr bool lookup = true;
+inline constexpr std::int64_t lookup_tokens = 65536;
 } // namespace drafter
 namespace graph {
 inline constexpr std::string_view custom_subgraphs[] = {"msa-indexer", "dense-prefix", "sparse-moe"};

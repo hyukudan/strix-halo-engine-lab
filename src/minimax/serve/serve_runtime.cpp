@@ -156,7 +156,6 @@ public:
             if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
             eng.set_taps(true);  // for the drafter-context gate; then the startup policy below (both ranks)
             run.dd = drafter.get();
-            std::tie(run.v0, run.vn) = eng.vocab_range();
             std::printf("rank %u: dspark %s%s loaded in %.1f s (%.2f GB device, rings %.0f MB, %u slots)\n", opt.rank, dspark_dir.c_str(),
                         dspark_exl3.empty() ? "" : (" + EXL3 " + dspark_exl3).c_str(), secs(t0, Clock::now()),
                         static_cast<double>(drafter->weight_bytes()) / 1e9, static_cast<double>(drafter->ring_bytes()) / 1e6, opt.slots);
@@ -282,7 +281,7 @@ public:
             shared.policy.gap_ms = ms::gap_ms(std::getenv("STRIX_MM_SERVE_GAP_MS"));
             shared.policy.dspark_mode = dspark_mode;
             const char* lookup_env = std::getenv("STRIX_MM_LOOKUP");
-            shared.policy.lookup = lookup_env == nullptr || std::strcmp(lookup_env, "0") != 0;
+            shared.policy.lookup = lookup_env == nullptr ? draft_data::lookup : std::strcmp(lookup_env, "0") != 0;
             shared.policy.dspark_prior = dspark_prior;
             shared.policy.inflight = dspark_inflight;
             shared.policy.draft_slots = static_cast<std::uint32_t>(std::clamp(env_num("STRIX_MM_SERVE_DRAFT_SLOTS", 8), 1.0, 8.0));
@@ -324,7 +323,6 @@ public:
         run.sampling_vocab = tok->vocab_size();
         tokenizer=api_tokenizer(tok);
         lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
-            [tok](const std::vector<std::uint32_t>& ids){return tok->decode(ids,true);},
             session_runtime ? &sessions : nullptr);
         phases.mark("tokenizer+lead");
         std::printf("%s\n", phases.line("rank 0").c_str());

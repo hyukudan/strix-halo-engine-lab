@@ -1,6 +1,7 @@
 #pragma once
 #include <filesystem>
 #include "strix/file_snapshot.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
 #include <map>
 #include <string>
 #include <vector>
@@ -18,7 +19,7 @@ inline std::vector<std::filesystem::path> draft_files(const std::filesystem::pat
 }
 
 inline std::filesystem::path discover_draft_dir(const std::filesystem::path& model) {
-    const auto dir = model / "dspark";
+    const auto dir = model / strix::model_data::minimax_m3_1_flash::drafter::asset_dir;
     std::error_code error;
     if (std::filesystem::is_directory(dir, error) && !draft_files(dir).empty()) return dir;
     return {};

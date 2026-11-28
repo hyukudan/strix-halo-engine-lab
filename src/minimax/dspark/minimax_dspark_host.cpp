@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "strix/spec/greedy_prefix.hpp"
+
 namespace strix::minimax::dspark {
 namespace {
 
@@ -289,7 +291,7 @@ Draft sample(const Weights& w, std::uint32_t anchor, const float* base, const fl
 Verdict verify_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> greedy) {
     if (greedy.size() != drafts.size() + 1) throw std::invalid_argument("verify_greedy: greedy needs k + 1 values");
     Verdict v;
-    while (v.accepted < drafts.size() && drafts[v.accepted] == greedy[v.accepted]) ++v.accepted;
+    v.accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(drafts, greedy));
     v.emitted.assign(greedy.begin(), greedy.begin() + v.accepted + 1);
     return v;
 }

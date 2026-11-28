@@ -11,7 +11,6 @@
 namespace strix::minimax::serve {
 struct SessionDraft {
     std::array<std::uint32_t, dspark::block> tokens{};
-    std::array<float, dspark::block> confidence{};
 };
 
 // One synchronous native operation, retaining the native grouped/layer shape.
@@ -57,7 +56,7 @@ protected:
             break;
         case SessionPlan::Kind::draft: {
             const auto d = runner_.draft(p->slot, p->anchor, p->pos);
-            p->drafts.tokens = d.tokens; p->drafts.confidence = d.confidence; break;
+            p->drafts.tokens = d.tokens; break;
         }
         case SessionPlan::Kind::input_admit:
             if constexpr (requires { runner_.input_supported(p->input_profile); runner_.state(*p);

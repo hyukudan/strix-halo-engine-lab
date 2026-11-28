@@ -87,6 +87,10 @@
 #include "hip_minimax_dspark.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/serve/minimax_tokenizer.hpp"
+#include "strix/spec/pair_round.hpp"
+#include "minimax/serve/minimax_device_draft.hpp"
+#include "minimax/serve/minimax_speculation.hpp"
+#include "strix/session/speculation_default.hpp"
 #include "markov_cand.hpp"
 #include "minimax/session/runtime.hpp"
 #include "strix/minimax/session_startup.hpp"
@@ -119,6 +123,7 @@ namespace {
 
 namespace mm = strix::minimax::engine;
 namespace ds = strix::minimax::dspark;
+namespace ms = strix::minimax::serve;
 using Clock = std::chrono::steady_clock;
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
@@ -131,6 +136,8 @@ std::uint64_t fnv(const void* p, std::size_t bytes, std::uint64_t h = 1469598103
 }
 
 std::vector<std::uint32_t> read_u32(const std::string& path);
+std::vector<double> decode_session_tail(mm::Engine& eng, std::span<const std::uint32_t> prompt, int steps,
+                                        bool speculate, ds::DeviceDrafter* drafter, std::vector<std::uint32_t>& gen);
 #include "minimax_layercut.inc"
 
 // The transport shared in turn by the communicator and the exchange module (shared exchange form).
@@ -214,8 +221,132 @@ bool state_fnv_on() {
 }
 
 // Prefill then `steps` greedy steps in slot 0. Returns the generated ids (first = the prefill's token).
+class RankSessionTarget final : public strix::spec::VerifyTarget {
+public:
+    RankSessionTarget(mm::Engine& engine, ds::DeviceDrafter* drafter, std::uint64_t position,
+                      std::vector<std::uint32_t>& output)
+        : engine_(engine), drafter_(drafter), position_(position), output_(output) {}
+
+    [[nodiscard]] std::uint32_t anchor() const { return output_.back(); }
+    [[nodiscard]] std::uint64_t position() const { return position_; }
+
+    void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
+        std::array<mm::Row, ds::block + 1> buffer{};
+        if (tokens.empty() || tokens.size() > buffer.size() || !pending_.empty())
+            throw std::logic_error("rank session: invalid verify window");
+        auto rows = std::span(buffer).first(tokens.size());
+        for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = {0, tokens[i], position_ + i};
+        greedy = engine_.step(rows);
+        pending_ = greedy;
+        if (drafter_)
+            ms::append_draft_taps(*drafter_, rows.front(), engine_.last_taps(), ms::kept_rows(rows, greedy), true);
+    }
+    void commit(std::uint32_t k) override {
+        if (k == 0 || k > pending_.size())
+            throw std::logic_error("rank session: invalid commit");
+        position_ += k;
+        output_.insert(output_.end(), pending_.begin(), pending_.begin() + k);
+        pending_.clear();
+    }
+
+private:
+    mm::Engine& engine_;
+    ds::DeviceDrafter* drafter_;
+    std::uint64_t position_;
+    std::vector<std::uint32_t>& output_;
+    std::vector<std::uint32_t> pending_;
+};
+
+void shared_session_decode(mm::Engine& eng, ds::DeviceDrafter* drafter, std::span<const std::uint32_t> prompt,
+                           std::uint32_t steps, std::vector<std::uint32_t>& gen, std::vector<double>& dt) try {
+    namespace pair = strix::spec::pair_round;
+    RankSessionTarget target(eng, drafter, prompt.size(), gen);
+    const pair::Exchange wire = [&](const std::uint8_t* out, std::uint8_t* in) {
+        eng.exchange_bytes(out, in, pair::kMessageBytes);
+    };
+    const auto position = [&] { return target.position(); };
+    ms::BlockChain chain([&](std::uint32_t, std::uint64_t, std::uint32_t k, std::vector<std::uint32_t>& out) {
+        const auto ids = ms::draft_block(eng, *drafter, 0, target.anchor(), target.position(), k);
+        out.assign(ids.begin(), ids.begin() + k);
+    });
+    if (eng.rank() != 0) {
+        const auto begin = Clock::now();
+        const auto result = pair::pair_follow(target, wire, position, drafter ? &chain : nullptr);
+        if (result.committed != steps) throw std::logic_error("rank session: unexpected continuation length");
+        dt.assign(steps, secs(begin, Clock::now()) / steps);
+        return;
+    }
+    pair::PairVerifyLeader lead(target, wire, position);
+    constexpr std::uint32_t rows_max = static_cast<std::uint32_t>(ms::draft_data::block) + 1;
+    ms::SpecLane speculator(ms::spec_lane_config(rows_max, ms::draft_data::lookup,
+                                                static_cast<std::uint32_t>(ms::draft_data::lookup_tokens)),
+                            drafter ? &lead.chain(chain) : nullptr);
+    speculator.start(prompt, target.anchor());
+    std::uint32_t drafted = 0, accepted = 0, copied = 0, copy_accepted = 0;
+    for (auto remaining = steps; remaining != 0;) {
+        const auto begin = Clock::now();
+        const auto pos = target.position();
+        const auto tokens = speculator.prepare({remaining, rows_max, pos},
+                                                drafter && pos + ds::block + 1 < eng.capacity());
+        std::vector<std::uint32_t> greedy, emitted;
+        const auto verify_begin = Clock::now();
+        lead.verify(tokens, greedy);
+        const auto record = speculator.finish(greedy, {}, secs(verify_begin, Clock::now()) * 1000.0, emitted);
+        lead.commit(record.accepted + 1);
+        dt.insert(dt.end(), record.emitted, secs(begin, Clock::now()) / record.emitted);
+        remaining -= record.emitted;
+        if (record.source == strix::spec::Source::model) {
+            drafted += record.proposed;
+            accepted += record.accepted;
+        } else if (record.source == strix::spec::Source::lookup) {
+            copied += record.proposed;
+            copy_accepted += record.accepted;
+        }
+    }
+    lead.finish();
+    std::printf("rank 0 speculation: block %u/%u accepted, lookup %u/%u accepted, switches %llu\n",
+                accepted, drafted, copy_accepted, copied,
+                static_cast<unsigned long long>(speculator.selector().switches()));
+} catch (...) {
+    eng.abort("rank session: speculation failure");
+    throw;
+}
+
+std::vector<double> decode_session_tail(mm::Engine& eng, std::span<const std::uint32_t> prompt, int steps,
+                                        bool speculate, ds::DeviceDrafter* drafter, std::vector<std::uint32_t>& gen) {
+    std::vector<double> dt;
+    if (steps <= 0) return dt;
+    if (prompt.size() > eng.capacity() || static_cast<std::uint64_t>(steps) > eng.capacity() - prompt.size())
+        throw std::invalid_argument("rank session: continuation exceeds capacity");
+    const auto begin = Clock::now();
+    if (speculate) {
+        shared_session_decode(eng, drafter, prompt, static_cast<std::uint32_t>(steps), gen, dt);
+    } else {
+        for (int s = 0; s < steps; ++s) {
+            const auto t0 = Clock::now();
+            const mm::Row row{0, gen.back(), prompt.size() + gen.size() - 1};
+            gen.push_back(eng.step({&row, 1})[0]);
+            dt.push_back(secs(t0, Clock::now()));
+        }
+    }
+    const auto wall = secs(begin, Clock::now());
+    std::printf("rank %u decode: %d tokens %.3f s %.2f tok/s\n", eng.rank(), steps, wall, steps / wall);
+    return dt;
+}
+
 std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, const std::vector<std::uint32_t>& prompt, int steps,
-                                   const std::string& out_dir) {
+                                   const std::string& out_dir, bool speculate = false,
+                                   ds::DeviceDrafter* drafter = nullptr) {
+    if (steps < 0 || prompt.empty() || prompt.size() > eng.capacity() ||
+        static_cast<std::uint64_t>(steps) > eng.capacity() - prompt.size())
+        throw std::invalid_argument("rank session: prompt or steps exceed capacity");
+    eng.set_taps(drafter != nullptr);
+    if (drafter) {
+        drafter->reset_context(0);
+        eng.set_prefill_tap_sink([drafter](const float* taps, std::size_t n, std::uint32_t slot, std::uint64_t pos) {
+            drafter->append(slot, taps, n, pos, nullptr);
+        });
+    }
     const auto st0 = eng.comm_stats();
     const mm::Profile pf0 = eng.profile();
     const auto t0 = Clock::now();
@@ -228,6 +359,7 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
         strix::minimax::msa::fused::set_select_dump(
             (std::string(qsel_out) + "-" + name + "-sel-r" + std::to_string(eng.rank()) + ".u32").c_str());
     std::vector<std::uint32_t> gen{eng.prefill(0, prompt, 0)};
+    if (drafter) eng.set_prefill_tap_sink({});
     if (sel_dump) strix::minimax::msa::fused::set_select_dump(nullptr);
     const double ttft = secs(t0, Clock::now());
     const mm::Profile pf1 = eng.profile();
@@ -273,13 +405,8 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
                     eng.rank(), name.c_str(), static_cast<unsigned long long>(eng.state_fnv(0, prompt.size())), prompt.size(),
                     static_cast<unsigned long long>(eng.prefill_out_fnv()));
     std::fflush(stdout);
-    std::vector<double> dt;
-    for (int s = 1; s <= steps; ++s) {
-        const auto a = Clock::now();
-        const mm::Row row{0, gen.back(), prompt.size() + gen.size() - 1};
-        gen.push_back(eng.step({&row, 1})[0]);
-        dt.push_back(secs(a, Clock::now()));
-    }
+    const auto dt = decode_session_tail(eng, prompt, steps, speculate, drafter, gen);
+    if (drafter) eng.set_taps(false);
     const auto st2 = eng.comm_stats();
     if (steps > 0) {
         const std::size_t from = std::min<std::size_t>(15, dt.size() - 1);
@@ -308,7 +435,7 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
 // steps. Returns the generated ids (first = the last row's token). The time to first token covers prefill or import +
 // the last row.
 std::vector<std::uint32_t> offload_session(mm::Engine& eng, const std::string& name, const std::vector<std::uint32_t>& prompt, int steps,
-                                           const std::string& out_dir, const std::string& import_prefix) {
+                                           const std::string& out_dir, const std::string& import_prefix, bool speculate) {
     if (prompt.size() < 2) throw std::invalid_argument("offload: prompt needs >= 2 tokens");
     const std::size_t rows = prompt.size() - 1;
     std::vector<std::uint8_t> blob(rows * mm::Engine::kStateRowBytes);
@@ -333,10 +460,7 @@ std::vector<std::uint32_t> offload_session(mm::Engine& eng, const std::string& n
     const mm::Row last{0, prompt.back(), rows};
     std::vector<std::uint32_t> gen{eng.step({&last, 1})[0]};
     const double t_last = secs(t1, Clock::now());
-    for (int s = 1; s <= steps; ++s) {
-        const mm::Row row{0, gen.back(), prompt.size() + gen.size() - 1};
-        gen.push_back(eng.step({&row, 1})[0]);
-    }
+    (void)decode_session_tail(eng, prompt, steps, speculate, nullptr, gen);
     std::printf("rank %u offload%s %s: prompt %zu tokens, %s %.3f s, last row %.3f s, state %.1f MB fnv %016llx; tokens fnv %016llx ids:",
                 eng.rank(), import_prefix.empty() ? "" : "-import", name.c_str(), prompt.size(), import_prefix.empty() ? "prefill" : "import",
                 t_load, t_last, static_cast<double>(blob.size()) / 1e6, static_cast<unsigned long long>(fnv(blob.data(), blob.size())),
@@ -386,7 +510,7 @@ using RelayX = std::function<void(std::span<const std::byte>, std::span<std::byt
 // (strix/pair/state_relay.hpp, hash checked), rank 1 gets the K/V head only. Both ranks agree on the mode at the first
 // frame. The imported bytes are the same in both modes; "state digest" folds every imported block to show it.
 std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::string& name, const std::vector<std::uint32_t>& prompt, int steps,
-                                          const std::string& out_dir, unsigned req, const RelayX& relay, std::size_t relay_chunk) {
+                                          const std::string& out_dir, unsigned req, const RelayX& relay, std::size_t relay_chunk, bool speculate) {
     const std::size_t rows = prompt.size() - 1;
     std::printf("rank %u offload-listen %s #%u: waiting\n", eng.rank(), name.c_str(), req);
     std::fflush(stdout);
@@ -469,10 +593,7 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
         if (::send(fd, &tok, 4, 0) != 4) throw std::runtime_error("offload-listen: reply");
     }
     ::close(fd);
-    for (int s = 1; s <= steps; ++s) {
-        const mm::Row row{0, gen.back(), prompt.size() + gen.size() - 1};
-        gen.push_back(eng.step({&row, 1})[0]);
-    }
+    (void)decode_session_tail(eng, prompt, steps, speculate, nullptr, gen);
     std::printf("rank %u offload-listen %s #%u: %u layers, mode %s, %.1f MB on the wire (%.3f of plain), first frame %.3f s, all received "
                 "%.3f s after accept, decode %.3f s, relay %.3f s, import %.3f s, last row %.3f s; state digest %016llx; tokens fnv %016llx ids:",
                 eng.rank(), name.c_str(), req, layers, mode == 1 ? "ik-once" : "per-rank", static_cast<double>(wire_bytes) / 1e6,
@@ -1914,6 +2035,7 @@ int main(int argc, char** argv) {
         std::string gate_dir, gold_dir, tf_dir;
         unsigned gate_layers = 6;
         bool tf_write = false, session_hash_only = false;
+        bool speculate = !strix::session::speculation_environment_requested_off();
         double deadline = 1e9;
         std::vector<std::string> sessions, batches, split_abs, ab_runs, specs, dchecks, vtraces, offloads, offload_imports, offload_listens, xbchecks, selchecks;
         const auto& cut_cfg = cut_args.config;
@@ -1922,7 +2044,6 @@ int main(int argc, char** argv) {
         const auto cut_relay_port = cut_args.relay_port;
         std::vector<std::string> session_hash_files;
         auto packaged_draft = strix::minimax::assets::discover_draft_dir(argv[1]);
-        if (packaged_draft.empty()) packaged_draft = std::filesystem::path(argv[1]) / "dspark";
         std::string dspark_dir = packaged_draft.string(), dspark_exl3;
         std::vector<std::string> dspark_heads;
         bool print_graph = strix::minimax::graph::requested("STRIX_PRINT_MODEL_GRAPH");
@@ -1941,6 +2062,7 @@ int main(int argc, char** argv) {
             else if (a == "--tf") tf_dir = next();
             else if (a == "--tf-write") tf_write = true;
             else if (a == "--session") sessions.push_back(next());
+            else if (strix::session::speculation_opt_out_argument(a)) speculate = false;
             else if (a == "--offload") offloads.push_back(next());
             else if (a == "--offload-import") offload_imports.push_back(next());
             else if (a == "--offload-listen") offload_listens.push_back(next());
@@ -1988,8 +2110,11 @@ int main(int argc, char** argv) {
             std::printf("%s", cut_cfg.lines.c_str());
         } else if (cut_cfg.split != lc::chain::Split::device_only)
             throw std::invalid_argument("--split: pair split execution needs --layercut-listen");
+        if (dspark_dir.empty() && (!specs.empty() || session_options.draft || !dspark_exl3.empty()))
+            dspark_dir = (std::filesystem::path(argv[1]) / ms::draft_data::asset_dir).string();
+        const bool default_draft = speculate && !sessions.empty() && !dspark_dir.empty();
         const strix::minimax::graph::Attachments graph_attachments{
-            !specs.empty() || session_options.draft || !dspark_heads.empty() || !dspark_exl3.empty(),
+            default_draft || !specs.empty() || session_options.draft || !dspark_heads.empty() || !dspark_exl3.empty(),
             !dspark_exl3.empty(), static_cast<std::uint32_t>(dspark_heads.size())};
         if (strix::minimax::graph::inspect_or_check(opt.model_dir, opt.rank, graph_attachments, print_graph, print_plan)) return 0;
         if(!session_options.save.empty() && !session_options.load.empty()) throw std::invalid_argument("choose session save or load");
@@ -2067,7 +2192,9 @@ int main(int argc, char** argv) {
         if (exchanger) eng.set_exchanger(exchanger.get(), xfer_env == nullptr || std::string(xfer_env) == "on");
         if (pfx) eng.set_prefill_exchanger(pfx.get(), pfx_on);
         const auto lr = eng.load();
-        eng.agree_pair(pair_model_identity, false);
+        const bool shared_tail = speculate && (!sessions.empty() || !offloads.empty() || !offload_imports.empty() ||
+                                                !offload_listens.empty() || !layercut_listens.empty());
+        eng.agree_pair(pair_model_identity, false, shared_tail ? (0x4d4d0500U | (default_draft ? 1U : 0U)) : 0U);
         std::printf("rank %u: load %.1f s, %.1f GiB read (%s), device used %.1f GiB\n", opt.rank, lr.seconds, lr.gib_read,
                     lr.direct_io ? "O_DIRECT" : "buffered", lr.device_gib);
         std::fflush(stdout);
@@ -2168,6 +2295,8 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         };
         const auto xb_start = xb_now();
+        std::unique_ptr<ds::DraftFile> default_draft_file;
+        std::unique_ptr<ds::DeviceDrafter> default_drafter;
         for (const auto& s : sessions) {
             if (!in_time()) {
                 std::printf("rank %u: session %s skipped (deadline)\n", opt.rank, s.c_str());
@@ -2179,25 +2308,38 @@ int main(int argc, char** argv) {
             const std::string name = s.substr(prof ? 1 : 0, c1 - (prof ? 1 : 0)), path = s.substr(c1 + 1, c2 - c1 - 1);
             eng.set_profiling(prof || std::getenv("STRIX_MM_PROFILE") != nullptr);
             const int steps = std::stoi(s.substr(c2 + 1));
-            const auto g = session(eng, name, read_u32(path), steps, out_dir);
+            if (default_draft && steps > 0 && !default_drafter) {
+                default_draft_file = ds::DraftFile::open(dspark_dir, dspark_exl3.empty());
+                ds::DeviceDrafter::Options options;
+                options.slots = 1;
+                options.capacity = opt.capacity;
+                default_drafter = std::make_unique<ds::DeviceDrafter>(default_draft_file->weights(), options);
+                if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *default_drafter);
+            }
+            const auto prompt = read_u32(path);
+            // The grouped prefill above one chunk keeps its original target route.
+            auto* drafter = steps > 2 && prompt.size() <= opt.max_rows ? default_drafter.get() : nullptr;
+            const auto g = session(eng, name, prompt, steps, out_dir, speculate, drafter);
             if (!prof) g_session_tokens[path] = g;
             plain[name] = g;
             hs = fnv(g.data(), g.size() * 4, hs);
             xb_receipt("session " + name, xb_s0);
         }
+        default_drafter.reset();
+        default_draft_file.reset();
         // RTX-prefill hand-off: reference form (local prefill + export), then imports compared with it by NAME.
         std::map<std::string, std::vector<std::uint32_t>> offloaded;
         for (const auto& s : offloads) {
             const auto c1 = s.find(':'), c2 = s.rfind(':');
             const std::string name = s.substr(0, c1);
-            offloaded[name] = offload_session(eng, name, read_u32(s.substr(c1 + 1, c2 - c1 - 1)), std::stoi(s.substr(c2 + 1)), out_dir, "");
+            offloaded[name] = offload_session(eng, name, read_u32(s.substr(c1 + 1, c2 - c1 - 1)), std::stoi(s.substr(c2 + 1)), out_dir, "", speculate);
             hs = fnv(offloaded[name].data(), offloaded[name].size() * 4, hs);
         }
         for (const auto& s : offload_imports) {
             const auto c1 = s.find(':'), c2 = s.find(':', c1 + 1), c3 = s.rfind(':');
             const std::string name = s.substr(0, c1);
             const auto g = offload_session(eng, name, read_u32(s.substr(c1 + 1, c2 - c1 - 1)), std::stoi(s.substr(c3 + 1)), out_dir,
-                                           s.substr(c2 + 1, c3 - c2 - 1));
+                                           s.substr(c2 + 1, c3 - c2 - 1), speculate);
             const auto it = offloaded.find(name);
             if (it != offloaded.end()) {
                 std::size_t first = 0;
@@ -2231,7 +2373,7 @@ int main(int argc, char** argv) {
             const auto prompt = read_u32(f[1]);
             const int lfd = listen_on(static_cast<std::uint16_t>(std::stoi(f[2]) + static_cast<int>(opt.rank)));
             for (unsigned i = 0; i < static_cast<unsigned>(std::stoi(f[4])); ++i) {
-                const auto g = listen_session(eng, lfd, f[0], prompt, std::stoi(f[3]), out_dir, i, relay, relay_chunk);
+                const auto g = listen_session(eng, lfd, f[0], prompt, std::stoi(f[3]), out_dir, i, relay, relay_chunk, speculate);
                 const auto it = offloaded.find(f[0]);
                 if (it != offloaded.end()) {
                     std::size_t first = 0;
@@ -2261,7 +2403,7 @@ int main(int argc, char** argv) {
                 relay_listener = std::make_unique<strix::handoff::Listener>(static_cast<std::uint16_t>(cut_relay_port));
             for (unsigned i = 0; i < count; ++i) {
                 const auto g = layercut_session(eng, listener, relay_listener.get(), cut_relay, cut_cfg, prompt,
-                    static_cast<int>(steps), f[0], out_dir, i);
+                    static_cast<int>(steps), f[0], out_dir, i, speculate);
                 hs = fnv(g.data(), g.size() * 4, hs);
             }
         }
