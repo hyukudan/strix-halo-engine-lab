@@ -105,6 +105,9 @@ struct Inputs {
 // row), through the same resolve() call and regime the one-prompt CLI uses (runtime.cpp server_decode_bands).
 inline constexpr std::string_view dattn_form_value = "g4-dattn-f2";
 inline constexpr std::string_view dattn_band_text = "TURBO, gfx1151, 8,192..65,536 prompt tokens, one live request";
+// Whether a run spells the promotion key (Regime::promotion_execution): this engine's ladder rows hold a sealed promotion
+// row, or `request` (the value of STRIX_PROMOTION_KEY) is "1". Only then the run reads its pack content identity.
+[[nodiscard]] bool promotion_key_wanted(std::string_view request);
 // Exports the switches of entries with status `set` or `unqualified` to the process environment
 // (never asset or off-switch levers). Call before anything reads (and caches) those switches.
 void apply(const Resolution& resolution);

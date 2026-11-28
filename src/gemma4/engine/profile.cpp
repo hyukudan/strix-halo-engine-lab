@@ -212,6 +212,7 @@ constexpr strix::profile::LadderRow ladder_rows[] = {
 } // namespace
 
 std::span<const Lever> levers() { return table; }
+bool promotion_key_wanted(std::string_view request) { return strix::profile::promotion_key_wanted(ladder_rows, request); }
 
 const char* status_name(Status status) {
     switch (status) {

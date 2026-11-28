@@ -67,13 +67,32 @@ std::string file_hash(const std::filesystem::path& path) { const MappedFile f(pa
 // The regime of one decode run on this device: the single place the CLI (one prompt) and the server (one request,
 // per admission) spell it, so both resolve the same band rows. Decode does not chunk: the chunk spells one row per
 // step. The capacity is the prompt plus the generation. No regime off gfx1151 or without a device backend.
+DecodeRegime decode_regime_of(std::string_view product, std::uint64_t tokens, std::uint64_t max_tokens, std::uint32_t lanes,
+                              const strix::profile::PromotionScope& scope) {
+    const strix::profile::LadderExecution run{"hip",product,
+        {tokens,tokens + max_tokens,lanes,1U,0U,0U,0U,static_cast<std::uint32_t>(max_tokens)},"gemma4-cli,one-prompt-decode",
+        scope.scope()};
+    // The ordinary execution does not carry the scope (existing rows and receipts bind through it); the promotion
+    // execution spells it (empty when the scope is unknown).
+    return DecodeRegime{tokens, strix::profile::ladder_execution(run),
+                        scope.known() ? strix::profile::ladder_promotion_execution(run) : std::string{}};
+}
+strix::profile::PromotionScope run_promotion_scope([[maybe_unused]] const Options& o, [[maybe_unused]] std::string_view route) {
+#ifdef STRIX_GEMMA4_DEVICE_BACKEND
+    const char* request = std::getenv(std::string(strix::profile::kPromotionKeySwitch).c_str());
+    const bool wanted = profile::promotion_key_wanted(request != nullptr ? request : "");
+    return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{},
+                                           o.model, std::string(route), 1U);
+#else
+    return {};
+#endif
+}
 std::optional<DecodeRegime> device_decode_regime([[maybe_unused]] std::uint64_t tokens, [[maybe_unused]] std::uint64_t max_tokens,
                                                  [[maybe_unused]] std::uint32_t lanes) {
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
     const auto product = strix::device::hip_cost_device_identity();
     if (product.rfind("gfx1151",0) != 0) return std::nullopt;
-    return DecodeRegime{tokens, strix::profile::ladder_execution({"hip",product,
-        {tokens,tokens + max_tokens,lanes,1U,0U,0U,0U,static_cast<std::uint32_t>(max_tokens)},"gemma4-cli,one-prompt-decode"})};
+    return decode_regime_of(product,tokens,max_tokens,lanes,{});
 #else
     return std::nullopt;
 #endif
@@ -93,7 +112,14 @@ std::optional<DecodeRegime> decode_regime(const Options& o) {
         tokens = gemma4::serve::Tokenizer::load(o.tokenizer)->encode(o.prompt).size();
     }
     if (!tokens) return std::nullopt;
+#ifdef STRIX_GEMMA4_DEVICE_BACKEND
+    // The promotion scope is read once for this process (only when the promotion key is wanted).
+    const auto product = strix::device::hip_cost_device_identity();
+    if (product.rfind("gfx1151",0) != 0) return std::nullopt;
+    return decode_regime_of(product,tokens,o.request.max_tokens,o.streams,run_promotion_scope(o,"cli"));
+#else
     return device_decode_regime(tokens,o.request.max_tokens,o.streams);
+#endif
 }
 }  // namespace
 // Server: the lever resolved once per request admission (Coordinator -> StreamState::bind_request) with the regime
@@ -102,6 +128,19 @@ std::optional<DecodeRegime> decode_regime(const Options& o) {
 // nor switched off explicitly (its startup value is then the builtin: no regime was known).
 DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider regime_of) {
     if (o.profile.name != profile::Name::turbo || o.backend != "device") return {};
+    if (!regime_of) {
+        // The server's device regime: the promotion scope (route "serve") is read once, when this resolver is built.
+        regime_of = [scope = std::make_shared<const strix::profile::PromotionScope>(run_promotion_scope(o,"serve"))](
+                        std::uint64_t tokens, std::uint64_t max_tokens, std::uint32_t lanes) -> std::optional<DecodeRegime> {
+#ifdef STRIX_GEMMA4_DEVICE_BACKEND
+            const auto product = strix::device::hip_cost_device_identity();
+            if (product.rfind("gfx1151",0) != 0) return std::nullopt;
+            return decode_regime_of(product,tokens,max_tokens,lanes,*scope);
+#else
+            (void)scope; return device_decode_regime(tokens,max_tokens,lanes);
+#endif
+        };
+    }
     const auto* entry = o.profile.find("decode_attention");
     if (!entry || entry->status == profile::Status::explicit_env || entry->status == profile::Status::explicit_cli ||
         entry->status == profile::Status::off || entry->value != entry->lever->builtin)
@@ -118,6 +157,7 @@ DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider 
             return std::string_view(key) == "STRIX_G4_DECODE_ATTN" ? nullptr : strix::envcfg::text(key);
         };
         request.regime = {strix::profile::Phase::decode,regime->prompt_tokens,lanes,"gfx1151",regime->execution};
+        request.regime.promotion_execution = regime->promotion_execution;
         const auto resolved = profile::resolve(name,app,request);
         const auto* chosen = resolved.find("decode_attention");
         return chosen && chosen->value == profile::dattn_form_value ? 2 : 0;
@@ -210,6 +250,7 @@ Options parse_options(int argc, char** argv) {
     // One resolution carries the decode regime when the CLI knows it (never the server: prepare_serve does not set one).
     const auto regime = decode_regime(o);
     if (regime) inputs.regime = {strix::profile::Phase::decode,regime->prompt_tokens,o.streams,"gfx1151",regime->execution};
+    if (regime) inputs.regime.promotion_execution = regime->promotion_execution;
     o.profile_inputs = inputs;
     o.profile = profile::resolve(selected,profile::App::engine,inputs);
     profile::apply(o.profile);

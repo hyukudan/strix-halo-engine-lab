@@ -237,7 +237,7 @@ int main() {
             std::vector<std::array<std::uint64_t, 3>> asked;
             const en::DecodeRegimeProvider regime = [&](std::uint64_t tokens, std::uint64_t max_tokens, std::uint32_t lanes) {
                 asked.push_back({tokens, max_tokens, lanes});
-                return std::optional<en::DecodeRegime>(en::DecodeRegime{tokens, "fixture-exec"});
+                return std::optional<en::DecodeRegime>(en::DecodeRegime{tokens, "fixture-exec", {}});
             };
             const auto bands = en::server_decode_bands(o, regime);
             EAGLE_CHECK(bool(bands), "TURBO on the device backend installs the per-request resolver");
@@ -255,6 +255,20 @@ int main() {
             host.backend = "host";
             EAGLE_CHECK(!en::server_decode_bands(fast, regime) && !en::server_decode_bands(host, regime),
                         "FAST and a non-device backend install no per-request form");
+        }
+        {
+            // The promotion key of a decode run (CI-04): a known scope spells pack / route / ranks in the promotion
+            // execution only; the ordinary execution word does not change; an unknown scope spells no promotion key.
+            const std::string product = "gfx1151|AMD Radeon Graphics|cu40|mem137438953472|clk2900000|hip70253211|drv70253211";
+            const strix::profile::PromotionScope none;
+            const strix::profile::PromotionScope known{product, std::string(64, 'a'), "serve", 1U};
+            const auto plain = en::decode_regime_of(product, 8192, 64, 1, none);
+            const auto keyed = en::decode_regime_of(product, 8192, 64, 1, known);
+            EAGLE_CHECK(!plain.execution.empty() && plain.promotion_execution.empty(), "no scope: no promotion execution");
+            EAGLE_CHECK(keyed.execution == plain.execution, "the scope does not change the ordinary execution");
+            EAGLE_CHECK(keyed.promotion_execution.find("pack=" + std::string(64, 'a') + "|route=serve|ranks=1|") != std::string::npos &&
+                        keyed.promotion_execution.find("gemma4-cli,one-prompt-decode") != std::string::npos,
+                        "known scope: the promotion execution spells pack, route and ranks");
         }
         Fixture fx;
         Rng r{41};
