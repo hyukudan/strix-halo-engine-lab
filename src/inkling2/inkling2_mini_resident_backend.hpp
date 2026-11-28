@@ -100,6 +100,11 @@ struct MiniResidentGqaBackend : Base {
             });
     }
 
+    // The grouped glue computes the logits in the forward order only: the null-order count keeps the separate stages.
+    bool decode_glue_admitted() const requires requires(const Base& base) { base.decode_glue_admitted(); } {
+        return !null_applications && Base::decode_glue_admitted();
+    }
+
     Status relative_logits(const float* input, const std::uint16_t* weights, float* output, unsigned rows,
                            unsigned* failure) const {
         if (!null_applications) return Base::relative_logits(input, weights, output, rows, failure);
