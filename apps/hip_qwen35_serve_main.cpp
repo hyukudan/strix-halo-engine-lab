@@ -1,4 +1,5 @@
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/run.hpp"
 
