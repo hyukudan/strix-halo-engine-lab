@@ -70,6 +70,8 @@
 #include "strix/glm/engine.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/cohort_session.hpp"
+#include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/glm_chat.hpp"
 #include "strix/serve/prefill_interleave.hpp"
 #include "strix/session/speculation_default.hpp"
@@ -82,6 +84,7 @@
 #include "glm/load/glm_rank_plan.hpp"
 #include "glm/xfer/glm_xfer_exchange.hpp"
 #include "glm/rtxpf/import/glm_import_socket.hpp"
+#include "glm/serve/glm_cohort_decoder.hpp"
 #include "glm/serve/glm_serve_control.hpp"
 #include "glm/serve/glm_serve_import.hpp"
 #include "glm/serve/glm_serve_lead.hpp"
@@ -369,15 +372,10 @@ struct EngineOps {
     }
     // ONE verify of every window, then per window: greedy acceptance (decode_greedy's rule, the window's budget),
     // commit, and the drafter catch-up from the window's verify rows. Out per window: count, tokens.
+    // The two halves (spec_stage, spec_keep) are also the shared cohort decoder's mixed pass (glm_cohort_decoder.hpp).
     std::vector<std::uint32_t> spec_verify(std::span<const gs::WireRow> rows, std::span<const std::uint32_t> budgets) {
-        plain_call();
         const auto win = gs::windows_of(rows, static_cast<std::uint32_t>(spec.size()), policy.capacity);
-        std::vector<ge::Row> r(rows.size());
-        for (std::size_t i = 0; i < rows.size(); ++i) r[i] = ge::Row{rows[i].slot, rows[i].token, rows[i].pos};
-        auto cv = control.next(1);
-        const auto v = eng.verify_multi(r, cv);
-        control.consume(cv);
-        if (v.replay_flag) throw std::runtime_error("non-finite committed KDA row (replay)");
+        const auto v = spec_stage(rows);
         std::vector<std::uint32_t> out;
         for (std::size_t i = 0; i < win.size(); ++i) {
             const auto& w = win[i];
@@ -388,32 +386,54 @@ struct EngineOps {
                 if (v.flag.at(w.row0 + j) != 0 && first_flag == sp::kNoFlag) first_flag = j;
             const auto acc = sp::accept_greedy(drafts, target, first_flag, sp::Terminal{sp::kNoFlag, budgets[i]});
             if (acc.abort) throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
-            const std::uint64_t p = rows[w.row0].pos;
-            eng.commit(w.slot, acc.rows, p);
             std::vector<std::uint32_t> emitted(drafts.begin(), drafts.begin() + acc.m);
             if (acc.has_bonus) emitted.push_back(acc.bonus);
             out.push_back(static_cast<std::uint32_t>(emitted.size()));
             out.insert(out.end(), emitted.begin(), emitted.end());
-            gs::SlotSpec& st = spec.at(w.slot);
-            const bool disabled = st.disabled;
-            st = {};
-            if (acc.stop) continue;
-            // catch-up: pairs (h_j, x_{j+1}) of the committed rows, as decode_greedy
-            std::vector<std::uint32_t> cu(drafts.begin(), drafts.begin() + acc.m);
-            cu.push_back(acc.bonus);
-            auto c = control.next(2);
-            const auto m = eng.mtp(w.slot, eng.last_hidden() + static_cast<std::size_t>(w.row0) * 4096, cu, p, c);
-            control.consume(c);
-            st.seeded = true;
-            st.disabled = disabled || m.flagged;
-            st.p = p + acc.rows;
-            if (!st.disabled) {
-                st.drafts.push_back(m.id.at(acc.m));
-                st.conf.push_back(m.confidence);
+            // catch-up: pairs (h_j, x_{j+1}) of the committed rows, as decode_greedy (none when the request stops)
+            std::vector<std::uint32_t> cu;
+            if (!acc.stop) {
+                cu.assign(drafts.begin(), drafts.begin() + acc.m);
+                cu.push_back(acc.bonus);
             }
-            hp_row.at(w.slot) = acc.m;
+            spec_keep(w.slot, w.row0, rows[w.row0].pos, acc.rows, cu);
         }
         return out;
+    }
+    // ONE Engine::verify_multi of the windows (rows sorted by slot, consecutive positions per slot): per-row merged ids
+    // and non-finite flags.
+    gs::SpecStageOut spec_stage(std::span<const gs::WireRow> rows) {
+        plain_call();
+        std::vector<ge::Row> r(rows.size());
+        for (std::size_t i = 0; i < rows.size(); ++i) r[i] = ge::Row{rows[i].slot, rows[i].token, rows[i].pos};
+        auto cv = control.next(1);
+        auto v = eng.verify_multi(r, cv);
+        control.consume(cv);
+        if (v.replay_flag) throw std::runtime_error("non-finite committed KDA row (replay)");
+        return gs::SpecStageOut{std::move(v.id), std::move(v.flag)};
+    }
+    // The window of `slot` staged at verify row `row0` (position p) keeps `kept` rows: Engine::commit, then the drafter
+    // catch-up over the kept rows (`cu`: the accepted drafts, then the target's pick after them; empty = none, the
+    // request stops), which seeds the slot's next chain at p + kept.
+    void spec_keep(std::uint32_t slot, std::uint32_t row0, std::uint64_t p, std::uint32_t kept, std::span<const std::uint32_t> cu) {
+        plain_call();
+        eng.commit(slot, kept, p);
+        gs::SlotSpec& st = spec.at(slot);
+        const bool disabled = st.disabled;
+        st = {};
+        if (cu.empty()) return;
+        auto c = control.next(2);
+        const auto m = eng.mtp(slot, eng.last_hidden() + static_cast<std::size_t>(row0) * 4096, cu, p, c);
+        control.consume(c);
+        const auto accepted = static_cast<unsigned>(cu.size() - 1U);
+        st.seeded = true;
+        st.disabled = disabled || m.flagged;
+        st.p = p + kept;
+        if (!st.disabled) {
+            st.drafts.push_back(m.id.at(accepted));
+            st.conf.push_back(m.confidence);
+        }
+        hp_row.at(slot) = accepted;
     }
     bool turbo_prefill_pair = false;
     strix::dist::Communicator* idle_communicator = nullptr;
@@ -1044,6 +1064,10 @@ int main(int argc, char** argv) {
         bool serve_mtp = true;
         std::uint32_t max_tokens = 4096;
         bool serial = false, print_config = false, short_first = true;
+        // --cohort (or STRIX_GLM_SERVE_COHORT=1, both ranks): serve through the shared multi-request decoder
+        // (glm_cohort_decoder.hpp) instead of the lead's own scheduler. Text greedy requests; no import, vision,
+        // prefix cache, sampling or self-test on this route yet (the lead serves them).
+        bool cohort_route = false;
         int short_first_flag = -1;  // --short-first on|off (-1: unset); overrides STRIX_GLM_SERVE_SHORT_FIRST
         // RTX prefill route: every rank receives its hand-off on --import-listen; rank 0 asks the RTX producer
         // (--rtx-prefill host:port) for prompts of >= --import-min-tokens and names rank 1's --import-peer endpoint.
@@ -1095,6 +1119,7 @@ int main(int argc, char** argv) {
             else if (a == "--slots") opt.slots = static_cast<std::uint32_t>(std::stoul(next()));
             else if (a == "--capacity") opt.capacity = std::stoull(next());
             else if (a == "--serial") serial = true;
+            else if (a == "--cohort") cohort_route = true;
             else if (a == "--vision") vision_file = next();
             else if (a == "--short-first") {
                 const std::string v = next();
@@ -1140,6 +1165,7 @@ int main(int argc, char** argv) {
             else throw std::invalid_argument("unknown option " + a);
         }
         if (const char* b = std::getenv("STRIX_GLM_SERVE_BATCH"); b != nullptr && std::string(b) == "0") serial = true;
+        if (strix::envcfg::flag("STRIX_GLM_SERVE_COHORT", false, strix::EnvFlagMatch::exact)) cohort_route = true;
         if (const char* s = std::getenv("STRIX_GLM_SERVE_SHORT_FIRST"); s != nullptr && *s != '\0') short_first = std::string(s) != "0";
         if (short_first_flag >= 0) short_first = short_first_flag != 0;
         if (const char* m = std::getenv("STRIX_GLM_SERVE_MTP"); m != nullptr && std::string(m) == "0") serve_mtp = false;
@@ -1270,7 +1296,8 @@ int main(int argc, char** argv) {
             }
             const std::uint64_t serving_contract = (serial ? 1U : 0U) | (serve_g2 ? 2U : 0U) |
                 (prefill_chunk_mtp ? 4U : 0U) | (!import_listen.empty() ? 8U : 0U) |
-                (import_dsa_once ? 16U : 0U) | (import_index_tail ? 32U : 0U) | (std::uint64_t{mtp_cycles} << 32U);
+                (import_dsa_once ? 16U : 0U) | (import_index_tail ? 32U : 0U) | (cohort_route ? 64U : 0U) |
+                (std::uint64_t{mtp_cycles} << 32U);
             turbo_prefill_device = rd::agree_glm_pair(*transport, opt, eff, true, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, 0U, serving_contract, turbo_prefill_device);
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
@@ -1501,6 +1528,100 @@ int main(int argc, char** argv) {
         // Score dumps reuse the final-logits buffer before the serving call returns.
         const char* score_last = std::getenv("STRIX_GLM_PF_SCORE_LAST");
         const bool sampling_vote = (!score_last || !*score_last) && sv::pair_sampling_replays_seeds();
+        if (cohort_route) {
+            // The shared multi-request decoder (CohortDecoder) over the GLM decoder adapter; on a pair rank 0 replicates
+            // every backend call to rank 1 (ReplicatedCohort / follow_cohort): every engine call is collective.
+            if (!import_listen.empty() || !vision_file.empty() || selftest > 0 || import_gate_on || serial)
+                throw std::invalid_argument("--cohort serves text requests only: no --import-listen, --vision, --selftest, "
+                                            "--import-gate or --serial on this route");
+            gs::CohortDecoderConfig cc;
+            cc.slots = opt.slots;
+            cc.capacity = opt.capacity;
+            cc.mtp = g2_on;  // drafts need the multi-slot verify (Engine::verify_multi)
+            cc.kmax = g2_on ? eff.kmax : 0U;
+            cc.prefill_chunk = prefill_chunk;
+            auto local = gs::make_glm_cohort(ops, cc);
+            (void)ch.hello(hello, false, &ops.turbo_prefill_pair);
+            sv::ReplicaOptions replica;
+            replica.local_ops = false;        // commit runs the drafter catch-up forward on both ranks
+            replica.collective_reads = true;  // propose runs drafter forwards on both ranks
+            std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d\n", opt.rank, cc.slots,
+                        cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0);
+            if (opt.rank != 0) {
+                if (!comm) throw std::logic_error("--cohort: rank 1 without a link");
+                const auto rounds = sv::follow_cohort(*local, comm->transport(), replica);
+                std::printf("rank %u: STOPPED after %llu cohort messages\n", opt.rank, static_cast<unsigned long long>(rounds));
+                return 0;
+            }
+            std::unique_ptr<sv::ReplicatedCohort> pair;
+            sv::CohortBackend* served = local.get();
+            if (comm) {
+                pair = std::make_unique<sv::ReplicatedCohort>(*local, comm->transport(), replica);
+                served = pair.get();
+            }
+            const auto tokenizer = sv::BpeTokenizer::load_hf_json(opt.model_dir + "/tokenizer.json");
+            sv::GenerationQueue queue(64);
+            sv::CohortSessionHooks hooks;
+            hooks.validate = [](const sv::GenerationJob& job) {
+                if (job.sampling.temperature > 0.0) throw std::invalid_argument("the GLM cohort route serves greedy requests");
+            };
+            if (pair) hooks.idle = [&pair] { pair->keepalive(); };
+            sv::CohortSession cohort(queue, *served, gs::glm_cohort_scheduling(cc), std::move(hooks));
+            sv::ApiConfig config;
+            config.model_id = model_id;
+            config.default_max_tokens = max_tokens;
+            config.http_slots = opt.slots;
+            config.default_thinking = true;  // the GLM generation prompt ends inside <think>
+            config.sampling_policy = "reject";
+            config.chat_renderer = [](const sv::ChatTemplateInput& in) { return sv::render_glm_chat(in); };
+            config.output_parser = [](const std::string& t, bool thinking, const sv::Json& tools) {
+                return sv::parse_glm_output(t, thinking, tools);
+            };
+            config.tool_call_marker = sv::glm_tool_marker;
+            config.stop_tokens.assign(sv::glm_stop_tokens.begin(), sv::glm_stop_tokens.end());
+            config.engine_description = "GLM-5.3-Flash TP2 (" + std::to_string(opt.world) + " ranks), " +
+                                        std::to_string(opt.slots) + " slots, shared multi-request decoder" +
+                                        (cc.kmax != 0U ? ", MTP drafts in the batch" : "") + ", greedy, exact per request";
+            if (!api_key_file.empty()) {
+                auto key = file_text(api_key_file);
+                while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ')) key.pop_back();
+                if (key.empty()) throw std::invalid_argument("--api-key-file is empty");
+                config.api_key = key;
+            }
+            cohort.configure_api(config);
+            sv::ApiService api(config, tokenizer, queue, opt.capacity, false);
+            sv::HttpServerConfig hc;
+            hc.bind_address = host;
+            hc.port = static_cast<std::uint16_t>(port);
+            sv::HttpServer http(hc, [&](const sv::HttpRequest& r, sv::HttpResponseWriter& w) { api.handle(r, w); });
+            http.listen();
+            std::thread http_thread([&] { http.serve(); });
+            std::atomic<bool> done{false};
+            std::thread stopper([&] {
+                while (!done.load() && !g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                queue.shutdown();
+            });
+            api.set_state("ready");
+            std::printf("READY rank 0 http://%s:%u model %s slots %u context %llu route cohort\n", host.c_str(), http.port(),
+                        model_id.c_str(), opt.slots, static_cast<unsigned long long>(opt.capacity));
+            try {
+                cohort.runtime().run();
+            } catch (...) {
+                api.set_state("failed");
+                done.store(true);
+                stopper.join();
+                http.stop();
+                http_thread.join();
+                throw;
+            }
+            done.store(true);
+            stopper.join();
+            if (pair) pair->close();
+            http.stop();
+            http_thread.join();
+            std::printf("rank 0: STOPPED (cohort route)\n");
+            return 0;
+        }
         if (opt.rank != 0) {
             std::printf("rank %u: following (model %016llx identity %016llx)\n", opt.rank,
                         static_cast<unsigned long long>(hello.model_hash), static_cast<unsigned long long>(hello.identity_hash));
