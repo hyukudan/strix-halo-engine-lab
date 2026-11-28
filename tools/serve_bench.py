@@ -340,11 +340,15 @@ def burst_metrics(events):
     wall = max(r["last_token"] for r in done) - min(r["arrival"] for r in requests) if done else None
     rates = [r["tok_s"] for r in done if r["tok_s"] is not None]
     ttft = [r["ttft_s"] for r in done]
+    latency = [r["last_token"] - r["arrival"] for r in done]
     restored = [r["restored_tokens"] for r in done if r["restored_tokens"] is not None]
     return dict(
         requests=len(requests), failed=len(requests) - len(done), output_tokens=tokens, wall_s=wall,
         end_to_end_tok_s=tokens / wall if wall and wall > 0 else None,
         ttft_p50_s=percentile(ttft, 50), ttft_p95_s=percentile(ttft, 95),
+        ttft_p99_s=percentile(ttft, 99),
+        latency_p50_s=percentile(latency, 50), latency_p95_s=percentile(latency, 95),
+        latency_p99_s=percentile(latency, 99),
         per_request_tok_s_p50=percentile(rates, 50), per_request_tok_s_min=min(rates) if rates else None,
         sum_per_request_tok_s=sum(rates) if rates else None,
         peak_1s_tok_s=peak_events_1s(events),

@@ -6,9 +6,9 @@
   receipt.py summarize DIR --tag TAG [--arm ARM] [--round N] [--tokens N] [--metric NAME=REGEX] ...
       parses one run directory into DIR/receipt.json and prints one line.
 
-Timing. Prefill wall is the LAST match of --prefill-regex (default: the engines' `prefill-wall-ms=` and the
-pair `prefill-handoff-seconds=` lines). With two or more prefills in one process the FIRST is reported as cold
-and the LAST as warm (methodology: never compare a warm figure with a cold one). --metric adds any other number
+Timing. The `prefill_observations` array records the first prefill as cold and subsequent prefills as repeats.
+The legacy timing fields still expose the first and last match of --prefill-regex (default: the engines'
+`prefill-wall-ms=` and the pair `prefill-handoff-seconds=` lines). --metric adds any other number
 (last match of a regex with one group), e.g. decode tok/s.
 
 Power, clock and GPU busy are integrated over the warm prefill window [anchor - prefill, anchor], anchor = the
@@ -229,6 +229,25 @@ def integrate(rows, t0, t1):
     return joules, cycles, active_cycles, busy, span, temp
 
 
+def prefill_observations(rows, durations, counts, anchors):
+    """Keep the first prefill and actual repeats, with clocks only for covered windows."""
+    observations = []
+    for index, (ms, tokens) in enumerate(zip(durations, counts)):
+        t1 = anchors[index] if len(anchors) == len(durations) else 0.0
+        t0 = t1 - ms / 1e3
+        window, covered = window_rows(rows, t0, t1)
+        covered = t1 > 0 and ms > 0 and covered
+        clocks = None
+        if covered and tokens > 0:
+            _, _, active_cycles, _, _, _ = integrate(rows, t0, t1)
+            clocks = round(active_cycles / tokens, 1)
+        observations.append(dict(phase="cold" if index == 0 else "repeat",
+                                 prefill_ms=ms, tokens=tokens, gpu_clocks_per_token=clocks,
+                                 covered=covered,
+                                 evicted_ms=growth([row[8] for row in window]) if covered else None))
+    return observations
+
+
 def cmd_meta(args):
     # The gate reports the effective device after environment/CLI selection and discovery.
     # Keep its complete evidence (including declaration source); absence means unknown.
@@ -271,18 +290,22 @@ def cmd_summarize(args):
     cold = pf[0] if pf else 0.0
     tl = stamps(os.path.join(d, stream_name + ".ts"))
     anchor = 0.0
+    observation_anchors = []
     if pat:
         # stderr.ts holds one stamp per stderr line (same order), so the line index gives the arrival time.
         rx = re.compile(pat)
         idx = [i for i, line in enumerate(timing.splitlines()) if rx.search(line)]
+        observation_anchors = [tl[i][0] for i in idx if i < len(tl)]
         if idx and idx[-1] < len(tl):
             anchor = tl[idx[-1]][0]
     if args.anchor_regex:
         # The figure came from a JSON field (or a line without a usable stamp): anchor on the named end-of-prefill line.
         rx = re.compile(args.anchor_regex)
         idx = [i for i, line in enumerate(err.splitlines()) if rx.search(line)]
-        if idx and idx[-1] < len(tl):
-            anchor = tl[idx[-1]][0]
+        stderr_tl = stamps(os.path.join(d, "stderr.ts"))
+        observation_anchors = [stderr_tl[i][0] for i in idx if i < len(stderr_tl)]
+        if idx and idx[-1] < len(stderr_tl):
+            anchor = stderr_tl[idx[-1]][0]
     rows = samples(os.path.join(d, "samples.tsv"))
     req = request_windows(rows, anchor, request_ms, out, stamps(os.path.join(d, "stdout.ts"))) if req_key else None
     telemetry_t0, telemetry_t1 = anchor - warm / 1e3, anchor
@@ -326,6 +349,8 @@ def cmd_summarize(args):
         evicted_ms_run=(growth(ev) if ev else -1), evicted_ms_window=(growth(evw) if len(evw) > 1 else -1),
         avail_min_gb=(round(min(avail) / 2 ** 20, 1) if avail else -1),
         klog_events=len(klog))
+    if not req_key:
+        rec["prefill_observations"] = prefill_observations(rows, pf, counts, observation_anchors)
     sampler_error = read_text(os.path.join(d, "sampler.error"))
     warnings = []
     common = process_reasons(meta)

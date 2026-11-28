@@ -14,6 +14,7 @@ A comparison with fewer than 3 valid rounds per arm is printed but marked "UNDER
 import argparse
 import glob
 import json
+import math
 import os
 import statistics
 import sys
@@ -50,6 +51,30 @@ def value(rec, metric):
     return (rec.get("metrics") or {}).get(metric, 0.0)
 
 
+def print_prefill_distribution(recs):
+    """Summarize like observations, keeping distinct ranks, binaries and phases."""
+    groups = {}
+    for rec in recs:
+        if not rec.get("valid"):
+            continue
+        for obs in rec.get("prefill_observations", []):
+            clocks = obs["gpu_clocks_per_token"]
+            if not obs["covered"] or obs["evicted_ms"] or clocks is None:
+                continue
+            key = (rec["arm"], rec.get("workload") or "-", rec.get("host") or "-",
+                   rec.get("bin_sha") or "-", obs["tokens"], obs["phase"])
+            groups.setdefault(key, []).append((obs["prefill_ms"], clocks))
+    print("arm | workload | rank host | bin | tokens | phase | n | median ms | p95 ms | p99 ms | median clocks/token")
+    for key, values in sorted(groups.items()):
+        times = sorted(ms for ms, _ in values)
+        n = len(times)
+        p95, p99 = (times[math.ceil(n * percentile) - 1] for percentile in (0.95, 0.99))
+        print("%s | %s | %s | %s | %d | %s | %d | %.3f | %.3f | %.3f | %.1f" %
+              (*key, n, statistics.median(times), p95, p99, statistics.median(clock for _, clock in values)))
+    if not groups:
+        print("no valid prefill observations with token counts and covered telemetry")
+
+
 def logits_verdict(left, right):
     """Compare each round once; no set reduction or discarded missing evidence."""
     if not left or set(left) != set(right):
@@ -67,6 +92,8 @@ def cmd_summary(args):
     if not recs:
         print("no receipts under %s" % args.out)
         return 1
+    if getattr(args, "prefill_distribution", False):
+        print_prefill_distribution(recs)
     order = []
     for rec in sorted(recs, key=lambda r: (r.get("round", 0), r["_dir"])):
         if rec["arm"] not in order:
@@ -124,6 +151,7 @@ def main(argv=None):
     s.add_argument("out")
     s.add_argument("--base")
     s.add_argument("--metric", default="prefill_ms_warm")
+    s.add_argument("--prefill-distribution", action="store_true", help="cold and repeat observations with nearest-rank tails")
     args = p.parse_args(argv)
     return {"order": cmd_order, "summary": cmd_summary}[args.cmd](args)
 

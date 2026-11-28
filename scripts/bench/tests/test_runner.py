@@ -76,6 +76,23 @@ class Receipts(unittest.TestCase):
                  [sample(0), sample(1, busy=100, sclk=3e9), sample(2, busy=0, sclk=1e9), sample(3)])
         r = self.summarize(d)
         self.assertEqual(r["gpu_clocks_per_token"], round(3e9 / r["tokens"], 1))
+        self.assertEqual([obs["phase"] for obs in r["prefill_observations"]], ["cold"])
+
+    def test_distribution_keeps_repeats_and_excludes_cold_eviction(self):
+        d = os.path.join(self.out, "observations")
+        lines = [(2, "prefill-wall-ms=1000"), (4, "prefill-wall-ms=500"), (6, "prefill-wall-ms=800")]
+        make_run(d, lines, [sample(t, ev=10 if t >= 2 else 0) for t in range(7)])
+        rec = self.summarize(d)
+        self.assertTrue(rec["valid"], rec["invalid_reasons"])
+        cold, first, last = rec["prefill_observations"]
+        self.assertEqual((cold["phase"], cold["evicted_ms"]), ("cold", 10))
+        self.assertEqual([(obs["phase"], obs["prefill_ms"]) for obs in (first, last)],
+                         [("repeat", 500), ("repeat", 800)])
+        self.assertAlmostEqual(first["gpu_clocks_per_token"], 0.9 * 2.9e9 * 0.5 / 8192, delta=0.1)
+        result = subprocess.run([sys.executable, "-I", os.path.join(COMMON, "abab.py"), "summary", self.out,
+                                 "--prefill-distribution"], capture_output=True, text=True, check=True)
+        self.assertNotIn("| cold |", result.stdout)
+        self.assertIn("| repeat | 2 | 650.000 | 800.000 | 800.000 |", result.stdout)
 
     def test_host_preflight_reports_failed_guard_in_receipt(self):
         d = os.path.join(self.out, "guard")
@@ -193,6 +210,7 @@ class Served(unittest.TestCase):
             with open(os.path.join(s, "meta.json"), "w") as f:
                 json.dump(meta, f)
             burst = dict(concurrency=8, client=dict(end_to_end_tok_s=120.5, per_request_tok_s_p50=15.0, ttft_p50_s=0.2,
+                                                     ttft_p95_s=0.3, ttft_p99_s=0.4, latency_p99_s=0.8,
                                                      failed=0, requests=8, output_tokens=16), steady=dict(aggregate_tok_s=130.0))
             with open(os.path.join(d, "json-0.json"), "w") as f:
                 json.dump(dict(bursts=[burst]), f)
@@ -205,6 +223,8 @@ class Served(unittest.TestCase):
             r = load(os.path.join(d, "json-0"))
             self.assertTrue(r["valid"], r["invalid_reasons"])
             self.assertEqual((r["arm"], r["round"], r["metrics"]["e2e_C8"], r["metrics"]["agg_C8"]), ("ctl-json", 2, 120.5, 130.0))
+            self.assertEqual([r["metrics"][key] for key in ("ttft_p95_s_C8", "ttft_p99_s_C8", "latency_p99_s_C8")],
+                             [0.3, 0.4, 0.8])
 
 
 class Prompts(unittest.TestCase):

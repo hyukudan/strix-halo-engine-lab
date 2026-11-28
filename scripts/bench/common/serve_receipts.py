@@ -72,7 +72,10 @@ def main(argv=None):
             for b in bursts:
                 n, c, steady = b["concurrency"], b.get("client", {}), b.get("steady", {})
                 for key, val in (("agg", steady.get("aggregate_tok_s")), ("e2e", c.get("end_to_end_tok_s")),
-                                 ("req", c.get("per_request_tok_s_p50")), ("ttft", c.get("ttft_p50_s")), ("fail", c.get("failed"))):
+                                 ("req", c.get("per_request_tok_s_p50")), ("ttft", c.get("ttft_p50_s")),
+                                 ("ttft_p95_s", c.get("ttft_p95_s")), ("ttft_p99_s", c.get("ttft_p99_s")),
+                                 ("latency_p50_s", c.get("latency_p50_s")), ("latency_p95_s", c.get("latency_p95_s")),
+                                 ("latency_p99_s", c.get("latency_p99_s")), ("fail", c.get("failed"))):
                     if val is not None:
                         metrics["%s_C%d" % (key, n)] = round(float(val), 3)
                 if c.get("failed") != 0 or c.get("requests") != n or c.get("output_tokens", 0) <= 0:
