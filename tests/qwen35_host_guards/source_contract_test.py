@@ -5,6 +5,9 @@ import re
 root = Path(__file__).resolve().parents[2]
 hip = (root / "src/qwen35/hip/engine.hip").read_text()
 assert "g_wide" not in hip
+# All HIP MTP routes must bind the extracted core kernels, including the host-fed path.
+for retired in ("embed_kernel", "concat2_kernel"):
+    assert not re.search(r"\b" + retired + r"\s*<<<", hip), f"stale private launch: {retired}"
 impl = hip[hip.index("struct HipEngine::Impl"):]
 assert "WideScratch wide;" in impl
 destructor = impl[impl.index("~Impl()"):impl.index("template <class T>")]
