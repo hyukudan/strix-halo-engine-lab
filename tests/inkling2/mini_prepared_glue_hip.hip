@@ -222,9 +222,9 @@ bool compare(const char* variant, const Operands& o, bool full, unsigned first, 
     using Plan = gqa::PreparedGqaGluePlan<MiniPreparedGqaShape>;
     const std::size_t saved = Plan::launches_saved(!projected);
     const bool counted = off.prepare_nodes == on.prepare_nodes + one_row * saved;
-    // Equal bits, except that two NaNs (whatever their payloads) are one outcome: which payload an operation returns for
-    // two NaN operands of different payloads is the compiler's operand order (a commutative FP32 operation may be
-    // emitted either way in two kernels); no finite value, infinity or NaN-ness depends on it. Counted apart.
+    // Equal bits, NaN payloads included: where two activations meet (convolution taps and sums, value RMS tree and
+    // product) both arms keep the source operand order (core::ordered_fp), so a NaN met by a NaN of another payload
+    // returns the same payload in both. NaN-payload differences are still shown apart, and they fail.
     const auto is_nan = [](std::uint32_t b) { return (b & 0x7fffffffU) > 0x7f800000U; };
     std::size_t differing = 0, payload_only = 0, nans = 0, shown = 0;
     for (std::size_t i = 0; i < std::min(off.bits.size(), on.bits.size()); ++i) {
@@ -237,7 +237,7 @@ bool compare(const char* variant, const Operands& o, bool full, unsigned first, 
     }
     for (const auto b : on.bits) nans += is_nan(b) ? 1U : 0U;
     const bool reached = !nan || nans != 0U;
-    const bool pass = off.bits.size() == on.bits.size() && differing == payload_only && counted && reached;
+    const bool pass = off.bits.size() == on.bits.size() && differing == 0U && counted && reached;
     std::printf("glue-prepared %s %s %s pos=%u chunks=%zu nan=%d failure=%d outputs=%zu differing=%zu "
                 "nan_payload_only=%zu nan_outputs=%zu prepare_launches off=%zu on=%zu expected_saved=%zu\n",
                 pass ? "PASS" : "FAIL", variant, full ? "full" : "local", first, chunks.size(), nan ? 1 : 0,

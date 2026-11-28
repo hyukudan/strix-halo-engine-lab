@@ -77,7 +77,9 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     }
 
     Status rms_values(float* value, unsigned rows) const {
-        return enqueue_mini_hip_rms({value, nullptr, value, rows * kKvHeads, kHeadWidth, kHeadWidth, kHeadWidth}, stream);
+        // Ordered operands: the bits of the grouped glue's value norm, NaN payloads included (prepared_gqa.hpp).
+        return enqueue_mini_hip_rms<ops::norm::Bf16OrderedOperandsTraits>(
+            {value, nullptr, value, rows * kKvHeads, kHeadWidth, kHeadWidth, kHeadWidth}, stream);
     }
 };
 
