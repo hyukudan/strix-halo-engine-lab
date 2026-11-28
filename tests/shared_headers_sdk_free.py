@@ -74,6 +74,7 @@ NATIVE_HEADERS = {
     "src/core/a4_tiles.hpp",
     "src/core/backend_hip.hpp",
     "src/core/controller_block_rows.hpp",  # HIP launch of the block-per-row residual controller.
+    "src/core/decoded_f16_staging.hpp",  # HIP launch of the decoded FP16 row-image staging.
     "src/core/dense_linear.hpp",
     "src/core/dense_linear_iu4.hpp",
     "src/core/f16_dense_iu4.hpp",
@@ -124,7 +125,9 @@ NATIVE_HEADERS = {
     "src/moe_core/grouped_iu4a4.hpp",  # Native launch binding; grouped_iu4a4_contract.hpp and plan remain checked.
     "src/moe_core/grouped_microscaled.hpp",
     "src/moe_core/grouped_rows.hpp",
+    "src/moe_core/grouped_row_image.hpp",  # HIP launch of the grouped row-image expert tile.
     "src/moe_core/microscaled_r1.hpp",
+    "src/moe_core/microscaled_r1_sp_launch.hpp",  # HIP launches of the Strix pack (SP2/SP3) expert body.
     "src/moe_core/route.hpp",
     "src/moe_core/route_prune.hpp",
     "src/moe_core/route_tap_hip.hpp",

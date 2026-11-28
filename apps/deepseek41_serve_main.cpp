@@ -645,7 +645,7 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     // The promotion scope of this server (route "serve", two ranks): read once per process, only when the run spells the
     // promotion key (a sealed promotion row or STRIX_PROMOTION_KEY=1).
     static const auto promotion = [&] {
-        const bool wanted = strix::deepseek41::pair_defaults::promotion_key_wanted(std::getenv(std::string(strix::profile::kPromotionKeySwitch).c_str()));
+        const bool wanted = strix::deepseek41::pair_defaults::promotion_key_wanted(strix::profile::promotion_key_request());
         return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{}, a.model, "serve", 2U);
     }();
     strix::deepseek41::PrefillOptions o;

@@ -2194,7 +2194,7 @@ inline std::string qwen_promotion_execution(const Options& o, std::uint64_t prom
 }
 // Whether this run spells the promotion key: a sealed promotion row of the Qwen ladder, or STRIX_PROMOTION_KEY=1.
 inline bool qwen_promotion_key_wanted() {
-    const char* request = std::getenv(std::string(strix::profile::kPromotionKeySwitch).c_str());
+    const char* request = strix::profile::promotion_key_request();
     return strix::profile::promotion_key_wanted(strix::qwen::profile::ladder_rows, request != nullptr ? request : "");
 }
 // The profile of one prefill of `prompt_tokens`: the CLI prompt, or one HTTP request's prompt (same code, same

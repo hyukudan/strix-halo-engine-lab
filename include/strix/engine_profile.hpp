@@ -376,6 +376,11 @@ struct LadderRow {
 // the run asks for it (`request` is the value of STRIX_PROMOTION_KEY: "1" on the captures of a promotion,
 // tools/strix-gate/promote.py).
 inline constexpr std::string_view kPromotionKeySwitch = "STRIX_PROMOTION_KEY";
+// The run's request (nullptr when unset), read through the environment home for every adapter (no raw getenv per
+// engine); kPromotionKeySwitch views a string literal, so data() is NUL-terminated.
+[[nodiscard]] inline const char* promotion_key_request() noexcept {
+    return ::strix::envcfg::lookup_unrecorded(kPromotionKeySwitch.data());
+}
 [[nodiscard]] constexpr bool promotion_key_wanted(std::span<const LadderRow> rows, std::string_view request) noexcept {
     return request == "1" ||
         std::any_of(rows.begin(), rows.end(), [](const LadderRow& row) { return !row.promotion.empty(); });

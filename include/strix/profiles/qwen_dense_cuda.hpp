@@ -234,7 +234,7 @@ inline constexpr std::span<const TurboEvidence> turbo_evidence{};
 // Whether a run spells the promotion key: a sealed promotion row among the ladder rows of the registered evidence, or
 // STRIX_PROMOTION_KEY=1. Only then does the app read its promotion scope (sp::promotion_scope()).
 [[nodiscard]] inline bool promotion_key_wanted(std::span<const TurboEvidence> evidence = turbo_evidence) {
-    const char* request = std::getenv(std::string(sp::kPromotionKeySwitch).c_str());
+    const char* request = strix::profile::promotion_key_request();
     const std::string_view word = request != nullptr ? request : "";
     return std::ranges::any_of(evidence, [&](const TurboEvidence& record) { return sp::promotion_key_wanted(record.ladder, word); }) ||
            sp::promotion_key_wanted({}, word);

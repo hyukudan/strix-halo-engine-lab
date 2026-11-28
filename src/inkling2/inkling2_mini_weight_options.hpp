@@ -127,7 +127,7 @@ inline std::string mini_lowbit_pack_token(const weight::Digest256& identity, std
 
 // Whether the run spells the promotion key (a sealed promotion row of the ladder, or STRIX_PROMOTION_KEY=1).
 inline bool mini_promotion_key_wanted() {
-    const char* request = std::getenv(std::string(profile::kPromotionKeySwitch).c_str());
+    const char* request = strix::profile::promotion_key_request();
     return profile::promotion_key_wanted(kMiniProfile.ladder, request != nullptr ? request : "");
 }
 

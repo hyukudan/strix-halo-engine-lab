@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from check_promotion_manifest import GATE_FIELDS, header, seal, validate, validate_legacy_limits, validate_sources
+from check_promotion_manifest import DESIGNATED_PROMOTION, GATE_FIELDS, header, seal, validate, validate_legacy_limits, validate_sources
 
 
 class PromotionTests(unittest.TestCase):
@@ -69,6 +69,13 @@ class PromotionTests(unittest.TestCase):
                 validate(broken)
         with self.assertRaisesRegex(ValueError, "new incumbent receipt"):
             validate_sources([], {}, {"fixture": {"incumbent": 1}}, {})
+
+    def test_literal_rule_reads_designated_initializers_only(self):
+        self.assertTrue(DESIGNATED_PROMOTION.search('LadderRow{.phase = p, .promotion = id}'))
+        self.assertTrue(DESIGNATED_PROMOTION.search("{\n    .promotion = name,"))
+        for assignment in ("regime.promotion = promotion_scope(wanted, d, m, r, 1U);", "o.promotion = scope;",
+                           "rows[0].promotion = x;", "make().promotion = x;", "if (a.promotion == b) {}"):
+            self.assertIsNone(DESIGNATED_PROMOTION.search(assignment), assignment)
 
     def test_historical_allowances_only_shrink(self):
         validate_legacy_limits({"file": {"band": 1}}, {"file": {"band": 2}})

@@ -263,7 +263,7 @@ void write_receipts(const Args& a, const strix::deepseek41::DevicePrefill& pre,
 // The promotion scope of this process's run (route "cli"): read once, only when the run spells the promotion key.
 const strix::profile::PromotionScope& cli_promotion_scope(const Args& a) {
     static const auto scope = [&] {
-        const bool wanted = strix::deepseek41::pair_defaults::promotion_key_wanted(std::getenv(std::string(strix::profile::kPromotionKeySwitch).c_str()));
+        const bool wanted = strix::deepseek41::pair_defaults::promotion_key_wanted(strix::profile::promotion_key_request());
         return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{}, a.model, "cli",
                                                a.world);
     }();

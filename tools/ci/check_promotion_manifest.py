@@ -32,6 +32,9 @@ ROW_FIELDS = {"id", "source", "lever", "value", "identity", "tier", "phase", "de
 TABLE = re.compile(r"\bLadderRow\s+\w+\s*\[[^]]*\]\s*=\s*\{")
 BINDING = re.compile(r'\bpromotion_band\s*\(\s*"([a-z0-9-]+)"\s*\)')
 LITERAL = re.compile(r"""R"([^ ()\\]{0,16})\(.*?\)\1"|/\*.*?\*/|//[^\n]*|"(?:[^"\\]|\\.)*"|(?<!\w)'(?:[^'\\]|\\.)+'""", re.S)
+# A LadderRow designated initializer `.promotion = ...` must be a literal promotion_band("id"); a member assignment
+# of a run scope (`regime.promotion = promotion_scope(...)`, `o.promotion = scope`) is not a manifest ID.
+DESIGNATED_PROMOTION = re.compile(r"(?<![\w)\]])\.promotion\s*=(?!=)")
 
 
 def check(valid, message):
@@ -213,7 +216,7 @@ def source_inventory():
                 bindings[key] = name
             code = LITERAL.sub(" ", source)
             check(len(BINDING.findall(without_comments)) == len(re.findall(r"\bpromotion_band\s*\(", code))
-                  and not re.search(r"\.promotion\s*=(?!=)", code), f"{name}: use a literal promotion manifest ID")
+                  and not DESIGNATED_PROMOTION.search(code), f"{name}: use a literal promotion manifest ID")
             counts = {key: len(pattern.findall(code)) for key, pattern in LEGACY_FORMS.items() if pattern is not None}
             counts["unversioned-table-row"] = unversioned_table_rows(code)
             if any(counts.values()):

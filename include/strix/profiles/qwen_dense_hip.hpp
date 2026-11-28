@@ -175,7 +175,7 @@ inline constexpr auto kSpecBandRows = window_band_rows("prefill_rows");
 // Whether a run of `app` spells the promotion key: a sealed promotion row among its band rows, or STRIX_PROMOTION_KEY=1.
 // Only then does the app read its promotion scope (strix::profile::promotion_scope()).
 [[nodiscard]] inline bool promotion_key_wanted(App app) {
-    const char* request = std::getenv(std::string(sp::kPromotionKeySwitch).c_str());
+    const char* request = strix::profile::promotion_key_request();
     const auto rows = app == App::decode ? std::span<const sp::LadderRow>(kBandRows) : std::span<const sp::LadderRow>(kSpecBandRows);
     return sp::promotion_key_wanted(rows, request != nullptr ? request : "");
 }

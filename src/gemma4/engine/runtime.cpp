@@ -79,7 +79,7 @@ DecodeRegime decode_regime_of(std::string_view product, std::uint64_t tokens, st
 }
 strix::profile::PromotionScope run_promotion_scope([[maybe_unused]] const Options& o, [[maybe_unused]] std::string_view route) {
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
-    const char* request = std::getenv(std::string(strix::profile::kPromotionKeySwitch).c_str());
+    const char* request = strix::profile::promotion_key_request();
     const bool wanted = profile::promotion_key_wanted(request != nullptr ? request : "");
     return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{},
                                            o.model, std::string(route), 1U);
