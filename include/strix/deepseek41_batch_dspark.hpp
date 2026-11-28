@@ -4,8 +4,7 @@
 #include "strix/deepseek41_batch_schedule.hpp"
 #include "strix/ds41_dspark_driver.hpp"
 #include "strix/hip_ds41_dspark.hpp"
-#include "strix/lookup/index.hpp"
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/cohort_arms.hpp"
 
 #include <array>
 #include <chrono>
@@ -42,6 +41,7 @@ struct BatchSpecOptions {
     std::uint32_t fixed_rows = 0;     // 0: BatchWindowController; 2..6: every decoding request with room verifies that many
     std::uint32_t prompt_rows = 8;    // prompt rows per request per step (plan_step)
     std::uint32_t max_rows = 0;       // rows per step over every request; 0: the target's row_limit()
+    std::uint32_t ordinary_rows = 0;  // 0: max_rows, otherwise grow by one verification row at saturation
     // a window never crosses a multiple of `align` positions (0: no limit): the prefix cache's session snapshots are
     // taken when a request's position lands on a block boundary
     std::uint32_t align = 0;
@@ -88,7 +88,9 @@ class BatchSpeculator {
 public:
     // `target` must capture the main hidden rows (BatchForwardOptions::capture_main_hidden); `drafter` gets one
     // context per slot (set_sequences(slots)).
-    BatchSpeculator(BatchForward& target, ds41::dspark::DeviceDrafter& drafter, std::uint32_t slots, BatchSpecOptions options);
+    BatchSpeculator(BatchForward& target, ds41::dspark::DeviceDrafter* drafter, std::uint32_t slots, BatchSpecOptions options);
+    BatchSpeculator(BatchForward& target, ds41::dspark::DeviceDrafter& drafter, std::uint32_t slots, BatchSpecOptions options)
+        : BatchSpeculator(target, &drafter, slots, std::move(options)) {}
     ~BatchSpeculator();
     BatchSpeculator(const BatchSpeculator&) = delete;
     BatchSpeculator& operator=(const BatchSpeculator&) = delete;
@@ -145,7 +147,7 @@ public:
     void follow_lookup_windows(std::uint32_t mask) noexcept { lookup_mask_follow_ = mask; }
     void forget(std::uint32_t slot) {
         in_step_.at(slot) = false, coop_pending_.at(slot) = false;
-        if (slot < lookup_slots_.size()) lookup_slots_[slot] = LookupSlot{};  // no lookup until a new request
+        if (slot < lookup_slots_.size()) lookup_slots_[slot] = {};  // no lookup until a new request
     }
     static constexpr std::uint32_t round_magic = 0x44524631U;
     static constexpr std::size_t round_bytes = 512;
@@ -169,12 +171,12 @@ private:
     // the owner stages a request's kept rows; with coop_ the other rank too while in_step_ (the same rows flushed at the
     // same steps). Both ranks end in_step_ on a step's group of rows longer than one that was not a cooperative draft
     // (the same rule on the same rows), rank 1 also when it drafts the request alone, rank 0 on any draft of one rank.
-    [[nodiscard]] bool keeps(std::uint32_t slot) const noexcept { return owners_[slot] == options_.rank || in_step_[slot]; }
+    [[nodiscard]] bool keeps(std::uint32_t slot) const noexcept { return drafter_ && (owners_[slot] == options_.rank || in_step_[slot]); }
     // world 2: one draft on both ranks, each scanning half the head (DeviceDrafter::set_rank): the same tokens
     ds41::dspark::Draft coop_draft(std::uint32_t slot, std::uint32_t token);
 
     BatchForward& target_;
-    ds41::dspark::DeviceDrafter& drafter_;
+    ds41::dspark::DeviceDrafter* drafter_;
     BatchSpecOptions options_;
     ds41::dspark::BatchWindowController controller_;
     std::unique_ptr<Slots> slots_;
@@ -253,67 +255,25 @@ private:
     std::uint64_t staged_step_ = ~std::uint64_t{0};
     BatchSpecStats stats_;
 
-    // prompt lookup (rank 0, options_.lookup), per request (slot) as the Nemotron selector: an index over its prompt
-    // (indexed a chunk per plan) and committed tokens; every plan's candidate is shadow-scored token by token against
-    // what the request commits (per match-length bucket and depth, decayed); a window drafts from lookup only where its
-    // estimated rate (posterior-mean survival; tokens per priced step time, rows only) beats the mean rate of the request's alternative
-    // (its DSpark windows, once measured, or a plain row) by STRIX_DS41_LOOKUP_MARGIN
-    static constexpr std::uint32_t lookup_buckets = 5;
-    // lookup (copy) windows may verify more drafts than the DSpark block: STRIX_DS41_COPY_ROWS = 6 (today) | 8 rows (one
-    // request's maximum segment, BatchForward::max_rows); DSpark windows stay at block_size + 1
+    // Rank zero owns selection and the committed copy stream. Followers consume
+    // the verified rows and commits framed by the existing pair transport.
     static constexpr std::uint32_t max_copy_drafts = BatchForward::max_rows - 1U;
-    struct Moments {  // decayed tokens and rows per window (priced at the current costs when compared)
-        double n = 0.0, sum = 0.0, rows = 0.0;
-        void add(double tokens, double window_rows);
-        [[nodiscard]] double mean_tokens() const { return n > 0.0 ? sum / n : 0.0; }
-    };
     struct LookupSlot {
-        std::unique_ptr<strix::lookup::Index> index;  // null: no lookup for this request
-        std::vector<std::uint32_t> backlog;           // tokens to index before it is current (the prompt, then commits)
-        std::size_t backlog_at = 0;
-        std::uint64_t next_position = 0;              // stream position of the next committed token
-        struct Pending {
-            std::uint64_t first = 0;
-            std::array<std::uint32_t, max_copy_drafts> token{};
-            std::uint32_t count = 0, done = 0, bucket = 0;
-        };
-        std::vector<Pending> pending;
-        std::array<std::array<double, max_copy_drafts>, lookup_buckets> eligible{}, accepted{};
-        std::array<double, lookup_buckets> evidence{};
-        Moments dspark;  // the request's DSpark windows
-        // STRIX_DS41_SPEC_ARBITER=1, one decoding request: the shared source arbiter (src/spec/drafting.cpp) over a copy
-        // cursor proposer prices lookup against the request's measured DSpark rate instead of the per-depth rate above
-        std::unique_ptr<strix::spec::ContextProposer> proposer;
-        std::unique_ptr<strix::spec::Arbiter> arbiter;
-        strix::spec::Proposal proposal;  // this plan's proposal (token storage reused)
+        std::unique_ptr<spec::CohortDraftArms> arms;
+        std::size_t next_position = 0;
     };
     bool lookup_on_ = false;
-    double lookup_margin_ = 1.0;
     std::uint32_t lookup_capacity_ = 1U << 16;
     std::vector<LookupSlot> lookup_slots_;
-    std::vector<bool> lookup_;  // per owner (index into seqs): its window came from prompt lookup
-    std::vector<std::uint32_t> lookup_cap_;  // per owner: the drafts of its lookup window (executed as chosen)
-    std::uint32_t lookup_mask_ = 0, lookup_mask_follow_ = 0;  // see lookup_window_slots()
-    std::uint32_t copy_drafts_ = ds41::dspark::block_size;  // lookup drafts per window (STRIX_DS41_COPY_ROWS - 1)
-    bool arbiter_on_ = false;                               // STRIX_DS41_SPEC_ARBITER
-    // per owner: the arbiter's decision this plan (arbiter_used_: decided by the arbiter; observed in finish())
-    std::vector<bool> arbiter_used_;
-    std::vector<strix::spec::Decision> arbiter_decision_;
-    double planned_draft_ms_ = 0.0;  // a lone decoding request's draft wall this plan (ms)
-    std::vector<std::array<std::uint32_t, max_copy_drafts + 1U>> looked_tokens_;  // per owner: a lookup window's row tokens
-    // STRIX_DS41_LOOKUP_LOG=1 (diagnostic, rank 0): per decoding request and step, the lookup candidate, its predicted
-    // rate against the alternative and what ran (stderr "dspark lookup:" lines), for calibration and agreement studies
-    struct LookupTrace {
-        bool candidate = false;
-        std::uint32_t length = 0, bucket = 0, available = 0, cap = 0;
-        double rate = 0.0, alternative = 0.0;
-        std::array<std::uint32_t, max_copy_drafts> token{};
-    };
-    bool lookup_log_ = false;
-    std::vector<LookupTrace> lookup_trace_;  // per owner
+    std::vector<bool> lookup_;
+    std::vector<std::uint32_t> lookup_cap_;
+    std::uint32_t lookup_mask_ = 0, lookup_mask_follow_ = 0;
+    std::uint32_t copy_drafts_ = ds41::dspark::block_size;
+    double planned_draft_seconds_ = 0.0;
+    std::vector<spec::CohortDraftArms::Choice> choices_;
+    std::vector<std::array<std::uint32_t, max_copy_drafts + 1U>> looked_tokens_;
     void lookup_reset(std::uint32_t slot, std::span<const std::uint32_t> prompt);
-    void lookup_commit(std::uint32_t slot, std::uint32_t token, std::uint64_t position);
-    void lookup_catch_up(std::uint32_t slot);
+    void lookup_commit(std::uint32_t slot, std::span<const std::uint32_t> ids, std::uint64_t position);
 };
 
 }  // namespace strix::deepseek41

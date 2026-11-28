@@ -74,7 +74,7 @@ const std::vector<Receipt> receipts = {
     {pd::App::rank, CU6 + " " + TRB, "--layers 40 --engram-direct --tp-attention", "usb4auto"},
     // N8: (N8 = --layers 40 --tp-attention --engram-direct --prompts .. --n 8 --generate 48
     //   --sync-start --mode batch)
-    {pd::App::batch, CU6 + " " + TRB, "--layers 40 --tp-attention --engram-direct", "usb4auto"},
+    {pd::App::batch, CU6 + " " + TRB, "--layers 40 --tp-attention --engram-direct --draft $DRAFT", "usb4auto"},
     // TTFT: run ... strix-deepseek41-prefill "$CU6 STRIX_DS41_EXPERT_TP=0 $E" $PR --layers 40 --timing
     {pd::App::prefill, CU6 + " STRIX_DS41_EXPERT_TP=0", "--layers 40", "usb4-auto"},
     // serve: the node serve launcher; --prefill-rows auto replaces the receipt's 2048 (the prefill-rows A/B: larger
@@ -274,6 +274,7 @@ void test_fallbacks() {
         w.env["STRIX_DS41_BATCH_ROWS16"] = "0";  // the step-row off switch keeps DSpark (windows fit either step size)
         const auto r = w.run(pd::App::serve, plain(receipts[3]));
         check(has_arg(r, "--dspark"), "serve: ROWS16=0: DSpark stays on");
+        check(!has_arg(w.run(pd::App::batch, {MODEL, "--mode", "batch"}), "--draft"), "explicit plain batch remains plain");
         const auto p = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--prefix-session-snapshots"});
         check(!has_arg(p, "--dspark"), "serve: session snapshots: DSpark off");
         const auto implicit = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--cache-profile", "agent"});

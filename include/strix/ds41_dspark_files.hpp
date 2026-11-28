@@ -8,9 +8,12 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix::ds41::dspark {
+
+inline constexpr std::string_view sidecar_suffix = "-DSpark-MXFP4.gguf";
 
 struct LoadedWeights {
     std::map<std::string, std::vector<std::uint8_t>> bytes;

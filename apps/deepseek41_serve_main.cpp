@@ -238,6 +238,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
     // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
     std::uint32_t dspark_max_inflight = UINT32_MAX;
+    bool lookup = true, no_spec = false, draft_headroom = false;
     std::uint32_t dspark_seed_rows = 128;  // the device prefill keeps the inputs of its last rows for the drafter (0: none)
     std::string hetero_listen, hetero_token;  // split decode (ds41_hetero_stage.hpp)
     std::uint32_t hetero_cut = 22, hetero_groups = 2;
@@ -2234,13 +2235,18 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     std::unique_ptr<strix::deepseek41::BatchSpeculator> spec;
     std::uint64_t dspark_free_before = 0;
     double hetero_step_seconds = 0.0;  // split decode: the wall of the last batch step
-    if (!a.dspark.empty()) {
-        const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark);
-        const auto free_before = dspark_free_before = fwd.device_memory().first;
-        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+    if (!a.dspark.empty() || a.lookup) {
+        std::unique_ptr<strix::ds41::dspark::LoadedWeights> w;
+        if (!a.dspark.empty()) {
+            w = strix::ds41::dspark::load_weights(a.model, a.dspark);
+            dspark_free_before = fwd.device_memory().first;
+            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+        }
         strix::deepseek41::BatchSpecOptions so;
         so.vocabulary = a.dspark_vocab;
         so.prompt_rows = a.prompt_rows;
+        so.lookup = a.lookup;
+        if (a.draft_headroom) so.ordinary_rows = BatchForward::max_rows;
         so.align = a.prefix_session ? a.prefix_block : 0U;
         if (a.dspark_ranks == 2U) {
             so.world = 2U;
@@ -2251,9 +2257,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         if (a.dspark_window.rfind("fixed:", 0) == 0) so.fixed_rows = static_cast<std::uint32_t>(std::stoul(a.dspark_window.substr(6)));
         if (stage) so.step_seconds = [&] { return hetero_step_seconds; };  // the split step's wall (FRONT wait, forward, TAIL)
         so.calib = serve_warm_on() && stage == nullptr;  // with the warm-up (split decode skips it)
-        spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, *drafter, a.slots, so);
-        log_dspark_memory(0U, w->weights, a, free_before, fwd.device_memory().first);
-        std::cerr << "strix serve: DSpark windows in the batch steps (drafter " << a.dspark << ", window " << a.dspark_window << ", ranks "
+        spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, drafter.get(), a.slots, so);
+        if (w) log_dspark_memory(0U, w->weights, a, dspark_free_before, fwd.device_memory().first);
+        std::cerr << "strix serve: verified batch windows (drafter " << (w ? a.dspark : "copy") << ", window " << a.dspark_window << ", ranks "
                   << a.dspark_ranks << ", drafting while <= " << a.dspark_max_inflight << " requests in flight (0: always))" << std::endl;
     }
     const auto prefill_owner = make_prefill(a.prefill_rows);  // after the drafter (follow() does the same)
@@ -4324,8 +4330,8 @@ int main(int argc, char** argv) try {
         else if (s == "--slots") a.slots = u32();
         else if (s == "--pool-positions") a.pool = u32();
         else if (s == "--prompt-rows") a.prompt_rows = u32();
-        else if (s == "--dspark") a.dspark = next();
-        else if (s == "--no-dspark" || strix::session::speculation_opt_out_argument(s)) a.dspark.clear();
+        else if (s == "--dspark") a.dspark = next(), a.no_spec = false;
+        else if (s == "--no-dspark" || strix::session::speculation_opt_out_argument(s)) a.dspark.clear(), a.no_spec = true;
         else if (s == "--dspark-window") a.dspark_window = next();
         else if (s == "--dspark-vocab") a.dspark_vocab = next();
         else if (s == "--dspark-ranks") a.dspark_ranks = u32();
@@ -4405,6 +4411,16 @@ int main(int argc, char** argv) try {
     (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
+    const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
+    a.lookup = !a.no_spec && !a.prefix_session && (!baseline || !*baseline || baseline[0] == '0') &&
+        !strix::session::speculation_environment_off(strix::envcfg::text(strix::session::speculation_environment)) &&
+        !strix::session::speculation_environment_off(strix::envcfg::text("STRIX_DS41_LOOKUP")) &&
+        strix::deepseek41::pair_defaults::resolve_dspark_settings().arbiter;
+    if (a.dspark.empty()) a.dspark_ranks = 1;
+    if ((a.lookup || !a.dspark.empty()) && a.slots <= BatchForward::max_rows && a.hetero_listen.empty() &&
+        strix::envcfg::text("STRIX_DS41_BATCH_ROWS16") == nullptr) {
+        a.draft_headroom = ::setenv("STRIX_DS41_BATCH_ROWS16", "1", 0) == 0;
+    }
     if (a.deploy_check && a.deploy.empty()) a.deploy = "auto";
     // Vision's retained host data and lazy device peaks are not in either admission estimate yet.
     // Refuse before deployment preparation and before rank 1 clears its --vision flag.
@@ -4451,6 +4467,9 @@ int main(int argc, char** argv) try {
     if (a.dspark_max_inflight == UINT32_MAX) a.dspark_max_inflight = strix::serve::drafting_lanes(BatchForward::configured_row_limit());
     if (a.slots > strix::deepseek41::serve_observe::kMaxStepOwners)  // the per-step draft accounting covers every slot
         throw std::invalid_argument("--slots exceeds the per-step draft accounting limit (64)");
+    if (a.slots > BatchForward::max_rows && !a.dspark.empty())
+        throw std::invalid_argument("DSpark supports at most eight drafting contexts");
+    if (a.slots > BatchForward::max_rows || a.prefix_session) a.lookup = false;
     if (a.prompt_rows == 0U || a.prompt_rows > BatchForward::max_rows) throw std::invalid_argument("--prompt-rows must be in 1..8");
     if (a.rank > 1U) throw std::invalid_argument("--rank is 0 or 1");
     if (a.prefill_rows < 32U || a.prefill_rows % 8U != 0U) throw std::invalid_argument("--prefill-rows must be a multiple of 8, at least 32");
