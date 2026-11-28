@@ -12,7 +12,6 @@
 #include "strix/spec/drafter_source.hpp"
 
 #include <charconv>
-#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -235,8 +234,9 @@ Options parse_options(int argc, char** argv) {
         draft_off = true;
     }
     // Shared speculation opt-out: same as `--draft off` unless a drafter or STRIX_G4_DRAFT was given explicitly.
-    const auto* explicit_profile_draft = std::getenv("STRIX_G4_DRAFT");
-    if ((no_mtp || strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) &&
+    const auto* explicit_profile_draft = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT");
+    if ((no_mtp || strix::session::speculation_environment_off(
+            strix::envcfg::lookup_unrecorded(strix::session::speculation_environment))) &&
         o.draft.empty() && o.draft_eagle.empty() && o.draft_mtp.empty() && !explicit_profile_draft) draft_off = true;
     // Explicit options win over the profile; `--draft off` wins over every drafter path.
     profile::Inputs inputs;
@@ -342,21 +342,21 @@ Runtime::Runtime(const Options& o) {
         tokenizer = gemma4::serve::Tokenizer::load(o.tokenizer);
         metadata.set("tokenizer_hash",file_hash(o.tokenizer));
         metadata.set("template_identity","gemma4-native-template-v1");
-        const auto* setting = std::getenv("STRIX_G4_TOKENIZER_HEAP");
+        const auto* setting = strix::envcfg::lookup_unrecorded("STRIX_G4_TOKENIZER_HEAP");
         const auto identity = backend->identity();
         auto switches = identity.find("off_switches") ?
             strix::serve::Json(identity.find("off_switches")->as_object()) : strix::serve::Json::object();
         switches.set("STRIX_G4_TOKENIZER_HEAP",!setting || std::string(setting) != "0");
         metadata.set("off_switches",switches);
     }
-    const auto* kind = std::getenv("STRIX_G4_DRAFT_KIND");
+    const auto* kind = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT_KIND");
     const bool mtp_kind = !o.draft_mtp.empty() || (!o.draft.empty() && kind && std::string(kind) == "mtp");
     std::filesystem::path mtp_file;
     if (mtp_kind) {
         // MTP assistant: target sliding/global RoPE tables, committed layer 22/23 KV (A6), final hidden row (A1),
         // target token_embd. STRIX_G4_MTP_Q8=1 repacks the assistant matrices to Q8_0 (default: checkpoint BF16).
         const auto path = o.draft_mtp.empty() ? o.draft : o.draft_mtp;
-        const auto* q8 = std::getenv("STRIX_G4_MTP_Q8");
+        const auto* q8 = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_Q8");
         const bool q8_on = q8 && std::string(q8) == "1";
         mtp_draft = std::make_unique<eagle::mtp::Weights>(eagle::mtp::Weights::load(path, q8_on ? WeightFormat::q8_0 : WeightFormat::bf16));
         const auto weights = bind_host_weights(manifest);
@@ -411,7 +411,10 @@ Runtime::Runtime(const Options& o) {
     if (draft) {
         const auto weights = bind_host_weights(manifest);
         if (o.backend == "device") {
-            const auto enabled = [](const char* name) { const auto* v = std::getenv(name); return !v || std::string(v) != "0"; };
+            const auto enabled = [](const char* name) {
+                const auto* v = strix::envcfg::lookup_unrecorded(name);
+                return !v || std::string(v) != "0";
+            };
             metadata.set("draft_model_shared",enabled("STRIX_G4_DRAFT_MODEL"));
             metadata.set("draft_session_reuse",enabled("STRIX_G4_DRAFT_REUSE"));
             metadata.set("draft_head_source",enabled("STRIX_G4_DRAFT_HEAD_SHARE") && backend->resident_head(weights.head.data ? weights.head : weights.embedding).data ?
@@ -504,7 +507,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
             auto spec = strix::deploy::load_spec(options.deploy);
             if (!options.exl3_arm.empty() || !options.draft.empty() || !options.draft_mtp.empty() || !options.draft_eagle.empty())
                 throw std::invalid_argument("deployment Q4_K_M target only: disable drafts with --draft off");
-            if (const auto* p = std::getenv("STRIX_G4_PAIR"); p && std::string_view(p) != "0")
+            if (const auto* p = strix::envcfg::lookup_unrecorded("STRIX_G4_PAIR"); p && std::string_view(p) != "0")
                 throw std::invalid_argument("Gemma pair route is not present in this build");
             if (spec.profile != "auto" && spec.profile != strix::profile::name(options.profile.name))
                 throw std::invalid_argument("deployment profile differs from active --profile");
@@ -519,19 +522,19 @@ ServePreparation prepare_serve(int argc,char** argv) {
             // facts; each process (and its inspection) replaces its own indexed observation.
             const auto facts = strix::deploy::inspection_devices(spec,options.deploy_node,strix::deploy::probe_device());
             std::uint64_t prefix_bytes = 4ULL<<30;
-            if (const auto* mb = std::getenv("STRIX_G4_SERVE_PREFIX_MB")) {
+            if (const auto* mb = strix::envcfg::lookup_unrecorded("STRIX_G4_SERVE_PREFIX_MB")) {
                 std::size_t end = 0; const auto n = std::stoull(mb,&end);
                 if (end != std::string_view(mb).size() || n > (1ULL<<20)) throw std::invalid_argument("deployment invalid prefix cache cap");
                 prefix_bytes = n<<20;
             }
-            if (const auto* on = std::getenv("STRIX_G4_SERVE_PREFIX"); on && std::string_view(on) == "0") prefix_bytes = 0;
-            if (const auto* batch = std::getenv("STRIX_G4_SERVE_BATCH"); batch && std::string_view(batch) == "0") {
+            if (const auto* on = strix::envcfg::lookup_unrecorded("STRIX_G4_SERVE_PREFIX"); on && std::string_view(on) == "0") prefix_bytes = 0;
+            if (const auto* batch = strix::envcfg::lookup_unrecorded("STRIX_G4_SERVE_BATCH"); batch && std::string_view(batch) == "0") {
                 prefix_bytes = 0;
                 if (spec.slots > 1) throw std::invalid_argument("deployment slots conflict with STRIX_G4_SERVE_BATCH=0");
                 spec.slots = 1;
             }
-            const auto* prefill = std::getenv("STRIX_G4_PREFILL_IDENTITY");
-            const auto* identity = std::getenv("STRIX_G4_IDENTITY");
+            const auto* prefill = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_IDENTITY");
+            const auto* identity = strix::envcfg::lookup_unrecorded("STRIX_G4_IDENTITY");
             const bool prepared_prefill = (prefill && std::string_view(prefill) != "exact") ||
                 (identity && std::string_view(identity) == "g4-a8-v1");
             auto plan = strix::deploy::resolve(spec,facts,FootprintProvider(model,facts.size()>1,prefix_bytes,prepared_prefill));

@@ -289,8 +289,6 @@ raw-getenv src/ds41_trellis.cpp 5
 raw-getenv src/gemma4/dflash/device.hip 1
 raw-getenv src/gemma4/eagle/device.hip 3
 raw-getenv src/gemma4/eagle/mtp/device.hip 2
-raw-getenv src/gemma4/engine/coordinator.cpp 3
-raw-getenv src/gemma4/engine/runtime.cpp 12
 raw-getenv src/gemma4/exl3/device.hip 4
 raw-getenv src/gemma4/exl3/format.hpp 1
 raw-getenv src/gemma4/kernels/a8.hip 8

@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <stdexcept>
 #ifdef __linux__
 #include <fstream>
@@ -64,7 +63,10 @@ Sampling sampling_from_request(const strix::serve::SamplingParameters& parameter
     return {temperature,float(parameters.top_p),parameters.top_k,parameters.seed,draws,float(parameters.min_p)};
 }
 bool logits_digest_enabled() {
-    static const bool enabled = [] { const auto* v = std::getenv("STRIX_G4_LOGITS_DIGEST"); return v && std::string_view(v) == "1"; }();
+    static const bool enabled = [] {
+        const auto* v = strix::envcfg::lookup_unrecorded("STRIX_G4_LOGITS_DIGEST");
+        return v && std::string_view(v) == "1";
+    }();
     return enabled;
 }
 std::vector<std::uint32_t> candidate_order(std::span<const float> logits, std::uint32_t top_k) {
@@ -138,7 +140,7 @@ Json effective_config(const Backend& backend, const Request& request, bool draft
     j.set("stop_ids",stops);
     j.set("dflash_requested",request.dflash == DraftMode::on ? "on" : request.dflash == DraftMode::off ? "off" : "auto");
     const bool enabled = dflash::enabled_from_environment();
-    const auto* environment = std::getenv("STRIX_G4_DFLASH");
+    const auto* environment = strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
     const bool forced = environment && std::string(environment) == "on" && request.dflash == DraftMode::automatic;
     j.set("dflash_admission",!enabled ? "environment-off" : request.sampling.temperature != 0 ? "serial-sampling" :
         request.dflash == DraftMode::off ? "request-off" : !drafter_available ? "no-drafter" :
@@ -300,7 +302,7 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
     const auto setup_start = Clock::now();
     const auto& c = backend_.config();
     r.sampling.validate();
-    const auto* environment = std::getenv("STRIX_G4_DFLASH");
+    const auto* environment = strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
     if (environment && std::string(environment) == "on" && r.dflash == DraftMode::automatic) r.dflash = DraftMode::on;
     require(!r.prompt.empty() && r.max_tokens > 0 && r.draft_k <= 7, "invalid prompt/max_tokens/draft_k");
     require(!r.emission_hook || (r.sampling.temperature == 0 && r.dflash == DraftMode::off && !prefix),
