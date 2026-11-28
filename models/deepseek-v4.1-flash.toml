@@ -84,8 +84,6 @@ dense = "q8_0"
 [drafter]
 kind = "block"
 block = 5
-file_suffix = "-DSpark-MXFP4.gguf"
-lookup_capacity = 65536
 
 # Batched decode / verify step (serve::RowLimits::rows_per_forward): physical rows of one forward step over every
 # request, and the longest window of one request inside it. Sixteen rows let eight served requests each carry a

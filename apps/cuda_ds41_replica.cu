@@ -3100,7 +3100,7 @@ int main(int argc, char** argv) {
                     spec_out = &outv;
                     std::optional<strix::spec::CohortDraftArms> arms;
                     if (phases_arg == "auto") {
-                        constexpr auto capacity = strix::ds41::dspark::lookup_capacity;
+                        constexpr std::uint32_t capacity = 1U << 16;
                         arms.emplace(drafter != nullptr, capacity);
                         const auto history = std::span<const std::uint32_t>(imported.tokens);
                         arms->commit(history.last(std::min<std::size_t>(history.size(), capacity)));

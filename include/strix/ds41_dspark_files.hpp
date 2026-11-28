@@ -3,7 +3,6 @@
 // embedding and output head) into memory and builds the Weights views of them.
 
 #include "strix/ds41_dspark.hpp"
-#include "strix/model_data/deepseek_v4_1_flash.hpp"
 
 #include <cstdint>
 #include <map>
@@ -14,8 +13,7 @@
 
 namespace strix::ds41::dspark {
 
-inline constexpr auto sidecar_suffix = model_data::deepseek_v4_1_flash::drafter::file_suffix;
-inline constexpr auto lookup_capacity = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::lookup_capacity);
+inline constexpr std::string_view sidecar_suffix = "-DSpark-MXFP4.gguf";
 
 struct LoadedWeights {
     std::map<std::string, std::vector<std::uint8_t>> bytes;

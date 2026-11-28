@@ -52,9 +52,7 @@ inline constexpr std::int64_t vocab = 129280;
 } // namespace dims
 namespace drafter {
 inline constexpr std::int64_t block = 5;
-inline constexpr std::string_view file_suffix = "-DSpark-MXFP4.gguf";
 inline constexpr std::string_view kind = "block";
-inline constexpr std::int64_t lookup_capacity = 65536;
 } // namespace drafter
 namespace extras {
 inline constexpr std::int64_t dspark_block_size = 5;
