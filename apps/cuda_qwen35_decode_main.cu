@@ -317,6 +317,10 @@ int main(int argc, char** argv) {
             cost_device = strix::device::cuda_cost_device_identity();
             regime.cost_device = cost_device;
             regime.workload = {regime.prompt_tokens, context_capacity, 1, pf_chunk, rows_cap, decode_rows, 0, n_gen};
+            // The promotion scope (pack content identity, the run's route token, one rank): read once, only when this run
+            // spells the promotion key.
+            regime.promotion = strix::profile::promotion_scope(qp::promotion_key_wanted(), cost_device, model,
+                                                               qp::route_token(regime.route), 1U);
         }
         const auto resolved = qp::resolve(profile, regime, lever_cli);
         qp::apply(opt, *resolved);
