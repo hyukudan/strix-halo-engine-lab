@@ -5,6 +5,7 @@
 #include "strix/attn/group_indexer.hpp"
 #include "strix/attn/mla_contract.hpp"
 #include "strix/hc/hc_contract.hpp"
+#include "strix/moe/combine.hpp"
 #include "strix/moe/route_policy.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 
@@ -50,6 +51,7 @@ constexpr attn::mla::LayerSpec swa() {
 inline constexpr moe::RoutePolicy route{moe::RouteScore::sigmoid, true, moe::RouteKey::ordered_bits,
                                         moe::RouteOrder::ascending_id, 512U, 16U, 1U, 1U, true, true, 1e-20F, 3.998F};
 static_assert(moe::validate(route) == nullptr);
+inline constexpr auto route_combine = moe::CombineForm::bf16_steps;
 
 // LatentMoE geometry of the A8 expert forms: latent 1536 in and out, 512 experts, top-16.
 inline constexpr moe_q4k_a8::Geometry moe_geometry{1536, 1536, 512, 16};
