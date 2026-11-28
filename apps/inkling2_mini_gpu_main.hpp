@@ -10,6 +10,7 @@
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 #include "inkling2/inkling2_mini_program_cuda.hpp"
 #endif
+#include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_resident_dflash.hpp"
 #include "inkling2/inkling2_mini_resident_dspark.hpp"
 #include "inkling2/inkling2_mini_weight_device.hpp"
@@ -528,29 +529,20 @@ int main(int argc, char** argv) {
         const bool may_draft = options.generation.speculation == serve::CliSpeculation::automatic &&
                                !options.gate_manifest && !options.generation.tokenize_file &&
                                !token_sampling_enabled(options.generation.sampling);
-        const auto block_drafter = [&] {
-            auto found = strix::spec::resolve_drafter_dir(
-                {.file = options.dflash ? std::string_view(options.dflash) : std::string_view{},
-                 .off = options.dflash_off ||
-                        (options.dflash == nullptr && (!block_by_default || options.dspark_off || options.dspark != nullptr)),
-                 .speculating = may_draft},
-                argv[1], strix::model_data::inkling2_mini::speculation::block_drafter);
-            if (found.source == strix::spec::DrafterSource::beside_model)
-                if (auto problem = strix::inkling2::MiniDFlashTarget::problem(found.path); !problem.empty())
-                    return strix::spec::decline_drafter(found, std::move(problem));
-            return found;
-        }();
-        const auto drafter = [&] {
-            auto found = strix::spec::resolve_drafter_file(
-                {.file = options.dspark ? std::string_view(options.dspark) : std::string_view{},
-                 .off = options.dspark_off || (!block_by_default && options.dflash != nullptr && options.dspark == nullptr),
-                 .speculating = may_draft},
-                argv[1], strix::model_data::inkling2_mini::speculation::drafter);
-            if (found.source == strix::spec::DrafterSource::beside_model)
-                if (auto problem = strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(found.path); !problem.empty())
-                    return strix::spec::decline_drafter(found, std::move(problem));
-            return found;
-        }();
+        // The shared resolver of the command line and the server (inkling2_mini_drafters.hpp).
+        const auto drafters = strix::inkling2::mini_resolve_drafters(
+            {.dflash = options.dflash ? std::string_view(options.dflash) : std::string_view{},
+             .dflash_off = options.dflash_off,
+             .dspark = options.dspark ? std::string_view(options.dspark) : std::string_view{},
+             .dspark_off = options.dspark_off,
+             .speculating = may_draft,
+             .block_by_default = block_by_default},
+            argv[1], [](const std::filesystem::path& dir) { return strix::inkling2::MiniDFlashTarget::problem(dir); },
+            [](const std::filesystem::path& file) {
+                return strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(file.string());
+            });
+        const auto& block_drafter = drafters.block;
+        const auto& drafter = drafters.dspark;
         const bool speculating = options.generation.speculation != serve::CliSpeculation::off;
         mini_record_verify_rows_idle(mini_verify_rows(options.tier), speculating, std::cerr);
 #if defined(STRIX_INKLING2_STEP_PROGRAM)

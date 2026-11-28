@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_resident_decoder.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
 #include "inkling2_mini_serve_options.hpp"
@@ -73,19 +74,22 @@ inline MiniServeCohort make_mini_device_cohort(
 #if !defined(__HIPCC__)
     exec::CohortProgramPolicy programs;
 #endif
-    // Lone-lane speculation (either backend): the model's DSpark sidecar beside the checkpoint, validated like the
-    // command line's (absent or declined: the lone lane drafts lookup-only). Found, the decoder captures slot 0's DSpark
-    // taps and the cohort binds the drafter (MiniServeLaneBinding) before the slots are budgeted.
-    spec::ResolvedDrafter drafter{{}, spec::DrafterSource::context, {}};
-    if (opt.speculation) {
-        drafter = spec::resolve_drafter_file({{}, false, true}, opt.checkpoint,
-                                             model_data::inkling2_mini::speculation::drafter);
-        if (drafter.source == spec::DrafterSource::beside_model)
-            if (auto problem = MiniDSparkDeviceWeights::sidecar_problem(drafter.path); !problem.empty())
-                drafter = spec::decline_drafter(drafter, std::move(problem));
-    }
-    const bool draft_taps = opt.speculation && !drafter.path.empty();
+    // Lone-lane speculation (either backend): the command line's drafters for this tier (mini_resolve_drafters, the
+    // command line's resolver with nothing named: the DSpark sidecar beside the checkpoint, and on HIP the block drafter
+    // beside it in the tiers of [speculation.block_by_default]), validated like the command line's (absent or declined:
+    // the lone lane drafts lookup-only). Found, the decoder captures slot 0's taps and the cohort binds the drafters
+    // (MiniServeLaneBinding: both under the shared selector) before the slots are budgeted.
+    const auto block_arm = mini_block_arm(opt.tier);
+    MiniDrafters drafters{{{}, spec::DrafterSource::context, {}}, {{}, spec::DrafterSource::context, {}}};
+    if (opt.speculation)
+        drafters = mini_resolve_drafters(
+            {.speculating = true, .block_by_default = kServeHip && block_arm.by_default}, opt.checkpoint,
+            [](const std::filesystem::path& dir) { return MiniDFlashTarget::problem(dir); },
+            [](const std::filesystem::path& file) { return MiniDSparkDeviceWeights::sidecar_problem(file.string()); });
+    auto& drafter = drafters.dspark;
+    const bool draft_taps = opt.speculation && (drafter.enabled() || drafters.block.enabled());
     bool lanes_bound = false;
+    std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
     [[maybe_unused]] bool window_programs = false, window_programs_declined = false;
     [[maybe_unused]] unsigned window_prewarmed = 0U;
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
@@ -153,7 +157,9 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
             // The drafter's device weights and context exist before the slots read the free memory.
             std::unique_ptr<MiniServeLaneBinding> binding;
-            if (windows && draft_taps) binding = std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path);
+            if (windows && draft_taps)
+                binding = std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
+                                                                 block_arm.wins_ties);
             slot_bytes = decoder->slot_bytes();
             const auto plane = decoder->screen_device_bytes();
             // Keep the CUDA screened plane only when it costs no slot, then enforce the calibrated load's slot promise.
@@ -215,6 +221,7 @@ inline MiniServeCohort make_mini_device_cohort(
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy));
             lanes_bound = binding != nullptr;
+            if (binding) lanes_name = binding->drafters_name();
             if (binding) candidate->bind_lanes(std::move(binding));
 #if !defined(__HIPCC__)
             // Every window width captured now, slots allocated and slot 0 empty (MiniResidentDecoder::
@@ -281,10 +288,12 @@ inline MiniServeCohort make_mini_device_cohort(
     speculation.admitted = windows;
     std::cerr << mini_speculation_line(speculation, opt.verify_rows) << '\n';
     if (windows) {
-        // Lone-lane speculation: the DSpark drafter bound on slot 0 (else lookup-only drafts).
-        if (!lanes_bound && !drafter.path.empty()) drafter = spec::decline_drafter(drafter, "verify windows declined");
+        // Lone-lane speculation: the drafters bound on slot 0 (else lookup-only drafts), the command line's receipts.
+        for (auto* found : {&drafter, &drafters.block})
+            if (!lanes_bound && found->enabled()) *found = spec::decline_drafter(*found, "verify windows declined");
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
-        std::cerr << "Inkling lane_speculation on max_live 1 drafter " << (lanes_bound ? "dspark" : "lookup") << '\n';
+        std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
+        std::cerr << "Inkling lane_speculation on max_live 1 drafter " << lanes_name << '\n';
 #if !defined(__HIPCC__)
         std::cerr << "Inkling verify window programs "
                   << (window_programs ? "on prewarmed " + std::to_string(window_prewarmed)
