@@ -316,11 +316,15 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
 // decode together (same-turn pair trace: its 8-lane steps cost ~72 ms over the first ~30 tokens against ~113 ms for
 // lanes one token apart; one prompt + one decode pass per step staggered the lanes, added thin passes and a staggered
 // tail: C8 x0.92 of the lead).
+// Draft windows while at most two lanes are live (same-turn pair arms, one binary, lookup on vs off): one lane decoded
+// 95 tokens in 3.43 vs 4.13 s, two lanes 29.7 vs 29.2 tok/s, four lanes 37.7 vs 39.2 tok/s (a window step costs about
+// two plain steps there); eight lanes leave no spare rows. The private lead opened no window at four lanes either.
 [[nodiscard]] inline strix::serve::CohortConfig config(std::uint64_t capacity, bool windows = true) {
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
     c.burst_admission = true;
+    c.max_draft_by_live = {c.max_draft, c.max_draft, 0U};
     if (!windows) {
         c.context_draft = false;
         c.max_draft = 0U;

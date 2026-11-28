@@ -592,6 +592,10 @@ void admission_hooks() {
           "config: a waiting prompt owes no decode time (the lead admits whole prompts back to back)");
     check(config.burst_admission && drafts.burst_admission,
           "config: burst admission (the lead reads a burst's prompts before its first decode step)");
+    check(sv::max_draft_for_live(drafts, 1U) == drafts.max_draft && sv::max_draft_for_live(drafts, 2U) == drafts.max_draft &&
+              sv::max_draft_for_live(drafts, 3U) == 0U && sv::max_draft_for_live(drafts, 8U) == 0U &&
+              sv::max_draft_for_live(config, 1U) == 0U,
+          "config: draft windows while at most two lanes are live");
     const auto options = mc::replica_options();
     check(options.local_ops && options.collective_reads && options.frame_words == 16384U,
           "replica options: local commits, collective reads, 64 KiB frames");
