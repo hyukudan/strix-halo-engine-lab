@@ -10,6 +10,12 @@
 
 namespace strix::profile {
 
+// The run's STRIX_PROMOTION_KEY request (nullptr when unset), read through the environment home by every adapter (no
+// raw getenv per engine); kPromotionKeySwitch views a string literal, so data() is NUL-terminated.
+[[nodiscard]] inline const char* promotion_key_request() noexcept {
+    return ::strix::envcfg::lookup_unrecorded(kPromotionKeySwitch.data());
+}
+
 // Owned storage of a LadderScope and the device product it was read with. Empty (known() false) when the run does not
 // spell the promotion key: no promotion row decides, and no pack identity was read.
 struct PromotionScope {
