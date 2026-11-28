@@ -1101,6 +1101,17 @@ void hy4_measured_window_schedule() {
         other = regime;
         other.execution = cold;
         require(resolve(other)->find("prompt_rows")->value == "4096", "Hy4 cold run keeps 4096");
+        // The decode the generated tokens run is part of the timed workload: a run with the speculative decode is not the
+        // receipt's (it spelled no decode), and the two decode modes spell different keys.
+        different = rank;
+        different.decode = "mtp";
+        const auto speculative = h::rank_execution(different, in);
+        require(speculative.find(",decode_fuse=1,decode=mtp") != std::string::npos, "Hy4 key spells the decode mode");
+        different.decode = "plain";
+        require(h::rank_execution(different, in) != speculative, "Hy4 decode modes spell different keys");
+        other = regime;
+        other.execution = speculative;
+        require(resolve(other)->find("prompt_rows")->value == "4096", "Hy4 speculative-decode run is outside a plain receipt");
         different = rank;
         different.device = "gfx1151|Fixture B|cu40|mem137438953472|clk2900000|hip70000000|drv70000000";
         const auto device = h::rank_execution(different, in);

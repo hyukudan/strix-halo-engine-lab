@@ -81,6 +81,10 @@ struct RankExecution {
     std::string_view device;  // strix::device::hip_cost_device_identity()
     std::string_view pack;    // identity of the loaded weight pack
     std::uint32_t prompt_tokens = 0, context_capacity = 0, generated_tokens = 0, repeat = 1;
+    // The decode the generated tokens run ("mtp": exact speculative decode by the pack's next-token block; "plain": one
+    // step per token). Part of the timed workload, so it is part of the key; empty spells nothing (callers that do not
+    // generate past the prompt).
+    std::string_view decode{};
 };
 
 // The route of rank_execution(), spelled once: the ordinary settings name it as "route=", the promotion key as the scope's.
@@ -97,7 +101,9 @@ inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
     // This flag lives outside the profile table. Use the same parser and default as the HIP forward.
     const bool decode_fuse = ::strix::envcfg::parse_flag(sp::environment(inputs.env, "STRIX_DECODE_FUSE"), true);
     const auto warmups = rank.repeat > 1 ? rank.repeat - 1 : 0;
-    return "warmups=" + std::to_string(warmups) + ",decode_fuse=" + (decode_fuse ? "1" : "0");
+    std::string settings = "warmups=" + std::to_string(warmups) + ",decode_fuse=" + (decode_fuse ? "1" : "0");
+    if (!rank.decode.empty()) settings += ",decode=" + std::string(rank.decode);
+    return settings;
 }
 [[nodiscard]] inline sp::JointWorkload rank_workload(const RankExecution& rank) {
     // The request supplies the entire prompt; window width is the variable compared by the schedule lever.

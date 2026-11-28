@@ -14,6 +14,8 @@
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
+#include "device/hip_cost_identity.hpp"
+#include "strix/model_content_hash.hpp"
 #include "strix/hy4/tp_layout.hpp"
 #include "strix/hy4/placement_policy.hpp"
 #include "strix/hy4/profile_options.hpp"
@@ -796,10 +798,37 @@ int run(int argc, char** argv) {
             inputs.cli.emplace_back("prompt_rows", std::to_string(picked));
         }
     }
+    // The timing key of this run (strix/profiles/hy4.hpp rank_execution) is spelled only on the route it names: one node,
+    // the whole model, device greedy ids, the default drafter, no dumps, timers, replays or calibration seeds. The promotion
+    // key adds the content identity of the GGUF parts (file names as the pack's names), read only when a sealed row or
+    // STRIX_PROMOTION_KEY=1 asks for it. Other runs keep an empty execution: no timing row decides them.
+    const bool keyed_route = !print_config && !layer_pair && tp_rank < 0 && stage_route && o.depth == 0U && top == 0U &&
+        gen > 0U && !o.parts.empty() && dump_path.empty() && teacher.empty() && !timing && !gref.on && verify_seeds.empty() &&
+        dfly_arm.empty() && (dfly_text.empty() || dfly_text == "off") &&
+        (o.verify_rows == 0U || o.verify_rows == hr::kMaxVerifyRows);
+    const std::string device_product = keyed_route ? strix::device::hip_cost_device_identity() : std::string{};
+    const std::string pack_name = keyed_route ? o.parts.front().filename().string() : std::string{};
+    const bool mtp_decode = strix::hy4::speculation(spec_run).enabled && gen > 1U && spec_room;
+    const hp::RankExecution rank_run{device_product, pack_name, static_cast<std::uint32_t>(prompt.size()), o.context, gen,
+                                     std::max(repeat, 1U), mtp_decode ? "mtp" : "plain"};
+    const std::string execution = keyed_route ? hp::rank_execution(rank_run, inputs) : std::string{};
+    const char* promotion_request = strix::profile::environment(inputs.env, "STRIX_PROMOTION_KEY");
+    strix::profile::PromotionScope promotion;
+    if (!execution.empty() && hp::promotion_key_wanted(promotion_request != nullptr ? promotion_request : "")) {
+        std::vector<strix::ModelContentFile> files;
+        for (const auto& part : o.parts) files.push_back({part.filename().string(), part});
+        promotion = {device_product, strix::model_content_identity_hex(strix::build_model_content_identity(files)),
+                     std::string(hp::kRankRoute), 1U};
+    }
+    const std::string promotion_execution = hp::rank_promotion_execution(rank_run, inputs, promotion);
     // The regime (device, topology, this prompt's length) selects the qualified FAST cells (strix/profiles/hy4.hpp).
-    const hp::Regime regime{arch, layer_pair ? hp::Topology::pair : hp::Topology::one_node, prompt.size()};
+    const hp::Regime regime{arch, layer_pair ? hp::Topology::pair : hp::Topology::one_node, prompt.size(), execution,
+                            promotion_execution};
     const auto resolved = hp::resolve(regime, inputs);
     const auto& profile = resolved->resolution;
+    // A run that spells the promotion key prints its profile receipt (levers.LEVER.promotion_reference), the evidence a
+    // promotion seal reads.
+    if (!promotion_execution.empty()) std::cout << profile.json() << '\n';
     if (print_config) {
         auto config = strix::serve::parse_json(profile.json());
         if (placement_config) config.set("multi_device", std::move(*placement_config));
