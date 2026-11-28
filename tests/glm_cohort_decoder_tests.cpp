@@ -228,6 +228,7 @@ gs::CohortDecoderConfig config(std::uint32_t kmax, std::uint32_t chunk) {
 void run_single(std::uint32_t n, std::uint32_t kmax, std::uint32_t chunk) {
     const std::string name = "single n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + " chunk=" +
                              std::to_string(chunk);
+    std::cerr << name << '\n';
     Engine eng(8, chunk);
     const auto cc = config(kmax, chunk);
     auto backend = gs::make_glm_cohort(eng, cc);
@@ -291,6 +292,7 @@ private:
 
 void run_pair(std::uint32_t n, std::uint32_t kmax) {
     const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax);
+    std::cerr << name << '\n';
     auto wire = std::make_shared<Wire>();
     QueueTransport t0(wire, 0), t1(wire, 1);
     Engine e0(8, 4), e1(8, 4);
@@ -310,7 +312,7 @@ void run_pair(std::uint32_t n, std::uint32_t kmax) {
     });
     std::vector<sv::CohortResult> res;
     const auto reqs = requests(n);
-    {
+    try {
         sv::ReplicatedCohort rep(*b0, t0, options);
         sv::CohortDecoder dec(rep, gs::glm_cohort_scheduling(cc));
         for (std::size_t i = 0; i < reqs.size() / 2; ++i) dec.submit(reqs[i]);
@@ -319,6 +321,9 @@ void run_pair(std::uint32_t n, std::uint32_t kmax) {
         dec.run();
         res = dec.take_finished();
         rep.close();
+    } catch (const std::exception& e) {
+        check(false, name + ": rank 0 threw " + e.what());
+        t0.abort("rank 0 failed");
     }
     follower.join();
     check(follower_error.empty(), name + ": rank 1 finished cleanly (" + follower_error + ")");
