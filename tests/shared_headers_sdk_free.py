@@ -93,6 +93,7 @@ NATIVE_HEADERS = {
     "src/core/f16_tile_gemm_small.hpp",  # HIP launch for the small-M schedule.
     "src/core/fma_bf16_rows.hpp",
     "src/core/fma_rows.hpp",
+    "src/core/fma_rows_chunked.hpp",
     "src/core/gemv_rows.hpp",
     "src/core/gemv_tree.hpp",  # HIP block-tree GEMV body of the launchers' reference projections.
     "src/core/hadamard.hpp",

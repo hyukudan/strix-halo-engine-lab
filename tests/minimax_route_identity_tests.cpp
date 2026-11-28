@@ -74,6 +74,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
     // The MoE input transforms and their local helpers moved out of moe_core.
     "src/hip/weight/trellis_sources.hpp",
+    "src/core/fma_rows_chunked.hpp", "src/core/fma_rows_chunked_view.hpp",
     "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",

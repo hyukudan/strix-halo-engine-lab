@@ -156,7 +156,6 @@ model-kernel src/hip_qsa_pooled_score.inc 2
 model-kernel src/hip_qsa_prefill_flash.inc 11
 model-kernel src/hip_qsa_prefill_index.inc 6
 model-kernel src/hip_qsa_prefill_stages.inc 2
-model-kernel src/minimax/attn/index_proj.hip 8
 model-kernel src/minimax/attn/index_proj_tests.hip 2
 model-kernel src/minimax/attn/msa_fused.hip 12
 model-kernel src/minimax/attn/msa_fused_tests.hip 2
