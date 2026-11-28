@@ -917,9 +917,9 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     const auto& c = m.model.config;
     {
-        const std::uint32_t per_rank = c.n_routed_experts / options.world;
-        m.expert_first = options.rank * per_rank;
-        m.expert_end = m.expert_first + per_rank;
+        const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
+        m.expert_first = resident.begin;
+        m.expert_end = resident.end;
         m.head_slice = m.distributed() ? ds41::vocab_slice(c.vocab_size, 2U, options.rank) : ds41::VocabSlice{0U, c.vocab_size};
         if (options.expert_tp) {
             if (options.world != 2U || options.stream_experts || c.moe_intermediate_size != ds41::expert_tp::inter)
@@ -1332,7 +1332,8 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
     for (const auto& st : plan.steps)
         for (const auto& w : st.weights)
             if (w.find("engram_embd") == std::string::npos) names.insert(w);
-    const std::uint32_t experts = o.expert_tp ? c.n_routed_experts : c.n_routed_experts / std::max(1U, o.world);
+    const auto experts = o.expert_tp ? c.n_routed_experts
+        : strix::plan::uniform_rank_cut(c.n_routed_experts, std::max(1U, o.world));
     const auto head = o.world == 2U ? ds41::vocab_slice(c.vocab_size, 2U, o.rank).count : c.vocab_size;
     std::uint64_t need = 0;
     for (const auto& n : names) {  // the constructor's rules: the expert range (or TP part), the vocabulary slice, shared tensors

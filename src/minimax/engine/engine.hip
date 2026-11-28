@@ -17,6 +17,7 @@
 #include "strix/prefill_headless.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/minimax/engine.hpp"
+#include "strix/plan/rank_split.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/head_argmax.hpp"
@@ -98,7 +99,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr unsigned kWorld = 2;
 constexpr unsigned kQLocal = kQ / kWorld, kKVLocal = kKV / kWorld, kIdxLocal = kIdxQ / kWorld;
-constexpr unsigned kDenseLocal = kDense / kWorld, kExpertLocal = kExpertI / kWorld;
+constexpr unsigned kDenseLocal = kDense / kWorld, kExpertLocal = strix::plan::uniform_rank_cut(kExpertI, kWorld);
 constexpr std::size_t kGatherRows = 256;  // G4's head gather chunk
 constexpr std::uint32_t kMaxStepRows = 8;
 constexpr std::size_t kControlBytes = std::size_t{64} << 10;

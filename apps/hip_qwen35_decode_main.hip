@@ -98,6 +98,7 @@ int main(int argc, char** argv) try {
     int tp_rank = -1;
     std::string tp_spec = "usb4auto";
     std::vector<double> tp_rates;  // --tp-rates override, GB/s per rank; default: the topology declaration (shares follow the ratio)
+    strix::plan::PairDevices tp_devices{};
     double tp_trip_us = 0.0;       // --tp-trip-us override of the measured trip latency; 0 = measured at start-up
     double tp_gap_us = -1.0;       // --tp-gap-us: measured host gap per join of the staged route (a receipt value); < 0 = unknown
     bool tp_force = false;
@@ -188,10 +189,13 @@ int main(int argc, char** argv) try {
         std::vector<double> declared;
         if (!topo_cli.path.empty() || !strix::device::read_topology_environment().path.empty()) {
             const auto topo = strix::device::start_topology(topo_cli, tp_rank);
+            tp_devices = strix::plan::rank_devices(&topo);
             if (topo.size() == 2U) for (const auto& nd : topo.nodes) declared.push_back(nd.memory_gbytes_ps);
         }
         const auto rr = strix::pair::tp::rank_rates(tp_rates, declared, 2U);
         tp_rates = rr.gbytes_ps;
+        for (std::size_t rank = 0; rank < tp_devices.size(); ++rank)
+            tp_devices[rank].memory_gbytes_ps = tp_rates[rank];
         std::printf("tp rates: %.1f, %.1f GB/s (%s)\n", tp_rates[0], tp_rates[1], rr.source.c_str());
     }
     if (model.empty() || pf.rows > HipEngine::max_rows())
@@ -298,7 +302,7 @@ int main(int argc, char** argv) try {
     std::uint32_t first_top = 0;  // the greedy token after the prompt
     double pf_ms = 0.0;
     // Layer-split prefill of the tensor-parallel pair (shared layer pipeline, strix/pair/layer_pipeline.hpp): stage 0 runs
-    // layers [0, L/2), stage 1 the rest, window by window over the pair link (a flow shop: the wall is ~(W + 1) / 2 window
+    // the leading layers, stage 1 the rest, window by window over the pair link (a flow shop: the wall is ~(W + 1) / 2 window
     // times instead of W), then every layer's state is handed to the other rank and the head stage returns the final
     // trunk rows the MTP chain reads. Each layer range runs the same launches as the whole range, so the state, the first
     // token and the drafter feed are the replicated prefill's, bit for bit. STRIX_TP_PREFILL_SPLIT=0 keeps the replicated one.
@@ -309,9 +313,8 @@ int main(int argc, char** argv) try {
     if (tp_opened && !split_prefill) make_tpg();
     if (split_prefill) {
         namespace layers = strix::pair::layers;
-        const std::uint32_t L = E->config().layers, cut = L / 2U, width = E->prefill_rows();
-        layers::Placement place{{0U, cut, L}, std::uint32_t(tp_rank)};
-        place.check();
+        const std::uint32_t L = E->config().layers, width = E->prefill_rows();
+        const auto place = layers::pair_placement(L, std::uint32_t(tp_rank), strix::plan::uniform_rank_cut(L), tp_devices);
         const auto wins = layers::windows(uprompt.size(), width);
         const std::size_t row_bytes = E->hidden_row_bytes();
         const auto stream = static_cast<hipStream_t>(E->stream_handle());

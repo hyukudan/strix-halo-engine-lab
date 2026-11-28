@@ -97,7 +97,7 @@ using PromptPlan = strix::session::prompt_windows::Plan;
 // The default cut of a two-stage layer split: the middle layer. On the pack each half holds 6 indexed + 15 sliding
 // layers and 2 Engram layers (indexed 0,1,5,..,41; Engram 1,11,21,31); the dense layer 0 sits with the embedding, the
 // head with the last stage.
-[[nodiscard]] constexpr std::uint32_t pair_cut(std::uint32_t layers) { return layers / 2U; }
+[[nodiscard]] constexpr std::uint32_t pair_cut(std::uint32_t layers) { return strix::plan::uniform_rank_cut(layers); }
 // Window width of the pair from a calibration (strix-hy4-rank --window-costs ROWS:MS,...): the shared picker.
 using PairWindowCost = strix::pair::layers::WindowCost;
 [[nodiscard]] inline std::uint32_t pair_window_rows(std::size_t prompt, std::span<const PairWindowCost> costs) {

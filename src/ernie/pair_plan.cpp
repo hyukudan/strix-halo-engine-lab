@@ -129,16 +129,32 @@ PairPlan build_pair_plan(const Inventory& inventory, const device::Topology& top
     if (!inventory.has_manifest ||
         (!local_rank && (!inventory.missing_shards.empty() || inventory.missing_known_tensors != 0)))
         throw std::invalid_argument("ERNIE pair: a complete validated checkpoint inventory is required");
-    const auto cut = pair_cut(limits);
+    if (topology.nodes.size() != 2 || topology.nodes[0].rank != 0 || topology.nodes[1].rank != 1 ||
+        !std::ranges::any_of(topology.links, [](const auto& link) { return link.a == 0 && link.b == 1; }))
+        throw std::invalid_argument("ERNIE pair: topology requires ranks 0 and 1 with a direct link");
+    const auto ranks = strix::plan::rank_devices(&topology);
+    const auto legacy_cut = pair_cut(limits);
+    auto cut = legacy_cut;
+    if (strix::plan::asymmetric_bandwidth(ranks)) {
+        // Rank-scoped copies omit peer weights. Use the shared cache geometry here;
+        // exact weight, scratch and staging admission below uses the local packed image.
+        std::array<strix::plan::LayerMemory, kLayerCount> memory{};
+        std::array<strix::plan::LayerMemory, 2> fixed{};
+        for (std::uint32_t rank = 0; rank < ranks.size(); ++rank)
+            fixed[rank].resident_bytes = checked_add(limits.scratch[rank], limits.reserve[rank]);
+        for (std::uint32_t layer = 0; layer < kLayerCount; ++layer) {
+            const auto state = describe_layer(layer, limits.context);
+            memory[layer] = {state.carry_bytes, state.kv_bytes};
+        }
+        cut = strix::plan::rank_cut(kLayerCount, legacy_cut, ranks,
+            [&](std::uint32_t at) { return strix::plan::layer_cut_fits(ranks, fixed, memory, at); });
+    }
     if (local_rank) {
         // Range admission: a rank copy may omit shards that hold only the peer's tensors.
         if (inventory.missing_known.size() != inventory.missing_known_tensors)
             throw std::invalid_argument("ERNIE pair: rank scope needs the missing tensor names");
         pair::check_rank_scope(*local_rank, inventory.missing_known, [&](std::string_view name) { return pair_owner(name, cut); });
     }
-    if (topology.nodes.size() != 2 || topology.nodes[0].rank != 0 || topology.nodes[1].rank != 1 ||
-        !std::ranges::any_of(topology.links, [](const auto& link) { return link.a == 0 && link.b == 1; }))
-        throw std::invalid_argument("ERNIE pair: topology requires ranks 0 and 1 with a direct link");
     // The bring-up plan uses the existing USB4 host transport. Device buffers,
     // TCP endpoints and disjoint directed paths can bind after qualification.
     const dist::TransportSpellings host_only{"usb4auto", {}, "usb4-auto", false, false, false, {}};

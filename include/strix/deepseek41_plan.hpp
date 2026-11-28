@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/deepseek41_model.hpp"
+#include "strix/plan/rank_split.hpp"
 
 #include <cstdint>
 #include <string>

@@ -72,17 +72,17 @@ display = "AMD Ryzen AI Max+ 395 / Radeon 8060S (128 GB)"
 vendor = "amd"
 arch = "gfx1151"
 memory_bytes = 125829120000
-memory_gbytes_ps = 256
+memory_gbytes_ps = 243
 peaks = { fp32 = 29.7, fp16 = 59.4, bf16 = 59.4, fp8 = 0, fp4 = 0, int8 = 59.4 }
 units = 40
 unit_kind = "CU"
 pcie = { gen = 0, width = 0 }
 host_link = "integrated"
 unified = true
-measured = "memory_bytes"
+measured = "memory_bytes,memory_gbytes_ps,units"
 lowbit_rows = { small_rows = 64, wide_panels = 64 }
 legacy_hip_receipt_product = "AMD Radeon 8060S Graphics"
-note = "our nodes; memory_bytes = GPU-visible memory as configured there (depends on the GTT setting); HIP reports 20 compute units (WGPs); measured stream read about 243 GB/s; WMMA FP16 = BF16 = IU8 rate"
+note = "128 GB installed; memory_bytes is observed GPU-visible capacity and depends on GTT. The runtime reports 20 WGPs (40 CUs). Measured stream read: 243 GB/s (docs/architecture/backend-amd-arch.md)."
 
 [[profiles]]
 name = "dgx-spark-gb10-128"
@@ -166,7 +166,7 @@ host_link = "integrated"
 unified = true
 measured = ""
 unmeasured = true
-note = "unmeasured; device capability or planning identity only"
+note = "unmeasured; record device-visible bytes and CU count from runtime discovery, then measure sustained device stream-read GB/s and record the power state with the result"
 
 [[profiles]]
 name = "gorgon-gfx1153"
@@ -183,7 +183,24 @@ host_link = "integrated"
 unified = true
 measured = ""
 unmeasured = true
-note = "unmeasured; device capability or planning identity only"
+note = "unmeasured; record device-visible bytes and CU count from runtime discovery, then measure sustained device stream-read GB/s and record the power state with the result"
+
+[[profiles]]
+name = "gorgon-halo-192"
+display = "AMD Gorgon Halo"
+vendor = "amd"
+arch = ""
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = "CU"
+pcie = { gen = 0, width = 0 }
+host_link = "integrated"
+unified = true
+measured = ""
+unmeasured = true
+note = "unmeasured; 192 GiB unified memory installed: declare memory_gib = 192 (and bandwidth_gbytes_ps, units once measured) in the device entry. Arch unconfirmed: same RDNA 3.5 class as strix-halo-128 (gfx1151 family); the runtime id stays empty so discovery never matches it"
 
 [[profiles]]
 name = "amd-gfx942"

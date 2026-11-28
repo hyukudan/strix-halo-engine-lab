@@ -8,6 +8,7 @@
 // prompt as [0,K) -> export_hidden -> import_hidden -> [K,L); logits bytes and ids must be equal (no second node needed).
 // Home: specific = app glue (qwen35 engine binding); placement, seam, pipeline, topology are shared.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -237,7 +238,15 @@ int main(int argc, char** argv) try {
     const auto N = topo.size();
     // Ranks, memory, rates and line links from the declaration (shared binding, pair/chain_topology.hpp).
     namespace chain = strix::pair::chain;
-    const auto ranks = chain::ranks(topo, a.prefill_rate > 0.0 ? a.prefill_rate : 1.0);
+    const double reference_rate = a.prefill_rate > 0.0 ? a.prefill_rate : 1.0;
+    auto ranks = chain::ranks(topo, reference_rate);
+    const auto rank_devices = strix::plan::rank_devices(&topo);
+    const bool asymmetric = strix::plan::asymmetric_bandwidth(rank_devices);
+    if (asymmetric) {
+        const auto scale = strix::plan::bandwidth_scale(rank_devices);
+        for (std::size_t rank = 0; rank < ranks.size(); ++rank)
+            ranks[rank].prefill_rows_per_s = reference_rate * scale[rank];
+    }
     const auto hops = chain::line_hops(topo);
     // Layer-owned decode: every stage keeps its layers' state, no rank needs the whole model. With every node's memory
     // declared, the planner admits each stage (its weights + embed/head + its KV rows at max positions + its GDN
@@ -246,6 +255,29 @@ int main(int argc, char** argv) try {
     if (!chain::memory_declared(topo)) shape.weight_bytes.clear();
     const auto devices = pp::devices(cfg, ranks);
     auto request = pp::request(prompt.size(), a.wide, N, a.maxpos, double(a.gen), a.placement);
+    if ((asymmetric || strix::plan::asymmetric_capacity(rank_devices)) && cfg.layers >= 2U &&
+        (request.split == chain::Split::auto_plan ||
+        (request.split == chain::Split::layer_cut && request.cuts == std::vector<std::uint32_t>{0U}))) {
+        const std::array<strix::plan::LayerMemory, 2> fixed{
+            strix::plan::LayerMemory{static_cast<std::uint64_t>(shape.embed_bytes), 0},
+            strix::plan::LayerMemory{static_cast<std::uint64_t>(shape.head_bytes), 0},
+        };
+        std::vector<strix::plan::LayerMemory> memory;
+        memory.reserve(cfg.layers);
+        for (std::uint32_t layer = 0; layer < cfg.layers; ++layer)
+            memory.push_back({static_cast<std::uint64_t>(table.weight_bytes[layer]),
+                static_cast<std::uint64_t>(shape.state_fixed_bytes[layer] + shape.state_bytes_per_row[layer] * a.maxpos)});
+        const auto fits = [&](std::uint32_t cut) {
+            return strix::plan::layer_cut_fits(rank_devices, fixed, memory, cut);
+        };
+        std::uint32_t cut = 0;
+        try {
+            cut = strix::plan::rank_cut(cfg.layers, strix::plan::uniform_rank_cut(cfg.layers), rank_devices, fits);
+        } catch (const std::invalid_argument&) {
+            // A single stage may still fit and be faster than any pair.
+        }
+        request.legal_cut = [cut](std::uint32_t at) { return at == cut; };
+    }
     // Decode placement from the declaration through the ONE planner: with every node's memory declared, the handoff
     // admission runs first (a decoder that holds the whole model + state receives every stage's layer state once after the
     // prefill and decodes alone: a layer split only serialises the decode). Undeclared memory, no fitting decoder, or a

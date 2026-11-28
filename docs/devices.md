@@ -113,12 +113,33 @@ no model or kernel support.
 | rtx-5090-32 | sm_120 | 31.84 | 1792 | 170 SM | 104.8 | 419.0 | 209.5 | 838.0 | 1676.0 | 838.0 | pcie5x16 | - |
 | rtx-5080-16 | sm_120 | 15.92 | 960 | 84 SM | 56.3 | 225.1 | 112.6 | 450.2 | 900.5 | 450.2 | pcie5x16 | - |
 | rtx-4090-24 | sm_89 | 23.99 | 1008 | 128 SM | 82.6 | 330.3 | 165.2 | 660.6 | 0 | 660.6 | pcie4x16 | - |
-| strix-halo-128 | gfx1151 | 117.19 | 256 | 40 CU | 29.7 | 59.4 | 59.4 | 0 | 0 | 59.4 | integrated | memory_bytes |
+| strix-halo-128 | gfx1151 | 117.19 | 243 | 40 CU | 29.7 | 59.4 | 59.4 | 0 | 0 | 59.4 | integrated | memory_bytes, memory_gbytes_ps, units |
 | dgx-spark-gb10-128 | sm_121 | 128.00 | 273 | 48 SM | 0 | 125.0 | 125.0 | 250.0 | 500.0 | 250.0 | nvlink-c2c | - |
 | rx-9070-xt-16 | gfx1201 | 16.00 | 640 | 64 CU | 48.7 | 195.0 | 195.0 | 389.0 | 0 | 389.0 | pcie5x16 | - |
 
 The RTX 5090 has the RTX PRO 6000's SM generation and memory speed with 170 of its 188 SMs: compute-bound phases run
 about 10 % slower than on the PRO at equal memory; memory-bound decode at equal residency is close.
+
+### Adding or tuning a profile; unequal pairs
+
+A profile is one `[[profiles]]` row in [data/devices/profiles.toml](../data/devices/profiles.toml) (rebuild to
+embed it). A row whose facts are not measured is `unmeasured = true` and keeps every capacity, rate and peak at 0;
+the planner never predicts from a 0. `gorgon-halo-192` (AMD Gorgon Halo, same RDNA 3.5 class as Strix Halo, 192 GiB
+unified memory installed) is such a row: its runtime id is not confirmed, so `arch` is empty and discovery never
+selects it. Its capacity enters through the device entry (`memory_gib = 192`), like its bandwidth and CU count once
+measured.
+
+No rebuild is needed to tune a rank: the device declaration (`--devices FILE` / the topology file) names the
+profile and overrides `memory_gib`, `bandwidth_gbytes_ps` and `units` per entry, through the same resolver the CLI
+and the server use; the effective-config line prints the result. Measure the stream-read bandwidth on the device and
+put it in `bandwidth_gbytes_ps` (and later in the row's `memory_gbytes_ps`).
+
+The rank split planner (`include/strix/plan/rank_split.hpp`) uses per rank: device memory (resident weights, KV
+bytes and serving slots are admitted against it) and memory bandwidth (the layer cut balances the predicted
+bandwidth bottleneck among the memory-admitted cuts). It never predicts from the CU count alone. Equal profiles keep
+today's cut exactly. A Strix Halo 128 + Gorgon Halo 192 pair with equal bandwidth keeps the layer cut and gives the
+192 GiB rank the extra KV / resident capacity; unequal bandwidth moves layers toward the faster rank. Incomplete
+bandwidth facts keep the existing cut when it fits.
 
 ## Measured plan data
 

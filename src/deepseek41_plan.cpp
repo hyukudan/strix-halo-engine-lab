@@ -124,7 +124,7 @@ Plan build_decode_plan(const TargetModel& model, std::uint32_t first, std::uint3
     plan.end_layer = end;
     plan.embed = embed;
     plan.head = head;
-    plan.expert_split = c.n_routed_experts / plan.ranks;
+    plan.expert_split = strix::plan::uniform_rank_cut(c.n_routed_experts, plan.ranks);
 
     using B = Buffer;
     const auto add = [&](Op op, std::int32_t layer, std::string site, std::vector<std::string> weights, std::vector<B> in,

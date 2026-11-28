@@ -568,9 +568,9 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }
     {
         const auto& cfg = m.model.config;
-        const std::uint32_t per_rank = cfg.n_routed_experts / options.world;
-        m.expert_first = options.rank * per_rank;
-        m.expert_end = m.expert_first + per_rank;
+        const auto resident = plan::uniform_rank_range(cfg.n_routed_experts, options.world, options.rank);
+        m.expert_first = resident.begin;
+        m.expert_end = resident.end;
         m.expert_tp = ds41::expert_tp::decode_enabled(options.world, cfg.moe_intermediate_size, options.stream_experts);  // default on since P16
         if (m.expert_tp) {
             if (!m.distributed() || options.stream_experts || cfg.moe_intermediate_size != ds41::expert_tp::inter)

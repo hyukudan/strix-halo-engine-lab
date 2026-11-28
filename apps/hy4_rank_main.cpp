@@ -16,6 +16,7 @@
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "device/hip_cost_identity.hpp"
+#include "strix/gguf_reader.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/hy4/tp_layout.hpp"
 #include "strix/hy4/placement_policy.hpp"
@@ -29,6 +30,7 @@
 #include "strix/pair/link.hpp"
 #include "strix/pair/link_flags.hpp"
 #include "strix/pair/link_mux.hpp"
+#include "strix/pair/placement_inputs.hpp"
 #include "strix/pair/stage_map.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/spec/block_parallel.hpp"
@@ -40,6 +42,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <chrono>
 #include <cstdint>
@@ -274,9 +277,30 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
     if (o.prompt_rows == 0U) throw std::invalid_argument("the pair runs the prompt in windows: --prompt-rows R");
     const auto full = strix::hy4::Config::from_gguf(o.parts.front());
     const std::uint32_t depth = o.depth != 0U ? o.depth : full.layers;
-    if (cut == 0U) cut = strix::hy4::hipbind::pair_cut(depth);
-    layers::Placement place{{0U, cut, depth}, rank};
-    place.check();
+    const auto rank_devices = strix::plan::rank_devices(strix::device::resolved_process_topology());
+    const auto legacy_cut = strix::hy4::hipbind::pair_cut(depth);
+    if (cut == 0U && (strix::plan::asymmetric_bandwidth(rank_devices) || strix::plan::asymmetric_capacity(rank_devices))) {
+        if (depth > full.layers) throw std::invalid_argument("hy4 pair: depth exceeds model layers");
+        std::array<strix::plan::LayerMemory, 2> fixed{};
+        std::vector<strix::plan::LayerMemory> memory(depth);
+        const auto rows = strix::hy4::hipbind::rows::cache_rows(o.prompt_rows, o.verify_rows);
+        for (std::uint32_t layer = 0; layer < depth; ++layer)
+            memory[layer].slot_bytes = strix::hy4::hipbind::layer_caches(full, layer, o.context, rows).bytes();
+        for (const auto& part : o.parts) {
+            const auto info = strix::gguf::read_file(part);
+            for (const auto& tensor : info.tensors) {
+                const auto layer = strix::pair::place::block_of(tensor.name);
+                if (layer >= 0 && layer < depth)
+                    memory[static_cast<std::size_t>(layer)].resident_bytes += tensor.byte_size;
+                else if (tensor.name == "token_embd.weight") fixed[0].resident_bytes += tensor.byte_size;
+                else if (depth == full.layers && tensor.name.starts_with("output")) fixed[1].resident_bytes += tensor.byte_size;
+            }
+        }
+        cut = strix::plan::rank_cut(depth, legacy_cut, rank_devices,
+            [&](std::uint32_t at) { return strix::plan::layer_cut_fits(rank_devices, fixed, memory, at); });
+    }
+    const auto place = layers::pair_placement(depth, rank, legacy_cut, rank_devices, cut);
+    cut = place.cuts[1];
     o.first = place.first();
     o.last = place.last();
     const auto t_load = clock::now();
@@ -886,8 +910,10 @@ int run(int argc, char** argv) {
               << (rows_prompt ? "; prompt as verify rows of " + std::to_string(prompt_vrows) : std::string()) << "\n" << std::flush;
     // Pair default: the shared interleaved stage map with v from the shared planner at this width (strix/pair/stage_map.hpp
     // plan_stages over the measured pair cost; bitwise equal to the two-stage cut, measured faster); --stage-map off, --cut,
-    // --pipe-guess or --window-costs keep the two-stage route.
-    if (layer_pair && stage_route && o.prompt_rows != 0U) {
+    // --pipe-guess or --window-costs keep the two-stage route. The measured interleaving assumes symmetric ranks.
+    const auto rank_devices = strix::plan::rank_devices(strix::device::resolved_process_topology());
+    if (layer_pair && stage_route && o.prompt_rows != 0U &&
+        !strix::plan::asymmetric_bandwidth(rank_devices) && !strix::plan::asymmetric_capacity(rank_devices)) {
         const std::uint32_t depth = o.depth != 0U ? o.depth : strix::hy4::Config::from_gguf(o.parts.front()).layers;
         const auto plan = strix::hy4::hipbind::pair_stage_plan(prompt.size(), depth, o.prompt_rows);
         std::cout << "pair plan rows " << o.prompt_rows << " map " << plan.map.text() << " (" << plan.choice.reason << ")\n";

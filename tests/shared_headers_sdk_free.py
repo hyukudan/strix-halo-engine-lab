@@ -7,7 +7,7 @@ from pathlib import Path
 
 SHARED_ROOTS = ("include/strix", "src/core", "src/moe_core", "src/attn_core", "src/xport")
 HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
-NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_")
+NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
     "include/strix/cuda_core/attention.hpp",
@@ -62,6 +62,7 @@ NATIVE_HEADERS = {
     "src/attn_core/index_score_band.hpp",
     "src/attn_core/index_score_wmma.hpp",
     "src/attn_core/kv_publication_device.hpp",  # HIP / CUDA staged FP32 KV publication kernels.
+    "src/attn_core/kv_q_read.hpp",  # HIP body of the quantised KV read.
     "src/attn_core/masks.hpp",
     "src/attn_core/prepared_bf16_attention.hpp",
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.

@@ -19,6 +19,7 @@
 // Weights: O_DIRECT reads through one pinned staging buffer (MiniMax DirectLoader pattern), rank slices per
 // tools/glm/split_plan.py (H128-aligned EXL3 slices, plain tensors by rows).
 #include "strix/glm/engine.hpp"
+#include "strix/plan/rank_split.hpp"
 #include "strix/hip_stream_readback.hpp"
 #include <iostream>
 #include "strix/session/prefill_session.hpp"
@@ -850,7 +851,7 @@ struct Engine::Impl {
         strix::glm::r1b::set_active(r1b);  // KDA seams follow generated forwards; prefill scopes R1.
         kda_heads = kKdaHeads / opt.world;
         mla_heads = kMlaHeads / opt.world;
-        expert_i = kExpertI / opt.world;
+        expert_i = strix::plan::uniform_rank_cut(kExpertI, opt.world);
         dense_i = kDenseI / opt.world;
         vocab_n = kVocab / opt.world;
         vocab0 = opt.rank * vocab_n;

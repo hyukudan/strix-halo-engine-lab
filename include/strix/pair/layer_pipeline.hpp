@@ -26,6 +26,7 @@
 
 #include "strix/pair/pipe.hpp"
 #include "strix/pair/stage_map.hpp"
+#include "strix/plan/rank_split.hpp"
 
 namespace strix::pair::layers {
 inline constexpr std::uint64_t seam_magic = 0x31454e4950594c53ULL;   // "SLYPINE1"
@@ -61,6 +62,14 @@ struct Placement {
             if (cuts[i] <= cuts[i - 1U]) throw std::invalid_argument("layer pipeline: cuts must increase");
     }
 };
+
+[[nodiscard]] inline Placement pair_placement(std::uint32_t layers, std::uint32_t rank, std::uint32_t legacy_cut,
+                                               const plan::PairDevices& devices, std::uint32_t explicit_cut = 0) {
+    const auto cut = explicit_cut == 0U ? plan::rank_cut(layers, legacy_cut, devices) : explicit_cut;
+    Placement placement{{0U, cut, layers}, rank};
+    placement.check();
+    return placement;
+}
 
 // Prompt windows (same windows on every stage and on the single-rank path: the bits depend on them).
 struct Window { std::uint32_t start = 0, rows = 0; };

@@ -69,7 +69,7 @@ void two_equal() {
     require(t.size() == 2 && t.uniform(), "two equal nodes are uniform");
     require(t.nodes[0].id == "a" && t.nodes[1].id == "b", "index == rank");
     require(t.nodes[1].memory_bytes == 124ULL * 1073741824ULL && t.nodes[1].memory_source == FactSource::declared, "declared memory");
-    require(t.nodes[0].memory_gbytes_ps == 256 && t.nodes[0].rate_source == FactSource::profile, "profile memory rate");
+    require(t.nodes[0].memory_gbytes_ps == 243 && t.nodes[0].rate_source == FactSource::profile, "profile memory rate");
     require(t.links.size() == 1 && t.links[0].a == 0 && t.links[0].b == 1, "one link");
     require(t.direct_gbytes_ps(1, 0) == 4.58 && !t.links[0].measured, "usb4 nominal class rate, either direction");
     // The same file on both nodes: same id, different local rank.
