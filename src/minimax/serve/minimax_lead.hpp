@@ -8,7 +8,9 @@
 #include "minimax_session.hpp"
 #include "session_engine.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/resident_plan.hpp"
 #include "strix/serve/session_runtime.hpp"
+#include "strix/session/state_image.hpp"
 #include "minimax/dspark/minimax_dspark.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
 #include "strix/lookup/index.hpp"
@@ -50,16 +52,6 @@ using ms::exchange;
 constexpr std::uint32_t kStepRows = 8;
 inline double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b-a).count(); }
 using Drafts = ms::SessionDraft;
-inline std::uint64_t fnv(const void* p, std::size_t bytes, std::uint64_t h = 14695981039346656037ULL) {
-    const auto* b = static_cast<const std::uint8_t*>(p);
-    for (std::size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ULL;
-    return h;
-}
-inline std::string hex(std::uint64_t v) {
-    char b[24];
-    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
-    return b;
-}
 // ---- rank 0: scheduler policy (runtime switchable) and counters ----
 using Sched = ms::Sched;
 struct Policy : ms::RequestPolicy {
@@ -182,8 +174,8 @@ inline void log_request(const Running& r, const char* finish) {
                  "{\"event\":\"mmserve-req\",\"slot\":%u,\"prompt_tokens\":%llu,\"prompt_fnv\":\"%s\",\"tokens\":%llu,\"ids_fnv\":\"%s\","
                  "\"finish\":\"%s\",\"queue_ms\":%.1f,\"ttft_ms\":%.1f,\"prefill_ms\":%.1f,\"prefill_units\":%llu,\"decode_ms\":%.1f,"
                  "\"task_id\":%llu,\"parent_task_id\":%llu,\"nest_count\":%llu,\"park_wall_ms\":%.1f,\"nest_service_ms\":%.1f,\"nest_switch_ms\":%.1f,\"max_gap_ms\":%.1f,\"stall_ms\":%.1f,\"cycles\":%llu,\"drafted\":%llu,\"accepted\":%llu,\"context\":%s}\n",
-                 r.slot, static_cast<unsigned long long>(r.stats.prompt_tokens), hex(r.x.prompt_fnv).c_str(),
-                 static_cast<unsigned long long>(r.stats.generated_tokens), hex(r.x.ids_fnv).c_str(), finish,
+                 r.slot, static_cast<unsigned long long>(r.stats.prompt_tokens), sv::resident::hex64(r.x.prompt_fnv).c_str(),
+                 static_cast<unsigned long long>(r.stats.generated_tokens), sv::resident::hex64(r.x.ids_fnv).c_str(), finish,
                  std::chrono::duration<double, std::milli>(r.job.started - r.job.submitted).count(), r.x.ttft_ms, r.x.prefill_wall_ms,
                  static_cast<unsigned long long>(r.x.units), r.stats.decode_ms,
                  static_cast<unsigned long long>(r.request_id), static_cast<unsigned long long>(r.x.parent_request),
@@ -484,7 +476,7 @@ private:
                 r->x.ttft_ms = std::chrono::duration<double, std::milli>(now - r->job.submitted).count();
             } else r->x.max_gap_ms = std::max(r->x.max_gap_ms, std::chrono::duration<double, std::milli>(now - r->last_emit).count());
             r->last_emit = now;
-            r->x.ids_fnv = fnv(&id, 4, r->x.ids_fnv);
+            r->x.ids_fnv = strix::session::state_image::fnv64(std::as_bytes(std::span(&id, 1)), r->x.ids_fnv);
             adapter_.commit(r->state, id);
             const bool more = runtime_.publish(r->state, std::span(&id, 1));
             if (is_stop(*r, id)) {
@@ -709,7 +701,7 @@ private:
         r.slot = free_slot;
         r.prefilling = true;
         r.stats.prompt_tokens = prompt.size();
-        r.x.prompt_fnv = fnv(prompt.data(), prompt.size() * 4);
+        r.x.prompt_fnv = strix::session::state_image::fnv64(std::as_bytes(std::span(prompt)));
         r.x.ids_fnv = 14695981039346656037ULL;
         // DSpark context: a drafter, DSpark on, few enough requests in flight, a one-chunk prompt (longer ones keep the
         // grouped prefill), room for the 7-row block

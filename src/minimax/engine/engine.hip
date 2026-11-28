@@ -15,6 +15,7 @@
 // expert id per token, batch invariant) -> exchange X2 + fused post-exchange (next input norm / final norm).
 // Linears: strix_gemm for prefill / gate calls, strix_gemv for decode steps (<= 8 rows).
 #include "strix/prefill_headless.hpp"
+#include "strix/session/state_image.hpp"
 #include "strix/minimax/engine.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -3385,10 +3386,7 @@ struct Engine::Impl {
         hip_ok(hipDeviceSynchronize(), "out fnv");
         std::vector<float> rows(last_out.second * kHidden);
         hip_ok(hipMemcpy(rows.data(), last_out.first, rows.size() * 4, hipMemcpyDeviceToHost), "out fnv copy");
-        std::uint64_t f = 14695981039346656037ULL;
-        const auto* b = reinterpret_cast<const std::uint8_t*>(rows.data());
-        for (std::size_t i = 0; i < rows.size() * 4; ++i) f = (f ^ b[i]) * 1099511628211ULL;
-        return f;
+        return strix::session::state_image::fnv64(std::as_bytes(std::span(rows)));
     }
 
     void check_output(const float* src, std::size_t rows) {
@@ -3396,9 +3394,7 @@ struct Engine::Impl {
         hip_ok(hipDeviceSynchronize(), "check prompt output");
         std::vector<float> host(rows * kHidden);
         hip_ok(hipMemcpy(host.data(), src, host.size() * sizeof(float), hipMemcpyDeviceToHost), "check prompt output copy");
-        const auto* b = reinterpret_cast<const unsigned char*>(host.data());
-        for (std::size_t i = 0; i < host.size() * sizeof(float); ++i)
-            task.output_fnv = (task.output_fnv ^ b[i]) * 1099511628211ULL;
+        task.output_fnv = strix::session::state_image::fnv64(std::as_bytes(std::span(host)), task.output_fnv);
     }
 
     std::uint64_t activation_fnv(Engine::PfTaskId id) {
@@ -3416,8 +3412,7 @@ struct Engine::Impl {
         const auto mix = [&](const float* src, std::size_t count) {
             std::vector<float> host_values(count);
             hip_ok(hipMemcpy(host_values.data(), src, count * sizeof(float), hipMemcpyDeviceToHost), "activation fnv copy");
-            const auto* b = reinterpret_cast<const unsigned char*>(host_values.data());
-            for (std::size_t i = 0; i < count * sizeof(float); ++i) f = (f ^ b[i]) * 1099511628211ULL;
+            f = strix::session::state_image::fnv64(std::as_bytes(std::span(host_values)), f);
         };
         if (t.layer > 0) {
             for (std::size_t member = 0; member < t.m; ++member) {
@@ -3443,8 +3438,7 @@ struct Engine::Impl {
         std::vector<std::uint16_t> buf(positions * kKVLocal);
         const auto mix = [&](const std::uint16_t* src, std::size_t width) {
             hip_ok(hipMemcpy(buf.data(), src, positions * width * 2, hipMemcpyDeviceToHost), "state fnv copy");
-            const auto* b = reinterpret_cast<const std::uint8_t*>(buf.data());
-            for (std::size_t i = 0; i < positions * width * 2; ++i) f = (f ^ b[i]) * 1099511628211ULL;
+            f = strix::session::state_image::fnv64(std::as_bytes(std::span(buf.data(), positions * width)), f);
         };
         for (unsigned L = 0; L < kLayers; ++L) {
             mix(kc + cache_off(slot, L, kKVLocal), kKVLocal);
