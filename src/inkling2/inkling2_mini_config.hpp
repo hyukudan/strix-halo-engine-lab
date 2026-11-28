@@ -5,29 +5,33 @@
 
 namespace strix::inkling2 {
 
-inline constexpr unsigned kMaxContext = 1U << 20U;
-inline constexpr unsigned kSlidingWindow = 1024;
-inline constexpr unsigned kHiddenWidth = 2304;
-inline constexpr unsigned kVocabulary = 201024;
-inline constexpr auto kOutputVocabulary = model::narrow<unsigned>(model_data::inkling2_mini::dims::vocab_out);
-inline constexpr auto kMiniEosToken = model::narrow<unsigned>(model_data::inkling2_mini::dims::eos_token);
-inline constexpr float kLogitSoftcap = 30.0F;
-inline constexpr unsigned kHeadWidth = 128;
-inline constexpr unsigned kQueryHeads = 24;
-inline constexpr unsigned kKvHeads = 8;
-inline constexpr unsigned kQueryWidth = kQueryHeads * kHeadWidth;
-inline constexpr unsigned kKvWidth = kKvHeads * kHeadWidth;
-inline constexpr unsigned kRelativeWidth = 16;
-inline constexpr unsigned kRelativeExtent = 1024;
-inline constexpr unsigned kConvTaps = 4;
-inline constexpr unsigned kExperts = 128;
-inline constexpr unsigned kExpertsPerToken = 8;
-inline constexpr unsigned kExpertWidth = 1152;
-inline constexpr unsigned kMxFp8First = 20;
-inline constexpr unsigned kControllerRank = 64;
-inline constexpr float kRouteScale = 8.0F;
-inline constexpr float kMlpGateSoftcap = 4.0F;
-inline constexpr float kMlpUpSoftcap = 25.0F;
+namespace mini_dims = model_data::inkling2_mini::dims;
+
+inline constexpr auto kMaxContext = model::narrow<unsigned>(mini_dims::context);
+inline constexpr auto kSlidingWindow = model::narrow<unsigned>(mini_dims::window);
+inline constexpr auto kHiddenWidth = model::narrow<unsigned>(mini_dims::hidden);
+inline constexpr auto kVocabulary = model::narrow<unsigned>(mini_dims::vocab);
+inline constexpr auto kOutputVocabulary = model::narrow<unsigned>(mini_dims::vocab_out);
+inline constexpr auto kMiniEosToken = model::narrow<unsigned>(mini_dims::eos_token);
+inline constexpr float kLogitSoftcap = model::exact_float(model_data::inkling2_mini::head::softcap);
+inline constexpr auto kHeadWidth = model::narrow<unsigned>(mini_dims::head_dim);
+inline constexpr auto kQueryHeads = model::narrow<unsigned>(mini_dims::heads);
+inline constexpr auto kKvHeads = model::narrow<unsigned>(mini_dims::kv_heads);
+inline constexpr auto kQueryWidth = model::narrow<unsigned>(mini_dims::query_width);
+inline constexpr auto kKvWidth = model::narrow<unsigned>(mini_dims::kv_width);
+inline constexpr auto kRelativeWidth = model::narrow<unsigned>(mini_dims::relative_width);
+inline constexpr auto kRelativeExtent = model::narrow<unsigned>(mini_dims::relative_extent);
+inline constexpr auto kConvTaps = model::narrow<unsigned>(mini_dims::conv_taps);
+inline constexpr auto kExperts = model::narrow<unsigned>(mini_dims::experts);
+inline constexpr auto kExpertsPerToken = model::narrow<unsigned>(mini_dims::top_k);
+inline constexpr auto kExpertWidth = model::narrow<unsigned>(mini_dims::ffn);
+inline constexpr auto kMxFp8First = model::narrow<unsigned>(model_data::inkling2_mini::moe::mxfp8_first);
+inline constexpr auto kControllerRank = model::narrow<unsigned>(mini_dims::rank);
+inline constexpr float kRouteScale = model::exact_float(model_data::inkling2_mini::moe::route_scale);
+inline constexpr float kMlpGateSoftcap = model::exact_float(model_data::inkling2_mini::moe::gate_softcap);
+inline constexpr float kMlpUpSoftcap = model::exact_float(model_data::inkling2_mini::moe::up_softcap);
+
+static_assert(kQueryWidth == kQueryHeads * kHeadWidth && kKvWidth == kKvHeads * kHeadWidth);
 
 enum class MiniExpertProjection { gate_up, down };
 
