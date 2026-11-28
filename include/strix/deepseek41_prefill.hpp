@@ -6,6 +6,7 @@
 #include "strix/prefill_dense_plan.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/lever_cache.hpp"
+#include "strix/profile/promotion_scope.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -82,6 +83,9 @@ struct PrefillOptions {
     // buffers hold max_rows rows, the attention caches max_positions positions.
     std::uint32_t max_rows = 0;
     std::uint32_t rank = 0, world = 1;
+    // The promotion scope of the run (device pack content identity, route "cli" / "serve", rank count), read once per
+    // process by the binary only when pair_defaults::promotion_key_wanted(); unknown: no promotion key is spelled.
+    strix::profile::PromotionScope promotion{};
     dist::Communicator* communicator = nullptr;  // world 2 (not owned)
     std::uint32_t chunk_rows = 1024;     // rows per MoE / attention-projection / Engram chunk (half sums of a chunk <= 21 MB)
     std::uint32_t window_rows = 8;       // rows per attention window (1..attn::kMaxCallRows; also the unit of the row split)

@@ -1,3 +1,5 @@
+#include "device/hip_cost_identity.hpp"
+#include "strix/profile/promotion_scope.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/device/hip_gate.hpp"
@@ -637,7 +639,14 @@ constexpr std::uint32_t kMinRows = 9U;
 
 // The serve's device prefill options (both ranks; the weights read in place from the batch forward).
 strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForward& fwd, strix::dist::Communicator& comm, std::uint32_t rank) {
+    // The promotion scope of this server (route "serve", two ranks): read once per process, only when the run spells the
+    // promotion key (a sealed promotion row or STRIX_PROMOTION_KEY=1).
+    static const auto promotion = [&] {
+        const bool wanted = strix::deepseek41::pair_defaults::promotion_key_wanted(std::getenv(std::string(strix::profile::kPromotionKeySwitch).c_str()));
+        return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{}, a.model, "serve", 2U);
+    }();
     strix::deepseek41::PrefillOptions o;
+    o.promotion = promotion;
     o.layers = a.layers;
     o.max_positions = a.context;
     o.max_rows = std::min(a.prefill_rows, a.context);

@@ -447,6 +447,22 @@ void test_d1_request_profile() {
           composition.fast_moe && composition.fast_moe_f16 && composition.fast_engram && composition.fast_shared &&
           composition.fast_i4 == 0 && composition.decoder_replay_rows == 0U && composition.decoder_replay_override,
           "D1 applies the complete gate arm atomically");
+    {
+        // The promotion key (CI-04): a known scope spells pack / route / ranks in the promotion execution only; the
+        // ordinary execution does not change; an unknown scope spells no promotion key.
+        constexpr std::string_view product = "gfx1151|AMD Radeon Graphics|cu40|mem137438953472|clk2900000|hip70253211|drv70253211";
+        const auto plain = pd::prefill_executions(measured, 8128, 1U, product);
+        auto scoped = measured;
+        scoped.promotion = pr::PromotionScope{std::string(product), std::string(64, 'b'), "serve", 2U};
+        const auto keyed = pd::prefill_executions(scoped, 8128, 1U, product);
+        check(!plain.execution.empty() && plain.promotion.empty(), "no scope: no promotion execution");
+        check(keyed.execution == plain.execution, "the scope does not change the ordinary execution");
+        check(keyed.promotion.find("pack=" + std::string(64, 'b') + "|route=serve|ranks=2|ds41-1017-q2,") != std::string::npos,
+              "known scope: the promotion execution spells pack, route and ranks before the settings");
+        check(plain.execution.find("pack=") == std::string::npos && plain.execution.find("route=") == std::string::npos,
+              "the ordinary execution carries no scope field");
+        check(!pd::promotion_key_wanted(nullptr) && pd::promotion_key_wanted("1"), "STRIX_PROMOTION_KEY=1 asks for the key");
+    }
     for (const auto app : {pd::App::prefill, pd::App::serve}) {
         for (const char* tier : {"exact", "fast", "turbo"}) {
             const std::vector<std::string> args{MODEL, "--rank", "0", "--transport",

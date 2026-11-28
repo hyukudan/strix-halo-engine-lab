@@ -1,3 +1,5 @@
+#include "device/hip_cost_identity.hpp"
+#include "strix/profile/promotion_scope.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/deepseek41_batch_forward.hpp"
@@ -15,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -257,8 +260,19 @@ void write_receipts(const Args& a, const strix::deepseek41::DevicePrefill& pre,
     }
 }
 
+// The promotion scope of this process's run (route "cli"): read once, only when the run spells the promotion key.
+const strix::profile::PromotionScope& cli_promotion_scope(const Args& a) {
+    static const auto scope = [&] {
+        const bool wanted = strix::deepseek41::pair_defaults::promotion_key_wanted(std::getenv(std::string(strix::profile::kPromotionKeySwitch).c_str()));
+        return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{}, a.model, "cli",
+                                               a.world);
+    }();
+    return scope;
+}
+
 strix::deepseek41::PrefillOptions options(const Args& a, std::size_t rows) {
     strix::deepseek41::PrefillOptions o;
+    o.promotion = cli_promotion_scope(a);
     o.layers = a.layers;
     o.draft_rows = a.draft_rows;
     o.max_positions = static_cast<std::uint32_t>(rows);
