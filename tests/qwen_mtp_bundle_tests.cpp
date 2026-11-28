@@ -189,6 +189,13 @@ int main(int argc,char** argv) try {
         require(nd_selected.mtp.enabled && nd_selected.mtp_native_bundle && nd_selected.mtp.calibration_rows==16U &&
             !nd_selected.route_owned_beyond_mtp,"plain command selects the adjacent bundle");
         require(nd_selected.mtp.runtime_automatic,"native default bundle also sizes runtime by context");
+        for (const auto storage : {"on", "off"}) {
+            auto comparison = nd_plain;
+            comparison.insert(comparison.end(), {"--prefill-moe-route-bf16", storage});
+            const auto with_storage = parse(comparison);
+            require(with_storage.mtp.enabled && with_storage.mtp_native_bundle && !with_storage.route_owned_beyond_mtp,
+                "BF16 prefill storage comparison keeps the default drafter");
+        }
         auto nd_opted_out=nd_plain;nd_opted_out.push_back("--no-mtp");
         require(!parse(nd_opted_out).mtp.enabled,"--no-mtp keeps plain decode");
         env("STRIX_MTP","0");require(!parse(nd_plain).mtp.enabled,"STRIX_MTP=0 keeps plain decode");env("STRIX_MTP","");

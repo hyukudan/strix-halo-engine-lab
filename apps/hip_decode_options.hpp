@@ -1951,7 +1951,7 @@ inline void validate_resolved_mtp_cli(const Options& o) {
 // numerical contract), so a YaRN entry never meets a native one. Admitted: the single greedy HTTP MTP route and an
 // explicit prefix state cache budget (the automatic budget declines "rotary-cache-unqualified" until a receipt row
 // exists). Batch/cohort serving, sampling and session save/restore keep their named refusals.
-inline bool yarn_http_single_route(const Options& o) noexcept {
+inline bool pinned_http_single_route(const Options& o) noexcept {
     return o.http_serve && o.http_batch_explicit && !o.http_batch_cap && !o.http_batch && !o.session_live_control;
 }
 inline bool yarn_admitted_serving_flag(std::string_view flag) noexcept {
@@ -1972,7 +1972,7 @@ inline std::string yarn_route_refusal(const Options& o) {
         return "YaRN prefix state cache requires an explicit --prefix-cache-host-bytes";
     if (!o.prefix_cache_then_prompts.empty()) return "YaRN prefix state cache follow-up prompts not yet qualified";
     if (o.http_serve && !o.mtp.enabled) return "YaRN HTTP serving requires the MTP route";
-    if (o.http_batch || (o.http_serve && !yarn_http_single_route(o)))
+    if (o.http_batch || (o.http_serve && !pinned_http_single_route(o)))
         return "YaRN HTTP serving requires the single route --http-batch 0 (batch/cohort rotary sites not audited)";
     if (o.http_serve && o.http_sampling == "sample") return "YaRN HTTP sampling not supported (greedy only)";
     if (o.mtp.enabled) {
@@ -1985,7 +1985,7 @@ inline std::string yarn_route_refusal(const Options& o) {
         for(const auto& flag:o.supplied_options) {
             if(flag.starts_with("--mtp") || flag=="--prefix-batch-cert" || flag=="--rope-yarn" || flag=="--context" || flag=="--generate" ||
                flag=="--rtx-state-import-file" || flag=="--unqualified-context" || flag=="--print-effective-config" || flag=="--prompt-ids" ||
-               flag=="--profile" || flag=="--allow-pending" ||
+               flag=="--profile" || flag=="--allow-pending" || flag=="--prefill-moe-route-bf16" ||
                flag=="--optimization-profile" || flag=="--known-prefix-window" || flag=="--known-prefix-full-rows" ||
                flag=="--known-prefix-expert-union" || flag=="--known-window-router-rows" ||
                flag=="--known-prefix-prefill-rows" || flag=="--known-prefix-tail-rows" ||
@@ -2262,7 +2262,8 @@ inline Options parse_options(
                     value_next=false;
                     if (argv[i-1]==std::string_view("--generate")) generate=std::strtoull(arg.c_str(),nullptr,10);
                     else if (argv[i-1]==std::string_view("--prompt-ids")) prompt_ids_path=arg;
-                } else if (arg=="--generate" || arg=="--context" || strix::session::speculation_neutral_value_option(arg) ||
+                } else if (arg=="--generate" || arg=="--context" || arg=="--prefill-moe-route-bf16" ||
+                           strix::session::speculation_neutral_value_option(arg) ||
                            strix::onfly_i4::weight_format_value_option(arg)) {
                     value_next=true;
                     if (arg!="--generate" && arg!="--context") leading=false;

@@ -2689,12 +2689,12 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             numerical_profile_pair(got.options) == numerical_profile_pair(ym.options),
             "fast YaRN MTP decline preserves FP32 storage admission and identity");
         fast.options.prefill_moe_route_bf16_requested = true;
-        const auto explicit_on = resolve(fast,memory);
-        expect(!explicit_on.admitted && !explicit_on.options.prefill_moe_route_bf16 &&
-            explicit_on.error == "MoE route BF16 candidate declined: MTP, nested, serving, cache and session routes are unsupported",
-            "explicit YaRN MTP BF16 request keeps hard refusal under fast profile");
         fast.options.supplied_options.insert("--prefill-moe-route-bf16");
-        expect(!resolve(fast,memory).error.empty(), "explicit YaRN MTP BF16 CLI keeps route refusal under fast profile");
+        const auto explicit_on = resolve(fast,memory);
+        expect(explicit_on.admitted && explicit_on.error.empty() && explicit_on.options.prefill_moe_route_bf16 &&
+            (numerical_profile_pair(explicit_on.options).fast_components & kFastPrefillMoeRouteBF16) != 0U &&
+            numerical_profile_pair(explicit_on.options).decode == numerical_profile_pair(ym.options).decode,
+            "explicit YaRN MTP route BF16 selects only the prefill storage");
         fast.options.supplied_options.erase("--prefill-moe-route-bf16");
         fast.options.prefill_moe_route_bf16_requested = false;
         fast.options.product_profile = parse({"decoder","MODEL","1","--profile","fast",
@@ -2718,8 +2718,8 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         for (const bool on : {false,true}) {
             candidate.options.prefill_moe_route_bf16_requested=on;
             candidate.options.supplied_options.insert("--prefill-moe-route-bf16");
-            expect(yarn_route_refusal(candidate.options)=="YaRN MTP explicit target override not supported: --prefill-moe-route-bf16",
-                "YaRN MTP closed explicit organization unchanged for candidate flag");
+            expect(yarn_route_refusal(candidate.options).empty(),
+                "YaRN MTP accepts the BF16 storage switch before storage-specific admission");
         }
     }
     for(const auto c:{32768U,131072U,262144U,393216U,524288U}) {
@@ -4102,8 +4102,25 @@ int main(int argc, char** arguments) {
             resolve_moe_route_bf16(o,env,route==6U,route!=7U,error);
             expect(!o.prefill_moe_route_bf16 && !error.empty(),"excluded controller/writer/backend declines");
         }
-        auto caps=serve::Json::object();moe_route_bf16_capabilities(caps);
-        expect(!caps.find("prefill_moe_route_bf16")->find("supported")->as_bool(),"HTTP capability refuses candidate");
+        {
+            auto o = base.options;
+            o.mtp.enabled = o.http_serve = o.http_batch_explicit = true;
+            o.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
+            o.prefix_cache = false;
+            o.prefill_moe_route_bf16_requested = true;
+            std::string error;
+            resolve_moe_route_bf16(o, base.environment, false, true, error);
+            auto caps = serve::Json::object();
+            moe_route_bf16_capabilities(caps, o);
+            expect(error.empty() && o.prefill_moe_route_bf16 &&
+                caps.find("prefill_moe_route_bf16")->find("effective")->as_bool(),
+                "standalone served MTP can select the candidate prefill storage");
+            expect(!moe_da16_route_refusal(o, base.environment, false, true).empty(),
+                "route pruning retains its original MTP admission");
+            o.prefix_cache = true;
+            resolve_moe_route_bf16(o, base.environment, false, true, error);
+            expect(!o.prefill_moe_route_bf16 && !error.empty(), "served prefix reuse declines the candidate");
+        }
         {
             const char* key = "STRIX_QPF2K_MOE_ROUTE_BF16";
             const char* old = std::getenv(key);

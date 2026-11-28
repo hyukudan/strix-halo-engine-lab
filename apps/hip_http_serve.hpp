@@ -326,7 +326,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
             qwen_rotary_capabilities(out);
             out.set("cache_policy",policy);
             prefix_cache_capabilities(out,options);
-            moe_route_bf16_capabilities(out);
+            moe_route_bf16_capabilities(out, options);
             add_prefill_capabilities(out);
             out.set("session_numerical_modes",modes);
         };
@@ -433,13 +433,13 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         config.responses = options.http_responses;
         config.capabilities = options.http_capabilities;
         auto cert=serve::Json::object();
+        moe_route_bf16_capabilities(cert, options);
         prefix_batch_cert_capabilities(cert,options);
         cert.set("cache_policy",cache_activation_json(options));
         prefix_cache_capabilities(cert,options);
         config.capabilities_extra = [modes=session_modes_json(options), cert=std::move(cert), profile=options.product_profile](serve::Json& out) {
             out.set("profile", serve::parse_json(profile.json()));
             qwen_rotary_capabilities(out);
-            moe_route_bf16_capabilities(out);
             add_prefill_capabilities(out);
             out.set("session_numerical_modes",modes);
             for(const auto& [key,value]:cert.as_object()) out.set(key,value);
