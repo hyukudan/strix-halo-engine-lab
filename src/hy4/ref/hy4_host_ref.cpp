@@ -10,6 +10,7 @@
 #include "strix/moe/route_policy.hpp"
 #include "strix/weight_archive.hpp"
 #include "ops/glu/glu.hpp"
+#include "ops/norm/norm.hpp"
 #include "ops/rope/rope.hpp"
 
 #include <algorithm>
@@ -85,7 +86,8 @@ Vec linear_rows_ref(Weights& w, const std::string& name, std::size_t first_row, 
 Vec rms_norm(const float* x, std::size_t n, const float* w, float eps) {
     const float r = 1.0F / ds41::declared_sqrt(dot(x, x, n) / static_cast<float>(n) + eps);
     Vec y(n);
-    for (std::size_t i = 0; i < n; ++i) y[i] = w ? bf(w[i] * bf(x[i] * r)) : bf(x[i] * r);
+    for (std::size_t i = 0; i < n; ++i)
+        y[i] = ops::norm::finish<ops::norm::OutputForm::bf16_double>(x[i] * r, w ? w[i] : 0.0F, w != nullptr);
     return y;
 }
 Vec rms_norm(const Vec& x, const Vec* w, float eps) { return rms_norm(x.data(), x.size(), w ? w->data() : nullptr, eps); }
@@ -640,7 +642,7 @@ struct HostRef::State {
             for (std::uint32_t e = 0; e < vd; ++e) {
                 float acc = 0.0F;
                 for (std::size_t a = 0; a < visible.size(); ++a) acc = acc + bf(s[a] / z) * values[l][visible[a]][head * vd + e];
-                o[head * vd + e] = bf(bf(acc) * bf(sigmoid(gate[head * vd + e])));
+                o[head * vd + e] = ops::glu::sigmoid_gate<ops::glu::DeclaredExp, ops::glu::Round::bf16>(acc, gate[head * vd + e]);
             }
         }
         return rms_norm(linear(t(blk(l, "attn_output.weight")), o, c.hidden), &t(blk(l, "post_attention_norm.weight")), c.rms_eps);
