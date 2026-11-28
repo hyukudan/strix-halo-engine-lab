@@ -453,9 +453,11 @@ private:
         return elements(std::size_t{rows} * vectors * width,
                         core::row_transforms::StridedCopyStore<Round>{in, out, width, vectors, in_row, in_vector, out_row, out_vector}, stream);
     }
-    hipError_t head_mix(const float* in, float* out, unsigned rows, unsigned width, hipStream_t stream) {
-        // tile form of the shared folded mix (same chains, same bits as the per-element FoldedHeadMix; heads_ == 64)
-        return attn_core::value_head_mix::folded<kHeadsMla>(in, folded_, out, rows, width, stream);
+    hipError_t head_mix(const float* in, float* out, unsigned rows, unsigned width, attn_core::value_head_mix::Rounding rounding,
+                        hipStream_t stream) {
+        // tile form of the shared folded mix (same chains, same bits as the per-element FoldedHeadMix; heads_ == 64);
+        // rounding: the checkpoint stores' BF16 rounds of its input / output columns, folded into its load / store
+        return attn_core::value_head_mix::folded<kHeadsMla>(in, folded_, out, rows, width, stream, rounding);
     }
     struct Projection {
         const Matrix* weights;
@@ -554,10 +556,11 @@ private:
         STRIX_ERNIE_ATT(hipGetLastError());
         STRIX_ERNIE_ATT(snap("ctx", ctx_, std::size_t{n} * kQ, stream));
         if (!block) step_next(clock_, Step::hca_out, stream);
-        STRIX_ERNIE_ATT(elements(std::size_t{n} * kQ, core::row_transforms::Bf16Round{ctx_}, stream));
-        STRIX_ERNIE_ATT(head_mix(ctx_, mix_, n, kWidth, stream));
+        // checkpoint stores: BF16(ctx) -> mix -> inverse rope -> BF16(mix). The mix reads BF16(ctx) and stores BF16 for the
+        // columns the rope leaves alone ([0, 448) of each head); the rope rounds the 64 it rotates: the same bits, two
+        // elementwise passes over [rows][32768] fewer.
+        STRIX_ERNIE_ATT(head_mix(ctx_, mix_, n, kWidth, {true, 448U}, stream));
         STRIX_ERNIE_ATT(rope(mix_, n, pos, 64U, kQ, kWidth, 448U, true, stream));
-        STRIX_ERNIE_ATT(elements(std::size_t{n} * kQ, core::row_transforms::Bf16Round{mix_}, stream));
         STRIX_ERNIE_ATT(snap("in:o_group", mix_, std::size_t{n} * kQ, stream));
         // grouped O: 8 groups of 8 heads (4096 columns each) -> 1024 each
         STRIX_ERNIE_ATT(copy(mix_, hg_, kGroupIn, kGroups, n, kQ, kGroupIn, kGroupIn, std::size_t{n} * kGroupIn, stream));
@@ -679,8 +682,7 @@ private:
                              std::size_t{n} * kLatent, stream));
         STRIX_ERNIE_ATT(project_heads(value_, ol_, oh_, kLatent, kQk, n, nullptr, stream));
         STRIX_ERNIE_ATT(copy<true>(oh_, q_, kQk, 64U, n, kQk, std::size_t{n} * kQk, kQAll, kQk, stream));
-        STRIX_ERNIE_ATT(elements(std::size_t{n} * kQAll,
-            core::row_transforms::FoldedHeadMixStore<true>{q_, folded_, mix_, heads_, kQk}, stream));
+        STRIX_ERNIE_ATT(head_mix(q_, mix_, n, kQk, {false, kQk}, stream));  // tile form of FoldedHeadMixStore<true>
         STRIX_ERNIE_ATT(snap("pre_gate_heads", mix_, std::size_t{n} * kQAll, stream));
         STRIX_ERNIE_ATT(snap("gate_proj.weight", gate_, std::size_t{n} * kQAll, stream));
         STRIX_ERNIE_ATT(elements(std::size_t{n} * kQAll,
