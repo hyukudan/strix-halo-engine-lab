@@ -1054,6 +1054,27 @@ void hy4_measured_window_schedule() {
         {"prompt_window_schedule", "2048", p::Name::fast, p::Phase::prefill, "gfx1151", 8192, 8192,
          1, 1, 1.05, 0.02, "fixture warm timing over FAST 4096"}};
     receipt.timing.over = reference;
+    // The promotion key: scope known -> pack, route and ranks spelled once from the scope, the settings keep neither field;
+    // scope unknown -> empty; the ordinary execution keeps its spelling (route= and pack= in its settings).
+    {
+        const std::string sha(64, 'c');
+        const strix::profile::PromotionScope scope{std::string(rank.device), sha, std::string(h::kRankRoute), 1U};
+        const auto promoted = h::rank_promotion_execution(rank, in, scope);
+        require(promoted.find("settings=pack=" + sha + "|route=rank/single/full/device-greedy|ranks=1|warmups=1,decode_fuse=1") !=
+                    std::string::npos,
+                "Hy4 promotion key spells pack, route and ranks from the scope");
+        require(promoted.find("fixture-q4_k_m") == std::string::npos, "Hy4 promotion key leaves the ordinary pack spelling out");
+        require(execution.find("settings=route=rank/single/full/device-greedy,pack=fixture-q4_k_m,warmups=1,decode_fuse=1") !=
+                    std::string::npos,
+                "Hy4 ordinary execution keeps its spelling");
+        require(h::rank_promotion_execution(rank, in, {}).empty(), "Hy4 without a scope spells no promotion key");
+        auto replay = in;
+        replay.env = [](const char* name) -> const char* {
+            return std::string_view(name) == "STRIX_MOE_ROUTES_IN" ? "routes.bin" : nullptr;
+        };
+        require(h::rank_promotion_execution(rank, replay, scope).empty(), "Hy4 route replay spells no promotion key");
+        require(h::promotion_key_wanted("1") && !h::promotion_key_wanted(""), "Hy4 spells the key on request only without a sealed row");
+    }
     auto regime = legacy;
     regime.execution = execution;
     const auto resolve = [&](const h::Regime& run) {

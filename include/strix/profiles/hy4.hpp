@@ -13,9 +13,11 @@
 // come from the shared planner over the measured pair cost (src/hy4/hip/hy4_hip_plan.hpp pair_stage_plan; the resolver
 // stamps the width). TURBO inherits FAST while no higher cell has evidence. Host-only.
 #include "strix/engine_profile.hpp"
+#include "strix/profile/promotion_scope.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -70,6 +72,7 @@ struct Regime {
     Topology topology = Topology::one_node;
     std::uint64_t prompt_tokens = 0;  // the prompt of this run (an entry point that resolves earlier: the longest it admits)
     std::string_view execution{};     // sp::Regime::execution (caller-owned; empty: no ordinary timing row decides)
+    std::string_view promotion_execution{};  // sp::Regime::promotion_execution (rank_promotion_execution; empty: none decides)
 };
 // Legacy rank callers can describe the shape, but cannot match a timed row without a complete execution key.
 inline constexpr std::string_view single_greedy_8k = "hip/rank/single/full/greedy/8384/64";
@@ -80,22 +83,47 @@ struct RankExecution {
     std::uint32_t prompt_tokens = 0, context_capacity = 0, generated_tokens = 0, repeat = 1;
 };
 
-// For full-model single-rank device greedy. Other routes must describe their own workload rather than using this key.
-[[nodiscard]] inline std::string rank_execution(const RankExecution& rank, const sp::Inputs& inputs) {
-    if (rank.pack.empty() || rank.generated_tokens == 0) return {};
+// The route of rank_execution(), spelled once: the ordinary settings name it as "route=", the promotion key as the scope's.
+inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
+
+// The settings of the rank execution outside the scope fields: nullopt when the environment makes the run another route.
+[[nodiscard]] inline std::optional<std::string> rank_timing_settings(const RankExecution& rank, const sp::Inputs& inputs) {
+    if (rank.generated_tokens == 0) return std::nullopt;
     // Route recording and replay change the ordinary greedy workload.
     for (const auto* key : {"STRIX_MOE_ROUTES_OUT", "STRIX_MOE_ROUTES_IN", "STRIX_MOE_ROUTE_NULL"})
-        if (const char* value = sp::environment(inputs.env, key); value && *value) return {};
+        if (const char* value = sp::environment(inputs.env, key); value && *value) return std::nullopt;
     if (::strix::envcfg::parse_flag(sp::environment(inputs.env, "STRIX_MOE_ROUTE_STATS"), false, EnvFlagMatch::exact))
-        return {};
+        return std::nullopt;
     // This flag lives outside the profile table. Use the same parser and default as the HIP forward.
     const bool decode_fuse = ::strix::envcfg::parse_flag(sp::environment(inputs.env, "STRIX_DECODE_FUSE"), true);
     const auto warmups = rank.repeat > 1 ? rank.repeat - 1 : 0;
-    const std::string settings = "route=rank/single/full/device-greedy,pack=" + std::string(rank.pack) +
-        ",warmups=" + std::to_string(warmups) + ",decode_fuse=" + (decode_fuse ? "1" : "0");
+    return "warmups=" + std::to_string(warmups) + ",decode_fuse=" + (decode_fuse ? "1" : "0");
+}
+[[nodiscard]] inline sp::JointWorkload rank_workload(const RankExecution& rank) {
     // The request supplies the entire prompt; window width is the variable compared by the schedule lever.
-    return sp::ladder_execution({"hip", rank.device,
-        {rank.prompt_tokens, rank.context_capacity, 1, rank.prompt_tokens, 0, 1, 0, rank.generated_tokens}, settings});
+    return {rank.prompt_tokens, rank.context_capacity, 1, rank.prompt_tokens, 0, 1, 0, rank.generated_tokens};
+}
+
+// For full-model single-rank device greedy. Other routes must describe their own workload rather than using this key.
+[[nodiscard]] inline std::string rank_execution(const RankExecution& rank, const sp::Inputs& inputs) {
+    if (rank.pack.empty()) return {};
+    const auto timing = rank_timing_settings(rank, inputs);
+    if (!timing) return {};
+    const std::string settings = "route=" + std::string(kRankRoute) + ",pack=" + std::string(rank.pack) + "," + *timing;
+    return sp::ladder_execution({"hip", rank.device, rank_workload(rank), settings});
+}
+
+// The promotion key of the same run (Regime::promotion_execution): the same backend, device product, workload and timing
+// settings; the route and the pack are the scope's (kRankRoute, the content identity of the pack the run loads from
+// profile::promotion_scope(); rank.pack is the ordinary spelling only), so the settings carry neither field. Empty when
+// the scope is unknown (the run does not spell the key) or the ordinary execution is not that of this route.
+[[nodiscard]] inline std::string rank_promotion_execution(const RankExecution& rank, const sp::Inputs& inputs,
+                                                          const sp::PromotionScope& scope) {
+    if (!scope.known() || rank.pack.empty()) return {};
+    const auto timing = rank_timing_settings(rank, inputs);
+    if (!timing) return {};
+    return sp::ladder_promotion_execution({"hip", rank.device, rank_workload(rank), *timing,
+                                           {scope.pack_sha256, kRankRoute, scope.ranks}});
 }
 
 // The FAST window width is one value (4096) in every regime: a width inside the same_bits class becomes a schedule only
@@ -197,6 +225,16 @@ struct Measured {
 // Keep the 4096 FAST schedule until a receipt qualifies the alternate width.
 inline constexpr std::span<const Measured> measured{};
 
+// Whether a run spells the promotion key: a sealed promotion row of the registered timing rows (`measured`), or
+// `request` (STRIX_PROMOTION_KEY) = "1". Only then the run reads its promotion scope (the pack content identity).
+[[nodiscard]] constexpr bool promotion_key_wanted(std::string_view request,
+                                                  std::span<const Measured> rows = measured) noexcept {
+    if (request == "1") return true;
+    for (const auto& row : rows)
+        if (!row.timing.promotion.empty()) return true;
+    return false;
+}
+
 // Last in the ladder chain: the comparison names the entire gated arithmetic it runs over, including its 4096 width.
 // The builtin here is the incumbent width *within* that arithmetic. BASE and the pair use their original routes.
 inline constexpr sp::Lever prompt_window_schedule{
@@ -260,6 +298,7 @@ struct Resolved {
     auto scoped = inputs;
     scoped.regime = {sp::Phase::prefill, regime.prompt_tokens, 1,
                      regime.device == Device::unknown ? std::string_view{} : device_name(regime.device), regime.execution};
+    scoped.regime.promotion_execution = regime.promotion_execution;
     out->resolution = sp::resolve(out->engine, scoped);
     // Export one width. The private schedule cell only replaces a profile-selected, qualified arithmetic width.
     const auto& window = out->resolution.entries.back();
