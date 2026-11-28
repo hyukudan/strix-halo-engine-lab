@@ -35,8 +35,10 @@ inline RowReductionResolution resolve_row_reduction(bool active, std::string_vie
     const auto requested = parse_row_reduction(value);
     return {requested, active ? requested : RowReduction::legacy, active};
 }
+// K / 64 groups with an instantiated plan. 16 / 48 (K 1024 / 3072: MLA query up / gate projections of a 3072-wide model)
+// keep one plan for every row count, like 32 / 40, so the row bits never depend on the window.
 constexpr bool supports_groups(unsigned groups) {
-    return groups == 32U || groups == 40U || groups == 64U || groups == 96U;
+    return groups == 16U || groups == 32U || groups == 40U || groups == 48U || groups == 64U || groups == 96U;
 }
 enum class SingleDecodePolicy { split, automatic, force };
 inline SingleDecodePolicy parse_single_decode_policy(std::string_view value) {
@@ -86,8 +88,11 @@ inline void configure_execution_policy(ExecutionPolicy policy) {
     detail::execution_policy_storage(&policy) = policy;
 }
 constexpr Iu4Plan iu4_plan(unsigned rows, unsigned groups, RowReduction reduction = RowReduction::legacy) {
+    if (groups == 16U) return {4U, 16U};
     if (groups == 32U) return {4U, 32U};
     if (groups == 40U) return {4U, 40U};
+    // Two passes of 24 groups: one 48-group pass would stage 8 x 3072 FP16 = 48 KiB at rows 7-8 (budget 40 KiB).
+    if (groups == 48U) return {4U, 24U};
     if (reduction == RowReduction::canonical) return {8U, 32U};
     if (groups == 64U) return rows >= 6U ? Iu4Plan{8U, 32U} : Iu4Plan{8U, 64U};
     return rows >= 4U ? Iu4Plan{8U, 32U} : Iu4Plan{8U, 96U};

@@ -364,7 +364,16 @@ int main() {
            "explicit legacy keeps its historical identity and a separate cache identity");
     // MTP composes with the low-bit rows: the plan of every G64/G96 site is the same at 1..8 rows (verify windows), so
     // each row of a window sums the same K groups per wave in the same order as the one-row decode step.
-    for (const unsigned groups : {32U, 40U, 64U, 96U}) {
+    for (const unsigned groups : {16U, 32U, 40U, 48U, 64U, 96U}) {
+        expect(core::iu4_rows::supports_groups(groups), "every planned K / 64 is a supported group count");
+        // The rows kernel's static contract (hip_q8_rows_iu4.hpp project_rows_iu4_kernel) at every row count it serves.
+        for (unsigned rows = 1U; rows <= 8U; ++rows)
+            for (const auto reduction : {Reduction::legacy, Reduction::canonical}) {
+                const auto p = core::iu4_rows::iu4_plan(rows, groups, reduction);
+                expect(groups % p.GC == 0U && p.GC % p.S == 0U && (p.GC / p.S) % 2U == 0U && rows * p.GC * 128U <= 40U * 1024U &&
+                           p.GC * 128U >= p.S * 256U,
+                       "IU4 rows plan satisfies the kernel contract");
+            }
         const auto one = core::iu4_rows::iu4_plan(1U, groups, core::iu4_rows::parse_row_reduction(""));
         for (unsigned rows = 2U; rows <= 8U; ++rows) {
             const auto plan = core::iu4_rows::iu4_plan(rows, groups, core::iu4_rows::parse_row_reduction(""));
@@ -382,6 +391,9 @@ int main() {
         const auto plan = core::iu4_rows::iu4_plan(rows, groups, Reduction::canonical);
         expect(plan.S == 8U && plan.GC == 32U, "canonical reductions keep identical waves and K chunking at every row count");
     }
+    expect(!core::iu4_rows::supports_groups(24U) && !core::iu4_rows::supports_groups(128U), "no plan, no IU4 dispatch");
+    expect(core::iu4_rows::iu4_plan(8U, 48U).S == 4U && core::iu4_rows::iu4_plan(8U, 48U).GC == 24U &&
+           core::iu4_rows::iu4_plan(1U, 16U).GC == 16U, "G48 runs two 24-group passes, G16 one pass, at every row count");
     expect(core::iu4_rows::iu4_plan(1U, 96U).GC == 96U && core::iu4_rows::iu4_plan(1U, 64U).GC == 64U &&
            core::iu4_rows::iu4_plan(8U, 96U).GC == 32U, "legacy row-dependent plan preserved");
     expect(decode_cli::effective_config_json(canonical_cli).find("\"contract\":\"iu4-g64g96-gc32-v1\",\"quality_gate_pending\":true") !=

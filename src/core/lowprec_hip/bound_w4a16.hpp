@@ -8,6 +8,8 @@
 // Included from hip_q8_rows_gemv.hpp (namespace strix::q8_rows).
 
 
+// turbo_group of a site that takes the registered copy of any of its weights (the stock sites, hip_q8_rows_sites.hpp).
+inline constexpr unsigned kIu4AnyCopy = 0x80000000U;
 inline std::atomic<std::uint64_t>& iu4_dispatches() { static std::atomic<std::uint64_t> n{0}; return n; }
 template <class Site> constexpr unsigned iu4_group_of() {
     if constexpr (requires { Site::turbo_group; }) return Site::turbo_group; else return 0U;
@@ -160,7 +162,8 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
         }
         if (q6p::iu4::suspended()) return false;
         const unsigned width = site.width;
-        if (!onfly_i4::dispatch_width(width) || site.segments.count == 0U ) return false;
+        // Kernel availability (the instantiated K / 64 plans); which tensors get a copy is the loader's choice.
+        if (width % 64U != 0U || !core::iu4_rows::supports_groups(width / 64U) || site.segments.count == 0U) return false;
         Iu4Weights w{};
         std::shared_ptr<const q6p::iu4::Tensor> leases[kMaxSegments];
         unsigned blocks = 0;
@@ -212,8 +215,10 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
             } else run.template operator()<G, core::iu4_rows::RowReduction::legacy>();
         };
         switch (width / 64U) {
+        case 16U: dispatch.template operator()<16U>(); break;
         case 32U: dispatch.template operator()<32U>(); break;
         case 40U: dispatch.template operator()<40U>(); break;
+        case 48U: dispatch.template operator()<48U>(); break;
         case 64U: dispatch.template operator()<64U>(); break;
         case 96U: dispatch.template operator()<96U>(); break;
         default: return false;

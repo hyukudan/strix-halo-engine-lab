@@ -5,6 +5,8 @@
 //   dot + bias) applied in the store, the same device function on the same FP32 value as a separate epilogue launch.
 // - LinearRowsF32<R>: the R-row window of LinearF32 (out[r * outputs + o]); R = 4 / 8 run the VOPD coefficient kernels.
 // - LinearGroupF32: up to kMaxSegments same-input LinearF32 projections in one launch, per-segment output and epilogue.
+// - LinearF32 / LinearRowsF32 read a registered IU4 g64 copy of their weights when the process registered one
+//   (hip_q8_rows_iu4.hpp, q6p::iu4): the binding that registers copies chooses the tensors; without copies they are Q8_0.
 // - HeadsF32: H per-head GEMVs in ONE launch (strix/decode_head_rows.hpp head rows), out[(o / head_outputs) * out_stride
 //   + o % head_outputs]; e.g. MLA absorb of K_b / V_b.
 // Home: shared (HIP kernel sites beside the q8_rows core). Bound by: bindings with stock Q8_0 projections and MLA absorb.
@@ -46,6 +48,7 @@ struct HeadsF32 : StockQ8Arithmetic {
 struct LinearF32 : StockQ8Arithmetic {
     using Input = float;
     static constexpr unsigned rows = 1U;
+    static constexpr unsigned turbo_group = kIu4AnyCopy;  // a registered IU4 copy of the weights (q8_rows/iu4)
     const void* input[1];
     Segments segments;
     std::uint32_t width, outputs;
@@ -63,6 +66,7 @@ template <unsigned R>
 struct LinearRowsF32 : StockQ8Arithmetic {
     using Input = float;
     static constexpr unsigned rows = R;
+    static constexpr unsigned turbo_group = kIu4AnyCopy;  // rows <= 8: the copy LinearF32 reads, same bits per row
     const void* input[R];
     Segments segments;
     std::uint32_t width, outputs;

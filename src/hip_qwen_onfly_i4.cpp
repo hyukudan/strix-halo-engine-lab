@@ -1,7 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
-#include "strix/weight/lowbit_pack.hpp"
-#include "strix/weight/pack_source.hpp"
+#include "strix/hip_lowbit_iu4_copies.hpp"
 #include "strix/weight/registry.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_qwen_onfly_i4.hpp"
@@ -25,18 +24,6 @@ namespace strix {
 namespace {
 using strix::hip_check;
 unsigned group_index(unsigned group) { return group == 1U ? 0U : group == 2U ? 1U : group == 4U ? 2U : 3U; }
-void retire_device_copy(void* device, int allocation_device) noexcept {
-    // Snapshots retain the backing through submission. Final retirement fences all
-    // streams before release, including launches racing owner destruction/replacement.
-    int previous_device = 0;
-    if (hipGetDevice(&previous_device) != hipSuccess || hipSetDevice(allocation_device) != hipSuccess) {
-        std::fprintf(stderr, "onfly INT4: device selection failed; retaining device allocation\n");
-        return;
-    }
-    if (hipDeviceSynchronize() == hipSuccess) (void)hipFree(device);
-    else std::fprintf(stderr, "onfly INT4: completion fence failed; retaining device allocation\n");
-    (void)hipSetDevice(previous_device);
-}
 }  // namespace
 HipQwenOnflyI4::~HipQwenOnflyI4() {
     if (!copies.empty())
@@ -81,48 +68,8 @@ std::string HipQwenOnflyI4::receipt_json() const {
             std::to_string(group_tensors[i]) + ",\"bytes\":" + std::to_string(group_copy_bytes[i]) + "}";
     return out + "}},\n";
 }
-namespace {
-// converted: the calibrated pack (strix-lowbit-calib-pack, strix.q4_g64 matrices) bound to the raw SHA-256 of the model
-// file the engine loads (the cached content hash the MTP target pin also reads), and the checkpoint index that names
-// each source matrix so the pack's per-matrix source digest is checked against the bytes in the file.
-struct ConvertedPack {
-    weight::LowbitPack pack;
-    weight::PackCheckpoint checkpoint;
-};
-std::unique_ptr<ConvertedPack> open_converted_pack(const onfly_i4::Resolved& resolved, const std::string& model_path) {
-    if (model_path.empty()) throw std::invalid_argument("converted low-bit weights need the model file path");
-    auto out = std::make_unique<ConvertedPack>();
-    const auto sha = sha256_file_content(model_path, FileHashPolicy::cached);
-    weight::Digest256 checkpoint{};
-    checkpoint.bytes = sha.bytes;
-    if (const auto s = weight::LowbitPack::open(resolved.pack, checkpoint, out->pack); !s)
-        throw std::invalid_argument("converted low-bit pack " + resolved.pack + ": " + s.detail);
-    if (const auto s = weight::PackCheckpoint::open(model_path, out->checkpoint); !s)
-        throw std::invalid_argument("converted low-bit pack: model index " + model_path + ": " + s.detail);
-    return out;
-}
-// The pack's strix.q4_g64 rows of `name` (source digest checked) relaid into the IU4 copy layout; false: not in the pack.
-bool converted_copy(const ConvertedPack& converted, const std::string& name, std::uint32_t n, std::uint32_t k,
-                    std::vector<std::uint8_t>& copy) {
-    const auto* entry = converted.pack.entry(name);
-    if (!entry) return false;
-    const auto* raw = converted.checkpoint.find(name);
-    weight::PackMatrixSource source;
-    if (!raw || !weight::PackMatrixSource::bind(converted.checkpoint, *raw, source) || source.rows != n || source.columns != k)
-        throw std::invalid_argument("converted low-bit pack: " + name + " has no matching Q8_0 source in the model");
-    std::optional<weight::Slice> slice;
-    if (const auto s = converted.pack.find(name, weight::kQ4G64WeightStorage, source, slice); !s || !slice)
-        throw std::invalid_argument("converted low-bit pack: " + name + ": " + (s ? std::string("not strix.q4_g64") : s.detail));
-    std::vector<std::uint8_t> q4(static_cast<std::size_t>(slice->range.bytes));
-    if (q4.size() != std::size_t{n} * (k / 128U) * 68U)
-        throw std::invalid_argument("converted low-bit pack: " + name + ": payload is not N x K/128 q4_g64 superblocks");
-    if (const auto s = weight::read_slice(*slice, std::as_writable_bytes(std::span(q4))); !s)
-        throw std::invalid_argument("converted low-bit pack: " + name + ": " + s.detail);
-    copy.resize(core::onfly::copy_bytes(n, k));
-    core::onfly::q4_g64_to_copy(q4.data(), n, k, copy.data());
-    return true;
-}
-}  // namespace
+using lowbit_iu4::converted_copy;
+using lowbit_iu4::open_converted_pack;
 std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest& manifest, const ModelRuntimeBinding& binding,
                                                              const onfly_i4::Resolved& resolved, const std::string& model_path) {
     auto owner = std::make_shared<HipQwenOnflyI4>(resolved);
@@ -130,7 +77,7 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
     if (binding.tensors.size() != manifest.tensors.size() || binding.manifest_layout_identity != manifest.layout_identity)
         throw std::invalid_argument("onfly INT4 binding differs from manifest");
     const auto begin = std::chrono::steady_clock::now();
-    const auto converted = resolved.converted() ? open_converted_pack(resolved, model_path) : nullptr;
+    const auto converted = resolved.converted() ? open_converted_pack(resolved.pack, model_path) : nullptr;
     if (converted) owner->pack_identity = converted->pack.identity().bytes;
     std::vector<std::uint8_t> host_copy;
     // Calibration capture (diagnostic): the copies are named, the run computes with Q8_0 and records the rows.
@@ -153,7 +100,7 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
         if (converted && !converted_copy(*converted, t.name, n, k, host_copy)) { ++owner->kept_q8; continue; }
         void* device = nullptr;
         hip_check(hipMalloc(&device, bytes), "onfly INT4 allocation");
-        const std::shared_ptr<void> backing(device, [allocation_device](void* p) { retire_device_copy(p, allocation_device); });
+        const std::shared_ptr<void> backing = lowbit_iu4::device_copy_backing(device, allocation_device);
         auto* base = static_cast<unsigned char*>(device);
         owner->copies.push_back({original, device, bytes, next_uma_owner_view_identity(), backing});
         if (converted) {

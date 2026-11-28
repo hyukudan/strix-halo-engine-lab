@@ -4951,6 +4951,7 @@ int main() { return 0; }"
         src/hip_q6p_pack.cpp
         src/hip_qwen_router_bf16.cpp
         src/hip_qwen_onfly_i4.cpp
+        src/hip_lowbit_iu4_copies.cpp
         src/hip_dense_trellis_pack.cpp
         src/hip_runtime_allocator.cpp
         src/hip_sampled_target_logits_reader.cpp

@@ -8,10 +8,13 @@
 #include "strix/hip/legacy_launch.hpp"
 #include <hip/hip_runtime.h>
 #include "hip_q8_rows_sites.hpp"
+#include "core/iu4_onfly.hpp"
+#include "strix/q6p_registry.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -186,6 +189,96 @@ float median_us(const Case& c, unsigned rows, bool cold, const Buffer& flush, hi
     return samples[samples.size() / 2U];
 }
 
+// IU4 g64 copies on the stock sites (hip_q8_rows_iu4.hpp): with a registered copy of the weights LinearF32 and
+// LinearRowsF32<R> read the copy; G16 / G48 (K 1024 / 3072, two 24-group passes) and a G32 control. Invariants: the copy
+// is dispatched; every window row is bitwise the one-row launch (one plan for every row count); the values are the
+// copy's within FP32 accumulation (double reference over the decoded nibbles x FP16 scales and the FP16-staged inputs);
+// suspended or unregistered, the Q8_0 bits come back.
+struct Iu4Copy {
+    const void* original = nullptr;
+    std::unique_ptr<Buffer> device;
+    core::onfly::HostCopy host;
+    explicit Iu4Copy(const Case& c) : original(c.weights->p) {
+        const auto q8 = weights_bytes(c.width, c.outputs, 0U);
+        host = core::onfly::convert_q8_0_host(q8.data(), c.outputs, c.width, core::iu4_scale_rule_fast_full);
+        std::vector<std::uint8_t> copy(core::onfly::copy_bytes(c.outputs, c.width));
+        require(host.packed.size() + host.scales.size() * 2U == copy.size(), "IU4 copy layout: packed tiles then FP16 scales");
+        std::memcpy(copy.data(), host.packed.data(), host.packed.size());
+        std::memcpy(copy.data() + host.packed.size(), host.scales.data(), host.scales.size() * 2U);
+        device = std::make_unique<Buffer>(copy.size());
+        device->upload(copy.data());
+        q6p::iu4::register_tensor(original, {device->as<const unsigned char>(), c.outputs, c.width,
+                                             std::shared_ptr<const void>(device->p, [](const void*) {})});
+    }
+    ~Iu4Copy() { q6p::iu4::unregister_tensor(original, device->as<const unsigned char>()); }
+    Iu4Copy(const Iu4Copy&) = delete;
+    Iu4Copy& operator=(const Iu4Copy&) = delete;
+};
+std::vector<std::uint32_t> rows_r1(const Case& c, unsigned rows, bool round, hipStream_t s) {
+    Buffer out(static_cast<std::size_t>(rows) * c.outputs * 4U);
+    check(hipMemsetAsync(out.p, 0x5a, out.bytes, s), "poison");
+    for (unsigned r = 0; r < rows; ++r) launch_r1(c, r, out.as<float>() + static_cast<std::size_t>(r) * c.outputs, round, s);
+    check(hipGetLastError(), "launch");
+    check(hipStreamSynchronize(s), "sync");
+    return out.words();
+}
+std::size_t iu4_case(hipStream_t s, std::uint32_t w, std::uint32_t o) {
+    constexpr unsigned R = 8U;
+    const Case c(w, o, 0U, R, 0U);
+    const auto q8_bits = rows_r1(c, R, false, s);
+    std::size_t words = 0;
+    {
+        const Iu4Copy copy(c);
+        auto before = q6p::iu4::launches.load();
+        const auto one = rows_r1(c, R, false, s);
+        require(q6p::iu4::launches.load() - before == R, "stock LinearF32 did not dispatch its IU4 copy");
+        // Values: double reference over the copy.
+        const std::size_t padded = core::onfly::padded_outputs(o), groups = w / 64U;
+        for (unsigned r = 0; r < R; ++r) {
+            const auto x = input_values(w, r, 0U);
+            for (std::uint32_t n = 0; n < o; ++n) {
+                double ref = 0.0, mag = 0.0;
+                for (std::uint32_t k = 0; k < w; ++k) {
+                    const auto byte = copy.host.packed[core::iu4_weight_byte(static_cast<int>(k & ~1U), static_cast<int>(n),
+                                                                                    static_cast<int>(padded))];
+                    const int nibble = static_cast<int>(((k & 1U) ? byte >> 4U : byte) & 15U);
+                    const double scale = static_cast<double>(std::bit_cast<_Float16>(copy.host.scales[n * groups + k / 64U]));
+                    const double xv = static_cast<double>(static_cast<_Float16>(std::fmin(65504.0F, std::fmax(-65504.0F, x[k]))));
+                    const double term = static_cast<double>((nibble ^ 8) - 8) * scale * xv;
+                    ref += term;
+                    mag += std::fabs(term);
+                }
+                const double got = static_cast<double>(std::bit_cast<float>(one[static_cast<std::size_t>(r) * o + n]));
+                if (!(std::fabs(got - ref) <= 2e-5 * mag + 1e-30))
+                    throw std::runtime_error("IU4 " + std::to_string(w) + "->" + std::to_string(o) + " row " + std::to_string(r) +
+                                             " out " + std::to_string(n) + ": " + std::to_string(got) + " vs " + std::to_string(ref));
+            }
+        }
+        // Windows: each row bitwise the one-row launch, with and without the BF16 store epilogue.
+        for (const bool round : {false, true}) {
+            const auto single = round ? rows_r1(c, R, true, s) : one;
+            for (unsigned rows = 2U; rows <= R; ++rows) {
+                check(hipMemsetAsync(c.y->p, 0xa5, c.y->bytes, s), "poison");
+                before = q6p::iu4::launches.load();
+                launch_any(rows, c, c.y->as<float>(), round, s);
+                check(hipStreamSynchronize(s), "sync");
+                require(q6p::iu4::launches.load() - before == 1U, "stock LinearRowsF32 did not dispatch its IU4 copy");
+                const auto got = c.y->words();
+                for (std::size_t i = 0; i < std::size_t{rows} * o; ++i)
+                    if (got[i] != single[i])
+                        throw std::runtime_error("IU4 R=" + std::to_string(rows) + " " + std::to_string(w) + "->" + std::to_string(o) +
+                                                 (round ? " round" : "") + ": row " + std::to_string(i / o) + " out " +
+                                                 std::to_string(i % o) + " differs from the one-row launch");
+                words += std::size_t{rows} * o;
+            }
+        }
+        const q6p::iu4::SuspendScope suspended;
+        require(rows_r1(c, R, false, s) == q8_bits, "suspended IU4: the Q8_0 bits must come back");
+    }
+    require(rows_r1(c, R, false, s) == q8_bits, "unregistered IU4: the Q8_0 bits must come back");
+    return words;
+}
+
 }  // namespace
 
 int main() try {
@@ -206,6 +299,13 @@ int main() try {
                 }
     std::cout << "q8_rows stock sites: LinearRowsF32<2..8> equal LinearF32 per row bitwise: " << cases << " cases, " << words
               << " words (STRIX_Q8_ROWS_VOPD=" << (vopd ? vopd : "default") << ")\n";
+    std::size_t iu4_words = 0;
+    constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 5> iu4_shapes{{{3072U, 1024U}, {1024U, 2048U}, {3072U, 1088U},
+        {1024U, 72U}, {2048U, 512U}}};
+    for (const auto& [w, o] : iu4_shapes) iu4_words += iu4_case(s, w, o);
+    std::cout << "q8_rows stock sites IU4 copies (G16/G48/G32): dispatched, double reference, LinearRowsF32<2..8> equal "
+                 "LinearF32 per row bitwise, Q8_0 bits back when suspended/unregistered: "
+              << iu4_shapes.size() << " shapes, " << iu4_words << " words\n";
     if (std::getenv("STRIX_Q8_ROWS_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(flush.p, 1, flush.bytes), "flush init");
@@ -220,6 +320,28 @@ int main() try {
                     const float us = median_us(c, rows, cold, flush, s);
                     std::cout << " R" << rows << "=" << std::fixed << std::setprecision(1) << us << "us/" << std::setprecision(0)
                               << bytes / (static_cast<double>(us) * 1e3) << "GBs";
+                }
+                std::cout << '\n';
+            }
+        // IU4 copies at the MLA shapes of a 3072-wide model (gate 3072->16384 / 8192, query up 1024->16384 / 8192 / 2048):
+        // the same sites, Q8_0 then the registered copy (GB/s over the bytes each form reads).
+        constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 5> iu4_bench{{{3072U, 16384U}, {3072U, 8192U}, {1024U, 16384U},
+            {1024U, 8192U}, {1024U, 2048U}}};
+        for (const bool cold : {false, true})
+            for (const auto& [w, o] : iu4_bench) {
+                Case c(w, o, 0U, 8U, 0U);
+                const double q8_bytes = static_cast<double>(w / 32U) * o * 34.0, iu4_bytes = static_cast<double>(w) * o * 0.53125;
+                std::cout << "BENCH-IU4 " << (cold ? "cold" : "warm") << " " << w << "->" << o;
+                for (const unsigned rows : {1U, 2U, 4U, 8U}) {
+                    const float q8 = median_us(c, rows, cold, flush, s);
+                    float iu4 = 0.0F;
+                    {
+                        const Iu4Copy copy(c);
+                        iu4 = median_us(c, rows, cold, flush, s);
+                    }
+                    std::cout << " R" << rows << " q8=" << std::fixed << std::setprecision(1) << q8 << "us/" << std::setprecision(0)
+                              << q8_bytes / (static_cast<double>(q8) * 1e3) << "GBs iu4=" << std::setprecision(1) << iu4 << "us/"
+                              << std::setprecision(0) << iu4_bytes / (static_cast<double>(iu4) * 1e3) << "GBs";
                 }
                 std::cout << '\n';
             }
