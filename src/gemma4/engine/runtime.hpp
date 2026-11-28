@@ -11,6 +11,7 @@ namespace strix::gemma4::engine {
 
 struct Options {
     std::filesystem::path model, rope, tokenizer, draft, draft_rope, draft_eagle, draft_mtp, chat, ids;
+    std::filesystem::path default_block_draft, default_block_rope;
     std::filesystem::path exl3_arm; // explicit changed-weight identity; model supplies BF16 exemptions
     std::vector<std::filesystem::path> fixtures;
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND

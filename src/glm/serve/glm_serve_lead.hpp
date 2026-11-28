@@ -347,8 +347,8 @@ private:
     struct LaneDrafts {
         explicit LaneDrafts(std::span<const std::uint32_t> prompt) {
             context.commit(prompt);
-            selector.add_observed("mtp");
-            copy_arm = selector.add_observed("lookup", [this](std::uint64_t, std::uint32_t) { return !copy.tokens.empty(); });
+            selector.add("mtp");
+            copy_arm = selector.add("lookup", 0.0, [this](std::uint64_t, std::uint32_t) { return !copy.tokens.empty(); });
         }
         strix::spec::ContextProposer context;
         strix::spec::ArmSelector selector;

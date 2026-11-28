@@ -3,6 +3,7 @@
 #include "mtp.hpp"
 #include "gemma4/kernels/ops.hpp"
 #include "gemma4/model/model.hpp"
+#include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +17,7 @@
 
 namespace strix::gemma4::eagle::mtp {
 namespace {
+constexpr auto& drafter_subdirectory = model_data::nemotron_3_5_bolt_e4b::speculation::assistant;
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error("mtp: " + message);
 }

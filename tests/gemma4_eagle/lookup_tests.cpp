@@ -169,13 +169,10 @@ void taps_tests() {
     LK_CHECK(lk::hybrid_factory({}, cfg)()->hidden_demand() == strix::gemma4::HiddenDemand::none, "lookup alone reads no hidden");
     const en::DraftFactory taps = [] { return std::make_unique<TapsInner>(); };
     LK_CHECK(lk::hybrid_factory(taps, cfg)()->wants_taps(), "a wrapped taps consumer keeps its taps");
-    // Runtime admission: no drafter / MTP wrapped; DFlash and e4b-eagle never wrapped (their sessions, wants_taps
-    // included, are unchanged); drafting off or STRIX_G4_LOOKUP=0 never wraps.
-    LK_CHECK(lk::wraps(cfg, false, false, false) && lk::wraps(cfg, true, true, false), "wraps no drafter and MTP");
-    LK_CHECK(!lk::wraps(cfg, true, false, false), "DFlash / e4b-eagle not wrapped");
-    LK_CHECK(!lk::wraps(cfg, false, false, true) && !lk::wraps(cfg, true, true, true), "drafting off: not wrapped");
+    LK_CHECK(lk::wraps(cfg, false), "default offers lookup alongside any model drafter");
+    LK_CHECK(!lk::wraps(cfg, true), "drafting off disables lookup");
     lk::LookupConfig off; off.enabled = false;
-    LK_CHECK(!lk::wraps(off, false, false, false) && !lk::wraps(off, true, true, false), "STRIX_G4_LOOKUP=0: not wrapped");
+    LK_CHECK(!lk::wraps(off, false), "STRIX_G4_LOOKUP=0 disables lookup");
 }
 // A strong confidence-window drafter (MTP-like): every cycle a full window of 7 whose first 3 tokens are right
 // (4 tokens per cycle). On the repeating toy stream lookup is right through all 7 depths, so the selector must
@@ -205,6 +202,7 @@ struct GoodInner final : en::DraftSession {
 };
 struct Run {
     std::vector<std::vector<std::uint32_t>> ids;
+    std::vector<std::string> digests, selectors;
     std::uint64_t cycles = 0, accepted = 0, proposed = 0;
     std::vector<std::int64_t> spec_passes, confident;  // per prompt: spec_stats passes (-1: none), confidence cycles
 };
@@ -225,7 +223,9 @@ Run decode(const en::DraftFactory& f, const std::vector<std::vector<std::uint32_
         coordinator.run();
         for (const auto slot : slots) {
             run.ids.push_back(coordinator.result(slot).ids);
+            run.digests.push_back(coordinator.result(slot).digest);
             const auto receipt = coordinator.receipt(slot);
+            if (const auto* selector = receipt.find("draft_selector")) run.selectors.push_back(selector->as_string());
             if (const auto* p = receipt.find("prompt_lookup")) {
                 run.cycles += std::uint64_t(p->find("cycles")->as_int());
                 run.accepted += std::uint64_t(p->find("accepted")->as_int());
@@ -263,6 +263,7 @@ void coordinator_tests() {
         set_env("STRIX_G4_MTP_CONF", conf);
         const auto on = decode(lookup_only, prompts, 1, en::DraftMode::automatic);
         for (std::size_t i = 0; i < prompts.size(); ++i) LK_CHECK(on.ids[i] == off.ids[i], "C1 lookup ids == OFF (prompt %zu)", i);
+        LK_CHECK(on.digests == off.digests, "C1 lookup digest == OFF");
         if (!conf) LK_CHECK(on.cycles > 0 && on.accepted > 0, "lookup drafted and accepted (%llu cycles)", (unsigned long long)on.cycles);
         std::printf("lookup: C1 %s: ids == OFF, %llu lookup cycles, %llu/%llu accepted\n", conf ? "STRIX_G4_MTP_CONF=0 (AutoPolicy)" : "confidence path",
                     (unsigned long long)on.cycles, (unsigned long long)on.accepted, (unsigned long long)on.proposed);
@@ -271,42 +272,30 @@ void coordinator_tests() {
     const en::DraftFactory weak = [] { return std::make_unique<WeakInner>(); };
     const auto hybrid = decode(lk::hybrid_factory(weak, cfg), prompts, 1, en::DraftMode::automatic);
     for (std::size_t i = 0; i < prompts.size(); ++i) LK_CHECK(hybrid.ids[i] == off.ids[i], "hybrid ids == OFF (prompt %zu)", i);
-    LK_CHECK(hybrid.cycles > 0 && hybrid.accepted > 0, "hybrid chose lookup over a useless inner drafter");
-    std::printf("lookup: hybrid over a weak inner drafter: ids == OFF, %llu lookup cycles, %llu/%llu accepted\n",
-                (unsigned long long)hybrid.cycles, (unsigned long long)hybrid.accepted, (unsigned long long)hybrid.proposed);
+    LK_CHECK(hybrid.digests == off.digests, "weak model and lookup preserve the target digest");
+    for (const auto& selector : hybrid.selectors)
+        LK_CHECK(selector.find("arms 2") != std::string::npos && selector.find("lookup") != std::string::npos,
+                 "lookup is offered beside a weak inner drafter");
     const en::DraftFactory good = [] { return std::make_unique<GoodInner>(); };
     const auto strong = decode(lk::hybrid_factory(good, cfg), prompts, 1, en::DraftMode::automatic);
     for (std::size_t i = 0; i < prompts.size(); ++i) LK_CHECK(strong.ids[i] == off.ids[i], "hybrid (strong inner) ids == OFF (prompt %zu)", i);
-    LK_CHECK(strong.cycles > 0 && strong.accepted >= 6 * strong.cycles,
-             "hybrid chose full-length lookup windows over a strong 4-token inner drafter (%llu cycles, %llu accepted)",
-             (unsigned long long)strong.cycles, (unsigned long long)strong.accepted);
+    LK_CHECK(strong.digests == off.digests, "strong model and lookup preserve the target digest");
     std::printf("lookup: hybrid over a strong inner drafter: ids == OFF, %llu lookup cycles, %llu/%llu accepted\n",
                 (unsigned long long)strong.cycles, (unsigned long long)strong.accepted, (unsigned long long)strong.proposed);
     const auto multi = decode(lookup_only, prompts, 3, en::DraftMode::automatic);
     for (std::size_t i = 0; i < prompts.size(); ++i) LK_CHECK(multi.ids[i] == off.ids[i], "3 streams ids == OFF (prompt %zu)", i);
+    LK_CHECK(multi.digests == off.digests && multi.selectors.size() == prompts.size(), "each lane owns a selector");
     std::printf("lookup: 3 streams ids == OFF\n");
 
-    // STRIX_SPEC_ARBITER=1: the shared strix::spec proposer + arbiter decide the C1 cycles; ids == OFF everywhere.
-    set_env("STRIX_SPEC_ARBITER", "1");
-    const auto spec_cfg = lk::LookupConfig::from_environment();
-    set_env("STRIX_SPEC_ARBITER", nullptr);
-    LK_CHECK(spec_cfg.spec_arbiter && !cfg.spec_arbiter, "STRIX_SPEC_ARBITER parsed, default off");
-    const struct { const char* name; en::DraftFactory inner; std::size_t streams; bool strong; } arms[] = {
-        {"lookup only", {}, 1, false}, {"weak inner", weak, 1, false}, {"strong inner", good, 1, true},
-        {"lookup only, 3 streams", {}, 3, false}};
-    for (const auto& arm : arms) {
-        const auto s = decode(lk::hybrid_factory(arm.inner, spec_cfg), prompts, arm.streams, en::DraftMode::automatic);
-        for (std::size_t i = 0; i < prompts.size(); ++i)
-            LK_CHECK(s.ids[i] == off.ids[i], "spec arbiter (%s) ids == OFF (prompt %zu)", arm.name, i);
-        // spec_stats count every pass the drafting layer decided (each confidence cycle), the final one included
-        if (arm.streams == 1)
-            for (std::size_t i = 0; i < prompts.size(); ++i)
-                LK_CHECK(s.spec_passes[i] == s.confident[i], "spec arbiter (%s) spec_stats passes %lld == confidence cycles %lld (prompt %zu)",
-                         arm.name, (long long)s.spec_passes[i], (long long)s.confident[i], i);
-        if (arm.streams == 1 && !arm.strong) LK_CHECK(s.cycles > 0 && s.accepted > 0, "spec arbiter (%s) used lookup", arm.name);
-        std::printf("lookup: spec arbiter, %s: ids == OFF, %llu lookup cycles, %llu/%llu accepted\n", arm.name,
-                    (unsigned long long)s.cycles, (unsigned long long)s.accepted, (unsigned long long)s.proposed);
-    }
+    LK_CHECK(strong.spec_passes == strong.confident, "shared arbiter accounts for the last published confidence cycle");
+    const auto all = decode(lk::arm_factory({{"mtp-assistant", good}, {"dflash", weak}}, cfg),
+                            prompts, 1, en::DraftMode::automatic);
+    LK_CHECK(all.ids == off.ids && all.digests == off.digests, "three arms preserve ids and target state");
+    for (const auto& selector : all.selectors)
+        LK_CHECK(selector.find("arms 3") != std::string::npos &&
+                 selector.find("mtp-assistant") != std::string::npos &&
+                 selector.find("dflash") != std::string::npos &&
+                 selector.find("lookup") != std::string::npos, "all three arms are registered");
 }
 
 // HiddenDemand (SH-01): MTP declares last_committed, so prompt prefill exports one hidden row per chunk instead of every

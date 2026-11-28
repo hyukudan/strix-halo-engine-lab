@@ -1,4 +1,4 @@
-# Export-only Nemotron 3.5 Bolt E4B contract (gemma4 architecture); does not configure execution.
+# Nemotron 3.5 Bolt E4B contract (gemma4 architecture).
 adapter = "gemma4-e4b-v1"
 name = "nemotron-3.5-bolt-e4b"
 schema = "strix-model/v1"
@@ -69,6 +69,12 @@ dense = ["q4_k", "exl3"]
 
 [drafter]
 kind = "model"
+
+[speculation]
+lookup = true
+assistant = "drafter-mtp"
+block_weights = "drafter-dflash/model.gguf"
+block_rope = "drafter-dflash/rope.g4dr"
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]

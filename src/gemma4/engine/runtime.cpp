@@ -8,6 +8,8 @@
 #include "gemma4/exl3/format.hpp"
 #include "gemma4/features/features.hpp"
 #include "strix/session/speculation_default.hpp"
+#include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
+#include "strix/spec/drafter_source.hpp"
 
 #include <charconv>
 #include <cstdlib>
@@ -21,6 +23,7 @@
 
 namespace strix::gemma4::engine {
 namespace {
+namespace draft_data = model_data::nemotron_3_5_bolt_e4b::speculation;
 std::uint64_t unsigned_number(const std::string& value) {
     std::uint64_t n = 0;
     const auto [end,error] = std::from_chars(value.data(),value.data()+value.size(),n);
@@ -232,8 +235,9 @@ Options parse_options(int argc, char** argv) {
         draft_off = true;
     }
     // Shared speculation opt-out: same as `--draft off` unless a drafter or STRIX_G4_DRAFT was given explicitly.
+    const auto* explicit_profile_draft = std::getenv("STRIX_G4_DRAFT");
     if ((no_mtp || strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) &&
-        o.draft.empty() && o.draft_eagle.empty() && o.draft_mtp.empty() && !std::getenv("STRIX_G4_DRAFT")) draft_off = true;
+        o.draft.empty() && o.draft_eagle.empty() && o.draft_mtp.empty() && !explicit_profile_draft) draft_off = true;
     // Explicit options win over the profile; `--draft off` wins over every drafter path.
     profile::Inputs inputs;
     inputs.allow_pending = allow_pending;
@@ -243,10 +247,21 @@ Options parse_options(int argc, char** argv) {
     if (dflash_given) inputs.cli.emplace_back("draft_mode",o.request.dflash == DraftMode::on ? "on" : o.request.dflash == DraftMode::off ? "off" : "auto");
     // Probe the same package entry the loader needs. An empty sidecar directory is not an asset.
     std::error_code error;
-    const auto drafter = (std::filesystem::is_directory(o.model,error) ? o.model : o.model.parent_path()) /
-                         eagle::mtp::drafter_subdirectory;
+    const auto root = std::filesystem::is_directory(o.model, error) ? o.model : o.model.parent_path();
+    const auto drafter = root / draft_data::assistant;
     if (std::filesystem::is_regular_file(drafter / "model.safetensors", error))
         inputs.assets.emplace_back("draft",drafter.generic_string());
+    const bool discover_block = !draft_off && o.request.dflash != DraftMode::off && dflash::enabled_from_environment() &&
+        o.draft.empty() && o.draft_eagle.empty() && o.draft_mtp.empty() && !explicit_profile_draft;
+    if (discover_block) {
+        const spec::DrafterRequest automatic{.speculating = true};
+        const auto weights = spec::resolve_drafter_file(automatic, root / o.model.filename(), draft_data::block_weights);
+        const auto rope = spec::resolve_drafter_file(automatic, root / o.model.filename(), draft_data::block_rope);
+        if (weights.enabled() && rope.enabled()) {
+            o.default_block_draft = weights.path;
+            o.default_block_rope = rope.path;
+        }
+    }
     // One resolution carries the decode regime when the CLI knows it (never the server: prepare_serve does not set one).
     const auto regime = decode_regime(o);
     if (regime) inputs.regime = {strix::profile::Phase::decode,regime->prompt_tokens,o.streams,"gfx1151",regime->execution};
@@ -377,10 +392,23 @@ Runtime::Runtime(const Options& o) {
         metadata.set("draft_kind","eagle");
         metadata.set("draft_backend",o.backend == "device" ? "resident-device" : "host-reference");
         metadata.set("draft_identity",eagle::arithmetic_id); metadata.set("draft_hash",file_hash(path));
-    } else if (!mtp_kind && !o.draft.empty()) {
-        if (o.draft_rope.empty()) throw std::invalid_argument("--draft requires frozen --draft-rope tables");
-        draft = std::make_unique<dflash::DraftFile>(dflash::DraftFile::open(o.draft));
-        draft_rope = dflash::RopeFile::open(o.draft_rope);
+    }
+    const bool explicit_block = !mtp_kind && !eagle_kind && !o.draft.empty();
+    const auto& block_path = explicit_block ? o.draft : o.default_block_draft;
+    const auto& block_rope = explicit_block ? o.draft_rope : o.default_block_rope;
+    DraftFactory block;
+    if (!block_path.empty()) {
+        if (block_rope.empty()) throw std::invalid_argument("--draft requires frozen --draft-rope tables");
+        try {
+            draft = std::make_unique<dflash::DraftFile>(dflash::DraftFile::open(block_path));
+            draft_rope = dflash::RopeFile::open(block_rope);
+        } catch (const std::runtime_error& error) {
+            if (explicit_block) throw;
+            draft.reset();
+            metadata.set("draft_block_unavailable", error.what());
+        }
+    }
+    if (draft) {
         const auto weights = bind_host_weights(manifest);
         if (o.backend == "device") {
             const auto enabled = [](const char* name) { const auto* v = std::getenv(name); return !v || std::string(v) != "0"; };
@@ -394,23 +422,33 @@ Runtime::Runtime(const Options& o) {
             for (const auto* name : {"STRIX_G4_DRAFT_MODEL","STRIX_G4_DRAFT_REUSE","STRIX_G4_DRAFT_HEAD_SHARE"}) switches.set(name,enabled(name));
             metadata.set("off_switches",switches);
         }
-        if (o.backend == "host") drafts = host_drafts(draft->weights(),draft_rope.view(),weights.embedding,weights.head.data ? weights.head : weights.embedding);
+        if (o.backend == "host") block = host_drafts(draft->weights(),draft_rope.view(),weights.embedding,weights.head.data ? weights.head : weights.embedding);
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
-        else drafts = device_drafts(draft->weights(),draft_rope.view(),weights.embedding,backend.get(),
+        else block = device_drafts(draft->weights(),draft_rope.view(),weights.embedding,backend.get(),
             !o.inspect && dflash::enabled_from_environment(),weights.head);
 #endif
-        metadata.set("draft_backend",o.backend == "device" ? "resident-device" : "host-reference");
-        metadata.set("draft_identity",dflash::arithmetic_id); metadata.set("draft_hash",file_hash(o.draft));
-        metadata.set("draft_rope_hash",file_hash(o.draft_rope));
+        metadata.set("draft_block_hash", file_hash(block_path));
+        metadata.set("draft_block_rope_hash", file_hash(block_rope));
+        if (!drafts) {
+            metadata.set("draft_backend",o.backend == "device" ? "resident-device" : "host-reference");
+            metadata.set("draft_identity",dflash::arithmetic_id); metadata.set("draft_hash",file_hash(block_path));
+            metadata.set("draft_rope_hash",file_hash(block_rope));
+            metadata.set("draft_kind","dflash");
+            drafts = std::move(block);
+            block = {};
+        }
     }
-    // Prompt lookup (STRIX_G4_LOOKUP, default auto): wraps the MTP drafter with the per-request selector, or stands
-    // alone when no drafter is loaded; =0 off. DFlash and e4b-eagle sessions are left unchanged. Drafting off (--dflash off or
-    // STRIX_G4_DFLASH=0) leaves it out entirely, so those receipts carry no prompt_lookup.
+    // The same request-owned copy arm is available to the CLI, server and pair decode.
     const bool drafting_off = intel_selected || o.request.dflash == DraftMode::off || !dflash::enabled_from_environment();
-    if (const auto lookup = lookup::LookupConfig::from_environment();
-        lookup::wraps(lookup, bool(drafts), mtp_kind, drafting_off)) {
-        drafts = lookup::hybrid_factory(std::move(drafts),lookup);
-        metadata.set("prompt_lookup",lookup.json());
+    auto lookup = lookup::LookupConfig::from_environment();
+    lookup.enabled = lookup::wraps(lookup, drafting_off);
+    if (lookup.enabled || block) {
+        std::vector<lookup::DraftArm> arms;
+        const auto* kind_name = metadata.find("draft_kind");
+        if (drafts) arms.push_back({kind_name ? kind_name->as_string() : "model", std::move(drafts)});
+        if (block) arms.push_back({"dflash", std::move(block)});
+        drafts = lookup::arm_factory(std::move(arms), lookup);
+        if (lookup.enabled) metadata.set("prompt_lookup",lookup.json());
         if (!metadata.find("draft_kind")) metadata.set("draft_kind","prompt-lookup");
     }
     if (!o.inspect) {

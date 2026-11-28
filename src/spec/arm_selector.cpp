@@ -25,11 +25,17 @@ ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
 
 std::size_t ArmSelector::add(BlockDrafter& arm, std::string name, double probe_min_tokens, Available available,
                              bool wins_ties, double probe_max_tokens) {
+    const auto index = add(std::move(name), probe_min_tokens, std::move(available), wins_ties, probe_max_tokens);
+    arms_[index].drafter = &arm;
+    return index;
+}
+
+std::size_t ArmSelector::add(std::string name, double probe_min_tokens, Available available,
+                             bool wins_ties, double probe_max_tokens) {
     if (!(probe_min_tokens >= 0.0)) throw std::invalid_argument("ArmSelector: probe_min_tokens below 0");
     if (!(probe_max_tokens >= probe_min_tokens))
         throw std::invalid_argument("ArmSelector: probe_max_tokens below probe_min_tokens");
     Arm a;
-    a.drafter = &arm;
     a.min_tokens = probe_min_tokens;
     a.max_tokens = probe_max_tokens;
     a.available = std::move(available);
@@ -40,18 +46,9 @@ std::size_t ArmSelector::add(BlockDrafter& arm, std::string name, double probe_m
     return arms_.size() - 1;
 }
 
-std::size_t ArmSelector::add_observed(std::string name, Available available) {
-    Arm arm;
-    arm.available = std::move(available);
-    arm.interval = cfg_.probe_every;
-    arm.stats.name = std::move(name);
-    arms_.push_back(std::move(arm));
-    return arms_.size() - 1;
-}
-
 BlockDrafter& ArmSelector::drafter(std::size_t arm) const {
     auto* drafter = arms_.at(arm).drafter;
-    if (!drafter) throw std::logic_error("ArmSelector: arm owns its frontier");
+    if (!drafter) throw std::logic_error("ArmSelector: arm is scheduled by the caller");
     return *drafter;
 }
 

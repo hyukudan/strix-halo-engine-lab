@@ -840,9 +840,9 @@ struct Runtime::Impl {
     }
     void bind_speculation() {
         spec_selector.emplace();
-        spec_selector->add_observed("mtp", [](std::uint64_t, std::uint32_t rows) { return rows >= 2; });
-        spec_selector->add_observed("plain");
-        spec_selector->add_observed("lookup", [this](std::uint64_t, std::uint32_t rows) {
+        spec_selector->add("mtp", 0.0, [](std::uint64_t, std::uint32_t rows) { return rows >= 2; });
+        spec_selector->add("plain");
+        spec_selector->add("lookup", 0.0, [this](std::uint64_t, std::uint32_t rows) {
             return rows >= 2 && !lookup_proposal.tokens.empty();
         });
     }

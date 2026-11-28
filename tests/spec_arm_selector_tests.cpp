@@ -419,10 +419,10 @@ void test_shared_frontier_arms() {
     config.first_probe = 2;
     config.probe_passes = 2;
     sp::ArmSelector selector(config);
-    const auto mtp = selector.add_observed("mtp");
-    const auto plain = selector.add_observed("plain");
+    const auto mtp = selector.add("mtp");
+    const auto plain = selector.add("plain");
     bool can_copy = true;
-    const auto copy = selector.add_observed("copy", [&](std::uint64_t, std::uint32_t) { return can_copy; });
+    const auto copy = selector.add("copy", 0.0, [&](std::uint64_t, std::uint32_t) { return can_copy; });
     const std::array<std::uint32_t, 2> mtp_tokens{7, 8};
     const std::array<std::uint32_t, 4> copy_tokens{7, 8, 9, 10};
     for (unsigned i = 0; i < 10; ++i) {
@@ -461,10 +461,28 @@ void test_verify_preserves_greedy_prefix_and_stop() {
     AS_CHECK(verify(divergent, 8, 2) == 1, "replacement stop");
     AS_CHECK(verify(std::span(divergent).subspan(1), 0, 1) == 0, "first row rejection");
 }
+
+void test_external_window_selection() {
+    sp::ArmSelectorConfig config;
+    config.first_probe = 1;
+    config.probe_passes = 1;
+    sp::ArmSelector selector(config);
+    selector.add("mtp");
+    selector.add("lookup");
+    const std::array<std::uint32_t, 3> ids{7, 8, 9};
+    auto arm = selector.begin_pass(10, 8);
+    AS_CHECK(arm == 0, "model arm starts");
+    selector.end_pass(arm, std::span(ids).first(1), 2.0);
+    arm = selector.begin_pass(11, 8);
+    AS_CHECK(arm == 1, "lookup is probed");
+    selector.end_pass(arm, ids, 1.0);
+    AS_CHECK(selector.begin_pass(14, 8) == 1 && selector.switches() == 1, "faster verified window wins");
+}
 }  // namespace
 
 int main() {
     test_config_refused();
+    test_external_window_selection();
     test_prose_gate();
     test_prose_ungated();
     test_upper_gate();

@@ -71,6 +71,10 @@ public:
     explicit ArmSelector(ArmSelectorConfig config = {});
     // Arms in preference order (arm 0 starts); not owned. Returns the arm index.
     using Available = std::function<bool(std::uint64_t context, std::uint32_t rows)>;
+    // Adapters that publish committed rows to every arm themselves use the same scheduling policy.
+    // Call begin_pass/end_pass for their verified windows. BlockSpeculator requires a BlockDrafter per arm.
+    std::size_t add(std::string name, double probe_min_tokens = 0.0, Available available = {},
+                    bool wins_ties = false, double probe_max_tokens = std::numeric_limits<double>::infinity());
     std::size_t add(BlockDrafter& arm, std::string name, double probe_min_tokens = 0.0, Available available = {},
                     bool wins_ties = false,
                     double probe_max_tokens = std::numeric_limits<double>::infinity());
@@ -84,9 +88,6 @@ public:
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                   std::span<const std::uint32_t> path = {});
-    // A backend with one shared frontier maintains its draft state and reports each
-    // verified pass directly. It participates in the same selection and probe policy.
-    std::size_t add_observed(std::string name, Available available = {});
     [[nodiscard]] BlockDrafter& drafter(std::size_t arm) const;
     [[nodiscard]] std::size_t size() const { return arms_.size(); }
     [[nodiscard]] std::size_t active() const { return active_; }

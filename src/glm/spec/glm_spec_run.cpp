@@ -89,9 +89,9 @@ GreedyDecoder::GreedyDecoder(engine::Engine& e, std::uint32_t slot, Seed seed, c
     if (policy.spec_arbiter) {
         proposer_ = std::make_unique<strix::spec::ContextProposer>();
         selector_ = std::make_unique<strix::spec::ArmSelector>();
-        selector_->add_observed("mtp");
-        selector_->add_observed("plain");
-        selector_->add_observed("lookup", [this](std::uint64_t, std::uint32_t) { return lookup_available_; });
+        selector_->add("mtp");
+        selector_->add("plain");
+        selector_->add("lookup", 0.0, [this](std::uint64_t, std::uint32_t) { return lookup_available_; });
         if (policy.context) proposer_->commit(*policy.context);
         proposer_->commit(std::span<const std::uint32_t>(&seed.y0, 1));
     }
