@@ -6,6 +6,7 @@
 #include "strix/ds41_moe.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/profiles/hy4.hpp"
+#include "attn_core/declared_order_reference.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -33,6 +34,65 @@ bool has(const std::vector<hb::Step>& s, hb::Stage st) {
     for (const auto& x : s)
         if (x.stage == st) return true;
     return false;
+}
+
+// Pin the incumbent physical images and attention inputs before changing the cache owner.
+void check_cache_images(const strix::hy4::Config& c) {
+    constexpr unsigned context = 81U, chunk = 16U;
+    namespace ref = strix::attn_core::declared_order;
+    for (unsigned layer = 0; layer < c.layers; ++layer) {
+        const auto k = hb::layer_caches(c, layer, context, chunk);
+        const auto check_image = [&](cr::Rows rows, std::uint64_t slots, unsigned count, bool latent) {
+            if (slots == 0) return;
+            std::vector<float> source(std::size_t{count} * rows.width);
+            for (std::size_t i = 0; i < source.size(); ++i)
+                source[i] = (static_cast<float>(i % 67U) - 33.0F) / 73.0F;
+            source.back() = -0.0F;
+            std::vector<std::uint16_t> serial(slots * rows.width), batched(serial.size());
+            for (unsigned p = 0; p < count; ++p) {
+                const auto from = std::size_t{p} * rows.width;
+                const auto to = (rows.ring == 0U ? std::uint64_t{p} : p % slots) * rows.width;
+                for (unsigned col = 0; col < rows.width; ++col) serial[to + col] = cr::encode(source[from + col]);
+            }
+            for (unsigned p = 0; p < count; p += chunk)
+                CHECK(cr::store_rows_ref(source.data() + std::size_t{p} * rows.width, rows.width,
+                                         nullptr, p, std::min(chunk, count - p), rows, batched.data()));
+            CHECK(std::memcmp(serial.data(), batched.data(), serial.size() * sizeof(std::uint16_t)) == 0);
+            const unsigned start = count - std::min(chunk, count);
+            const auto spans = cr::slot_spans(rows, start, count);
+            std::uint64_t position = start;
+            for (unsigned i = 0; i < spans.count; ++i) {
+                for (std::uint64_t r = 0; r < spans.span[i].rows; ++r, ++position) {
+                    const auto slot = rows.ring == 0U ? position : position % slots;
+                    CHECK(spans.span[i].slot + r == slot);
+                }
+            }
+            CHECK(position == count);
+            if (!latent) return;
+            const unsigned first = rows.ring == 0U ? 0U : count - std::min(c.window, count);
+            const auto attend = [&](const auto& image, bool shared_address, std::span<float> out) {
+                std::vector<float> visible(std::size_t{count - first} * rows.width);
+                for (unsigned p = first; p < count; ++p) {
+                    const auto from = shared_address ? cr::row_offset(rows, p)
+                                      : (rows.ring == 0U ? std::uint64_t{p} : p % slots) * rows.width;
+                    for (unsigned col = 0; col < rows.width; ++col)
+                        visible[std::size_t{p - first} * rows.width + col] = cr::decode(image[from + col]);
+                }
+                const auto row = [&](std::size_t i) { return std::span(visible).subspan(i * rows.width, rows.width); };
+                const auto query = row(count - first - 1U);
+                const auto dot_width = ((rows.width + ref::kLanes - 1U) / ref::kLanes) * ref::kLanes;
+                ref::sink_head(out, count - first, -0.125F, 0.0625F,
+                    [&](std::size_t i) { return ref::lane_tree_dot(query, row(i), dot_width); }, row);
+            };
+            std::vector<float> expected(c.kv_lora), actual(c.kv_lora);
+            attend(serial, false, expected);
+            attend(batched, true, actual);
+            CHECK(std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)) == 0);
+        };
+        check_image(k.latent, k.latent_rows, context, true);
+        check_image(k.token_keys, k.token_rows, context, false);
+        check_image(k.group_keys, k.group_rows, context / c.index_ratio, false);
+    }
 }
 
 void check_config(const strix::hy4::Config& c, const char* name) {
@@ -368,6 +428,7 @@ int main(int argc, char** argv) {
     try {
         const auto tiny = strix::hy4::Config::tiny();
         check_config(tiny, "tiny");
+        check_cache_images(tiny);
         check_indexer_binding();
         check_prompt_plan();
         check_stage_windows();
