@@ -817,24 +817,21 @@ do not add sub-counters to phase totals. Skipped work reports zero. Keep profili
 off for timing A/B. Diagnostic set comparisons retain score work because their
 mismatch path reads scores; production selection reads no scores in this regime.
 
-**Self-speculation (`mtp_self_spec`, pending: `--mtp-self-spec 1`, tierstream cache only).**
-Each decode step verifies `[pending, draft 1..3]` in one trunk pass of two to four rows
-with the plain step's per-row kernels, so every row's arithmetic is the plain step's
-arithmetic; the step emits the accepted drafts plus the next token, which are the
-plain greedy tokens. Drafts come from the MTP layer (one per step) or, with
-`lookup_drafts` (`--spec-lookup 1`, pending: exact but not faster on the measured
-prompts), from the longest earlier match of the context's suffix. A verify never
-crosses a KDA B32 block: KDA promotes at the block end and replays the open block
-from its checkpoint, so rejected rows need no undo; DSA rewrites their pool rows
-in place. A non-finite flag falls back to the plain step. `generate` and the decode
-commands (`bench` with `"spec": true`) use it; `--mtp-self-spec 1` or
-`STRIX_GLM_RTX_MTP_SPEC=1` turns it on, and it is off without the tierstream cache
-or with `--routes-out` (both one row per layer). It is adaptive: the measured
-milliseconds per emitted token (EMA) of verify cycles and of plain steps pick the
-path for the next 32 steps (the first 8 verify cycles and 4 plain steps measure
-both), then 4 steps probe the other one, so a context where
-drafts are rarely accepted decodes plainly; `--mtp-self-spec always` verifies every
-step.
+**Self-speculation (default for tierstream decode).**
+Generation through the command line or HTTP uses the shared arm selector with
+the bundled MTP head, context lookup and copy, and one-row decode. The selector
+compares verified tokens per millisecond and probes the available arms as the
+request progresses. A speculative pass verifies up to four rows with the
+one-row step's per-row kernels. The verified prefix is committed through any
+stop token. A window stays within one KDA B32 block. KDA rebuilds the open block
+from its checkpoint, and DSA rewrites rejected rows as the stream advances.
+A non-finite verify flag retries with one row.
+
+Use `--no-mtp`, `--mtp-self-spec 0`, or `STRIX_MTP=0` for one-row decode.
+Use `--spec-lookup 0` to exclude lookup and copy. `--mtp-self-spec always` pins
+the speculative path where a proposal exists. Route export and the reference
+expert tier use one-row decode. The explicit decode-command bench accepts
+`"spec": true` to measure speculative passes against its one-row control.
 
 **Predicted prefetch for several rows (`predicted_prefetch`, pending).** With
 `--tier-predict 1` each routed layer runs the next layer's router on its own copy

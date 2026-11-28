@@ -195,7 +195,7 @@ struct FakeEng {
             std::vector<std::uint32_t> drafts, target;
             for (std::uint32_t j = 1; j < w.n; ++j) {
                 drafts.push_back(rows[w.row0 + j].token);
-                if (j > spec[s].drafts.size() || spec[s].drafts[j - 1] != drafts.back()) throw std::runtime_error("fake spec_verify: drafts");
+                if (!repeat && (j > spec[s].drafts.size() || spec[s].drafts[j - 1] != drafts.back())) throw std::runtime_error("fake spec_verify: drafts");
             }
             std::uint64_t x = h[s];
             for (std::uint32_t j = 0; j < w.n; ++j) {
@@ -220,7 +220,9 @@ struct FakeEng {
         wait();
         return out;
     }
+    bool repeat = false;
     std::uint32_t tok(std::uint64_t x) const {
+        if (repeat) return 123U;
         if (stops && x % 53 == 7) return 154820U;
         return static_cast<std::uint32_t>((x >> 11) % 150000U) + 1U;
     }
@@ -790,6 +792,7 @@ struct SampledFake : FakeEng {
     std::uint64_t stop_cuts_row0 = 0;
     std::vector<std::uint64_t> leave_frontier;
     std::uint64_t lead_accepted = 0, lead_rejected = 0;
+    std::uint64_t lookup_drafts = 0, lookup_accepted = 0;
     bool lead_coupled = true;
     std::uint32_t dec_flags = 0;
     // the fake drafter's rows: the target's peak a little lower and other noise, so q is close to p but not equal
@@ -962,6 +965,7 @@ struct SampledServe {
     std::vector<std::string> log0;
     std::uint64_t mtp_rounds = 0, sampled_runs = 0, steps = 0, g2_cycles = 0, draft_picks = 0, sampled_enters = 0;
     std::uint64_t lead_accepted = 0, lead_rejected = 0;
+    std::uint64_t lookup_drafts = 0, lookup_accepted = 0;
     bool lead_coupled = true;
     std::vector<std::string> receipts;  // each request's sampling_receipt ("" when none)
     std::string error;
@@ -971,12 +975,14 @@ struct SampledServe {
 // One pair (loopback) serving `jobs`; sequential = one request at a time (the C1 route), otherwise all queued at once.
 SampledServe serve_sampled(const std::vector<sv::GenerationJob>& jobs, bool sampled_mtp, bool sequential, bool g2 = false,
                            strix::SampledAcceptance accept = strix::SampledAcceptance::coupled,
-                           std::uint32_t force_reject_row = strix::TokenSamplerOptions::forced_rejection_off) {
+                           std::uint32_t force_reject_row = strix::TokenSamplerOptions::forced_rejection_off,
+                           bool repeat = false, bool lookup = false) {
     SampledServe out;
     Loopback lb;
     SampledFake e0(4), e1(4);
     e1.rank = 1;
     e0.stops = e1.stops = false;
+    e0.repeat = e1.repeat = repeat;
     gs::Channel c0(lb.side(0), 0), c1(lb.side(1), 1);
     const gs::Hello h = hello_for(4, 4096, 2);
     std::thread follower([&] {
@@ -996,6 +1002,7 @@ SampledServe serve_sampled(const std::vector<sv::GenerationJob>& jobs, bool samp
     lc.mtp_cycles = 2;
     lc.prefill_chunk = 0;
     lc.g2 = g2;
+    lc.spec_lookup = lookup;
     lc.sampling = c0.hello(h, true);
     lc.sampled_mtp = sampled_mtp;
     lc.sampler_options.acceptance = accept;
@@ -1040,6 +1047,8 @@ SampledServe serve_sampled(const std::vector<sv::GenerationJob>& jobs, bool samp
         out.mtp_rounds = lead.stats().mtp_rounds;
         out.steps = lead.stats().steps;
         out.g2_cycles = lead.stats().g2_cycles;
+        out.lookup_drafts = lead.stats().g2_lookup_drafts;
+        out.lookup_accepted = lead.stats().g2_lookup_accepted;
     } catch (const std::exception& e) {
         out.error += std::string("setup: ") + e.what();
     }
@@ -2558,6 +2567,21 @@ int main(int argc, char** argv) {
         if (!r.lead_error.empty()) std::printf("  lead error: %s\n", r.lead_error.c_str());
         if (!r.follow_error.empty()) std::printf("  follow error: %s\n", r.follow_error.c_str());
         if (!r.driver_error.empty()) std::printf("  driver error: %s\n", r.driver_error.c_str());
+    }
+    {
+        std::vector<sv::GenerationJob> jobs(4);
+        for (auto& job : jobs) {
+            job.prompt.assign(32, 123U);
+            job.max_tokens = 96;
+            job.sampling.temperature = 0.0;
+        }
+        const auto accept = strix::SampledAcceptance::coupled;
+        const auto reject = strix::TokenSamplerOptions::forced_rejection_off;
+        const auto control = serve_sampled(jobs, false, false, true, accept, reject, true);
+        const auto lookup = serve_sampled(jobs, false, false, true, accept, reject, true, true);
+        CHECK(control.error.empty() && lookup.error.empty());
+        CHECK(control.tokens == lookup.tokens && lookup.g2_cycles > 0);
+        CHECK(lookup.lookup_drafts > 0 && lookup.lookup_accepted == lookup.lookup_drafts);
     }
     std::printf("G2 + chunked long prompts + staggered arrivals, 8 slots:\n");
     {

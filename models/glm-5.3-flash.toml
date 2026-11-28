@@ -86,6 +86,16 @@ experts = "exl3"
 [drafter]
 kind = "model"
 
+[speculation.hip]
+mtp = true
+lookup = true
+max_lookup_drafts = 7
+
+[speculation.rtx]
+mtp = true
+lookup = true
+max_lookup_drafts = 3
+
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
 default = "fast"

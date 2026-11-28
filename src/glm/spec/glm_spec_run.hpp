@@ -2,6 +2,7 @@
 // Engine-bound shared runner; the adaptive arithmetic remains HIP-free in glm_spec_host.
 #include "glm/spec/glm_spec_host.hpp"
 #include "strix/glm/engine.hpp"
+#include "strix/spec/arm_selector.hpp"
 #include "strix/spec/drafting.hpp"
 #include <array>
 #include <chrono>
@@ -25,7 +26,7 @@ struct DecodePolicy {
     bool adaptive = true;
     unsigned fixed_k = 3;
     std::uint64_t capacity = 0;
-    // spec_arbiter (resolver row STRIX_SPEC_ARBITER, glm_rank_defaults.hpp): the shared strix::spec proposer + arbiter choose per cycle between prompt lookup (up to
+    // spec_arbiter (resolver row STRIX_SPEC_ARBITER, glm_rank_defaults.hpp): the shared context proposer and arm selector choose per cycle between prompt lookup (up to
     // 7 drafts), the MTP chain (this runner's own adaptive window) and a plain row. Decisions use replicated data only
     // (the merged cost table, emitted tokens), so both ranks decide the same. context: the prompt (null: none).
     bool spec_arbiter = false;
@@ -113,8 +114,8 @@ private:
     unsigned pending_ = 0;
     std::chrono::steady_clock::time_point start_;
     std::unique_ptr<strix::spec::ContextProposer> proposer_;  // STRIX_SPEC_ARBITER=1 only
-    std::unique_ptr<strix::spec::Arbiter> arbiter_;
+    std::unique_ptr<strix::spec::ArmSelector> selector_;
+    bool lookup_available_ = false;
     strix::spec::SpecStats stats_;
-    double mtp_tokens_ = 0, mtp_ms_ = 0, mtp_n_ = 0;  // decayed MTP-cycle yield and table-priced cycle ms
 };
 }  // namespace strix::glm::spec

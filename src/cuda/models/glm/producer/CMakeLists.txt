@@ -81,6 +81,8 @@ foreach(kind native kda dsa head)
   add_library(producer_${kind} STATIC "../${kind}.cu")
 endforeach()
 add_library(producer_runtime STATIC runtime.cu)
+include("${REPO}/cmake/StrixSpec.cmake")
+target_link_libraries(producer_runtime PRIVATE strix_spec)
 # Shared device catalogue + memory budget resolver (strix/device/budget.hpp): --device-profile NAME.
 include("${REPO}/cmake/StrixDevice.cmake")
 add_executable(glm_native_service service.cpp)

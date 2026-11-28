@@ -4809,18 +4809,17 @@ cache in chunks during prefill. Committed tokens are the target's greedy tokens.
 
 <a id="glm-mtp-arbiter"></a>
 
-### MTP drafting arbiter (prompt lookup)
+### MTP and context lookup selection
 
 **Engine:** `glm`. **Control:** `STRIX_SPEC_ARBITER`. **Default:** on.
 
-Each MTP cycle asks the shared `strix::spec` ContextProposer + Arbiter for plain / the MTP chain / a prompt-lookup
-window (up to 7 drafts). Costs are seeded every cycle from the replicated merged cost table with learning off, so both
-TP2 ranks take the same decision without an extra exchange. The serve keeps the lookup context per request.
+The CLI and lone-lane MTP loop use the shared arm selector to choose between
+the bundled MTP head, one-row verification, and context lookup and copy.
+Both ranks use the same published pass costs. In a mixed verify pass each
+greedy lane has its own context index and selector. The target verifies each
+proposal and commits the greedy-equal prefix.
 
-- **Exactness evidence:** committed tokens are the greedy verify tokens in every arm; token fnv equal ON vs OFF on 3 prompts.
-- **Off switch:** STRIX_SPEC_ARBITER=0 (or --baseline) keeps the MTP chain alone.
-- **Measured gain:** pair ABBA, 256 tokens: 20.4 -> 15.1 ms/token (1K), 21.1 -> 15.0 (6K), 19.7 -> 13.7 (copy prompt).
-- **Implementation / evidence:** [resolver](../src/glm/load/glm_rank_defaults.hpp), [spec runtime](../src/glm/spec/glm_spec_run.cpp)
+`STRIX_SPEC_ARBITER=0` keeps the MTP chain as the only drafter.
 
 <a id="glm-pf-indexer-v2"></a>
 

@@ -18,6 +18,10 @@
 #include "state_slices.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/spec/arm_selector.hpp"
+#include "strix/spec/drafting.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 #include "glm/rtxpf/import/glm_state_layout.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -26,6 +30,7 @@
 #include <psapi.h>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <future>
 #include <algorithm>
 #include <cstring>
@@ -820,19 +825,27 @@ struct Runtime::Impl {
     bool decode_mode=false;SessionFrontier sess;std::unique_ptr<ExpertCatalog> catalog;std::unique_ptr<UnitBinding> unit_binding;std::unique_ptr<ExpertTier> tier;
     Buffer kda_s,kda_c,ck_s,ck_c,tail,dlat,dkey,dgate,dpool,head_dec,head_suh,head_svh,head_ws,logits,argres,rx,rx2,hrow,emb,route,mtp_out,host_small,route_sg,route_keys,dlogits;
     bool have_draft=false;U32 draft_host=0; // mtp_self_spec: the device draft (argres + 16) is valid
-    // Adaptive self-speculation (mtp_self_spec 1; "always" drafts every step): which path emits tokens faster is
-    // measured, as ms per emitted token (EMA), for verify cycles and for plain steps. A session starts with 8
-    // verify cycles and 4 plain steps; then a run of 32 steps on the faster path is followed by a probe of 4 on the
-    // other. Both paths emit the plain greedy tokens, so the choice changes speed only.
-    struct SpecControl {bool plain=false;unsigned left=8;double ms[2]{0,0};bool known[2]{false,false};bool probe=false;};
-    SpecControl spec_ctl;
-    void spec_observe(bool plain,double ms_per_token){auto& m=spec_ctl.ms[plain];m=spec_ctl.known[plain]?0.75*m+0.25*ms_per_token:ms_per_token;spec_ctl.known[plain]=true;}
-    void spec_next(){if(--spec_ctl.left)return;auto& c=spec_ctl;
-        const bool best_plain=c.known[0]&&c.known[1]&&c.ms[1]<c.ms[0];
-        if(c.probe||!c.known[!c.plain]){if(c.probe){c.probe=false;c.plain=best_plain;c.left=32;}else{c.probe=true;c.plain=!c.plain;c.left=4;}}
-        else{c.probe=true;c.plain=!best_plain;c.left=4;}}
-    // Routed ids exported per gated layer and step: rows x top-k (2 rows under mtp_self_spec).
-    static constexpr unsigned spec_drafts=3; // drafts per verify (rows <= 4: the row MoE path, one 16-row MMA tile)
+    enum SpecArm : std::size_t { mtp_arm, plain_arm, lookup_arm };
+    std::optional<strix::spec::ArmSelector> spec_selector;
+    std::optional<strix::spec::ContextProposer> spec_context;
+    strix::spec::Proposal lookup_proposal;
+    static constexpr unsigned spec_drafts =
+        static_cast<unsigned>(model_data::glm_5_3_flash::speculation::rtx::max_lookup_drafts);
+    static_assert(spec_drafts >= 1 && spec_drafts <= 3);  // four rows fit the native decode workspace
+    void reset_speculation() {
+        have_draft = false;
+        spec_selector.reset();
+        spec_context.reset();
+        lookup_proposal = {};
+    }
+    void bind_speculation() {
+        spec_selector.emplace();
+        spec_selector->add_observed("mtp", [](std::uint64_t, std::uint32_t rows) { return rows >= 2; });
+        spec_selector->add_observed("plain");
+        spec_selector->add_observed("lookup", [this](std::uint64_t, std::uint32_t rows) {
+            return rows >= 2 && !lookup_proposal.tokens.empty();
+        });
+    }
     unsigned tier_ids()const{return dopt.mtp_spec?(spec_drafts+1)*routed_topk:routed_topk;}
     std::vector<std::vector<std::byte>> snapshot;std::vector<std::uint32_t> snapshot_tokens;
     static void check_device(){
@@ -1391,7 +1404,7 @@ struct Runtime::Impl {
         // Same drain/ring reset as a failed prefill before any reuse.
         try{run(input,"glm-pf-rtx-native-v1",StateSink{});}catch(...){in_session=false;session_failed();
             for(auto& r:ring){r.layer=-1;if(r.read.valid())try{r.read.get();}catch(...){}cudaEventRecord(r.retired.e,compute.s);}cudaStreamSynchronize(compute.s);throw;}
-        in_session=false;sess.begin(input);have_draft=false;spec_ctl=SpecControl{};routes_header("session-"+std::to_string(++route_sessions),input.size());auto j=Json::object();j.set("frontier",int(sess.frontier()));j.set("prefill_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());j.set("prefill_timings",last_timings);j.set("row_tile",int(tile));j.set("row_tile_choice",tile_choice);
+        in_session=false;sess.begin(input);reset_speculation();routes_header("session-"+std::to_string(++route_sessions),input.size());auto j=Json::object();j.set("frontier",int(sess.frontier()));j.set("prefill_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());j.set("prefill_timings",last_timings);j.set("row_tile",int(tile));j.set("row_tile_choice",tile_choice);
         // The prefill's own expert cache traffic (counter delta since the last read: reset_open or the last token), so
         // file units read during prefill are visible per request and the first decode token counts only its own traffic.
         if(prefill_via_cache&&ts_tier&&tier.get()==ts_tier){try{j.set("prefill_expert_cache",ts_tier->collect_stats());}catch(const std::exception& e){j.set("prefill_expert_cache_error",std::string(e.what()));}}
@@ -1489,36 +1502,67 @@ struct Runtime::Impl {
         ck(enqueue_argmax(dlogits.as<float>(),vocab_size,1,argres.as<U32>()+16,argres.as<U32>()+64,compute.s));ck(cudaMemcpyAsync(host,argres.as<U32>()+16,12,cudaMemcpyDeviceToHost,compute.s));
     }
     void take_draft(const U32* h){have_draft=h[0]<vocab_size&&h[1]==0;draft_host=h[0];}
-    // One cycle: verify [pending, d1..dK] at P..P+K with the plain step's per-row ops (trunk rows = K+1 <= 4),
-    // accept greedily (the longest prefix of drafts equal to the targets, then the target after it), commit
-    // m+1 tokens, MTP over the committed rows, next MTP draft. Drafts: the prompt lookup (spec_lookup, up to
-    // spec_drafts tokens) when the session's suffix occurred before, else the MTP draft (one token). The rows stay
-    // inside one KDA block. A plain step instead when no draft exists or one token is wanted. Rejected rows need no
-    // undo: the KDA working state and the tail are rebuilt from the block checkpoint every step (promotion only
-    // when the last committed row ends the block), and their DSA rows (and pools) are rewritten by later steps.
-    // A non-finite verify flag falls back to the plain step at P (the flag cannot tell the rows apart).
-    Json decode_spec(bool qualification,unsigned max_tokens){
-        need(decode_mode&&dopt.mtp_spec,"decode_spec needs the service opened with mtp_self_spec");
-        Json restored;if(restore_pending&&sess.open())restored=run_pending_restore();
-        const bool plain=!dopt.spec_always&&spec_ctl.plain;const auto begin=std::chrono::steady_clock::now();Json out;
-        if(plain){out=decode_step(qualification,spec_ctl.left==1); // the last plain step drafts for the next cycle
-            auto t=Json::array();t.push(out.find("token")->as_int());out.set("tokens",t);
-            if(qualification){auto g=Json::array();g.push(out.find("logits_sha256")->as_string());out.set("logits",g);}out.set("drafted",0);out.set("accepted",0);}
-        else out=decode_spec_step(qualification,max_tokens);
-        const auto n=out.find("tokens")->as_array().size();
-        if(!dopt.spec_always){if(!(plain&&spec_ctl.left==1))spec_observe(plain,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count()/double(n));
-            out.set("spec_path",plain?"plain":"verify");spec_next();}
-        if(restored.is_object())out.set("deferred_restore",restored);observe(out);return out;}
-    Json decode_spec_step(bool qualification,unsigned max_tokens){
-        const unsigned P=sess.position();
-        std::vector<U32> drafts;bool from_mtp=false;
-        if(dopt.spec_lookup)drafts=lookup_draft(sess.tokens(),spec_drafts);
-        if(drafts.empty()&&have_draft){drafts.assign(1,draft_host);from_mtp=true;}
-        const unsigned R=std::min({unsigned(drafts.size())+1,kda_block-P%kda_block,max_tokens,capacity-1-P});
-        if(R<2){auto r=decode_step(qualification,true);
-            auto t=Json::array();t.push(r.find("token")->as_int());r.set("tokens",t);
-            if(qualification){auto g=Json::array();g.push(r.find("logits_sha256")->as_string());r.set("logits",g);}r.set("drafted",0);r.set("accepted",0);return r;}
-        drafts.resize(R-1);
+    Json decode_spec(bool qualification, unsigned max_tokens, std::span<const U32> stop = {}) {
+        need(decode_mode && dopt.mtp_spec, "decode_spec needs the service opened with mtp_self_spec");
+        need(max_tokens > 0, "decode_spec needs a positive token budget");
+        Json restored;
+        if (restore_pending && sess.open()) restored = run_pending_restore();
+        const unsigned pos = sess.position();
+        const unsigned rows = std::min({spec_drafts + 1, kda_block - pos % kda_block,
+                                        max_tokens, capacity - 1 - pos});
+        const auto begin = std::chrono::steady_clock::now();
+        lookup_proposal.tokens.clear();
+        if (dopt.spec_lookup && rows >= 2) {
+            if (!spec_context) spec_context.emplace();
+            const auto stream = std::span<const U32>(sess.tokens());
+            spec_context->commit(stream.subspan(static_cast<std::size_t>(spec_context->tokens())));
+            spec_context->propose(lookup_proposal, {}, rows - 1);
+        }
+
+        if (!spec_selector) bind_speculation();
+        const auto arm = rows < 2 ? spec_selector->active()
+            : dopt.spec_always ? (lookup_proposal.tokens.empty() ? mtp_arm : lookup_arm)
+            : spec_selector->begin_pass(pos, rows);
+        const std::span<const U32> drafts = arm == lookup_arm ? std::span<const U32>(lookup_proposal.tokens)
+            : arm == mtp_arm && have_draft && rows >= 2 ? std::span<const U32>(&draft_host, 1)
+            : std::span<const U32>();
+        auto out = drafts.empty() ? decode_spec_plain(qualification, arm != plain_arm)
+                                  : verify_drafts(qualification, drafts, arm == mtp_arm, stop);
+        if (!dopt.spec_always && rows >= 2) {
+            std::array<U32, spec_drafts + 1> emitted{};
+            const auto& tokens = out.find("tokens")->as_array();
+            for (std::size_t i = 0; i < tokens.size(); ++i) emitted[i] = static_cast<U32>(tokens[i].as_int());
+            const auto* digest = out.find("digest_ms");
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            spec_selector->end_pass(arm, std::span<const U32>(emitted).first(tokens.size()),
+                                    ms - (digest ? digest->as_double() : 0.0));
+        }
+        out.set("spec_path", drafts.empty() ? "plain" : "verify");
+        out.set("spec_arm", spec_selector->stats(arm).name);
+        if (restored.is_object()) out.set("deferred_restore", restored);
+        observe(out);
+        return out;
+    }
+    Json decode_spec_plain(bool qualification, bool seed) {
+        auto out = decode_step(qualification, seed);
+        auto tokens = Json::array();
+        tokens.push(out.find("token")->as_int());
+        out.set("tokens", tokens);
+        if (qualification) {
+            auto digests = Json::array();
+            digests.push(out.find("logits_sha256")->as_string());
+            out.set("logits", digests);
+        }
+        out.set("drafted", 0);
+        out.set("accepted", 0);
+        return out;
+    }
+    // Verify inside one KDA block. Rejected rows are rebuilt from its checkpoint
+    // and DSA rewrites them when later steps reach those positions.
+    Json verify_drafts(bool qualification, std::span<const U32> drafts, bool from_mtp,
+                       std::span<const U32> stop) {
+        const unsigned P = sess.position();
+        const unsigned R = static_cast<unsigned>(drafts.size()) + 1;
         try{
             auto begin=std::chrono::steady_clock::now();index_query_pool.reset();timeline.start(compute.s);ck(cudaMemsetAsync(flag.p,0,4,compute.s));
             // host_small: argres rows 0..15, flag 24, verify tokens 32.., MTP tokens 40.., draft 48..50
@@ -1527,11 +1571,13 @@ struct Runtime::Impl {
             else ck(cudaMemcpyAsync(tokens.as<U32>()+P,hs+32,4*R,cudaMemcpyHostToDevice,compute.s));
             trunk(P,R);
             ck(cudaMemcpyAsync(hs,argres.p,16*R,cudaMemcpyDeviceToHost,compute.s));ck(cudaMemcpyAsync(hs+24,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::head,compute.s);ck(cudaStreamSynchronize(compute.s));
-            if(hs[24]){tier->end_token();have_draft=false;return decode_spec_step(qualification,1);}
+            if(hs[24]){tier->end_token();have_draft=false;return decode_spec_plain(qualification,true);}
             auto choice=[&](unsigned j){HeadChoice c{hs[4*j],hs[4*j+1],0};std::memcpy(&c.logit,hs+4*j+2,4);return c;};
-            std::vector<U32> out;unsigned m=0;U32 t=accept_choice(choice(0));
-            while(m+1<R&&drafts[m]==t){out.push_back(drafts[m]);++m;t=accept_choice(choice(m));}
-            out.push_back(t);const unsigned c=m+1; // committed rows P..P+m, emitted d1..dm then t
+            std::vector<U32> out;
+            const auto m = strix::spec::greedy_verified_tokens(
+                drafts, [&](std::size_t row) { return accept_choice(choice(static_cast<unsigned>(row))); },
+                [&](U32 token) { return std::find(stop.begin(), stop.end(), token) != stop.end(); }, out);
+            const unsigned c = static_cast<unsigned>(out.size());
             auto record=Json::object();auto tok=Json::array(),dig=Json::array();for(auto y:out)tok.push(std::uint64_t(y));
             double digest_ms=0;
             if(qualification){auto digest_begin=std::chrono::steady_clock::now();std::vector<float> host(vocab_size);
@@ -1569,7 +1615,7 @@ struct Runtime::Impl {
     std::vector<Buffer*> session_buffers(){return {&kda_s,&kda_c,&ck_s,&ck_c,&tail,&dlat,&dkey,&dgate,&dpool};}
     void snapshot_session(){need(decode_mode&&sess.open(),"no open session");ck(cudaStreamSynchronize(compute.s));snapshot.clear();
         for(auto* b:session_buffers()){snapshot.emplace_back(b->bytes);ck(cudaMemcpy(snapshot.back().data(),b->p,b->bytes,cudaMemcpyDeviceToHost));}snapshot_tokens=sess.tokens();}
-    void restore_session(){need(decode_mode&&!snapshot.empty(),"no session snapshot");have_draft=false;spec_ctl=SpecControl{};ck(cudaStreamSynchronize(compute.s));std::size_t j=0;
+    void restore_session(){need(decode_mode&&!snapshot.empty(),"no session snapshot");reset_speculation();ck(cudaStreamSynchronize(compute.s));std::size_t j=0;
         for(auto* b:session_buffers())ck(cudaMemcpy(b->p,snapshot[j++].data(),b->bytes,cudaMemcpyHostToDevice));sess.reset();sess.begin(snapshot_tokens);}
 };
 Runtime::Runtime(const std::string& path,unsigned cap,unsigned rows,bool source,bool graphs,unsigned floor_gib,bool legacy,bool serial,const VerifiedManifest* verified,unsigned max_device,unsigned max_pinned,bool require_file,bool decode,const DecodeOptions& dopts):p_(std::make_unique<Impl>(path,cap,rows,source,graphs,floor_gib,verified,max_device,max_pinned,require_file,decode,dopts)){
@@ -1666,10 +1712,9 @@ std::string Runtime::generate(std::span<const U32> prompt,unsigned max_new,std::
     auto start=std::chrono::steady_clock::now();auto prefill=p_->begin_session(prompt);receipt.set("prefill",prefill);
     auto loop=std::chrono::steady_clock::now();auto steps=Json::array(),generated=Json::array();std::string reason="max_new_tokens";double first_ms=0;
     std::uint64_t logical=0,h2d=0,file=0,sel[3]{},lookups=0,misses=0,file_reads=0,pinned_hits=0,device_hits=0;
-    // mtp_self_spec: each step is one verify cycle emitting 1..4 tokens (the plain greedy tokens); tokens after a stop
-    // token are not emitted (the session frontier may lie past it).
+    // Each speculative pass commits only verified tokens through the first stop.
     const bool spec=p_->dopt.mtp_spec;bool stopped=false;
-    for(unsigned i=0;i<max_new&&!stopped;){auto r=spec?p_->decode_spec(qualification,max_new-i):p_->decode_one(qualification);
+    for(unsigned i=0;i<max_new&&!stopped;){auto r=spec?p_->decode_spec(qualification,max_new-i,stop):p_->decode_one(qualification);
         if(i==0)first_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         const auto& e=*r.find("experts");auto num=[&](const char* k){auto* v=e.find(k);return v?std::uint64_t(v->as_int()):0ULL;};
         logical+=num("logical_bytes");h2d+=num("h2d_bytes");file+=num("file_bytes");sel[0]+=num("device_selections");sel[1]+=num("pinned_selections");sel[2]+=num("file_selections");lookups+=num("lookups");misses+=num("misses");file_reads+=num("file_reads");pinned_hits+=num("pinned_hits");device_hits+=num("device_hits");

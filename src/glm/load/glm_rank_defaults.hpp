@@ -8,6 +8,7 @@
 // --baseline / STRIX_GLM_BASELINE=1 restores the old path of every item (except where noted) unless that item is set
 // explicitly; a default whose precondition fails falls back with one notice line (prefill auto at world 1, see the app).
 #pragma once
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include <strix/weight/family.hpp>
 
 #include "glm_model_facts.hpp"
@@ -125,8 +126,8 @@ inline const std::vector<EnvItem>& env_items() {
          "Measurement: prefill dense rows v4 runs the exact projections on the shared FMA-rows core, same ascending fmaf chain, bitwise == v3; exact two-node prefill 12.68 / 12.69 s vs 12.81 s at 8,192 tokens, logits / state / token hashes equal (=3 restores v3). Dense rows v3 groups the projections of one input (KDA f_a / g_a / b, DSA wk / gate / weights_proj) in one 128 x 64 launch, same ascending fmaf chain, bitwise == v2; grouped calls 6.77 vs 9.33 ms (KDA) and 6.62 vs 8.98 ms (DSA) at 8192 rows; TTFT 14.34 -> 14.29 s at 8,192 tokens (=2 restores v2, =1 v1)", false, true},
         {"pf-dense-form-auto", "STRIX_GLM_PF_DENSE_FORM", "0", "0",
          "Guard: physical form of dense rows v4 (shared FMA-rows core), read only with STRIX_GLM_PF_DENSE_ROWS=4: 0 selects the form per shape, 1..7 force one form where the shape admits it (diagnostic; every form gives the same bytes)", false, true},
-        {"spec-arbiter", "STRIX_SPEC_ARBITER", "1", "0",
-         "Measurement: each MTP cycle chooses plain / MTP chain / prompt lookup (<= 7 drafts) with the shared strix::spec Arbiter, priced from the replicated cost table (both ranks decide the same); tokens stay the greedy tokens (verify, fnv equal), pair ABBA 256 tokens 20.4 -> 15.1 ms/token at 1K, 21.1 -> 15.0 at 6K, 19.7 -> 13.7 on a copy prompt (=0 restores the MTP chain alone)", false, true},
+        {"spec-arbiter", "STRIX_SPEC_ARBITER", model_data::glm_5_3_flash::speculation::hip::lookup ? "1" : "0", "0",
+         "The shared arm selector compares MTP, one-row verify and context lookup using the replicated cost table (=0 keeps the MTP chain alone)", false, true},
         {"max-rows-auto", "STRIX_GLM_MAX_ROWS_AUTO", "1", "0",
          "Measurement: exact 8192 vs 4096 rows, 8K TTFT -4 %, 32K 116.3 -> 109.9 s (-5.5 %); +7.3 GiB per rank", false, true},
         {"pf-staged", "STRIX_GLM_PF_STAGED", "1", "0",
@@ -535,7 +536,9 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     const std::string requested_prefill = r.prefill.value_or(env("STRIX_GLM_PREFILL") ? env("STRIX_GLM_PREFILL") : "auto");
     const bool eligible = !env_is(env, "STRIX_GLM_SMOKE_HEAD", "1") && e.identity.value != "r1b-all" &&
                           r.xch == "comm" && requested_prefill != "wmma" && (r.world == 1 || r.world == 2);
-    e.mtp_spec_candidate = normal_decode && requested.value_or(!e.baseline) && r.mtp.value_or(true) && r.xch == "comm";
+    e.mtp_spec_candidate = normal_decode &&
+        requested.value_or(!e.baseline && model_data::glm_5_3_flash::speculation::hip::mtp) &&
+        r.mtp.value_or(true) && r.xch == "comm";
     const bool enabled = e.mtp_spec_candidate && eligible && facts.mtp_complete;
     e.mtp_spec = {enabled ? "1" : "0", requested ? "explicit" : src_b};
     if (r.mtp) e.mtp = {*r.mtp ? "1" : "0", "explicit"};
