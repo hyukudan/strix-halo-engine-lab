@@ -258,6 +258,12 @@ void test_glm_turbo_pair_and_scope() {
     CHECK(rd::prefill_link(link2bq, false) == "usb4-host-2x1x40");
     CHECK(rd::prefill_settings(rd::prefill_link(link2bq, false), true) != rd::kTurboPrefillSettings);
     CHECK(rd::single_lane_prefill(true, 8192, 8448, 8192, 64, true, rd::prefill_link(link2bq, false)).link == "usb4-host-2x1x40");
+    // The same host route with both cables negotiated at 20 Gb/s: a measured layout with its own key; +direct is not.
+    std::array<Stream, 2> link2bq20{{{"0", 20.0}, {"1", 20.0}}};
+    CHECK(rd::measured_prefill_pair(device, link2bq20, false));
+    CHECK(!rd::measured_prefill_pair(device, link2bq20, true));
+    CHECK(rd::prefill_link(link2bq20, false) == "usb4-host-2x1x20");
+    CHECK(rd::prefill_settings(rd::prefill_link(link2bq20, false), true) != rd::prefill_settings("usb4-host-2x1x40", true));
     std::array<Stream, 1> one_cable{{{"0", 40.0}}};
     CHECK(!rd::measured_prefill_pair(device, one_cable, false));
 
