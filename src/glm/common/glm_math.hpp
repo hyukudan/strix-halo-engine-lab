@@ -22,8 +22,21 @@
 namespace strix::glm {
 
 // ---------------------------------------------------------------- model constants (checked against config.json at load)
-inline constexpr float kEps = 1e-5F, kHcEps = 1e-6F, kL2Eps = 1e-6F, kLnEps = 1e-6F, kGateLow = -5.0F;
-inline constexpr float kClamp = 10.0F, kRouteScale = 2.5F, kRouteDenEps = 1e-20F;
+namespace arithmetic = ::strix::model_data::glm_5_3_flash::arithmetic;
+inline constexpr float kEps = ::strix::model::nearest_float(arithmetic::rms_eps);
+inline constexpr float kHcEps = ::strix::model::nearest_float(arithmetic::hc_eps);
+inline constexpr float kL2Eps = ::strix::model::nearest_float(arithmetic::l2_eps);
+inline constexpr float kLnEps = ::strix::model::nearest_float(arithmetic::ln_eps);
+inline constexpr float kGateLow = ::strix::model::nearest_float(arithmetic::gate_lower_bound);
+inline constexpr float kClamp = ::strix::model::nearest_float(arithmetic::clamp);
+inline constexpr float kRouteScale = ::strix::model::nearest_float(arithmetic::route_scale);
+inline constexpr float kRouteDenEps = ::strix::model::nearest_float(arithmetic::route_den_eps);
+inline constexpr float kInvSqrt128 = ::strix::model::nearest_float(arithmetic::inv_sqrt128);
+inline constexpr float kInvSqrt32 = ::strix::model::nearest_float(arithmetic::inv_sqrt32);
+inline constexpr float kMlaScale = ::strix::model::nearest_float(arithmetic::mla_scale);
+static_assert(kEps == 1e-5F && kHcEps == 1e-6F && kL2Eps == 1e-6F && kLnEps == 1e-6F);
+static_assert(kGateLow == -5.0F && kClamp == 10.0F && kRouteScale == 2.5F && kRouteDenEps == 1e-20F);
+static_assert(kInvSqrt128 == 0.088388347648318F && kInvSqrt32 == 0.17677669529663687F && kMlaScale == 0.0625F);
 // The router, bound from models/glm-5.3-flash.toml [moe.route]: sigmoid + selection bias, ordered keys, ids ascending,
 // renormalised, x 2.5 (host route, Tier A route_wave_kernel).
 inline constexpr ::strix::moe::RoutePolicy kRoutePolicy = [] {
@@ -42,9 +55,6 @@ static_assert(kRoutePolicy.score == ::strix::moe::RouteScore::sigmoid && kRouteP
               kRoutePolicy.renorm_eps == kRouteDenEps && kRoutePolicy.scale == kRouteScale,
               "kRoutePolicy == the former shared preset glm5 {sigmoid, bias, ordered_bits, ascending_id, 288, 8, 1, 1, "
               "true, true, 1e-20F, 2.5F}");
-inline constexpr float kInvSqrt128 = 0.088388347648318F;   // RN32(128^-1/2): KDA q scale, indexer score scale
-inline constexpr float kInvSqrt32 = 0.17677669529663687F;  // RN32(32^-1/2): indexer head weights
-inline constexpr float kMlaScale = 0.0625F;                // 256^-1/2 (exact)
 
 constexpr bool is_kda_layer(unsigned l) { return l < kLayers && l % 4 != 3; }
 constexpr bool is_moe_layer(unsigned l) { return l >= kFirstMoe; }

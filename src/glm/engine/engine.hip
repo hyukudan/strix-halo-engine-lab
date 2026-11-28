@@ -80,12 +80,6 @@ namespace strix::glm::engine {
 static_assert(moe::kHidden == kHidden && moe::kExperts == kExperts && moe::kTopE == kTopE && moe::kInter * 2 == kExpertI);
 static_assert(pf::kMoeHidden == kHidden && pf::kMoeExperts == kExperts && pf::kMoeTop == kTopE && pf::kMoeInter * 2 == kExpertI);
 static_assert(xfer::GlmSchedule::kLayers == kLayers && xfer::kRowF32 == std::size_t{kHidden} * sizeof(float));
-static_assert(kEps == static_cast<float>(model::contract::rms_eps) && kHcEps == static_cast<float>(model::contract::hc_eps));
-static_assert(kL2Eps == static_cast<float>(model::contract::l2_eps) && kLnEps == static_cast<float>(model::contract::ln_eps));
-static_assert(kGateLow == static_cast<float>(model::contract::gate_lower_bound) && kClamp == static_cast<float>(model::contract::clamp));
-static_assert(kRouteScale == static_cast<float>(model::contract::route_scale) && kRouteDenEps == static_cast<float>(model::contract::route_den_eps));
-static_assert(kInvSqrt128 == static_cast<float>(model::contract::inv_sqrt128) && kInvSqrt32 == static_cast<float>(model::contract::inv_sqrt32));
-static_assert(kMlaScale == static_cast<float>(model::contract::mla_scale));
 
 namespace {
 
