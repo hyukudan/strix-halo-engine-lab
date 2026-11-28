@@ -9,6 +9,7 @@
 #include "strix/serve/state_cache_stats.hpp"
 #include "strix/qwen/cache_admission.hpp"
 #include "strix/profiles/qwen.hpp"
+#include "strix/profile/promotion_scope.hpp"
 
 #include "qwen_prefill_options.hpp"
 #include "strix/decode_execution_options.hpp"
@@ -291,6 +292,9 @@ struct Options {
     strix::qwen::profile::Resolution product_profile;
     // Device class (architecture) and the device product identity (device/hip_cost_identity.hpp) the profile ladder reads.
     std::string profile_device_class, profile_device_product;
+    // The promotion scope of this run (pack content identity, route cli / serve, ranks), read once in parse_options and only
+    // when the run spells the promotion key (a sealed Qwen promotion row or STRIX_PROMOTION_KEY=1). Empty: no promotion row decides.
+    strix::profile::PromotionScope promotion;
     std::string mtp_bundle_path;
     // A bundle synthesized from a registry drafter has no file: its options (one argument per line) stand in for
     // the file's text wherever the bundle is identified again (calibration golden identity).
@@ -2176,6 +2180,23 @@ inline std::string qwen_ladder_execution(const Options& o, std::uint64_t prompt_
     return strix::profile::ladder_execution({"hip", o.profile_device_product,
         {prompt_tokens, capacity, 1U, chunk, chunk, 0U, 0U, static_cast<std::uint32_t>(o.generate_tokens)}, settings});
 }
+// The promotion key of the same prefill: the same backend, device product, workload and settings, plus the run scope
+// (pack, route, ranks) held in Options::promotion. Empty while the scope is unknown (promotion row cannot decide).
+inline std::string qwen_promotion_execution(const Options& o, std::uint64_t prompt_tokens) {
+    if (!o.promotion.known()) return {};
+    const std::uint64_t capacity = std::max<std::uint64_t>(o.context_tokens, prompt_tokens);
+    const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        o.known_prefix_prefill_rows ? o.known_prefix_prefill_rows : prompt_tokens, 0xFFFFFFFFULL));
+    const std::string settings = "rotary-factor=" + std::to_string(o.rotary.factor()) + "|mtp=" + (o.mtp.enabled ? "1" : "0");
+    return strix::profile::ladder_promotion_execution({"hip", o.profile_device_product,
+        {prompt_tokens, capacity, 1U, chunk, chunk, 0U, 0U, static_cast<std::uint32_t>(o.generate_tokens)}, settings,
+        o.promotion.scope()});
+}
+// Whether this run spells the promotion key: a sealed promotion row of the Qwen ladder, or STRIX_PROMOTION_KEY=1.
+inline bool qwen_promotion_key_wanted() {
+    const char* request = std::getenv(std::string(strix::profile::kPromotionKeySwitch).c_str());
+    return strix::profile::promotion_key_wanted(strix::qwen::profile::ladder_rows, request != nullptr ? request : "");
+}
 // The profile of one prefill of `prompt_tokens`: the CLI prompt, or one HTTP request's prompt (same code, same
 // regime: phase, prompt length as context, one lane, device class, execution key).
 inline strix::qwen::profile::Resolution resolve_request_product_profile(const Options& o, std::uint64_t prompt_tokens) {
@@ -2183,6 +2204,7 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     auto inputs = o.product_profile_inputs;
     if (prompt_tokens != 0) inputs.max_prompt_tokens = prompt_tokens;
     inputs.regime = strix::profile::Regime{strix::profile::Phase::prefill, prompt_tokens, 1, o.profile_device_class, execution};
+    inputs.regime.promotion_execution = qwen_promotion_execution(o, prompt_tokens);
     return strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
 }
 
@@ -4004,6 +4026,8 @@ inline Options parse_options(
     options.product_profile_inputs.regimes = strix::qwen::profile::fast_regimes;
     options.profile_device_class = std::string(device_class);
     options.profile_device_product = std::string(device_product);
+    options.promotion = strix::profile::promotion_scope(qwen_promotion_key_wanted(), std::string(device_product),
+        options.model_path, options.http_serve ? "serve" : "cli", 1U);
     // A serving capacity is not a request's actual prompt length: HTTP keeps the startup regime (no execution key), so
     // the band rows (for example TURBO cap9 on 4,096-32,768 prompt tokens) are CLI-only. The server's levers are process
     // global; a per-request resolution needs request-scoped levers first.

@@ -961,6 +961,21 @@ int main() {
                qwen_ladder_execution(turbo, 8192U).find("backend=hip") != std::string::npos &&
                qwen_ladder_execution(turbo, 8192U).find(product) != std::string::npos,
                "the CLI regime carries a non-empty execution key");
+        {
+            // The promotion key: unknown scope -> empty; known scope -> pack / route / ranks spelled; ordinary key unchanged.
+            const std::string sha(64, 'a');
+            auto scoped = turbo;
+            const std::string ordinary = qwen_ladder_execution(scoped, 8192U);
+            expect(qwen_promotion_execution(scoped, 8192U).empty(), "no promotion scope: the promotion execution is empty");
+            scoped.promotion = strix::profile::PromotionScope{product, sha, "cli", 1U};
+            const std::string promoted = qwen_promotion_execution(scoped, 8192U);
+            expect(promoted.find("pack=" + sha + "|route=cli|ranks=1") != std::string::npos &&
+                   qwen_ladder_execution(scoped, 8192U) == ordinary && ordinary.find("pack=") == std::string::npos,
+                   "a known scope spells pack / route / ranks in the promotion key; the ordinary key is unchanged");
+            scoped.promotion.route = "serve";
+            expect(qwen_promotion_execution(scoped, 8192U).find("route=serve") != std::string::npos,
+                   "the serve route spells route=serve");
+        }
         for (const std::uint64_t prompt : {4096U, 6000U, 8192U, 8193U, 20000U, 32768U})
             expect(prune(turbo, prompt) == std::pair<std::string, bool>{"cap9", true} &&
                    !prune(fast, prompt).second, "TURBO resolves cap9 inside the bands, FAST does not");
