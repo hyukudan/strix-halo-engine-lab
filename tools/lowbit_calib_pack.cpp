@@ -638,6 +638,9 @@ int main(int argc, char** argv) {
         }
         DequantTensors dequant_out;
         wei::Digest256 calibration{};
+        const bool checked_calibration = !args.checked_role.empty() && std::ranges::any_of(selected, [](const auto& item) {
+            return item.second.technique != Technique::rtn;
+        });
         double total_rtn = 0.0, total_sel = 0.0;
         const auto process = [&](Selection& selection, const wei::calib::InputMoments* input,
                                  const wei::calib::InputMoments* held, const std::vector<float>& importance,
@@ -725,7 +728,7 @@ int main(int argc, char** argv) {
                     wei::PackCoding coding;
                     if (!args.checked_role.empty())
                         coding = {args.checked_role, std::string("clip-") + technique_name(tech) +
-                                  (a.fit ? "-fitted@1" : "-fixed@1"), calibration};
+                                  (a.fit ? "-fitted@1" : "-fixed@1"), tech == Technique::rtn ? wei::Digest256{} : calibration};
                     writer->add(name, storage_id(a.format, a.fit), n, k, digest, std::move(coded.bytes), coded.header,
                                 std::move(coding));
                 }
@@ -740,7 +743,7 @@ int main(int argc, char** argv) {
             for (std::size_t layer = 0; layer < args.moments.size(); ++layer) {
                 const auto& fit_path = args.moments[layer];
                 const auto cal = [&] {
-                    if (args.checked_role.empty() || args.technique == Technique::rtn)
+                    if (!checked_calibration)
                         return wei::calib::MomentSet::read(fit_path, args.moments_bytes);
                     std::shared_ptr<const wei::Source> fit;
                     if (const auto status = wei::open_source(fit_path, fit); !status)

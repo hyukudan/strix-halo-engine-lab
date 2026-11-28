@@ -160,6 +160,12 @@ def run(packer, planner, work):
     mixed_identity, packed = read_pack("mixed.lp")
     assert mixed_identity == checkpoint and [packed[x][0] for x in (a, b)] == ["strix.sp3", "strix.sp2"]
     assert packed[a][2] != outputs[a][2]
+    cli(packer, *mixed, "--out", "checked.lp", "--checked-role", "expert", "--technique", "rtn")
+    checked = (work / "checked.lp").read_bytes().split(b"\nend\n", 1)[0].decode().splitlines()
+    assert checked[0] == "strix-lowbit-pack/v3 2"
+    rows = {row.split()[1]: row.split() for row in checked if row.startswith("tensor ")}
+    assert rows[a][13] == "clip-both-fitted@1" and rows[b][13] == "clip-importance-fitted@1"
+    assert all(int(rows[name][14], 16) != 0 for name in (a, b))
     layer_map.write_text(f"tensor\tlayer\n{a}\tsame\n{b}\tsame\n", encoding="ascii")
     cli(packer, *selection, *study, "--sp-error-limit", str(limit), "--sp-plan-out", "same.tsv")
     assert (work / "same.tsv").read_text(encoding="ascii").splitlines()[1:] == [
