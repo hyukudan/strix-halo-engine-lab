@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "strix/ernie/draft.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 
 namespace strix::ernie::pair {
@@ -210,6 +211,7 @@ template <class Device, class Link>
     ::strix::pair::PipeOptions options;
     options.validate = layers::validator(identity, count, kCut, window, ops.row_bytes);
     options.profile_label = "ernie-pair-profile";
+    options.profile = ::strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");  // per-window transfer ms on stderr
     const auto pipe = std::make_unique<::strix::pair::Pipe>(
         rank == 0U ? 0U : 1U, count, [&link](std::span<const std::byte> d) { link.send(d); },
         [&link](std::span<std::byte> d) { link.receive(d); },
@@ -217,7 +219,9 @@ template <class Device, class Link>
             if constexpr (requires { link.abort(std::string{}); }) link.abort("ernie pair prefill stopped");
         },
         std::move(options), [&] { return device.make_staging(std::size_t{window} * ops.row_bytes); });
-    return layers::prefill(place, prompt, window, identity, rank == 0U ? nullptr : pipe.get(), rank == 0U ? pipe.get() : nullptr, ops);
+    auto stats = layers::prefill(place, prompt, window, identity, rank == 0U ? nullptr : pipe.get(), rank == 0U ? pipe.get() : nullptr, ops);
+    if constexpr (requires { device.observe_prefill(stats); }) device.observe_prefill(stats);  // probes (native rank)
+    return stats;
 }
 
 template <class Link>

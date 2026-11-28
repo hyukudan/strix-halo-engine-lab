@@ -390,6 +390,15 @@ int run(int argc, char** argv) {
         if (rank == 1U)
             std::printf("rank1 chat %u seam_digest sum=%.9g sumsq=%.9g n=%zu\n", info.chat, digest.sum, digest.squares, digest.count);
     };
+    // Flow-shop timeline of each prompt (host clock, per window): wait = idle on the input frame, sync = seam load + fence
+    // (consumer) or seal (producer), enqueue = the forward call.
+    probe.prefill = [&](const strix::pair::layers::PrefillStats& s) {
+        std::printf("rank%u prefill windows=%zu total_ms=%.1f wait_ms=%.1f seal_ms=%.1f", rank, s.window_ms.size(), s.total_ms,
+                    s.wait_ms, s.seal_ms);
+        for (std::size_t w = 0; w < s.window_ms.size(); ++w)
+            std::printf(" w%zu=%.1f/%.1f/%.1f", w, s.wait_window_ms[w], s.sync_window_ms[w], s.enqueue_window_ms[w]);
+        std::printf("\n");
+    };
 
     const auto t_load = clock_type::now();
     dev::HipRank device(rank, settings.model, settings.context, std::move(probe), expert_pack);

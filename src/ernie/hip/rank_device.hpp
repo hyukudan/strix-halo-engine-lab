@@ -150,6 +150,7 @@ struct Probe {
     RankForward::Observer observer;                                   // after each layer, when set
     std::function<void()> end;                                        // after the layers of the step
     std::function<void(const pair::StepInfo&, std::span<const float>)> seam;  // the step's seam rows
+    std::function<void(const ::strix::pair::layers::PrefillStats&)> prefill;   // the prompt's flow-shop timeline
 };
 
 // The Device of the pair session protocol on this rank's layers.
@@ -223,6 +224,9 @@ public:
         };
         ops.fence = [this] { check(hipStreamSynchronize(stream_), "stage fence"); };
         return ops;
+    }
+    void observe_prefill(const ::strix::pair::layers::PrefillStats& stats) const {
+        if (probe_.prefill) probe_.prefill(stats);
     }
     // The seam staging of the pipe: pinned host memory + device snapshot, ordered on this rank's stream.
     std::shared_ptr<::strix::pair::PipeStaging> make_staging(std::size_t bytes) {
