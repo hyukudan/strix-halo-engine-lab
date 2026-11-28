@@ -2,6 +2,7 @@
 #include "hy4/ref/hy4_dfly_ref.hpp"
 
 #include "strix/ds41_layer.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/weight_archive.hpp"
 
 #include <algorithm>
@@ -105,8 +106,7 @@ public:
             for (std::size_t i = 0; i < v.size(); ++i) {
                 std::uint16_t lo = 0;
                 std::memcpy(&lo, src + 2U * i, 2U);
-                const std::uint32_t bits = std::uint32_t{lo} << 16U;
-                std::memcpy(&v[i], &bits, 4U);
+                v[i] = numeric::bf16_bits::bf16_to_float(lo);
             }
             return cache_.emplace(name, std::move(v)).first->second;
         }
