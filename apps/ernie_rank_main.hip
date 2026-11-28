@@ -317,12 +317,12 @@ int step_timing(RankForward& forward, unsigned rank, const std::vector<unsigned>
 // --decode-timing: the decode step of this rank alone (no peer). For each length: a synthetic prompt of that length
 // (untimed, pieces of kMaxRows rows), then kSteps one-row steps (the serial decode step: one row uploaded, the layers, on
 // rank 1 the head on the row and the logits download, one stream synchronisation per step), then verify-shaped calls of
-// 2, 4 and 8 rows (rewound to the same position before each call; on rank 1 the head on every row). The step clock is on
+// 2, 4, 8 and 16 rows (rewound to the same position before each call; on rank 1 the head on every row). The step clock is on
 // for the timed calls; the head is timed with its own event pair. Values are synthetic (timing does not depend on them).
 // After each width: the batch-invariance check of that verify window (one call vs the same rows one by one).
 int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, unsigned context) {
     constexpr unsigned kSteps = 16U, kWarm = 4U, kCalls = 4U;
-    constexpr unsigned kWidths[] = {2U, 4U, 8U};
+    constexpr unsigned kWidths[] = {2U, 4U, 8U, 16U};
     RankForward& forward = device.forward();
     const hipStream_t s = device.stream();
     dev::Head* const head = device.head();
@@ -411,8 +411,8 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
         std::fflush(stdout);
     };
     for (const unsigned length : lengths) {
-        if (length == 0U || length + kWarm + kSteps + 8U > context)
-            throw std::invalid_argument("--decode-timing length + 28 must fit --ctx");
+        if (length == 0U || length + kWarm + kSteps + 16U > context)
+            throw std::invalid_argument("--decode-timing length + 36 must fit --ctx");
         forward.reset();
         dev::check(hipStreamSynchronize(s), "decode-timing reset sync");
         for (unsigned position = 0; position < length; position += dev::kMaxRows) {
