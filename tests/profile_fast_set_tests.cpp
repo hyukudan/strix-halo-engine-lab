@@ -167,7 +167,7 @@ void check_gates(std::string_view tag, std::span<const p::Lever> rows, std::span
 
 // The checker itself: both forms of the original MiniMax defect must fail.
 // Qwen 27B HIP decode KV read (hip_profile::resolve_decode_kv): --kv int8 = the Int8G16 shadow through the split-K
-// decode, --decode-attn split = the BF16 split-K walk; exact refuses both; no tier selects either by default.
+// decode, --decode-attn split = the BF16 split-K walk; exact refuses both; fast defaults to split, turbo to int8.
 void decode_kv_resolution() {
     namespace hp = strix::qwen35::hip_profile;
     const auto with = [](std::vector<std::string> words) {
@@ -178,13 +178,33 @@ void decode_kv_resolution() {
         }
         return f;
     };
-    for (const auto tier : {p::Name::fast, p::Name::turbo, p::Name::standard}) {
-        const auto r = hp::resolve_decode_kv(tier, {});
-        require(!r.kv8 && !r.split && r.kv.precision == hp::kvp::Precision::bf16, "decode kv: no tier selects kv8 / split");
+    const auto ex = hp::resolve_decode_kv(p::Name::standard, {});
+    require(!ex.kv8 && !ex.split && ex.kv.precision == hp::kvp::Precision::bf16, "decode kv: exact = exact walk, BF16");
+    const auto fast = hp::resolve_decode_kv(p::Name::fast, {});
+    require(fast.split && !fast.kv8 && fast.kv.precision == hp::kvp::Precision::bf16, "decode kv: fast default = split, BF16");
+    const auto turbo = hp::resolve_decode_kv(p::Name::turbo, {});
+    require(turbo.kv8 && turbo.split && turbo.kv.form == "kv-shadow-i8g16-v1" &&
+                turbo.kv.source == hp::kvp::Source::tier && turbo.kv.json().find("turbo-default") != std::string::npos,
+            "decode kv: turbo default = int8 shadow, receipt names the tier default");
+    const auto fast_off = hp::resolve_decode_kv(p::Name::fast, with({"--decode-attn", "exact"}));
+    require(!fast_off.split && !fast_off.kv8, "decode kv: fast --decode-attn exact = exact walk");
+    const auto turbo_bf16 = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "bf16"}));
+    require(turbo_bf16.split && !turbo_bf16.kv8 && turbo_bf16.kv.precision == hp::kvp::Precision::bf16,
+            "decode kv: turbo --kv bf16 = split over BF16");
+    const auto turbo_exact = hp::resolve_decode_kv(p::Name::turbo, with({"--decode-attn", "exact"}));
+    require(!turbo_exact.split && !turbo_exact.kv8 && turbo_exact.kv.precision == hp::kvp::Precision::bf16 &&
+                turbo_exact.kv.note.find("--decode-attn exact") != std::string::npos,
+            "decode kv: turbo --decode-attn exact = exact walk over BF16, with a note");
+    bool contradiction = false;
+    try {
+        (void)hp::resolve_decode_kv(p::Name::turbo, with({"--decode-attn", "exact", "--kv", "int8"}));
+    } catch (const std::invalid_argument&) {
+        contradiction = true;
     }
+    require(contradiction, "decode kv: --decode-attn exact with --kv int8 is refused");
     const auto kv8 = hp::resolve_decode_kv(p::Name::fast, with({"--kv", "int8"}));
     require(kv8.kv8 && kv8.split && kv8.kv.form == "kv-shadow-i8g16-v1", "decode kv: --kv int8 = kv8 shadow form");
-    const auto split = hp::resolve_decode_kv(p::Name::turbo, with({"--decode-attn", "split"}));
+    const auto split = hp::resolve_decode_kv(p::Name::turbo, with({"--decode-attn", "split", "--kv", "bf16"}));
     require(split.split && !split.kv8 && split.kv.precision == hp::kvp::Precision::bf16, "decode kv: split keeps BF16");
     bool refused = false;
     try {
