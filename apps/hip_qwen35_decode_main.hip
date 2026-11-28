@@ -39,6 +39,8 @@
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/spec/engine_target.hpp"
+#include "strix/spec/declared_arms.hpp"
+#include "strix/model_data/qwen3_8_27b.hpp"
 #include "../src/core/dense_linear.hpp"
 #include "../src/core/dense_linear_iu4.hpp"
 #include "../src/xport/tp_gather_hip.hpp"
@@ -410,7 +412,7 @@ int main(int argc, char** argv) try {
     std::uint64_t steps = 0, accepted = 0;
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
     const auto t0 = std::chrono::steady_clock::now();
-    if (chain) {  // exact speculation: every window is verified; emitted tokens are the target's greedy tokens
+    if (plan.mtp_reason != "off" && state_in.empty() && state_out.empty()) {  // every proposed token is verified against the target
         namespace sp = strix::spec;
         std::vector<std::uint32_t> out{std::uint32_t(generated[0])};
         if (drows) {  // the subset is chosen by the prompt first: its share of the head is the draft price (fixed costs)
@@ -419,22 +421,27 @@ int main(int argc, char** argv) try {
         }
         const double head_fraction = drows ? double(drows->rows()) / double(V) : 1.0;
         const auto bc = hip_dense_block_config(plan, head_fraction, costs);
-        sp::BlockDrafter drafter(bc, chain.get());
-        hip_dense_seed_verify(drafter, bc.max_block, bc.fixed_costs, costs);
+        sp::BlockSetup setup;
+        setup.max_rows = bc.max_block;
+        setup.tune = [&](sp::BlockConfig& config) { config = bc; };
+        setup.seed = [&](sp::BlockDrafter& drafter) { hip_dense_seed_verify(drafter, bc.max_block, bc.fixed_costs, costs); };
+        sp::DeclaredArms drafters(strix::model_data::qwen3_8_27b::drafter::arms, setup,
+            [&](std::string_view name) -> sp::ChainDrafter* { return name == "mtp" ? chain.get() : nullptr; }, tp_on);
+        auto& selector = drafters.selector();
         std::printf("spec config: costs %s (%s), verify ms r1 %.1f r2 %.1f r3 %.1f r4 %.1f r8 %.1f r16 %.1f (iu4 scalar_x %d), "
                     "draft flush %.2f step %.2f ms (head %.1f %%), chain cap %u, max block %u, sources copy%s%s, context cost %s\n",
                     hip_dense_cost_mode_name(plan.costs), costs.source == HipDenseCostSource::calibrated ? "calibrated" : "table",
                     hip_dense_verify_ms(costs, 1), hip_dense_verify_ms(costs, 2), hip_dense_verify_ms(costs, 3),
                     hip_dense_verify_ms(costs, 4), hip_dense_verify_ms(costs, 8), hip_dense_verify_ms(costs, 16), int(scalar_x),
                     bc.chain_seed_flush_ms, bc.chain_seed_step_ms, 100.0 * head_fraction, bc.chain_max_k, bc.max_block,
-                    bc.chain ? ",chain" : "", bc.hybrid ? ",hybrid" : "", sp::context_cost_name(drafter.arbiter().config()).c_str());
-        drafter.commit(uprompt);
-        drafter.commit(std::span<const std::uint32_t>(out.data(), 1));
+                    bc.chain ? ",chain" : "", bc.hybrid ? ",hybrid" : "", sp::context_cost_name(selector.drafter(0).arbiter().config()).c_str());
+        selector.commit(uprompt);
+        selector.commit(std::span<const std::uint32_t>(out.data(), 1));
         std::uint64_t k_hist[HipEngine::max_rows()] = {};  // drafts verified per step
         E->set_draft_rows(drows.get());
         sp::EngineVerifyTarget<HipEngine> target(*E);
-        target.set_observer([&](const HipRowsOut& o, std::uint32_t r) { chain->observe_verify(o, r); });
-        sp::BlockSpeculator spec(drafter, target);
+        if (chain) target.set_observer([&](const HipRowsOut& o, std::uint32_t r) { chain->observe_verify(o, r); });
+        sp::BlockSpeculator spec(selector, target);
         spec.start(out[0]);
         while (out.size() < gen) {
             sp::StepParams p;
@@ -453,7 +460,9 @@ int main(int argc, char** argv) try {
         std::string hist;
         for (std::uint32_t k = 0; k < HipEngine::max_rows(); ++k)
             if (k_hist[k]) hist += " " + std::to_string(k) + ":" + std::to_string(k_hist[k]);
-        spec_lines = "k hist (drafts verified: steps):" + hist + "\n" + drafter.stats().line() + "\n";
+        spec_lines = "k hist (drafts verified: steps):" + hist + "\n";
+        for (std::size_t arm = 0; arm < selector.size(); ++arm)
+            spec_lines += selector.stats(arm).name + ": " + selector.drafter(arm).stats().line() + "\n";
     } else {
         for (unsigned s = 1; s < gen; ++s) {
             const int id = generated.back();

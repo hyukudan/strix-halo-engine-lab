@@ -407,9 +407,10 @@ struct CudaEngine::Impl {
     std::unique_ptr<StepProgram> step_program;
 #endif
     std::uint64_t last_nodes = 0;
-    // One-row MTP body graphs keyed by the hidden input pointer (the chain's carry buffer); pointers seen once ran eagerly.
-    std::vector<std::pair<const float*, Graph>> mtp_graphs;
-    std::vector<const float*> mtp_eager;
+    // A one-row MTP graph captures both the hidden input and the session's cache.
+    using MtpGraphKey = std::pair<const float*, const __nv_bfloat16*>;
+    std::vector<std::pair<MtpGraphKey, Graph>> mtp_graphs;
+    std::vector<MtpGraphKey> mtp_eager;
 
     template <class T>
     T* alloc(std::size_t n, bool zero = false) {
@@ -982,6 +983,7 @@ struct CudaEngine::Impl {
         std::unordered_map<std::uint32_t, Graph> graphs;
         std::uint32_t last_groups = 0, last_rows = 0;
         std::vector<SlotRows> last;
+        __nv_bfloat16 *mtp_k = nullptr, *mtp_v = nullptr;
         std::size_t kv_stride = 0, conv_stride = 0, delta_stride = 0;
     } ss;
 
@@ -1020,7 +1022,7 @@ struct CudaEngine::Impl {
         return t;
     }
 
-    void configure_slots(std::uint32_t n) {
+    void configure_slots(std::uint32_t n, bool mtp) {
         if (opt.dense_activation || opt.decode_attn8 || opt.qual_null_order)
             throw std::invalid_argument("configure_slots: narrow activations, FP8 decode and the qualification null require a single session");
         if (n == 0) throw std::runtime_error("configure_slots: n must be >= 1");
@@ -1029,6 +1031,10 @@ struct CudaEngine::Impl {
         try {
         ss.n = n;
         ss.kv_stride = static_cast<std::size_t>(c.kv_heads) * opt.max_positions * c.head_dim;
+        if (mtp && mtp_ok) {
+            ss.mtp_k = alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true);
+            ss.mtp_v = alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true);
+        }
         ss.conv_stride = static_cast<std::size_t>(gd.conv_channels()) * 3;
         ss.delta_stride = 2 * static_cast<std::size_t>(gd.value_heads) * gd.key_dim * gd.value_dim;
         for (std::uint32_t l = 0; l < c.layers; ++l) {
@@ -1071,6 +1077,13 @@ struct CudaEngine::Impl {
 
     void check_slot(std::uint32_t slot) const {
         if (slot >= ss.n) throw std::runtime_error("slot out of range (configure_slots first)");
+    }
+
+    void select_mtp_slot(std::uint32_t slot) {
+        check_slot(slot);
+        if (!ss.mtp_k) throw std::logic_error("slot MTP cache is unavailable");
+        mkc = ss.mtp_k + slot * ss.kv_stride;
+        mvc = ss.mtp_v + slot * ss.kv_stride;
     }
 
     void reset_slot(std::uint32_t slot) {
@@ -1930,14 +1943,16 @@ struct CudaEngine::Impl {
             mtp_body(hidden_dev, rows);
             return;
         }
+        const MtpGraphKey key{hidden_dev, mkc};
+        const auto sessions = std::size_t{ss.n} + 1U;
         for (auto& [p, g] : mtp_graphs)
-            if (p == hidden_dev) {
+            if (p == key) {
                 CK(cudaGraphLaunch(g.exec.get(), s));
                 return;
             }
-        if (std::find(mtp_eager.begin(), mtp_eager.end(), hidden_dev) == mtp_eager.end()) {
-            if (mtp_eager.size() >= 8) mtp_eager.erase(mtp_eager.begin());
-            mtp_eager.push_back(hidden_dev);
+        if (std::find(mtp_eager.begin(), mtp_eager.end(), key) == mtp_eager.end()) {
+            if (mtp_eager.size() >= 8U * sessions) mtp_eager.erase(mtp_eager.begin());
+            mtp_eager.push_back(key);
             mtp_body(hidden_dev, rows);
             return;
         }
@@ -1957,8 +1972,8 @@ struct CudaEngine::Impl {
         std::size_t n = 0;
         CK(cudaGraphGetNodes(g.get(), nullptr, &n));
         gr.nodes = n;
-        if (mtp_graphs.size() >= 4) mtp_graphs.erase(mtp_graphs.begin());
-        mtp_graphs.emplace_back(hidden_dev, std::move(gr));
+        if (mtp_graphs.size() >= 4U * sessions) mtp_graphs.erase(mtp_graphs.begin());
+        mtp_graphs.emplace_back(key, std::move(gr));
         CK(cudaGraphLaunch(mtp_graphs.back().second.exec.get(), s));
     }
     // Runner-up slot of a feed slot (nullptr stays nullptr).
@@ -2383,7 +2398,8 @@ void CudaEngine::read_hidden(const float* dev, std::uint32_t rows, float* host) 
     CK(cudaMemcpyAsync(host, dev, static_cast<std::size_t>(rows) * p_->c.hidden * 4, cudaMemcpyDeviceToHost, p_->s));
     CK(cudaStreamSynchronize(p_->s));
 }
-void CudaEngine::configure_slots(std::uint32_t n) { p_->configure_slots(n); }
+void CudaEngine::configure_slots(std::uint32_t n, bool mtp) { p_->configure_slots(n, mtp); }
+void CudaEngine::select_mtp_slot(std::uint32_t slot) { p_->select_mtp_slot(slot); }
 std::uint32_t CudaEngine::slot_count() const { return p_->ss.n; }
 std::uint32_t CudaEngine::slot_committed(std::uint32_t slot) const {
     p_->check_slot(slot);
