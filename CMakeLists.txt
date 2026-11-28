@@ -7582,7 +7582,7 @@ if(STRIX_ENABLE_CUDA_DS41)
         list(APPEND strix_ds41_cuda_targets strix_ds41_cuda_tier)
         add_executable(strix-cuda-ds41-replica apps/cuda_ds41_replica.cu)
         target_link_libraries(strix-cuda-ds41-replica PRIVATE strix_ds41_cuda_tier strix_ds41_cuda_prefill strix_ds41_cuda_dspark
-                              strix_ds41_rtx_profile strix_spec)
+                              strix_ds41_rtx_profile)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${STRIX_TIERSTREAM_LIBRARY}")
         file(SHA256 "${STRIX_TIERSTREAM_LIBRARY}" strix_tierstream_sha256)
         target_compile_definitions(strix-cuda-ds41-replica PRIVATE STRIX_TIERSTREAM_SHA256="${strix_tierstream_sha256}")
