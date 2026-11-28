@@ -35,7 +35,10 @@ enum Op : std::uint32_t {
     kOpSampleRound = 11,   // collective_reads: sample_round(arg entries); body = lane + sample_words() per entry
     kOpRowLogits = 12,     // collective_reads: read_row_logits(arg, row = flag)
     kOpSampleRow = 13,     // collective_reads: sample_row(arg, row = flag, sampler, position); body = sample_words()
-    kOpLast = kOpSampleRow,
+    // verify_with_prompts(members, groups, tokens): arg groups, flag members; body = lane, rows per group, then lane,
+    // first, rows per member, then the members' tokens, then the verify tokens
+    kOpVerifyPrompts = 14,
+    kOpLast = kOpVerifyPrompts,
 };
 // Variable records: [kind, n, n words]. Commit: accept[]. Capture: lane, committed[]. Restore: lane, rows, prompt[0, rows]
 // (prompt[0, rows) when the whole prompt was restored).
@@ -272,6 +275,44 @@ void ReplicatedCohort::verify(std::span<const CohortGroup> groups, std::span<con
     }
 }
 
+ForwardPromptRows ReplicatedCohort::forward_prompt_rows() const { return local_.forward_prompt_rows(); }
+
+void ReplicatedCohort::verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                                           std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+    if (prompts.empty()) {
+        if (!groups.empty()) verify(groups, tokens, top);
+        return;
+    }
+    std::uint64_t rows = 0;
+    body_.clear();
+    for (const auto& g : groups) {
+        body_.push_back(g.lane);
+        body_.push_back(g.rows);
+        rows += g.rows;
+    }
+    if (rows != tokens.size() || top.size() != tokens.size())
+        throw std::invalid_argument("cohort replica: verify rows, tokens and top disagree");
+    for (const auto& m : prompts) {
+        body_.push_back(m.lane);
+        body_.push_back(m.first ? 1U : 0U);
+        body_.push_back(words_of(m.tokens.size(), "prompt member"));
+    }
+    for (const auto& m : prompts) body_.insert(body_.end(), m.tokens.begin(), m.tokens.end());
+    body_.insert(body_.end(), tokens.begin(), tokens.end());
+    read_groups_.assign(groups.begin(), groups.end());  // as verify: both ranks run every group as read
+    for (auto& g : read_groups_) g.reads_scores = true;
+    send(kOpVerifyPrompts, words_of(groups.size(), "groups"), words_of(prompts.size(), "prompt members"), body_);
+    try {
+        local_.verify_with_prompts(prompts, read_groups_, tokens, top);
+    } catch (const std::exception& error) {
+        abort_replica(error.what());
+        throw;
+    } catch (...) {
+        abort_replica("cohort replica: rank 0 verify failed");
+        throw;
+    }
+}
+
 void ReplicatedCohort::commit(std::span<const std::uint32_t> accept) {
     check_open();
     if (options_.local_ops) local_.commit(accept);
@@ -467,6 +508,26 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 }
                 tokens = body.subspan(2U * n);
                 if (rows != tokens.size()) throw pair::ProtocolError("cohort replica: group rows and tokens disagree");
+            } else if (op == kOpVerifyPrompts) {
+                const std::uint64_t n = in[kWArg], m = in[kWFlag];
+                if (m == 0U || 2U * n + 3U * m > body.size()) throw pair::ProtocolError("cohort replica: truncated mixed verify");
+                std::uint64_t rows = 0, prompt_rows = 0;
+                for (std::uint64_t g = 0; g < n; ++g) {
+                    groups.push_back({body[2U * g], body[2U * g + 1U], true});
+                    rows += body[2U * g + 1U];
+                }
+                const auto heads = body.subspan(2U * n, 3U * m);
+                for (std::uint64_t k = 0; k < m; ++k) prompt_rows += heads[3U * k + 2U];
+                if (2U * n + 3U * m + prompt_rows + rows != body.size())
+                    throw pair::ProtocolError("cohort replica: mixed verify rows and tokens disagree");
+                members.clear();
+                std::size_t at = 2U * n + 3U * m;
+                for (std::uint64_t k = 0; k < m; ++k) {
+                    const std::size_t r = heads[3U * k + 2U];
+                    members.push_back({heads[3U * k], body.subspan(at, r), heads[3U * k + 1U] != 0U});
+                    at += r;
+                }
+                tokens = body.subspan(at);
             } else if (op == kOpPrefillGroup) {
                 const std::uint64_t n = in[kWArg];
                 if (n == 0 || 3U * n > body.size()) throw pair::ProtocolError("cohort replica: truncated group");
@@ -543,6 +604,10 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             case kOpVerify:
                 top.resize(tokens.size());
                 local.verify(groups, tokens, top);  // rank 0 selects; rank 1 only advances its share of the forward
+                break;
+            case kOpVerifyPrompts:
+                top.resize(tokens.size());
+                local.verify_with_prompts(members, groups, tokens, top);  // members parsed above (prompt order)
                 break;
             case kOpLogits:
                 (void)local.read_final_logits(in[kWArg]);  // rank 1's share of the gather; rank 0 decides

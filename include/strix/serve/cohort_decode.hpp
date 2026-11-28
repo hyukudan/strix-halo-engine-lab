@@ -72,6 +72,23 @@ struct CohortPrompt {
     bool first = true;
 };
 
+// Prompt rows a backend's decode forward carries beside its verify rows (CohortBackend::forward_prompt_rows): the
+// engine's data, never learned. rows: prompt rows of one forward, all lanes (0 = prompts run only in passes of their
+// own: prefill / prefill_group / slices). lane_rows: of one lane per forward (0 = rows). first_rows: of the first piece
+// of a prompt (0 = lane_rows). prompt_rows: the longest prompt (rows still to append when the lane is first served)
+// that rides in decode forwards; a longer prompt keeps the prompt passes for all its rows.
+struct ForwardPromptRows {
+    std::uint32_t rows = 0;
+    std::uint32_t lane_rows = 0;
+    std::uint32_t first_rows = 0;
+    std::uint64_t prompt_rows = 0;
+    [[nodiscard]] constexpr bool enabled() const noexcept { return rows != 0U && prompt_rows != 0U; }
+    [[nodiscard]] constexpr std::uint32_t piece(bool first) const noexcept {
+        const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;
+        return first && first_rows != 0U && first_rows < lane ? first_rows : lane;
+    }
+};
+
 // One lane of a round proposal (CohortBackend::propose_round): the lane and the most draft rows its window may carry.
 struct CohortProposal {
     std::uint32_t lane = 0;
@@ -177,6 +194,19 @@ public:
     [[nodiscard]] virtual PrefillGroupCapacity prompt_group_capacity() const;
     [[nodiscard]] virtual std::uint32_t prompt_route_class(std::uint64_t rows) const;
     virtual void prefill_group(std::span<const CohortPrompt> members);
+    // Prompt rows inside the decode forward. forward_prompt_rows: the limits (default: none, prompts run in passes of
+    // their own). verify_with_prompts: ONE forward that appends each member's tokens to its lane as
+    // prefill(lane, tokens, first) would, plus verify(groups, tokens, top) (groups may be empty: a forward of prompt
+    // rows only). A backend that declares limits guarantees any cut of a prompt into pieces within them leaves the
+    // lane's committed state, and a whole-prompt lane's last-row scores, bitwise as its prefill does (EXACT holds).
+    // The prompt rows are committed by the call (they are not part of the pending window: commit() covers the groups
+    // only, and is not called when groups is empty). For prefill_emits_first, the first id of a member whose piece
+    // ends its prompt comes from that piece's last row: prefill_top / read_final_logits / sample_final(lane) serve it
+    // after the call, before commit. Default: the prefills, then the verify (no shared pass; a prefill_emits_first
+    // backend that declares limits overrides it).
+    [[nodiscard]] virtual ForwardPromptRows forward_prompt_rows() const { return {}; }
+    virtual void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                                     std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top);
     // First token from the prefill. Default false: the last prompt token is the lane's first decode row. True: the
     // lane's WHOLE prompt is read by prefill / prefill_group (the last slice ends with the last prompt token), and the
     // first generated id is decided from that prefill's last row: prefill_top(lane) = its greedy id, and
@@ -343,6 +373,11 @@ struct CohortConfig {
     // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
     // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
     PrefillGroupPolicy prompt_group{};
+    // Prompt rows inside the decode forward (default on; false = the off switch): while a lane decodes, prompts within
+    // the backend's CohortBackend::forward_prompt_rows ride in the decode round's forward (oldest first, after every
+    // decoding lane's certain row, before draft rows) instead of passes of their own. A backend with no limits is
+    // unaffected.
+    bool forward_prompts = true;
     // One stderr line per step (CohortDecoder::step): the prompt rows and wall of the step's prefill call, the decode
     // lanes and wall of its decode round, the scheduler's idle time before it, the prompts waiting and the decode
     // time owed (prompt_share). Diagnostic only: no schedule or bits change.
@@ -422,6 +457,9 @@ public:
     // Grouped prompt passes run and the prompts they served.
     [[nodiscard]] std::uint64_t prompt_groups() const noexcept { return prompt_groups_; }
     [[nodiscard]] std::uint64_t grouped_prompts() const noexcept { return grouped_prompts_; }
+    // Prompt rows served inside decode forwards (CohortConfig::forward_prompts), and the forwards that carried them.
+    [[nodiscard]] std::uint64_t forward_prompt_rows() const noexcept { return forward_prompt_rows_; }
+    [[nodiscard]] std::uint64_t forward_prompt_passes() const noexcept { return forward_prompt_passes_; }
     // Gap-bounded pieces whose predicted pass + decode round exceeded prompt_gap_ms (the floor or an indivisible piece
     // was the only choice), and the largest predicted excess (ms).
     [[nodiscard]] std::uint64_t gap_overshoots() const noexcept { return gap_overshoots_; }
@@ -479,6 +517,7 @@ private:
     std::unique_ptr<StepScratch> step_scratch_;
     std::uint64_t order_ = 0, steps_ = 0, rows_ = 0, used_bytes_ = 0;
     std::uint64_t prompt_groups_ = 0, grouped_prompts_ = 0, gap_overshoots_ = 0;
+    std::uint64_t forward_prompt_rows_ = 0, forward_prompt_passes_ = 0;
     std::uint64_t lane_spec_steps_ = 0, lane_spec_suspends_ = 0, lane_spec_resumes_ = 0, lane_spec_lookup_only_ = 0;
     std::uint64_t lane_spec_ready_false_ = 0;
     std::uint32_t lane_spec_rows_ = 0;  // the lane speculator's widest window (max_rows within rows_per_forward)

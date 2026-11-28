@@ -109,6 +109,10 @@ public:
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;
+    // Prompt rows inside the decode forward: the limits are rank 0's backend's; the mixed forward runs on both ranks.
+    [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override;
+    void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                             std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override;
     [[nodiscard]] bool prefill_emits_first() const override;
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override;
     [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override;
