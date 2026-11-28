@@ -63,6 +63,7 @@ NATIVE_HEADERS = {
     "src/attn_core/index_score_wmma.hpp",
     "src/attn_core/masks.hpp",
     "src/attn_core/prepared_bf16_attention.hpp",
+    "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
     "src/attn_core/select.hpp",
     "src/attn_core/select_radix3.hpp",
     "src/attn_core/select_threshold.hpp",
