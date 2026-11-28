@@ -416,8 +416,11 @@ public:
                 if (g_stop.load()) queue.shutdown();  // a signal ends the owner between requests
                 cohort_lead.replica->keepalive();
             });
-            cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica,
-                cohort::config(eng.capacity()), std::move(hooks));
+            auto cohort_config = cohort::config(eng.capacity());
+            const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
+            cohort_config.context_draft = lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0;
+            cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica, cohort_config,
+                                                                 std::move(hooks));
         } else {
             lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
                 session_runtime ? &sessions : nullptr);
