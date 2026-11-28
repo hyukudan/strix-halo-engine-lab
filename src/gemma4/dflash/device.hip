@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 #include "device.hpp"
+#include "attn_core/kv_publication_device.hpp"
 #include "gemma4/model/model.hpp"
 #include "attn_core/chunk_decode.hpp"
 #include <algorithm>
@@ -130,15 +131,6 @@ __global__ void merge_kernel(Read r, const float* partials, float* out, unsigned
         const float value = numerator / denominator;
         out[std::size_t(blockIdx.x) * r.dim + d] = value; finite(value, failure);
     }
-}
-__global__ void publish_kernel(float* k, float* v, const float* staged_k, const float* staged_v,
-    const std::uint64_t* positions, unsigned rows, unsigned width) {
-    const unsigned layer = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * width) return;
-    const unsigned row = i / width, d = i % width;
-    const auto dest = (std::size_t(layer) * window + positions[row] % window) * width + d;
-    k[dest] = staged_k[std::size_t(layer) * rows * width + i];
-    v[dest] = staged_v[std::size_t(layer) * rows * width + i];
 }
 struct Layer {
     LinearView q, k, v, o, gate, up, down, input_norm, ffn_norm, q_norm, k_norm;
@@ -359,8 +351,8 @@ void DeviceDrafter::publish_append() {
     auto& d = *impl_; d.good(); require(!d.pending.empty(), "no staged append");
     try {
         const auto rows = unsigned(d.pending.size()), width = unsigned(d.s.kv_width());
-        hipLaunchKernelGGL(publish_kernel, dim3((rows * width + 255U) / 256U, d.s.layers), dim3(256), 0, nullptr,
-            d.k.as<float>(), d.v.as<float>(), d.staged_k.as<float>(), d.staged_v.as<float>(), d.positions.as<std::uint64_t>(), rows, width);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::kv_publication::publish_ring_kernel<window>), dim3((rows * width + 255U) / 256U, d.s.layers), dim3(256), 0, nullptr,
+            d.k.as<float>(), d.v.as<float>(), d.staged_k.as<float>(), d.staged_v.as<float>(), d.positions.as<std::uint64_t>(), rows, width, 0U, nullptr);
         launched(); gpu::synchronize();
         auto tags = d.host_tags;
         for (auto p : d.pending) tags[p % window] = p;
