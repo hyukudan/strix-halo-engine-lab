@@ -9,6 +9,7 @@
 #include "strix/model_content_hash.hpp"
 #include "strix/pair/lockstep.hpp"
 #include "strix/pair/embed_frame.hpp"
+#include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/serve/api.hpp"
@@ -167,7 +168,13 @@ class Communicator {
 public:
     CommunicatorStats stats() const {return {};}
     void* device_exchange() const {return nullptr;}
+    // Host control vote of the shared import commit: the fixture peer echoes the local vote (both ranks agree).
+    struct HostTag {std::uint32_t kind=0,id=0;std::uint64_t seq=0;};
+    void exchange_host(std::span<const std::byte> out,std::span<std::byte> in,const HostTag&) {
+        std::memcpy(in.data(),out.data(),std::min(in.size(),out.size()));
+    }
 };
+enum class TagKind : std::uint32_t {control=4};
 // Image frame transfer is outside this text-only fixture (the real header needs HIP); never silently accept it.
 std::uint32_t crc32c(std::span<const std::byte>) noexcept {
     std::fputs("DS41 owner FAIL: text fixture reached image CRC\n",stderr);
@@ -300,6 +307,7 @@ void actual_lead(Args a,const Prepare& prepare) {
     config.on_drain=[&]{state.draining.store(true);queue.shutdown();};
     prepare(queue,api,config,imports,session_jobs);
     std::thread http_thread([]{});
+    const bool pair_import_commit=a.pair_import_commit;
     const bool engine_samples=stage==nullptr;  // the serve main's capability word (outside the extracted region)
 #include "ownership.inc"
 #ifdef DS41_OWNER_ADOPTED
