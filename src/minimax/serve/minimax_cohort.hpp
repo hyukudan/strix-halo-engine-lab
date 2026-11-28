@@ -312,10 +312,15 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
 // the private lead admits the next whole prompt without waiting for decode time (it reconsiders the next candidate at
 // once), so a waiting prompt owes no decode time (prompt_share 0: one prompt call and one decode pass per step). The
 // shared default share 1 would hold each admission until the decoders got as many ms as the previous prefill took.
+// Burst admission: the private lead reads every prompt of a burst before its first decode step, so the burst's lanes
+// decode together (same-turn pair trace: its 8-lane steps cost ~72 ms over the first ~30 tokens against ~113 ms for
+// lanes one token apart; one prompt + one decode pass per step staggered the lanes, added thin passes and a staggered
+// tail: C8 x0.92 of the lead).
 [[nodiscard]] inline strix::serve::CohortConfig config(std::uint64_t capacity, bool windows = true) {
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
+    c.burst_admission = true;
     if (!windows) {
         c.context_draft = false;
         c.max_draft = 0U;

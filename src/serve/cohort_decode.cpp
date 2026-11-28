@@ -242,6 +242,9 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     validate_prompt_pieces(config_, backend_.prompt_piece_rule(),
                            config_.prompt_slice_decoding != 0U ? backend_.prompt_call_chunk(config_.prompt_slice) : 0U);
     if (config_.lane_speculation.enabled) lane_spec_rows_ = validate_lane_speculation(backend_, config_.lane_speculation);
+    // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
+    config_.burst_admission =
+        env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", config_.burst_admission ? 1U : 0U, 0U, 1U) != 0U;
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n);
 }
@@ -860,6 +863,18 @@ void CohortDecoder::step() {
         emit_first(plan.prompt.front().lane);
     }
     for (auto& [l, error] : first_done) finish(*l, std::move(error));
+    // Burst admission (CohortConfig::burst_admission): a prompt pass ran while every decoding lane still holds only its
+    // first id, and either it completed a prompt (that lane joins the next round) or another whole prompt waits in a
+    // lane: no decode round this step, so the burst's lanes take their first decode round together.
+    if (config_.burst_admission && burst_follow && (group.size() > 1U || !plan.prompt.empty())) {
+        const Lane* head = plan.prompt.empty() ? nullptr : lanes_[plan.prompt.front().lane].get();
+        bool hold = group.size() > 1U || (head != nullptr && head->prompt_left() == 0U);
+        for (std::size_t i = 0; i < lanes_.size() && !hold; ++i) {
+            const auto& c = lanes_[i];
+            hold = c && ride[i] == 0 && c->prompt_read == 0 && c->prompt_left() > 0;
+        }
+        if (hold) plan.decode_lanes.clear();
+    }
 
     // 2. Lone-lane speculation (CohortConfig::lane_speculation): while at most max_live requests are live, a greedy
     // decoding lane runs one speculator step (one verify + commit of its own) instead of the round; the ids go through

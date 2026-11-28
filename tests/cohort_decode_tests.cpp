@@ -1379,6 +1379,68 @@ void test_step_trace_changes_nothing() {
     }
 }
 
+// Burst admission (CohortConfig::burst_admission): 8 whole prompts arriving together are read back to back and all 8
+// lanes take every decode round together (no thin rounds during the admission, no staggered tail: fewer forwards);
+// without it each prompt pass is followed by a round of the lanes admitted so far. Ids equal the solo runs either way.
+class GroupCountBackend : public FakeBackend {
+public:
+    using FakeBackend::FakeBackend;
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        widths.push_back(groups.size());
+        FakeBackend::verify(groups, tokens, top);
+    }
+    std::vector<std::size_t> widths;
+};
+
+void test_burst_admission() {
+    const std::uint32_t vocab = 23;
+    std::vector<CohortRequest> burst;
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        CohortRequest r;
+        r.id = 1U + i;
+        for (std::uint32_t k = 0; k < 10U + i; ++k) r.prompt.push_back((i * 13U + k * 5U + 1U) % vocab);
+        r.max_tokens = 12;
+        burst.push_back(r);
+    }
+    const auto config = [](bool on) {
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 64;  // a whole prompt per pass
+        cfg.prompt_share = 0.0;
+        cfg.burst_admission = on;
+        return cfg;
+    };
+    std::vector<std::vector<std::uint32_t>> solo;
+    for (const auto& r : burst) {
+        FakeBackend be(8, 8, vocab);
+        CohortDecoder dec(be, config(false));
+        dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 1U && done[0].error.empty(), "burst admission: solo run");
+        solo.push_back(done[0].ids);
+    }
+    std::vector<std::size_t> widths[2];
+    for (int on = 0; on < 2; ++on) {
+        GroupCountBackend be(8, 8, vocab);
+        CohortDecoder dec(be, config(on == 1));
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == burst.size(), "burst admission: every request finishes");
+        for (const auto& r : done)
+            check(r.error.empty() && r.ids == solo.at(r.id - 1U), "burst admission: ids equal the solo run");
+        widths[on] = be.widths;
+    }
+    const bool all_wide = std::ranges::all_of(widths[1], [](std::size_t w) { return w == 8U; });
+    const bool thin_off = std::ranges::any_of(widths[0], [](std::size_t w) { return w < 8U; });
+    check(all_wide && !widths[1].empty(), "burst admission: every decode round holds all 8 lanes");
+    check(thin_off && widths[1].size() < widths[0].size(),
+          "burst admission: without it thin rounds run, with it fewer forwards");
+    std::cout << "burst admission: forwards " << widths[0].size() << " (off) -> " << widths[1].size() << " (on)\n";
+}
+
 // The constructor's checks are one shared function a launcher can call before device work (validate_prompt_pieces).
 void test_piece_validation() {
     const PromptPieceRule rule{16, 16};
@@ -1679,6 +1741,7 @@ int main() {
     test_gap_forward_price();
     test_bounded_slices_keep_forms();
     test_step_trace_changes_nothing();
+    test_burst_admission();
     test_gap_debt();
     test_gap_row_cost_floor();
     test_piece_validation();

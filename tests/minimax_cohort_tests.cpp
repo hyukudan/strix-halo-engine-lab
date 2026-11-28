@@ -590,6 +590,8 @@ void admission_hooks() {
           "config: the route's default keeps the lookup drafts");
     check(config.prompt_share == 0.0 && drafts.prompt_share == 0.0,
           "config: a waiting prompt owes no decode time (the lead admits whole prompts back to back)");
+    check(config.burst_admission && drafts.burst_admission,
+          "config: burst admission (the lead reads a burst's prompts before its first decode step)");
     const auto options = mc::replica_options();
     check(options.local_ops && options.collective_reads && options.frame_words == 16384U,
           "replica options: local commits, collective reads, 64 KiB frames");

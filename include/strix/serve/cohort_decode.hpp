@@ -370,6 +370,13 @@ struct CohortConfig {
     double prompt_gap_ms = 0.0;
     double prompt_pass_fixed_ms = 0.0;  // the backend's fixed cost of one prefill pass (data: weights re-read per pass)
     double prompt_share = 1.0;          // ms of decode owed per ms of prompt while lanes decode
+    // Burst admission (the engine's data; STRIX_SERVE_BURST_ADMISSION=0/1 overrides it): while every decoding lane
+    // holds only its prefill's first id (no decode pass ran for it yet) and another whole prompt waits in a lane, a
+    // step that ran a prompt pass skips the decode round. The prompts of a burst are then read back to back and all
+    // its lanes start decoding together: a backend whose decode step costs about the same for one lane as for all of
+    // them runs no thin passes during the admission and no staggered tail. Once any lane has run a decode pass the
+    // plan is the planner's. Scheduling only: every lane's ids are those of its solo run.
+    bool burst_admission = false;
     std::uint64_t short_first_rows = 2048;
     // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
     // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
