@@ -179,10 +179,26 @@ BackendHealth BackendProbeSlot::snapshot() const {
 bool serve_health_record_enabled() noexcept {
     return env_flag_default_on("STRIX_SERVE_HEALTH_RECORD");
 }
+void render_pair_health(Json& backend, const BackendHealth& evidence) {
+    backend.set("required_ranks", number(evidence.required_ranks));
+    backend.set("responsive_ranks", number(evidence.responsive_ranks));
+    if (evidence.pair_failure) {
+        const auto failure = *evidence.pair_failure;
+        const bool link = failure.rank == pair::Failure::unknown_rank;
+        backend.set("failure", object({{"rank", link ? Json() : Json(static_cast<std::uint64_t>(failure.rank))},
+            {"source", link ? "link" : failure.rank == 0U ? "local" : "peer"}, {"reason", pair::failure_name(failure.reason)}}));
+    }
+}
+
 HealthResponse render_health(const ServeHealthRecord& c, const BackendHealth& evidence,
     std::string_view service_state, std::string_view model, const QueueSnapshot& load, std::string_view capabilities_id) {
     auto backend = c.backend_probe_enabled ? evidence : BackendHealth{};
-    if (service_state == "failed") backend.state = BackendState::failed;
+    if (evidence.pair_failure) {
+        backend.pair_failure = evidence.pair_failure;
+        backend.required_ranks = evidence.required_ranks;
+        backend.responsive_ranks = evidence.responsive_ranks;
+    }
+    if (service_state == "failed" || evidence.pair_failure) backend.state = BackendState::failed;
     else if (service_state == "draining") backend.state = BackendState::draining;
     const bool failed = backend.state == BackendState::failed, draining = backend.state == BackendState::draining;
     const bool ready = service_state == "ready" && backend.state == BackendState::responsive &&
@@ -209,6 +225,9 @@ HealthResponse render_health(const ServeHealthRecord& c, const BackendHealth& ev
     }
     const auto info = build(c.build_info);
     const auto* proof = proof_name(backend.proof);
+    auto backend_json = object({{"state", state_name(backend.state)}, {"proof", proof ? Json(proof) : Json()},
+        {"probe_age_seconds", age(backend.probe_age_seconds)}, {"last_completion_age_seconds", age(backend.last_completion_age_seconds)}});
+    render_pair_health(backend_json, backend);
     auto out = object({{"format", "strix-service-health"}, {"revision", 1},
         {"status", failed ? "failed" : draining ? "draining" : "ok"}, {"model", Json(model)}, {"ready", ready},
         {"release", object({{"version", info.find("version") ? *info.find("version") : Json()},
@@ -226,9 +245,7 @@ HealthResponse render_health(const ServeHealthRecord& c, const BackendHealth& ev
             {"disk_enabled", c.prefix_disk_enabled}, {"disk_limit_bytes", number(c.prefix_disk_bytes)}})},
             {"sessions", object({{"enabled", false}})}, {"resident_pool", object({{"supported", false}})}})},
         {"load", object({{"queued", load.queued}, {"running", load.running}, {"sample_age_seconds", Json()}})},
-        {"backend", object({{"state", state_name(backend.state)}, {"proof", proof ? Json(proof) : Json()},
-            {"probe_age_seconds", age(backend.probe_age_seconds)}, {"last_completion_age_seconds", age(backend.last_completion_age_seconds)},
-            {"required_ranks", number(backend.required_ranks)}, {"responsive_ranks", number(backend.responsive_ranks)}})},
+        {"backend", std::move(backend_json)},
         {"preflight", preflight}});
     return {ready || interim ? 200 : 503, std::move(out)};
 }

@@ -10,11 +10,14 @@
 #include "strix/serve/media.hpp"
 #include "strix/session/embed_rows.hpp"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace strix::dist { class Transport; }
 
 namespace strix::serve {
 
@@ -113,6 +116,7 @@ struct ApiConfig {
     DeploymentCallbacks deployment;
     std::shared_ptr<const ServeHealthRecord> health_record;
     HealthProvider health_provider;
+    const dist::Transport* pair_transport = nullptr; // outlives ApiService
     std::string model_id = "qwen3.8-flash-next";
     std::uint32_t default_max_tokens = 4096;
     std::uint32_t http_slots = 0; // resolved capacity; zero leaves engine-specific headers unset
@@ -255,6 +259,8 @@ public:
     // The same prompt with what owns it: tokens, stable prefix and, for media, the EmbedTable of its virtual ids.
     [[nodiscard]] ApiChatPrompt prepare_chat_prompt(const Json& body) const;
     void set_state(std::string state);
+    // Leave a bounded window for the failed health response before the listener stops.
+    void wait_for_failed_health(std::chrono::milliseconds timeout);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

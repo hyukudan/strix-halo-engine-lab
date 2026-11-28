@@ -139,10 +139,11 @@ private:
 class Progress {
 public:
     Progress() : thread_([this] { run(); }) {}
-    ~Progress() {
+    ~Progress() { stop_and_join(); }
+    void stop_and_join() {
         { std::lock_guard lock(mutex_); stop_ = true; }
         wake_.notify_all();
-        thread_.join();
+        if (thread_.joinable()) thread_.join();
     }
     void post(std::function<void()> job) {
         wait_quiet();
@@ -262,13 +263,23 @@ public:
     ~GpuDirectExchange() override {
         // Drain unconditionally: an exchange whose finish() was called may still have its TX in flight.
         try { progress_.wait(); } catch (...) {}
+        progress_.stop_and_join();
         if (trace_ && trace_pending_) { trace_pending_ = false; write_trace(); }
         // TX operations still in flight (lazy TX completion) finish before the arenas go away.
         if (!poisoned_) try { drain_tx(std::nullopt, std::chrono::steady_clock::now() + options_.timeout); } catch (...) {}
         // Every stream that copied into or out of the arenas has finished when its events have.
+        bool retired = true;
         for (std::uint32_t s = 0; s < depth_; ++s) {
-            (void)hipEventSynchronize(send_ready_[s]);
-            (void)hipEventSynchronize(recv_done_[s]);
+            retired &= hipEventSynchronize(send_ready_[s]) == hipSuccess;
+            retired &= hipEventSynchronize(recv_done_[s]) == hipSuccess;
+        }
+        if (!retired) {
+            for (auto& link : links_) {
+                (void)link.queue->stop();
+                (void)link.queue.release();  // keep the imported pool and descriptor alive
+            }
+            std::fputs("dist: direct exchange storage quarantined after device retirement failed\n", stderr);
+            return;
         }
         for (auto& link : links_) (void)link.queue->release();
         for (std::uint32_t s = 0; s < depth_; ++s) {

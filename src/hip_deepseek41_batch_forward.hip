@@ -1346,12 +1346,14 @@ void BatchForward::exchange_host(std::span<const std::byte> out, std::span<std::
     if (host_control && m.options.communicator->host_routed(out.size())) {
         check(hipStreamSynchronize(m.stream), "control");
         m.options.communicator->exchange_host(out, in, tag);
+        m.options.communicator->transport().note_peer_response();
         return;
     }
     check(hipMemcpyAsync(m.control.p, out.data(), out.size(), hipMemcpyHostToDevice, m.stream), "control upload");
     m.options.communicator->exchange(m.stream, m.control.p, m.control.p + control_bytes, out.size(), tag);
     check(hipMemcpyAsync(in.data(), m.control.p + control_bytes, in.size(), hipMemcpyDeviceToHost, m.stream), "control download");
     check(hipStreamSynchronize(m.stream), "control");
+    m.options.communicator->transport().note_peer_response();
 }
 void BatchForward::quiesce() {
     auto& m = *impl_;

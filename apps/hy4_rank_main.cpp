@@ -254,7 +254,7 @@ void agree_hy4_pair(strix::dist::Transport& transport, unsigned rank,
             "next-token head", "wire or execution flags", "TP trip cost", "rank-zero split rate", "rank-one split rate", "teacher IDs"};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); }, fields);
     } catch (const std::exception& e) {
-        transport.abort(e.what());
+        transport.abort_pair({rank, strix::pair::FailureReason::protocol}, e.what());
         throw;
     }
 }
@@ -982,6 +982,7 @@ int run(int argc, char** argv) {
                                                                        static_cast<hipStream_t>(fwd.stream_handle()),
                                                                        channel);
     }
+    const strix::dist::PairAbortOnUnwind abort_on_failure(tpg ? &tpg->host_transport() : nullptr, static_cast<std::uint32_t>(tp_rank));
     if (measured_tp && tpg->link().route() != strix::pair::GatherRoute::channel)
         throw std::runtime_error("the pair did not open the measured channel route");
     std::ofstream dump;

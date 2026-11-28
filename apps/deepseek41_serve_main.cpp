@@ -2331,6 +2331,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     if (prefill) prefill->reconcile(fwd, 0U);
     warm_up(a, fwd, prefill, stage, dog, 0U);
     serve::ApiConfig config;
+    config.pair_transport = &comm.transport();
     // --vision: image input on this front door (declared before `api`, which refers to it; destroyed after it)
     std::unique_ptr<VisionStack> vision_stack;
     if (!a.vision.empty()) {
@@ -2681,7 +2682,11 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     });
     bool http_stopped = false;
     native_stop_http = [&] {
-        if (!http_stopped) { server.stop(); http_stopped = true; }
+        if (!http_stopped) {
+            if (state.failed.load()) api.wait_for_failed_health(std::chrono::seconds(2));
+            server.stop();
+            http_stopped = true;
+        }
     };
     server.listen();
     // --import-frames PORT: the frames import listener lives as long as this function (destroyed on every exit path)
@@ -3637,6 +3642,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         try { throw; }
         catch (const std::exception& e) { failure = e.what(); }
         catch (...) { failure = "engine failure"; }
+        comm.transport().abort_pair({0U, strix::pair::FailureReason::worker}, "DeepSeek pair worker failed");
         state.failed.store(true);
         api.set_state("failed");
         while (!running.empty()) finish(running.size() - 1U, "length", "engine failure: " + failure);
@@ -4151,6 +4157,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         failure = "engine failure";
     }
     if (!failure.empty()) {
+        comm.transport().abort_pair({0U, strix::pair::FailureReason::worker}, "DeepSeek pair worker failed");
         state.failed.store(true);
         api.set_state("failed");
         while (!running.empty()) finish(running.size() - 1U, "length", "engine failure: " + failure);
@@ -4229,7 +4236,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
             [&](auto out, auto in) { transport->exchange(out, in); }, fields);
         agree_session_limits(a, peer);
     } catch (const std::exception& e) {
-        transport->abort(e.what());
+        transport->abort_pair({rank, strix::pair::FailureReason::protocol}, e.what());
         throw;
     }
     // the device prefill exchanges a chunk's MoE half sums (<= 21 MB) in one message
@@ -4290,6 +4297,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     }
     StepTokenDigest step_tokens;
     StepProfile step_profile;
+    const strix::dist::PairAbortOnUnwind abort_on_failure(&comm.transport(), rank);
     if (rank == 0U) lead(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
     else follow(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
     if (stage) stage->close();

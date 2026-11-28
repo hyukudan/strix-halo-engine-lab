@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/decode_numerical_profile.hpp"
+#include "strix/pair/failure.hpp"
 #include "strix/preflight.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/json.hpp"
@@ -20,6 +21,7 @@ struct BackendHealth {
     BackendProof proof = BackendProof::none;
     std::optional<double> probe_age_seconds, last_completion_age_seconds;
     std::optional<std::uint64_t> required_ranks, responsive_ranks;
+    std::optional<pair::Failure> pair_failure;
 };
 // Providers must return bounded cached evidence, without runner locks or device calls.
 // A control-only ACK never establishes device readiness.
@@ -88,6 +90,7 @@ struct ServeHealthRecord {
     bool interim_unchecked_http_success = false;
 };
 struct HealthResponse { int status; Json body; };
+void render_pair_health(Json& backend, const BackendHealth&);
 [[nodiscard]] bool serve_health_record_enabled() noexcept;
 [[nodiscard]] HealthResponse render_health(const ServeHealthRecord&, const BackendHealth&,
     std::string_view service_state, std::string_view model, const QueueSnapshot&, std::string_view capabilities_id = {});

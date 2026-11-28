@@ -71,9 +71,10 @@ SeqparExchange::~SeqparExchange() {
     // Retire device users BEFORE Channel frees its RX slots, including after
     // an enqueue failure. A progress failure releases all flag wait packets.
     try { channel_.drain(); } catch (...) {}
-    for (auto s : side_.compute) if (s) (void)hipStreamSynchronize(s);
-    (void)hipStreamSynchronize(side_.stream);
-    (void)hipStreamSynchronize(stream_);
+    for (auto s : side_.compute) if (s) side_.retired &= hipStreamSynchronize(s) == hipSuccess;
+    side_.retired &= hipStreamSynchronize(side_.stream) == hipSuccess;
+    side_.retired &= hipStreamSynchronize(stream_) == hipSuccess;
+    channel_.consumers_retired(side_.retired);
 }
 
 SeqparExchange::Side::Side(unsigned max_rows, unsigned compute_streams) : streams(compute_streams) {
@@ -111,7 +112,7 @@ SeqparExchange::Side::~Side() {
     // normal execution joins and synchronizes the compute queues before exit.
     for (auto s : compute) if (s) (void)hipStreamSynchronize(s);
     if (stream) (void)hipStreamSynchronize(stream);
-    if (normalized_host) (void)strix::host_pin::release(normalized_host);
+    if (normalized_host && retired) (void)strix::host_pin::release(normalized_host);
     if (column) (void)hipEventDestroy(column);
     for (auto e : consumed) if (e) (void)hipEventDestroy(e);
     for (auto e : ready) if (e) (void)hipEventDestroy(e);
@@ -193,9 +194,9 @@ void SeqparExchange::start_gather(float* normalized, SeqparRows tile, unsigned l
     if (normalized != side_.normalized_dev) throw std::invalid_argument("glm seqpar: AG needs coherent consumer buffer");
     const auto own = seqpar_owner(tile, rank_), peer_rows = seqpar_owner(tile, 1U - rank_);
     produce(lane, producer);
-    channel_.send_host(side_.normalized_host + own.elements(), side_.normalized_host + peer_rows.elements(), own.bytes(),
-                       Tag{Kind::gather, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U});
-    (void)channel_.recv();
+    channel_.exchange_host(side_.normalized_host + own.elements(), side_.normalized_host + peer_rows.elements(), own.bytes(),
+                           Tag{Kind::gather, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U},
+                           SeqparChannel::HostOrdering::stream);
     produced(lane);
     ++site_;
 }

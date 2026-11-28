@@ -4,7 +4,8 @@
 //      deferred CRC sealed before return) deliver exactly the peer's bytes, and the device messages after them still
 //      deliver exactly (the sequence and slot ring stay aligned on both ranks);
 //   2. exchange_host() with an earlier send() not received is refused before anything is published;
-//   3. a host message corrupted on receipt fails its own exchange_host() (the bytes are never returned as valid).
+//   3. a host message corrupted on receipt fails its own exchange_host() and the peer sees the same cause;
+//   4. stream-ordered aliases exchange directly and preserve the sequence before the next caller-ordered message.
 // Every wait is bounded by the channel timeout (5 s here), so a hang fails the test instead of blocking it.
 #include <hip/hip_runtime.h>
 
@@ -13,6 +14,7 @@
 #include "xport/channel_impl.hip"
 #include "strix/dist/communicator.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -162,10 +164,45 @@ void test_corrupt_fails() {
         } catch (const std::runtime_error&) {
             threw = true;
         }
-        if (rank == 1U) expect(threw, rank, "corrupted host message returned as valid");
-        else expect(!threw, rank, "the intact side failed");
+        if (rank == 0U && !threw) {
+            std::fill(got.begin(), got.end(), 0);
+            try {
+                x.exchange_host(mine.data(), got.data(), mine.size(), Tag{Kind::control, 2U, 2U});
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+        }
+        expect(threw, rank, "the pair did not fail on the bad frame");
+        expect(x.pair_failure() == pair::Failure{1U, pair::FailureReason::protocol}, rank, "the originating rank or reason differs");
+        expect(std::all_of(got.begin(), got.end(), [](auto byte) { return byte == 0; }), rank, "failed exchange published bytes");
     }, 2U);
     std::printf("corrupted host message fails its exchange: %s\n", failures.load() != before ? "FAIL" : "PASS");
+}
+
+void test_stream_ordered_host() {
+    pair_run([](Chan& x, hipStream_t s, unsigned rank, void*) {
+        constexpr std::size_t bytes = 256;
+        void* mapped = nullptr;
+        hip_ok(hipHostMalloc(&mapped, bytes * 2, hipHostMallocMapped | hipHostMallocCoherent), "coherent aliases");
+        auto* tx = static_cast<std::uint8_t*>(mapped);
+        auto* rx = tx + bytes;
+        try {
+            std::memset(tx, static_cast<int>(rank + 1U), bytes);
+            x.exchange_host(tx, rx, bytes, Tag{Kind::control, 3U, 0U}, Chan::HostOrdering::stream);
+            hip_ok(hipStreamSynchronize(s), "coherent exchange");
+            x.drain();
+            expect(std::all_of(rx, rx + bytes, [&](auto byte) { return byte == 2U - rank; }), rank, "direct alias received wrong bytes");
+            host_message(x, rank, 0U, 120U, 1U);
+            expect(x.sent() == 2U, rank, "coherent alias changed the host sequence");
+        } catch (...) {
+            try {
+                x.drain();
+                if (hipStreamSynchronize(s) == hipSuccess) (void)hipHostFree(mapped);
+            } catch (...) {}
+            throw;
+        }
+        hip_ok(hipHostFree(mapped), "free coherent aliases");
+    });
 }
 }  // namespace
 
@@ -174,6 +211,7 @@ int main() {
         test_interleaved();
         test_refused_with_pending_send();
         test_corrupt_fails();
+        test_stream_ordered_host();
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;

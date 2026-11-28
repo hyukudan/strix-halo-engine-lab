@@ -31,18 +31,21 @@ double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::d
 
 constexpr std::size_t kTxFlag = 0, kRxFlag = 8, kHeadFlag = 16;  // u64 index: separate 64-byte lines
 
-// The one bounded wait on the channel's host flags: true once flags[index] >= sequence; false when stop() asks (every
-// poll) or the deadline passes (checked every 1024 polls). The caller reports which one and fails or aborts.
-template<class Stop>
-bool wait_host_flag(const std::uint64_t* flags, std::size_t index, std::uint64_t sequence, Clock::time_point deadline,
-                    Stop stop) {
+// Check cancellation on every poll and amortize the clock checks.
+template<class Ready, class Stop>
+bool wait_host(Clock::time_point deadline, Ready ready, Stop stop) {
     unsigned n = 0;
-    while (__atomic_load_n(&flags[index], __ATOMIC_ACQUIRE) < sequence) {
+    while (!ready()) {
         if (stop()) return false;
         if ((++n & 1023U) == 0 && Clock::now() > deadline) return false;
         _mm_pause();
     }
     return true;
+}
+template<class Stop>
+bool wait_host_flag(const std::uint64_t* flags, std::size_t index, std::uint64_t sequence, Clock::time_point deadline,
+                    Stop stop) {
+    return wait_host(deadline, [&] { return __atomic_load_n(&flags[index], __ATOMIC_ACQUIRE) >= sequence; }, stop);
 }
 constexpr std::size_t kAbortWord = 24;  // u64 index: sticky device wait abort (RxView::abort), 0 = none
 constexpr std::size_t kHeadCounter = 8;  // unsigned index in counter_dev_ (64 bytes): the head producer's own counter
@@ -332,11 +335,12 @@ Channel<Traits>::~Channel() {
         wake_.notify_all();
     }
     if (thread_.joinable()) thread_.join();
+    crc_worker_.reset();
+    bool retired = true;
     if (flags_host_ != nullptr) {
         __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);  // release any waiting stream
-        (void)hipStreamSynchronize(options_.stream);
+        retired = hipStreamSynchronize(options_.stream) == hipSuccess;
     }
-    crc_worker_.reset();
     if (!rx_trace_path_.empty()) {
         if (std::FILE* f = std::fopen((rx_trace_path_ + "." + std::to_string(options_.rank)).c_str(), "w")) {
             for (const auto& r : rx_trace_)
@@ -349,7 +353,8 @@ Channel<Traits>::~Channel() {
     }
     if (folds_ != 0) std::fprintf(stderr, "xport row_fold rank=%u folded=%llu of %llu exchanges\n", options_.rank,
                                   static_cast<unsigned long long>(folds_), static_cast<unsigned long long>(stats_.exchanges));
-    release_buffers();
+    if (retired && consumers_retired_) release_buffers();
+    else std::fprintf(stderr, "xport rank %u: channel storage quarantined after stream retirement failed\n", options_.rank);
 }
 
 template<class Traits>
@@ -457,34 +462,28 @@ void Channel<Traits>::send_copy(const void* local, std::size_t bytes, const Tag&
 }
 
 template<class Traits>
-void Channel<Traits>::send_host(const void* local, void* remote, std::size_t bytes, const Tag& tag) {
-    check();
-    if (!local || !remote || bytes == 0 || bytes > options_.capacity)
-        throw std::invalid_argument("glmxfer: direct host payload outside 1..capacity");
-    if (head_next_ != 0) throw std::logic_error("glmxfer: split_head() before send_host() (direct payloads are one frame)");
-    const auto s = next_ + 1;
-    if (s > received_ + options_.depth) throw std::logic_error("glmxfer: direct host slot still in use");
-    hip_check(hipStreamWriteValue64(options_.stream, flags_dev_ + kTxFlag, s, 0), "direct host producer ready");
-    next_ = s;
-    tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
-    if (fold_next_ != RowFold::none) throw std::invalid_argument("glmxfer: direct host messages are not folded");
-    if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
-    post(Job{s, bytes, tag, false, static_cast<const std::byte*>(local), static_cast<std::byte*>(remote)});
-}
-
-template<class Traits>
-void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag) {
+void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag,
+                                    HostOrdering ordering) {
     check();
     if (!local || !remote || bytes == 0 || bytes > options_.capacity)
         throw std::invalid_argument("xport: host exchange payload outside 1..capacity");
     if (head_next_ != 0 || fold_next_ != RowFold::none)
         throw std::logic_error("xport: split_head() / fold_next() before exchange_host() (host messages are one plain frame)");
     if (received_ != next_) throw std::logic_error("xport: exchange_host() with an earlier message not received");
+    const std::uint64_t s = next_ + 1;
+    if (ordering == HostOrdering::stream) {
+        hip_check(hipStreamWriteValue64(options_.stream, flags_dev_ + kTxFlag, s, 0), "direct host producer ready");
+        next_ = s;
+        tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
+        if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
+        post(Job{s, bytes, tag, false, static_cast<const std::byte*>(local), static_cast<std::byte*>(remote)});
+        (void)recv();
+        return;
+    }
     // After the stream drains no GPU work writes the TX flag any more (the CPU may publish the next sequence itself)
     // and every recv() wait enqueued so far was satisfied (slot s - depth is free).
     hip_check(hipStreamSynchronize(options_.stream), "host exchange: stream drain");
     check();
-    const std::uint64_t s = next_ + 1;
     std::byte* tx = tx_slot(s);
     if (options_.tx_memory == Memory::host_coherent) std::memcpy(tx, local, bytes);
     else hip_check(hipMemcpy(tx, local, bytes, hipMemcpyHostToDevice), "host exchange: TX slot");
@@ -495,8 +494,7 @@ void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t
     post(Job{s, bytes, tag, false});
     // A failure releases the RX flag with ~0, so only the deadline ends the wait unanswered.
     if (!wait_host_flag(flags_host_, kRxFlag, s, Clock::now() + options_.timeout, [] { return false; })) {
-        transport_->abort("xport: host exchange deadline");
-        throw std::runtime_error("xport: host exchange of sequence " + std::to_string(s) + " not answered within the timeout");
+        fail("xport: host exchange of sequence " + std::to_string(s) + " not answered within the timeout", pair::FailureReason::deadline);
     }
     check();
     received_ = s;
@@ -552,14 +550,10 @@ void Channel<Traits>::drain() {
         tail_deferred_ = false;
         post(Job{next_, 0, Tag{Kind::control, 0xFFFFFFFFU, 0}, true});
     }
-    const auto deadline = Clock::now() + options_.timeout;
-    while (done_.load(std::memory_order_acquire) < posted_.load(std::memory_order_acquire) && !failed_.load()) {
-        if (Clock::now() > deadline) {
-            transport_->abort("glmxfer: drain deadline");
-            throw std::runtime_error("glmxfer: drain: exchanges still in flight after the deadline");
-        }
-        _mm_pause();
-    }
+    const auto posted = posted_.load(std::memory_order_acquire);
+    const auto failed = [&] { return failed_.load(std::memory_order_acquire); };
+    if (!wait_host(Clock::now() + options_.timeout, [&] { return done_.load(std::memory_order_acquire) >= posted; }, failed) && !failed())
+        fail("glmxfer: drain: exchanges still in flight after the deadline", pair::FailureReason::deadline);
     check();
 }
 
@@ -588,22 +582,18 @@ std::string Channel<Traits>::name() const {
 }
 
 template<class Traits>
-void Channel<Traits>::fail(const std::string& why) {
+void Channel<Traits>::fail(const std::string& why, pair::FailureReason reason) {
     bool first = false;
     {
         std::lock_guard<std::mutex> g(failure_mutex_);
         first = remember_first_failure(failure_, why);
     }
-    failed_.store(true, std::memory_order_release);
-    __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-    // Never delay the abort or hold the failure mutex for diagnostic I/O.
-    try {
-        transport_->abort(why);
-    } catch (...) {
-        if (first) log_failure(failure_, options_.rank);
-        throw;
+    if (first) {
+        try { transport_->abort_pair({options_.rank, reason}, why); } catch (...) {}
+        failed_.store(true, std::memory_order_release);
+        __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+        log_failure(failure_, options_.rank);
     }
-    if (first) log_failure(failure_, options_.rank);
     throw std::runtime_error(why);
 }
 
@@ -616,7 +606,7 @@ void Channel<Traits>::process(const Job& job) {
         if (wait_host_flag(flags_host_, index, job.sequence, deadline, stopped)) return;
         if (stopped()) fail(std::string("glmxfer: stopped while waiting for a ") + what);
         fail(std::string("glmxfer: ") + what + " of sequence " + std::to_string(job.sequence) +
-             " not published within the timeout");
+             " not published within the timeout", pair::FailureReason::deadline);
     };
     // Split-producer frame: the head moves (no trailer) while the GPU still produces the tail. Plain bytes of the same
     // stream, so the peer's head lands in the same RX bytes as in the one-frame form; nothing is released before the
@@ -680,7 +670,10 @@ void Channel<Traits>::process(const Job& job) {
         fold_rows(job.fold, fx_host_ + ((job.sequence - 1) % options_.depth) * fx_stride_, options_.rank == 0 ? tx : rx,
                   options_.rank == 0 ? rx : tx, job.bytes);
     }
-    __atomic_store_n(&flags_host_[kRxFlag], job.sequence, __ATOMIC_RELEASE);
+    auto previous = __atomic_load_n(&flags_host_[kRxFlag], __ATOMIC_RELAXED);
+    // A caller-side deadline can release the waiting stream at the same time as this worker finishes.
+    if (previous == ~std::uint64_t{0} ||
+        !__atomic_compare_exchange_n(&flags_host_[kRxFlag], &previous, job.sequence, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
     if (deferred) {
         prev_rx_ticket_ = crc_worker_->submit(rx, job.bytes);  // after the release: off the critical path
         prev_sequence_ = job.sequence;
@@ -734,14 +727,8 @@ void Channel<Traits>::run() {
             last = Clock::now();
         }
     } catch (const std::exception& e) {
-        bool first = false;
-        if (!failed_.load()) {
-            std::lock_guard<std::mutex> g(failure_mutex_);
-            first = remember_first_failure(failure_, e.what());
-            failed_.store(true);
-        }
-        __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-        if (first) log_failure(failure_, options_.rank);
+        if (!failed_.load(std::memory_order_acquire))
+            try { fail(e.what(), pair::FailureReason::worker); } catch (...) {}
     }
 }
 

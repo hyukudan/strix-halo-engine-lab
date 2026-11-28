@@ -243,7 +243,8 @@ private:
     std::array<History, 32> history_{};
     std::size_t history_next_ = 0;
     void set_phase(Phase p);
-    [[noreturn]] void stop(const std::string& why);
+    [[noreturn]] void stop(const std::string& why, pair::FailureReason reason = pair::FailureReason::protocol);
+    void wait_receive_reuse(std::chrono::steady_clock::time_point deadline);
 public:
     // The communicator's state for a failure report: phase, the collective in flight, the last collectives, the
     // transport's progress.

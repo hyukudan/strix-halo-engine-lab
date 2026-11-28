@@ -1,4 +1,5 @@
 #include "strix/serve/api.hpp"
+#include "strix/dist/transport.hpp"
 #include "qwen_service_health.hpp"
 #include "rtx_state_import_routes.hpp"
 
@@ -52,6 +53,35 @@ Writer get(ApiService& api, const char* path = "/health", const char* token = nu
     HttpRequest request; request.method = "GET"; request.path = path;
     if (token) request.headers.emplace_back("authorization", std::string("Bearer ") + token);
     Writer out; api.handle(request, out); return out;
+}
+void pair_health_tests() {
+    using strix::pair::FailureReason;
+    class ControlOnly final : public strix::dist::Transport {
+        void send(std::span<const std::byte>) override { throw std::logic_error("health must not send"); }
+        void receive(std::span<std::byte>) override { throw std::logic_error("health must not receive"); }
+        void exchange(std::span<const std::byte>, std::span<std::byte>) override { throw std::logic_error("health must not exchange"); }
+        std::string name() const override { return "control-only fixture"; }
+    } transport;
+    ApiConfig config;
+    config.pair_transport = &transport;
+    GenerationQueue queue;
+    ApiService api(config, {}, queue, 8192, false);
+    api.set_state("ready");
+    transport.note_peer_response();
+    const auto healthy = parse_json(get(api).body);
+    check(at(at(healthy, "backend"), "required_ranks").as_int() == 2, "pair health requires both ranks");
+    check(at(at(healthy, "backend"), "responsive_ranks").as_int() == 2, "pair health records fresh control response");
+    transport.abort_pair({1U, FailureReason::worker}, "private failure detail");
+    transport.abort_pair({0U, FailureReason::deadline}, "secondary failure");
+    const auto response = get(api, "/v1/health");
+    check(response.status == 503 && response.body.find("private failure detail") == std::string::npos,
+          "pair health returns a public terminal response");
+    const auto failed = parse_json(response.body);
+    const auto& backend = at(failed, "backend");
+    const auto& failure = at(backend, "failure");
+    check(at(backend, "responsive_ranks").as_int() == 0 && at(failure, "rank").as_int() == 1 &&
+          at(failure, "source").as_string() == "peer" && at(failure, "reason").as_string() == "worker",
+          "pair health kept the original rank and bounded cause");
 }
 class ScriptedProbe final : public BackendProbe {
 public:
@@ -429,6 +459,7 @@ int main(int argc, char** argv) {
     }
     using namespace strix::serve;
     env("STRIX_SERVE_HEALTH_RECORD", nullptr);
+    pair_health_tests();
     probe_slot_tests();
     queue_control_tests();
     GenerationQueue queue;

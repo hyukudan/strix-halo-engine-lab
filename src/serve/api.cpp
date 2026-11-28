@@ -1,5 +1,8 @@
 #include "strix/serve/api.hpp"
+#include "strix/dist/transport.hpp"
 #include "strix/serve/secure_equal.hpp"
+
+#include <condition_variable>
 
 #include "strix/serve/chat_template.hpp"
 #include "strix/serve/constraint_selection.hpp"
@@ -445,6 +448,8 @@ struct ApiService::Impl {
     std::mutex mutex;
     std::deque<RecentRequest> recent;
     std::string state = "idle";
+    std::condition_variable failed_health;
+    bool failed_health_served = false;
     std::uint64_t requests_total = 0, requests_failed = 0;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     // The shared power sampler runs from server start (a device bind has usually started it already).
@@ -2915,6 +2920,10 @@ ApiChatPrompt ApiService::prepare_chat_prompt(const Json& body) const {
     return impl_->chat_prompt(impl_->media_in(body, media::Api::chat_completions));
 }
 void ApiService::set_state(std::string state) { const std::lock_guard lock(impl_->mutex); impl_->state = std::move(state); }
+void ApiService::wait_for_failed_health(std::chrono::milliseconds timeout) {
+    std::unique_lock lock(impl_->mutex);
+    impl_->failed_health.wait_for(lock, timeout, [&] { return impl_->failed_health_served; });
+}
 
 void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_response) {
     auto& impl = *impl_;
@@ -2957,24 +2966,52 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             std::string state;
             { const std::lock_guard lock(impl.mutex); state = impl.state; }
             if (impl.queue.draining() && state != "failed") state = "draining";
+            BackendHealth pair_evidence;
+            if (const auto* pair_transport = impl.config.pair_transport) {
+                pair_evidence.pair_failure = pair_transport->pair_failure();
+                if (pair_evidence.pair_failure) state = "failed";
+                pair_evidence.required_ranks = 2U;
+                pair_evidence.responsive_ranks = state == "ready" && pair_transport->peer_recently_responsive() ? 2U : 0U;
+                if (pair_evidence.responsive_ranks == 2U) pair_evidence.proof = BackendProof::control_only;
+            }
+            const auto send_health = [&](int status, const Json& body) {
+                response.send(status, "application/json", body.dump());
+                if (state == "failed") {
+                    const std::lock_guard lock(impl.mutex);
+                    impl.failed_health_served = true;
+                    impl.failed_health.notify_all();
+                }
+            };
             if (impl.config.health_record && serve_health_record_enabled()) {
-                BackendHealth evidence;
+                auto evidence = pair_evidence;
                 try {
                     if (impl.config.health_record->backend_probe_enabled && impl.config.health_provider)
                         evidence = impl.config.health_provider();
                 } catch (...) { evidence.state = BackendState::failed; }
+                if (pair_evidence.required_ranks) {
+                    evidence.required_ranks = pair_evidence.required_ranks;
+                    evidence.responsive_ranks = pair_evidence.responsive_ranks;
+                    evidence.pair_failure = pair_evidence.pair_failure;
+                    // A pair control response proves reachability only.
+                    if (evidence.proof == BackendProof::none) evidence.proof = pair_evidence.proof;
+                }
                 auto health = render_health(*impl.config.health_record, evidence, state,
                     impl.config.model_id, impl.queue.snapshot(),
                     impl.config.capabilities ? std::string_view(impl.capabilities_id) : std::string_view{});
                 deployment_health(health.body, impl.config.deployment);
-                response.send(health.status, "application/json", health.body.dump());
+                send_health(health.status, health.body);
                 return;
             }
             const bool failed = state == "failed", draining = state == "draining";
             Json out = Json::object(); out.set("status", Json(failed ? "failed" : draining ? "draining" : "ok")); if (!impl.config.minimal_metadata) out.set("model", Json(impl.config.model_id));
             if (impl.config.capabilities && !impl.config.minimal_metadata) out.set("capabilities_id", Json(impl.capabilities_id));
+            if (pair_evidence.required_ranks) {
+                auto backend = Json::object();
+                render_pair_health(backend, pair_evidence);
+                out.set("backend", std::move(backend));
+            }
             deployment_health(out, impl.config.deployment);
-            response.send(failed || draining ? 503 : 200, "application/json", out.dump());
+            send_health(failed || draining ? 503 : 200, out);
             return;
         }
         if (request.method == "GET" && request.path == "/metrics") { impl.arm(); response.send(200, "text/plain; version=0.0.4", (impl.config.metrics_data ? impl.config.metrics_data(impl.queue.snapshot()) : impl.metrics())); return; }

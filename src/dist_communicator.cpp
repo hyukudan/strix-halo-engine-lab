@@ -54,6 +54,11 @@ void check(hipError_t status, const char* what) {
 }
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("dist transport: " + what); }
 
+bool pair_failure_notice_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_PAIR_FAILURE_NOTICE", true);
+    return enabled;
+}
+
 const std::array<std::uint32_t, 256>& crc_table() {
     static const auto table = [] {
         std::array<std::uint32_t, 256> t{};
@@ -92,23 +97,30 @@ struct Channel {
     std::condition_variable ready;
     std::deque<std::vector<std::byte>> messages;
     bool closed = false;
+    std::optional<pair::Failure> notice;
 };
 class MemoryTransport final : public Transport {
 public:
     MemoryTransport(std::shared_ptr<Channel> out, std::shared_ptr<Channel> in) : out_(std::move(out)), in_(std::move(in)) {}
     void send(std::span<const std::byte> message) override {
         {
-            std::lock_guard lock(out_->mutex);
-            if (out_->closed) fail("in-process channel closed");
+            std::unique_lock lock(out_->mutex);
+            if (out_->closed) {
+                lock.unlock();
+                lock = std::unique_lock(in_->mutex);
+                check_closed(*in_);
+            }
             out_->messages.emplace_back(message.begin(), message.end());
         }
         out_->ready.notify_one();
     }
     void receive(std::span<std::byte> message) override {
         std::unique_lock lock(in_->mutex);
-        if (!in_->ready.wait_for(lock, std::chrono::seconds(30), [&] { return in_->closed || !in_->messages.empty(); }))
+        if (!in_->ready.wait_for(lock, std::chrono::seconds(30), [&] { return in_->closed || !in_->messages.empty(); })) {
+            record_failure({pair::Failure::unknown_rank, pair::FailureReason::link});
             fail("in-process receive timed out");
-        if (in_->closed) fail("in-process channel closed");
+        }
+        if (in_->closed) check_closed(*in_);
         auto front = std::move(in_->messages.front());
         in_->messages.pop_front();
         if (front.size() != message.size()) fail("in-process message size differs from the expected size");
@@ -131,6 +143,19 @@ public:
     }
 
 private:
+    void notify_failure(pair::Failure failure) override {
+        if (!pair_failure_notice_enabled()) return;
+        std::lock_guard lock(out_->mutex);
+        if (!out_->closed) out_->notice = failure;
+    }
+    [[noreturn]] void check_closed(const Channel& incoming) {
+        if (incoming.notice) {
+            record_failure(*incoming.notice);
+            throw link::PeerAbort(*incoming.notice);
+        }
+        record_failure({pair::Failure::unknown_rank, pair::FailureReason::link});
+        fail("in-process channel closed");
+    }
     std::shared_ptr<Channel> out_, in_;
 };
 
@@ -549,6 +574,9 @@ private:
             f();
         } catch (const link::Stopped&) {
             throw Aborted{};
+        } catch (const link::PeerAbort& e) {
+            record_failure(e.failure);
+            fail_text(k, e.what());
         } catch (const link::Error& e) {
             fail_text(k, e.what());
         }
@@ -866,17 +894,14 @@ private:
             try {
                 for (std::size_t k = 0; k < links_.size(); ++k) {
                     if (!links_[k]->needs_service()) continue;
-                    links_[k]->service();
+                    on_link(k, [&] { links_[k]->service(); });
                     // Write room only: polling for input would wake this thread on every unit a caller's next transfer
                     // brings (acknowledgements and requests are read on the next pass).
                     if (links_[k]->needs_service() && (links_[k]->events() & POLLOUT)) fds[n++] = pollfd{fds_[k], POLLOUT, 0};
                 }
-            } catch (const link::Stopped&) {
+            } catch (const Aborted&) {
                 return;
-            } catch (const link::Error& e) {
-                std::lock_guard lock(root_mutex_);
-                if (root_.empty()) root_ = e.what();
-                aborted_.store(true, std::memory_order_release);
+            } catch (const std::runtime_error&) {
                 return;
             }
             if (n) (void)::poll(fds.data(), static_cast<nfds_t>(n), 2);
@@ -886,6 +911,7 @@ private:
     struct Aborted {};
     [[noreturn]] void fail_text(std::size_t k, const std::string& text) {
         (void)k;
+        record_failure({pair::Failure::unknown_rank, pair::FailureReason::link});
         {
             std::lock_guard lock(root_mutex_);
             if (root_.empty()) root_ = text;
@@ -894,13 +920,7 @@ private:
         fail(text);
     }
     [[noreturn]] void fail_stream(std::size_t k, const std::string& what) {
-        const std::string text = "usb4 stream " + names_[k] + ": " + what;
-        {
-            std::lock_guard lock(root_mutex_);
-            if (root_.empty()) root_ = text; // the first failure is the cause; the others follow from it
-        }
-        aborted_.store(true, std::memory_order_release);
-        fail(text);
+        fail_text(k, "usb4 stream " + names_[k] + ": " + what);
     }
     void run(const std::span<const std::byte>* out, const std::span<std::byte>* in, void (*on_wire)(void*) = nullptr,
              void* context = nullptr, bool small_ordered = false) {
@@ -1038,6 +1058,12 @@ private:
 
 public:
     [[nodiscard]] bool supports_peer_abort() const noexcept override { return true; }
+    void notify_failure(pair::Failure failure) override {
+        if (!integrity_ || !pair_failure_notice_enabled()) return;
+        std::lock_guard lock(fds_mutex_);
+        if (!aborted_.load(std::memory_order_acquire))
+            for (const auto& stream : links_) stream->try_abort(failure);
+    }
     void abort(const std::string& why) override {
         {
             std::lock_guard lock(root_mutex_);
@@ -1648,7 +1674,7 @@ public:
             wait_for(POLLOUT, "send");
             const auto n = ::send(fd_, message.data() + done, message.size() - done, MSG_NOSIGNAL);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) fail(std::string("send failed: ") + std::strerror(errno));
+            if (n <= 0) connection_failed(std::string("send failed: ") + std::strerror(errno));
             done += static_cast<std::size_t>(n);
         }
     }
@@ -1658,8 +1684,8 @@ public:
             wait_for(POLLIN, "receive");
             const auto n = ::recv(fd_, message.data() + done, message.size() - done, 0);
             if (n < 0 && errno == EINTR) continue;
-            if (n == 0) fail("peer closed the connection");
-            if (n < 0) fail(std::string("receive failed: ") + std::strerror(errno));
+            if (n == 0) connection_failed("peer closed the connection");
+            if (n < 0) connection_failed(std::string("receive failed: ") + std::strerror(errno));
             done += static_cast<std::size_t>(n);
         }
     }
@@ -1671,11 +1697,15 @@ public:
     }
 
 private:
-    void wait_for(short events, const char* what) const {
+    [[noreturn]] void connection_failed(const std::string& why) {
+        record_failure({pair::Failure::unknown_rank, pair::FailureReason::link});
+        fail(why);
+    }
+    void wait_for(short events, const char* what) {
         pollfd p{fd_, events, 0};
         const int ready = ::poll(&p, 1, static_cast<int>(timeout_.count()));
-        if (ready == 0) fail(std::string(what) + " timed out");
-        if (ready < 0 && errno != EINTR) fail(std::string(what) + " poll failed: " + std::strerror(errno));
+        if (ready == 0) connection_failed(std::string(what) + " timed out");
+        if (ready < 0 && errno != EINTR) connection_failed(std::string(what) + " poll failed: " + std::strerror(errno));
     }
     int fd_;
     std::chrono::milliseconds timeout_;
@@ -2508,7 +2538,7 @@ void Communicator::cancel_pending(const std::string& reason) noexcept {
     if (terminal_.empty()) terminal_ = reason;
     cancel_.store(true, std::memory_order_release);
     if (pipeline_) pipeline_->fail();
-    transport_->abort(reason);
+    try { transport_->abort_pair({group_.rank, pair::FailureReason::worker}, reason); } catch (...) {}
     // Worker destruction joins even after a timeout/error. No host job may submit
     // another HIP operation against caller-owned events after this returns.
     progress_.reset();
@@ -2552,14 +2582,19 @@ Communicator::~Communicator() {
     pipeline_.reset();
     // Teardown only: a forgotten release, a prepared-but-not-started producer or
     // a host timeout cannot free storage still referenced by this stream.
-    if (staged_exposed_) (void)hipStreamSynchronize(staged_stream_);
+    bool retired = !staged_exposed_ || hipStreamSynchronize(staged_stream_) == hipSuccess;
     if (send_ready_) {
-        (void)hipEventSynchronize(send_ready_);
+        retired = hipEventSynchronize(send_ready_) == hipSuccess && retired;
         (void)hipEventDestroy(send_ready_);
     }
     if (receive_done_) {
-        (void)hipEventSynchronize(receive_done_);
+        retired = hipEventSynchronize(receive_done_) == hipSuccess && retired;
         (void)hipEventDestroy(receive_done_);
+    }
+    if (trace_) std::fclose(trace_);
+    if (!retired) {
+        std::fprintf(stderr, "dist rank %u: exchange storage quarantined after device retirement failed\n", group_.rank);
+        return;
     }
     if (consumer_flag_) (void)hipHostFree(consumer_flag_);
     if (staged_counters_) (void)hipFree(staged_counters_);
@@ -2570,7 +2605,6 @@ Communicator::~Communicator() {
     (void)strix::host_pin::release(receive_host_);
     if (pre_copy_) (void)hipEventDestroy(pre_copy_);
     if (h2d_done_) (void)hipEventDestroy(h2d_done_);
-    if (trace_) std::fclose(trace_);
 }
 
 void Communicator::release_transport(hipStream_t stream) {
@@ -3018,6 +3052,17 @@ void Communicator::finish_pipeline(hipStream_t stream, void* remote) {
     latency::mark("pipeline_finish_end");
 }
 
+void Communicator::wait_receive_reuse(std::chrono::steady_clock::time_point deadline) {
+    for (hipError_t ready; (ready = hipEventQuery(receive_done_)) != hipSuccess;) {
+        if (ready != hipErrorNotReady) check(ready, "previous receive copy");
+        if (std::chrono::steady_clock::now() >= deadline)
+            stop("the previous exchange's copy out of the receive buffer did not complete within " +
+                 std::to_string(wait_timeout_.count()) + " ms", pair::FailureReason::deadline);
+        cpu_relax();
+    }
+    receive_pending_ = false;
+}
+
 void Communicator::start_host(hipStream_t stream, const void* local, std::size_t bytes) {
     drain_tail();
     deferring_ = crc_defer_ && staged_started_ && !check_on_caller();
@@ -3031,17 +3076,10 @@ void Communicator::start_host(hipStream_t stream, const void* local, std::size_t
     // The receive buffer is reused only after the CPU has seen the previous copy out of it complete.
     if (!staged_started_ && direction_ != ExchangeDirection::send && receive_pending_) {
         const auto reuse_begin = std::chrono::steady_clock::now();
-        const auto deadline = entry + wait_timeout_;
-        for (hipError_t ready; (ready = hipEventQuery(receive_done_)) != hipSuccess;) {
-            if (ready != hipErrorNotReady) check(ready, "previous receive copy");
-            if (std::chrono::steady_clock::now() >= deadline)
-                stop("the previous exchange's copy out of the receive buffer did not complete within " + std::to_string(wait_timeout_.count()) + " ms");
-            cpu_relax();
-        }
+        wait_receive_reuse(entry + wait_timeout_);
         const auto reuse_end = std::chrono::steady_clock::now();
         stats_.host_reuse_wait += std::chrono::duration<double>(reuse_end - reuse_begin).count();
         slot_wait_.observe(tag_.kind, reuse_begin, reuse_end);
-        receive_pending_ = false;
     }
     // The copy is ordered after the producer of `local` on the stream; the progress thread waits for it on
     // the CPU before computing the CRC and sending.
@@ -3257,7 +3295,7 @@ std::string Communicator::diagnose() const {
     return out.str();
 }
 
-void Communicator::stop(const std::string& why) {
+void Communicator::stop(const std::string& why, pair::FailureReason reason) {
     const std::string tuple = " [exchange " + std::to_string(current_.sequence) + ": " + std::to_string(current_.bytes) + " B, tag " +
                               std::to_string(current_.tag) + ", layer " + std::to_string(current_.layer) + ", request " +
                               std::to_string(current_.request) + "]";
@@ -3268,7 +3306,7 @@ void Communicator::stop(const std::string& why) {
         if (pipeline_started_) pipeline_->fail();
         std::fprintf(stderr, "%s\n%s\n", terminal_.c_str(), state.c_str());
         std::fflush(stderr);
-        transport_->abort(terminal_); // closes the channel: the peer's pending reads end now
+        transport_->abort_pair({group_.rank, reason}, terminal_);
     }
     throw std::runtime_error(why + tuple);
 }
@@ -3416,12 +3454,7 @@ void Communicator::exchange_host(std::span<const std::byte> local, std::span<std
     // after it returned (its staged buffers are not this call's).
     drain_tail();
     // The receive buffer is reused only after the CPU has seen the previous copy out of it (exchange()'s) complete.
-    if (receive_pending_)
-        for (hipError_t ready; (ready = hipEventQuery(receive_done_)) != hipSuccess;) {
-            if (ready != hipErrorNotReady) check(ready, "previous receive copy");
-            cpu_relax();
-        }
-    receive_pending_ = false;
+    if (receive_pending_) wait_receive_reuse(entry + wait_timeout_);
     std::memcpy(send_host_, local.data(), bytes);
     // The same trailer as exchange()'s: it carries this rank's pending deferred CRC, and the peer's carry is checked.
     Trailer trailer = make_trailer(bytes, tag, trailer_host_control);

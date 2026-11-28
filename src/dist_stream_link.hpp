@@ -27,6 +27,7 @@
 #include "strix/dist/communicator.hpp"
 
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -52,7 +53,7 @@
 namespace strix::dist::link {
 
 inline constexpr std::uint64_t unit_magic = 0x31544e55584e5453ULL;  // "STNXUNT1"
-inline constexpr std::uint32_t kind_data = 1U, kind_ack = 2U, kind_nack = 3U, kind_resync = 4U;
+inline constexpr std::uint32_t kind_data = 1U, kind_ack = 2U, kind_nack = 3U, kind_resync = 4U, kind_abort = 5U;
 inline constexpr std::uint32_t flag_ack = 1U;   // DATA: kept by the sender until acknowledged (resendable)
 inline constexpr std::uint32_t flag_lazy = 2U;  // DATA: nobody waits for this ACK: it may ride on the next unit out
 
@@ -92,7 +93,12 @@ inline Unit sealed(Unit u) noexcept {
     return u;
 }
 inline bool valid(const Unit& u) noexcept {
-    if (u.magic != unit_magic || u.kind < kind_data || u.kind > kind_resync || u.header_crc != unit_crc(u)) return false;
+    if (u.magic != unit_magic || u.kind < kind_data || u.kind > kind_abort || u.header_crc != unit_crc(u)) return false;
+    if (u.kind == kind_abort) {
+        const auto notice = pair::decode_failure(u.flags);
+        return notice && notice->rank < pair::Failure::unknown_rank && u.size == 0U && u.seq == 0U && u.epoch == 0U &&
+               u.message == 0U && u.offset == 0U && u.payload_crc == 0U && u.attempt == 0U;
+    }
     return u.kind != kind_data || (u.offset <= u.message && u.size <= u.message - u.offset);
 }
 
@@ -110,6 +116,11 @@ struct Options {
 // A failure of the stream (the message names the stream, the piece and what was seen).
 struct Error : std::runtime_error {
     using std::runtime_error::runtime_error;
+};
+struct PeerAbort : Error {
+    explicit PeerAbort(pair::Failure failure)
+        : Error("peer rank " + std::to_string(failure.rank) + " aborted: " + pair::failure_name(failure.reason)), failure(failure) {}
+    pair::Failure failure;
 };
 // The transport was aborted (another stream failed or the owner gave up): leave at once.
 struct Stopped {};
@@ -138,6 +149,18 @@ public:
     void set_abort(const std::atomic<bool>* abort) noexcept { abort_ = abort; }
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     [[nodiscard]] const Counters& counters() const noexcept { return counters_; }
+
+    // A single nonblocking write at a unit boundary. The caller closes the stream even if the notice cannot fit.
+    void try_abort(pair::Failure failure) noexcept {
+        std::unique_lock lock(tx_mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || (cur_.busy && cur_.done != 0U)) return;
+        Unit u;
+        u.kind = kind_abort;
+        u.flags = pair::encode_failure(failure);
+        u = sealed(u);
+        if (::send(fd_, &u, sizeof u, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == ENOTSOCK)
+            (void)::write(fd_, &u, sizeof u);
+    }
 
     // ---- Stepping interface (the transport's eager loop drives several links on one thread) ----
 
@@ -651,6 +674,7 @@ private:
                     ++p;
                     continue;
                 }
+                if (u.kind == kind_abort) throw PeerAbort(*pair::decode_failure(u.flags));
                 if (u.kind == kind_ack || u.kind == kind_nack) {
                     on_control(u);
                     p += sizeof(Unit);
@@ -718,6 +742,7 @@ private:
                     start_scan(bytes, "bad unit header");
                     continue;
                 }
+                if (hbuf_.kind == kind_abort) throw PeerAbort(*pair::decode_failure(hbuf_.flags));
                 if (hbuf_.kind == kind_ack || hbuf_.kind == kind_nack) {
                     on_control(hbuf_);
                     continue;

@@ -155,7 +155,10 @@ Exchanger::~Exchanger() {
     }
     if (flags_host_ != nullptr) {
         __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);  // release any waiting stream
-        (void)hipStreamSynchronize(options_.stream);
+        if (hipStreamSynchronize(options_.stream) != hipSuccess) {
+            std::fprintf(stderr, "xport rank %u: prefill storage quarantined after stream retirement failed\n", options_.rank);
+            return;
+        }
     }
     (void)hipFree(counter_dev_);
     (void)hipHostFree(flags_host_);
@@ -306,7 +309,7 @@ void Exchanger::drain() {
             }
             failed_.store(true, std::memory_order_release);
             __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-            transport_->abort(why);
+            transport_->abort_pair({options_.rank, pair::FailureReason::deadline}, why);
             throw std::runtime_error(why);
         }
         _mm_pause();
@@ -346,7 +349,7 @@ void Exchanger::fail(const std::string& why) {
     }
     failed_.store(true, std::memory_order_release);
     __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-    transport_->abort(why);
+    transport_->abort_pair({options_.rank, pair::FailureReason::protocol}, why);
     throw std::runtime_error(why);
 }
 

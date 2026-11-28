@@ -101,6 +101,7 @@
 #include <atomic>
 #include <iostream>
 #include <chrono>
+#include <exception>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -1343,6 +1344,7 @@ int main(int argc, char** argv) {
                 tag.layer = 0x474C0000U | layer;
                 tag.request = req;
                 comm->exchange_host(out, in, tag);
+                comm->transport().note_peer_response();
             };
         }
         gs::Channel ch(std::move(wire), opt.rank);
@@ -1630,6 +1632,7 @@ int main(int argc, char** argv) {
         if (opt.rank != 0) {
             std::printf("rank %u: following (model %016llx identity %016llx)\n", opt.rank,
                         static_cast<unsigned long long>(hello.model_hash), static_cast<unsigned long long>(hello.identity_hash));
+            const strix::dist::PairAbortOnUnwind abort_on_failure(comm ? &comm->transport() : nullptr, opt.rank);
             gs::follow(ops, ch, hello, opt.slots, opt.capacity, sampling_vote, &ops.turbo_prefill_pair);
             std::printf("rank %u: STOPPED after %llu rounds\n", opt.rank, static_cast<unsigned long long>(ch.round()));
             return 0;
@@ -2015,6 +2018,7 @@ int main(int argc, char** argv) {
         // --vision: declared before `config` and `api`, which refer to it; destroyed after them.
         std::unique_ptr<gs::VisionStack> vision_stack;
         sv::ApiConfig config;
+        if (comm) config.pair_transport = &comm->transport();
         if (!vision_file.empty()) {
             vision_stack = gs::make_vision_stack(vision_file, [&tokenizer](const std::string& text) { return tokenizer->encode(text, true); },
                                                  config.vision.media.limits);
@@ -2132,18 +2136,19 @@ int main(int argc, char** argv) {
         api.set_state("ready");
         std::printf("READY rank 0 http://%s:%u model %s slots %u context %llu batch %s short-first %s\n", host.c_str(), http.port(), model_id.c_str(),
                     opt.slots, static_cast<unsigned long long>(opt.capacity), serial ? "serial" : "on", short_first ? "on" : "off");
+        std::exception_ptr lead_failure;
         try {
             lead.loop();
         } catch (...) {
+            lead_failure = std::current_exception();
+            if (comm) comm->transport().abort_pair({opt.rank, strix::pair::FailureReason::worker}, "GLM leader failed");
             api.set_state("failed");
-            queue.shutdown();
-            http.stop();
-            http_thread.join();
-            throw;
         }
         queue.shutdown();
+        if (lead_failure) api.wait_for_failed_health(std::chrono::seconds(2));
         http.stop();
         http_thread.join();
+        if (lead_failure) std::rethrow_exception(lead_failure);
         std::printf("rank 0: STOPPED\n");
         return 0;
     } catch (const std::exception& e) {

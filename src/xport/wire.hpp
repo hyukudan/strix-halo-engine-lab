@@ -4,8 +4,18 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <type_traits>
 
 namespace strix::xport {
+// Control records that already carry their wire identity use the host part of the channel, without a device slot.
+class HostChannel {
+public:
+    template<class Wire, class Record>
+    static void exchange_host(Wire&& wire, const Record& local, Record& remote) {
+        static_assert(std::is_trivially_copyable_v<Record>);
+        wire(std::as_bytes(std::span(&local, 1)), std::as_writable_bytes(std::span(&remote, 1)));
+    }
+};
 // A payload CRC may be checked after the payload is published to its consumer (deferred: off the critical path) only
 // when the transport already verified every delivered byte (Transport::verifies_delivery). Otherwise the receiver
 // checks it before the publication, so no consumer ever reads a payload known to be damaged.
@@ -28,7 +38,7 @@ template<class Transport, class Trailer>
 void exchange_frame_direct(Transport& transport, const std::byte* tx, std::byte* rx,
                            std::size_t bytes, const Trailer& trailer, Trailer& peer) {
     transport.exchange(std::span<const std::byte>(tx, bytes), std::span<std::byte>(rx, bytes));
-    transport.exchange(std::as_bytes(std::span(&trailer, 1)), std::as_writable_bytes(std::span(&peer, 1)));
+    HostChannel::exchange_host([&](auto out, auto in) { transport.exchange(out, in); }, trailer, peer);
 }
 
 template<class Traits>

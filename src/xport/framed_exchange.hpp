@@ -1,4 +1,5 @@
 #pragma once
+#include "wire.hpp"
 // Framing of one checked payload exchange between two ranks that already share its size (host only; the bytes are
 // moved by the caller's `wire(out, in)`, a symmetric transport exchange). The engine supplies its 64-byte identity
 // record (Header) and its per-chunk CRC lists; this file owns the order of the messages.
@@ -42,7 +43,7 @@ template<class Wire>
     FrameHello mine, peer;
     mine.forms = offered;
     mine.layout = layout;
-    wire(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&peer, 1)));
+    HostChannel::exchange_host(wire, mine, peer);
     if (peer.magic != kFrameHelloMagic || peer.reserved != 0U)
         throw std::runtime_error("framed exchange: the peer sent no frame hello (the ranks disagree on the framing switch)");
     if (peer.layout != layout)
@@ -78,7 +79,7 @@ public:
         Agreed&& agreed, Landed&& landed, TxCrcs&& tx_crcs) {
         FrameResult<Header> result;
         result.first_magic = mine.magic;
-        wire(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&result.first, 1)));
+        HostChannel::exchange_host(wire, mine, result.first);
         agreed(result.first);
         const std::size_t count = (bytes + chunk - 1U) / chunk;
         for (std::size_t k = 0; k < count; ++k) {

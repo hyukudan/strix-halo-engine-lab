@@ -50,6 +50,7 @@ private:
         hipEvent_t column = nullptr;
         float* normalized_host = nullptr;
         float* normalized_dev = nullptr;
+        bool retired = true;
         Side(unsigned max_rows, unsigned compute_streams);
         ~Side();
     } side_;  // destroyed after Channel has stopped its progress owner

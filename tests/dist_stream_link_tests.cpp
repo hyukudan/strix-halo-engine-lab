@@ -25,6 +25,7 @@
 #include <vector>
 
 namespace dist = strix::dist;
+namespace pair = strix::pair;
 
 namespace strix::dist {
 // The CPU stub's device memory is host memory (the transport file links the mapped-host copy hook).
@@ -222,6 +223,38 @@ void test_unit_format() {
     past.size = 51;
     past = dist::link::sealed(past);
     require(!dist::link::valid(past), "a piece past its message end is refused");
+
+    dist::link::Unit notice;
+    notice.kind = dist::link::kind_abort;
+    notice.flags = pair::encode_failure({1U, pair::FailureReason::worker});
+    require(dist::link::valid(dist::link::sealed(notice)), "rank failure is a valid control unit");
+    notice.size = 1U;
+    require(!dist::link::valid(dist::link::sealed(notice)), "failure control cannot carry a payload");
+    notice.size = 0U;
+    notice.flags = 0x10000U;
+    require(!dist::link::valid(dist::link::sealed(notice)), "failure control rejects unknown codes");
+}
+
+void test_pair_abort() {
+    constexpr pair::Failure failure{1U, pair::FailureReason::worker};
+    std::array<std::optional<pair::Failure>, 2> seen;
+    const auto errors = run_pair(1, {}, [&](dist::Transport& t, int rank) {
+        if (rank == 1) {
+            t.abort_pair(failure, "fixture failure");
+            seen[1] = t.pair_failure();
+            return;
+        }
+        std::array<std::byte, 128> bytes{};
+        try {
+            t.receive(bytes);
+        } catch (...) {
+            seen[0] = t.pair_failure();
+            throw;
+        }
+    });
+    require(seen[0] == failure && seen[1] == failure, "both ranks keep the same failure reason");
+    require(errors[0].find("peer rank 1 aborted: worker") != std::string::npos && errors[1].empty(),
+            "the failed collective surfaces the notice: " + errors[0] + " / " + errors[1]);
 }
 
 void test_clean() {
@@ -374,6 +407,7 @@ int main() {
     ::setenv("STRIX_DIST_USB4_ACK_MS", "300", 1);
     ::setenv("STRIX_DIST_USB4_RESENDS", "3", 1);
     test_unit_format();
+    test_pair_abort();
     test_clean();
     std::printf("repairs:\n");
     test_repaired("drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});

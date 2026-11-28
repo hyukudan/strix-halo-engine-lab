@@ -105,17 +105,18 @@ public:
     void send(std::size_t bytes, const Tag& tag) { send(bytes, tag, options_.publish); }
     // Copy `bytes` of device buffer `local` into tx() with one kernel whose last block publishes, then send.
     void send_copy(const void* local, std::size_t bytes, const Tag& tag);
-    // SP-only direct coherent host aliases. Both buffers must remain live and
-    // unchanged until RX completion; consumers must retire before reuse. Unlike
-    // send_copy this publishes readiness only, and receives into the consumer.
-    // Uses a separate trailer exchange; the peer must use this same API.
-    void send_host(const void* local, void* remote, std::size_t bytes, const Tag& tag);
+    enum class HostOrdering { caller, stream };
     // Host control message (tens of bytes, both ranks at the same point): `local` -> the peer, the peer's -> `remote`,
     // both host memory, blocking. The same frame, trailer and checks as send() + recv() (inline CRC unless deferred,
     // then sealed and checked before returning), with no device copy, publish kernel or stream wait: the stream is
     // synchronized first (every earlier producer published, every earlier slot released), the CPU publishes the TX
     // flag and waits for the RX flag itself. Every earlier send() must have been received.
-    void exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag);
+    // Stream ordering uses coherent aliases directly with a separate trailer. The stream publishes and waits;
+    // both aliases must remain live until their stream consumers retire. Both peers select the same ordering.
+    void exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag,
+                       HostOrdering ordering = HostOrdering::caller);
+    [[nodiscard]] std::optional<pair::Failure> pair_failure() const noexcept { return transport_->pair_failure(); }
+    void consumers_retired(bool retired) noexcept { consumers_retired_ &= retired; }
     // The stream waits for the peer's message of the oldest send() not yet received; returns its payload (RX slot).
     [[nodiscard]] const void* recv();
     // As recv() without the stream wait packet: the consumer kernels wait in-kernel (glmx_wait), saving the command
@@ -177,7 +178,7 @@ private:
     void run();
     void process(const Job& job);
     void post(const Job& job);
-    [[noreturn]] void fail(const std::string& why);
+    [[noreturn]] void fail(const std::string& why, pair::FailureReason reason = pair::FailureReason::protocol);
     std::byte* tx_slot(std::uint64_t sequence) const;
     std::byte* rx_slot(std::uint64_t sequence) const;
 
@@ -186,6 +187,7 @@ private:
     dist::Transport* transport_ = nullptr;
     Options options_;
     bool deferred_declined_ = false;  // deferred CRC asked, transport does not verify delivery: checked before publication
+    bool consumers_retired_ = true;   // any consumer outside options_.stream must prove retirement before teardown
     std::size_t stride_ = 0;
     std::byte* tx_host_ = nullptr;
     std::byte* rx_host_ = nullptr;
