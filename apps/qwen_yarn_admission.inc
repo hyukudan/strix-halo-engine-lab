@@ -179,12 +179,15 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_TOP2", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_REQUEST_RESET", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_GREEDY_ROWS", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_SERVE_WIDE", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_MTP_CACHE_AUDIT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_PRIME_ROWS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_WINDOW_SETUP_PREFLIGHT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DIAG_FULL_CHAIN", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_CYCLE_LOG", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_LOG", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_VERIFY_LOG", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_SERVE_RECEIPT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_POOL_SLAB", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_POOL_PACKED", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_WINDOW_POOLED", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -193,7 +196,8 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_QSA_POOLED_CHECK", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_CACHE", YarnEnvironmentClass::nonrotary, "mixed|fast|teacher"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_VOCAB", YarnEnvironmentClass::nonrotary, "1|2"},
-    YarnEnvironmentRule{"STRIX_MTP_CONTROLLER", YarnEnvironmentClass::nonrotary, "minp|legacy"},
+    // Depth changes the speculative work in a cycle using the admitted target owners.
+    YarnEnvironmentRule{"STRIX_MTP_CONTROLLER", YarnEnvironmentClass::nonrotary, "minp|legacy|depth"},
     YarnEnvironmentRule{"STRIX_MTP_WINDOW_COST", YarnEnvironmentClass::nonrotary, "legacy"},
     YarnEnvironmentRule{"STRIX_MTP_DOWN_WAVES", YarnEnvironmentClass::nonrotary, "8|16|32"},
     // These source-page scheduling/accounting controls add no rotary work.
@@ -322,6 +326,9 @@ inline std::string yarn_environment_refusal(const Environment& environment, unsi
 inline std::string yarn_mtp_environment_refusal(const Options& o, const Environment& environment) {
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1"))
         return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
+    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTROLLER", "depth") &&
+        product_profile_prefill_f16_off(o))
+        return "YaRN MTP depth controller is a candidate for FAST and TURBO";
     return {};
 }
 inline std::uint64_t prefill_checked_mul(std::uint64_t a, std::uint64_t b) {

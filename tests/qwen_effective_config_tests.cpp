@@ -2668,6 +2668,18 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
     yarn_owner_inventory_regression(mtp,info,manifest);
     expect(ym.admitted && ym.admission.at("mtp_enabled")==1,"explicit YaRN MTP admitted after resolved target organization");
     {
+        auto candidate = mtp;
+        candidate.environment["STRIX_MTP_CONTROLLER"] = "depth";
+        candidate.environment["STRIX_SERVE_RECEIPT"] = "1";
+        candidate.environment["STRIX_MTP_VERIFY_LOG"] = "1";
+        const auto measured = resolve(candidate, memory);
+        expect(measured.admitted && measured.error.empty() &&
+            numerical_profile_pair(measured.options) == numerical_profile_pair(ym.options),
+            "YaRN admits adaptive MTP and verify diagnostics with the same numerical profiles");
+        candidate.options.product_profile = parse({"decoder","MODEL","1","--profile","exact"}).product_profile;
+        expect(!resolve(candidate, memory).admitted, "YaRN EXACT keeps its original MTP controller");
+    }
+    {
         constexpr auto key = "STRIX_QPF2K_MOE_ROUTE_BF16";
         auto fast = mtp;
         fast.options.product_profile = parse({"decoder","MODEL","1","--profile","fast"}).product_profile;
