@@ -5014,6 +5014,12 @@ inherit it).
   R1b identity, chunked prefill with the 2-stage pipeline (routed or full scratch arena), 8,192-row chunks (`max-rows` auto admits
   them at about 112 GiB available memory; with 4,096-row chunks the exact cores run), one lane, a fresh whole prompt
   (served: greedy text request without a cached prefix), both ranks voting the same device class and link.
+  Measured link layouts (`kMeasuredPrefillLayouts`): usb4-host 2x2x40, 2x1x40 and 2x1x20 (both cables negotiated at
+  20 Gb/s, host route). 2x1x20 edge ABBA, pair CLI, ordinary FAST execution (capacity 36,864, decode 64), exact cores
+  vs the bundle, one arm per process, prefill seconds A/B/B/A: 1,024 2.25/1.69/1.69/2.18 (x1.31); 2,048
+  3.76/2.81/2.80/3.68 (x1.33); 2,049 3.95/2.82/2.84/3.89 (x1.39); 4,096 6.91/4.79/4.79/6.71 (x1.42); 8,192
+  13.21/8.81/8.80/12.70 (x1.47). Every ratio is at or above its row's (x1.31, x1.37); outside the list the pair
+  declines and runs the exact cores.
 - **Automatic selection:** one shared resolver for the command line and the server. The FAST cell is qualified by its
   gate (below) and timed by a band receipt bound to the run's own execution (`profile::bind_band_receipts`): device
   gfx1151/Radeon-8060S, prefill, one lane, 2,049..8,192 tokens, x1.37 noise 0.10 (gated at 8,192 tokens; timed at
