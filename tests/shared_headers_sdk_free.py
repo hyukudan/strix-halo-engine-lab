@@ -91,6 +91,7 @@ NATIVE_HEADERS = {
     "src/core/gemv_rows.hpp",
     "src/core/gemv_tree.hpp",  # HIP block-tree GEMV body of the launchers' reference projections.
     "src/core/hadamard.hpp",
+    "src/core/hc_collapse_rms.hpp",  # HIP-only collapse/RMS kernel and launch.
     "src/core/hc_core.hpp",
     "src/core/hc_expand_rows.hpp",
     "src/core/hc_lane_chain.hpp",
