@@ -1566,7 +1566,10 @@ int main(int argc, char** argv) {
                 if (job.sampling.temperature > 0.0) throw std::invalid_argument("the GLM cohort route serves greedy requests");
             };
             if (pair) hooks.idle = [&pair] { pair->keepalive(); };
-            sv::CohortSession cohort(queue, *served, gs::glm_cohort_scheduling(cc), std::move(hooks));
+            auto scheduling = gs::glm_cohort_scheduling(cc);
+            // STRIX_GLM_SERVE_COHORT_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
+            scheduling.trace_steps = strix::envcfg::flag("STRIX_GLM_SERVE_COHORT_TRACE", false, strix::EnvFlagMatch::exact);
+            sv::CohortSession cohort(queue, *served, std::move(scheduling), std::move(hooks));
             sv::ApiConfig config;
             config.model_id = model_id;
             config.default_max_tokens = max_tokens;
