@@ -462,6 +462,13 @@ void test_verify_preserves_greedy_prefix_and_stop() {
     AS_CHECK(verify(exact, 8, 2) == 2, "accepted stop");
     AS_CHECK(verify(divergent, 8, 2) == 1, "replacement stop");
     AS_CHECK(verify(std::span(divergent).subspan(1), 0, 1) == 0, "first row rejection");
+    const std::array<std::uint32_t, 1> stops{8};
+    AS_CHECK(sp::greedy_verified_rows(exact, greedy, 4) == 4, "full prefix and bonus");
+    AS_CHECK(sp::greedy_verified_rows(divergent, greedy, 4) == 2, "prefix and correction");
+    AS_CHECK(sp::greedy_verified_rows(exact, greedy, 4, stops) == 2, "stop stays pending");
+    AS_CHECK(sp::greedy_verified_rows(exact, greedy, 2) == 2, "output budget bounds keep");
+    AS_CHECK(sp::greedy_verified_rows(exact, std::span(greedy).first(1), 4) == 1, "only decided rows are kept");
+    AS_CHECK(sp::greedy_verified_rows({}, greedy, 4) == 1, "padding is never consumed");
 }
 
 void test_external_window_selection() {

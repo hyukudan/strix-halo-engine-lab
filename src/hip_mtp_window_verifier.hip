@@ -10,6 +10,7 @@
 #include "strix/hip_mtp_native_validation.hpp"
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/session_state_memory.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/dispatch_resources.hpp"
@@ -705,7 +706,6 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::verify_cohort(std::s
         for(std::size_t a=0;a<requests.size();++a) {
             const auto& q=requests[a];auto& p=prepared[a];auto& i=*p.impl;auto& session=*q.session;
             const auto rows=q.rows;
-            auto is_eos=[&](std::uint32_t token){return std::find(q.eos.begin(),q.eos.end(),token)!=q.eos.end();};
             auto& result=out[a];result.chosen_rows=rows;result.attempted_window=true;
             result.verified_candidates=static_cast<std::uint32_t>(std::min<std::size_t>(q.candidates.size(),rows-1U));
             result.r2_dispatches=natives[a].execution.r2_dispatches;
@@ -714,11 +714,11 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::verify_cohort(std::s
             std::vector<std::uint32_t> selected;selected.reserve(rows);
             for(std::uint32_t row=0;row<(provisional->selection_prefix()?provisional->selection_prefix()->decided_rows:rows);++row)selected.push_back(provisional->predicted_token(row));
             i.limit_to_sampled_rows(i.target->token_sampler(),selected);
-            // Longest accepted prefix: row a+1's input equals row a's prediction.
-            std::uint32_t k=0;
-            while(!q.transaction && k+1U<rows && k<q.candidates.size() && k+1U<q.budget && k+1U<selected.size() && p.inputs[k+1U]==selected[k] && !is_eos(selected[k])) ++k;
-            const auto n_keep=q.transaction?static_cast<std::uint32_t>(provisional->selection_prefix()->decided_rows):k+1U;
-            if(q.transaction) k=static_cast<std::uint32_t>(provisional->selection_prefix()->accepted_draft_inputs);
+            const auto n_keep = q.transaction ? static_cast<std::uint32_t>(provisional->selection_prefix()->decided_rows)
+                : std::max(1U, static_cast<std::uint32_t>(spec::greedy_verified_rows(
+                    q.candidates, selected, std::min(rows, q.budget), q.eos)));
+            const auto k = q.transaction ? static_cast<std::uint32_t>(provisional->selection_prefix()->accepted_draft_inputs)
+                : n_keep - 1U;
             log_verification_rows(q.initial->source_position(),rows,rows,q.candidates,selected,q.probabilities,k,q.eos,q.budget);
             // Never promote a ticket or emit an ID for an undecided row-zero failure (n_keep 0).
             if(q.transaction)result.selection_failure=provisional->selection_prefix()->selection_failure;
@@ -1089,11 +1089,11 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
             std::vector<std::uint32_t> selected;selected.reserve(rows);
             for(std::uint32_t row=0;row<(provisional->selection_prefix()?provisional->selection_prefix()->decided_rows:rows);++row)selected.push_back(provisional->predicted_token(row));
             i.limit_to_sampled_rows(i.target->token_sampler(),selected);
-            // Longest accepted prefix: row a+1's input equals row a's prediction.
-            std::uint32_t a=0;
-            while(!transaction && !diagnostic && a+1U<active && a<candidates.size() && a+1U<budget && a+1U<selected.size() && inputs[a+1U]==selected[a] && !is_eos(selected[a])) ++a;
-            const auto n_keep=transaction?static_cast<std::uint32_t>(provisional->selection_prefix()->decided_rows):a+1U;
-            if(transaction) a=static_cast<std::uint32_t>(provisional->selection_prefix()->accepted_draft_inputs);
+            const auto n_keep = transaction ? static_cast<std::uint32_t>(provisional->selection_prefix()->decided_rows)
+                : diagnostic ? 1U : std::max(1U, static_cast<std::uint32_t>(spec::greedy_verified_rows(
+                    candidates, selected, std::min(active, budget), eos)));
+            const auto a = transaction ? static_cast<std::uint32_t>(provisional->selection_prefix()->accepted_draft_inputs)
+                : n_keep - 1U;
             log_verification_rows(initial.source_position(),rows,active,candidates,selected,probabilities,a,eos,budget,diagnostic);
             host_phase_mark("7a select/accept");
             // Never promote a ticket or emit an ID for an undecided row-zero failure (n_keep 0).

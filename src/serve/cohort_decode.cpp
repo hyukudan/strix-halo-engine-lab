@@ -1,6 +1,7 @@
 // Shared multi-request decoder (strix/serve/cohort_decode.hpp).
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/spec/draft_depth.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
@@ -1248,7 +1249,9 @@ void CohortDecoder::step() {
                              std::ranges::find(l.request.stop, top[base + a - 1U]) == l.request.stop.end());
                 }
             } else {
-                while (a < rows && tokens[base + a] == top[base + a - 1U]) ++a;
+                a = static_cast<std::uint32_t>(spec::greedy_verified_rows(
+                    std::span<const std::uint32_t>(tokens).subspan(base + 1U, rows - 1U),
+                    std::span<const std::uint32_t>(top).subspan(base, rows), rows));
             }
             keep[k] = a;
             chosen.assign(top.begin() + static_cast<std::ptrdiff_t>(base),
