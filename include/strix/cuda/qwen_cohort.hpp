@@ -11,6 +11,7 @@
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/mtp_context_draft.hpp"
 #include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -258,7 +259,8 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
     if (o.budget > kWindowRows && (o.wide_rule < 0 ? wide_rule_default() : o.wide_rule != 0)) {
         WideModel m = wide_model();
         if (const double accept = live_accept(streams); accept >= 0.0) m.accept = accept;
-        o.budget = choose_budget(n, o.mtp ? o.depth : 0U, o.policy, o.budget, m);
+        const bool copy = std::ranges::any_of(streams, [](const Stream& s) { return s.context && !s.sampler; });
+        o.budget = choose_budget(n, o.mtp ? o.depth : copy ? kWindowRows - 1U : 0U, o.policy, o.budget, m);
     }
     std::vector<StreamStep> out(n);
     std::vector<std::vector<std::uint32_t>> rows(n);
@@ -302,6 +304,11 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
         room[i] = requests[i].depth;
         auto* c = streams[i].sampler ? nullptr : streams[i].context;
         if (!c) continue;
+        // Copy uses target verify rows even when there is no model drafter to buy them for it.
+        if (!o.mtp) {
+            room[i] = draft_depth_cap(window_of(i, n, o.budget), kWindowRows - 1U, o.policy, o.budget);
+            if (streams[i].depth_max) room[i] = std::min(room[i], streams[i].depth_max);
+        }
         c->copy_first = false;
         std::vector<double> acceptance;
         const auto h0 = Clock::now();
@@ -446,7 +453,9 @@ inline std::vector<StreamStep> step(qp::Prefill& p, std::vector<Stream>& streams
                     continue;
                 }
             } else {
-                while (k < e.rows && row[k] == r[j].argmax[k - 1]) ++k;
+                k += static_cast<std::uint32_t>(spec::greedy_matching_prefix(
+                    std::span<const std::uint32_t>(row).subspan(1, e.rows - 1),
+                    std::span<const std::uint32_t>(r[j].argmax.data(), e.rows)));
                 st.tokens.assign(r[j].argmax.begin(), r[j].argmax.begin() + k);
             }
             keep[j] = k;

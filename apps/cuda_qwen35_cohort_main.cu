@@ -74,6 +74,7 @@ ArmResult run_arm(sv::CohortBackend& be, const std::vector<sv::CohortRequest>& r
                   const sv::CycleCost& prior) {
     sv::CohortConfig cfg;
     cfg.context_draft = draft;
+    cfg.lane_speculation.enabled = draft;
     cfg.prior = prior;
     sv::CohortDecoder dec(be, cfg);
     ArmResult a;

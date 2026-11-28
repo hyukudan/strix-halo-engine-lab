@@ -253,6 +253,7 @@ Options parse(int argc, char** argv) {
         o.min_p = r.value;
         o.min_p_source = r.source;
     }
+    if (o.mtp_depth == 0 && request.engine.mtp_sidecar_gguf.empty()) request.no_mtp = true;
     const auto resolved = qo::resolve(request, qo::Entry::serve);
     o.engine = resolved.config;
     if (!request.print_effective_config) {
@@ -439,7 +440,8 @@ public:
                 keep = static_cast<std::uint32_t>(chosen.ids.size());
                 verified = chosen.ids;
             } else {
-                while (keep < rows.size() && rows[keep] == r.argmax[keep - 1]) ++keep;
+                keep += static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
+                    std::span<const std::uint32_t>(rows).subspan(1), verified));
             }
             e_.commit(keep);
             if (chosen.receipt) chosen.receipt->publish();
@@ -1136,7 +1138,7 @@ int main(int argc, char** argv) {
     {
         if (strix::device::wants_help(argc, argv)) {
             std::cout << "usage: strix-cuda-qwen-serve --model FIRST_PART.gguf --tables DIR --rope-table FILE\n"
-                         "         [--mtp-sidecar FILE] [--draft-vocab FILE] [--bind ADDR] [--port N]\n"
+                         "         [--mtp-sidecar FILE | --no-mtp] [--draft-vocab FILE] [--bind ADDR] [--port N]\n"
                          "         [--api-key-file FILE] [--prefix-cache on|off] [--devices FILE | --device-id ID]\n"
                          "Serves Qwen3.8-Flash-Next from one CUDA GPU (OpenAI and Anthropic APIs, /health).\n"
                          "Every option and default: docs/models/qwen3.8/rtx-serve.md\n";

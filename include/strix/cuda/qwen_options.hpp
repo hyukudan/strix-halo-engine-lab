@@ -8,6 +8,9 @@
 #include "strix/env_flags.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/lever.hpp"
+#include "strix/mtp_draft_profiles.hpp"
+#include "strix/session/drafter_discovery.hpp"
+#include "strix/session/speculation_default.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -37,6 +40,7 @@ struct Request {
     bool print_effective_config = false;   // --print-effective-config
     std::optional<bool> release_by_layer;  // typed explicitly
     bool blocks_typed = false;             // --blocks / --block-rows typed: the schedule is the caller's
+    bool no_mtp = false;                   // --no-mtp: skip the default sidecar or disable a typed one
     ::strix::session::kv_precision::Request kv;  // --kv (strix/session/kv_precision.hpp)
 };
 
@@ -99,6 +103,7 @@ inline bool take(int argc, char** argv, int& i, Request& r) {
         else throw std::invalid_argument("--expert-arithmetic requires incumbent, gsq-iq3s-a8-dot4-cuda-v1, gsq-iq-bf16mma-cuda-v1 or gsq-iq-i8mma-turbo-cuda-v1");
     }
     else if (a == "--mtp-sidecar") c.mtp_sidecar_gguf = next();
+    else if (::strix::session::speculation_opt_out_argument(a)) r.no_mtp = true;
     else if (a == "--draft-vocab") c.draft_vocab = next();
     else if (a == "--tables") c.tables_dir = next();
     else if (a == "--rope-table") c.rope_table = next();
@@ -255,6 +260,20 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         (void)all_on_record;
     }
     const auto name = [&](std::string n, std::string v, std::string why) { out.differences.push_back({std::move(n), std::move(v), std::move(why)}); };
+    const auto* mtp_env = r.inputs.env ? r.inputs.env(::strix::session::speculation_environment)
+                                       : ::strix::envcfg::text(::strix::session::speculation_environment);
+    if (r.no_mtp || ::strix::session::speculation_environment_off(mtp_env)) {
+        c.mtp_sidecar_gguf.clear();
+        c.draft_vocab.clear();
+    } else if (entry == Entry::serve && c.mtp_sidecar_gguf.empty() && !c.model_gguf.empty() && !c.route_policy->enabled) {
+        std::vector<::strix::session::DrafterCandidate> candidates;
+        for (const auto& draft : ::strix::mtp_draft_profiles)
+            candidates.push_back({draft.name, draft.source_path, draft.logical_name, draft.sidecar_bytes, ::strix::mtp_drafter_dir});
+        if (const auto found = ::strix::session::discover_drafter_sidecar(c.model_gguf, candidates, ::strix::mtp_recommended_draft_profile)) {
+            c.mtp_sidecar_gguf = found->path.string();
+            name("mtp_sidecar", "on", found->how);
+        }
+    }
     if (entry == Entry::serve) {
         if (r.release_by_layer.value_or(false))
             throw std::invalid_argument("--release-by-layer: serve keeps the state on the device (no pieces to release)");
