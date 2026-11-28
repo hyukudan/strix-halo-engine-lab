@@ -91,6 +91,8 @@ turbo = true
 # code 4.81 / 5.10, reasoning 2.58 / 4.64, prose 1.05 / 1.08; tok/s EXACT code 172.3 / 173.4, reasoning 144.2 / 150.6,
 # prose 99.9 / 99.8, FAST code 170.8 / 176.7, prose 99.6 / 99.2. The sidecar-first selector ran 3.5 % (reasoning) and
 # 2.4 % (FAST code) under the sidecar alone: its block probe met a cold arbiter and lost.
+# Device receipt of this row (RTX CLI, same binary, ids equal, selector block-first vs sidecar alone): EXACT code 0.999x,
+# prose 0.999x, reasoning 153.8 / 144.7 (1.063x); FAST code 180.8 / 177.3 (1.020x), prose 1.003x; TURBO code 1.021x.
 [speculation.block_lead]
 cuda = 2.0
 
