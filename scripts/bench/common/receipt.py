@@ -236,6 +236,9 @@ def cmd_meta(args):
     bindings = list(dict.fromkeys(line for line in logs.splitlines() if line.startswith("device: id=")))
     meta = dict(rc=args.rc, wall_ms=args.wall_ms, mem=args.mem.strip(), host=args.host_tag, bin_sha=args.bin_sha,
                 intentional_shutdown=args.intentional_shutdown, device_bindings=bindings)
+    preflight = read_text(os.path.join(args.dir, "preflight.json"))
+    if preflight:
+        meta["host_preflight"] = json.loads(preflight)
     with open(os.path.join(args.dir, "meta.json"), "w") as stream:
         json.dump(meta, stream)
 
@@ -326,6 +329,9 @@ def cmd_summarize(args):
     sampler_error = read_text(os.path.join(d, "sampler.error"))
     warnings = []
     common = process_reasons(meta)
+    if "host_preflight" in meta:
+        rec["host_preflight"] = meta["host_preflight"]
+        common.extend(meta["host_preflight"]["failures"])
     if klog:
         (common if args.strict_klog else warnings).append("klog %d events: %s" % (len(klog), klog[0][-80:]))
     if rows and not any(r[6] for r in rows):

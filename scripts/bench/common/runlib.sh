@@ -13,6 +13,8 @@
 #   KIT_PEER         ssh alias of the second node for pair arms   KIT_PEER_ROOT repo checkout on the peer (default: same path)
 #   KIT_SAMPLE_S     sampler period (default 0.2)                 KIT_KEEP_ENV  space-separated STRIX_* names kept by kit_clean_env
 #   KIT_PYTHON       python interpreter (default python3)
+#   KIT_MAX_TCTL_C and KIT_MIN_MEM_GIB guard the start of a run
+#   KIT_MAX_SHM_USED_GIB caps shared-memory use and KIT_BUILD_LOCK names the build lock on each rank
 # shellcheck disable=SC2034
 KIT_LIB=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 KIT_ROOT=$(cd -- "$KIT_LIB/../../.." && pwd)
@@ -110,6 +112,7 @@ kit_stop_group() {
 }
 
 kit_sample_loop() {
+    export LC_ALL=C
     local dir=$1 kind=$2 hw=$3 dev=$4 ev p f
     set -o pipefail
     while :; do
@@ -186,6 +189,11 @@ kit_run() {
     rm -rf -- "$dir"; mkdir -p -- "$dir"
     printf '%q ' "$@" >"$dir/cmd.txt"; echo >>"$dir/cmd.txt"
     local mem; mem=$(kit_mem)
+    if ! kit_py host_preflight.py >"$dir/preflight.json"; then
+        echo 'kit: host preflight failed' >&2
+        kit_py receipt.py meta "$dir" --rc 2 --wall-ms 0 --mem "$mem" --host-tag "${KIT_HOST_TAG:-local}"
+        return 0
+    fi
     kit_sampler_start "$dir"
     k0=$(date '+%Y-%m-%d %H:%M:%S'); s=$(date +%s%N)
     kit_start_run "$dir" "$cap" "$@"
@@ -226,11 +234,18 @@ kit_summary_done() {
 # Receipts: BASE-r0/receipt.json (arm KIT_ARM) and BASE-r1/receipt.json copied back (arm KIT_ARM@r1).
 # The peer writes under KIT_PEER_OUT (default: the same path as KIT_OUT).
 kit_pair_arm() {
-    local base=$1 cap=$2 ready=$3 l0 i pdir cap0 root
+    local base=$1 cap=$2 ready=$3 l0 i pdir cap0 root preflight_env
     local -n peer_cmd=$4 local_cmd=$5
     root=$(kit_peer_root)
     pdir=${KIT_PEER_OUT:-$KIT_OUT}/$(basename "$base")-r1
-    kit_peer "cd $(printf %q "$root") && KIT_TAG=$(printf %q "${KIT_TAG:-x}-r1") KIT_ARM=$(printf %q "${KIT_ARM:-x}@r1") \
+    preflight_env=$(printf '%q ' "KIT_MAX_TCTL_C=${KIT_MAX_TCTL_C:-}" "KIT_MIN_MEM_GIB=${KIT_MIN_MEM_GIB:-}" \
+        "KIT_MAX_SHM_USED_GIB=${KIT_MAX_SHM_USED_GIB:-}" "KIT_BUILD_LOCK=${KIT_BUILD_LOCK:-}")
+    if [[ -n ${KIT_MAX_TCTL_C:-}${KIT_MIN_MEM_GIB:-}${KIT_MAX_SHM_USED_GIB:-}${KIT_BUILD_LOCK:-} ]]; then
+        kit_py host_preflight.py >"$base-r0.preflight.json" || kit_die 'local pair preflight failed'
+        kit_peer "cd $(printf %q "$root") && env $preflight_env python3 -I scripts/bench/common/host_preflight.py" \
+            >"$base-r1.preflight.json" || kit_die 'peer pair preflight failed'
+    fi
+    kit_peer "cd $(printf %q "$root") && env $preflight_env KIT_TAG=$(printf %q "${KIT_TAG:-x}-r1") KIT_ARM=$(printf %q "${KIT_ARM:-x}@r1") \
         KIT_WORKLOAD=$(printf %q "${KIT_WORKLOAD:-}") KIT_ROUND=${KIT_ROUND:-0} KIT_TOKENS=${KIT_TOKENS:-0} KIT_HOST_TAG=peer KIT_RECEIPT_ARGS=$(printf %q "${KIT_RECEIPT_ARGS:-}") \
         bash scripts/bench/common/run1.sh $(printf %q "$pdir") $cap -- $(printf '%q ' "${peer_cmd[@]}")" >"$base-r1.log" 2>&1 &
     local pid=$!
