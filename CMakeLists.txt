@@ -4558,6 +4558,16 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_compile_options(strix-hip-attn-core-sparse-keys-tests PRIVATE -O3 -mno-wavefrontsize64)
         set_target_properties(strix-hip-attn-core-sparse-keys-tests PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Folded value head mix, tile form vs the per-element form: bit for bit (ctest); `bench` times both.
+        add_executable(strix-hip-value-head-mix-tests tests/hip_value_head_mix_tests.hip)
+        target_link_libraries(strix-hip-value-head-mix-tests PRIVATE strix_tiled_core)
+        target_include_directories(strix-hip-value-head-mix-tests PRIVATE include src)
+        strix_target_warnings(strix-hip-value-head-mix-tests)
+        target_compile_options(strix-hip-value-head-mix-tests PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+        set_target_properties(strix-hip-value-head-mix-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_test(NAME strix-hip-value-head-mix-tests COMMAND strix-hip-value-head-mix-tests)
+        set_tests_properties(strix-hip-value-head-mix-tests PROPERTIES LABELS "hip;attn")
         # No-model bench of the packed tile schedules (grouped expert projection, Inkling shapes); not a ctest.
         add_executable(strix-hip-grouped-tile-schedules tests/moe_core/grouped_tile_schedules_hip.hip)
         target_link_libraries(strix-hip-grouped-tile-schedules PRIVATE strix_tiled_core)

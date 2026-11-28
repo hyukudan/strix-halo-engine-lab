@@ -72,6 +72,7 @@ NATIVE_HEADERS = {
     "src/attn_core/sparse_flash_keysplit.hpp",
     "src/attn_core/sparse_flash_rowgroup.hpp",
     "src/attn_core/sparse_flash_wmma.hpp",
+    "src/attn_core/value_head_mix.hpp",
     "src/attn_core/wmma_types.hpp",
     "src/core/a4_tiles.hpp",
     "src/core/backend_hip.hpp",
