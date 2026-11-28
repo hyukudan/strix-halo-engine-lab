@@ -16,8 +16,11 @@
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <span>
 #if defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
 #define STRIX_WEIGHT_CHUNK_DEVICE __device__
@@ -31,8 +34,34 @@
 
 namespace strix::core::weight_decode {
 
-enum class Format : std::uint8_t { bf16, q8_0, q4_g64, q6_g64, e4m3_b128, mxfp4_b32 };
+enum class Format : std::uint8_t { bf16, q8_0, q4_g64, q6_g64, e4m3_b128, mxfp4_b32, sp2_b32 };
 enum class HalfScale : std::uint8_t { hardware, software };
+
+// SP2 row images prefix each wire row with the tensor base (biased by 127), both magnitudes and one pad byte.
+// The payload stays in its wire layout, and all 16-code loads are word aligned in the resident image.
+using Sp2 = weight::sp::SP2Storage;
+inline constexpr unsigned kSp2RowPrefix = 4U;
+inline constexpr std::size_t sp2_row_bytes(std::size_t inputs) {
+    return kSp2RowPrefix + static_cast<std::size_t>(Sp2::row_bytes(inputs));
+}
+
+inline bool pack_sp2_rows(const weight::sp::Header& header, std::size_t rows, std::size_t inputs,
+                          std::span<const std::uint8_t> wire, std::span<std::uint8_t> image) {
+    if (rows == 0U || inputs == 0U || inputs % Sp2::elements != 0U || header.bits != Sp2::bits || *header.invalid())
+        return false;
+    const auto stride = sp2_row_bytes(inputs), payload = stride - kSp2RowPrefix;
+    if (rows > std::numeric_limits<std::size_t>::max() / stride || wire.size() != rows * payload ||
+        image.size() != rows * stride) return false;
+    for (std::size_t r = 0; r < rows; ++r) {
+        auto* row = image.data() + r * stride;
+        row[0] = static_cast<std::uint8_t>(header.base + 127);
+        row[1] = header.table[0];
+        row[2] = header.table[1];
+        row[3] = 0U;
+        std::copy_n(wire.data() + r * payload, payload, row + kSp2RowPrefix);
+    }
+    return true;
+}
 
 #if !defined(__HIPCC__) && !defined(__HIP__)
 struct uint4 { unsigned x, y, z, w; };
@@ -165,15 +194,7 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::mxfp4_b32, Strea
         return weight::scalar_float::e2m1(code) * s;
     }
 };
-STRIX_WEIGHT_CHUNK_INLINE float half_scale(std::uint16_t h, HalfScale scale) {
-#if defined(__HIPCC__) || defined(__HIP__)
-    if (scale == HalfScale::hardware) return float(__builtin_bit_cast(_Float16, h));
-    return __builtin_bit_cast(float, software_half_bits(h));
-#else
-    (void)scale;
-    return std::bit_cast<float>(software_half_bits(h));
-#endif
-}
+
 // The 4-byte word at a 4-byte aligned superblock offset (low-bit planes).
 STRIX_WEIGHT_CHUNK_INLINE unsigned load_word(const std::uint8_t* p) {
 #if defined(__HIPCC__) || defined(__HIP__)
@@ -182,6 +203,38 @@ STRIX_WEIGHT_CHUNK_INLINE unsigned load_word(const std::uint8_t* p) {
     unsigned v;
     std::memcpy(&v, p, sizeof(v));
     return v;
+#endif
+}
+
+template <bool Streaming, HalfScale Scale> struct Chunk<Format::sp2_b32, Streaming, Scale> {
+    unsigned codes, table;
+    float scale;
+    STRIX_WEIGHT_CHUNK_DEVICE Chunk() = default;
+    STRIX_WEIGHT_CHUNK_INLINE Chunk(const std::uint8_t* row, unsigned i) {
+        const unsigned j = i % Sp2::elements;
+        const auto* block = row + kSp2RowPrefix + std::size_t{i / Sp2::elements} * Sp2::bytes;
+        codes = load_word(block + j / 4U);
+        table = load_word(row);
+        const auto bits = weight::sp::scale_bits(Sp2::scale_byte(block, j / Sp2::group), int(table & 255U) - 127);
+#if defined(__HIPCC__) || defined(__HIP__)
+        scale = __builtin_bit_cast(float, bits);
+#else
+        scale = std::bit_cast<float>(bits);
+#endif
+    }
+    STRIX_WEIGHT_CHUNK_INLINE float at(unsigned j) const {
+        const unsigned code = (codes >> (j * 2U)) & 3U;
+        const float magnitude = float((table >> (8U * (1U + (code & 1U)))) & 255U) * scale;
+        return (code & 2U) != 0U ? -magnitude : magnitude;
+    }
+};
+STRIX_WEIGHT_CHUNK_INLINE float half_scale(std::uint16_t h, HalfScale scale) {
+#if defined(__HIPCC__) || defined(__HIP__)
+    if (scale == HalfScale::hardware) return float(__builtin_bit_cast(_Float16, h));
+    return __builtin_bit_cast(float, software_half_bits(h));
+#else
+    (void)scale;
+    return std::bit_cast<float>(software_half_bits(h));
 #endif
 }
 template <class Storage, HalfScale Scale>
@@ -221,6 +274,7 @@ inline constexpr std::size_t row_bytes(Format f, std::size_t inputs) {
            : f == Format::q8_0      ? (inputs / 32U) * 34U
            : f == Format::e4m3_b128 ? (inputs / 128U) * 132U
            : f == Format::mxfp4_b32 ? (inputs / 32U) * 17U
+           : f == Format::sp2_b32 ? sp2_row_bytes(inputs)
            : f == Format::q4_g64    ? std::size_t(weight::Q4G64Storage::row_bytes(inputs))
                                     : std::size_t(weight::Q6G64Storage::row_bytes(inputs));
 }

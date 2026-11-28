@@ -174,6 +174,13 @@ Uses the same independent contiguous row dots as the whole matrix. A synthetic t
 | Inkling2 Mini, Qwen3.8 Flash Next, Qwen3.8 27B, DeepSeek V4.1 Flash, GLM 5.3 Flash, MiniMax M3.1 Flash, Hy4 Flash, Nemotron 3.5 Bolt E4B | Unaffected |
 
 
+<a id="ernie-device-operator-binds"></a>
+### ERNIE device operator bindings
+
+The FP8 projections, the mHC residual sites, the head closure and the MultiMax epilogue run on shared HIP families: the dense row sweep with a row-local 128-block FP8 chunk format, the hyper-connection core, the BF16 RMS rows with a rounded-numerator Traits and a logit-hinge epilogue beside the softcap. The model supplies data only. `strix-hip-ernie-device-fixture` compares each operator with the host calls of the engine on real checkpoint tensors (FP8 weights bit for bit and sums within 5.5e-7 relative RMS; mHC bitwise; norms within 1 BF16 ulp). No engine route uses them yet, so there is no timing. The fixture lives in `tests/ernie/device_fixture_hip.hip`; the bindings are described in [the model notes](models/ernie-5.5-flash-preview/engine-bind.md#device-bindings-hip-gfx1151).
+
+Engine matrix: inkling2-mini=unaffected, qwen3.8-flash-next=unaffected, qwen3.8-27b=unaffected, deepseek-v4.1-flash=unaffected, glm-5.3-flash=unaffected, minimax-m3.1-flash=unaffected, hy4-flash=unaffected, nemotron-3.5-bolt-e4b=unaffected
+
 <a id="ds41-single-attention-read-ahead"></a>
 ### Single DeepSeek attention read-ahead
 

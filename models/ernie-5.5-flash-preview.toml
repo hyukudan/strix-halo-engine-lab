@@ -158,6 +158,12 @@ router_mix = "gate.weight_1"
 router_select = "gate.weight"
 shared_experts_prefix = "shared_experts."
 
+[weights.expert_pack]
+role = "routed_expert"
+exact = "checkpoint"
+fast = "checkpoint" # SP2 requires a gate v2 pass and a measured gain.
+turbo = "sp2_explicit"
+
 [drafter]
 kind = "block"
 layers = 3

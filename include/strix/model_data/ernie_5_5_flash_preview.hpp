@@ -181,6 +181,12 @@ inline constexpr std::string_view shared_experts_prefix = "shared_experts.";
 } // namespace tensor_names
 inline constexpr std::int64_t weight_block_size[] = {128, 128};
 } // namespace checkpoint
+namespace expert_pack {
+inline constexpr std::string_view exact = "checkpoint";
+inline constexpr std::string_view fast = "checkpoint";
+inline constexpr std::string_view role = "routed_expert";
+inline constexpr std::string_view turbo = "sp2_explicit";
+} // namespace expert_pack
 } // namespace weights
 
 } // namespace strix::model_data::ernie_5_5_flash_preview

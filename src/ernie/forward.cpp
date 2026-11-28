@@ -2,19 +2,24 @@
 
 #include "moe_core/reference.hpp"
 #include "strix/moe/activation_policy.hpp"
+#include "strix/moe/declared_exp.hpp"
 
 #include <stdexcept>
 #include <utility>
 
 namespace strix::ernie {
 
-ReferenceActivation candidate_activation(CandidateActivation activation) {
+ReferenceActivation candidate_activation(CandidateActivation activation, bool declared) {
     switch (activation) {
     case CandidateActivation::swiglu:
         return [](float gate, float up, float, float) {
             return moe::swiglu_sigmoid_product<moe::NativeGluMath>(gate, up);
         };
     case CandidateActivation::soft_clip:
+        if (declared)
+            return [](float gate, float up, float beta, float linear_beta) {
+                return moe::SoftcappedSwiglu<moe::declared_math::DeclaredGluMath>{beta, linear_beta}(gate, up);
+            };
         return [](float gate, float up, float beta, float linear_beta) {
             return moe::SoftcappedSwiglu<moe::NativeGluMath>{beta, linear_beta}(gate, up);
         };

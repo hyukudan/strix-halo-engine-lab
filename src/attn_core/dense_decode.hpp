@@ -158,13 +158,15 @@ struct LinearKeys {
 // The main schedule (main's kernel; per-position arithmetic in online_step / acc_step): grid (rows, heads), block =
 // 32 * waves threads, one block walks the K/V prefix for one (row, q head). It is the off switch, the form for devices
 // and heads shapes without a measured table and the table's (1, 1) choice. ctx [row][head][Dim].
-template <unsigned Dim, bool Sink = false, class Math = ExpfMath, class Keys = LinearKeys>
+// Packed rows can omit a suffix of BF16 +0. Keep Dim as the arithmetic width and visit every original term.
+template <unsigned Dim, bool Sink = false, class Math = ExpfMath, class Keys = LinearKeys, unsigned CacheWidth = Dim>
 __global__ void __launch_bounds__(32U * waves) attend_main_kernel(Params p, const float* q_n, const float* q_in,
                                                              const std::uint16_t* k_cache, const std::uint16_t* v_cache,
                                                              float* ctx, const float* sinks = nullptr, Keys keys = Keys()) {
 #pragma clang fp contract(off)  // the merge below is main's text; see online_step
     constexpr unsigned per_lane = Dim / 32U;
     static_assert(per_lane % 8U == 0U);
+    static_assert(CacheWidth > 0U && CacheWidth <= Dim);
     __shared__ float m_s[waves], l_s[waves];
     __shared__ float acc_s[waves][Dim];
     const unsigned row = blockIdx.x, head = blockIdx.y, wave = threadIdx.x / 32U, lane = threadIdx.x % 32U;
@@ -177,16 +179,23 @@ __global__ void __launch_bounds__(32U * waves) attend_main_kernel(Params p, cons
     const unsigned top_key = keys.last(last);
     for (unsigned key = wave; key <= top_key; key += waves) {
         const unsigned pos = keys.slot(last, key);
-        const std::size_t at = (std::size_t(pos) * p.kv_heads + kh) * Dim + lane * per_lane;
+        const std::size_t at = (std::size_t(pos) * p.kv_heads + kh) * CacheWidth;
+        const unsigned column = lane * per_lane;
+        const auto read = [&](const std::uint16_t* cache, unsigned d) {
+            if constexpr (CacheWidth < Dim) {
+                if (d >= CacheWidth) return 0.0F;
+            }
+            return from_bf16(cache[at + d]);
+        };
         float s = 0.0F;
         for (unsigned e = 0; e < per_lane; ++e)
-            s = __builtin_fmaf(q[e], from_bf16(k_cache[at + e]), s);
+            s = __builtin_fmaf(q[e], read(k_cache, column + e), s);
 #pragma unroll
         for (unsigned o = 16U; o > 0U; o >>= 1U)
             s += __shfl_xor(s, int(o), 32);
         const Step st = online_step(s, p.scale, m, l, Math{});
         for (unsigned e = 0; e < per_lane; ++e)
-            acc[e] = acc_step(acc[e], st.corr, st.w, from_bf16(v_cache[at + e]));
+            acc[e] = acc_step(acc[e], st.corr, st.w, read(v_cache, column + e));
         m = st.mn;
     }
     for (unsigned e = 0; e < per_lane; ++e)
@@ -385,18 +394,18 @@ inline void attend(const Params& p, const float* q_scratch, const float* q_in, c
 
 // attend with the learned sink (sinks [heads] F32 logits): the main schedule, one block per (row, head), any group / kv
 // head split. A separate function, so the sink kernel is instantiated only where it is called.
-template <unsigned Dim, class Math = ExpfMath>
+template <unsigned Dim, class Math = ExpfMath, unsigned CacheWidth = Dim>
 inline void attend_sink(const Params& p, const float* q_scratch, const float* q_in, const std::uint16_t* k_cache,
                         const std::uint16_t* v_cache, float* ctx, const float* sinks, hipStream_t stream) {
-    attend_main_kernel<Dim, true, Math><<<dim3(p.rows, p.heads), dim3(32U * waves), 0, stream>>>(p, q_scratch, q_in, k_cache,
+    attend_main_kernel<Dim, true, Math, LinearKeys, CacheWidth><<<dim3(p.rows, p.heads), dim3(32U * waves), 0, stream>>>(p, q_scratch, q_in, k_cache,
                                                                                          v_cache, ctx, sinks);
 }
 // The same with a key list (`Keys` trait above; rows past a position's list are never read, p.pos0 + row = the position).
-template <unsigned Dim, class Math, class Keys>
+template <unsigned Dim, class Math, class Keys, unsigned CacheWidth = Dim>
 inline void attend_sink_keys(const Params& p, const float* q_scratch, const float* q_in, const std::uint16_t* k_cache,
                              const std::uint16_t* v_cache, float* ctx, const float* sinks, const Keys& keys,
                              hipStream_t stream) {
-    attend_main_kernel<Dim, true, Math, Keys><<<dim3(p.rows, p.heads), dim3(32U * waves), 0, stream>>>(
+    attend_main_kernel<Dim, true, Math, Keys, CacheWidth><<<dim3(p.rows, p.heads), dim3(32U * waves), 0, stream>>>(
         p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, keys);
 }
 
@@ -414,8 +423,7 @@ struct RowListKeys {
 template <unsigned Dim, class Math, class Sel>
 inline void attend_sink_selected(const Params& p, const float* q_scratch, const float* q_in, const std::uint16_t* k_cache,
                                  const std::uint16_t* v_cache, float* ctx, const float* sinks, Sel sel, hipStream_t stream) {
-    attend_main_kernel<Dim, true, Math, RowListKeys<Sel>><<<dim3(p.rows, p.heads), dim3(32U * waves), 0, stream>>>(
-        p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, RowListKeys<Sel>{sel, p.pos0});
+    attend_sink_keys<Dim, Math>(p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, RowListKeys<Sel>{sel, p.pos0}, stream);
 }
 
 template <unsigned Dim>

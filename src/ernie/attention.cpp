@@ -12,6 +12,9 @@ using model::narrow;
 using model::nearest_float;
 constexpr auto kEpsilon = nearest_float(a::rms_norm_eps);
 constexpr auto kWindow = narrow<unsigned>(a::sliding_window);
+// The device absorbs each MLA head's plain-key rows of kv_b_proj at their offset inside its FP8 128 x 128 scale block
+// (src/ernie/hip/attention_device.hpp build_absorb); the declared host order uses the same padded row.
+constexpr unsigned kMlaKeyAlign = 128U;
 // The model binds one ratio for its compressed layers.
 constexpr auto kCompression = narrow<unsigned>(a::compress_ratios[0]);
 constexpr auto kIndexDim = narrow<unsigned>(a::indexer::index_head_dim);
@@ -46,6 +49,10 @@ struct LayerWeights {
         else core::grouped_linear_reference(tensor(role, input.size() / groups * output.size()), input, output, groups);
     }
 };
+
+attn::ReferenceOrder reference_order(const ReferenceShape& s) {
+    return s.contracts.declared_order ? attn::ReferenceOrder::declared : attn::ReferenceOrder::sequential;
+}
 
 // The checkpoint stores the two post-mix factors exchanged: the tensor named V expands, U contracts.
 constexpr attn_core::ValueHeadMixRoles kMixRoles{"vha_postmix_V", "vha_postmix_U"};
@@ -92,7 +99,7 @@ std::vector<float> hca_reference(const LayerWeights& w, const ReferenceShape& s,
     const attn_core::CompressedMqaLayerShape shape{s.hidden, s.heads, s.head_dim, s.rope_dim, s.q_rank, s.o_groups,
         s.o_rank, s.vha_rank, kWindow, kEpsilon, store_precision(s), key_norm(s), checkpoint_path(s),
         checkpoint_path(s) ? attn_core::OutputRope::after_mix : attn_core::OutputRope::before_mix, fold_form(s),
-        gate_precision(s)};
+        gate_precision(s), reference_order(s)};
     return attn_core::compressed_mqa_layer_reference<kCompression>(w, kHcaRoles, shape, input, position, state,
         folded_mix, record_history, keep_compressor, execute,
         [&](unsigned dim, unsigned at, bool compressed) { return rotary_row(dim, at, compressed); });
@@ -106,7 +113,7 @@ std::vector<float> mla_reference(const LayerWeights& w, const ReferenceShape& s,
          narrow<unsigned>(a::mla::qk_rope_head_dim), narrow<unsigned>(a::mla::v_head_dim)},
         s.hidden, s.q_rank, s.vha_rank, kIndexDim, kIndexHeads, kTopK, kIndexPrefillHeads, kWindow,
         kEpsilon, kEpsilon, store_precision(s), key_norm(s), checkpoint_path(s), checkpoint_path(s), checkpoint_path(s),
-        checkpoint_path(s), checkpoint_path(s), fold_form(s), gate_precision(s)};
+        checkpoint_path(s), checkpoint_path(s), fold_form(s), gate_precision(s), reference_order(s), kMlaKeyAlign};
     return attn_core::selected_latent_layer_reference(w, kMlaRoles, shape, input, position, state, folded_mix,
         execute, keep_index, index_prefill,
         [&](unsigned dim, unsigned at, bool compressed) { return rotary_row(dim, at, compressed); });

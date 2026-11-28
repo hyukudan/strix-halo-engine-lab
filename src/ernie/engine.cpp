@@ -5,6 +5,8 @@
 #include "moe_core/latent_experts_reference.hpp"
 #include "moe_core/reference.hpp"
 #include "strix/hc/hc_ref.hpp"
+#include "strix/moe/declared_exp.hpp"
+#include "strix/numeric/declared.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,6 +29,10 @@ using model::nearest_float;
 using model::narrow;
 constexpr auto kStreams = narrow<unsigned>(x::hc_mult);
 constexpr auto kRmsEps = nearest_float(a::rms_norm_eps);
+// The declared order: every RMS sum in the lane-strided halving tree of the device parallel row norm.
+attn::ReferenceOrder norm_order(const ReferenceShape& s) {
+    return s.contracts.declared_order ? attn::ReferenceOrder::declared : attn::ReferenceOrder::sequential;
+}
 constexpr auto kHcEps = nearest_float(x::hc_eps);
 constexpr auto kSinkhornIters = narrow<unsigned>(x::hc_sinkhorn_iters);
 static_assert(d::n_kv_heads == 1 && a::kv_lora_rank == d::head_dim && a::v_head_dim == d::head_dim);
@@ -136,9 +142,14 @@ void FirstRowReference::feed_forward(unsigned layer_id, const std::string& layer
     auto gain = read(prefix + std::string(names::router_gain), s.route.experts);
     result.experts.resize(s.route.top_k);
     result.expert_weights.resize(s.route.top_k);
-    moe::route_split_logits_ref<moe::NativeGluMath>(s.route, select, mix,
-        read(prefix + std::string(names::router_bias), s.route.experts), gain, result.experts, result.expert_weights,
-        nearest_float(m::router_renorm_floor));
+    const auto bias = read(prefix + std::string(names::router_bias), s.route.experts);
+    // The declared order binds the declared exp of the device router; the plain reference keeps the native exp.
+    if (s.contracts.declared_order)
+        moe::route_split_logits_ref<moe::declared_math::DeclaredGluMath>(s.route, select, mix, bias, gain,
+            result.experts, result.expert_weights, nearest_float(m::router_renorm_floor));
+    else
+        moe::route_split_logits_ref<moe::NativeGluMath>(s.route, select, mix, bias, gain, result.experts,
+            result.expert_weights, nearest_float(m::router_renorm_floor));
 
     const auto project_expert = [&](unsigned id, moe::ExpertProjection kind,
                                     std::span<const float> value, std::span<float> out) {
@@ -164,7 +175,7 @@ void FirstRowReference::feed_forward(unsigned layer_id, const std::string& layer
             const auto shared = prefix + std::string(names::shared_experts_prefix);
             glu(shared + std::string(names::routed_gate), shared + std::string(names::routed_up), shared + std::string(names::routed_down), s.expert_width, in, out);
         }, result.ffn, s.contracts.norm_routed_output ? moe_core::LatentNormSite::routed_output
-                                                     : moe_core::LatentNormSite::expert_input);
+                                                     : moe_core::LatentNormSite::expert_input, norm_order(s));
     if (s.contracts.checkpoint_stores) core::round_bf16_reference(result.ffn);
 }
 #if defined(__GNUC__) && !defined(__clang__)
@@ -197,7 +208,7 @@ LayerResult FirstRowReference::block(unsigned layer, std::span<const float> stre
         const auto variance = shape_.contracts.checkpoint_hc
             ? hc::CollapseVariance::before_store : hc::CollapseVariance::after_store;
         hc::collapse_rms_bf16(site, residual, mix.pre, read(prefix + std::string(norm), normalized.size()), epsilon, variance,
-                              normalized);
+                              normalized, norm_order(shape_));
         hc::expand(site, compute(normalized), residual, mix, next);
     };
     LayerResult result{std::vector<float>(site.flat()), std::vector<float>(shape_.hidden),
@@ -231,7 +242,7 @@ std::vector<float> FirstRowReference::head_input(std::span<const float> streams)
     std::vector<float> row(shape_.hidden);
     hc::collapse(site, streams, mix.pre, row);
     const auto epsilon = kRmsEps;
-    core::rms_norm_bf16_reference(row, read(std::string(names::head_norm), row.size()), epsilon);
+    core::rms_norm_bf16_reference(row, read(std::string(names::head_norm), row.size()), epsilon, false, norm_order(shape_));
     return row;
 }
 

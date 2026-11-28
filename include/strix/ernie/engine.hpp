@@ -14,9 +14,10 @@ struct HostContracts {
     bool checkpoint_attention = false;
     bool checkpoint_hc = false;
     bool checkpoint_stores = false;
+    bool declared_order = false;  // attention heads and attention norms in the declared (device) arithmetic order
 };
 
-inline constexpr HostContracts kCheckpointContracts{true, true, true, true};
+inline constexpr HostContracts kCheckpointContracts{true, true, true, true, false};
 
 struct ReferenceShape {
     unsigned hidden, vocab, dense_width, latent_width, expert_width;

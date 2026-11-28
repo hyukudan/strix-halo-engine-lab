@@ -13,7 +13,9 @@ using LayerBoundaryObserver = session::ReferenceBoundaryObserver;
 // Candidate arithmetic for checkpoint exploration. The logits are the raw head
 // output. Keep this identity separate from a validated checkpoint reference.
 enum class CandidateActivation { swiglu, soft_clip, hard_clip };
-[[nodiscard]] ReferenceActivation candidate_activation(CandidateActivation activation);
+// declared: exp / tanh of the activation are the declared functions (moe::declared_math::DeclaredGluMath, the device's
+// bits on every platform; the host CLI's --order row-sweep), otherwise the platform libm.
+[[nodiscard]] ReferenceActivation candidate_activation(CandidateActivation activation, bool declared = false);
 
 class CpuReference {
 public:

@@ -1,14 +1,21 @@
 #include "strix/ernie/attention.hpp"
 
 #include "attn_core/compressed_history_reference.hpp"
+#include "strix/attn/cache_rows.hpp"
+#include "attn_core/declared_order_reference.hpp"
+#include "attn_core/hybrid_reference.hpp"
+#include "attn_core/layer_reference_common.hpp"
 #include "attn_core/selected_latent_reference.hpp"
 #include "attn_core/sparse_index_reference.hpp"
 #include "attn_core/value_head_mix_reference.hpp"
+#include "attn_core/window_pool_keys.hpp"
 #include "core/hadamard_reference.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 
 #include <bit>
 
 #include <array>
+#include <cstring>
 #include <iostream>
 
 namespace {
@@ -43,6 +50,43 @@ void pool_and_merge() {
         [&](std::size_t) { return std::span(value); }, output);
     near(output[0], 1.5F, "both domains and zero-value sink share denominator");
     near(output[1], -1.0F, "compressed value uses the output coordinate frame");
+}
+
+// The MLA cache stores the live BF16 prefix, while the exact attention still reduces 768 columns.
+void packed_mla_cache() {
+    namespace cr = attn::cache_rows;
+    constexpr unsigned live = 576U, width = 768U, rows = 19U;
+    std::vector<float> source(std::size_t{rows} * live), packed(source.size()), padded(std::size_t{rows} * width);
+    std::vector<std::uint16_t> image(source.size());
+    std::vector<float> query(width);
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<float>(static_cast<int>((i * 97U) % 2047U) - 1023) / 683.0F;
+        if (i % 128U == 0U) source[i] = -0.0F;
+    }
+    for (unsigned d = 0; d < live; ++d)
+        query[d] = static_cast<float>(static_cast<int>((d * 89U) % 1021U) - 510) / 199.0F;
+    check(cr::store_rows_ref(source.data(), live, nullptr, 0U, rows, {live, 0U}, image.data()), "finite MLA cache");
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned d = 0; d < live; ++d) {
+            const std::size_t i = std::size_t{r} * live + d;
+            check(image[i] == cr::encode(source[i]), "packed KV retains each BF16 bit");
+            padded[std::size_t{r} * width + d] = packed[i] = cr::decode(image[i]);
+        }
+    for (const unsigned keys : {1U, 8U, rows}) {
+        std::array<float, 512> compact_output{}, padded_output{};
+        const auto compare = [&](auto cache, unsigned stride, unsigned stored, auto& output) {
+            declared_order::sink_head(output, keys, -0.125F, 0.0625F,
+                [&](std::size_t k) {
+                    return declared_order::lane_tree_dot(std::span(query).first(stored),
+                                                         cache.subspan(k * stride, stored), width);
+                },
+                [&](std::size_t k) { return cache.subspan(k * stride, output.size()); });
+        };
+        compare(std::span(packed), live, live, compact_output);
+        compare(std::span(padded), width, width, padded_output);
+        check(std::memcmp(compact_output.data(), padded_output.data(), sizeof(compact_output)) == 0,
+              "packed MLA cache preserves sink attention output bits");
+    }
 }
 
 void hca_carry() {
@@ -341,6 +385,32 @@ void folded_value_mix() {
     check(values == std::array{-5.0F, -6.0F, 9.5F, 13.0F}, "folded VHA mixes across heads only");
 }
 
+void folded_value_store_bits() {
+    constexpr unsigned heads = 4U, width = 19U;
+    std::array<float, heads * width> in{};
+    std::array<float, heads * heads> coefficients{};
+    for (unsigned i = 0; i < in.size(); ++i)
+        in[i] = static_cast<float>(static_cast<int>((i * 41U) % 127U) - 63) / 43.0F;
+    in[3] = -0.0F;
+    for (unsigned i = 0; i < coefficients.size(); ++i)
+        coefficients[i] = weight::scalar_float::bf16_round(static_cast<float>(i + 1U) / 17.0F);
+    auto separate = in;
+    core::round_bf16_reference(separate);
+    apply_folded_value_head_mix_reference(separate, heads, coefficients);
+    core::round_bf16_reference(separate);
+    for (unsigned h = 0; h < heads; ++h)
+        for (unsigned d = 0; d < width; ++d) {
+            float sum = 0.0F;
+            for (unsigned g = 0; g < heads; ++g) {
+                const float copied = weight::scalar_float::bf16_round(in[g * width + d]);
+                sum = std::fma(coefficients[h * heads + g], copied, sum);
+            }
+            check(std::bit_cast<std::uint32_t>(separate[h * width + d]) ==
+                      std::bit_cast<std::uint32_t>(weight::scalar_float::bf16_round(sum)),
+                  "folding BF16 stores into the head mix and copy preserves the bits");
+        }
+}
+
 void head_mix_partition_reference() {
     constexpr unsigned heads = 64, rank = 2, width = 4;
     std::array<float, heads * rank> u{}, v{};
@@ -496,6 +566,139 @@ void mla_history() {
           "MLA preserves the projected query and key magnitudes in the sink score");
 }
 
+
+// The declared order: lane-tree dot, per-wave online softmax with the wave merge, lane-strided norm sums.
+void declared_order_reference() {
+    namespace dor = strix::attn_core::declared_order;
+    std::uint32_t state = 12345U;
+    const auto next = [&] {
+        state = state * 1664525U + 1013904223U;
+        return (static_cast<float>(state >> 8U) / 16777216.0F - 0.5F) * 2.0F;
+    };
+    // dot: the two-segment form equals the padded single row; a plain ascending sum agrees to rounding.
+    std::vector<float> qa(512), ka(512), qb(64), kb(64), qf(768, 0.0F), kf(768, 0.0F);
+    for (auto* v : {&qa, &ka, &qb, &kb}) for (auto& x : *v) x = numeric::round_to_bf16(next());
+    std::copy(qa.begin(), qa.end(), qf.begin());
+    std::copy(qb.begin(), qb.end(), qf.begin() + 512);
+    std::copy(ka.begin(), ka.end(), kf.begin());
+    std::copy(kb.begin(), kb.end(), kf.begin() + 512);
+    const float segmented = dor::lane_tree_dot(qa, ka, qb, kb, 768U);
+    check(segmented == dor::lane_tree_dot(qf, kf, 768U), "segmented dot equals the padded row");
+    double exact = 0.0;
+    for (std::size_t i = 0; i < 768; ++i) exact += static_cast<double>(qf[i]) * static_cast<double>(kf[i]);
+    check(std::fabs(static_cast<double>(segmented) - exact) < 1e-3, "lane-tree dot approximates the exact sum");
+
+    // One key: seven empty waves; the head is w v / (exp(sink - M) + w) with M = max(s, sink).
+    std::vector<float> value(8);
+    for (auto& x : value) x = next();
+    float head[8];
+    const float sink = 0.3F, scale = 0.25F;
+    dor::sink_head(head, 1U, sink, scale, [](std::size_t) { return 1.5F; }, [&](std::size_t) { return std::span<const float>(value); });
+    const float big = std::max(1.5F * scale, sink), denominator = numeric::declared_exp(sink - big) + 1.0F;
+    for (std::size_t d = 0; d < 8; ++d) check(head[d] == value[d] / denominator, "single key head");
+
+    // Many keys: close to the sequential online reduction (same value, other order), and batch-invariant (a pure function).
+    constexpr std::size_t keys = 77, width = 16;
+    std::vector<float> rows(keys * width), scores(keys);
+    for (auto& x : rows) x = next();
+    for (auto& x : scores) x = next() * 4.0F;
+    float declared[width], sequential[width] = {};
+    dor::sink_head(declared, keys, -0.5F, 1.0F, [&](std::size_t k) { return scores[k]; },
+                   [&](std::size_t k) { return std::span<const float>(rows).subspan(k * width, width); });
+    attn_core::detail::causal_fp32_head(sequential, keys, -0.5F, [&](std::size_t k) { return scores[k]; },
+                   [&](std::size_t k) { return std::span<const float>(rows).subspan(k * width, width); });
+    for (std::size_t d = 0; d < width; ++d) check(std::fabs(declared[d] - sequential[d]) < 1e-4F * (1.0F + std::fabs(sequential[d])), "declared head near the sequential head");
+    float again[width];
+    dor::sink_head(again, keys, -0.5F, 1.0F, [&](std::size_t k) { return scores[k]; },
+                   [&](std::size_t k) { return std::span<const float>(rows).subspan(k * width, width); });
+    check(std::equal(std::begin(again), std::end(again), std::begin(declared)), "declared head is deterministic");
+
+    // Norms: the sequential order is the shared default, the declared order differs only in the last bits.
+    std::vector<float> row(1024), gain(1024);
+    for (auto& x : row) x = numeric::round_to_bf16(next() * 3.0F);
+    for (auto& x : gain) x = numeric::round_to_bf16(next());
+    auto seq = row, dec = row;
+    attn_core::order_rms_norm_bf16_reference(attn::ReferenceOrder::sequential, seq, gain, 1e-6F);
+    auto plain = row;
+    core::rms_norm_bf16_reference(plain, gain, 1e-6F);
+    check(seq == plain, "sequential norm order is the shared reference");
+    attn_core::order_rms_norm_bf16_reference(attn::ReferenceOrder::declared, dec, gain, 1e-6F);
+    for (std::size_t i = 0; i < dec.size(); ++i) check(std::fabs(dec[i] - plain[i]) <= 0.02F * std::fabs(plain[i]) + 1e-6F, "declared norm near the sequential norm");
+    const float inv = dor::rms_inv(row, 1e-6F);
+    check(std::fabs(inv - attn::group_pool::rms_inv(row.data(), 1024U, 1e-6F)) < 1e-5F * inv, "declared RMS factor near the serial factor");
+}
+
+// The declared pool and the key list of the device HCA compressor (attn_core/compressor_pool.hpp, window_pool_keys.hpp):
+// (1) the declared host pool equals the per-channel statements of the device kernel bit for bit (R = 128, width 512), the
+// default order is the library exponential; (2) the logical key list (window rows, then every completed group) walked by
+// the declared sink_head over a flat row array equals the host hybrid reference in the declared order, for every position
+// across several groups, with the window both partial and full.
+void window_pool_invariant() {
+    namespace dor = strix::attn_core::declared_order;
+    std::uint32_t state = 777U;
+    const auto next = [&] {
+        state = state * 1664525U + 1013904223U;
+        return (static_cast<float>(state >> 8U) / 16777216.0F - 0.5F) * 2.0F;
+    };
+    constexpr unsigned R = 128U, dim = 512U;
+    std::vector<float> values(std::size_t{R - 1U} * dim), logits(values.size()), ape(std::size_t{R} * dim), last_value(dim), last_logit(dim);
+    for (auto& x : values) x = numeric::round_to_bf16(next() * 1.5F);
+    for (auto& x : logits) x = numeric::round_to_bf16(next() * 3.0F);
+    for (auto& x : ape) x = next();
+    for (auto& x : last_value) x = numeric::round_to_bf16(next());
+    for (auto& x : last_logit) x = numeric::round_to_bf16(next() * 3.0F);
+    std::vector<float> declared(dim), sequential(dim), default_order(dim);
+    projected_ape_pool_reference<R>(values, logits, last_value, last_logit, ape, declared, attn::ReferenceOrder::declared);
+    projected_ape_pool_reference<R>(values, logits, last_value, last_logit, ape, sequential, attn::ReferenceOrder::sequential);
+    projected_ape_pool_reference<R>(values, logits, last_value, last_logit, ape, default_order);
+    check(sequential == default_order, "the default pool order is the sequential one");
+    for (unsigned c = 0; c < dim; ++c) {  // the device channel: max, declared exponentials, ascending sum, quotient, weighted sum
+        float lg[R], vl[R], e[R];
+        for (unsigned j = 0; j < R; ++j) {
+            lg[j] = (j + 1U < R ? logits[std::size_t{j} * dim + c] : last_logit[c]) + ape[std::size_t{j} * dim + c];
+            vl[j] = j + 1U < R ? values[std::size_t{j} * dim + c] : last_value[c];
+        }
+        float m = lg[0];
+        for (unsigned j = 1; j < R; ++j) m = lg[j] > m ? lg[j] : m;
+        for (unsigned j = 0; j < R; ++j) e[j] = numeric::declared_exp(lg[j] - m);
+        float sum = e[0];
+        for (unsigned j = 1; j < R; ++j) sum = sum + e[j];
+        float acc = (e[0] / sum) * vl[0];
+        for (unsigned j = 1; j < R; ++j) acc = acc + (e[j] / sum) * vl[j];
+        check(std::bit_cast<std::uint32_t>(acc) == std::bit_cast<std::uint32_t>(declared[c]), "declared pool equals the device channel statements");
+        check(std::fabs(declared[c] - sequential[c]) <= 1e-5F * (1.0F + std::fabs(sequential[c])), "declared pool near the sequential pool");
+    }
+
+    // Key list: window 8, ratio 4 (any pair behaves alike; the model binds 128 / 128), width 32, 2 heads.
+    constexpr unsigned window = 8U, ratio = 4U, width = 32U, heads = 2U, positions = 45U, groups = positions / ratio;
+    const window_pool::Keys keys{window, ratio, positions};
+    check(window_pool::Keys{128U, 128U, 0U}.last(127U) == 128U && window_pool::Keys{128U, 128U, 0U}.last(126U) == 126U,
+          "the group of position 127 is visible to its own row");
+    std::vector<float> rows(std::size_t{positions + groups} * width);
+    for (auto& x : rows) x = numeric::round_to_bf16(next());
+    std::vector<float> query(std::size_t{heads} * width), sink(heads);
+    for (auto& x : query) x = numeric::round_to_bf16(next());
+    for (auto& x : sink) x = next();
+    for (unsigned t = 0; t < positions; ++t) {
+        const unsigned wc = mask::window_count(t, window), pc = (t + 1U) / ratio, lo = mask::window_lo(t, window);
+        check(keys.last(t) + 1U == wc + pc, "key count is window rows plus completed groups");
+        const auto row = [&](std::size_t r) { return std::span<const float>(rows).subspan(r * width, width); };
+        std::vector<float> host(std::size_t{heads} * width), emu(host.size());
+        hybrid_mqa_reference({width, query, query, sink}, wc, pc,
+            [&](std::size_t k) { return row(lo + k); }, [&](std::size_t k) { return row(lo + k); },
+            [&](std::size_t g) { return row(positions + g); }, [&](std::size_t g) { return row(positions + g); }, host, {},
+            attn::ReferenceOrder::declared);
+        const float scale = 1.0F / std::sqrt(static_cast<float>(width));
+        for (unsigned h = 0; h < heads; ++h) {
+            const auto q = std::span<const float>(query).subspan(std::size_t{h} * width, width);
+            const auto at = [&](std::size_t k) { return row(keys.slot(t, static_cast<unsigned>(k))); };
+            dor::sink_head(std::span<float>(emu).subspan(std::size_t{h} * width, width), std::size_t{keys.last(t)} + 1U, sink[h], scale,
+                           [&](std::size_t k) { return dor::lane_tree_dot(q, at(k), width); }, at);
+        }
+        check(std::memcmp(host.data(), emu.data(), host.size() * sizeof(float)) == 0, "key list order equals the host hybrid reference");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -510,10 +713,14 @@ int main() {
         index_leading_rotary();
         index_hadamard_rows();
         folded_value_mix();
+        folded_value_store_bits();
         head_mix_partition_reference();
         packed_hca_head_mix_rows();
         latent_attention();
         mla_history();
+        declared_order_reference();
+        packed_mla_cache();
+        window_pool_invariant();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

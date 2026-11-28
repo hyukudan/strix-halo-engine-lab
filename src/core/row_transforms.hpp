@@ -148,7 +148,8 @@ struct Bf16RoundedSigmoidProduct {
 // Mix across the head axis with a folded [heads][heads] matrix (attn_core/value_head_mix_reference.hpp
 // apply_folded_value_head_mix_reference): out[row][h][d] = fma-chain over g = 0 .. heads - 1 ascending from +0 of
 // folded[h][g] * in[row][g][d]. Element i of the flat [row][head][width] output; input and output are disjoint.
-struct FoldedHeadMix {
+template <bool RoundOutput>
+struct FoldedHeadMixStore {
     const float* input;
     const float* folded;
     float* output;
@@ -159,14 +160,16 @@ struct FoldedHeadMix {
         const float* in = input + row * heads * width + d;
         float sum = 0.0F;
         for (unsigned g = 0; g < heads; ++g) sum = __builtin_fmaf(folded[h * heads + g], in[std::size_t{g} * width], sum);
-        output[i] = sum;
+        output[i] = RoundOutput ? bf16_round(sum) : sum;
     }
 };
+using FoldedHeadMix = FoldedHeadMixStore<false>;
 
 // Copy a [rows][vectors][width] block between two layouts (row / vector strides in elements; the caller offsets the
 // pointers): the permutation the per-head and per-group projections of a row-major activation need (a projection sweep
 // reads tight rows, so a head's or group's columns of all rows are gathered first, and scattered back after).
-struct StridedCopy {
+template <bool RoundOutput>
+struct StridedCopyStore {
     const float* input;
     float* output;
     unsigned width;
@@ -174,9 +177,11 @@ struct StridedCopy {
     std::size_t in_row, in_vector, out_row, out_vector;
     __device__ void operator()(std::size_t i) const {
         const std::size_t d = i % width, v = (i / width) % vectors, r = i / (std::size_t{width} * vectors);
-        output[r * out_row + v * out_vector + d] = input[r * in_row + v * in_vector + d];
+        const float value = input[r * in_row + v * in_vector + d];
+        output[r * out_row + v * out_vector + d] = RoundOutput ? bf16_round(value) : value;
     }
 };
+using StridedCopy = StridedCopyStore<false>;
 
 // The same gated value stored as the BF16 operand image a BF16 projection makes of Bf16SigmoidProduct's FP32 output
 // (bf16_encode of that value, core/fma_bf16_rows.hpp enqueue_bf16_operand_image): no FP32 plane and no image pass.
