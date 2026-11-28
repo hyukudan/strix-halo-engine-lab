@@ -9,6 +9,8 @@
 namespace strix::ernie {
 namespace {
 
+namespace names = data::weights::checkpoint::tensor_names;
+
 using Fp8 = weight::BlockScaledE4M3<
     model::narrow<std::size_t>(data::weights::checkpoint::weight_block_size[0]),
     model::narrow<std::size_t>(data::weights::checkpoint::weight_block_size[1]), float>;
@@ -65,7 +67,7 @@ TensorConsumer tensor_consumer(std::string_view name, const Tensor& tensor) noex
     case Module::mla:
     case Module::sparse_indexer:
     case Module::flash_indexer: return mla_layer_candidate;
-    case Module::lm_head: return name == "lm_head.weight" ? first_row_reference : vocabulary_activation;
+    case Module::lm_head: return name == names::head ? first_row_reference : vocabulary_activation;
     case Module::draft_input:
     case Module::draft_markov:
     case Module::draft_confidence: return draft_pending;

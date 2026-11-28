@@ -10,6 +10,8 @@
 
 namespace strix::ernie {
 namespace {
+
+namespace names = data::weights::checkpoint::tensor_names;
 using enum Module;
 using weight::Error;
 using weight::Status;
@@ -99,26 +101,26 @@ void add_attention(Schema& schema, const std::string& prefix, bool sparse, std::
 }
 
 void add_moe(Schema& schema, const std::string& prefix) {
-    tensor(schema, prefix + "e_score_correction_bias", router, "F32", kExpertCount);
-    tensor(schema, prefix + "gate.routed_scaling_factor_param", router, "F32", kExpertCount);
-    tensor(schema, prefix + "gate.weight", router, "BF16", kExpertCount, dim::hidden);
-    tensor(schema, prefix + "gate.weight_1", router, "BF16", kExpertCount, dim::hidden);
+    tensor(schema, prefix + std::string(names::router_bias), router, "F32", kExpertCount);
+    tensor(schema, prefix + std::string(names::router_gain), router, "F32", kExpertCount);
+    tensor(schema, prefix + std::string(names::router_select), router, "BF16", kExpertCount, dim::hidden);
+    tensor(schema, prefix + std::string(names::router_mix), router, "BF16", kExpertCount, dim::hidden);
     constexpr auto latent = moe::moe_latent_size, intermediate = moe::moe_intermediate_size;
-    tensor(schema, prefix + "latent_norm.weight", latent_projection, "BF16", latent);
+    tensor(schema, prefix + std::string(names::latent_norm), latent_projection, "BF16", latent);
     constexpr Matrix projections[]{
-        {"fc1_latent_proj.weight", latent_projection, latent, dim::hidden},
-        {"fc2_latent_proj.weight", latent_projection, dim::hidden, latent},
+        {names::latent_up, latent_projection, latent, dim::hidden},
+        {names::latent_down, latent_projection, dim::hidden, latent},
         {"shared_experts.w1.weight", shared_expert, intermediate * moe::n_shared_experts, dim::hidden},
         {"shared_experts.w2.weight", shared_expert, dim::hidden, intermediate * moe::n_shared_experts},
         {"shared_experts.w3.weight", shared_expert, intermediate * moe::n_shared_experts, dim::hidden},
     };
     for (const auto& projection : projections) fp8(schema, prefix, projection);
     for (unsigned expert = 0; expert < kExpertCount; ++expert) {
-        const auto base = prefix + "experts." + std::to_string(expert) + ".";
-        for (const auto* proj : {"w1", "w2", "w3"}) {
-            const auto name = base + proj + ".weight";
-            const auto rows = std::string_view(proj) == "w2" ? latent : intermediate;
-            const auto columns = std::string_view(proj) == "w2" ? intermediate : latent;
+        const auto base = prefix + std::string(names::experts_prefix) + std::to_string(expert) + ".";
+        for (const auto proj : {names::routed_gate, names::routed_down, names::routed_up}) {
+            const auto name = base + std::string(proj);
+            const auto rows = proj == names::routed_down ? latent : intermediate;
+            const auto columns = proj == names::routed_down ? intermediate : latent;
             tensor(schema, name, routed_expert, "I8", static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(columns / 2));
             tensor(schema, inverse_scale_name(name), routed_expert, "F8_E8M0", static_cast<std::uint64_t>(rows),
                    static_cast<std::uint64_t>(columns / data::weights::checkpoint::expert_block_columns));
@@ -127,16 +129,16 @@ void add_moe(Schema& schema, const std::string& prefix) {
 }
 
 void add_block(Schema& schema, const std::string& prefix, bool sparse, std::uint64_t compression) {
-    tensor(schema, prefix + "input_layernorm.weight", layer_norm, "BF16", dim::hidden);
-    tensor(schema, prefix + "post_attention_layernorm.weight", layer_norm, "BF16", dim::hidden);
-    for (const auto* hc : {"self_attention_hyper_connection.", "mlp_hyper_connection."}) {
-        const auto base = prefix + hc;
+    tensor(schema, prefix + std::string(names::attention_norm), layer_norm, "BF16", dim::hidden);
+    tensor(schema, prefix + std::string(names::ffn_norm), layer_norm, "BF16", dim::hidden);
+    for (const auto hc : {names::attention_hc, names::ffn_hc}) {
+        const auto base = prefix + std::string(hc);
         for (const auto* scalar : {"alpha_pre", "alpha_post", "alpha_res"})
             tensor(schema, base + scalar, hyper_connection, "F32", 1);
         tensor(schema, base + "bias", hyper_connection, "F32", kMix);
         tensor(schema, base + "mapping_proj.weight", hyper_connection, "F32", kFlat, kMix);
     }
-    add_attention(schema, prefix + "self_attn.", sparse, compression);
+    add_attention(schema, prefix + std::string(names::attention), sparse, compression);
 }
 
 void add_contract(Schema& schema, const std::string& prefix) {
@@ -148,11 +150,11 @@ void add_contract(Schema& schema, const std::string& prefix) {
 const Schema& known_schema() {
     static const Schema schema = [] {
         Schema rows;
-        tensor(rows, "model.embed_tokens.weight", embedding, "BF16", dim::vocab, dim::hidden);
-        tensor(rows, "lm_head.weight", lm_head, "BF16", dim::vocab, dim::hidden);
+        tensor(rows, std::string(names::embedding), embedding, "BF16", dim::vocab, dim::hidden);
+        tensor(rows, std::string(names::head), lm_head, "BF16", dim::vocab, dim::hidden);
         tensor(rows, "model.lm_head.multimax_ranges", lm_head, "BF16", extra::multimax_parameters);
         tensor(rows, "model.lm_head.multimax_ts", lm_head, "BF16", extra::multimax_parameters);
-        tensor(rows, "model.norm.weight", final_norm, "BF16", dim::hidden);
+        tensor(rows, std::string(names::head_norm), final_norm, "BF16", dim::hidden);
         add_contract(rows, "model.mhc_contract.");
         for (unsigned layer = 0; layer < kLayerCount; ++layer) {
             const auto prefix = target_layer_prefix(layer);
@@ -160,16 +162,16 @@ const Schema& known_schema() {
             add_block(rows, prefix, sparse, sparse ? 0U : static_cast<std::uint64_t>(att::compress_ratios[layer]));
             if (!layer_has_moe(layer)) {
                 constexpr Matrix dense[]{
-                    {"mlp.gate_proj.weight", dense_mlp, dim::intermediate, dim::hidden},
-                    {"mlp.up_proj.weight", dense_mlp, dim::intermediate, dim::hidden},
-                    {"mlp.down_proj.weight", dense_mlp, dim::hidden, dim::intermediate},
+                    {names::dense_gate, dense_mlp, dim::intermediate, dim::hidden},
+                    {names::dense_up, dense_mlp, dim::intermediate, dim::hidden},
+                    {names::dense_down, dense_mlp, dim::hidden, dim::intermediate},
                 };
                 for (const auto& projection : dense) fp8(rows, prefix, projection);
             } else {
-                add_moe(rows, prefix + "block_sparse_moe.");
+                add_moe(rows, prefix + std::string(names::moe_prefix));
             }
         }
-        const std::string draft = "model.mtp.";
+        const std::string draft(names::drafter_prefix);
         add_contract(rows, draft + "mhc_contract.");
         tensor(rows, draft + "norm.weight", final_norm, "BF16", dim::hidden);
         tensor(rows, draft + "feature_norm.weight", draft_input, "BF16", dim::hidden);
@@ -180,14 +182,14 @@ const Schema& known_schema() {
         for (unsigned layer = 0; layer < kDraftLayerCount; ++layer) {
             const auto prefix = draft + std::to_string(layer) + ".";
             add_block(rows, prefix, false, 0U);
-            add_moe(rows, prefix + "block_sparse_moe.");
+            add_moe(rows, prefix + std::string(names::moe_prefix));
         }
         return rows;
     }();
     return schema;
 }
 std::optional<unsigned> tensor_layer(std::string_view name, bool drafter) {
-    const std::string_view prefix = drafter ? "model.mtp." : "model.layers.";
+    const std::string_view prefix = drafter ? names::drafter_prefix : names::layer_prefix;
     if (!name.starts_with(prefix)) return {};
     name.remove_prefix(prefix.size());
     const auto dot = name.find('.');
@@ -206,7 +208,7 @@ Status check_manifest(const std::filesystem::path& path, Inventory& inventory) {
     const auto size = std::filesystem::file_size(path, error);
     if (error == std::errc::no_such_file_or_directory && !missing.empty()) return {Error::ok, {}};
     if (error) return {Error::stale_source, "cannot read checkpoint manifest: " + error.message()};
-    if (size > 64U * 1024U * 1024U) return {Error::malformed, "checkpoint manifest exceeds size bound"};
+    if (size > weight::kSafetensorsManifestMaxBytes) return {Error::malformed, "checkpoint manifest exceeds size bound"};
     std::ifstream file(path, std::ios::binary);
     std::string json(static_cast<std::size_t>(size), '\0');
     if (!file.read(json.data(), static_cast<std::streamsize>(json.size())) || file.peek() != EOF)
@@ -264,7 +266,7 @@ std::string main_shard_name(unsigned index) {
 }
 
 std::string target_layer_prefix(unsigned layer) {
-    return "model.layers." + std::to_string(layer) + ".";
+    return std::string(names::layer_prefix) + std::to_string(layer) + ".";
 }
 
 std::string inverse_scale_name(std::string_view name) {
@@ -293,7 +295,7 @@ Status add_shard(const weight::TensorIndex& shard, Inventory& inventory) {
         }
         if (module != unclassified && (module == flash_indexer) != (shard_name == kFlashIndexerShard))
             return {Error::malformed, "unexpected FlashIndexer shard mapping for " + raw.name};
-        const bool drafter = raw.name.starts_with("model.mtp.");
+        const bool drafter = raw.name.starts_with(names::drafter_prefix);
         pending.emplace(raw.name, Tensor{module, drafter, tensor_layer(raw.name, drafter),
                                          raw.wire_dtype, raw.extents, raw.payload});
     }

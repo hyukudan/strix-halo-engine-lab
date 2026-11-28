@@ -17,6 +17,8 @@
 namespace strix::ernie {
 namespace {
 
+namespace names = data::weights::checkpoint::tensor_names;
+
 namespace d = data::dims;
 namespace a = data::attention;
 namespace m = data::moe;
@@ -123,44 +125,44 @@ void FirstRowReference::feed_forward(unsigned layer_id, const std::string& layer
         project(down, gate_values, out);
     };
     if (!layer_has_moe(layer_id)) {
-        glu(layer + "mlp.gate_proj.weight", layer + "mlp.up_proj.weight", layer + "mlp.down_proj.weight",
+        glu(layer + std::string(names::dense_gate), layer + std::string(names::dense_up), layer + std::string(names::dense_down),
             s.dense_width, input, result.ffn);
         return;
     }
-    const auto prefix = layer + "block_sparse_moe.";
+    const auto prefix = layer + std::string(names::moe_prefix);
     std::vector<float> select(s.route.experts), mix(s.route.experts);
-    project(prefix + "gate.weight", input, select);
-    project(prefix + "gate.weight_1", input, mix);
-    auto gain = read(prefix + "gate.routed_scaling_factor_param", s.route.experts);
+    project(prefix + std::string(names::router_select), input, select);
+    project(prefix + std::string(names::router_mix), input, mix);
+    auto gain = read(prefix + std::string(names::router_gain), s.route.experts);
     result.experts.resize(s.route.top_k);
     result.expert_weights.resize(s.route.top_k);
     moe::route_split_logits_ref<moe::NativeGluMath>(s.route, select, mix,
-        read(prefix + "e_score_correction_bias", s.route.experts), gain, result.experts, result.expert_weights,
+        read(prefix + std::string(names::router_bias), s.route.experts), gain, result.experts, result.expert_weights,
         nearest_float(m::router_renorm_floor));
 
     const auto project_expert = [&](unsigned id, moe::ExpertProjection kind,
                                     std::span<const float> value, std::span<float> out) {
         if (observe_expert_) observe_expert_(layer_id, id, value, kind == moe::ExpertProjection::down);
-        const auto expert = prefix + "experts." + std::to_string(id) + ".";
+        const auto expert = prefix + std::string(names::experts_prefix) + std::to_string(id) + ".";
         if (kind == moe::ExpertProjection::gate_up) {
-            project(expert + "w1.weight", value, out.first(s.expert_width));
-            project(expert + "w3.weight", value, out.subspan(s.expert_width));
+            project(expert + std::string(names::routed_gate), value, out.first(s.expert_width));
+            project(expert + std::string(names::routed_up), value, out.subspan(s.expert_width));
         } else {
-            project(expert + "w2.weight", value, out);
+            project(expert + std::string(names::routed_down), value, out);
         }
     };
     const auto epsilon = kRmsEps;
-    moe_core::latent_experts_reference(input, read(prefix + "latent_norm.weight", s.latent_width), epsilon,
-        [&](auto in, auto out) { project(prefix + "fc1_latent_proj.weight", in, out); },
+    moe_core::latent_experts_reference(input, read(prefix + std::string(names::latent_norm), s.latent_width), epsilon,
+        [&](auto in, auto out) { project(prefix + std::string(names::latent_up), in, out); },
         [&](auto in, auto out) {
             moe::combine_routed_reference(s.expert_width, in, result.experts, result.expert_weights,
                 project_expert, activate, [](float v) { return v; }, out);
             if (s.contracts.checkpoint_stores) core::round_bf16_reference(out);
         },
-        [&](auto in, auto out) { project(prefix + "fc2_latent_proj.weight", in, out); },
+        [&](auto in, auto out) { project(prefix + std::string(names::latent_down), in, out); },
         [&](auto in, auto out) {
-            const auto shared = prefix + "shared_experts.";
-            glu(shared + "w1.weight", shared + "w3.weight", shared + "w2.weight", s.expert_width, in, out);
+            const auto shared = prefix + std::string(names::shared_experts_prefix);
+            glu(shared + std::string(names::routed_gate), shared + std::string(names::routed_up), shared + std::string(names::routed_down), s.expert_width, in, out);
         }, result.ffn, s.contracts.norm_routed_output ? moe_core::LatentNormSite::routed_output
                                                      : moe_core::LatentNormSite::expert_input);
     if (s.contracts.checkpoint_stores) core::round_bf16_reference(result.ffn);
@@ -172,7 +174,7 @@ void FirstRowReference::feed_forward(unsigned layer_id, const std::string& layer
 LayerResult FirstRowReference::block(unsigned layer, std::span<const float> streams) const {
     if (layer >= kLayerCount || layer_is_mla(layer))
         throw std::invalid_argument("ERNIE: first-row reference requires a target HCA layer");
-    const auto prefix = target_layer_prefix(layer) + "self_attn.";
+    const auto prefix = target_layer_prefix(layer) + std::string(names::attention);
     return block(layer, streams, [&](auto row) { return attention(prefix, row); });
 }
 
@@ -183,9 +185,9 @@ LayerResult FirstRowReference::block(unsigned layer, std::span<const float> stre
     auto site = hc_spec(shape_.hidden, hc::Site::sublayer, shape_.contracts.checkpoint_hc);
     const auto epsilon = kRmsEps;
     const auto prefix = target_layer_prefix(layer);
-    const auto run_site = [&](const char* name, const char* norm, std::span<const float> residual,
+    const auto run_site = [&](std::string_view name, std::string_view norm, std::span<const float> residual,
                               std::span<float> next, const auto& compute) {
-        const auto hp = prefix + name;
+        const auto hp = prefix + std::string(name);
         const float scale[] = {read(hp + "alpha_pre", 1).front(), read(hp + "alpha_post", 1).front(),
                                read(hp + "alpha_res", 1).front()};
         const auto fn = read(hp + "mapping_proj.weight", site.flat() * site.mix_rows());
@@ -194,15 +196,15 @@ LayerResult FirstRowReference::block(unsigned layer, std::span<const float> stre
         std::vector<float> normalized(shape_.hidden);
         const auto variance = shape_.contracts.checkpoint_hc
             ? hc::CollapseVariance::before_store : hc::CollapseVariance::after_store;
-        hc::collapse_rms_bf16(site, residual, mix.pre, read(prefix + norm, normalized.size()), epsilon, variance,
+        hc::collapse_rms_bf16(site, residual, mix.pre, read(prefix + std::string(norm), normalized.size()), epsilon, variance,
                               normalized);
         hc::expand(site, compute(normalized), residual, mix, next);
     };
     LayerResult result{std::vector<float>(site.flat()), std::vector<float>(shape_.hidden),
                        std::vector<float>(site.flat()), {}, {}};
-    run_site("self_attention_hyper_connection.", "input_layernorm.weight", streams, result.attention_streams,
+    run_site(names::attention_hc, names::attention_norm, streams, result.attention_streams,
              attend);
-    run_site("mlp_hyper_connection.", "post_attention_layernorm.weight", result.attention_streams, result.streams,
+    run_site(names::ffn_hc, names::ffn_norm, result.attention_streams, result.streams,
              [&](auto row) -> std::span<const float> {
                  feed_forward(layer, prefix, row, result);
                  return result.ffn;
@@ -213,7 +215,7 @@ LayerResult FirstRowReference::block(unsigned layer, std::span<const float> stre
 std::vector<float> FirstRowReference::embed(std::uint32_t token) const {
     if (token >= shape_.vocab) throw std::out_of_range("ERNIE: token outside reference vocabulary");
     const auto site = hc_spec(shape_.hidden, hc::Site::head);
-    const auto embedding = read("model.embed_tokens.weight", shape_.hidden, elements(token, shape_.hidden));
+    const auto embedding = read(std::string(names::embedding), shape_.hidden, elements(token, shape_.hidden));
     std::vector<float> streams(site.flat());
     for (unsigned i = 0; i < site.streams; ++i)
         std::ranges::copy(embedding, streams.begin() + static_cast<std::ptrdiff_t>(elements(i, shape_.hidden)));
@@ -222,21 +224,21 @@ std::vector<float> FirstRowReference::embed(std::uint32_t token) const {
 
 std::vector<float> FirstRowReference::head_input(std::span<const float> streams) const {
     auto site = hc_spec(shape_.hidden, hc::Site::head, shape_.contracts.checkpoint_hc);
-    const auto fn = read("model.mhc_contract.hc_head_fn", site.flat() * site.mix_rows());
-    const auto base = read("model.mhc_contract.hc_head_base", site.mix_rows());
-    const auto scale = read("model.mhc_contract.hc_head_scale", 1);
+    const auto fn = read(std::string(names::head_fn), site.flat() * site.mix_rows());
+    const auto base = read(std::string(names::head_base), site.mix_rows());
+    const auto scale = read(std::string(names::head_scale), 1);
     const auto mix = hc::mixes(site, streams, {{}, fn, base, scale, hc::FnLayout::feature_major});
     std::vector<float> row(shape_.hidden);
     hc::collapse(site, streams, mix.pre, row);
     const auto epsilon = kRmsEps;
-    core::rms_norm_bf16_reference(row, read("model.norm.weight", row.size()), epsilon);
+    core::rms_norm_bf16_reference(row, read(std::string(names::head_norm), row.size()), epsilon);
     return row;
 }
 
 std::vector<float> FirstRowReference::raw_logits(std::span<const float> streams) const {
     const auto row = head_input(streams);
     std::vector<float> logits(shape_.vocab);
-    project("lm_head.weight", row, logits);
+    project(std::string(names::head), row, logits);
     return logits;
 }
 
