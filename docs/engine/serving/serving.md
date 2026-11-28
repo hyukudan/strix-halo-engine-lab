@@ -79,12 +79,22 @@ when it stops.
 
 ## Drafter selection in serving
 
-The [per-regime drafter selector](../../architecture/09-speculative-decoding.md#per-regime-drafter-selector)
-is being bound in the server. Hy4 HIP's whole-model server binds the selector when started with
-`--dfly FILE|beside` and MTP enabled. The request reports its route in `hy4_drafters`.
-Inkling's automatic MTP sidecar route can speculate with one live lane. Its HIP CLI
-DFlash 2 selector defaults apply to the CLI. Selector measurements on that route describe
-single-request CLI decode.
+Automatic drafting on a supported greedy server route uses the model's declared
+arms, asset discovery rules and lane limits. Each request starts with its own
+eligible arms and proposal history. A route that binds the shared selector can
+switch arms as observed verified tokens per pass time changes. It can take a plain
+target step when context, concurrency or cost closes the draft window.
+
+Hy4's whole-model HIP server discovers its compatible block asset when available
+and reports the selection in `hy4_drafters`. Inkling's HIP and RTX served lanes share
+the CLI's learned arms and backend-specific ordering under the serving row limits.
+Pair routes preserve their model-specific rank contract. DeepSeek pair and RTX keep
+their DSpark admission policies. [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
+
+The [shared cohort decoder](../scheduling/multi-request-cohort.md#shared-serving-decoder)
+assembles each round's admitted prompt rows and decode or verification rows. The
+target checks each request's prefix separately and publishes only committed output
+and state for that request.
 
 ## Grouped prompt prefill
 

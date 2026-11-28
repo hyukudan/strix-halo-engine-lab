@@ -221,6 +221,12 @@ card keeps ~5 GiB of arena (~440 resident experts besides the 96 spares).
 
 ### Drafter by budget: `--drafter auto|on|off`
 
+The replica looks for the compatible DSpark sidecar beside the model when no draft
+path is supplied for serving, the default chat run, or an explicit speculative phase.
+The residency policy below decides whether to load the discovered asset.
+`--drafter off` disables discovery and drafting. Explicit non-serving runs with
+speculative phases and an explicitly disabled drafter follow the refusal rule below.
+
 DSpark pays when the experts it verifies are in VRAM or RAM; with a file tier
 on one drive its windows read more experts than plain decode and lose.
 Measured on the PRO (one NVMe drive, the same chat tokens in every arm):

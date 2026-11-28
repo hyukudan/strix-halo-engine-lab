@@ -128,11 +128,14 @@ activation and one for down with ordered expert combine.
 
 ## Tier defaults
 
-The model preset is EXACT. The resident HIP CLI uses the MTP sidecar and DFlash 2
-under the [per-regime selector](../../architecture/09-speculative-decoding.md#per-regime-drafter-selector)
-when greedy auto speculation admits a valid `mtp.safetensors` and `dflash2/` beside the
-checkpoint. The server's MTP sidecar proposes only with one live lane. The CUDA CLI
-discovers the MTP sidecar and takes DFlash 2 only when named.
+The model preset is EXACT. The resident HIP and RTX CLI and serving routes offer
+the MTP sidecar and DFlash 2 under the shared selector when automatic greedy
+speculation admits the `mtp.safetensors` and `dflash2/` assets beside the checkpoint.
+The RTX selector leads with DFlash 2 when admitted. Context lookup can supply
+verified copy proposals. Serving uses the model's live-lane policy, with up to
+seven draft rows for one lane and two with multiple lanes, subject to the round
+budget. Use `--speculation off` to run the CLI target alone.
+[Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
 
 | Tier | HIP resident CLI block arm | Block `wins_ties` | Additional HIP arithmetic |
 |---|---|---|---|

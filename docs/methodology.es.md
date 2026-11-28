@@ -40,8 +40,8 @@ Hardware: **1 nodo** = un Strix Halo (128 GB). **2 nodos** = dos Strix Halo unid
 
 ## Exactitud
 
-Todos los motores son exactos por defecto **respecto a su ruta de referencia declarada**: IDs de token idénticos para los
-mismos assets de modelo, par de perfiles numéricos, prompt/estado y política de selección. La exactitud es independiente
+EXACT conserva los bits de la referencia declarada del motor con los mismos assets, perfiles numéricos,
+prompt, estado y política de selección. El modelo puede elegir otro perfil por defecto. La exactitud es independiente
 de la decodificación especulativa y de la concurrencia. El drafting cambia cómo se propone el trabajo; el batching, el anidamiento,
 la restauración de prefijos y las réplicas cambian cuándo se ejecuta. Sus gates deben preservar la secuencia completa
 y el estado confirmado de cada petición respecto a su referencia.
@@ -101,6 +101,20 @@ flowchart LR
 Un paso de un token está limitado por el ancho de banda de memoria (se leen todos los pesos activos para un token), así que comprobar 4 u 8
 tokens cuesta mucho menos que 4 u 8 pasos. El servicio por batch va un paso más allá: las ventanas conjuntas verifican juntas las filas de
 varias peticiones, leyendo cada peso una sola vez para todas ellas.
+
+## Perfiles y validación v2
+
+`--profile exact|fast|turbo` aplica las mismas reglas en CLI y servidor. EXACT exige
+identidad con la referencia declarada. FAST activa una mejora que cambia bits
+cuando supera la validación v2 y aporta una ganancia medida en ese régimen.
+TURBO se solicita explícitamente, hereda las mejoras FAST y añade solo las que
+superan su validación y son más rápidas que FAST en ese régimen.
+
+La validación usa texto reservado, una referencia EXACT y un control nulo que cambia
+el orden de evaluación en las mismas filas. Mide KL, acuerdo top-1 y diferencia de NLL.
+En modelos MoE reproduce las rutas de la referencia y también mide cambios de ruta
+en ejecución libre. Un resultado provisional queda sujeto a activación explícita.
+[Límites, control nulo y veredictos](methodology.md#tiers-and-gate-v2).
 
 ## Fidelidad del modelo
 

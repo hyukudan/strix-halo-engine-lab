@@ -14,7 +14,8 @@ instructions (trellis library included): [getting started](../../getting-started
 EXACT keeps the production decode, prefill and exchange schedules, including grouped
 host prefill. The server enables structural DSpark auto admission with a compatible
 draft asset and room to draft. Prompt lookup is on for eligible requests and can propose
-copy continuations without a DSpark asset. Use `STRIX_MM_SERVE_DSPARK=0` or
+copy continuations without a DSpark asset. The shared lane speculator schedules proposals
+under the pair's active-request and verification-row limits. Use `STRIX_MM_SERVE_DSPARK=0` or
 `STRIX_MM_LOOKUP=0` to disable the corresponding policy.
 
 FAST (the model preset) adds the admitted `mm-fast-pf-v2` bundle, one-term BF16 MSA

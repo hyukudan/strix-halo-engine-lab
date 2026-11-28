@@ -22,20 +22,28 @@ accepted tokens or context room before it is eligible. `wins_ties` lets a challe
 when an extended probe leaves it close to the incumbent. An unavailable arm falls back to an
 available one.
 
-| Engine and route | Tier | Default learned arm(s) | Block `wins_ties` when both bind |
-|---|---|---|---|
-| Inkling 2 Mini HIP resident CLI, greedy auto | EXACT | MTP sidecar plus DFlash 2 when both assets are valid | true |
-| Inkling 2 Mini HIP resident CLI, greedy auto | FAST | MTP sidecar plus DFlash 2 when both assets are valid | true |
-| Inkling 2 Mini HIP resident CLI, greedy auto | TURBO | MTP sidecar plus DFlash 2 when both assets are valid | true |
-| Inkling 2 Mini CUDA resident CLI, greedy auto | EXACT / FAST / TURBO | MTP sidecar when admitted. Name both assets to use the selector | true |
-| Hy4-flash HIP, eligible whole-model decode | EXACT | Bundled MTP. DFlash 2 selector opt-in | true |
-| Hy4-flash HIP, eligible whole-model decode | FAST | Bundled MTP. DFlash 2 selector opt-in | true |
-| Hy4-flash HIP, eligible whole-model decode | TURBO | Bundled MTP. DFlash 2 selector opt-in | true |
+## Default drafting by route
 
-In Inkling's receipts `dspark` is the name of the MTP sidecar arm and `dflash2` is
-the block arm. DeepSeek's DSpark, Qwen and GLM MTP, MiniMax's DSpark and lookup policy, and
-Nemotron's MTP and prompt lookup have their own admission and proposal policies. The table
-lists the engine bindings of this shared multi-arm selector.
+Automatic drafting is the default for eligible greedy requests on the routes below.
+The target tier, draft assets, context, state, lane count and verification cost decide
+which proposals are available. The target always owns the emitted greedy tokens. A route
+can take a one-row target step when it has no eligible or profitable proposal.
+
+| Model | Default on supported routes |
+| --- | --- |
+| Qwen3.8-Flash-Next | Automatic MTP bundle discovery on CLI and serving routes that bind it, including RTX serving. Context lookup is available as a proposal where the route binds it. |
+| Qwen3.8-27B | HIP CLI and TP pair discover compatible MTP weights. The RTX CLI and cohort can use in-model MTP with context drafts. The dense HIP cohort uses context drafts. |
+| DeepSeek V4.1 Flash | Pair serving admits DSpark when the draft and required assets are available. RTX discovers the sidecar and applies its memory and expert-residency policy before loading it. |
+| GLM-5.3 Flash | The HIP pair uses bundled MTP and eligible context lookup for CLI and greedy serving. Eligible RTX decode sessions also bind MTP and lookup. |
+| MiniMax M3.1 Flash | Pair serving offers DSpark under its asset and inflight admission rules. Prompt lookup can run with or without DSpark. |
+| Hy4-flash | Whole-model HIP CLI and server discover bundled MTP and the block drafter. TP binds learned proposals on rank 0. The layer-split decode route can use prompt copy proposals. |
+| Inkling 2 Mini | HIP and RTX resident CLI and served lanes discover the MTP sidecar and eligible block drafter. The RTX auto selector leads with the block arm when admitted. Context lookup and draft width are bounded by route and live lanes. |
+| Nemotron 3.5 Bolt E4B | The supported HIP CLI and server offer the MTP assistant and context lookup, subject to asset and lane admission. |
+| ERNIE 5.5 Flash Preview | HIP generation and serving offer lookup and the checkpoint's DSpark assets where admitted. The pair's drafter rank must have the draft tensors. |
+
+Use the model's documented controls to force an arm or request target-only decode.
+In Inkling receipts, `dspark` identifies the MTP sidecar arm and `dflash2` identifies
+the block arm.
 
 | Route | Startup | After decode | Force an arm |
 |---|---|---|---|
@@ -44,8 +52,8 @@ lists the engine bindings of this shared multi-arm selector.
 
 See [Inkling 2 Mini](../models/inkling2-mini/README.md#tier-defaults) and
 [Hy4-flash](../models/hy4-flash/README.md#tier-defaults) for asset and route constraints.
-The selector is being bound in HTTP serving. See
-[serving integration](../engine/serving/serving.md#drafter-selection-in-serving) for the current route coverage.
+See [serving integration](../engine/serving/serving.md#drafter-selection-in-serving)
+for per-lane selection and verification.
 
 ## Required state
 

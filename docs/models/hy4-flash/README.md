@@ -129,7 +129,7 @@ node B: strix-hy4-rank PART1.gguf PART2.gguf --rank 1 --peer NODE_A --ids-file p
 window width: `--prompt-rows R`, or a calibration `--window-costs ROWS:MS,...` (half-window milliseconds per width,
 measured on the deployment) from which it picks the width with the shortest pipeline wall.
 
-Exact tensor-parallel decode (both nodes hold the whole pack and prefill the prompt alone; every decode step is split):
+Exact tensor-parallel decode (both nodes hold the whole pack and split every decode step):
 
 ```
 node A: strix-hy4-rank PART1.gguf PART2.gguf --tp-rank 0 --tp-rates 217,217 --ids-file prompt.ids --gen 128 --context 4160 --prompt-rows 1024 --top 0
@@ -142,6 +142,11 @@ slot (8 + 8 of the 16); 128 all-gathers per token on the shared pair gather link
 concatenations, so the ids equal one node. At start-up both ranks measure the link and the shared split planner prints
 `tp placement:`; it refuses the pair when the pair is predicted slower (`--tp-force` runs it anyway, `--tp-trip-us`
 replaces the measured trip).
+
+For a windowed TP prompt, `--prefill-route auto` selects the shared layer-stage ring
+when its cost rule admits it. `--prefill-route one` prefills independently on each rank.
+Both routes enter the same TP decode with each rank's cache and the drafter input in
+place. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
 
 Before the first collective the two ranks exchange their placement decision (the form and a hash of the measured
 receipt reference) and both refuse at start-up when they differ, for example when only one rank was given the
@@ -211,7 +216,6 @@ accept it; only its header is read.
 
 - The pack stores the Engram table as one byte per value with no scale; the reference model round-trips each row
   through FP8 with a per-row scale. The norm that follows removes the scale except through its epsilon.
-- The next-token block of the pack (block 42) is not part of the forward pass here: no device drafter yet.
 - The batched prompt windows (`--prompt-rows`) are not qualified: their logit gate against the position-by-position
   prompt passed on code and failed on prose. `--profile fast` leaves them pending (they run only when set explicitly
   or with `--allow-pending`), and every run that uses them prints `unqualified: prompt_rows`. The pair always runs

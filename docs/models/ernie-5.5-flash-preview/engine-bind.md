@@ -122,7 +122,16 @@ order); the device EXACT contract is the device's own bits, batch invariant.
 The model data selects EXACT. The profile registry is empty. The routed expert
 pack is data (`[weights.expert_pack]`): EXACT and FAST read the checkpoint, and
 TURBO admits the SP2 rank option. The decoded tile and the FAST attend wait for
-their gate v2 verdict. No drafter selector or serving default is declared.
+their gate v2 verdict. HIP generation and serving default to `--draft auto`.
+The shared selector considers prompt lookup and DSpark where the draft tensors,
+request and verification route admit them. The pair's drafter rank needs the
+draft tensors. Use `--draft off` for target-only generation.
+
+On 2026-11-28, the FAST 8K prefill measurement on one Strix Halo rank rose from
+749.5 to 852.2 tok/s for its 22-layer slice. The measured path uses the shared
+projection sweep and BF16-rounded head mix folded into the integration branch
+at `5326c03ea8` and `4a2d90bddb`. This is rank-local throughput for the first
+stage. The timing summary did not record the node's power state.
 
 ## Next tasks for a target-only first token
 

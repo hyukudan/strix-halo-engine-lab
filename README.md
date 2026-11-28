@@ -2,13 +2,24 @@
 
 [English](README.md) · [Español](README.es.md)
 
-This is a C++/HIP inference engine for AMD Strix Halo: Ryzen AI Max+ 395, Radeon 8060S (`gfx1151`), 128 GB of unified
-memory, Linux and ROCm. It runs on one node, or on two nodes linked by USB4. An RTX PRO 6000 adds optional routes.
+Strix runs inference on one AMD Strix Halo node or two nodes linked by USB4, with optional NVIDIA RTX routes.
+Placement uses declared or measured memory and bandwidth. The device catalog includes a Gorgon Halo 192 GiB
+profile with calibration pending. [Device topology and rank placement](docs/engine/topology.md).
 It runs Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, MiniMax M3.1 Flash and GLM-5.3 Flash in production.
 Opt-in builds include Qwen3.8-27B, Hy4-flash, Nemotron 3.5 Bolt E4B, MiniMax H3 (audio + video)
 and MiniMax-H3-Image (text to image).
-Profiles vary by engine. EXACT preserves the bits of its declared reference.
-How we measure and what "exact" covers: [methodology](docs/methodology.md).
+Models declare their forward pass, tensor roles, state and drafters as specifications on the shared core.
+Greedy drafting is automatic on eligible CLI, server, pair and RTX routes. Multi-request serving uses the
+shared cohort decoder where the model is bound, with per-request state and tier-resolved KV precision.
+[Model specifications](docs/model-specification.md) · [Serving](docs/engine/serving/serving.md#drafter-selection-in-serving) ·
+[KV state](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
+Qwen3.8-27B and Hy4-flash can split pair prefill by layer while keeping tensor-parallel decode. The shared
+low-precision contract binds storage formats and device capabilities to backend kernels. EXACT preserves the
+declared reference bits, FAST enables gains that pass gate v2, and TURBO adds measured gains by explicit opt-in.
+[Pair prefill](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
+[Low-precision operations](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
+[Tiers and gate v2](docs/methodology.md#tiers-and-gate-v2).
 
 ## Results
 

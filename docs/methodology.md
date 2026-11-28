@@ -39,8 +39,8 @@ Hardware: **1 node** = one Strix Halo (128 GB). **2 nodes** = two Strix Halo joi
 
 ## Exactness
 
-All engines are exact by default **to their declared reference path**: identical token IDs for the
-same model assets, numerical profile pair, prompt/state and selection policy. Exactness is independent
+EXACT preserves the engine's declared reference path with the same model assets, numerical profile,
+prompt/state and selection policy. A model can choose a different default tier. Exactness is independent
 of speculative decoding and concurrency. Drafting changes how work is proposed; batching, nesting,
 prefix restore and replicas change when it runs. Their gates must preserve each request's complete
 sequence and committed state relative to its reference.
@@ -107,6 +107,55 @@ flowchart LR
 A one-token step is limited by memory bandwidth (all active weights are read for one token), so checking 4 or 8
 tokens costs far less than 4 or 8 steps. Batched serving goes one step further: joint windows verify the rows of
 several requests together, reading each weight once for all of them.
+
+## Tiers and gate v2
+
+CLI and serving resolve `--profile exact|fast|turbo` through the same profile rules. Each lever
+declares a versioned identity, its admitted device and workload regime, receipts, tier default
+and off switch. Model presets choose the default tier.
+
+| Tier | Admission |
+| --- | --- |
+| EXACT | Preserve the declared reference bit for bit. Schedule changes require complete token, logit or state identity evidence and machine-code identity for untouched kernels. Use BASE beside measurements when the device path has only its own reference. |
+| FAST | A bit-changing lever must pass gate v2 against the same engine's EXACT reference and show a measured gain in its enabled regime. It defaults on in FAST for that regime. |
+| TURBO | Explicit opt-in. Inherit the FAST set and admit additional quality trades only where the measured regime is faster than FAST and passes the TURBO gate. A lever that passes FAST belongs in FAST. |
+
+Gate v2 scores held-out labels that neither arm generated. Declare each plain-text window's
+content class and prompt-length band before scoring. Collect an EXACT reference and its
+evaluation-order null on the same rows. The null must exercise a genuine one-ULP-class change.
+The gate refuses a missing or bit-identical null. For MoE arithmetic comparisons, replay the reference
+expert IDs and weights and report free-running route flips against the free-running null.
+
+| Pooled bar | FAST | TURBO |
+| --- | ---: | ---: |
+| KL divergence, maximum | 0.02 | 0.05 |
+| Top-1 agreement, minimum | 0.93 | 0.90 |
+| Candidate minus reference NLL, maximum (nats/token) | 0.01 | 0.03 |
+| Candidate-to-null free-running route flip ratio, maximum | 1.5 | 2.0 |
+
+Each window also has a local bound. KL can reach the larger of the tier bar and 1.5 times
+its null KL. For top-1, let `L` be the larger of the tier disagreement bar and 1.5 times
+null disagreement. A window of `n` rows passes at disagreement up to `L` and fails above
+`L + 2 sqrt(L (1 - L) / n)`. NLL passes at the tier bar and fails above the bar plus
+two standard errors, with the standard error capped at 1.5 times the null's. Between these
+limits the result is UNRESOLVED. A final passing class or band can clear an unresolved window
+under the same rule. At least 800 scored rows are needed for a final class or band verdict.
+Unresolved or undersized classes remain provisional and opt-in.
+
+The pooled bars are absolute by default. The gate always reports its null-floor diagnostic.
+An explicit `--allow-null-floor` may relax a pooled bar if the pooled null fails it or is
+within two null standard errors of failing. The relaxed bounds are null KL plus 0.02,
+null agreement minus 0.01, and null dNLL plus 0.01, each clamped so it can only relax
+the absolute bar. Window, class and route-flip bounds still apply.
+The gate prints reference NLL per window. A candidate that beats the reference by more
+than three standard errors without a corresponding null movement triggers a reference
+check. A reference window with NLL far above the others also holds qualification.
+
+The verdicts are PASS, FAIL, UNRESOLVED and HOLD. A compiler pass and native operator
+check precede model fidelity and complete-workload measurements. Published timing identifies
+the dated build, device and power state, tier, workload regime and repetition count where
+recorded. For a pair route, distinguish comparisons between two schedules on the pair
+from a one-device-to-pair comparison.
 
 ## Model fidelity
 

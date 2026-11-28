@@ -34,7 +34,7 @@ selects the same core on the command line and the server at every stream or slot
 The model manifest's omitted-profile preset is FAST. The `default` profile word
 explicitly selects EXACT, which the native binary also uses when the flag is omitted.
 In every tier, admitted single-request decode can use the
-MTP package and prompt lookup. The lookup policy is local to the engine. TURBO
+MTP package and prompt lookup through the shared speculation selector. TURBO
 inherits the admitted FAST rows and can use `g4-dattn-f2` on gfx1151 at one live request
 with 8,192–65,536 prompt tokens. `STRIX_G4_DECODE_ATTN=exact` restores the reference
 attention. Two whole-model workers can use the [replica router](../../engine/serving/serving.md#replica-routing).

@@ -73,7 +73,7 @@ memory above what the node reports.
 
 ```text
 topology: source=two.toml name=two-node-usb4 ranks=2 local=1(b) uniform=yes nodes=a[r0 host=node-a strix-halo-128
-gfx1151 124GiB(declared) 256GB/s(profile) 59.4TF(profile)],b[...] links=ab[a-b usb4 4.58GB/s nominal rtt=30us
+gfx1151 124GiB(declared) 243GB/s(profile) 59.4TF(profile)],b[...] links=ab[a-b usb4 4.58GB/s nominal rtt=30us
 port=link-ab] id=...
 ```
 
@@ -114,6 +114,30 @@ identity, discovery, the link-graph bridge), target `strix-device-topology-tests
 - Host collectives over N ranks (`include/strix/dist/mesh.hpp`: ordered all-gather / all-reduce over pairwise
   exchanges) and the deploy facts exchange over N (`exchange_facts`; `exchange_pair_facts` is its N = 2 form, same
   wire record).
+
+## Device profiles and rank splits
+
+`strix-halo-128` describes 128 GB installed and records an observed GPU-visible memory
+budget and measured streaming read bandwidth. `gorgon-halo-192` supplies a specified
+192 GiB total-memory budget. Override `memory_gib` per rank when the usable budget
+differs. Supply measured bandwidth to plan an asymmetric bandwidth cut. The Gorgon
+profile's bandwidth and runtime architecture ID are unconfirmed.
+[Device profile data](../../data/devices/profiles.toml).
+
+The shared rank splitter first checks legal contiguous cuts against each rank's
+memory budget, including resident weights, KV and serving slots where the adapter
+supplies those costs. With bandwidth measured on both ranks, it minimizes the
+estimated time of the slower stage. With equal or incomplete bandwidth data it
+prefers the existing cut if it fits. Explicit cuts and fixed packed layouts retain
+their own validation. The placement estimate is a planning input. End-to-end route
+admission also accounts for link transfer, hand-off and decode cost.
+
+The Qwen dense pipeline, Hy4 unequal-rank layer placement and ERNIE pair planning
+bind the shared cut policy with family state and residency costs. DeepSeek, GLM
+and MiniMax use the shared subdivision for existing fixed expert layouts. Variable
+expert widths require compatible packed images, kernels and reduction identities.
+[Rank split contract](../../include/strix/plan/rank_split.hpp) ·
+[Pair prefill](prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
 
 Tests: `tests/device_topology_bindings_tests.cpp`, target `strix-device-topology-bindings-tests`;
 `tests/pair_topology_plan_tests.cpp`, target `strix-pair-topology-plan-tests` (1-4 ranks, unequal memory, a slow rank,

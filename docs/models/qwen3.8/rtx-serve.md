@@ -29,6 +29,9 @@ cmake --build build-rtx --target strix-cuda-qwen-serve
 ```
 
 `--model`, `--tables` and `--rope-table` are required. Split GGUF parts are found from the first part.
+On the eligible resident route the server can discover a registered, compatible MTP sidecar
+beside the model. Omit `--mtp-sidecar` to use discovery, or keep it to select a specific asset.
+`--no-mtp` requests target-only decode.
 
 | Flag | Default | Meaning |
 |---|---|---|

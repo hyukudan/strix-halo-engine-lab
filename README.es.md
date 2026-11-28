@@ -2,13 +2,26 @@
 
 [English](README.md) · [Español](README.es.md)
 
-Es un motor de inferencia en C++/HIP para AMD Strix Halo: Ryzen AI Max+ 395, Radeon 8060S (`gfx1151`), 128 GB de memoria
-unificada, Linux y ROCm. Funciona en un nodo, o en dos nodos unidos por USB4. Una RTX PRO 6000 añade rutas opcionales.
+Strix ejecuta inferencia en un nodo AMD Strix Halo o en dos nodos unidos por USB4, con rutas opcionales para
+NVIDIA RTX. La asignación usa la memoria y el ancho de banda declarados o medidos. El catálogo incluye
+un perfil Gorgon Halo de 192 GiB pendiente de calibración. [Topología y reparto por rango](docs/engine/topology.md).
 Ejecuta Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, MiniMax M3.1 Flash y GLM-5.3 Flash en producción.
 También incluye compilaciones opcionales de Qwen3.8-27B, Hy4-flash, Nemotron 3.5 Bolt E4B,
 MiniMax H3 (audio + vídeo) y MiniMax-H3-Image (texto a imagen).
-Los perfiles dependen del motor. EXACT conserva los bits de su referencia declarada.
-Cómo medimos y qué cubre "exacto": [metodología](docs/methodology.es.md).
+Los modelos especifican el pase hacia adelante, los tensores, el estado y los predictores sobre un núcleo
+compartido. La decodificación especulativa voraz se activa automáticamente en las rutas compatibles de CLI,
+servidor, par y RTX. Los modelos conectados al decodificador compartido atienden varias peticiones con
+estado independiente y precisión KV resuelta según el perfil.
+[Especificaciones de modelo](docs/model-specification.md) · [Servidor](docs/engine/serving/serving.md#drafter-selection-in-serving) ·
+[Estado KV](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
+Qwen3.8-27B y Hy4-flash pueden repartir el prefill por capas en el par y mantener la decodificación con
+paralelismo tensorial. El contrato de baja precisión conecta los formatos y las capacidades del dispositivo
+con los kernels. EXACT conserva los bits de la referencia declarada. FAST activa las mejoras que superan la
+validación v2. TURBO se solicita explícitamente y añade mejoras medidas.
+[Prefill en par](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
+[Baja precisión](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
+[Perfiles y validación v2](docs/methodology.es.md#perfiles-y-validación-v2).
 
 ## Resultados
 

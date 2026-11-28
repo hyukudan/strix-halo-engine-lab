@@ -25,6 +25,11 @@ requests use the fallback. `STRIX_GLM_PF_WMMA=0` disables the bundle and `--mtp 
 MTP. Sampled MTP is explicit. The CUDA preset projects TURBO onto FAST. Its pending pair
 arithmetic does not become a CUDA default.
 
+Eligible greedy pair CLI and server requests can use context lookup with bundled
+MTP. The RTX decode service also offers MTP self-speculation and lookup under the
+shared selector. Its explicit off controls are `--mtp-self-spec 0` and
+`--spec-lookup 0`. [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
+
 ## Run: the pair
 
 **Weights:** [hyukudan/GLM-5.3-Flash-exl3-mirror](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp/GLM-5.3-Flash-exl3`, 4.05 bpw, used as

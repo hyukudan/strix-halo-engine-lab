@@ -4,6 +4,13 @@ A model specification describes the checkpoint and the forward pass to bind to t
 core. Start with the model's tensor roles and the stages that use them. Record the model's
 required arithmetic and state layout so that the binding preserves its reference behavior.
 
+Add a model under `models/` as a specification of the shared runtime. Map each forward
+stage to the shared operation that already implements it on each backend. Extend that
+operation with a trait or policy when the model needs a different operand or epilogue.
+The family adapter supplies checkpoint tensor names, model-required numerics and the
+hooks the shared runtime calls. Loaders, tokenization, kernels, cache ownership, draft
+selection, serving and placement belong to the shared runtime.
+
 ## What to declare
 
 | Area | Declaration |
@@ -14,7 +21,7 @@ required arithmetic and state layout so that the binding preserves its reference
 | Attention kind | The attention form for each applicable layer class and its parameters, such as head geometry, a sliding window or sparse indexing. |
 | MoE routing | The expert inventory and selection count, the score transform and any selection bias, and the order, normalization and scale of the selected weights. |
 | KV layout | The key/value state representation, dimensions, data type, scope and retention or rollback behavior. Recurrent and index state can have their own declarations. |
-| Drafters | The candidate proposal kind and, where applicable, its weights, graph, target activations it reads and state it shares. |
+| Drafters | The proposal arms, asset discovery and order, target activations and shared state, and any verify-width or live-lane limits that the route consumes. |
 | Tiers and levers | The default tier, the lever column selected for EXACT, FAST or TURBO, and any backend override or tier-specific KV policy. A lever is a named execution option. Its registry entry carries the versioned identity, admission conditions, receipts, defaults and off switch. |
 | Pair layout | The prompt state pieces passed between ranks, their owners and layer coverage, and whether their extent is fixed or depends on stored rows. |
 
@@ -28,13 +35,20 @@ admission. The generic CPU executor uses the stage graph, bound weights and plan
 compile execution with the kernels supplied by its binding.
 [Graph declaration reader](../src/graph/model_decl.cpp) · [Generic CPU executor](../src/exec/generic_engine.cpp)
 
-The preset resolver selects the tier, lever column and KV policy. The engine's registry
-and runtime facts determine which levers apply. EXACT preserves the reference bits. FAST
-levers require quality and workload qualification, and TURBO is opt-in. The shared
-speculation code selects and verifies drafts. The pair planner uses ownership and extent
-declarations to plan prompt-state hand-off. The optional `multi_device` policy describes
-placement forms and when to select them.
+The preset resolver selects the tier, lever column and KV policy for CLI and serving.
+The engine's registry and runtime facts determine which levers apply. Shared speculation
+admits draft arms and verifies their candidates against the resolved target. Shared
+session and serving code own lane lifetimes, KV and request scheduling. The pair planner
+uses ownership and extent declarations for prompt-state hand-off and device profiles
+for eligible placement cuts. The optional `multi_device` policy describes available
+placement forms and their selection rules.
 [Preset resolver](../src/profile/model_preset.cpp) · [Pair planner](../include/strix/pair/state_owners.hpp)
+
+For each new model, record `stage | shared component | model-specific code` and explain
+each family file that the specification and existing bindings cannot express. Land shared
+extensions first with identity evidence for existing consumers. Qualify the model binding
+on its own arithmetic, device and workload. [Family registration](engine/adding-a-model.md) ·
+[Tiers and gate v2](methodology.md#tiers-and-gate-v2).
 
 The model files in `models/` also carry family descriptions and preset data. For a family
 description, the adapter validates architecture fields against the compiled contract and

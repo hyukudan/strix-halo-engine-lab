@@ -42,6 +42,32 @@ The layout MUST support:
 - bounded context growth;
 - per-session isolation.
 
+## Shared KV and tier policy
+
+The shared session layer owns KV slots, their generations, lifecycle and snapshot
+contracts. Family bindings supply physical row and page layouts, including the rolling
+or sparse state the model needs. Prompt chunks, decode and draft verification use the
+same logical slot and position. Only committed rows become visible to later requests or
+prefix reuse. Cache identity and rank agreement include the effective KV precision.
+[Session KV contract](../../include/strix/session/kv.hpp).
+
+On routes that expose the shared KV control, use `--kv native|fp32|fp16|bf16|fp8|int8`
+or the equivalent server configuration key `kv`. EXACT uses the native storage of the
+reference, including any model-defined quantization. FAST starts with native storage;
+a change to its KV arithmetic needs a qualified lever for the regime. TURBO can select
+FP8 through a model preset or an admitted tier default. The route keeps native storage
+when its optional FP8 default is unavailable. An explicit unsupported value is refused.
+For example, Qwen3.8-27B CUDA presets use native BF16 in EXACT and FAST and request
+FP8 in TURBO. Inspect the effective precision, storage form and source in the route's
+configuration or receipt. [Shared KV precision resolver](../../include/strix/session/kv_precision.hpp).
+
+The shared quantized read contract covers mapped rows, independent key/value scales
+and causal and window masking. HIP binds IU8/IU4 products and CUDA binds INT8,
+E4M3 and NVFP4 products where the corresponding device body is available. Model
+adoption requires writer and reader bindings, capacity accounting and qualification of
+serial, resumed and speculative execution under the same KV identity.
+[Low-precision operations](06-quantization-and-numerics.md#shared-low-precision-operations).
+
 ## Recurrent state
 
 Recurrent state MUST have a canonical update order.

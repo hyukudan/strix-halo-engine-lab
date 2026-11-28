@@ -1,7 +1,28 @@
 # Several requests in one decode loop (cohort windows)
 
-Opt-in CLI benchmark mode for aggregate throughput with several independent requests. Every request
-produces exactly the tokens it produces alone; the receipt reports aggregate and per-request rates.
+## Shared serving decoder
+
+The shared cohort decoder owns admission, round scheduling, per-lane verification and
+token publication for several independent requests. A backend binds prompt completion,
+target forward and state commit hooks. Where the binding supports mixed rounds, prompt
+slices, plain decode rows and draft verification windows share a forward within its row
+budget. Each lane tracks its own slot, positions, selection policy and accepted frontier.
+Greedy verification commits only that lane's matching prefix and target-selected token.
+Cancellation or completion releases the lane through the session owner.
+
+Qwen dense HIP's packed-slot binding uses paged KV by default. Use `--linear-kv` to
+select linear KV, `--separate-prefill` to schedule prompt forwards separately, or
+`--no-draft` to disable its context proposals. Its capabilities report the scheduler,
+mixed-prefill setting, KV layout and drafter mode. Adoption is route-specific. A
+pair or replica binding still admits rank resources and session features under its own
+execution contract. [Cohort decoder](../../../include/strix/serve/cohort_decode.hpp) ·
+[Session KV and precision](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
+## Qwen CLI cohort benchmark
+
+This opt-in mode measures aggregate throughput with several independent requests.
+Each request produces the same tokens as it does alone. The receipt reports aggregate
+and per-request rates.
 
 ```
 strix-hip-decode-token MODEL.gguf TOKEN_ID ... (request 0: positional prompt, --mtp-golden ...)

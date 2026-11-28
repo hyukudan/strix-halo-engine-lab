@@ -29,6 +29,50 @@ The engine MUST distinguish:
 
 Changing one does not authorize changing the others.
 
+## Shared low-precision operations
+
+The shared contract declares signed/scaled GEMM and attention KV reads independently of
+the backend. A GEMM contract fixes operand geometry and byte strides, scale granularity,
+accumulation order and output type. A KV-read contract additionally fixes the logical
+key selection, causal/window bounds, grouped heads, query representation and output
+accumulation. HIP and CUDA bind these contracts to device bodies. The CPU reference
+implements the same packed reads and supplies operator fixtures.
+
+| Storage class | Contract |
+| --- | --- |
+| BF16, FP16, FP32 | Scalar floating-point data with explicit row and column stride. |
+| Signed INT8 and INT4 | Byte and packed-nibble codes with independent scale groups for each operand. Scaled GEMM computes signed integer dots between scale boundaries and folds them in ascending order in FP32. Raw INT32 GEMM keeps the integer result. |
+| FP8 E4M3 and E5M2 | Byte codes with explicit scale geometry. The standard encodings and the FNUZ instruction classes are distinct. |
+| NVFP4 | Packed FP4 codes, E4M3 block scales over 16 values and an outer scale. |
+| SP2, SP3, SP4, SP4T and Q4K/A8 | Shared encoded layout descriptors and accessors. Q4K/A8 retains the affine correction of the declared format. |
+
+The architecture capability table describes the available instruction classes. Each
+operation also checks its backend body, compiled image, operand layout and execution regime.
+
+| Architecture family | Matrix instructions | Classes in the capability table |
+| --- | --- | --- |
+| AMD RDNA 3 and 3.5, including `gfx1151` | Wave32 WMMA | BF16, FP16, IU8, IU4 |
+| AMD RDNA 4 | WMMA | BF16, FP16, IU8, IU4, FP8, sparse capability |
+| AMD CDNA 3 | MFMA | BF16, FP16, INT8, FP8 FNUZ |
+| AMD CDNA 4 | MFMA | BF16, FP16, INT8, FP8, FP4, MXFP4, FP6 |
+| NVIDIA Ampere (`sm_80` family) | Warp MMA | BF16, FP16, INT8, INT4 |
+| NVIDIA Ada (`sm_89`) | Warp MMA | BF16, FP16, INT8, INT4, FP8 |
+| NVIDIA Hopper (`sm_90`) | Warp-group MMA capability | BF16, FP16, INT8, FP8 |
+| NVIDIA Blackwell (`sm_100`, `sm_120` families) | Blackwell matrix instructions | BF16, FP16, INT8, FP8, NVFP4, FP4, MXFP4, FP6 |
+
+The new HIP integer body uses the RDNA 3/3.5 WMMA layout. The CUDA implementation
+binds warp MMA for the supported GEMM forms and the `sm_120` family image for native
+NVFP4. The capability entries for other families describe hardware. Each binding still
+requires compiler, native execution, model fidelity and whole-workload evidence.
+
+EXACT selects the declared reference body and its storage contract. FAST and TURBO
+select from native candidates with a versioned identity, the appropriate quality pass
+and a measured gain in the device and workload regime. Fixed input storage can use an
+admitted BF16 conversion and FP32 accumulation body with a separate identity and gate.
+Raw integer output requires an integer body.
+[Operation contracts and storage descriptors](../../include/strix/lowprec/contract.hpp) ·
+[Architecture capability table](../../include/strix/lowprec/capability.hpp).
+
 ## Numerical-plan identity
 
 Every qualified execution plan SHOULD identify at least:

@@ -118,8 +118,8 @@ nodo B: strix-hy4-rank PART1.gguf PART2.gguf --rank 1 --peer NODO_A --ids-file p
 un ancho de ventana: `--prompt-rows R`, o una calibración `--window-costs FILAS:MS,...` (milisegundos de media ventana
 por ancho, medidos en el despliegue) con la que elige el ancho de menor tiempo de canalización.
 
-Decodificación exacta en paralelo de tensores (los dos nodos tienen el pack entero y prellenan el prompt cada uno; cada
-paso de decodificación se reparte):
+Decodificación exacta en paralelo de tensores (los dos nodos tienen el pack entero y se reparten cada paso de
+decodificación):
 
 ```
 nodo A: strix-hy4-rank PART1.gguf PART2.gguf --tp-rank 0 --tp-rates 217,217 --ids-file prompt.ids --gen 128 --context 4160 --prompt-rows 1024 --top 0
@@ -132,6 +132,12 @@ par (`--tp-transport`, por defecto `usb4auto`) unen las partes. Cada salida repa
 kernel y las uniones son concatenaciones, así que los ids son los de un nodo. Al arrancar, los dos rangos miden el
 enlace y el planificador compartido imprime `tp placement:`; rechaza el par cuando lo predice más lento (`--tp-force`
 lo ejecuta igualmente, `--tp-trip-us` sustituye el viaje medido).
+
+Para un prompt TP por ventanas, `--prefill-route auto` elige el anillo compartido
+de etapas por capas cuando lo admite la regla de costes. `--prefill-route one`
+ejecuta el prefill completo en cada rango. Ambas rutas pasan a la misma
+decodificación TP con la caché de cada rango y las entradas del predictor listas.
+[Prefill en par y medición](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
 
 Antes de la primera colectiva los dos rangos intercambian su decisión de colocación (la forma y un hash de la
 referencia del recibo medido) y ambos se niegan a arrancar si difieren, por ejemplo cuando solo un rango recibió el

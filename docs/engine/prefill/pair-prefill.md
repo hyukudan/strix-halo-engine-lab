@@ -172,6 +172,33 @@ its own golden; a 32K golden cannot validate that prompt. Self-generated goldens
 are calibration evidence, not independent model-fidelity qualification. A pair
 golden dump is rejected; capture is single-node and replay is paired.
 
+## Layer-split prefill before tensor-parallel decode
+
+Qwen3.8-27B and Hy4-flash can divide prompt work into contiguous layer stages
+before entering tensor-parallel decode. The shared pipeline moves activation windows
+at the stage boundary. Each binding supplies the layer state sizes and an import path
+for the cache and frontier the two decode ranks need.
+
+- **Qwen3.8-27B HIP TP pair** uses layer-split prefill by default for eligible fresh
+  prompts through its window path. Both ranks receive the layer state for TP decode.
+  The returned prompt rows feed the MTP drafter on the lead rank. Set
+  `STRIX_TP_PREFILL_SPLIT=0` on both ranks to select replicated prefill.
+- **Hy4-flash HIP TP pair** defaults to `--prefill-route auto` on its windowed
+  prompt path. The shared cost rule selects the ring when it wins over independent
+  prefill on each rank. `--prefill-route one` uses the independent path. The ring
+  restores the cache and drafter input before TP decode. The separate Hy4 whole-model
+  HTTP server runs on one node.
+
+| Model and tier | Regime and device | Before → after prefill | Generated IDs | Integrated route |
+| --- | --- | ---: | --- | --- |
+| Qwen3.8-27B, EXACT | 8K prompt, Strix Halo USB4 TP pair, 2026-11-28 | 169 → 293 tok/s (1.73×) | Equal on both ranks | `bc1e99f9a7` |
+| Hy4-flash, EXACT (device BASE reference) | 32K prompt, Strix Halo USB4 TP pair, 2026-11-28 | 500 → 928 tok/s (1.86×) | Equal on both ranks | `e8ac0dd559` |
+
+These same-binary comparisons use replicated prefill and the split window route on
+the pair. The Hy4 baseline runs the whole prefill independently on each rank. The
+decode placement stays tensor-parallel in both arms. The receipts establish token
+identity for these runs. Power state was unrecorded in the timing summaries.
+
 ## Shared pair modules
 
 The seam pipe (two slots, CRC32C pieces and whole-frame CRC, consumption ACK), its HIP staging, the stage-balance cut

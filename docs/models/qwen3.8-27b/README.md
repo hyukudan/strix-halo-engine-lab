@@ -50,8 +50,11 @@ BF16 pack ~51.2 GB per decode pass; Q8_0 pack ~27.2 GB (34/32 bytes per weight).
 
 ## Tier defaults
 
-The bundled MTP block is used by the eligible speculative CLI routes. `--no-mtp` keeps
-plain decode. EXACT keeps the route's reference arithmetic. FAST (the model preset) adds the
+Compatible MTP weights are used automatically on eligible HIP and CUDA CLI routes,
+including HIP tensor-parallel decode. CUDA cohort serving can combine in-model MTP
+with context proposals. The dense HIP cohort runs context proposals by default.
+Use `--no-mtp` on the CLI or `--no-draft` on the HIP cohort server to disable drafting.
+EXACT keeps the route's reference arithmetic. FAST (the model preset) adds the
 admitted 512-row single-node HIP prefill window on the IU4 pack. HIP TURBO inherits
 that row. The A4W4 layer candidate remains pending. See [HIP prefill bands](#fast-prefill-window-hip-decode-and-speculative-apps).
 
@@ -60,6 +63,10 @@ the speculative split-K schedule in their compatible routes and pack regimes. NV
 native, on-load conversion and converted packs follow weight-source admission. A tier
 alone supplies no pack. TURBO inherits FAST and can add paired FP8 KV and decode attention
 where the joint row covers the execution. The resolver reports pending candidates separately.
+
+The HIP TP pair defaults to layer-split prefill when admitted and relays the prompt
+state before TP decode. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
+The packed-slot HIP server binds the [shared cohort decoder](../../engine/scheduling/multi-request-cohort.md#shared-serving-decoder).
 
 ## CUDA backend notes
 
