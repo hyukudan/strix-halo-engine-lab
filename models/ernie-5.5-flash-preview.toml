@@ -185,6 +185,10 @@ arms = ["dspark", "lookup"]
 block_arm = "dspark"
 default_arm = "auto"
 lookup_arm = "lookup"
+# The selector probes lookup only while the active arm emits at most this many tokens per pass: a lookup pass emits
+# ~1 token per one-row step (73.8 ms on the pair) and a DSpark pass costs ~190-215 ms, so lookup can only win below
+# ~2.9 tokens per DSpark pass (measured: a lookup probe at 5.6 tokens per pass cost 6-7 serial passes per 64 ids).
+lookup_probe_max_tokens = 3.0
 # Position bound of the drafter (its sliding-window cache and RoPE tables are sized by it: ~3 KiB per position for the
 # three blocks). The drafter attends the last 128 rows (attention.sliding_window), so any bound past it is valid.
 context_positions = 32768

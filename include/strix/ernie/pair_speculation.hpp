@@ -110,7 +110,8 @@ public:
         std::vector<spec::ChainArm> arms;  // the model's preference order (speculation.arms): arm 0 starts
         for (const auto name : draft_data::speculation::arms) {
             if (name == draft_data::speculation::lookup_arm)
-                arms.push_back({.name = std::string(name)});
+                arms.push_back({.name = std::string(name),
+                                .probe_max_tokens = draft_data::speculation::lookup_probe_max_tokens});
             else if (name == dspark_declaration.id)
                 arms.push_back({.chain = chain_drafter(lane, anchor, position), .name = std::string(name),
                                 .available = [](std::uint64_t at, std::uint32_t rows) { return rows > 1U && fits(at); },
