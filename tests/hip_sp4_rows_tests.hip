@@ -1,7 +1,7 @@
 // strix.sp4t resident rows on HIP (core/resident_q8_rows.hpp -> small_m::gemm_sp4), no model:
 //   check: device rows == the host dequantised reference within the kernel's FP32 accumulation bound, every row of a
 //          multi-row launch bitwise equal to its one-row launch, the softcap head on SP4 == softcap of the rows;
-//   --bench: B1 (1 / 2 / 8 / 16 rows) of the Inkling 2 Mini head shape 200058 x 2304, SP4 against q4_g64 on the same
+//   --bench: B1 (1 through 16 rows) of the Inkling 2 Mini head shape 200058 x 2304, SP4 against q4_g64 on the same
 //            f16 group-scale route, interleaved (GPU);
 //   --pack PATH [--limit N]: every strix.sp4t entry of a real Strix lowbit pack, device rows == host decode of its bytes.
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -88,16 +88,20 @@ void check_rows(std::mt19937& rng) {
     std::vector<float> x(max_rows * k);
     for (auto& v : x) v = act(rng);
     Buffer<float> dx(x.size()), dy(max_rows * n), dy1(n);
+    Buffer<float> padded(16U * k), wide(16U * n);
     dx.upload(x);
     const auto v = view(w.data, m.bytes.size(), weight::kSP4TWeightStorage, n, k, S::row_bytes(k), m.header.base);
-    // One-row launches: the reference rows of the bitwise row-count check.
-    std::vector<float> one(max_rows * n), got(max_rows * n), row(n);
+    // Put each reference row in a full tile. The full tile uses incumbent staging in either switch arm.
+    std::vector<float> one(max_rows * n), got(max_rows * n), row(n), tile(16U * k), reference(16U * n);
     for (std::size_t r = 0; r < max_rows; ++r) {
-        hip_check(core::enqueue_resident_q8_rows(v, n, dx.data + r * k, 1U, dy1.data, nullptr,
-                                                 core::LowBitArithmetic::f16_group_scale), "sp4 one row");
+        const auto active = std::span(x).subspan(r * k, k);
+        std::ranges::copy(active, tile.begin());
+        padded.upload(tile);
+        hip_check(core::enqueue_resident_q8_rows(v, n, padded.data, 16U, wide.data, nullptr,
+                                                 core::LowBitArithmetic::f16_group_scale), "sp4 full tile");
         hip_check(hipDeviceSynchronize(), "sync");
-        dy1.download(row);
-        std::copy(row.begin(), row.end(), one.begin() + static_cast<std::ptrdiff_t>(r * n));
+        wide.download(reference);
+        std::ranges::copy(std::span(reference).first(n), one.begin() + static_cast<std::ptrdiff_t>(r * n));
     }
     double worst = 0.0;
     for (std::size_t r = 0; r < max_rows; ++r)
@@ -116,13 +120,13 @@ void check_rows(std::mt19937& rng) {
                 throw std::runtime_error("SP4 row " + std::to_string(r) + " col " + std::to_string(c) + " err " +
                                          std::to_string(err) + " > bound " + std::to_string(bound));
         }
-    for (const unsigned rows : {2U, 8U, 16U, 17U, 33U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 33U}) {
         hip_check(core::enqueue_resident_q8_rows(v, n, dx.data, rows, dy.data, nullptr,
                                                  core::LowBitArithmetic::f16_group_scale), "sp4 rows");
         hip_check(hipDeviceSynchronize(), "sync");
         dy.download(std::span(got).first(std::size_t{rows} * n));
         if (std::memcmp(got.data(), one.data(), std::size_t{rows} * n * sizeof(float)) != 0)
-            throw std::runtime_error("SP4 rows " + std::to_string(rows) + " differ from the one-row launches");
+            throw std::runtime_error("SP4 rows " + std::to_string(rows) + " differ from the full-tile reference");
     }
     // The fp32 sweep has no SP4 form: refused, nothing enqueued.
     if (core::enqueue_resident_q8_rows(v, n, dx.data, 1U, dy.data, nullptr, core::LowBitArithmetic::fp32_sweep) ==
@@ -141,7 +145,7 @@ void check_rows(std::mt19937& rng) {
     if (std::memcmp(got.data(), row.data(), n * sizeof(float)) != 0)
         throw std::runtime_error("SP4 softcap head differs from softcap(rows)");
     std::cout << "sp4 rows check PASS (n " << n << ", k " << k << ", base " << int{m.header.base}
-              << ", worst err/bound " << worst << ", rows 1..33 bitwise per row)\n";
+              << ", worst err/bound " << worst << ", rows 1..17 and 33 bitwise per row)\n";
 }
 
 // Attention projections of one input as one grouped launch (core::enqueue_resident_q8_projections): q / k / v of
@@ -173,7 +177,7 @@ void check_grouped(std::mt19937& rng) {
         single.push_back(std::make_unique<Buffer<float>>(max_rows * n));
     }
     constexpr unsigned capacity = 7U;  // the attention role count of a resident GQA binding
-    for (const unsigned rows : {1U, 2U, 8U, 16U, 17U, 33U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 33U}) {
         std::vector<core::ResidentRowProjection> list;
         for (std::size_t p = 0; p < outputs.size(); ++p)
             list.push_back({views[p], static_cast<unsigned>(outputs[p]), grouped[p]->data});
@@ -199,7 +203,7 @@ void check_grouped(std::mt19937& rng) {
                 throw std::runtime_error("SP4 grouped list admitted without the group-scale form");
     }
     std::cout << "sp4 grouped check PASS (q/k/v 3072/1024/1024 x " << k << ", bases " << int{m[0].header.base} << '/'
-              << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..33 == standalone bitwise)\n";
+              << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..17 and 33 == standalone bitwise)\n";
 }
 
 // Real packs (--pack PATH [--limit N]): every strix.sp4t entry of a Strix lowbit pack (the first N) through the resident
@@ -308,7 +312,7 @@ void bench(std::mt19937& rng) {
         hip_check(hipEventElapsedTime(&ms, a, b), "elapsed");
         return ms / reps;
     };
-    for (const unsigned rows : {1U, 2U, 8U, 16U}) {
+    for (unsigned rows = 1; rows <= 16U; ++rows) {
         float s = 0.0F, q = 0.0F;
         for (int round = 0; round < 3; ++round) {  // interleaved: q4, sp4, q4, sp4 ...
             q += time(vq, rows);

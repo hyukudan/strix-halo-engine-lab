@@ -23,6 +23,7 @@
 
 #include "core/f16_tile_gemm.hpp"
 #include "core/lowbit_f16_staging.hpp"
+#include "strix/env_flags.hpp"
 
 #if defined(__HIPCC__)
 namespace strix::core::f16_tile_gemm::small_m {
@@ -134,7 +135,7 @@ struct Sp4Operand {
 // before_store() runs on every thread before the stores. The CTA covers rows 16 RowTiles row_block .. + 16 RowTiles.
 template <class Operand> inline constexpr bool folded_operand = requires { requires Operand::kFolded; };
 
-template <class Operand, unsigned RowTiles, class Tile>
+template <class Operand, unsigned RowTiles, bool LiveRowsOnly = false, class Tile>
 __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsigned col0) {
     constexpr unsigned kDepth = kPrefetch, kStageGroups = 64U * kGroups / Operand::kGroup;
     using Sched = Schedule<RowTiles>;
@@ -167,6 +168,8 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
 #pragma unroll
         for (unsigned j = 0; j < Sched::kAChunks; ++j) {
             const unsigned q = tid + Sched::kThreads * j, row = q / Sched::kChunksPerRow;
+            if constexpr (LiveRowsOnly)
+                if (row >= live_rows) continue;
             const unsigned dword = 4U * (q % Sched::kChunksPerRow);
             if constexpr (requires { tile.pack_a(ra[j], row); })
                 *reinterpret_cast<U4*>(&lds.a[row][dword]) = tile.pack_a(ra[j], row);
@@ -214,7 +217,10 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
 #pragma unroll
                     for (unsigned m = 0; m < RowTiles; ++m)
                         if (m < live_tiles) {
-                            const Frag fa = detail::fragment(&lds.a[16U * m + c][8U * (Operand::kUnits * gi + u)]);
+                            const unsigned row = 16U * m + c;
+                            // A missing row has no LDS writer on the partial SP4 schedule.
+                            const Frag fa = LiveRowsOnly && row >= live_rows ? Frag{} :
+                                detail::fragment(&lds.a[row][8U * (Operand::kUnits * gi + u)]);
                             sum[m].add(fa, fb);
                         }
                 }
@@ -281,7 +287,7 @@ struct Sp4ProjectionTile : ProjectionTile {
     }
 };
 
-template <unsigned RowTiles, unsigned Capacity>
+template <unsigned RowTiles, unsigned Capacity, bool LiveRowsOnly = false>
 __global__ __launch_bounds__(128)  // Schedule::kThreads
 void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8ProjectionGroup<Capacity> group,
                 OuterScales<Capacity> outer) {
@@ -291,7 +297,7 @@ void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_byt
     const auto& projection = group.projections[index];
     const unsigned col0 = (panel - group.first_panel[index]) * kProjectionPanel;
     const Sp4ProjectionTile tile{{a, rows, K, w_row_bytes, &projection}, outer.value[index]};
-    run<Sp4Operand, RowTiles>(tile, blockIdx.y, col0);
+    run<Sp4Operand, RowTiles, LiveRowsOnly>(tile, blockIdx.y, col0);
 }
 
 template <class Storage, unsigned RowTiles, unsigned Capacity, lowbit_f16::ScalePolicy Policy = lowbit_f16::ScalePolicy::group>
@@ -325,13 +331,18 @@ inline hipError_t gemm_lowbit(const float* a, unsigned rows, unsigned K, const Q
 }
 
 // SP4 rows (weight::kSP4TWeightStorage), the small-M schedule at every row count (rows >= 1, rows <= 65535 x 16 x the
-// row tiles, K % 128 == 0); `outer` = 2^base of each projection of the group.
+// row tiles, K % 128 == 0). The partial tile skips LDS stores for padding rows and supplies zero fragments.
+// Set STRIX_SP4_LIVE_ROWS=0 before startup to use the full-tile staging schedule for those rows.
 template <unsigned Capacity>
 inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
                            const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false) {
     static_assert(Capacity <= 32U);
     const auto w_row_bytes = static_cast<std::size_t>(weight::sp::SP4Storage::row_bytes(K));
-    if (wide_block) {
+    static const bool live_rows = envcfg::flag("STRIX_SP4_LIVE_ROWS", true);
+    if (live_rows && rows < 16U) {
+        const dim3 grid(group.first_panel[group.count], 1U);
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer));
+    } else if (wide_block) {
         const dim3 grid(group.first_panel[group.count], (rows + 31U) / 32U);
         STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<2U, Capacity><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer));
     } else {
