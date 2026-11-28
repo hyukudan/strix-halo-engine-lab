@@ -79,12 +79,13 @@ constexpr Lever kTable[] = {
                "final state and replay digests equal with it off across the 2050 -> 2051 boundary; 1K decode 14.30 -> "
                "15.00 tok/s warm, 6.77 -> 6.91 cold. OFF: --dsa-short-skip 0", .identity = {{{"1", "v1"}}}},
     {.name = "hc_projection", .env = "STRIX_GLM_RTX_HC_PROJECTION", .options = {{{"--hc-projection", "*"}}},
-     .value = {"packed", "packed", "packed"}, .builtin = "serial", .ready = none, .runnable = all, .kind = Kind::exact, .apps = service,
-     .source = "pending: the PRO window (tokens equal, decode == fresh prefill at 1K/8K with packed, tok/s and TTFT vs serial "
-               "on one load). Packed = the shared CUDA packed HC projection in the node engine's R1b order (identity v2: HC "
-               "mix bits change; prefill, verify and decode rows run the same form, so decode == fresh prefill by "
-               "construction); serial = one ascending FMA chain per mix (v1). No-model receipt: 102.2 -> 28.9 us per "
-               "decode site. OFF: --hc-projection serial", .identity = {{{"serial", "v1"}, {"packed", "v2"}}}},
+     .value = {"packed", "packed", "packed"}, .builtin = "serial", .ready = all, .runnable = all, .kind = Kind::exact, .apps = service,
+     .source = "the shared CUDA packed HC projection in the node engine's R1b order (identity v2; serial = one ascending FMA "
+               "chain per mix, v1). Prefill, verify and decode rows run the selected form: full card, decode == fresh prefill "
+               "(state digests and next-token logits) at q1024 t1..4 and q8192 t1..3; tokens equal to serial over 16 steps at "
+               "1K and 8K. One-load ABAB, 16 warm steps: 1K 69.0 / 69.6 -> 63.1 / 63.0 ms per step (15.4 -> 17.0 tok/s), "
+               "8K 72.4 / 72.9 -> 66.9 / 68.6 ms (14.6 -> 16.0 / 15.5 tok/s); cold steps unchanged (expert fetch bound). "
+               "OFF: --hc-projection serial", .identity = {{{"serial", "v1"}, {"packed", "v2"}}}},
     {.name = "decode_row_kernels", .env = "STRIX_GLM_RTX_ROW_KERNELS", .options = {{{"--decode-row-kernels", "*"}}},
      .value = {"1", "1", "1"}, .builtin = "1", .ready = all, .runnable = all, .kind = Kind::exact, .apps = service,
      .source = "few-row decode kernels, each output's arithmetic unchanged: MoE / KDA / DSA / MTP trellis GEMMs as "

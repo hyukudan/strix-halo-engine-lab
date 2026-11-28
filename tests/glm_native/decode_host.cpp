@@ -1023,10 +1023,10 @@ void profile_tests(){
     check(pp&&pp->status==rp::Status::pending&&pp->value=="0"&&pp->wanted=="1","predicted prefetch pending in default: its builtin (off) runs");
     check(!def.find("prefill_tile_large")&&!def.find("dsa_index_mma"),"default leaves the fast-only rows alone");
     auto* hp=def.find("hc_projection");
-    check(hp&&hp->status==rp::Status::pending&&hp->value=="serial"&&hp->wanted=="packed","HC projection pending in default: the serial builtin runs");
-    check(def.pending()==std::vector<std::string>{"predicted_prefetch","skip_empty_expert_groups","persistent_dense_fp16","hc_projection"},"default pending list");
+    check(hp&&hp->status==rp::Status::profile&&hp->value=="packed","HC projection: packed in the default profile");
+    check(def.pending()==std::vector<std::string>{"predicted_prefetch","skip_empty_expert_groups","persistent_dense_fp16"},"default pending list");
     const auto fast=run({"--profile","fast"});
-    check(fast.pending()==std::vector<std::string>{"predicted_prefetch","skip_empty_expert_groups","persistent_dense_fp16","hc_projection","prefill_tile_large","dsa_index_mma"},"fast: every fast-only row pending (none qualified)");
+    check(fast.pending()==std::vector<std::string>{"predicted_prefetch","skip_empty_expert_groups","persistent_dense_fp16","prefill_tile_large","dsa_index_mma"},"fast: every fast-only row pending (none qualified)");
     check(fast.find("prefill_tile_large")->value=="off"&&fast.find("dsa_index_mma")->value=="fp32"&&fast.find("dsa_index_mma")->lever->kind==rp::Kind::bit_changing,
           "fast pending rows run their builtin form");
     const auto quality=run({"--profile","quality"});
@@ -1092,7 +1092,7 @@ void profile_tests(){
     check(bench.find("prefill_tile_large")->status==rp::Status::unqualified&&bench.find("prefill_tile_large")->value=="8192"&&
           bench.find("predicted_prefetch")->status==rp::Status::unqualified&&bench.find("dsa_index_mma")->status==rp::Status::pending,
           "--allow-pending runs pending rows that are in this build only (dsa_index_mma stays pending)");
-    check(bench.qualification()=="unqualified: predicted_prefetch,skip_empty_expert_groups,persistent_dense_fp16,hc_projection,prefill_tile_large","the receipt is stamped unqualified");
+    check(bench.qualification()=="unqualified: predicted_prefetch,skip_empty_expert_groups,persistent_dense_fp16,prefill_tile_large","the receipt is stamped unqualified");
     {
         namespace shared = strix::profile;
         shared::LadderRow timing{"prefill_tile_large", "8192", shared::Name::fast, shared::Phase::prefill,
@@ -1117,9 +1117,9 @@ void profile_tests(){
     }
     check(run({},{{"STRIX_GLM_RTX_PROFILE_ALLOW_PENDING","1"}}).allow_pending,"STRIX_GLM_RTX_PROFILE_ALLOW_PENDING=1");
     // stderr notices: one line per pending row, one for an unqualified run
-    auto n=fast.notices();check(n.size()==6&&n[0].rfind("profile fast: predicted_prefetch pending, not used (",0)==0,"pending stderr lines");
+    auto n=fast.notices();check(n.size()==5&&n[0].rfind("profile fast: predicted_prefetch pending, not used (",0)==0,"pending stderr lines");
     const auto benchmark_notices = bench.notices();
-    check(std::ranges::find(benchmark_notices, "profile fast: unqualified: predicted_prefetch,skip_empty_expert_groups,persistent_dense_fp16,hc_projection,prefill_tile_large (--allow-pending: benchmarks only)") != benchmark_notices.end(), "unqualified stderr line");
+    check(std::ranges::find(benchmark_notices, "profile fast: unqualified: predicted_prefetch,skip_empty_expert_groups,persistent_dense_fp16,prefill_tile_large (--allow-pending: benchmarks only)") != benchmark_notices.end(), "unqualified stderr line");
     // the JSON (--print-effective-config / the first receipt event's "profile")
     auto j=strix::serve::parse_json(fast.json([](std::string_view l){return l=="row_tile"?std::string("auto (planner rule)"):std::string();}));
     check(j.find("profile")->as_string()=="fast"&&j.find("app")->as_string()=="decode-service"&&j.find("qualification")->as_string()=="qualified"&&!j.find("allow_pending")->as_bool(),
@@ -1128,7 +1128,7 @@ void profile_tests(){
     auto* row=levers->find("row_tile");check(row->find("effective")->as_string()=="auto (planner rule)"&&row->find("switch")->as_string()=="--row-tile"&&
           row->find("kind")->as_string()=="exact"&&row->find("status")->as_string()=="profile","JSON row fields");
     check(levers->find("dsa_index_mma")->find("wanted")->as_string()=="mma"&&levers->find("dsa_index_mma")->find("kind")->as_string()=="bit-changing","JSON pending row");
-    check(j.find("pending")->as_array().size()==6&&j.find("unqualified")->as_array().empty(),"JSON pending / unqualified lists");
+    check(j.find("pending")->as_array().size()==5&&j.find("unqualified")->as_array().empty(),"JSON pending / unqualified lists");
     check(strix::serve::parse_json(quality.json()).find("note")!=nullptr,"quality JSON states quality = default");
     std::cout<<"INFO profile default: "<<def.json().size()<<" B JSON, pending "<<def.pending().size()<<"; fast pending "<<fast.pending().size()<<"\n";
 }

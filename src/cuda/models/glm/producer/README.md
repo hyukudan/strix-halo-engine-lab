@@ -806,6 +806,7 @@ is round one exactly.
 
 | Decode option | Contract |
 | --- | --- |
+| `--hc-projection serial\|packed` | Exact, default `packed` in every profile: the HC pre sites run the shared CUDA packed projection in the node engine's R1b order (identity v2); `serial` keeps one ascending FMA chain per mix (v1). Prefill, verify and decode run the same form, so decode equals a fresh prefill. Full card, one-load ABAB: warm decode 1K 15.4 -> 17.0 tok/s, 8K 14.6 -> 15.5-16.0 tok/s, tokens equal. Also `"hc_projection": "serial"\|"packed"` on every work command. |
 | `--dsa-short-skip 0\|1` | Exact, default on (`1`): one-row decode and MTP omit dead index-query weight decode/projection, index head-weight projection and scoring when complete pools fit the selection budget (through absolute position 2050). `0` restores the work; prefill and persistent state are unchanged. Tokens, every logits digest, the final state and replay digests equal with it off across the 2050 -> 2051 boundary; full card 1K decode 14.30 -> 15.00 tok/s warm, 6.77 -> 6.91 cold. |
 
 Decode commands also accept `"dsa_short_skip": 0|1` for in-process A/B; it stays set
