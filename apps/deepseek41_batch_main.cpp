@@ -859,7 +859,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     for (const auto& s : split(a.n_list, ',')) ns.push_back(static_cast<std::uint32_t>(std::stoul(s)));
     const std::uint32_t n_max = *std::max_element(ns.begin(), ns.end());
     if (n_max == 0U || n_max > BatchForward::configured_row_limit())
-        throw std::invalid_argument("--n exceeds the step row limit (the model's forward_rows; 8 with STRIX_DS41_BATCH_ROWS16=0)");
+        throw std::invalid_argument("--n exceeds the step row limit (the model's default_rows; 16 with STRIX_DS41_BATCH_ROWS16=1, 8 with =0)");
     std::vector<std::vector<std::uint32_t>> prompt_list;
     for (const auto& f : split(a.prompts, ',')) prompt_list.push_back(read_ids(f));
     if (prompt_list.empty()) throw std::invalid_argument("--prompts needs at least one ids file");

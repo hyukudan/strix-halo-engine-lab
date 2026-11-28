@@ -4447,7 +4447,7 @@ int main(int argc, char** argv) try {
         std::fprintf(stderr, "prefix disk guard: service directory quota %s, queued payloads 128 MiB, free-space floor 16384 MiB; disk promotion off\n", q.c_str());
     }
     if (a.slots == 0U || a.slots > BatchForward::configured_row_limit())
-        throw std::invalid_argument("--slots exceeds the step row limit (the model's forward_rows; 8 with STRIX_DS41_BATCH_ROWS16=0)");
+        throw std::invalid_argument("--slots exceeds the step row limit (the model's default_rows; 16 with STRIX_DS41_BATCH_ROWS16=1, 8 with =0)");
     if (a.dspark_max_inflight == UINT32_MAX) a.dspark_max_inflight = strix::serve::drafting_lanes(BatchForward::configured_row_limit());
     if (a.slots > strix::deepseek41::serve_observe::kMaxStepOwners)  // the per-step draft accounting covers every slot
         throw std::invalid_argument("--slots exceeds the per-step draft accounting limit (64)");
