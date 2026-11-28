@@ -132,6 +132,9 @@ void row_maps() {
     expect(!gri::fits(a), "fits: refuses outputs % 128");
     a.outputs = 2048U, a.tile_bound = 40000U;
     expect(!gri::fits(a), "fits: refuses a z grid over 65535");
+    expect(!gri::use_grouped_tile(false, 81920U, 512U), "rule: EXACT stays on the sweep");
+    expect(!gri::use_grouped_tile(true, 1280U, 512U), "rule: 128-row piece (2.5 rows / expert) stays on the sweep");
+    expect(gri::use_grouped_tile(true, 81920U, 512U), "rule: 8192-row piece (160 rows / expert) runs the tile");
 }
 
 }  // namespace
