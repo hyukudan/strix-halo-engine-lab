@@ -23,7 +23,8 @@ __global__ void __launch_bounds__(kThreads) folded_tile_kernel(const float* in, 
     constexpr unsigned kPer = Heads / kParts;
     __shared__ float tile[Heads][kColumns];
     const unsigned d = threadIdx.x % kColumns;
-    const unsigned part = __builtin_amdgcn_readfirstlane(threadIdx.x / kColumns);  // 64 threads = 2 whole waves per part
+    const auto part =  // 64 threads = 2 whole waves per part
+        static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x / kColumns)));
     const std::size_t base = std::size_t{blockIdx.y} * Heads * width + std::size_t{blockIdx.x} * kColumns + d;
     for (unsigned g = part; g < Heads; g += kParts) tile[g][d] = in[base + std::size_t{g} * width];
     __syncthreads();
