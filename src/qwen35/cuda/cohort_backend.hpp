@@ -97,9 +97,43 @@ public:
                  std::vector<double>& probability) override {
         tokens.clear();
         probability.clear();
+        if (lane < round_.size() && round_[lane].held) {  // drafted by this round's propose_round
+            auto& held = round_[lane];
+            held.held = false;
+            tokens.assign(held.ids.begin(), held.ids.begin() + std::min<std::size_t>(room, held.ids.size()));
+            return;
+        }
         auto* const draft = drafts_.at(lane).get();
         if (draft && draft->ready()) draft->draft({}, room, tokens);
     }
+
+    // Every asked lane's MTP chain in one round (SpecEngine::Chain::draft_round: one MTP pass per catch-up chunk and per
+    // depth step for all lanes, one id read). A lane whose drafter is not ready keeps the per-lane answer (none).
+    void propose_round(std::span<const serve::CohortProposal> lanes) override {
+        round_.resize(lanes_);
+        for (auto& h : round_) h.held = false;
+        if (!round_drafts_ || lanes.size() < 2U) return;
+        chains_.clear();
+        slots_round_.clear();
+        depth_.clear();
+        for (const auto& p : lanes) {
+            auto* const draft = drafts_.at(p.lane).get();
+            if (!draft || !draft->ready() || p.room == 0U) continue;
+            chains_.push_back(&draft->chain());
+            slots_round_.push_back(p.lane);
+            depth_.push_back(p.room);
+        }
+        if (chains_.size() < 2U) return;
+        out_.resize(chains_.size());
+        if (!SpecEngine::Chain::draft_round(e_, chains_, slots_round_, depth_, out_)) return;
+        for (std::size_t i = 0; i < chains_.size(); ++i) {
+            auto& h = round_[slots_round_[i]];
+            h.ids.swap(out_[i]);
+            h.held = true;
+        }
+    }
+    // Round drafting (default on; false = each lane drafts on its own, the rollback).
+    void set_round_drafts(bool on) { round_drafts_ = on; }
 
     [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                         std::uint64_t) override {
@@ -157,6 +191,7 @@ private:
             engine_.select_mtp_slot(slot_);
             chain_.draft(prefix, depth, tokens);
         }
+        [[nodiscard]] SpecEngine::Chain& chain() { return chain_; }
         // Both the packed round and LaneSpeculator feed the same commit hook.
         void accept(std::span<const std::uint32_t>) override {}
 
@@ -176,6 +211,15 @@ private:
     std::vector<std::unique_ptr<SlotDraft>> drafts_;
     std::vector<std::uint32_t> pending_ids_, pending_top_;
     bool drafting_ = true;
+    struct Held {
+        bool held = false;
+        std::vector<std::uint32_t> ids;
+    };
+    std::vector<Held> round_;
+    std::vector<SpecEngine::Chain*> chains_;
+    std::vector<std::uint32_t> slots_round_, depth_;
+    std::vector<std::vector<std::uint32_t>> out_;
+    bool round_drafts_ = true;
 };
 
 }  // namespace strix::qwen35

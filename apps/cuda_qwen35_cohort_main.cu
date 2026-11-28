@@ -8,7 +8,7 @@
 //   --workload mixed  alternating
 //   --prompts FILE    one request per line, comma-separated ids (overrides --workload)
 // Usage: strix-cuda-qwen35-cohort (--model GGUF [--turbo-weights converted|native|onfly|off] | --synthetic q8_0|bf16)
-//        [--conc 1,2,4,8] [--draft off,on,pinned] [--max-tokens 128] [--max-pos 4096] [--workload edit] [--requests 8]
+//        [--conc 1,2,4,8] [--draft off,on,pinned,lane,pinned-lane] [--max-tokens 128] [--max-pos 4096] [--workload edit] [--requests 8]
 //        [--prior 13.3,0.113,0.13] [--max-seconds 100] [--no-graphs]
 //        [--temperature 0] [--top-k 0] [--top-p 1] [--min-p 0] [--seed 0] [--print-ids]
 #include "strix/qwen35/cuda_engine.hpp"
@@ -72,9 +72,10 @@ struct ArmResult {
 };
 
 ArmResult run_arm(q::CudaCohortBackend& be, const std::vector<sv::CohortRequest>& reqs, std::uint32_t conc, bool draft,
-                  const sv::CycleCost& prior, bool round_arms = true) {
+                  const sv::CycleCost& prior, bool round_arms = true, bool round_drafts = true) {
     sv::CohortConfig cfg;
     be.set_drafting(draft);
+    be.set_round_drafts(round_drafts);
     cfg.context_draft = draft;
     cfg.lane_speculation.enabled = draft;
     cfg.prior = prior;
@@ -231,8 +232,10 @@ int main(int argc, char** argv) {
                     all_equal = false;
                     continue;
                 }
-                // "pinned": drafts on with the per-regime round arms off (every round drafts)
-                const auto a = run_arm(be, reqs, c, d != "off", prior, d != "pinned");
+                // "pinned": drafts on with the per-regime round arms off (every round drafts); "pinned-lane" / "lane": the same with
+                // each lane's MTP chain drafted on its own (no MTP round)
+                const bool lane_mtp = d == "lane" || d == "pinned-lane";
+                const auto a = run_arm(be, reqs, c, d != "off", prior, d != "pinned" && d != "pinned-lane", !lane_mtp);
                 std::uint32_t equal = 0;
                 for (const auto& [id, ids] : a.ids) equal += ids == solo.at(id) ? 1U : 0U;
                 all_equal = all_equal && equal == c;

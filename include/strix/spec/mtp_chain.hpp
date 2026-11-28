@@ -74,6 +74,19 @@ concept MtpKvRowsEngine = requires(E& e, const std::uint32_t* t, const float* x,
 template <class E>
 concept MtpKvEngine = requires(E& e, const std::uint32_t* t, const float* x, std::uint32_t u) { e.mtp_kv(t, x, u, u); };
 
+// MTP ROUND (optional backend hook, detected by MtpRoundEngine): Engine::MtpSlotRow, Engine::mtp_slot_rows(rows, n, post)
+// (rows of several slots' chains in ONE MTP pass, each at its own slot cache and position), Engine::mtp_round_feed()
+// (kMtpRoundFeed device ids) and Engine::mtp_round_read(n, host) (synchronizes). MtpChain::draft_round drafts every lane of
+// a decode round with one pass per catch-up chunk and per depth step and one id read, instead of each chain's own calls
+// and read. Exactness never depends on the drafts (the verify decides every id).
+template <class E>
+concept MtpRoundEngine = requires(E& e, const typename E::MtpSlotRow* rows, std::uint32_t u, std::uint32_t* h) {
+    { E::kMtpRoundFeed } -> std::convertible_to<std::uint32_t>;
+    e.mtp_slot_rows(rows, u, true);
+    { e.mtp_round_feed() } -> std::convertible_to<std::uint32_t*>;
+    e.mtp_round_read(u, h);
+};
+
 template <class Engine, class Dev>
 class MtpChain final : public ChainDrafter {
 public:
@@ -194,6 +207,111 @@ public:
         }
     }
     [[nodiscard]] std::uint64_t prelaunched() const { return prelaunched_; }  // draft_prelaunch() drafts
+    // One decode round of drafts over several chains (MtpRoundEngine): chains[i] (slot slots[i]) drafts k[i] ids (0 =
+    // none) into out[i]. Catch-up rows of every chain share passes of up to rows_max rows, then depth step j runs one row
+    // per chain still drafting; the ids are read once. Same inputs, positions and caches as each chain's own draft()
+    // (no prefix), so a chain's state after the round is the state its own draft would leave. Returns false (nothing
+    // run) when the engine has no round hook, a chain drafts sampled (host logits) or the ids would not fit the feed.
+    static bool draft_round(Engine& e, std::span<MtpChain* const> chains, std::span<const std::uint32_t> slots,
+                            std::span<const std::uint32_t> k, std::span<std::vector<std::uint32_t>> out) {
+        if constexpr (MtpRoundEngine<Engine>) {
+            using Row = typename Engine::MtpSlotRow;
+            const std::size_t n = chains.size();
+            std::uint32_t kmax = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (chains[i]->coupled_host_draft() || &chains[i]->e_ != &e) return false;
+                kmax = std::max(kmax, k[i]);
+            }
+            const std::uint32_t stride = kmax + 1U;
+            if (n == 0 || kmax == 0 || n * stride > Engine::kMtpRoundFeed) return false;
+            const auto t0 = std::chrono::steady_clock::now();
+            std::uint32_t* const feed = e.mtp_round_feed();  // lane i, draft j at feed[i * stride + j]
+            const std::uint32_t rows_max = chains.front()->rows_max_;
+            std::vector<Row> rows;
+            rows.reserve(rows_max);
+            std::vector<char> flushed(n, 0);
+            const auto run = [&](bool post) {
+                if (rows.empty()) return;
+                e.mtp_slot_rows(rows.data(), static_cast<std::uint32_t>(rows.size()), post);
+                rows.clear();
+            };
+            const bool post = !chains.front()->pre_;
+            for (std::size_t i = 0; i < n; ++i)
+                if (chains[i]->pre_ == post) return false;  // one hidden convention per round
+            // catch-up: every committed row not yet in the MTP cache, chains in order, chunks of rows_max rows
+            for (std::size_t i = 0; i < n; ++i) {
+                MtpChain& c = *chains[i];
+                if (k[i] == 0 || c.next_.empty()) continue;
+                const auto total = static_cast<std::uint32_t>(c.next_.size());
+                for (std::uint32_t r = 0; r < total; ++r) {
+                    Row row{};
+                    row.slot = slots[i];
+                    row.pos = c.mtp_pos_ + r;
+                    row.host_id = c.next_[r];
+                    row.hidden = c.ring_ + std::size_t(r) * c.hid_;
+                    if (r + 1 == total) {
+                        row.hidden_out = c.carry_;
+                        row.top_out = feed + i * stride;
+                    }
+                    rows.push_back(row);
+                    if (rows.size() == rows_max) run(post);
+                }
+                c.rows_ += total;
+                ++c.calls_;
+                c.mtp_pos_ += total;
+                c.next_.clear();
+                flushed[i] = 1;
+            }
+            run(post);
+            // depth steps: step j (1..kmax-1) at the chain's position mtp_pos + j - 1, one row per chain still drafting
+            for (std::uint32_t j = 1; j < kmax; ++j) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    MtpChain& c = *chains[i];
+                    if (k[i] <= j) continue;
+                    Row row{};
+                    row.slot = slots[i];
+                    row.pos = c.mtp_pos_ + j - 1U;
+                    if (j == 1 && !flushed[i]) row.host_id = c.d1_;
+                    else row.dev_id = feed + i * stride + (j - 1U);
+                    row.hidden = c.carry_;
+                    row.hidden_out = c.carry_;
+                    row.top_out = feed + i * stride + j;
+                    rows.push_back(row);
+                    ++c.calls_;
+                    ++c.rows_;
+                }
+                run(post);
+            }
+            std::vector<std::uint32_t> ids(n * stride);
+            e.mtp_round_read(static_cast<std::uint32_t>(ids.size()), ids.data());
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            for (std::size_t i = 0; i < n; ++i) {
+                MtpChain& c = *chains[i];
+                out[i].clear();
+                c.ru_.clear();
+                c.gap_.clear();
+                if (k[i] == 0) continue;
+                if (flushed[i]) {
+                    c.d1_ = ids[i * stride];
+                    c.d1_ru_ = kNoToken;
+                    c.d1_gap_ = -1.0f;
+                }
+                out[i].push_back(c.d1_);
+                for (std::uint32_t j = 1; j < k[i]; ++j) out[i].push_back(ids[i * stride + j]);
+                ++c.drafts_;
+                ++c.reads_;
+                c.draft_wall_ms_ += ms / static_cast<double>(n);
+            }
+            return true;
+        } else {
+            (void)e;
+            (void)chains;
+            (void)slots;
+            (void)k;
+            (void)out;
+            return false;
+        }
+    }
     // K/V-only catch-up (engines with MtpKvEngine): off = the incumbent calls (rollback); on = catch-up chunks whose outputs
     // nobody reads only write the MTP K/V (same K/V bits, so the same drafts). On by default where the engine has the hook;
     // its device gate compares the MTP K/V bytes of the prompt rows, ids, steps and the k histogram with the full catch-up

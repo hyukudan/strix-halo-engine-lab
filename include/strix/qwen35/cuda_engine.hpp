@@ -296,6 +296,22 @@ public:
     // Verify pre-launch (strix/spec/block_drafter.hpp): mtp_feed_read_async(n) queues the copy of slots 0..n-1 to pinned
     // host staging (no wait); mtp_feed_wait(n, host) waits for THAT copy only (not for work queued after it).
     void mtp_feed_read_async(std::uint32_t n);
+    // MTP round (strix/spec/mtp_chain.hpp MtpRoundEngine): rows of several slots (configure_slots(n, true)) in ONE MTP pass,
+    // row r at slot / pos with input id host_id or *dev_id (device), hidden input `hidden`; top_out (device, optional)
+    // receives the row's draft id, hidden_out (optional) its hidden (post = after mtp.norm, else the block output). Inputs
+    // are read before outputs are written. mtp_round_feed(): kMtpRoundFeed device ids for the round's drafts;
+    // mtp_round_read(n, host) copies the first n to the host (synchronizes).
+    struct MtpSlotRow {
+        std::uint32_t slot = 0, pos = 0, host_id = 0;
+        const std::uint32_t* dev_id = nullptr;
+        const float* hidden = nullptr;
+        float* hidden_out = nullptr;
+        std::uint32_t* top_out = nullptr;
+    };
+    static constexpr std::uint32_t kMtpRoundFeed = 32 * 17;
+    void mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool post);
+    [[nodiscard]] std::uint32_t* mtp_round_feed();
+    void mtp_round_read(std::uint32_t n, std::uint32_t* host);
     void mtp_feed_wait(std::uint32_t n, std::uint32_t* host);
     // forward_rows whose first nhost row ids are host values (host_ids) and whose next k rows take their ids on the device
     // from feed slots slot[j] (or host_vals[j] when slot[j] == strix::spec::DraftFeed::kHost = 0xFFFFFFFF). Same graph,

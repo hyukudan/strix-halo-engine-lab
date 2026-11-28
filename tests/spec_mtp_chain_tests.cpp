@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+#include <memory>
 #include <limits>
 #include <string>
 #include <utility>
@@ -368,7 +370,108 @@ std::vector<KvWrite> final_kv(const std::vector<KvWrite>& w) {
 }
 }  // namespace
 
+
+// MTP round (MtpRoundEngine): MtpChain::draft_round over several chains gives each chain the ids its own draft() gives,
+// with one pass per catch-up chunk / depth step and one id read. The fake is a function of (id, position, hidden).
+struct PureEngine : FakeEngine {
+    static std::uint32_t top_of(std::uint32_t t, std::uint32_t pos, float h) {
+        return (t * 31U + pos * 7U + static_cast<std::uint32_t>(h)) % 1000U;
+    }
+    static float hid_of(std::uint32_t t, std::uint32_t pos, float h) { return std::fmod(h * 0.5F + float(t) + float(pos), 997.0F); }
+    FakeMtpOut mtp_forward(const std::uint32_t* t, const float* hidden, unsigned rows, unsigned pos0, bool) {
+        out_h.assign(rows * kH, 0.0F);
+        out_top.assign(rows, 0);
+        for (unsigned r = 0; r < rows; ++r) {
+            out_top[r] = top_of(t[r], pos0 + r, hidden[r * kH]);
+            out_h[r * kH] = hid_of(t[r], pos0 + r, hidden[r * kH]);
+        }
+        ++passes;
+        return {out_top.data(), out_h.data(), out_h.data()};
+    }
+    struct MtpSlotRow {
+        std::uint32_t slot = 0, pos = 0, host_id = 0;
+        const std::uint32_t* dev_id = nullptr;
+        const float* hidden = nullptr;
+        float* hidden_out = nullptr;
+        std::uint32_t* top_out = nullptr;
+    };
+    static constexpr std::uint32_t kMtpRoundFeed = 256;
+    std::uint32_t round_feed[kMtpRoundFeed]{};
+    unsigned passes = 0, round_reads = 0, max_rows = 0;
+    void mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool) {
+        std::vector<std::uint32_t> top(n);
+        std::vector<float> h(n);
+        for (std::uint32_t r = 0; r < n; ++r) {  // inputs first, then outputs
+            const std::uint32_t id = rows[r].dev_id ? *rows[r].dev_id : rows[r].host_id;
+            top[r] = top_of(id, rows[r].pos, rows[r].hidden[0]);
+            h[r] = hid_of(id, rows[r].pos, rows[r].hidden[0]);
+        }
+        for (std::uint32_t r = 0; r < n; ++r) {
+            if (rows[r].top_out) *rows[r].top_out = top[r];
+            if (rows[r].hidden_out) { std::fill(rows[r].hidden_out, rows[r].hidden_out + kH, 0.0F); rows[r].hidden_out[0] = h[r]; }
+        }
+        ++passes;
+        max_rows = std::max(max_rows, n);
+    }
+    std::uint32_t* mtp_round_feed() { return round_feed; }
+    void mtp_round_read(std::uint32_t n, std::uint32_t* host) { ++round_reads; std::memcpy(host, round_feed, n * 4U); }
+};
+struct PureDev {
+    static float* alloc(PureEngine&, std::size_t n) { return new float[n](); }
+    static void release(PureEngine&, float* p) { delete[] p; }
+    static void copy(PureEngine&, float* d, const float* s, std::size_t n) { std::memcpy(d, s, n * sizeof(float)); }
+};
+static_assert(sp::MtpRoundEngine<PureEngine> && !sp::MtpRoundEngine<FakeEngine>, "round hook detection");
+void round_drafts_equal_lane_drafts() {
+    using Chain = sp::MtpChain<PureEngine, PureDev>;
+    PureEngine round_e, lane_e;
+    constexpr unsigned kLanes = 3;
+    std::vector<std::unique_ptr<Chain>> rc, lc;
+    for (unsigned i = 0; i < kLanes; ++i) {
+        rc.push_back(std::make_unique<Chain>(round_e, false, 4, 64));
+        lc.push_back(std::make_unique<Chain>(lane_e, false, 4, 64));
+    }
+    for (unsigned i = 0; i < kLanes; ++i) {  // prompts of 3, 5, 7 rows
+        const unsigned rows = 3 + 2 * i;
+        std::vector<std::uint32_t> tok(rows);
+        std::vector<float> hid(rows * kH, 0.0F);
+        for (unsigned r = 0; r < rows; ++r) { tok[r] = 10 + i * 5 + r; hid[r * kH] = float(i * 100 + r); }
+        FakeRows pf;
+        pf.hidden_post = pf.hidden_pre = hid.data();
+        rc[i]->observe_prefill(pf, rows, tok.data(), 50 + i);
+        lc[i]->observe_prefill(pf, rows, tok.data(), 50 + i);
+    }
+    const std::uint32_t slots[kLanes] = {0, 1, 2};
+    for (unsigned round = 0; round < 4; ++round) {
+        const std::uint32_t k[kLanes] = {3, round % 2 ? 1U : 4U, round == 2 ? 0U : 2U};
+        std::vector<std::vector<std::uint32_t>> out(kLanes);
+        Chain* chains[kLanes] = {rc[0].get(), rc[1].get(), rc[2].get()};
+        const unsigned passes0 = round_e.passes;
+        MC_CHECK(Chain::draft_round(round_e, chains, slots, k, out), "the round drafts");
+        MC_CHECK(round_e.passes - passes0 <= 1 + 4 + 3, "one pass per chunk and per depth step (%u)", round_e.passes - passes0);
+        for (unsigned i = 0; i < kLanes; ++i) {
+            std::vector<std::uint32_t> ref;
+            if (k[i] != 0) lc[i]->draft({}, k[i], ref);
+            MC_CHECK(out[i] == ref, "round %u lane %u: round drafts == lane drafts", round, i);
+            // the verify keeps the first draft and a target id: both chains see the same commit
+            if (k[i] == 0) continue;
+            std::vector<float> vh(2 * kH, 0.0F);
+            vh[0] = float(round * 10 + i);
+            vh[kH] = float(round * 10 + i + 1);
+            FakeRows v;
+            v.hidden_post = v.hidden_pre = vh.data();
+            const std::uint32_t emitted[2] = {ref[0], 7U + round};
+            rc[i]->observe_verify(v, 2);
+            lc[i]->observe_verify(v, 2);
+            rc[i]->accept(emitted);
+            lc[i]->accept(emitted);
+        }
+    }
+    MC_CHECK(round_e.round_reads == 4 && round_e.max_rows <= 4, "one id read per round, chunks within rows_max");
+    std::printf("mtp round: drafts equal per lane over 4 rounds, %u passes\n", round_e.passes);
+}
 int main() {
+    round_drafts_equal_lane_drafts();
     joined_residual_chain();
     FakeEngine e;
     sp::MtpChain<FakeEngine, HostDev> chain(e, false, 3, 8);  // chunk 3 rows, ring 8

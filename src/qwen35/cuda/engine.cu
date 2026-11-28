@@ -334,6 +334,8 @@ struct CudaEngine::Impl {
     cc::KvLayerCaches kv_layers{};    // attention-layer caches for the tree commit's K/V row move
     std::uint32_t kv_layer_n = 0;
     void* d_argws = nullptr;
+    std::uint32_t *d_rpos = nullptr, *d_rslot = nullptr, *d_rfeed = nullptr;  // MTP round rows (mtp_slot_rows)
+    float* d_rgather = nullptr;
     std::uint32_t *d_mids = nullptr, *d_mpos = nullptr, *d_mtop = nullptr, *d_mtop2 = nullptr;  // d_mtop2: draft runner-ups
     float* d_mgap = nullptr;  // draft head top-1 minus runner-up logit per row (sibling selector)
     // Draft runner-ups (argmax2 + gap) are computed only while a token-tree target asks for them (set_runner_ups); off,
@@ -533,6 +535,10 @@ struct CudaEngine::Impl {
             d_mpos = alloc<std::uint32_t>(1);
             d_mstep = alloc<StepUpload>(1);
             d_mtop = alloc<std::uint32_t>(RM);
+            d_rpos = alloc<std::uint32_t>(RM);
+            d_rslot = alloc<std::uint32_t>(RM);
+            d_rfeed = alloc<std::uint32_t>(CudaEngine::kMtpRoundFeed, true);
+            d_rgather = alloc<float>(RM * H);
             d_mtop2 = alloc<std::uint32_t>(RM);
             d_mgap = alloc<float>(RM);
             d_feed = alloc<std::uint32_t>(3 * CudaEngine::kMtpFeedSlots, true);
@@ -1847,6 +1853,48 @@ struct CudaEngine::Impl {
         o.hidden_post = mxn;
         return o;
     }
+    // MTP round (CudaEngine::mtp_slot_rows): rows of several slots in ONE MTP pass, each at its own slot and position
+    // (slot MTP caches, RowMap as forward_slots). The rows' hidden inputs are gathered before the pass, so a row may write
+    // its hidden output over its own input. Rows of one slot are causal inside the call, in order.
+    void mtp_slot_rows(const CudaEngine::MtpSlotRow* rows, std::uint32_t n, bool post) {
+        if (!mtp_ok || !ss.mtp_k) throw std::runtime_error("mtp_slot_rows: no slot MTP caches");
+        if (n == 0 || n > RM) throw std::runtime_error("mtp_slot_rows: 1..32 rows");
+        const std::uint32_t H = c.hidden;
+        std::uint32_t ids[32], pos[32], slot[32];
+        for (std::uint32_t r = 0; r < n; ++r) {
+            const auto& row = rows[r];
+            if (row.slot >= ss.n) throw std::runtime_error("mtp_slot_rows: slot out of range");
+            core::require_capacity(row.pos, 1, opt.max_positions);
+            ids[r] = row.dev_id ? 0U : row.host_id;
+            pos[r] = row.pos;
+            slot[r] = row.slot;
+            CK(cudaMemcpyAsync(d_rgather + std::size_t(r) * H, row.hidden, H * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        }
+        for (std::uint32_t r = 0; r < n; ++r)
+            if (!rows[r].dev_id) core::validate_token_ids(&ids[r], 1, c.vocab);
+        CK(cudaMemcpyAsync(d_mids, ids, n * 4, cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(d_rpos, pos, n * 4, cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(d_rslot, slot, n * 4, cudaMemcpyHostToDevice, s));
+        for (std::uint32_t r = 0; r < n; ++r)
+            if (rows[r].dev_id) CK(cudaMemcpyAsync(d_mids + r, rows[r].dev_id, 4, cudaMemcpyDeviceToDevice, s));
+        const cc::RowMap rm{d_rpos, d_rslot, ss.kv_stride};
+        mtp_body(d_rgather, n, false, &rm);
+        CudaEngine::MtpOut o;
+        bool want = false;
+        for (std::uint32_t r = 0; r < n; ++r) want = want || rows[r].top_out;
+        if (want) mtp_head(n, nullptr, o);
+        for (std::uint32_t r = 0; r < n; ++r) {
+            if (rows[r].top_out) CK(cudaMemcpyAsync(rows[r].top_out, d_mtop + r, 4, cudaMemcpyDeviceToDevice, s));
+            if (rows[r].hidden_out)
+                CK(cudaMemcpyAsync(rows[r].hidden_out, (post ? mxn : mx) + std::size_t(r) * H, H * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, s));
+        }
+    }
+    void mtp_round_read(std::uint32_t n, std::uint32_t* host) {
+        if (!d_rfeed || n > CudaEngine::kMtpRoundFeed) throw std::runtime_error("mtp_round_read: bad count");
+        CK(cudaMemcpyAsync(host, d_rfeed, std::size_t(n) * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+    }
     void mtp_feed_put(std::uint32_t slot, const std::uint32_t* top_dev) {
         if (!mtp_ok || slot >= CudaEngine::kMtpFeedSlots) throw std::runtime_error("mtp_feed_put: no MTP tensors or bad slot");
         CK(cudaMemcpyAsync(d_feed + slot, top_dev, 4, cudaMemcpyDeviceToDevice, s));
@@ -1886,7 +1934,7 @@ struct CudaEngine::Impl {
         CK(cudaStreamSynchronize(s));
     }
     // MTP block body on rows whose ids / positions are in d_mids / d_mpos: mx = block output, mxn = shared-head norm of mx.
-    void mtp_body(const float* hidden_dev, std::uint32_t rows, bool kv_only = false) {
+    void mtp_body(const float* hidden_dev, std::uint32_t rows, bool kv_only = false, const cc::RowMap* slots = nullptr) {
         const std::uint32_t H = c.hidden;
         const cc::GroupedView src{rows, 1, H, H, H}, dst{rows, 1, H, 2 * H, H};
         CK(cc::embedding_rows(embd, d_mids, mtmp, rows, s));
@@ -1895,7 +1943,7 @@ struct CudaEngine::Impl {
         CK(cc::dense_rows(m_eh, mcat, mx, rows, nullptr, s, opt.dense_arithmetic));
         const cc::GroupedView hv{rows, 1, H, H, H};
         CK(cc::rmsnorm(mx, hv, M.attn_norm, mxn, hv, c.rms_eps, s));
-        const Bufs b{mx, mxn, d_mpos, mkc, mvc};
+        const Bufs b = slots ? Bufs{mx, mxn, nullptr, ss.mtp_k, ss.mtp_v, *slots} : Bufs{mx, mxn, d_mpos, mkc, mvc};
         attn_mixer(M, b, rows, kv_only);
         if (kv_only) return;  // K/V written; block output, mtp.norm and the head are not wanted
         mlp(M, b, rows);
@@ -2342,6 +2390,9 @@ CudaEngine::MtpOut CudaEngine::mtp_step_fed(const std::uint32_t* in_host, std::u
 }
 void CudaEngine::mtp_feed_put(std::uint32_t slot, const std::uint32_t* top_dev) { p_->mtp_feed_put(slot, top_dev); }
 void CudaEngine::mtp_feed_read(std::uint32_t n, std::uint32_t* host) const { p_->mtp_feed_read(n, host); }
+void CudaEngine::mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool post) { p_->mtp_slot_rows(rows, n, post); }
+std::uint32_t* CudaEngine::mtp_round_feed() { return p_->d_rfeed; }
+void CudaEngine::mtp_round_read(std::uint32_t n, std::uint32_t* host) { p_->mtp_round_read(n, host); }
 void CudaEngine::mtp_feed_read_async(std::uint32_t n) { p_->mtp_feed_read_async(n); }
 void CudaEngine::mtp_feed_wait(std::uint32_t n, std::uint32_t* host) { p_->mtp_feed_wait(n, host); }
 RowsOut CudaEngine::forward_rows_fed(const std::uint32_t* host_ids, std::uint32_t nhost, const std::uint32_t* slot,
