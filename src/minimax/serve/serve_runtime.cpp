@@ -419,6 +419,9 @@ public:
             auto cohort_config = cohort::config(eng.capacity());
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
             cohort_config.context_draft = lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0;
+            // STRIX_SERVE_STEP_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
+            const char* step_trace = lookup("STRIX_SERVE_STEP_TRACE");
+            cohort_config.trace_steps = step_trace != nullptr && std::strcmp(step_trace, "1") == 0;
             cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica, cohort_config,
                                                                  std::move(hooks));
         } else {
