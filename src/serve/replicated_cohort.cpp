@@ -24,6 +24,8 @@ enum Word : std::uint32_t {
     kWInline,        // first inline payload word
 };
 constexpr std::uint32_t kInlineWords = kReplicaBlockWords - kWInline;
+// Verify group rows word: the rows, and the group's score-read flag (CohortGroup::reads_scores) in the high bit.
+constexpr std::uint32_t kGroupRead = 0x80000000U;
 
 enum Op : std::uint32_t {
     kOpNone = 0, kOpPrefill = 1, kOpVerify = 2, kOpFlush = 3, kOpStop = 4, kOpPrefillGroup = 5,
@@ -252,17 +254,18 @@ void ReplicatedCohort::verify(std::span<const CohortGroup> groups, std::span<con
     body_.clear();
     body_.reserve(2U * groups.size() + tokens.size());
     for (const auto& g : groups) {
+        if (g.rows >= kGroupRead) throw std::invalid_argument("cohort replica: verify group rows out of range");
         body_.push_back(g.lane);
-        body_.push_back(g.rows);
+        body_.push_back(g.rows | (g.reads_scores ? kGroupRead : 0U));  // the score-read flag rides with the rows
         rows += g.rows;
     }
     if (rows != tokens.size() || top.size() != tokens.size())
         throw std::invalid_argument("cohort replica: verify rows, tokens and top disagree");
     body_.insert(body_.end(), tokens.begin(), tokens.end());
-    // The verify frame carries no score-read flag yet: both ranks run every group as read (CohortGroup's default), so
-    // rank 0 and rank 1 always take the same backend route. Finish any group allocation before rank 1 can start.
+    // The verify frame carries each group's score-read flag: both ranks run the scheduler's groups as they are (a
+    // greedy lane with no score consumer may take a pick-only or windowed route on both). Finish any group allocation
+    // before rank 1 can start.
     read_groups_.assign(groups.begin(), groups.end());
-    for (auto& g : read_groups_) g.reads_scores = true;
     send(kOpVerify, words_of(groups.size(), "groups"), 0U, body_);
     try {
         local_.verify(read_groups_, tokens, top);
@@ -503,8 +506,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 if (2U * n > body.size()) throw pair::ProtocolError("cohort replica: truncated groups");
                 std::uint64_t rows = 0;
                 for (std::uint64_t g = 0; g < n; ++g) {
-                    groups.push_back({body[2U * g], body[2U * g + 1U], true});  // as rank 0: every group read
-                    rows += body[2U * g + 1U];
+                    const std::uint32_t word = body[2U * g + 1U];
+                    groups.push_back({body[2U * g], word & ~kGroupRead, (word & kGroupRead) != 0U});  // as rank 0
+                    rows += word & ~kGroupRead;
                 }
                 tokens = body.subspan(2U * n);
                 if (rows != tokens.size()) throw pair::ProtocolError("cohort replica: group rows and tokens disagree");

@@ -633,8 +633,7 @@ void run_score_reads(strix::dist::Transport& t0, strix::dist::Transport& t1) {
         const std::uint32_t tokens[2] = {4, 5};
         std::uint32_t top[2] = {};
         rep.verify(groups, tokens, top);
-        read0 = rep.read_final_logits(0)[0];
-        read1 = rep.read_final_logits(1)[0];
+        read0 = rep.read_final_logits(0)[0];  // lane 1 has no score consumer: never read
         const std::uint32_t accept[2] = {1, 1};
         rep.commit(accept);
         rep.close();
@@ -644,8 +643,9 @@ void run_score_reads(strix::dist::Transport& t0, strix::dist::Transport& t1) {
     follower.thread.join();
     check(follower.error.empty(), name + ": rank 1 finished cleanly (" + follower.error + ")");
     check(be0.log == be1.log, name + ": both ranks ran the same verify route and reads");
-    check(std::ranges::find(be1.log, "V0x1r;1x1r;4,5,") != be1.log.end(), name + ": rank 1 ran both groups as read");
-    check(read0 == 0.0F && read1 == 1.0F, name + ": both lanes' scores read back on rank 0");
+    check(std::ranges::find(be0.log, "V0x1r;1x1;4,5,") != be0.log.end(), name + ": rank 0 ran the scheduler's read flags");
+    check(std::ranges::find(be1.log, "V0x1r;1x1;4,5,") != be1.log.end(), name + ": rank 1 ran the same read flags");
+    check(read0 == 0.0F && read1 == -1.0F, name + ": the read lane's scores read back on rank 0");
 }
 
 void run_verify_allocation_failure() {
