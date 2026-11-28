@@ -88,6 +88,33 @@ struct CycleReceipt {
     return on;
 }
 
+// Host wall within a single request's target verification, bucketed by the
+// verifier's choice. Row 1 denotes serial selection.
+struct VerifyWallByRows {
+    struct Bucket { std::uint64_t cycles = 0; double ms = 0.0; };
+    std::array<Bucket, kCycleDraftDepths + 1> buckets{};
+
+    void observe(std::uint32_t rows, double ms) noexcept {
+        auto& bucket = buckets[std::clamp<std::size_t>(rows, 1, buckets.size() - 1)];
+        ++bucket.cycles;
+        bucket.ms += ms;
+    }
+
+    [[nodiscard]] std::string json() const {
+        std::ostringstream out;
+        out << '{';
+        bool first = true;
+        for (std::size_t rows = 1; rows < buckets.size(); ++rows) {
+            const auto& bucket = buckets[rows];
+            if (!bucket.cycles) continue;
+            out << (first ? "" : ",") << '"' << rows << "\":{\"cycles\":" << bucket.cycles << ",\"ms\":" << bucket.ms << '}';
+            first = false;
+        }
+        out << '}';
+        return out.str();
+    }
+};
+
 // One log line per cycle; tools/serve_bench.py reads it back ("serve cycle key=value ...").
 [[nodiscard]] inline std::string format_cycle_receipt(const CycleReceipt& r, std::uint64_t sequence = 0) {
     std::ostringstream o;

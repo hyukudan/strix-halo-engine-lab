@@ -706,6 +706,9 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
         "MTP transaction requires serial-equivalent greedy target execution");
     const auto depth=begin_cycle_draft(initial,max_candidates,budget,eos,true);
     if(!i.busy){HipMtpGreedyCycleResult out;out.final_target=initial;out.eos=true;return out;}
+    using Clock = std::chrono::steady_clock;
+    const bool measure_verify = strix::serve::cycle_receipt_enabled();
+    const auto verify_start = measure_verify ? Clock::now() : Clock::time_point{};
     if(i.window) {
         HipMtpVerifiedTargetRows verified;
         try {
@@ -714,7 +717,11 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
                 i.target->token_sampler()?i.mtp->sampled_drafts():std::span<const TokenDraft>{},
                 i.mtp->draft_head()?std::span<const float>(i.runner_ups):std::span<const float>{},transaction);
         } catch(...) {fail_cycle();throw;}
-        return finish_cycle(initial,std::move(verified),budget,eos);
+        std::optional<double> verify_ms;
+        if(measure_verify) verify_ms = std::chrono::duration<double, std::milli>(Clock::now()-verify_start).count();
+        auto out = finish_cycle(initial,std::move(verified),budget,eos);
+        out.verify_wall_ms = verify_ms;
+        return out;
     }
     static_cast<void>(depth);
     HipMtpGreedyCycleResult out;
@@ -747,6 +754,8 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
             out.eos=is_eos(pending);out.terminal_budget=out.emitted_tokens.size()>=budget;
             if(out.eos || out.terminal_budget || !accepted)break;
         }
+        if(measure_verify)
+            out.verify_wall_ms = std::chrono::duration<double, std::milli>(Clock::now()-verify_start).count();
         log_cycle(initial,out);
         if(i.ngram)i.ngram->finish_cycle(out.emitted_tokens);
         if(i.frame)i.frame->finish_cycle(out.emitted_tokens);

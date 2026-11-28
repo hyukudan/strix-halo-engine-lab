@@ -46,6 +46,10 @@ inline void append_mtp_pool_receipt(serve::GenerationStats& stats, const MtpServ
     for(std::size_t r=1;r<result.chosen_window_rows.size();++r)
         rows+=(r>1?",":"")+std::string("\"")+std::to_string(r)+"\":"+std::to_string(result.chosen_window_rows[r]);
     stats.engine_extra.emplace_back("mtp_chosen_window_rows_histogram",rows+"}");
+    if (serve::cycle_receipt_enabled()) {
+        const auto verify_wall = result.verify_wall.json();
+        if (verify_wall != "{}") stats.engine_extra.emplace_back("mtp_verify_wall_by_chosen_rows", verify_wall);
+    }
 }
 
 inline void add_prefill_capabilities(serve::Json& out) {

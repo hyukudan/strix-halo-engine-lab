@@ -379,6 +379,17 @@ int main() {
     _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
 #endif
     try {
+        VerifyWallByRows verify;
+        check(verify.json() == "{}", "disabled verification receipt has no samples");
+        verify.observe(0, 2.0);
+        verify.observe(1, 3.0);
+        verify.observe(4, 7.0);
+        const auto measured = parse_json_unique(verify.json());
+        const auto& serial = at(measured, "1");
+        check(at(serial, "cycles").as_int() == 2 && at(serial, "ms").as_double() == 5.0,
+            "serial verification samples share one bucket");
+        check(at(at(measured, "4"), "ms").as_double() == 7.0 && !measured.find("2"),
+            "window verification reports only sampled rows");
         fit_recovers_planted_coefficients();
         fit_degenerate_inputs();
         rows_identity_and_totals();

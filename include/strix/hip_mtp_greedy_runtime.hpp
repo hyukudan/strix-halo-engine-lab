@@ -17,6 +17,7 @@ struct HipMtpGreedyCycleResult {
     std::uint32_t proposed_candidates=0,accepted_candidates=0;
     std::uint64_t consumed_target_rows=0;
     std::uint64_t target_forwards=0; // own dispatches; shared cohort execution is counted separately
+    std::optional<double> verify_wall_ms; // single-cycle host wall, through target selection and commit
     bool eos=false,terminal_budget=false;
     HipMtpTargetHiddenTicket final_target;
     bool attempted_target_window=false,accepted_target_window=false,target_checkpoint_restored=false;
