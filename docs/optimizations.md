@@ -6485,8 +6485,14 @@ Shapes it does not take run the staged tile. Same bits either way.
 
 ## Inkling 2 Mini CUDA step program: exact R1 latency forms
 
-**Engine:** `inkling2-mini` (CUDA step program). **Control:** `--latency-forms[=mix|moe|batch|b3]`, `--no-latency-forms`.
-**Default:** `mix` (tiled bank readout and controller output split); the packed MoE pipe (`moe`) stays opt-in.
+**Engine:** `inkling2-mini` (CUDA step program). **Control:** `--latency-forms[=mix|moe|batch|b3|ctl]`, `--no-latency-forms`.
+**Default:** `mix` (tiled bank readout and controller output split) plus the one-row controller tail in two launches
+(norms + down, then gate pair + controller + final norm); `--latency-forms=mix` drops the tail; the packed MoE pipe
+(`moe`) stays opt-in.
+
+Controller tail receipt (RTX PRO CLI, 256 tokens, same binary, ids equal in every pair; fixture byte-identical to the
+five-launch tail and the unsplit chain): EXACT code 97.4 -> 100.5 tok/s with speculation off (+3.2 %), 97.5 -> 100.2
+with default speculation (+2.8 %); FAST code +2.6 % / +2.9 %; EXACT prose +2.8 %; 11.60 -> 9.59 us per controller.
 
 The step program binds the shared exact R1 decode recipe leaves (`exec` CUDA decode catalogue) in place of the
 incumbent leaves; the receipt names the bound forms.

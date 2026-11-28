@@ -257,8 +257,8 @@ void test_cuda_route_options() {
     const auto controls = cli::extract_step_program(argv);
     require(!controls.requested && !controls.epilogue_fusion && argv.size() == 4 &&
             std::string_view(argv.back()) == "--step-program", "EPI switch parsed a prompt payload as an option");
-    require(controls.latency_forms == cli::kLatencyFormsMix && !controls.latency_forms_set,
-            "mix latency forms are the default");
+    require(controls.latency_forms == cli::kLatencyFormsCtl && !controls.latency_forms_set,
+            "mix + controller tail latency forms are the default");
     const auto forms = [](std::vector<std::string> extra) {
         std::vector<std::string> storage{"mini", "model"};
         storage.insert(storage.end(), extra.begin(), extra.end());
@@ -272,6 +272,7 @@ void test_cuda_route_options() {
     require(forms({"--latency-forms=moe"}).latency_forms == cli::kLatencyFormsMoe, "--latency-forms=moe");
     require(forms({"--latency-forms=batch"}).latency_forms == cli::kLatencyFormsBatch, "--latency-forms=batch");
     require(forms({"--latency-forms=b3"}).latency_forms == cli::kLatencyFormsB3, "--latency-forms=b3");
+    require(forms({"--latency-forms=ctl"}).latency_forms == cli::kLatencyFormsCtl, "--latency-forms=ctl");
     expect_invalid([&] { (void)forms({"--latency-forms", "--no-latency-forms"}); });
 }
 

@@ -681,14 +681,20 @@ private:
 // row-owner launch). The controller batch and residual transition are explicit CUDA step-program options.
 inline constexpr unsigned kMiniFormsMix = 3U, kMiniFormsMoe = 4U, kMiniFormsAll = 7U;
 inline constexpr unsigned kMiniFormsBatch = kMiniFormsMix | 8U, kMiniFormsB3 = kMiniFormsBatch | 16U;
+// 32 = the controller tail after its message in two launches (norms + down, gate pair + controller + final norm).
+inline constexpr unsigned kMiniFormsCtl = kMiniFormsMix | 32U;
 [[nodiscard]] constexpr exec::cuda_decode::R1Forms mini_latency_forms(unsigned mask) noexcept {
     return {.bank_tiled = (mask & 1U) != 0U, .output_split = (mask & 2U) != 0U, .moe_pipe = (mask & 4U) != 0U,
-            .transition = (mask & 16U) != 0U, .bank_batch = (mask & 8U) != 0U};
+            .transition = (mask & 16U) != 0U, .bank_batch = (mask & 8U) != 0U, .controller = (mask & 32U) != 0U};
 }
 inline constexpr exec::cuda_decode::R1Forms kMiniLatencyForms = mini_latency_forms(kMiniFormsAll);
 // RTX r1 (11-22, ink_rtx_dec kit out/r1, bitwise ids / logits / 31 decode rows): greedy 256 tok/s base 102.8,
 // tiled + split 109.9, + MoE pipe 108.4 -> the default binds mix; the pipe stays opt-in (--latency-forms).
-inline constexpr unsigned kMiniDefaultForms = kMiniFormsMix;
+// RTX f1 (11-28, same binary, ids equal in every pair, controller-tail fixture byte-identical to the five-launch tail
+// and the unsplit chain): mix + controller tail vs mix, 256 tokens, EXACT code speculation off 100.5 vs 97.4 (1.032x),
+// default speculation 100.2 vs 97.5 (1.028x); FAST code off 1.026x, default 1.029x; EXACT prose default 1.028x;
+// fixture 9.59 vs 11.60 us per controller -> the default binds mix + the controller tail (--latency-forms=mix drops it).
+inline constexpr unsigned kMiniDefaultForms = kMiniFormsCtl;
 
 // moe_w4a4: resolved operand class of the W4A4 expert lever (mini_moe_w4a4_class; bf16 = off), applied to the resident
 // prefill before the program binds. attn_projected_bias: the resolved projected-bias attention lever. screened_head: the
@@ -798,7 +804,7 @@ struct MiniCudaProgramDecoder::Impl {
                           << " latency_forms=" << (forms == exec::cuda_decode::R1Forms{} ? "off" : "")
                           << (forms.bank_tiled ? "B" : "") << (forms.output_split ? "S" : "")
                           << (forms.moe_pipe ? "P" : "") << (forms.bank_batch ? "B3-batch" : "")
-                          << (forms.transition ? "B3-transition" : "") << (screened ? " head=screened" : "")
+                          << (forms.transition ? "B3-transition" : "") << (forms.controller ? "C-controller" : "") << (screened ? " head=screened" : "")
                           << (moe_tail ? (mode.moe_tail ? " moe_tail=on" : " moe_tail=declined") : "")
                           << (moe_route_inline ? (mode.moe_route_inline ? " moe_route=inline" : " moe_route=declined") : "")
                           << '\n';

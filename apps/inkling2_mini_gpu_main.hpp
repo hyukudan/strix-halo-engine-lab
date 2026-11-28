@@ -364,8 +364,9 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
 
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 static_assert(kLatencyFormsMix == kMiniFormsMix && kLatencyFormsMoe == kMiniFormsMoe &&
-              kLatencyFormsAll == kMiniFormsAll && kMiniDefaultForms == kMiniFormsMix &&
-              kLatencyFormsBatch == kMiniFormsBatch && kLatencyFormsB3 == kMiniFormsB3);
+              kLatencyFormsAll == kMiniFormsAll && kMiniDefaultForms == kMiniFormsCtl &&
+              kLatencyFormsBatch == kMiniFormsBatch && kLatencyFormsB3 == kMiniFormsB3 &&
+              kLatencyFormsCtl == kMiniFormsCtl);
 
 using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(const serve::SerialGenerationLoad&,
                                                                                 moe_core::grouped_w4a4::Activations, bool, bool,
@@ -381,6 +382,7 @@ inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
         case kMiniFormsAll: return load_mini_cuda_program<on, kMiniFormsAll>;
         case kMiniFormsBatch: return load_mini_cuda_program<on, kMiniFormsBatch>;
         case kMiniFormsB3: return load_mini_cuda_program<on, kMiniFormsB3>;
+        case kMiniFormsCtl: return load_mini_cuda_program<on, kMiniFormsCtl>;
         default: return load_mini_cuda_program<on, 0U>;
         }
     };
@@ -416,13 +418,13 @@ int main(int argc, char** argv) {
 #endif
                      "]"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3] | --no-latency-forms]"
+                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl] | --no-latency-forms]"
 #endif
                      " [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]\n"
                      "       MODEL.safetensors --gate-manifest FILE --gate-out DIR --gate-arm NAME"
                      " --gate-rows N --gate-mode prefill|decode [--prefill-chunk N] [--packed-decode | --grouped-decode]"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3] | --no-latency-forms]"
+                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl] | --no-latency-forms]"
 #endif
                      "\n"
                      "       MODEL.safetensors --tokenize FILE [--tokenizer FILE]\n"
