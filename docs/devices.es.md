@@ -88,6 +88,13 @@ declarado. La memoria de las tarjetas NVIDIA es el total que informa el runtime.
 los perfiles de [data/devices/profiles.toml](../data/devices/profiles.toml). El comando `strix-device-plan --toml`
 exporta esos perfiles con las clases de interconexión.
 
+Las entradas con `unmeasured = true` dejan sin definir el ancho de banda, las tasas de cómputo y los ajustes de
+planificación. Pueden aportar una capacidad de memoria por defecto con `memory_source = "specified"`. Entre las
+entradas genéricas de capacidad desconocida están Strix Halo de 32 CU, Gorgon (`gfx1152`, `gfx1153`), AMD CDNA
+(`gfx942`, `gfx950`), Intel Arc Xe2, Apple Silicon y el perfil HIP genérico. Completa en la declaración del
+dispositivo los datos que falten para dimensionar la carga. Una entrada del catálogo por sí sola no garantiza
+compatibilidad con modelos ni con kernels.
+
 | perfil | arch | memoria GiB | GB/s | unidades | FP32 | FP16 | BF16 | FP8 | FP4 | INT8 | enlace host | medido |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
 | rtx-pro-6000-blackwell-96 | sm_120 | 95.59 | 1792 | 188 SM | 125.0 | 500.0 | 500.0 | 1000.0 | 2000.0 | 1000.0 | pcie5x16 | memory_bytes, units |
@@ -97,10 +104,39 @@ exporta esos perfiles con las clases de interconexión.
 | strix-halo-128 | gfx1151 | 117.19 | 243 | 40 CU | 29.7 | 59.4 | 59.4 | 0 | 0 | 59.4 | integrated | memory_bytes, memory_gbytes_ps, units |
 | dgx-spark-gb10-128 | sm_121 | 128.00 | 273 | 48 SM | 0 | 125.0 | 125.0 | 250.0 | 500.0 | 250.0 | nvlink-c2c | - |
 | rx-9070-xt-16 | gfx1201 | 16.00 | 640 | 64 CU | 48.7 | 195.0 | 195.0 | 389.0 | 0 | 389.0 | pcie5x16 | - |
+| gorgon-halo-192 | - | 192,00 (especificada) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | integrated | - |
 
 La RTX 5090 tiene la generación de SM y la velocidad de memoria de la RTX PRO 6000 con 170 de sus 188 SM: las fases
 limitadas por cómputo van un 10 % más lentas que en la PRO a igual memoria; la decodificación limitada por memoria, a
 igual residencia, queda cerca.
+
+### Añadir o ajustar un perfil y planificar pares desiguales
+
+Cada perfil es una entrada `[[profiles]]` en [data/devices/profiles.toml](../data/devices/profiles.toml). La
+compilación incorpora el catálogo. En una entrada con `unmeasured = true`, fija `memory_bytes` y
+`memory_source = "specified"` si el fabricante indica la capacidad. Usa cero bytes si se desconoce. Para una
+capacidad observada, incluye `memory_bytes` en `measured`. Si también fijas `memory_source`, usa `"measured"`
+para esa observación.
+
+Para planificar, `gorgon-halo-192` usa por defecto 192 GiB de memoria unificada total. El ancho de banda y el
+número de CU siguen sin medirse y figuran como cero. El identificador de arquitectura del runtime está por
+confirmar, así que `arch` está vacío y el perfil se selecciona por nombre.
+
+Para ajustar un rango durante la ejecución, selecciona su perfil y fija `memory_gib`, `bandwidth_gbytes_ps` o
+`units` en su entrada de la declaración de dispositivos o de la topología. Un `memory_gib` explícito tiene
+prioridad sobre el perfil. Úsalo para declarar el presupuesto visible para la GPU si difiere de la memoria
+unificada total. La línea de configuración efectiva muestra la memoria resuelta y su origen en la topología.
+Mide el ancho de banda sostenido de lectura secuencial en el dispositivo antes de introducirlo como
+`bandwidth_gbytes_ps` en la declaración o `memory_gbytes_ps` en el catálogo.
+
+El [planificador de reparto por rangos](../include/strix/plan/rank_split.hpp) usa la memoria de cada rango para
+admitir pesos residentes, bytes de KV y huecos de servicio. Entre los cortes que caben en memoria, elige el que
+mejor equilibra el cuello de botella previsto de ancho de banda. Para predecirlo necesita el ancho de banda de
+ambos rangos. Un par Strix Halo 128 y Gorgon Halo 192 puede usar las dos capacidades por defecto. Strix Halo
+aporta 117,19 GiB de memoria observada visible para la GPU, y el rango de 192 GiB tiene más espacio para el
+estado KV y los pesos residentes. Si los anchos de banda son iguales o faltan datos, conserva el corte anterior
+cuando cabe en memoria. Si ambos valores se conocen y difieren, el planificador puede asignar más capas al rango
+más rápido dentro de los límites de memoria.
 
 ## Datos de plan medidos
 

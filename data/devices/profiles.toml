@@ -132,7 +132,7 @@ unified = false
 measured = ""
 note = "set memory_gib (and optionally bandwidth_gbytes_ps, units) in the entry"
 
-# Generic identities supply no capacity, throughput or schedule calibration.
+# Unmeasured identities supply no throughput or schedule calibration. A capacity may be vendor-specified.
 
 [[profiles]]
 name = "strix-halo-32cu"
@@ -190,7 +190,8 @@ name = "gorgon-halo-192"
 display = "AMD Gorgon Halo"
 vendor = "amd"
 arch = ""
-memory_bytes = 0
+memory_bytes = 206158430208
+memory_source = "specified"
 memory_gbytes_ps = 0
 peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
 units = 0
@@ -200,7 +201,7 @@ host_link = "integrated"
 unified = true
 measured = ""
 unmeasured = true
-note = "unmeasured; 192 GiB unified memory installed: declare memory_gib = 192 (and bandwidth_gbytes_ps, units once measured) in the device entry. Arch unconfirmed: same RDNA 3.5 class as strix-halo-128 (gfx1151 family); the runtime id stays empty so discovery never matches it"
+note = "192 GiB specified total unified memory; set memory_gib per rank for a different usable budget. Bandwidth and CU count are unmeasured. The runtime architecture ID is unconfirmed."
 
 [[profiles]]
 name = "amd-gfx942"

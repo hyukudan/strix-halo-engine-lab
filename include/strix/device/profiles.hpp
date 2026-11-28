@@ -26,7 +26,7 @@ struct Profile {
     std::string_view display;       // marketing name
     std::string_view vendor;        // device declaration vendor
     std::string_view arch;          // runtime architecture when known
-    std::uint64_t memory_bytes = 0; // device-visible memory the runtime reports (what a budget caps to)
+    std::uint64_t memory_bytes = 0; // default planning capacity in bytes; 0 = unknown
     double memory_gbytes_ps = 0;    // memory bandwidth, GB/s
     Peaks peaks;
     std::uint32_t units = 0;        // SMs (nvidia) or CUs (amd)
@@ -37,8 +37,9 @@ struct Profile {
     std::string_view measured;      // comma list of measured fields; "" = all public spec
     std::string_view note;
     LowBitRows lowbit_rows{};       // measured q4_g64 / q6_g64 FP16 group-scale schedule
-    bool unmeasured = false;        // generic row: no measured schedule, capacity or rates
+    bool unmeasured = false;        // no measured facts, throughput rates or tuned schedule
     std::string_view legacy_hip_receipt_product{};  // product field of an existing receipt key
+    std::string_view memory_source{}; // optional "specified" or "measured"; otherwise see measured
 };
 
 // The whole catalogue, in a fixed order. "custom" is the empty profile: every value comes from the entry.

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -98,21 +99,52 @@ void slot_budget() {
                                 {0, std::numeric_limits<std::uint64_t>::max(), 0}, 2U, 0U).fits,
             "expert byte multiplication does not wrap");
 }
-// Strix Halo 128 + Gorgon Halo 192: equal bandwidth keeps the layer cut and the larger rank gets the extra
-// KV / resident capacity; unequal bandwidth moves layers toward the faster rank.
 void halo_gorgon_pair() {
     constexpr std::uint64_t gib = 1ULL << 30U;
-    plan::PairDevices ranks{plan::RankDevice{128U * gib, 243.0, 0U}, plan::RankDevice{192U * gib, 243.0, 0U}};
+    const std::string nodes = R"(schema = "strix-topology-v1"
+[nodes.strix]
+rank = 0
+profile = "strix-halo-128"
+[nodes.gorgon]
+rank = 1
+profile = "gorgon-halo-192"
+)";
+    const char* link = R"([links.pair]
+between = ["strix", "gorgon"]
+class = "usb4"
+)";
+    const auto topology = strix::device::parse_topology(nodes + link);
+    auto ranks = plan::rank_devices(&topology);
+    require(ranks[0].memory_bytes == 125829120000ULL && ranks[1].memory_bytes == 192U * gib &&
+                topology.nodes[1].memory_source == strix::device::FactSource::profile,
+            "128 GB Strix Halo and 192 GiB Gorgon Halo inherit their planning capacities without overrides");
+    require(ranks[1].memory_gbytes_ps == 0.0 && ranks[1].units == 0 && !plan::asymmetric_bandwidth(ranks),
+            "the default pair has no bandwidth prediction for Gorgon Halo");
     const std::vector<plan::LayerMemory> memory(64, {gib, gib / 8U});
     const std::array<plan::LayerMemory, 2> fixed{};
     const auto fits = [&](std::uint32_t cut) { return plan::layer_cut_fits(ranks, fixed, memory, cut); };
-    require(plan::rank_cut(64U, 32U, ranks, fits) == 32U, "equal bandwidth keeps the layer cut");
+    require(plan::rank_cut(64U, 32U, ranks, fits) == 32U, "default pair admits the legacy cut with unknown peer bandwidth");
+    const std::vector<plan::LayerMemory> larger_layers(64, {4U * gib, 0});
+    const auto larger_fits = [&](std::uint32_t cut) { return plan::layer_cut_fits(ranks, fixed, larger_layers, cut); };
+    require(plan::rank_cut(64U, 32U, ranks, larger_fits) == 29U, "default capacities move the cut when the smaller rank is full");
     constexpr plan::RankMemory demand{64U * gib, gib, 4U * gib};
     const auto small = plan::rank_capacity(ranks[0], demand, 8U, 1U);
     const auto large = plan::rank_capacity(ranks[1], demand, 8U, 1U);
-    require(small.fits && large.fits && large.kv_budget_bytes > small.kv_budget_bytes &&
+    require(small.fits && small.known && large.fits && large.known && large.kv_budget_bytes > small.kv_budget_bytes &&
                 large.resident_experts > small.resident_experts && large.slots > small.slots,
             "the 192 GiB rank gets more KV / resident capacity");
+
+    const auto override_topology = strix::device::parse_topology(nodes + "memory_gib = 160\n" + link);
+    const auto override_ranks = plan::rank_devices(&override_topology);
+    require(override_ranks[0] == ranks[0] && override_ranks[1].memory_bytes == 160U * gib &&
+                override_topology.nodes[1].memory_source == strix::device::FactSource::declared,
+            "memory_gib overrides the profile on its own rank");
+    require(strix::device::topology_json(override_topology).find("\"memory_bytes\":" + std::to_string(160U * gib) +
+                ",\"memory_source\":\"declared\"") != std::string::npos,
+            "effective-config topology JSON carries the override and its source");
+
+    ranks[1].memory_gbytes_ps = ranks[0].memory_gbytes_ps;
+    require(plan::rank_cut(64U, 32U, ranks, fits) == 32U, "equal bandwidth keeps the layer cut");
     ranks[1].memory_gbytes_ps = 486.0;
     require(plan::rank_cut(64U, 32U, ranks, fits) < 32U, "the faster rank takes more layers");
 }

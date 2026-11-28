@@ -74,15 +74,20 @@ void catalogue() {
     const auto* p5090 = device::find_profile("rtx-5090-32");
     require(p5090->units == 170 && p5090->arch == "sm_120" && p5090->memory_bytes == 32607ULL * 1048576ULL, "5090 entry");
     require(device::find_profile("rtx-pro-6000-blackwell-96")->memory_bytes == kProBytes, "PRO memory is the measured total");
+    const auto* gorgon = device::find_profile("gorgon-halo-192");
+    require(gorgon && gorgon->unified && gorgon->unmeasured && gorgon->arch.empty() && gorgon->units == 0 &&
+                gorgon->memory_bytes == 192 * GiB && gorgon->memory_source == "specified",
+            "Gorgon Halo has a specified 192 GiB capacity and unmeasured hardware rates");
     for (const char* n : {"strix-halo-32cu", "gorgon-gfx1152", "gorgon-gfx1153", "amd-gfx942", "amd-gfx950",
                           "intel-arc-xe2", "apple-silicon", "generic-hip"}) {
         const auto* profile = device::find_profile(n);
-        require(profile && profile->unmeasured, n);
-        require(profile->memory_bytes == 0 && profile->memory_gbytes_ps == 0 && profile->lowbit_rows.small_rows == 0,
-                "unmeasured catalogue row cannot carry a memory cap, bandwidth or schedule");
+        require(profile && profile->unmeasured && profile->memory_bytes == 0 && profile->memory_source.empty(), n);
     }
     for (const auto& p : device::catalogue()) {
         if (p.unmeasured) {
+            require(p.memory_bytes == 0 || p.memory_source == "specified", "unmeasured capacity requires a specified source");
+            require(p.measured.empty() && p.memory_gbytes_ps == 0 && p.lowbit_rows.small_rows == 0,
+                    "unmeasured catalogue row has no measurements, bandwidth or schedule");
             require(p.peaks.fp32 == 0.0 && p.peaks.fp16 == 0.0 && p.peaks.bf16 == 0.0 &&
                         p.peaks.fp8 == 0.0 && p.peaks.fp4 == 0.0 && p.peaks.int8 == 0.0,
                     "unmeasured catalogue row cannot carry peak arithmetic rates");
@@ -186,6 +191,13 @@ void budget() {
     require(b.emulated() && b.units == 170 && b.bandwidth_gbytes_ps == 1792, "below the card = emulation");
     g.budget_bytes = 30 * GiB;
     require(device::resolve_budget(g, nullptr, kProBytes).device_bytes == 30 * GiB, "memory_gib wins over the profile");
+    const std::string gorgon_entry = "[devices.gpu]\nprofile = \"gorgon-halo-192\"\n";
+    const auto gorgon_default = device::parse_declaration(decl(gorgon_entry));
+    const auto gorgon_override = device::parse_declaration(decl(gorgon_entry + "memory_gib = 176\n"));
+    require(device::resolve_budget(gorgon_default.devices.at(0), nullptr, 192 * GiB).device_bytes == 192 * GiB,
+            "Gorgon Halo declaration inherits the specified capacity");
+    require(device::resolve_budget(gorgon_override.devices.at(0), nullptr, 176 * GiB).device_bytes == 176 * GiB,
+            "Gorgon Halo declaration can use the device-visible budget");
     device::BudgetOverrides o;
     o.vram_total_gib = 24.0;
     require(device::resolve_budget(g, nullptr, kProBytes, o).device_bytes == 24 * GiB, "the route's flag wins");

@@ -5,6 +5,7 @@
 #include "strix/model_description.hpp"
 
 #include <iomanip>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -58,13 +59,32 @@ Profile parse_profile(const Table& row) {
     if (row.contains("legacy_hip_receipt_product"))
         profile.legacy_hip_receipt_product = field<std::string>(row, "legacy_hip_receipt_product");
     if (row.contains("unmeasured")) profile.unmeasured = field<bool>(row, "unmeasured");
+    if (row.contains("memory_source")) {
+        profile.memory_source = field<std::string>(row, "memory_source");
+        if ((profile.memory_source != "specified" && profile.memory_source != "measured") || profile.memory_bytes == 0)
+            throw std::invalid_argument("device profiles: memory_source requires a nonzero capacity and must be specified or measured");
+        bool memory_measured = false;
+        for (const auto field_name : profile.measured | std::views::split(',')) {
+            const std::string_view name(field_name.begin(), field_name.end());
+            const auto start = name.find_first_not_of(" \t");
+            if (start != std::string_view::npos &&
+                name.substr(start, name.find_last_not_of(" \t") - start + 1) == "memory_bytes") {
+                memory_measured = true;
+                break;
+            }
+        }
+        if ((profile.memory_source == "measured") != memory_measured)
+            throw std::invalid_argument("device profiles: memory_source disagrees with measured fields");
+    }
+    if (profile.unmeasured && profile.memory_bytes != 0 && profile.memory_source != "specified")
+        throw std::invalid_argument("device profiles: an unmeasured profile requires memory_source = specified for a capacity");
     const auto given = [](double value) { return value != 0.0; };
     if (profile.unmeasured && (!profile.measured.empty() || profile.lowbit_rows.small_rows != 0 ||
-                               profile.memory_bytes != 0 || given(profile.memory_gbytes_ps) || given(profile.peaks.fp32) ||
+                               given(profile.memory_gbytes_ps) || given(profile.peaks.fp32) ||
                                given(profile.peaks.fp16) || given(profile.peaks.bf16) || given(profile.peaks.fp8) ||
                                given(profile.peaks.fp4) || given(profile.peaks.int8) ||
                                !profile.legacy_hip_receipt_product.empty()))
-        throw std::invalid_argument("device profiles: an unmeasured profile supplies hardware identity only");
+        throw std::invalid_argument("device profiles: an unmeasured profile cannot supply measured fields, rates, schedules or receipts");
     return profile;
 }
 
@@ -187,8 +207,9 @@ std::string catalogue_toml() {
            << "display = " << quoted(p.display) << "\n"
            << "vendor = " << quoted(p.vendor) << "\n"
            << "arch = " << quoted(p.arch) << "\n"
-           << "memory_bytes = " << p.memory_bytes << "\n"
-           << "memory_gbytes_ps = " << num(p.memory_gbytes_ps) << "\n"
+           << "memory_bytes = " << p.memory_bytes << "\n";
+        if (!p.memory_source.empty()) os << "memory_source = " << quoted(p.memory_source) << "\n";
+        os << "memory_gbytes_ps = " << num(p.memory_gbytes_ps) << "\n"
            << "peaks = { fp32 = " << num(p.peaks.fp32) << ", fp16 = " << num(p.peaks.fp16) << ", bf16 = " << num(p.peaks.bf16)
            << ", fp8 = " << num(p.peaks.fp8) << ", fp4 = " << num(p.peaks.fp4) << ", int8 = " << num(p.peaks.int8) << " }\n"
            << "units = " << p.units << "\n"
