@@ -140,7 +140,7 @@ inline constexpr std::int64_t context_positions = 127;
 inline constexpr std::string_view default_arm = "auto";
 inline constexpr std::string_view lookup_arm = "lookup";
 inline constexpr std::int64_t pass_prior_ms = 25;
-inline constexpr std::int64_t verify_prior_ms[] = {74, 111, 148, 185, 222, 259, 296, 333};
+inline constexpr std::int64_t verify_prior_ms[] = {77, 100, 118, 137, 160, 183, 207, 230};
 } // namespace speculation
 namespace tokens {
 inline constexpr std::int64_t bos_token_id = 1;
