@@ -15,6 +15,7 @@
 // inside a collective that can no longer pair up). A broken pair link is fatal in any phase (the communicator poisons
 // itself).
 #include "strix/pair/state_relay.hpp"
+#include "strix/pair/state_commit.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -70,7 +71,7 @@ struct ImportFatal : std::runtime_error {
 
 // The authenticated hand-off binding: a digest of the producer's Begin common fields (version, world, layers,
 // frontier, total, model, prompt, transaction, producer, node; rank excluded), the same on both ranks for one hand-off.
-using Binding = std::array<std::uint8_t, 32>;
+using Binding = strix::pair::state::ImportBinding;
 
 // One rank's staged hand-off: its restore payload (frames in order) and the binding it was received under.
 struct StagedPayload {
@@ -352,46 +353,15 @@ std::vector<std::uint8_t> dsa_relay(unsigned rank, bool ok, std::span<const std:
     return merged;
 }
 
-// One status vote of the import commit, both ranks at the same point: {ok, frontier, binding} both ways. Any rank not
-// ok, or a binding / frontier that differs, makes BOTH throw (std::runtime_error: an import failure, never fatal).
-// xchg(local, remote, seq) as for the relay; an empty xchg (one rank, world 1) checks only the local flag.
-template <class Xchg>
-void import_vote(const char* phase, bool ok, const std::string& why, const Binding& binding, std::uint64_t frontier, Xchg&& xchg,
-                 std::uint64_t seq) {
-    std::array<std::uint8_t, 48> mine{}, peer{};
-    const std::uint64_t head[2] = {ok ? 1U : 0U, frontier};
-    std::memcpy(mine.data(), head, sizeof head);
-    std::memcpy(mine.data() + 16, binding.data(), binding.size());
-    bool paired = false;
-    if constexpr (requires { static_cast<bool>(xchg); }) paired = static_cast<bool>(xchg);
-    else paired = true;
-    if (paired) xchg(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)), seq);
-    if (!ok) throw std::runtime_error(std::string("import ") + phase + ": this rank: " + (why.empty() ? "not ready" : why));
-    if (!paired) return;
-    std::uint64_t ph[2] = {};
-    std::memcpy(ph, peer.data(), sizeof ph);
-    if (ph[0] != 1U) throw std::runtime_error(std::string("import ") + phase + ": the peer rank failed");
-    if (ph[1] != frontier || std::memcmp(peer.data() + 16, binding.data(), binding.size()) != 0)
-        throw std::runtime_error(std::string("import ") + phase + ": the ranks staged different hand-offs (binding / frontier mismatch)");
-}
-
 // The import commit on one rank (see the header comment): prepared = this rank's local checks passed (why: else);
 // relay() runs the 'DSA once' relay when asked (may be empty); restore() puts the state into the slot; suffix() runs
 // the last prompt token / MTP bootstrap (engine collectives) and returns the first token.
 template <class Xchg, class Relay, class Restore, class Suffix>
 std::uint32_t import_transaction(bool prepared, const std::string& why, const Binding& binding, std::uint64_t frontier, Xchg&& vote,
                                  Relay&& relay, Restore&& restore, Suffix&& suffix) {
-    import_vote("prepare", prepared, why, binding, frontier, vote, 1);
-    relay();  // header and final hash votes: both throw together
-    bool restored = true;
-    std::string err;
-    try {
-        restore();
-    } catch (const std::exception& e) {
-        restored = false;
-        err = e.what();
-    }
-    import_vote("restore", restored, err, binding, frontier, vote, 2);
+    strix::pair::state::stage_and_restore(binding, frontier, vote, [&] {
+        if (!prepared) throw std::runtime_error(why);
+    }, relay, restore);
     try {
         return suffix();
     } catch (const ImportFatal&) {

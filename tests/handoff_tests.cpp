@@ -7,8 +7,10 @@
 //      validation, effective-config lines and envcfg records.
 #include "strix/handoff.hpp"
 #include "strix/handoff_policy.hpp"
+#include "strix/pair/state_commit.hpp"
 
 #include <atomic>
+#include <barrier>
 #include <future>
 #include <cmath>
 #include <limits>
@@ -276,6 +278,49 @@ void test_resolver() {
     check(so.codec == hf::Codec::identity && so.streams == 3 && so.encode_threads == 0 && so.encode_batch == 4, "sender_options");
 }
 
+void test_import_publication() {
+    namespace state = strix::pair::state;
+    state::ImportPublication cancelled;
+    check(cancelled.cancel() && cancelled.cancel(), "receiver cancellation is idempotent");
+    check(cancelled.cancelled() && !cancelled.begin_commit(), "a cancelled import cannot publish");
+    state::ImportPublication committing;
+    check(committing.begin_commit(), "the scheduler can claim an open import");
+    check(!committing.cancel() && !committing.cancelled(), "the receiver waits for an in-flight commit verdict");
+    check(!committing.begin_commit(), "the scheduler cannot claim the same import twice");
+}
+
+void test_pair_commit_after_cut() {
+    namespace state = strix::pair::state;
+    std::array<std::array<std::byte, 48>, 2> records{};
+    std::array<bool, 2> reserved{}, published{}, rejected{}, clean{};
+    std::barrier wire(2);
+    const auto run = [&](std::size_t rank) {
+        const auto exchange = [&](std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t) {
+            std::copy(out.begin(), out.end(), records[rank].begin());
+            wire.arrive_and_wait();
+            std::copy(records[1 - rank].begin(), records[1 - rank].end(), in.begin());
+            wire.arrive_and_wait();
+        };
+        for (bool cut : {true, false}) {
+            try {
+                state::stage_and_restore({}, 42, exchange, [&] { reserved[rank] = true; }, [] {}, [&] {
+                    if (cut && rank == 1) throw std::runtime_error("receiver cut after reserve");
+                });
+                published[rank] = !cut && reserved[rank];
+            } catch (const state::ImportRejected&) {
+                rejected[rank] = cut && reserved[rank];
+                reserved[rank] = false;
+            }
+            if (cut) clean[rank] = !reserved[rank];
+        }
+    };
+    std::thread peer(run, 1);
+    run(0);
+    peer.join();
+    check(rejected[0] && rejected[1] && clean[0] && clean[1], "a cut after both reservations clears both ranks");
+    check(published[0] && published[1], "another import commits on the same pair after the cut");
+}
+
 }  // namespace
 
 int main() {
@@ -288,6 +333,8 @@ int main() {
     test_resolver();
     test_sessions();
     test_encoding_budget();
+    test_import_publication();
+    test_pair_commit_after_cut();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

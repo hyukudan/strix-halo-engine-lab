@@ -22,7 +22,7 @@
 //       [--default-thinking off|on] (chat mode of requests that set neither enable_thinking nor thinking.type)
 //       [--connect-timeout 60] [--peer-timeout 60]
 //       [--prefill-path rows|device] [--prefill-rows 4096] [--prefill-min 0] [--vision VISION.gguf]
-//       [--prefix-cache-mb 512] [--prefix-block 256] [--prefix-reserve-mb 8192] [--import-parked 1]
+//       [--prefix-cache-mb 512] [--prefix-block 256] [--prefix-reserve-mb 8192] [--import-parked 1] [--import-timeout-ms 300000]
 //       [--prefix-cache-dir DIR [--prefix-cache-disk-mb 0]] [--prefix-before-tail] [--prefix-session-snapshots]
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
 //       [--no-prefix-session-snapshots] [--prefix-inrun-snapshots [--prefix-inrun-reach 0]] [--no-prefix-inrun-snapshots] (agent default)
@@ -144,6 +144,7 @@
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/pair/embed_frame.hpp"
+#include "strix/pair/state_commit.hpp"
 #include "strix/vision/api_media.hpp"
 #include "strix/vision/embed_cache.hpp"
 #include "strix/vision/encoder.hpp"
@@ -216,6 +217,8 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     double http_sse_progress_interval = 1.0;
     double http_sse_keepalive = 10.0;                                                    // seconds, 0: off
     std::uint32_t import_parked = 1;  // imported states parked in slots at most (POST /admin/import-state)
+    std::uint32_t import_timeout_ms = 300000;  // receiver deadline from enqueue to commit
+    bool pair_import_commit = true;  // rank 0 selects the protocol in the import command
     std::uint32_t import_frames_port = 0;  // --import-frames PORT: the same imports as strix::handoff sessions (0: off)
     unsigned connect_timeout = 60, peer_timeout = 60;
     bool tp = true, engram_direct = true, describe = false, describe_parts = false;
@@ -396,6 +399,7 @@ constexpr std::uint32_t kPrefillHintShift = 8U;
 constexpr std::uint32_t kMaxGroupMembers = 64U;
 constexpr std::uint32_t kTokensPerMessage = 16384U;  // 64 KiB per exchange_host
 constexpr std::uint32_t kPoolRelease = 1U, kPoolReserve = 2U;
+constexpr std::uint32_t kImportPairCommit = 1U;  // import_state only: plen = frontier, presume = KV reservation
 constexpr std::size_t kImportChunk = std::size_t{64} << 10U;  // BatchForward::exchange_host's message limit
 static_assert(offsetof(Control, extra_rows) <= 512U);
 
@@ -485,7 +489,7 @@ std::string dspark_markov_identity(const Args& a) {
 }
 
 strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t capabilities, bool direct) {
-    auto c = strix::pair::native_hello(0x32535344U, rank);  // "DSS2"
+    auto c = strix::pair::native_hello(0x33535344U, rank);  // "DSS3": bilateral import commit
     c.model_sha256 = strix::sha256_file_content(a.model).bytes;
     if (!a.dspark.empty()) c.placement_reference = fnv(strix::model_content_identity_hex(strix::sha256_file_content(a.dspark)));
     c.profile = strix::deepseek41::pair_defaults::profile_resolution().fingerprint();
@@ -1301,18 +1305,42 @@ extern "C" void on_signal(int) { stop_requested().store(true); }
 // An imported state's bytes, rank 0 -> rank 1 in messages of kImportChunk bytes (rank 1 sends zeros; `in` filled).
 void transfer_state(BatchForward& fwd, std::span<const std::uint8_t> out, std::vector<std::uint8_t>* in) {
     const std::size_t n = in ? in->size() : out.size();
-    std::vector<std::byte> zeros, back;
+    std::array<std::byte, kImportChunk> zeros{}, back;
     for (std::size_t at = 0; at < n; at += kImportChunk) {
         const std::size_t take = std::min(kImportChunk, n - at);
-        back.resize(take);
+        auto received = std::span(back).first(take);
         if (in) {
-            zeros.assign(take, std::byte{0});
-            fwd.exchange_host(zeros, back);
-            std::memcpy(in->data() + at, back.data(), take);
+            fwd.exchange_host(std::span(zeros).first(take), received);
+            std::memcpy(in->data() + at, received.data(), take);
         } else {
-            fwd.exchange_host(std::as_bytes(out.subspan(at, take)), back);
+            fwd.exchange_host(std::as_bytes(out.subspan(at, take)), received);
         }
     }
+}
+
+// The serve control round identifies the same import on both ranks. The state file independently verifies its own
+// checksum and digest. An unsuccessful vote frees the provisional slot before the next request can use it.
+template <class Prepare, class Relay, class Restore, class Discard>
+std::string staged_pair_import(strix::dist::Communicator& comm, Watchdog& dog, const Control& c, std::uint32_t rank,
+                               Prepare&& prepare, Relay&& relay, Restore&& restore, Discard&& discard) {
+    namespace state = strix::pair::state;
+    state::ImportBinding binding{};
+    const std::uint64_t fields[] = {c.pkey, c.prefix_bytes, c.pslot, c.presume};
+    static_assert(sizeof fields == sizeof binding);
+    std::memcpy(binding.data(), fields, sizeof fields);
+    try {
+        state::stage_and_restore(binding, c.plen,
+            [&](std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t seq) {
+                // This vote must be able to report a local restore failure without using the device stream.
+                comm.exchange_host(out, in, {static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x494DU, seq});
+                dog.progress();
+            }, prepare, relay, restore);
+    } catch (const state::ImportRejected& e) {
+        discard();
+        state::log_import_fallback(rank, c.pslot, c.pkey, e.what());
+        return e.what();
+    }
+    return {};
 }
 
 // An image prompt's embed frame (pair::encode_embed_frame), rank 0 -> rank 1: its length, then its bytes in messages of
@@ -1602,7 +1630,7 @@ std::optional<SessionCheckpoint> session_operation(const Args &a, BatchForward &
 using PrefillFactory = std::function<std::unique_ptr<SlotPrefill>(std::uint32_t& rows)>;
 
 // ---- rank 1: no API; runs what rank 0 sends ----
-void follow(const Args& initial, BatchForward& fwd, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
+void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& comm, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
             StepTokenDigest& step_tokens, StepProfile& step_profile) {
     control_lock = strix::pair::Lockstep(1U);
     Args a = initial;
@@ -1747,17 +1775,36 @@ void follow(const Args& initial, BatchForward& fwd, Watchdog& dog, const Prefill
                 if (kind == kPoolRelease) fwd.release(slot);
                 else if (kind != kPoolReserve || !fwd.reserve(slot, positions)) throw std::runtime_error("control channel: pool operation failed on rank 1");
             }
-            std::vector<std::uint8_t> bytes(c.prefix_bytes);
-            transfer_state(fwd, {}, &bytes);
-            dog.progress();
-            const auto st = strix::deepseek41::deserialize_attention_state(bytes);
-            const auto digest = st.digest();
-            if (digest != c.pkey) poisoned(1U, "imported state: the digest differs from rank 0's");
-            if (a.pool == 0U) fwd.reset(c.pslot);  // with a pool the reserve above reset it
-            fwd.import_state(c.pslot, st);
+            std::vector<std::uint8_t> bytes;
+            strix::deepseek41::AttentionState st;
+            const auto relay = [&] {
+                transfer_state(fwd, {}, &bytes);
+                dog.progress();
+            };
+            const auto restore = [&] {
+                st = strix::deepseek41::deserialize_attention_state(bytes);
+                if (st.digest() != c.pkey) throw std::runtime_error("imported state: the digest differs from rank 0's");
+                if (a.pool == 0U) fwd.reset(c.pslot);
+                fwd.import_state(c.pslot, st);
+            };
+            if ((c.pflags & kImportPairCommit) != 0U) {
+                const auto declined = staged_pair_import(comm, dog, c, 1U, [&] {
+                    if (a.pool != 0U && (c.presume == 0U || !fwd.reserve(c.pslot, c.presume)))
+                        throw std::runtime_error("the peer KV pool has no room for the state");
+                    bytes.resize(c.prefix_bytes);
+                }, relay, restore, [&] {
+                    if (a.pool != 0U) fwd.release(c.pslot);
+                    else fwd.reset(c.pslot);
+                });
+                if (!declined.empty()) continue;
+            } else {
+                bytes.resize(c.prefix_bytes);
+                relay();
+                restore();
+            }
             if (spec) spec->forget(c.pslot);  // its drafting contexts no longer in step on both ranks
             if (prefill) prefill->on_prefill(c.pslot, st.tokens);  // the slot's token history (session snapshots)
-            reply.pkey = digest;  // rank 0's acknowledgement round
+            reply.pkey = c.pkey;  // rank 0's acknowledgement round
             continue;
         }
         if (c.command == static_cast<std::uint32_t>(Command::prefill_unit)) {  // the next unit of the task (or its abort)
@@ -1996,6 +2043,7 @@ struct ServeState {
 struct ImportResult {
     int status = 200;
     std::string error;
+    std::string fallback;
     std::uint32_t slot = 0;
     double queue_seconds = 0.0, replicate_seconds = 0.0, device_seconds = 0.0;
 };
@@ -2006,6 +2054,7 @@ struct ImportJob {
     std::uint64_t digest = 0;
     std::uint32_t reserve_tokens = 0;
     Clock::time_point queued;
+    strix::pair::state::ImportPublication publication;
     std::promise<ImportResult> done;
 };
 struct ImportBox {
@@ -2071,13 +2120,14 @@ std::string hex16(std::uint64_t v) {
 void handle_import(const Args& a, const serve::ApiConfig& config, ServeState& state, ImportBox& box, const serve::HttpRequest& request,
                    serve::HttpResponseWriter& response) {
     const auto t0 = Clock::now();
-    const auto fail = [&](int status, const std::string& message) {
+    const auto fail = [&](int status, const std::string& message, const std::string& fallback = {}) {
         serve::Json e = serve::Json::object();
         serve::Json inner = serve::Json::object();
         inner.set("message", serve::Json(message));
         inner.set("type", serve::Json(status == 401 ? "authentication_error" : "invalid_request_error"));
         e.set("error", std::move(inner));
         e.set("imported", serve::Json(false));
+        if (!fallback.empty()) e.set("fallback", serve::Json(fallback));
         response.send(status, "application/json", e.dump());
     };
     if (request.method != "POST") return fail(405, "POST the state file's bytes");
@@ -2122,9 +2172,10 @@ void handle_import(const Args& a, const serve::ApiConfig& config, ServeState& st
         const std::lock_guard lock(box.mutex);
         box.jobs.push_back(job);
     }
-    if (future.wait_for(std::chrono::seconds(300)) != std::future_status::ready) return fail(503, "the import did not run within 300 s");
+    if (future.wait_until(job->queued + std::chrono::milliseconds(a.import_timeout_ms)) != std::future_status::ready &&
+        job->publication.cancel()) return fail(503, "import deadline before commit", "pair");
     const auto res = future.get();
-    if (res.status != 200) return fail(res.status, res.error);
+    if (res.status != 200) return fail(res.status, res.error, res.fallback);
     serve::Json out = serve::Json::object();
     out.set("imported", serve::Json(true));
     out.set("position", serve::Json(static_cast<std::uint64_t>(st.position)));
@@ -2181,10 +2232,14 @@ void frames_import_session(const Args& a, ServeState& state, ImportBox& box, str
             box.jobs.push_back(job);
         }))
         throw std::runtime_error("the server is shutting down");
-    for (int waited = 0; future.wait_for(std::chrono::seconds(1)) != std::future_status::ready; ++waited)
-        if (lis.stopping() || waited >= 300) throw std::runtime_error("the import did not run (server stopping or 300 s)");
+    const auto deadline = job->queued + std::chrono::milliseconds(a.import_timeout_ms);
+    while (future.wait_until(std::min(deadline, Clock::now() + std::chrono::seconds(1))) != std::future_status::ready) {
+        if (!lis.stopping() && Clock::now() < deadline) continue;
+        if (job->publication.cancel()) throw std::runtime_error("handoff: fallback local (server stopping or import deadline)");
+        break;  // the scheduler is deciding the commit, so wait for its verdict
+    }
     const auto res = future.get();
-    if (res.status != 200) throw std::runtime_error("import: " + res.error);
+    if (res.status != 200) throw std::runtime_error(res.fallback.empty() ? "import: " + res.error : "handoff: fallback local: " + res.error);
     serve::Json out = serve::Json::object();
     out.set("imported", serve::Json(true));
     out.set("position", serve::Json(static_cast<std::uint64_t>(st.position)));
@@ -2216,6 +2271,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     auto sessions = make_sessions(a, 0U);
     agree_session_startup(a, fwd, sessions);
     dog.pause(false);
+    const bool pair_import_commit = a.pair_import_commit;
     const auto sched = strix::deepseek41::sched::options_from_env(a.device_prefill);  // STRIX_DS41_SERVE_SCHED (device: interleave unless =off)
     const auto group_policy_own = prefill_group_policy();  // STRIX_SERVE_PREFILL_GROUP (serving-only, family default auto), resolved once
     if (sched.mode != strix::deepseek41::sched::Mode::off) {
@@ -2876,28 +2932,31 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         ImportResult res;
         res.queue_seconds = std::chrono::duration<double>(Clock::now() - j.queued).count();
         const auto& st = j.state;
+        const auto fallback = [&](const std::string& reason) {
+            res.status = 503;
+            res.error = reason;
+            res.fallback = "pair";
+            j.done.set_value(std::move(res));
+        };
+        const auto deadline = j.queued + std::chrono::milliseconds(a.import_timeout_ms);
+        const auto cancelled = [&] {
+            if (Clock::now() >= deadline) (void)j.publication.cancel();
+            return j.publication.cancelled();
+        };
+        if (cancelled() || (!pair_import_commit && !j.publication.begin_commit()))
+            return fallback("the queued import was cancelled");
         while (!parked.empty() && parked.size() >= std::max<std::uint32_t>(a.import_parked, 1U)) unpark_oldest();
         if (free_slots.empty() && !parked.empty()) unpark_oldest();
-        if (free_slots.empty()) {
-            res.status = 503;
-            res.error = "no free slot for the state";
-            j.done.set_value(res);
-            return;
-        }
+        if (free_slots.empty()) return fallback("no free slot for the state");
         const std::uint32_t slot = free_slots.back();
         std::uint32_t want = 0;
         if (a.pool != 0U) {
             want = static_cast<std::uint32_t>(strix::serve::reservation_positions(pool_rule(a.context), st.position, j.reserve_tokens));
-            if (!pool_reserve(slot, want)) {
-                res.status = 503;
-                res.error = "the KV pool has no room for the state";
-                j.done.set_value(res);
-                return;
+            if (!pair_import_commit) {
+                if (!pool_reserve(slot, want)) return fallback("the KV pool has no room for the state");
+                pool_ops.push_back(kPoolReserve << 30U | slot << 24U | want);
             }
-            pool_ops.push_back(kPoolReserve << 30U | slot << 24U | want);
         }
-        free_slots.pop_back();
-        pending_resets &= ~(1U << slot);  // a reset still pending from a request that left before its first step
         const auto t0 = Clock::now();
         Control c;
         c.command = static_cast<std::uint32_t>(Command::import_state);
@@ -2908,15 +2967,51 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         c.pslot = slot;
         c.prefix_bytes = j.bytes.size();
         c.pkey = j.digest;
+        if (pair_import_commit) {
+            c.pflags = kImportPairCommit;
+            c.plen = st.position;
+            c.presume = want;
+        }
         c.snaps = pending_snaps;  // rank 1 takes the last step's session snapshots before the import may reuse a slot
         pending_snaps = 0;
         take_commits(c);  // rank 1 applies commits at every control block (before it stages the last step's rows)
         (void)exchange(fwd, c);
-        transfer_state(fwd, j.bytes, nullptr);
-        dog.progress();
-        const auto t1 = Clock::now();
-        if (a.pool == 0U) fwd.reset(slot);
-        fwd.import_state(slot, st);
+        auto t1 = t0;
+        const auto relay = [&] {
+            transfer_state(fwd, j.bytes, nullptr);
+            dog.progress();
+            t1 = Clock::now();
+        };
+        const auto restore = [&] {
+            if (a.pool == 0U) fwd.reset(slot);
+            fwd.import_state(slot, st);
+        };
+        if (pair_import_commit) {
+            const auto declined = staged_pair_import(comm, dog, c, 0U, [&] {
+                if (cancelled()) throw std::runtime_error("the receiver cancelled before relay");
+                if (a.pool != 0U && !pool_reserve(slot, want))
+                    throw std::runtime_error("the local KV pool has no room for the state");
+            }, relay, [&] {
+                if (cancelled()) throw std::runtime_error("the receiver cancelled before restore");
+                restore();
+                if (cancelled() || !j.publication.begin_commit())
+                    throw std::runtime_error("the receiver cancelled before commit");
+            }, [&] {
+                if (a.pool != 0U) {
+                    fwd.release(slot);  // the peer releases its own reservation
+                    publish_pool();
+                } else fwd.reset(slot);
+            });
+            if (!declined.empty()) {
+                last_round = Clock::now();
+                return fallback(declined);
+            }
+        } else {
+            relay();
+            restore();
+        }
+        free_slots.pop_back();
+        pending_resets &= ~(1U << slot);  // a reset still pending from a request that left before its first step
         if (stage) stage->import_state(slot, st);
         if (spec) spec->forget(slot);  // its drafting contexts no longer in step on both ranks
         if (prefill) prefill->on_prefill(slot, st.tokens);
@@ -4196,7 +4291,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     StepTokenDigest step_tokens;
     StepProfile step_profile;
     if (rank == 0U) lead(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
-    else follow(a, fwd, dog, make_prefill, stage.get(), step_tokens, step_profile);
+    else follow(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
     if (stage) stage->close();
     std::fprintf(stderr, "rank %u: %s\n", rank, plans_since_ready().c_str());
     std::fprintf(stderr, "rank %u: step tokens %llu digest %016llx\n", rank, static_cast<unsigned long long>(step_tokens.tokens),
@@ -4293,9 +4388,11 @@ int main(int argc, char** argv) try {
     for (int i = 1; i < argc; ++i)
         if (std::string_view(argv[i]).starts_with("--session-")) session_explicit = true;
     const auto& resolved_group_policy = prefill_group_policy();
+    const bool pair_import_commit = strix::envcfg::flag("STRIX_HANDOFF_PAIR_COMMIT", true);
     for (int i = 1; i < argc; ++i)
         if (std::string_view(argv[i]) == "--print-effective-config") {
             std::cout << resolved_group_policy.describe();
+            std::cout << "handoff pair_commit " << (pair_import_commit ? "on" : "off") << '\n';
             break;
         }
     const strix::deepseek41::pair_defaults::Effective production_defaults(strix::deepseek41::pair_defaults::App::serve, argc, argv, strix::deepseek41::pair_defaults::this_build());  // before any option or env read
@@ -4304,6 +4401,7 @@ int main(int argc, char** argv) try {
     (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "60000", 0);
     (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "60000", 0);
     Args a;
+    a.pair_import_commit = pair_import_commit;
     a.sampler_options = sampler_options;
     a.session_explicit = session_explicit;
     bool tp_set = false;
@@ -4374,6 +4472,11 @@ int main(int argc, char** argv) try {
         else if (s == "--model-id") a.model_id = next();
         else if (s == "--default-max-tokens") a.default_max_tokens = u32();
         else if (s == "--import-parked") a.import_parked = u32();
+        else if (s == "--import-timeout-ms") {
+            a.import_timeout_ms = u32();
+            if (a.import_timeout_ms == 0U || a.import_timeout_ms > 300000U)
+                throw std::invalid_argument("--import-timeout-ms expects 1..300000");
+        }
         else if (s == "--import-frames") a.import_frames_port = u32();
         else if (s == "--connect-timeout") a.connect_timeout = static_cast<unsigned>(std::stoul(next()));
         else if (s == "--peer-timeout") a.peer_timeout = static_cast<unsigned>(std::stoul(next()));

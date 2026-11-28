@@ -722,13 +722,13 @@ struct EngineOps {
     // import_state failed on this rank (replay caught it): the slot is reset and the failure reported; a failing reset
     // propagates (the engine is unusable).
     void import_abort(std::uint32_t slot, std::uint32_t id, const std::string& why) {
-        std::fprintf(stderr, "rank %u: import %u not restored (slot %u reset, prefill fallback): %s\n", control.rank, id, slot, why.c_str());
         if (dec) throw std::logic_error("import_abort while an MTP decoder is open");
         seed.reset();
         if (stager) stager->drop(id);
         eng.reset(slot);
         spec.at(slot) = {};
         import_done = gs::ImportReport{id, static_cast<std::uint32_t>(gs::ImportStatus::failed), 0};
+        strix::pair::state::log_import_fallback(control.rank, slot, id, why.c_str());
     }
     // Sampled drafts (kRunSampleDrafts): the seed draft is drawn from the drafter row of the seed call.
     void mtp_enter(std::uint32_t r, const gs::WireRow& row, bool from_seed, gs::SampledRun run) {

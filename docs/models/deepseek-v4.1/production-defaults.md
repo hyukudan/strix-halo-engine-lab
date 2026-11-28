@@ -183,6 +183,17 @@ to `=0` (`STRIX_DS41_SHARED_GROUPED`, `SHARED_DOWN_FUSED`, `MOE_PREFILL`, `DENSE
 before, without those items. The CPU test `strix-deepseek41-pair-defaults-tests` checks the resolved command against the receipt
 and every off switch.
 
+## External prefill import
+
+The pair serves native prefill by default. For an explicit external import, both ranks reserve and verify the state
+before either makes its slot available to decoding. If either rank refuses the transaction, both discard the provisional
+slot. An HTTP import refusal that permits a local retry reports `imported: false` and `fallback: "pair"`. Retry the prompt
+with the pair's normal completions endpoint.
+
+`STRIX_HANDOFF_PAIR_COMMIT=0` on the lead restores the previous import exchange for comparison. Restart the pair for
+this switch. `--import-timeout-ms` bounds the wait from enqueue to the commit vote (default 300000). The producer's
+arithmetic identity is separate from the import protocol and requires its own qualification.
+
 ## Product profiles
 
 Use the same `--profile exact|fast|turbo` on both ranks. `exact` (also `default`)

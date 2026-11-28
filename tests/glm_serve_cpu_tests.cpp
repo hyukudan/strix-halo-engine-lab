@@ -1944,11 +1944,11 @@ int main(int argc, char** argv) {
             std::string e[2];
             std::thread t([&] {
                 try {
-                    gs::import_vote("prepare", ok1, "local", b1, f1, [&](std::span<const std::byte> a, std::span<std::byte> r, std::uint64_t) { pipe.xchg(1, a, r); }, 1);
+                    strix::pair::state::import_vote("prepare", ok1, "local", b1, f1, [&](std::span<const std::byte> a, std::span<std::byte> r, std::uint64_t) { pipe.xchg(1, a, r); }, 1);
                 } catch (const std::exception& x) { e[1] = x.what(); }
             });
             try {
-                gs::import_vote("prepare", ok0, "local", b0, 100, [&](std::span<const std::byte> a, std::span<std::byte> r, std::uint64_t) { pipe.xchg(0, a, r); }, 1);
+                strix::pair::state::import_vote("prepare", ok0, "local", b0, 100, [&](std::span<const std::byte> a, std::span<std::byte> r, std::uint64_t) { pipe.xchg(0, a, r); }, 1);
             } catch (const std::exception& x) { e[0] = x.what(); }
             t.join();
             return std::pair<std::string, std::string>{e[0], e[1]};
