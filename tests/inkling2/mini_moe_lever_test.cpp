@@ -82,9 +82,9 @@ void test_controller_planes() {
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 19U,
+    require(mini::kMiniProfile.table.size() == 20U,
             "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select and the SP4 fixed-table head");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head and the CUDA decode split");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -93,7 +93,11 @@ void test_row() {
                 mini::kMiniLevers[16].name == strix::weight::kLowBitFoldedScaleLever.name &&
                 mini::kMiniLevers[17].name == strix::weight::kLowBitRowsSelectLever.name,
             "existing block row retains its slot and StrixPack and both low-bit candidates are bound");
-    require(mini::kMiniLevers[18].name == mini::kMiniLowBitHead, "the SP4 fixed-table head row closes the table");
+    require(mini::kMiniLevers[18].name == mini::kMiniLowBitHead, "the SP4 fixed-table head row follows rows-select");
+    const auto& split = mini::kMiniLevers[19];
+    require(split.name == mini::kMiniDecodeSplit && split.kind == profile::Kind::bit_changing &&
+                !split.ready[0] && split.ready[1] && !split.ready[2] && split.ready[3] && split.builtin == "0",
+            "the CUDA decode split row closes the table: bit-changing, ready in FAST and TURBO only, builtin off");
     // The speculation row: exact, builtin auto (the default of every tier, legacy identity), off explicit.
     const auto speculation = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
         return lever.name == mini::kMiniSpeculation;
