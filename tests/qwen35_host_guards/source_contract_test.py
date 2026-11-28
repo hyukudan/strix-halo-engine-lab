@@ -24,10 +24,13 @@ assert "prefill effective slots:" in cuda and "prefill-admission:" in cuda
 assert "dense_big_fast8_supported()" in cuda
 big = (root / "src/cuda/core/dense/dense_big.cu").read_text()
 assert "get_table(S, mode," in big
+assert '#include "../lowprec/bound_fp8.cuh"' in big
+# The e4m3 GEMM body and its quantizer live in the shared low-precision home; check their guards too.
+fp8 = (root / "src/cuda/core/lowprec/bound_fp8.cuh").read_text()
 # Track conditional scopes: an else/elif must not inherit the positive guard.
 scopes = []
 conversions = 0
-for number, line in enumerate(big.splitlines(), 1):
+for number, line in enumerate(big.splitlines() + fp8.splitlines(), 1):
     directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
     if directive:
         kind, condition = directive.groups()
@@ -40,7 +43,7 @@ for number, line in enumerate(big.splitlines(), 1):
             scopes.pop()
     uses = re.findall(r"\bcvt(?:\.[A-Za-z0-9_]+)*\.e4m3[A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*\b", line.split("//", 1)[0])
     if uses:
-        assert any(scopes), f"unguarded E4M3 conversion at dense_big.cu:{number}"
+        assert any(scopes), f"unguarded E4M3 conversion at dense_big.cu + bound_fp8.cuh line {number}"
         conversions += len(uses)
 assert conversions >= 2, "expected E4M3 conversion instructions"
 assert not scopes, "unbalanced preprocessor scopes"

@@ -16,6 +16,7 @@
 #include <algorithm>
 
 #include "common.cuh"
+#include "lowprec/fp8_mma.cuh"
 #include "attn_core/masks.hpp"
 #include "ptx.cuh"
 #include "strix/env_flags.hpp"
@@ -42,9 +43,7 @@ __device__ __forceinline__ void cp16(std::uint32_t smem_addr, const void* g) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_addr), "l"(g));
 }
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::strix::cuda::core::lowprec::mma_fp8(c, a, b0, b1);  // portable e4m3 m16n8k32 opcode, same fragment packing
 }
 // 4 floats (lowest k first) -> 4 e4m3 bytes, round to nearest even, saturating
 __device__ __forceinline__ std::uint32_t pack4_e4m3(float e0, float e1, float e2, float e3) {

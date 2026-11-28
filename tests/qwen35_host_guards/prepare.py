@@ -94,9 +94,10 @@ b = text.index(";", last_prefill_check) + 1
 # Keep host attribute initialization verbatim, replacing only the kernel symbol/size.
 import re
 parts = []
-for name, marker, stop, kernel in [("big", "cudaError_t launch(", "    BigArgs b = a;", 1),
-                                   ("big8", "cudaError_t launch8(", "    BigArgs b = a;", 2)]:
-    text = body(big, marker)
+big8 = "src/cuda/core/lowprec/bound_fp8.cuh"  # the e4m3 launcher moved to the shared low-precision home
+for name, path, marker, stop, kernel in [("big", big, "cudaError_t launch(", "    BigArgs b = a;", 1),
+                                         ("big8", big8, "cudaError_t enqueue_bound_fp8(", "    BigArgs b = a;", 2)]:
+    text = body(path, marker)
     text = text[text.index("{", text.index(marker)) + 1:text.index(stop)]
     text = re.sub(r"    using C = [^;]+;", "", text)
     text = re.sub(r"    if \(!epilogue_alias_ok\([^;]+;", "", text)  # argument contract, not attribute initialisation
