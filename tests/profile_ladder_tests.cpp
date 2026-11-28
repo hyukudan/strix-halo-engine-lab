@@ -1963,6 +1963,31 @@ void promoted_band() {
     require(!runs(4096, 2, inside), "changing the candidate implementation retires the receipt");
     require(resolve(engine, p::Name::standard, regime(4096, 2, inside)).find(kLever)->value == "off",
             "EXACT selection shares no part of the promoted cell");
+
+    const auto prompt_run = [](std::uint32_t prompt, p::LadderScope scope, p::PromotionCapacity capacity,
+                               std::uint32_t chunk = 512) {
+        const p::LadderExecution execution{"hip", kProductA, {prompt, prompt, 1, chunk, prompt}, "tp2", scope};
+        return Run{keep(p::ladder_execution(execution)), keep(p::ladder_promotion_execution(execution, capacity))};
+    };
+    using Capacity = p::PromotionCapacity;
+    const auto prompt_capture = prompt_run(4096, kScope, Capacity::prompt_sized);
+    require(prompt_capture.ordinary.find("context=4096 lanes=1 chunk=512 prefill_rows=4096") != std::string_view::npos &&
+            prompt_capture.promotion.find("context=prompt lanes=1 chunk=512 prefill_rows=prompt") != std::string_view::npos,
+            "only the promotion key describes the capacity relationship");
+    band.over = measured_over(band, kExactArm, prompt_capture.promotion).over;
+    const std::array prompt_rows{band};
+    engine.table = kRows;
+    engine.ladder = prompt_rows;
+    require(runs(1024, 1, prompt_run(1024, kScope, Capacity::prompt_sized)) && runs(4096, 1, prompt_capture) &&
+            runs(8192, 1, prompt_run(8192, kScope, Capacity::prompt_sized)),
+            "a prompt-sized capture admits both edges of the measured band");
+    require(!runs(8193, 1, prompt_run(8193, kScope, Capacity::prompt_sized)), "the prompt band still bounds admission");
+    require(!runs(4096, 1, prompt_run(4096, kScope, Capacity::fixed)), "numeric capacity never aliases the prompt policy");
+    require(!runs(1024, 1, prompt_run(1024, kScope, Capacity::prompt_sized, 1024)), "prefill chunk remains part of the key");
+    require(!runs(1024, 1, prompt_run(1024, {kPackA, "serve", 1}, Capacity::prompt_sized)), "route remains part of the key");
+    const p::LadderExecution inconsistent{"hip", kProductA, {1024, 1024, 1, 512, 512}, "tp2", kScope};
+    require(p::ladder_promotion_execution(inconsistent, Capacity::prompt_sized).empty(),
+            "the reported capacities must both equal the prompt length");
 }
 
 void recaptured_grant() {

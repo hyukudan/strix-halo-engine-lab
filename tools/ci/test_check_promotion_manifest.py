@@ -77,6 +77,17 @@ class PromotionTests(unittest.TestCase):
                            "rows[0].promotion = x;", "make().promotion = x;", "if (a.promotion == b) {}"):
             self.assertIsNone(DESIGNATED_PROMOTION.search(assignment), assignment)
 
+    def test_prompt_sized_capacity_requires_matching_prefill_fields(self):
+        key = self.draft["reference"].replace("context=8192", "context=prompt").replace("prefill_rows=512", "prefill_rows=prompt")
+        entry = {**self.draft, "reference": key, "gate": {**self.proof, "receipt_sha256": "c" * 64},
+                 "timing": {"samples": self.timing["samples"], "receipt_sha256": "d" * 64}}
+        self.assertGreater(validate(entry), 1.02)
+        for field in ("context", "prefill_rows"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "both capacities"):
+                validate({**entry, "reference": key.replace(f"{field}=prompt", f"{field}=1024")})
+        with self.assertRaisesRegex(ValueError, "prefill band"):
+            validate({**entry, "phase": "decode"})
+
     def test_historical_allowances_only_shrink(self):
         validate_legacy_limits({"file": {"band": 1}}, {"file": {"band": 2}})
         with self.assertRaisesRegex(ValueError, "only shrink"):

@@ -459,6 +459,16 @@ void test_d1_request_profile() {
               "known scope: the promotion execution spells pack, route and ranks before the settings");
         check(plain.execution.find("pack=") == std::string::npos && plain.execution.find("route=") == std::string::npos,
               "the ordinary execution carries no scope field");
+        scoped.max_positions = 1134;
+        const auto serve = pd::prefill_executions(scoped, 1134, 1U, product);
+        scoped.promotion.route = "cli";
+        const auto cli = pd::prefill_executions(scoped, 1134, 1U, product);
+        check(serve.execution == cli.execution && serve.promotion.find("context=1134 lanes=1 chunk=1024 prefill_rows=1134") != std::string::npos &&
+              cli.promotion.find("context=prompt lanes=1 chunk=1024 prefill_rows=prompt") != std::string::npos,
+              "the CLI declares its prompt-sized allocation and the served route retains its numeric capacity");
+        scoped.max_rows = 1134;
+        check(pd::prefill_executions(scoped, 1134, 1U, product).promotion.find("context=1134") != std::string::npos,
+              "an explicit CLI row limit is fixed even when it equals the prompt");
         check(!pd::promotion_key_wanted(nullptr) && pd::promotion_key_wanted("1"), "STRIX_PROMOTION_KEY=1 asks for the key");
     }
     for (const auto app : {pd::App::prefill, pd::App::serve}) {

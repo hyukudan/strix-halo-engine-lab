@@ -257,10 +257,12 @@ PrefillExecutions prefill_executions(const PrefillOptions& o, std::uint64_t prom
             ",window8,attention-lanes4," + (o.moe_chunk_rows == 0U ? "moe-chunk-auto" : "moe-chunk-auto4096");
     const p::JointWorkload workload{prompt_tokens, o.max_positions, lanes, o.chunk_rows,
                                     o.max_rows == 0U ? o.max_positions : o.max_rows};
+    const auto capacity = o.promotion.route == "cli" && o.max_rows == 0U && o.max_positions == prompt_tokens
+        ? p::PromotionCapacity::prompt_sized : p::PromotionCapacity::fixed;
     // The promotion key beside the ordinary execution (empty: the run did not read its scope, so no sealed promotion
     // row decides). The ordinary spelling is the one the literal rows and receipts bind through.
     return {p::ladder_execution({"hip", device_product, workload, settings}),
-            o.promotion.known() ? p::ladder_promotion_execution({"hip", device_product, workload, settings, o.promotion.scope()})
+            o.promotion.known() ? p::ladder_promotion_execution({"hip", device_product, workload, settings, o.promotion.scope()}, capacity)
                                 : std::string{}};
 }
 
