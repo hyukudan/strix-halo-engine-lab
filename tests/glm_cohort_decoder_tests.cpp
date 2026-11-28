@@ -344,6 +344,9 @@ void run_pacing() {
     std::cerr << name << '\n';
     const auto cfg = gs::glm_cohort_scheduling(config(3U, 512U));
     check(cfg.prompt_share == 0.0, name + ": GLM scheduling owes no decode time per prompt ms (one round per chunk)");
+    check(cfg.max_draft_by_live == std::vector<std::uint32_t>{3U, 3U, 2U, 1U, 0U, 0U, 0U, 0U},
+          name + ": draft depth = the lane's share of the 8-row step's spare rows (kmax 3), none past the G2 rule");
+    check(gs::glm_cohort_scheduling(config(1U, 512U)).max_draft_by_live[1] == 1U, name + ": depth never exceeds kmax");
     const sv::StepLane lanes[2] = {{0U, false, 0U, 0U, 0U, 0U, true}, {1U, true, 33U, 1U, 0U, 0U, true}};
     const auto admits_after_one_round = [&](double share) {
         sv::StepPlanner planner;

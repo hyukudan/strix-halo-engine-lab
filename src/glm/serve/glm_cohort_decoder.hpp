@@ -286,6 +286,14 @@ private:
     config.prior = ::strix::serve::CycleCost{30.0, 11.0, 2.5, 0.0};
     config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);
     config.prompt_share = 0.0;
+    // Draft depth per live lane count = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live),
+    // 0 once a draft per lane no longer fits (2 * live > kMaxRows: the G2 rule, plain steps). Every proposed draft is
+    // one MTP forward on both ranks before the row plan runs; the lead drafts lazily (draft_round only for a row its
+    // cost model buys), so a deeper chain than the forward can verify is pure cost (C4: 12 drafts for 4 spare rows).
+    config.max_draft_by_live.resize(kMaxRows);
+    for (std::uint32_t live = 1; live <= kMaxRows; ++live)
+        config.max_draft_by_live[live - 1U] =
+            2U * live > kMaxRows ? 0U : std::min(c.kmax, (kMaxRows - live + live - 1U) / live);
     return config;
 }
 
