@@ -453,6 +453,15 @@ inline void attend_sink_selected(const Params& p, const float* q_scratch, const 
     attend_sink_keys<Dim, Math>(p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, RowListKeys<Sel>{sel, p.pos0}, stream);
 }
 
+// The prep of a window alone (q into q_scratch, K / V into the cache): the first launch of launch() below, for a binder
+// whose attention is another shared walk over the same cache (attn_core/split_decode.hpp).
+template <unsigned Dim>
+inline void prep(const Params& p, const float* q_in, const float* k_in, const float* v_in, const float* q_gain,
+                 const float* k_gain, float* q_scratch, std::uint16_t* k_cache, std::uint16_t* v_cache, hipStream_t stream) {
+    prep_kernel<Dim><<<dim3(p.rows, p.heads + 2U * p.kv_heads), Dim, 0, stream>>>(p, q_in, k_in, v_in, q_gain, k_gain,
+                                                                                  q_scratch, k_cache, v_cache);
+}
+
 template <unsigned Dim, class Cache = std::uint16_t*>
 inline void launch(const Params& p, const float* q_in, const float* k_in, const float* v_in, const float* q_gain,
                    const float* k_gain, float* q_scratch, Cache k_cache, Cache v_cache, float* ctx,

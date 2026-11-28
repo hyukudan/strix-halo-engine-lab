@@ -70,10 +70,12 @@ struct Caps {
     std::string_view native_form{};          // form identity of the native KV (empty: default_form(native))
     std::string_view fp8_form{};             // form identity of the fp8 path (empty: kv-e4m3-tok-v1)
     std::string_view unavailable{};          // engine hint appended to a refusal / turbo note (e.g. "use --kv int8")
+    std::string_view int8_form{};            // form identity of the int8 path (empty: kv-int8-tok-v1)
     [[nodiscard]] constexpr bool supports(Precision p) const noexcept { return p == native || (supported & bit(p)) != 0U; }
     [[nodiscard]] constexpr std::string_view form(Precision p) const noexcept {
         if (p == native && !native_form.empty()) return native_form;
         if (p == Precision::fp8 && !fp8_form.empty()) return fp8_form;
+        if (p == Precision::int8 && !int8_form.empty()) return int8_form;
         return default_form(p);
     }
     [[nodiscard]] std::string supported_text() const {

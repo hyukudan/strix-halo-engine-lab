@@ -162,6 +162,12 @@ void refusals() {
     check(refusal([] { (void)kvp::resolve(Name::standard, request("fp16"), kF32Native); }).find(
               "exact requires native KV") != std::string::npos, "EXACT refuses FP16 with a path");
     check(strix::ds41::rtx::profile::kKvCaps.native == Precision::fp8, "DS41 RTX: native fp8");
+    // An engine whose int8 path is another form names it (Caps::int8_form); the default stays kv-int8-tok-v1.
+    constexpr kvp::Caps kShadow{"shadow-engine", Precision::bf16, kvp::bit(Precision::int8), {}, {}, {}, "kv-shadow-i8g16-v1"};
+    const auto own = kvp::resolve(Name::fast, request("int8"), kShadow);
+    check(own.form == "kv-shadow-i8g16-v1" && own.precision == Precision::int8, "int8_form names the engine's int8 form");
+    check(kvp::resolve(Name::fast, request("int8"), kHip).form == "kv-int8-tok-v1", "default int8 form unchanged");
+    check(kvp::resolve(Name::turbo, {}, kShadow).precision == Precision::bf16, "turbo without fp8 keeps the native KV");
 }
 
 void receipts() {

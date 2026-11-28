@@ -51,6 +51,7 @@ NATIVE_HEADERS = {
     "src/attn_core/compressor_pool.hpp",
     "src/attn_core/dense_decode.hpp",
     "src/attn_core/shadow_kv_read.hpp",
+    "src/attn_core/split_decode.hpp",
     "src/attn_core/dense_decode_flash.hpp",
     "src/attn_core/dense_flash_prefill.hpp",
     "src/attn_core/eager_selected.hpp",

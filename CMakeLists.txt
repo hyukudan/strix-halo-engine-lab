@@ -5209,6 +5209,12 @@ int main() { return 0; }"
             target_include_directories(strix-hip-dense-decode-flash-tests PRIVATE src include)
             target_compile_options(strix-hip-dense-decode-flash-tests PRIVATE ${STRIX_HIP_EXACT_FP_OPTIONS})
             add_test(NAME strix-hip-dense-decode-flash-tests COMMAND strix-hip-dense-decode-flash-tests)
+            # Shared FAST split-K decode attention (BF16 cache or its Int8G16 shadow) vs an FP64 host attention; BF16-master
+            # shadow writer == the shared host reference byte for byte; rows of a window == one-row windows bit for bit
+            add_executable(strix-hip-split-decode-tests tests/hip_split_decode_tests.hip)
+            set_target_properties(strix-hip-split-decode-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+            target_include_directories(strix-hip-split-decode-tests PRIVATE src include)
+            add_test(NAME strix-hip-split-decode-tests COMMAND strix-hip-split-decode-tests)
             # Shared exact decode attention: every attend form == main's kernel as the engine builds it, bit for bit. The
             # frozen v0 TU always takes the engine's options; the forms are built with them and with the HIP default.
             set_source_files_properties(tests/hip_dense_decode_rows_v0.hip PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
