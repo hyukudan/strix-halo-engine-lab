@@ -314,6 +314,102 @@ int step_timing(RankForward& forward, unsigned rank, const std::vector<unsigned>
     return 0;
 }
 
+// --decode-timing: the decode step of this rank alone (no peer). For each length: a synthetic prompt of that length
+// (untimed, pieces of kMaxRows rows), then kSteps one-row steps (the serial decode step: one row uploaded, the layers, on
+// rank 1 the head on the row and the logits download, one stream synchronisation per step), then verify-shaped calls of
+// 2, 4 and 8 rows (rewound to the same position before each call; on rank 1 the head on every row). The step clock is on
+// for the timed calls; the head is timed with its own event pair. Values are synthetic (timing does not depend on them).
+int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, unsigned context) {
+    constexpr unsigned kSteps = 16U, kWarm = 4U, kCalls = 4U;
+    constexpr unsigned kWidths[] = {2U, 4U, 8U};
+    RankForward& forward = device.forward();
+    const hipStream_t s = device.stream();
+    dev::Head* const head = device.head();
+    std::vector<float> host(std::size_t{dev::kMaxRows} * dev::kFlat);
+    std::uint64_t state = 0x9E3779B97F4A7C15ULL;
+    for (auto& v : host) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        v = (static_cast<float>(state >> 40U) / 16777216.0F - 0.5F) * 0.1F;
+    }
+    std::vector<float> logits(head ? head->vocab() : 0U);
+    hipEvent_t h0{}, h1{};
+    dev::check(hipEventCreate(&h0), "head event");
+    dev::check(hipEventCreate(&h1), "head event");
+    dev::StepClock steps;
+    // One call of `rows` rows at `position`: upload, layers, head (rank 1), logits download, synchronisation.
+    const auto call = [&](unsigned rows, unsigned position, bool timed, double& head_ms) {
+        dev::check(hipMemcpyAsync(forward.streams(), host.data(), std::size_t{rows} * dev::kFlat * sizeof(float),
+                                  hipMemcpyHostToDevice, s), "decode-timing upload");
+        forward.set_clock(timed ? &steps : nullptr);
+        forward.layers(rows, position, s);
+        forward.set_clock(nullptr);
+        if (head) {
+            dev::check(hipEventRecord(h0, s), "head event record");
+            dev::check(head->rows(forward.streams(), rows, s), "decode-timing head");
+            dev::check(hipEventRecord(h1, s), "head event record");
+            dev::check(hipMemcpyAsync(logits.data(), head->logits(), logits.size() * sizeof(float), hipMemcpyDeviceToHost, s),
+                       "decode-timing logits");
+        }
+        if (timed) steps.drain(s);
+        else dev::check(hipStreamSynchronize(s), "decode-timing sync");
+        if (head && timed) {
+            float ms = 0.0F;
+            dev::check(hipEventElapsedTime(&ms, h0, h1), "head elapsed");
+            head_ms += static_cast<double>(ms);
+        }
+    };
+    const auto report = [&](unsigned length, unsigned rows, unsigned calls, double wall, double head_ms) {
+        double sum = 0.0;
+        for (unsigned k = 0; k < dev::StepClock::kSteps; ++k) sum += steps.ms(static_cast<dev::Step>(k));
+        const double n = static_cast<double>(calls);
+        std::printf("dectime len %u rows %u rank %u layers %u..%u calls %u wall_ms_per_call %.3f step_sum_ms %.3f head_ms %.3f"
+                    " hca_ms %.3f mla_ms %.3f\n", length, rows, device.rank(), forward.first(), forward.last() - 1U, calls,
+                    wall / n, sum / n, head_ms / n, steps.hca_ms() / n, steps.mla_ms() / n);
+        for (unsigned k = 0; k < dev::StepClock::kSteps; ++k)
+            std::printf("dectime len %u rows %u step %s ms %.4f\n", length, rows, dev::StepClock::name(static_cast<dev::Step>(k)),
+                        steps.ms(static_cast<dev::Step>(k)) / n);
+        std::fflush(stdout);
+    };
+    for (const unsigned length : lengths) {
+        if (length == 0U || length + kWarm + kSteps + 8U > context)
+            throw std::invalid_argument("--decode-timing length + 28 must fit --ctx");
+        forward.reset();
+        dev::check(hipStreamSynchronize(s), "decode-timing reset sync");
+        for (unsigned position = 0; position < length; position += dev::kMaxRows) {
+            const unsigned rows = std::min(dev::kMaxRows, length - position);
+            dev::check(hipMemcpyAsync(forward.streams(), host.data(), std::size_t{rows} * dev::kFlat * sizeof(float),
+                                      hipMemcpyHostToDevice, s), "decode-timing prompt upload");
+            forward.layers(rows, position, s);
+        }
+        dev::check(hipStreamSynchronize(s), "decode-timing prompt sync");
+        double head_ms = 0.0;
+        unsigned position = length;
+        for (unsigned i = 0; i < kWarm; ++i) call(1U, position++, false, head_ms);
+        steps.clear();
+        auto t0 = clock_type::now();
+        for (unsigned i = 0; i < kSteps; ++i) call(1U, position++, true, head_ms);
+        report(length, 1U, kSteps, ms_since(t0), head_ms);
+        for (const unsigned rows : kWidths) {
+            device.rewind(position);
+            call(rows, position, false, head_ms);  // warm this width
+            steps.clear();
+            head_ms = 0.0;
+            double wall = 0.0;
+            for (unsigned i = 0; i < kCalls; ++i) {
+                device.rewind(position);
+                dev::check(hipStreamSynchronize(s), "decode-timing rewind sync");
+                t0 = clock_type::now();
+                call(rows, position, true, head_ms);
+                wall += ms_since(t0);
+            }
+            report(length, rows, kCalls, wall, head_ms);
+        }
+    }
+    (void)hipEventDestroy(h0);
+    (void)hipEventDestroy(h1);
+    return 0;
+}
+
 int run(int argc, char** argv) {
     unsigned generate = 16;
     pr::Settings settings;
@@ -321,7 +417,8 @@ int run(int argc, char** argv) {
     std::string expert_pack;
     std::string replay_dir;
     unsigned replay_rows = 0;
-    std::vector<unsigned> step_lengths;  // --step-timing LEN[,LEN...]
+    std::vector<unsigned> step_lengths;    // --step-timing LEN[,LEN...]
+    std::vector<unsigned> decode_lengths;  // --decode-timing LEN[,LEN...]
     std::vector<Chat> chats;
     std::vector<std::string> args(argv + 1, argv + argc);
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -341,6 +438,10 @@ int run(int argc, char** argv) {
             std::istringstream list(value());
             for (std::string item; std::getline(list, item, ',');) step_lengths.push_back(static_cast<unsigned>(std::stoul(item)));
             if (step_lengths.empty()) throw std::invalid_argument("--step-timing LEN[,LEN...]");
+        } else if (a == "--decode-timing") {
+            std::istringstream list(value());
+            for (std::string item; std::getline(list, item, ',');) decode_lengths.push_back(static_cast<unsigned>(std::stoul(item)));
+            if (decode_lengths.empty()) throw std::invalid_argument("--decode-timing LEN[,LEN...]");
         } else if (a == "--generate") generate = static_cast<unsigned>(std::stoul(value()));
         else if (a == "--profile") tier = strix::profile::parse(value());
         else if (a == "--expert-pack") {
@@ -361,7 +462,7 @@ int run(int argc, char** argv) {
         } else throw std::invalid_argument("unknown argument " + a);
     }
     const unsigned rank = settings.rank;
-    if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty()) || generate == 0U)
+    if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--expert-pack FILE]"
                                     " [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
     if (!expert_pack.empty() && !strix::ernie::permits_expert_sidecar(tier))
@@ -412,6 +513,7 @@ int run(int argc, char** argv) {
     if (!replay_dir.empty()) return replay(device.forward(), replay_dir, replay_rows, device.stream());
 
     if (!step_lengths.empty()) return step_timing(device.forward(), rank, step_lengths, settings.context, device.stream());
+    if (!decode_lengths.empty()) return decode_timing(device, decode_lengths, settings.context);
 
     dev::DsparkBinding draft(device, settings.draft);
     auto link = strix::pair::open_link(rank, "ERNIE", settings.port);
