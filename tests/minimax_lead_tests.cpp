@@ -23,7 +23,7 @@ struct FakeEngine {
     mm::PfProgress active{}, parked{};
     std::vector<ms::Control> controls;
     std::array<std::byte, 512> last_wire{};
-    bool session_peer = false, prefix_peer = false, conversation_peer = false;
+    bool session_peer = false, prefix_peer = false, conversation_peer = false, cohort_peer = false;
     std::uint64_t peer_alignment = 0;  // zero echoes; nonzero simulates a different peer configuration
     unsigned syncs = 0;
     unsigned quiesces = 0;
@@ -65,6 +65,7 @@ struct FakeEngine {
         if (session_peer) c.pflags |= ms::kHelloSessionVote;
         if (c.command == 0) c.pflags = (c.pflags & ~ms::kHelloPrefixVote) | (prefix_peer ? ms::kHelloPrefixVote : 0U);  // the peer's own vote
         if (c.command == 0) c.pflags = (c.pflags & ~ms::kHelloConversationVote) | (conversation_peer ? ms::kHelloConversationVote : 0U);
+        if (c.command == 0) c.pflags = (c.pflags & ~ms::kHelloCohortVote) | (cohort_peer ? ms::kHelloCohortVote : 0U);
         if (c.command == 0 && peer_alignment != 0) c.dpos[0] = peer_alignment;
         std::memset(in, 0, bytes);
         std::memcpy(in, &c, sizeof(c));
@@ -278,6 +279,18 @@ int main() {
               "a local OFF cancels the peer's conversation vote");
         check(!ms::session_hello(cx, false, false, &agreed, 4096, true, &conversation) && !conversation &&
               cx.controls.back().pflags == 0, "conversation never votes without the prefix vote");
+        // The shared multi-request decoder route: both ranks vote; with it off every byte is unchanged.
+        FakeEngine co;
+        bool cohort = true;
+        check(!ms::session_hello(co, false, false, nullptr, 1, false, nullptr, nullptr, false, &cohort) && !cohort &&
+              std::memcmp(co.last_wire.data(), legacy.data(), legacy.size()) == 0, "cohort OFF hello equals public main bytes");
+        check(!ms::session_hello(co, false, false, nullptr, 1, false, nullptr, nullptr, true, &cohort) && !cohort &&
+              co.controls.back().pflags == ms::kHelloCohortVote, "a cohort vote alone keeps the private lead");
+        co.cohort_peer = true;
+        check(!ms::session_hello(co, false, false, nullptr, 1, false, nullptr, nullptr, false, &cohort) && !cohort,
+              "the peer's cohort vote alone keeps the private lead");
+        check(!ms::session_hello(co, false, false, nullptr, 1, false, nullptr, nullptr, true, &cohort) && cohort,
+              "both cohort votes select the shared decoder route");
         // A follower accepts a mid-chunk resident restart only when conversation mode was agreed.
         FakeEngine rank;
         ms::Control rc; rc.command = 2; rc.task_id = 1; rc.slot_generation = 1; rc.pstart = 1000; rc.plen = 5;

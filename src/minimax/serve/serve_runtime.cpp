@@ -5,6 +5,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/deploy/minimax_layercut.hpp"
 #include "serve_runner.hpp"
+#include "minimax/serve/minimax_cohort.hpp"
 #include "minimax/serve/minimax_tokenizer.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "xport/borrowed_transport.hpp"
@@ -34,6 +35,33 @@ void on_signal(int) { g_stop.store(true); }
 using Borrowed = strix::xport::BorrowedTransport<
     strix::xport::BorrowedAbort::forward, strix::xport::BorrowedState::base_default>;
 
+// The shared multi-request decoder route (opt-in, STRIX_MM_SERVE_COHORT=1 on both ranks; minimax_cohort.hpp): the
+// engine calls it binds. Prefill is the private lead's whole-prompt call sequence (a task opened, then resumed to
+// completion), decode the runner's plain step (no drafter appends: taps are off on this route), sampling the runner's
+// pair slice exchange. Task ids and generations count the calls, the same on both ranks.
+struct CohortNative {
+    explicit CohortNative(Runner& runner) : run(runner) {}
+    Runner& run;
+    std::uint64_t task = 0;
+    std::uint32_t slots() const { return run.eng.slots(); }
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0) {
+        if (pos0 != 0) throw std::logic_error("MiniMax cohort route: a prompt is one prefill from position 0");
+        ++task;
+        run.prefill_begin(slot, tokens, false, task, 0, task, 0);
+        std::uint32_t next = 0;
+        while (!run.prefill_unit(~0U, &next)) {}
+        return next;
+    }
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows) { return run.step(rows, 0U); }
+    void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
+                        std::span<std::uint32_t> out) {
+        run.sample_outputs(rows, mask, choices, out);
+    }
+};
+inline bool cohort_route_requested() {
+    return strix::envcfg::flag("STRIX_MM_SERVE_COHORT", false, strix::EnvFlagMatch::exact);
+}
+
 
 class NativeAssets final : public ServiceAssets {
     // Reverse destruction: Lead -> sessions -> Runner/drafter -> engine ->
@@ -50,7 +78,17 @@ class NativeAssets final : public ServiceAssets {
     std::unique_ptr<strix::minimax::session::Runtime> session_runtime;
     ms::SessionCounts session_counts;
     std::unique_ptr<lead::Lead<mm::Engine,Runner>> lead_owner;
+    // Shared multi-request decoder route (both ranks voted): replaces lead_owner on rank 0 and native::follow on
+    // rank 1. Destroyed before the runner / engine; the replica is closed first (ends rank 1's follow).
+    bool cohort_route = false, cohort_sampling = false;
+    std::unique_ptr<CohortNative> cohort_native;
+    cohort::Lead<CohortNative> cohort_lead;
+    std::unique_ptr<sv::CohortSession> cohort_session;
     std::optional<int> exit_code;
+    void close_cohort() noexcept {
+        cohort_session.reset();
+        cohort_lead.close();
+    }
 public:
     explicit NativeAssets(const ServePreparation& p) : settings(p) {
         try {
@@ -180,9 +218,18 @@ public:
         const bool prefix_requested = session_config.reason != "baseline" && lead::prefix_cache_requested();
         bool conversation_agreed = false;
         const bool conversation_requested = prefix_requested && lead::conversation_cache_requested();
+        bool cohort_agreed = false;
         const bool session_vote = ms::session_hello(eng, session_config.reason != "baseline" &&
             (session_config.enabled || session_explicit), prefix_requested, &prefix_agreed, eng.prefill_reuse_rows(),
-            conversation_requested, &conversation_agreed, sv::pair_sampling_replays_seeds() ? &shared.sampling : nullptr);
+            conversation_requested, &conversation_agreed, sv::pair_sampling_replays_seeds() ? &shared.sampling : nullptr,
+            cohort_route_requested(), &cohort_agreed);
+        // Every condition below is agreed by both ranks (hello votes, negotiated transport), so both take one route.
+        if (cohort_agreed) {
+            const char* refused = prefix_agreed ? "prefix reuse is on" : session_cli ? "a session command line" :
+                comm.device_exchange() != nullptr ? "a GPU-direct transport needs the follower quiesce" : nullptr;
+            if (refused) std::printf("minimax serve: cohort route off (%s); private lead\n", refused);
+            cohort_route = refused == nullptr;
+        }
         if (prefix_requested && !prefix_agreed)
             std::printf("minimax serve: prefix reuse off (peer vote or prefill alignment differs)\n");
         if (conversation_requested && !conversation_agreed)
@@ -203,7 +250,11 @@ public:
                 reinterpret_cast<const std::uint8_t*>(record.data()), record.size()));
             shared.prefix_identity = {digest, digest, "minimax-resident-prefill-tp2-v1", 2};
         }
-        if (session_vote) {
+        if (session_vote && cohort_route) {
+            session_config.enabled = false;
+            session_config.reason = "cohort route (named sessions are served by the private lead)";
+        }
+        if (session_vote && !cohort_route) {
             try {
                 if (session_cli) {
                     session_config = strix::minimax::defaults::session_config(cli, lookup, UINT64_MAX, true,
@@ -262,8 +313,14 @@ public:
         if (!drafter || dspark_mode == ds::Mode::off)
             std::fprintf(stderr, "rank %u: MiniMax decode: plain (DSpark %s)\n",
                          opt.rank, dspark_mode == ds::Mode::off ? "off" : "assets missing");
-        const bool dspark_on = drafter != nullptr && dspark_mode == ds::Mode::on;
+        const bool dspark_on = drafter != nullptr && dspark_mode == ds::Mode::on && !cohort_route;
         if (drafter != nullptr) eng.set_taps(dspark_on);
+        if (cohort_route) {
+            cohort_sampling = shared.sampling;
+            std::printf("rank %u: MiniMax serve: cohort route (shared multi-request decoder, %u lanes, sampling %s)\n",
+                        opt.rank, eng.slots(), cohort_sampling ? "on" : "off");
+            std::fflush(stdout);
+        }
         if (opt.rank != 0) {
             std::printf("%s\n", phases.line("rank 1").c_str());
             std::fflush(stdout);
@@ -311,7 +368,7 @@ public:
         oi.transport = comm.transport_name();
         oi.load_seconds = lr.seconds;
         oi.device_used_bytes = static_cast<std::uint64_t>(std::max(0.0, lr.device_gib) * 1073741824.0);
-        oi.draft = drafter != nullptr;
+        oi.draft = drafter != nullptr && !cohort_route;
         oi.prefix_cache = prefix_agreed;
 
         session_enabled = session_runtime != nullptr;
@@ -322,29 +379,50 @@ public:
         const auto tok=MinimaxTokenizer::load(opt.model_dir + "/tokenizer.json");
         run.sampling_vocab = tok->vocab_size();
         tokenizer=api_tokenizer(tok);
-        lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
-            session_runtime ? &sessions : nullptr);
+        if (cohort_route) {
+            cohort_native = std::make_unique<CohortNative>(run);
+            cohort_lead = cohort::make_lead(*cohort_native, eng, eng.capacity(), eng.slots(), cohort_sampling);
+            auto hooks = cohort::session_hooks(eng.capacity(), cohort_sampling, shared.sampler_options, [this] {
+                if (g_stop.load()) queue.shutdown();  // a signal ends the owner between requests
+                cohort_lead.replica->keepalive();
+            });
+            cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica,
+                cohort::config(eng.capacity(), false), std::move(hooks));
+        } else {
+            lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
+                session_runtime ? &sessions : nullptr);
+        }
         phases.mark("tokenizer+lead");
         std::printf("%s\n", phases.line("rank 0").c_str());
         std::fflush(stdout);
         } catch (...) { fail(); throw; }
     }
-    ~NativeAssets() override { close(); }
+    ~NativeAssets() override { close(); close_cohort(); }
     std::optional<int> startup() override {return exit_code;}
     [[nodiscard]] bool supports_sampling() const noexcept override {
+        if(cohort_session)return cohort_sampling;
         return lead_owner && lead_owner->supports_sampling();
     }
     sv::SessionRuntime& runtime() override {
+        if(cohort_session)return cohort_session->runtime();
         if(!lead_owner)throw std::logic_error("MiniMax follower/qualification has no leader runtime");
         return lead_owner->runtime();
     }
     int follow() override {
+        if(cohort_route) {
+            cohort_native=std::make_unique<CohortNative>(*runner_owner);
+            const auto messages=cohort::follow(*cohort_native,*engine_owner,engine_owner->capacity(),engine_owner->slots(),
+                cohort_sampling);
+            std::printf("rank 1: cohort route, %llu control messages\n",static_cast<unsigned long long>(messages));
+            std::printf("rank 1: STOPPED\n"); return 0;
+        }
         native::follow(*engine_owner,*runner_owner,session_runtime.get());
         std::printf("rank 1: STOPPED\n"); return 0;
     }
     void close() noexcept override {
         g_stop.store(true); ServiceAssets::close();
         if(lead_owner)lead_owner->runtime().shutdown();
+        if(cohort_session)cohort_session->runtime().shutdown();
     }
     void fail() noexcept override {
         close();
