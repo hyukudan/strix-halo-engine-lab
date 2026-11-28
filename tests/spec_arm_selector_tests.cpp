@@ -5,6 +5,9 @@
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_drafter.hpp"
 #include "strix/spec/greedy_prefix.hpp"
+#include "strix/model_data/qwen3_8_27b.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/spec/declared_arms.hpp"
 
 #include <array>
 #include <cstdint>
@@ -176,6 +179,7 @@ struct Target final : sp::VerifyTarget {
     const World& w;
     std::uint32_t committed = 0;
     std::size_t last_rows = 0;
+    std::vector<std::uint32_t> last_input;
     explicit Target(const World& world) : w(world) {}
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
         greedy.clear();
@@ -184,10 +188,13 @@ struct Target final : sp::VerifyTarget {
             greedy.push_back(pos + 1 < w.response.size() ? w.response[pos + 1] : 7U);
         }
         last_rows = tokens.size();
+        last_input.assign(tokens.begin(), tokens.end());
         g_clock += 50.0 + 10.0 * double(tokens.size());
     }
     void commit(std::uint32_t k) override {
         AS_CHECK(k >= 1 && k <= last_rows, "commit %u of %zu", k, last_rows);
+        for (std::uint32_t i = 0; i < k; ++i)
+            AS_CHECK(last_input[i] == w.response[committed + i], "target committed a divergent row");
         committed += k;
     }
 };
@@ -270,6 +277,48 @@ void test_speculator_two_arms() {
     std::printf("speculator: %llu passes, arm passes %llu / %llu, switches %llu, ids equal\n", (unsigned long long)steps,
                 (unsigned long long)sel.stats(0).passes, (unsigned long long)sel.stats(1).passes,
                 (unsigned long long)sel.switches());
+}
+
+void test_qwen_declared_arms() {
+    World world;
+    world.prompt = {2U, 3U, 4U, 5U, 6U, 7U};
+    for (std::uint32_t i = 0; i < 128; ++i) world.response.push_back(2U + i % 17U);
+    sp::BlockSetup setup;
+    setup.max_rows = 8U;
+    setup.tune = [](sp::BlockConfig& config) { config.clock_ms = [] { return g_clock; }; };
+    sp::ArmSelectorConfig policy;
+    policy.clock_ms = [] { return g_clock; };
+    for (const auto names : {
+             std::span<const std::string_view>(strix::model_data::qwen3_8_27b::drafter::arms),
+             std::span<const std::string_view>(strix::model_data::qwen3_8_flash_next::drafter::arms)}) {
+        for (const bool checkpoint_has_mtp : {false, true}) {
+            for (const bool synchronized : {false, true}) {
+                Chain chain(world, 0.8, 0.2, 64U, 0.0, 3.0);
+                sp::DeclaredArms bound(names, setup, [&](std::string_view name) -> sp::ChainDrafter* {
+                    return checkpoint_has_mtp && name == "mtp" ? &chain : nullptr;
+                }, synchronized, policy);
+                auto& selector = bound.selector();
+                AS_CHECK(selector.size() == (checkpoint_has_mtp && !synchronized ? 2U : 1U), "Qwen arm count");
+                AS_CHECK(selector.stats(0).name == (checkpoint_has_mtp ? "mtp" : "lookup"), "Qwen first arm");
+                Target target(world);
+                sp::BlockSpeculator spec(selector, target);
+                std::vector<std::uint32_t> out{world.response.front()};
+                selector.commit(world.prompt);
+                selector.commit(out);
+                spec.start(out.front());
+                while (out.size() < world.response.size()) {
+                    sp::StepParams step;
+                    step.context = world.prompt.size() + target.committed;
+                    step.max_rows = setup.max_rows;
+                    step.remaining = static_cast<std::uint32_t>(world.response.size() - out.size());
+                    AS_CHECK(spec.step(out, step).emitted > 0U, "Qwen step emitted nothing");
+                }
+                AS_CHECK(out == world.response && target.committed + 1U == out.size(), "Qwen verified stream or commit differs");
+                if (checkpoint_has_mtp) AS_CHECK(chain.drafts != 0U, "bundled MTP was never offered");
+                if (selector.size() == 2U) AS_CHECK(selector.stats(1).passes != 0U, "lookup was never probed");
+            }
+        }
+    }
 }
 
 // Constant passes (no noise): arm 0 emits 3 tokens in 100 ms; arm 1 (wins_ties) the same tokens at 100 / ratio ms.
@@ -427,6 +476,7 @@ int main() {
     test_speculator_two_arms();
     test_shared_frontier_arms();
     test_verify_preserves_greedy_prefix_and_stop();
+    test_qwen_declared_arms();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

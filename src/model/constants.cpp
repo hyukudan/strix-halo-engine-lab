@@ -77,7 +77,7 @@ void validate_format(const Value& value, const std::string& field) {
 void validate_drafter(const Value::Table& table) {
     const std::string path = "drafter";
     known_fields(table, path, {"kind", "block", "taps", "layers", "windows", "rank", "head_screen", "weights",
-                               "max_window", "rollback"});
+                               "max_window", "rollback", "arms"});
     const auto& kind = expect<std::string>(required(table, "kind", path), "drafter.kind", "a drafter kind");
     if (!one_of(kind, {"chain", "block", "lookup", "table", "model"}))
         bad_field("drafter.kind", "unknown drafter kind '" + kind + "'");
@@ -93,6 +93,15 @@ void validate_drafter(const Value::Table& table) {
                 if (named) {
                     if (expect<std::string>(item, field, "a tap name").empty()) bad_field(field, "empty tap name");
                 } else (void)count(item, field, 0);
+            }
+        } else if (key == "arms") {
+            const auto& items = expect<Value::Array>(value, field, "an array");
+            if (items.empty()) bad_field(field, "empty arm list");
+            std::set<std::string_view> seen;
+            for (const auto& item : items) {
+                const auto& arm = expect<std::string>(item, field, "a drafter arm name");
+                if (!one_of(arm, {"mtp", "block", "lookup"})) bad_field(field, "unknown arm '" + arm + "'");
+                if (!seen.insert(arm).second) bad_field(field, "duplicate arm '" + arm + "'");
             }
         } else if (key == "weights") {
             validate_format(value, field);

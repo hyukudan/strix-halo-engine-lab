@@ -43,6 +43,7 @@ inline constexpr std::int64_t layers = 64;
 inline constexpr std::int64_t vocab = 248320;
 } // namespace dims
 namespace drafter {
+inline constexpr std::string_view arms[] = {"mtp", "lookup"};
 inline constexpr std::string_view kind = "model";
 } // namespace drafter
 namespace extras {
