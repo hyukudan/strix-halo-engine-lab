@@ -77,14 +77,15 @@ void validate_format(const Value& value, const std::string& field) {
 void validate_drafter(const Value::Table& table) {
     const std::string path = "drafter";
     known_fields(table, path, {"kind", "block", "taps", "layers", "windows", "rank", "head_screen", "weights",
-                               "max_window", "rollback", "arms", "asset_dir", "inflight", "lookup", "lookup_tokens"});
+                               "max_window", "rollback", "arms", "asset_dir", "inflight", "lookup", "lookup_tokens",
+                               "file_suffix", "lookup_capacity"});
     const auto& kind = expect<std::string>(required(table, "kind", path), "drafter.kind", "a drafter kind");
     if (!one_of(kind, {"chain", "block", "lookup", "table", "model"}))
         bad_field("drafter.kind", "unknown drafter kind '" + kind + "'");
     if (kind == "block") (void)required(table, "block", path);
     for (const auto& [key, value] : table) {
         const auto field = path + "." + key;
-        if (one_of(key, {"block", "layers", "rank", "max_window"})) {
+        if (one_of(key, {"block", "layers", "rank", "max_window", "lookup_capacity"})) {
             (void)count(value, field);
         } else if (key == "asset_dir") {
             const auto& dir = expect<std::string>(value, field, "a directory name");
@@ -96,6 +97,10 @@ void validate_drafter(const Value::Table& table) {
             (void)expect<bool>(value, field, "a boolean");
         } else if (key == "lookup_tokens") {
             (void)count(value, field, 64);
+        } else if (key == "file_suffix") {
+            const auto& suffix = expect<std::string>(value, field, "a filename suffix");
+            if (suffix.empty() || suffix.find_first_of("/\\") != std::string::npos)
+                bad_field(field, "expected a nonempty filename suffix");
         } else if (key == "taps" || key == "windows") {
             const auto& items = expect<Value::Array>(value, field, "an array");
             const bool named = key == "taps" && !items.empty() && std::holds_alternative<std::string>(items.front().data);

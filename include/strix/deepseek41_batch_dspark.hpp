@@ -3,6 +3,7 @@
 #include "strix/deepseek41_batch_forward.hpp"
 #include "strix/deepseek41_batch_schedule.hpp"
 #include "strix/ds41_dspark_driver.hpp"
+#include "strix/ds41_dspark_files.hpp"
 #include "strix/hip_ds41_dspark.hpp"
 #include "strix/spec/cohort_arms.hpp"
 
@@ -263,7 +264,7 @@ private:
         std::size_t next_position = 0;
     };
     bool lookup_on_ = false;
-    std::uint32_t lookup_capacity_ = 1U << 16;
+    std::uint32_t lookup_capacity_ = ds41::dspark::lookup_capacity;
     std::vector<LookupSlot> lookup_slots_;
     std::vector<bool> lookup_;
     std::vector<std::uint32_t> lookup_cap_;
