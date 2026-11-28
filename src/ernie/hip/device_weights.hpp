@@ -8,8 +8,9 @@
 //                  Format::bf16 (raw rows). Other formats are packed by their binder and handed to upload_matrix.
 //   vector(name)   any small tensor as F32 values, decoded by the host reader the engine uses (CheckpointWeights::read),
 //                  so gains / biases / sinks / mixing planes are the host's own F32 values.
-//   linear(m, x, y, rows)  y[r] = W x[r] for any row count (the shared sweep runs 1..16 rows per launch; every row's
-//                  bits are independent of the bucket, so chunking the rows changes nothing). FAST / TURBO lever
+//   linear(m, x, y, rows)  y[r] = W x[r] for any row count (the shared sweep: 1..16 rows in one call, more rows as one
+//                  grid of 16-row chunks + the tail, core/dense_linear enqueue_tight_row_chunks; every row's bits are
+//                  independent of the bucket and the chunk, so the window changes nothing). FAST / TURBO lever
 //                  decoded_tile (STRIX_DECODED_TILE=1, pending gate v2; EXACT never sets it): launches of more than 16
 //                  rows of an e4m3_b128 / mxfp4_b32 matrix run the shared projection tile instead
 //                  (core/decoded_f16_staging.hpp: x in FP16, one WMMA chain per block group; bit-changing).
@@ -64,24 +65,13 @@ inline hipError_t linear(const Matrix& m, const float* x, float* y, unsigned row
         if (m.format == wd::Format::mxfp4_b32)
             return tg::gemm_decoded_projections<wd::Format::mxfp4_b32, RoundBf16>(x, rows, m.view.inputs, group, stream);
     }
-    for (unsigned first = 0; first < rows; first += 16U) {
-        const unsigned n = rows - first < 16U ? rows - first : 16U;
-        const float* in = x + std::size_t{first} * m.view.inputs;
-        float* out = y + std::size_t{first} * m.view.outputs;
-        hipError_t status = hipErrorInvalidValue;
-        switch (m.format) {
-        case wd::Format::bf16: status = dl::enqueue_tight_rows<wd::Format::bf16, RoundBf16>(m.view, in, out, n, stream); break;
-        case wd::Format::e4m3_b128:
-            status = dl::enqueue_tight_rows<wd::Format::e4m3_b128, RoundBf16>(m.view, in, out, n, stream);
-            break;
-        case wd::Format::mxfp4_b32:
-            status = dl::enqueue_tight_rows<wd::Format::mxfp4_b32, RoundBf16>(m.view, in, out, n, stream);
-            break;
-        default: break;
-        }
-        if (status != hipSuccess) return status;
+    // the exact sweep: whole 16-row chunks in one grid + the tail (the bits of the 16-row loop, core/dense_linear.hpp)
+    switch (m.format) {
+    case wd::Format::bf16: return dl::enqueue_tight_row_chunks<wd::Format::bf16, RoundBf16>(m.view, x, y, rows, stream);
+    case wd::Format::e4m3_b128: return dl::enqueue_tight_row_chunks<wd::Format::e4m3_b128, RoundBf16>(m.view, x, y, rows, stream);
+    case wd::Format::mxfp4_b32: return dl::enqueue_tight_row_chunks<wd::Format::mxfp4_b32, RoundBf16>(m.view, x, y, rows, stream);
+    default: return hipErrorInvalidValue;
     }
-    return hipSuccess;
 }
 
 class Weights {
