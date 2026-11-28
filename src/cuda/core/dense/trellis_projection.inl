@@ -1,4 +1,4 @@
-// Shared by KDA, DSA and MTP: pinned CUTLASS TensorOp trellis projections.
+// Trellis projections with the grouped MoE tile and accumulation order.
 using Half=cutlass::half_t;
 using Row=cutlass::layout::RowMajor;
 using Col=cutlass::layout::ColumnMajor;
@@ -121,7 +121,7 @@ cudaError_t project(Matrix w,const float* x,float* y,unsigned rows,Arena& a,cuda
 }
 __global__ void layer_decode(Matrix w,U16* q) {
     unsigned p=threadIdx.x;std::size_t tile=blockIdx.x;
-    q[(tile/(w.output/16)*16+qi(p))*w.output+tile%(w.output/16)*16+qo(p)]=book(state(w.packed+tile*16*w.bits,p,w.bits));
+    decode_matrix_element(w,q,tile,p);
 }
 template<class Arena>
 cudaError_t ordinary(const float* x,const U16* w,float* y,unsigned r,unsigned in,unsigned out,Arena& a,cudaStream_t s,bool ref,bool tiled=false,bool row=false) {

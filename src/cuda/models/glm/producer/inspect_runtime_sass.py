@@ -17,7 +17,7 @@ SITES = ('hc_pre_kernel', 'hc_expand_kernel', 'hc_final_kernel', 'route_serial_s
 records = {}
 for section in re.split(r'Function\s*:\s*', sass)[1:]:
     name = section.splitlines()[0]
-    if 'producer' not in name:
+    if 'producer' not in name and 'hc_serial' not in name:
         continue
     # router logits: the shared serial route projection (both forms), with GLM's epilogue type in their names;
     # router_select: GLM's top 8.

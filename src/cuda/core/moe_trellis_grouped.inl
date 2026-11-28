@@ -1,4 +1,4 @@
-// Included inside native.cu's implementation namespace. The legacy WMMA and
+// Included in the grouped trellis MoE implementation. The legacy WMMA and
 // chronological SIMT paths above remain independent comparison arms.
 using Half = cutlass::half_t;
 using Row = cutlass::layout::RowMajor;

@@ -1,7 +1,7 @@
-#include "native.cuh"
-#include "c1_layout.cuh"
-#include "c1_schedule.hpp"
-#include "row_mma.cuh"
+#include "moe_trellis.cuh"
+#include "trellis_layout.cuh"
+#include "moe_group_schedule.hpp"
+#include "dense/trellis_row_mma.cuh"
 #include <mma.h>
 #include <algorithm>
 #include <limits>
@@ -9,7 +9,7 @@
 #include <cutlass/gemm/kernel/default_gemm_grouped.h>
 #include <cutlass/epilogue/thread/linear_combination.h>
 
-namespace strix::glm::rtxpf {
+namespace strix::cuda::core::trellis_ops {
 namespace {
 std::size_t align(std::size_t x) { return (x+255)&~std::size_t(255); }
 bool shape(unsigned r,unsigned e,unsigned h,unsigned i) {
@@ -66,8 +66,7 @@ __global__ void tasks(const U32* counts,U32* tiles,U32* counter,unsigned first,u
 __global__ void decode_kernel(Matrix w,U16* q) {
     std::size_t tile=blockIdx.x;
     unsigned pos=threadIdx.x;
-    q[(tile/(w.output/16)*16+qi(pos))*w.output + tile%(w.output/16)*16+qo(pos)] =
-        book(state(w.packed+tile*16*w.bits,pos,w.bits));
+    decode_matrix_element(w,q,tile,pos);
 }
 // A group is decoded once, never per row tile. Matrix descriptors may span
 // independently loaded safetensor shards; no model-specific file layout here.
@@ -77,7 +76,7 @@ __global__ void decode_group(const Expert* ex,U16* qg,U16* qu,U16* qd,unsigned f
     Expert e=ex[first+local]; Matrix w=which==0?e.gate:(which==1?e.up:e.down);
     U16* q=(which==0?qg:(which==1?qu:qd))+std::size_t(local)*h*i;
     unsigned pos=threadIdx.x; std::size_t tile=blockIdx.x;
-    q[(tile/(w.output/16)*16+qi(pos))*w.output+tile%(w.output/16)*16+qo(pos)]=book(state(w.packed+tile*16*w.bits,pos,w.bits));
+    decode_matrix_element(w,q,tile,pos);
 }
 // One warp per H128 block, exactly the node's lane/register butterfly order.
 __device__ void h128(float (&v)[4],unsigned lane) {
@@ -211,7 +210,7 @@ __global__ void merge(const float* contribution,const float* weights,float* y,un
     }
     y[j]=acc;
 }
-#include "cutlass_path.inl"
+#include "moe_trellis_grouped.inl"
 
 cudaError_t launch(const Call& v,void* ws,std::size_t bytes,cudaStream_t stream,unsigned routes,Profile* prof,bool reference=false) {
     // This path decodes every expert of each group: expert batches are CUTLASS-only.

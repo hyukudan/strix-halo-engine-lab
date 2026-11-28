@@ -5,10 +5,9 @@
 // One warp owns a strip; every output is one m16n8k16 chain in ascending K from +0 with no split-K,
 // which is how the pinned CUTLASS TensorOp kernels (16x8x16 instructions, K tiles of 32, no split-K)
 // accumulate it, so the FP32 results carry the same bits for any row count.
-#include "native.cuh"
-#include "c1_layout.cuh"
+#include "../trellis_layout.cuh"
 
-namespace strix::glm::rtxpf {
+namespace strix::cuda::core::trellis_ops {
 __device__ __forceinline__ void row_mma(float (&c)[4],U32 a0,U32 a1,U32 a2,U32 a3,U32 b0,U32 b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
         :"+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3]):"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
@@ -136,4 +135,4 @@ inline void launch_row_project(const Matrix& w,const U16* a,float* y,unsigned ro
     else if(rows<=16) row_project<1,false><<<ctas,128,0,s>>>(w,a,y,rows);
     else row_project<2,false><<<ctas,128,0,s>>>(w,a,y,rows);
 }
-}  // namespace strix::glm::rtxpf
+}  // namespace strix::cuda::core::trellis_ops

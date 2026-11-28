@@ -1,17 +1,11 @@
 #pragma once
-#include "trellis.cuh"
-#include "row_r2.hpp"
+#include "trellis_layout.cuh"
+#include "few_row_schedule.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
 
-namespace strix::glm::rtxpf {
-inline constexpr const char* identity = "glm-pf-rtx-native-v1";
-inline constexpr const char* cutlass_identity = "glm-pf-rtx-native-v1-c1";
+namespace strix::cuda::core::trellis_ops {
 inline constexpr unsigned group_size=16, topk=8;
-struct Matrix {
-    const U16 *packed, *suh, *svh;
-    unsigned input, output, bits;
-};
 struct Expert { Matrix gate, up, down; };
 // Device pointers. Matrices have full (not TP-sharded) dimensions. No biases.
 // Trusted caller contract: each expert has gate/up H->I and down I->H;

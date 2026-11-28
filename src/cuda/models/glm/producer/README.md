@@ -403,7 +403,7 @@ hashes and node phase timings must come from the composed execution bundle.
 The receiver accepts only the exact base native identity. Alternate indexer
 IDs cannot be substituted in live handoff. For an offline diagnostic export,
 use the same executable with `--export-state PRIVATE_OUTPUT --prompt PROMPT.u32
---identity INDEX_ID` instead of `--key-file`; all DSA index IDs from `dsa.cuh`
+--identity INDEX_ID` instead of `--key-file`; all DSA index IDs from [the operation declarations](../../../core/compressed_index_attention.cuh)
 are selectable and also apply to MTP. These files/receipts retain that ID.
 
 ## Pending gates
@@ -776,7 +776,7 @@ boundary), and with `--decode-profile` each exported layer's decode misses
 **Few-row decode kernels (`decode_row_kernels`, on in every profile).** Decode runs one
 row (two to four for routed and shared MoE, up to 32 for the KDA replay rows), so the
 grouped CUTLASS GEMMs and the per-token FP16 decode of whole weight matrices are
-replaced, for those row counts, by `row_mma.cuh`: one warp per 16-column strip decodes
+replaced, for those row counts, by [trellis_row_mma.cuh](../../../core/dense/trellis_row_mma.cuh): one warp per 16-column strip decodes
 each lane's eight weights straight from the packed tile (the tile is stored in
 m16n8k16 B-fragment order) and runs one m16n8k16 chain per output in ascending K from
 +0, with no split-K. That is how the pinned CUTLASS kernels (instruction 16x8x16, K

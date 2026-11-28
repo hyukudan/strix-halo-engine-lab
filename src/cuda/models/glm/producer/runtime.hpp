@@ -1,5 +1,5 @@
 #pragma once
-#include "../row_r2.hpp"
+#include "cuda/core/few_row_schedule.hpp"
 #include "strix/block_summary_state.hpp"
 #include <cstddef>
 #include <functional>
@@ -11,6 +11,14 @@
 #include <stdexcept>
 #include "verified_manifest.hpp"
 #include "disk_queue.hpp"
+namespace strix::glm::rtxpf {
+using strix::cuda::core::trellis_ops::r2_all;
+using strix::cuda::core::trellis_ops::r2_dense;
+using strix::cuda::core::trellis_ops::r2_hc;
+using strix::cuda::core::trellis_ops::r2_idx;
+using strix::cuda::core::trellis_ops::r2_par;
+using strix::cuda::core::trellis_ops::r2_pre;
+}
 namespace strix::glm::rtxpf::producer {
 // Decode expert-tier selection and tierstream startup budget (decode only).
 struct DecodeOptions {

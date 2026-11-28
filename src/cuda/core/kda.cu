@@ -1,15 +1,15 @@
 #include "kda.cuh"
-#include "row_mma.cuh"
+#include "dense/trellis_row_mma.cuh"
 #include <mma.h>
 #include <cutlass/gemm/device/gemm_grouped.h>
 #include <cutlass/gemm/kernel/default_gemm_grouped.h>
 #include <cutlass/epilogue/thread/linear_combination.h>
 #include <algorithm>
 
-namespace strix::glm::rtxpf {
+namespace strix::cuda::core::trellis_ops {
 namespace {
 constexpr unsigned D=128,B=32;
-#include "projection.inl"
+#include "dense/trellis_projection.inl"
 struct Arena {
     Problem* problem;
     U16 *decoded,*operand;

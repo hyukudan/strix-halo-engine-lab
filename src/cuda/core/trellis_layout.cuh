@@ -1,8 +1,20 @@
 #pragma once
-#include "trellis.cuh"
+#include "trellis_math.cuh"
 #include <cstddef>
 
-namespace strix::glm::rtxpf {
+namespace strix::cuda::core::trellis_ops {
+struct Matrix {
+    const U16 *packed, *suh, *svh;
+    unsigned input, output, bits;
+};
+
+// Decode one lane of a packed 16 x 16 tile into the K-major operand.
+__device__ __forceinline__ void decode_matrix_element(Matrix weight, U16* operand, std::size_t tile, unsigned pos) {
+    const auto out = weight.output;
+    operand[(tile/(out/16)*16+qi(pos))*out+tile%(out/16)*16+qo(pos)] =
+        book(state(weight.packed+tile*16*weight.bits,pos,weight.bits));
+}
+
 // KxN row-major, eight FP16 elements per CUTLASS vector access. With N a
 // multiple of 128, every K row and expert base remains vector-aligned.
 __host__ __device__ inline std::size_t c1_b_index(unsigned tile,unsigned pos,unsigned output) {

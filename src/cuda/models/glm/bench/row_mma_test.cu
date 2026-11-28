@@ -1,7 +1,8 @@
-// GPU exactness check for the few-row trellis kernels (row_mma.cuh): random packed tiles of every
+// GPU exactness check for the few-row trellis kernels: random packed tiles of every
 // rate, random FP16 operands; the row strips must equal the pinned CUTLASS projection GEMM and the
 // C1 grouped MoE (routed and single expert) bit for bit. Exit 0 = every case equal.
-#include "../row_mma.cuh"
+#include "cuda/core/moe_trellis.cuh"
+#include "cuda/core/dense/trellis_row_mma.cuh"
 #include <cutlass/gemm/device/gemm_grouped.h>
 #include <cutlass/gemm/kernel/default_gemm_grouped.h>
 #include <cutlass/epilogue/thread/linear_combination.h>
@@ -10,13 +11,13 @@
 #include <random>
 #include <vector>
 
-namespace strix::glm::rtxpf {
+namespace strix::cuda::core::trellis_ops {
 namespace {
-#include "../projection.inl"
+#include "cuda/core/dense/trellis_projection.inl"
 struct Arena {U16 *operand,*decoded;float* raw;Problem* problem;};
 }
 }
-using namespace strix::glm::rtxpf;
+using namespace strix::cuda::core::trellis_ops;
 
 static void ck(cudaError_t e,const char* what){if(e!=cudaSuccess){std::fprintf(stderr,"CUDA %s: %s\n",what,cudaGetErrorString(e));std::exit(2);}}
 template<class T> T* upload(const std::vector<T>& h){T* d=nullptr;ck(cudaMalloc(&d,h.size()*sizeof(T)),"malloc");ck(cudaMemcpy(d,h.data(),h.size()*sizeof(T),cudaMemcpyHostToDevice),"h2d");return d;}

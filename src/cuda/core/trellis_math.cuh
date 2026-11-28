@@ -1,12 +1,12 @@
 #pragma once
-// CUDA port of glm/moe/glm_trellis_device.hpp (mul1, fragment permutation,
-// H128 rounding boundaries). Original provenance remains in that header.
+// Circular state codebook, fragment permutation and H128 rounding boundaries.
+// Original provenance is recorded in glm/moe/glm_trellis_device.hpp.
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cmath>
 #include <limits>
 
-namespace strix::glm::rtxpf {
+namespace strix::cuda::core::trellis_ops {
 using U16 = std::uint16_t;
 using U32 = std::uint32_t;
 __host__ __device__ inline float hf(U16 h) { return __half2float(__ushort_as_half(h)); }

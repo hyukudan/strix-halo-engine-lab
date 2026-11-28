@@ -1,4 +1,5 @@
-#include "../dsa.cuh"
+#include "cuda/core/compressed_index_attention.cuh"
+#include "../operation_spec.hpp"
 #include "reference.hpp"
 #include <fstream>
 #include <map>
@@ -6,7 +7,8 @@
 #include <random>
 #include <chrono>
 
-using namespace strix::glm::rtxpf;
+using namespace strix::cuda::core::trellis_ops;
+using strix::glm::rtxpf::dsa_index_ids;
 using namespace strix::glm::rtxpf::bench;
 void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 void need(bool b,const char* s){if(!b)throw std::runtime_error(s);}
@@ -119,7 +121,7 @@ int main(int argc,char** argv){try{
     double linear=double(rows)*(4096.*1536+1536.*16384+4096.*512+16384.*4096+1536.*4096+4096.*(128+128+32));
     double absorption=double(rows)*64*2*256*512,index=0,attention=0;
     for(unsigned r=0;r<rows;++r){if((r+1)/4>512)index+=double((r+1)/4)*32*128;attention+=double(en[r])*64*512*2;}
-    std::printf("identity=%s layer=%u C=%u iterations=%u input=%s seed=%s weights=model_real decode=included workspace_bytes=%zu device_ms=%.6f wall_ms=%.6f useful_projection_MAC=%.0f useful_absorption_MAC=%.0f useful_index_MAC=%.0f useful_attention_MAC=%.0f useful_TMAC_s=%.6f\n",dsa_index_identity(mma_index?DsaIndex::mma:index_mode),weights.layer,rows,iters,input_path.empty()?"synthetic_normalized":"captured",input_path.empty()?"20261027":"not_applied",dsa_workspace_bytes(rows,cap),ms,median(walls),linear,absorption,index,attention,(linear+absorption+index+attention)/(ms*1.e9));
+    std::printf("identity=%s layer=%u C=%u iterations=%u input=%s seed=%s weights=model_real decode=included workspace_bytes=%zu device_ms=%.6f wall_ms=%.6f useful_projection_MAC=%.0f useful_absorption_MAC=%.0f useful_index_MAC=%.0f useful_attention_MAC=%.0f useful_TMAC_s=%.6f\n",dsa_index_ids[static_cast<unsigned>(mma_index?DsaIndex::mma:index_mode)],weights.layer,rows,iters,input_path.empty()?"synthetic_normalized":"captured",input_path.empty()?"20261027":"not_applied",dsa_workspace_bytes(rows,cap),ms,median(walls),linear,absorption,index,attention,(linear+absorption+index+attention)/(ms*1.e9));
     std::vector<double> phase_mac={0,double(rows)*(4096.*512+4096.*256),0,double(rows)*(4096.*1536+1536.*16384+1536.*4096+4096.*32),absorption/2,index,0,attention,absorption/2,double(rows)*16384*4096};
     for(unsigned p=0;p<dsa_phases;++p)std::printf("phase %s median_ms=%.6f useful_MAC=%.0f useful_TMAC_s=%.6f\n",dsa_phase_names[p],median(phase_times[p]),phase_mac[p],phase_mac[p]/(median(phase_times[p])*1.e9));
     std::printf("export_layout=PASS bytes=%zu order=latent,index_key,index_gate,pooled_keys\n",dsa_export_bytes(rows));

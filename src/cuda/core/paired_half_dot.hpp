@@ -6,7 +6,7 @@
 #else
 #define STRIX_PAIR_HD
 #endif
-namespace strix::glm::rtxpf {
+namespace strix::cuda::core::trellis_ops {
 STRIX_PAIR_HD inline float paired_half_model(float a,float b,float c,float d,float acc) {
     // Half products are exact in double. Recover cancellation lost while
     // adding the products before adding the accumulator (TwoSum).
