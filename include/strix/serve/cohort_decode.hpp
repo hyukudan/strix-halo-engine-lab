@@ -7,6 +7,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/step_planner.hpp"
+#include "strix/spec/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <cstdint>
@@ -217,6 +218,16 @@ public:
     [[nodiscard]] virtual spec::ChainDrafter* lane_chain_drafter(std::uint32_t /*lane*/, std::uint32_t /*anchor*/,
                                                                  std::uint64_t /*position*/) {
         return nullptr;
+    }
+    // Several model drafters for the lane under the shared per-regime selector (spec::ArmSelector), asked before
+    // lane_chain_drafter at the same points and with the same arguments; two or more arms replace the single drafter
+    // (the command line's SerialGenerationDecoder::chain_arms: the same arms, names, probe gates and tie declarations).
+    // Each drafter continues from (anchor, position), owned by the backend, valid until the lane is released or asked
+    // again; on a resume the backend returns the same arms in the same order (else the lane continues lookup-only).
+    // Empty (default) = the single drafter of lane_chain_drafter.
+    [[nodiscard]] virtual std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t /*lane*/, std::uint32_t /*anchor*/,
+                                                                      std::uint64_t /*position*/) {
+        return {};
     }
     // The engine's speculator data (arbiter windows, hybrid, chain seeds, clock) and cost seeds (verify walls, chain
     // survival). Never change emitted ids. Default: none.

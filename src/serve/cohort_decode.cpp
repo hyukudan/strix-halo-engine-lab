@@ -105,21 +105,34 @@ struct LaneSpecCounts {
     std::uint64_t steps = 0, suspends = 0, resumes = 0;
 };
 std::string lane_speculation_receipt(const LaneSpeculator& sp, std::uint32_t lane, const LaneSpecCounts& counts) {
-    const auto& drafter = sp.drafter();
-    const auto& stats = drafter.stats();
-    const auto& arbiter = drafter.arbiter();
+    // Every drafter's own passes (one drafter, or one per arm under the selector: an idle arm follows without passes).
+    const auto& arbiter = sp.drafter().arbiter();
+    std::uint64_t passes = 0, emitted = 0;
+    for (const auto* d : sp.drafters()) {
+        passes += d->stats().passes;
+        emitted += d->stats().emitted;
+    }
     const auto u = [](std::uint64_t v) { return std::to_string(v); };
     const auto b = [](bool v) { return std::string(v ? "true" : "false"); };
     const auto source = [&](spec::Source s) {
         const auto k = static_cast<std::size_t>(s);
-        return "{\"passes\":" + u(stats.source_passes[k]) + ",\"proposed\":" + u(stats.source_proposed[k]) +
-               ",\"accepted\":" + u(stats.source_accepted[k]) + "}";
+        std::uint64_t n = 0, proposed = 0, accepted = 0;
+        for (const auto* d : sp.drafters()) {
+            n += d->stats().source_passes[k];
+            proposed += d->stats().source_proposed[k];
+            accepted += d->stats().source_accepted[k];
+        }
+        return "{\"passes\":" + u(n) + ",\"proposed\":" + u(proposed) + ",\"accepted\":" + u(accepted) + "}";
     };
+    const auto* selector = sp.selector();
+    const std::string arms = selector ? ",\"arms\":" + u(selector->size()) + ",\"switches\":" + u(selector->switches()) +
+                                            ",\"selector\":\"" + spec::selector_receipt(*selector) + "\""
+                                      : std::string();
     return "{\"lane\":" + u(lane) + ",\"steps\":" + u(counts.steps) + ",\"suspends\":" + u(counts.suspends) +
            ",\"resumes\":" + u(counts.resumes) + ",\"chained\":" + b(sp.chained()) + ",\"lookup_only\":" +
            b(sp.lookup_only()) + ",\"chain_starts\":" + u(sp.chain_starts()) + ",\"ready_false\":" +
-           u(sp.ready_refusals()) + ",\"chain_null\":" + u(sp.chain_refusals()) + ",\"passes\":" + u(stats.passes) +
-           ",\"emitted\":" + u(stats.emitted) + ",\"model\":" + source(spec::Source::model) + ",\"lookup\":" +
+           u(sp.ready_refusals()) + ",\"chain_null\":" + u(sp.chain_refusals()) + arms + ",\"passes\":" + u(passes) +
+           ",\"emitted\":" + u(emitted) + ",\"model\":" + source(spec::Source::model) + ",\"lookup\":" +
            source(spec::Source::lookup) + ",\"serial\":" + source(spec::Source::serial) + ",\"episode_open\":" +
            b(arbiter.episode_open()) + ",\"episode_closed_loss\":" + b(arbiter.episode_loss_ms() >= 0.0) + "}";
 }

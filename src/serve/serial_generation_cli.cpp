@@ -28,7 +28,6 @@
 #include <numeric>
 #include <deque>
 #include <optional>
-#include <sstream>
 #include <ostream>
 #include <random>
 #include <stdexcept>
@@ -672,15 +671,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
             generated = spec::execute_block_token_continuation(request, options.prompt, selector, *verify, max_rows, emit,
                                                                row_rule, round_log ? &*round_log : nullptr);
             // The selector's receipt (printed after the run's speculation summary): passes / tokens / probes / wall per arm.
-            std::ostringstream receipt;
-            receipt << "strix-speculation-selector/v1 arms " << selector.size();
-            for (std::size_t a = 0; a < selector.size(); ++a) {
-                const auto& st = selector.stats(a);
-                receipt << " | " << st.name << " passes " << st.passes << " tokens " << st.tokens << " probes " << st.probes
-                        << " ms " << static_cast<std::uint64_t>(st.ms);
-            }
-            if (selector.active() < selector.size()) receipt << " | active " << selector.stats(selector.active()).name;
-            selector_receipt = receipt.str();
+            selector_receipt = spec::selector_receipt(selector);
         }
     } else {
         // A decoder that samples on the device decides every sampled row there: the same ids for the request's seed,

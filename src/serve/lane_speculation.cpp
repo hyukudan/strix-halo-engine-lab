@@ -94,17 +94,63 @@ LaneSpeculator::LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const
                                std::uint32_t max_rows)
     : backend_(backend), lane_(lane), config_(config), max_rows_(max_rows), target_(backend, lane) {}
 
+bool LaneSpeculator::chained() const noexcept {
+    if (selector_) return std::ranges::any_of(arms_, [](const auto& arm) { return arm->chain.engine() != nullptr; });
+    return chain_.engine() != nullptr;
+}
+
 const spec::BlockDrafter& LaneSpeculator::drafter() const {
+    if (selector_) return selector_->drafter(selector_->active());
     if (!drafter_) throw std::logic_error("lane speculator: not started");
     return *drafter_;
 }
 
-void LaneSpeculator::build(bool with_chain) {
+std::vector<const spec::BlockDrafter*> LaneSpeculator::drafters() const {
+    std::vector<const spec::BlockDrafter*> all;
+    if (drafter_) all.push_back(&*drafter_);
+    for (const auto& arm : arms_) all.push_back(&*arm->drafter);
+    return all;
+}
+
+void LaneSpeculator::reset() {
     speculator_.reset();
+    selector_.reset();
+    arms_.clear();
     drafter_.reset();
+    seen_ = 0;
+}
+
+void LaneSpeculator::build(bool with_chain) {
+    reset();
     (void)spec::make_block_drafter(drafter_, lane_setup(backend_, config_, max_rows_, with_chain ? &chain_ : nullptr));
     speculator_.emplace(*drafter_, target_);
-    seen_ = 0;
+}
+
+void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
+    reset();
+    // The selector runs on the lane drafters' clock (the engine's tuning; default steady_clock, as the command line's).
+    spec::BlockConfig tuned;
+    backend_.tune_lane_speculation(tuned);
+    spec::ArmSelectorConfig policy;
+    policy.clock_ms = tuned.clock_ms;
+    selector_.emplace(std::move(policy));
+    for (const auto& offer : offered) {
+        auto& arm = *arms_.emplace_back(std::make_unique<Arm>());
+        arm.name = offer.name;
+        arm.has_chain = offer.chain != nullptr;
+        arm.chain.attach(offer.chain);
+        (void)spec::make_block_drafter(arm.drafter,
+                                       lane_setup(backend_, config_, max_rows_, arm.has_chain ? &arm.chain : nullptr));
+        (void)selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, {}, offer.wins_ties);
+    }
+    speculator_.emplace(*selector_, target_);
+}
+
+bool LaneSpeculator::same_arms(const std::vector<spec::ChainArm>& offered) const {
+    if (offered.size() != arms_.size()) return false;
+    for (std::size_t a = 0; a < offered.size(); ++a)
+        if (offered[a].name != arms_[a]->name || (offered[a].chain != nullptr) != arms_[a]->has_chain) return false;
+    return true;
 }
 
 void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> stream) {
@@ -122,16 +168,45 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
         if (!engine) ++chain_refusals_;
         return engine;
     };
-    if (!drafter_) {
+    if (!started()) {
         if (!backend_.lane_speculation_ready(lane_)) {
             lookup_only_ = true;
             ++ready_refusals_;
         }
-        spec::ChainDrafter* const engine = lookup_only_ ? nullptr : backend_.lane_chain_drafter(lane_, anchor, position);
-        if (!lookup_only_ && !engine) ++chain_refusals_;
-        chain_.attach(engine);
-        if (engine) ++chain_starts_;
-        build(engine != nullptr);
+        // Two or more arms: the shared selector (the command line's rule: fewer arms = the single drafter).
+        auto offered = lookup_only_ ? std::vector<spec::ChainArm>{} : backend_.lane_chain_arms(lane_, anchor, position);
+        if (offered.size() >= 2U) {
+            build_arms(offered);
+            ++chain_starts_;
+        } else {
+            spec::ChainDrafter* const engine =
+                lookup_only_ ? nullptr : backend_.lane_chain_drafter(lane_, anchor, position);
+            if (!lookup_only_ && !engine) ++chain_refusals_;
+            chain_.attach(engine);
+            if (engine) ++chain_starts_;
+            build(engine != nullptr);
+        }
+    } else if (selector_) {
+        std::vector<spec::ChainArm> offered;
+        if (!backend_.lane_speculation_ready(lane_)) {
+            ++ready_refusals_;
+        } else {
+            offered = backend_.lane_chain_arms(lane_, anchor, position);
+            if (!same_arms(offered)) {
+                ++chain_refusals_;
+                offered.clear();
+            }
+        }
+        if (!offered.empty()) {
+            for (std::size_t a = 0; a < offered.size(); ++a) arms_[a]->chain.attach(offered[a].chain);
+            ++chain_starts_;
+        } else {
+            // The arms' chains are fixed at construction: a lookup-only lane gets one drafter without a chain (the
+            // lookup index is rebuilt from the whole stream below).
+            lookup_only_ = true;
+            chain_.attach(nullptr);
+            build(false);
+        }
     } else if (chain_.engine() != nullptr) {
         if (spec::ChainDrafter* const engine = restart()) {
             chain_.attach(engine);
@@ -145,7 +220,11 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
         }
     }
     if (seen_ > stream.size()) throw std::logic_error("lane speculator: the stream is shorter than the one it saw");
-    drafter_->commit(stream.subspan(static_cast<std::size_t>(seen_)));
+    const auto unseen = stream.subspan(static_cast<std::size_t>(seen_));
+    if (selector_)
+        selector_->commit(unseen);
+    else
+        drafter_->commit(unseen);
     seen_ = stream.size();
     speculator_->start(anchor);
     active_ = true;

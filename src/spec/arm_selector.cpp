@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -144,6 +145,18 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
         x.interval = std::min(x.interval * 2U, cfg_.probe_max);
     }
     probing_ = kNone;
+}
+
+std::string selector_receipt(const ArmSelector& selector) {
+    std::ostringstream receipt;
+    receipt << "strix-speculation-selector/v1 arms " << selector.size();
+    for (std::size_t a = 0; a < selector.size(); ++a) {
+        const auto& st = selector.stats(a);
+        receipt << " | " << st.name << " passes " << st.passes << " tokens " << st.tokens << " probes " << st.probes
+                << " ms " << static_cast<std::uint64_t>(st.ms);
+    }
+    if (selector.active() < selector.size()) receipt << " | active " << selector.stats(selector.active()).name;
+    return receipt.str();
 }
 
 }  // namespace strix::spec

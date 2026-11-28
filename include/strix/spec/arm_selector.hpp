@@ -28,6 +28,7 @@
 //   preference order takes over (a fallback, counted apart from switches).
 
 #include "strix/spec/block_drafter.hpp"
+#include "strix/spec/chain_arm.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -110,5 +111,9 @@ private:
     std::uint32_t ep_n_ = 0;
     double ep_net_ = 0.0, run_ms_ = 0.0, ledger_ = 0.0;
 };
+
+// "strix-speculation-selector/v1 arms N | NAME passes P tokens T probes Q ms M ...[ | active NAME]": the selector's
+// receipt (passes / tokens / probes / wall per arm), printed alike by the command line and the served lane.
+[[nodiscard]] std::string selector_receipt(const ArmSelector& selector);
 
 }  // namespace strix::spec

@@ -12,10 +12,12 @@
 #include "strix/serial_request.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/lane_speculation.hpp"
+#include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_setup.hpp"
 #include "strix/spec/greedy_continuation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -60,22 +62,30 @@ std::vector<std::uint32_t> solo(const CohortRequest& r) {
 
 using Log = std::vector<std::string>;
 
+// A drafter's accuracy and price: wrong where the context length % miss_mod == miss_at; draft wall base + per x k ms.
+struct ChainProfile {
+    std::uint32_t miss_mod = 9, miss_at = 4;
+    double base = 0.6, per = 0.3;
+};
+// A deep drafter (a second arm): rarer misses, a dearer forward.
+constexpr ChainProfile kDeepChain{31U, 7U, 1.4, 0.05};
+
 // A model drafter: the target's continuation of its stream (committed tokens + anchor), wrong at some positions.
 class FakeChain final : public spec::ChainDrafter {
 public:
-    FakeChain(std::vector<std::uint32_t> stream, double* clock, Log* log, std::uint64_t* drafts)
-        : stream_(std::move(stream)), clock_(clock), log_(log), drafts_(drafts) {}
+    FakeChain(std::vector<std::uint32_t> stream, double* clock, Log* log, std::uint64_t* drafts, ChainProfile p = {})
+        : stream_(std::move(stream)), clock_(clock), log_(log), drafts_(drafts), p_(p) {}
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) override {
         std::vector<std::uint32_t> c = stream_;
         c.insert(c.end(), prefix.begin(), prefix.end());
         out.clear();
         for (std::uint32_t d = 0; d < k; ++d) {
             const std::uint32_t truth = next_id(c);
-            const std::uint32_t t = c.size() % 9U == 4U ? (truth + 1U) % kVocab : truth;
+            const std::uint32_t t = c.size() % p_.miss_mod == p_.miss_at ? (truth + 1U) % kVocab : truth;
             out.push_back(t);
             c.push_back(t);
         }
-        *clock_ += 0.6 + 0.3 * static_cast<double>(k);
+        *clock_ += p_.base + p_.per * static_cast<double>(k);
         if (drafts_) ++*drafts_;
         if (log_) log_->push_back("D" + std::to_string(prefix.size()) + "," + std::to_string(k));
     }
@@ -87,6 +97,7 @@ private:
     double* clock_;
     Log* log_;
     std::uint64_t* drafts_;
+    ChainProfile p_;
 };
 
 // The engine's speculator data: the virtual clock, the hybrid switch, verify seeds.
@@ -109,7 +120,7 @@ class SpecBackend final : public CohortBackend {
 public:
     SpecBackend(std::uint32_t lanes, bool chain_on, bool hybrid)
         : ready(lanes, true), chain_starts(lanes, 0), released(lanes, 0), drafts(lanes, 0), lanes_(lanes), ctx_(lanes), chains_(lanes),
-          chain_on_(chain_on), tuning_{&clock, hybrid} {}
+          arm_chains_(lanes), chain_on_(chain_on), tuning_{&clock, hybrid} {}
     std::uint32_t lanes() const override { return lanes_; }
     std::uint32_t rows_per_forward() const override { return 16; }
     std::uint32_t max_positions() const override { return 4096; }
@@ -152,6 +163,7 @@ public:
         ctx_.at(lane).clear();
         ++released.at(lane);
         chains_.at(lane).reset();
+        for (auto& arm : arm_chains_.at(lane)) arm.reset();
     }
     spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         check(ctx_.at(lane).size() == position, "the drafter starts at the lane's committed positions");
@@ -161,6 +173,18 @@ public:
         stream.push_back(anchor);
         chains_[lane] = std::make_unique<FakeChain>(std::move(stream), &clock, log, &drafts[lane]);
         return chains_[lane].get();
+    }
+    // arms_on: two drafters under the shared selector (the near chain = arm 0, the deep chain wins ties).
+    std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
+        if (!arms_on) return {};
+        check(ctx_.at(lane).size() == position, "the arms start at the lane's committed positions");
+        ++chain_starts.at(lane);
+        std::vector<std::uint32_t> stream = ctx_[lane];
+        stream.push_back(anchor);
+        auto& arms = arm_chains_.at(lane);
+        arms[0] = std::make_unique<FakeChain>(stream, &clock, log, &drafts[lane]);
+        arms[1] = std::make_unique<FakeChain>(std::move(stream), &clock, log, &drafts[lane], kDeepChain);
+        return {{arms[0].get(), "near", 0.0, false}, {arms[1].get(), "deep", 0.0, true}};
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override { tuning_.tune(config); }
     void seed_lane_speculation(spec::BlockDrafter& drafter) const override { Tuning::seed(drafter); }
@@ -172,11 +196,13 @@ public:
     std::vector<std::uint32_t> chain_starts, released;
     std::vector<std::uint64_t> drafts;  // model drafts per lane (all its drafters)
     std::uint64_t shared_rounds = 0;
+    bool arms_on = false;
 
 private:
     std::uint32_t lanes_;
     std::vector<std::vector<std::uint32_t>> ctx_;
     std::vector<std::unique_ptr<FakeChain>> chains_;
+    std::vector<std::array<std::unique_ptr<FakeChain>, 2>> arm_chains_;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
     bool chain_on_;
     Tuning tuning_;
@@ -239,6 +265,39 @@ Run reference(const std::vector<std::uint32_t>& prompt, std::uint32_t max_tokens
     return run;
 }
 
+// The command line's continuation with both drafters under the shared selector (serial_generation_cli.cpp: one
+// BlockDrafter per arm from the same setup, ArmSelector default policy on the drafters' clock, add(name, gate, ties)).
+Run reference_arms(const std::vector<std::uint32_t>& prompt, std::uint32_t max_tokens, std::uint32_t eos,
+                   std::size_t* switches = nullptr, std::uint64_t* deep_passes = nullptr) {
+    Run run;
+    double clock = 0.0;
+    const std::vector<std::uint32_t> committed(prompt.begin(), prompt.end() - 1);
+    RefTarget target(committed, &clock, &run.log);
+    FakeChain near_chain(prompt, &clock, &run.log, nullptr), deep_chain(prompt, &clock, &run.log, nullptr, kDeepChain);
+    const Tuning tuning{&clock, false};
+    spec::ArmSelectorConfig policy;
+    policy.clock_ms = [&clock] { return clock; };
+    spec::ArmSelector selector(policy);
+    std::array<std::optional<spec::BlockDrafter>, 2> built;
+    const std::array<spec::ChainArm, 2> arms{{{&near_chain, "near", 0.0, false}, {&deep_chain, "deep", 0.0, true}}};
+    for (std::size_t a = 0; a < arms.size(); ++a) {
+        spec::BlockSetup setup;
+        setup.max_rows = kRows;
+        setup.tune = [&](spec::BlockConfig& c) { tuning.tune(c); };
+        setup.chain = [chain = arms[a].chain](spec::BlockConfig&) -> spec::ChainDrafter* { return chain; };
+        setup.seed = [](spec::BlockDrafter& d) { Tuning::seed(d); };
+        (void)selector.add(spec::make_block_drafter(built[a], setup), arms[a].name, arms[a].probe_min_tokens, {},
+                           arms[a].wins_ties);
+    }
+    const strix::SerialTokenContinuationRequest req{prompt.back(), committed.size(), kVocab, 4096,
+                                                    std::uint64_t{max_tokens} + 1U, eos};
+    const auto result = spec::execute_block_token_continuation(req, committed, selector, target, kRows);
+    run.ids.assign(result.generated_tokens.begin() + 1, result.generated_tokens.end());
+    if (switches) *switches = selector.switches();
+    if (deep_passes) *deep_passes = selector.stats(1).passes;
+    return run;
+}
+
 CohortConfig spec_config() {
     CohortConfig c;
     c.lane_speculation.enabled = true;
@@ -290,10 +349,44 @@ void test_one_lane(bool chain_on, bool hybrid, std::uint32_t max_tokens, std::ui
     check(be.released[0] == 1, name + ": lane released once");
 }
 
+// 1b. Two drafters (CohortBackend::lane_chain_arms) == the command line's continuation under the shared selector: ids,
+// every draft / verify / commit in order, the same arm passes; the receipt names the arms.
+void test_one_lane_arms(std::uint32_t max_tokens, std::uint32_t eos) {
+    const std::string name = "one lane, two arms, eos " + std::to_string(eos);
+    std::size_t ref_switches = 0;
+    std::uint64_t ref_deep = 0;
+    const Run ref = reference_arms(kPromptA, max_tokens, eos, &ref_switches, &ref_deep);
+    SpecBackend be(1, true, false);
+    be.arms_on = true;
+    Run got;
+    be.log = &got.log;
+    CohortDecoder dec(be, spec_config());
+    const auto r = request(1, kPromptA, max_tokens, {eos});
+    dec.submit(r);
+    dec.run();
+    auto res = collect(dec);
+    got.ids = res[1].ids;
+    check(res[1].error.empty(), name + ": no error");
+    check(got.ids == ref.ids, name + ": ids == the selector continuation");
+    check(got.ids == solo(r), name + ": ids == solo");
+    check(got.log == ref.log, name + ": every draft, verify and commit == the selector continuation");
+    check(ref_deep > 0, name + ": the reference ran the second arm (the test exercises the selector)");
+    check(be.chain_starts[0] == 1, name + ": the arms started once");
+    const auto& receipt = res[1].lane_speculation;
+    check(receipt.find("\"arms\":2") != std::string::npos, name + ": the receipt counts two arms");
+    check(receipt.find("\"switches\":" + std::to_string(ref_switches)) != std::string::npos,
+          name + ": the lane switched arms as the command line did");
+    check(receipt.find("strix-speculation-selector/v1 arms 2 | near passes ") != std::string::npos &&
+              receipt.find(" | deep passes " + std::to_string(ref_deep) + " ") != std::string::npos,
+          name + ": the receipt carries the selector line (deep arm passes == the command line's)");
+}
+
 // 2. A second request admitted mid-run: the speculating lane takes the round at a step boundary and resumes alone.
-void test_admit_mid_run(bool ready_on_resume) {
-    const std::string name = ready_on_resume ? "admit mid-run" : "admit mid-run, not ready";
+void test_admit_mid_run(bool ready_on_resume, bool arms = false) {
+    const std::string name = std::string(ready_on_resume ? "admit mid-run" : "admit mid-run, not ready") +
+                             (arms ? ", two arms" : "");
     SpecBackend be(2, true, true);
+    be.arms_on = arms;
     CohortDecoder dec(be, spec_config());
     auto a = request(1, kPromptA, 140);
     const auto b = request(2, kPromptB, 24);
@@ -405,8 +498,12 @@ int main() {
     test_one_lane(true, true, 120, 11);
     test_one_lane(false, false, 120, 11);
     test_one_lane(true, true, 90, 22);  // the stop id (also the command line's EOS) is reached
+    test_one_lane_arms(160, 11);
+    test_one_lane_arms(90, 22);
     test_admit_mid_run(true);
     test_admit_mid_run(false);
+    test_admit_mid_run(true, true);
+    test_admit_mid_run(false, true);
     test_survivor_speculates();
     test_cancel(false);
     test_cancel(true);

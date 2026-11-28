@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/spec/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <functional>
@@ -60,12 +61,7 @@ public:
     // prefill for greedy auto before chain_drafter; two or more arms replace the single chain. Arm 0 is the fallback
     // (always available). Per arm: probe_min_tokens (probe it only while the active arm emits at least this many
     // tokens per pass) and wins_ties (it takes inconclusive probes: stated from device receipts). Never changes ids.
-    struct ChainArm {
-        spec::ChainDrafter* chain = nullptr;
-        std::string name;
-        double probe_min_tokens = 0.0;
-        bool wins_ties = false;
-    };
+    using ChainArm = spec::ChainArm;  // strix/spec/arm_selector.hpp (the served lane declares the same arms)
     virtual std::vector<ChainArm> chain_arms(std::uint32_t, std::uint32_t) { return {}; }
     // Optional engine data for the shared speculator (auto and lookup): arbiter windows, the copy + chain hybrid,
     // chain cost seeds. Called before the request's mode settings (block width, forced lookup, diagnostic prices),

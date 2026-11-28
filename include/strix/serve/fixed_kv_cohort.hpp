@@ -90,6 +90,11 @@ public:
     virtual ~FixedKvLaneBinding() = default;
     [[nodiscard]] virtual spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                             std::uint64_t position) = 0;
+    // Several drafters under the shared selector (CohortBackend::lane_chain_arms); empty = chain_drafter alone.
+    [[nodiscard]] virtual std::vector<spec::ChainArm> chain_arms(std::uint32_t /*lane*/, std::uint32_t /*anchor*/,
+                                                                 std::uint64_t /*position*/) {
+        return {};
+    }
     virtual void tune(spec::BlockConfig& /*config*/) const {}
     virtual void seed(spec::BlockDrafter& /*drafter*/) const {}
     [[nodiscard]] virtual bool ready(std::uint32_t lane) const = 0;
@@ -355,6 +360,10 @@ public:
     [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {
         return lanes_binding_ ? lanes_binding_->chain_drafter(lane, anchor, position) : nullptr;
+    }
+    [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
+                                                              std::uint64_t position) override {
+        return lanes_binding_ ? lanes_binding_->chain_arms(lane, anchor, position) : std::vector<spec::ChainArm>{};
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override {
         if (lanes_binding_) lanes_binding_->tune(config);
