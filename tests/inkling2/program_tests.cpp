@@ -580,10 +580,6 @@ struct EpilogueTrace {
     }
 };
 
-#if defined(STRIX_INKLING2_TEST_CUDA_BINDINGS)
-// The exact R1 latency forms replace their incumbent node one for one: same node list, same edges,
-// every other node unchanged; each incumbent bank readout, controller down projection and (packed
-// recipe) expert pair moves to its form.
 // The FAST decode split replaces exactly the attention nodes (one per visit; device position, or host position on a
 // route-tap recipe) with the same edges; every other node keeps its identity, grid and arguments.
 void check_decode_split(const exec::CudaRecipeProgram& base, const exec::CudaRecipeProgram& split, bool tap) {
@@ -612,6 +608,10 @@ void check_decode_split(const exec::CudaRecipeProgram& base, const exec::CudaRec
     check(moved == mini::kLogicalVisits, "one decode split per visit");
 }
 
+#if defined(STRIX_INKLING2_TEST_CUDA_BINDINGS)
+// The exact R1 latency forms replace their incumbent node one for one: same node list, same edges,
+// every other node unchanged; each incumbent bank readout, controller down projection and (packed
+// recipe) expert pair moves to its form.
 void check_latency_forms(const exec::CudaRecipeProgram& base, const exec::CudaRecipeProgram& forms, bool grouped) {
     const auto& a = base.program.launches;
     const auto& b = forms.program.launches;
