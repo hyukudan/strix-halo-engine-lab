@@ -240,6 +240,19 @@ exit $LASTEXITCODE
                 self.assertEqual(g.trip[0], 91)
                 self.assertIsNone(g.last_smi)
 
+    def test_temperature_only_logs(self):
+        # A hot GPU (margin below --tlimit-min-c, temperature over --temp-max-c) never trips nor writes the latch: one
+        # WARN per episode over a threshold, counted in the receipt.
+        rows = [self.row('84', '4'), self.row('95', '1'), self.row('60', '30'), self.row('90', '20')]
+        self.g.smi_reader(SimpleNamespace(stdout=io.StringIO(''.join(rows))))
+        self.assertIsNone(self.g.trip)
+        self.assertFalse(Path(self.a.latch).exists())
+        self.assertIsNotNone(self.g.last_smi)
+        self.assertEqual(self.g.temperature_warnings, 2)
+        warns = [c.args[0] for c in self.g.log.call_args_list if c.args[0].startswith('WARN temperature')]
+        self.assertEqual(len(warns), 2)
+        self.assertEqual(self.receipt()['temperature_warnings'], 2)
+
     def test_unavailable_replay_is_fatal(self):
         real_spawn = subprocess.Popen
         def unavailable(*args, **kwargs):
