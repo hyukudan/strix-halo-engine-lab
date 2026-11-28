@@ -312,7 +312,10 @@ Coded code_sp(const std::vector<float>& w, std::size_t n, std::size_t k, Techniq
     auto table = wei::sp::default_table<S::bits>();
     if (fit) {  // a sample of about 2^21 weights (every stride-th row)
         const std::size_t stride = std::max<std::size_t>(1U, n * k / (std::size_t{1} << 21U));
-        table = wei::sp::fit_table<S>(w.data(), n, k, stride, weighted ? importance.data() : nullptr);
+        table = wei::sp::fit_table<S>(w.data(), n, k, stride, weighted ? importance.data() : nullptr, 4U,
+                                      [threads](std::size_t count, const auto& candidate) {
+                                          gq::detail::parallel_for(count, threads, candidate);
+                                      });
     }
     auto h = wei::sp::make_header<S>(w.data(), n, k, table);
     Coded c;

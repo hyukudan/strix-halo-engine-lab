@@ -281,6 +281,11 @@ void check_tables() {
     check((lin.flags & sp::kFlagLinear) != 0U, "linear table sets the linear flag");
     check_round_trip<Bits>(w, n, k, lin, "linear table header");
     const auto fitted = sp::fit_table<S>(w.data(), n, k, 1U);
+    const auto parallel = sp::fit_table<S>(w.data(), n, k, 1U, nullptr, 4U,
+                                         [](std::size_t count, const auto& candidate) {
+                                             gq::detail::parallel_for(count, 4U, candidate);
+                                         });
+    check(parallel == fitted, "parallel table search preserves the serial table and ties");
     const auto hf = sp::make_header<S>(w.data(), n, k, fitted);
     check_round_trip<Bits>(w, n, k, hf, "fitted table header");
     const double e_def = sp::table_error<S>(w.data(), n, k, 1U, sp::make_header<S>(w.data(), n, k, sp::default_table<Bits>()), nullptr);

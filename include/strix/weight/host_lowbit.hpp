@@ -593,14 +593,22 @@ inline double table_error(const float* w, std::size_t rows, std::size_t k, std::
     return err;
 }
 
+struct SerialTableSearch {
+    void operator()(std::size_t count, const auto& evaluate) const {
+        for (std::size_t i = 0; i < count; ++i) evaluate(i);
+    }
+};
+
 // Per-tensor table fit (Lloyd on the magnitudes, snapped to representable magnitudes): from the default table,
 // alternate (a) RTN codes and scales of the sampled rows (every row_stride-th) and (b) the least-squares magnitude of
 // every index, sum(imp * |w| * s) / sum(imp * s^2); each continuous table is snapped for every top magnitude in
 // {16, 18, ..., 30} (entries rounded to the nearest representable magnitude, collisions moved up) and the snapped table
 // with the smallest sampled error is kept. Returns the best table seen, the default included (never worse on the sample).
-template <class S>
+// Schedule may evaluate candidates in parallel and must finish all evaluations before returning.
+template <class S, class Schedule = SerialTableSearch>
 inline std::array<std::uint8_t, 8> fit_table(const float* w, std::size_t n, std::size_t k, std::size_t row_stride,
-                                             const float* importance = nullptr, unsigned iterations = 4) {
+                                             const float* importance = nullptr, unsigned iterations = 4,
+                                             const Schedule& schedule = {}) {
     require_coding_shape(w, n, k);
     if (!finite_inputs(w, n, k, importance)) throw std::invalid_argument("Strix pack table fit requires finite inputs");
     const lowbit::NearestRounding nearest;
@@ -656,16 +664,21 @@ inline std::array<std::uint8_t, 8> fit_table(const float* w, std::size_t n, std:
         bool ordered = c[0] > 0.0;
         for (unsigned i = 1; i < L; ++i) ordered = ordered && c[i] > c[i - 1U];
         if (!ordered) break;
+        std::array<std::array<std::uint8_t, 8>, 8> tables{};
+        std::array<double, 8> errors{};
+        schedule(tables.size(), [&](std::size_t candidate) {
+            const lowbit::NearestRounding candidate_rounding;
+            const auto table = snap(c, 16U + 2U * static_cast<unsigned>(candidate));
+            tables[candidate] = table;
+            if (table[0] != 0U)
+                errors[candidate] = table_error<S>(w, n, k, row_stride, header_for<S>(amax, table), importance);
+        });
         std::array<std::uint8_t, 8> iter_best{};
         double iter_err = -1.0;
-        for (unsigned top = 16; top <= 30U; top += 2U) {
-            const auto t = snap(c, top);
-            if (t[0] == 0U) continue;
-            const Header ht = header_for<S>(amax, t);
-            const double e = table_error<S>(w, n, k, row_stride, ht, importance);
-            if (iter_err < 0.0 || e < iter_err) {
-                iter_err = e;
-                iter_best = t;
+        for (std::size_t candidate = 0; candidate < tables.size(); ++candidate) {
+            if (tables[candidate][0] != 0U && (iter_err < 0.0 || errors[candidate] < iter_err)) {
+                iter_err = errors[candidate];
+                iter_best = tables[candidate];
             }
         }
         if (iter_err < 0.0) break;
