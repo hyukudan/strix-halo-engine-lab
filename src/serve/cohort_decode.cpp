@@ -184,6 +184,18 @@ struct CohortDecoder::Lane {
     }
 };
 
+// One regime of CohortConfig::round_arms: the selector of rounds with the same decoding lane count.
+struct CohortDecoder::RoundRegime {
+    explicit RoundRegime(const spec::ArmSelectorConfig& config) : selector(config) {}
+    spec::ArmSelector selector;
+    std::size_t kind[3] = {spec::ArmSelector::kNone, spec::ArmSelector::kNone, spec::ArmSelector::kNone};
+};
+
+std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
+    if (lanes >= round_regimes_.size() || !round_regimes_[lanes]) return {};
+    return spec::selector_receipt(round_regimes_[lanes]->selector);
+}
+
 struct CohortDecoder::StepScratch {
     struct DecodeLane {
         std::vector<std::uint32_t> drafts, chosen;
@@ -215,6 +227,7 @@ struct CohortDecoder::StepScratch {
     std::vector<std::uint32_t> device;
     std::vector<double> device_p, acc, device_acc;
     std::vector<std::uint32_t> rooms;       // each decoding lane's draft room this round
+    std::vector<std::uint32_t> round_emitted;  // round arms: one entry per id the round emitted
     std::vector<CohortProposal> proposals;  // the round's device proposal (CohortBackend::propose_round)
     std::vector<CohortSample> samples;      // the round's sampled lanes (CohortBackend::sample_round)
     std::vector<std::uint32_t> sampled;     // per decoding lane: index into samples + 1 (0 = not a round sample)
@@ -1038,6 +1051,33 @@ void CohortDecoder::step() {
     const bool uniform = batch_rows >= n;
     auto draft_cap = max_draft_for_live(config_, live());
     if (uniform) draft_cap = std::min(draft_cap, batch_rows / static_cast<std::uint32_t>(n) - 1U);
+    // Round arms (CohortConfig::round_arms): 0 = drafts (device + context), 1 = context only, 2 = off.
+    const bool device_on = backend_.device_drafts();
+    bool any_context = false;
+    for (const Lane* l : run) any_context = any_context || l->drafter != nullptr;
+    std::size_t round_kind = 0, round_arm = spec::ArmSelector::kNone;
+    RoundRegime* regime = nullptr;
+    if (config_.round_arms.enabled && n >= std::max(config_.round_arms.min_lanes, 2U) && draft_cap != 0U &&
+        (device_on || any_context)) {
+        if (round_regimes_.size() <= n) round_regimes_.resize(n + 1U);
+        auto& slot = round_regimes_[n];
+        if (!slot) {
+            slot = std::make_unique<RoundRegime>(config_.round_arms.selector);
+            slot->kind[0] = slot->selector.add("drafts");
+            if (device_on && any_context) slot->kind[1] = slot->selector.add("context");
+            slot->kind[2] = slot->selector.add("off");
+        }
+        regime = slot.get();
+        // a round of host-scale cost (below min_round_ms) is noise, not a measured rate: the active arm runs it
+        if (riders.empty() && last_decode_ms_ >= config_.round_arms.min_round_ms)
+            round_arm = regime->selector.begin_pass(0, ~0U);
+        const std::size_t arm = round_arm != spec::ArmSelector::kNone ? round_arm : regime->selector.active();
+        for (std::size_t k = 0; k < 3; ++k)
+            if (regime->kind[k] == arm) round_kind = k;
+        ++round_arm_rounds_[round_kind];
+        if (round_kind == 2U) draft_cap = 0U;
+    }
+    const bool drafts_on_device = device_on && round_kind == 0U;
     auto& device = round.device;
     auto& device_p = round.device_p;
     auto& acc = round.acc;
@@ -1048,7 +1088,6 @@ void CohortDecoder::step() {
     auto& proposals = round.proposals;
     rooms.resize(n);
     proposals.clear();
-    const bool drafts_on_device = backend_.device_drafts();
     for (std::size_t k = 0; k < n; ++k) {
         const Lane& l = *run[k];
         const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
@@ -1277,6 +1316,12 @@ void CohortDecoder::step() {
     rows_ += total_rows;
     total_rows += rider_rows;  // the forward's rows: its prompt rows are priced as rows (the row cost fit)
     observe_cost(total_rows, static_cast<std::uint32_t>(n), decode_ms);
+    if (round_arm != spec::ArmSelector::kNone) {
+        std::size_t emitted_ids = 0;
+        for (std::size_t k = 0; k < n; ++k) emitted_ids += round.decode[k].chosen.size();
+        round.round_emitted.assign(emitted_ids, 0U);  // the selector reads the count (its arms follow no stream)
+        regime->selector.end_pass(round_arm, round.round_emitted, decode_ms);
+    }
     // last_decode_ms_ prices the decode round a prompt pass waits beside (the gap bound). A round that carried draft
     // rows is priced without them (the fitted row cost per draft row): a prompt arriving raises the live lanes and the
     // next round runs under the by-live draft cap, so a lone lane's long window must not shrink the next prompt's

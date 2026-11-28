@@ -7,6 +7,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/step_planner.hpp"
+#include "strix/spec/arm_selector.hpp"
 #include "strix/spec/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
@@ -405,6 +406,29 @@ struct CohortConfig {
         bool log = false;
         std::vector<std::uint32_t> max_draft_by_live{};  // empty uses the full verify width at every admitted lane count
     } lane_speculation;
+    // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
+    // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
+    // that reads its weights once for all rows still pays per-lane device drafting (one drafter chain per lane) and
+    // per-row attention, so a source that wins at one lane can lose at eight. One spec::ArmSelector per decoding lane
+    // count (the regime) picks the round's source among "drafts" (device + context, the incumbent), "context" (context
+    // drafts only: no device proposal is asked; listed when the backend has device drafts and the lane a context
+    // drafter) and "off" (no draft rows), from each round's measured tokens per ms (proposal, verify and commit). Rounds
+    // that carry prompt rows run the active arm and are not samples. Scheduling only: every emitted id is the target's
+    // verified choice, so ids equal those of any single source (EXACT holds). Below min_lanes the round keeps its
+    // drafts (one lane runs the qualified lane policy).
+    struct RoundArms {
+        bool enabled = true;
+        std::uint32_t min_lanes = 2;
+        double min_round_ms = 1.0;  // the previous round's wall below this: the active arm runs, no sample
+        spec::ArmSelectorConfig selector = default_selector();
+        static spec::ArmSelectorConfig default_selector() {
+            spec::ArmSelectorConfig c;
+            c.first_probe = 2;   // a round sums every lane's tokens: fewer passes measure a rate than one lane needs
+            c.probe_passes = 4;
+            c.probe_every = 32;
+            return c;
+        }
+    } round_arms;
 };
 
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
@@ -474,6 +498,10 @@ public:
     [[nodiscard]] std::uint64_t lane_speculation_lookup_only() const noexcept { return lane_spec_lookup_only_; }
     // Speculator starts where CohortBackend::lane_speculation_ready answered false (every lane, every request).
     [[nodiscard]] std::uint64_t lane_speculation_ready_false() const noexcept { return lane_spec_ready_false_; }
+    // Round arms (CohortConfig::round_arms): rounds run per arm ("drafts", "context", "off"; index order) over every
+    // regime, and the receipt of the regime of `lanes` decoding lanes (empty when that regime never chose).
+    [[nodiscard]] std::uint64_t round_arm_rounds(std::size_t arm) const noexcept { return arm < 3 ? round_arm_rounds_[arm] : 0U; }
+    [[nodiscard]] std::string round_arms_receipt(std::uint32_t lanes) const;
     // Decode time (ms) still owed to decoding lanes for prompt time (CohortConfig::prompt_share).
     [[nodiscard]] double prompt_debt_ms() const noexcept { return planner_.debt_ms(); }
     // Test hook: a fixed clock step (ms) per call instead of the wall clock; 0 = wall clock.
@@ -528,6 +556,9 @@ private:
     // Gap-bounded pieces: ms per row of the last prefill pass (its fixed cost removed) and of the last decode round.
     double last_row_ms_ = 0, last_decode_ms_ = 0;
     double last_step_end_ms_ = 0;  // trace_steps: the end of the previous step (scheduler idle before the next)
+    struct RoundRegime;
+    std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
+    std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)
 };
 

@@ -1605,6 +1605,56 @@ void test_backend_faults() {
     }
 }
 
+// Round arms (CohortConfig::round_arms): a backend whose draft rows cost more than the tokens they add (the C8 verify
+// priced far above its plain step) moves the regime to "off"; one whose draft rows are nearly free keeps "drafts".
+// Either way every request's ids equal its solo run, and the switch off keeps the drafted schedule.
+void test_round_arms() {
+    struct Priced : FakeBackend {
+        Priced(double fixed, double per_row) : FakeBackend(4, 32, 23), fixed_(fixed), per_row_(per_row) {}
+        void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                    std::span<std::uint32_t> top) override {
+            FakeBackend::verify(groups, tokens, top);
+            // a drafted round pays a flat per-round cost (per-lane drafter chains) on top of its rows
+            const bool drafted = tokens.size() > groups.size();
+            if (clock) clock->advance_fake_clock(fixed_ + (drafted ? per_row_ * 20.0 : 0.0) + 0.1 * static_cast<double>(tokens.size()));
+        }
+        CohortDecoder* clock = nullptr;
+        double fixed_, per_row_;
+    };
+    const std::uint32_t vocab = 23;
+    for (const bool dear : {true, false}) {
+        for (const bool enabled : {true, false}) {
+            Priced be(10.0, dear ? 12.0 : 0.0);
+            CohortConfig cfg;
+            cfg.prior = {13.3, 0.113, 0.13, 0.0};
+            cfg.round_arms.enabled = enabled;
+            CohortDecoder dec(be, cfg);
+            be.clock = &dec;
+            dec.set_fake_clock(1e-6);
+            std::vector<CohortRequest> reqs;
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                CohortRequest r;
+                r.id = 500 + i;
+                for (std::uint32_t k = 0; k < 6; ++k) r.prompt.push_back((i * 3U + k) % vocab);
+                r.max_tokens = 200;
+                reqs.push_back(r);
+            }
+            for (const auto& r : reqs) dec.submit(r);
+            dec.run();
+            const auto res = dec.take_finished();
+            const std::string name = std::string("round arms ") + (dear ? "dear" : "cheap") + (enabled ? "" : " off");
+            check(res.size() == reqs.size(), name + ": every request finished");
+            for (const auto& r : res)
+                check(r.ids == solo(reqs.at(r.id - 500), vocab), name + ": ids == solo for " + std::to_string(r.id));
+            const auto off = dec.round_arm_rounds(2), drafts = dec.round_arm_rounds(0);
+            if (!enabled) check(off == 0 && drafts == 0, name + ": no regime chose");
+            else if (dear) check(off > 3 * drafts, name + ": the dear regime runs without drafts (" + std::to_string(off) + " off, " + std::to_string(drafts) + " drafts)");
+            else check(drafts > 3 * off, name + ": the cheap regime keeps its drafts (" + std::to_string(drafts) + " drafts, " + std::to_string(off) + " off)");
+            std::cout << name << ": rounds drafts " << drafts << " off " << off << " " << dec.round_arms_receipt(4) << std::endl;
+        }
+    }
+}
+
 int main() {
     test_backend_faults();
     test_owner_callbacks_and_boundary();
@@ -1633,6 +1683,7 @@ int main() {
     test_gap_row_cost_floor();
     test_piece_validation();
     test_chunk_ladder();
+    test_round_arms();
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;

@@ -8,7 +8,7 @@
 //   --workload mixed  alternating
 //   --prompts FILE    one request per line, comma-separated ids (overrides --workload)
 // Usage: strix-cuda-qwen35-cohort (--model GGUF [--turbo-weights converted|native|onfly|off] | --synthetic q8_0|bf16)
-//        [--conc 1,2,4,8] [--draft off,on] [--max-tokens 128] [--max-pos 4096] [--workload edit] [--requests 8]
+//        [--conc 1,2,4,8] [--draft off,on,pinned] [--max-tokens 128] [--max-pos 4096] [--workload edit] [--requests 8]
 //        [--prior 13.3,0.113,0.13] [--max-seconds 100] [--no-graphs]
 //        [--temperature 0] [--top-k 0] [--top-p 1] [--min-p 0] [--seed 0] [--print-ids]
 #include "strix/qwen35/cuda_engine.hpp"
@@ -68,15 +68,17 @@ struct ArmResult {
     std::uint64_t tokens = 0, steps = 0, rows = 0, drafted = 0, accepted = 0;
     std::map<std::uint64_t, std::vector<std::uint32_t>> ids;
     sv::CycleCost fit{};
+    std::uint64_t arm_rounds[3] = {};  // round arms: drafts / context / off rounds
 };
 
 ArmResult run_arm(q::CudaCohortBackend& be, const std::vector<sv::CohortRequest>& reqs, std::uint32_t conc, bool draft,
-                  const sv::CycleCost& prior) {
+                  const sv::CycleCost& prior, bool round_arms = true) {
     sv::CohortConfig cfg;
     be.set_drafting(draft);
     cfg.context_draft = draft;
     cfg.lane_speculation.enabled = draft;
     cfg.prior = prior;
+    cfg.round_arms.enabled = round_arms;
     sv::CohortDecoder dec(be, cfg);
     ArmResult a;
     const auto t0 = Clock::now();
@@ -100,6 +102,7 @@ ArmResult run_arm(q::CudaCohortBackend& be, const std::vector<sv::CohortRequest>
     a.steps = dec.steps();
     a.rows = dec.physical_rows();
     a.fit = dec.cost();
+    for (std::size_t k = 0; k < 3; ++k) a.arm_rounds[k] = dec.round_arm_rounds(k);
     return a;
 }
 }  // namespace
@@ -228,16 +231,18 @@ int main(int argc, char** argv) {
                     all_equal = false;
                     continue;
                 }
-                const auto a = run_arm(be, reqs, c, d == "on", prior);
+                // "pinned": drafts on with the per-regime round arms off (every round drafts)
+                const auto a = run_arm(be, reqs, c, d != "off", prior, d != "pinned");
                 std::uint32_t equal = 0;
                 for (const auto& [id, ids] : a.ids) equal += ids == solo.at(id) ? 1U : 0U;
                 all_equal = all_equal && equal == c;
                 std::printf("arm draft=%s C=%u agg_tok_s=%.1f req_tok_s_mean=%.1f ttft_ms_mean=%.1f wall_ms=%.0f tokens=%llu "
-                            "steps=%llu rows_per_step=%.2f drafted=%llu accepted=%llu fit=%.2f/%.3f/%.3f ids_equal=%u/%u\n",
+                            "steps=%llu rows_per_step=%.2f drafted=%llu accepted=%llu fit=%.2f/%.3f/%.3f rounds=%llu/%llu/%llu ids_equal=%u/%u\n",
                             d.c_str(), c, a.agg, a.req_mean, a.ttft_mean, a.wall_ms, static_cast<unsigned long long>(a.tokens),
                             static_cast<unsigned long long>(a.steps), a.steps ? static_cast<double>(a.rows) / static_cast<double>(a.steps) : 0.0,
                             static_cast<unsigned long long>(a.drafted), static_cast<unsigned long long>(a.accepted),
-                            a.fit.fixed_ms, a.fit.row_ms, a.fit.lane_ms, equal, c);
+                            a.fit.fixed_ms, a.fit.row_ms, a.fit.lane_ms, static_cast<unsigned long long>(a.arm_rounds[0]),
+                            static_cast<unsigned long long>(a.arm_rounds[1]), static_cast<unsigned long long>(a.arm_rounds[2]), equal, c);
                 if (print_ids)
                     for (const auto& [id, ids] : a.ids) {
                         std::printf("ids C=%u request=%llu", c, static_cast<unsigned long long>(id));
