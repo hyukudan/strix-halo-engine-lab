@@ -273,6 +273,27 @@ void test_consumers() {
     expect(placement.rank0.bytes == 8192 && placement.rank1.bytes == 8192 && placement.draft.tensors == 0,
            "rank placement preserves output globals");
 }
+
+// A drafter tensor is read only by a consumer that binds the drafter (the device image of the drafter's rank); the
+// target reference refuses it, and an unknown tensor stays refused for both.
+void test_drafter_reads() {
+    const std::vector<float> gain{0.5F, -1.25F, 2.0F, 3.5F};
+    Fixture f;
+    f.floats("model.mtp.feature_norm.weight", gain, Module::draft_input);
+    f.floats("unknown", gain, Module::unclassified);
+    f.inventory.tensors.at("model.mtp.feature_norm.weight").drafter = true;
+    const CheckpointWeights target(f.inventory);
+    const CheckpointWeights device(f.inventory, CheckpointReadPolicy{.drafter = true});
+    std::vector<float> out(gain.size());
+    bool refused = false;
+    try { target.read("model.mtp.feature_norm.weight", out); } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "the target reference refuses a drafter tensor");
+    device.read("model.mtp.feature_norm.weight", out);
+    expect(out == gain, "the drafter consumer reads the drafter tensor's values");
+    refused = false;
+    try { device.read("unknown", out); } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "an unclassified tensor stays refused");
+}
 } // namespace
 
 int main() try {
@@ -280,6 +301,7 @@ int main() try {
     test_first_block();
     test_moe();
     test_consumers();
+    test_drafter_reads();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

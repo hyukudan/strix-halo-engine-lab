@@ -29,8 +29,11 @@ struct PairPayload {
 // Header-derived lazy weight source for the target reference. Quantized
 // matrices are requested whole (two planes decoded through shared codecs).
 // Plain tensors also support ranged reads, e.g. one embedding row.
+// drafter: the consumer also binds the DSpark drafter's tensors (the device image of the rank that runs the drafter).
+// The target reference keeps it false, so a drafter tensor read by a target binder is refused.
 struct CheckpointReadPolicy {
     bool table_mxfp4 = false;
+    bool drafter = false;
 };
 
 class CheckpointWeights {

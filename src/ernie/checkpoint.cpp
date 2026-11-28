@@ -98,7 +98,7 @@ void CheckpointWeights::read(std::string_view name, std::span<float> out, std::s
     const auto it = inventory_.tensors.find(name);
     if (it == inventory_.tensors.end()) throw std::invalid_argument("ERNIE: missing tensor " + std::string(name));
     const auto& tensor = it->second;
-    if (tensor.drafter || tensor.module == Module::unclassified)
+    if ((tensor.drafter && !policy_.drafter) || tensor.module == Module::unclassified)
         throw std::invalid_argument("ERNIE: no target consumer for " + std::string(name));
     if (weight::slice_dtype(tensor.wire_dtype) != weight::SliceDtype::bytes) {
         read_plain(name, tensor, out, first_element);
