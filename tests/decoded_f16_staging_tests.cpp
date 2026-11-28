@@ -85,6 +85,8 @@ void limits() {
     expect(!df::fits_decoded(wd::Format::bf16, 4096U, 1U), "bf16 has no decoded staging");
     expect(!df::fits_decoded(wd::Format::mxfp4_b32, 0U, 1U), "zero inputs refused");
     expect(!df::fits_decoded(wd::Format::e4m3_b128, 1U << 17U, 1U << 13U), "rows x inputs x 4 < 2^32");
+    static_assert(!df::use_decoded_tile(false, 128U) && !df::use_decoded_tile(true, 16U) && df::use_decoded_tile(true, 17U));
+    static_assert(df::use_decoded_tile(true, 65535U * 128U) && !df::use_decoded_tile(true, 65535U * 128U + 1U));
     static_assert(df::kStaged<wd::Format::e4m3_b128> && df::kStaged<wd::Format::mxfp4_b32>);
     static_assert(!df::kStaged<wd::Format::q8_0>);
     static_assert(df::Block<wd::Format::e4m3_b128>::bytes * 32U == wd::row_bytes(wd::Format::e4m3_b128, 4096U));

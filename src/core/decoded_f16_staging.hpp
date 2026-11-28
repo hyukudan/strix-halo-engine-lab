@@ -44,6 +44,13 @@ inline constexpr bool fits_decoded(wd::Format f, unsigned inputs, unsigned rows)
     return group != 0U && inputs != 0U && inputs % group == 0U && std::uint64_t{rows} * inputs * 4U < (std::uint64_t{1} << 32U);
 }
 
+// Route rule (backend-neutral, the resident Q8_0 rule core/resident_row_plan.hpp use_resident_q8_tile): a FAST / TURBO
+// launch of more rows than the row sweep's widest bucket runs the tile; decode and verify widths stay on the sweep.
+inline constexpr unsigned kSweepRows = 16U;
+inline constexpr bool use_decoded_tile(bool fast_arithmetic, unsigned rows) {
+    return fast_arithmetic && rows > kSweepRows && rows <= 65535U * 128U;
+}
+
 // Host contract (tests): the FP32 multiplier the staging publishes for a block's scale field, and the FP16 operand value.
 inline float e4m3_b128_multiplier(float s) { return s * 256.0F; }
 inline float mxfp4_b32_multiplier(std::uint8_t e) { return weight::scalar_float::e8m0(e); }
