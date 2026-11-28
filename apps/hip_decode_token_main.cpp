@@ -4713,7 +4713,7 @@ static int run_decode_entry(
         };
         if (options.http_serve && batch_slots) {
             const char* eager = std::getenv("STRIX_HTTP_EAGER_SLOTS");
-            std::uint32_t count = 4;
+            std::uint32_t count = strix::serve::kDefaultEagerSlots;
             if (eager) {
                 const auto parsed = strix::decode_cli::parse_u64(eager, "STRIX_HTTP_EAGER_SLOTS");
                 if (parsed > UINT32_MAX) throw std::invalid_argument("STRIX_HTTP_EAGER_SLOTS exceeds uint32");

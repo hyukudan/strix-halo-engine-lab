@@ -44,7 +44,11 @@ bool prepare_admission_slots(std::uint64_t pending, std::size_t active, std::siz
     return true;
 }
 
-inline std::uint32_t eager_slots(std::uint32_t capacity, std::uint32_t eager = 4) {
+// Slots built at server start (0: every slot of the resolved capacity, which already fits memory). Building them
+// on demand inside the first wide cohort made every request of that cohort slow (Qwen HIP, 8 slots: first 8-request
+// cohort 23..35 tok/s against 69 with every slot built at start and the start warm-up; same ids).
+inline constexpr std::uint32_t kDefaultEagerSlots = 0;
+inline std::uint32_t eager_slots(std::uint32_t capacity, std::uint32_t eager = kDefaultEagerSlots) {
     return eager ? std::min(capacity, eager) : capacity;
 }
 inline bool slot_memory_fits(std::uint64_t retained, std::uint64_t active_peak,

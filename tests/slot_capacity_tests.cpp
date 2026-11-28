@@ -180,7 +180,7 @@ void move_equivalence() {
             app::http_slot_should_grow(queued, active, built, capacity, memory_ok, spare));
     }
     for (const auto capacity : {0U, 1U, 3U, 4U, 5U, 16U, UINT32_MAX}) {
-        EXPECT(legacy::http_eager_slots(capacity) == s::eager_slots(capacity));
+        EXPECT(legacy::http_eager_slots(capacity, 4U) == s::eager_slots(capacity, 4U) && s::eager_slots(capacity) == capacity);
         for (const auto eager : {0U, 1U, 4U, 8U, UINT32_MAX})
             EXPECT(legacy::http_eager_slots(capacity, eager) == s::eager_slots(capacity, eager) &&
                 s::eager_slots(capacity, eager) == app::http_eager_slots(capacity, eager));
