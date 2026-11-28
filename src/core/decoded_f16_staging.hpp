@@ -22,9 +22,11 @@
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace strix::core::decoded_f16 {
 
@@ -57,7 +59,11 @@ inline float mxfp4_b32_multiplier(std::uint8_t e) { return weight::scalar_float:
 // FP16 value of the staged E4M3 operand (bits from microscaled_f16::e4m3_f16_pair, the device builder's own function).
 inline float e4m3_operand(std::uint8_t code) {
     const std::uint32_t pair = microscaled_f16::e4m3_f16_pair(std::uint32_t{code} << 8U);
-    return std::bit_cast<float>(wd::software_half_bits(static_cast<std::uint16_t>(pair & 0xFFFFU)));
+    const std::uint32_t h = pair & 0xFFFFU, e = (h >> 10U) & 31U, m = h & 1023U;
+    const float sign = (h & 0x8000U) != 0U ? -1.0F : 1.0F;
+    if (e == 31U) return m != 0U ? std::numeric_limits<float>::quiet_NaN() : sign * std::numeric_limits<float>::infinity();
+    // FP16 value = m 2^-24 (subnormal) or (1024 + m) 2^(e - 25): exact in FP32.
+    return sign * std::ldexp(static_cast<float>(e == 0U ? m : 1024U + m), e == 0U ? -24 : static_cast<int>(e) - 25);
 }
 
 #if defined(__HIPCC__)
