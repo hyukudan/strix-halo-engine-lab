@@ -332,12 +332,16 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
                   {"sp4t-attn-gate", "sp4t-attention-gate-head-v1"}}}},
     {.name = kMiniDecodeSplit, .env = "STRIX_INKLING_DECODE_SPLIT", .option = "",
      .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
-     .ready = {false, false, false, false}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
      .source = "CUDA only, from the plan crossover on (two key chunks or more). RTX nsys attribution of the step program "
                "(ink_rtx n1, code prompt, EXACT): the one-row prefill flash takes 40.8 us x 48 visits = 1.94 ms of a "
-               "9.45 ms critical path per token; earlier RTX rows of the same binding (ink_rtx_dec2 s2, 2,521-token "
-               "prompt, greedy, no speculation): 82.0 / 81.4 -> 104.8 / 103.8 tok/s. Waits for gate v2 decode (FAST) "
-               "and the integrated RTX receipt",
+               "9.45 ms critical path per token. RTX PRO 6000 2026-11-28 (ink_rtx s1, one binary, env the only "
+               "difference, no speculation): code 98.1 / 97.6 -> 113.6 / 114.7 tok/s (1.16x / 1.17x), prose 102.5 -> "
+               "115.1 (1.12x); block drafter code 162.6 -> 161.2 (verify windows keep the lanes path), prose 97.5 -> "
+               "110.1; EXACT ids unchanged. Gate v2 decode (FAST) 2026-11-28, 16 held-out prose windows of 2,048 ids, "
+               "1008 rows: replay KL 0.00015 top-1 0.998 dNLL -0.00005, free-running KL 0.00232 top-1 0.981 dNLL "
+               "+0.00468 -> PASS (the order null alone: KL 0.00018); the reference without the lever is byte-identical "
+               "on re-run (16 / 16)",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", "cuda-sm120-prepared-flash-decode-split-d128-v1"}}}},
 }};

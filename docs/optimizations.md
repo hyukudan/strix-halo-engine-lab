@@ -7549,3 +7549,21 @@ three). CUDA (models/inkling2-mini.toml [speculation.block_lead] cuda = 2): the 
 - **Off switch:** `--dflash off` or `--dspark off`
 - **Measured gain:** gfx1151, 255 decode tokens: code 53.1 -> 61.0 tok/s (+14.8 %, two repetitions each), prose 29.3 -> 30.8 / 32.1 (+5.1..+9.6 %). FAST (SP4 attention + head image), 7 prompts (5 code, 2 prose) x 2 repetitions, selector vs the MTP sidecar alone: geomean 1.089x (min 0.978x) with ties to the block arm, 1.081x (min 0.956x) with ties kept by the sidecar; code sc / c1 / c2 / c3 / c5 47.8 / 51.1 / 44.0 / 48.6 / 46.4 vs 46.6 / 42.0 / 43.5 / 49.7 / 38.3, prose sp / p1 39.5 / 41.5 vs 37.7 / 36.0. An earlier FAST pair on another build (prose 41.2 -> 39.1 / 39.0) did not reproduce.
 - **Preconditions:** HIP build, EXACT / FAST / TURBO, greedy auto speculation, both drafters present and valid
+
+<a id="inkling-cuda-decode-split"></a>
+## Inkling 2 Mini CUDA decode: one-row attention through the shared split-KV decode (FAST / TURBO default)
+
+**Engine:** `inkling2-mini`. **Control:** lever `attn.decode.split@1` (`STRIX_INKLING_DECODE_SPLIT=0|1`). **Default:** on in FAST and TURBO on CUDA.
+
+The resident CUDA decode step ran its 48 attention visits per token (24 layers, core loop 6..17 three times) through the
+one-row prefill flash: 40.8 us per visit, 1.94 ms of a 9.45 ms critical path per token on the RTX PRO 6000. From the plan
+crossover (position 256, two key chunks or more) the step program now binds the shared prepared split-KV decode instead
+(catalog leaves PreparedFlashSplitBf16 / PreparedFlashSplitHostBf16), as a second captured graph keyed by the split bit.
+Verify windows and cohort passes keep their lanes path.
+
+- **Shared home:** include/strix/attention_split_plan.hpp, include/strix/cuda_core/attention.hpp; binding in src/inkling2/inkling2_mini_program_cuda.hpp, lever row in include/strix/profiles/inkling2_mini.hpp
+- **Tier and regime:** FAST, TURBO; CUDA one-request decode (plain steps)
+- **Exactness evidence:** bit-changing, never in EXACT; EXACT ids equal before and after. Gate v2 decode (FAST), 16 held-out prose windows of 2,048 ids, 1008 rows: replay KL 0.00015, top-1 0.998, dNLL -0.00005; free-running KL 0.00232, top-1 0.981, dNLL +0.00468 -> PASS (order null alone KL 0.00018)
+- **Off switch:** `STRIX_INKLING_DECODE_SPLIT=0`
+- **Measured gain:** RTX PRO 6000, one binary, 255 decode tokens, no speculation: code 98.1 / 97.6 -> 113.6 / 114.7 tok/s (1.16x / 1.17x), prose 102.5 -> 115.1 (1.12x); block drafter code 162.6 -> 161.2 (verify windows unchanged), prose 97.5 -> 110.1 (1.13x)
+- **Preconditions:** CUDA sm_120 build with the step program, resident one-row decode at position >= 256, FAST or TURBO
