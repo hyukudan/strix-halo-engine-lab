@@ -1,9 +1,9 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <hip/hip_runtime.h>
-#include "h3/gemm/dense.hpp"
+#include "bf16_wmma_rows.hpp"
 #include <stdexcept>
-namespace strix::h3::gemm {
+namespace strix::core::bf16_wmma_rows {
 namespace {
 using Short16 = short __attribute__((ext_vector_type(16)));
 using Float8 = float __attribute__((ext_vector_type(8)));

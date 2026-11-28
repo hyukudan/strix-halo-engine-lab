@@ -3763,8 +3763,8 @@
       ]
     },
     {
-      "id": "hip-other:src/h3/gemm/dense.hip",
-      "source": "src/h3/gemm/dense.hip",
+      "id": "hip-other:src/core/bf16_wmma_rows.hip",
+      "source": "src/core/bf16_wmma_rows.hip",
       "backend": "hip",
       "formats": [
         "IQ2_XXS",
@@ -5362,7 +5362,7 @@
     "src/h3/block/host_ref.cpp",
     "src/h3/block/safetensors.hpp",
     "src/h3/block/weights.hpp",
-    "src/h3/gemm/dense.hip",
+    "src/core/bf16_wmma_rows.hip",
     "src/h3/gemm/operand.hpp",
     "src/hip/weight/ggml_sources.hpp",
     "src/hip/weight/gsq_f16_codec.hpp",
