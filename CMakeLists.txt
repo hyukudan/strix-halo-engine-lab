@@ -511,6 +511,11 @@ if(BUILD_TESTING)
     target_include_directories(weight_lowbit_tests PRIVATE src include)
     strix_target_warnings(weight_lowbit_tests)
     add_test(NAME weight-lowbit COMMAND weight_lowbit_tests)
+    add_executable(decoded_f16_staging_tests tests/decoded_f16_staging_tests.cpp)
+    target_link_libraries(decoded_f16_staging_tests PRIVATE strix-weight)
+    target_include_directories(decoded_f16_staging_tests PRIVATE src include)
+    strix_target_warnings(decoded_f16_staging_tests)
+    add_test(NAME decoded-f16-staging COMMAND decoded_f16_staging_tests)
     add_executable(weight_e4m3_rows_tests tests/weight_e4m3_rows_tests.cpp)
     target_link_libraries(weight_e4m3_rows_tests PRIVATE strix-weight)
     target_include_directories(weight_e4m3_rows_tests PRIVATE src include)
@@ -5600,6 +5605,16 @@ int main() { return 0; }"
         target_link_libraries(strix-hip-dense-f16-tiled-tests PRIVATE strix_hip_runtime)
         strix_target_warnings(strix-hip-dense-f16-tiled-tests)
         add_test(NAME strix-hip-dense-f16-tiled-tests COMMAND strix-hip-dense-f16-tiled-tests)
+        # Decoded row images (e4m3_b128 / mxfp4_b32) on the f16 projection tile (FAST) vs FP64 reference + row sweep.
+        add_executable(strix-hip-decoded-f16-staging-tests tests/hip_decoded_f16_staging_tests.hip)
+        set_target_properties(strix-hip-decoded-f16-staging-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-decoded-f16-staging-tests PRIVATE
+            ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+        target_include_directories(strix-hip-decoded-f16-staging-tests PRIVATE src include)
+        target_link_libraries(strix-hip-decoded-f16-staging-tests PRIVATE strix_hip_runtime strix-weight)
+        strix_target_warnings(strix-hip-decoded-f16-staging-tests)
+        add_test(NAME strix-hip-decoded-f16-staging-tests COMMAND strix-hip-decoded-f16-staging-tests)
 
         if(STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
             add_executable(strix-hip-moe-q4k-a8-known-rows-tests tests/hip_moe_q4k_a8_known_rows_tests.hip)

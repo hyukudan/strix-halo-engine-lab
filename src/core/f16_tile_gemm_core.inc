@@ -33,8 +33,9 @@ __device__ __forceinline__ void core(const Args& p, std::conditional_t<Compact, 
     static_assert(!Compact || (!kA16 && !kGated));
     constexpr Layout L = Layout::NK;
 #elif defined(STRIX_F16_TILE_Q8)
-// Staging: the Q8_0 block decoder, or a low-bit storage decoder of the same interface (core/lowbit_f16_staging.hpp).
-template <unsigned Capacity, class Staging = q8_f16_staging::Q8F16Staging>
+// Staging: the Q8_0 block decoder, or a low-bit storage decoder of the same interface (core/lowbit_f16_staging.hpp,
+// core/decoded_f16_staging.hpp). kRoundBf16 stores the BF16-rounded FP32 sum (round_stored, RoundStore::incumbent).
+template <unsigned Capacity, class Staging = q8_f16_staging::Q8F16Staging, bool kRoundBf16 = false>
 __device__ __forceinline__ void q8_core(const Args& p, Storage& lds, const Q8ProjectionGroup<Capacity>& group) {
     constexpr bool kA16 = false;
 #else
@@ -449,7 +450,11 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
                 for (unsigned t = 0; t < col_tiles; ++t) {
                     const unsigned col = 16U * t + c;
 #if defined(STRIX_F16_TILE_Q8)
-                    if (col < left) store.put(b, r, col, acc[m][t][j]);
+                    if constexpr (kRoundBf16) {
+                        if (col < left) store.put(b, r, col, round_stored<RoundStore::incumbent>(acc[m][t][j]));
+                    } else {
+                        if (col < left) store.put(b, r, col, acc[m][t][j]);
+                    }
 #else
                     // Projections with round_bf16 store the BF16-rounded FP32 sum (same rounding as fma_rows; Round selects the function).
                     if (col < left) {
