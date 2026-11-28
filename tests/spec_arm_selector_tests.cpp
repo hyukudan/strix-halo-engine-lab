@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -42,7 +43,8 @@ struct PolicyRun {
 
 // regime(pass) -> {arm0 shape, arm1 shape}
 template <class Regime>
-PolicyRun run_policy(std::uint32_t passes, double min_tokens1, Regime regime, std::uint64_t seed = 1, bool tie1 = true) {
+PolicyRun run_policy(std::uint32_t passes, double min_tokens1, Regime regime, std::uint64_t seed = 1, bool tie1 = true,
+                     double max_tokens1 = std::numeric_limits<double>::infinity()) {
     sp::BlockConfig bc;
     bc.clock_ms = [] { return g_clock; };
     sp::BlockDrafter a0(bc), a1(bc);
@@ -50,7 +52,7 @@ PolicyRun run_policy(std::uint32_t passes, double min_tokens1, Regime regime, st
     cfg.clock_ms = [] { return g_clock; };
     sp::ArmSelector sel(cfg);
     sel.add(a0, "bundled");
-    sel.add(a1, "block", min_tokens1, {}, tie1);
+    sel.add(a1, "block", min_tokens1, {}, tie1, max_tokens1);
     PolicyRun r;
     std::vector<std::uint32_t> emitted;
     for (std::uint32_t i = 0; i < passes; ++i) {
@@ -316,6 +318,39 @@ void test_wins_ties_lower_edge() {
                 (unsigned long long)slower.probes1, (unsigned long long)equal.switches);
 }
 
+// RTX one card (Inkling 2 Mini CLI FAST, code, 256 tokens): the block drafter leads (arm 0) at 5.1 tokens per 28.9 ms
+// pass (176.7 tok/s); the bundled sidecar (arm 1) emits 4.81 per 28.1 ms pass (171.2 tok/s). Mirror gate at 2 tokens
+// per pass: the sidecar is never probed while the block arm emits ~5; when the block arm's drafts are rejected (1.05
+// per 10.6 ms pass, synthetic regime) the sidecar is probed again and takes over.
+const Shape kRtxBlock{5.1, 28.9}, kRtxSidecar{4.81, 28.1}, kRtxBlockLow{1.05, 10.6}, kRtxSidecarLow{2.2, 15.0};
+
+void test_upper_gate() {
+    const auto gated = run_policy(60, 0.0, [](std::uint32_t) { return std::pair{kRtxBlock, kRtxSidecar}; }, 3, false, 2.0);
+    AS_CHECK(gated.probes1 == 0 && gated.passes1 == 0, "sidecar probed %llu times above its ceiling",
+             (unsigned long long)gated.probes1);
+    const auto open = run_policy(60, 0.0, [](std::uint32_t) { return std::pair{kRtxBlock, kRtxSidecar}; }, 3, false);
+    AS_CHECK(open.probes1 >= 1, "the unmeasured sidecar was never probed without a ceiling");
+    // regime change: the block arm falls to ~1 token per pass after pass 40; the sidecar opens and takes over
+    const auto low = run_policy(160, 0.0, [](std::uint32_t i) {
+        return i < 40 ? std::pair{kRtxBlock, kRtxSidecar} : std::pair{kRtxBlockLow, kRtxSidecarLow};
+    }, 3, false, 2.0);
+    AS_CHECK(low.probes1 >= 1 && low.final_active == 1, "sidecar not probed / not active below its ceiling (probes %llu)",
+             (unsigned long long)low.probes1);
+    bool threw = false;
+    try {
+        sp::BlockConfig bc;
+        sp::BlockDrafter d(bc);
+        sp::ArmSelector s;
+        (void)s.add(d, "x", 3.0, {}, false, 2.0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    AS_CHECK(threw, "probe_max_tokens below probe_min_tokens accepted");
+    std::printf("upper gate: gated %.2f tok/s (probes 0), ungated %.2f (probes %llu), regime change probes %llu\n",
+                gated.tokens / gated.ms * 1000.0, open.tokens / open.ms * 1000.0, (unsigned long long)open.probes1,
+                (unsigned long long)low.probes1);
+}
+
 void test_config_refused() {
     bool threw = false;
     try {
@@ -333,6 +368,7 @@ int main() {
     test_config_refused();
     test_prose_gate();
     test_prose_ungated();
+    test_upper_gate();
     test_code_switch();
     test_regime_change();
     test_equal_arms_bounded();

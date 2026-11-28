@@ -18,6 +18,9 @@
 // - regime change: when the active rate falls below `drop` x another arm's last measured rate, that arm is probed now;
 // - probe_min_tokens (per arm): probe it only while the active arm emits at least this many tokens per pass. A block
 //   drafter whose forward costs ~B chain steps can only pay where ~B drafts are accepted; the adapter declares it;
+// - probe_max_tokens (per arm): probe it only while the active arm emits at most this many tokens per pass (the mirror
+//   gate: a bundled head, cheap per draft, can only pay where the active block drafter's deep drafts are rejected; a
+//   block arm that leads at depth is not interrupted by probes of an arm that cannot win there); default: no ceiling;
 // - wins_ties (per arm): at the end of an inconclusive episode (rate within probe_band of the bar after probe_passes_max)
 //   the probed arm takes over when it declares wins_ties and its rate is at least (1 - tie_band) x the active rate (a
 //   genuine tie; an arm measured a few % slower never takes over by the tie rule): the adapter states, from device
@@ -33,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -68,7 +72,8 @@ public:
     // Arms in preference order (arm 0 starts); not owned. Returns the arm index.
     using Available = std::function<bool(std::uint64_t context, std::uint32_t rows)>;
     std::size_t add(BlockDrafter& arm, std::string name, double probe_min_tokens = 0.0, Available available = {},
-                    bool wins_ties = false);
+                    bool wins_ties = false,
+                    double probe_max_tokens = std::numeric_limits<double>::infinity());
     void set_row_rule(const RowRule& rule);
     // Stream tokens committed outside the passes (prompt, anchor): every arm.
     void commit(std::span<const std::uint32_t> tokens);
@@ -96,6 +101,7 @@ private:
     struct Arm {
         BlockDrafter* drafter = nullptr;
         double min_tokens = 0.0;
+        double max_tokens = std::numeric_limits<double>::infinity();
         Available available;
         bool wins_ties = false;
         double tok = 0.0, ms = 0.0, n = 0.0;  // decayed sums of own passes

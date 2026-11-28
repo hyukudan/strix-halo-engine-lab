@@ -24,11 +24,14 @@ ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
 }
 
 std::size_t ArmSelector::add(BlockDrafter& arm, std::string name, double probe_min_tokens, Available available,
-                             bool wins_ties) {
+                             bool wins_ties, double probe_max_tokens) {
     if (!(probe_min_tokens >= 0.0)) throw std::invalid_argument("ArmSelector: probe_min_tokens below 0");
+    if (!(probe_max_tokens >= probe_min_tokens))
+        throw std::invalid_argument("ArmSelector: probe_max_tokens below probe_min_tokens");
     Arm a;
     a.drafter = &arm;
     a.min_tokens = probe_min_tokens;
+    a.max_tokens = probe_max_tokens;
     a.available = std::move(available);
     a.wins_ties = wins_ties;
     a.interval = cfg_.probe_every;
@@ -81,7 +84,7 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
     for (std::size_t j = 0; j < arms_.size(); ++j) {
         if (j == active_) continue;
         const auto& b = arms_[j];
-        if (a_tokens < b.min_tokens || !room(j)) continue;
+        if (a_tokens < b.min_tokens || a_tokens > b.max_tokens || !room(j)) continue;
         bool go = false;
         if (!(b.ms > 0.0)) {
             go = pass_ >= cfg_.first_probe;

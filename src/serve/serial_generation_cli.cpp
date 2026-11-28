@@ -666,7 +666,8 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
                 arm_chain = arms[a].chain;
                 auto& arm = spec::make_block_drafter(built[a], setup);
                 seed_costs(arm);
-                (void)selector.add(arm, arms[a].name, arms[a].probe_min_tokens, {}, arms[a].wins_ties);
+                (void)selector.add(arm, arms[a].name, arms[a].probe_min_tokens, {}, arms[a].wins_ties,
+                                   arms[a].probe_max_tokens);
             }
             generated = spec::execute_block_token_continuation(request, options.prompt, selector, *verify, max_rows, emit,
                                                                row_rule, round_log ? &*round_log : nullptr);

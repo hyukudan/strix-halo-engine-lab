@@ -141,7 +141,8 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
         arm.chain.attach(offer.chain);
         (void)spec::make_block_drafter(arm.drafter,
                                        lane_setup(backend_, config_, max_rows_, arm.has_chain ? &arm.chain : nullptr));
-        (void)selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, {}, offer.wins_ties);
+        (void)selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, {}, offer.wins_ties,
+                             offer.probe_max_tokens);
     }
     speculator_.emplace(*selector_, target_);
 }
