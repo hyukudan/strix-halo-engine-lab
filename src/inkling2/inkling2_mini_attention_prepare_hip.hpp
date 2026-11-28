@@ -44,9 +44,9 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     }
 
     // The decode glue of a one-row visit as one grouped launch (attn_core::PreparedGqaGroupedGlue; same bits as the
-    // separate stages). Opt-in: STRIX_INKLING_HIP_PREPARE_GLUE=1, with the round fold on.
+    // separate stages), with the round fold on. STRIX_INKLING_HIP_PREPARE_GLUE=0 keeps the separate stages.
     static bool glue_enabled() {
-        static const bool enabled = strix::envcfg::flag("STRIX_INKLING_HIP_PREPARE_GLUE", false);
+        static const bool enabled = strix::envcfg::flag("STRIX_INKLING_HIP_PREPARE_GLUE", true);
         return enabled;
     }
     bool decode_glue_admitted() const { return glue_enabled(); }
