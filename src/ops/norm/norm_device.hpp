@@ -36,13 +36,19 @@ inline constexpr bool replaces_row_store = requires { requires Store::kReplacesR
 // The output expression of rmsnorm_row for element i (v = the row value, r = the RMS factor, wi = the weight when the
 // Traits read one), then the optional second store. Traits::numerator(v), when declared, replaces the row value in the
 // output only (the RMS factor keeps the unrounded sum of squares); Traits without it emit the same code as before.
+// Traits::product(v, r), when declared, is the v * r of the output (OrderedOperandsOf: source operand order kept).
 template <class Traits, class Store>
 __device__ __forceinline__ void rmsnorm_emit(const typename Traits::Scale* w, typename Traits::ScaleFormat wt, float* yr,
                                              std::size_t base, const Store& store, unsigned i, float v, float r, float wi) {
     constexpr OutputForm form = output_form_of<Traits>();  // the Traits' output rounding (norm.hpp OutputForm)
     if constexpr (requires { Traits::numerator(v); }) v = Traits::numerator(v);
     float y = 0.0F;
-    if constexpr (requires { Traits::finish(v * r, wt); }) y = Traits::finish(v * r, wt);
+    if constexpr (requires { Traits::product(v, r); }) {
+        const float vr = Traits::product(v, r);
+        if constexpr (requires { Traits::finish(vr, wt); }) y = Traits::finish(vr, wt);
+        else if constexpr (form == OutputForm::plain) y = w ? vr * wi : vr;
+        else y = finish<form>(vr, w ? wi : 1.0F, w != nullptr);
+    } else if constexpr (requires { Traits::finish(v * r, wt); }) y = Traits::finish(v * r, wt);
     else if constexpr (form == OutputForm::plain) y = w ? (v * r) * wi : v * r;
     else y = finish<form>(v * r, w ? wi : 1.0F, w != nullptr);
     if constexpr (!replaces_row_store<Store>) yr[i] = y;
@@ -246,7 +252,7 @@ __global__ void rmsnorm_strided_kernel(const typename Traits::Input* x, std::siz
 // steps at h >= 32 J only add those +0 partials (x + +0 = x: a partial is a sum of squares, never -0), its steps
 // 16 J .. 32 pair the lane's registers (a[j] += a[j + h / 32]) and its steps 16 .. 1 are lane shuffles (s[t] = s[t] +
 // s[t + h], every lane reads before any lane writes); then the factor and rmsnorm_emit per value as in the register form.
-// No LDS, no barrier. HIP body (wave32 lane shuffles).
+// No LDS, no barrier. HIP body (wave32 lane shuffles). Traits::add, when declared, is every add of the tree.
 #if defined(__HIPCC__)
 inline constexpr unsigned kWaveRows = 8;
 
@@ -281,13 +287,20 @@ __device__ __forceinline__ void rmsnorm_wave_row(
 #pragma unroll
     for (unsigned h = J / 2U; h > 0U; h >>= 1U) {
 #pragma unroll
-        for (unsigned j = 0; j < h; ++j) a[j] = a[j] + a[j + h];
+        for (unsigned j = 0; j < h; ++j) {
+            if constexpr (requires { Traits::add(a[j], a[j + h]); }) a[j] = Traits::add(a[j], a[j + h]);
+            else a[j] = a[j] + a[j + h];
+        }
     }
     float sum = a[0];
 #pragma unroll
     for (unsigned h = 16U; h > 0U; h >>= 1U) {
         const float upper = __shfl_down(sum, h, 32);
-        if (lane < h) sum = sum + upper;
+        if constexpr (requires { Traits::add(sum, upper); }) {
+            if (lane < h) sum = Traits::add(sum, upper);
+        } else {
+            if (lane < h) sum = sum + upper;
+        }
     }
     const float ss = __shfl(sum, 0, 32);
     const float r = Traits::inv_sqrt(ss / static_cast<float>(n) + eps);

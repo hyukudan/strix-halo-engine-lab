@@ -52,7 +52,7 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
         const core::causal_conv::Args conv{1U, args.raw_keys, args.key_convolution, Full ? args.dynamic_keys : nullptr,
                                            args.key_history, args.key};
         if (lane < Shape::kHeadWidth)
-            core::causal_conv::detail::convolve_channel<Full, true, false, true>(
+            core::causal_conv::detail::convolve_channel<Full, true, false, true, core::causal_conv::OrderedOps>(
                 conv_plan, conv, Shape::kHeadWidth, std::size_t{head} * Shape::kHeadWidth + lane, 0U, 1U);
         const ops::norm::Bf16HeadClipArgs clip{args.key, nullptr, args.key, 1U, Shape::kKvHeads, Shape::kHeadWidth,
                                                Shape::kAttentionEpsilon, Shape::kQkClip, {}};
@@ -61,12 +61,12 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
         const core::causal_conv::Args conv{1U, args.raw_values, args.value_convolution,
                                            Full ? args.dynamic_values : nullptr, args.value_history, args.value};
         if (lane < Shape::kHeadWidth)
-            core::causal_conv::detail::convolve_channel<Full, true, true, true>(
+            core::causal_conv::detail::convolve_channel<Full, true, true, true, core::causal_conv::OrderedOps>(
                 conv_plan, conv, Shape::kHeadWidth, std::size_t{head} * Shape::kHeadWidth + lane, 0U, 1U);
         __syncthreads();  // the wave below reads the whole head, written by the other lanes
         if (lane < 32U)
-            ops::norm::rmsnorm_wave_row<ops::norm::Bf16ScaleSqrtDivTraits, rms_waves(Shape::kHeadWidth)>(
-                args.value, Shape::kHeadWidth, nullptr, typename ops::norm::Bf16ScaleSqrtDivTraits::ScaleFormat{},
+            ops::norm::rmsnorm_wave_row<ops::norm::Bf16OrderedOperandsTraits, rms_waves(Shape::kHeadWidth)>(
+                args.value, Shape::kHeadWidth, nullptr, typename ops::norm::Bf16OrderedOperandsTraits::ScaleFormat{},
                 Shape::kHeadWidth, args.value_rms_epsilon, args.value,
                 Shape::kHeadWidth, head, lane);
     } else {

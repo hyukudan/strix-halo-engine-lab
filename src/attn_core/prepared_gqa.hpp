@@ -384,7 +384,10 @@ typename Backend::Status prepared_gqa_kv_convolution(
 
 // A backend that runs the whole decode glue of a one-row visit (PreparedGqaGlueArgs, prepared_gqa_glue.hpp) as one
 // grouped launch with the arithmetic of the separate stages. decode_glue_admitted() is the backend's own decision
-// (opt-in, layout); the shared code admits only the visit shape the plan covers.
+// (opt-in, layout); the shared code admits only the visit shape the plan covers. The glue keeps the source operand
+// order of every add and multiply where two activations meet (core::ordered_fp: convolution taps and sums, value RMS
+// tree and product), so such a backend's rms_values norms with ops::norm::OrderedOperandsOf traits: then the grouped
+// launch and the separate stages agree bit for bit, also when NaNs of different payloads meet.
 template <class Backend>
 concept PreparedGqaGroupedGlue = requires(const Backend& backend, const PreparedGqaGlueArgs& glue) {
     requires Backend::kFoldRounds;
@@ -739,7 +742,10 @@ inline auto enqueue_bind_convolution_weights(std::span<const std::uint16_t> sour
 }
 
 // One HIP/CUDA implementation for all prepared elementwise stages. Backends
-// supply their dense and RMS launch adapters.
+// supply their dense and RMS launch adapters. The convolutions take the ordered
+// operation set (causal_conv::OrderedOps), as the grouped glue does: a channel
+// convolved here, in a lane step or in the glue launch has the same bits, NaN
+// payloads included.
 template<class Shape, class Stream>
 struct PreparedGqaRowsDevice {
     Stream stream;
@@ -747,7 +753,7 @@ struct PreparedGqaRowsDevice {
     template <bool RoundOutput = false, bool RoundInput = false>
     auto convolve(const core::ShortConvolution& plan, unsigned rows, const float* input, const float* lag_weights,
                   const float* dynamic, float* history, float* output) const {
-        return core::causal_conv::launch_with_store<RoundOutput, RoundInput>(
+        return core::causal_conv::launch_with_store<RoundOutput, RoundInput, core::causal_conv::OrderedOps>(
             plan, {rows, input, lag_weights, dynamic, history, output}, stream);
     }
 
@@ -755,7 +761,7 @@ struct PreparedGqaRowsDevice {
     template <bool RoundOutput = false, bool RoundInput = false, class History>
     auto convolve_lanes(const core::ShortConvolution& plan, unsigned lanes, const float* input, const float* lag_weights,
                         const float* dynamic, History history, float* output) const {
-        return core::causal_conv::launch_lanes<RoundOutput, RoundInput>(
+        return core::causal_conv::launch_lanes<RoundOutput, RoundInput, core::causal_conv::OrderedOps>(
             plan, core::causal_conv::LaneArgs<History>{lanes, input, lag_weights, dynamic, history, output}, stream);
     }
 

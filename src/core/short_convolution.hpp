@@ -2,6 +2,7 @@
 
 #include "strix/device/decode_geometry.hpp"
 #include "decode_state_rows.hpp"
+#include "ordered_fp.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #include "core/pointwise.hpp"
@@ -14,6 +15,7 @@
 #include <cstddef>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 
 namespace strix::core {
 
@@ -148,28 +150,44 @@ STRIX_SHORT_CONV_HD float div(float a, float b) {
 }
 }  // namespace fp
 
+// The add and multiply of the explicit FP32 operations (a trait of the kernel). IncumbentOps = fp:: above: the
+// compiler may commute either operation. OrderedOps = core::ordered_fp: the source operand order is kept, so every
+// kernel that convolves a channel through it returns the same bits, also when a NaN tap meets a NaN weight or sum
+// (finite and infinite results are the same under both).
+struct IncumbentOps {
+    STRIX_SHORT_CONV_HD static float add(float a, float b) { return fp::add(a, b); }
+    STRIX_SHORT_CONV_HD static float mul(float a, float b) { return fp::mul(a, b); }
+};
+struct OrderedOps {
+    STRIX_SHORT_CONV_HD static float add(float a, float b) { return ordered_fp::add(a, b); }
+    STRIX_SHORT_CONV_HD static float mul(float a, float b) { return ordered_fp::mul(a, b); }
+};
+
 // Accumulation order follows the accessor's tap order. CUDA GDN starts with
 // the first multiply, HIP GDN starts at +0, and projected convolution uses
 // explicit FP32 operations even in a TU that enables contraction.
-template <bool ExplicitRound, bool FirstProduct = false, class Index, class Sample, class Weight>
+template <bool ExplicitRound, bool FirstProduct = false, class Ops = IncumbentOps, class Index, class Sample,
+          class Weight>
 STRIX_SHORT_CONV_HD float weighted_taps(Index taps, const Sample& sample, const Weight& weight) {
+    static_assert(ExplicitRound || std::is_same_v<Ops, IncumbentOps>);
     float sum = 0.0F;
     Index tap{0};
     if constexpr (FirstProduct) {
-        sum = fp::mul(sample(tap), weight(tap));
+        sum = Ops::mul(sample(tap), weight(tap));
         ++tap;
     }
     for (; tap < taps; ++tap) {
-        if constexpr (ExplicitRound) sum = fp::add(sum, fp::mul(sample(tap), weight(tap)));
+        if constexpr (ExplicitRound) sum = Ops::add(sum, Ops::mul(sample(tap), weight(tap)));
         else sum += sample(tap) * weight(tap);
     }
     return sum;
 }
 
 // (taps + residual_weight * input) / output_divisor, the epilogue of every row.
+template <class Ops = IncumbentOps>
 STRIX_SHORT_CONV_HD float epilogue(const ShortConvolution& plan, float taps, float input) {
-    const float residual = fp::mul(plan.residual_weight, input);
-    return fp::div(fp::add(taps, residual), plan.output_divisor);
+    const float residual = Ops::mul(plan.residual_weight, input);
+    return fp::div(Ops::add(taps, residual), plan.output_divisor);
 }
 
 // The BF16 store rounding of a rounded convolution output.
@@ -209,9 +227,9 @@ struct Args {
 
 namespace detail {
 
-template <bool RoundOutput>
+template <bool RoundOutput, class Ops = IncumbentOps>
 __device__ __forceinline__ float finish_channel(const ShortConvolution& plan, float sum, float input) {
-    const float result = epilogue(plan, sum, input);
+    const float result = epilogue<Ops>(plan, sum, input);
     if constexpr (RoundOutput) return round_output(result);
     else return result;
 }
@@ -240,7 +258,7 @@ __device__ __forceinline__ void commit_channel(const ShortConvolution& plan, con
 // One channel of `convolve`: the rows row_first, row_first + row_step, ... below args.rows, then (Decode) the history
 // commit. One definition for the kernel below and for fused consumers that convolve channels they own in a block of
 // their own shape.
-template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false>
+template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false, class Ops = IncumbentOps>
 __device__ __forceinline__ void convolve_channel(const ShortConvolution& plan, const Args& args, std::size_t group_width,
                                                  std::size_t channel, std::size_t row_first, std::size_t row_step) {
 #if defined(__clang__)
@@ -257,22 +275,23 @@ __device__ __forceinline__ void convolve_channel(const ShortConvolution& plan, c
         };
         const auto weight = [&](std::size_t lag) {
             const float value = args.static_weights[lag * plan.channels + channel];
-            if constexpr (Dynamic) return __fadd_rn(value, input_value<RoundInput>(projected_taps[lag]));
+            if constexpr (Dynamic) return Ops::add(value, input_value<RoundInput>(projected_taps[lag]));
             return value;
         };
-        const float sum = weighted_taps<true>(plan.taps, sample, weight);
+        const float sum = weighted_taps<true, false, Ops>(plan.taps, sample, weight);
         const auto index = row * plan.channels + channel;
-        args.output[index] = finish_channel<RoundOutput>(plan, sum, input_value<RoundInput>(args.input[index]));
+        args.output[index] = finish_channel<RoundOutput, Ops>(plan, sum, input_value<RoundInput>(args.input[index]));
     }
     if constexpr (Decode) commit_channel<RoundInput>(plan, args, channel);
 }
 
-template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false>
+template <bool Dynamic, bool Decode, bool RoundOutput = false, bool RoundInput = false, class Ops = IncumbentOps>
 __global__ void convolve(const ShortConvolution plan, const Args args, const std::size_t group_width) {
     const std::size_t first_channel = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t channel_stride = std::size_t(gridDim.x) * blockDim.x;
     for (std::size_t channel = first_channel; channel < plan.channels; channel += channel_stride)
-        convolve_channel<Dynamic, Decode, RoundOutput, RoundInput>(plan, args, group_width, channel, blockIdx.y, gridDim.y);
+        convolve_channel<Dynamic, Decode, RoundOutput, RoundInput, Ops>(plan, args, group_width, channel, blockIdx.y,
+                                                                         gridDim.y);
 }
 
 template <bool RoundOutput, bool RoundInput = false>
@@ -392,16 +411,16 @@ inline cudaError_t enqueue_step(const StepArgs& args, cudaStream_t stream) {
 #endif
 
 
-template <bool RoundOutput, bool Decode, bool RoundInput = false>
+template <bool RoundOutput, bool Decode, bool RoundInput = false, class Ops = IncumbentOps>
 inline void enqueue(const ShortConvolution& plan, const Args& args, LaunchPlan config,
                     pointwise::Stream stream) {
     const auto geometry = config.geometry();
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
     if (plan.dynamic_groups != 0) {
-        detail::convolve<true, Decode, RoundOutput, RoundInput><<<grid, block, 0, stream>>>(
+        detail::convolve<true, Decode, RoundOutput, RoundInput, Ops><<<grid, block, 0, stream>>>(
             plan, args, config.group_width);
     } else {
-        detail::convolve<false, Decode, RoundOutput, RoundInput><<<grid, block, 0, stream>>>(
+        detail::convolve<false, Decode, RoundOutput, RoundInput, Ops><<<grid, block, 0, stream>>>(
             plan, args, config.group_width);
     }
 }
@@ -409,7 +428,8 @@ inline void enqueue(const ShortConvolution& plan, const Args& args, LaunchPlan c
 // Each decode thread owns its channel's history. A prefill needs a separate
 // commit so all rows can read the previous history before any update.
 // RoundInput = true: the conv rounds its input and dynamic-tap reads to BF16 (see detail::input_value).
-template <bool RoundOutput, bool RoundInput = false>
+// Ops: the operation set of the rows (IncumbentOps / OrderedOps above).
+template <bool RoundOutput, bool RoundInput = false, class Ops = IncumbentOps>
 inline pointwise::Status launch_with_store(const ShortConvolution& plan, const Args& args,
                                            pointwise::Stream stream) {
     constexpr pointwise::Status success{};
@@ -417,10 +437,10 @@ inline pointwise::Status launch_with_store(const ShortConvolution& plan, const A
     if (!valid(plan, args)) return pointwise::invalid;
     const auto config = launch_plan(plan, args);
     if (args.rows == 1) {
-        enqueue<RoundOutput, true, RoundInput>(plan, args, config, stream);
+        enqueue<RoundOutput, true, RoundInput, Ops>(plan, args, config, stream);
         return pointwise::last_error();
     }
-    enqueue<RoundOutput, false, RoundInput>(plan, args, config, stream);
+    enqueue<RoundOutput, false, RoundInput, Ops>(plan, args, config, stream);
     const auto status = pointwise::last_error();
     if (status != success || plan.taps == 1) return status;
     detail::commit_prefill<RoundOutput, RoundInput><<<config.channel_blocks, LaunchPlan::threads, 0, stream>>>(plan, args);
@@ -446,7 +466,7 @@ struct LaneArgs {
 
 namespace detail {
 
-template <bool Dynamic, bool RoundOutput, bool RoundInput, class History>
+template <bool Dynamic, bool RoundOutput, bool RoundInput, class Ops, class History>
 __global__ void convolve_lanes(const ShortConvolution plan, const LaneArgs<History> args, const std::size_t group_width) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
@@ -469,12 +489,12 @@ __global__ void convolve_lanes(const ShortConvolution plan, const LaneArgs<Histo
         };
         const auto weight = [&](std::size_t lag) {
             const float value = args.static_weights[lag * plan.channels + channel];
-            if constexpr (Dynamic) return __fadd_rn(value, input_value<RoundInput>(projected_taps[lag]));
+            if constexpr (Dynamic) return Ops::add(value, input_value<RoundInput>(projected_taps[lag]));
             return value;
         };
-        const float sum = weighted_taps<true>(plan.taps, sample, weight);
-        const float residual = __fmul_rn(plan.residual_weight, input_value<RoundInput>(input[channel]));
-        const float result = __fdiv_rn(__fadd_rn(sum, residual), plan.output_divisor);
+        const float sum = weighted_taps<true, false, Ops>(plan.taps, sample, weight);
+        const float residual = Ops::mul(plan.residual_weight, input_value<RoundInput>(input[channel]));
+        const float result = __fdiv_rn(Ops::add(sum, residual), plan.output_divisor);
         const auto index = std::size_t{lane} * plan.channels + channel;
         if constexpr (RoundOutput) args.output[index] = weight::scalar_float::bf16_round(result);
         else args.output[index] = result;
@@ -492,7 +512,7 @@ inline bool valid_lanes(const ShortConvolution& plan, const LaneArgs<History>& a
 }
 
 // One launch for every lane: grid (channel blocks, lanes).
-template <bool RoundOutput, bool RoundInput = false, class History>
+template <bool RoundOutput, bool RoundInput = false, class Ops = IncumbentOps, class History>
 inline pointwise::Status launch_lanes(const ShortConvolution& plan, const LaneArgs<History>& args,
                                       pointwise::Stream stream) {
     if (!valid_lanes(plan, args)) return pointwise::invalid;
@@ -500,10 +520,10 @@ inline pointwise::Status launch_lanes(const ShortConvolution& plan, const LaneAr
                     args.lanes);
     const std::size_t group_width = plan.dynamic_groups == 0 ? 0 : plan.channels / plan.dynamic_groups;
     if (plan.dynamic_groups != 0) {
-        detail::convolve_lanes<true, RoundOutput, RoundInput><<<grid, LaunchPlan::threads, 0, stream>>>(
+        detail::convolve_lanes<true, RoundOutput, RoundInput, Ops><<<grid, LaunchPlan::threads, 0, stream>>>(
             plan, args, group_width);
     } else {
-        detail::convolve_lanes<false, RoundOutput, RoundInput><<<grid, LaunchPlan::threads, 0, stream>>>(
+        detail::convolve_lanes<false, RoundOutput, RoundInput, Ops><<<grid, LaunchPlan::threads, 0, stream>>>(
             plan, args, group_width);
     }
     return pointwise::last_error();

@@ -5,6 +5,7 @@
 
 #if defined(__HIPCC__)
 #include "norm_presets.hpp"
+#include "core/ordered_fp.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <limits>
@@ -61,6 +62,16 @@ struct DeclaredSqrtOf : Base {
     __device__ static float inv_sqrt(float value) { return __fdiv_rn(1.0F, ::strix::numeric::declared_sqrt(value)); }
 };
 using Bf16DeclaredSqrtTraits = DeclaredSqrtOf<Bf16ScaleSqrtDivTraits>;
+
+// The same rows with the tree adds and the output product in source operand order (core::ordered_fp): every kernel
+// that norms a row through these Traits returns the same bits, also when NaNs of different payloads meet in the tree
+// or in v * r. Finite and infinite results equal Base's (rmsnorm_wave_row and rmsnorm_emit use the hooks).
+template <class Base>
+struct OrderedOperandsOf : Base {
+    __device__ static float add(float a, float b) { return ::strix::core::ordered_fp::add(a, b); }
+    __device__ static float product(float v, float r) { return ::strix::core::ordered_fp::mul(v, r); }
+};
+using Bf16OrderedOperandsTraits = OrderedOperandsOf<Bf16ScaleSqrtDivTraits>;
 using Bf16DeclaredSqrtPlainTraits = DeclaredSqrtOf<Bf16ScaleSqrtDivPlainTraits>;
 
 namespace detail {
