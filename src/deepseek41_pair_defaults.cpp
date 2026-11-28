@@ -287,10 +287,12 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
     inputs.regime.promotion_execution = promotion;
     auto out = p::resolve(profile_engine(), inputs);
-    // A drafter seed rides only on the bounded replay (its rows above the cut, seed <= R); D1 alone would widen its cone.
+    // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
+    // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
+    // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).
     if (const auto* d1 = out.find("d1_prefill"); o.draft_rows != 0U && d1 != nullptr && d1->value == "1") {
         const auto bound = resolved_replay_rows(out);
-        if (bound == 0U || o.draft_rows > bound) return std::nullopt;
+        if (bound != 0U && o.draft_rows > bound) return std::nullopt;
     }
     return out;
 }

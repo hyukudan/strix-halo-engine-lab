@@ -538,11 +538,7 @@ void ds41() {
             const auto server = cells(serve_o, "1", prompt, pd::App::serve, profile);
             const bool fast = std::string_view(profile) != "exact", banded = fast && prompt >= 4096U;
             const bool replay = banded && prompt <= 8192U;
-            if (banded && !replay) {
-                check(server.at("d1_prefill") == "declined" && cli.at("d1_prefill") == "1" && cli.at("decoder_replay") == "0",
-                      std::string("ds41: without the replay the seeded server declines D1 (") + profile + ")");
-                continue;
-            }
+            // Without a replay row (8,193..32,768) the seed widens the cone and the seeded server keeps the CLI's D1.
             gate(std::string("ds41+request+") + profile + "+" + std::to_string(prompt), cli, server, {});
             check(server.at("d1_prefill") == (banded ? "1" : "0") && server.at("decoder_replay") == (replay ? "512" : "0"),
                   std::string("ds41: the seeded server request resolves the CLI cells (") + profile + ")");
@@ -554,6 +550,13 @@ void ds41() {
         seeded.draft_rows = 513;  // a seed wider than R: the bounded plan refuses it, so the band declines
         check(cells(seeded, "0", 8192U, pd::App::serve, "fast").at("d1_prefill") == "declined",
               "ds41: a seed wider than the replay bound declines D1");
+        // Where the band has no replay row (8,193..32,768) the seed does not decline, whatever its width.
+        for (const std::uint32_t seed : {128U, 513U}) {
+            seeded.draft_rows = seed;
+            const auto fast32k = cells(seeded, "0", 32768U, pd::App::serve, "fast");
+            check(fast32k.at("d1_prefill") == "1" && fast32k.at("decoder_replay") == "0",
+                  "ds41: a seed of " + std::to_string(seed) + " rows keeps D1 in the FAST 32K band (no replay row)");
+        }
         // The seed bound is the resolved R (512 in the FAST 8K band), not the smallest qualified bound (256).
         for (const std::uint32_t seed : {255U, 256U, 257U, 384U, 512U}) {
             seeded.draft_rows = seed;
