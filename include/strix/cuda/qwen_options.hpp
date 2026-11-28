@@ -40,7 +40,6 @@ struct Request {
     pr::Inputs inputs;                     // lever options (cli) and the environment lookup (empty: process env)
     bool print_effective_config = false;   // --print-effective-config
     std::optional<bool> release_by_layer;  // typed explicitly
-    bool no_mtp = false;
     bool auto_mtp = true;
     bool blocks_typed = false;             // --blocks / --block-rows typed: the schedule is the caller's
     bool no_mtp = false;                   // --no-mtp: skip the default sidecar or disable a typed one
@@ -105,7 +104,6 @@ inline bool take(int argc, char** argv, int& i, Request& r) {
         else if(value==qwen_packs::gsq_i8_turbo_contract) c.expert_arithmetic=qwen_packs::ExpertArithmetic::gsq_i8_turbo;
         else throw std::invalid_argument("--expert-arithmetic requires incumbent, gsq-iq3s-a8-dot4-cuda-v1, gsq-iq-bf16mma-cuda-v1 or gsq-iq-i8mma-turbo-cuda-v1");
     }
-    else if (a == "--no-mtp") r.no_mtp = true;
     else if (a == "--mtp-sidecar") c.mtp_sidecar_gguf = next();
     else if (::strix::session::speculation_opt_out_argument(a)) r.no_mtp = true;
     else if (a == "--draft-vocab") c.draft_vocab = next();
