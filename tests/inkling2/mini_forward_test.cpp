@@ -1,7 +1,9 @@
 #include "inkling2/inkling2_mini_forward.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <limits>
@@ -51,6 +53,14 @@ struct Fixture {
 
 int main() {
     try {
+        constexpr std::array<std::uint32_t, 5> source{0x80000000U, 0x3f808000U, 0x3f818000U,
+                                                     0x00008001U, 0x7f800001U};
+        constexpr std::array<std::uint32_t, 5> rounded{0x80000000U, 0x3f800000U, 0x3f820000U,
+                                                      0x00010000U, 0x7fc00001U};
+        auto row = std::bit_cast<std::array<float, source.size()>>(source);
+        strix::core::round_bf16_reference(row);
+        if (std::bit_cast<std::array<std::uint32_t, source.size()>>(row) != rounded) return 6;
+
         Fixture fixture;
         const std::vector<float> embedding(kHiddenWidth, 1.0F);
         const auto result = mini_forward_row(fixture, 7, embedding);
