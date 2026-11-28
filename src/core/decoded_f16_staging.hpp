@@ -116,6 +116,8 @@ struct Staging {
 }  // namespace strix::core::decoded_f16
 
 #if defined(__HIPCC__)
+#include "strix/hip/legacy_intrinsics.hpp"  // STRIX_HIP_WMMA_F16 (tile core)
+#include "strix/hip/legacy_launch.hpp"      // STRIX_HIP_LAUNCH, LaunchRequirement::Rdna3Layout
 #include "core/f16_tile_gemm.hpp"
 
 namespace strix::core::f16_tile_gemm {
