@@ -193,6 +193,23 @@ void documentation_receipt(const char* path) {
 // FAST and TURBO resolve the gated route (the 512-row window; + A4W4 48-63 only where its own row passed) only inside a
 // regime ledger row on gfx1151, one rank, one lane, the IU4 pack and a known execution (band timing rows bind to it);
 // the previous route elsewhere.
+// The promotion key of a run: a known scope spells pack / route / ranks beside the unchanged ordinary execution; an
+// unknown scope (or an unknown device product) leaves the promotion execution empty.
+void promotion_key() {
+    const std::string product = "gfx1151|AMD Radeon Graphics|cu40|mem137438953472|clk2900000|hip70253211|drv70253211";
+    const std::string sha(64, 'b');
+    const auto plain = hp::run_regime(product, 8192U, 8272U, 1U, "mtp=off|tp=off");
+    require(!plain.execution.empty() && plain.promotion_execution.empty(), "no scope: ordinary execution only");
+    const sp::PromotionScope scope{product, sha, "cli", 1U};
+    const auto keyed = hp::run_regime(product, 8192U, 8272U, 1U, "mtp=off|tp=off", scope);
+    require(keyed.execution == plain.execution, "the ordinary execution spelling is unchanged by a scope");
+    require(keyed.promotion_execution.find("pack=" + sha + "|route=cli|ranks=1") != std::string::npos &&
+                keyed.regime(8192U).promotion_execution == keyed.promotion_execution,
+            "a known scope spells pack / route / ranks in the promotion key");
+    require(hp::run_regime("", 8192U, 8272U, 1U, "mtp=off|tp=off", scope).promotion_execution.empty(),
+            "an unknown device product has no promotion key");
+}
+
 void scoped_fast_route() {
     const std::string execution = "exec/v1 backend=hip device=gfx1151|fixture prompt=8192 context=8272 lanes=1";
     const hp::Scope solo{true, true};
@@ -338,6 +355,7 @@ void scoped_fast_route() {
 
 int main(int argc, char** argv) {
     pending_composite_and_exact_identity();
+    promotion_key();
     scoped_fast_route();
     diagnostic_windows();
     exact_window_receipt();

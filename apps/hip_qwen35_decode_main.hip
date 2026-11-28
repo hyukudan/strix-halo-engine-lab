@@ -158,7 +158,11 @@ int main(int argc, char** argv) try {
     const bool iu4_pack = !inspect && hip_profile::iu4_pack(model);
     const std::uint64_t capacity = maxpos ? std::uint64_t{maxpos} : prompt.size() + gen + HipEngine::max_rows();
     const std::string settings = "mtp=" + spec_args.mtp + "|tp=" + (tp_rank < 0 ? "off" : "on");
-    const auto prefill_run = hip_profile::run_regime(device_product, prompt.size(), capacity, gen, settings);
+    // The promotion scope (pack content identity, route, ranks): read once, only when this run spells the promotion key.
+    // The tensor-parallel decode names two ranks; every rank still prefills the whole prompt alone.
+    const bool promotion_wanted = !inspect && hip_profile::promotion_key_wanted(hip_profile::App::decode);
+    const auto promotion = strix::profile::promotion_scope(promotion_wanted, device_product, model, "cli", tp_rank < 0 ? 1U : 2U);
+    const auto prefill_run = hip_profile::run_regime(device_product, prompt.size(), capacity, gen, settings, promotion);
     auto profile_inputs = command.inputs;
     profile_inputs.regime = prefill_run.regime(prompt.size());
     // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
