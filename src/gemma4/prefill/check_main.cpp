@@ -1,4 +1,5 @@
 // Full-model diagnostics are an explicit CLI, never a ctest or admission token.
+#include "strix/env_flags.hpp"
 #include <array>
 #include "check_profile.hpp"
 #include "device.hpp"
@@ -636,7 +637,7 @@ int main(int argc, char** argv) try {
                             m.observe(ref, cand);
                             // Diagnostic: STRIX_G4_CHECK_TAIL_TOP2=N prints the top-2 ids/logits of the last N rows
                             // (reference and candidate), to read greedy flips as near-ties.
-                            static const unsigned tail = [] { const auto* e = std::getenv("STRIX_G4_CHECK_TAIL_TOP2"); return e ? unsigned(std::atoi(e)) : 0U; }();
+                            static const unsigned tail = [] { const auto* e = strix::envcfg::lookup_unrecorded("STRIX_G4_CHECK_TAIL_TOP2"); return e ? unsigned(std::atoi(e)) : 0U; }();
                             const auto row = chunk.position + r + i;
                             if (tail && row + tail >= count) {
                                 const auto top2 = [](std::span<const float> v) {

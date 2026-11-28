@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "session_engine.hpp"
 #include <algorithm>
 #include <set>
@@ -134,7 +135,7 @@ struct SessionEngine::Impl {
                 prefix->state->frontier()!=prefix->tokens.size() ||
                 !std::equal(prefix->tokens.begin(),prefix->tokens.end(),l.request.prompt.begin())) return false;
             if(prefix->purpose==PrefixSnapshot::Purpose::complete_turn) {
-                const auto* forced=std::getenv("STRIX_G4_DFLASH");
+                const auto* forced=strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
                 if(l.request.dflash==DraftMode::on || (l.request.dflash==DraftMode::automatic &&
                     forced && std::string_view(forced)=="on")) return false;
             }

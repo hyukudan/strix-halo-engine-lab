@@ -1,4 +1,5 @@
 // Host g4-v1 graph: HF Gemma4 text semantics, with the declared scalar/reduction recipe.
+#include "strix/env_flags.hpp"
 #include "target.hpp"
 #include "cpu/core/dense.hpp"
 #include "gemma4/exl3/format.hpp"
@@ -116,7 +117,7 @@ bool same_config(const ModelConfig& a, const ModelConfig& b) {
     return true;
 }
 std::uint32_t host_workers(std::uint32_t requested) {
-    const char* setting = std::getenv("STRIX_G4_HOST_PARALLEL");
+    const char* setting = strix::envcfg::lookup_unrecorded("STRIX_G4_HOST_PARALLEL");
     return setting && std::string_view(setting) == "0" ? 1U : requested;
 }
 }

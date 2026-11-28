@@ -355,7 +355,7 @@ private:
 
 LookupConfig LookupConfig::from_environment() {
     LookupConfig c;
-    const auto* v = std::getenv("STRIX_G4_LOOKUP");
+    const auto* v = strix::envcfg::lookup_unrecorded("STRIX_G4_LOOKUP");
     const std::string mode = v ? v : "";
     if (mode == "0" || mode == "off") {
         c.enabled = false;

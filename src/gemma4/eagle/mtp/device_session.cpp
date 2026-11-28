@@ -1,4 +1,5 @@
 // Device MTP sessions: shared immutable DeviceModel, reusable drafters (no per-request state besides one hidden row).
+#include "strix/env_flags.hpp"
 #include "device.hpp"
 #include "session.hpp"
 
@@ -9,7 +10,7 @@
 namespace strix::gemma4::eagle::mtp {
 namespace {
 bool enabled(const char* name) {
-    const auto* v = std::getenv(name);
+    const auto* v = strix::envcfg::lookup_unrecorded(name);
     return !v || std::string_view(v) != "0";
 }
 struct Assets {

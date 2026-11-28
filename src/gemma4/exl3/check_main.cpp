@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "pack.hpp"
 #include "format.hpp"
 #include "gemma4/kernels/device.hpp"
@@ -197,7 +198,7 @@ void speed_all(const Args& args, g4::RopeTables rope) {
     plan.set("attention", "canonical"); plan.set("qualified", false);
     auto switches = Json::object();
     for (const auto* name : {"STRIX_G4_SHARED_WEIGHTS", "STRIX_G4_GRAPHS", "STRIX_G4_FUSION", "STRIX_G4_EXL3_OUTPUT_TILE", "STRIX_G4_EXL3_COLUMN_CACHE", "STRIX_G4_PREFILL_PREPARE"}) {
-        const auto* value = std::getenv(name); switches.set(name, !value || std::string(value) != "0");
+        const auto* value = strix::envcfg::lookup_unrecorded(name); switches.set(name, !value || std::string(value) != "0");
     }
     plan.set("off_switches", switches);
 #if defined(__linux__)
@@ -411,7 +412,7 @@ int main(int argc, char** argv) {
         meta.set("load_s", elapsed(t));
         auto switches = Json::object();
         for (const auto* name : {"STRIX_G4_SHARED_WEIGHTS", "STRIX_G4_GRAPHS", "STRIX_G4_FUSION", "STRIX_G4_EXL3_OUTPUT_TILE", "STRIX_G4_EXL3_COLUMN_CACHE", "STRIX_G4_PREFILL_PREPARE"}) {
-            const auto* value = std::getenv(name);
+            const auto* value = strix::envcfg::lookup_unrecorded(name);
             switches.set(name, !value || std::string(value) != "0");
         }
         meta.set("off_switches", switches);

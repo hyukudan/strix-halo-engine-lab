@@ -1,4 +1,5 @@
 // MTP assistant drafter: safetensors loader, synthetic weights, host g4-v1 reference.
+#include "strix/env_flags.hpp"
 #include "mtp.hpp"
 #include "gemma4/kernels/ops.hpp"
 #include "gemma4/model/model.hpp"
@@ -60,7 +61,7 @@ void Config::validate() const {
     require(embedding_scale == gemma4::embedding_scale, "embedding scale");
 }
 std::uint32_t top_k_from_environment(std::uint32_t fallback) {
-    const char* v = std::getenv("STRIX_G4_MTP_TOPK");
+    const char* v = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_TOPK");
     if (!v || !*v) return fallback;
     const auto k = std::strtoul(v, nullptr, 10);
     require(k >= 1 && k <= 64, "STRIX_G4_MTP_TOPK must be 1..64");

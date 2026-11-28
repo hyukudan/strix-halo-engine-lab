@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "host_backend.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -54,7 +55,7 @@ HostBackend::HostBackend(const ModelManifest& manifest, RopeTables tables, std::
                          std::unique_ptr<core::DenseReference> operators, std::string_view name)
     : manifest_(manifest), tables_(tables), target_(bind_host_weights(manifest),tables,workers,{},std::move(operators)),
       workers_(std::clamp(workers,1U,16U)), name_(name) {
-    const auto* setting = std::getenv("STRIX_G4_HOST_PARALLEL");
+    const auto* setting = strix::envcfg::lookup_unrecorded("STRIX_G4_HOST_PARALLEL");
     if (setting && std::string(setting) == "0") workers_ = 1;
 }
 std::unique_ptr<StreamState> HostBackend::create_stream() { return std::make_unique<HostState>(manifest_.config); }

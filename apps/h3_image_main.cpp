@@ -1,4 +1,5 @@
 // MiniMax H3 image runner. The transformer, text encoder, attention and sampler are shared with H3 video.
+#include "strix/env_flags.hpp"
 #include "h3/block/image_policy.hpp"
 #include "h3/block/torch_rng.hpp"
 #include "h3/common/png.hpp"
@@ -97,7 +98,7 @@ Args parse(int argc,char** argv) {
         if(i8 && w4) throw std::invalid_argument("image: multiple checkpoints; select --dit FILE");
         a.dit=i8?base+"int8_convrot.safetensors":w4?base+"w4a8.safetensors":a.model+"/transformer";
     }
-    if(a.tokenizer.empty()) { const auto* env=std::getenv("H3_TOKENIZER_DIR");a.tokenizer=env?env:a.model+"/tokenizer"; }
+    if(a.tokenizer.empty()) { const auto* env=strix::envcfg::lookup_unrecorded("H3_TOKENIZER_DIR");a.tokenizer=env?env:a.model+"/tokenizer"; }
     if(a.pdd.empty() && std::filesystem::exists(a.model+"/pdd_fused_heads.safetensors")) a.pdd=a.model+"/pdd_fused_heads.safetensors";
     if(a.vae.empty()) {
         a.vae=a.model+"/vae/minimax_h3_image_vae_fp16.safetensors";

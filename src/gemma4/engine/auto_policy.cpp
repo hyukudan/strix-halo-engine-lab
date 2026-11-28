@@ -161,7 +161,7 @@ strix::serve::Json AutoPolicy::receipt() const {
 }
 MultiStreamConfig MultiStreamConfig::from_environment() {
     MultiStreamConfig c;
-    if (const auto* v = std::getenv("STRIX_G4_DRAFT_MULTI")) c.enabled = std::string(v) != "0";
+    if (const auto* v = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT_MULTI")) c.enabled = std::string(v) != "0";
     const double k = strix::env_number<double>("STRIX_G4_DRAFT_MULTI_K",c.max_k,1,7);
     if (k != std::floor(k)) throw std::invalid_argument("STRIX_G4_DRAFT_MULTI_K must be an integer 1..7");
     c.max_k = std::uint32_t(k);
@@ -175,7 +175,7 @@ strix::serve::Json MultiStreamConfig::json() const {
 }
 ConfidenceConfig ConfidenceConfig::from_environment() {
     ConfidenceConfig c;
-    const auto* v = std::getenv("STRIX_G4_MTP_CONF");
+    const auto* v = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_CONF");
     if (v && (std::string(v) == "0" || std::string(v) == "off")) return c; // the OFF switch
     if (!v || !*v || std::string(v) == "auto") { c.tau = builtin_tau; c.source = Source::builtin; c.per_drafter = true; } // default ON, per drafter
     else {
@@ -188,13 +188,13 @@ ConfidenceConfig ConfidenceConfig::from_environment() {
         if (x != std::floor(x)) throw std::invalid_argument(std::string(name)+" must be an integer 1..7");
         return std::uint32_t(x);
     };
-    const auto set = [](const char* name) { const auto* e = std::getenv(name); return e && *e; };
+    const auto set = [](const char* name) { const auto* e = strix::envcfg::lookup_unrecorded(name); return e && *e; };
     c.max_k_env = set("STRIX_G4_MTP_CONF_K"); c.first_env = set("STRIX_G4_MTP_CONF_FIRST");
     c.max_k = integer("STRIX_G4_MTP_CONF_K",c.max_k);
     c.first = integer("STRIX_G4_MTP_CONF_FIRST",c.first);
     c.step = integer("STRIX_G4_MTP_CONF_STEP",c.step);
     c.min1 = strix::env_number<double>("STRIX_G4_MTP_CONF_MIN1",c.min1,0,1);
-    if (const auto* l = std::getenv("STRIX_G4_MTP_CONF_LONG"); l && *l && std::string(l) != "auto")
+    if (const auto* l = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_CONF_LONG"); l && *l && std::string(l) != "auto")
         c.long_ratio = std::string(l) == "off" ? 0 : strix::env_number<double>("STRIX_G4_MTP_CONF_LONG",c.long_ratio,0,1);
     return c;
 }

@@ -1,4 +1,5 @@
 // e4b-eagle: loader/writer, host g4-v1 reference drafter and the greedy verification cycle helper.
+#include "strix/env_flags.hpp"
 #include "eagle.hpp"
 #include "gemma4/kernels/ops.hpp"
 #include "strix/gguf_reader.hpp"
@@ -538,11 +539,11 @@ std::pair<std::uint32_t, float> select(std::span<const float> raw, float cap) {
 }
 
 bool enabled_from_environment() {
-    const char* v = std::getenv("STRIX_G4_EAGLE");
+    const char* v = strix::envcfg::lookup_unrecorded("STRIX_G4_EAGLE");
     return !v || std::string_view(v) != "0";
 }
 Kind kind_from_environment() {
-    const char* v = std::getenv("STRIX_G4_DRAFT_KIND");
+    const char* v = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT_KIND");
     if (!v || std::string_view(v).empty() || std::string_view(v) == "dflash") return Kind::dflash;
     if (std::string_view(v) == "eagle") return Kind::eagle;
     if (std::string_view(v) == "mtp") return Kind::mtp;

@@ -1,4 +1,5 @@
 // Host-only DFlash loader/reference and target-owned greedy verification.
+#include "strix/env_flags.hpp"
 #include "dflash.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "strix/gguf_reader.hpp"
@@ -308,7 +309,7 @@ std::uint32_t admit_window(std::uint32_t requested, std::uint64_t position, std:
 }
 
 bool enabled_from_environment() {
-    const char* value = std::getenv("STRIX_G4_DFLASH");
+    const char* value = strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
     return !value || std::string(value) != "0";
 }
 

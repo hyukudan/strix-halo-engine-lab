@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "h3/te/te_pack_reader.hpp"
 
 #include "h3/te/te_sha256.hpp"
@@ -236,7 +237,7 @@ PackManifest read_pack_manifest(const std::string& dir) {
 }
 
 bool pack_hash_verification_enabled() {
-    const char* v = std::getenv("STRIX_H3_TE_VERIFY");
+    const char* v = strix::envcfg::lookup_unrecorded("STRIX_H3_TE_VERIFY");
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
