@@ -319,6 +319,7 @@ int step_timing(RankForward& forward, unsigned rank, const std::vector<unsigned>
 // rank 1 the head on the row and the logits download, one stream synchronisation per step), then verify-shaped calls of
 // 2, 4 and 8 rows (rewound to the same position before each call; on rank 1 the head on every row). The step clock is on
 // for the timed calls; the head is timed with its own event pair. Values are synthetic (timing does not depend on them).
+// After each width: the batch-invariance check of that verify window (one call vs the same rows one by one).
 int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, unsigned context) {
     constexpr unsigned kSteps = 16U, kWarm = 4U, kCalls = 4U;
     constexpr unsigned kWidths[] = {2U, 4U, 8U};
@@ -370,6 +371,45 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
                         steps.ms(static_cast<dev::Step>(k)) / n);
         std::fflush(stdout);
     };
+    // Batch invariance of a verify window: `rows` rows in one call vs the same rows as one-row calls in order (same inputs,
+    // same positions, rewound between): bit patterns of this rank's output rows and, on rank 1, of every row's logits.
+    const auto identity = [&](unsigned length, unsigned rows, unsigned position) {
+        const std::size_t flat = dev::kFlat, vocab = logits.size();
+        std::vector<float> serial(rows * flat), batched(rows * flat), serial_logits(rows * vocab), batched_logits(rows * vocab);
+        const auto run_rows = [&](unsigned first, unsigned count, float* out, float* out_logits) {
+            dev::check(hipMemcpyAsync(forward.streams(), host.data() + first * flat, count * flat * sizeof(float),
+                                      hipMemcpyHostToDevice, s), "identity upload");
+            forward.layers(count, position + first, s);
+            dev::check(hipMemcpyAsync(out, forward.streams(), count * flat * sizeof(float), hipMemcpyDeviceToHost, s),
+                       "identity rows");
+            if (head) {
+                dev::check(head->rows(forward.streams(), count, s), "identity head");
+                dev::check(hipMemcpyAsync(out_logits, head->logits(), count * vocab * sizeof(float), hipMemcpyDeviceToHost, s),
+                           "identity logits");
+            }
+            dev::check(hipStreamSynchronize(s), "identity sync");
+        };
+        device.rewind(position);
+        for (unsigned r = 0; r < rows; ++r) run_rows(r, 1U, serial.data() + r * flat, serial_logits.data() + r * vocab);
+        device.rewind(position);
+        run_rows(0U, rows, batched.data(), batched_logits.data());
+        const auto differ = [](const std::vector<float>& a, const std::vector<float>& b) {
+            std::size_t n = 0;
+            for (std::size_t i = 0; i < a.size(); ++i) n += std::memcmp(&a[i], &b[i], sizeof(float)) != 0;
+            return n;
+        };
+        std::size_t argmax_differ = 0;
+        for (unsigned r = 0; r < rows && vocab != 0U; ++r) {
+            const auto first = serial_logits.begin() + static_cast<std::ptrdiff_t>(r * vocab);
+            const auto other = batched_logits.begin() + static_cast<std::ptrdiff_t>(r * vocab);
+            argmax_differ += std::max_element(first, first + static_cast<std::ptrdiff_t>(vocab)) - first !=
+                             std::max_element(other, other + static_cast<std::ptrdiff_t>(vocab)) - other;
+        }
+        std::printf("dectime len %u rows %u identity rows_differ %zu/%zu logits_differ %zu/%zu argmax_differ %zu\n", length, rows,
+                    differ(serial, batched), serial.size(), differ(serial_logits, batched_logits), serial_logits.size(),
+                    argmax_differ);
+        std::fflush(stdout);
+    };
     for (const unsigned length : lengths) {
         if (length == 0U || length + kWarm + kSteps + 8U > context)
             throw std::invalid_argument("--decode-timing length + 28 must fit --ctx");
@@ -403,6 +443,7 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
                 wall += ms_since(t0);
             }
             report(length, rows, kCalls, wall, head_ms);
+            identity(length, rows, position);
         }
     }
     (void)hipEventDestroy(h0);
