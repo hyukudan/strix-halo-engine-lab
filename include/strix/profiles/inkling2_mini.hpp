@@ -392,20 +392,14 @@ inline constexpr std::string_view kMiniSp4AttnGate =
     "Gate v2 decode 2026-11-26, 39 held-out windows / 2,457 rows at 8K / 32K / 64K contexts: FAST PASS (KL 0.00207, "
     "top-1 0.981, dNLL -0.00014, 0 windows FAIL). The 916..2,141-position band reuses this gate: the arm's per-row "
     "weight error does not depend on the context; no window of that length was scored.";
-// FAST decode timing of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): serial CLI, one
-// lane, FAST, speculation off, same binary, the lever's env the only difference inside a pair (ABAB). Regime context =
-// the instance's resident positions (prompt + generated), the value the command line and the gate resolve with
-// (mini_decode_split_in_regime). Measured ends: 734 positions (prose, prompt 478 + 256: 102.5 -> 115.1 tok/s, x1.123)
-// and 956 (code, prompt 656 + 300: 98.1 / 97.6 -> 113.6 / 114.7, x1.158 / x1.175); 2,737 (prompt 2,481 + 256: 89.4 /
-// 89.4 -> 113.9 / 113.9, x1.274 / x1.274) and the upper end 8,473 (prompt 8,217 + 256: 79.2 / 79.5 -> 112.1 / 111.5, x1.416 / x1.402); the gain grows with the context. The band
-// takes the lower end, rounded down, with a 3 % noise margin. Shorter or longer contexts and more than one lane (served
-// cohort passes keep the lanes path) are unmeasured and keep the tier below.
-inline constexpr std::string_view kMiniDecodeSplitReceipt =
-    "cuda-sm120-prepared-flash-decode-split-d128-v1 decode timing, sm_120, CLI one lane, FAST no speculation ABAB, "
-    "split off vs on, prompts of 478 / 656 / 2,481 / 8,217 tokens (resident positions 734 / 956 / 2,737 / 8,473)";
-inline constexpr std::string_view kMiniDecodeSplitGate =
-    "Gate v2 decode 2026-11-28, 16 held-out prose windows of 2,048 ids / 1,008 rows: FAST PASS (replay KL 0.00015, "
-    "top-1 0.998, dNLL -0.00005; free-running KL 0.00232, top-1 0.981, dNLL +0.00468; order null KL 0.00018).";
+// FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
+// inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
+// one lane, FAST, speculation off; regime context = the instance's resident positions (prompt + generated), the value
+// the command line and the gate resolve with (mini_decode_split_in_regime), under the request-sized promotion key of
+// the command line. Held-out gate v2 decode on 16 new prose windows of 2,048 ids (1,008 rows, plan frozen before any
+// candidate capture): PASS, KL 0.00145, top-1 0.9851, dNLL -0.0018. ABBA on the gate binary, decode ms per 256
+// tokens, split off / on: 734 positions x1.120, 8,473 positions x1.416. Shorter or longer contexts and more than one
+// lane (served cohort passes keep the lanes path) are unmeasured and keep the tier below.
 inline constexpr std::array<profile::LadderRow, 5> kMiniLadder{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 916, .max_context = 2141, .min_lanes = 1, .max_lanes = 1,
@@ -423,11 +417,7 @@ inline constexpr std::array<profile::LadderRow, 5> kMiniLadder{{
      .device = "gfx1151", .min_context = 8237, .max_context = 35170, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.068, .noise = 0.01, .receipt = kMiniIu4PrefillReceipt, .identity = "v1", .band_bound = true,
      .band_evidence = {{8234, 8236, 35170, 35170}, {}, kMiniIu4Gate}},
-    {.lever = kMiniDecodeSplit, .value = "1", .tier = profile::Name::fast, .phase = profile::Phase::decode,
-     .device = "sm_120", .min_context = 734, .max_context = 8473, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.12, .noise = 0.03, .receipt = kMiniDecodeSplitReceipt,
-     .identity = "cuda-sm120-prepared-flash-decode-split-d128-v1", .band_bound = true,
-     .band_evidence = {{734, 956, 8473, 8473}, {2048, 2048, 0, 0}, kMiniDecodeSplitGate}},
+    profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
 }};
 
 // The lever table must stay bound here: an unbound row is never resolved, so its switch is silently ignored.

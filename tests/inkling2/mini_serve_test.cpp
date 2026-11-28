@@ -707,12 +707,23 @@ void profile_parity() {
         require(off.qualify == nullptr, "STRIX_INK_LOWBIT_HEAD=0 is the off switch in the band too");
         set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     }
-    // The CUDA decode split runs in the decode regime of its kMiniLadder row only (sm_120, one lane, the band of
-    // resident positions): FAST and TURBO (inherited) inside it, the tier below elsewhere, EXACT never; the off switch
-    // stands in the band.
+    // The CUDA decode split runs in the decode regime of its sealed promotion row only (sm_120, one lane, the band of
+    // resident positions, the request-sized command-line key on the sealed device product and pack): FAST and TURBO
+    // (inherited) inside it, the tier below elsewhere and without the key, EXACT never; the off switch stands in the band.
     {
         const auto& row = mini::kMiniLadder.back();
-        require(row.lever == mini::kMiniDecodeSplit && row.device == "sm_120", "the split's band row closes the ladder");
+        require(row.lever == mini::kMiniDecodeSplit && row.device == "sm_120" && row.promotion == row.receipt &&
+                    !row.over.empty(),
+                "the split's sealed promotion row closes the ladder");
+        // A run on the sealed product with the sealed pack spells the same key (the row's recorded reference).
+        const std::string_view over = row.over;
+        const auto device_at = over.find(" device=") + 8U;
+        const std::string sealed_product(over.substr(device_at, over.find(" prompt=") - device_at));
+        const strix::profile::PromotionScope sealed{sealed_product, std::string(over.substr(over.find("pack=") + 5U, 64U)),
+                                                    "cli", 1U};
+        const auto sealed_run = [&](std::uint32_t context, std::uint32_t chunk) {
+            return mini::MiniPromptExecution{sealed_product, context, chunk, "cuda", &sealed};
+        };
         struct SplitCase {
             strix::weight::WeightLoadExtent extent;
             std::string_view device;
@@ -729,7 +740,7 @@ void profile_parity() {
             const auto cli = parse_cli(tier, "cuda");
             for (const auto& c : cases) {
                 const bool split = mini::mini_decode_split_in_regime(cli.weights, c.device, c.extent,
-                    mini::MiniPromptExecution{"sm_120 test product", c.extent.context, 2048U}, false);
+                    sealed_run(c.extent.context, std::min(c.extent.context - 256U, 8192U)), false);
                 const bool expected = std::string_view(tier) != "exact" && c.band;
                 require(split == expected, ("the split runs exactly in its measured decode band: " + std::string(tier) +
                                             " ctx " + std::to_string(c.extent.context) + " lanes " +
@@ -738,9 +749,11 @@ void profile_parity() {
         }
         set_env("STRIX_INKLING_DECODE_SPLIT", "0");
         const auto off = parse_cli("fast", "cuda");
-        require(!mini::mini_decode_split_in_regime(off.weights, "sm_120", {lo, 1U},
-                    mini::MiniPromptExecution{"sm_120 test product", lo, 2048U}, false),
+        require(!mini::mini_decode_split_in_regime(off.weights, "sm_120", {lo, 1U}, sealed_run(lo, lo - 256U), false),
                 "STRIX_INKLING_DECODE_SPLIT=0 is the off switch in the band too");
+        require(!mini::mini_decode_split_in_regime(parse_cli("fast", "cuda").weights, "sm_120", {lo, 1U},
+                    mini::MiniPromptExecution{sealed_product, lo, lo - 256U, "cuda"}, false),
+                "a run that spells no promotion key keeps the tier below (the sealed row binds through the key)");
         set_env("STRIX_INKLING_DECODE_SPLIT", nullptr);
 
         // The promotion key of the CUDA rows (request-sized capacity): spelled only with a known scope, and the same for

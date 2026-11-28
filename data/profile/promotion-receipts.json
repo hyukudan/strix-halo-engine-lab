@@ -1,1 +1,62 @@
-{"schema": "strix-profile-promotion-manifest/v1", "promotions": []}
+{
+  "promotions": [
+    {
+      "contexts": [
+        734,
+        8473
+      ],
+      "device": "sm_120",
+      "gate": {
+        "candidate_binary_sha256": "75f54400e9018f47878aa986441b9738789725f4b6019a294b0da488c3548c66",
+        "candidate_config_sha256": "078a4f3905de3101a8631c27876dddfe12ad4d8fe756023b4ada07cdc3cb8d5c",
+        "candidate_pack_sha256": "3ff91a3cad89af2bcc58e105e13e4774bc402a4abc68a85de63a52d7a9b9e9e9",
+        "plan_sha256": "5def4d1de897ceae1ba20ddd7730216132e0000bd6cfdbc68ceac44eb3de252e",
+        "receipt_sha256": "2f76587e8452eefcbfbd9ba673ab07c611479edbdc534b5c192639aedc1b8775",
+        "reference_binary_sha256": "75f54400e9018f47878aa986441b9738789725f4b6019a294b0da488c3548c66",
+        "reference_config_sha256": "2a251da273a75c137f927193083835ccc14beefc03a4e6d823e29c87ec23e732",
+        "reference_pack_sha256": "3ff91a3cad89af2bcc58e105e13e4774bc402a4abc68a85de63a52d7a9b9e9e9",
+        "witness_sha256": "4c7bc5a2c2cc1bd848e7f654c6bd347248c198554f6503348065a62e510942f6"
+      },
+      "id": "inkling2-mini-cuda-decode-split-fast",
+      "identity": "cuda-sm120-prepared-flash-decode-split-d128-v1",
+      "lanes": [
+        1,
+        1
+      ],
+      "lever": "attn.decode.split@1",
+      "noise": 0.03,
+      "phase": "decode",
+      "reference": "ladder-arm/v4;exec/v1 backend=cuda device=sm_120|NVIDIA RTX PRO 6000 Blackwell Workstation Edition|cu188|mem102613385216|clk2617000|cuda13050|drv13050 prompt=734 context=request lanes=1 chunk=request prefill_rows=0 decode_rows=1 verify_rows=0 generated=0 settings=pack=3ff91a3cad89af2bcc58e105e13e4774bc402a4abc68a85de63a52d7a9b9e9e9|route=cli|ranks=1;inkling2-mini-moe-w4a4@1=0{v1},inkling2-mini-combine-down-image@1=0{v1},inkling2-mini-prepared-round-fold@1=1{v1},moe.experts.mxfp8-nvfp4@1=0{v1},inkling2-mini-controller-planes@1=3{v1},inkling2-mini-attn-projected-bias@1=1{v1},inkling2-mini-served-cli-route@1=1{v1},inkling2-mini-screened-head@1=1{v1},inkling2-mini-lowbit-turbo@1=0{v1},inkling2-mini-verify-rows@1=0{v1},inkling2-mini-speculation@1=auto{v2},inkling2-vision-recipe=legacy{v1},spec.block-candidate@1=off{v1},weights.attention_head.sp4@1=off{bf16@1},weights.attention_head.sp3@1=off{bf16@1},weights.attention_head.sp2@1=off{bf16@1},lowbit.folded-scale=f16_group_scale{hip.lowbit.f16-group-scale-chain@1},lowbit.rows-select=f16_group_scale{hip.lowbit.f16-group-scale-chain@1},inkling2-mini-lowbit-head@1=0{v1},attn.decode.split@1=0{v1};candidate=attn.decode.split@1=1{cuda-sm120-prepared-flash-decode-split-d128-v1};tier=fast",
+      "revision": "1cee04da49a54f46378248ef81729340af3782a7",
+      "source": "include/strix/profiles/inkling2_mini.hpp",
+      "tier": "fast",
+      "timing": {
+        "receipt_sha256": "90391e1106a85617391814bb502cb3ba8954cb27706566a66544384bfb400ea2",
+        "samples": [
+          {
+            "abba_ms": [
+              2509.242,
+              2223.024,
+              2227.11,
+              2476.534
+            ],
+            "lanes": 1,
+            "prompt": 734
+          },
+          {
+            "abba_ms": [
+              3229.656,
+              2277.747,
+              2292.264,
+              3242.998
+            ],
+            "lanes": 1,
+            "prompt": 8473
+          }
+        ]
+      },
+      "value": "1"
+    }
+  ],
+  "schema": "strix-profile-promotion-manifest/v1"
+}
