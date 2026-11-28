@@ -36,23 +36,37 @@ using Borrowed = strix::xport::BorrowedTransport<
     strix::xport::BorrowedAbort::forward, strix::xport::BorrowedState::base_default>;
 
 // The shared multi-request decoder route (opt-in, STRIX_MM_SERVE_COHORT=1 on both ranks; minimax_cohort.hpp): the
-// engine calls it binds. Prefill is the private lead's whole-prompt call sequence (a task opened, then resumed to
-// completion), decode the runner's plain step (no drafter appends: taps are off on this route), sampling the runner's
-// pair slice exchange. Task ids and generations count the calls, the same on both ranks.
+// engine calls it binds. Prefill is the private lead's whole-prompt call sequence (a task opened, with the drafter's
+// prefill taps when the lane holds a context, then resumed to completion); decode the runner's step with the drafter
+// context appends; draft the runner's DSpark block (both ranks); sampling the runner's pair slice exchange. Task ids and
+// generations count the calls, the same on both ranks.
 struct CohortNative {
     explicit CohortNative(Runner& runner) : run(runner) {}
     Runner& run;
     std::uint64_t task = 0;
     std::uint32_t slots() const { return run.eng.slots(); }
-    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0) {
+    bool drafter() const { return run.dd != nullptr; }
+    void set_taps(bool on) { run.eng.set_taps(on); }
+    void retire(std::uint32_t mask) { run.retire_contexts(mask); }
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
         if (pos0 != 0) throw std::logic_error("MiniMax cohort route: a prompt is one prefill from position 0");
         ++task;
-        run.prefill_begin(slot, tokens, false, task, 0, task, 0);
+        run.prefill_begin(slot, tokens, context, task, 0, task, 0);
         std::uint32_t next = 0;
         while (!run.prefill_unit(~0U, &next)) {}
         return next;
     }
-    std::vector<std::uint32_t> step(std::span<const mm::Row> rows) { return run.step(rows, 0U); }
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint32_t append) {
+        auto next = run.step(rows, append);
+        if (append != 0U) Runner::synchronize();  // as the private lead's step plan: appends complete before the next call
+        return next;
+    }
+    void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
+               std::vector<double>& probability) {
+        const auto d = run.draft(slot, anchor, pos);
+        tokens.assign(d.tokens.begin(), d.tokens.end());
+        probability.assign(d.confidence.begin(), d.confidence.end());
+    }
     void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
                         std::span<std::uint32_t> out) {
         run.sample_outputs(rows, mask, choices, out);
@@ -80,7 +94,8 @@ class NativeAssets final : public ServiceAssets {
     std::unique_ptr<lead::Lead<mm::Engine,Runner>> lead_owner;
     // Shared multi-request decoder route (both ranks voted): replaces lead_owner on rank 0 and native::follow on
     // rank 1. Destroyed before the runner / engine; the replica is closed first (ends rank 1's follow).
-    bool cohort_route = false, cohort_sampling = false;
+    bool cohort_route = false;
+    cohort::Options cohort_options;  // the same on both ranks (pair-agreed capacity, sampling and DSpark settings)
     std::unique_ptr<CohortNative> cohort_native;
     cohort::Lead<CohortNative> cohort_lead;
     std::unique_ptr<sv::CohortSession> cohort_session;
@@ -313,12 +328,19 @@ public:
         if (!drafter || dspark_mode == ds::Mode::off)
             std::fprintf(stderr, "rank %u: MiniMax decode: plain (DSpark %s)\n",
                          opt.rank, dspark_mode == ds::Mode::off ? "off" : "assets missing");
-        const bool dspark_on = drafter != nullptr && dspark_mode == ds::Mode::on && !cohort_route;
+        const bool dspark_on = drafter != nullptr && dspark_mode == ds::Mode::on;
         if (drafter != nullptr) eng.set_taps(dspark_on);
         if (cohort_route) {
-            cohort_sampling = shared.sampling;
-            std::printf("rank %u: MiniMax serve: cohort route (shared multi-request decoder, %u lanes, sampling %s)\n",
-                        opt.rank, eng.slots(), cohort_sampling ? "on" : "off");
+            // Drafter contexts as the private lead keeps them: auto only while one request is in flight, on while at
+            // most --dspark-inflight are.
+            cohort_options.capacity = eng.capacity();
+            cohort_options.sampling = shared.sampling;
+            cohort_options.drafter_inflight = drafter == nullptr || dspark_mode == ds::Mode::off ? 0U :
+                dspark_mode == ds::Mode::automatic ? std::min<std::uint32_t>(dspark_inflight, 1U) : dspark_inflight;
+            cohort_options.taps_always = dspark_on;
+            std::printf("rank %u: MiniMax serve: cohort route (shared multi-request decoder, %u lanes, sampling %s, "
+                        "dspark %s, drafter contexts <= %u live)\n", opt.rank, eng.slots(),
+                        cohort_options.sampling ? "on" : "off", ds::mode_name(dspark_mode), cohort_options.drafter_inflight);
             std::fflush(stdout);
         }
         if (opt.rank != 0) {
@@ -368,7 +390,7 @@ public:
         oi.transport = comm.transport_name();
         oi.load_seconds = lr.seconds;
         oi.device_used_bytes = static_cast<std::uint64_t>(std::max(0.0, lr.device_gib) * 1073741824.0);
-        oi.draft = drafter != nullptr && !cohort_route;
+        oi.draft = drafter != nullptr;
         oi.prefix_cache = prefix_agreed;
 
         session_enabled = session_runtime != nullptr;
@@ -381,13 +403,21 @@ public:
         tokenizer=api_tokenizer(tok);
         if (cohort_route) {
             cohort_native = std::make_unique<CohortNative>(run);
-            cohort_lead = cohort::make_lead(*cohort_native, eng, eng.capacity(), eng.slots(), cohort_sampling);
-            auto hooks = cohort::session_hooks(eng.capacity(), cohort_sampling, shared.sampler_options, [this] {
+            cohort_lead = cohort::make_lead(*cohort_native, eng, eng.slots(), cohort_options);
+            cohort::DrafterPolicy drafter_policy;
+            drafter_policy.mode = dspark_mode;
+            drafter_policy.prior = dspark_prior;
+            drafter_policy.assets = drafter != nullptr;
+            drafter_policy.inflight = cohort_options.drafter_inflight;
+            drafter_policy.max_rows = opt.max_rows;
+            drafter_policy.prompt_text = [tok](const std::vector<std::uint32_t>& ids) { return tok->decode(ids, true); };
+            auto hooks = cohort::session_hooks(eng.capacity(), cohort_options.sampling, shared.sampler_options,
+                                               std::move(drafter_policy), [this] {
                 if (g_stop.load()) queue.shutdown();  // a signal ends the owner between requests
                 cohort_lead.replica->keepalive();
             });
             cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica,
-                cohort::config(eng.capacity(), false), std::move(hooks));
+                cohort::config(eng.capacity()), std::move(hooks));
         } else {
             lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
                 session_runtime ? &sessions : nullptr);
@@ -400,7 +430,7 @@ public:
     ~NativeAssets() override { close(); close_cohort(); }
     std::optional<int> startup() override {return exit_code;}
     [[nodiscard]] bool supports_sampling() const noexcept override {
-        if(cohort_session)return cohort_sampling;
+        if(cohort_session)return cohort_options.sampling;
         return lead_owner && lead_owner->supports_sampling();
     }
     sv::SessionRuntime& runtime() override {
@@ -411,8 +441,7 @@ public:
     int follow() override {
         if(cohort_route) {
             cohort_native=std::make_unique<CohortNative>(*runner_owner);
-            const auto messages=cohort::follow(*cohort_native,*engine_owner,engine_owner->capacity(),engine_owner->slots(),
-                cohort_sampling);
+            const auto messages=cohort::follow(*cohort_native,*engine_owner,engine_owner->slots(),cohort_options);
             std::printf("rank 1: cohort route, %llu control messages\n",static_cast<unsigned long long>(messages));
             std::printf("rank 1: STOPPED\n"); return 0;
         }

@@ -9,6 +9,10 @@
 //   alone (rank 0 decides on both slices), beside greedy lanes.
 // - Windows (single rank): drafts of several lanes verified in ONE engine step; positional commit / discard keep every
 //   request's ids equal to its solo run while some drafts are rejected.
+// - Drafts on the pair (the route's default speculation): lookup windows and device drafter blocks (a two-rank call
+//   from the lane's pending token) for C = 1, 2, 4, 8 keep every request's ids equal to its solo run, rank 1 makes the
+//   same engine calls (drafts, taps and context retires included), and drafts are accepted; with the auto cap of one
+//   context, a second admission retires the first.
 // - Context: a request runs to the private lead's context end (capacity - prompt ids, finish "context").
 // - Admission hooks: named sessions, oversize prompts and unagreed sampling are refused; prepare sets context_tokens.
 #include "minimax/serve/minimax_cohort.hpp"
@@ -107,8 +111,39 @@ struct FakeEngine {
     std::vector<std::pair<std::uint32_t, std::uint64_t>> last;  // (slot, position) of the last call's rows
     std::vector<float> slice;
     bool mismatch = false;
+    bool has_drafter = false;  // a DSpark drafter is loaded
+    bool taps = false;         // the engine's draft taps
+    std::uint64_t device_kept = 0;  // device draft rows a step verified correct
+    std::vector<std::uint64_t> draft_pos = std::vector<std::uint64_t>(kSlots, 0U);
+    std::vector<std::vector<std::uint32_t>> draft_tokens = std::vector<std::vector<std::uint32_t>>(kSlots);
 
     std::uint32_t slots() const { return kSlots; }
+    bool drafter() const { return has_drafter; }
+    void set_taps(bool on) {
+        taps = on;
+        trace.push_back(std::string("T ") + (on ? "1" : "0"));
+    }
+    void retire(std::uint32_t mask) { trace.push_back("X " + std::to_string(mask)); }
+    // The drafter's block from the anchor at pos: the greedy chain, wrong where (position % 6) == 5. A two-rank call.
+    void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
+               std::vector<double>& probability) {
+        if (!has_drafter || !taps) throw std::logic_error("fake engine: a draft without the drafter's taps");
+        collective("D " + std::to_string(slot) + " " + std::to_string(anchor) + "@" + std::to_string(pos));
+        auto c = cache.at(slot);
+        c.resize(cap, 0U);
+        c[pos] = anchor;
+        tokens.clear();
+        probability.clear();
+        for (std::uint64_t i = 0; i < 7U && pos + i + 1U < cap; ++i) {
+            std::uint32_t t = greedy_at(c, pos + i);
+            if ((pos + i) % 6U == 5U) t = (t + 1U) % 16U;
+            c[pos + i + 1U] = t;
+            tokens.push_back(t);
+            probability.push_back(0.8);
+        }
+        draft_pos[slot] = pos;
+        draft_tokens[slot] = tokens;
+    }
     void exchange_bytes(const void* out, void* in, std::size_t bytes) {
         pipe->exchange(rank, std::span(static_cast<const std::byte*>(out), bytes),
                        std::span(static_cast<std::byte*>(in), bytes));
@@ -130,8 +165,9 @@ struct FakeEngine {
         if (c.size() < cap) c.resize(cap, 0U);
         c[pos] = token;
     }
-    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0) {
-        std::string call = "P " + std::to_string(slot) + " " + std::to_string(pos0);
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
+        if (context && (!has_drafter || !taps)) throw std::logic_error("fake engine: a drafter context without taps");
+        std::string call = "P " + std::to_string(slot) + " " + std::to_string(pos0) + (context ? " c" : "");
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             write(slot, pos0 + i, tokens[i]);
             call += " " + std::to_string(tokens[i]);
@@ -141,9 +177,10 @@ struct FakeEngine {
         last = {{slot, p}};
         return greedy_at(cache[slot], p);
     }
-    std::vector<std::uint32_t> step(std::span<const mm::Row> rows) {
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint32_t append) {
         if (rows.empty() || rows.size() > 8U) throw std::logic_error("fake engine: a step holds 1 .. 8 rows");
-        std::string call = "S";
+        if (append != 0U && (!has_drafter || !taps)) throw std::logic_error("fake engine: context appends without taps");
+        std::string call = append != 0U ? "S/" + std::to_string(append) : "S";
         for (std::size_t i = 0; i < rows.size(); ++i) {
             for (std::size_t j = 0; j < i; ++j)  // a slot's rows: adjacent, consecutive ascending positions
                 if (rows[j].slot == rows[i].slot &&
@@ -160,6 +197,18 @@ struct FakeEngine {
         for (const auto& r : rows) {
             last.emplace_back(r.slot, r.pos);
             next.push_back(greedy_at(cache[r.slot], r.pos));
+        }
+        // device draft rows verified correct: the slot's window carries the block after the anchor row and each
+        // drafted id is the previous row's pick
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            auto& d = draft_tokens[rows[i].slot];
+            if (d.empty() || rows[i].pos != draft_pos[rows[i].slot]) continue;
+            for (std::size_t k = 0; k < d.size() && i + k + 1U < rows.size(); ++k) {
+                const auto& r = rows[i + k + 1U];
+                if (r.slot != rows[i].slot || r.token != d[k] || next[i + k] != d[k]) break;
+                ++device_kept;
+            }
+            d.clear();
         }
         return next;
     }
@@ -214,6 +263,15 @@ std::vector<sv::CohortRequest> requests(std::uint32_t n, std::uint32_t sampled_e
     return out;
 }
 
+mc::Options opts(std::uint64_t cap, bool sampling, std::uint32_t inflight = 0, bool taps_always = false) {
+    mc::Options o;
+    o.capacity = cap;
+    o.sampling = sampling;
+    o.drafter_inflight = inflight;
+    o.taps_always = taps_always;
+    return o;
+}
+
 struct Run {
     std::vector<sv::CohortResult> results;  // by request id - 1
     FakeEngine rank0, rank1;
@@ -230,20 +288,23 @@ void collect(sv::CohortDecoder& decoder, std::vector<sv::CohortResult>& results)
 }
 
 // Both ranks through the production assembly (make_lead / follow) over one pipe.
-void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, bool sampling, std::uint64_t cap = 256) {
+void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Options& options, bool windows = false) {
+    const std::uint64_t cap = options.capacity;
     Pipe pipe;
     run.rank0 = FakeEngine(0, true, &pipe, cap);
     run.rank1 = FakeEngine(1, true, &pipe, cap);
+    run.rank0.has_drafter = run.rank1.has_drafter = options.drafter_inflight != 0U;
+    run.rank0.taps = run.rank1.taps = options.taps_always;
     std::thread follower([&] {
         try {
-            (void)mc::follow(run.rank1, run.rank1, cap, kSlots, sampling);
+            (void)mc::follow(run.rank1, run.rank1, kSlots, options);
         } catch (const std::exception& e) {
             run.follower_error = e.what();
         }
     });
     try {
-        auto lead = mc::make_lead(run.rank0, run.rank0, cap, kSlots, sampling);
-        sv::CohortDecoder decoder(*lead.replica, mc::config(cap, false));
+        auto lead = mc::make_lead(run.rank0, run.rank0, kSlots, options);
+        sv::CohortDecoder decoder(*lead.replica, mc::config(cap, windows));
         for (const auto& r : reqs) decoder.submit(r);
         collect(decoder, run.results);
         run.steps = decoder.steps();
@@ -259,7 +320,7 @@ void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, bool samplin
 std::vector<sv::CohortResult> run_single(FakeEngine& engine, const std::vector<sv::CohortRequest>& reqs, bool windows,
                                          std::uint64_t cap = 256) {
     engine = FakeEngine(0, false, nullptr, cap);
-    auto backend = mc::make_backend(engine, cap, kSlots, true);
+    auto backend = mc::make_backend(engine, kSlots, opts(cap, true));
     sv::CohortDecoder decoder(*backend, mc::config(cap, windows));
     for (const auto& r : reqs) decoder.submit(r);
     std::vector<sv::CohortResult> results;
@@ -271,7 +332,7 @@ void pair_greedy() {
     for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
         const auto reqs = requests(n, 0U, false);  // no early stop: every lane overlaps the last admission
         Run run;
-        run_pair(run, reqs, false);
+        run_pair(run, reqs, opts(256, false));
         const std::string tag = "pair C" + std::to_string(n) + ": ";
         check(run.follower_error.empty(), tag + "rank 1 ended cleanly (" + run.follower_error + ")");
         check(run.results.size() == n, tag + "every request finished");
@@ -300,7 +361,7 @@ void pair_greedy() {
 void pair_sampled() {
     const auto reqs = requests(6, 2);  // requests 2, 4, 6 sampled
     Run run;
-    run_pair(run, reqs, true);
+    run_pair(run, reqs, opts(256, true));
     check(run.follower_error.empty(), "pair sampled: rank 1 ended cleanly (" + run.follower_error + ")");
     check(run.rank1.trace == run.rank0.trace && !run.rank0.mismatch, "pair sampled: rank 1 mirrors rank 0's calls");
     check(std::count_if(run.rank0.trace.begin(), run.rank0.trace.end(),
@@ -347,6 +408,54 @@ void single_windows() {
     check(multi, "windows: one engine step verified a window beside another lane");
 }
 
+// The route's default speculation on the pair: lookup windows and the device drafter's blocks (drafter contexts for every
+// live lane, as --dspark on with --dspark-inflight 8), then the auto cap (one context while one request is live).
+void pair_drafts() {
+    for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
+        auto reqs = requests(n);
+        for (auto& r : reqs) r.traits = {1U};
+        Run run;
+        run_pair(run, reqs, opts(256, false, kSlots), true);
+        const std::string tag = "pair drafts C" + std::to_string(n) + ": ";
+        check(run.follower_error.empty(), tag + "rank 1 ended cleanly (" + run.follower_error + ")");
+        check(run.results.size() == n, tag + "every request finished");
+        std::uint64_t drafted = 0, accepted = 0;
+        for (std::size_t i = 0; i < std::min<std::size_t>(n, run.results.size()); ++i) {
+            const auto& r = run.results[i];
+            check(r.error.empty(), tag + "request " + std::to_string(i + 1) + " ran (" + r.error + ")");
+            check(r.ids == solo_greedy(reqs[i], 256), tag + "request " + std::to_string(i + 1) + " ids == solo");
+            drafted += r.drafted;
+            accepted += r.accepted;
+        }
+        check(!run.rank0.trace.empty() && run.rank1.trace == run.rank0.trace,
+              tag + "rank 1's engine makes rank 0's calls in order (drafts, taps, retires included)");
+        check(!run.rank0.mismatch && !run.rank1.mismatch, tag + "every collective call agreed");
+        const auto count = [&](char kind) {
+            return std::count_if(run.rank0.trace.begin(), run.rank0.trace.end(),
+                                 [kind](const std::string& t) { return t[0] == kind; });
+        };
+        check(count('D') > 0, tag + "the device drafter proposed blocks");
+        check(drafted > 0U && accepted > 0U && accepted < drafted, tag + "drafts accepted, some rejected");
+        check(run.rank0.device_kept > 0U, tag + "device draft rows were verified and kept");
+        check(!run.rank0.taps, tag + "taps off once the last context retired");
+    }
+    auto reqs = requests(4);
+    for (auto& r : reqs) r.traits = {1U};
+    Run run;
+    run_pair(run, reqs, opts(256, false, 1U), true);
+    check(run.follower_error.empty() && run.results.size() == reqs.size(), "pair drafts cap 1: every request finished");
+    for (std::size_t i = 0; i < std::min(reqs.size(), run.results.size()); ++i)
+        check(run.results[i].ids == solo_greedy(reqs[i], 256),
+              "pair drafts cap 1: request " + std::to_string(i + 1) + " ids == solo");
+    check(run.rank1.trace == run.rank0.trace && !run.rank0.mismatch, "pair drafts cap 1: rank 1 mirrors rank 0");
+    check(std::count_if(run.rank0.trace.begin(), run.rank0.trace.end(),
+                        [](const std::string& t) { return t.rfind("X ", 0) == 0; }) > 0,
+          "pair drafts cap 1: a second admission retired the first context");
+    check(std::count_if(run.rank0.trace.begin(), run.rank0.trace.end(),
+                        [](const std::string& t) { return t[0] == 'P' && t.find(" c") != std::string::npos; }) >= 1,
+          "pair drafts cap 1: the first admission opened a context");
+}
+
 void context_end() {
     const std::uint64_t cap = 40;
     sv::CohortRequest r;
@@ -355,7 +464,7 @@ void context_end() {
     r.max_tokens = 1000U;
     r.context_tokens = static_cast<std::uint32_t>(cap - r.prompt.size());  // the route's prepare hook
     Run run;
-    run_pair(run, {r}, false, cap);
+    run_pair(run, {r}, opts(cap, false));
     check(run.results.size() == 1U && run.results[0].ids.size() == cap - r.prompt.size() &&
               run.results[0].finish == "context",
           "context: the request runs to capacity - prompt ids and ends \"context\"");
@@ -372,7 +481,7 @@ void session_pair() {
     std::uint64_t follower_messages = 0;
     std::thread follower([&] {
         try {
-            follower_messages = mc::follow(rank1, rank1, cap, kSlots, false);
+            follower_messages = mc::follow(rank1, rank1, kSlots, opts(cap, false));
         } catch (const std::exception& e) {
             follower_error = e.what();
         }
@@ -381,10 +490,10 @@ void session_pair() {
     std::vector<std::vector<std::uint32_t>> got(reqs.size());
     bool all_done = true;
     {
-        auto lead = mc::make_lead(rank0, rank0, cap, kSlots, false);
+        auto lead = mc::make_lead(rank0, rank0, kSlots, opts(cap, false));
         sv::GenerationQueue queue;
         std::uint64_t idles = 0;
-        auto hooks = mc::session_hooks(cap, false, {}, [&] {
+        auto hooks = mc::session_hooks(cap, false, {}, {}, [&] {
             ++idles;
             lead.replica->keepalive();
         });
@@ -425,7 +534,7 @@ void session_pair() {
 
 void admission_hooks() {
     bool idled = false;
-    const auto hooks = mc::session_hooks(100, false, {}, [&] { idled = true; });
+    const auto hooks = mc::session_hooks(100, false, {}, {}, [&] { idled = true; });
     const auto refused = [&](sv::GenerationJob job) {
         try {
             hooks.validate(job);
@@ -452,11 +561,33 @@ void admission_hooks() {
     sv::CohortRequest request;
     hooks.prepare(ok, request);
     check(request.context_tokens == 97U, "hooks: context_tokens = capacity - prompt");
+    check(request.traits == std::vector<std::uint32_t>{0U}, "hooks: no drafter asked without a drafter policy");
+    mc::DrafterPolicy on;
+    on.mode = strix::minimax::dspark::Mode::on;
+    on.assets = true;
+    on.inflight = 2U;
+    on.max_rows = 64U;
+    check(mc::drafter_trait(on, ok, 100), "drafter: mode on asks a context for a greedy prompt with room");
+    check(!mc::drafter_trait(on, hot, 100), "drafter: a sampled request holds no context");
+    check(!mc::drafter_trait(on, ok, 10), "drafter: no context without room for the block");
+    auto off = on;
+    off.mode = strix::minimax::dspark::Mode::off;
+    check(!mc::drafter_trait(off, ok, 100), "drafter: mode off asks none");
+    auto unloaded = on;
+    unloaded.assets = false;
+    check(!mc::drafter_trait(unloaded, ok, 100), "drafter: no assets, no context");
+    const auto drafting = mc::session_hooks(100, false, {}, on, [] {});
+    sv::CohortRequest asked;
+    drafting.prepare(ok, asked);
+    check(asked.traits == std::vector<std::uint32_t>{1U}, "hooks: prepare carries the drafter prior as trait word 0");
     hooks.idle();
     check(idled && hooks.idle_interval == std::chrono::milliseconds(1000), "hooks: the idle heartbeat is bound");
     const auto config = mc::config(4096, false);
     check(config.prompt_slice == 4096U && !config.context_draft && config.max_draft == 0U,
-          "config: one prefill call per prompt; no drafts on the pair");
+          "config: one prefill call per prompt; windows off on request");
+    const auto drafts = mc::config(4096);
+    check(drafts.prompt_slice == 4096U && drafts.context_draft && drafts.max_draft != 0U,
+          "config: the route's default keeps the lookup drafts");
     const auto options = mc::replica_options();
     check(options.local_ops && options.collective_reads && options.frame_words == 16384U,
           "replica options: local commits, collective reads, 64 KiB frames");
@@ -464,7 +595,7 @@ void admission_hooks() {
 
 void decoder_contract() {
     FakeEngine engine(0, false, nullptr, 64);
-    mc::Decoder<FakeEngine> decoder(engine, false);
+    mc::Decoder<FakeEngine> decoder(engine, opts(64, false));
     bool threw = false;
     try {
         decoder.allocate_slots(9U);
@@ -506,6 +637,7 @@ int main() {
     session_pair();
     pair_greedy();
     pair_sampled();
+    pair_drafts();
     single_windows();
     context_end();
     if (failures != 0) {
