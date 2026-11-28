@@ -231,7 +231,7 @@ inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
 // (plain decode and the serial rows of the verifying route) and the route-tap gate route; HIP ignores the value.
 // Receipts: RTX, the step program's nsys attribution (ink_rtx n1, code prompt): the flash takes 40.8 us x 48 visits =
 // 1.94 ms of a 9.45 ms critical path per token; the binding's earlier RTX rows (ink_rtx_dec2 s2, 2,521-token prompt):
-// 82.0 / 81.4 -> 104.8 / 103.8 tok/s. Pending: gate v2 decode (FAST) and the integrated RTX receipt.
+// 82.0 / 81.4 -> 104.8 / 103.8 tok/s. FAST band: the sealed promotion inkling2-mini-cuda-decode-split-fast (kMiniLadder).
 // Switch: STRIX_INKLING_DECODE_SPLIT=0/1.
 inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
 inline constexpr std::array<profile::Lever, 20> kMiniLevers{{

@@ -782,8 +782,11 @@ inline std::string mini_promotion_execution(const MiniPromptExecution& run, cons
 }
 
 // The profile receipt of a resolution that spelled the promotion key, one line on stderr tagged with its phase
-// (tools/strix-gate/promote.py drafts a manifest entry from the promotion_reference of the lever it promotes).
+// (tools/strix-gate/promote.py drafts a manifest entry from the promotion_reference of the lever it promotes). Printed
+// only when the run asks for it (STRIX_PROMOTION_KEY=1): a sealed row spells the key on every run, not the receipt.
 inline void mini_print_promotion_receipt(const profile::Resolution& resolution, profile::Phase phase) {
+    const char* request = strix::profile::promotion_key_request();
+    if (request == nullptr || std::string_view(request) != "1") return;
     std::cerr << "strix-profile-receipt/v1 phase=" << (phase == profile::Phase::prefill ? "prefill" : "decode") << ' '
               << resolution.json() << '\n';
 }
