@@ -26,11 +26,11 @@ struct ModelDescription {
     [[nodiscard]] const Value* find(std::string_view path) const noexcept;
 };
 
-// Model launch metadata is consumed by the launcher. Family validators still
-// validate every field of their compiled tensor and arithmetic contracts.
+// Model launch metadata is consumed by the launcher (and [speculation] by the generated model data of the serving step
+// rows). Family validators still validate every field of their compiled tensor and arithmetic contracts.
 [[nodiscard]] constexpr bool is_launch_metadata(std::string_view root_key) noexcept {
-    return root_key == "presets" || root_key == "weights" || root_key == "drafter" || root_key == "multi_device" ||
-           root_key == "catalogue";
+    return root_key == "presets" || root_key == "weights" || root_key == "drafter" || root_key == "speculation" ||
+           root_key == "multi_device" || root_key == "catalogue";
 }
 
 // Throws std::invalid_argument (with line/column) for malformed, duplicate or
