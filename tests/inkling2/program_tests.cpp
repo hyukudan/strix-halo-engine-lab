@@ -283,6 +283,12 @@ exec::KernelBinding bind_physical_fixture(const A& a) {
             if constexpr (std::is_same_v<A, AppendKvHostBf16>) return {"prepared-bf16-kv-host-r1", grid(a.args.kv_heads, a.args.width)};
             if constexpr (std::is_same_v<A, PreparedFlashHostBf16>)
                 return {"prepared-flash-pad2-d128-host-r1", grid(a.args.heads, 256U, 1, 1, 35840U)};
+            if constexpr (std::is_same_v<A, PreparedFlashSplitBf16>)
+                return {"prepared-flash-decode-split-d128", grid(a.args.kv_heads, 256U,
+                    strix::attn_split::decode_split_capacity(a.args.capacity, a.args.window))};
+            if constexpr (std::is_same_v<A, PreparedFlashSplitHostBf16>)
+                return {"prepared-flash-decode-split-d128-host", grid(a.args.kv_heads, 256U,
+                    strix::attn_split::decode_split_capacity(a.args.capacity, a.args.window))};
             if constexpr (std::is_same_v<A, PreparedFinite>) return {"prepared-finite-check", pointwise(a.heads * a.relative_extent)};
             if constexpr (std::is_same_v<A, CausalConvolution>) return {"causal-convolution-r1", pointwise(a.plan.channels)};
             if constexpr (std::is_same_v<A, RoundedCausalConvolution>)
@@ -578,6 +584,34 @@ struct EpilogueTrace {
 // The exact R1 latency forms replace their incumbent node one for one: same node list, same edges,
 // every other node unchanged; each incumbent bank readout, controller down projection and (packed
 // recipe) expert pair moves to its form.
+// The FAST decode split replaces exactly the attention nodes (one per visit; device position, or host position on a
+// route-tap recipe) with the same edges; every other node keeps its identity, grid and arguments.
+void check_decode_split(const exec::CudaRecipeProgram& base, const exec::CudaRecipeProgram& split, bool tap) {
+    const auto& a = base.program.launches;
+    const auto& b = split.program.launches;
+    check(a.size() == b.size() && base.binding.nodes.size() == split.binding.nodes.size(), "split keeps the node list");
+    if (a.size() != b.size()) return;
+    const std::string flash = tap ? "cuda-sm120-prepared-flash-pad2-d128-host-r1-v1" : "cuda-sm120-prepared-flash-pad2-d128-v1";
+    const std::string split_id = tap ? "cuda-sm120-prepared-flash-decode-split-d128-host-v1"
+                                     : "cuda-sm120-prepared-flash-decode-split-d128-v1";
+    unsigned moved = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        check(a[i].after == b[i].after, "split keeps every stream edge");
+        if (a[i].identity == flash) {
+            ++moved;
+            check(b[i].identity == split_id && b[i].grid.blocks[0] == mini::kKvHeads && b[i].grid.blocks[1] >= 1U &&
+                      b[i].grid.blocks[1] <= strix::attn_split::kMaxSplits &&
+                      b[i].grid.threads[0] == strix::attn_split::kUnit,
+                  "attention visit binds the decode split");
+            continue;
+        }
+        check(a[i].identity == b[i].identity && a[i].grid.blocks == b[i].grid.blocks &&
+                  a[i].grid.threads == b[i].grid.threads && a[i].args_bytes == b[i].args_bytes,
+              "split leaves every other node unchanged");
+    }
+    check(moved == mini::kLogicalVisits, "one decode split per visit");
+}
+
 void check_latency_forms(const exec::CudaRecipeProgram& base, const exec::CudaRecipeProgram& forms, bool grouped) {
     const auto& a = base.program.launches;
     const auto& b = forms.program.launches;
@@ -827,7 +861,7 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     auto bind_position = position;
     const auto build_recipe = [&](bool fusion, bool reject_fp32 = false, bool grouped_projections = false,
                                    decode::R1Forms forms = {}, bool moe_tail = false, bool moe_route_inline = false,
-                                   std::span<std::uint16_t> draft_taps = {}) {
+                                   std::span<std::uint16_t> draft_taps = {}, bool decode_split = false) {
         auto state = make_state();
         // Advance the frontier without touching buffers.
         PositionOnly skip;
@@ -840,6 +874,11 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
         mode.key.forms = forms;
         mode.moe_tail = moe_tail;
         mode.moe_route_inline = moe_route_inline;
+        alignas(16) static unsigned char split_workspace[16];  // never dereferenced on the host
+        if (decode_split) {
+            mode.attention_split = mode.attention_split_host = split_workspace;
+            mode.attention_split_bytes = mode.attention_split_host_bytes = std::size_t{1} << 30U;
+        }
 #if defined(STRIX_INKLING2_TEST_CUDA_BINDINGS)
         strix::device::Profile profile{};
         profile.units = 1;
@@ -1246,6 +1285,7 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
 #if defined(STRIX_INKLING2_TEST_CUDA_BINDINGS)
     check_projection_recipe(fused, true);
 #endif
+    check_decode_split(fused, build_recipe(true, false, false, {}, false, false, {}, true), key.program.tap);
     // Fused, the full head is one projection + softcap launch and two greedy leaves; the screened head its five stages.
     const auto fused_extra = screened ? 2U : 0U;
     check(fused.program.launches.size() == (key.grouped ? 2260U : 1876U) + fused_extra &&

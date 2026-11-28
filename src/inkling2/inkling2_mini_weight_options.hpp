@@ -380,6 +380,15 @@ inline bool mini_screened_head(const profile::Resolution& tier) {
     throw std::invalid_argument("STRIX_INK_SCREENED_HEAD must be 0 or 1");
 }
 
+// Resolved state of the FAST decode attention split (kMiniDecodeSplit; true: the CUDA step program binds the shared
+// key-split decode schedule from the plan crossover on). One value for the CLI, the gate and the server.
+inline bool mini_decode_split(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniDecodeSplit);
+    if (entry == nullptr || entry->value == "0") return false;
+    if (entry->value == "1") return true;
+    throw std::invalid_argument("STRIX_INKLING_DECODE_SPLIT must be 0 or 1");
+}
+
 // Resolved level of the verify rows lever (kMiniVerifyRows). 0 or absent = off: the per-row incumbent. 1: a HIP verify
 // window takes the pitched rows head, one lanes attention launch set and the convolution tape. 2: level 1, and greedy
 // picks whose scores nobody reads (verify windows without a sampled or observing reader, served cohorts whose groups

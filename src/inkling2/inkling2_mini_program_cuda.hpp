@@ -8,6 +8,7 @@
 #include "inkling2_mini_expert_layout.hpp"
 #include "inkling2_mini_moe_dispatch.hpp"
 #include "inkling2_mini_resident_forward.hpp"
+#include "strix/attention_split_plan.hpp"
 #include "strix/graph/launch_plan.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
 
@@ -21,6 +22,7 @@
 #include "inkling2_mini_resident_decoder.hpp"
 #include "inkling2_mini_weight_options.hpp"
 #include "strix/cuda/token_sampling_device.hpp"
+#include "strix/cuda_core/attention.hpp"
 #include "strix/env_flags.hpp"
 #include <iostream>
 #else
@@ -81,6 +83,14 @@ struct MiniCudaStepMode {
     decltype(&exec::cuda_decode::bind_projection_batch) bind_projections = nullptr;
     bool moe_tail = false;
     bool moe_route_inline = false;
+    // FAST decode attention split (kMiniDecodeSplit, cuda-sm120-prepared-flash-decode-split-d128-v1), set only for a step
+    // at or past the plan crossover: non-null = each visit whose window class engages binds the split on this workspace
+    // (device position: attention_split; host position, route tap: attention_split_host). Visits run in order on one
+    // stream, so one workspace serves them all (ticket words zero before the first launch and after every launch).
+    void* attention_split = nullptr;
+    std::size_t attention_split_bytes = 0;
+    void* attention_split_host = nullptr;
+    std::size_t attention_split_host_bytes = 0;
 };
 
 // Bind the resident traversal's exact native leaves. The same traversal
@@ -317,12 +327,20 @@ public:
         const PreparedFlashBf16 flash{prep.query, prep.relative_logits, prep.sinks, state.kv.keys, state.kv.values,
                                      attended, position, kQueryHeads, kKvHeads, state.kv.slots, host_position,
                                      kRelativeExtent, full ? 0U : kSlidingWindow, Shape::kScoreScale, state.kv.wrapped};
+        // The FAST split binds where this window class engages at all (a window shorter than the crossover never does).
+        const bool split = attn_split::crossover_position(flash.window) != attn_split::kNeverEngages;
         if (mode_.key.program.tap) {
             add_leaf(AppendKvHostBf16{append});
-            add_leaf(PreparedFlashHostBf16{flash});
+            if (split && mode_.attention_split_host)
+                add_leaf(PreparedFlashSplitHostBf16{flash, mode_.attention_split_host, mode_.attention_split_host_bytes});
+            else
+                add_leaf(PreparedFlashHostBf16{flash});
         } else {
             add_leaf(append);
-            add_leaf(flash);
+            if (split && mode_.attention_split)
+                add_leaf(PreparedFlashSplitBf16{flash, mode_.attention_split, mode_.attention_split_bytes});
+            else
+                add_leaf(flash);
         }
         add_leaf(PreparedFinite{{prep.query, prep.key, prep.value, prep.relative_logits, prep.sinks,
                                 attended, host_position, 1U}, kQueryHeads, kKvHeads, kHeadWidth,
@@ -669,6 +687,9 @@ public:
     void reset_gate_session();
     void prefill_gate_rows(std::span<const unsigned> ids, std::span<float> logits);
     void set_gate_route_tap(moe::RouteTap*);
+    // The FAST decode attention split (kMiniDecodeSplit, mini_decode_split): selected before the first decode step
+    // (throws after a program was installed). false keeps every step on the flash.
+    void select_decode_split(bool on);
 
 private:
     struct Impl;
@@ -699,11 +720,12 @@ inline constexpr unsigned kMiniDefaultForms = kMiniFormsCtl;
 // moe_w4a4: resolved operand class of the W4A4 expert lever (mini_moe_w4a4_class; bf16 = off), applied to the resident
 // prefill before the program binds. attn_projected_bias: the resolved projected-bias attention lever. screened_head: the
 // resolved screened-head lever (a greedy step without host logits runs the screened head program, graph_id 1).
+// decode_split: the resolved FAST decode attention split (mini_decode_split; steps past the crossover, graph_id bit 1).
 template <bool EpilogueFusion, unsigned LatencyForms = kMiniDefaultForms>
 std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(const serve::SerialGenerationLoad&,
                                                                        moe_core::grouped_w4a4::Activations moe_w4a4,
                                                                        bool controller_one_plane, bool attn_projected_bias,
-                                                                       bool screened_head);
+                                                                       bool screened_head, bool decode_split);
 
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 struct MiniCudaProgramDecoder::Impl {
@@ -744,6 +766,10 @@ struct MiniCudaProgramDecoder::Impl {
         // incumbent key).
         const auto* screen = decoder.step_program_screen();
         const bool screened = screen != nullptr && host_logits.empty() && !device_scores;
+        // The FAST decode split engages from the plan crossover on (graph_id bit 1: one more program, installed once
+        // when the sequence crosses; earlier steps keep the flash program).
+        const bool split = split_selected() && chunk.first_position >= split_from;
+        const auto graph_id = static_cast<std::uint8_t>((screened ? 1U : 0U) | (split ? 2U : 0U));
         std::optional<core::screened_head_plan::Launch> launch;
         if (screened) launch = screen->launch(nullptr);
         const MiniCudaStepRows rows{decoder.step_program_embeddings(), decoder.step_program_hidden(),
@@ -754,13 +780,14 @@ struct MiniCudaProgramDecoder::Impl {
             raw.matrices, raw.route_ids, raw.route_logits, raw.route_weights, raw.expert_activation, raw.flags, messages.span()};
         const bool tapped = gate_tap ? gate_tap->active() : cuda::core::route_tap_active();
         const bool packed_r1 = !grouped && !forms.moe_pipe && !tapped;
-        const MiniCudaStepMode mode{{grouped, {.tap = tapped, .graph_id = static_cast<std::uint8_t>(screened ? 1U : 0U)},
-                                     forms},
+        const MiniCudaStepMode mode{{grouped, {.tap = tapped, .graph_id = graph_id}, forms},
             {grouped_words.span(), grouped_values.span(), grouped_descriptors.span()}, gate_tap, backend.stream(),
             +[](void* to, const void* from, std::size_t bytes, void* stream) {
                 mini_gpu::copy(to, from, bytes, mini_gpu::device_to_device, static_cast<cudaStream_t>(stream));
             }, epilogue_fusion, backend.step_projection_profile(), exec::cuda_decode::bind_projection_batch,
-            packed_r1 && moe_tail, packed_r1 && moe_route_inline};
+            packed_r1 && moe_tail, packed_r1 && moe_route_inline,
+            split ? split_workspace->data() : nullptr, split ? split_bytes : 0U,
+            split ? split_host_workspace->data() : nullptr, split ? split_host_bytes : 0U};
         const auto key = mode.key.program;
         const auto bind = [](const auto& args) {
             using namespace exec::cuda_decode;
@@ -779,7 +806,7 @@ struct MiniCudaProgramDecoder::Impl {
                 return exec::cuda_decode::bind(args);
         };
         exec::CudaTicket ticket{};
-        auto& cached = programs[screened ? 1U : 0U];
+        auto& cached = programs[graph_id];
         const auto dispatch = [&](MiniResidentChunk step, const auto& build) {
             const bool install = !tapped && !cached.has_value();
             std::optional<exec::CudaRecipeProgram> eager;
@@ -805,6 +832,7 @@ struct MiniCudaProgramDecoder::Impl {
                           << (forms.bank_tiled ? "B" : "") << (forms.output_split ? "S" : "")
                           << (forms.moe_pipe ? "P" : "") << (forms.bank_batch ? "B3-batch" : "")
                           << (forms.transition ? "B3-transition" : "") << (forms.controller ? "C-controller" : "") << (screened ? " head=screened" : "")
+                          << (split ? " decode_attention=split" : "")
                           << (moe_tail ? (mode.moe_tail ? " moe_tail=on" : " moe_tail=declined") : "")
                           << (moe_route_inline ? (mode.moe_route_inline ? " moe_route=inline" : " moe_route=declined") : "")
                           << '\n';
@@ -869,8 +897,36 @@ struct MiniCudaProgramDecoder::Impl {
     moe::RouteTap* gate_tap{};
     bool reported_tap = false;
     std::unique_ptr<float, detail::MiniPinnedLogitsDeleter> staged_logits;
-    // One installed program per head: [0] the full head (the incumbent key), [1] the screened head (graph_id 1).
-    std::array<std::optional<std::pair<exec::cuda_decode::DecodeRecipeKey, exec::CudaRecipeProgram>>, 2> programs;
+    // One installed program per graph_id: bit 0 the screened head ([0] the full head, the incumbent key), bit 1 the FAST
+    // decode split (steps at or past the crossover).
+    std::array<std::optional<std::pair<exec::cuda_decode::DecodeRecipeKey, exec::CudaRecipeProgram>>, 4> programs;
+
+    // FAST decode split (kMiniDecodeSplit): selected once, before the first decode step. Workspaces sized for the widest
+    // visit (no window, the context limit: the plan caps the chunks), tickets zeroed here; every launch leaves them zero.
+    [[nodiscard]] bool split_selected() const { return split_bytes != 0U; }
+    void select_split(bool on) {
+        if (std::any_of(programs.begin(), programs.end(), [](const auto& p) { return p.has_value(); }))
+            throw std::logic_error("Inkling decode split selected after a step program was installed");
+        if (!on || split_selected()) return;
+        const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, MiniPreparedGqaShape::kScoreScale,
+                                            kMaxContext};
+        split_bytes = cuda_core::decode_split_workspace_bytes(dims, 0U);
+        split_host_bytes = cuda_core::decode_split_lanes_workspace_bytes(dims, 0U);
+        if (split_bytes == 0U || split_host_bytes == 0U)
+            throw std::runtime_error("Inkling decode split workspace has no size");
+        split_workspace.emplace(split_bytes);
+        split_host_workspace.emplace(split_host_bytes);
+        mini_gpu::check(cudaMemset(split_workspace->data(), 0, split_bytes), "zero Mini decode split workspace");
+        mini_gpu::check(cudaMemset(split_host_workspace->data(), 0, split_host_bytes), "zero Mini decode split lanes workspace");
+        mini_gpu::check(cudaDeviceSynchronize(), "zero Mini decode split workspaces");
+    }
+    // First position at which every window class of the model that can engage the split does (both classes: the plan's
+    // crossover, 256 with the default two chunks).
+    static constexpr unsigned split_from =
+        std::max(attn_split::crossover_position(0U), attn_split::crossover_position(kSlidingWindow) ==
+                 attn_split::kNeverEngages ? 0U : attn_split::crossover_position(kSlidingWindow));
+    std::size_t split_bytes = 0, split_host_bytes = 0;
+    std::optional<mini_gpu::Buffer<unsigned char>> split_workspace, split_host_workspace;
     exec::CudaExecutor executor{true, true, exec::CudaDescriptorLayout::x3};
 };
 
@@ -893,6 +949,7 @@ inline void MiniCudaProgramDecoder::set_gate_route_tap(moe::RouteTap* tap) {
     impl_->decoder.set_gate_route_tap(tap);
     impl_->gate_tap = tap;
 }
+inline void MiniCudaProgramDecoder::select_decode_split(bool on) { impl_->select_split(on); }
 inline void MiniCudaProgramDecoder::prefill_gate_rows(std::span<const unsigned> ids, std::span<float> logits) {
     impl_->decoder.prefill_gate_rows(ids, logits);
 }
@@ -902,16 +959,21 @@ inline std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(co
                                                                               moe_core::grouped_w4a4::Activations moe_w4a4,
                                                                               bool controller_one_plane,
                                                                               bool attn_projected_bias,
-                                                                              bool screened_head) {
+                                                                              bool screened_head, bool decode_split) {
     using Activations = moe_core::grouped_w4a4::Activations;
     struct Decoder final : serve::SerialGenerationDecoder {
         Decoder(const serve::SerialGenerationLoad& input, Activations w4a4, bool one_plane, bool projected_bias,
-                bool screened)
+                bool screened, bool split)
             : resident(input.checkpoint, input.positions, input.prefill_chunk, input.packed_decode, false,
                        weight::kBf16WeightStorage, 0U, false, 1U, 0U, false, one_plane),
               program(with_levers(resident, w4a4, projected_bias, screened), EpilogueFusion,
                       mini_latency_forms(LatencyForms)),
-              projected_bias_(projected_bias) {}
+              projected_bias_(projected_bias) {
+            program.select_decode_split(split);
+            if (split)
+                std::cerr << "inkling2 decode attention split selected (from position "
+                          << attn_split::crossover_position(0U) << ")\n";
+        }
         // Same order as the gate path: the levers (and the NVFP4 activation image) are set before the program binds.
         static MiniResidentDecoder& with_levers(MiniResidentDecoder& decoder, Activations w4a4, bool projected_bias,
                                                 bool screened) {
@@ -936,7 +998,8 @@ inline std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(co
         MiniCudaProgramDecoder program;
         bool projected_bias_;
     };
-    return std::make_unique<Decoder>(load, moe_w4a4, controller_one_plane, attn_projected_bias, screened_head);
+    return std::make_unique<Decoder>(load, moe_w4a4, controller_one_plane, attn_projected_bias, screened_head,
+                                     decode_split);
 }
 #endif
 

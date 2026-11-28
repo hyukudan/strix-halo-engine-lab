@@ -48,7 +48,7 @@ public:
                      bool combine_image = false, bool prepared_round_fold = false, bool narrow_experts = false,
                      bool controller_one_plane = false, bool attn_projected_bias = false, bool screened_head = false,
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
-                     const char* dflash = nullptr, bool block_wins_ties = false)
+                     const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
@@ -83,6 +83,7 @@ public:
         // The fold the backend runs (levers), not the request: CUDA declines the default-on fold, so the program stays.
         if (plain_program && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
             plain_.emplace(decoder_, true, mini_latency_forms(kMiniDefaultForms));
+            plain_->select_decode_split(decode_split);
             decoder_.set_plain_row_route([this](unsigned token, std::span<float> logits) {
                 return plain_->decode(token, logits);
             });
@@ -90,6 +91,7 @@ public:
         std::cerr << "inkling2 plain-row route=" << (plain_ ? "program" : "resident") << '\n';
 #else
         (void)plain_program;
+        (void)decode_split;
 #endif
 #if !defined(__HIPCC__)
         // Verify window programs (one captured graph per window rows; device identity fixture q52r PASS; timing q62: code
@@ -293,7 +295,11 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
               << '\n';
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
     std::optional<MiniCudaProgramDecoder> program;
-    if (step_program) program.emplace(decoder, epilogue_fusion, mini_latency_forms(latency_forms));
+    if (step_program) {
+        program.emplace(decoder, epilogue_fusion, mini_latency_forms(latency_forms));
+        // The gate decodes with the run's FAST decode split as the CLI does (route-tap steps: the host-position form).
+        program->select_decode_split(mini_decode_split(options.tier));
+    }
 #endif
     session::write_load_timing(std::cout, load_start);
     std::vector<float> logits(std::size_t{options.gate_rows} * kOutputVocabulary);
@@ -366,7 +372,7 @@ static_assert(kLatencyFormsMix == kMiniFormsMix && kLatencyFormsMoe == kMiniForm
 
 using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(const serve::SerialGenerationLoad&,
                                                                                 moe_core::grouped_w4a4::Activations, bool, bool,
-                                                                                bool);
+                                                                                bool, bool);
 
 // The exact R1 latency forms are a template parameter of the loader; map the CLI mask to its instance.
 inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
@@ -552,10 +558,11 @@ int main(int argc, char** argv) {
                            &options, device = early.scope.device_class, product = early.scope.cost_device,
                            controller_one_plane = mini_controller_one_plane(options.tier),
                            projected_bias = mini_attn_projected_bias(options.tier),
-                           screened_head = mini_screened_head(options.tier)](const serve::SerialGenerationLoad& load) {
+                           screened_head = mini_screened_head(options.tier),
+                           decode_split = mini_decode_split(options.tier)](const serve::SerialGenerationLoad& load) {
                 return program_load(load, mini_prompt_moe(options.weights, device, load.prompt_tokens, false, &options.tier,
                                                 MiniPromptExecution{product, load.positions, load.prefill_chunk}),
-                                    controller_one_plane, projected_bias, screened_head);
+                                    controller_one_plane, projected_bias, screened_head, decode_split);
             };
         else
 #endif
@@ -568,6 +575,7 @@ int main(int argc, char** argv) {
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
+                       decode_split = mini_decode_split(options.tier),
                        verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
                           const serve::SerialGenerationLoad& load) {
             // The drafter loads only when this request may draft (the shared CLI's resolved mode).
@@ -596,7 +604,7 @@ int main(int argc, char** argv) {
                                      extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
-                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties);
+                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split);
             });
         };
         // The rows the decoder was loaded with once the shared load fell back (strix-prefill-chunk line): a second load

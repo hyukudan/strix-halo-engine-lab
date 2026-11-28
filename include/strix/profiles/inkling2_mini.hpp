@@ -222,7 +222,19 @@ inline constexpr std::string_view kMiniSpeculation = "inkling2-mini-speculation@
 // mini_vision_media_tier); a text-only run never applies it (mini_defer_vision_recipe), and at its builtin the row
 // stays out of the fingerprint and the receipt, so a text-only run resolves as before the row.
 inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
-inline constexpr std::array<profile::Lever, 19> kMiniLevers{{
+// FAST lever (TURBO inherits): the CUDA decode attention of one row runs the shared key-split schedule of the prepared
+// D128 flash (cuda_core::attention_decode_prepared_split_bf16, identity cuda-sm120-prepared-flash-decode-split-d128-v1:
+// grid KV head x key chunk of the backend-neutral plan strix/attention_split_plan.hpp, FP32, chunks merged in ascending
+// order) instead of the prefill flash with one row (one CTA per query head: 24 CTAs on 188 SMs). Bit-changing (FP32
+// reduction order), deterministic and batch-invariant. Bound from the plan's crossover on (a row with two chunks or more,
+// attn_split::crossover_position): shorter rows keep the flash, so a sequence switches programs once. CUDA step program
+// (plain decode and the serial rows of the verifying route) and the route-tap gate route; HIP ignores the value.
+// Receipts: RTX, the step program's nsys attribution (ink_rtx n1, code prompt): the flash takes 40.8 us x 48 visits =
+// 1.94 ms of a 9.45 ms critical path per token; the binding's earlier RTX rows (ink_rtx_dec2 s2, 2,521-token prompt):
+// 82.0 / 81.4 -> 104.8 / 103.8 tok/s. Pending: gate v2 decode (FAST) and the integrated RTX receipt.
+// Switch: STRIX_INKLING_DECODE_SPLIT=0/1.
+inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
+inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "1", "", "iu4"}, "0", profile::Kind::bit_changing,
      {false, false, false, true}, {false, true, false, true}, "1", "0",
      "FAST 1 waits for the FAST gate (prefill regime, routes replayed) and an RTX prefill receipt; TURBO iu4 declared, "
@@ -318,6 +330,16 @@ inline constexpr std::array<profile::Lever, 19> kMiniLevers{{
                "(one sample). \"sp4t\" (head alone) stays explicit: its gate fails 1/39 FAST windows",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"sp4t", "sp4t-head-v1"}, {"sp4t-attn", "sp4t-attention-head-v1"},
                   {"sp4t-attn-gate", "sp4t-attention-gate-head-v1"}}}},
+    {.name = kMiniDecodeSplit, .env = "STRIX_INKLING_DECODE_SPLIT", .option = "",
+     .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {false, false, false, false}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "CUDA only, from the plan crossover on (two key chunks or more). RTX nsys attribution of the step program "
+               "(ink_rtx n1, code prompt, EXACT): the one-row prefill flash takes 40.8 us x 48 visits = 1.94 ms of a "
+               "9.45 ms critical path per token; earlier RTX rows of the same binding (ink_rtx_dec2 s2, 2,521-token "
+               "prompt, greedy, no speculation): 82.0 / 81.4 -> 104.8 / 103.8 tok/s. Waits for gate v2 decode (FAST) "
+               "and the integrated RTX receipt",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"0", "v1"}, {"1", "cuda-sm120-prepared-flash-decode-split-d128-v1"}}}},
 }};
 
 // TURBO prefill timing of the iu4 cell on gfx1151 (one node, one binary for the CLI and strix-serve, prompt prefill time
