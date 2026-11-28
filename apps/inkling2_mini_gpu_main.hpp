@@ -83,7 +83,13 @@ public:
         // The fold the backend runs (levers), not the request: CUDA declines the default-on fold, so the program stays.
         if (plain_program && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
             plain_.emplace(decoder_, true, mini_latency_forms(kMiniDefaultForms));
-            plain_->select_decode_split(decode_split);
+            // The decode split's band row was timed without speculation. With a drafter the split moves the trajectory
+            // and the drafter's acceptance with it and measured no gain (ink_rtx s4, block drafter, 5 prompts: geometric
+            // mean 0.967x), so a drafting load keeps the tier below (EXACT bits) on its one-row steps.
+            const bool split = decode_split && !dspark && !dflash;
+            if (decode_split && !split) std::cerr << "inkling2 decode attention split declined (drafting load: the band row "
+                                                     "was measured without speculation)\n";
+            plain_->select_decode_split(split);
             decoder_.set_plain_row_route([this](unsigned token, std::span<float> logits) {
                 return plain_->decode(token, logits);
             });

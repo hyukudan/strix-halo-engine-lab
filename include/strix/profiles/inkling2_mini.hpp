@@ -334,7 +334,8 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
      .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
      .source = "FAST (TURBO inherits) in the decode regimes of its kMiniLadder row (sm_120, one lane, 734..8,473 "
-               "resident positions: x1.12 .. x1.42; elsewhere the tier below), CUDA only, from the plan crossover on (two key chunks or more). RTX nsys attribution of the step program "
+               "resident positions: x1.12 .. x1.42; elsewhere the tier below; a drafting load keeps the tier below: "
+               "block drafter over 5 prompts 0.72x .. 1.20x, geometric mean 0.967x, ink_rtx s4), CUDA only, from the plan crossover on (two key chunks or more). RTX nsys attribution of the step program "
                "(ink_rtx n1, code prompt, EXACT): the one-row prefill flash takes 40.8 us x 48 visits = 1.94 ms of a "
                "9.45 ms critical path per token. RTX PRO 6000 2026-11-28 (ink_rtx s1, one binary, env the only "
                "difference, no speculation): code 98.1 / 97.6 -> 113.6 / 114.7 tok/s (1.16x / 1.17x), prose 102.5 -> "

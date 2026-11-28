@@ -7553,7 +7553,7 @@ three). CUDA (models/inkling2-mini.toml [speculation.block_lead] cuda = 2): the 
 <a id="inkling-cuda-decode-split"></a>
 ## Inkling 2 Mini CUDA decode: one-row attention through the shared split-KV decode (FAST / TURBO default)
 
-**Engine:** `inkling2-mini`. **Control:** lever `attn.decode.split@1` (`STRIX_INKLING_DECODE_SPLIT=0|1`). **Default:** on in FAST (TURBO inherits) on CUDA in its measured decode band (sm_120, one lane, 734..8,473 resident positions; elsewhere the tier below).
+**Engine:** `inkling2-mini`. **Control:** lever `attn.decode.split@1` (`STRIX_INKLING_DECODE_SPLIT=0|1`). **Default:** on in FAST (TURBO inherits) on CUDA in its measured decode band (sm_120, one lane, 734..8,473 resident positions; elsewhere the tier below). A drafting load (block drafter or MTP sidecar) keeps the tier below: with a drafter the bit change moves the trajectory and the acceptance with it (block drafter, 5 prompts: 0.72x .. 1.20x, geometric mean 0.967x).
 
 The resident CUDA decode step ran its 48 attention visits per token (24 layers, core loop 6..17 three times) through the
 one-row prefill flash: 40.8 us per visit, 1.94 ms of a 9.45 ms critical path per token on the RTX PRO 6000. From the plan
