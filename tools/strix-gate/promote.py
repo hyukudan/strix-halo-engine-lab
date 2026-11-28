@@ -294,7 +294,8 @@ def required_samples(band, recorded=None):
 
 
 def recorded_point(reference):
-    m = re.search(r" prompt=(\d+) context=\d+ lanes=(\d+) ", reference)
+    # The capacity is a number, or the policy a prompt- or request-sized key declares (engine_profile.hpp).
+    m = re.search(r" prompt=(\d+) context=(?:\d+|prompt|request) lanes=(\d+) ", reference)
     check(m, "the promotion reference has no prompt / lanes")
     return int(m[1]), int(m[2])
 

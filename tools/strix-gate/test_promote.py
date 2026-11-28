@@ -125,6 +125,14 @@ class Promote(unittest.TestCase):
         with self.assertRaisesRegex(promote.PromotionError, "already sealed"):
             promote.seal(band, manifest)
 
+    def test_recorded_point_reads_a_declared_capacity_policy(self):
+        for capacity in ("8192", "prompt", "request"):
+            with self.subTest(capacity=capacity):
+                key = promotion_reference("a" * 64, 2048).replace("context=8192", f"context={capacity}")
+                self.assertEqual(promote.recorded_point(key), (2048, 1))
+        with self.assertRaises(promote.PromotionError):
+            promote.recorded_point(promotion_reference("a" * 64).replace("context=8192", "context=other"))
+
     def test_draft_refuses_a_run_without_the_key_or_another_pack(self):
         band = self.band()
         receipt = self.d / "run.json"
