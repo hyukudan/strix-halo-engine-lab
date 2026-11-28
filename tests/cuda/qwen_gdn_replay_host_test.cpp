@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
@@ -49,15 +50,14 @@ int main() {
         auto* spare = odd ? alternate_matrix : matrices.data();
         window = g::stage_replay_window(input, position, capacity, history.data(), current, alternate_history, spare);
         const unsigned width = widths[rows - 1U];
-        require(window.descriptor.h.rows == width, "width");
-        for (unsigned i = 0; i < width; ++i) {
-            require(e::step_row_valid(window.descriptor, i) == (i < rows), "padding");
-            if (i >= rows) continue;
-            const auto& row = window.descriptor.row[i];
-            require(row.token == tokens[i] && row.position == position + i && row.slot == 0, "row mapping");
-            require(row.parent == (i == 0 ? e::kStepNoParent : i - 1U), "parent");
-            require(row.ancestors == ((2U << i) - 1U), "ancestors");
-        }
+        e::StepBlock expected{};
+        expected.h.rows = width;
+        expected.h.valid_mask = (1U << rows) - 1U;
+        for (unsigned i = 0; i < rows; ++i)
+            expected.row[i] = {tokens[i], position + i, 0U, i == 0 ? e::kStepNoParent : i - 1U,
+                               (2U << i) - 1U, e::step_valid | e::step_pending_state, 0U, 0U};
+        require(std::memcmp(&window.descriptor, &expected, sizeof(expected)) == 0,
+                "linear descriptor matches every previous byte");
         const auto selected = r::decode_replay_images<shape>(width, step);
         require(selected.rows == rows, "frontier and capacity");
         require(selected.history == history.data() + L::history_elements &&

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/recur/recur_decode_step.hpp"
+#include "strix/session/linear_verify_step.hpp"
 
 #include <bit>
 #include <cstdint>
@@ -34,12 +35,11 @@ struct ReplayWindow {
     // admits one through kMaxReplayRows tokens.
     ReplayWindow window{};
     const auto rows = static_cast<std::uint32_t>(tokens.size());
-    window.descriptor.h.rows = std::bit_ceil(rows);
-    window.descriptor.h.valid_mask = (1U << rows) - 1U;
-    for (std::uint32_t r = 0; r < rows; ++r) {
-        window.descriptor.row[r] = {tokens[r], position + r, 0, r == 0 ? exec::kStepNoParent : r - 1U,
-            (2U << r) - 1U, exec::step_valid | exec::step_pending_state, 0, 0};
-    }
+    window.descriptor = session::linear_verify_step(
+        {std::bit_ceil(rows), position, 0U, 0U, session::LinearVerifyRows::inclusive_valid}, tokens);
+    // The Flash Next replay retains the inclusive mask and writes to pending images.
+    for (std::uint32_t r = 0; r < rows; ++r)
+        window.descriptor.row[r].flags |= exec::step_pending_state;
     window.published[0] = {reinterpret_cast<std::uintptr_t>(history), position, rows, capacity, 0};
     window.published[1] = {reinterpret_cast<std::uintptr_t>(matrix), position, rows, capacity, 0};
     window.pending_history = pending_history;
