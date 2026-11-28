@@ -4,8 +4,8 @@
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "strix/profiles/hy4.hpp"
+#include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/tokenizer.hpp"
-#include "strix/spec/drafter_source.hpp"
 #include "strix/weight_pack.hpp"
 
 #include <hip/hip_runtime.h>
@@ -28,13 +28,105 @@ double elapsed(Clock::time_point since) {
     return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
 }
 
+// One whole-model forward owns one KV lane. The shared cohort decoder
+// owns admission, stop handling, and the request's LaneSpeculator.
+class Lane final : public sv::CohortBackend {
+public:
+    Lane(hb::Forward& forward, const hb::ForwardOptions& options, bool speculative)
+        : forward_(forward), options_(options), speculative_(speculative) {
+        if (speculative_ && options_.nextn) mtp_.emplace(forward_);
+        if (speculative_ && forward_.has_dfly()) dfly_.emplace(forward_, 0U);
+        if (mtp_ && dfly_) feed_.emplace(forward_, *mtp_, *dfly_);
+        target_.emplace(forward_, mtp_ ? &mtp_->chain() : nullptr);
+    }
+
+    std::uint32_t lanes() const override { return 1U; }
+    std::uint32_t rows_per_forward() const override { return speculative_ ? rows::kMaxVerifyRows : 1U; }
+    std::uint32_t max_positions() const override { return options_.context; }
+    bool prefill_emits_first() const override { return true; }
+    std::uint32_t prefill_top(std::uint32_t) override { return anchor_; }
+
+    void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
+        if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
+        forward_.sync();
+        forward_.reset();
+        auto* feed = feed_ ? static_cast<rows::PromptFeed*>(&*feed_)
+                   : mtp_ ? static_cast<rows::PromptFeed*>(&*mtp_) : static_cast<rows::PromptFeed*>(dfly_ ? &*dfly_ : nullptr);
+        if (feed) feed->install(tokens);
+        std::vector<float> exact;
+        const auto* logits = &exact;
+        if (options_.prompt_rows != 0U) logits = &forward_.prefill({tokens.begin(), tokens.end()});
+        else exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr);
+        anchor_ = static_cast<std::uint32_t>(std::ranges::max_element(*logits) - logits->begin());
+        if (feed) feed->finish_prompt(anchor_);
+    }
+
+    void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        if (groups.size() != 1U || groups.front().lane != 0U)
+            throw std::logic_error("Hy4 forward requires one verify group");
+        if (speculative_) {
+            target_->verify(tokens, greedy_);
+            std::ranges::copy(greedy_, top.begin());
+        } else {
+            top.front() = forward_.step_greedy(tokens.front());
+        }
+    }
+
+    void commit(std::span<const std::uint32_t> keep) override {
+        if (speculative_) target_->commit(keep.front());
+    }
+    void release(std::uint32_t) override {}
+
+    spec::ChainDrafter* lane_chain_drafter(std::uint32_t, std::uint32_t, std::uint64_t) override {
+        return mtp_ ? &mtp_->chain() : nullptr;
+    }
+    std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t, std::uint32_t anchor, std::uint64_t) override {
+        double best = std::numeric_limits<double>::infinity();
+        for (unsigned trial = 0; trial < 2U; ++trial) {
+            const auto begin = Clock::now();
+            (void)forward_.step_greedy(anchor);
+            best = std::min(best, elapsed(begin));
+            forward_.rewind();
+        }
+        rows::seed_spec_options(prices_, best);
+        if (!dfly_) return {};
+        auto block = rows::block_arm(dfly_->chain(), rows::block_options(prices_),
+            [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
+            mtp_.has_value());
+        if (mtp_) return {{&mtp_->chain(), "mtp"}, std::move(block)};
+        return {block, rows::block_lookup_fallback(block)};
+    }
+    void tune_lane_speculation(spec::BlockConfig& config) const override {
+        rows::tune_drafter(config, prices_);
+    }
+    void seed_lane_speculation(spec::BlockDrafter& drafter) const override {
+        rows::seed_drafter(drafter, prices_, mtp_ ? std::span<const double>(prices_.chain_survival) : std::span<const double>{});
+    }
+
+private:
+    hb::Forward& forward_;
+    const hb::ForwardOptions& options_;
+    bool speculative_;
+    std::optional<rows::MtpSource<hb::Forward>> mtp_;
+    std::optional<rows::DflySource<hb::Forward>> dfly_;
+    std::optional<rows::ArmsFeed<hb::Forward>> feed_;
+    std::optional<rows::RowsTarget<hb::Forward>> target_;
+    rows::SpecOptions prices_;
+    std::vector<std::uint32_t> greedy_;
+    std::uint32_t anchor_ = 0;
+};
+
 class Engine final : public sv::GenerationEngine {
     hb::ForwardOptions options_;
     hb::Forward forward_;
+    bool speculation_;
+    std::string block_source_;
 
 public:
-    explicit Engine(hb::ForwardOptions options)
-        : options_(std::move(options)), forward_(options_) {}
+    Engine(hb::ForwardOptions options, bool speculation, std::string block_source)
+        : options_(std::move(options)), forward_(options_), speculation_(speculation),
+          block_source_(std::move(block_source)) {}
 
     std::uint64_t context_tokens() const override { return options_.context; }
 
@@ -47,85 +139,42 @@ public:
         }
         const auto available = options_.context - static_cast<std::uint32_t>(job.prompt.size());
         const auto length = std::min(available, job.max_tokens);
-        const bool speculative = options_.nextn && length > 1U && available - length >= rows::kMaxVerifyRows;
-        stats.finish = length < job.max_tokens ? "context" : "length";
-        const auto publish = [&](std::span<const std::uint32_t> tokens) {
-            const auto stop = std::ranges::find_if(tokens, [&](auto id) {
-                return std::ranges::find(job.stop_tokens, id) != job.stop_tokens.end();
-            });
-            const auto keep = stop == tokens.end() ? tokens.size() : static_cast<std::size_t>(stop - tokens.begin()) + 1U;
-            stats.generated_tokens += keep;
-            if (job.on_tokens && !job.on_tokens(tokens.first(keep))) {
-                stats.finish = "cancelled";
-                return false;
-            }
-            if (stop == tokens.end()) return true;
-            stats.finish = "stop";
-            return false;
-        };
+        const bool speculative = speculation_ && length > 1U && available - length >= rows::kMaxVerifyRows;
+        Lane lane(forward_, options_, speculative);
+        sv::CohortConfig config;
+        config.context_draft = false;  // the LaneSpeculator owns lookup alongside the model arms
+        config.max_draft = 0;
+        config.prompt_slice = options_.context;
+        config.lane_speculation.enabled = speculative;
+        sv::CohortDecoder decoder(lane, config);
 
+        sv::CohortRequest request;
+        request.prompt = job.prompt;
+        request.max_tokens = job.max_tokens;
+        if (available < job.max_tokens) request.context_tokens = available;
+        request.stop = job.stop_tokens;
+        request.cancelled = job.client_gone;
+        request.publish = job.on_tokens;
         if (job.on_admitted) job.on_admitted();
-        const auto start = Clock::now();
-        forward_.sync();
-        forward_.reset();
-        std::unique_ptr<rows::MtpSource<hb::Forward>> mtp;
-        std::unique_ptr<rows::DflySource<hb::Forward>> dfly;  // with the next-token block under the per-regime selector
-        std::unique_ptr<rows::ArmsFeed<hb::Forward>> arms;
-        if (speculative) {
-            mtp = std::make_unique<rows::MtpSource<hb::Forward>>(forward_);
-            if (forward_.has_dfly()) {
-                dfly = std::make_unique<rows::DflySource<hb::Forward>>(forward_, 0U);
-                arms = std::make_unique<rows::ArmsFeed<hb::Forward>>(forward_, *mtp, *dfly);
-                arms->install(job.prompt);
-            } else {
-                mtp->install(job.prompt);
-            }
-        }
-        std::vector<float> exact_logits;
-        const auto* logits = &exact_logits;
-        if (options_.prompt_rows != 0U) logits = &forward_.prefill(job.prompt);
-        else exact_logits = rows::prefill_verify_rows(forward_, job.prompt, rows::kMaxVerifyRows, speculative);
-        auto next = static_cast<std::uint32_t>(std::ranges::max_element(*logits) - logits->begin());
-        stats.prefill_ms = elapsed(start);
-        const auto decode_start = Clock::now();
-        if (speculative) {
-            if (arms) arms->finish_prompt(next);
-            else mtp->finish_prompt(next);
-            // Publish the anchor before calibration, then only newly verified rows.
-            if (publish(std::span(&next, 1))) {
-                double best = std::numeric_limits<double>::infinity();
-                for (unsigned trial = 0; trial < 2U; ++trial) {
-                    const auto begin = Clock::now();
-                    (void)forward_.step_greedy(next);
-                    best = std::min(best, elapsed(begin));
-                    forward_.rewind();
-                }
-                rows::SpecOptions spec;
-                rows::seed_spec_options(spec, best);
-                spec.publish = [&, first = true](std::span<const std::uint32_t> ids) mutable {
-                    if (std::exchange(first, false)) return true;
-                    return publish(ids);
-                };
-                rows::SpecOptions dso = spec;  // the DFly2 arm: its block seeds
-                dso.chain_survival.clear();
-                dso.chain_step_ms = rows::kDflySeedStepMs;
-                dso.chain_flush_ms = rows::kDflySeedFlushMs;
-                const auto result = arms ? rows::spec_decode(forward_, job.prompt, next, length, spec, dso, *mtp, *dfly)
-                                         : rows::spec_decode(forward_, job.prompt, next, length, spec, *mtp);
-                stats.cycles = result.steps.size();
-                stats.proposed = result.proposed;
-                stats.accepted = result.accepted;
-            }
-        } else {
-            for (std::uint32_t i = 0; i < length; ++i) {
-                if (!publish(std::span(&next, 1)) || i + 1U == length) break;
-                next = forward_.step_greedy(next);
-                ++stats.cycles;
-            }
-        }
-        stats.decode_ms = elapsed(decode_start);
+        decoder.submit(std::move(request));
+        decoder.run();
+        const auto result = decoder.take_finished().front();
+        if (!result.error.empty()) throw std::runtime_error(result.error);
+        stats.finish = result.finish;
+        stats.generated_tokens = result.ids.size();
+        stats.prefill_ms = decoder.prompt_ms();
+        stats.decode_ms = decoder.decode_ms();
+        stats.cycles = result.steps;
+        stats.proposed = result.drafted;
+        stats.accepted = result.accepted;
         stats.engine_extra.emplace_back("hy4_speculation", speculative ? "true" : "false");
-        stats.engine_extra.emplace_back("hy4_drafters", !speculative ? "none" : arms ? "mtp+dfly (selector)" : "mtp");
+        const char* arms = "none";
+        if (speculative) arms = options_.nextn ? (forward_.has_dfly() ? "mtp+dfly+lookup" : "mtp+lookup")
+                                               : (forward_.has_dfly() ? "dfly+lookup" : "lookup");
+        stats.engine_extra.emplace_back("hy4_drafters", sv::Json(std::string(arms)).dump());
+        stats.engine_extra.emplace_back("hy4_block_source", sv::Json(block_source_).dump());
+        if (!result.lane_speculation.empty())
+            stats.engine_extra.emplace_back("lane_speculation", result.lane_speculation);
         return stats;
     }
 };
@@ -157,22 +206,17 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     run.block_in_pack = pack.next_token_block;
     run.no_mtp = options.no_mtp;
     run.environment = envcfg::text(::strix::session::speculation_environment);
-    native.nextn = speculation(run).enabled;
-    // DFly2 under the shared per-regime selector: opt-in only (--dfly FILE | beside; the same shared resolver and file as
-    // strix-hy4-rank). It measured slower than the next-token block alone (record 44.90 vs 45.67 tok/s, agentic 45.10 vs
-    // 48.55) and its served route is unmeasured, so a shard found beside the pack is never bound by discovery alone.
-    if (!options.dfly.empty()) {
-        if (!native.nextn || native.parts.empty())
-            throw std::invalid_argument("--dfly needs the speculative decode (the pack's next-token block, MTP on)");
-        const bool beside = options.dfly == "beside";
-        const auto drafter = ::strix::spec::resolve_drafter_file(
-            {beside ? std::string_view{} : std::string_view{options.dfly}, false, true}, native.parts.front(), kDflySidecar);
-        if (!drafter.enabled())
-            throw std::invalid_argument("--dfly beside: no DFly2 shard " + std::string(kDflySidecar) + " beside the pack");
-        native.dfly = drafter.path;
-    }
+    const bool enabled = speculation(run).enabled;
+    native.nextn = enabled && draft_data::mtp && pack.next_token_block;
+    const auto drafter = resolve_block_drafter(options.dfly, native.parts.front(), enabled);
+    if (options.dfly == "beside" && !drafter.enabled())
+        throw std::invalid_argument("--dfly beside needs speculation and a DFly2 shard beside the pack");
+    if (!enabled && !options.dfly.empty() && options.dfly != "off")
+        throw std::invalid_argument("--dfly needs speculative decode");
+    native.dfly = drafter.path;
     ::strix::profile::apply(resolved->resolution);
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
-    return {std::move(tokenizer), std::make_unique<Engine>(std::move(native))};
+    return {std::move(tokenizer), std::make_unique<Engine>(std::move(native), enabled,
+        std::string(spec::drafter_source_name(drafter.source)))};
 }
 } // namespace strix::hy4::serve

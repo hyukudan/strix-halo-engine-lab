@@ -7,10 +7,13 @@
 // from device receipts). Arm 0 is the fallback (always available). Two or more arms run under one ArmSelector; fewer
 // run as one drafter. Never changes ids.
 
+#include "strix/spec/block_setup.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace strix::spec {
 
@@ -25,6 +28,21 @@ struct ChainArm {
     // Optional frontier/width requirement for a challenger; sampled and greedy use the same predicate.
     std::function<bool(std::uint64_t, std::uint32_t)> available{};
     bool copy = true;  // let this arm use the shared copy source if enabled by the backend
+    // Arm-specific tuning and seeds; when supplied they replace the request's common ones.
+    std::function<void(BlockConfig&)> tune{};
+    std::function<void(BlockDrafter&)> seed{};
 };
+
+// The block setup of one arm: its chain, its own tuning / seed when supplied, and copy off when the arm declines it.
+inline void bind_chain_arm(BlockSetup& setup, const ChainArm& offer, ChainDrafter* chain) {
+    setup.chain = [chain](BlockConfig&) { return chain; };
+    if (offer.tune) setup.tune = offer.tune;
+    if (offer.seed) setup.seed = offer.seed;
+    if (!offer.copy)
+        setup.tune = [tune = std::move(setup.tune)](BlockConfig& c) {
+            if (tune) tune(c);
+            c.copy = false;
+        };
+}
 
 }  // namespace strix::spec

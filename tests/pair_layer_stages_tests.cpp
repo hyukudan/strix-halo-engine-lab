@@ -119,7 +119,12 @@ struct Channel {   // full duplex: side 0 sends on ab, side 1 on ba
     }
 };
 
-struct Result { std::vector<float> logits; std::vector<std::uint32_t> ids; std::string error; };
+struct Result {
+    std::vector<float> logits, decode_logits;
+    std::vector<std::uint32_t> ids;
+    std::string error;
+    std::uint64_t guesses = 0, hits = 0;
+};
 
 Result reference(const Weights& m, const std::vector<std::uint32_t>& prompt, unsigned width, unsigned gen) {
     Toy t(m, std::vector<bool>(m.layers, true), width);
@@ -133,13 +138,15 @@ Result reference(const Weights& m, const std::vector<std::uint32_t>& prompt, uns
         t.range(0, m.layers, &tok, 1U, true);
         r.ids.push_back(t.top());
     }
+    r.decode_logits = t.logits;
     return r;
 }
 
 // muxed: both directions of the stage pipes ride ONE link through strix::pair::LinkMux (channel 0 forward, 1 reverse,
 // small pieces so frames are cut); after close() the decode runs on the same raw link.
 std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>& prompt, unsigned width, unsigned gen,
-                             const StageMap& map, unsigned bad_identity_rank = 2U, bool muxed = false) {
+                             const StageMap& map, unsigned bad_identity_rank = 2U, bool muxed = false,
+                             std::span<const std::uint32_t> guesses = {}) {
     Channel forward, reverse;
     std::vector<Result> out(2);
     const auto chunks = layers::windows(prompt.size(), width).size();
@@ -184,7 +191,28 @@ std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>&
             d.top = [&] { return t.top(); };
             d.export_row = [&](std::span<std::byte> b) { std::memcpy(b.data(), t.x.data(), row_bytes); };
             d.import_row = [&](std::span<const std::byte> b) { std::memcpy(t.x.data(), b.data(), row_bytes); };
-            out[rank].ids = layers::decode(map, rank, head_rank ? t.top() : 0U, gen, forward.link(rank), d).ids;
+            unsigned cursor = 0;
+            std::vector<float> rec, hist;
+            std::vector<unsigned> committed;
+            if (rank == map.owner(0U) && !guesses.empty()) {
+                d.guess = [&](std::uint32_t, std::uint32_t& next) {
+                    rec = t.rec;
+                    hist = t.hist;
+                    committed = t.committed;
+                    next = guesses[cursor++];
+                    return true;
+                };
+                d.rewind = [&] {
+                    t.rec = rec;
+                    t.hist = hist;
+                    t.committed = committed;
+                };
+            }
+            const auto decoded = layers::decode(map, rank, head_rank ? t.top() : 0U, gen, forward.link(rank), d);
+            out[rank].ids = decoded.ids;
+            out[rank].guesses = decoded.guesses;
+            out[rank].hits = decoded.hits;
+            if (head_rank) out[rank].decode_logits = t.logits;
         } catch (const std::exception& e) {
             out[rank].error = e.what();
             forward.abort();
@@ -222,6 +250,16 @@ int main() {
                        std::memcmp(got[1].logits.data(), ref.logits.data(), ref.logits.size() * sizeof(float)) == 0,
                    tag + ": head logits bitwise == single rank");
             expect(got[0].ids == ref.ids && got[1].ids == ref.ids, tag + ": greedy ids == single rank on both ranks");
+            auto guesses = std::vector<std::uint32_t>(ref.ids.begin() + 1, ref.ids.end() - 1);
+            guesses[1] = (guesses[1] + 1U) % V;
+            const auto guessed = run_pair(m, prompt, c.width, gen, map, 2U, false, guesses);
+            expect(guessed[0].guesses == gen - 2U && guessed[0].hits == gen - 3U,
+                   tag + ": copy hits and rewind both exercised");
+            expect(guessed[0].ids == ref.ids && guessed[1].ids == ref.ids &&
+                       guessed[1].decode_logits.size() == ref.decode_logits.size() &&
+                       std::memcmp(guessed[1].decode_logits.data(), ref.decode_logits.data(),
+                                   ref.decode_logits.size() * sizeof(float)) == 0,
+                   tag + ": speculation preserves decode ids and logits");
             const auto mux = run_pair(m, prompt, c.width, gen, map, 2U, true);
             expect(mux[0].error.empty() && mux[1].error.empty(), tag + " muxed: ran (" + mux[0].error + " | " + mux[1].error + ")");
             expect(mux[1].logits.size() == ref.logits.size() &&

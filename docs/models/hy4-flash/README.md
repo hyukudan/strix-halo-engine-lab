@@ -94,19 +94,20 @@ strix-hy4-rank PART1.gguf PART2.gguf --ids-file prompt.ids --gen 128 --context 4
 `--ids-file` holds token ids (comma or space separated). `--prompt-rows R` runs the prompt in batched windows of R rows.
 Without it the prompt runs position by position under the default tier word. `--top 0` prints only the greedy id.
 
-The speculative decode drafts with the pack's next-token block. `--dfly-arm sel` opts in to
-DFlash 2 alongside MTP under the [per-regime selector](../../architecture/09-speculative-decoding.md#per-regime-drafter-selector).
-`--dfly-arm only` selects the block alone. Both modes read a shard named by `--dfly FILE` or
-found beside the pack. A named file also opts into `sel` when no arm mode is given.
-The server accepts `--dfly FILE|beside` for the shared selector with MTP enabled.
+Hy4 uses the checkpoint's next-token head when present and keeps the lookup/copy proposer available.
+The CLI and HTTP service automatically discover the DFly2 block shard beside the pack and price it with
+the shared [per-regime selector](../../architecture/09-speculative-decoding.md#per-regime-drafter-selector). Use `--dfly FILE` to name the shard, `--dfly off` to omit it, or
+`--no-mtp` to disable speculation. The CLI also accepts `--dfly-arm only` to run the block drafter with
+lookup as fallback when the block has no room. The tensor pair uses the same arms, with DFly2 on rank 0.
+A layer split uses the shared pipeline's copy proposer, since each rank owns only part of the model.
 
 ## Tier defaults
 
 | Tier | HIP prefill and head | Speculation |
 |---|---|---|
-| EXACT (BASE reference) | Position-by-position prompt on one node unless a window is requested. Layer-split pairs use a window | Bundled MTP on eligible one-node or TP decode |
-| FAST (model preset) | Qualified batched prompt, Q8 head copy and one-node MHA prefill in the measured regimes | Bundled MTP on eligible one-node or TP decode |
-| TURBO | Admitted FAST rows | Bundled MTP on eligible one-node or TP decode |
+| EXACT (BASE reference) | Position-by-position prompt on one node unless a window is requested. Layer-split pairs use a window | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
+| FAST (model preset) | Qualified batched prompt, Q8 head copy and one-node MHA prefill in the measured regimes | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
+| TURBO | Admitted FAST rows | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
 
 The FAST one-node prompt schedule can use 2,048 or 4,096 rows according to the regime.
 Each distinct routed expert is read once per eligible multirow verification window in

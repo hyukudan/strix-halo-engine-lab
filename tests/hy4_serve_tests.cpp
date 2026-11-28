@@ -78,17 +78,29 @@ void option_tests() {
     check(refused({"--ctx"}), "missing value refused");
     check(refused({"--max-tokens", "0"}), "zero max tokens refused");
     check(refused({"--ctx", "-1"}), "negative ctx refused");
-    // The DFly2 arm under the shared selector is opt-in: no option, no second drafter (a shard beside the pack is not
-    // bound by discovery); --dfly FILE | beside names the request.
-    check(o.dfly.empty(), "no DFly2 arm without --dfly");
+    check(o.dfly.empty(), "automatic DFly2 discovery without --dfly");
     check(h::parse_options(std::vector<std::string>{"--dfly", "beside"}).dfly == "beside", "--dfly beside parsed");
     check(h::parse_options(std::vector<std::string>{"--dfly", "d.safetensors"}).dfly == "d.safetensors", "--dfly FILE parsed");
+    check(h::parse_options(std::vector<std::string>{"--dfly", "off"}).dfly == "off", "--dfly off parsed");
     check(refused({"--dfly"}), "--dfly without a value refused");
     check(refused({"--dfly", ""}), "--dfly with an empty value refused");
     check(refused({"--ctx", "12k"}), "malformed number refused");
 }
 
 void shell_tests(const std::filesystem::path& root) {
+    namespace hy = strix::hy4;
+    using strix::spec::DrafterSource;
+    const auto checkpoint = root / "pack.gguf";
+    const auto block_file = root / hy::draft_data::block_sidecar;
+    check(hy::resolve_block_drafter({}, checkpoint, true).source == DrafterSource::absent, "absent sidecar");
+    std::filesystem::create_directories(block_file.parent_path());
+    write(block_file, "discovery fixture");
+    const auto automatic = hy::resolve_block_drafter({}, checkpoint, true);
+    check(automatic.source == DrafterSource::beside_model && automatic.path == block_file.string(), "DFly2 default discovery");
+    check(hy::resolve_block_drafter("beside", checkpoint, true).path == automatic.path, "DFly2 explicit discovery");
+    check(hy::resolve_block_drafter("off", checkpoint, true).source == DrafterSource::off, "DFly2 off");
+    check(hy::resolve_block_drafter("named", checkpoint, true).path == "named", "DFly2 explicit file wins");
+    check(!hy::resolve_block_drafter({}, checkpoint, false).enabled(), "master opt-out skips discovery");
     std::filesystem::create_directories(root / "models");
     write(root / "models" / "registry.toml",
           "schema = \"strix-registry/v1\"\n\n[models.hy4_flash]\nname = \"hy4-flash\"\ndescription = \"models/hy4-flash.toml\"\n"
@@ -171,7 +183,7 @@ void shell_tests(const std::filesystem::path& root) {
         check(!strix::hy4::speculation(run).enabled && strix::hy4::speculation(run).source == "unavailable", "Hy4 layer split has no block");
         run.whole_model = true;
         run.block_in_pack = false;
-        check(!strix::hy4::speculation(run).enabled, "Hy4 pack without the block decodes plain");
+        check(strix::hy4::speculation(run).enabled, "Hy4 pack without the block retains lookup");
         run.block_in_pack = true;
         run.no_mtp = true;
         check(strix::hy4::speculation(run).source == "cli-opt-out", "Hy4 --no-mtp");
@@ -202,10 +214,10 @@ void shell_tests(const std::filesystem::path& root) {
                       spec->find("source")->dump() == sv::Json(std::string(native.source)).dump(),
                   "serve reports the native speculation decision");
         }
-        const auto plain = h::effective_config(h::parse_options(std::vector<std::string>{}), {});
-        const auto* none = plain.find("speculation");
-        check(none && none->find("source") && none->find("source")->dump() == sv::Json("unavailable").dump(),
-              "no pack, no block: plain decode");
+        const auto lookup = h::effective_config(h::parse_options(std::vector<std::string>{}), {});
+        const auto* none = lookup.find("speculation");
+        check(none && none->find("mtp") && none->find("mtp")->dump() == "false",
+              "header inspection never reports MTP without an MTP block");
     }
     const auto a = h::effective_config(h::parse_options(std::vector<std::string>{"--ctx", "8192", "--max-tokens", "512"}), {}).dump();
     const auto b = h::effective_config(h::parse_options(std::vector<std::string>{"--max-tokens", "512", "--ctx", "8192"}), {}).dump();

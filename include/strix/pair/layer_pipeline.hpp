@@ -732,6 +732,9 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
     if (count == 0U) return out;
     std::uint32_t token = relay(head_rank ? first_token : 0U, 0U);
     out.ids.push_back(token);
+    const bool can_guess = map.owner(0U) == rank && !head_rank && ops.guess && ops.rewind;
+    std::vector<std::byte> guessed_row(can_guess ? ops.row_bytes : 0U);
+    bool ready = false;
     for (std::uint64_t step = 1; step < count; ++step) {
         for (std::uint32_t s = 0; s < stages; ++s) {
             if (map.owner(s) != rank) continue;
@@ -744,16 +747,29 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
                     throw std::runtime_error("layer pipeline decode row mismatch (order, size or CRC)");
                 ops.import_row(std::span<const std::byte>(message).subspan(decode_header_bytes));
             }
-            ops.range(token, map.cuts[s].layer, map.cuts[s + 1U].layer, s + 1U == stages);
+            if (s != 0U || !ready)
+                ops.range(token, map.cuts[s].layer, map.cuts[s + 1U].layer, s + 1U == stages);
             if (s + 1U < stages) {
-                ops.export_row(std::span(message).subspan(decode_header_bytes));
+                auto row = std::span(message).subspan(decode_header_bytes);
+                if (s == 0U && ready) std::ranges::copy(guessed_row, row.begin());
+                else ops.export_row(row);
                 SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
                 const std::uint64_t h[4] = {hidden_magic, step * stages + s, ops.row_bytes, crc.value()};
                 std::memcpy(message.data(), h, sizeof h);
                 peer.send(message);
             }
         }
+        std::uint32_t guess = 0U;
+        const bool guessed = can_guess && step + 1U < count && ops.guess(token, guess);
+        if (guessed) {
+            ops.range(guess, map.cuts[0].layer, map.cuts[1].layer, false);
+            ops.export_row(guessed_row);
+            ++out.guesses;
+        }
         token = relay(head_rank ? ops.top() : 0U, step);
+        ready = guessed && guess == token;
+        if (ready) ++out.hits;
+        else if (guessed) ops.rewind();
         out.ids.push_back(token);
     }
     out.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();

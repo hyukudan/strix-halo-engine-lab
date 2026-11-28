@@ -2514,7 +2514,7 @@ if(BUILD_TESTING)
     add_test(NAME strix-hy4-hip-plan-tests COMMAND strix-hy4-hip-plan-tests ${STRIX_HY4_GGUF})
     # Hy4 verify rows (host): ring rewind replay for R <= 8, position words, speculative decode ids == plain greedy.
     add_executable(strix-hy4-rows-tests tests/hy4_rows_tests.cpp src/attn/group_indexer_ref.cpp)
-    target_link_libraries(strix-hy4-rows-tests PRIVATE strix_hy4_ref strix_spec)
+    target_link_libraries(strix-hy4-rows-tests PRIVATE strix_hy4_ref strix_spec strix_core)
     strix_target_warnings(strix-hy4-rows-tests)
     add_test(NAME strix-hy4-rows-tests COMMAND strix-hy4-rows-tests ${STRIX_HY4_GGUF})
     # Rows tile of the head-family dense kernel: tile map and tree map (bits of the single-row reduction).
@@ -8832,12 +8832,12 @@ if(STRIX_FAMILY_HY4)
     target_link_libraries(strix_hy4_hip PRIVATE strix_hy4_dfly_ref strix_spec)  # DFly2 drafter pack (host) + its block preset
     strix_target_warnings(strix_hy4_hip)
     add_executable(strix-hy4-rank apps/hy4_rank_main.cpp)
-    target_link_libraries(strix-hy4-rank PRIVATE strix_state_cache strix_hy4_hip strix_dist strix_device strix_spec strix_tp_xport)  # pair: shared layer pipeline + link (gather channel); copy proposer
+    target_link_libraries(strix-hy4-rank PRIVATE strix_state_cache strix_hy4_hip strix_dist strix_device strix_spec strix_tp_xport strix_core)
     target_link_libraries(strix-hy4-rank PRIVATE strix_model_preset)
     target_compile_definitions(strix-hy4-rank PRIVATE STRIX_HY4_MODEL_DESCRIPTION="${CMAKE_CURRENT_SOURCE_DIR}/models/hy4-flash.toml")
     strix_target_warnings(strix-hy4-rank)
     add_executable(strix-hy4-rows apps/hy4_rows_main.cpp)  # verify rows bench + speculative decode (hy4_hip_rows)
-    target_link_libraries(strix-hy4-rows PRIVATE strix_hy4_hip strix_spec strix_dist strix_tp_xport)  # --tp-rank: pair gather + round messages
+    target_link_libraries(strix-hy4-rows PRIVATE strix_hy4_hip strix_spec strix_dist strix_tp_xport strix_core)
     strix_target_warnings(strix-hy4-rows)
 endif()
 

@@ -23,6 +23,18 @@ levers = "fast"
 [presets.turbo]
 levers = "turbo"
 
+# Exact arms for the whole-model rank (CLI and served lanes). Copy is available
+# with either model drafter and supplies proposals when neither asset is present.
+[speculation]
+lookup = true
+mtp = true
+block = true
+block_sidecar = "official/model-00148-of-00148.safetensors"
+block_probe_min_tokens = 2.5
+block_wins_ties = true
+block_step_ms = 0.5
+block_flush_ms = 8.0
+
 [multi_device]
 version = 1
 order = ["measured_decode", "pair_prefill", "pair_decode"]

@@ -2,7 +2,9 @@
 // Hy4-flash decode route settings shared by the native rank (apps/hy4_rank_main.cpp) and the serve family
 // (src/hy4/serve/session_service.cpp): the model only declares its speculative capability; the shared default
 // resolver (strix/session/speculation_default.hpp) decides. Host-only.
+#include "strix/model_data/hy4_flash.hpp"
 #include "strix/session/speculation_default.hpp"
+#include "strix/spec/drafter_source.hpp"
 
 #include <cstdint>
 #include <string>
@@ -18,9 +20,16 @@ namespace strix::hy4 {
 // (strix/session/speculation_default.hpp: --no-mtp / STRIX_MTP=0 opt out). Measured faster on the record route
 // (strix-hy4-rows --mtp, 11-21, ids == plain): one node code 32.2 / prose 22.93 tok/s vs plain 17.9; TP pair code 47.24.
 // The layer split holds no whole model (no block on either stage): unavailable there.
-// The publisher's DFly2 block drafter shard (model.dfly_layers.*), looked for beside the pack's first part when the decode
-// speculates (spec::resolve_drafter_file: an explicit --dfly FILE wins, --dfly off refuses). Model data.
-inline constexpr const char* kDflySidecar = "official/model-00148-of-00148.safetensors";
+namespace draft_data = ::strix::model_data::hy4_flash::speculation;
+
+[[nodiscard]] inline ::strix::spec::ResolvedDrafter resolve_block_drafter(std::string_view option,
+    const std::filesystem::path& pack, bool enabled) {
+    if (option == "off" || !enabled)
+        return ::strix::spec::resolve_drafter_file({{}, option == "off", false}, pack, {});
+    return ::strix::spec::resolve_drafter_file(
+        {option == "beside" ? std::string_view{} : option, false, draft_data::block && !pack.empty()},
+        pack, draft_data::block_sidecar);
+}
 
 struct SpeculationRun {
     bool block_in_pack = false;          // GGUF <arch>.nextn_predict_layers > 0 (the block ships in the pack)
@@ -65,7 +74,8 @@ struct SpeculationRouteFiles {
                    arg == "--save-at" || arg == "--window-costs" || arg == "--cut" || arg == "--stage-map" ||
                    arg == "--repeat" || arg == "--port" || arg == "--pair-model" || arg == "--pair-receipt" ||
                    arg == "--pair-placement" || arg == "--verify-ms" || arg == "--tp-rank" ||
-                   arg == "--tp-transport" || arg == "--tp-trip-us" || arg == "--tp-rates" || arg == "--pipe-guess")) {
+                   arg == "--tp-transport" || arg == "--tp-trip-us" || arg == "--tp-rates" || arg == "--pipe-guess" ||
+                   arg == "--dfly" || arg == "--dfly-arm" || arg == "--dfly-block" || arg == "--dfly-format")) {
             // A value (e.g. an ids file named --no-mtp) is not a route switch.
             ++i;
         }
@@ -82,7 +92,8 @@ struct SpeculationRouteFiles {
     request.environment = run.environment;
     request.explicit_speculation = run.explicit_mtp;
     request.explicit_route = run.per_step_route;
-    return ::strix::session::resolve_speculation_default(speculation_capability(run.block_in_pack && run.whole_model), request);
+    return ::strix::session::resolve_speculation_default(
+        speculation_capability(run.whole_model && (draft_data::lookup || (draft_data::mtp && run.block_in_pack))), request);
 }
 
 }  // namespace strix::hy4

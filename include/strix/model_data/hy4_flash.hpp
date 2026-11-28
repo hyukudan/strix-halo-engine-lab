@@ -71,6 +71,16 @@ inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
+namespace speculation {
+inline constexpr bool block = true;
+inline constexpr double block_flush_ms = 0x1p+3 /* 8 */;
+inline constexpr double block_probe_min_tokens = 0x1.4p+1 /* 2.5 */;
+inline constexpr std::string_view block_sidecar = "official/model-00148-of-00148.safetensors";
+inline constexpr double block_step_ms = 0x1p-1 /* 0.5 */;
+inline constexpr bool block_wins_ties = true;
+inline constexpr bool lookup = true;
+inline constexpr bool mtp = true;
+} // namespace speculation
 namespace weights {
 namespace format {
 inline constexpr std::string_view experts = "q4_k";

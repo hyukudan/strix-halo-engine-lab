@@ -109,7 +109,7 @@ Options parse_options(std::span<const std::string> arguments) {
         else if (::strix::session::speculation_opt_out_argument(a)) o.no_mtp = true;
         else if (a == "--dfly") {
             o.dfly = value();
-            if (o.dfly.empty()) throw std::invalid_argument("--dfly takes FILE or beside");
+            if (o.dfly.empty()) throw std::invalid_argument("--dfly takes FILE, beside or off");
         } else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown hy4_flash option: " + a + " (see --help)");
     }
@@ -211,6 +211,10 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     speculation.set("enabled", sv::Json(decision.enabled));
     speculation.set("source", sv::Json(std::string(decision.source)));
     speculation.set("exact", sv::Json(true));
+    const auto block = ::strix::hy4::resolve_block_drafter(options.dfly, options.gguf, decision.enabled);
+    speculation.set("mtp", sv::Json(decision.enabled && pack.next_token_block && draft_data::mtp));
+    speculation.set("lookup", sv::Json(decision.enabled && draft_data::lookup));
+    speculation.set("block_source", sv::Json(std::string(::strix::spec::drafter_source_name(block.source))));
     out.set("speculation", std::move(speculation));
 #ifdef STRIX_HY4_SERVE_HIP
     out.set("device", sv::Json("hip (host inspection)"));
@@ -244,7 +248,7 @@ const char* usage() {
            "  --profile exact|fast|turbo  execution tier\n"
            "  --prompt-rows N --head-q8 0|1  explicit profile overrides\n"
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
-           "  --dfly FILE|beside        opt-in DFly2 drafter beside the next-token block under the shared selector\n"
+           "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";
 }
 

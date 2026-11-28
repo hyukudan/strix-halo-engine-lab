@@ -68,6 +68,17 @@ private:
     std::uint64_t run_id_ = 0;
 };
 
+// One confirmed row feeds a pipeline's shared lookup index. Its next row
+// can be prepared while the other rank verifies the current token.
+inline bool copy_next(ContextProposer& proposer, Proposal& scratch, std::uint32_t confirmed,
+                      std::uint32_t& guess) {
+    proposer.commit(std::span(&confirmed, 1U));
+    proposer.propose(scratch, {}, 1U);
+    if (scratch.tokens.empty()) return false;
+    guess = scratch.tokens.front();
+    return true;
+}
+
 // Survival per depth class: depths 1..8 each, then 9-12, 13-16, 17-24, 25-32, 33-48, 49-64 (one hazard per class).
 inline constexpr std::size_t depth_classes = 14;
 [[nodiscard]] std::size_t depth_class(std::uint32_t depth);
