@@ -724,6 +724,13 @@ void profile_parity() {
         const auto sealed_run = [&](std::uint32_t context, std::uint32_t chunk) {
             return mini::MiniPromptExecution{sealed_product, context, chunk, "cuda", &sealed};
         };
+        // The key spells every lever the run executes: with the served down image on (this test's default) the run is
+        // another execution than the sealed one, so the row keeps the tier below; the band cases run the sealed one.
+        const auto floor = static_cast<std::uint32_t>(row.min_context);
+        require(!mini::mini_decode_split_in_regime(parse_cli("fast", "cuda").weights, "sm_120", {floor, 1U},
+                                                   sealed_run(floor, floor - 256U), false),
+                "an execution the promotion was not sealed on keeps the tier below");
+        set_image_env(nullptr);
         struct SplitCase {
             strix::weight::WeightLoadExtent extent;
             std::string_view device;
@@ -781,6 +788,7 @@ void profile_parity() {
                 "requests of another length share the key apart from the prompt coordinate");
         require(!mini::mini_decode_split_in_regime(parse_cli("exact", "cuda").weights, "sm_120", {lo, 1U}, keyed, false),
                 "EXACT never runs the split with a promotion key either");
+        set_image_env("1");
     }
     selection.arguments[3] = "hip";
     selection.arguments.back() = "fast";
