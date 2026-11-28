@@ -171,15 +171,22 @@ struct FollowDevice {
     }
     std::span<const float> head_logits() { return last_logits; }
     void follow_rows(const pr::StepInfo& h, std::span<const float> seam, std::vector<float>& logits) {
-        positions.push_back(h.position);
-        ++heads;
-        const auto last = std::size_t{h.rows - 1U} * pr::kFlatFloats;
-        const auto id = static_cast<std::uint32_t>(seam[last]);
-        peak(id, static_cast<unsigned>(seam[last + 1U]), logits);
-        if (period) {
-            check(h.rows == 1U && state.size() == h.position, "verify uses the serial row and state frontier");
-            state.push_back(id);
-            row_hashes.push_back(logit_hash(logits));
+        check(seam.size() >= std::size_t{h.rows} * pr::kFlatFloats, "one seam row per step row");
+        std::vector<float> row;
+        logits.clear();
+        for (unsigned r = 0; r < h.rows; ++r) {  // a verify window in one call: logits of every row, rows in order
+            positions.push_back(h.position + r);
+            ++heads;
+            const auto at = std::size_t{r} * pr::kFlatFloats;
+            const auto id = static_cast<std::uint32_t>(seam[at]);
+            check(static_cast<unsigned>(seam[at + 1U]) == h.position + r, "seam row r is position + r");
+            peak(id, h.position + r, row);
+            if (period) {
+                check(state.size() == h.position + r, "verify rows follow the state frontier");
+                state.push_back(id);
+                row_hashes.push_back(logit_hash(row));
+            }
+            logits.insert(logits.end(), row.begin(), row.end());
         }
     }
 

@@ -237,15 +237,15 @@ public:
         check(hipStreamSynchronize(stream_), "prompt head sync");
         return prompt_logits_;
     }
-    // Rank 1: one decode row: seam row, layers, head on the row, logits to the host.
+    // Rank 1: the step's rows (one decode row or a verify window): seam rows, layers, head on every row, logits
+    // [rows][vocab] to the host.
     void follow_rows(const pair::StepInfo& info, std::span<const float> seam, std::vector<float>& logits) {
         if (probe_.seam) probe_.seam(info, seam);
         check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(info.rows), hipMemcpyHostToDevice, stream_),
               "seam upload");
         run_layers(info, info.rows);
-        const auto last_row = forward_.streams() + std::size_t{info.rows - 1U} * kFlat;
-        check(head_->rows(last_row, 1U, stream_), "head");
-        logits.resize(head_->vocab());
+        check(head_->rows(forward_.streams(), info.rows, stream_), "head");
+        logits.resize(std::size_t{info.rows} * head_->vocab());
         check(hipMemcpyAsync(logits.data(), head_->logits(), logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
               "logits download");
         check(hipStreamSynchronize(stream_), "head sync");

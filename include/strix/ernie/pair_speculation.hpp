@@ -42,12 +42,11 @@ public:
         if (ids.empty() || ids.size() != top.size() || ids.size() > verify_room(position_))
             throw std::logic_error("ernie pair: verify outside compressor group");
         send_value(link_, WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size())});
-        // Use the serial target's one-row forward to preserve its exact arithmetic at every width.
-        for (std::uint32_t row = 0; row < ids.size(); ++row) {
-            const auto seam = device_.lead_rows(ids.subspan(row, 1U), StepInfo{request_.chat, position_ + row, 1U, false});
-            if (seam.size() != kFlatFloats) throw std::logic_error("ernie pair: wrong verify seam size");
-            link_.send(std::as_bytes(seam));
-        }
+        // The window in one forward: the rank's rows are batch invariant (bits of every row = the serial one-row step).
+        const auto rows = static_cast<unsigned>(ids.size());
+        const auto seam = device_.lead_rows(ids, StepInfo{request_.chat, position_, rows, false});
+        if (seam.size() != std::size_t{rows} * kFlatFloats) throw std::logic_error("ernie pair: wrong verify seam size");
+        link_.send(std::as_bytes(seam));
         link_.receive(std::as_writable_bytes(top));
     }
     void commit_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::uint32_t keep) {

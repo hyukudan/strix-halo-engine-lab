@@ -176,8 +176,8 @@ inline void resolve_settings(const Settings& settings) {
 // pipe (a null pointer: the frame keeps host bytes).
 // Lead device: lead_rows(ids, info) runs layers [0, kCut) on the embedded ids of a decode step and returns the stream
 // rows [rows][kFlatFloats] on the host (valid until the next call).
-// Follow device: follow_rows(info, seam, logits) runs layers [kCut, kLayers) + head on a decode row and fills the
-// logits of the last row (vocabulary floats); head_logits() returns the logits of the last prompt row once the prompt
+// Follow device: follow_rows(info, seam, logits) runs layers [kCut, kLayers) + head on the step's rows (one decode row, or
+// a verify window in one call) and fills the logits of every row ([rows][vocabulary] floats); head_logits() returns the logits of the last prompt row once the prompt
 // pipeline ran (it waits for the device).
 using SampleFn = std::function<std::uint32_t(std::span<const float> logits, std::uint64_t position)>;
 using PublishFn = std::function<bool(std::span<const std::uint32_t>)>;  // false: the request was cancelled
@@ -346,10 +346,14 @@ std::uint64_t follow_windows(Device& device, Link& link, const RequestHeader& re
         case WindowOp::verify:
             if (staged || rows == 0U || rows > verify_room(position) || rows > request.rows + request.tokens - 1U - position)
                 throw std::runtime_error("ernie pair: invalid verify window");
-            for (std::uint32_t row = 0; row < rows; ++row) {
+            {  // the window in one call: the forward and the head are batch invariant (bits of every row = one-row calls)
+                seam.resize(std::size_t{rows} * kFlatFloats);
                 link.receive(std::as_writable_bytes(std::span(seam)));
-                device.follow_rows(StepInfo{request.chat, position + row, 1U, false}, seam, logits);
-                ids[row] = first_argmax(logits);
+                device.follow_rows(StepInfo{request.chat, position, rows, false}, seam, logits);
+                const std::size_t vocab = logits.size() / rows;
+                for (std::uint32_t row = 0; row < rows; ++row)
+                    ids[row] = first_argmax(std::span<const float>(logits).subspan(std::size_t{row} * vocab, vocab));
+                seam.resize(kFlatFloats);
             }
             link.send(std::as_bytes(std::span(ids).first(rows)));
             staged = rows;
