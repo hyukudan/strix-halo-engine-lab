@@ -63,7 +63,9 @@ each engine only adapts it. This is the default for new work, not a later refact
 
 ## Adding a model
 
-Support for a new model is a binding, not a new engine:
+Add new models by writing a [model specification](docs/model-specification.md) that binds the
+model to the shared core. Add engine-specific code only when the change includes a written
+reason why the specification and shared components cannot express the model's requirement.
 
 1. Write the forward pass down stage by stage and map every stage to the shared component that
    already implements that mechanism on each backend. The closest existing family is extended, not
