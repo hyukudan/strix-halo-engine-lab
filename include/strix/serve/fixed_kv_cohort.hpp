@@ -291,9 +291,14 @@ public:
     }
 
     // The most rows (pending token plus drafts) of a lane's group: the decoder's window bound, else one row.
-    [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override {
-        if constexpr (kWindows || kMixed) return std::max<std::uint32_t>(decoder_->max_slot_window(), 1U);
-        else return 1U;
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override {
+        if constexpr (kWindows || kMixed) {
+            const auto cap = std::max<std::uint32_t>(decoder_->max_slot_window(), 1U);
+            if constexpr (requires(const Decoder& decoder) { decoder.max_slot_window(lane); })
+                return std::clamp<std::uint32_t>(decoder_->max_slot_window(lane), 1U, cap);
+            return cap;
+        }
+        return 1U;
     }
 
     // A mixed decoder runs a rectangle (or any ragged set) of windows in one pass: its row bound.

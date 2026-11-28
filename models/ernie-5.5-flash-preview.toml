@@ -177,6 +177,16 @@ default = "exact"
 [presets.exact]
 levers = "exact"
 
+[speculation]
+arms = ["lookup", "dspark"]
+block_arm = "dspark"
+default_arm = "auto"
+lookup_arm = "lookup"
+context_positions = 127
+pass_prior_ms = 25
+# Initial wall estimate for a two-stage window. The selector measures actual pass costs.
+verify_prior_ms = [74, 111, 148, 185, 222, 259, 296, 333]
+
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = []

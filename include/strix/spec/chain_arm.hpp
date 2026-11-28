@@ -7,6 +7,8 @@
 // from device receipts). Arm 0 is the fallback (always available). Two or more arms run under one ArmSelector; fewer
 // run as one drafter. Never changes ids.
 
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <string>
 
@@ -20,6 +22,9 @@ struct ChainArm {
     double probe_min_tokens = 0.0;
     bool wins_ties = false;
     double probe_max_tokens = std::numeric_limits<double>::infinity();
+    // Optional frontier/width requirement for a challenger; sampled and greedy use the same predicate.
+    std::function<bool(std::uint64_t, std::uint32_t)> available{};
+    bool copy = true;  // let this arm use the shared copy source if enabled by the backend
 };
 
 }  // namespace strix::spec

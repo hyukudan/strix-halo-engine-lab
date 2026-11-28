@@ -3,11 +3,13 @@
 // cancel finishes, the sampled path (the follower returns the whole vocabulary row in frames, the lead decides), the
 // refusal of a prompt at the context limit, the prompt windows of the shared layer pipeline, and the single option parser /
 // resolver.
-#include "strix/ernie/pair_session.hpp"
+#include "strix/ernie/pair_speculation.hpp"
 
+#include <bit>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -29,6 +31,7 @@ struct Channel {
     std::mutex m;
     std::condition_variable cv;
     std::deque<std::byte> bytes;
+    bool closed = false;
 };
 class MemLink {
     std::shared_ptr<Channel> out_, in_;
@@ -37,14 +40,24 @@ public:
     void send(std::span<const std::byte> message) {
         {
             const std::lock_guard lock(out_->m);
+            if (out_->closed) throw std::runtime_error("follower link closed");
             out_->bytes.insert(out_->bytes.end(), message.begin(), message.end());
         }
         out_->cv.notify_all();
     }
     void receive(std::span<std::byte> message) {
         std::unique_lock lock(in_->m);
-        in_->cv.wait(lock, [&] { return in_->bytes.size() >= message.size(); });
+        in_->cv.wait(lock, [&] { return in_->closed || in_->bytes.size() >= message.size(); });
+        if (in_->bytes.size() < message.size()) throw std::runtime_error("follower link closed");
         for (auto& b : message) { b = in_->bytes.front(); in_->bytes.pop_front(); }
+    }
+    void abort(const std::string&) {
+        {
+            const std::scoped_lock lock(in_->m, out_->m);
+            in_->closed = out_->closed = true;
+        }
+        in_->cv.notify_all();
+        out_->cv.notify_all();
     }
 };
 
@@ -61,7 +74,10 @@ struct LeadDevice {
     unsigned resets = 0;
     std::vector<float> seam, window_rows;
     std::vector<unsigned> window_starts;
+    std::vector<unsigned> rewinds;
     void reset() { ++resets; }
+    void rewind(unsigned position) { rewinds.push_back(position); }
+    void read_embedding(std::uint32_t id, std::span<float> row) { row.front() = static_cast<float>(id); }
     std::shared_ptr<strix::pair::PipeStaging> make_staging(std::size_t) { return nullptr; }
     Layers stage_ops(unsigned) {
         Layers ops;
@@ -92,15 +108,35 @@ struct LeadDevice {
     }
 };
 struct FollowDevice {
+    explicit FollowDevice(std::uint32_t repeat = 0U) : period(repeat) {}
+    std::uint32_t period;
     unsigned resets = 0, heads = 0;
     std::vector<unsigned> positions;   // window starts of the prompt, then the position of each decode row
+    std::vector<unsigned> rewinds;
     std::vector<float> in_rows, last_logits;
     std::vector<std::uint32_t> prompt_seen;
-    void reset() { ++resets; }
+    std::vector<std::uint32_t> state, last_state;
+    std::vector<std::uint64_t> row_hashes, last_hashes;
+    void reset() {
+        ++resets;
+        if (!state.empty()) {
+            last_state = std::move(state);
+            last_hashes = std::move(row_hashes);
+            state.clear();
+            row_hashes.clear();
+        }
+    }
+    void rewind(unsigned position) {
+        rewinds.push_back(position);
+        if (period) {
+            state.resize(position);
+            row_hashes.resize(position);
+        }
+    }
     std::shared_ptr<strix::pair::PipeStaging> make_staging(std::size_t) { return nullptr; }
     void peak(std::uint32_t id, unsigned pos, std::vector<float>& logits) {
         logits.assign(kVocab, 0.0F);
-        const auto best = model_next(id, pos);
+        const auto best = period ? (id + 1U) % period : model_next(id, pos);
         logits[best] = 10.0F;
         logits[(best + 1U) % kVocab] = 9.0F;  // the runner-up the sampled test picks
     }
@@ -119,6 +155,11 @@ struct FollowDevice {
                 const auto last = std::size_t{w.rows - 1U} * 2U;
                 peak(static_cast<std::uint32_t>(in_rows[last]), static_cast<unsigned>(in_rows[last + 1U]), last_logits);
             }
+            if (period) {
+                state.insert(state.end(), ids.begin(), ids.end());
+                row_hashes.resize(state.size());
+                if (head) row_hashes.back() = logit_hash(last_logits);
+            }
         };
         ops.seam = [this](strix::pair::PipeFrame& f, bool save, std::size_t bytes) {
             check(!save, "rank 1 only loads");
@@ -133,7 +174,22 @@ struct FollowDevice {
         positions.push_back(h.position);
         ++heads;
         const auto last = std::size_t{h.rows - 1U} * pr::kFlatFloats;
-        peak(static_cast<std::uint32_t>(seam[last]), static_cast<unsigned>(seam[last + 1U]), logits);
+        const auto id = static_cast<std::uint32_t>(seam[last]);
+        peak(id, static_cast<unsigned>(seam[last + 1U]), logits);
+        if (period) {
+            check(h.rows == 1U && state.size() == h.position, "verify uses the serial row and state frontier");
+            state.push_back(id);
+            row_hashes.push_back(logit_hash(logits));
+        }
+    }
+
+    static std::uint64_t logit_hash(std::span<const float> scores) {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const float score : scores) {
+            hash ^= std::bit_cast<std::uint32_t>(score);
+            hash *= 1099511628211ULL;
+        }
+        return hash;
     }
 };
 
@@ -143,9 +199,34 @@ struct Pair {
     LeadDevice lead_device;
     FollowDevice follow_device;
     std::uint64_t served = 0;
-    std::thread thread{[this] { served = pr::follow(follow_device, follower); }};
-    ~Pair() { if (thread.joinable()) { pr::lead_done(lead); thread.join(); } }
-    void finish() { pr::lead_done(lead); thread.join(); }
+    std::exception_ptr peer_error;
+    explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U)
+        : follow_device(period), thread([this, draft = std::move(draft)] {
+              try {
+                  served = pr::follow(follow_device, follower, draft);
+              } catch (...) {
+                  peer_error = std::current_exception();
+                  follower.abort({});
+              }
+          }) {}
+    std::thread thread;
+    ~Pair() {
+        if (!thread.joinable()) return;
+        lead.abort({});
+        thread.join();
+        if (peer_error) {
+            try {
+                std::rethrow_exception(peer_error);
+            } catch (const std::exception& e) {
+                std::cerr << "follower: " << e.what() << '\n';
+            }
+        }
+    }
+    void finish() {
+        pr::lead_done(lead);
+        thread.join();
+        if (peer_error) std::rethrow_exception(peer_error);
+    }
 };
 
 std::vector<std::uint32_t> expected(std::vector<std::uint32_t> prompt, unsigned count) {
@@ -245,18 +326,18 @@ void stop_context_cancel() {
     const std::vector<std::uint32_t> stops{three[2]};
     request.stops = stops;
     request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
-    auto r = pr::lead_generate(p.lead_device, p.lead, request);
+    auto r = pr::generate(p.lead_device, p.lead, request);
     check(r.finish == "stop" && r.generated == 3 && ids == three, "stop token published and ends the request");
     // cancelled after two ids
     ids.clear();
     request.stops = {};
     request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return ids.size() < 2; };
-    r = pr::lead_generate(p.lead_device, p.lead, request);
+    r = pr::generate(p.lead_device, p.lead, request);
     check(r.finish == "cancelled" && r.generated == 2, "cancel ends after the refusing publish");
     // Cancel from the prompt's first pick before there is any decode seam row.
     ids.clear();
     request.publish = [&](std::span<const std::uint32_t> t) { ids.assign(t.begin(), t.end()); return false; };
-    r = pr::lead_generate(p.lead_device, p.lead, request);
+    r = pr::generate(p.lead_device, p.lead, request);
     check(r.finish == "cancelled" && r.generated == 1 && ids.front() == three.front(),
           "cancel from the prefill pick");
     // the reply is cut at the context limit (the request's --ctx)
@@ -265,20 +346,20 @@ void stop_context_cancel() {
     request.prompt = big;
     request.max_tokens = 60;
     request.publish = [&](std::span<const std::uint32_t>) { return true; };
-    r = pr::lead_generate(p.lead_device, p.lead, request);
+    r = pr::generate(p.lead_device, p.lead, request);
     check(r.finish == "context" && r.generated == 127U - 100U, "reply cut at the context limit");
     // a prompt at the limit, an empty prompt and a zero reply are refused with no traffic
     const auto steps_before = p.follow_device.positions.size();
     big.assign(127U, 5);
     request.prompt = big;
-    r = pr::lead_generate(p.lead_device, p.lead, request);
+    r = pr::generate(p.lead_device, p.lead, request);
     check(r.finish == "context" && r.generated == 0, "prompt at the limit refused");
     request.prompt = {};
-    r = pr::lead_generate(p.lead_device, p.lead, request);
+    r = pr::generate(p.lead_device, p.lead, request);
     check(r.finish == "context" && r.generated == 0, "empty prompt refused");
     request.prompt = prompt;
     request.max_tokens = 0;
-    r = pr::lead_generate(p.lead_device, p.lead, request);
+    r = pr::generate(p.lead_device, p.lead, request);
     check(r.generated == 0, "zero reply refused");
     p.finish();
     check(p.follow_device.positions.size() == steps_before, "refused requests reached no step on the follower");
@@ -299,7 +380,7 @@ void sampled() {
         return pr::first_argmax(logits) + 1U;  // the runner-up id: the lead decided, not the follower
     };
     request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
-    const auto r = pr::lead_generate(p.lead_device, p.lead, request);
+    const auto r = pr::generate(p.lead_device, p.lead, request, "auto");
     p.finish();
     check(r.generated == 3 && width == kVocab, "the whole vocabulary row reached the lead");
     const auto first = model_next(9U, 2U) + 1U;
@@ -307,6 +388,107 @@ void sampled() {
     const auto third = model_next(second, 4U) + 1U;
     check(ids == std::vector<std::uint32_t>{first, second, third}, "each sampled token was fed to the next decode row");
     check(positions == std::vector<std::uint64_t>({3, 4, 5}), "sampler positions are the decided token's absolute position");
+}
+
+void verify_rollback() {
+    std::vector<unsigned> committed;
+    pr::FollowerDraft draft;
+    draft.start = [](std::uint32_t prompt) { return prompt != 0U; };
+    draft.keep = [&](std::uint32_t position, std::uint32_t keep) { committed.push_back(position + keep); };
+    draft.propose = [](std::span<const float> embedding, std::uint32_t anchor, std::uint32_t position,
+                       std::span<std::uint32_t> ids) {
+        check(embedding.front() == static_cast<float>(anchor), "the anchor embedding crosses the pair link");
+        ids.front() = model_next(anchor, position) + 1U;  // deliberately wrong
+    };
+    Pair p(std::move(draft));
+    const std::vector<std::uint32_t> prompt{11, 22, 33};
+    pr::LeadRequest request;
+    request.prompt = prompt;
+    request.max_tokens = 3U;
+    pr::PairSlot slot(p.lead_device, p.lead, request, true);
+    const auto anchor = slot.prefill_slot_first(0U, prompt, true);
+    check(slot.model_ready(), "follower negotiated a model arm");
+    std::vector<std::uint32_t> draft_ids;
+    slot.propose(anchor, 1U, draft_ids);
+    const std::uint32_t candidates[]{anchor, draft_ids.front()};
+    std::uint32_t picks[2]{};
+    slot.stage_slot_window(0U, candidates, picks);
+    check(picks[0] != candidates[1], "the verifier rejects the wrong draft");
+    slot.commit_slot_window(0U, candidates, 1U);
+    slot.decode_slots({}, std::span(picks).first(1U), std::span(picks).last(1U));
+    slot.release_slot(0U);
+    p.finish();
+    check(picks[1] == expected(prompt, 3U).back(), "the first decode after rewind matches plain ids");
+    check(p.lead_device.rewinds == std::vector<unsigned>{4U} && p.follow_device.rewinds == p.lead_device.rewinds,
+          "both ranks discard the same tail");
+    check(committed == std::vector<unsigned>({3U, 4U, 5U}), "only committed target rows reach the model arm");
+}
+
+void missing_model_arm() {
+    Pair p;
+    const std::vector<std::uint32_t> prompt{11, 22, 33};
+    std::vector<std::uint32_t> ids;
+    pr::LeadRequest request;
+    request.prompt = prompt;
+    request.max_tokens = 20U;
+    request.context = 9U;
+    request.publish = [&](std::span<const std::uint32_t> tokens) {
+        ids.insert(ids.end(), tokens.begin(), tokens.end());
+        return true;
+    };
+    const auto result = pr::generate(p.lead_device, p.lead, request);
+    p.finish();
+    check(result.finish == "context" && result.generated == 6U && ids == expected(prompt, 6U),
+          "missing model weights keep the lookup lane and the context limit");
+    check(result.speculation.find("\"lookup_only\":true") != std::string::npos, "lookup fallback in the lane receipt");
+}
+
+void default_arms_identity() {
+    constexpr std::uint32_t period = 8U;
+    std::uint32_t proposals = 0, latest = 0;
+    pr::FollowerDraft hooks;
+    hooks.start = [](std::uint32_t prompt) { return prompt && prompt <= 120U; };
+    hooks.keep = [](std::uint32_t, std::uint32_t) {};
+    hooks.propose = [&](std::span<const float>, std::uint32_t anchor, std::uint32_t position,
+                        std::span<std::uint32_t> ids) {
+        ++proposals;
+        latest = position;
+        for (auto& id : ids) {
+            anchor = (anchor + 1U) % period;
+            id = anchor;
+        }
+        if (ids.size() > 1U) ids[1] = (ids[1] + 1U) % period;  // reject after an accepted prefix
+    };
+    Pair serial({}, period), automatic(std::move(hooks), period);
+    std::vector<std::uint32_t> prompt(32U);
+    for (std::uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = i % period;
+    auto run = [&](Pair& p, std::vector<std::uint32_t>& ids, bool off) {
+        pr::LeadRequest req;
+        req.prompt = prompt;
+        req.max_tokens = 106U;
+        req.publish = [&](std::span<const std::uint32_t> tokens) {
+            ids.insert(ids.end(), tokens.begin(), tokens.end());
+            return true;
+        };
+        return off ? pr::generate(p.lead_device, p.lead, req, "off") : pr::generate(p.lead_device, p.lead, req);
+    };
+    std::vector<std::uint32_t> want, actual;
+    const auto reference = run(serial, want, true);
+    const auto selected = run(automatic, actual, false);
+    serial.finish();
+    automatic.finish();
+    check(want == actual && selected.generated == reference.generated, "default arms preserve every greedy id");
+    check(serial.follow_device.last_state == automatic.follow_device.last_state,
+          "default arms preserve committed input state after rejection and the compressor boundary");
+    check(serial.follow_device.last_hashes == automatic.follow_device.last_hashes,
+          "default arms preserve the bits of the committed logits");
+    check(selected.speculation.find("\"arms\":2") != std::string::npos && proposals != 0U && latest <= 120U,
+          "the selector probes the model and retires it beyond its frontier");
+    check(selected.speculation.find(" | lookup passes ") != std::string::npos &&
+              selected.speculation.find(" | lookup passes 0 ") == std::string::npos,
+          "the shared selector runs the lookup arm");
+    check(pr::verify_room(126U) == 2U && pr::verify_room(127U) == 1U && pr::verify_room(128U) == pr::kVerifyRows,
+          "verification respects each compressor group");
 }
 
 void options() {
@@ -320,10 +502,11 @@ void options() {
     check(s.rank == 1 && s.model == "/m" && s.port == 5000 && s.context == 100 && s.context_given, "parse");
     const auto d = parse({});
     check(d.window == pr::kDefaultWindow, "default prompt window");
+    check(d.draft == "auto" && !d.draft_given && parse({"--draft", "off"}).draft_given, "shared draft mode parser");
     check(parse({"--prefill-window", "1024"}).window == 1024U, "prefill window parsed");
     check(d.rank == 2 && d.port == pr::kDefaultPort && d.context == pr::kContextLimit && !d.context_given, "defaults live in Settings");
     for (const auto& bad : std::vector<std::vector<std::string>>{{"--rank", "2"}, {"--rank", "x"}, {"--rank", "-1"}, {"--ctx", "1048577"}, {"--ctx", "1"},
-                                                                  {"--ctx", "0"}, {"--prefill-window", "0"}, {"--prefill-window", "100"}, {"--prefill-window", "8320"}, {"--port", "0"}, {"--port", "70000"}, {"--model"}}) {
+                                                                  {"--ctx", "0"}, {"--draft", "bogus"}, {"--prefill-window", "0"}, {"--prefill-window", "100"}, {"--prefill-window", "8320"}, {"--port", "0"}, {"--port", "70000"}, {"--model"}}) {
         bool refused = false;
         try { (void)parse(bad); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "refused: " + bad[0]);
@@ -346,6 +529,9 @@ int main() {
         windowed_prompt();
         windows_and_identity();
         sampled();
+        verify_rollback();
+        missing_model_arm();
+        default_arms_identity();
         options();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

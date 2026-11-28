@@ -19,6 +19,7 @@
 #include "ernie/hip/attention_device.hpp"
 #include "ernie/hip/block_device.hpp"
 #include "ernie/hip/ffn_device.hpp"
+#include "strix/ernie/draft.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -33,7 +34,9 @@ namespace strix::ernie::device {
 
 class DsparkDevice {
 public:
-    static constexpr unsigned kBlock = 7U, kLayers = 3U, kRank = 256U, kTapWidth = 3U * kHidden, kContextChunk = 64U;
+    static constexpr unsigned kBlock = dspark_declaration.block, kLayers = dspark_declaration.layers;
+    static constexpr unsigned kRank = model::narrow<unsigned>(draft_data::drafter::rank);
+    static constexpr unsigned kTapWidth = static_cast<unsigned>(dspark_taps.size()) * kHidden, kContextChunk = 64U;
     // Fills row[0..4096) with the BF16 embedding row of the token (already BF16-valued floats).
     using Embedder = std::function<void(std::uint32_t id, std::span<float> row)>;
 

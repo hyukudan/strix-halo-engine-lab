@@ -56,20 +56,6 @@ void test_readout_order() {
     DS_CHECK(seen == want, "each row sees the previous pick, row 0 sees the anchor");
 }
 
-void test_accept_rule() {
-    const std::vector<std::uint32_t> p{5, 6, 7};
-    DS_CHECK(ds::emitted_after_verify(p, std::vector<std::uint32_t>{5, 6, 7, 8}) == (std::vector<std::uint32_t>{5, 6, 7, 8}), "all");
-    DS_CHECK(ds::emitted_after_verify(p, std::vector<std::uint32_t>{5, 9, 7, 8}) == (std::vector<std::uint32_t>{5, 9}), "mid");
-    DS_CHECK(ds::emitted_after_verify(p, std::vector<std::uint32_t>{4, 6, 7, 8}) == (std::vector<std::uint32_t>{4}), "first");
-    bool threw = false;
-    try {
-        (void)ds::emitted_after_verify(p, std::vector<std::uint32_t>{5, 6});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    DS_CHECK(threw, "picks per row");
-}
-
 // A device that knows the target and is wrong on some rows; checks the context contract of the binding.
 struct FakeDevice {
     unsigned context = 0, wrong_modulus = 3;
@@ -129,7 +115,7 @@ std::vector<std::uint32_t> run_spec(unsigned wrong_modulus, std::uint64_t& rows_
     for (std::size_t r = 0; r < prompt.size(); ++r) taps[r * ds::kTapWidth] = float(r);
     binding.committed(taps, static_cast<unsigned>(prompt.size()), 0U);
     std::vector<std::uint32_t> out{next_token(prompt.back(), prompt.size() - 1U)};
-    ds::GuardedChain<FakeDevice> pbd(policy, binding);
+    sp::ParallelBlockDrafter pbd(policy, binding);
     sp::BlockConfig base;
     base.max_block = 8;
     base.arbiter.windows.clear();
@@ -185,7 +171,6 @@ int main() {
     test_declaration();
     test_taps();
     test_readout_order();
-    test_accept_rule();
     test_loop_equals_plain();
     std::puts("ernie dspark tests OK");
     return 0;

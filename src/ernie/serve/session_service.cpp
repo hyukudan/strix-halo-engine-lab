@@ -1,6 +1,5 @@
 #include "ernie/serve/session_service.hpp"
 
-#include "strix/ernie/serve.hpp"
 #include "strix/serve/serial_session_owner.hpp"
 
 #include <charconv>
@@ -113,6 +112,8 @@ sv::Json effective_config(const Options& options) {
     values.set("ctx", entry(sv::Json(std::uint64_t{options.pair.context}), options.pair.context_given ? "cli" : "builtin"));
     values.set("prefill_window", entry(sv::Json(std::uint64_t{options.pair.window}),
                                        options.pair.window == pair::kDefaultWindow ? "builtin" : "cli"));
+    values.set("draft", entry(sv::Json(options.pair.draft),
+                              options.pair.draft_given ? "cli" : "model"));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), options.max_tokens_given ? "cli" : "builtin"));
     values.set("tokenizer", entry(sv::Json(tokenizer_path(options)), options.tokenizer.empty() ? "model dir" : "cli"));
 
@@ -159,7 +160,9 @@ sv::Json effective_config(const Options& options) {
 
 void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<const sv::BpeTokenizer> tokenizer,
               const sv::SessionRuntime& runtime) {
-    bind_serve(config, runtime, std::move(tokenizer));
+    if (!tokenizer) throw std::invalid_argument("ERNIE: serving requires a tokenizer");
+    runtime.configure_api(config);
+    sv::bind_ernie_chat(config, std::move(tokenizer));
     if (!options.model_id.empty()) config.model_id = options.model_id;
     config.default_max_tokens = options.max_tokens;
     config.status_slots = 1;
@@ -174,6 +177,7 @@ const char* usage() {
            "  --port P                  pair link port for ERNIE_TRANSPORT=tcp (default 47731)\n"
            "  --ctx N                   positions per request = cache size of both ranks (default 16384, at most 1048576)\n"
            "  --max-tokens N            default reply cap (default 64)\n"
+           "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only\n"
            "  --model-id NAME           model id reported by the API\n"
            "  --print-effective-config  print the effective values and the limits, then exit\n"
            "Start both ranks together; transport: ERNIE_TRANSPORT=usb4auto|tcp (ERNIE_PEER on rank 1 for tcp).\n";

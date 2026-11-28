@@ -184,7 +184,11 @@ public:
         auto& arms = arm_chains_.at(lane);
         arms[0] = std::make_unique<FakeChain>(stream, &clock, log, &drafts[lane]);
         arms[1] = std::make_unique<FakeChain>(std::move(stream), &clock, log, &drafts[lane], kDeepChain);
-        return {{arms[0].get(), "near", 0.0, false}, {arms[1].get(), "deep", 0.0, true}};
+        return {{arms[0].get(), "near", 0.0, false},
+                {.chain = arms[1].get(), .name = "deep", .wins_ties = true,
+                 .available = [this, lane](std::uint64_t, std::uint32_t) {
+                     return !skip_deep_on_second_lane || lane != 1U;
+                 }}};
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override { tuning_.tune(config); }
     void seed_lane_speculation(spec::BlockDrafter& drafter) const override { Tuning::seed(drafter); }
@@ -197,6 +201,7 @@ public:
     std::vector<std::uint64_t> drafts;  // model drafts per lane (all its drafters)
     std::uint64_t shared_rounds = 0;
     bool arms_on = false;
+    bool skip_deep_on_second_lane = false;
 
 private:
     std::uint32_t lanes_;
@@ -382,6 +387,32 @@ void test_one_lane_arms(std::uint32_t max_tokens, std::uint32_t eos, bool probes
           name + ": the receipt carries the selector line (deep arm passes == the command line's)");
 }
 
+void test_cohort_arms_per_lane() {
+    SpecBackend be(2, true, false);
+    be.arms_on = true;
+    be.skip_deep_on_second_lane = true;
+    auto config = spec_config();
+    config.lane_speculation.max_live = 2;
+    CohortDecoder dec(be, config);
+    const auto a = request(1, kPromptA, 160);
+    const auto b = request(2, kPromptB, 160);
+    dec.submit(a);
+    dec.submit(b);
+    dec.run();
+    const auto results = collect(dec);
+    const auto& first = results.at(1);
+    const auto& second = results.at(2);
+    check(first.ids == solo(a) && second.ids == solo(b), "cohort arms: both lanes equal their solo targets");
+    check(be.chain_starts[0] == 1 && be.chain_starts[1] == 1, "cohort arms: own drafters per lane");
+    const bool first_eligible = first.lane_speculation.find("\"lane\":0,") != std::string::npos;
+    const auto& eligible = first_eligible ? first.lane_speculation : second.lane_speculation;
+    const auto& ineligible = first_eligible ? second.lane_speculation : first.lane_speculation;
+    check(eligible.find(" | deep passes ") != std::string::npos &&
+              eligible.find(" | deep passes 0 ") == std::string::npos &&
+              ineligible.find(" | deep passes 0 ") != std::string::npos,
+          "cohort arms: only the eligible lane probes the second arm");
+}
+
 // 2. A second request admitted mid-run: the speculating lane takes the round at a step boundary and resumes alone.
 void test_admit_mid_run(bool ready_on_resume, bool arms = false) {
     const std::string name = std::string(ready_on_resume ? "admit mid-run" : "admit mid-run, not ready") +
@@ -500,6 +531,7 @@ int main() {
     test_one_lane(false, false, 120, 11);
     test_one_lane(true, true, 90, 22);  // the stop id (also the command line's EOS) is reached
     test_one_lane_arms(160, 11, true);
+    test_cohort_arms_per_lane();
     test_one_lane_arms(90, 22, false);  // the stop id ends the request before the first probe
     test_admit_mid_run(true);
     test_admit_mid_run(false);

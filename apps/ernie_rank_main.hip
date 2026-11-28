@@ -13,9 +13,9 @@
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
 #include "ernie/hip/rank_device.hpp"
 #include "strix/profiles/ernie.hpp"
-#include "ernie/hip/dspark_pair.hpp"
+#include "ernie/hip/dspark_binding.hpp"
 #include "core/sha256.hpp"
-#include "strix/ernie/pair_session.hpp"
+#include "strix/ernie/pair_speculation.hpp"
 #include "strix/pair/link.hpp"
 
 #include <hip/hip_runtime.h>
@@ -320,7 +320,6 @@ int run(int argc, char** argv) {
     auto tier = strix::ernie::kDefaultProfile;
     std::string expert_pack;
     std::string replay_dir;
-    std::string draft;  // --draft dspark: the opt-in speculative decode (rank 1 leads)
     unsigned replay_rows = 0;
     std::vector<unsigned> step_lengths;  // --step-timing LEN[,LEN...]
     std::vector<Chat> chats;
@@ -348,7 +347,6 @@ int run(int argc, char** argv) {
             expert_pack = value();
             if (expert_pack.empty()) throw std::invalid_argument("--expert-pack requires a sidecar path");
         }
-        else if (a == "--draft") draft = value();
         else if (a == "--chat") {
             const auto spec = value();
             const auto colon = spec.find(':');
@@ -365,10 +363,9 @@ int run(int argc, char** argv) {
     const unsigned rank = settings.rank;
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty()) || generate == 0U)
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--expert-pack FILE]"
-                                    " [--generate N] [--chat P.u32[:E.u32]]...");
+                                    " [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
     if (!expert_pack.empty() && !strix::ernie::permits_expert_sidecar(tier))
         throw std::invalid_argument("--expert-pack requires --profile turbo");
-    if (!draft.empty() && draft != "dspark") throw std::invalid_argument("--draft expects dspark");
     pr::resolve_settings(settings);
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
@@ -407,20 +404,9 @@ int run(int argc, char** argv) {
 
     if (!step_lengths.empty()) return step_timing(device.forward(), rank, step_lengths, settings.context, device.stream());
 
+    dev::DsparkBinding draft(device, settings.draft);
     auto link = strix::pair::open_link(rank, "ERNIE", settings.port);
     std::printf("ernie rank %u link open s=%.1f\n", rank, ms_since(t_load) / 1000.0);
-    std::unique_ptr<dev::dspark_pair::Drafter> drafter;  // --draft dspark, rank 1: loaded before the handshake
-    if (draft == "dspark" && rank == 1U) drafter = std::make_unique<dev::dspark_pair::Drafter>(device.weights(), 127U, device.stream());
-    if (draft == "dspark") {  // opt-in speculative decode: rank 1 leads (src/ernie/hip/dspark_pair.hpp), rank 0 serves
-        if (rank == 0U) {
-            dev::dspark_pair::follow(device.forward(), device.weights(), *link, device.stream());
-            return 0;
-        }
-        std::vector<dev::dspark_pair::ChatInput> inputs;
-        for (const auto& c : chats) inputs.push_back({c.prompt, c.expect});
-        return dev::dspark_pair::lead(device.forward(), *device.head(), *link, device.stream(), *drafter, inputs, generate, 127U);
-    }
-
     if (rank == 0U) {
         unsigned all_equal = 0;
         for (std::size_t c = 0; c < chats.size(); ++c) {
@@ -430,9 +416,10 @@ int run(int argc, char** argv) {
             request.prompt = chat.prompt;
             request.max_tokens = generate;
             request.chat = static_cast<unsigned>(c);
+            request.context = settings.context;
             request.window = settings.window;
             request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
-            const auto result = pr::lead_generate(device, *link, request);
+            const auto result = pr::generate(device, *link, request, settings.draft);
             unsigned equal = 0;
             for (std::size_t i = 0; i < ids.size() && i < chat.expect.size(); ++i) equal += ids[i] == chat.expect[i];
             const bool same = !chat.expect.empty() && equal == ids.size();
@@ -444,6 +431,7 @@ int run(int argc, char** argv) {
                         digest.count);
             for (const auto id : ids) std::printf(" %u", id);
             std::printf("\n");
+            if (!result.speculation.empty()) std::printf("chat %zu speculation %s\n", c, result.speculation.c_str());
             std::fflush(stdout);
         }
         pr::lead_done(*link);
@@ -451,7 +439,7 @@ int run(int argc, char** argv) {
         return all_equal == chats.size() ? 0 : 3;
     }
 
-    (void)pr::follow(device, *link);
+    (void)pr::follow(device, *link, draft.hooks());
     std::printf("rank1 done\n");
     return 0;
 }

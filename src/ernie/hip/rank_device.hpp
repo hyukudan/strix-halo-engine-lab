@@ -175,6 +175,11 @@ public:
     [[nodiscard]] unsigned first() const { return first_; }
     [[nodiscard]] unsigned last() const { return last_; }
     [[nodiscard]] unsigned rank() const { return rank_; }
+    void rewind(unsigned position) { forward_.rewind(position); }
+    void observe_draft(RankForward::Observer observer) { draft_observer_ = std::move(observer); }
+    void read_embedding(std::uint32_t id, std::span<float> row) {
+        w_.host().read(draft_tensors::embedding, row, std::size_t{id} * kHidden);
+    }
 
     void reset() {  // a new request: fresh attention caches from position 0
         forward_.reset();
@@ -249,7 +254,7 @@ private:
         const auto rows = static_cast<unsigned>(ids.size());
         for (unsigned r = 0; r < rows; ++r) {
             const auto row = std::span(host_rows_).subspan(std::size_t{r} * kFlat, kFlat);
-            w_.host().read("model.embed_tokens.weight", row.first(kHidden), std::size_t{ids[r]} * kHidden);
+            read_embedding(ids[r], row.first(kHidden));
             for (unsigned st = 1; st < kStreams; ++st)
                 std::memcpy(row.data() + std::size_t{st} * kHidden, row.data(), kHidden * sizeof(float));
         }
@@ -265,7 +270,15 @@ private:
     }
     void run_layers(const pair::StepInfo& info, unsigned rows) {
         if (probe_.begin) probe_.begin(info);
-        forward_.layers(rows, info.position, stream_, probe_.observer);
+        if (draft_observer_) {
+            forward_.layers(rows, info.position, stream_, [&](unsigned layer, const float* attention, const float* block,
+                                                             unsigned count) {
+                if (probe_.observer) probe_.observer(layer, attention, block, count);
+                draft_observer_(layer, attention, block, count);
+            });
+        } else {
+            forward_.layers(rows, info.position, stream_, probe_.observer);
+        }
         if (probe_.end) probe_.end();
     }
     unsigned rank_;
@@ -273,6 +286,7 @@ private:
     unsigned first_, last_;
     RankForward forward_;
     Probe probe_;
+    RankForward::Observer draft_observer_;
     std::unique_ptr<Head> head_;
     hipStream_t stream_ = nullptr;
     std::vector<float> host_rows_, prompt_logits_;

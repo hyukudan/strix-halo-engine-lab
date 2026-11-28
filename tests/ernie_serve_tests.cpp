@@ -62,6 +62,7 @@ void shell_tests(const std::filesystem::path& root) {
     const auto family = invoke({"serve", "--registry-root", r, "--model", model, "--family-inspect", "--", "--max-tokens", "512",
                                 "--rank", "0", "--model", "/rank0"}, host);
     check(family.code == 0 && contains(family.out, "\"max_tokens\":{\"value\":512,\"origin\":\"cli\"}") &&
+              contains(family.out, "\"draft\":{\"value\":\"auto\",\"origin\":\"model\"}") &&
               contains(family.out, "\"context_positions\":16384") && contains(family.out, "\"model\":{\"value\":\"/rank0\",\"origin\":\"cli\"}"),
           "family-inspect: " + family.out + family.error);
     const auto help = invoke({"serve", "--registry-root", r, "--model", model, "--", "--help"}, host);
@@ -78,14 +79,16 @@ void shell_tests(const std::filesystem::path& root) {
     // ONE RESOLVER: the native rank's parse and the service's family arguments end with the same Settings and bytes.
     for (const auto& args : std::vector<std::vector<std::string>>{
              {}, {"--rank", "1", "--model", "/m", "--port", "5000", "--ctx", "100", "--max-tokens", "8"},
-             {"--max-tokens", "8", "--ctx", "100", "--port", "5000", "--model", "/m", "--rank", "1"}}) {
+             {"--max-tokens", "8", "--ctx", "100", "--port", "5000", "--model", "/m", "--rank", "1", "--draft", "off"},
+             {"--draft", "auto"}}) {
         const auto o = e::parse_options(args);
         pr::Settings native;
         std::vector<std::string> rest;
         for (std::size_t i = 0; i < args.size(); ++i)
             if (!pr::take_pair_option(args, i, native)) { rest.push_back(args[i]); ++i; }  // --max-tokens N: serve-only
         check(native.rank == o.pair.rank && native.model == o.pair.model && native.port == o.pair.port &&
-                  native.context == o.pair.context, "native rank parser = service parser (Settings)");
+                  native.context == o.pair.context && native.draft == o.pair.draft &&
+                  native.draft_given == o.pair.draft_given, "native rank parser = service parser (Settings)");
         const auto cli = e::effective_config(o).dump() + "\n";
         std::vector<std::string> argv{"serve", "--registry-root", r, "--model", model, "--"};
         argv.insert(argv.end(), args.begin(), args.end());

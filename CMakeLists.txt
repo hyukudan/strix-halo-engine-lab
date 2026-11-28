@@ -1856,7 +1856,7 @@ if(BUILD_TESTING)
     set_tests_properties(strix-ernie-expert-rows-plan-tests PROPERTIES LABELS "cpu;model" TIMEOUT 60)
     add_executable(strix-ernie-pair-session-tests tests/ernie_pair_session_tests.cpp)
     target_include_directories(strix-ernie-pair-session-tests PRIVATE src)
-    target_link_libraries(strix-ernie-pair-session-tests PRIVATE strix_ernie_engine Threads::Threads)
+    target_link_libraries(strix-ernie-pair-session-tests PRIVATE strix_ernie_engine strix_serve Threads::Threads)
     strix_target_warnings(strix-ernie-pair-session-tests)
     add_test(NAME strix-ernie-pair-session-tests COMMAND strix-ernie-pair-session-tests)
     set_tests_properties(strix-ernie-pair-session-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
@@ -4575,7 +4575,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # ERNIE pair rank runner: native device forward on shared families (src/ernie/hip), seam over the pair link
         add_executable(strix-ernie-rank apps/ernie_rank_main.hip)
-        target_link_libraries(strix-ernie-rank PRIVATE strix_ernie_engine strix_hc strix_tiled_core strix_dist)
+        target_link_libraries(strix-ernie-rank PRIVATE strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve)
         target_include_directories(strix-ernie-rank PRIVATE include src)
         strix_target_warnings(strix-ernie-rank)
         target_compile_options(strix-ernie-rank PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
@@ -4584,7 +4584,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # ERNIE serve device binding: the pair session protocol over the same HipRank as the native rank; linked into the
         # serve shell by cmake/StrixErnieServe.cmake
         add_library(strix_ernie_hip_session STATIC src/ernie/serve/hip_session.hip)
-        target_link_libraries(strix_ernie_hip_session PUBLIC strix_ernie_engine strix_ernie_serve strix_hc strix_tiled_core
+        target_link_libraries(strix_ernie_hip_session PUBLIC strix_ernie_engine strix_hc strix_tiled_core
             strix_dist strix_serve)
         target_include_directories(strix_ernie_hip_session PUBLIC include src)
         strix_target_warnings(strix_ernie_hip_session)

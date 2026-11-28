@@ -70,11 +70,14 @@ namespace {
 // The cohort's block setup: the engine's tuning and seeds, the configured probe-loss keys, learned prices (the
 // command line's auto mode without a persisted cost table), greedy rows.
 spec::BlockSetup lane_setup(const CohortBackend& backend, const CohortConfig::LaneSpeculation& config,
-                            std::uint32_t max_rows, spec::ChainDrafter* chain) {
+                            std::uint32_t max_rows, spec::ChainDrafter* chain, bool copy = true) {
     spec::BlockSetup setup;
     setup.max_rows = max_rows;
     setup.probe_loss = config.probe_loss;
-    setup.tune = [&backend](spec::BlockConfig& c) { backend.tune_lane_speculation(c); };
+    setup.tune = [&backend, copy](spec::BlockConfig& c) {
+        backend.tune_lane_speculation(c);
+        c.copy = c.copy && copy;
+    };
     setup.chain = [chain](spec::BlockConfig&) { return chain; };
     setup.seed = [&backend](spec::BlockDrafter& d) { backend.seed_lane_speculation(d); };
     return setup;
@@ -140,8 +143,8 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
         arm.has_chain = offer.chain != nullptr;
         arm.chain.attach(offer.chain);
         (void)spec::make_block_drafter(arm.drafter,
-                                       lane_setup(backend_, config_, max_rows_, arm.has_chain ? &arm.chain : nullptr));
-        (void)selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, {}, offer.wins_ties,
+                                       lane_setup(backend_, config_, max_rows_, arm.has_chain ? &arm.chain : nullptr, offer.copy));
+        (void)selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, offer.available, offer.wins_ties,
                              offer.probe_max_tokens);
     }
     speculator_.emplace(*selector_, target_);

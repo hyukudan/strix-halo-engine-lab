@@ -133,6 +133,15 @@ inline constexpr std::string_view levers = "exact";
 } // namespace exact
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
+namespace speculation {
+inline constexpr std::string_view arms[] = {"lookup", "dspark"};
+inline constexpr std::string_view block_arm = "dspark";
+inline constexpr std::int64_t context_positions = 127;
+inline constexpr std::string_view default_arm = "auto";
+inline constexpr std::string_view lookup_arm = "lookup";
+inline constexpr std::int64_t pass_prior_ms = 25;
+inline constexpr std::int64_t verify_prior_ms[] = {74, 111, 148, 185, 222, 259, 296, 333};
+} // namespace speculation
 namespace tokens {
 inline constexpr std::int64_t bos_token_id = 1;
 inline constexpr std::int64_t eos_token_id = 2;

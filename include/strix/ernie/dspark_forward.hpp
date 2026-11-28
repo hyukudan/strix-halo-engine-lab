@@ -13,7 +13,6 @@
 // Exactness never depends on any of it: the target verifies every proposed row and emits only its own greedy picks.
 
 #include "strix/spec/block_parallel.hpp"
-#include "strix/spec/greedy_prefix.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
@@ -36,17 +35,6 @@ inline void tap_mean_bf16(std::span<const float> streams, std::span<float> out) 
         for (unsigned s = 1; s < kStreams; ++s) sum += streams[std::size_t{s} * kHidden + i];
         out[i] = weight::scalar_float::bf16_round(sum / 4.0F);
     }
-}
-
-// The shared decision of a verify: the longest prefix of the proposals equal to the target's greedy picks (picks[i] is the
-// target's token after verify row i; row 0 is the anchor), then the first nonmatching pick (or the bonus pick).
-inline std::vector<std::uint32_t> emitted_after_verify(std::span<const std::uint32_t> proposals,
-                                                       std::span<const std::uint32_t> picks) {
-    if (picks.size() != proposals.size() + 1U) throw std::invalid_argument("dspark verify: picks per row");
-    const auto accepted = spec::greedy_matching_prefix(proposals, picks);
-    std::vector<std::uint32_t> out(proposals.begin(), proposals.begin() + static_cast<std::ptrdiff_t>(accepted));
-    out.push_back(picks[accepted]);
-    return out;
 }
 
 // The Markov readout order of the contract: row j is read after row j-1 chose; prev starts as the anchor.
@@ -110,29 +98,6 @@ private:
     std::vector<float> pending_;
     unsigned pending_rows_ = 0, committed_ = 0;
     std::vector<unsigned> rows_;
-};
-
-// The controller binding: ParallelBlockDrafter (k steps cost one pass) behind a guard that declines a block past the ring
-// positions (the caller then verifies a plain row), the ChainDrafter the shared BlockDrafter prices and calls.
-template <class Device>
-class GuardedChain final : public spec::ChainDrafter {
-public:
-    GuardedChain(const spec::BlockPolicy& policy, BlockForwardBinding<Device>& binding)
-        : binding_(binding), controller_(policy, binding) {}
-    void start(std::uint32_t anchor, std::uint64_t anchor_position) { controller_.start(anchor, anchor_position); }
-    void draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) override {
-        if (!binding_.can_draft(controller_.anchor_pos())) {
-            out.clear();
-            return;
-        }
-        controller_.draft(prefix, k, out);
-    }
-    void accept(std::span<const std::uint32_t> emitted) override { controller_.accept(emitted); }
-    [[nodiscard]] std::uint64_t passes() const { return controller_.passes(); }
-
-private:
-    BlockForwardBinding<Device>& binding_;
-    spec::ParallelBlockDrafter controller_;
 };
 
 }  // namespace strix::ernie::dspark
