@@ -4,7 +4,9 @@
 // equal the target's greedy stream and that the idle arm's chain followed every pass.
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_drafter.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -362,6 +364,54 @@ void test_config_refused() {
     }
     AS_CHECK(threw, "switch_in below 1 accepted");
 }
+
+void test_shared_frontier_arms() {
+    sp::ArmSelectorConfig config;
+    config.first_probe = 2;
+    config.probe_passes = 2;
+    sp::ArmSelector selector(config);
+    const auto mtp = selector.add_observed("mtp");
+    const auto plain = selector.add_observed("plain");
+    bool can_copy = true;
+    const auto copy = selector.add_observed("copy", [&](std::uint64_t, std::uint32_t) { return can_copy; });
+    const std::array<std::uint32_t, 2> mtp_tokens{7, 8};
+    const std::array<std::uint32_t, 4> copy_tokens{7, 8, 9, 10};
+    for (unsigned i = 0; i < 10; ++i) {
+        const auto arm = selector.begin_pass();
+        const std::span<const std::uint32_t> ids =
+            arm == copy ? std::span<const std::uint32_t>(copy_tokens)
+                        : std::span<const std::uint32_t>(mtp_tokens).first(arm == mtp ? 2U : 1U);
+        selector.end_pass(arm, ids, 1.0);
+    }
+    AS_CHECK(selector.stats(plain).probes > 0 && selector.active() == copy, "copy should win the measured regime");
+    can_copy = false;
+    AS_CHECK(selector.begin_pass() == mtp, "unavailable copy must fall back to MTP");
+}
+
+void test_verify_preserves_greedy_prefix_and_stop() {
+    const std::array<std::uint32_t, 4> greedy{7, 8, 9, 10};
+    const std::array<std::uint32_t, 3> exact{7, 8, 9};
+    const std::array<std::uint32_t, 3> divergent{7, 42, 9};
+    std::vector<std::uint32_t> out;
+    auto verify = [&](std::span<const std::uint32_t> drafts, std::uint32_t stop, std::size_t expected_reads) {
+        std::size_t reads = 0;
+        const auto accepted = sp::greedy_verified_tokens(drafts,
+            [&](std::size_t row) {
+                AS_CHECK(row == reads && reads++ < expected_reads, "read a rejected or terminal row");
+                return greedy.at(row);
+            },
+            [&](std::uint32_t token) { return token == stop; }, out);
+        AS_CHECK(reads == expected_reads, "incorrect committed row count");
+        AS_CHECK(out == std::vector<std::uint32_t>(greedy.begin(), greedy.begin() +
+                 static_cast<std::ptrdiff_t>(expected_reads)), "emission differs from one-row greedy");
+        return accepted;
+    };
+    AS_CHECK(verify(exact, 0, 4) == 3, "full acceptance");
+    AS_CHECK(verify(divergent, 0, 2) == 1, "partial acceptance");
+    AS_CHECK(verify(exact, 8, 2) == 2, "accepted stop");
+    AS_CHECK(verify(divergent, 8, 2) == 1, "replacement stop");
+    AS_CHECK(verify(std::span(divergent).subspan(1), 0, 1) == 0, "first row rejection");
+}
 }  // namespace
 
 int main() {
@@ -375,6 +425,8 @@ int main() {
     test_wins_ties_lower_edge();
     test_context_limit();
     test_speculator_two_arms();
+    test_shared_frontier_arms();
+    test_verify_preserves_greedy_prefix_and_stop();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

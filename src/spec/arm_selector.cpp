@@ -40,12 +40,27 @@ std::size_t ArmSelector::add(BlockDrafter& arm, std::string name, double probe_m
     return arms_.size() - 1;
 }
 
+std::size_t ArmSelector::add_observed(std::string name, Available available) {
+    Arm arm;
+    arm.available = std::move(available);
+    arm.interval = cfg_.probe_every;
+    arm.stats.name = std::move(name);
+    arms_.push_back(std::move(arm));
+    return arms_.size() - 1;
+}
+
+BlockDrafter& ArmSelector::drafter(std::size_t arm) const {
+    auto* drafter = arms_.at(arm).drafter;
+    if (!drafter) throw std::logic_error("ArmSelector: arm owns its frontier");
+    return *drafter;
+}
+
 void ArmSelector::set_row_rule(const RowRule& rule) {
-    for (auto& a : arms_) a.drafter->set_row_rule(rule);
+    for (auto& a : arms_) if (a.drafter) a.drafter->set_row_rule(rule);
 }
 
 void ArmSelector::commit(std::span<const std::uint32_t> tokens) {
-    for (auto& a : arms_) a.drafter->commit(tokens);
+    for (auto& a : arms_) if (a.drafter) a.drafter->commit(tokens);
 }
 
 double ArmSelector::now_ms() const { return cfg_.clock_ms(); }
@@ -106,7 +121,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: arm index");
     if (arm != active_ && arm != probing_) throw std::logic_error("ArmSelector: pass of an arm that was not picked");
     for (std::size_t j = 0; j < arms_.size(); ++j)
-        if (j != arm) arms_[j].drafter->follow(emitted, path);
+        if (j != arm && arms_[j].drafter) arms_[j].drafter->follow(emitted, path);
     pass_ms = std::max(pass_ms, 0.0);
     const auto n = static_cast<double>(emitted.size());
     ++pass_;

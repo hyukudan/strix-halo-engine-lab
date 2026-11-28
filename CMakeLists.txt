@@ -209,18 +209,7 @@ endif()
 include(cmake/StrixStateCache.cmake)
 
 # Prompt-lookup (n-gram) index shared by the engines' drafting (it only proposes draft tokens: verification decides).
-add_library(strix_lookup STATIC src/lookup/index.cpp)
-target_include_directories(strix_lookup PUBLIC include)
-target_compile_features(strix_lookup PUBLIC cxx_std_20)
-strix_target_warnings(strix_lookup)
-# Shared drafting layer: context proposer (copy cursor, long proposals), lookup/drafter/serial arbiter, stats line.
-include(cmake/StrixTokenSampling.cmake)
-add_library(strix_spec STATIC src/spec/drafting.cpp src/spec/block_drafter.cpp src/spec/draft_rows.cpp
-    src/spec/block_parallel.cpp src/spec/row_rule.cpp src/spec/draft_reference.cpp
-    src/spec/arm_selector.cpp)
-target_include_directories(strix_spec PRIVATE src)
-target_link_libraries(strix_spec PUBLIC strix_lookup strix_token_sampling)
-strix_target_warnings(strix_spec)
+include(cmake/StrixSpec.cmake)
 # Shared block-diffusion drafter (DFlash family) host reference: the drafter's config.json as data, its safetensors
 # file, the forward over the target's committed taps (include/strix/spec/dflash_drafter.hpp).
 add_library(strix_spec_dflash STATIC src/spec/dflash_drafter.cpp)

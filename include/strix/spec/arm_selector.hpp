@@ -84,7 +84,10 @@ public:
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                   std::span<const std::uint32_t> path = {});
-    [[nodiscard]] BlockDrafter& drafter(std::size_t arm) const { return *arms_.at(arm).drafter; }
+    // A backend with one shared frontier maintains its draft state and reports each
+    // verified pass directly. It participates in the same selection and probe policy.
+    std::size_t add_observed(std::string name, Available available = {});
+    [[nodiscard]] BlockDrafter& drafter(std::size_t arm) const;
     [[nodiscard]] std::size_t size() const { return arms_.size(); }
     [[nodiscard]] std::size_t active() const { return active_; }
     [[nodiscard]] std::size_t probing() const { return probing_; }
