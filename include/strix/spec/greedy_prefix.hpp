@@ -42,4 +42,11 @@ inline std::size_t greedy_matching_prefix(std::span<const std::uint32_t> candida
     return static_cast<std::size_t>(stop - matching.begin());
 }
 
+template <class Row, class Projection>
+inline std::size_t greedy_matching_prefix(std::span<const Row> candidates, std::span<const std::uint32_t> target,
+                                          Projection token) {
+    const auto mismatch = std::ranges::mismatch(candidates, target, {}, token);
+    return static_cast<std::size_t>(mismatch.in1 - candidates.begin());
+}
+
 }  // namespace strix::spec

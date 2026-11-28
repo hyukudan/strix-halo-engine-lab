@@ -8,6 +8,8 @@
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/spec/declared_arms.hpp"
+#include "strix/spec/cohort_arms.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 
 #include <array>
 #include <cstdint>
@@ -478,6 +480,37 @@ void test_external_window_selection() {
     selector.end_pass(arm, ids, 1.0);
     AS_CHECK(selector.begin_pass(14, 8) == 1 && selector.switches() == 1, "faster verified window wins");
 }
+
+void test_batched_arms() {
+    sp::ArmSelectorConfig config;
+    config.first_probe = 1;
+    config.probe_passes = 1;
+    sp::CohortDraftArms lane(true, 64, config);
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5, 1, 2};
+    const std::vector<std::uint32_t> emitted{3, 4, 5};
+    lane.commit(prompt);
+    const auto model = lane.choose(1, 6, 3, true, 2);
+    AS_CHECK(model.source == sp::Source::model, "model starts a regime when ready");
+    lane.observe(model, emitted, 4);
+    const auto serial = lane.choose(1, 6, 3, true, 2);
+    AS_CHECK(serial.source == sp::Source::serial, "probe the plain arm");
+    lane.observe(serial, std::span(emitted).first(1), 4);
+    const auto copy = lane.choose(1, 6, 3, true, 2);
+    AS_CHECK(copy.source == sp::Source::lookup && lane.copy().size() == 2 && lane.copy()[0] == 3,
+             "probe a real copy proposal");
+    lane.observe(copy, emitted, 1);
+    AS_CHECK(lane.choose(1, 6, 1, true, 2).arm == sp::ArmSelector::kNone, "no room for any proposal");
+    AS_CHECK(lane.choose(1, 6, 3, true, 2).source == sp::Source::lookup, "copy wins its measured regime");
+    AS_CHECK(lane.choose(8, 6, 2, true, 2).source == sp::Source::model, "eight-lane regime has its own rates");
+    AS_CHECK(sp::cohort_draft_rows(8, 16, 4) == 8 && sp::cohort_draft_rows(8, 16, 8) == 9 &&
+             sp::cohort_draft_rows(8, 8, 8) == 8, "reserve a verify row at saturation within capacity");
+
+    struct Row { std::uint32_t slot, token; };
+    const Row rows[] = {{0, 3}, {0, 9}, {0, 5}};
+    const auto kept = 1 + sp::greedy_matching_prefix(std::span<const Row>(rows), emitted, &Row::token);
+    AS_CHECK(kept == 2 && emitted[kept - 1] == 4, "reject the bad row and emit the exact correction");
+    AS_CHECK(sp::greedy_matching_prefix(std::span<const Row>{}, emitted, &Row::token) == 0, "keep the anchor alone");
+}
 }  // namespace
 
 int main() {
@@ -495,6 +528,7 @@ int main() {
     test_shared_frontier_arms();
     test_verify_preserves_greedy_prefix_and_stop();
     test_qwen_declared_arms();
+    test_batched_arms();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }
