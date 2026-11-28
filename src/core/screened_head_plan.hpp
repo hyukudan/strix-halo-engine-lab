@@ -70,10 +70,16 @@ constexpr ScratchLayout scratch_layout(unsigned rows, unsigned capacity) noexcep
 
 // True when a screen may be built for this head shape (softcap must be finite and > 0: the transform the screen proves
 // monotone).
+// The rows / width / plane part of the shape, whatever the post-transform (the unimodal hinge screen checks its own
+// transform with screened_head::prove_unimodal; HeadSpec.softcap is unused there). HIP only: no CUDA body takes it.
+inline bool head_shape_supported(const std::uint16_t* device_weights, unsigned rows, unsigned width,
+                                 unsigned bits) noexcept {
+    return device_weights && rows != 0U && width <= kMaxWidth && width % 16U == 0U &&
+           screened_head::layout_supported(width, bits) && rows < (1U << 30U);
+}
 inline bool shape_supported(const std::uint16_t* device_weights, unsigned rows, unsigned width, float softcap,
                             unsigned bits) noexcept {
-    return device_weights && rows != 0U && width <= kMaxWidth && width % 16U == 0U && softcap > 0.0F &&
-           std::isfinite(softcap) && screened_head::layout_supported(width, bits) && rows < (1U << 30U);
+    return head_shape_supported(device_weights, rows, width, bits) && softcap > 0.0F && std::isfinite(softcap);
 }
 
 // Launch-argument contract shared by every backend (all pointers are device pointers; alignment is checked on the value).

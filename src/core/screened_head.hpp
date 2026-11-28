@@ -21,6 +21,7 @@
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -210,6 +211,79 @@ inline void interval(float yhat, float e, float& lo, float& hi) {
 inline float softcap_g(float v, float cap) {
     const float r = weight::scalar_float::bf16_round(v);
     return std::isfinite(r) ? cap * std::tanh(r / cap) : r;
+}
+
+// ---- Unimodal post-transform (the logit hinges of row_transforms::LogitHinges, without the mask) ----
+// G(y) = hinges(bf16(y)): the incumbent stores the BF16-rounded logit, then applies the four hinges. With a negative
+// quadratic gain G is not monotone (it rises to a peak and falls after), so the monotone screen does not apply. The
+// unimodal screen admits G when prove_unimodal shows, over every BF16 value x with |x| <= kUnimodalDomain in value order,
+// that G is never NaN, non-decreasing up to the first maximum x = peak and non-increasing after it. Then for a row whose
+// logit lies in [lo, hi] (so bf16(y) in [bf16(lo), bf16(hi)]: rounding is monotone):
+//   Gmin = min(G(bf16(lo)), G(bf16(hi))) <= G(y) <= Gmax = G(clamp(peak, bf16(lo), bf16(hi))).
+// With L* = max_j Gmin_j, the argmax row a satisfies Gmax_a >= G(y_a) >= G(y_j) >= Gmin_j for every j, so
+// Gmax_a >= L*: a and every row tied with it stay candidates; a row with Gmax < L* is strictly below some row.
+// Device rows whose bf16(lo) / bf16(hi) leave the domain, or whose G is NaN, raise the fallback flag (full head).
+inline constexpr float kUnimodalDomain = 4.2535295865117308e37F;  // 2^125, above the overflow guard's logits
+
+struct HingeTransform {
+    float t0, t1, t2, t3;  // thresholds (multimax ranges)
+    float g0, g1, g2, g3;  // gains (multimax ts)
+};
+
+// Host mirror of the device hinges: every subtract, multiply and add rounds on its own (RN, no contraction). Each op is
+// evaluated in double and rounded to float once: double rounding is exact for +, -, * when 53 >= 2 * 24 + 2.
+inline float hinge_value(const HingeTransform& h, float x) {
+    const auto sub = [](float a, float b) { return static_cast<float>(static_cast<double>(a) - static_cast<double>(b)); };
+    const auto mul = [](float a, float b) { return static_cast<float>(static_cast<double>(a) * static_cast<double>(b)); };
+    const auto add = [](float a, float b) { return static_cast<float>(static_cast<double>(a) + static_cast<double>(b)); };
+    const auto relu = [](float v) { return v <= 0.0F ? 0.0F : v; };
+    const float lower = relu(sub(h.t0, x)), upper = relu(sub(x, h.t1));
+    const float lower_square = relu(sub(h.t2, x)), upper_square = relu(sub(x, h.t3));
+    const float a = mul(h.g0, lower), b = mul(h.g1, upper);
+    const float c = mul(h.g2, mul(lower_square, lower_square));
+    const float d = mul(h.g3, mul(upper_square, upper_square));
+    return add(add(add(add(x, a), b), c), d);
+}
+
+struct UnimodalProof {
+    bool unimodal = false;
+    float peak = 0.0F;  // the first BF16 value where G is largest
+};
+
+// Exhaustive over the BF16 values of the domain (about 64k evaluations, once at load).
+inline UnimodalProof prove_unimodal(const HingeTransform& h) {
+    std::vector<float> xs;
+    xs.reserve(65536U);
+    for (unsigned b = 0xff7fU; b >= 0x8000U; --b) xs.push_back(std::bit_cast<float>(b << 16U));  // -max .. -0
+    for (unsigned b = 0x0000U; b <= 0x7f7fU; ++b) xs.push_back(std::bit_cast<float>(b << 16U));   // +0 .. +max
+    std::vector<float> xd, gd;
+    for (const float x : xs) {
+        if (!(std::fabs(x) <= kUnimodalDomain)) continue;
+        const float g = hinge_value(h, x);
+        if (std::isnan(g)) return {};
+        xd.push_back(x);
+        gd.push_back(g);
+    }
+    if (gd.empty()) return {};
+    std::size_t top = 0;
+    for (std::size_t i = 1; i < gd.size(); ++i)
+        if (gd[i] > gd[top]) top = i;
+    for (std::size_t i = 1; i <= top; ++i)
+        if (gd[i] < gd[i - 1U]) return {};
+    for (std::size_t i = top + 1U; i < gd.size(); ++i)
+        if (gd[i] > gd[i - 1U]) return {};
+    return {true, xd[top]};
+}
+
+// Host reference of the unimodal interval bounds (the device pass 1 evaluates the same with its own G). False: the
+// interval leaves the domain or G is NaN (the device raises the fallback flag).
+inline bool unimodal_interval(const HingeTransform& h, float peak, float lo, float hi, float& gmax, float& gmin) {
+    const float a = weight::scalar_float::bf16_round(lo), b = weight::scalar_float::bf16_round(hi);
+    if (!(std::fabs(a) <= kUnimodalDomain && std::fabs(b) <= kUnimodalDomain)) return false;
+    const float ga = hinge_value(h, a), gb = hinge_value(h, b);
+    gmax = hinge_value(h, std::min(std::max(peak, a), b));
+    gmin = std::min(ga, gb);
+    return !(std::isnan(gmax) || std::isnan(ga) || std::isnan(gb));
 }
 
 // The shared greedy rule (hip_argmax_core.hpp): larger value wins, equal values (both zeros equal) lowest token; any

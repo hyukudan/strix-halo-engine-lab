@@ -451,7 +451,63 @@ void pass1_schedule_tests() {
 
 }  // namespace
 
+// Unimodal post-transform (logit hinges on bf16(y)): the ERNIE 5.5 Flash hinge set is not monotone but unimodal; a
+// two-peak set is refused; on random intervals the rule (Gmax >= max_j Gmin_j) keeps the argmax and every tie.
+void unimodal_hinge_tests() {
+    const sh::HingeTransform ernie{15.625F, 15.9375F, 8.75F, 0.3671875F,
+                                   -0.1337890625F, 0.279296875F, -0.09765625F, -0.0301513671875F};
+    const auto proof = sh::prove_unimodal(ernie);
+    expect(proof.unimodal, "ERNIE hinges unimodal");
+    expect(proof.peak > 21.0F && proof.peak < 22.5F, "ERNIE hinge peak near 21.6", static_cast<unsigned>(proof.peak));
+    expect(bf16_round(proof.peak) == proof.peak, "peak is a BF16 value");
+    expect(sh::hinge_value(ernie, 30.0F) < sh::hinge_value(ernie, proof.peak), "ERNIE hinges fall after the peak");
+    const sh::HingeTransform two_peaks{0.0F, 1.0F, 0.0F, 0.0F, 0.0F, -2.0F, 0.0F, 0.01F};
+    expect(!sh::prove_unimodal(two_peaks).unimodal, "a falling-then-rising transform is refused");
+    // Zero gains still square relu(x) / relu(-x): beyond |x| ~ 1.8e19 the device computes 0 * inf = NaN inside the
+    // domain, so the proof must refuse the set (the device would raise the fallback flag on every such row).
+    const sh::HingeTransform zero_gains{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+    expect(!sh::prove_unimodal(zero_gains).unimodal, "a NaN of G inside the domain refuses the set");
+
+    std::mt19937 rng(7U);
+    unsigned candidates = 0, rows_total = 0;
+    for (unsigned trial = 0; trial < 400U; ++trial) {
+        const unsigned n = 64U + trial % 192U;
+        const float centre = 8.0F + static_cast<float>(trial % 9U) * 3.0F;  // below, around and above the peak
+        const float spread = trial % 3U == 0U ? 0.5F : 4.0F;
+        const float err = trial % 4U == 0U ? 1.0e-3F : trial % 4U == 1U ? 0.05F : trial % 4U == 2U ? 0.5F : 3.0F;
+        std::normal_distribution<float> value(centre, spread);
+        std::uniform_real_distribution<float> unit(0.0F, 1.0F);
+        std::vector<float> y(n), lo(n), hi(n), g(n);
+        for (unsigned i = 0; i < n; ++i) {
+            y[i] = (trial % 5U == 0U && i % 7U == 3U) ? y[i - 1U] : value(rng);  // exact ties
+            lo[i] = y[i] - err * unit(rng);
+            hi[i] = y[i] + err * unit(rng);
+            g[i] = sh::hinge_value(ernie, bf16_round(y[i]));
+        }
+        float lstar = -std::numeric_limits<float>::infinity();
+        std::vector<float> gmax(n);
+        bool ok = true;
+        for (unsigned i = 0; i < n; ++i) {
+            float gmin = 0.0F;
+            ok = ok && sh::unimodal_interval(ernie, proof.peak, lo[i], hi[i], gmax[i], gmin);
+            expect(gmin <= g[i] && g[i] <= gmax[i], "G(y) outside [Gmin, Gmax]", i, trial);
+            lstar = std::max(lstar, gmin);
+        }
+        expect(ok, "interval in the domain", trial);
+        const float best = *std::max_element(g.begin(), g.end());
+        for (unsigned i = 0; i < n; ++i) {
+            const bool candidate = gmax[i] >= lstar;
+            candidates += candidate ? 1U : 0U;
+            if (g[i] == best) expect(candidate, "argmax or tie dropped by the unimodal rule", i, trial);
+        }
+        rows_total += n;
+    }
+    std::printf("unimodal hinges: peak %.6g, candidates %u of %u rows over 400 trials\n", static_cast<double>(proof.peak),
+                candidates, rows_total);
+}
+
 int main() {
+    unimodal_hinge_tests();
     builder_tests();
     pass1_schedule_tests();
     softcap_monotone_host();
