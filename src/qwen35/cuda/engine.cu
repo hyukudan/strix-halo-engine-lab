@@ -27,6 +27,7 @@
 #include "strix/cuda_core/submit_window.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/gguf_writer.hpp"
+#include "strix/session/linear_verify_step.hpp"
 #include "strix/spec/draft_rows.hpp"
 #include "strix/wave_fit.hpp"
 #include "../../core/dense_linear.hpp"
@@ -308,12 +309,11 @@ void set_step_width(exec::StepBlock& step, std::uint32_t rows) {
     step.h.valid_mask = 0xffffffffU >> (si::kRows - rows);
 }
 
-void set_linear_rows(exec::StepBlock& step, const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0) {
-    set_step_width(step, rows);
-    for (std::uint32_t i = 0; i < rows; ++i) {
-        step.row[i] = {tokens ? tokens[i] : 0U, pos0 + i, 0U, i == 0 ? exec::kStepNoParent : i - 1,
-                       step.h.valid_mask >> (rows - i - 1), exec::step_valid, 0U, 0U};
-    }
+exec::StepBlock linear_inputs(const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0) {
+    constexpr std::array<std::uint32_t, exec::kStepMaxRows> feed_placeholders{};
+    // Exact attention can read each row's own K/V through the ancestor mask.
+    return session::linear_verify_step({std::bit_ceil(rows), pos0, 0U, 0U, session::LinearVerifyRows::inclusive_valid},
+                                       {tokens ? tokens : feed_placeholders.data(), rows});
 }
 
 struct SlotDev {
@@ -746,7 +746,7 @@ struct CudaEngine::Impl {
         core::validate_token_ids(tokens, rows, c.vocab);
         window_prologue(rows);
         StepUpload in{};
-        set_linear_rows(in.step, tokens, rows, committed);
+        in.step = linear_inputs(tokens, rows, committed);
         if (tree) {
             in.tree = {};
             in.tree.leaf = tree->leaf;
@@ -782,7 +782,7 @@ struct CudaEngine::Impl {
         if (rows == 0 || rows > RM || nhost > rows) throw std::runtime_error("forward_rows_fed: rows must be 1..32");
         core::validate_token_ids(host_ids, nhost, c.vocab);
         StepUpload in{};
-        set_linear_rows(in.step, nullptr, rows, committed);
+        in.step = linear_inputs(nullptr, rows, committed);
         for (std::uint32_t i = 0; i < rows; ++i) in.feed_indices[i] = spec::DraftFeed::kHost;
         for (std::uint32_t i = 0; i < nhost; ++i) in.step.row[i].token = host_ids[i];
         for (std::uint32_t j = 0; j < k; ++j) {
@@ -881,7 +881,7 @@ struct CudaEngine::Impl {
         const auto& program = recipe.program;
         executor.submit_resident(program, recipe.binding, s, [&] {
             StepUpload in{};
-            set_linear_rows(in.step, &token, 1, committed);
+            in.step = linear_inputs(&token, 1, committed);
             upload_step(d_step, in);
             CK(si::enqueue(&d_step->step, si::Linear{{d_pos, d_ids}}, s));
         });
@@ -1805,7 +1805,7 @@ struct CudaEngine::Impl {
     // output is produced (the chain's catch-up chunks whose block output and draft are never read). Eager (no graph).
     void mtp_linear_inputs(const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0) {
         StepUpload in{};
-        set_linear_rows(in.step, tokens, rows, pos0);
+        in.step = linear_inputs(tokens, rows, pos0);
         upload_step(d_mstep, in);
         CK(si::enqueue(&d_mstep->step, si::Linear{{d_mpos, d_mids}}, s));
     }
@@ -1855,7 +1855,7 @@ struct CudaEngine::Impl {
             mtp_linear_inputs(in_host, 1, pos);
         } else {  // the slot holds an argmax id of an earlier step (< vocab by construction)
             StepUpload in{};
-            set_linear_rows(in.step, nullptr, 1, pos);
+            in.step = linear_inputs(nullptr, 1, pos);
             in.feed_indices[0] = in_slot;
             upload_step(d_mstep, in, offsetof(StepUpload, feed_indices) + sizeof(in_slot));
             CK(si::enqueue(&d_mstep->step, si::FedRow{{d_mpos, d_mids}, {d_feed, d_mstep->feed_indices}}, s));

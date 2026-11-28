@@ -144,7 +144,26 @@ template <class F> static bool rejects(F&& f) {
 static std::vector<ShadowWrite> attn_catch_up(std::uint32_t from, std::uint32_t count) { return {{1, from, count}, {3, from, count}}; }
 static void clear() { calls.clear(); shadow_writes.clear(); }
 
+static void check_linear_descriptor() {
+    std::array<std::uint32_t, si::kRows> ids{};
+    for (std::uint32_t i = 0; i < ids.size(); ++i) ids[i] = i + 17U;
+    for (std::uint32_t rows = 1; rows <= ids.size(); ++rows) {
+        const std::uint32_t pos = UINT32_MAX - rows + 1U;
+        for (const auto* tokens : {static_cast<const std::uint32_t*>(ids.data()), static_cast<const std::uint32_t*>(nullptr)}) {
+            exec::StepBlock expected{};
+            expected.h.rows = std::bit_ceil(rows);
+            expected.h.valid_mask = 0xffffffffU >> (si::kRows - rows);
+            for (std::uint32_t i = 0; i < rows; ++i)
+                expected.row[i] = {tokens ? tokens[i] : 0U, pos + i, 0U, i ? i - 1U : exec::kStepNoParent,
+                                   expected.h.valid_mask >> (rows - i - 1U), exec::step_valid, 0U, 0U};
+            const auto actual = linear_inputs(tokens, rows, pos);
+            check(std::memcmp(&actual, &expected, sizeof(actual)) == 0, "linear descriptor matches every previous byte");
+        }
+    }
+}
+
 static void run() {
+    check_linear_descriptor();
     const std::uint32_t ids[4] = {11, 12, 13, 14};
     const std::uint32_t host_slot[3] = {kFeedHostRow, kFeedHostRow, kFeedHostRow};
     {  // forward_fed as the very first window: the shadow is allocated before the trunk takes &pf.sh[l]
