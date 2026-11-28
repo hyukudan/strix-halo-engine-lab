@@ -16,13 +16,14 @@ struct DecodeCommand {
     std::string op,prompt,export_dir;
     unsigned steps=0,row_tile=0;   // row_tile 0 = the service's per-request rule
     std::string row_kernels;       // decode_row_kernels for this and later commands ("" = unchanged; the runtime validates)
+    int hc_packed=-1;              // 1 packed / 0 serial HC pre projection for this and later commands; -1 = unchanged
     int dsa_short_skip=-1;         // 0 / 1 for this and later commands; -1 = unchanged
     int decode_profile=-1;         // decode timeline on (1) / off (0) for this and later commands; -1 = unchanged
     strix::serve::Json order;      // bench: the two arm labels
     bool spec=false;               // bench / trace: decode with self-speculation (needs --mtp-self-spec 1)
     int lookup=-1;                 // prompt-lookup drafts on (1) / off (0) for this and later commands; -1 = unchanged
 };
-inline constexpr const char* decode_command_fields[]={"op","prompt","steps","order","export_dir","row_tile","row_kernels","decode_profile","dsa_short_skip","spec","lookup"};
+inline constexpr const char* decode_command_fields[]={"op","prompt","steps","order","export_dir","row_tile","row_kernels","decode_profile","dsa_short_skip","spec","lookup","hc_projection"};
 inline DecodeCommand parse_decode_command(const strix::serve::Json& j){
     auto fail=[](const std::string& why){throw std::runtime_error("decode command: "+why);};
     if(!j.is_object())fail("expected a JSON object");
@@ -35,7 +36,7 @@ inline DecodeCommand parse_decode_command(const strix::serve::Json& j){
     auto only=[&](const char* f,const char* ops){if(j.find(f)&&std::string(ops).find(" "+c.op+" ")==std::string::npos)fail(std::string(f)+" is not a field of op "+c.op);};
     only("order"," bench ");only("export_dir"," qualify ");only("row_tile"," ttft ");
     only("row_kernels"," qualify bench compare ttft trace ");only("decode_profile"," qualify bench compare ttft trace ");
-    only("dsa_short_skip"," qualify bench compare ttft trace ");
+    only("dsa_short_skip"," qualify bench compare ttft trace ");only("hc_projection"," qualify bench compare ttft trace ");
     only("spec"," bench trace ");only("lookup"," qualify bench compare ttft trace ");
     if(c.op=="quit"){if(j.as_object().size()!=1)fail("quit takes no fields");return c;}
     auto* prompt=j.find("prompt");if(!prompt||!prompt->is_string()||prompt->as_string().empty())fail("missing prompt");c.prompt=prompt->as_string();
@@ -47,6 +48,7 @@ inline DecodeCommand parse_decode_command(const strix::serve::Json& j){
     if(auto* d=j.find("dsa_short_skip")){if(!d->is_number()||(d->as_double()!=0&&d->as_double()!=1))fail("dsa_short_skip must be 0 or 1");c.dsa_short_skip=int(d->as_int());}
     if(auto* d=j.find("decode_profile")){if(!d->is_bool())fail("decode_profile must be true or false");c.decode_profile=d->as_bool()?1:0;}
     if(auto* p=j.find("spec")){if(!p->is_bool())fail("spec must be true or false");c.spec=p->as_bool();}
+    if(auto* h=j.find("hc_projection")){if(!h->is_string()||(h->as_string()!="serial"&&h->as_string()!="packed"))fail("hc_projection must be \"serial\" or \"packed\"");c.hc_packed=h->as_string()=="packed"?1:0;}
     if(auto* l=j.find("lookup")){if(!l->is_bool())fail("lookup must be true or false");c.lookup=l->as_bool()?1:0;}
     if(auto* t=j.find("row_tile")){if(!t->is_number())fail("row_tile must be an integer");const auto v=t->as_int();
         if(v<32||v>32768||v%32)fail("row_tile must be a multiple of 32 in 32..32768 (0/absent = the per-request rule)");c.row_tile=unsigned(v);}

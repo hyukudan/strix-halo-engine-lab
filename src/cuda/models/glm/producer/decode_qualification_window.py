@@ -54,7 +54,9 @@ QUALIFY = (1024, 8192)
 CHAT_KINDS = ('explanation', 'coding', 'arithmetic', 'extraction', 'summarization', 'instruction', 'multiturn')
 MAX_SECONDS = 30 * 60
 UNIT_BYTES = 12648448  # one GLM expert unit (unit file stride): a D2H write-back moves one
-CLEANUP_MARGIN = 150  # service exit after releasing device + pinned memory
+# service exit after releasing device + pinned memory: the full-card decode-profile receipt (best-dp1: 118 s from
+# start to exit = startup_s 58.6 + two 4-step bench items + exit) bounds the exit under 60 s, the SWEEP_STOP value
+CLEANUP_MARGIN = 60
 PRIOR_SECONDS = {('qualify', 1024): 240, ('qualify', 8192): 480, ('bench', 1024): 120, ('bench', 8192): 200,
                  ('compare', 1024): 120, ('compare', 8192): 240,
                  # TTFT priors: about twice the measured resident-prefill times (27-34 / 35-41 / 71-81 s)
@@ -65,7 +67,10 @@ PRIOR_SECONDS = {('qualify', 1024): 240, ('qualify', 8192): 480, ('bench', 1024)
 TTFT = (1024, 8192, 32000)
 # Service startup (unit-file hash: 156.6 GB every start without a USN journal on its
 # volume; source recall; loads): a prior until the receipts' measured startup_s replaces it.
-STARTUP_PRIOR = 300
+# Full-card receipts with the recalled unit-file record measure startup_s 56.0 / 56.1 / 58.6 s (best-g107,
+# dsa-short, best-dp1); the prior is twice that, like the TTFT priors (a first start that hashes the whole unit file
+# is the SWEEP_FIRST_START case).
+STARTUP_PRIOR = 120
 # Full card: prefill at resident speed (experts through the cache, ~half on the device).
 FULL_CARD_PRIORS = {('qualify', 1024): 150, ('qualify', 8192): 300, ('compare', 1024): 120,
                     ('bench', 1024): 100, ('bench', 8192): 150,
@@ -409,6 +414,7 @@ def service_command(a, binary):
                             ('--persistent-dense-fp16', getattr(a, 'persistent_dense_fp16', None)),
                             ('--decode-row-kernels', getattr(a, 'decode_row_kernels', None)),
                             ('--dsa-short-skip', getattr(a, 'dsa_short_skip', None)),
+                            ('--hc-projection', getattr(a, 'hc_projection', None)),
                             ('--mtp-self-spec', getattr(a, 'mtp_self_spec', None)),
                             ('--spec-lookup', getattr(a, 'spec_lookup', None)),
                             ('--expert-residency', getattr(a, 'expert_residency', None)),
@@ -1441,7 +1447,7 @@ def worker_options(a):
     the fitted tile sweep (and the note of an arm the parent dropped)."""
     argv = []
     for name in ('capacity', 'vram_total_gib', 'ram_total_gib', 'tier_vram_gib', 'tier_ram_gib', 'tier_spare_percent', 'tier_spare_slots', 'restore_decode_residency', 'prefill_overlap', 'prefill_profile', 'prefill_clean_evict',
-                 'tier_policy', 'tier_predict', 'tier_flush_ready', 'skip_empty_expert_groups', 'persistent_dense_fp16', 'decode_row_kernels', 'dsa_short_skip', 'mtp_self_spec', 'spec_lookup', 'expert_residency', 'expert_routes', 'routes_out', 'routes_prefill', 'row_tile', 'profile', 'prefill_tile_crossover',
+                 'tier_policy', 'tier_predict', 'tier_flush_ready', 'skip_empty_expert_groups', 'persistent_dense_fp16', 'decode_row_kernels', 'dsa_short_skip', 'hc_projection', 'mtp_self_spec', 'spec_lookup', 'expert_residency', 'expert_routes', 'routes_out', 'routes_prefill', 'row_tile', 'profile', 'prefill_tile_crossover',
                  'weight_dirs', 'drive_readers', 'tier_staging', 'tier_disk_queue', 'tier_clean_evict', 'disk_prefetch',
                  'tier_landing_blocks', 'tier_landing_max_queued', 'tier_landing_ttl', 'tier_landing_chunk'):
         if getattr(a, name, None) is not None:
@@ -1620,6 +1626,7 @@ def arguments(argv=None):
     p.add_argument('--persistent-dense-fp16', choices=['0', '1'], help='shared experts / dense FFNs decoded once at startup (exact; pending row; ~2.8 GiB)')
     p.add_argument('--mtp-self-spec', choices=['0', '1', 'always'], help='MTP self-speculation: greedy verify of the MTP draft (exact; 1 = adaptive, always = every step)')
     p.add_argument('--spec-lookup', choices=['0', '1'], help='prompt-lookup drafts for the self-speculation verify (exact; pending row)')
+    p.add_argument('--hc-projection', choices=('serial', 'packed'), help='HC pre-site projection: serial chain (v1) or the shared packed R1b projection (v2)')
     p.add_argument('--dsa-short-skip', choices=('0', '1'), help='exact short-context DSA dead index-query skip (service default: 1; 0 restores the work)')
     p.add_argument('--decode-row-kernels', help='one-row decode kernels: 0, 1 or a subset of moe, hc, router, kda, dsa joined by + (exact; pending row)')
     p.add_argument('--decode-profile', action='store_true',

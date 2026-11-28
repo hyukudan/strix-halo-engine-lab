@@ -44,6 +44,7 @@
 #include "shards.hpp"
 #include "schedule.hpp"
 #include "verified_io.hpp"
+#include "cuda/core/hc_projection.cuh"
 
 namespace strix::glm::rtxpf::producer {
 using namespace strix::cuda::core::trellis_ops;
@@ -58,6 +59,18 @@ __device__ float bf16_to_float(U16 v){return __uint_as_float(U32(v)<<16);}
 __device__ float sigmoid(float x){return 1.f/(1.f+declared_exp(-x));}
 __device__ U32 ordered(float v){U32 bits=__float_as_uint(v);if((bits&0x7fffffffu)==0)bits=0;return bits&0x80000000u?~bits:bits^0x80000000u;}
 __device__ void flag_if(unsigned* f,float x){if(f&&!isfinite(x))atomicOr(f,1u);}
+// HC pre site, packed form (opt-in switch hc_projection=packed): the shared CUDA packed projection
+// (src/cuda/core/hc_projection.cuh) in the R1b order of the node engine (256 lane-strided squares + tree,
+// f = x * rr, 64 blocks of 256 ascending fmaf + pairwise tree) and the same R6 finish. Prefill, verify and decode
+// rows all run the selected form, so decode == fresh prefill holds by construction for either value.
+struct HcPackedMath {
+    __host__ __device__ static float exp(float x) { return declared_exp(x); }
+    __host__ __device__ static float sigmoid(float x) { return 1.f / (1.f + declared_exp(-x)); }
+    __host__ __device__ static float rstd(float ss, unsigned n, float eps) { return 1.f / sqrtf(ss / static_cast<float>(n) + eps); }
+};
+using HcPackedPlan = HcOperationPlan<HcPackedMath>;
+using HcProjection = strix::core::hc::NormalizedProjection<256, 256, kHc * HcPackedPlan::hidden / 256>;
+static_assert(HcPackedPlan::Form::streams == kHc && HcPackedPlan::Form::mixes == kHcMix && HcProjection::columns == kHc * HcPackedPlan::hidden);
 __global__ void norm(const float* x,const U16* w,float* y,unsigned rows){
     __shared__ float s[256];unsigned r=blockIdx.x,l=threadIdx.x;float a=0;
     for(unsigned d=l;d<4096;d+=256){float v=x[std::size_t(r)*4096+d];a=__fmaf_rn(v,v,a);}
@@ -266,7 +279,7 @@ struct Runtime::Impl {
     Stream compute,h2d,decode;CutlassExecution exec{};std::vector<cudaEvent_t> exec_events;
     std::map<std::string,std::unique_ptr<Blob>> blobs;std::vector<std::unique_ptr<Layer>> layers;
     Ring ring[2];unsigned device_count=0,host_count=0,file_count=0;bool staged[46]{};bool serial_stage=false,legacy_index=false,require_file_tier=false,both_file_rings=false;unsigned file_ring_mask=0;std::uint64_t file_ring_bytes[2]{};
-    Buffer X,X2,F,mix,collapsed,normalized,part,routed,shared,hidden,embedding,tokens,ids,rates,workspace,flag;
+    Buffer X,X2,F,hc_z,hc_arrivals,mix,collapsed,normalized,part,routed,shared,hidden,embedding,tokens,ids,rates,workspace,flag;
     Buffer state,conv,latent,key,gate,pooled;std::size_t ws_bytes=0;Json profile;
     std::chrono::steady_clock::time_point request_start;Json releases=Json::array(),last_timings=Json::object();double staging_ms=0,file_read_ms=0,source_load_ms=0,graph_binding_ms=0;std::uint64_t file_bytes=0,source_load_bytes=0;
     Impl(const std::string& path,unsigned cap,unsigned rows,bool from_shards,bool use_graphs,unsigned floor_gib,const VerifiedManifest* verified,unsigned max_device,unsigned max_pinned,bool require_file,bool decode_on=false,const DecodeOptions& dopts={}):cache(path),graphs(use_graphs),capacity(cap),tile(effective_row_tile(cap,rows)),decode_mode(decode_on),sess(cap){
@@ -350,7 +363,8 @@ struct Runtime::Impl {
         // Only residual streams and final hidden span the prefix; attention,
         // HC, FFN dispatch and MTP scratch use the declared row tile.
         auto full=std::size_t(cap)*4096*4,row_bytes=std::size_t(tile)*4096*4;
-        {Charge c(activation_part);X.allocate(full*4);X2.allocate(row_bytes*4);F.allocate(row_bytes*4);mix.allocate(std::size_t(tile)*24*4);
+        {Charge c(activation_part);X.allocate(full*4);X2.allocate(row_bytes*4);F.allocate(row_bytes*4);hc_z.allocate(std::size_t(tile)*24*4);hc_arrivals.allocate(std::size_t(tile)*4);ck(cudaMemset(hc_arrivals.p,0,hc_arrivals.bytes)); // per-row arrival counters: zero once, each launch's last block resets its row
+        mix.allocate(std::size_t(tile)*24*4);
         collapsed.allocate(row_bytes);normalized.allocate(row_bytes);part.allocate(row_bytes);routed.allocate(row_bytes);shared.allocate(row_bytes);hidden.allocate(full);embedding.allocate(row_bytes);
         tokens.allocate(std::size_t(cap+1)*4);ids.allocate(std::size_t(tile)*8*4);rates.allocate(std::size_t(tile)*8*4);flag.allocate(4);}
         {Charge c(attention_part);state.allocate(64*128*128*4);conv.allocate(3*64*128*3*4);latent.allocate(std::size_t(cap)*1024);key.allocate(std::size_t(cap)*256);gate.allocate(std::size_t(cap)*256);pooled.allocate(std::size_t(cap/4)*512);}
@@ -484,7 +498,11 @@ struct Runtime::Impl {
     std::string session_key(unsigned P)const{return in_session?":s"+std::to_string(kda_block_start(P))+"/"+std::to_string(kda_open_rows(P)):"";}
     void zero_state(){for(Buffer* b:{&state,&conv,&latent,&key,&gate,&pooled})ck(cudaMemsetAsync(b->p,0,b->bytes,compute.s));}
     void pre(const Hc& hc,const U16* weight,const float* x,float* normalized_out,unsigned n){
-        if(n==1&&dopt.row_hc&&!(dopt.row_r2&r2_hc))hc_pre_staged<HcPlan,false><<<1,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
+        if(dopt.hc_packed){
+            const strix::cuda::hc::ProjectionArgs a{x,hc.fn,hc.scale,hc.base,HcPackedPlan::mix_epsilon,HcPackedPlan::norm_epsilon,nullptr,hc_z.as<float>(),mix.as<float>(),collapsed.as<float>(),hc_arrivals.as<unsigned>()};
+            ck(strix::cuda::hc::enqueue_packed_projection<HcProjection,HcPackedPlan::Form>(a,n,compute.s));
+        }
+        else if(n==1&&dopt.row_hc&&!(dopt.row_r2&r2_hc))hc_pre_staged<HcPlan,false><<<1,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         else if(n<=4&&dopt.row_hc)hc_pre_staged<HcPlan,true><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         else hc_pre_kernel<HcPlan><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         norm<<<n,256,0,compute.s>>>(collapsed.as<float>(),weight,normalized_out,n);
@@ -940,7 +958,7 @@ struct Runtime::Impl {
         if(dopt.tier_predict)ts_tier->enable_predict();
         if(!dopt.routes_out.empty()){ts_tier->enable_routes();routes_file.open(dopt.routes_out,std::ios::binary|std::ios::app);need(routes_file.is_open(),("open --routes-out "+dopt.routes_out).c_str());}
         need(!dopt.routes_prefill||routes_file.is_open(),"--routes-prefill needs --routes-out on the tierstream expert tier");
-        tier_plan=Json::object();tier_plan.set("dsa_short_skip",dopt.dsa_short_skip?1:0);tier_plan.set("placement",placement);tier_plan.set("skip_empty_expert_groups",dopt.skip_empty_expert_groups?"on: routed MoE launches only the expert groups holding routed rows (device compaction)":"off");tier_plan.set("persistent_dense_fp16",dopt.persistent_dense_fp16?"on: shared experts and dense FFNs decoded once at startup":persist_note.empty()?std::string("off"):persist_note);tier_plan.set("flush_ready",dopt.tier_flush_ready?"on: dg_flush_ready, the demand stream is flushed after each ready signal (WDDM submission)":"off");tier_plan.set("predicted_prefetch",dopt.tier_predict?"on: next layer's router on this layer's MoE input, ss_dg_enqueue_predict on a side stream (8 ids, layers 3..43 predict 4..44)":"off");tier_plan.set("routes_recording",dopt.routes_out.empty()?"off":dopt.routes_out);
+        tier_plan=Json::object();tier_plan.set("dsa_short_skip",dopt.dsa_short_skip?1:0);tier_plan.set("hc_projection",dopt.hc_packed?"packed":"serial");tier_plan.set("placement",placement);tier_plan.set("skip_empty_expert_groups",dopt.skip_empty_expert_groups?"on: routed MoE launches only the expert groups holding routed rows (device compaction)":"off");tier_plan.set("persistent_dense_fp16",dopt.persistent_dense_fp16?"on: shared experts and dense FFNs decoded once at startup":persist_note.empty()?std::string("off"):persist_note);tier_plan.set("flush_ready",dopt.tier_flush_ready?"on: dg_flush_ready, the demand stream is flushed after each ready signal (WDDM submission)":"off");tier_plan.set("predicted_prefetch",dopt.tier_predict?"on: next layer's router on this layer's MoE input, ss_dg_enqueue_predict on a side stream (8 ids, layers 3..43 predict 4..44)":"off");tier_plan.set("routes_recording",dopt.routes_out.empty()?"off":dopt.routes_out);
         tier_plan.set("unit_file",dopt.unit_file);tier_plan.set("unit_file_sha256",unit_file_sha);
         tier_plan.set("weight_dirs",dopt.weight_dirs.empty()?std::string("none: the primary only"):dopt.weight_dirs);if(dopt.weight_dirs.empty())tier_plan.set("drive_readers",std::string("n/a: no --weight-dirs"));else tier_plan.set("drive_readers",std::uint64_t(dopt.drive_readers?dopt.drive_readers:4));
         tier_plan.set("disk_queue_source",b.disk_queue_source);tier_plan.set("disk_bounce_units",std::uint64_t(b.disk_readers));tier_plan.set("landing_blocks_requested",std::uint64_t(dopt.tier_landing_blocks));tier_plan.set("landing_blocks",b.landing_blocks);tier_plan.set("landing_max_queued",std::uint64_t(b.landing_blocks?dopt.tier_landing_max_queued:0));tier_plan.set("landing_ttl",std::uint64_t(b.landing_blocks?dopt.tier_landing_ttl:0));tier_plan.set("landing_chunk",std::uint64_t(b.landing_blocks?dopt.tier_landing_chunk:0));tier_plan.set("clean_evict",b.three_tier&&dopt.tier_clean_evict?"on: device victims with no free pinned block go to their file (no D2H)":"off");tier_plan.set("unit_manifest_sha256",dopt.unit_manifest_sha256);
@@ -1510,6 +1528,8 @@ void Runtime::set_decode_profile(bool on){if(on){p_->timeline.enable();p_->index
 void Runtime::set_row_kernels(const std::string& v){ck(cudaStreamSynchronize(p_->compute.s));set_row_kernels_value(p_->dopt,v);}
 void Runtime::set_dsa_short_skip(bool on){ck(cudaStreamSynchronize(p_->compute.s));p_->dopt.dsa_short_skip=on;p_->tier_plan.set("dsa_short_skip",on?1:0);}
 bool Runtime::dsa_short_skip()const{return p_->dopt.dsa_short_skip;}
+void Runtime::set_hc_projection(bool packed){ck(cudaStreamSynchronize(p_->compute.s));p_->dopt.hc_packed=packed;p_->tier_plan.set("hc_projection",packed?"packed":"serial");}
+bool Runtime::hc_packed()const{return p_->dopt.hc_packed;}
 std::string Runtime::row_kernels()const{return row_kernels_name(p_->dopt);}
 std::string Runtime::expert_diagnostics(){auto j=Json::object();if(!p_->ts_tier)return j.dump();j=p_->ts_tier->api->diagnostics();
     if(p_->failed_timeline.find("timeline"))j.set("decode_timeline_at_failure",p_->failed_timeline);

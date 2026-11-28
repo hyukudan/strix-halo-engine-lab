@@ -534,7 +534,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual([(i[1], i[2].name, i[3]) for i in items if i[0] == 'ttft'],
                          [(1024, 'q1024.u32', None), (8192, 'q8192.u32', 8192), (8192, 'q8192.u32', 2048),
                           (32000, 'ttft-32000.u32', None), (32000, 'ttft-32000.u32', 2048)])
-        self.assertEqual(dw.expected_seconds(a), 1780)
+        self.assertEqual(dw.expected_seconds(a), 1510)  # startup prior 120 + items + cleanup 60
         self.assertEqual([(i[1], i[2].name, i[3]) for i in items if i[0] == 'bench'],
                          [(1024, 'chat-explanation-1024.u32', ['cold', 'warm']), (8192, 'chat-explanation-8192.u32', ['cold', 'warm'])])
         a.unit_file, a.unit_manifest_sha256 = Path('U'), 'f'*64
@@ -578,7 +578,7 @@ class WindowTests(unittest.TestCase):
 
     def test_deadline_estimate_marks_incomplete(self):
         with tempfile.TemporaryDirectory(dir=BUILD) as td:
-            rc, summary, sent = self.run_execute(td, [], left=200)
+            rc, summary, sent = self.run_execute(td, [], left=100)  # every item (smallest prior: TTFT 1K, 60 s) + exit margin (60 s) exceeds it
             self.assertEqual(rc, 4)
             self.assertEqual(summary['verdict'], 'INCOMPLETE')
             self.assertEqual(sent, [dict(op='quit')])
@@ -1514,6 +1514,13 @@ class ArmModeTests(unittest.TestCase):
             self.assertLessEqual(dw.expected_seconds(a), 20 * 60)
             self.assertLess(dw.expected_seconds(a), dw.expected_seconds(default))
         self.assertEqual(dw.expected_seconds(whole), dw.STARTUP_PRIOR + 60 + 90 + 120 + 200 + dw.CLEANUP_MARGIN)
+        # A full-card decode-only arm (the HC projection A/B) fits one RTX ticket: inner timeout 280 s, guard wall 330 s.
+        hc = self.parse(['--full-card', '--ab-arm', '--bench-only', '--hc-projection', 'packed', '--timeout', '270'])
+        self.assertEqual(dw.expected_seconds(hc), dw.STARTUP_PRIOR + 40 + 45 + dw.CLEANUP_MARGIN)
+        self.assertLessEqual(dw.expected_seconds(hc), 270)
+        self.assertEqual(dw.service_command(hc, 'svc')[dw.service_command(hc, 'svc').index('--hc-projection') + 1], 'packed')
+        self.assertIn('--hc-projection', dw.worker_options(hc))
+        self.assertNotIn('--hc-projection', dw.service_command(full, 'svc'))  # the service's profile value otherwise
         self.assertIn('--reference-compare', dw.service_command(default, 'svc'))  # unchanged without the new flags
         self.assertNotIn('--ab-arm', dw.worker_options(default))
         self.assertNotIn('run_mode', dw.plan(default))
