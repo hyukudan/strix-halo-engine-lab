@@ -188,13 +188,82 @@ unsigned run_bank(unsigned down_bits, const char* label, std::mt19937& rng) {
     return bad_act + bad_out;
 }
 
+// Decode-regime timing of the SP launches: one routed row, top-8, each call on its own set of 8 experts (copies of one
+// encoded bank at distinct addresses; the sets together exceed the last-level cache, so a set is cold when it returns).
+// Prints microseconds per launch and the weight bytes it streams per microsecond.
+void time_bank(unsigned down_bits, const char* label, std::mt19937& rng) {
+    constexpr unsigned kSets = 8U, kCalls = 400U, kWarm = 16U;
+    Matrices up, dn;
+    encode_bank<3>(rng, kTopK, 2U * kFfn, kHidden, up);
+    if (down_bits == 3U) encode_bank<3>(rng, kTopK, kHidden, kFfn, dn);
+    else encode_bank<2>(rng, kTopK, kHidden, kFfn, dn);
+    std::vector<std::uint8_t> up_all(up.blobs.size() * kSets), dn_all(dn.blobs.size() * kSets);
+    for (unsigned s = 0; s < kSets; ++s) {
+        std::memcpy(up_all.data() + s * up.blobs.size(), up.blobs.data(), up.blobs.size());
+        std::memcpy(dn_all.data() + s * dn.blobs.size(), dn.blobs.data(), dn.blobs.size());
+    }
+    std::uint8_t* d_up = upload(up_all);
+    std::uint8_t* d_dn = upload(dn_all);
+    std::vector<Expert> experts(kSets * kTopK);
+    std::vector<unsigned> ids(kSets * kTopK);
+    for (unsigned s = 0; s < kSets; ++s) {
+        for (unsigned e = 0; e < kTopK; ++e) {
+            experts[s * kTopK + e].gate_up = {d_up + s * up.blobs.size() + up.offsets[e], nullptr, 2U * kFfn, kHidden};
+            experts[s * kTopK + e].down = {d_dn + s * dn.blobs.size() + dn.offsets[e], nullptr, kHidden, kFfn};
+            ids[s * kTopK + e] = s * kTopK + e;
+        }
+    }
+    std::vector<float> weights(kTopK, 0.125F), input(kHidden);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    for (auto& x : input) x = normal(rng);
+    Expert* d_experts = upload(experts);
+    unsigned* d_ids = upload(ids);
+    float* d_weights = upload(weights);
+    float* d_input = upload(input);
+    std::uint16_t* d_act = nullptr;
+    float* d_out = nullptr;
+    CHECK_HIP(hipMalloc(&d_act, std::size_t{kTopK} * kFfn * 2U));
+    CHECK_HIP(hipMalloc(&d_out, std::size_t{kHidden} * 4U));
+    r1::Args args{d_experts, d_ids, d_weights, nullptr, d_input, d_act, d_out, kSets * kTopK, kHidden, kFfn, kGateCap, kUpCap};
+    hipEvent_t start, stop;
+    CHECK_HIP(hipEventCreate(&start));
+    CHECK_HIP(hipEventCreate(&stop));
+    const auto time = [&](bool gate_up) {
+        float ms = 0.0F;
+        for (unsigned c = 0; c < kWarm + kCalls; ++c) {
+            if (c == kWarm) CHECK_HIP(hipEventRecord(start, nullptr));
+            args.ids = d_ids + (c % kSets) * kTopK;
+            if (gate_up) CHECK_HIP(r1::launch_gate_up_sp<kTopK>(3U, args, nullptr, 1U));
+            else CHECK_HIP(r1::launch_down_combine_sp<kTopK>(down_bits, args, nullptr, 1U));
+        }
+        CHECK_HIP(hipEventRecord(stop, nullptr));
+        CHECK_HIP(hipEventSynchronize(stop));
+        CHECK_HIP(hipEventElapsedTime(&ms, start, stop));
+        return 1000.0 * ms / kCalls;
+    };
+    const double up_us = time(true), dn_us = time(false);
+    const double up_bytes = static_cast<double>(up.blobs.size()), dn_bytes = static_cast<double>(dn.blobs.size());
+    std::printf("%s timing rows=1 experts=8: gate_up us %.2f MBps %.0f down us %.2f MBps %.0f\n", label, up_us,
+                up_bytes / up_us, dn_us, dn_bytes / dn_us);
+    CHECK_HIP(hipEventDestroy(start));
+    CHECK_HIP(hipEventDestroy(stop));
+    for (void* p : {static_cast<void*>(d_up), static_cast<void*>(d_dn), static_cast<void*>(d_experts),
+                    static_cast<void*>(d_ids), static_cast<void*>(d_weights), static_cast<void*>(d_input),
+                    static_cast<void*>(d_act), static_cast<void*>(d_out)})
+        CHECK_HIP(hipFree(p));
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::mt19937 rng(20261128U);
     const unsigned sp3 = run_bank(3U, "sp3 bank", rng);
     std::printf("sp3 expert fixture: rows=%u layers=1 mismatches=%u\n", kRows, sp3);
     const unsigned mixed = run_bank(2U, "sp3+sp2 bank", rng);
     std::printf("sp3+sp2 expert fixture: rows=%u layers=1 mismatches=%u\n", kRows, mixed);
+    if (argc > 1 && std::strcmp(argv[1], "--time") == 0) {
+        time_bank(3U, "sp3", rng);
+        time_bank(2U, "sp3+sp2", rng);
+    }
     return sp3 + mixed == 0U ? 0 : 1;
 }
