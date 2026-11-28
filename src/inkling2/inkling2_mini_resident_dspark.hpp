@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/markov_head_device.hpp"
+#include "core/resident_greedy.hpp"
 #include "inkling2_mini_dspark_context.hpp"
 #include "inkling2_mini_resident_decoder.hpp"
 #include "ops/glu/swiglu_rows.hpp"
@@ -199,7 +200,7 @@ private:
         const ExecutionBufferAddress scratch{{}, reinterpret_cast<std::uintptr_t>(pick_scratch_.data()),
                                              pick_scratch_.span().size_bytes(), 0U};
         enqueue_hip_greedy_rows_device(std::span(&logits, 1U), kOutputVocabulary, scratch, pick_reply_.data(), stream_);
-        transform(1U, GreedyToken{pick_reply_.data(), token});
+        transform(1U, core::StoreGreedyReplyToken{pick_reply_.data(), token});
 #else
         namespace argmax = strix::cuda::core::head_argmax;
         const auto chunks = head_argmax::default_chunks(kOutputVocabulary);
@@ -269,14 +270,6 @@ private:
         if (completed_failure_ || std::ranges::any_of(proposals, [](unsigned id) { return id >= kOutputVocabulary; }))
             throw std::runtime_error("DSpark rejected non-finite attention or proposal logits");
     }
-
-#if defined(__HIPCC__)
-    struct GreedyToken {
-        const HipGreedyRowsReply* reply;
-        std::uint32_t* result;
-        __device__ void operator()(std::size_t) const { *result = reply->status ? head_argmax::kNone : reply->token; }
-    };
-#endif
 
     MiniResidentDecoder& target_;
     mini_gpu::Stream stream_;
