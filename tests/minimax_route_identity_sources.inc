@@ -42,6 +42,7 @@
 {"include/strix/session/cycle_pack.hpp", 0x2c4f745f250c4906ULL},
 {"include/strix/session/embed_rows.hpp", 0xdd56f830c4cc29fbULL},
 {"include/strix/session/embed_splice.hpp", 0xa348718f4fbd9617ULL},
+{"include/strix/session/embed_splice_device.hpp", 0xa2b42a517558454aULL},
 {"include/strix/session/embed_splice_hip.hpp", 0x18008b0481419b88ULL},
 {"include/strix/session/engine.hpp", 0xd00da25f2846a34aULL},
 {"include/strix/session/kv.hpp", 0x84f80baad97fbb1aULL},

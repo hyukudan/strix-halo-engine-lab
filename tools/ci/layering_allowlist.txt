@@ -69,8 +69,8 @@ model-kernel src/cuda/models/qwen/qwen_plemtp.cu 22
 model-kernel src/cuda/models/qwen/qwen_prefill_driver.cu 2
 model-kernel src/cuda/models/qwen/qwen_qsa.cu 20
 model-kernel src/cuda/models/qwen/qwen_transcode.cu 2
-model-kernel src/gemma4/dflash/device.hip 7
-model-kernel src/gemma4/eagle/device.hip 5
+model-kernel src/gemma4/dflash/device.hip 6
+model-kernel src/gemma4/eagle/device.hip 4
 model-kernel src/gemma4/eagle/mtp/device.hip 7
 model-kernel src/gemma4/exl3/device.hip 16
 model-kernel src/gemma4/kernels/a8.hip 3
@@ -79,7 +79,6 @@ model-kernel src/gemma4/kernels/attention_fast_decode.hip 3
 model-kernel src/gemma4/kernels/linear.hip 8
 model-kernel src/gemma4/kernels/ple.hip 20
 model-kernel src/gemma4/kernels/rows_linear.hip 2
-model-kernel src/gemma4/kv/transactions.hip 4
 model-kernel src/gemma4/prefill/a8_linear.hip 5
 model-kernel src/gemma4/prefill/attention.hip 4
 model-kernel src/gemma4/prefill/canonical.hip 5
@@ -108,10 +107,7 @@ model-kernel src/glm/xfer/glm_post_fast.hip 7
 model-kernel src/glm/xfer/glm_xfer_exchange.hip 3
 model-kernel src/glm/xfer/glmxch_bench.hip 12
 model-kernel src/h3/attn/attn.hip 3
-model-kernel src/h3/block/device_forward.hip 1
-model-kernel src/h3/block/glue.hip 12
-model-kernel src/h3/dist/device_dist.hip 6
-model-kernel src/h3/gemm/dense.hip 1
+model-kernel src/h3/dist/device_dist.hip 5
 model-kernel src/h3/gemm/kernels.hpp 2
 model-kernel src/h3/levers/fbc/fbc.hpp 3
 model-kernel src/h3/levers/lora/bypass.hpp 2
@@ -185,7 +181,6 @@ model-kernel src/moe_core/hip_ds41_prefill_grouped.inc 4
 model-kernel src/moe_core/hip_ds41_prefill_variants.inc 5
 model-kernel src/moe_core/qwen_grouped_tiles.inc 2
 model-kernel src/qwen35/cuda/engine.cu 3
-model-kernel src/qwen35/hip/engine.hip 10
 raw-getenv apps/bitcalc_measurement.hpp 2
 raw-getenv apps/cuda_ds41_replica.cu 17
 raw-getenv apps/cuda_ds41_session_cache.hpp 5
