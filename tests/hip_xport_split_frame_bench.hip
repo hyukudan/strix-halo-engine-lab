@@ -162,7 +162,7 @@ int selftest() {
     return fails;
 }
 
-int pair(unsigned rank, const std::string& out_dir) {
+int pair_run(unsigned rank, const std::string& out_dir) {
     dist::Usb4AutoOptions o;
     o.rank = rank;
     o.timeout = std::chrono::milliseconds(30000);
@@ -217,7 +217,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         if (mode == "selftest") return selftest();
-        if (mode == "pair" && argc >= 4) return pair(static_cast<unsigned>(std::stoul(argv[2])), argv[3]);
+        if (mode == "pair" && argc >= 4) return pair_run(static_cast<unsigned>(std::stoul(argv[2])), argv[3]);
         std::fprintf(stderr, "usage: %s selftest | pair RANK OUT_DIR\n", argv[0]);
         return 2;
     } catch (const std::exception& e) {

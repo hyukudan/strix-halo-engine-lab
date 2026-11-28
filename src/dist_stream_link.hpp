@@ -118,8 +118,8 @@ struct Error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 struct PeerAbort : Error {
-    explicit PeerAbort(pair::Failure failure)
-        : Error("peer rank " + std::to_string(failure.rank) + " aborted: " + pair::failure_name(failure.reason)), failure(failure) {}
+    explicit PeerAbort(pair::Failure cause)
+        : Error("peer rank " + std::to_string(cause.rank) + " aborted: " + pair::failure_name(cause.reason)), failure(cause) {}
     pair::Failure failure;
 };
 // The transport was aborted (another stream failed or the owner gave up): leave at once.
@@ -158,8 +158,10 @@ public:
         u.kind = kind_abort;
         u.flags = pair::encode_failure(failure);
         u = sealed(u);
-        if (::send(fd_, &u, sizeof u, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == ENOTSOCK)
-            (void)::write(fd_, &u, sizeof u);
+        if (::send(fd_, &u, sizeof u, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == ENOTSOCK) {
+            // Best effort: a notice that cannot be written leaves the plain close as the signal.
+            [[maybe_unused]] const ssize_t written = ::write(fd_, &u, sizeof u);
+        }
     }
 
     // ---- Stepping interface (the transport's eager loop drives several links on one thread) ----

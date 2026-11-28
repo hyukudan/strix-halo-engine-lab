@@ -7,6 +7,7 @@
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include "strix/deploy/binding.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/pair/failure.hpp"
 #include "strix/pair/lockstep.hpp"
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
@@ -166,6 +167,11 @@ struct CommunicatorStats {
 };
 class Communicator {
 public:
+    // The text fixture has no wire: a terminal pair notice (worker failure path) has nothing to send.
+    struct PairTransport {
+        void abort_pair(pair::Failure, std::string_view) noexcept {}
+    };
+    PairTransport& transport() noexcept {return transport_;}
     CommunicatorStats stats() const {return {};}
     void* device_exchange() const {return nullptr;}
     // Host control vote of the shared import commit: the fixture peer echoes the local vote (both ranks agree).
@@ -173,6 +179,8 @@ public:
     void exchange_host(std::span<const std::byte> out,std::span<std::byte> in,const HostTag&) {
         std::memcpy(in.data(),out.data(),std::min(in.size(),out.size()));
     }
+private:
+    PairTransport transport_;
 };
 enum class TagKind : std::uint32_t {control=4};
 // Image frame transfer is outside this text-only fixture (the real header needs HIP); never silently accept it.

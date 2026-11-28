@@ -444,7 +444,7 @@ int main(int argc, char** argv) {
             R"({"verification":"full","manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","roles":{"target":{"count":1,"digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}})");
         const auto record = strix::decode_cli::http_health_record(options, 1, startup, assets);
         fixtures.push(strix::serve::render_health(*record,
-            {strix::serve::BackendState::responsive, strix::serve::BackendProof::work_completion, 0.1, 0.1, 1, 1},
+            {strix::serve::BackendState::responsive, strix::serve::BackendProof::work_completion, 0.1, 0.1, 1, 1, std::nullopt},
             "ready", "public-model", {}).body);
         GenerationQueue fixture_queue;
         for (const bool enabled : {false, true}) {
@@ -544,7 +544,7 @@ int main(int argc, char** argv) {
     for (const auto state : {BackendState::starting, BackendState::probe_pending, BackendState::unresponsive, BackendState::failed, BackendState::draining}) {
         probe.value.state = state; check(get(api).status == 503, "nonresponsive state 503");
     }
-    probe.value = {BackendState::responsive, BackendProof::work_completion, 0.1, 0.1, 1, 1};
+    probe.value = {BackendState::responsive, BackendProof::work_completion, 0.1, 0.1, 1, 1, std::nullopt};
     check(get(api).status == 200 && at(parse_json(get(api).body), "ready").as_bool(), "scripted fresh device evidence");
     probe.value.proof = BackendProof::control_only;
     check(get(api).status == 503, "owner ACK insufficient");
