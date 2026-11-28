@@ -1,5 +1,6 @@
 // Host-only regression: a cut pack never opens files that contain only suffix layers.
 #include "cuda/models/minimax/mm_rtx_pack.hpp"
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -52,6 +53,26 @@ int main(int argc, char** argv) try {
         out.write(header.data(), static_cast<std::streamsize>(header.size()));
         out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     };
+    {
+        const fs::path d = dir / "bf16";
+        fs::create_directories(d);
+        std::string payload;
+        payload.reserve(131072);
+        for (std::uint32_t bits = 0; bits < 65536U; ++bits) {
+            payload.push_back(static_cast<char>(bits & 255U));
+            payload.push_back(static_cast<char>(bits >> 8U));
+        }
+        raw_shard(d / "b.safetensors",
+                  R"({"w":{"dtype":"BF16","shape":[65536],"data_offsets":[0,131072]}})", payload, 0);
+        std::ofstream(d / "model.safetensors.index.json") << R"({"weight_map":{"w":"b.safetensors"}})";
+        Pack pack(d.string());
+        const auto floats = pack.floats("w");
+        if (floats.size() != 65536U) throw std::runtime_error("BF16 tensor length");
+        for (std::uint32_t bits = 0; bits < floats.size(); ++bits)
+            if (std::bit_cast<std::uint32_t>(floats[bits]) != (bits << 16U))
+                throw std::runtime_error("BF16 tensor widening changed bits");
+        std::puts("PASS: all BF16 encodings widen to the original FP32 bits");
+    }
     struct Row { const char* name; std::string shard_name, header, payload; std::uint64_t declared; int use; };
     const std::string w = R"({"w":{"dtype":"F32","shape":[2],"data_offsets":)";
     const std::string exl3 = R"({"m.trellis":{"dtype":"I16","shape":[8,8,32],"data_offsets":[0,4]},)"

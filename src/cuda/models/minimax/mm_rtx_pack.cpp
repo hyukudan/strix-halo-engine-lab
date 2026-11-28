@@ -1,6 +1,7 @@
 // MiniMax EXL3 pack reader for the RTX PRO prefill. See mm_rtx_pack.hpp.
 #include "mm_rtx_pack.hpp"
 
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/serve/json.hpp"
 
 #include <cmath>
@@ -171,8 +172,7 @@ std::vector<float> Pack::floats(const std::string& name) {
             std::uint16_t h;
             std::memcpy(&h, raw.data() + 2 * i, 2);
             if (t.dtype == "BF16") {
-                const std::uint32_t b = static_cast<std::uint32_t>(h) << 16;
-                std::memcpy(&out[i], &b, 4);
+                out[i] = numeric::bf16_bits::bf16_to_float(h);
             } else {
                 out[i] = half_to_float(h);
             }
