@@ -212,17 +212,21 @@ class Served(unittest.TestCase):
             burst = dict(concurrency=8, client=dict(end_to_end_tok_s=120.5, per_request_tok_s_p50=15.0, ttft_p50_s=0.2,
                                                      ttft_p95_s=0.3, ttft_p99_s=0.4, latency_p99_s=0.8,
                                                      failed=0, requests=8, output_tokens=16), steady=dict(aggregate_tok_s=130.0))
-            with open(os.path.join(d, "json-0.json"), "w") as f:
-                json.dump(dict(bursts=[burst]), f)
+            for n in (0, 1):
+                with open(os.path.join(d, f"json-{n}.json"), "w") as f:
+                    json.dump(dict(bursts=[burst]), f)
             with open(os.devnull, "w") as null:
                 old, sys.stdout = sys.stdout, null
                 try:
-                    serve_receipts.main([d, "--tag", "t", "--arm", "ctl", "--round-base", "2", "--client-rc", "0", "--expected", "json-0", "--concurrency", "8"])
+                    serve_receipts.main([d, "--tag", "t", "--arm", "ctl", "--round-base", "2", "--client-rc", "0",
+                                         "--expected", "json-0,json-1", "--concurrency", "8", "--capture-cold"])
                 finally:
                     sys.stdout = old
             r = load(os.path.join(d, "json-0"))
             self.assertTrue(r["valid"], r["invalid_reasons"])
-            self.assertEqual((r["arm"], r["round"], r["metrics"]["e2e_C8"], r["metrics"]["agg_C8"]), ("ctl-json", 2, 120.5, 130.0))
+            self.assertEqual((r["phase"], load(os.path.join(d, "json-1"))["phase"]), ("cold", "repeat"))
+            self.assertEqual((r["arm"], r["round"], r["metrics"]["e2e_C8"], r["metrics"]["agg_C8"]),
+                             ("ctl-json-cold", 2, 120.5, 130.0))
             self.assertEqual([r["metrics"][key] for key in ("ttft_p95_s_C8", "ttft_p99_s_C8", "latency_p99_s_C8")],
                              [0.3, 0.4, 0.8])
 

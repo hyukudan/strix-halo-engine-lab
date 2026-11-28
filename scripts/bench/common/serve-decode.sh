@@ -4,7 +4,10 @@
 #   serve-decode.sh --tag TAG --port P [--classes prose,edit,json] [--concurrency 1,4,8] [--max-tokens 128]
 #                   [--rounds 1] [--ready-path /v1/models | --ready-log REGEX] [--ready-s 240] [--chat]
 #                   [--body-extra JSON] [--arm NAME] [--round N (ABAB index of this server start)] [--peer-cmd 'RANK1 SERVER CMD'] [--client-cmd 'CMD']
+#                   [--prompt-ids-file IDS] [--capture-cold]
 #                   -- SERVER_CMD...
+# --capture-cold measures the first burst without the separate warm-up. Use one class and one concurrency per
+# server start, and --rounds 2 or more to also measure repeats. --prompt-ids-file uses one token-ID prompt.
 # --client-cmd replaces the class bursts by any client (run with KIT_PORT, KIT_URL and KIT_RUN_DIR exported), so
 # Clients must write KIT_RUN_DIR/client-result.json with completed>0 and failed=0.
 # Other served kits reuse the same server start / validity / stop.
@@ -25,11 +28,14 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$here/runlib.sh"
 ctx_chars=30000 tag='' port='' classes=prose,edit,json conc=1,4,8 maxt=128 rounds=1 ready=/v1/models ready_log='' peer_cmd='' client_cmd='' round_base=0 ready_s=240 chat=() extra='{}' arm=''
 prompt_dir=$here/../prompts/classes
+prompt_ids='' cold_args=()
 while (($#)); do
     case $1 in
         --tag) tag=$2 ;; --port) port=$2 ;; --classes) classes=$2 ;; --concurrency) conc=$2 ;; --max-tokens) maxt=$2 ;;
         --rounds) rounds=$2 ;; --ready-path) ready=$2 ;; --ready-log) ready_log=$2 ;; --peer-cmd) peer_cmd=$2 ;; --client-cmd) client_cmd=$2 ;; --round) round_base=$2 ;; --ready-s) ready_s=$2 ;; --body-extra) extra=$2 ;;
         --prompt-dir) prompt_dir=$2 ;; --arm) arm=$2 ;; --ctx-chars) ctx_chars=$2 ;;
+        --prompt-ids-file) prompt_ids=$2 ;;
+        --capture-cold) cold_args=(--capture-cold); shift; continue ;;
         --chat) chat=(--chat); shift; continue ;;
         --) shift; break ;;
         *) kit_die "unknown argument $1" ;;
@@ -37,6 +43,12 @@ while (($#)); do
     shift 2
 done
 [[ -n $tag && -n $port && $# -gt 0 ]] || kit_die 'need --tag, --port and -- SERVER_CMD'
+if ((${#cold_args[@]})); then
+    [[ $classes != *,* && $conc != *,* && -z $client_cmd ]] || kit_die 'cold capture needs one class and one concurrency'
+fi
+if [[ -n $prompt_ids ]]; then
+    [[ -s $prompt_ids && -z $client_cmd && ${#chat[@]} == 0 ]] || kit_die 'token-ID input requires a completions prompt file'
+fi
 out=${KIT_OUT:-bench-out}; d=$out/$tag; sdir=$d/server
 rm -rf -- "$d"; mkdir -p -- "$sdir"
 if [[ -n $peer_cmd ]]; then
@@ -47,6 +59,7 @@ fi
 # Generated long-context classes: <base>ctx from <base>.txt (the run's own prompt directory, recorded with it).
 IFS=, read -ra C <<<"$classes"
 for c in "${C[@]}"; do
+    [[ -z $prompt_ids ]] || break
     [[ $c == *ctx && ! -s $prompt_dir/$c.txt && -s $prompt_dir/${c%ctx}.txt ]] || continue
     if [[ $prompt_dir != "$d/prompts" ]]; then
         mkdir -p -- "$d/prompts"; cp -- "$prompt_dir"/*.txt "$d/prompts/"; prompt_dir=$d/prompts
@@ -130,13 +143,18 @@ elif ((up)); then
     client_rc=0
     for ((r=0; r<rounds; r++)); do
         for c in "${C[@]}"; do
-            [[ -s $prompt_dir/$c.txt ]] || { echo "== $tag-$c SKIP: missing prompt"; client_rc=2; continue; }
-            if ((r == 0)) && [[ $c == "${C[0]}" ]]; then
+            if [[ -n $prompt_ids ]]; then
+                prompt=(--prompt-ids-file "$prompt_ids")
+            else
+                [[ -s $prompt_dir/$c.txt ]] || { echo "== $tag-$c SKIP: missing prompt"; client_rc=2; continue; }
+                prompt=(--prompt-file "$prompt_dir/$c.txt")
+            fi
+            if ((r == 0 && ${#cold_args[@]} == 0)) && [[ $c == "${C[0]}" ]]; then
                 phase "$KIT_PY" -I "$KIT_ROOT/tools/serve_bench.py" --url "$url" "${chat[@]}" \
-                    --prompt-file "$prompt_dir/$c.txt" --concurrency 1 --max-tokens 16 --body-extra "$extra" \
+                    "${prompt[@]}" --concurrency 1 --max-tokens 16 --body-extra "$extra" \
                     --timeout "$(kit_left)" >"$d/warmup.txt" 2>&1 || { client_rc=$?; break 2; }
             fi
-            phase "$KIT_PY" -I "$KIT_ROOT/tools/serve_bench.py" --url "$url" "${chat[@]}" --prompt-file "$prompt_dir/$c.txt" \
+            phase "$KIT_PY" -I "$KIT_ROOT/tools/serve_bench.py" --url "$url" "${chat[@]}" "${prompt[@]}" \
                 --concurrency "$conc" --max-tokens "$maxt" --log "$sdir/stderr" --body-extra "$extra" \
                 --timeout "$(kit_left)" --out "$d/$c-$r.json" >"$d/$c-$r.txt" 2>&1 || { client_rc=$?; break 2; }
         done
@@ -158,7 +176,7 @@ if [[ -n $ppid_ ]]; then
 fi
 kit_py serve_receipts.py "$d" --tag "$tag" --arm "${arm:-$tag}" --server-up "$up" --round-base "$round_base" \
     --client "$([[ -n $client_cmd ]] && echo 1 || echo 0)" --client-rc "$client_rc" \
-    --expected "$(IFS=,; echo "${expected[*]}")" --concurrency "$conc" "${peer_args[@]}"
+    --expected "$(IFS=,; echo "${expected[*]}")" --concurrency "$conc" "${peer_args[@]}" "${cold_args[@]}"
 receipt_rc=$?
 ((client_rc)) || client_rc=$receipt_rc
 exit "$client_rc"

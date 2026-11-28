@@ -349,6 +349,7 @@ def burst_metrics(events):
         ttft_p99_s=percentile(ttft, 99),
         latency_p50_s=percentile(latency, 50), latency_p95_s=percentile(latency, 95),
         latency_p99_s=percentile(latency, 99),
+        ttft_samples_s=ttft, latency_samples_s=latency,
         per_request_tok_s_p50=percentile(rates, 50), per_request_tok_s_min=min(rates) if rates else None,
         sum_per_request_tok_s=sum(rates) if rates else None,
         peak_1s_tok_s=peak_events_1s(events),

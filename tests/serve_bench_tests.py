@@ -159,6 +159,10 @@ class Requests(unittest.TestCase):
         self.assertAlmostEqual(m["per_request_tok_s_p50"], 5.0)  # rates 10, 5, 1
         self.assertAlmostEqual(m["ttft_p50_s"], (2.5 + 4.0) / 2)  # 2.0, 2.5, 4.0, 5.3
         self.assertAlmostEqual(m["ttft_p95_s"], 4.0 + 1.3 * 0.85)
+        self.assertAlmostEqual(m["ttft_p99_s"], 4.0 + 1.3 * 0.97)
+        self.assertAlmostEqual(m["latency_p99_s"], 5.3 + 0.7 * 0.97)
+        self.assertEqual(m["ttft_samples_s"], [2.0, 2.5, 4.0, 15.5 - 10.2])
+        self.assertEqual(m["latency_samples_s"], [3.0, 4.5, 6.0, 15.5 - 10.2])
         self.assertEqual(m["prompt_tokens_restored"], 2048)
         self.assertEqual(m["ids_sha256"], ["a", "b", "c", "d"])
 
@@ -167,6 +171,7 @@ class Requests(unittest.TestCase):
         m = sb.burst_metrics(events)
         self.assertEqual((m["failed"], m["output_tokens"]), (1, 11))
         self.assertEqual(m["errors"], ["URLError: refused"])
+        self.assertEqual(m["latency_samples_s"], [3.0])
         self.assertIsNone(sb.burst_metrics([events[1]])["end_to_end_tok_s"])
 
     def test_percentile(self):

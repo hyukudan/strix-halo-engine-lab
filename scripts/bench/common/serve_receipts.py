@@ -28,6 +28,7 @@ def main(argv=None):
     p.add_argument("--client", type=int, default=0, help="1: a --client-cmd run; one server-validity receipt")
     p.add_argument("--min-avail-gb", type=float, default=float(os.environ.get("KIT_MIN_AVAIL_GB", "2")))
     p.add_argument("--client-rc", type=int)
+    p.add_argument("--capture-cold", action="store_true", help="label the first measured burst as cold")
     p.add_argument("--expected", default="", help="comma-separated class-round names, including unstarted work")
     p.add_argument("--concurrency", type=lambda x: [int(n) for n in x.split(",")], default=[1, 4, 8])
     p.add_argument("--peer", help="downloaded peer receipt; required when a peer was launched")
@@ -94,6 +95,9 @@ def main(argv=None):
                    klog_events=len(klog), valid=not reasons, invalid_reasons=reasons)
         if preflight is not None:
             rec["host_preflight"] = preflight
+        if args.capture_cold:
+            rec["phase"] = "cold" if name == names[0] else "repeat"
+            rec["arm"] += "-" + rec["phase"]
         dest = os.path.join(args.dir, name)
         os.makedirs(dest, exist_ok=True)
         with open(os.path.join(dest, "receipt.json"), "w") as stream:
