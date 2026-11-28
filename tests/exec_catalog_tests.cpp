@@ -111,6 +111,14 @@ void check_named_keys() {
     require(w4a16.size() == 1 && w4a16.front()->launcher->symbol == "strix::cuda_core::nvfp4_dense_rows_multi" &&
             !w4a16.front()->capturable, "CUDA NVFP4 W4A16 multi launcher and scratch guard");
     require(cuda.find(bf16, device::Capabilities{8, 9}).empty(), "unlisted CUDA arch");
+    for (const auto& format : {weight::FormatId{"nvidia.nvfp4", 1},
+                               weight::FormatId{"block.mxfp8.e4m3-e8m0.g32", 1}}) {
+        const KernelKey tail{graph::Op::combine, "microscaled.packed_down_combine_tail.k8", format, f32_fma, r1};
+        const auto found = cuda.find(tail, sm120);
+        require(found.size() == 1 &&
+                found.front()->launcher->symbol == "strix::moe_core::microscaled_r1::launch_down_combine_tail" &&
+                found.front()->launcher->mode == "r1.k8.conv4_residual", "CUDA fused down-combine tail launcher");
+    }
 
     LaunchSite compute_site{};
     compute_site.macs = 1000000;
@@ -176,13 +184,13 @@ void check_add() {
 
 int main() {
     try {
-        check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 157, 54);
+        check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 159, 54);
         check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 25, 25);
         check_named_keys();
         check_add();
         require(Catalog::builtin(Backend::cpu).size() == 0 && Catalog::builtin(Backend::sycl).size() == 0,
                 "unexpected CPU or SYCL builtin");
-        std::cout << "PASS exec_catalog: 157 CUDA keys, 25 HIP keys, host bindings and cost fields\n";
+        std::cout << "PASS exec_catalog: 159 CUDA keys, 25 HIP keys, host bindings and cost fields\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL exec_catalog: " << error.what() << '\n';
         return 1;
