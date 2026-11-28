@@ -128,14 +128,14 @@ bool trellis_shared_grouped_enabled() noexcept {
     return false;
 #endif
 }
-void trellis_shared_grouped_admit(bool shexp_tp, bool halves_route, std::uint32_t row_limit) {
+// Any step row count: enqueue_trellis_shared_swiglu launches at most 8 rows per plan (a 16-row step is two pieces, the
+// same plans and per-row products as two steps of 8 and of R - 8 rows).
+void trellis_shared_grouped_admit(bool shexp_tp, bool halves_route) {
     const int env = shared_grouped_env();
     if (env == 0) return;
     if (env < 0) {
 #if defined(STRIX_DS41_TRELLIS_LIB) && defined(STRIX_DS41_TRELLIS_DENSE_R1) && defined(STRIX_TP_SWIGLU_CLAMPED_DECLARED)
-        const char* why = shexp_tp ? "STRIX_DS41_SHEXP_TP=1"
-                        : !halves_route ? "no K4 shared row-halves route"
-                        : row_limit > 8U ? "more than 8 rows per step" : nullptr;
+        const char* why = shexp_tp ? "STRIX_DS41_SHEXP_TP=1" : !halves_route ? "no K4 shared row-halves route" : nullptr;
 #else
         const char* why = "build without the declared SwiGLU pair";
 #endif
@@ -154,9 +154,6 @@ void trellis_shared_grouped_admit(bool shexp_tp, bool halves_route, std::uint32_
     if (!halves_route)
         throw std::invalid_argument("ds41 trellis: STRIX_DS41_SHARED_GROUPED=1 needs the K4 shared row-halves route "
                                     "(trellis shexp K4, STRIX_DS41_TRELLIS_DENSE_FULL=1)");
-    if (row_limit > 8U)
-        throw std::invalid_argument("ds41 trellis: STRIX_DS41_SHARED_GROUPED=1 is not qualified with more than 8 rows per step "
-                                    "(STRIX_DS41_BATCH_ROWS16)");
 }
 bool trellis_site_span(const TrellisSite& site, const void** data, std::uint64_t* bytes) noexcept {
 #if defined(STRIX_DS41_TRELLIS_LIB) && defined(STRIX_TRELLIS_HAS_WEIGHTS_SPAN)

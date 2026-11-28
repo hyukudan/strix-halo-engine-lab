@@ -2061,7 +2061,7 @@ Resolve timeout 120, device prefill, 8 slots and `--prefill-rows auto`: the larg
 
 Discover a DSpark-MXFP4 GGUF and auto vocabulary beside the model/packs.
 
-- **Preconditions:** Draft asset; core48k.bin and core32k.bin for vocabulary; not BATCH_ROWS16 or prefix-session snapshots.
+- **Preconditions:** Draft asset; core48k.bin and core32k.bin for vocabulary; not prefix-session snapshots.
 - **Automatic selection:** Missing draft disables drafting; missing vocabulary keeps full vocabulary.
 - **Fallback notice:** Missing resolver prerequisites print a `deepseek41 defaults:` notice; ordinary operator shape dispatch has no universal decline notice. Explicit incompatible configurations retain errors.
 - **Exactness evidence:** Both-rank reference gates compare prefill logits/state digests, greedy token IDs, verify rows and batch rows with fixed Q2 experts, dense overlay and trellis packs; pack identity changes require their separate quality reference.

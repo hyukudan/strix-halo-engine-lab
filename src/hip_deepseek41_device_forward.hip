@@ -839,7 +839,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 }
     }
     m.shexp_tp = !m.trellis_shexp_tp.empty();
-    ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty(), 8U);
+    ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty());
     {  // STRIX_DS41_SHARED_DOWN_FUSED: inventory of every shared down site + startup probe, before any capture
         std::vector<const ds41::TrellisSite*> downs;
         std::size_t shared_layers = 0;

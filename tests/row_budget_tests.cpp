@@ -310,6 +310,14 @@ void drain_tests() {
     check(plan_rows(one, c8, drain).rows == plan_rows(one, c8, open).rows, "drain: a single lane plans as open");
 }
 // A resident plane that only speeds an exact path stays only when it costs no KV slot.
+void drafting_lane_tests() {
+    // An 8-row forward lets 4 lanes hold a 2-row window (the DeepSeek incumbent cap of 4 drafting requests); a 16-row
+    // forward lets all 8 live lanes keep one.
+    static_assert(drafting_lanes(8) == 4 && drafting_lanes(16) == 8 && drafting_lanes(16, 3) == 4);
+    check(drafting_lanes(0) == 0 && drafting_lanes(1) == 0 && drafting_lanes(2) == 1, "drafting lanes: small forwards");
+    check(drafting_lanes(12) == 6 && drafting_lanes(12, 5) == 2, "drafting lanes: 12 rows");
+}
+
 void plane_slot_tests() {
     // Without a plane: 300 free of 1000 -> 3 slots of 100 bytes.
     check(resident_kv_slots(300, 1000, 0, 0, 100, 5) == 3, "plane: incumbent budget");
@@ -335,7 +343,7 @@ void plane_slot_tests() {
 
 int main() {
     cost_model_tests(); monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
-    plane_slot_tests();
+    plane_slot_tests(); drafting_lane_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

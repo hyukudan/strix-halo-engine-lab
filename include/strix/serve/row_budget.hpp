@@ -129,4 +129,11 @@ private:
 RowPlan plan_rows(std::span<const LaneDemand> demands, const CycleCost& cost, const RowLimits& limits,
                   double accept_prior = 0.8);
 
+// Lanes that may draft in one forward of `rows_per_forward` physical rows: every one of them can still hold its
+// committed row plus at least `min_draft_rows` drafts. A larger forward (more rows) lets more live lanes speculate;
+// the planner still buys each draft row by its cost. 0 rows: 0.
+[[nodiscard]] constexpr std::uint32_t drafting_lanes(std::uint32_t rows_per_forward, std::uint32_t min_draft_rows = 1) noexcept {
+    return rows_per_forward / (1U + min_draft_rows);
+}
+
 }  // namespace strix::serve

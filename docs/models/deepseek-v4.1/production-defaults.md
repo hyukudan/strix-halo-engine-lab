@@ -9,12 +9,13 @@ deployment's environment (pack paths), listed below.
 | setting | default | off | effect (P17.1 campaign) |
 |---|---|---|---|
 | `STRIX_DS41_PREPARED_LOAD` | discover exact matching per-node pack ([layout and preparation](prepared-load.md)) | `=0`; explicit directory overrides discovery | R1 tokens identical; default discovery vs `=0` whole-run wall -22.1 s mean (66.0 -> 43.8 s; explicit directory -20.6 s), fresh-process ABBA x2, two Strix Halo nodes, production identity, TP packed accepted on both ranks (72 GiB/node) |
-| `STRIX_DS41_BATCH_SEGMENTS` | on (also with `STRIX_DS41_BATCH_ROWS16=1`; server qualification pending below) | `=0` | batch N=8 +9 %; no 9–16-row gain established here |
+| step rows (`[speculation] forward_rows` in the model TOML) | 16 rows per `BatchForward` step over every request; one request's segment (a DSpark window included) stays at 8 | `STRIX_DS41_BATCH_ROWS16=0` (8 rows) | at eight requests each one keeps room for a DSpark window (8 rows leave none) |
+| `STRIX_DS41_BATCH_SEGMENTS` | on (any step row count) | `=0` | batch N=8 +9 % |
 | `STRIX_DS41_TP_DOWN` | on (the expert-TP down, width 1152 only) | `=0` | R6 window -3 %, batch N=8 +1.6 % |
 | `STRIX_DS41_EXPERT_ROWS` | on: routed IQ2_XXS gate/up and Q2_K down hold every weight group of a wave in registers across the staged-row parts | `=0` | same bits (rank in-process ABA, both ranks: R1 tokens + logits slice, window tokens, attention state). EP decode (the serve identity): R1 -0.16 % [-0.060, -0.031 ms], R6 -1.43 % [-1.001, -0.524 ms], 4/4 faster; expert-TP decode: R1 +0.03 % (neutral), R6 -0.39 % (3/3 faster) |
 | `STRIX_DS41_SERVE_SCHED` | `interleave` | `=off` | 8K prompt under load: decode stall <= 1 s instead of ~13 s (its own TTFT about doubles) |
 | serve `--dspark-ranks` | 2 (a drafter on each rank) | `--dspark-ranks 1` | |
-| serve `--dspark-max-inflight` | 4: plain steps while more requests are in flight | `0`: always draft | keeps C1..C4 (+19..+76 %) without the C8 TTFT cost |
+| serve `--dspark-max-inflight` | the requests that can hold their row plus a draft in one step (`serve::drafting_lanes`: 8 at 16 rows, 4 at 8) | `N`, or `0`: always draft | at 8 rows the incumbent cap of 4 (C1..C4 +19..+76 %) |
 | batch app `--draft-ranks` | 2 | `--draft-ranks 1` | |
 | `STRIX_DIST_USB4_EAGER` | 65536 (P17.3) | `=0` | R1 decode +2.8 %, R6 / batch equal |
 | `STRIX_DS41_LATE_HC_LAYERS` | `all` (P17.5): the attention site's hc mixes run during the o_b exchange (not with `STRIX_DS41_BATCH_PREFETCH`) | `=none` | R1 -0.2 ms, R6 -0.35 ms, batch (no prefetch) N=2/4/8 -1.5/-0.7/-0.6 ms/step; bitwise |
@@ -23,11 +24,10 @@ deployment's environment (pack paths), listed below.
 | `STRIX_DS41_EXPERT_TP`, `EXPERT_SLOTS`, `ROUTES_FAST`, `F16_PAIR` | on (P16) | `=0` | |
 
 Unchanged (off unless set): the tpserve prefill
-(`STRIX_DS41_PREFILL_EXPERT_TP`, slower than the EP prefill), `STRIX_DS41_BATCH_ROWS16`.
+(`STRIX_DS41_PREFILL_EXPERT_TP`, slower than the EP prefill).
 
-The newly enabled segment path with `STRIX_DS41_BATCH_ROWS16=1` still needs
-server-level qualification of actual 9–16-row steps with mixed segment lengths
-and complete token/logit/state comparisons against `STRIX_DS41_BATCH_SEGMENTS=0`.
+Steps of 9–16 rows are compared per request with its lone run (tokens, rank-local
+logits digests, final state) in the two-node identity receipt of the integration.
 Launch-splitting kernel coverage does not establish this gate. Per-rank
 token-stream checksums are diagnostic only: they omit row/slot identity and step
 boundaries, can collide, and do not replace complete exactness comparisons.

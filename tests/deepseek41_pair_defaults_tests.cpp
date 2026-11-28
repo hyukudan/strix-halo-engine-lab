@@ -271,11 +271,9 @@ void test_fallbacks() {
     }
     {
         World w;
-        w.env["STRIX_DS41_BATCH_ROWS16"] = "1";
+        w.env["STRIX_DS41_BATCH_ROWS16"] = "0";  // the step-row off switch keeps DSpark (windows fit either step size)
         const auto r = w.run(pd::App::serve, plain(receipts[3]));
-        check(!has_arg(r, "--dspark"), "serve: ROWS16: DSpark off");
-        check_notices(pd::App::serve, r, {"deepseek41 defaults: serve DSpark off (not qualified with STRIX_DS41_BATCH_ROWS16=1)"},
-                      "route not yet GPU-qualified: tp2-http-target", "serve: ROWS16 notices");
+        check(has_arg(r, "--dspark"), "serve: ROWS16=0: DSpark stays on");
         const auto p = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--prefix-session-snapshots"});
         check(!has_arg(p, "--dspark"), "serve: session snapshots: DSpark off");
         const auto implicit = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--cache-profile", "agent"});

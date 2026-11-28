@@ -488,13 +488,10 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     }
     if (app == App::serve) {
         def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows", "auto"});
-        const char* rows16 = env("STRIX_DS41_BATCH_ROWS16");
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||
             model.empty()) {
         } else if (strix::session::speculation_environment_off(env(strix::session::speculation_environment))) {
             notice("serve DSpark off (STRIX_MTP=0)");
-        } else if (rows16 != nullptr && rows16[0] == '1') {
-            notice("serve DSpark off (not qualified with STRIX_DS41_BATCH_ROWS16=1)");
         } else if ([&] {
             ServeCachePolicy cache;
             for (std::size_t i = 0; i < user.size(); ++i) {

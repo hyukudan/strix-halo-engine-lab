@@ -110,6 +110,10 @@ inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
+namespace speculation {
+inline constexpr std::int64_t forward_rows = 16;
+inline constexpr std::int64_t window_rows = 8;
+} // namespace speculation
 namespace tokens {
 inline constexpr std::int64_t bos_token_id = 0;
 inline constexpr std::int64_t eos_token_id = 1;

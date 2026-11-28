@@ -122,6 +122,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/row_budget.hpp"
 #include "strix/serve/batch_sampling.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/ds41_fast_profile.hpp"
@@ -234,7 +235,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     // DSpark windows inside the batch steps (--dspark DSPARK.gguf): the drafter on rank 0, one drafting context per slot
     std::string dspark, dspark_window = "controller", dspark_vocab = "full";
     std::uint32_t dspark_ranks = 2;  // 2 (default since P17.2): a drafter on each rank, requests draft on rank slot % 2; 1: rank 0
-    std::uint32_t dspark_max_inflight = 4;  // --dspark-max-inflight: draft only while <= N requests are in flight (0: always)
+    // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
+    // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
+    std::uint32_t dspark_max_inflight = UINT32_MAX;
     std::uint32_t dspark_seed_rows = 128;  // the device prefill keeps the inputs of its last rows for the drafter (0: none)
     std::string hetero_listen, hetero_token;  // split decode (ds41_hetero_stage.hpp)
     std::uint32_t hetero_cut = 22, hetero_groups = 2;
@@ -4443,12 +4446,11 @@ int main(int argc, char** argv) try {
         const std::string q = quota == UINT64_MAX ? std::string("unlimited") : std::to_string(quota >> 20U) + " MiB";
         std::fprintf(stderr, "prefix disk guard: service directory quota %s, queued payloads 128 MiB, free-space floor 16384 MiB; disk promotion off\n", q.c_str());
     }
-    if (a.slots == 0U || a.slots > BatchForward::configured_row_limit()) throw std::invalid_argument("--slots exceeds STRIX_DS41_BATCH_ROWS16 step limit (8, or 16 when enabled)");
+    if (a.slots == 0U || a.slots > BatchForward::configured_row_limit())
+        throw std::invalid_argument("--slots exceeds the step row limit (the model's forward_rows; 8 with STRIX_DS41_BATCH_ROWS16=0)");
+    if (a.dspark_max_inflight == UINT32_MAX) a.dspark_max_inflight = strix::serve::drafting_lanes(BatchForward::configured_row_limit());
     if (a.slots > strix::deepseek41::serve_observe::kMaxStepOwners)  // the per-step draft accounting covers every slot
         throw std::invalid_argument("--slots exceeds the per-step draft accounting limit (64)");
-    // DSpark windows (controller, spec packet, staging) are qualified at 8 rows: not combined with ROWS16
-    if (!a.dspark.empty() && BatchForward::configured_row_limit() > BatchForward::max_rows)
-        throw std::invalid_argument("--dspark is not qualified with STRIX_DS41_BATCH_ROWS16=1 (DSpark windows stay at 8 rows)");
     if (a.prompt_rows == 0U || a.prompt_rows > BatchForward::max_rows) throw std::invalid_argument("--prompt-rows must be in 1..8");
     if (a.rank > 1U) throw std::invalid_argument("--rank is 0 or 1");
     if (a.prefill_rows < 32U || a.prefill_rows % 8U != 0U) throw std::invalid_argument("--prefill-rows must be a multiple of 8, at least 32");

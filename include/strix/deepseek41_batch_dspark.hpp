@@ -22,7 +22,8 @@
 //
 // Every decoding request of a step verifies its own window: its last token, then the drafts its own drafting context
 // proposed, up to 6 rows (1 row = a plain decode row, no draft). The windows of all requests, and the prompt chunks
-// of requests still reading their prompt, go in one BatchForward step (at most BatchForward::max_rows rows). Each
+// of requests still reading their prompt, go in one BatchForward step (at most its row_limit() rows, the model's
+// [speculation] forward_rows; one request's window stays within BatchForward::max_rows). Each
 // request then keeps the rows whose drafts equalled the target's greedy token after the previous row, plus that
 // correction: commit(slot, kept). So every request emits exactly its greedy tokens alone, whatever the windows were.
 //
@@ -40,7 +41,7 @@ struct BatchSpecOptions {
     std::string vocabulary = "full";  // ds41::dspark::choose_vocabulary spec, chosen per request from its prompt
     std::uint32_t fixed_rows = 0;     // 0: BatchWindowController; 2..6: every decoding request with room verifies that many
     std::uint32_t prompt_rows = 8;    // prompt rows per request per step (plan_step)
-    std::uint32_t max_rows = BatchForward::max_rows;
+    std::uint32_t max_rows = 0;       // rows per step over every request; 0: the target's row_limit()
     // a window never crosses a multiple of `align` positions (0: no limit): the prefix cache's session snapshots are
     // taken when a request's position lands on a block boundary
     std::uint32_t align = 0;

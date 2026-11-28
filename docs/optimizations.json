@@ -1282,7 +1282,7 @@
     "default": "auto",
     "exact": "Both-rank reference gates compare prefill logits/state digests, greedy token IDs, verify rows and batch rows with fixed Q2 experts, dense overlay and trellis packs; pack identity changes require their separate quality reference.",
     "gain": "No isolated measurement",
-    "preconditions": "Draft asset; core48k.bin and core32k.bin for vocabulary; not BATCH_ROWS16 or prefix-session snapshots.",
+    "preconditions": "Draft asset; core48k.bin and core32k.bin for vocabulary; not prefix-session snapshots.",
     "off_switch": "--no-dspark; --dspark-vocab full",
     "doc_anchor": "docs/optimizations.md#ds-draft"
   },

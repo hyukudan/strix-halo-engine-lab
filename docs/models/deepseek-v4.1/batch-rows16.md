@@ -1,17 +1,26 @@
 # Sixteen-row BatchForward steps
 
-`STRIX_DS41_BATCH_ROWS16=1` enables up to sixteen real rows in one
-`BatchForward::step()`. The default remains eight. Set the flag before creating
-the forward and use the same value on both ranks.
+One `BatchForward::step()` holds up to sixteen real rows over every request: the
+model data `[speculation] forward_rows = 16` in `models/deepseek-v4.1-flash.toml`
+(generated into `strix/model_data/deepseek_v4_1_flash.hpp`). `STRIX_DS41_BATCH_ROWS16=0`
+is the off switch (eight rows); both ranks must use the same value (the serve hello
+checks it).
 
 `BatchForward::row_limit()` reports the limit captured by a forward.
-`BatchForward::configured_row_limit()` reports the environment setting for
-planning before construction. `BatchForward::max_rows` remains eight: it is the
+`BatchForward::configured_row_limit()` reports the setting for planning before
+construction. `BatchForward::max_rows` (`[speculation] window_rows = 8`) is the
 maximum consecutive segment of one request, including a speculative window.
 For example, sixteen requests can each contribute one row, or two requests can
 each contribute eight rows. Longer segments are rejected before state changes.
 
-The batch runner accepts `--n 9,10,11,12,13,14,15,16` with the flag. Planners
+DSpark plans its windows inside the same step budget (`BatchSpecOptions::max_rows`
+0 = the forward's `row_limit()`): at eight requests each one keeps its row plus
+up to one draft row on average, where an eight-row step left no row for a draft.
+The serve cap on drafting requests defaults to `serve::drafting_lanes(rows)`
+(eight at sixteen rows, four at eight). The shared gate/up SwiGLU pair launches
+take at most eight rows each, so a wider step is two launches of the same plans.
+
+The batch runner accepts `--n` up to 16 (`--mode spec` up to eight requests, now inside a sixteen-row step). Planners
 must pass the forward's runtime limit as the third argument of `plan_step()`;
 the default argument retains the eight-row schedule. Each prompt segment is
 still bounded to eight rows.
@@ -29,9 +38,7 @@ eight rows exchanges a further 64 bytes containing rows 8 through 15. The hello
 checks that both ranks agree on the row-limit flag. `--slots` can be up to
 sixteen; `--prompt-rows` remains bounded to eight.
 
-Qualification is experimental. Native product tests and focused CPU tests pass.
-Four-layer two-rank emulation passes at nine through sixteen requests: each
-request's tokens, rank-local logits digests and final state digest match its
-independent greedy run. Full-model two-node exactness and the short wider-row
-measurement remain pending in the combined integration gate. The flag remains
-off by default.
+Qualification: native product tests and focused CPU tests pass; four-layer
+two-rank emulation passes at nine through sixteen requests (each request's tokens,
+rank-local logits digests and final state digest match its independent greedy
+run). The full-model two-node comparison is the integration's identity receipt.
