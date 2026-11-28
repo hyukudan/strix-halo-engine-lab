@@ -377,13 +377,13 @@ int main() {
     std::vector<std::uint16_t> keys(small_session.kv_elements_per_plane());
     std::vector<std::uint16_t> values(small_session.kv_elements_per_plane());
     const auto small_visit = schedule[18];
-    const auto slice = mini_visit_kv_cache(small_session, small_visit, {keys, values});
+    const auto slice = strix::session::slice_kv_visit(small_session, small_visit, {keys, values});
     const auto offset = small_session.visit(small_visit).kv_offset;
     if (slice.slots != 2 || slice.wrapped || slice.keys != keys.data() + offset ||
         slice.values != values.data() + offset ||
-        mini_visit_kv_cache(small_session, {6, 0, 18}, {keys, values}).slots != 0 ||
-        mini_visit_kv_cache(small_session, small_visit, {keys, keys}).slots != 0 ||
-        mini_visit_kv_cache(small_session, small_visit, {keys, {}}).slots != 0) return 19;
+        strix::session::slice_kv_visit(small_session, {6, 0, 18}, {keys, values}).slots != 0 ||
+        strix::session::slice_kv_visit(small_session, small_visit, {keys, keys}).slots != 0 ||
+        strix::session::slice_kv_visit(small_session, small_visit, {keys, {}}).slots != 0) return 19;
 
     try {
         const MiniSessionStatePlan invalid(512, 513);

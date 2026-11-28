@@ -138,8 +138,8 @@ bool check_mini_visit_slices() {
     std::fill_n(relative.data, mini::kQueryHeads * mini::kRelativeExtent, 0.0F);
     std::fill_n(sinks.data, mini::kQueryHeads, 0.0F);
     const mini::MiniCudaAttentionRows rows{q.data, kin.data, vin.data, relative.data, sinks.data, output.data, 0, 1};
-    const auto first_cache = mini::mini_visit_kv_cache(session, initial, planes);
-    const auto repeat_cache = mini::mini_visit_kv_cache(session, repeat, planes);
+    const auto first_cache = strix::session::slice_kv_visit(session, initial, planes);
+    const auto repeat_cache = strix::session::slice_kv_visit(session, repeat, planes);
     const auto invalid_pipe = static_cast<cc::FlashPipe>(255);
     if (mini::enqueue_mini_cuda_attention(initial, rows, session, planes, nullptr, invalid_pipe) !=
         cudaErrorInvalidValue) return false;

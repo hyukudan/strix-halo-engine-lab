@@ -162,7 +162,7 @@ inline cudaError_t enqueue_mini_cuda_attention(
     LayerVisit visit, const MiniCudaAttentionRows& rows, const MiniSessionStatePlan& session,
     MiniSessionKvPlanes planes, cudaStream_t stream, cuda_core::FlashPipe pipe = cuda_core::FlashPipe::pad2) {
     if (!session.admits(rows.first_position, rows.count)) return cudaErrorInvalidValue;
-    return enqueue_mini_cuda_attention(visit, rows, mini_visit_kv_cache(session, visit, planes), stream, pipe);
+    return enqueue_mini_cuda_attention(visit, rows, strix::session::slice_kv_visit(session, visit, planes), stream, pipe);
 }
 
 }  // namespace strix::inkling2
