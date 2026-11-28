@@ -524,6 +524,29 @@ void test_d1_request_profile() {
             const auto off_d1 = pd::resolve_prefill_profile(*explicit_off.profile, measured, 8128, 1U, device, true).value_or(*explicit_off.profile);
             check(off_d1.find("d1_prefill")->value == "0" && off_d1.find("moe_relaxed")->value == "0",
                   "bundle OFF cannot leak standalone relaxed MoE");
+            // Bands not sealed yet (promotion captures, --allow-pending): D1 FAST below its first row and TURBO R256 over FAST R512.
+            if (expect_d1) {
+                static constexpr std::string_view product = "gfx1151|AMD Radeon 8060S Graphics|cu40|mem131072|clk2900000|hip60342|drv1";
+                auto scoped = measured;
+                scoped.promotion = pr::PromotionScope{std::string(device), std::string(64, 'a'), "cli", 2U};
+                auto pending_args = args;
+                pending_args.push_back("--allow-pending");
+                const auto pending = w.run(app, pending_args);
+                const auto ends = [](const std::string& key, const std::string& tail) {
+                    return key.size() >= tail.size() && key.compare(key.size() - tail.size(), tail.size(), tail) == 0;
+                };
+                const auto pending_key = [&](std::uint64_t prompt, const char* lever) {
+                    const auto r = pd::resolve_prefill_profile(*pending.profile, scoped, prompt, 1U, product, true);
+                    const auto* entry = r ? r->find(lever) : nullptr;
+                    return entry == nullptr ? std::string{} : entry->promotion_reference;
+                };
+                if (std::string_view(tier) == "fast")
+                    check(ends(pending_key(2000, "d1_prefill"), ";candidate=d1_prefill=1{ds41-prefill-d1-v1};tier=fast"),
+                          "FAST D1 below 4,096 reports its promotion key");
+                else
+                    check(ends(pending_key(5000, "decoder_replay"), ";candidate=decoder_replay=256{ds41-replay-r256-v1};tier=turbo"),
+                          "TURBO R256 reports its promotion key");
+            }
         }
     }
 }

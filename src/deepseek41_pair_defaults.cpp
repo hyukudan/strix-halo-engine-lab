@@ -284,6 +284,9 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     p::Inputs inputs;
     inputs.profile = startup.profile;
     inputs.env = [](const char*) -> const char* { return nullptr; };
+    // --allow-pending (the capture of a band that is not sealed yet): an unmeasured FAST cell runs as a benchmark opt-in and
+    // TURBO decoder_replay=256 is judged (its promotion_reference is reported); nothing changes without the switch.
+    inputs.allow_pending = startup.allow_pending;
     inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
     inputs.regime.promotion_execution = promotion;
     auto out = p::resolve(profile_engine(), inputs);
