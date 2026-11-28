@@ -11,6 +11,8 @@
 //   [0, k_bytes)                K  [max_rows][56][128] bf16 (token-major, rows >= rows(b) unused)
 //   [k_bytes, message_bytes)    V^T [56][128][vt_pitch] bf16 (keys contiguous, keys >= rows(b) unused)
 // vt_pitch = round_up(max_rows, 64), so K and V^T start 16-byte aligned and the message is a multiple of 64 bytes.
+#include "strix/attn/cache_rows.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +23,7 @@ namespace strix::h3::dist {
 inline constexpr std::uint32_t kHeads = 56;
 inline constexpr std::uint32_t kHeadDim = 128;
 inline constexpr std::uint32_t kInner = kHeads * kHeadDim;  // 7168
+inline constexpr ::strix::attn::cache_rows::Rows kKeyRows{kInner, 0};
 inline constexpr std::uint32_t kCutAlign = 64;               // the attention kernel's key step
 
 // The canonical cut of S packed rows (0 when S < 128: one key block).
@@ -45,7 +48,7 @@ struct Split {
     std::uint32_t rows(unsigned b) const { return b == 0U ? cut : S - cut; }
     std::uint32_t max_rows() const { return std::max(cut, S - cut); }
     std::uint64_t vt_pitch() const { return (std::uint64_t{max_rows()} + kCutAlign - 1U) / kCutAlign * kCutAlign; }
-    std::size_t k_bytes() const { return std::size_t{max_rows()} * kInner * 2U; }
+    std::size_t k_bytes() const { return ::strix::attn::cache_rows::row_offset(kKeyRows, max_rows()) * sizeof(std::uint16_t); }
     std::size_t vt_bytes() const { return std::size_t{kInner} * vt_pitch() * 2U; }
     std::size_t message_bytes() const { return k_bytes() + vt_bytes(); }
 };

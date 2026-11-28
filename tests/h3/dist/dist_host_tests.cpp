@@ -436,6 +436,12 @@ void unit_tests() {
                     vt[(std::size_t{h} * kHeadDim + d) * K + j] = x.vv(h, j, d);
                 }
             }
+        std::vector<std::uint16_t> shared_k(k.size());
+        for (unsigned j = 0; j < K; ++j) {
+            const auto offset = ::strix::attn::cache_rows::row_offset(kKeyRows, j);
+            std::memcpy(shared_k.data() + offset, k.data() + std::size_t{j} * kInner, kInner * sizeof(std::uint16_t));
+        }
+        check(shared_k == k, "shared key rows preserve all BF16 payload bits");
         bool same = true;
         for (unsigned h = 0; h < kHeads; h += 11)
             for (unsigned r = 0; r < R; ++r) {
@@ -443,7 +449,8 @@ void unit_tests() {
                 for (unsigned bl = 0; bl < 2; ++bl) {
                     const attn::Partial a = attn::partial_row_f32(x, h, r, cuts[bl], cuts[bl + 1]);
                     const attn::Partial b = host_partial(q.data() + std::size_t{r} * kInner + h * kHeadDim,
-                        KeyView{k.data() + std::size_t{cuts[bl]} * kInner, vt.data() + cuts[bl], K, cuts[bl + 1] - cuts[bl]}, h);
+                        KeyView{shared_k.data() + ::strix::attn::cache_rows::row_offset(kKeyRows, cuts[bl]), vt.data() + cuts[bl],
+                                K, cuts[bl + 1] - cuts[bl]}, h);
                     same &= std::memcmp(&a, &b, sizeof a) == 0;
                 }
             }

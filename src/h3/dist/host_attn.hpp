@@ -40,7 +40,7 @@ inline attn::Partial host_partial(const std::uint16_t* q_head, const KeyView& kv
         for (unsigned j = 0; j < kStep; ++j) {
             const unsigned key = key0 + j;
             if (key >= kv.keys) { s[j] = -inf; continue; }
-            const std::uint16_t* kr = kh + std::size_t{key} * kInner;
+            const std::uint16_t* kr = kh + ::strix::attn::cache_rows::row_offset(kKeyRows, key);
             float acc = 0.0F;
             for (unsigned c = 0; c < kHeadDim; c += 16) {
                 float part = 0.0F;
@@ -118,7 +118,7 @@ struct SplitKvHostAttention final : block::AttentionOp {
         std::vector<std::vector<attn::Partial>> parts(nb, std::vector<attn::Partial>(std::size_t{S} * kHeads));
         const attn::Partial* ptr[2] = {};
         for (unsigned b = 0; b < nb; ++b) {
-            const KeyView kv{k + std::size_t{cuts[b]} * kInner, vt + cuts[b], keys, cuts[b + 1] - cuts[b]};
+            const KeyView kv{k + ::strix::attn::cache_rows::row_offset(kKeyRows, cuts[b]), vt + cuts[b], keys, cuts[b + 1] - cuts[b]};
             host_partials(q, S, kv, parts[b].data());
             ptr[b] = parts[b].data();
         }
