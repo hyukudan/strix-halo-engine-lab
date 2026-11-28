@@ -153,5 +153,7 @@ struct HipChainDev {
     static void copy(HipEngine& e, float* d, const float* s, std::size_t n) { e.copy_f32_async(d, s, n); }
 };
 using HipMtpChain = spec::MtpChain<HipEngine, HipChainDev>;
+// The chain's K/V-only catch-up (every flush chunk whose outputs nobody reads) is picked up through this concept.
+static_assert(spec::MtpKvEngine<HipEngine>, "HipEngine::mtp_kv: K/V-only MTP catch-up");
 
 }  // namespace strix::qwen35

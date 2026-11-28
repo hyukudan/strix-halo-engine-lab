@@ -1579,6 +1579,33 @@ struct HipEngine::Impl {
         HK(hipMemcpyAsync(mtp.ids, next_tokens, n * 4U, hipMemcpyHostToDevice, stream));
         return mtp_layer(mtp.ids, hidden_dev, n, pos0, want_top, mtp.top);
     }
+    // K/V-only MTP rows (MtpKvEngine): the layer of mtp_layer up to the K/V projections, then the shared prep kernel's k / v
+    // blocks only (attn_core::dense_decode::launch_kv). Same linear() calls on the same operands as mtp_layer, so the cache
+    // bytes are the full step's. Nothing is read back and no output is produced.
+    void mtp_kv(const std::uint32_t* next_tokens, const float* hidden_dev, unsigned n, unsigned pos0) {
+        if (!mtp.ok) throw std::runtime_error("mtp_kv: no MTP tensors loaded");
+        if (n < 1U || n > kMaxRows) throw std::invalid_argument("mtp_kv: rows must be 1..16");
+        core::require_capacity(pos0, n, opt.max_positions);
+        core::validate_token_ids(next_tokens, n, cfg.vocab);
+        HK(hipMemcpyAsync(mtp.ids, next_tokens, n * 4U, hipMemcpyHostToDevice, stream));
+        if (tp.on && tp.split_draft) {  // the K/V of a split layer live in rank-local heads: the full call, no head
+            (void)mtp_run_tp(mtp.ids, hidden_dev, n, pos0, false, mtp.top);
+            return;
+        }
+        auto& y = mtp.blk;
+        STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, mtp.ids, mtp.tA));
+        rmsnorm(mtp.tA, mtp.enorm, H, cfg.rms_eps, mtp.mxn, n, stream);
+        rmsnorm(hidden_dev, mtp.hnorm, H, cfg.rms_eps, mtp.tB, n, stream);
+        STRIX_HIP_LAUNCH(Rdna3Layout, concat2_kernel<<<(n * H + 255U) / 256U, 256, 0, stream>>>(mtp.mxn, mtp.tB, mtp.cat, n, H));
+        linear(mtp.eh, mtp.cat, mtp.mx, n, stream, wide, iu4);
+        rmsnorm(mtp.mx, y.attn_norm, H, cfg.rms_eps, mtp.mxn, n, stream);
+        linear(y.k, mtp.mxn, kk, n, stream, wide, iu4);
+        linear(y.v, mtp.mxn, vv, n, stream, wide, iu4);
+        attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos0, cfg.rms_eps,
+                                          1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
+        attn_core::dense_decode::launch_kv<256>(p, kk, vv, reinterpret_cast<const float*>(y.knorm.data), y.k_cache, y.v_cache, stream);
+        HK(hipGetLastError());
+    }
     // Device-fed chain step (one row, strix/spec/mtp_chain.hpp MtpFeedEngine): input id by value (in_host, passed as a kernel
     // argument: no host copy) or from feed slot in_slot (an earlier step's pick: < vocab, a failed pick wrote 0); the pick
     // goes to feed slot out_slot. Same layer launches and operands as mtp_run on that id.
@@ -1792,6 +1819,9 @@ bool HipEngine::has_mtp_layer(const std::string& path) {
 }
 HipMtpOut HipEngine::mtp_forward(const std::uint32_t* t, const float* hidden_dev, std::uint32_t rows, std::uint32_t pos0, bool want_top) {
     return p_->mtp_run(t, hidden_dev, rows, pos0, want_top);
+}
+void HipEngine::mtp_kv(const std::uint32_t* t, const float* hidden_dev, std::uint32_t rows, std::uint32_t pos0) {
+    p_->mtp_kv(t, hidden_dev, rows, pos0);
 }
 HipMtpOut HipEngine::mtp_step_fed(const std::uint32_t* in_host, std::uint32_t in_slot, std::uint32_t out_slot, const float* hidden_dev,
                                   std::uint32_t pos, bool want_top) {

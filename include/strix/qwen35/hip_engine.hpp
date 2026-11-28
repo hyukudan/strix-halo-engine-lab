@@ -159,6 +159,11 @@ public:
     // written by earlier calls (own bf16 KV, positions explicit). want_top=false skips lm_head + argmax.
     HipMtpOut mtp_forward(const std::uint32_t* next_tokens, const float* hidden_dev, std::uint32_t rows, std::uint32_t pos0,
                           bool want_top = true);
+    // K/V-only catch-up (strix/spec/mtp_chain.hpp, MtpKvEngine): writes exactly the MTP K/V rows [pos0, pos0 + rows) that
+    // mtp_forward of the same rows writes (the same launches up to the K/V projections, the one prep kernel's k / v blocks)
+    // and nothing else: no q projection, attention, o_proj, MLP or head; hidden_pre / hidden_post are not produced.
+    // rows 1..mtp_max_rows(). Under split-draft tensor parallelism it runs the full call without the head (same K/V).
+    void mtp_kv(const std::uint32_t* next_tokens, const float* hidden_dev, std::uint32_t rows, std::uint32_t pos0);
     // Device-fed MTP chain (strix/spec/mtp_chain.hpp, MtpFeedEngine): the chain enqueues a whole draft without host round
     // trips and reads the ids once. mtp_step_fed = mtp_forward on one row (same launches and operands) whose input id is
     // *in_host (by value) or feed slot in_slot (an earlier step's pick), its pick written into slot out_slot.
