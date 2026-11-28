@@ -10,12 +10,16 @@
      token, the rest are pair decode steps).
   B  pair alone: the streamed /v1/completions with the same ids (the pair prefills; --mode names its policy).
   R  RTX alone: the service prefill without a hand-off (its next_token is the first token).
+  F  fallback check: require an explicit pair fallback receipt and verify a fresh pair prefill.
+
+Repeat --ids with distinct prompt files for simultaneous C2 or C4. Every arm uses the same ordered prompt set.
 Per record: epoch start/end (for the GPU clock monitors), wall and per-phase seconds, ttft_s, the generated ids, first-token
 text latency and text chunks/s, the service and import replies (sha256 / digest / position) and the
 server's accounting. Failed terminal or hand-off gates invalidate the sample and campaign.
 Transport and ID loading reuse tools/ds41_hetero_import_driver.py.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -125,59 +129,90 @@ def validate_handoff(reply, rec, count):
     rec['continued'] = True
 
 
+def run_arm(a, key, srv, arm, i, nth, lane, ids):
+    rec = {'run_id': a.run_id, 'valid': False, 'label': a.label, 'mode': a.mode, 'arm': arm, 'index': i,
+           'nth_in_process': nth, 'lane': lane, 'concurrency': len(a.ids), 'commit': a.commit,
+           'tokens': len(ids), 'epoch_start': time.time()}
+    try:
+        if arm == 'B':
+            stream(srv, ids, a.max_tokens, rec)
+            rec['first_text_latency_s'] = rec.get('first_text_s')
+        elif arm in ('A', 'F', 'R'):
+            handoff = None if arm == 'R' else a.pair.rstrip('/') + '/admin/import-state'
+            session = f'{a.run_id}-{a.label}-{i}-{arm}-{lane}'
+            status, reply, wall = service_prefill(a.service, key, ids, session, handoff, a.max_tokens + 16)
+            rec.update(status=status, service_wall_s=wall, service={k: reply.get(k) for k in (
+                'next_token', 'logits_fnv', 'state_bytes', 'sha256', 'digest', 'seconds', 'fast', 'import', 'error')})
+            imp = reply.get('import')
+            falls_back = isinstance(imp, dict) and imp.get('fallback') == 'pair' and imp.get('imported') is False
+            if status != 200 and arm != 'R' and falls_back:
+                rec['fallback'] = imp.get('error')
+                stream(srv, ids, a.max_tokens, rec)
+                receipt = rec['request_receipt']
+                if (receipt.get('imported_tokens') != 0 or receipt.get('cached_tokens') != 0
+                        or receipt.get('computed_tokens') != len(ids)):
+                    raise RuntimeError('fallback did not start from a clean slot')
+                rec['continued'] = False
+                if arm != 'F':
+                    raise RuntimeError('mixed arm fell back to the pair')
+            elif status != 200:
+                raise RuntimeError(f'prefill HTTP {status}: {str(reply.get("error"))[:300]}')
+            elif arm == 'F':
+                raise RuntimeError('expected a rejected import, received success')
+            elif type(reply.get('next_token')) is not int:
+                raise RuntimeError('missing service next_token')
+            elif arm == 'R':
+                rec['ttft_s'] = wall
+            else:
+                stream(srv, ids, a.max_tokens, rec)
+                validate_handoff(reply, rec, len(ids))
+            if 'first_text_s' in rec:
+                rec['first_text_latency_s'] = wall + rec['first_text_s']
+        else:
+            raise ValueError('arm must be A, B, F or R')
+        rec['valid'] = True
+    except Exception as e:
+        rec['error'] = f'{type(e).__name__}: {e}'[:400]
+    if arm != 'R' and rec.get('request_receipt', {}).get('first_token_ms') is not None:
+        rec['ttft_s'] = rec.get('service_wall_s', 0) + rec['request_receipt']['first_token_ms'] / 1000
+    rec['epoch_end'] = time.time()
+    return rec
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--arms', required=True)
-    p.add_argument('--ids', required=True)
+    p.add_argument('--ids', required=True, action='append')
     p.add_argument('--tokens', type=int, required=True)
     p.add_argument('--key', required=True)
     p.add_argument('--label', required=True)
     p.add_argument('--run-id', required=True)
     p.add_argument('--attempt-offset', type=int, default=0)
     p.add_argument('--mode', default='-', help='pair prefill policy of this process (exact|fast), recorded')
+    p.add_argument('--commit', choices=('0', '1'), help='pair commit switch for the receipt')
     p.add_argument('--out', required=True)
     p.add_argument('--service')
     p.add_argument('--pair')
     p.add_argument('--max-tokens', type=int, default=65)
     a = p.parse_args()
     key = open(a.key).read().strip()
-    ids = read_ids(a.ids, a.tokens)
+    prompts = [read_ids(path, a.tokens) for path in a.ids]
+    if len(prompts) not in (1, 2, 4) or len({tuple(ids) for ids in prompts}) != len(prompts):
+        p.error('provide 1, 2 or 4 distinct prompts')
     srv = Server(a.pair, key) if a.pair else None
     seen = {}
     failed = False
     for i, arm in enumerate(a.arms.split(',')):
         seen[arm] = seen.get(arm, a.attempt_offset) + 1
-        rec = {'run_id': a.run_id, 'valid': False, 'label': a.label, 'mode': a.mode, 'arm': arm, 'index': i, 'nth_in_process': seen[arm], 'tokens': len(ids),
-               'epoch_start': time.time()}
-        try:
-            if arm in ('A', 'R'):
-                handoff = a.pair.rstrip('/') + '/admin/import-state' if arm == 'A' else None
-                st, reply, wall = service_prefill(a.service, key, ids, f'{a.run_id}-{a.label}-{i}-{arm}', handoff, a.max_tokens + 16)
-                rec.update({'status': st, 'service_wall_s': wall, 'service': {k: reply.get(k) for k in (
-                    'next_token', 'logits_fnv', 'state_bytes', 'sha256', 'digest', 'seconds', 'fast', 'import', 'error')}})
-                if st != 200:
-                    raise RuntimeError(f'prefill HTTP {st}: {str(reply.get("error"))[:300]}')
-                if type(reply.get('next_token')) is not int:
-                    raise RuntimeError('missing service next_token')
-                if arm == 'R':
-                    rec['ttft_s'] = wall
-                else:
-                    stream(srv, ids, a.max_tokens, rec)
-                    rec['first_text_latency_s'] = wall + rec['first_text_s'] if 'first_text_s' in rec else None
-                    validate_handoff(reply, rec, len(ids))
-            elif arm == 'B':
-                stream(srv, ids, a.max_tokens, rec)
-                rec['first_text_latency_s'] = rec.get('first_text_s')
-            else:
-                raise ValueError('arm must be A, B or R')
-            rec['valid'] = True
-        except Exception as e:  # recorded, the next arm still runs
-            failed = True
-            rec['error'] = f'{type(e).__name__}: {e}'[:400]
-        rec['epoch_end'] = time.time()
-        with open(a.out, 'a') as f:
-            f.write(json.dumps(rec) + '\n')
-        print(f"{a.label} {arm}#{seen[arm]} valid={rec['valid']} {rec.get('error', '')}", flush=True)
+        with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+            attempts = [pool.submit(run_arm, a, key, srv, arm, i, seen[arm], lane, ids)
+                        for lane, ids in enumerate(prompts)]
+            with open(a.out, 'a', encoding='utf-8') as f:
+                for attempt in attempts:
+                    rec = attempt.result()
+                    failed = failed or not rec['valid']
+                    f.write(json.dumps(rec) + '\n')
+                    print(f"{a.label} {arm}#{seen[arm]} lane={rec['lane']} valid={rec['valid']} {rec.get('error', '')}", flush=True)
     return 1 if failed else 0
 
 

@@ -186,6 +186,26 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(client.main(), 1)
             self.assertFalse(json.loads((d / 'out').read_text())['valid'])
 
+    def test_fallback_is_fresh_and_only_a_valid_fault_arm(self):
+        a = types.SimpleNamespace(run_id='run', label='T', mode='fast', ids=['prompt'], commit='1',
+                                  pair='http://pair', service='http://producer', max_tokens=3)
+        response = {'import': {'imported': False, 'fallback': 'pair', 'error': {'message': 'cut'}}}
+        account = dict(receipt(), imported_tokens=0, computed_tokens=2, first_token_ms=200)
+
+        def stream(srv, ids, limit, rec):
+            rec['request_receipt'] = account
+
+        with mock.patch.object(client, 'service_prefill', return_value=(502, response, 1)), mock.patch.object(client, 'stream', stream):
+            fault = client.run_arm(a, 'key', None, 'F', 0, 1, 0, [1, 2])
+            self.assertTrue(summary.valid(fault))
+            self.assertFalse(fault['continued'])
+            self.assertEqual(fault['ttft_s'], 1.2)
+            mixed = client.run_arm(a, 'key', None, 'A', 0, 1, 0, [1, 2])
+            self.assertFalse(summary.valid(mixed))
+            self.assertEqual(mixed['fallback'], fault['fallback'])
+            account['imported_tokens'] = 1
+            self.assertFalse(summary.valid(client.run_arm(a, 'key', None, 'F', 0, 1, 0, [1, 2])))
+
 
 class SummaryTests(unittest.TestCase):
     def run_summary(self, records):
@@ -224,6 +244,14 @@ class SummaryTests(unittest.TestCase):
     def test_campaigns_do_not_mix(self):
         with self.assertRaises(ValueError):
             self.run_summary([self.row(), self.row(run_id='other')])
+
+    def test_commit_and_concurrency_separate_receipts(self):
+        controls = [self.row(arm='B', mode='fast', commit=v, concurrency=c, lane=0)
+                    for v, c in (('0', 1), ('1', 1), ('1', 2))]
+        status, out = self.run_summary(controls)
+        self.assertEqual(status, 0)
+        for group in ('fast-commit0/B', 'fast-commit1/B', 'fast-commit1-C2/B'):
+            self.assertIn(group + ' | 1', out)
 
     def test_correlated_clocks_and_coverage(self):
         rows = [(0, 0, 500), (.5, 1, 2500), (1, 1, 2500)]

@@ -7,7 +7,7 @@
 # Environment (same paths on both nodes): PEER (rank-1 ssh host), BIN (strix-deepseek41-serve), MODEL (Q2 gguf), TRELLIS (dir
 # with ours-K4 and ours-K5), BIND (address the client reaches), PORT, KEYFILE (bearer key file), CTX (default 33280), SLOTS
 # (default 2), ROCM (default /opt/rocm; its bin/ and lib/ are used), CACHE (--cache-profile, default off: a repeated prompt
-# must be prefilled, not served from the prefix cache), EXTRA (more serve arguments).
+# must be prefilled, not served from the prefix cache), EXTRA (more serve arguments), HANDOFF_COMMIT (1 or 0).
 set -u
 OUT=$1; MODE=$2; HOLD=$3
 : "${PEER:?}" "${BIN:?}" "${MODEL:?}" "${TRELLIS:?}" "${BIND:?}" "${PORT:?}" "${KEYFILE:?}"
@@ -16,7 +16,9 @@ export PATH=$ROCM/bin:/usr/bin:/bin LD_LIBRARY_PATH=$ROCM/lib
 SSH="timeout -k 2 20 ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=8"
 T0=$(date +%s)
 for v in $(env | grep -oE "^STRIX_[A-Z0-9_]*"); do unset "$v"; done
+case ${HANDOFF_COMMIT:-1} in 0|1) ;; *) echo "bad HANDOFF_COMMIT" >&2; exit 64;; esac
 ENVS="STRIX_DIST_USB4_TIMEOUT_MS=120000 STRIX_DIST_WAIT_TIMEOUT_MS=120000 HSA_DISABLE_FRAGMENT_ALLOCATOR=1"
+ENVS="$ENVS STRIX_HANDOFF_PAIR_COMMIT=${HANDOFF_COMMIT:-1}"
 ENVS="$ENVS STRIX_DS41_TRELLIS=$TRELLIS/ours-K4 STRIX_DS41_TRELLIS_MIX=head=$TRELLIS/ours-K5 STRIX_DS41_TRELLIS_SITES=all"
 ENVS="$ENVS STRIX_DS41_TRELLIS_DENSE_FULL=1 STRIX_DS41_TRELLIS_HEADOUT=1"
 case $MODE in fast) ENVS="$ENVS STRIX_DS41_FAST_PREFILL=1";; exact) ;; *) echo "bad MODE $MODE"; exit 64;; esac

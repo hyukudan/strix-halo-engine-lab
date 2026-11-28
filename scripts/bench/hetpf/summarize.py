@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """hetpf summary (<= 60 lines): python summarize.py RUN.jsonl [--mon LABEL=DIR ...] [--smi PC.samples] [--link LINK.json]
 
-Groups by campaign, mode and arm, preserving attempt ordinals after failures.
-A/B latency and throughput measure text chunks; R latency is response availability.
+Groups by campaign, mode, commit switch, concurrency and arm.
+TTFT includes producer wall and pair receipt latency. First text stays separate; R is response availability.
 GPU activity integrates sampled busy*MHz with clipped intervals and full coverage.
 All results remain provisional pending numerical fidelity and native qualification.
 """
@@ -64,13 +64,23 @@ def pair_cycles(mon, start, end):
 
 def valid(r):
     return (r.get('valid') is True and not r.get('error') and
-            (r['arm'] != 'A' or r.get('continued') is True))
+            (r['arm'] != 'A' or r.get('continued') is True) and
+            (r['arm'] != 'F' or (r.get('fallback') and r.get('continued') is False)))
+
+
+def mode_key(r):
+    mode = 'rtx' if r['arm'] == 'R' else r['mode']
+    if r.get('commit') is not None:
+        mode += '-commit' + r['commit']
+    if r.get('concurrency', 1) > 1:
+        mode += f"-C{r['concurrency']}"
+    return mode
 
 
 def cold_warm(rs):
     per = defaultdict(list)
     for r in rs:
-        per[(r['run_id'], r['label'])].append(r)
+        per[(r['run_id'], r['label'], r.get('lane', 0))].append(r)
     cold = [r for r in rs if r['nth_in_process'] == 1]
     warm = [max(v, key=lambda r: r['nth_in_process']) for v in per.values()
             if any(r['nth_in_process'] > 1 for r in v)]
@@ -149,14 +159,14 @@ def main():
     groups = defaultdict(list)
     for r in recs:
         if valid(r):
-            groups[(r['run_id'], r['mode'] if r['arm'] != 'R' else 'rtx', r['arm'])].append(r)
-    print('group | n | latency cold | latency warm | all latency | text chunks/s warm | Mclk/prompt-token RTX | pair to first text | Mclk/text-chunk')
+            groups[(r['run_id'], mode_key(r), r['arm'])].append(r)
+    print('group | n | latency cold | latency warm | all latency | text chunks/s warm | Mclk/prompt-token RTX | pair to first text | Mclk/text-chunk | TTFT warm')
     for (run_id, mode, arm), rs in sorted(groups.items()):
         cold, warm = cold_warm(rs)
         print(f"{run_id}/{mode}/{arm} | {len(rs)} | {f(med(r.get('latency_s') for r in cold))} | {f(med(r.get('latency_s') for r in warm))} | "
               f"{' '.join(f(r.get('latency_s'), 2) for r in rs)} | {f(med(r.get('text_chunks_s') for r in warm), 2)} | "
               f"{f(med(r.get('rtx_mclk_tok') for r in warm), 2)} | {f(med(r.get('pair_pf_mclk_tok') for r in warm), 2)} | "
-              f"{f(med(r.get('pair_dec_mclk_chunk') for r in warm), 1)}")
+              f"{f(med(r.get('pair_dec_mclk_chunk') for r in warm), 1)} | {f(med(r.get('ttft_s') for r in warm))}")
     A = [r for r in recs if r['arm'] == 'A' and valid(r)]
     if A:
         print('A breakdown (s): label#n prefill export sha256 transfer import[sha parse queue relay device] first-text latency | bytes | continued')
@@ -169,13 +179,12 @@ def main():
                   f"{r['service'].get('state_bytes')} | {r.get('continued')}")
     for run_id in sorted({r['run_id'] for r in recs}):
         candidates = [r for r in recs if r['run_id'] == run_id and r['arm'] == 'B' and valid(r) and r.get('gen_ids')]
-        ref = next((r for r in candidates if r['mode'] == 'exact'), None) or next(iter(candidates), None)
-        if ref:
-            print(f"{run_id} reference {ref['mode']}/B {ref['label']}")
-            for (rid, mode, arm), rs in sorted(groups.items()):
-                ids = [r['gen_ids'] for r in rs if r.get('gen_ids')]
-                if rid == run_id and ids:
-                    print(f"  {mode}/{arm}: prefix vs ref {[prefix(v, ref['gen_ids']) for v in ids]}")
+        refs = {r.get('lane', 0): r for r in sorted(candidates, key=lambda r: r['mode'] == 'exact')}
+        for (rid, mode, arm), rs in sorted(groups.items()):
+            ids = [(r['gen_ids'], refs[r.get('lane', 0)]['gen_ids']) for r in rs
+                   if r.get('gen_ids') and r.get('lane', 0) in refs]
+            if rid == run_id and ids:
+                print(f"  {mode}/{arm}: prefix vs pair per lane {[prefix(v, ref) for v, ref in ids]}")
     incomplete = sum(r.get('pair_clock_coverage') == 'incomplete' for r in recs)
     print(f'Clock coverage: {incomplete} incomplete pair windows; unavailable clocks shown as - (never zero).')
     estimates = [r.get('internal_first_estimate_s') for r in recs if r['arm'] == 'R' and valid(r)]
