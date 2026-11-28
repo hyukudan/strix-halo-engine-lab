@@ -857,7 +857,11 @@ void CohortDecoder::step() {
     decode_ids.clear();
     double spec_ms = 0;
     std::size_t spec_lanes = 0;
-    const bool speculate = config_.lane_speculation.enabled && live() <= config_.lane_speculation.max_live;
+    const auto live_lanes = live();
+    const auto& lane_speculation = config_.lane_speculation;
+    const bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
+    const auto spec_rows = speculate ? 1U + spec::draft_depth_for_lanes(
+        lane_speculation.max_draft_by_live, live_lanes, lane_speculation.max_rows - 1U) : 0U;
     for (const auto id : plan.decode_lanes) {
         Lane& l = *lanes_[id];
         l.decoded = true;  // a decode pass (round or speculator step) runs for it in this step
@@ -888,11 +892,12 @@ void CohortDecoder::step() {
             const std::uint64_t room_pos = backend_.max_positions() - l.position;  // rows position .. position + R - 1
             const std::uint64_t window = std::max<std::uint32_t>(backend_.max_window(id), 1U);
             const auto room = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>({left, room_pos, std::uint64_t{lane_spec_rows_}, window}));
+                std::min<std::uint64_t>({left, room_pos, lane_spec_rows_, window, spec_rows}));
             spec::StepParams params;
             params.remaining = params.max_rows = room;
             params.context = l.position;
-            if (l.request.stop.size() == 1U) params.eos = l.request.stop.front();
+            params.live_lanes = live_lanes;
+            params.stop_tokens = l.request.stop;
             std::vector<std::uint32_t> out;
             const spec::StepRecord record = sp->step(out, params);
             if (record.emitted == 0U || out.empty() || out.size() > room)

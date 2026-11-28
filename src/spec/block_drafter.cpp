@@ -358,8 +358,13 @@ void Block::tree_rows(std::uint32_t anchor, TreeRows& out) const {
     }
 }
 
-TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> greedy,
-                       std::optional<std::uint32_t> eos) {
+static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
+                     std::span<const std::uint32_t> stop_tokens) {
+    return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
+}
+
+static TreeAccept accept_tree_stops(const TreeRows& rows, std::span<const std::uint32_t> greedy,
+                                    std::optional<std::uint32_t> eos, std::span<const std::uint32_t> stop_tokens) {
     if (greedy.size() != rows.tokens.size()) throw std::runtime_error("accept_tree: greedy rows != tree rows");
     TreeAccept a;
     a.path.assign(1, 0);
@@ -369,7 +374,7 @@ TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> gree
         std::int32_t next = -1;
         for (std::uint32_t r = cur + 1; r < rows.tokens.size(); ++r)
             if (rows.parent[r] == std::int32_t(cur) && rows.tokens[r] == g && (next < 0 || rows.node[r] > 0)) next = std::int32_t(r);
-        if (next < 0 || g == eos) break;
+        if (next < 0 || stops_at(g, eos, stop_tokens)) break;
         cur = std::uint32_t(next);
         a.path.push_back(cur);
         a.emitted.push_back(rows.tokens[cur]);
@@ -378,6 +383,11 @@ TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> gree
     }
     a.emitted.push_back(greedy[cur]);
     return a;
+}
+
+TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> greedy,
+                       std::optional<std::uint32_t> eos) {
+    return accept_tree_stops(rows, greedy, eos, {});
 }
 
 void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify_ms,
@@ -585,9 +595,10 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         }
         if (greedy_.size() != rows_.size()) throw std::runtime_error("block speculator: target returned the wrong row count");
         auto matches = greedy_matching_prefix(block.drafts, greedy_);
-        if (p.eos) {
+        if (p.eos || !p.stop_tokens.empty()) {
             const auto prefix = std::span(greedy_).first(matches);
-            matches = static_cast<std::size_t>(std::ranges::find(prefix, *p.eos) - prefix.begin());
+            const auto stop = std::ranges::find_if(prefix, [&](auto token) { return stops_at(token, p.eos, p.stop_tokens); });
+            matches = static_cast<std::size_t>(stop - prefix.begin());
         }
         accepted = static_cast<std::uint32_t>(matches);
         target_.commit(accepted + 1);
@@ -602,7 +613,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         const double t0 = drafter_->now_ms();
         target_.verify_tree(tree_, greedy_);
         if (greedy_.size() != tree_.tokens.size()) throw std::runtime_error("block speculator: target returned the wrong row count");
-        auto acc = accept_tree(tree_, greedy_, p.eos);
+        auto acc = accept_tree_stops(tree_, greedy_, p.eos, p.stop_tokens);
         target_.commit_path(acc.path);
         verify_ms = drafter_->now_ms() - t0;
         accepted = acc.main;

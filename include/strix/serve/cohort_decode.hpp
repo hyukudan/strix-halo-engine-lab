@@ -403,6 +403,7 @@ struct CohortConfig {
         // One stderr line per finished request that ran a speculator step: `strix-lane-spec {the receipt's fields,
         // "stats": the strix-spec-stats JSON of the lane's drafter}` (diagnostic only: no schedule or bits change).
         bool log = false;
+        std::vector<std::uint32_t> max_draft_by_live{};  // empty uses the full verify width at every admitted lane count
     } lane_speculation;
 };
 

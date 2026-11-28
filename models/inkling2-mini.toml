@@ -48,8 +48,7 @@ core_passes = 3
 residual_block_layers = 6
 
 # Speculation: the MTP block drafter's sidecar beside the checkpoint (strix/spec/drafter_source.hpp), and the draft
-# rows per lane by live lanes of the served cohort (serve::CohortConfig::max_draft_by_live): a served window is its
-# own forward, so lanes draft only while one lane is live.
+# rows per lane by live lanes of the served cohort (serve::CohortConfig::LaneSpeculation).
 [speculation]
 drafter = "mtp.safetensors"
 # The block-diffusion drafter (DFlash 2, src/spec/dflash_resident.hpp): a directory beside the checkpoint (config.json +
@@ -58,7 +57,8 @@ drafter = "mtp.safetensors"
 # [speculation.block_lead] has its row, else only when named (--dflash DIR).
 # Never fetched by the engine.
 block_drafter = "dflash2"
-max_draft_by_live = [7, 0]
+max_draft_by_live = [7, 2]
+lookup = true
 
 # Charged re-probe episodes of the shared arbiter (include/strix/spec/probe_policy.hpp), per backend with a receipt.
 # cuda: RTX CLI EXACT, 256 tokens, ids equal: code 130.2 / 131.4 tok/s vs 116.0 with the fixed interval (90.8 with

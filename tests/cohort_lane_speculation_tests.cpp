@@ -485,6 +485,28 @@ void test_survivor_speculates() {
     check(res[2].steps > dec.lane_speculation_steps(), name + ": the survivor also ran cohort rounds");
 }
 
+void test_cohort_lane_arms() {
+    SpecBackend be(2, true, true);
+    be.arms_on = true;
+    auto config = spec_config();
+    config.lane_speculation.max_live = 2;
+    config.lane_speculation.max_draft_by_live = {kRows - 1, 2};
+    CohortDecoder dec(be, config);
+    const auto a = request(1, kPromptA, 120, {22, kVocab - 1});
+    const auto b = request(2, kPromptB, 120);
+    dec.submit(a);
+    dec.submit(b);
+    dec.run();
+    const auto res = collect(dec);
+    for (const auto& req : {a, b}) {
+        const auto& got = res.at(req.id);
+        check(got.error.empty() && got.ids == solo(req), "cohort arms: ids and terminal selection == solo");
+        check(!got.lane_speculation.empty() && got.accepted > 0, "cohort arms: each lane verified drafts");
+    }
+    check(dec.lane_speculation_steps() == res.at(1).steps + res.at(2).steps,
+          "cohort arms: both decoding lanes used the shared speculator");
+}
+
 // 5. Cancellation while speculating (the cancelled flag, and a publish refusal): ends at a step boundary.
 void test_cancel(bool by_publish) {
     const std::string name = by_publish ? "cancel by publish" : "cancel";
@@ -538,6 +560,7 @@ int main() {
     test_admit_mid_run(true, true);
     test_admit_mid_run(false, true);
     test_survivor_speculates();
+    test_cohort_lane_arms();
     test_cancel(false);
     test_cancel(true);
     test_default_off();

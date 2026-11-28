@@ -164,12 +164,9 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     // The chunk the load admitted (the chunk ladder may keep a smaller one), never the requested one.
     auto config = mini_serve_scheduling(device.prefill_rows != 0U ? device.prefill_rows : opt.prefill_rows,
                                         backend.prompt_piece_rule(), device.mixed_service);
-    // Admitted speculation (the decoder staged windows: backend.max_window > 1), either backend: the lone lane runs the
-    // command line's speculator step (LaneSpeculator: the CLI auto's drafter setup, arbiter and verify windows, the
-    // DSpark drafter on slot 0's taps, lookup drafts elsewhere); two or more live lanes take the round, one row each.
-    // (The HIP server drafted from the lane's context through the round before: lookup drafts only, no model drafter.)
+    const auto spec_lanes = device.cohort_verify_matches_decode ? backend.lanes() : 1U;
     config.lane_speculation =
-        mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss);
+        mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes);
     return config;
 }
 

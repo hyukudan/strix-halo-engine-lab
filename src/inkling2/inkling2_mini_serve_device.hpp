@@ -253,6 +253,7 @@ inline MiniServeCohort make_mini_device_cohort(
     });
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
+    const bool cohort_verify_matches_decode = packed_decode && (!kServeHip || served_route);
     auto shown = opt;
     shown.served_cli_route = served_route;
     if (opt.served_cli_route && !served_route)
@@ -290,12 +291,13 @@ inline MiniServeCohort make_mini_device_cohort(
     speculation.admitted = windows;
     std::cerr << mini_speculation_line(speculation, opt.verify_rows) << '\n';
     if (windows) {
-        // Lone-lane speculation: the drafters bound on slot 0 (else lookup-only drafts), the command line's receipts.
+        // Learned arms use slot 0's tap plane. Each other lane has its own lookup context.
         for (auto* found : {&drafter, &drafters.block})
             if (!lanes_bound && found->enabled()) *found = spec::decline_drafter(*found, "verify windows declined");
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
         std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
-        std::cerr << "Inkling lane_speculation on max_live 1 drafter " << lanes_name << '\n';
+        std::cerr << "Inkling lane_speculation on max_live " << (cohort_verify_matches_decode ? lanes : 1U)
+                  << " drafter " << lanes_name << '\n';
 #if !defined(__HIPCC__)
         std::cerr << "Inkling verify window programs "
                   << (window_programs ? "on prewarmed " + std::to_string(window_prewarmed)
@@ -307,7 +309,8 @@ inline MiniServeCohort make_mini_device_cohort(
     // Prompt pieces beside decoding lanes (mini_serve_pieces): the shared long pieces where the admitted route cuts
     // prompt rows (CUDA either route, HIP the command line's route), the short ones on the HIP held-back route.
     const auto pieces = mini_serve_pieces(kServeHip, served_route);
-    return {std::move(cohort), weights, std::move(projected_bias_dispatches), chunk_rows, pieces, served_route};
+    return {std::move(cohort), weights, std::move(projected_bias_dispatches), chunk_rows, pieces, served_route,
+            cohort_verify_matches_decode};
 }
 
 } // namespace strix::inkling2

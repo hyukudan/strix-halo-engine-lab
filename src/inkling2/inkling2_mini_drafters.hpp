@@ -11,15 +11,31 @@
 // (the validators) is declined with its reason. Host code: the validators carry the target's checks.
 
 #include "strix/model_data/inkling2_mini.hpp"
+#include "strix/spec/chain_arm.hpp"
 #include "strix/spec/drafter_source.hpp"
+#include "inkling2_mini_weight_options.hpp"
 
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace strix::inkling2 {
+
+[[nodiscard]] inline std::vector<spec::ChainArm> mini_draft_arms(spec::ChainDrafter* sidecar,
+    spec::ChainDrafter* block, bool block_wins_ties, bool hip) {
+    const auto order = mini_arm_order(hip);
+    std::vector<spec::ChainArm> arms;
+    if (block && order.block_first) arms.push_back({block, "dflash2", 0.0, block_wins_ties});
+    if (sidecar) arms.push_back({sidecar, "dspark", 0.0, false,
+        block && order.block_first ? order.sidecar_probe_max_tokens : std::numeric_limits<double>::infinity()});
+    if (block && !order.block_first) arms.push_back({block, "dflash2", 0.0, block_wins_ties});
+    if (!arms.empty() && model_data::inkling2_mini::speculation::lookup) arms.push_back({nullptr, "lookup"});
+    return arms;
+}
 
 struct MiniDrafterRequest {
     std::string_view dflash{};      // --dflash DIR (empty: not named)

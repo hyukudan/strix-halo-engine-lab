@@ -181,14 +181,10 @@ public:
     // (its tokens per pass at most the row's ceiling). The block arm declares wins_ties from its tier's device receipts
     // (mini_block_arm).
     std::vector<ChainArm> chain_arms(std::uint32_t anchor, std::uint32_t position) override {
-        if (!dflash_ || !drafter_) return {};
-        drafter_->start(anchor, position);
-        dflash_->start(anchor, position);
-        constexpr auto order = mini_arm_order(kMiniBuildBackend == "hip");
-        if (order.block_first)
-            return {{dflash_.get(), "dflash2", 0.0, block_wins_ties_},
-                    {&*drafter_, "dspark", 0.0, false, order.sidecar_probe_max_tokens}};
-        return {{&*drafter_, "dspark", 0.0, false}, {dflash_.get(), "dflash2", 0.0, block_wins_ties_}};
+        if (drafter_) drafter_->start(anchor, position);
+        if (dflash_) dflash_->start(anchor, position);
+        return mini_draft_arms(drafter_ ? &*drafter_ : nullptr, dflash_.get(), block_wins_ties_,
+                              kMiniBuildBackend == "hip");
     }
 
     spec::ChainDrafter* chain_drafter(std::uint32_t anchor, std::uint32_t position) override {
