@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "strix/pair/gather_fn.hpp"
 #include "strix/qwen35/config.hpp"
 #include "strix/qwen35/engine_types.hpp"
+#include "strix/session/slot_rows.hpp"
 
 namespace strix::spec { class DraftRows; }
 
@@ -46,6 +48,7 @@ struct HipEngineOptions {
     // range starts at layer 0, the final norm and head when it ends at the last layer.
     std::uint32_t layer_begin = 0;
     std::uint32_t layer_end = 0;
+    bool packed_paged_kv = true;  // independent of the single-session cache
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were
@@ -136,6 +139,16 @@ public:
         read_logits(o, rows, host);
     }
     void sync() const;
+
+    // One full-model forward over independent, contiguous groups of rows. Leading eager groups
+    // append prompt rows immediately. The rest stage a window whose prefix is kept by commit_slots.
+    void configure_slots(std::uint32_t slots);
+    void reset_slot(std::uint32_t slot);
+    void release_slot(std::uint32_t slot);
+    void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
+                       std::uint32_t eager, std::span<std::uint32_t> top);
+    void commit_slots(std::span<const std::uint32_t> keep);
+    void read_slot_logits(std::uint32_t row, std::span<float> logits) const;
 
     // MTP layer (blk.<layers>.* of a side GGUF: attn_norm, post_attention_norm, ffn_*, attn_q/k/v/output, q/k norms, nextn.enorm /
     // hnorm / eh_proj / shared_head_norm; bf16 or q8_0 matrices, F32 norms). The embedding and lm_head are the trunk's.
