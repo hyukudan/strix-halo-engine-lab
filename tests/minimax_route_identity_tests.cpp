@@ -69,6 +69,7 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix", "bp_codec.", false, "header of bp_codec.cpp"},
 };
 constexpr const char* exact_scope_files[] = {
+    "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
     "include/strix/prefill_headless.hpp",
     "include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
     // The MoE input transforms and their local helpers moved out of moe_core.

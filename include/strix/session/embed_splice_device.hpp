@@ -1,7 +1,7 @@
 #pragma once
 
 // Device half of the embed-rows splice (embed_splice.hpp), shared by every family's embed stage. One declaration,
-// one body per backend: src/session/embed_splice.hip (HIP) and src/cuda/core/embed_splice.cu (CUDA).
+// one body per backend: src/core/embed_splice.hip (HIP) and src/cuda/core/embed_splice.cu (CUDA).
 
 #include "strix/session/embed_splice.hpp"
 

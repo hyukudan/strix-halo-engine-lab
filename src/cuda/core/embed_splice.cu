@@ -1,5 +1,5 @@
 // CUDA body of the shared embed-rows splice (include/strix/session/embed_splice_device.hpp). Same contract and
-// arithmetic as the HIP body (src/session/embed_splice.hip): an exact 16-bit -> FP32 widening per element.
+// arithmetic as the HIP body (src/core/embed_splice.hip): an exact 16-bit -> FP32 widening per element.
 #include "strix/session/embed_splice_device.hpp"
 
 #include <cuda_fp16.h>
