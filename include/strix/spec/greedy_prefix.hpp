@@ -33,4 +33,13 @@ std::size_t greedy_verified_tokens(std::span<const std::uint32_t> candidates, Se
     return candidates.size();
 }
 
+// A matching stop is emitted as the pending selection; its input row is not kept.
+inline std::size_t greedy_matching_prefix(std::span<const std::uint32_t> candidates,
+                                         std::span<const std::uint32_t> target,
+                                         std::span<const std::uint32_t> stops) {
+    const auto matching = target.first(greedy_matching_prefix(candidates, target));
+    const auto stop = std::find_first_of(matching.begin(), matching.end(), stops.begin(), stops.end());
+    return static_cast<std::size_t>(stop - matching.begin());
+}
+
 }  // namespace strix::spec

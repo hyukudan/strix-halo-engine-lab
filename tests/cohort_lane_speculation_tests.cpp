@@ -545,6 +545,63 @@ void test_default_off() {
     check(dec.lane_speculation_steps() == 0 && be.chain_starts[0] == 0, "off: no speculator");
 }
 
+// Grouped targets prepare each lane, verify the concatenated rows once, then
+// feed each lane its own target selections. Capacity of one row exercises the
+// fallback used when the cohort fills the physical target step.
+void test_grouped_linear_arms() {
+    class Block final : public spec::ChainDrafter {
+    public:
+        explicit Block(double& now) : clock(now) {}
+        void draft(std::span<const std::uint32_t>, std::uint32_t k, std::vector<std::uint32_t>& out) override {
+            ++calls;
+            for (std::uint32_t j = 0; j < k; ++j) {
+                const bool reject = (anchor + j) % 11 == 0;
+                out.push_back(anchor + j + (reject ? 2U : 1U));
+            }
+            clock += 0.1;
+        }
+        void accept(std::span<const std::uint32_t>) override {}
+        double& clock;
+        std::uint32_t anchor = 0, calls = 0;
+    };
+    double clock = 0;
+    Block first(clock);
+    LaneSpeculator::Linear::Config cfg{8, true, 256, "block", 7, [&] { return clock; }};
+    LaneSpeculator::Linear a(cfg, &first), b(cfg, nullptr);
+    constexpr std::uint32_t stop[] = {111};
+    const std::uint32_t prompt_a[] = {7, 8, 9}, prompt_b[] = {1000, 1001, 1002};
+    a.start(prompt_a, 10);
+    b.start(prompt_b, 1003);
+    std::vector<std::uint32_t> all_a{10}, all_b{1003};
+    std::uint32_t proposed = 0, accepted = 0;
+    while (all_a.back() != stop[0]) {
+        first.anchor = all_a.back();
+        const bool tight = all_a.size() >= 40 && all_a.size() < 43;
+        const auto ra = a.prepare({100U, tight ? 1U : 7U, all_a.size() + 2, 0, {}, 2}, true);
+        const auto rb = b.prepare({1U, 1U, all_b.size() + 2, 0, {}, 2}, false);
+        check(ra.size() + rb.size() <= 8, "linear arms stay within the grouped row budget");
+        check(!tight || ra.size() == 1, "linear lane makes no draft at one-row capacity");
+        std::vector<std::uint32_t> scores(ra.begin(), ra.end());
+        scores.insert(scores.end(), rb.begin(), rb.end());
+        for (auto& id : scores) ++id;  // target greedy is input + 1 for every row
+        clock += 5.0;
+        std::vector<std::uint32_t> emitted;
+        const auto record = a.finish(std::span(scores).first(ra.size()), stop, 5.0, emitted);
+        all_a.insert(all_a.end(), emitted.begin(), emitted.end());
+        proposed += record.proposed;
+        accepted += record.accepted;
+        (void)b.finish(std::span(scores).last(rb.size()), {}, 5.0, emitted);
+        all_b.insert(all_b.end(), emitted.begin(), emitted.end());
+    }
+    check(first.calls != 0 && a.selector().stats(0).passes > 0 && a.selector().stats(1).passes > 0 &&
+              a.selector().switches() > 0, "linear arms probe and promote the block arm");
+    check(accepted > 0 && accepted < proposed, "linear arms keep only the verified prefix");
+    check(all_a.size() == 102 && all_a.back() == stop[0], "linear verification stops at the selected stop id");
+    for (std::size_t j = 0; j < all_a.size(); ++j) check(all_a[j] == 10 + j, "linear lane A greedy token identity");
+    for (std::size_t j = 0; j < all_b.size(); ++j) check(all_b[j] == 1003 + j, "linear lane B greedy token identity");
+    check(b.selector().size() == 1, "absent block assets leave the lookup arm");
+}
+
 }  // namespace
 
 int main() {
@@ -564,6 +621,7 @@ int main() {
     test_cancel(false);
     test_cancel(true);
     test_default_off();
+    test_grouped_linear_arms();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

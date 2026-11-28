@@ -8,6 +8,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <functional>
+#include <string_view>
 #include <vector>
 
 // Lone-lane speculation of the shared cohort decoder (CohortConfig::lane_speculation): one cohort lane runs the same
@@ -41,6 +43,44 @@ private:
 // commit, suspend() hands the lane to the round. The drafter keeps its learned walls and acceptance across a suspend.
 class LaneSpeculator {
 public:
+    // A lane whose owner groups several prepared windows in one target call.
+    // The owner supplies the row budget and runs the target; the shared lane
+    // owns draft selection, acceptance and the observation of every arm.
+    class Linear {
+    public:
+        struct Config {
+            std::uint32_t rows = 0;
+            bool copy = true;
+            std::uint32_t lookup_tokens = 1U << 16;
+            std::string_view model_name;
+            std::uint32_t model_depth = 0;
+            std::function<double()> clock_ms;
+            bool prefer_model = false;
+        };
+
+        Linear(const Config& config, spec::ChainDrafter* model);
+        Linear(const Linear&) = delete;
+        Linear& operator=(const Linear&) = delete;
+
+        void start(std::span<const std::uint32_t> prompt, std::uint32_t anchor);
+        std::span<const std::uint32_t> prepare(const spec::StepParams& params, bool model_ready);
+        spec::StepRecord finish(std::span<const std::uint32_t> greedy, std::span<const std::uint32_t> stops,
+                                double verify_ms, std::vector<std::uint32_t>& emitted);
+        [[nodiscard]] const spec::ArmSelector& selector() const { return selector_; }
+
+    private:
+        std::optional<spec::BlockDrafter> lookup_;
+        std::optional<spec::BlockDrafter> model_;
+        spec::ArmSelector selector_;
+        spec::Block block_;
+        std::vector<std::uint32_t> rows_;
+        std::uint64_t context_ = 0;
+        std::size_t arm_ = 0;
+        std::uint32_t anchor_ = 0;
+        double started_ms_ = 0.0;
+        bool model_ready_ = false;
+    };
+
     // max_rows: the widest window (anchor + drafts) the drafter may buy; validated by spec::make_block_drafter.
     LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const CohortConfig::LaneSpeculation& config,
                    std::uint32_t max_rows);

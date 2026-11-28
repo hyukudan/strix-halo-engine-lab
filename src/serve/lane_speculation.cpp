@@ -2,11 +2,85 @@
 #include "strix/serve/lane_speculation.hpp"
 
 #include "strix/spec/block_setup.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 
 namespace strix::serve {
+
+LaneSpeculator::Linear::Linear(const Config& config, spec::ChainDrafter* model)
+    : selector_([&] {
+          spec::ArmSelectorConfig policy;
+          policy.clock_ms = config.clock_ms;
+          return policy;
+      }()) {
+    spec::BlockSetup setup;
+    setup.max_rows = config.rows;
+    setup.tune = [&](spec::BlockConfig& c) {
+        c.copy = config.copy;
+        c.proposer.index.capacity = config.lookup_tokens;
+        c.clock_ms = config.clock_ms;
+    };
+    auto& lookup = spec::make_block_drafter(lookup_, setup);
+    const auto add_lookup = [&] { selector_.add(lookup, config.copy ? "lookup" : "serial"); };
+    if (!model || !config.prefer_model) add_lookup();
+    if (model) {
+        setup.tune = [&](spec::BlockConfig& c) {
+            c.copy = false;
+            c.chain_max_k = config.model_depth;
+            c.clock_ms = config.clock_ms;
+        };
+        setup.chain = [model](spec::BlockConfig&) { return model; };
+        selector_.add(spec::make_block_drafter(model_, setup), std::string(config.model_name), 0.0,
+                      [this](std::uint64_t, std::uint32_t rows) { return model_ready_ && rows > 1; });
+        if (config.prefer_model) add_lookup();
+    }
+}
+
+void LaneSpeculator::Linear::start(std::span<const std::uint32_t> prompt, std::uint32_t anchor) {
+    selector_.commit(prompt);
+    selector_.commit(std::span(&anchor, 1));
+    anchor_ = anchor;
+}
+
+std::span<const std::uint32_t> LaneSpeculator::Linear::prepare(const spec::StepParams& params, bool model_ready) {
+    if (!rows_.empty() || params.max_rows == 0 || params.remaining == 0 || params.tree_rows != 0)
+        throw std::logic_error("linear lane: invalid prepare");
+    model_ready_ = model_ready;
+    context_ = params.context;
+    arm_ = selector_.begin_pass(context_, std::min(params.max_rows, params.remaining));
+    started_ms_ = selector_.now_ms();
+    block_ = selector_.drafter(arm_).next(params);
+    rows_.push_back(anchor_);
+    rows_.insert(rows_.end(), block_.drafts.begin(), block_.drafts.end());
+    return rows_;
+}
+
+spec::StepRecord LaneSpeculator::Linear::finish(std::span<const std::uint32_t> greedy,
+                                              std::span<const std::uint32_t> stops, double verify_ms,
+                                              std::vector<std::uint32_t>& emitted) {
+    if (rows_.empty() || greedy.size() != rows_.size())
+        throw std::logic_error("linear lane: wrong verify row count");
+    const auto accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(block_.drafts, greedy, stops));
+    const auto kept = greedy.first(accepted + 1);
+    selector_.drafter(arm_).observe(block_, accepted, verify_ms, kept, context_);
+    selector_.end_pass(arm_, kept, selector_.now_ms() - started_ms_);
+    anchor_ = kept.back();
+    emitted.assign(kept.begin(), kept.end());
+    rows_.clear();
+    spec::StepRecord record;
+    record.source = block_.source;
+    record.rows = block_.rows();
+    record.proposed = static_cast<std::uint32_t>(block_.drafts.size());
+    record.accepted = accepted;
+    record.copy = block_.copy;
+    record.ext = block_.ext;
+    record.emitted = accepted + 1;
+    record.verify_ms = verify_ms;
+    record.draft_ms = block_.draft_ms;
+    return record;
+}
 
 void CohortLaneTarget::verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) {
     if (tokens.empty()) throw std::logic_error("cohort lane target: a verify needs the anchor row");

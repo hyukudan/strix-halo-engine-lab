@@ -23,13 +23,14 @@ ArbiterConfig arbiter_config(const BlockConfig& c) {
 }
 
 BlockDrafter::BlockDrafter(BlockConfig config, ChainDrafter* chain)
-    : config_(std::move(config)), chain_(chain), proposer_(config_.proposer), arbiter_(arbiter_config(config_)),
+    : config_(std::move(config)), chain_(chain), arbiter_(arbiter_config(config_)),
       chain_ms_(chain_steps_cap + 1, 0.0), chain_w_(chain_steps_cap + 1, 0.0), warm_sum_(chain_steps_cap + 1, 0.0),
       wall_n_(chain_steps_cap + 1, 0U), step_ms_(config_.chain_seed_step_ms) {
     if (config_.max_block < 1 || config_.max_block > config_.arbiter.windows.back())
         throw std::invalid_argument("block drafter: max_block must be within the arbiter windows");
     if (config_.chain_max_k < 1 || config_.chain_max_k > ext_.size())
         throw std::invalid_argument("block drafter: chain_max_k in 1..16");
+    if (config_.copy) proposer_.emplace(config_.proposer);
     if (!config_.clock_ms) config_.clock_ms = [] {
         using clock = std::chrono::steady_clock;
         return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
@@ -137,7 +138,7 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
         return b;
     }
     const std::uint32_t max_rows = std::min(params.max_rows, config_.max_block);
-    if (config_.copy) proposer_.propose(proposal_, {}, config_.max_block - 1);
+    if (proposer_) proposer_->propose(proposal_, {}, config_.max_block - 1);
     else proposal_.tokens.clear();
     StepInput in;
     in.lookup = config_.copy ? &proposal_ : nullptr;
@@ -463,7 +464,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     arbiter_.observe(oa, emitted);
     stats_.cost_fit = arbiter_.cost_fit();  // printed in strix-spec-stats (context cost mode and coefficients)
     stats_.has_cost_fit = true;
-    proposer_.commit(emitted);
+    commit(emitted);
     if (chain_) {
         if (path.empty()) chain_->accept(emitted);
         else chain_->accept_path(emitted, path);
@@ -472,7 +473,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
 
 void BlockDrafter::follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path) {
     arbiter_.reset_pending();
-    proposer_.commit(emitted);
+    commit(emitted);
     if (chain_) {
         if (path.empty()) chain_->accept(emitted);
         else chain_->accept_path(emitted, path);
