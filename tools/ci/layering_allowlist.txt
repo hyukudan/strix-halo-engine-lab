@@ -57,10 +57,10 @@ model-kernel src/cuda/models/ds41/ds41_prefill_kernels.cu 4
 model-kernel src/cuda/models/ds41/ds41_prefill_q8.cu 1
 model-kernel src/cuda/models/ds41/ds41_router_v2.cu 1
 model-kernel src/cuda/models/glm/cutlass_path.inl 8
-model-kernel src/cuda/models/glm/dsa.cu 22
+model-kernel src/cuda/models/glm/dsa.cu 21
 model-kernel src/cuda/models/glm/kda.cu 10
 model-kernel src/cuda/models/glm/native.cu 10
-model-kernel src/cuda/models/glm/producer/runtime.cu 14
+model-kernel src/cuda/models/glm/producer/runtime.cu 12
 model-kernel src/cuda/models/glm/projection.inl 8
 model-kernel src/cuda/models/glm/row_mma.cuh 2
 model-kernel src/cuda/models/minimax/fp32_identity.cu 5
