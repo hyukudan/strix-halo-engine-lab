@@ -1,11 +1,13 @@
 // strix-tokenize: the server's tokenizer from a GGUF file, for prompts and checks.
 //   MODEL may also be a Hugging Face tokenizer.json, or a model directory that holds one (EXL3 models such as GLM-5.3).
+//   A tokenizer.json outside the generic byte-level layouts is read with the ERNIE loader (the layout the server uses).
 //   strix-tokenize MODEL.gguf encode FILE   token IDs of FILE's bytes (special tokens parsed), comma-separated
 //   strix-tokenize MODEL.gguf plain FILE    same without special-token parsing
 //   strix-tokenize MODEL.gguf decode FILE   text of the comma/space-separated token IDs in FILE
 //   strix-tokenize MODEL.gguf time FILE [K] the tokenizer's load time and the encode time of FILE (special tokens parsed),
 //                                           K runs (default 5): first, min and median, and the token count
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/ernie_chat.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +18,7 @@
 #include <iterator>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -23,8 +26,15 @@ namespace {
 
 std::shared_ptr<const strix::serve::BpeTokenizer> load_tokenizer(const std::string& model) {
     namespace fs = std::filesystem;
-    if (fs::is_directory(model)) return strix::serve::BpeTokenizer::load_hf_json((fs::path(model) / "tokenizer.json").string());
-    if (fs::path(model).extension() == ".json") return strix::serve::BpeTokenizer::load_hf_json(model);
+    const auto json = fs::is_directory(model) ? (fs::path(model) / "tokenizer.json").string()
+                      : fs::path(model).extension() == ".json" ? model : std::string();
+    if (!json.empty()) {
+        try {
+            return strix::serve::BpeTokenizer::load_hf_json(json);
+        } catch (const std::invalid_argument&) {
+            return strix::serve::load_ernie_tokenizer(json);  // throws its own error when the layout is not ERNIE's either
+        }
+    }
     return strix::serve::BpeTokenizer::load_gguf(model);
 }
 
