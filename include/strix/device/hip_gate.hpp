@@ -38,9 +38,9 @@ void bind_hip_main(int& argc, char** argv, std::FILE* receipt = stderr, CodeLoad
 
 // For a service that has no main() of its own (the unified server binary): the start gate's runtime policy and
 // bind without a command line to strip. Same order and receipts as bind_hip_main (host memory mode, eager code
-// loading, device bind), so a served engine runs under the policy of its rank binary. Call before the first device
-// touch; the restart it may do repeats the whole process from /proc/self/cmdline. Refuses (throws Refusal) like
-// bind_hip. Without the HIP runtime it does nothing.
+// loading, device bind), so a served engine runs under the policy of its rank binary. Call before starting workers,
+// opening listeners or touching the device, since the gate may restart the process. On refusal it prints the reason
+// and exits with status 2. STRIX_HIP_SERVICE_GATE=0 skips the gate. Without the HIP runtime it does nothing.
 void bind_hip_service(std::FILE* receipt = stderr, CodeLoad code_load = CodeLoad::shared,
                       HostRegistration registration = HostRegistration::engine_pages);
 

@@ -114,6 +114,7 @@ void bind_hip_main(int& argc, char** argv, std::FILE* receipt, CodeLoad code_loa
 }
 
 void bind_hip_service(std::FILE* receipt, CodeLoad code_load, HostRegistration registration) {
+    if (!envcfg::flag("STRIX_HIP_SERVICE_GATE", true, EnvFlagMatch::exact)) return;
     char* no_argv[] = {nullptr};  // the restart reads /proc/self/cmdline; argv is only its fallback
     apply_runtime_policy(no_argv, receipt, code_load, registration);
     try {

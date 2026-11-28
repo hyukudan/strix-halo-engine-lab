@@ -3,6 +3,7 @@
 #include <stdexcept>
 #ifdef STRIX_MINIMAX_NATIVE
 #include "strix/dist/communicator_hip.hpp"
+#include "strix/device/hip_gate.hpp"
 #include "strix/deploy/minimax_layercut.hpp"
 #include "serve_runner.hpp"
 #include "minimax/serve/minimax_cohort.hpp"
@@ -469,6 +470,7 @@ public:
 };
 } // namespace
 std::unique_ptr<ServiceAssets> load_native_service(const ServePreparation& p) {
+    strix::device::bind_hip_service();
     return std::make_unique<NativeAssets>(p);
 }
 } // namespace strix::minimax::serve

@@ -7874,6 +7874,7 @@ if(STRIX_FAMILY_MINIMAX)
             set_tests_properties(minimax-session-gate-helpers PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
             add_test(NAME minimax-session-phasing COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/minimax_session_phasing_tests.py)
             add_test(NAME minimax-session-default-observer COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/minimax_session_default_probe_tests.py)
+            add_test(NAME minimax-serve-gate-audit COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/minimax_serve_gate_audit.py)
             # The prefix-reuse exactness gate itself needs the running pair; only its comparison logic is checked here.
             add_test(NAME minimax-prefix-cache-gate-selftest COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/minimax_prefix_cache_gpu_gate.py self-test)
         endif()
@@ -8084,7 +8085,7 @@ if(STRIX_FAMILY_MINIMAX)
             target_sources(strix_minimax_session_service PRIVATE src/minimax/serve/serve_runner.cpp)
             target_compile_definitions(strix_minimax_session_service PRIVATE STRIX_MINIMAX_NATIVE=1)
             target_link_libraries(strix_minimax_session_service PRIVATE strix_minimax_engine
-                strix_minimax_dspark strix_minimax_session_runtime)
+                strix_minimax_dspark strix_minimax_session_runtime strix_device_hip)
             add_executable(strix-minimax-rank apps/minimax_rank_main.cpp src/bp_codec.cpp src/handoff.cpp)  # bp-v1: RTX hand-off frames
             target_link_libraries(strix-minimax-rank PRIVATE strix_minimax_engine strix_minimax_dspark strix_minimax_serve strix_minimax_session_runtime strix_device_hip)
             target_compile_features(strix-minimax-rank PRIVATE cxx_std_20)
