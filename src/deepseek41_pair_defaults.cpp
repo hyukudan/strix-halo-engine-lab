@@ -10,8 +10,6 @@
 #include "strix/device/profiles.hpp"
 #include "strix/host_memory.hpp"
 #include "strix/session/speculation_default.hpp"
-#include "strix/session/drafter_discovery.hpp"
-#include "strix/ds41_dspark_files.hpp"
 
 #include <algorithm>
 #include <array>
@@ -495,23 +493,6 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         if (two_ranks && !has(user, "--no-tp-attention")) def.emplace_back("--tp-attention");
         if (!has(user, "--engram-mapped")) def.emplace_back("--engram-direct");
     }
-    const auto find_drafter = [&]() -> std::string {
-        for (const auto& root : {parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
-            if (root.empty()) continue;
-            if (auto draft = strix::session::find_drafter_by_suffix(root, strix::ds41::dspark::sidecar_suffix,
-                                                                  probe.list, probe.file); !draft.empty())
-                return draft;
-        }
-        return {};
-    };
-    if (app == App::batch && !model.empty() && !has(user, "--draft") &&
-        !has(user, strix::session::speculation_opt_out_flag.data()) &&
-        !strix::session::speculation_environment_off(env(strix::session::speculation_environment))) {
-        const auto mode = last_value(user, "--mode");
-        if (mode.empty() || mode == "auto" || mode == "spec") {
-            if (const auto draft = find_drafter(); !draft.empty()) def.insert(def.end(), {"--draft", draft});
-        }
-    }
     if (app == App::serve) {
         def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows", "auto"});
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||
@@ -533,7 +514,14 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         }()) {
             notice("serve DSpark off (--prefix-session-snapshots is not exact with --dspark)");
         } else {
-            const auto draft = find_drafter();
+            std::string draft;
+            for (const auto& root : std::vector<std::string>{parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
+                if (root.empty() || !draft.empty()) continue;
+                auto names = probe.list(root);
+                std::sort(names.begin(), names.end());
+                for (const auto& n : names)
+                    if (n.ends_with("-DSpark-MXFP4.gguf")) { draft = root + "/" + n; break; }
+            }
             if (draft.empty()) {
                 notice("serve DSpark off (no *-DSpark-MXFP4.gguf next to the model)");
             } else {
@@ -585,7 +573,7 @@ DsparkSettings resolve_dspark_settings() {
     const bool copy_rows8 = raw != nullptr && std::strcmp(raw, "8") == 0;  // anything else: six rows
     // Report the row count rather than the raw text.
     ::strix::envcfg::record("STRIX_DS41_COPY_ROWS", raw, copy_rows8 ? "8" : "6");
-    return {copy_rows8, ::strix::envcfg::flag("STRIX_DS41_SPEC_ARBITER", true)};
+    return {copy_rows8, ::strix::envcfg::flag("STRIX_DS41_SPEC_ARBITER", false)};
 }
 
 Effective::Effective(App app, int& argc, char**& argv, const Build& build) {

@@ -1,4 +1,3 @@
-#include "strix/env_flags.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/deepseek41_batch_dspark.hpp"
@@ -13,7 +12,6 @@
 #include "strix/ds41_exact_flags.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_dspark.hpp"
-#include "strix/session/speculation_default.hpp"
 
 #include "ds41_hetero_stage.hpp"
 
@@ -79,7 +77,7 @@ using strix::deepseek41::BatchRow;
 using strix::deepseek41::BatchSequence;
 
 struct Args {
-    std::string model, transport = "emulate", prompts, fill_ids, mode = "auto", n_list = "1,2,4,8";
+    std::string model, transport = "emulate", prompts, fill_ids, mode = "batch", n_list = "1,2,4,8";
     std::uint32_t rank = 0, layers = 40, generate = 32, max_positions = 4096, fill = 0, prompt_rows = 8;
     unsigned connect_timeout = 60;
     bool tp = false, engram_direct = false, check = false, gather = false, print_rows = false;
@@ -89,7 +87,7 @@ struct Args {
     std::string state_out;
     const strix::deepseek41::AttentionState* context = nullptr;  // loaded --context-state
     std::string draft, vocab = "full", window = "controller";      // --mode spec
-    bool spec_only = false, draft_headroom = false, no_spec = false;
+    bool spec_only = false;
     std::uint32_t draft_ranks = 2;  // 2 (default since P17.2): drafts on both ranks (a request's context on rank slot % 2); 1: rank 0
     // --aba K [--aba-flags filter,direct,seghpw,fold,f16,live,engtp] (--mode batch): each N run 2K times from the same start, the listed
     // attention flags (STRIX_DS41_IDX_CAND_FILTER, STRIX_DS41_IDX_DIRECT, STRIX_DS41_ATTN_SEG_HPW,
@@ -497,7 +495,7 @@ bool windows_gate(BatchForward& fwd, const Args& a, const std::vector<std::vecto
 // for the widest step (extended_max_rows): a step of 9..16 rows carries all its rows.
 struct SpecPacket {
     static constexpr std::uint32_t capacity = BatchForward::extended_max_rows;
-    std::uint32_t magic = 0x53504b32U, done = 0, rows = 0, commits = 0, lookup = 0;
+    std::uint32_t magic = 0x53504b31U, done = 0, rows = 0, commits = 0;
     std::uint32_t row[capacity][2]{};     // slot, token
     std::uint32_t commit[capacity][2]{};  // slot, kept
 };
@@ -565,7 +563,6 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
     };
     std::vector<Trace> traces(n);
     const auto send = [&](SpecPacket& pk) {  // one 512-byte message (the size of a draft round, which may come instead)
-        if (pk.rows > std::size(pk.row)) throw std::logic_error("spec gate: step row limit");
         if (!two_ranks) return;
         std::array<std::byte, strix::deepseek41::BatchSpeculator::round_bytes> o{}, i{};
         std::memcpy(o.data(), &pk, sizeof pk);
@@ -579,7 +576,7 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
         so.rank = 1U;
         so.world = 2U;
         so.exchange = [&](std::span<const std::byte> out, std::span<std::byte> in) { fwd.exchange_host(out, in); };
-        strix::deepseek41::BatchSpeculator spec(fwd, drafter, n, so);
+        strix::deepseek41::BatchSpeculator spec(fwd, *drafter, n, so);
         for (std::uint32_t i = 0; i < n; ++i) spec.start(i, prompts[i]);
         FollowerCheck check(n);
         check.compare_states = !stage || stage->local();
@@ -601,15 +598,12 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
             SpecPacket pk;
             std::memcpy(&pk, i.data(), sizeof pk);
             if (pk.magic != SpecPacket{}.magic) throw std::runtime_error("spec gate: bad control packet");
-            if (pk.rows > std::size(pk.row) || pk.commits > std::size(pk.commit))
-                throw std::runtime_error("spec gate: invalid packet widths");
             for (std::uint32_t c = 0; c < pk.commits; ++c) {
                 spec.follow_commit(pk.commit[c][0], pk.commit[c][1]);
                 check.commit(pk.commit[c][0], pk.commit[c][1]);
             }
             spec.follow_stage(last, last_tokens, step);
             if (pk.done) break;
-            spec.follow_lookup_windows(pk.lookup);
             last.assign(pk.rows, BatchRow{});
             for (std::uint32_t r = 0; r < pk.rows; ++r) last[r] = {pk.row[r][0], pk.row[r][1]};
             last_tokens = step_rows(last);
@@ -639,7 +633,6 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
     strix::deepseek41::BatchSpecOptions so;
     so.vocabulary = a.vocab;
     so.prompt_rows = a.prompt_rows;
-    if (a.draft_headroom) so.ordinary_rows = BatchForward::max_rows;
     if (a.window.rfind("fixed:", 0) == 0) so.fixed_rows = static_cast<std::uint32_t>(std::stoul(a.window.substr(6)));
     else if (a.window != "controller") throw std::invalid_argument("--window is controller or fixed:R");
     const bool split = two_ranks && a.draft_ranks == 2U;
@@ -649,7 +642,7 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
     }
     double split_step = 0.0;  // a split decode: the wall of the last step (the FRONT's boundaries, the forward, the TAIL)
     if (stage) so.step_seconds = [&] { return split_step; };
-    strix::deepseek41::BatchSpeculator spec(fwd, drafter, n, so);
+    strix::deepseek41::BatchSpeculator spec(fwd, *drafter, n, so);
     for (std::uint32_t i = 0; i < n; ++i) spec.start(i, prompts[i]);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> commits;
     double wall_decode = 0.0;  // decode-only steps end to end on rank 0 (the control packet included)
@@ -703,13 +696,12 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
                     pk.commits = static_cast<std::uint32_t>(commits.size());
                     for (std::size_t c = 0; c < commits.size(); ++c) pk.commit[c][0] = commits[c].first, pk.commit[c][1] = commits[c].second;
                 }
-                spec.resume(g.parked);
-                pk.lookup = spec.lookup_window_slots();
                 pk.rows = static_cast<std::uint32_t>(g.rows.size());
                 for (std::size_t r = 0; r < g.rows.size(); ++r) pk.row[r][0] = g.rows[r].slot, pk.row[r][1] = g.rows[r].token;
                 send(pk);
                 const auto t_step = std::chrono::steady_clock::now();
                 const auto decode_before = spec.stats().decode_steps;
+                spec.resume(g.parked);
                 const auto& tokens = step_rows(g.rows);
                 split_step = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
                 std::vector<std::pair<std::uint32_t, RowRecord>> recs(g.rows.size());
@@ -769,7 +761,6 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
         const auto decode_before = spec.stats().decode_steps;
         const auto& plan = spec.plan(active, remaining);
         put_commits();
-        pk.lookup = spec.lookup_window_slots();
         pk.rows = static_cast<std::uint32_t>(plan.rows.size());
         for (std::size_t r = 0; r < plan.rows.size(); ++r) pk.row[r][0] = plan.rows[r].slot, pk.row[r][1] = plan.rows[r].token;
         send(pk);
@@ -887,7 +878,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.slice_logits = a.check && !a.gather;
     o.gather_logits = a.check && a.gather;
     const bool spec = a.mode == "spec";
-    o.capture_main_hidden = spec && !a.draft.empty() && (rank == 0U || a.draft_ranks == 2U);  // the drafters' input rows
+    o.capture_main_hidden = spec && (rank == 0U || a.draft_ranks == 2U);  // the drafters' input rows
     BatchForward fwd(a.model, o);
     std::unique_ptr<strix::ds41::hetero::Stage> stage;
     std::uint64_t hetero_exchanges = 0;
@@ -910,7 +901,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
         stage->connect();
     }
     std::unique_ptr<strix::ds41::dspark::DeviceDrafter> drafter;
-    if (spec && !a.draft.empty() && (rank == 0U || (a.draft_ranks == 2U && comm))) {
+    if (spec && (rank == 0U || (a.draft_ranks == 2U && comm))) {
         const auto w = strix::ds41::dspark::load_weights(a.model, a.draft);
         drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
         if (print) std::printf("drafter %s on %s (one drafting context per request), window policy %s, vocabulary %s\n", a.draft.c_str(),
@@ -1179,8 +1170,7 @@ int main(int argc, char** argv) try {
         else if (s == "--context-state") a.context_state = next();
         else if (s == "--state-out") a.state_out = next();
         else if (s == "--connect-timeout") a.connect_timeout = static_cast<unsigned>(std::stoul(next()));
-        else if (s == "--draft") a.draft = next(), a.no_spec = false;
-        else if (strix::session::speculation_opt_out_argument(s)) a.draft.clear(), a.no_spec = true;
+        else if (s == "--draft") a.draft = next();
         else if (s == "--vocab") a.vocab = next();
         else if (s == "--window") a.window = next();
         else if (s == "--spec-only") a.spec_only = true;
@@ -1199,24 +1189,9 @@ int main(int argc, char** argv) try {
         else throw std::invalid_argument("unknown argument " + s);
     }
     if (a.model.empty() || a.prompts.empty()) throw std::invalid_argument("usage: strix-deepseek41-batch MODEL.gguf --prompts a.ids,b.ids --n 1,2,4,8 ...");
-    const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
-    const bool default_spec = !a.no_spec && !strix::session::speculation_environment_off(
-        strix::envcfg::text(strix::session::speculation_environment)) &&
-        !strix::session::speculation_environment_off(strix::envcfg::text("STRIX_DS41_SPEC_ARBITER")) &&
-        !strix::session::speculation_environment_off(strix::envcfg::text("STRIX_DS41_LOOKUP")) &&
-        (!baseline || !*baseline || baseline[0] == '0');
-    if (a.mode == "auto") {
-        const bool can_speculate = a.fill == 0U && a.context_state.empty() && a.state_out.empty() && a.aba == 0U;
-        a.mode = can_speculate && (!a.draft.empty() || default_spec) ? "spec" : "batch";
-        if (a.mode == "spec" && !a.check) a.spec_only = true;
-    }
-    if (a.no_spec) a.mode = a.mode == "spec" ? "batch" : a.mode;
-    if (a.mode == "spec" && a.hetero_listen.empty() && !a.hetero_local && strix::envcfg::text("STRIX_DS41_BATCH_ROWS16") == nullptr) {
-        a.draft_headroom = ::setenv("STRIX_DS41_BATCH_ROWS16", "1", 0) == 0;
-    }
-    if (a.draft.empty()) a.draft_ranks = 1;
     if (a.mode != "batch" && a.mode != "alone" && a.mode != "both" && a.mode != "windows" && a.mode != "spec")
         throw std::invalid_argument("--mode is batch, alone, both, windows or spec");
+    if (a.mode == "spec" && a.draft.empty()) throw std::invalid_argument("--mode spec needs --draft DSPARK.gguf");
     if (a.prompt_rows == 0U || a.prompt_rows > BatchForward::max_rows) throw std::invalid_argument("--prompt-rows must be in 1..8");
     if (a.fill != 0U && a.fill_ids.empty()) throw std::invalid_argument("--fill needs --fill-ids");
     if (!a.hetero_listen.empty() && a.hetero_token.empty()) throw std::invalid_argument("--hetero-listen needs --hetero-token-file");

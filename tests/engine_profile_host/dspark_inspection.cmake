@@ -3,7 +3,7 @@ foreach(case IN ITEMS unset enabled invalid lookup_disabled)
     set(env_args --unset=STRIX_DS41_COPY_ROWS --unset=STRIX_DS41_SPEC_ARBITER
         --unset=STRIX_DS41_LOOKUP --unset=STRIX_DS41_PROFILE STRIX_DS41_PACKS=0)
     set(rows "6 (default)")
-    set(arbiter "1 (default)")
+    set(arbiter "0 (default)")
     if(case STREQUAL "enabled" OR case STREQUAL "lookup_disabled")
         list(APPEND env_args STRIX_DS41_COPY_ROWS=8 STRIX_DS41_SPEC_ARBITER=1)
         set(rows "8 (set)")
