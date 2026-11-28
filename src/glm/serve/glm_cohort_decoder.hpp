@@ -275,12 +275,17 @@ private:
 // The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain only (no context drafts, as the
 // lead), at most kmax per window; the row-cost prior is the lead's G2 seed (30 + 11 * rows + 2.5 * windows ms) until
 // the decoder's own fit of the observed steps replaces it; one prompt slice = one lead chunk between decode rounds.
+// Prompt pacing = the lead's PrefillInterleave base: a chunk owes the decoding requests ONE decode round
+// (PrefillDecodeDebt), so every step runs one prompt slice and one decode pass. That is prompt_share 0 (no time
+// debt); the default share 1 holds the next admission until the decoders got as many ms as the prompt pass took,
+// i.e. ~prompt_ms / step_ms rounds (a 33-row GLM pair prompt ~360-460 ms vs a 1-lane step ~80 ms: ~5 rounds).
 [[nodiscard]] inline ::strix::serve::CohortConfig glm_cohort_scheduling(const CohortDecoderConfig& c) {
     ::strix::serve::CohortConfig config;
     config.context_draft = false;
     config.max_draft = c.kmax;
     config.prior = ::strix::serve::CycleCost{30.0, 11.0, 2.5, 0.0};
     config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);
+    config.prompt_share = 0.0;
     return config;
 }
 

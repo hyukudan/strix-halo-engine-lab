@@ -8,6 +8,7 @@
 #include "strix/dist/transport.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/replicated_cohort.hpp"
+#include "strix/serve/step_planner.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -335,8 +336,32 @@ void run_pair(std::uint32_t n, std::uint32_t kmax) {
 
 }  // namespace
 
+// Prompt pacing (glm_cohort_scheduling): the lead's PrefillInterleave base owes ONE decode round per prompt chunk, so
+// after a prompt pass of 400 ms and one 80 ms decode round the next waiting prompt runs in the very next step (with
+// the decode pass of the decoding lane). The shared default share 1 would still owe 320 ms there (4 more rounds).
+void run_pacing() {
+    const std::string name = "pacing";
+    std::cerr << name << '\n';
+    const auto cfg = gs::glm_cohort_scheduling(config(3U, 512U));
+    check(cfg.prompt_share == 0.0, name + ": GLM scheduling owes no decode time per prompt ms (one round per chunk)");
+    const sv::StepLane lanes[2] = {{0U, false, 0U, 0U, 0U, 0U, true}, {1U, true, 33U, 1U, 0U, 0U, true}};
+    const auto admits_after_one_round = [&](double share) {
+        sv::StepPlanner planner;
+        sv::StepLimits limits;
+        limits.prompt_share = share;
+        (void)planner.plan(lanes, limits);
+        planner.account(400.0, 80.0, 0.0, 33U);  // a 33-row prompt pass, then one decode round of the other lane
+        const auto plan = planner.plan(lanes, limits);
+        const bool decodes = plan.decode_lanes.size() == 1U && plan.decode_lanes[0] == 0U;
+        return decodes && plan.prompt.size() == 1U && plan.prompt[0].lane == 1U;
+    };
+    check(admits_after_one_round(cfg.prompt_share), name + ": the next prompt runs after one decode round");
+    check(!admits_after_one_round(1.0), name + ": (contrast) a share of 1 holds it while 320 ms are owed");
+}
+
 int main() {
     try {
+        run_pacing();
         for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
             run_single(n, 3U, 0U);
             run_single(n, 3U, 4U);
