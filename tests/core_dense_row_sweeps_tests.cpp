@@ -65,6 +65,8 @@ int main() {
         check(plan.tail < dl::kTightChunkRows && chunked == loop, "row chunks + tail == the 16-row loop's calls", rows);
     }
     static_assert(dl::tight_row_chunks(2048U).chunks == 128U && dl::tight_row_chunks(2048U).tail == 0U);
+    // the grid for narrow views only (512 / 1024 outputs at 16 per block: 32 / 64 blocks), the loop for wide ones (4096: 256)
+    static_assert(dl::use_chunk_grid(32U) && dl::use_chunk_grid(64U) && !dl::use_chunk_grid(65U) && !dl::use_chunk_grid(256U));
     if (failures == 0) std::printf("core dense_row_sweeps tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }

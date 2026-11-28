@@ -1,7 +1,7 @@
 // Decode tight BF16 GEMV: the rows-1 bucket (one output per wave, chunk loop unrolled by two) stores the same bits as
 // the two-outputs-per-wave tile it replaced, for single launches and same-input groups, FP32 and BF16-rounded stores,
 // K with an odd chunk count per lane, partial blocks, non-finite / signed-zero / subnormal activations.
-// Tall form (enqueue_tight_row_chunks): BF16 and E4M3-b128 views, FP32 and BF16-rounded stores, rows 17 / 2053 / 4096:
+// Tall form (enqueue_tight_row_chunks): BF16 and E4M3-b128 views (32 / 64 column blocks: grid; 65: loop), both stores, rows 17 / 2053 / 4096:
 // bitwise the loop of 16-row enqueue_tight_rows calls it replaces (the exact prefill sweep of an engine linear).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -167,7 +167,7 @@ int main() {
     }
     std::printf("dense-linear-tight-rows: %zu outputs bitwise equal (rows-1 tile vs two outputs per wave)\n", compared);
     std::size_t tall_compared = 0;
-    const struct { unsigned K, outputs, rows; } shapes[] = {{4096U, 512U, 17U}, {4096U, 512U, 2053U}, {1024U, 1040U, 4096U}};
+    const struct { unsigned K, outputs, rows; } shapes[] = {{4096U, 512U, 17U}, {4096U, 512U, 2053U}, {4096U, 1024U, 2053U}, {1024U, 1040U, 4096U}};
     for (const auto& t : shapes) {
         const bool pass = tall<Format::bf16, false>(t.K, t.outputs, t.rows, random, tall_compared) &&
                           tall<Format::bf16, true>(t.K, t.outputs, t.rows, random, tall_compared) &&

@@ -107,6 +107,13 @@ inline constexpr unsigned kTightChunkRows = 16U, kMaxGridY = 65535U;
 [[nodiscard]] constexpr TightRowChunks tight_row_chunks(unsigned rows) {
     return {rows / kTightChunkRows, rows % kTightChunkRows};
 }
+// The chunk grid only for narrow views: a 16-row call of at most kChunkGridMaxBlocks column blocks (<= 1.6 blocks of 128
+// threads per CU on a 40-CU device) is latency bound, so batching its chunks fills the device. A wider call already
+// fills it; batching its chunks only puts several chunks' 16 input rows in flight at once against the streaming weights
+// (measured, ERNIE EXACT 8K rank 0: 256-block views o_proj / fc2 +4..14 % per step, 32..64-block views -5..-27 %), so
+// those keep the 16-row loop. Either way the stored bits are the loop's.
+inline constexpr unsigned kChunkGridMaxBlocks = 64U;
+[[nodiscard]] constexpr bool use_chunk_grid(unsigned column_blocks) { return column_blocks <= kChunkGridMaxBlocks; }
 } // namespace strix::core::dense_linear
 
 #if defined(__HIPCC__)
@@ -459,6 +466,7 @@ inline hipError_t enqueue_bf16_tight_rows_group(const View* w, float* const* out
 // in far fewer launches: every whole 16-row chunk runs in ONE grid (chunk_kernel, grid.y = chunk), the tail (< 16 rows)
 // is one enqueue_tight_rows call. A 16-row launch of a narrow view has few column blocks (512 outputs: 32 blocks of 128
 // threads on 40 CUs), so the loop is latency bound; the chunk grid fills the device with the same per-block work.
+// Views wider than kChunkGridMaxBlocks column blocks keep the loop (use_chunk_grid).
 // Rows of one view are independent (per-row bits do not depend on the bucket or the chunk), so the stored values are
 // bitwise those of the loop (plan: tight_row_chunks above).
 
@@ -470,6 +478,16 @@ inline hipError_t enqueue_tight_row_chunks(View w, const float* input, float* ou
     if (rows <= kTightChunkRows) return enqueue_tight_rows<Format, RoundBf16>(w, input, output, rows, stream);
     const auto plan = tight_row_chunks(rows);
     const unsigned blocks = (w.outputs + block_outputs - 1U) / block_outputs;
+    if (!use_chunk_grid(blocks)) {  // a wide view: the incumbent 16-row loop
+        for (unsigned first = 0; first < rows; first += kTightChunkRows) {
+            const unsigned n = rows - first < kTightChunkRows ? rows - first : kTightChunkRows;
+            if (const auto status = enqueue_tight_rows<Format, RoundBf16>(w, input + std::size_t{first} * w.inputs,
+                                                                          output + std::size_t{first} * w.outputs, n, stream);
+                status != hipSuccess)
+                return status;
+        }
+        return hipSuccess;
+    }
     for (unsigned c = 0; c < plan.chunks; c += kMaxGridY) {
         const unsigned n = plan.chunks - c < kMaxGridY ? plan.chunks - c : kMaxGridY;
         const std::size_t first = std::size_t{c} * kTightChunkRows;
