@@ -137,7 +137,7 @@ inline void require_mini_calibrated_cli_slot(const MiniLowBitRows& lowbit, std::
 template <class Load>
 auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, profile::Name tier,
                        const MiniWeightOptions& options, const weight::WeightLoadScope& scope,
-                       weight::WeightLoadExtent extent, std::string_view route, Load load) {
+                       weight::WeightLoadExtent extent, [[maybe_unused]] std::string_view route, Load load) {
     const bool lowbit = mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage);
     const auto arithmetic = core::resident_lowbit_arithmetic(profile::resolve(kMiniProfile, options.tier));
     const auto group_scale_storage = [](weight::FormatId storage) {
