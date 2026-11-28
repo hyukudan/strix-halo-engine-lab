@@ -12,6 +12,12 @@
 #include <string>
 #include <vector>
 
+// GCC 13 -O2 reports a false -Warray-bounds / -Wstringop-overflow on the inlined copy of a one-token request vector.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
+
 namespace {
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
