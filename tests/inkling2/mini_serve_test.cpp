@@ -752,7 +752,7 @@ void profile_parity() {
         const auto decode_key = mini::mini_promotion_execution(keyed, mini::mini_decode_workload(keyed, {lo, 1U}));
         const auto prefill_key = mini::mini_promotion_execution(keyed, mini::mini_prompt_workload(keyed, lo - 256U));
         constexpr auto npos = std::string::npos;
-        require(decode_key.find(" context=request lanes=1 chunk=2048 prefill_rows=0 decode_rows=1 ") != npos &&
+        require(decode_key.find(" context=request lanes=1 chunk=request prefill_rows=0 decode_rows=1 ") != npos &&
                     decode_key.find("settings=pack=" + pack + "|route=cli|ranks=1") != npos,
                 "the decode promotion key is request-sized and names the run scope");
         require(prefill_key.find(" context=request lanes=1 chunk=2048 prefill_rows=2048 decode_rows=0 ") != npos,
@@ -760,7 +760,8 @@ void profile_parity() {
         require(mini::mini_promotion_execution({product, lo, 2048U, "cuda"}, mini::mini_decode_workload(keyed, {lo, 1U}))
                     .empty(),
                 "a run without a promotion scope spells no promotion key");
-        const mini::MiniPromptExecution longer{product, hi, 2048U, "cuda", &scope};
+        // The command line's prefill chunk follows the prompt (min(configured, prompt)): a decode key leaves it out.
+        const mini::MiniPromptExecution longer{product, hi, 8192U, "cuda", &scope};
         const auto longer_key = mini::mini_promotion_execution(longer, mini::mini_decode_workload(longer, {hi, 1U}));
         require(!longer_key.empty() && longer_key.substr(longer_key.find(" context=")) ==
                                            decode_key.substr(decode_key.find(" context=")),

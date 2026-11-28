@@ -184,9 +184,13 @@ namespace detail {
     const std::string context = prompt_sized    ? std::string("prompt")
                                 : request_sized ? std::string("request")
                                                 : std::to_string(w.context_capacity);
+    // A request-sized decode pass (no prefill rows) prices no prefill chunk; the command line sizes that chunk from the
+    // request too (min(configured, prompt)), so the key spells it `request` and every request of the band shares it.
+    const std::string chunk = request_sized && w.prefill_rows == 0U ? std::string("request")
+                                                                     : std::to_string(w.prefill_chunk);
     std::string out = "exec/v1 backend=" + std::string(execution.backend) + " device=" + std::string(execution.device);
     out += " prompt=" + std::to_string(w.prompt_tokens) + " context=" + context +
-           " lanes=" + std::to_string(w.lanes) + " chunk=" + std::to_string(w.prefill_chunk) +
+           " lanes=" + std::to_string(w.lanes) + " chunk=" + chunk +
            " prefill_rows=" + (prompt_sized ? "prompt" : std::to_string(w.prefill_rows)) + " decode_rows=" + std::to_string(w.decode_rows) +
            " verify_rows=" + std::to_string(w.verify_rows) + " generated=" + std::to_string(w.generated_tokens);
     if (!execution.settings.empty()) out += " settings=" + std::string(execution.settings);

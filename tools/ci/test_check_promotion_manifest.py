@@ -98,6 +98,19 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "both capacities"):
             validate({**entry, "reference": key.replace("prefill_rows=512", "prefill_rows=prompt")})
 
+    def test_request_sized_chunk_only_in_a_request_sized_decode_band(self):
+        key = self.draft["reference"].replace("context=8192", "context=request").replace(
+            "chunk=512 prefill_rows=512", "chunk=request prefill_rows=0")
+        entry = {**self.draft, "reference": key, "phase": "decode",
+                 "gate": {**self.proof, "receipt_sha256": "c" * 64},
+                 "timing": {"samples": self.timing["samples"], "receipt_sha256": "d" * 64}}
+        self.assertGreater(validate(entry), 1.02)
+        for bad in ({**entry, "phase": "prefill"}, {**entry, "reference": key.replace("context=request", "context=8192")},
+                    {**entry, "reference": key.replace("prefill_rows=0", "prefill_rows=512")}):
+            with self.subTest(bad=bad["phase"] + bad["reference"][60:120]), \
+                    self.assertRaisesRegex(ValueError, "request-sized decode band"):
+                validate(bad)
+
     def test_historical_allowances_only_shrink(self):
         validate_legacy_limits({"file": {"band": 1}}, {"file": {"band": 2}})
         with self.assertRaisesRegex(ValueError, "only shrink"):

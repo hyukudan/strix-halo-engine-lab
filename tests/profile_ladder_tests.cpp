@@ -2012,6 +2012,19 @@ void promoted_band() {
     require(p::ladder_promotion_execution({"hip", kProductA, {4096, 4095, 1, 512, 512}, "tp2", kScope},
                                           Capacity::request_sized).empty(),
             "a request-sized capacity holds at least the prompt");
+    // A request-sized decode pass (no prefill rows) prices no prefill chunk: requests whose command line sized another
+    // chunk share the key; the prefill key keeps its chunk.
+    const auto decode_key = [](std::uint32_t positions, std::uint32_t chunk) {
+        return p::ladder_promotion_execution({"hip", kProductA, {positions, positions, 1, chunk, 0, 1}, "tp2", kScope},
+                                             Capacity::request_sized);
+    };
+    const auto short_decode = decode_key(734, 478), long_decode = decode_key(8473, 8192);
+    require(short_decode.find("context=request lanes=1 chunk=request prefill_rows=0 decode_rows=1") != std::string::npos &&
+                short_decode.substr(short_decode.find(" context=")) == long_decode.substr(long_decode.find(" context=")),
+            "a request-sized decode key leaves the request's prefill chunk out");
+    require(request_run(4096, 4352, Capacity::request_sized).promotion.find("chunk=512 prefill_rows=512") !=
+                std::string_view::npos,
+            "a request-sized prefill key keeps its chunk");
 }
 
 void recaptured_grant() {

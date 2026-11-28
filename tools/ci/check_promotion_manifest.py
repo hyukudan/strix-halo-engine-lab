@@ -16,7 +16,7 @@ LEGACY = ROOT / "tools/ci/profile_legacy_receipts.json"
 SHA = r"[0-9a-f]{64}"
 IDENTITY = r"[^\s{},;|=]+"
 SCOPE = re.compile(r"ladder-arm/v4;exec/v1 backend=(hip|cuda) device=([^;]+?) prompt=(\d+)"
-                   r" context=([1-9]\d*|prompt|request) lanes=(\d+) chunk=([1-9]\d*) prefill_rows=(\d+|prompt) decode_rows=\d+"
+                   r" context=([1-9]\d*|prompt|request) lanes=(\d+) chunk=([1-9]\d*|request) prefill_rows=(\d+|prompt) decode_rows=\d+"
                    r" verify_rows=\d+ generated=\d+ settings=([^;]+);([^;]+);candidate=([^;]+);tier=(fast|turbo)")
 LEGACY_FORMS = {
     "band": re.compile(r"\.band_bound\s*=\s*true\b"),
@@ -94,10 +94,13 @@ def validate(entry):
     reference = entry["reference"]
     match = SCOPE.fullmatch(reference) if isinstance(reference, str) else None
     check(match, f"{key}: incomplete execution reference")
-    backend, product, prompt, capacity, lane, _, prefill_rows, settings, denominator, candidate, tier = match.groups()
+    backend, product, prompt, capacity, lane, chunk, prefill_rows, settings, denominator, candidate, tier = match.groups()
     if "prompt" in (capacity, prefill_rows):
         check(capacity == prefill_rows == "prompt" and entry["phase"] == "prefill",
               f"{key}: prompt-sized capacity requires both capacities in a prefill band")
+    if chunk == "request":
+        check(capacity == "request" and prefill_rows == "0" and entry["phase"] == "decode",
+              f"{key}: a request-sized chunk belongs to a request-sized decode band")
     check(tag(product, re.escape(entry["device"]) + rf"(?::[^|]+)?\|[^|]+\|cu[1-9]\d*\|mem[1-9]\d*\|clk[1-9]\d*\|{backend}\d+\|drv\d+"),
           f"{key}: expected a full device product identity")
     arm_token = rf"({IDENTITY})=(?:{IDENTITY})?{{{IDENTITY}}}"
