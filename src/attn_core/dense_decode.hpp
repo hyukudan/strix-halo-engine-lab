@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <hip/hip_runtime.h>
 #include "core/wave_uniform.hpp"
 #include "strix/attn_row_share.hpp"
@@ -61,12 +62,31 @@ __global__ void __launch_bounds__(256) rope_table_kernel(Params p, float* rope) 
     rope[2U * idx + 1U] = s;
 }
 
+// Map a logical position to a row. A block's payload can contain many
+// layers and both K and V; plane selects the corresponding slice.
+template <class T, unsigned BlockRows>
+struct PagedCache {
+    static_assert(BlockRows > 0 && (BlockRows & (BlockRows - 1U)) == 0);
+    T* const* blocks;
+    std::size_t plane;
+};
+
+template <class T>
+__device__ __forceinline__ T* cache_row(T* cache, unsigned pos, std::size_t stride) {
+    return cache + std::size_t(pos) * stride;
+}
+
+template <class T, unsigned BlockRows>
+__device__ __forceinline__ T* cache_row(PagedCache<T, BlockRows> cache, unsigned pos, std::size_t stride) {
+    return cache.blocks[pos / BlockRows] + cache.plane + std::size_t(pos % BlockRows) * stride;
+}
+
 // grid (rows, heads + 2 * kv_heads): [0,heads) q, [heads, heads+kv) k, then v. block = Dim threads.
 // Table = true: (cos, sin) from rope (rope_table_kernel of the same window), the same floats as the inline form.
-template <unsigned Dim, bool Table = false>
+template <unsigned Dim, bool Table = false, class Cache = std::uint16_t*>
 __global__ void __launch_bounds__(Dim) prep_kernel(Params p, const float* q_in, const float* k_in, const float* v_in,
                                                    const float* q_gain, const float* k_gain, float* q_out,
-                                                   std::uint16_t* k_cache, std::uint16_t* v_cache,
+                                                   Cache k_cache, Cache v_cache,
                                                    const float* rope = nullptr) {
     static_assert(Dim % 64U == 0U);
     __shared__ float red[Dim];
@@ -75,7 +95,7 @@ __global__ void __launch_bounds__(Dim) prep_kernel(Params p, const float* q_in, 
     const unsigned pos = p.pos0 + row;
     if (slot >= p.heads + p.kv_heads) {
         const unsigned kh = slot - p.heads - p.kv_heads;
-        v_cache[(std::size_t(pos) * p.kv_heads + kh) * Dim + t] = to_bf16(v_in[(std::size_t(row) * p.kv_heads + kh) * Dim + t]);
+        cache_row(v_cache, pos, std::size_t(p.kv_heads) * Dim)[kh * Dim + t] = to_bf16(v_in[(std::size_t(row) * p.kv_heads + kh) * Dim + t]);
         return;
     }
     const bool is_q = slot < p.heads;
@@ -107,7 +127,7 @@ __global__ void __launch_bounds__(Dim) prep_kernel(Params p, const float* q_in, 
     if (is_q)
         q_out[(std::size_t(row) * p.heads + slot) * Dim + t] = y;
     else
-        k_cache[(std::size_t(pos) * p.kv_heads + (slot - p.heads)) * Dim + t] = to_bf16(y);
+        cache_row(k_cache, pos, std::size_t(p.kv_heads) * Dim)[(slot - p.heads) * Dim + t] = to_bf16(y);
 }
 
 // EXACT arithmetic of every attend form: main's source order with no contraction. The engine builds this header
@@ -159,9 +179,10 @@ struct LinearKeys {
 // 32 * waves threads, one block walks the K/V prefix for one (row, q head). It is the off switch, the form for devices
 // and heads shapes without a measured table and the table's (1, 1) choice. ctx [row][head][Dim].
 // Packed rows can omit a suffix of BF16 +0. Keep Dim as the arithmetic width and visit every original term.
-template <unsigned Dim, bool Sink = false, class Math = ExpfMath, class Keys = LinearKeys, unsigned CacheWidth = Dim>
+template <unsigned Dim, bool Sink = false, class Math = ExpfMath, class Keys = LinearKeys, unsigned CacheWidth = Dim,
+          class Cache = const std::uint16_t*>
 __global__ void __launch_bounds__(32U * waves) attend_main_kernel(Params p, const float* q_n, const float* q_in,
-                                                             const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+                                                             Cache k_cache, Cache v_cache,
                                                              float* ctx, const float* sinks = nullptr, Keys keys = Keys()) {
 #pragma clang fp contract(off)  // the merge below is main's text; see online_step
     constexpr unsigned per_lane = Dim / 32U;
@@ -179,13 +200,14 @@ __global__ void __launch_bounds__(32U * waves) attend_main_kernel(Params p, cons
     const unsigned top_key = keys.last(last);
     for (unsigned key = wave; key <= top_key; key += waves) {
         const unsigned pos = keys.slot(last, key);
-        const std::size_t at = (std::size_t(pos) * p.kv_heads + kh) * CacheWidth;
+        const std::size_t stride = std::size_t(p.kv_heads) * CacheWidth;
+        const std::size_t at = std::size_t(kh) * CacheWidth;
         const unsigned column = lane * per_lane;
-        const auto read = [&](const std::uint16_t* cache, unsigned d) {
+        const auto read = [&](Cache cache, unsigned d) {
             if constexpr (CacheWidth < Dim) {
                 if (d >= CacheWidth) return 0.0F;
             }
-            return from_bf16(cache[at + d]);
+            return from_bf16(cache_row(cache, pos, stride)[at + d]);
         };
         float s = 0.0F;
         for (unsigned e = 0; e < per_lane; ++e)
@@ -232,9 +254,10 @@ __global__ void __launch_bounds__(32U * waves) attend_main_kernel(Params p, cons
 // (attn_row_share pair order: row = j / group, q head = kh * group + j % group). Each K/V position is loaded once per
 // wave and applied to every pair whose row sees it; per pair: the same dot / butterfly / online-softmax sequence and
 // the same wave-order merge as P = 1, so the bits do not depend on P. ctx [row][head][Dim].
-template <unsigned Dim, unsigned P = 1U, unsigned U = 1U, bool Sink = false, class Math = ExpfMath>
+template <unsigned Dim, unsigned P = 1U, unsigned U = 1U, bool Sink = false, class Math = ExpfMath,
+          class Cache = const std::uint16_t*>
 __global__ void __launch_bounds__(32U * waves) attend_kernel(Params p, const float* q_n, const float* q_in,
-                                                             const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+                                                             Cache k_cache, Cache v_cache,
                                                              float* ctx, const float* sinks = nullptr) {
 #pragma clang fp contract(off)  // the merge below is main's text; see online_step
     constexpr unsigned per_lane = Dim / 32U;
@@ -270,10 +293,14 @@ __global__ void __launch_bounds__(32U * waves) attend_kernel(Params p, const flo
         for (unsigned u = 0; u < U; ++u) {
             if (base + u * waves > top)
                 continue;
-            const std::size_t at = (std::size_t(base + u * waves) * p.kv_heads + kh) * Dim + lane * per_lane;
+            const unsigned pos = base + u * waves;
+            const std::size_t stride = std::size_t(p.kv_heads) * Dim;
+            const std::size_t at = std::size_t(kh) * Dim + lane * per_lane;
+            const auto* const k_row = cache_row(k_cache, pos, stride);
+            const auto* const v_row = cache_row(v_cache, pos, stride);
             for (unsigned e = 0; e < per_lane; ++e) {
-                kr[u][e] = k_cache[at + e];
-                vr[u][e] = v_cache[at + e];
+                kr[u][e] = k_row[at + e];
+                vr[u][e] = v_row[at + e];
             }
         }
 #pragma unroll
@@ -369,9 +396,9 @@ inline const attn_row_share::DeviceTable* device_table(unsigned group, unsigned 
 // (walk length band, row count); rows past the table read its last row); no table for the device or head shape, or
 // STRIX_DECODE_ATTN_ROW_SHARE=0 launch the main schedule (attend_main_kernel). Same bits in every case. P = 6 (142 VGPR)
 // is never the fastest for <= 16 rows and P = 12 spills (253 VGPR + 400 B scratch), so neither is instantiated.
-template <unsigned Dim>
-inline void attend(const Params& p, const float* q_scratch, const float* q_in, const std::uint16_t* k_cache,
-                   const std::uint16_t* v_cache, float* ctx, hipStream_t stream) {
+template <unsigned Dim, class Cache = const std::uint16_t*>
+inline void attend(const Params& p, const float* q_scratch, const float* q_in, Cache k_cache,
+                   Cache v_cache, float* ctx, hipStream_t stream) {
     static const bool share = envcfg::flag("STRIX_DECODE_ATTN_ROW_SHARE", true);
     namespace rs = attn_row_share;
     const unsigned group = p.kv_heads == 0U ? 0U : p.heads / p.kv_heads;
@@ -426,13 +453,16 @@ inline void attend_sink_selected(const Params& p, const float* q_scratch, const 
     attend_sink_keys<Dim, Math>(p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, RowListKeys<Sel>{sel, p.pos0}, stream);
 }
 
-template <unsigned Dim>
+template <unsigned Dim, class Cache = std::uint16_t*>
 inline void launch(const Params& p, const float* q_in, const float* k_in, const float* v_in, const float* q_gain,
-                   const float* k_gain, float* q_scratch, std::uint16_t* k_cache, std::uint16_t* v_cache, float* ctx,
+                   const float* k_gain, float* q_scratch, Cache k_cache, Cache v_cache, float* ctx,
                    hipStream_t stream) {
     prep_kernel<Dim><<<dim3(p.rows, p.heads + 2U * p.kv_heads), Dim, 0, stream>>>(p, q_in, k_in, v_in, q_gain, k_gain,
                                                                                   q_scratch, k_cache, v_cache);
-    attend<Dim>(p, q_scratch, q_in, k_cache, v_cache, ctx, stream);
+    if constexpr (std::is_pointer_v<Cache>)
+        attend<Dim, const std::uint16_t*>(p, q_scratch, q_in, k_cache, v_cache, ctx, stream);
+    else
+        attend<Dim>(p, q_scratch, q_in, k_cache, v_cache, ctx, stream);
 }
 
 // K/V-only prep of a window whose attention output nobody reads (an MTP catch-up chunk): prep_kernel with no q heads, so the

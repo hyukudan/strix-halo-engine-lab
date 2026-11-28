@@ -5,8 +5,11 @@
 // lane decodes, a short prompt takes no pass of its own (its rows ride in decode forwards, after every decoding lane's
 // certain row); a prompt above the limit keeps the prompt passes for all its rows; a riding prompt rides to its end.
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/packed_slot_cohort.hpp"
+#include "strix/session/kv_block_pool.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -221,6 +224,71 @@ void tight_forward() {
     check(be.riding_rows >= late.prompt.size() - 1U, "tight forward: the late prompt rode");
 }
 
+struct PackedFixture {
+    std::vector<std::uint32_t> reset, released, keep, tokens;
+    std::vector<strix::session::SlotRows> groups;
+    std::uint32_t expected_slots = 0, eager = 0;
+
+    std::uint32_t vocab() const { return 1; }
+    void configure_slots(std::uint32_t n) { expected_slots = n; }
+    void reset_slot(std::uint32_t slot) { reset.push_back(slot); }
+    void release_slot(std::uint32_t slot) { released.push_back(slot); }
+
+    void forward_slots(std::span<const strix::session::SlotRows> g, std::span<const std::uint32_t> ids,
+                       std::uint32_t n, std::span<std::uint32_t> top) {
+        groups.assign(g.begin(), g.end());
+        tokens.assign(ids.begin(), ids.end());
+        eager = n;
+        std::ranges::copy(ids, top.begin());
+    }
+    void commit_slots(std::span<const std::uint32_t> count) { keep.assign(count.begin(), count.end()); }
+    void read_slot_logits(std::uint32_t row, std::span<float> logits) const {
+        logits.front() = static_cast<float>(tokens.at(row));
+    }
+};
+
+void packed_binding() {
+    PackedFixture fixture;
+    PackedSlotCohort backend(fixture, 3, 8, 16);
+    const std::array<std::uint32_t, 2> prompt{6, 7};
+    const std::array<CohortPrompt, 1> prompts{{{1, prompt, true}}};
+    const std::array<CohortGroup, 2> groups{{{2, 2, true}, {0, 1, false}}};
+    const std::array<std::uint32_t, 3> decode{8, 9, 10};
+    std::array<std::uint32_t, 3> top{};
+    backend.verify_with_prompts(prompts, groups, decode, top);
+    check(fixture.expected_slots == 3 && fixture.eager == 1 && fixture.reset == std::vector<std::uint32_t>{1},
+          "the packed binding resets only the first prompt lane and marks it eager");
+    check(fixture.groups.size() == 3 && fixture.groups[0].slot == 1 && fixture.groups[1].slot == 2 &&
+          fixture.groups[2].slot == 0 && fixture.tokens == std::vector<std::uint32_t>{6, 7, 8, 9, 10},
+          "prompt groups, then decode groups occupy one packed forward");
+    check(top == decode && backend.prefill_top(1) == 7 && backend.read_final_logits(1).front() == 7.0F
+          && backend.read_row_logits(2, 0).front() == 8.0F && backend.read_final_logits(2).front() == 9.0F
+          && backend.read_final_logits(0).front() == 10.0F, "packed scores retain their lane and window row");
+    backend.release(1);
+    const std::array<std::uint32_t, 2> keep{1, 1};
+    backend.commit(keep);
+    check(fixture.keep == std::vector<std::uint32_t>{1, 1} && fixture.released == std::vector<std::uint32_t>{1},
+          "commit consumes the decode groups only even when a prompt releases");
+}
+
+void reuse_kv_block() {
+    strix::session::KvBlockPool<int> pool;
+    pool.set_capacity(2);
+    int allocs = 0;
+    const auto allocate = [&] { return ++allocs; };
+    const auto a = pool.acquire(allocate);
+    const auto b = pool.acquire(allocate);
+    check(a != b && pool[a] == 1 && pool[b] == 2, "live KV blocks have distinct physical owners");
+    try {
+        (void)pool.acquire(allocate);
+        check(false, "the KV pool refuses above capacity");
+    } catch (const std::runtime_error&) {
+    }
+    pool.release(a);
+    check(pool.acquire(allocate) == a && allocs == 2, "a released block is reused without an allocation");
+}
+
+
 }  // namespace
 
 int main() {
@@ -232,6 +300,8 @@ int main() {
     lone_request(false);
     lone_request(true);
     tight_forward();
+    packed_binding();
+    reuse_kv_block();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

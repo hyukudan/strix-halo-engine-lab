@@ -992,11 +992,11 @@ void CohortDecoder::step() {
         for (const auto& s : step_lanes) waiting += s.prompt ? 1U : 0U;
         std::fprintf(stderr,
                      "cohort-trace step %llu start_ms %.3f idle_ms %.3f prompt_rows %llu prompt_ms %.3f decode_lanes %zu "
-                     "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f\n",
+                     "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f mixed_prompt_rows %u\n",
                      static_cast<unsigned long long>(steps_), step_start_ms,
                      last_step_end_ms_ > 0.0 ? step_start_ms - last_step_end_ms_ : 0.0,
                      static_cast<unsigned long long>(prompt_rows), prompt_ms, decode_lanes, decode_ms,
-                     end - step_start_ms, waiting, planner_.debt_ms());
+                     end - step_start_ms, waiting, planner_.debt_ms(), rider_rows);
         last_step_end_ms_ = end;
     };
     if (run.empty() && !riders.empty()) {  // no decode round this step (lone-lane speculation): the riders alone

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/session/slot_rows.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -53,10 +54,7 @@ namespace strix::serve {
 // every drafted lane and every one-row lane without a score consumer in that one staged pass (a staged one-row lane
 // keeps its row); a one-row lane that reads scores runs after it in a decode_slots pass, so its score row stays the
 // readable one. A verify of one-row lanes only keeps the decode_slots pass (no staging, the incumbent programs).
-struct SlotRows {
-    std::uint32_t slot = 0;
-    std::uint32_t rows = 1;
-};
+using SlotRows = session::SlotRows;
 
 // A decoder that offers BOTH prefill calls also declares which one it serves with at run time
 // (prefill_emits_first() const -> bool, fixed for its lifetime). This is an arithmetic lever whose resolved value
