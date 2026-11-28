@@ -12,6 +12,7 @@
 //   token with the token relayed back: the same work as one node, so the ids and logits equal the one-node run.
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
+#include "hy4/hip/hy4_hip_prime.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "device/hip_cost_identity.hpp"
@@ -625,13 +626,17 @@ int run(int argc, char** argv) {
     std::string stage_map;  // --stage-map CUTS: interleaved virtual stages of the pair (run_pair_stages)
     // Exact tensor-parallel decode over 2 whole-model ranks (Forward::enable_tp; the shared gather link and planner, as the
     // Qwen dense TP binding): --tp-rank 0|1 [--tp-transport usb4auto|tcp-listen:PORT|tcp-connect:HOST:PORT]
-    // --tp-rates GB/s,GB/s [--tp-trip-us U] [--tp-force]. Each rank loads the whole pack and prefills alone; the decode
-    // steps run on both ranks with this rank's shares; the plan refuses the pair when it does not win (unless forced).
+    // --tp-rates GB/s,GB/s [--tp-trip-us U] [--tp-force] [--prefill-route auto|one|stages|ring]. Each rank loads the whole
+    // pack; the batched prompt primes both ranks as the shared pair prime (hy4_hip_prime.hpp: auto = the context-parallel
+    // window ring where the shared rule relayout::stage_prime_wins holds, else every rank prefills alone; bits = the
+    // one-node prime either way); the decode steps run on both ranks with this rank's shares; the plan refuses the pair
+    // when it does not win (unless forced).
     int tp_rank = -1;
     std::string tp_spec = "usb4auto";
     std::vector<double> tp_rates;
     double tp_trip_us = 0.0;
     bool tp_force = false, measured_tp = false, pair_expected = false;
+    std::string prefill_route = "auto";
     std::string pair_receipt = strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") ?
         strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") : "";
     std::string pair_model = STRIX_HY4_MODEL_DESCRIPTION;
@@ -709,6 +714,10 @@ int run(int argc, char** argv) {
         else if (a == "--tp-transport" && more) tp_spec = args[++i];
         else if (a == "--tp-trip-us" && more) tp_trip_us = std::stod(args[++i]);
         else if (a == "--tp-force") tp_force = true;
+        else if (a == "--prefill-route" && more) {
+            prefill_route = args[++i];
+            if (!strix::hy4::hipbind::prime::valid_route(prefill_route)) throw std::invalid_argument("--prefill-route auto|one|stages|ring");
+        }
         else if (a == "--tp-rates" && more) {
             std::stringstream ss(args[++i]);
             for (std::string v; std::getline(ss, v, ',');) tp_rates.push_back(std::stod(v));
@@ -1001,10 +1010,29 @@ int run(int argc, char** argv) {
                   << " logits_fnv64 " << std::hex << fnv(prompt_logits) << std::dec << " [position-by-position bits]\n";
         p0 = prompt.size() - 1U;
     }
+    // The pair prime of the batched prompt (TP pair): the route of the shared rule, both ranks decide alike (same prompt,
+    // rows and word, agreed in the pair hello); a routed prime installs the drafters' prompt itself.
+    namespace hpr = strix::hy4::hipbind::prime;
+    hpr::PairPrime pair_prime;
+    hpr::Route prime_route = hpr::Route::one;
+    if (tpg && o.prompt_rows != 0U && !gref.on && dump_path.empty()) {
+        pair_prime.gather = tpg.get();
+        pair_prime.rank = static_cast<unsigned>(tp_rank);
+        pair_prime.route = prefill_route;
+        pair_prime.pack = std::to_string(std::filesystem::file_size(o.parts.front()));
+        pair_prime.rows = o.prompt_rows;
+        prime_route = hpr::route_for(fwd, prompt.size(), pair_prime);
+        std::cout << "prefill route " << hpr::route_name(prime_route) << " (--prefill-route " << prefill_route
+                  << "; auto: window ring when the shared stage_prime_wins holds, else one)\n";
+    }
     if (o.prompt_rows != 0U) {  // batched prompt: one call; the last prompt position is printed like a step
         const auto s0 = clock::now();
-        if (prompt_feed) prompt_feed->install(prompt);  // prefill() feeds every prompt row's hidden to the drafters
-        prompt_logits = fwd.prefill(prompt);
+        if (prime_route != hpr::Route::one) {
+            prompt_logits = hpr::run(prime_route, fwd, prompt, prompt_feed, pair_prime).logits;
+        } else {
+            if (prompt_feed) prompt_feed->install(prompt);  // prefill() feeds every prompt row's hidden to the drafters
+            prompt_logits = fwd.prefill(prompt);
+        }
         prompt_ms = std::chrono::duration<double, std::milli>(clock::now() - s0).count();
         const auto& t = fwd.times();
         std::cout << "prefill tokens=" << prompt.size() << " rows=" << o.prompt_rows << " ms=" << std::setprecision(1) << prompt_ms
