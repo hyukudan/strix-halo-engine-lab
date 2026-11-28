@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+namespace strix::weight { struct TensorIndex; }
+
 namespace strix::minimax::description {
 // Explicit adapter for the compiled MiniMax schedule. Validation only: the
 // description never selects arithmetic, defaults, schedules or identity text.
@@ -20,6 +22,8 @@ struct HeaderTensor {
 // Partial/draft-only packs remain supported; missing tensors still fail at info().
 // semantic=false keeps the structural checks (JSON, offsets, overflow) and skips the role/dimension assertions.
 std::vector<HeaderTensor> header(std::string_view json, bool semantic = true);
+// Apply the engine contract to metadata already validated by the container reader.
+void validate_index(const weight::TensorIndex& index, bool semantic);
 // STRIX_MM_MODEL_DESCRIPTION_CHECK=0 restores the previous admission: the sidecar description is neither opened nor
 // interpreted and the role/dimension assertions are skipped. Not part of any numerical identity.
 bool check_enabled();

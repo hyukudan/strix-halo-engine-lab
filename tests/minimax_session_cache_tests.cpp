@@ -615,7 +615,7 @@ int main() {
       check(pack.floats("tensor").at(0) == 2, "retarget load two");
       const auto snapshot = pack.loader_snapshot();
       check(snapshot.size() == 3 && snapshot[0].identity.ino != 0,
-            "index, data and header fd identities recorded");
+            "manifest, retained descriptor and path identities recorded");
       const auto loaded_two = compatibility({}, snapshot, dir / "exe"); // warm two
       check(loaded_two != original, "loaded bytes must select a different key");
       refuses([&] { decode(checkpoint, loaded_two, 0, 1, checkpoint.size()); });
@@ -687,8 +687,29 @@ int main() {
       const auto expected_root = sha(Bytes(expected_record.begin(), expected_record.end()));
       check(before_collision.find(expected_root) != std::string::npos,
             "inventory must retain both references to the same real shard");
-      { strix::minimax::engine::detail::PackReader pack(model.string());
-        check(pack.floats("external").at(0) == 1, "directory symlink parent load"); }
+      {
+        const char* value = std::getenv("STRIX_MM_LOAD_DIRECT");
+        const bool had_setting = value != nullptr;
+        const std::string previous = value ? value : "";
+        Bytes baseline(sizeof(float));
+        check(::setenv("STRIX_MM_LOAD_DIRECT", "0", 1) == 0, "disable direct pack reads");
+        {
+          strix::minimax::engine::detail::PackReader pack(model.string());
+          const auto& tensor = pack.info("external");
+          check(pack.source(tensor).alignment() == 1, "forced buffered source");
+          pack.read(tensor, 0, baseline.size(), baseline.data());
+          check(pack.floats("external").at(0) == 1, "directory symlink parent load");
+          refuses([&] { pack.read(tensor, UINT64_MAX - 1, baseline.size(), baseline.data()); });
+        }
+        check(::unsetenv("STRIX_MM_LOAD_DIRECT") == 0, "restore default direct pack preference");
+        {
+          strix::minimax::engine::detail::PackReader pack(model.string());
+          Bytes loaded(baseline.size());
+          pack.read(pack.info("external"), 0, loaded.size(), loaded.data());
+          check(loaded == baseline && sha(loaded) == sha(baseline), "pack tensor bytes and SHA across I/O settings");
+        }
+        if (had_setting) check(::setenv("STRIX_MM_LOAD_DIRECT", previous.c_str(), 1) == 0, "restore direct setting");
+      }
       atomic_write(external / "weights", shard(2, "external"));
       { strix::minimax::engine::detail::PackReader pack(model.string());
         check(pack.floats("external").at(0) == 2, "directory symlink parent mutation load"); }

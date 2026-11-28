@@ -1,8 +1,10 @@
-// GLM PackReader input validation (host-only, Linux): malformed model directories give a clean error, never an
-// out-of-directory open, an out-of-bounds access or an unchecked offset; valid packs read exactly as before.
+// GLM PackReader input validation (host-only, Linux), including declared external shards and bounded reads.
 // Optional: GLM_PACK_DIR=<real pack> also checks every tensor of a real pack against a plain header walk.
 #include "glm/engine/glm_pack.hpp"
+#include "strix/weight/source.hpp"
+#include "weight/posix_read.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,11 +15,13 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+namespace io = strix::weight::posix_read;
 using strix::glm::engine::detail::PackReader;
 
 namespace {
@@ -151,6 +155,57 @@ std::vector<Case> cases() {
                  pr.read(pr.info("w"), UINT64_MAX - 3, 8, buf);
              }));
          }},
+        {"external_shard_and_io", [](const fs::path& root) {
+             const fs::path d = fresh(root, "external_shard_and_io");
+             const auto shard = d.parent_path() / "external.safetensors";
+             std::string payload(8201, '\0');
+             for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i % 127);
+             write_shard(shard, R"({"w":{"dtype":"U8","shape":[8201],"data_offsets":[0,8201]}})", payload);
+             write_index(d, R"("w":"../external.safetensors")");
+
+             PackReader buffered(d.string());
+             CHECK(buffered.direct_files() == 0 && buffered.files() == 1);
+             const auto& tensor = buffered.info("w");
+             std::string out(payload.size(), '\0');
+             buffered.read(tensor, 0, out.size(), out.data());
+             CHECK(out == payload);
+             const auto digest = [](const std::string& bytes) {
+                 return strix::weight::digest_bytes(std::as_bytes(std::span(bytes)));
+             };
+             const auto buffered_digest = digest(out);
+
+             const int fd = ::open(shard.c_str(), O_RDONLY | O_CLOEXEC);
+             CHECK(fd >= 0);
+             if (fd >= 0) {
+                 alignas(io::kAlign) std::array<std::uint8_t, io::kAlign> bounce{};
+                 io::pread_aligned(fd, out.data(), out.size(), tensor.offset, bounce);
+                 CHECK(out == payload && digest(out) == buffered_digest);
+                 ::close(fd);
+             }
+
+             CHECK(::unsetenv("STRIX_GLM_LOAD_DIRECT") == 0);
+             const int probe = ::open(shard.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+             if (probe >= 0) {
+                 ::close(probe);
+                 PackReader direct(d.string());
+                 CHECK(direct.direct_files() == 1);
+                 direct.read(direct.info("w"), 0, out.size(), out.data());
+                 CHECK(out == payload && digest(out) == buffered_digest);
+             } else {
+                 CHECK(refused(d));
+             }
+             CHECK(::setenv("STRIX_GLM_LOAD_DIRECT", "0", 1) == 0);
+
+             fs::resize_file(shard, tensor.offset + tensor.bytes - 1);
+             bool eof = false;
+             try {
+                 buffered.read(tensor, 0, out.size(), out.data());
+             } catch (const std::runtime_error& e) {
+                 eof = std::string_view(e.what()).find("unexpected EOF") != std::string_view::npos;
+             }
+             CHECK(eof);
+             CHECK(refused(d));
+         }},
         {"valid_pack", [](const fs::path& root) {
              // Two listed shards + one unlisted shard (the GLM pack ships the MTP layer outside the index).
              const fs::path d = fresh(root, "valid_pack");
@@ -163,6 +218,7 @@ std::vector<Case> cases() {
                          bfs + f32_bytes({0.5F, -0.25F}));
              write_shard(d / "model-00002-of-00002.safetensors", "{\"c\":{\"dtype\":\"U8\",\"shape\":[5],\"data_offsets\":[0,5]}}", "hello");
              write_shard(d / "mtp.safetensors", "{\"m\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", f32_bytes({7.0F}));
+             write_bytes(d / "unlisted.safetensors", "invalid and unlisted");
              write_index(d, "\"a\":\"model-00001-of-00002.safetensors\",\"b\":\"model-00001-of-00002.safetensors\","
                             "\"c\":\"model-00002-of-00002.safetensors\"");
              try {

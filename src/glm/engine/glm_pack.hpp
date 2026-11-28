@@ -1,6 +1,5 @@
 #pragma once
-// GLM engine: safetensors pack index + O_DIRECT reads through one bounce buffer (copied from the MiniMax engine's
-// mm_common.hpp / mm_pack.cpp, model-agnostic): no file page is ever handed to HIP.
+// GLM pack inventory and tensor bindings for the shared safetensors reader.
 #include "glm_json.hpp"
 
 #include <cstdint>

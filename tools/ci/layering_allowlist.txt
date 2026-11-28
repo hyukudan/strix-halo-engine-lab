@@ -314,7 +314,6 @@ raw-getenv src/glm/engine/glm_fast_attn.hip 1
 raw-getenv src/glm/engine/glm_fast_i4_pack.hpp 3
 raw-getenv src/glm/engine/glm_lib.hpp 6
 raw-getenv src/glm/engine/glm_mem.cpp 3
-raw-getenv src/glm/engine/glm_pack.cpp 2
 raw-getenv src/glm/engine/glm_r1b.hip 7
 raw-getenv src/glm/load/glm_model_description.cpp 2
 raw-getenv src/glm/moe/glm_moe.hip 2
@@ -397,7 +396,6 @@ raw-getenv src/minimax/dspark/tests/minimax_dspark_tests.cpp 2
 raw-getenv src/minimax/engine/draft_lin.hip 1
 raw-getenv src/minimax/engine/engine.hip 33
 raw-getenv src/minimax/engine/mm_defaults.cpp 2
-raw-getenv src/minimax/engine/mm_pack.cpp 2
 raw-getenv src/minimax/model_description.cpp 1
 raw-getenv src/minimax/model_graph.cpp 2
 raw-getenv src/minimax/moe/mmx_moe.hip 17

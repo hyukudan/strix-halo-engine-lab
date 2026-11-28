@@ -1,7 +1,7 @@
 #include "strix/minimax/model_assets.hpp"
-#include "strix/serve/json.hpp"
 #include "strix/minimax/asset_input.hpp"
 #include "strix/minimax/model_description.hpp"
+#include "weight/readers/pack_safetensors.hpp"
 #include <set>
 #include <stdexcept>
 
@@ -19,16 +19,9 @@ std::map<std::string, std::filesystem::path> pack_weight_map(const std::filesyst
     }
     const auto index = dir / "model.safetensors.index.json";
     Input in(index, snapshot);
-    if (!in) throw std::runtime_error("cannot open " + index.string());
-    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    const auto json = serve::parse_json_unique(text);
-    const auto* weights = json.find("weight_map");
-    if (!weights || !weights->is_object()) throw std::runtime_error("invalid weight_map: " + index.string());
     std::map<std::string, std::filesystem::path> out;
-    for (const auto& [name, value] : weights->as_object()) {
-        if (!value.is_string()) throw std::runtime_error("weight_map." + name + ": expected string, actual " + value.dump());
-        out.emplace(name, dir / value.as_string());
-    }
+    for (const auto& [name, shard] : weight::read_safetensors_weight_map(in, index.string()))
+        out.emplace(name, dir / shard);
     return out;
 }
 std::vector<std::filesystem::path> pack_files(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {

@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -151,6 +152,10 @@ std::uint64_t uint(const serve::Json& value, const std::string& field) {
     }
     throw std::runtime_error(field + ": expected nonnegative uint64 integer, actual " + value.dump());
 }
+const std::map<std::string, std::uint64_t, std::less<>> kDtypeWidths{
+    {"BOOL", 1}, {"U8", 1}, {"I8", 1}, {"I16", 2}, {"U16", 2}, {"BF16", 2},
+    {"F16", 2}, {"F32", 4}, {"I32", 4}, {"U32", 4}, {"I64", 8}, {"U64", 8}, {"F64", 8},
+};
 } // namespace
 void validate(const Model& model) {
     Check check;
@@ -259,10 +264,8 @@ std::vector<HeaderTensor> header(std::string_view json, bool semantic) {
                 elements *= dim;
                 t.shape.push_back(dim);
             }
-            const std::map<std::string, std::uint64_t> widths{{"BOOL",1},{"U8",1},{"I8",1},{"I16",2},{"U16",2},
-                {"BF16",2},{"F16",2},{"F32",4},{"I32",4},{"U32",4},{"I64",8},{"U64",8},{"F64",8}};
-            const auto w = widths.find(t.dtype);
-            if (w == widths.end()) throw std::runtime_error(name + ".dtype: expected supported safetensors dtype, actual " + t.dtype);
+            const auto w = kDtypeWidths.find(t.dtype);
+            if (w == kDtypeWidths.end()) throw std::runtime_error(name + ".dtype: expected supported safetensors dtype, actual " + t.dtype);
             if (elements > std::numeric_limits<std::uint64_t>::max() / w->second) throw std::runtime_error(name + ".shape: byte count overflow");
             const auto bytes = elements * w->second;
             if (t.end < t.begin || t.end - t.begin != bytes)
@@ -281,6 +284,16 @@ std::vector<HeaderTensor> header(std::string_view json, bool semantic) {
             check.errors.push_back(spans[i]->name + ".data_offsets: overlaps " + spans[i - 1]->name + ".data_offsets");
     check.finish();
     return out;
+}
+void validate_index(const weight::TensorIndex& index, bool semantic) {
+    Check check;
+    for (const auto& raw : index.tensors) {
+        if (!kDtypeWidths.contains(raw.wire_dtype))
+            check.errors.push_back(raw.name + ".dtype: expected supported safetensors dtype, actual " + raw.wire_dtype);
+        else if (semantic)
+            tensor(check, {raw.name, raw.wire_dtype, raw.extents});
+    }
+    check.finish();
 }
 bool check_enabled() {
 #ifdef _MSC_VER
