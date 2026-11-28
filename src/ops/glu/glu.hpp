@@ -101,4 +101,10 @@ STRIX_OPS_GLU_HD inline float epilogue(float x, const float* bias, std::size_t c
     else return ::strix::numeric::round_to_bf16(v);
 }
 
+// Unclamped FP32 divide form, also usable as the element map in a fused tile producer.
+struct NativeUnclamped {
+    STRIX_OPS_GLU_HD static float apply(float gate, float up) {
+        return (gate / (1.0F + NativeExp::exp(-gate))) * up;
+    }
+};
 }  // namespace strix::ops::glu

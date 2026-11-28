@@ -28,7 +28,6 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/qwen35/iu4_draft_head.hpp"
 #include "strix/spec/draft_rows.hpp"
-#include "strix/hip_argmax_core.hpp"
 #include "strix/hip_gdn_dims.hpp"
 #include "strix/owned_layer_ordinals.hpp"
 #include "strix/pair/tp_layout.hpp"
@@ -46,7 +45,14 @@
 #include "../../core/null_perturb.hpp"
 #include "../../core/f16_dense_iu4.hpp"
 #include "../../core/f16_dense_q8a8.hpp"
+#include "../../core/embedding_rows_hip.hpp"
+#include "../../core/head_argmax_mapped_hip.hpp"
+#include "../../core/pointwise.hpp"
+#include "../../core/row_copy_device.hpp"
+#include "../../ops/a8/a8_quant_device.hpp"
+#include "../../ops/glu/glu_device.hpp"
 #include "../../ops/norm/norm_device.hpp"
+#include "../../ops/norm/row_reduction.hpp"
 
 namespace strix::qwen35 {
 namespace {
@@ -64,79 +70,11 @@ struct NormTraits {
     using ScaleFormat = int;
     static constexpr auto reduction_order = ops::norm::ReductionOrder::lane_strided_fma_lds_halving;
     template <unsigned L> __device__ __forceinline__ static float reduce(float* s, float part) {
-        const unsigned l = threadIdx.x;
-        s[l] = part;
-        __syncthreads();
-        for (unsigned h = L / 2; h > 0; h >>= 1U) {
-            if (l < h) s[l] = s[l] + s[l + h];
-            __syncthreads();
-        }
-        const float r = s[0];
-        __syncthreads();
-        return r;
+        return ops::norm::lds_halving_sum<L>(s, part);
     }
     __device__ __forceinline__ static float inv_sqrt(float x) { return 1.0F / sqrtf(x); }
     __device__ __forceinline__ static float load(const float* w, int, unsigned i) { return w[i]; }
 };
-
-__global__ void embed_kernel(const std::uint8_t* table, unsigned fmt, std::size_t row_bytes, unsigned hidden, const int* ids, float* out) {
-    const unsigned r = blockIdx.x;
-    const std::uint8_t* row = table + std::size_t(ids[r]) * row_bytes;
-    for (unsigned i = threadIdx.x; i < hidden; i += blockDim.x) {
-        float v;
-        if (fmt == 30U) {
-            std::uint16_t h;
-            __builtin_memcpy(&h, row + 2ULL * i, 2);
-            v = wd::bf16_to_float(h);
-        } else if (fmt == 0U) {
-            __builtin_memcpy(&v, row + 4ULL * i, 4);
-        } else {
-            const std::uint8_t* b = row + std::size_t(i / 32U) * 34U;
-            std::uint16_t h;
-            __builtin_memcpy(&h, b, 2);
-            const int q = static_cast<signed char>(b[2 + i % 32U]);
-            v = float(__builtin_bit_cast(_Float16, h)) * float(q);
-        }
-        out[std::size_t(r) * hidden + i] = v;
-    }
-}
-__global__ void put_id_kernel(int* dst, int id) { *dst = id; }  // device-fed MTP chain: a host id by value
-__global__ void add_kernel(float* x, const float* y, unsigned n) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = x[i] + y[i];
-}
-// Head pick on the shared first-max core (include/strix/hip_argmax_core.hpp): integer key = the CPU finite comparison,
-// lowest index on ties, fixed tree. A non-finite logit never wins; a row that saw one (or has no finite value) writes id 0
-// (a valid id: a feed slot may embed it) and stores its status in *status (host-mapped, written by failing rows only), which
-// read_top / mtp_feed_read report as an error. Finite rows: the same ids as the float first-max.
-__device__ __forceinline__ void pick_store(const argmax::Partial& best, int id, int* out, unsigned* status) {
-    const unsigned st = argmax::status(best);
-    out[blockIdx.x] = st ? 0 : id;
-    if (st) {
-        *status = st;
-        __threadfence_system();
-    }
-}
-__device__ __forceinline__ argmax::Partial pick_row(const float* row, unsigned count) {
-    __shared__ argmax::Partial lanes[1024];
-    auto best = argmax::empty();
-    for (unsigned i = threadIdx.x; i < count; i += 1024U) best = argmax::choose(best, argmax::load(row[i], i));
-    return argmax::block_argmax<1024>(lanes, threadIdx.x, best);
-}
-__global__ void argmax_kernel(const float* logits, unsigned vocab, int* out, unsigned* status) {
-    const auto best = pick_row(logits + std::size_t(blockIdx.x) * vocab, vocab);
-    if (threadIdx.x == 0) pick_store(best, int(best.token), out, status);
-}
-// Draft-only subset head: the same pick over the first `count` compact rows (row stride `stride`), then compact row -> token
-// id through the slot table (slot -> source group of `group` ids).
-__global__ void draft_argmax_map_kernel(const float* logits, unsigned count, unsigned stride, const std::uint32_t* map,
-                                        unsigned group, int* out, unsigned* status) {
-    const auto best = pick_row(logits + std::size_t(blockIdx.x) * stride, count);
-    if (threadIdx.x == 0) {
-        const unsigned r = best.token;
-        pick_store(best, best.valid ? int(map[r / group] * group + r % group) : 0, out, status);
-    }
-}
 
 struct Tensor {
     std::uint8_t* data = nullptr;
@@ -236,39 +174,6 @@ struct WideScratch : core::DenseWideScratch {
     core::iu4a4_dense::Act a4{};  // STRIX_DENSE_A4W4: activation codes / group scales / row bases of one window
 };
 
-// A8 of 32-value groups, one wave per group (as quantize_a8: amax / 127, rint, clamp +-127; delta 1 for zero or tiny groups).
-__global__ void a8_quant_kernel(const float* x, unsigned inputs, std::int8_t* codes, float* deltas) {
-    const unsigned lane = threadIdx.x % 32U, group = blockIdx.x * (blockDim.x / 32U) + threadIdx.x / 32U, groups = inputs / 32U;
-    if (group >= groups) return;
-    const std::size_t at = std::size_t(blockIdx.y) * inputs + std::size_t(group) * 32U + lane;
-    const float y = x[at];
-    float amax = fmaxf(0.0F, fabsf(y));
-    for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d, 32));
-    const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-    const float dl = (amax == 0.0F || tiny) ? 1.0F : amax / 127.0F;
-    float q = tiny ? 0.0F : __builtin_rintf(y / dl);
-    q = fmaxf(-127.0F, fminf(127.0F, q));
-    codes[at] = static_cast<std::int8_t>(q);
-    if (lane == 0) deltas[std::size_t(blockIdx.y) * groups + group] = dl;
-}
-// The gated-unit expression of silu_mul_kernel, for the shared x16 tile producer (f16_dense_tall::x16_tiles_map2_kernel).
-struct SiluMul {
-    __device__ __forceinline__ static float apply(float g, float u) { return dl::silu(g) * u; }
-};
-__global__ void silu_mul_kernel(const float* g, const float* u, float* out, std::size_t n) {
-    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += std::size_t(gridDim.x) * blockDim.x)
-        out[i] = dl::silu(g[i]) * u[i];
-}
-// silu_mul_kernel + store(i, out[i]) (the next projection's prepared input): same product, one launch less.
-template <class Store>
-__global__ void silu_mul_store_kernel(const float* g, const float* u, float* out, std::size_t n, Store store) {
-    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += std::size_t(gridDim.x) * blockDim.x) {
-        float v = dl::silu(g[i]) * u[i];
-        out[i] = v;
-        asm volatile("" : "+v"(v));  // FP32 product rounded before the FP16 conversion (no mixed-precision fold)
-        store(i, v);
-    }
-}
 bool wide_ok(const Tensor& t, const WideScratch& wide) { return wide.codes && t.fmt == 8U && t.inputs % 128U == 0U && t.outputs % 16U == 0U; }
 // out[r][o] for rows > 16 from already quantized activations (codes / deltas in wide).
 void wide_dense(const Tensor& w, float* out, unsigned rows, hipStream_t s, const WideScratch& wide) {
@@ -282,7 +187,7 @@ void wide_dense(const Tensor& w, float* out, unsigned rows, hipStream_t s, const
     else q::launch_form<8>(v, q::form_for(), s);
 }
 void wide_quant(const float* x, unsigned inputs, unsigned rows, hipStream_t s, const WideScratch& wide) {
-    STRIX_HIP_LAUNCH(Rdna3Layout, a8_quant_kernel<<<dim3((inputs / 32U + 7U) / 8U, rows), 256, 0, s>>>(x, inputs, wide.codes, wide.deltas));
+    STRIX_HIP_LAUNCH(Rdna3Layout, ops::a8::quantize_codes_deltas_kernel<<<dim3((inputs / 32U + 7U) / 8U, rows), 256, 0, s>>>(x, inputs, wide.codes, wide.deltas));
 }
 // ---- IU4 g64 pack (ggml type 200): shared W4A16 core, third dense weight format -----------------------------------------
 // FP16 activation rows and F32 gate / up rows of the 16-row windows; non-owning view, the engine Impl owns the allocations.
@@ -316,7 +221,7 @@ void glu16(const Tensor& g, const Tensor& u, const float* x, float* out, unsigne
         if (core::dense_iu4::reference_flag()) {
             core::dense_iu4::reference(g.data, g.inputs, g.outputs, x, iu4.g, rows, s);
             core::dense_iu4::reference(u.data, u.inputs, u.outputs, x, iu4.u, rows, s);
-            return STRIX_HIP_LAUNCH(Rdna3Layout, silu_mul_kernel<<<256, 256, 0, s>>>(iu4.g, iu4.u, out, std::size_t(rows) * g.outputs));
+            return STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<256, 256, 0, s>>>(iu4.g, iu4.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
         }
         if (!ready) core::dense_iu4::prepare(x, iu4.xh, g.inputs, rows, s);
         if (decode_fuse() && rows <= kMaxRows) {  // gate + up: one projection-group launch (groups take <= 16 rows;
@@ -327,10 +232,10 @@ void glu16(const Tensor& g, const Tensor& u, const float* x, float* out, unsigne
             core::dense_iu4::run(u.data, u.inputs, u.outputs, iu4.xh, iu4.u, rows, s);
         }
         if (h16) {  // gate / up have read xh (stream order): it now takes the prepared rows of out
-            return STRIX_HIP_LAUNCH(Rdna3Layout, silu_mul_store_kernel<<<256, 256, 0, s>>>(iu4.g, iu4.u, out, std::size_t(rows) * g.outputs,
+            return STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<256, 256, 0, s>>>(iu4.g, iu4.u, out, std::size_t(rows) * g.outputs,
                                                              core::dense_iu4::prepared_store(iu4.xh)));
         }
-        STRIX_HIP_LAUNCH(Rdna3Layout, silu_mul_kernel<<<256, 256, 0, s>>>(iu4.g, iu4.u, out, std::size_t(rows) * g.outputs));
+        STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<256, 256, 0, s>>>(iu4.g, iu4.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
     } else throw std::runtime_error("gate/up need bf16, q8_0 or iu4");
 }
 // linear() whose input x may already be prepared in iu4.xh (ready, rows <= 16): an IU4 projection runs on those rows;
@@ -482,7 +387,7 @@ void linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStrea
 void glu(const Tensor& g, const Tensor& u, const float* x, float* out, unsigned rows, hipStream_t s, const WideScratch& wide, const Iu4Scratch& iu4);
 void linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s, const WideScratch& wide, const Iu4Scratch& iu4);
 // out = down(SiLU(gate x) * up x). Wide IU4 windows whose down GEMM takes the x16 form get h as x16 tiles straight from the
-// SiLU pass (x16_tiles_map2_kernel<SiluMul>: no FP32 h, no separate tile pass; same bits). wide.xt holds the tiles of x
+// SiLU pass (x16_tiles_map2_kernel<ops::glu::NativeUnclamped>: no FP32 h, no separate tile pass; same bits). wide.xt holds the tiles of x
 // for gate / up, then (stream order, after up) the tiles of h for down. STRIX_DENSE_GLU_X16=0: glu + linear.
 // GLU pair sweep (default; STRIX_DENSE_GLU_PAIR=0 keeps the three launches below): gate and up in ONE x16 GEMM whose
 // store writes SiLU(gate) * up as down's x16 tiles (iu4a16::enqueue_glu_x16; same sums, same expression, same bits; no
@@ -499,7 +404,7 @@ void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, floa
         core::iu4a4_dense::Act act = wide.a4;
         act.rows = rows;
         act.in = d.inputs;
-        core::iu4a4_dense::enqueue_quantise_map2<SiluMul>(wide.g, wide.u, d.inputs, act, s);
+        core::iu4a4_dense::enqueue_quantise_map2<ops::glu::NativeUnclamped>(wide.g, wide.u, d.inputs, act, s);
         a4_linear(d, nullptr, out, rows, s, wide, false);
         return;
     }
@@ -513,7 +418,7 @@ void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, floa
         gv.second_scale = reinterpret_cast<const std::uint16_t*>(gv.second_weight + core::dense_iu4::packed_bytes(u.outputs, u.inputs));
         if (iu::glu_pair_supported(gv)) {
             x16_tiles(x, wide.xt, rows, g.inputs, s);
-            iu::enqueue_glu_x16<SiluMul>(gv, wide.xt, s);
+            iu::enqueue_glu_x16<ops::glu::NativeUnclamped>(gv, wide.xt, s);
             wide_iu4(d, h, out, rows, s, gv.h);  // h is not read by the x16 form
             return;
         }
@@ -525,7 +430,7 @@ void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, floa
         wide_iu4(g, x, wide.g, rows, s, x16 ? wide.xt : nullptr);
         wide_iu4(u, x, wide.u, rows, s, x16 ? wide.xt : nullptr);
         with_tile_quantiser([&](auto q) {
-            core::f16_dense_tall::enqueue_x16_tiles_map2<SiluMul, typename decltype(q)::type>(wide.g, wide.u, wide.xt, rows, g.outputs, s);
+            core::f16_dense_tall::enqueue_x16_tiles_map2<ops::glu::NativeUnclamped, typename decltype(q)::type>(wide.g, wide.u, wide.xt, rows, g.outputs, s);
         });
         wide_iu4(d, h, out, rows, s, wide.xt);  // h is not read by the x16 form
         return;
@@ -537,18 +442,18 @@ void glu(const Tensor& g, const Tensor& u, const float* x, float* out, unsigned 
     if (rows > 16U && a4_ok(g, wide) && a4_ok(u, wide) && g.inputs == u.inputs && g.outputs == u.outputs) {
         a4_linear(g, x, wide.g, rows, s, wide);
         a4_linear(u, x, wide.u, rows, s, wide, false);  // gate and up share one quantised x
-        STRIX_HIP_LAUNCH(Rdna3Layout, silu_mul_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs));
+        STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
     } else if (rows > 16U && wide_ok(g, wide) && wide_ok(u, wide) && g.outputs == u.outputs) {
         wide_quant(x, g.inputs, rows, s, wide);
         wide_dense(g, wide.g, rows, s, wide);
         wide_dense(u, wide.u, rows, s, wide);
-        STRIX_HIP_LAUNCH(Rdna3Layout, silu_mul_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs));
+        STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
     } else if (rows > 16U && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) && g.outputs == u.outputs) {
         const bool x16 = wide_iu4_x16(g, wide, rows);  // gate and up share one tile pass of x
         if (x16) x16_tiles(x, wide.xt, rows, g.inputs, s);
         wide_iu4(g, x, wide.g, rows, s, x16 ? wide.xt : nullptr);
         wide_iu4(u, x, wide.u, rows, s, x16 ? wide.xt : nullptr);
-        STRIX_HIP_LAUNCH(Rdna3Layout, silu_mul_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs));
+        STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
     } else if (rows > kMaxRows && g.fmt == kIu4Fmt && u.fmt == kIu4Fmt && rows <= iu4.rows) {  // EXACT wide window (bitwise)
         glu16(g, u, x, out, rows, s, iu4);
     } else {
@@ -570,25 +475,6 @@ void rmsnorm_fused(float* x, const float* res, const Tensor& gain, unsigned n, f
     const auto st = core::dense_iu4::prepared_store(xh);
     if (res) STRIX_HIP_LAUNCH(Rdna3Layout, ops::norm::rmsnorm_fused_kernel<NormTraits, 256, true><<<rows, 256, 0, s>>>(x, res, w, 0, n, eps, y, st));
     else STRIX_HIP_LAUNCH(Rdna3Layout, ops::norm::rmsnorm_fused_kernel<NormTraits, 256, false><<<rows, 256, 0, s>>>(x, nullptr, w, 0, n, eps, y, st));
-}
-
-// Raw GDN inputs of a window (qkv | beta | gate projections, before the in-place conv / transform) -> replay slot.
-__global__ void capture_raw_kernel(const float* qkv, const float* beta, const float* gate, float* dq, float* db, float* dg,
-                                   unsigned nq, unsigned nb) {
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < nq + 2U * nb; i += gridDim.x * blockDim.x) {
-        if (i < nq) dq[i] = qkv[i];
-        else if (i < nq + nb) db[i - nq] = beta[i - nq];
-        else dg[i - nq - nb] = gate[i - nq - nb];
-    }
-}
-
-// MTP input: out[r] = [a[r] (H) | b[r] (H)] (eh_proj consumes the concatenation enorm(embed) | hnorm(hidden)).
-__global__ void concat2_kernel(const float* a, const float* b, float* out, unsigned rows, unsigned H) {
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < rows * H; i += gridDim.x * blockDim.x) {
-        const unsigned r = i / H, c = i % H;
-        out[std::size_t(r) * 2U * H + c] = a[i];
-        out[std::size_t(r) * 2U * H + H + c] = b[i];
-    }
 }
 
 // Exact TP joins / split argmax: shared HIP core (src/core/tp_join.hpp).
@@ -622,7 +508,7 @@ struct HipEngine::Impl {
           *q_in = nullptr, *kk = nullptr, *vv = nullptr, *qn = nullptr, *ctx = nullptr, *gu = nullptr, *logits = nullptr,
           *wide_logits = nullptr;  // all rows of a wide window (quality-gate dumps only; allocated on first use)
     int *d_ids = nullptr, *d_arg = nullptr;
-    // Head-pick status (argmax_kernel / draft_argmax_map_kernel): host-mapped word, nonzero after a row saw a non-finite logit.
+    // Head-pick status (mapped-status head pick): host-mapped word, nonzero after a row saw a non-finite logit.
     struct PickStatus {
         unsigned *host = nullptr, *dev = nullptr;
         void init() {
@@ -993,7 +879,7 @@ struct HipEngine::Impl {
             else core::dense_iu4::prepare(xin + std::size_t(r) * H, iu4.xh, H, m, stream);
             core::dense_iu4::run_cols(g.data, H, I, tp.gu0, tp.gun, xh, iu4.g, tp.gun, m, stream);
             core::dense_iu4::run_cols(u.data, H, I, tp.gu0, tp.gun, xh, iu4.u, tp.gun, m, stream);
-            STRIX_HIP_LAUNCH(Rdna3Layout, silu_mul_kernel<<<256, 256, 0, stream>>>(iu4.g, iu4.u, out + std::size_t(r) * tp.gun, std::size_t(m) * tp.gun));
+            STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<256, 256, 0, stream>>>(iu4.g, iu4.u, out + std::size_t(r) * tp.gun, std::size_t(m) * tp.gun, ops::glu::NoPreparedStore{}));
         });
     }
     // Columns [first, first + count) of a row-major weight (q8_0 / bf16: output column n = bytes [n, n + 1) x row_bytes):
@@ -1187,7 +1073,7 @@ struct HipEngine::Impl {
         const unsigned pos = committed;
         if (defer) HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
         HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
-        STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
         const unsigned nb = (n * H + 255U) / 256U;
         float* slot = tp_slot();
         // Decode launch fusion, as the one-rank pass (STRIX_DECODE_FUSE, default on; 0 = the separate launches): each
@@ -1211,7 +1097,7 @@ struct HipEngine::Impl {
                 STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.sel_vh, GH, tp.gh, n, beta));
                 STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.afull, tp.sel_vh, GH, tp.gh, n, gate));
                 if (defer)
-                    STRIX_HIP_LAUNCH(Rdna3Layout, capture_raw_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * kMaxRows * GC, raw_beta + gi * kMaxRows * GH,
+                    STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * kMaxRows * GC, raw_beta + gi * kMaxRows * GH,
                                                                raw_gate + gi * kMaxRows * GH, n * tp.gc, n * tp.gh));
                 HipGdnDimsStep g{};
                 g.qkv = qkv; g.beta = beta; g.gate = gate; g.core = slot; g.matrix = y.gdn_state; g.z = z;
@@ -1239,7 +1125,7 @@ struct HipEngine::Impl {
             if (fuse) {
                 rmsnorm_fused(x, proj, y.post_norm, H, cfg.rms_eps, xn, n, xh_pre, stream);
             } else {
-                STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<nb, 256, 0, stream>>>(x, proj, n * H));
+                STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
                 rmsnorm(x, y.post_norm, H, cfg.rms_eps, xn, n, stream);
             }
             tp_gate_up(y.gate, y.up, xn, slot, n, pre);
@@ -1247,7 +1133,7 @@ struct HipEngine::Impl {
             tp_cols_x(y.down, gu, xh, tp.oc0, tp.ocn, slot, tp.ocn, n);
             tp_join(tp.hid, n, proj);
             if (fuse && l + 1U < cfg.layers) carry = proj;  // added by the next layer's input norm
-            else STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<nb, 256, 0, stream>>>(x, proj, n * H));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
         }
         HipRowsOut out;
         if (mtp.ok) {  // trunk hidden of every row for the MTP chain (replicated: x is the one-rank x)
@@ -1260,13 +1146,13 @@ struct HipEngine::Impl {
             rmsnorm(x + std::size_t(first) * H, onorm, H, cfg.rms_eps, xn, m, stream);
             if (!tp.head_split) {  // the one-rank head on every rank
                 linear(head, xn, logits, m, stream, wide, iu4);
-                STRIX_HIP_LAUNCH(Rdna3Layout, argmax_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
+                STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
                 out.logits = logits;
             } else {
                 tp_cols(head, xn, tp.hd0, tp.hdn, slot, tp.hdn, m);
                 if (tp.full_logits) {  // gate fixtures: the whole rows, then the one-rank argmax
                     tp_join(tp.head, m, logits);
-                    STRIX_HIP_LAUNCH(Rdna3Layout, argmax_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
+                    STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
                     out.logits = logits;
                 } else {
                     float* mine = tp.picks + std::size_t(tp.rank) * tp.pick_floats;
@@ -1316,7 +1202,7 @@ struct HipEngine::Impl {
         if (defer) HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
         if (first == 0U) {
             HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
-            STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
+            STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
         }
         const unsigned nb = (n * H + 255U) / 256U;
         const bool flash = wide_flash(n);
@@ -1345,7 +1231,7 @@ struct HipEngine::Impl {
                 linear(y.alpha, xn, gate, n, stream, wide, iu4);
                 if (defer) {
                     const std::size_t gi = gdn_index[l];
-                    STRIX_HIP_LAUNCH(Rdna3Layout, capture_raw_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * kMaxRows * GC, raw_beta + gi * kMaxRows * GH,
+                    STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * kMaxRows * GC, raw_beta + gi * kMaxRows * GH,
                                                                raw_gate + gi * kMaxRows * GH, n * GC, n * GH));
                 }
                 HipGdnDimsStep g{};
@@ -1373,13 +1259,13 @@ struct HipEngine::Impl {
             if (fuse) {
                 rmsnorm_fused(x, proj, y.post_norm, H, cfg.rms_eps, xn, n, xh_pre, stream);
             } else {
-                STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<nb, 256, 0, stream>>>(x, proj, n * H));
+                STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
                 rmsnorm(x, y.post_norm, H, cfg.rms_eps, xn, n, stream);
             }
             if (pre) mlp_ready(y.gate, y.up, y.down, xn, gu, proj, n, stream, wide, iu4);
             else mlp(y.gate, y.up, y.down, xn, gu, proj, n, stream, wide, iu4);
             if (fuse && l + 1U < last) carry = proj;  // added by the next layer's input norm (a range end flushes it)
-            else STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<nb, 256, 0, stream>>>(x, proj, n * H));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
         }
         HipRowsOut out;
         if (mtp.ok && last == cfg.layers) {  // trunk hidden of every row for the MTP chain (same final norm as the logits path)
@@ -1399,8 +1285,8 @@ struct HipEngine::Impl {
             rmsnorm(x + std::size_t(first) * H, onorm, H, cfg.rms_eps, xn, m, stream);
             for (unsigned r = 0; r < m; r += kMaxRows)
                 linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
-            if (m > kMaxRows) STRIX_HIP_LAUNCH(Rdna3Layout, argmax_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
-            else STRIX_HIP_LAUNCH(Rdna3Layout, argmax_kernel<<<m, 1024, 0, stream>>>(lg, V, d_arg, pick.dev));
+            if (m > kMaxRows) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, d_arg, pick.dev));
             out.logits = lg;
             out.top = reinterpret_cast<const std::uint32_t*>(d_arg);
         }
@@ -1511,10 +1397,10 @@ struct HipEngine::Impl {
         auto& y = mtp.blk;
         float* slot = tp_slot();
         const unsigned nb = (n * H + 255U) / 256U;
-        STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, mtp.tA));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, mtp.tA));
         rmsnorm(mtp.tA, mtp.enorm, H, cfg.rms_eps, mtp.mxn, n, stream);
         rmsnorm(hidden_dev, mtp.hnorm, H, cfg.rms_eps, mtp.tB, n, stream);
-        STRIX_HIP_LAUNCH(Rdna3Layout, concat2_kernel<<<(n * H + 255U) / 256U, 256, 0, stream>>>(mtp.mxn, mtp.tB, mtp.cat, n, H));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::concat_equal_rows_kernel<<<(n * H + 255U) / 256U, 256, 0, stream>>>(mtp.mxn, mtp.tB, mtp.cat, n, H));
         tp_part(mtp.eh, mtp.cat, tp.oc0, tp.ocn, slot, n);
         tp_join(tp.hid, n, mtp.mx);
         rmsnorm(mtp.mx, y.attn_norm, H, cfg.rms_eps, mtp.mxn, n, stream);
@@ -1528,13 +1414,13 @@ struct HipEngine::Impl {
         tp_join(tp.ctx, n, ctx);
         tp_part(y.o, ctx, tp.oc0, tp.ocn, slot, n);
         tp_join(tp.hid, n, proj);
-        STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<nb, 256, 0, stream>>>(mtp.mx, proj, n * H));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
         rmsnorm(mtp.mx, y.post_norm, H, cfg.rms_eps, mtp.mxn, n, stream);
         tp_part_gate_up(y.gate, y.up, mtp.mxn, slot, n);
         tp_join(tp.mlp, n, gu);
         tp_part(y.down, gu, tp.oc0, tp.ocn, slot, n);
         tp_join(tp.hid, n, proj);
-        STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<nb, 256, 0, stream>>>(mtp.mx, proj, n * H));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
         rmsnorm(mtp.mx, mtp.shnorm, H, cfg.rms_eps, mtp.mxn, n, stream);
         HipMtpOut o;
         if (want_top) {
@@ -1556,7 +1442,7 @@ struct HipEngine::Impl {
             } else if (!tp.head_split) {  // full head not splittable (non-IU4 or V % 64 != 0): the one-rank head on every
                 // rank, as the target does (a split share would cover one 64-column unit only)
                 linear(head, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
-                STRIX_HIP_LAUNCH(Rdna3Layout, argmax_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
+                STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
             } else {  // full head: the trunk head's vocab shares
                 tp_part(head, mtp.mxn, tp.hd0, tp.hdn, slot, n);
                 STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_kernel<<<n, 1024, 0, stream>>>(slot, tp.hdn, tp.hdn, int(tp.hd0), mine));
@@ -1618,7 +1504,7 @@ struct HipEngine::Impl {
         const int* ids = mtp.feed + in_slot;
         if (in_host) {
             core::validate_token_ids(in_host, 1U, cfg.vocab);
-            STRIX_HIP_LAUNCH(Rdna3Layout, put_id_kernel<<<1, 1, 0, stream>>>(mtp.ids, int(*in_host)));
+            STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::store_scalar_kernel<<<1, 1, 0, stream>>>(mtp.ids, int(*in_host)));
             ids = mtp.ids;
         }
         return mtp_layer(ids, hidden_dev, 1U, pos, want_top, mtp.feed + out_slot);
@@ -1638,10 +1524,10 @@ struct HipEngine::Impl {
     HipMtpOut mtp_layer(const int* ids, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top, int* top) {
         if (tp.on && tp.split_draft) return mtp_run_tp(ids, hidden_dev, n, pos0, want_top, top);
         auto& y = mtp.blk;
-        STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, mtp.tA));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, mtp.tA));
         rmsnorm(mtp.tA, mtp.enorm, H, cfg.rms_eps, mtp.mxn, n, stream);
         rmsnorm(hidden_dev, mtp.hnorm, H, cfg.rms_eps, mtp.tB, n, stream);
-        STRIX_HIP_LAUNCH(Rdna3Layout, concat2_kernel<<<(n * H + 255U) / 256U, 256, 0, stream>>>(mtp.mxn, mtp.tB, mtp.cat, n, H));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::concat_equal_rows_kernel<<<(n * H + 255U) / 256U, 256, 0, stream>>>(mtp.mxn, mtp.tB, mtp.cat, n, H));
         linear(mtp.eh, mtp.cat, mtp.mx, n, stream, wide, iu4);
         const unsigned nb = (n * H + 255U) / 256U;
         rmsnorm(mtp.mx, y.attn_norm, H, cfg.rms_eps, mtp.mxn, n, stream);
@@ -1653,10 +1539,10 @@ struct HipEngine::Impl {
         attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
                                              reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, ctx, stream);
         linear(y.o, ctx, proj, n, stream, wide, iu4);
-        STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<nb, 256, 0, stream>>>(mtp.mx, proj, n * H));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
         rmsnorm(mtp.mx, y.post_norm, H, cfg.rms_eps, mtp.mxn, n, stream);
         mlp(y.gate, y.up, y.down, mtp.mxn, gu, proj, n, stream, wide, iu4);
-        STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<nb, 256, 0, stream>>>(mtp.mx, proj, n * H));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
         rmsnorm(mtp.mx, mtp.shnorm, H, cfg.rms_eps, mtp.mxn, n, stream);  // mx (pre-norm block output) stays intact for 'pre'
         HipMtpOut o;
         if (want_top && drows) {  // draft-only subset head: the same IU4 bytes per column, compact out, ids mapped on the device
@@ -1666,12 +1552,12 @@ struct HipEngine::Impl {
             w.outputs = dcols;
             w.bytes = iu4_head_bytes(dcols, head.inputs);
             linear(w, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
-            STRIX_HIP_LAUNCH(Rdna3Layout, draft_argmax_map_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, drows->rows(), dcols, d_dmap, kIu4DraftGroup, top, pick.dev));
+            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::subset_mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, drows->rows(), dcols, d_dmap, kIu4DraftGroup, top, pick.dev));
             o.logits = mtp.mlogits;
             o.top = reinterpret_cast<const std::uint32_t*>(top);
         } else if (want_top) {
             linear(head, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
-            STRIX_HIP_LAUNCH(Rdna3Layout, argmax_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
+            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
             o.logits = mtp.mlogits;
             o.top = reinterpret_cast<const std::uint32_t*>(top);
         }

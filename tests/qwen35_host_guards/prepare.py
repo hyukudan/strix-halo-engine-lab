@@ -74,7 +74,8 @@ text = (root / hip).read_text()
 a = text.index("void linear(const Tensor&", text.index("void glu16("))
 b = text.index("void rmsnorm(", a)
 code = text[a:b]
-code = code.replace("silu_mul_kernel<<<1024, 256, 0, s>>>", "silu_mul_host")
+code = code.replace("ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>", "silu_mul_host")
+code = code.replace(", ops::glu::NoPreparedStore{}", "")
 # The arch launch requirement is a device-side refusal; the host audit runs the bare call.
 code = re.sub(r"STRIX_HIP_LAUNCH\(\w+, (.*)\);", r"\1;", code)
 (out / "audit_hip.inc").write_text(parts[0] + "\n" + code)

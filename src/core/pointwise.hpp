@@ -37,16 +37,16 @@ __device__ __forceinline__ void visit_elements(Index size, const Transform& tran
     }
 }
 
-template <class Transform>
-__global__ void elements_kernel(std::size_t size, Transform transform) {
-    visit_elements<true>(size, transform);
+template <bool GridStride, class Index, class Transform>
+__global__ void elements_kernel(Index size, Transform transform) {
+    visit_elements<GridStride>(size, transform);
 }
 
 template <class Transform>
 Status elements(std::size_t size, Transform transform, Stream stream) {
     if (size == 0 || size > std::numeric_limits<std::size_t>::max() / sizeof(float)) return invalid;
     const device::LaunchGeometry geometry = device::decode_geometry::pointwise(size);
-    elements_kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(size, transform);
+    elements_kernel<true><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(size, transform);
     return last_error();
 }
 

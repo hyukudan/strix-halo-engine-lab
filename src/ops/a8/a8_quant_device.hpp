@@ -74,4 +74,19 @@ inline void launch_quantize_rows(const Pre& pre, unsigned width, unsigned rows, 
     hipLaunchKernelGGL(HIP_KERNEL_NAME(quantize_rows_kernel<Pre>), dim3(width / 32U, rows), dim3(32), 0, stream, pre, width, out);
 }
 
+// A8 of 32-value groups, one wave per group (as quantize_a8: amax / 127, rint, clamp +-127; delta 1 for zero or tiny groups).
+[[maybe_unused]] static __global__ void quantize_codes_deltas_kernel(const float* x, unsigned inputs, std::int8_t* codes, float* deltas) {
+    const unsigned lane = threadIdx.x % 32U, group = blockIdx.x * (blockDim.x / 32U) + threadIdx.x / 32U, groups = inputs / 32U;
+    if (group >= groups) return;
+    const std::size_t at = std::size_t(blockIdx.y) * inputs + std::size_t(group) * 32U + lane;
+    const float y = x[at];
+    float amax = fmaxf(0.0F, fabsf(y));
+    for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d, 32));
+    const Scale scale = group_scale(amax);
+    // Keep the clamp order of the codes-and-deltas form for nonfinite inputs.
+    float q = scale.tiny ? 0.0F : __builtin_rintf(y / scale.delta);
+    q = fmaxf(-code_max, fminf(code_max, q));
+    codes[at] = static_cast<std::int8_t>(q);
+    if (lane == 0) deltas[std::size_t(blockIdx.y) * groups + group] = scale.delta;
+}
 }  // namespace strix::ops::a8

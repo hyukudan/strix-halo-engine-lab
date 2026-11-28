@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <type_traits>
 
 namespace strix::ops::glu {
 
@@ -97,4 +98,21 @@ inline void launch_epilogue(const float* x, const float* bias, std::size_t width
     hipLaunchKernelGGL(HIP_KERNEL_NAME(epilogue_kernel<R>), dim3(blocks_of(n)), dim3(256), 0, stream, x, bias, width, n, y);
 }
 
+struct NoPreparedStore {};
+
+// A bounded grid for wide rows. Optionally feed the completed FP32 product
+// into the next projection's prepared input.
+template <class Store = NoPreparedStore>
+__global__ void swiglu_grid_kernel(const float* gate, const float* up, float* out, std::size_t n,
+                                   Store store) {
+    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += std::size_t(gridDim.x) * blockDim.x) {
+        float v = NativeUnclamped::apply(gate[i], up[i]);
+        out[i] = v;
+        if constexpr (!std::is_same_v<Store, NoPreparedStore>) {
+            asm volatile("" : "+v"(v));  // Materialize FP32 before narrowing to the prepared input.
+            store(i, v);
+        }
+    }
+}
 }  // namespace strix::ops::glu
