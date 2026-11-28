@@ -362,11 +362,13 @@ inline bool finish(App app, const sp::Resolution& resolution, bool inspect) {
 // KV read of the decode windows (strix/session/kv_precision.hpp, one resolver for the decode and speculative apps; the
 // engine field is HipEngineOptions::decode_kv). Native BF16. `--kv int8` = the Int8G16 shadow (kv-shadow-i8g16-v1)
 // read by the shared split-K decode (attn_core/split_decode.hpp). `--decode-attn split|exact` = the split-K walk over
-// the BF16 cache (FP32, order-only change) or the exact walk. Tier defaults (data below; receipts in the KV gate run):
+// the BF16 cache (FP32, order-only change) or the exact walk. Tier defaults (data below; receipts: docs/optimizations.json
+// rows "Qwen3.8 27B HIP FAST: decode windows ..." and "... TURBO: ... Int8G16 KV shadow ..."):
 //   exact   the exact walk over BF16; --decode-attn split and --kv int8 are refused.
-//   others  the split-K walk over BF16 (off switch --decode-attn exact).
+//   others  the split-K walk over BF16 (off switch --decode-attn exact); FAST gate v2 PASS.
 //   turbo   also the 8-bit KV (kvp::TierDefault::eight_bit_if_supported: gfx1151 has no FP8, so the int8 shadow), off
-//           switch --kv bf16 (or --kv native); --decode-attn exact without --kv also keeps BF16, with a note.
+//           switch --kv bf16 (or --kv native); --decode-attn exact without --kv also keeps BF16, with a note. TURBO
+//           gate v2 PASS; FAST gate v2 FAIL, so --kv int8 stays explicit in FAST.
 // The precision is never chosen by anything else (slots, context): the strix-kv receipt states it.
 namespace kvp = ::strix::session::kv_precision;
 inline constexpr kvp::Caps kKvCaps{"qwen35-hip", kvp::Precision::bf16, kvp::bit(kvp::Precision::int8), {}, {},
