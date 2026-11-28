@@ -89,6 +89,9 @@ inline constexpr bool fast = true;
 inline constexpr bool turbo = true;
 } // namespace block_by_default
 inline constexpr std::string_view block_drafter = "dflash2";
+namespace block_lead {
+inline constexpr double cuda = 0x1p+1 /* 2 */;
+} // namespace block_lead
 namespace block_wins_ties {
 inline constexpr bool exact = true;
 inline constexpr bool fast = true;

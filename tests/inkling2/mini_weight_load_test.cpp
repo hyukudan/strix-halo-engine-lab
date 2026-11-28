@@ -14,6 +14,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <memory>
 #include <string>
@@ -634,6 +635,26 @@ void test_drafter_resolver() {
     fs::remove_all(dir);
 }
 
+void test_block_lead_per_backend() {
+    // The arms' order is model data per backend (models/inkling2-mini.toml [speculation.block_lead]): HIP has no row
+    // (sidecar first, block arm probed without a ceiling, block drafter by default in the tiers of block_by_default);
+    // CUDA's row puts the block arm first, probes the sidecar only at <= the row's tokens per pass and makes the
+    // selector the default in the same tiers.
+    using strix::profile::Name;
+    constexpr auto hip = mini::mini_arm_order(true), cuda = mini::mini_arm_order(false);
+    require(!hip.block_first && hip.sidecar_probe_max_tokens == std::numeric_limits<double>::infinity(),
+            "HIP: sidecar first, no probe ceiling");
+    require(cuda.block_first && cuda.sidecar_probe_max_tokens == strix::model_data::inkling2_mini::speculation::block_lead::cuda &&
+                cuda.sidecar_probe_max_tokens > 0.0,
+            "CUDA: block arm first, sidecar probe ceiling from the TOML row");
+    for (const bool on_hip : {true, false}) {
+        require(mini::mini_block_by_default(Name::standard, on_hip) && mini::mini_block_by_default(Name::fast, on_hip) &&
+                    mini::mini_block_by_default(Name::turbo, on_hip),
+                "block drafter by default in the measured tiers");
+        require(!mini::mini_block_by_default(Name::quality, on_hip), "a tier without a row: named only");
+    }
+}
+
 void test_calibrated_row_speculation_admission() {
     // One rule for the command line and the server (mini_speculation_policy): speculation and a requested low-bit row
     // never share a run; the explicit request wins.
@@ -825,6 +846,7 @@ int main() {
         test_calibrated_row_speculation_admission();
         test_block_arm_per_tier();
         test_drafter_resolver();
+        test_block_lead_per_backend();
         test_calibrated_pack_requires_complete_inventory();
         test_token_bytes();
     } catch (const std::exception& error) {

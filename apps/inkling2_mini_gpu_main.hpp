@@ -175,13 +175,19 @@ public:
         return decoder_.max_verify_rows();
     }
 
-    // Both drafters bound: the incumbent MTP sidecar (arm 0, the fallback) and the block drafter under the shared
-    // per-regime selector. The block arm declares wins_ties from its tier's device receipts (mini_block_arm, model
-    // data) and needs no probe gate (its pass costs ~1 ms more).
+    // Both drafters bound under the shared per-regime selector, in the backend's order (mini_arm_order, model data
+    // [speculation.block_lead]): the MTP sidecar first (the fallback; the block arm probes without a gate, its pass
+    // costs ~1 ms more), or the block arm first with the sidecar probed only while the block arm's drafts are rejected
+    // (its tokens per pass at most the row's ceiling). The block arm declares wins_ties from its tier's device receipts
+    // (mini_block_arm).
     std::vector<ChainArm> chain_arms(std::uint32_t anchor, std::uint32_t position) override {
         if (!dflash_ || !drafter_) return {};
         drafter_->start(anchor, position);
         dflash_->start(anchor, position);
+        constexpr auto order = mini_arm_order(kMiniBuildBackend == "hip");
+        if (order.block_first)
+            return {{dflash_.get(), "dflash2", 0.0, block_wins_ties_},
+                    {&*drafter_, "dspark", 0.0, false, order.sidecar_probe_max_tokens}};
         return {{&*drafter_, "dspark", 0.0, false}, {dflash_.get(), "dflash2", 0.0, block_wins_ties_}};
     }
 
@@ -516,16 +522,12 @@ int main(int argc, char** argv) {
         // reserved for it; a directory it refuses is declined with its reason). When both bind, both run under the
         // shared per-regime selector (DeviceCliDecoder::chain_arms). An explicit --dspark FILE / off excludes the
         // registry's block drafter; --dflash off keeps the MTP sidecar alone, --dflash DIR --dspark off the block alone.
-        // HIP binds the block drafter beside the checkpoint by default in the tiers of the model data, each with its own
-        // tie declaration (mini_block_arm, models/inkling2-mini.toml [speculation.block_by_default] / block_wins_ties).
-        // CUDA keeps it until its own device receipt: there the block drafter binds only when named, and --dflash DIR
-        // alone runs it alone.
+        // The block drafter beside the checkpoint binds by default in the tiers of the model data, each with its own
+        // tie declaration (mini_block_arm, models/inkling2-mini.toml [speculation.block_by_default] / block_wins_ties):
+        // on HIP, and on CUDA through its [speculation.block_lead] row (the block arm leads there; mini_block_by_default).
+        // A backend without either binds the block drafter only when named, and --dflash DIR alone runs it alone.
         const auto block_arm = mini_block_arm(options.tier.profile);
-#if defined(__HIPCC__)
-        const bool block_by_default = block_arm.by_default;
-#else
-        constexpr bool block_by_default = false;
-#endif
+        const bool block_by_default = mini_block_by_default(options.tier.profile, kMiniBuildBackend == "hip");
         const bool may_draft = options.generation.speculation == serve::CliSpeculation::automatic &&
                                !options.gate_manifest && !options.generation.tokenize_file &&
                                !token_sampling_enabled(options.generation.sampling);

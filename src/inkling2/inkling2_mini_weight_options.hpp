@@ -647,6 +647,24 @@ inline constexpr std::string_view kMiniBuildBackend = "cuda";
 }
 inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "hip");
 
+// The two drafters' order under the shared selector on a backend (models/inkling2-mini.toml [speculation.block_lead]):
+// a backend with a row puts the block arm first (the incumbent and the fallback) and probes the MTP sidecar only while
+// the block arm emits at most that many tokens per pass (spec::ArmSelector probe_max_tokens); without a row the sidecar
+// is arm 0 and the block arm probes without a ceiling (HIP).
+struct MiniArmOrder {
+    bool block_first = false;
+    double sidecar_probe_max_tokens = std::numeric_limits<double>::infinity();
+};
+[[nodiscard]] constexpr MiniArmOrder mini_arm_order(bool hip) noexcept {
+    if (hip) return {};
+    return {true, model_data::inkling2_mini::speculation::block_lead::cuda};
+}
+// The block drafter beside the checkpoint binds by default in the tiers of [speculation.block_by_default]: on HIP, and
+// on a backend whose [speculation.block_lead] row orders the arms (CUDA); elsewhere only when named.
+[[nodiscard]] constexpr bool mini_block_by_default(profile::Name tier, bool hip) noexcept {
+    return mini_block_arm(tier).by_default && (hip || mini_arm_order(hip).block_first);
+}
+
 // STRIX_MOE_TAIL, the R1 MoE tail of the packed one-row route: one read for both backends, its default per backend as
 // data. HIP: on (EXACT receipt, docs/optimizations.md#inkling2-hip-bank-tail; "0" turns it off). CUDA: off, an opt-in of
 // the step program without a receipt (a leading '1' turns it on, as before).

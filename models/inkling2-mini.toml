@@ -54,7 +54,8 @@ residual_block_layers = 6
 drafter = "mtp.safetensors"
 # The block-diffusion drafter (DFlash 2, src/spec/dflash_resident.hpp): a directory beside the checkpoint (config.json +
 # model.safetensors). The HIP CLI resident route binds it when present and valid, beside the MTP sidecar, both under the
-# shared per-regime selector, in the tiers of [speculation.block_by_default]; CUDA binds it only when named (--dflash DIR).
+# shared per-regime selector, in the tiers of [speculation.block_by_default]; CUDA binds it so where
+# [speculation.block_lead] has its row, else only when named (--dflash DIR).
 # Never fetched by the engine.
 block_drafter = "dflash2"
 max_draft_by_live = [7, 0]
@@ -81,6 +82,17 @@ turbo = true
 exact = true
 fast = true
 turbo = true
+
+# The block arm leads the selector (arm 0: the incumbent and the fallback) on a backend with a row, and the selector over
+# both drafters is that backend's default in the tiers of [speculation.block_by_default]. The value is the most tokens
+# per pass of the active block arm at which the MTP sidecar is probed (spec::ArmSelector probe_max_tokens). Without a
+# row: HIP keeps the sidecar first (rows above); CUDA binds the block drafter only when named.
+# cuda: RTX CLI, one request, 256 tokens, ids equal, sidecar alone vs block alone on the same binary: tokens per pass
+# code 4.81 / 5.10, reasoning 2.58 / 4.64, prose 1.05 / 1.08; tok/s EXACT code 172.3 / 173.4, reasoning 144.2 / 150.6,
+# prose 99.9 / 99.8, FAST code 170.8 / 176.7, prose 99.6 / 99.2. The sidecar-first selector ran 3.5 % (reasoning) and
+# 2.4 % (FAST code) under the sidecar alone: its block probe met a cold arbiter and lost.
+[speculation.block_lead]
+cuda = 2.0
 
 # Chat: the reasoning effort of a request that names none, one default for the command line (--messages) and the
 # server (serve::inkling2_reasoning_effort); a request's own reasoning_effort overrides it. "none" = the served effort.
