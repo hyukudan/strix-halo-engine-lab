@@ -24,15 +24,9 @@ void post_exchange_row(float* h, const float* part0, const float* part1, const f
 RouteRow route_row(const float* y, const float* router_w, const float* bias) {
     float s[kExperts];
     for (unsigned e = 0; e < kExperts; ++e) {
-        const float* w = router_w + static_cast<std::size_t>(e) * kHidden;
-        float lanes[kRouterLanes];
-        for (unsigned l = 0; l < kRouterLanes; ++l) {
-            float acc = 0.0F;
-            for (unsigned j = l; j < kHidden; j += kRouterLanes) acc = std::fmaf(y[j], w[j], acc);
-            lanes[l] = acc;
-        }
-        msa::butterfly(lanes);
-        s[e] = 1.0F / (1.0F + msa::exp_f(-lanes[0]));
+        const auto weights = std::span(router_w + static_cast<std::size_t>(e) * kHidden, kHidden);
+        const float logit = strix::moe::RouteStridedFmaXor32::dot_ref(std::span(y, kHidden), weights);
+        s[e] = 1.0F / (1.0F + msa::exp_f(-logit));
     }
     // Selection and weights: the shared router on kRoutePolicy (= the device route_topk serial scan; the former
     // partial_sort gave the same picks for finite choices and was not a strict weak order for NaN).

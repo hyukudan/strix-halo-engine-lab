@@ -174,7 +174,7 @@
 {"src/minimax/xfer/minimax_xfer.hip", 0x00a6f54cc509c468ULL},
 {"src/minimax/xfer/minimax_xfer.hpp", 0xafd3381152760995ULL},
 {"src/minimax/xfer/minimax_xfer_device.hpp", 0x933c842642d8698aULL},
-{"src/minimax_moe.cpp", 0x18a7b8f3a92d18e4ULL},
+{"src/minimax_moe.cpp", 0xb5440d521eb395feULL},
 {"src/minimax_msa.cpp", 0x840c1a02f4e233abULL},
 {"src/moe_core/class_tree.hpp", 0x7dedbf0c116c430fULL},
 {"src/moe_core/decode.hpp", 0xfc77d5e48c274498ULL},

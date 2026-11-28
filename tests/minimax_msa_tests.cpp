@@ -2,6 +2,7 @@
 // indexer and selection against a brute-force sort, and (STRIX_MINIMAX_MSA_CASE=DIR) a real case exported from the
 // float64 oracle by tools/minimax/export_msa_case.py.
 #include "strix/minimax_msa.hpp"
+#include "strix/minimax_moe.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -52,6 +53,39 @@ void test_rope_bits() {
                           std::bit_cast<std::uint32_t>(static_cast<float>(std::sin(angle))),
                       "RoPE sine bits");
             }
+        }
+    }
+}
+
+void test_router_projection_bits() {
+    namespace mm = strix::minimax::moe;
+    const auto policy = mm::kRoutePolicy;
+    std::mt19937 rng(41);
+    std::vector<float> hidden(mm::kHidden), weights(std::size_t{mm::kExperts} * mm::kHidden);
+    std::array<float, mm::kExperts> bias{}, scores{};
+    auto sample = [&] { return static_cast<float>(static_cast<int>(rng() % 257U) - 128) / 127.0F; };
+    for (unsigned row = 0; row < 8U; ++row) {
+        for (auto& x : hidden) x = sample();
+        for (auto& w : weights) w = sample();
+        for (unsigned e = 0; e < mm::kExperts; ++e) {
+            bias[e] = sample() * 0.125F;
+            const float* w = weights.data() + std::size_t{e} * mm::kHidden;
+            float lanes[mm::kRouterLanes]{};
+            for (unsigned lane = 0; lane < mm::kRouterLanes; ++lane)
+                for (unsigned j = lane; j < mm::kHidden; j += mm::kRouterLanes)
+                    lanes[lane] = std::fma(hidden[j], w[j], lanes[lane]);
+            msa::butterfly(lanes);
+            const float shared = strix::moe::RouteStridedFmaXor32::dot_ref(hidden, std::span(w, mm::kHidden));
+            check(std::bit_cast<std::uint32_t>(shared) == std::bit_cast<std::uint32_t>(lanes[0]), "router projection bits");
+            scores[e] = 1.0F / (1.0F + msa::exp_f(-lanes[0]));
+        }
+        mm::RouteRow expected{};
+        strix::moe::route_select_ref(policy, scores, bias, expected.ids, expected.weights);
+        const auto actual = mm::route_row(hidden.data(), weights.data(), bias.data());
+        for (unsigned k = 0; k < mm::kTopE; ++k) {
+            check(actual.ids[k] == expected.ids[k], "router id");
+            check(std::bit_cast<std::uint32_t>(actual.weights[k]) == std::bit_cast<std::uint32_t>(expected.weights[k]),
+                  "router weight bits");
         }
     }
 }
@@ -216,6 +250,7 @@ void test_real_case(const std::string& dir) {
 
 int main() {
     test_rope_bits();
+    test_router_projection_bits();
     test_norm_rope();
     test_selection();
     test_attention();
