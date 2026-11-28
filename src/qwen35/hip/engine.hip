@@ -35,6 +35,8 @@
 #include "strix/pair/tp_layout.hpp"
 #include "../../attn_core/dense_decode.hpp"
 #include "../../attn_core/dense_decode_flash.hpp"
+#include "../../attn_core/cache_shadow.hpp"
+#include "../../attn_core/split_decode.hpp"
 #include "../../core/dense_linear.hpp"
 #include "../../core/hip_range_weight_loader.hpp"
 #include "../../core/dense_linear_iu4.hpp"
@@ -86,6 +88,7 @@ struct Tensor {
     float* a4_step = nullptr;
 };
 constexpr unsigned kMaxRows = HipEngine::max_rows();
+constexpr unsigned kSplitTile = 256U;  // decode_kv split / kv8: positions per split-K block (attn_core/split_decode.hpp)
 
 class Loader {
 public:
@@ -142,6 +145,10 @@ struct Layer {
     std::uint16_t* conv_state = nullptr;
     std::uint16_t *k_cache = nullptr, *v_cache = nullptr;
     std::uint16_t* v_t = nullptr;  // V^T copy for the wide-window flash attention (prefill_rows > 16 only)
+    // Int8G16 shadow of the K / V cache (HipEngineOptions::decode_kv == kv8 only): codes [position][KW], half scales
+    // [position][KW / 16] (strix/attn/cache_shadow.hpp kv-shadow-i8g16-v1), written by the shared BF16-master writer.
+    std::int8_t *k8 = nullptr, *v8 = nullptr;
+    std::uint16_t *k8_scale = nullptr, *v8_scale = nullptr;
     // Tensor-parallel rank-local GDN tensors (enable_tp): qkv / z packs of this rank's heads in local order (same tile
     // and scale bytes as the full packs), conv weights of its channels, dt / a of its value heads.
     Tensor tqkv, tz;
@@ -571,6 +578,13 @@ struct HipEngine::Impl {
     float* fws = nullptr;
     std::size_t fws_floats = 0;
     unsigned* ffail = nullptr;
+    // Decode windows (rows <= 16) under HipEngineOptions::decode_kv split / kv8: the shared split-K walk
+    // (attn_core/split_decode.hpp) over the BF16 cache or its Int8G16 shadow. kv8_valid = positions whose shadow rows
+    // match the cache (any other cache write lowers it, as vt_valid); win_kv8_from = the window's first stale row.
+    float* split_ws = nullptr;
+    unsigned* kv8_fail = nullptr;
+    unsigned kv8_valid = 0, win_kv8_from = 0;
+    bool split_on() const { return opt.decode_kv != DecodeKv::exact && split_ws != nullptr && !tp.on; }
     bool wide_flash(unsigned n) const {
         static const bool off = strix::envcfg::choice("STRIX_Q35_WIDE_ATTN", {"flash", "decode"}, 0) == 1;
         return n > kMaxRows && vt_stride && !off;
@@ -611,8 +625,8 @@ struct HipEngine::Impl {
         for (auto& y : L)
             for (Tensor* t : {&y.attn_norm, &y.post_norm, &y.gate, &y.up, &y.down, &y.qkv, &y.z, &y.beta, &y.alpha, &y.conv, &y.dt,
                               &y.a, &y.snorm, &y.out, &y.q, &y.k, &y.v, &y.o, &y.qnorm, &y.knorm}) fn(*t);
-        for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); }
-        fr(fws); fr(ffail);
+        for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); fr(y.k8); fr(y.v8); fr(y.k8_scale); fr(y.v8_scale); }
+        fr(fws); fr(ffail); fr(split_ws); fr(kv8_fail);
         for (auto* p : {gdn_all, bak_state, raw_qkv, raw_beta, raw_gate, core_r, x, xn, qkv, z, beta, gate, core, proj, q_in, kk, vv,
                         qn, ctx, gu, logits, wide_logits}) fr(p);
         for (auto* p : {conv_all, bak_conv}) fr(p);
@@ -730,10 +744,27 @@ struct HipEngine::Impl {
                 alloc0(&y.k_cache, kb);
                 alloc0(&y.v_cache, kb);
                 kv_pos_bytes += 2U * KW * 2U;
+                if (opt.decode_kv == DecodeKv::kv8) {
+                    const std::size_t rows = opt.max_positions, scales = rows * (KW / 16U) * 2U;
+                    alloc0(&y.k8, rows * KW);
+                    alloc0(&y.v8, rows * KW);
+                    alloc0(&y.k8_scale, scales);
+                    alloc0(&y.v8_scale, scales);
+                    kv_pos_bytes += 2U * KW + 2U * (KW / 16U) * 2U;
+                }
             }
         }
         loader.ready(opt.quiet);
         pass_weight_bytes = loader.total() - embd.bytes;
+        if (opt.decode_kv != DecodeKv::exact) {  // the split-K walk is instantiated for Dim 256, GQA group 6
+            if (D != 256U || cfg.heads != 6U * cfg.kv_heads)
+                throw std::invalid_argument("decode_kv split / kv8: the shared split-K decode is built for head_dim 256 and 6 "
+                                            "query heads per KV head (this model: head_dim " + std::to_string(D) + ", " +
+                                            std::to_string(cfg.heads) + " / " + std::to_string(cfg.kv_heads) + ")");
+            alloc0(&split_ws, attn_core::split_decode::scratch_floats<256, 6, kSplitTile>(kMaxRows, cfg.kv_heads,
+                                                                                         opt.max_positions) * 4U);
+            alloc0(&kv8_fail, 4U);
+        }
         if (!opt.quiet)
             std::printf("loaded %.2f GiB (layers %u, hidden %u, vocab %u, GDN layers %u)\n", double(loader.total()) / double(1ULL << 30),
                         cfg.layers, H, V, n_gdn);
@@ -1084,6 +1115,7 @@ struct HipEngine::Impl {
         HK(hipStreamSynchronize(stream));
         HK(hipFree(tmp));
         vt_valid = 0;  // the V^T copy (wide windows) no longer matches the local caches
+        kv8_valid = 0;  // nor the Int8G16 shadow
         tp.on = true;
         char buf[768];
         std::snprintf(buf, sizeof buf,
@@ -1470,6 +1502,8 @@ struct HipEngine::Impl {
         if (packed.empty() && first == stage_begin) {  // once per window: a later range of the same window (one-process cut) reuses it
             win_vt_from = std::min(vt_valid, pos);
             vt_valid = flash ? pos + n : win_vt_from;
+            win_kv8_from = std::min(kv8_valid, pos);
+            kv8_valid = opt.decode_kv == DecodeKv::kv8 && !tp.on ? pos + n : win_kv8_from;
         }
         const unsigned vt_from = win_vt_from;
         // Decode launch fusion (STRIX_DECODE_FUSE, default on; 0 = the separate launches): each residual add folds into the
@@ -1508,15 +1542,35 @@ struct HipEngine::Impl {
                 group_ready({{&y.q, q_in}, {&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
                 attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                                   1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
-                if (!packed.empty())
+                const auto* qg = reinterpret_cast<const float*>(y.qnorm.data);
+                const auto* kg = reinterpret_cast<const float*>(y.knorm.data);
+                // Packed slots attend over their paged KV; the single-session cache, its shadow and the split walk are not touched.
+                const bool slots = !packed.empty();
+                const bool split = !slots && !flash && split_on();
+                if (slots)
                     attention_slots(y, attn_layer++, packed);
                 else if (flash)
-                    attn_core::dense_decode_flash::launch<256, 6>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
-                                                                  reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache,
+                    attn_core::dense_decode_flash::launch<256, 6>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache,
                                                                   y.v_t, vt_stride, vt_from, ffail, fws, fws_floats, ctx, stream);
+                else if (split)
+                    attn_core::dense_decode::prep<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, stream);
                 else
-                    attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
-                                                         reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, ctx, stream);
+                    attn_core::dense_decode::launch<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, ctx, stream);
+                // The shadow follows every cache write of the window, prefill and decode alike (one writer).
+                if (y.k8 != nullptr && !tp.on && !slots)
+                    attn_core::cache_shadow::mirror_i8g16_bf16(y.k_cache, y.v_cache, win_kv8_from, pos + n - win_kv8_from, KW,
+                                                               y.k8, y.v8, y.k8_scale, y.v8_scale, kv8_fail, stream);
+                if (split) {
+                    namespace sd = attn_core::split_decode;
+                    sd::Kv kv;
+                    kv.k = y.k_cache;
+                    kv.v = y.v_cache;
+                    kv.shadow = {y.k8, y.v8, y.k8_scale, y.v8_scale, pos + n, KW,
+                                 std::uint32_t(strix::attn::cache_shadow::Form::kv8)};
+                    const sd::Args a{n, cfg.heads, cfg.kv_heads, pos, p.scale, q_in + D, 2U * D};
+                    sd::attend<256, 6, kSplitTile>(a, qn, kv, opt.decode_kv == DecodeKv::kv8 ? sd::Read::kv8 : sd::Read::bf16,
+                                                   split_ws, ctx, stream);
+                }
                 linear(y.o, ctx, proj, n, stream, wide, iu4);
             }
             if (fuse) {
@@ -1953,6 +2007,7 @@ void HipEngine::import_state(std::uint32_t first, std::uint32_t last, std::uint3
         else { const auto kv = std::size_t(p.committed) * p.KW * 2U; copy(y.k_cache, kv); copy(y.v_cache, kv); }
     }
     p.vt_valid = 0;   // imported V rows: the V^T copy is rebuilt from the cache by the next wide window
+    p.kv8_valid = 0;  // and the Int8G16 shadow by the next window
     HK(hipStreamSynchronize(p.stream));
 }
 void HipEngine::bench_seek(std::uint32_t pos) {

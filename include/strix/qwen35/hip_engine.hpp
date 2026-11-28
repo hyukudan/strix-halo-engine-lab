@@ -25,6 +25,18 @@ namespace strix::spec { class DraftRows; }
 
 namespace strix::qwen35 {
 
+// Decode attention read form of windows of 1..16 rows (wider prefill windows keep their attention):
+//   exact  the dense_decode walk (EXACT, bitwise; the default);
+//   split  the shared split-K walk over the BF16 cache (attn_core/split_decode.hpp): FP32 throughout, only the summation
+//          order differs from exact (FAST lever);
+//   kv8    the split-K walk over the cache's Int8G16 shadow (kv-shadow-i8g16-v1, strix/attn/cache_shadow.hpp; +36 KiB
+//          per position for the shadow, written after every cache write of prefill and decode by one shared writer):
+//          `--kv int8` through strix/session/kv_precision.hpp, a FAST / TURBO lever behind gate v2.
+enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2 };
+[[nodiscard]] constexpr const char* decode_kv_name(DecodeKv k) noexcept {
+    return k == DecodeKv::kv8 ? "kv8" : k == DecodeKv::split ? "split" : "exact";
+}
+
 struct HipEngineOptions {
     std::uint32_t max_positions = 4096;  // KV capacity per full-attention layer
     bool quiet = false;
@@ -49,6 +61,7 @@ struct HipEngineOptions {
     std::uint32_t layer_begin = 0;
     std::uint32_t layer_end = 0;
     bool packed_paged_kv = true;  // independent of the single-session cache
+    DecodeKv decode_kv = DecodeKv::exact;
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were

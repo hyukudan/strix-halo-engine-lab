@@ -103,6 +103,7 @@ int main(int argc, char** argv) try {
     double tp_gap_us = -1.0;       // --tp-gap-us: measured host gap per join of the staged route (a receipt value); < 0 = unknown
     bool tp_force = false;
     std::string state_in, state_out;  // --state-in / --state-out: prompt state image (strix/session/state_image.hpp)
+    hip_profile::KvFlags kv_flags;  // --kv / --decode-attn (hip_profile::resolve_decode_kv)
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
         auto next = [&]() -> std::string {
@@ -115,6 +116,7 @@ int main(int argc, char** argv) try {
         else if (a == "--gen") gen = strix::core::parse_u32(next());
         else if (a == "--rows") pf.rows = strix::core::parse_u32(next());  // diagnostic: prompt on the decode row path, windows of N rows
         else if (hip_profile::take_window_flag(hip_profile::App::decode, a, [&] { return strix::core::parse_u32(next()); }, pf)) {}
+        else if (hip_profile::take_kv_flag(a, next, kv_flags)) {}
         else if (a == "--dump-logits") { dump = next(); pf.dump = true; }
         else if (a == "--dump-window") pf.dump_window = true;  // wide path with --dump-logits: every row of the last wide window
         else if (a == "--tf-rows") pf.tf_rows = strix::core::parse_u32(next());  // wide path: the last N prompt tokens as <= 16-row windows (row path)
@@ -177,6 +179,8 @@ int main(int argc, char** argv) try {
                                                       {true, iu4_pack});
     if (hip_profile::finish(hip_profile::App::decode, profile, inspect)) return 0;
     hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
+    const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags);
+    strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
     if (tp_rank > 1) throw std::invalid_argument("--tp-rank 0|1");
     // Tensor-parallel decode: every rank must pick the same verify windows, so the speculation costs are the compiled
     // table (identical bits on every rank; calibrated or learned walls are per rank and could differ). An explicit
@@ -208,6 +212,8 @@ int main(int argc, char** argv) try {
 
     HipEngineOptions opt;
     opt.max_positions = maxpos;
+    opt.decode_kv = decode_kv.kv8 ? strix::qwen35::DecodeKv::kv8 : decode_kv.split ? strix::qwen35::DecodeKv::split
+                                                                                  : strix::qwen35::DecodeKv::exact;
     apply_prefill_flags(pf, HipEngine::max_rows(), opt);
     const auto t_load0 = std::chrono::steady_clock::now();
     auto E = HipEngine::from_gguf(model, opt);

@@ -254,6 +254,7 @@ int main(int argc, char** argv) try {
     q::HipDenseSpecArgs spec_args;  // the family's shared speculation flags: the same parser and resolver as strix-hip-qwen35-decode
     bool check = true, cost_table = false, pf_sample = false, pf_twice = false, mtp_ref = false;
     std::uint32_t copy_arm = 0;
+    q::hip_profile::KvFlags kv_flags;  // --kv / --decode-attn (hip_profile::resolve_decode_kv)
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
         auto next = [&]() -> std::string {
@@ -273,6 +274,7 @@ int main(int argc, char** argv) try {
         else if (a == "--pf-sample") pf_sample = true;
         else if (a == "--pf-twice") pf_twice = true;  // two full prefills: cold first, warm last
         else if (q::hip_profile::take_window_flag(q::hip_profile::App::spec, a, [&] { return strix::core::parse_u32(next()); }, pfl)) {}
+        else if (q::hip_profile::take_kv_flag(a, next, kv_flags)) {}
         else if (a == "--seed-costs") spec_args.costs = next() != "0" ? q::HipDenseCostMode::calibrated : q::HipDenseCostMode::learned;  // previous name
         else if (a == "--trace") trace_n = strix::core::parse_u32(next());
         else if (a == "--label") label = next();
@@ -310,6 +312,8 @@ int main(int argc, char** argv) try {
                                                          {true, !inspect && q::hip_profile::iu4_pack(model)});
     if (q::hip_profile::finish(q::hip_profile::App::spec, profile, inspect)) return 0;
     q::hip_profile::apply_window(q::hip_profile::App::spec, profile, pfl);  // the window the profile applied runs
+    const auto decode_kv = q::hip_profile::resolve_decode_kv(profile.profile, kv_flags);
+    strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
     const auto plan = q::resolve_hip_dense_spec(model, spec_args);  // ONE resolver (hip_spec_defaults.hpp)
     mtp_file = plan.mtp_source;
     std::printf("spec plan: mtp %s %s, draft rows %s, costs %s; overrides:%s%s%s%s\n", plan.mtp_reason.c_str(), mtp_file.c_str(),
@@ -321,6 +325,7 @@ int main(int argc, char** argv) try {
                                     "[--sources copy,chain,hybrid|none] [--mtp F.gguf] [--chain-hidden post|pre] [--chain-feed device|host] [--chain-k N] [--mtp-ref] [--dump-ref F] [--dump-out F] "
                                     "[--max-block 1..16] [--check 0|1] [--max-pos N] [--label S]");
     q::HipEngineOptions opt;
+    opt.decode_kv = decode_kv.kv8 ? q::DecodeKv::kv8 : decode_kv.split ? q::DecodeKv::split : q::DecodeKv::exact;
     opt.max_positions = std::max<std::uint32_t>(max_pos, std::uint32_t(prompt.size()) + n_gen + 128U + (cost_table ? 512U : 0U));
     if (pf_bench) opt.max_positions = std::max(opt.max_positions, pf_bench + 64U);
     opt.quiet = true;

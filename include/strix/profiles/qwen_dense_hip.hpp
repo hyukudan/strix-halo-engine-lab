@@ -5,6 +5,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
+#include "strix/session/kv_precision.hpp"
 
 #include <algorithm>
 #include <array>
@@ -357,5 +358,49 @@ inline bool finish(App app, const sp::Resolution& resolution, bool inspect) {
                          std::string(entry.lever->name).c_str(), entry.target.c_str(), entry.value.c_str());
     }
     return false;
+}
+// KV read of the decode windows (strix/session/kv_precision.hpp, one resolver for the decode and speculative apps; the
+// engine field is HipEngineOptions::decode_kv). Native BF16. `--kv int8` = the Int8G16 shadow (kv-shadow-i8g16-v1)
+// read by the shared split-K decode (attn_core/split_decode.hpp): a bit-changing FAST / TURBO lever, explicit until its
+// gate v2 and timing receipts exist (no tier selects it yet; gfx1151 has no FP8, so turbo keeps BF16 with a note).
+// `--decode-attn split|exact` = the split-K walk over the BF16 cache (FP32, order-only change): refused under exact.
+namespace kvp = ::strix::session::kv_precision;
+inline constexpr kvp::Caps kKvCaps{"qwen35-hip", kvp::Precision::bf16, kvp::bit(kvp::Precision::int8), {}, {},
+                                   "the HIP 8-bit KV form is --kv int8 (kv-shadow-i8g16-v1, split-K decode)",
+                                   "kv-shadow-i8g16-v1"};
+struct KvFlags {
+    kvp::Request kv;
+    bool split = false;
+};
+// `--kv X` / `--decode-attn split|exact` at `arg` (the value from next()); true when consumed.
+template <class Next>
+bool take_kv_flag(std::string_view arg, const Next& next, KvFlags& flags) {
+    if (arg == kvp::kOption) {
+        kvp::set(flags.kv, next());
+        return true;
+    }
+    if (arg == "--decode-attn") {
+        const std::string value = next();
+        if (value != "split" && value != "exact") throw std::invalid_argument("--decode-attn split|exact");
+        flags.split = value == "split";
+        return true;
+    }
+    return false;
+}
+struct DecodeKvResolution {
+    bool kv8 = false;    // read the Int8G16 shadow (HipEngineOptions::decode_kv = kv8)
+    bool split = false;  // split-K walk (kv8 implies it)
+    kvp::Resolution kv;  // receipt (kvp::emit_receipt)
+};
+inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags) {
+    DecodeKvResolution r;
+    r.kv = kvp::resolve(tier, flags.kv, kKvCaps);
+    r.kv8 = r.kv.precision == kvp::Precision::int8;
+    if (flags.split && tier == sp::Name::standard)
+        throw kvp::RequestError("qwen35-hip: --decode-attn split refused: exact requires the exact decode walk; strix-kv: " +
+                                r.kv.json());
+    r.split = r.kv8 || flags.split;
+    if (r.split && r.kv.note.empty()) r.kv.note = r.kv8 ? "split-K decode over the Int8G16 shadow" : "split-K decode, BF16 cache";
+    return r;
 }
 }  // namespace strix::qwen35::hip_profile

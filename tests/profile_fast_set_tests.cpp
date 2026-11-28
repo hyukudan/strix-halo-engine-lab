@@ -166,6 +166,49 @@ void check_gates(std::string_view tag, std::span<const p::Lever> rows, std::span
 }
 
 // The checker itself: both forms of the original MiniMax defect must fail.
+// Qwen 27B HIP decode KV read (hip_profile::resolve_decode_kv): --kv int8 = the Int8G16 shadow through the split-K
+// decode, --decode-attn split = the BF16 split-K walk; exact refuses both; no tier selects either by default.
+void decode_kv_resolution() {
+    namespace hp = strix::qwen35::hip_profile;
+    const auto with = [](std::vector<std::string> words) {
+        hp::KvFlags f;
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            const auto next = [&]() -> std::string { return words.at(++i); };
+            require(hp::take_kv_flag(words[i], next, f), "decode kv flag consumed: " + words[i]);
+        }
+        return f;
+    };
+    for (const auto tier : {p::Name::fast, p::Name::turbo, p::Name::standard}) {
+        const auto r = hp::resolve_decode_kv(tier, {});
+        require(!r.kv8 && !r.split && r.kv.precision == hp::kvp::Precision::bf16, "decode kv: no tier selects kv8 / split");
+    }
+    const auto kv8 = hp::resolve_decode_kv(p::Name::fast, with({"--kv", "int8"}));
+    require(kv8.kv8 && kv8.split && kv8.kv.form == "kv-shadow-i8g16-v1", "decode kv: --kv int8 = kv8 shadow form");
+    const auto split = hp::resolve_decode_kv(p::Name::turbo, with({"--decode-attn", "split"}));
+    require(split.split && !split.kv8 && split.kv.precision == hp::kvp::Precision::bf16, "decode kv: split keeps BF16");
+    bool refused = false;
+    try {
+        (void)hp::resolve_decode_kv(p::Name::standard, with({"--kv", "int8"}));
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "decode kv: exact refuses --kv int8");
+    refused = false;
+    try {
+        (void)hp::resolve_decode_kv(p::Name::standard, with({"--decode-attn", "split"}));
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "decode kv: exact refuses --decode-attn split");
+    refused = false;
+    try {
+        (void)hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "fp8"}));
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "decode kv: gfx1151 refuses --kv fp8 by name");
+}
+
 void negative_fixtures() {
     namespace md = strix::minimax::defaults;
     auto rows = md::profile_table;  // copy; mutate the flash member back to its pre-fix form
@@ -353,6 +396,7 @@ void qwen_hip_regimes() {
 int main() {
     tier_words();
     negative_fixtures();
+    decode_kv_resolution();
     check_table("deepseek41-pair", strix::deepseek41::pair_defaults::profile_table, false,
                 strix::deepseek41::pair_defaults::ladder_rows,
                 {p::Phase::prefill, 8128, 1, "gfx1151", p::kBandProbeExecution});
