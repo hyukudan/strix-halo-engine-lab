@@ -123,10 +123,13 @@ void test_row() {
     require(lever.name == mini::kMiniMoeW4a4 && lever.name == "inkling2-mini-moe-w4a4@1", "w4a4 identity");
     require(lever.env == "STRIX_INK_MOE_W4A4" && lever.off == "0" && lever.builtin == "0", "w4a4 off switch");
     require(lever.kind == profile::Kind::bit_changing, "bit-changing lever");
-    require(lever.value[0].empty() && lever.value[1] == "1" && lever.value[3] == "iu4", "exact off, fast 1, turbo iu4");
+    require(lever.value[0].empty() && lever.value[1] == "r2" && lever.value[3] == "iu4", "exact off, fast r2, turbo iu4");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
-        require(lever.ready[column] == (column == 3U) && !lever.provisional[column],
-                "fast stays opt-in until its FAST gate; turbo iu4 is ready with its declared quality");
+        require(lever.ready[column] == (column == 1U || column == 3U) && !lever.provisional[column],
+                "fast r2 is ready in its promotion band; turbo iu4 is ready with its declared quality");
+    require(profile::declared_identity(lever.identity, "r2") == strix::moe_core::grouped_w4a4::identity(
+                strix::moe_core::grouped_w4a4::Activations::nvfp4_r2),
+            "the FAST cell is identified by its activation class");
     require(profile::ladder_defect(mini::kMiniProfile).empty(), "Inkling ladder rows are well formed");
     require(lever.runnable[1] && lever.runnable[3] && !lever.runnable[0], "fast/turbo columns runnable");
 }
@@ -161,8 +164,8 @@ void test_resolution() {
     mini::MiniWeightOptions options;
     for (const auto tier : {profile::Name::fast, profile::Name::turbo}) {
         const auto pending = profile::resolve(mini::kMiniProfile, inputs(tier));
-        require(pending.find(mini::kMiniMoeW4a4)->status == profile::Status::pending, "pending fast/turbo row");
-        require(!mini::mini_moe_w4a4(pending), "pending row keeps the BF16 expert tile by default");
+        require(pending.find(mini::kMiniMoeW4a4) != nullptr, "fast/turbo resolution carries the row");
+        require(!mini::mini_moe_w4a4(pending), "outside a measured band the BF16 expert tile runs by default");
         options.tier = inputs(tier, "1");
         const auto opted = mini::resolve_mini_profile(options, true);
         require(mini::mini_moe_w4a4(opted), "explicit opt-in runs W4A4");
@@ -252,8 +255,8 @@ void test_ladder() {
     require(mini::mini_ladder_execution(known, 8236U) != mini::mini_ladder_execution(known, 8237U),
             "the execution spells the prompt");
     for (const auto& row : mini::kMiniProfile.ladder)
-        require(row.band_bound && row.over.empty() && !row.incumbent && row.joint.empty(),
-                "Inkling timing rows are band receipts");
+        require(row.band_bound && (row.over.empty() || !row.promotion.empty()) && !row.incumbent && row.joint.empty(),
+                "Inkling timing rows are band receipts or sealed promotions");
 
     profile::Resolution receipt;
     options.tier = inputs(profile::Name::turbo);

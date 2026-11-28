@@ -132,8 +132,9 @@ inline weight::WeightLoadPlan resolve_mini_weight_load(
 // FAST lever: W4A4 experts. Multi-row prompt-prefill chunks run the NVFP4 expert layers through the shared grouped W4A4
 // operand class (moe_core/grouped_w4a4.hpp, identity grouped-nvfp4-w4a4-f32-v1: activations quantised once per projection
 // input by the family NVFP4 rule, sm_120 block-scaled FP4 MMA, weights used as stored). MXFP8 layers, decode, verify and
-// one-row calls keep the BF16 tile. CUDA sm_120 only (HIP refuses a selected class). Runnable, not ready: opt in with
-// STRIX_INK_MOE_W4A4=1 until the FAST gate (prefill regime) and a prefill receipt exist. Off switch: STRIX_INK_MOE_W4A4=0.
+// one-row calls keep the BF16 tile. CUDA sm_120 only (HIP refuses a selected class). The FAST cell is class r2 (two
+// nearest@1 NVFP4 terms per activation on both projections, nvfp4-r2@1): it runs in the prompt-prefill regimes of its
+// sealed promotion band and the tier below runs elsewhere. Off switch: STRIX_INK_MOE_W4A4=0.
 // TURBO cell iu4: the rotated integer class on HIP (moe_core/grouped_iu4a4.hpp, grouped-iu4a4-rot-v1; multi-row prefill
 // chunks of every expert layer, rotated images built once at load). Ready under --profile turbo with its declared quality
 // (gate v2, prefill regime; TURBO needs a measured quality and a speed receipt, not the FAST gate), so the CLI and a model
@@ -235,12 +236,14 @@ inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
 // Switch: STRIX_INKLING_DECODE_SPLIT=0/1.
 inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
 inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
-    {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "1", "", "iu4"}, "0", profile::Kind::bit_changing,
-     {false, false, false, true}, {false, true, false, true}, "1", "0",
-     "FAST 1 waits for the FAST gate (prefill regime, routes replayed) and an RTX prefill receipt; TURBO iu4 declared, "
-     "gate v2 prefill (16 held-out prose windows, 1,008 rows, routes replayed): KL 0.0179, top-1 0.9296, dNLL +0.0035, "
-     "free route-flip ratio 5.55",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}, {"iu4", "v1"}}}},
+    {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
+     {false, true, false, true}, {false, true, false, true}, "r2", "0",
+     "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
+     "below. RTX gate v2 prefill (route_q, 16 prose windows): replay KL 0.00022, free route flips x1.15 of the null, "
+     "dNLL +0.0026 -> PASS; prefill x1.27 at 8,217 / x1.17 at 32,793 prompt tokens. Class 1 (nearest@1) failed the "
+     "free-running gate (route flips x2.08). TURBO iu4 declared, gate v2 prefill (16 held-out prose windows, 1,008 "
+     "rows, routes replayed): KL 0.0179, top-1 0.9296, dNLL +0.0035, free route-flip ratio 5.55",
+     false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}, {"r2", "nvfp4-r2@1"}, {"iu4", "v1"}}}},
     {kMiniCombineImage, "STRIX_INK_COMBINE_IMAGE", "", {"", "", "", ""}, "0", profile::Kind::exact,
      {true, true, true, true}, {true, true, true, true}, "", "0",
      "BF16 down image + combine: output bits of the FP32 down rows (device A/B through the grouped down producer, NaN "
