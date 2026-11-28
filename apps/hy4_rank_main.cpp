@@ -1061,21 +1061,10 @@ int run(int argc, char** argv) {
             trip_ms = strix::pair::tp::trip_cost(lc, tp_trip_us).latency_ms;
             fwd.enable_tp(rank, {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn});
             std::cout << fwd.tp_receipt() << "\ntp link cost: " << lc.describe() << "\n";
-            // the round message rides the same gather: [2][kSlot] bytes on the device, stream-ordered after the last pass
-            constexpr std::size_t kSlot = 128;
-            static_assert(strix::spec::pair_round::kMessageBytes <= kSlot);
-            auto* slots = reinterpret_cast<std::uint8_t*>(fwd.alloc_f32(2U * kSlot / 4U));
-            const auto stream = static_cast<hipStream_t>(fwd.stream_handle());
-            auto* glink = &tpg->link();
-            pair_ex = [stream, slots, glink, rank](const std::uint8_t* mine, std::uint8_t* peer) {
-                constexpr std::size_t B = strix::spec::pair_round::kMessageBytes;
-                const auto ok = [](hipError_t e, const char* what) {
-                    if (e != hipSuccess) throw std::runtime_error(std::string("spec pair round: ") + what + ": " + hipGetErrorString(e));
-                };
-                ok(hipMemcpyAsync(slots + std::size_t{rank} * kSlot, mine, B, hipMemcpyHostToDevice, stream), "message upload");
-                strix::xport::tp_gather::HipPairGather::Link::fn(glink, stream, slots, kSlot, kSlot);
-                ok(hipMemcpyAsync(peer, slots + std::size_t{1U - rank} * kSlot, B, hipMemcpyDeviceToHost, stream), "message read");
-                ok(hipStreamSynchronize(stream), "message sync");
+            // the round message is host control on the pair link, after the last pass (no device copy, shared form)
+            auto* gather = tpg.get();
+            pair_ex = [gather](const std::uint8_t* mine, std::uint8_t* peer) {
+                gather->exchange_control(mine, peer, strix::spec::pair_round::kMessageBytes, 0U);
             };
         }
         // the Arbiter's verify seeds from this rank's plain step (best of two, each rewound: the rows bench's pattern)

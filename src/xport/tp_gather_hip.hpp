@@ -133,6 +133,20 @@ public:
         if (fast_) fast_->drain();
         return dist::agree_max(comm_->transport(), mine);
     }
+    // A host control message between gathers (e.g. the speculative pair round, strix/spec/pair_round.hpp): `bytes` of
+    // host memory each way, both ranks at the same point, blocking, verified before it returns. The engine stream drains
+    // first (the message follows every gather enqueued so far, and the slots' consumers have retired). Channel route:
+    // the shared channel's host exchange (the frame, trailer and checks of a gather); staged / device-direct: the
+    // Communicator's host message (identity, sequence, CRC trailer). No device copy, kernel or stream wait either way.
+    void exchange_control(const void* mine, void* peer, std::size_t bytes, std::uint64_t step) {
+        ::strix::hip_check_message(hipStreamSynchronize(stream_), "tp gather: control message drain");
+        if (channel_) {
+            channel_->exchange_host(mine, peer, bytes, Tag{Kind::control, 0U, step});
+            return;
+        }
+        comm_->exchange_host({static_cast<const std::byte*>(mine), bytes}, {static_cast<std::byte*>(peer), bytes},
+                             {static_cast<std::uint32_t>(dist::TagKind::control), 0U, step});
+    }
     // The pair transport for a host phase between gathers (a layer-stage prompt pass and its state re-layout,
     // strix/pair/relayout.hpp): the channel drained first, as agree_max. Both ranks enter and leave the phase at the same
     // point and no gather is enqueued while the caller uses it; the phase leaves the byte stream aligned.

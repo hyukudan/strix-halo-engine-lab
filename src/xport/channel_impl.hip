@@ -459,6 +459,46 @@ void Channel<Traits>::send_host(const void* local, void* remote, std::size_t byt
 }
 
 template<class Traits>
+void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag) {
+    check();
+    if (!local || !remote || bytes == 0 || bytes > options_.capacity)
+        throw std::invalid_argument("xport: host exchange payload outside 1..capacity");
+    if (head_next_ != 0 || fold_next_ != RowFold::none)
+        throw std::logic_error("xport: split_head() / fold_next() before exchange_host() (host messages are one plain frame)");
+    if (received_ != next_) throw std::logic_error("xport: exchange_host() with an earlier message not received");
+    // After the stream drains no GPU work writes the TX flag any more (the CPU may publish the next sequence itself)
+    // and every recv() wait enqueued so far was satisfied (slot s - depth is free).
+    hip_check(hipStreamSynchronize(options_.stream), "host exchange: stream drain");
+    check();
+    const std::uint64_t s = next_ + 1;
+    std::byte* tx = tx_slot(s);
+    if (options_.tx_memory == Memory::host_coherent) std::memcpy(tx, local, bytes);
+    else hip_check(hipMemcpy(tx, local, bytes, hipMemcpyHostToDevice), "host exchange: TX slot");
+    next_ = s;
+    tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
+    if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
+    __atomic_store_n(&flags_host_[kTxFlag], s, __ATOMIC_RELEASE);
+    post(Job{s, bytes, tag, false});
+    const auto deadline = Clock::now() + options_.timeout;
+    unsigned n = 0;
+    while (__atomic_load_n(&flags_host_[kRxFlag], __ATOMIC_ACQUIRE) < s) {  // a failure releases the flag with ~0
+        if ((++n & 1023U) == 0 && Clock::now() > deadline) {
+            transport_->abort("xport: host exchange deadline");
+            throw std::runtime_error("xport: host exchange of sequence " + std::to_string(s) + " not answered within the timeout");
+        }
+        _mm_pause();
+    }
+    check();
+    received_ = s;
+    last_local_ = tx_dev_ + (tx - tx_host_);
+    last_folded_ = nullptr;
+    if (tail_deferred_) drain();  // a deferred payload CRC travels in the seal and is checked before the bytes are used
+    const std::byte* rx = rx_slot(s);
+    if (options_.rx_memory == Memory::host_coherent) std::memcpy(remote, rx, bytes);
+    else hip_check(hipMemcpy(remote, rx, bytes, hipMemcpyDeviceToHost), "host exchange: RX slot");
+}
+
+template<class Traits>
 void argmax_exchange(Channel<Traits>& x, const float* logits, unsigned rows, unsigned vn, unsigned ld, std::uint32_t id0, std::uint64_t step,
                      std::uint32_t* out_ids) {
     if (rows == 0 || vn == 0 || ld < vn) throw std::invalid_argument("glmxfer argmax: bad shape");
