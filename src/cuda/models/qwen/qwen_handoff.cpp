@@ -21,13 +21,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double secs(Clock::time_point a) { return std::chrono::duration<double>(Clock::now() - a).count(); }
 
-std::string hex(const ModelContentIdentity& d) {
-    static const char* k = "0123456789abcdef";
-    std::string s;
-    for (const auto b : d.bytes) { s.push_back(k[b >> 4]); s.push_back(k[b & 15]); }
-    return s;
-}
-
 // u64 fields may arrive as JSON numbers, decimal strings or "0x" hex strings (identities exceed 2^53).
 std::uint64_t u64_of(const serve::Json* j, const char* what) {
     if (!j) throw std::runtime_error(std::string("rtx-import layout lacks ") + what);
@@ -334,7 +327,7 @@ void Sender::pack() {
                 }
                 wire.body = build_chunk_body(batch, widths, s.encoded, s.pool.get());
                 const auto digest = sha256_bytes_fast(std::as_bytes(std::span<const std::uint8_t>(wire.body)));
-                wire.digest_hex = hex(digest);
+                wire.digest_hex = model_content_identity_hex(digest);
                 s.manifest.update(std::as_bytes(std::span<const std::uint8_t>(digest.bytes)));
                 const double took = secs(t0);
                 const std::lock_guard<std::mutex> lock(s.m);
@@ -420,7 +413,7 @@ std::string Sender::commit() {
     if (impl_->opts.trace) impl_->opts.trace->mark("commit_start");
     const auto manifest = impl_->manifest.finalize();
     const std::string body = "{\"chunks\":" + std::to_string(timing_.chunks) + ",\"bytes\":" + std::to_string(timing_.bytes) +
-                             ",\"manifest_sha256\":\"" + hex(manifest) + "\"}";
+                             ",\"manifest_sha256\":\"" + model_content_identity_hex(manifest) + "\"}";
     auto hdr = impl_->auth;
     hdr.emplace_back("Content-Type", "application/json");
     auto [status, reply] = impl_->client.post(impl_->base_path + "/commit?id=" + impl_->id, hdr,
