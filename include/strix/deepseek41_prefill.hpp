@@ -200,6 +200,7 @@ struct PrefillResult {
     bool decoder_replay_oracle = false;
     bool decoder_deferred = false;     // set_decoder_deferral admitted: no logits / next token / seed, decode state completed by the next run
     std::vector<std::uint64_t> stream_hashes;  // last row, after each layer (stream_hashes)
+    std::uint64_t null_nudged = 0;             // null_ulp_layer: stream elements enqueued for the one-ulp null by this run on this rank
     bool embed_dead_hash_checked = false, embed_image_router_checked = false; // verify_embed_extras evidence
     // Local sampled evidence only: every observed image residual stays bitwise unchanged,
     // and a text residual in the same run changes in at least one Engram layer.

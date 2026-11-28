@@ -161,6 +161,10 @@ static void manifest_positions() {
     require(quality::manifest_max_positions(long_rows) == 32776, "a 32K window sizes the state to 32768 + 8");
     std::istringstream bad_rows("only-a-name\n");
     require(quality::manifest_max_positions(bad_rows) == 8192, "rows without a token count keep the floor");
+    const auto o = quality::arm_precision("n_l0_s1");
+    require(o.null_ulp_layer == 0 && o.null_seed == 1U, "n_l0_s1 is layer 0, seed 1");
+    require(quality::null_record_json(o.null_ulp_layer, o.null_seed, 123456U) == "{\"layer\":0,\"seed\":1,\"nudged\":123456}",
+            "the null record spells layer, seed, nudged");
 }
 
 int main(int argc, char** argv) {

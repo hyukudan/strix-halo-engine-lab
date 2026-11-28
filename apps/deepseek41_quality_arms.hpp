@@ -147,6 +147,11 @@ inline std::string model_witness(const std::filesystem::path& target, const std:
     return model_content_identity_hex(sha256_bytes(std::as_bytes(std::span(content))));
 }
 
+// The measured null record of an arm line: {"layer":L,"seed":S,"nudged":N}, N = stream elements the rank enqueued for the nudge.
+inline std::string null_record_json(int layer, std::uint32_t seed, std::uint64_t nudged) {
+    return "{\"layer\":" + std::to_string(layer) + ",\"seed\":" + std::to_string(seed) + ",\"nudged\":" + std::to_string(nudged) + "}";
+}
+
 // State size of a quality run: the longest manifest prompt (rows "name tokens path [arms]", '#' comments) + 8, at least
 // 8192 (the earlier fixed size, so manifests of <= 8184-token prompts keep their configuration). Mirrors the timing app.
 inline std::uint32_t manifest_max_positions(std::istream& manifest) {

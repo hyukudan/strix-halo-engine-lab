@@ -3488,6 +3488,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 if (m.options.null_ulp_layer == static_cast<int>(layer) && no > 0U) {
                     const std::size_t count = std::size_t{no} * stream_row;
                     check(strix::core::null_ulp::enqueue(stream_now() + std::size_t{o0} * stream_row, count, m.options.null_seed, st), "ulp flip");
+                    result.null_nudged += count;
                 }
                 if (m.options.trace) {
                     PrefillLayerTrace t;
