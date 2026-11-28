@@ -1,4 +1,5 @@
 #include "dsa.cuh"
+#include "cuda/core/route_project_serial.cuh"
 #include "paired_index_model.hpp"
 #include <cuda_bf16.h>
 #include <math_constants.h>
@@ -715,9 +716,13 @@ struct MtpArena {
 };
 __global__ void mtp_cat(const float* e,const float* h,float* cat,unsigned rows) {auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<std::size_t(rows)*4096){unsigned r=j/4096,d=j%4096;cat[std::size_t(r)*8192+d]=e[j];cat[std::size_t(r)*8192+4096+d]=h[j];}}
 __global__ void mtp_add(const float* a,const float* b,float* y,unsigned rows,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<std::size_t(rows)*4096){float v=a[j]+b[j];finite(v,flag);y[j]=v;}}
-__global__ void router_logits(const float* x,const U16* w,float* logits,unsigned* flag) {
-    unsigned r=blockIdx.x,e=threadIdx.x;if(e>=288)return;float v=0;for(unsigned k=0;k<4096;++k)v=__fmaf_rn(x[std::size_t(r)*4096+k],hf(w[std::size_t(e)*4096+k]),v);finite(v,flag);logits[std::size_t(r)*288+e]=v;
-}
+// MTP router logits: the shared serial-lane route projection (src/cuda/core/route_project_serial.cuh), each expert's
+// ascending fmaf chain over the 4096 inputs from +0 (FP16 weights widened exactly); this epilogue keeps the logit and
+// raises the nonfinite flag.
+struct MtpRouteLogit{
+    float* logits;unsigned* flag;
+    __device__ void operator()(std::size_t r,unsigned e,float v)const{finite(v,flag);logits[r*288+e]=v;}
+};
 __global__ void router_select(const float* logits,const float* bias,U32* ids,float* rates) {
     __shared__ float sg[288];__shared__ U32 keys[288];unsigned r=blockIdx.x,e=threadIdx.x;
     if(e<288){float v=sig(logits[std::size_t(r)*288+e]);sg[e]=v;keys[e]=ordered(v+bias[e]);}__syncthreads();if(e!=0)return;
@@ -744,7 +749,7 @@ cudaError_t enqueue_mtp(const MtpCall& v,void* workspace,std::size_t bytes,cudaS
     DsaCall d{};d.rows=rows;d.first=v.first;d.w=w.attention;d.state=v.state;d.x=a.xn;d.y=a.part;d.nonfinite=v.nonfinite;d.index=v.index;d.legacy_fp32_index=v.legacy_fp32_index;d.row_kernels=v.row_proj;d.row_r2=v.row_r2;d.short_skip=v.dsa_short_skip;d.index_query_profile=v.index_query_profile;
     MTP_TRY(enqueue_dsa(d,a.dsa,a.dsa_bytes,s,ref));
     mtp_add<<<blocks,256,0,s>>>(a.z,a.part,a.residual,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.residual,w.post_norm,a.xn,4096);
-    router_logits<<<rows,320,0,s>>>(a.xn,w.router,a.logits,v.nonfinite);router_select<<<rows,320,0,s>>>(a.logits,w.router_bias,a.ids,a.rates);
+    MTP_TRY((strix::cuda::route::enqueue_route_serial<strix::moe::RouteAccFma,strix::cuda::route::WeightF16,4096>(a.xn,w.router,rows,288,MtpRouteLogit{a.logits,v.nonfinite},s)));router_select<<<rows,320,0,s>>>(a.logits,w.router_bias,a.ids,a.rates);
     if(v.phase==1){MTP_TRY(cudaMemcpyAsync(v.route_ids,a.ids,std::size_t(rows)*8*4,cudaMemcpyDeviceToDevice,s));return cudaGetLastError();}
     }
     Call moe{rows,288,4096,2048,a.xn,a.ids,a.rates,w.experts,a.routed};moe.row_gemv=v.row_moe;moe.row_r2=v.row_r2;

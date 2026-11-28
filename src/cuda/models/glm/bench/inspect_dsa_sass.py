@@ -25,7 +25,7 @@ for section in re.split(r'Function\s*:\s*',(sys.stdin.read() if str(a.sass) == '
     elif 'projection_reference' in name:label='projection_reference'
     elif 'sparse_reference_scores' in name:label='sparse_scores_reference'
     elif 'sparse_reference_pv' in name:label='sparse_PV_reference'
-    elif 'router_logits' in name:label='MTP_router_FP32'
+    elif 'MtpRouteLogit' in name:label='MTP_router_FP32'  # the shared serial route projection with the MTP epilogue
     else:continue
     ops={op:[int(x,16) for x in re.findall(r'/\*([0-9a-f]+)\*/[^\n]*\b'+op+r'\b',section)] for op in ('HMMA','LDGSTS','FFMA','DADD','DMUL','LDL','STL')}
     loops=[]

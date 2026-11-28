@@ -1,4 +1,6 @@
 // CUDA port of project-owned node mHC kernels; retain ascending chains and FP32 nonlinear arithmetic.
+// Shared CUDA bodies first: <windows.h> (below) defines `small`, a name the shared numeric headers use.
+#include "cuda/core/route_project_serial.cuh"
 #include "strix/device/graph_inspection.hpp"
 #include "../kda.cuh"
 #include "../mtp.cuh"
@@ -205,41 +207,15 @@ __global__ void embed(const U16* e,const U32* ids,float* x,unsigned rows,unsigne
     unsigned r=j/(streams*4096),d=j%4096;x[j]=bf16_to_float(e[std::size_t(ids[r])*4096+d]);
 }
 __global__ void add(const float* a,const float* b,float* y,std::size_t n,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<n){float v=a[j]+b[j];flag_if(flag,v);y[j]=v;}}
-__global__ void router(const float* x,const U16* w,const float* bias,U32* ids,float* rates,unsigned* flag){
-    __shared__ float sg[288];__shared__ U32 keys[288];unsigned r=blockIdx.x,e=threadIdx.x;
-    if(e<288){float v=0;for(unsigned k=0;k<4096;++k)v=__fmaf_rn(x[std::size_t(r)*4096+k],hf(w[std::size_t(e)*4096+k]),v);flag_if(flag,v);sg[e]=sigmoid(v);keys[e]=ordered(sg[e]+bias[e]);}__syncthreads();if(e)return;
-    bool used[288]{};unsigned pick[8];for(unsigned j=0;j<8;++j){unsigned best=288;for(unsigned k=0;k<288;++k)if(!used[k]&&(best==288||keys[k]>keys[best]))best=k;used[best]=true;pick[j]=best;}
-    for(unsigned j=1;j<8;++j)for(unsigned k=j;k&&pick[k-1]>pick[k];--k){unsigned t=pick[k-1];pick[k-1]=pick[k];pick[k]=t;}
-    float den=0;for(unsigned j=0;j<8;++j)den+=sg[pick[j]];den+=1.e-20f;
-    for(unsigned j=0;j<8;++j){ids[std::size_t(r)*8+j]=pick[j];rates[std::size_t(r)*8+j]=sg[pick[j]]/den*2.5f;}
-}
-// router, same values per row (blockIdx.y; rows <= 4): 9 CTAs of 32 experts; each expert's ascending __fmaf_rn chain over
-// 4096 inputs reads 128-column chunks staged in shared memory (the next chunk in registers), then
-// router_select picks the same top 8 as router's greedy scan + index sort (the eight largest keys,
-// ties to the lower index, ascending) and normalizes them in the same order.
-__global__ __launch_bounds__(128) void router_scores(const float* x,const U16* w,const float* bias,float* sg,U32* keys,unsigned* flag){
-    constexpr unsigned C=128,E=32,W=C/2+1; // row stride W words: lane e reads its row conflict-free
-    __shared__ U32 sw[E*W];__shared__ float sx[C];
-    const unsigned t=threadIdx.x,e0=blockIdx.x*E,r=blockIdx.y;x+=std::size_t(r)*4096;sg+=std::size_t(r)*288;keys+=std::size_t(r)*288;
-    const U32* rows=reinterpret_cast<const U32*>(w+std::size_t(e0)*4096);
-    U32 pw[16];float px=x[t];
-    #pragma unroll
-    for(unsigned q=0;q<16;++q){unsigned j=t+128*q;pw[q]=rows[std::size_t(j/64)*2048+j%64];}
-    float v=0;
-    for(unsigned c=0;c<4096;c+=C){
-        #pragma unroll
-        for(unsigned q=0;q<16;++q){unsigned j=t+128*q;sw[j/64*W+j%64]=pw[q];}
-        sx[t]=px;__syncthreads();
-        if(c+C<4096){px=x[c+C+t];
-            #pragma unroll
-            for(unsigned q=0;q<16;++q){unsigned j=t+128*q;pw[q]=rows[std::size_t(j/64)*2048+(c+C)/2+j%64];}}
-        if(t<E){const U16* wr=reinterpret_cast<const U16*>(sw+t*W);
-            #pragma unroll 16
-            for(unsigned k=0;k<C;++k)v=__fmaf_rn(sx[k],hf(wr[k]),v);}
-        __syncthreads();
-    }
-    if(t<E){const unsigned e=e0+t;flag_if(flag,v);const float g=sigmoid(v);sg[e]=g;keys[e]=ordered(g+bias[e]);}
-}
+// Router logits: the shared serial-lane route projection (src/cuda/core/route_project_serial.cuh, the one-lane
+// RouteLaneDot<RouteAccFma, 1>: each expert's ascending fmaf chain over the 4096 inputs from +0, FP16 weights
+// widened exactly; its plan stages one block row per token up to 4 rows and 64 x 64 tiles above). GLM's part is
+// this epilogue (nonfinite flag on the logit, sg = sigmoid(z), key = ordered(sg + bias)) and router_select, which
+// picks the eight largest keys (ties to the lower index, ascending) and normalizes them in that order.
+struct RouteScore{
+    float* sg;U32* keys;const float* bias;unsigned* flag;
+    __device__ void operator()(std::size_t r,unsigned e,float v)const{flag_if(flag,v);const float g=sigmoid(v);sg[r*288+e]=g;keys[r*288+e]=ordered(g+bias[e]);}
+};
 __global__ __launch_bounds__(288) void router_select(const float* sg,const U32* keys,U32* ids,float* rates){
     __shared__ U32 k[288];__shared__ unsigned chosen[288];__shared__ unsigned pick[8];
     const unsigned e=threadIdx.x,r=blockIdx.x;sg+=std::size_t(r)*288;keys+=std::size_t(r)*288;ids+=std::size_t(r)*8;rates+=std::size_t(r)*8;k[e]=keys[e];__syncthreads();
@@ -249,6 +225,12 @@ __global__ __launch_bounds__(288) void router_select(const float* sg,const U32* 
     __syncthreads();if(e)return;
     float den=0;for(unsigned j=0;j<8;++j)den+=sg[pick[j]];den+=1.e-20f;
     for(unsigned j=0;j<8;++j){ids[j]=pick[j];rates[j]=sg[pick[j]]/den*2.5f;}
+}
+// sg / keys: rows x 288 scratch, read by router_select only.
+cudaError_t route_rows(const float* x,const U16* w,const float* bias,float* sg,U32* keys,U32* ids,float* rates,unsigned* flag,unsigned rows,cudaStream_t s){
+    namespace sr=strix::cuda::route;
+    if(const auto e=sr::enqueue_route_serial<strix::moe::RouteAccFma,sr::WeightF16,4096>(x,w,rows,288,RouteScore{sg,keys,bias,flag},s);e!=cudaSuccess)return e;
+    router_select<<<rows,288,0,s>>>(sg,keys,ids,rates);return cudaGetLastError();
 }
 __global__ void check_finite(const float* x,std::size_t n,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<n)flag_if(flag,x[j]);}
 // Tierstream adapter: guarded slot -> GLM descriptor for each selected ID,
@@ -710,7 +692,7 @@ struct Runtime::Impl {
                     post(X.as<float>()+off*4,part.as<float>(),X2.as<float>(),n);pm(int(l),DecodePhase::hc_post_attn);
                     pre(w.ffn,w.post,X2.as<float>(),normalized.as<float>(),n);pm(int(l),DecodePhase::hc_pre_ffn);
                     if(l<3){Call v{n,1,4096,12288,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));pm(int(l),DecodePhase::dense_ffn);}
-                    else {router<<<n,320,0,compute.s>>>(normalized.as<float>(),w.router,w.bias,ids.as<U32>(),rates.as<float>(),flag.as<unsigned>());pm(int(l),DecodePhase::router);
+                    else {ck(route_rows(normalized.as<float>(),w.router,w.bias,shared.as<float>(),reinterpret_cast<U32*>(shared.as<float>()+std::size_t(n)*288),ids.as<U32>(),rates.as<float>(),flag.as<unsigned>(),n,compute.s));pm(int(l),DecodePhase::router);
                         Call v{n,288,4096,2048,normalized.as<float>(),ids.as<U32>(),rates.as<float>(),w.descriptors.as<Expert>(),routed.as<float>()};ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec,prof?moe_pool.next(int(l),n):nullptr));pm(int(l),DecodePhase::routed_moe);
                         Call sh{n,1,4096,2048,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),shared.as<float>()};predecoded(sh,w);ck(enqueue_cutlass(sh,workspace.p,ws_bytes,compute.s,exec));pm(int(l),DecodePhase::shared_expert);
                         add<<<unsigned((std::size_t(n)*4096+255)/256),256,0,compute.s>>>(routed.as<float>(),shared.as<float>(),part.as<float>(),std::size_t(n)*4096,flag.as<unsigned>());pm(int(l),DecodePhase::combine);
@@ -1273,9 +1255,8 @@ struct Runtime::Impl {
             need(rows==pred_rows,"prediction rows differ from the step's promise");
             ck(cudaMemcpyAsync(pred_in.p,x,std::size_t(rows)*4096*4,cudaMemcpyDeviceToDevice,st));
             ck(cudaEventRecord(fork.e,st));ck(cudaStreamWaitEvent(side.s,fork.e,0));
-            if(r.dopt.row_router){router_scores<<<dim3(9,rows),128,0,side.s>>>(pred_in.as<float>(),w.router,w.bias,pred_sg.as<float>(),pred_keys.as<U32>(),pred_flag.as<unsigned>());
-                router_select<<<rows,288,0,side.s>>>(pred_sg.as<float>(),pred_keys.as<U32>(),pred_ids.as<U32>(),pred_rates.as<float>());}
-            else router<<<rows,320,0,side.s>>>(pred_in.as<float>(),w.router,w.bias,pred_ids.as<U32>(),pred_rates.as<float>(),pred_flag.as<unsigned>());
+            need(rows<=4,"predicted router: up to 4 rows");
+            ck(route_rows(pred_in.as<float>(),w.router,w.bias,pred_sg.as<float>(),pred_keys.as<U32>(),pred_ids.as<U32>(),pred_rates.as<float>(),pred_flag.as<unsigned>(),rows,side.s));
             ck(cudaGetLastError());
             api->enqueue_predict(gated_ordinal(l),reinterpret_cast<const std::int32_t*>(pred_ids.p),routed_topk*rows,side.s);
             ck(cudaEventRecord(join.e,side.s));join_pending=true;}
@@ -1418,8 +1399,8 @@ struct Runtime::Impl {
     }
     static void predecoded(Call& v,Layer& w){if(w.fp16_g.p){v.fp16_gate=w.fp16_g.as<U16>();v.fp16_up=w.fp16_u.as<U16>();v.fp16_down=w.fp16_d.as<U16>();}}
     void moe(unsigned l,Layer& w,const float* x,float* y,unsigned rows=1){
-        if(rows<=4&&dopt.row_router){router_scores<<<dim3(9,rows),128,0,compute.s>>>(x,w.router,w.bias,route_sg.as<float>(),route_keys.as<U32>(),flag.as<unsigned>());router_select<<<rows,288,0,compute.s>>>(route_sg.as<float>(),route_keys.as<U32>(),ids.as<U32>(),rates.as<float>());}
-        else router<<<rows,320,0,compute.s>>>(x,w.router,w.bias,ids.as<U32>(),rates.as<float>(),flag.as<unsigned>());
+        need(rows<=4,"decode router: up to 4 rows");
+        ck(route_rows(x,w.router,w.bias,route_sg.as<float>(),route_keys.as<U32>(),ids.as<U32>(),rates.as<float>(),flag.as<unsigned>(),rows,compute.s));
         timeline.mark(int(l),DecodePhase::router,compute.s);
         tier->acquire(l,ids.as<U32>(),8*rows,compute.s);timeline.mark(int(l),DecodePhase::export_wait,compute.s);
         if(ts_tier&&tier.get()==ts_tier&&ts_tier->predict){ts_tier->predict_next(l,x,compute.s,rows);timeline.mark(int(l),DecodePhase::predict,compute.s);}
