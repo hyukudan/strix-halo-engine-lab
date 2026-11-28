@@ -5,7 +5,7 @@
 // without contraction).
 
 #include "../../core/dense/a8_helpers.cuh"
-#include "../../core/reduce.cuh"
+#include "../../core/dense/lane_dot.cuh"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/ds41_layer.hpp"
 
@@ -17,7 +17,7 @@
 
 namespace strix::ds41::cuda::detail {
 
-inline constexpr std::uint32_t chunk = 640;  // dot_chunk of ds41_layer.hpp
+inline constexpr std::uint32_t chunk = ::strix::core::dot_chunk;
 
 using ::strix::cuda::core::dense::detail::a8_group;
 using ::strix::cuda::core::dense::detail::full_mask;
@@ -25,24 +25,7 @@ using ::strix::cuda::core::dense::detail::require;
 
 // The butterfly v[l] = v[l] + v[l ^ d], d = 16 .. 1 (every lane ends with lane 0's value).
 using ::strix::cuda::core::butterfly;
-
-// Lane dot over n elements (lane l: elements l, l + 32, ... ascending, acc = acc + a * b from 0), then the butterfly.
-template <class A, class B>
-__device__ __forceinline__ float lane_dot(A a, B b, std::uint32_t n, std::uint32_t lane) {
-    float acc = 0.0F;
-    std::uint32_t i = lane;
-    // steps of 8 class elements: the step's 16 loads are issued before its products (a loop that loads and adds one
-    // element at a time pays a full load latency per element); the products are added in the same ascending order
-    for (; i + 224U < n; i += 256U) {
-        float av[8], bv[8];
-#pragma unroll
-        for (int k = 0; k < 8; ++k) { av[k] = a(i + 32U * k); bv[k] = b(i + 32U * k); }
-#pragma unroll
-        for (int k = 0; k < 8; ++k) acc = acc + av[k] * bv[k];
-    }
-    for (; i < n; i += 32U) acc = acc + a(i) * b(i);
-    return butterfly(acc);
-}
+using ::strix::cuda::core::lane_dot;
 
 // A8 of the n values y[0..n) (n a multiple of 32) by one block: warp w takes groups w, w + warps, ...
 __device__ __forceinline__ void a8_row(const float* y, std::uint32_t n, std::int8_t* codes, float* deltas, std::int32_t* sums) {

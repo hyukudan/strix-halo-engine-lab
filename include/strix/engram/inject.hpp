@@ -53,12 +53,12 @@ inline constexpr std::uint32_t inject_wave = 32;
     return inject_wave * v.copies * ((v.hidden + inject_chunk - 1U) / inject_chunk);
 }
 
-STRIX_DS41_HD inline float inv_sqrt_hidden_of(std::uint32_t hidden) {
+STRIX_NUMERIC_HD inline float inv_sqrt_hidden_of(std::uint32_t hidden) {
     return static_cast<float>(1.0 / std::sqrt(static_cast<double>(hidden)));
 }
 // The normalized_bf16 gate of the BF16-rounded dot d (both forms share engram_gate_of's sqrt floor; this one keeps
 // sign(0) = 0, so d = +-0 gives sigmoid(0)).
-STRIX_DS41_HD inline float normalized_gate_of(float d) {
+STRIX_NUMERIC_HD inline float normalized_gate_of(float d) {
     const float sign = d > 0.0F ? 1.0F : (d < 0.0F ? -1.0F : 0.0F);
     const float a = d < 0.0F ? -d : d;
     return numeric::round_to_bf16(numeric::declared_sigmoid(sign * numeric::declared_sqrt(a < 1e-6F ? 1e-6F : a)));

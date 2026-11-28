@@ -4414,20 +4414,12 @@
       "status": "incumbent",
       "capture": "legacy-public-entrypoint",
       "operations": [
-        "__launch_bounds__",
-        "__syncthreads",
-        "engram_decode_kernel",
-        "engram_inject_kernel",
+        "decode_e4m3_e8m0_256_bf16",
         "enqueue_engram",
         "enqueue_lane_dot",
         "enqueue_router",
         "kernels",
-        "lane_dot_kernel",
-        "launch_lane_dot",
-        "launch_shape",
-        "load",
-        "router_select_kernel",
-        "stage"
+        "launch_ordered_route_select"
       ]
     },
     {

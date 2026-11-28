@@ -1,3 +1,5 @@
+#include "../../core/device_image.cuh"
+
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/device/cuda_enumerator.hpp"
 
@@ -6,10 +8,6 @@
 #include <stdexcept>
 
 namespace strix::ds41::cuda {
-
-namespace {
-__global__ void probe_kernel() {}
-}  // namespace
 
 void check(cudaError_t status, const char* what, const char* file, int line) {
     if (status == cudaSuccess) return;
@@ -39,14 +37,12 @@ DeviceInfo select_device(int ordinal) {
     // e.g. "120;89;86"); a device without an image fails the probe kernel's attribute query here.
     const auto where = "ds41 cuda: device " + d.name + " (compute capability " + std::to_string(d.major) + "." + std::to_string(d.minor) + ")";
     if (d.major < 8 || (d.major == 8 && d.minor < 6)) throw std::runtime_error(where + ": needs 8.6 or newer");
-    cudaFuncAttributes attr{};
-    const cudaError_t probe = cudaFuncGetAttributes(&attr, probe_kernel);
+    const cudaError_t probe = ::strix::cuda::core::compiled_image_version(d.binary_version);
     if (probe != cudaSuccess) {
         (void)cudaGetLastError();
         throw std::runtime_error(where + ": this build has no code for it (" + cudaGetErrorName(probe) +
                                  "); add its architecture to CMAKE_CUDA_ARCHITECTURES");
     }
-    d.binary_version = attr.binaryVersion;
     return d;
 }
 

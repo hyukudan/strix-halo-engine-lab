@@ -2,6 +2,8 @@
 // and deepseek41_attention_state.hpp). Host-side conversion only: the caches are downloaded / uploaded as they are and
 // the window ring is re-slotted between this state's capacity (kWindow + max_rows) and the decode capacity
 // (AttentionHost::ring_capacity); no kernel is involved, so the bits are the kernels' bits.
+#include "../../core/gather_device_segments.cuh"
+
 #include "strix/cuda/ds41_attention.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_attention_state.hpp"
@@ -174,37 +176,10 @@ void AttentionState::import_state(const deepseek41::AttentionState& s, cudaStrea
 // ---- capture straight into the serialized bytes (ExportCapture) ----
 namespace {
 
-// One carried piece: n bytes from device src to offset dst of the staging buffer. The table goes as a kernel parameter
-// (no descriptor upload: no copy that could queue behind other transfers).
-struct Segment {
-    const std::uint8_t* src;
-    std::uint64_t dst, n;
-};
-constexpr std::uint32_t kMaxSegments = 320;  // 7.7 KB of parameters (sm_70+ / CUDA 12.1+: up to 32 KB)
-struct SegmentTable {
-    Segment s[kMaxSegments];
-};
+using ::strix::cuda::core::CopySegment;
+using ::strix::cuda::core::gather_device_segments;
 
-__global__ void gather_segments(const SegmentTable table, std::uint8_t* dst) {
-    const Segment s = table.s[blockIdx.y];
-    const std::uint64_t stride = std::uint64_t{blockDim.x} * gridDim.x;
-    for (std::uint64_t i = std::uint64_t{blockIdx.x} * blockDim.x + threadIdx.x; i < s.n; i += stride) dst[s.dst + i] = s.src[i];
-}
-
-void enqueue_gather(const std::vector<Segment>& segs, std::uint8_t* dst, cudaStream_t stream) {
-    for (std::size_t at = 0; at < segs.size(); at += kMaxSegments) {
-        SegmentTable t{};
-        const auto n = static_cast<std::uint32_t>(std::min<std::size_t>(kMaxSegments, segs.size() - at));
-        std::uint64_t most = 0;
-        for (std::uint32_t i = 0; i < n; ++i) {
-            t.s[i] = segs[at + i];
-            most = std::max(most, t.s[i].n);
-        }
-        const auto blocks = static_cast<unsigned>(std::clamp<std::uint64_t>((most + 4095U) / 4096U, 1U, 64U));
-        gather_segments<<<dim3(blocks, n), 256, 0, stream>>>(t, dst);
-        STRIX_CUDA_CHECK(cudaGetLastError());
-    }
-}
+constexpr auto kMaxSegments = ::strix::cuda::core::kSegmentBatch;
 
 double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -379,7 +354,7 @@ void AttentionState::capture_state(std::uint32_t first, std::uint32_t end, std::
     std::uint32_t copies = 0;
     // 1. the per-layer values the frame depends on: carry flags (ratio-2 sources) and the last row's top-k counts
     std::vector<std::int32_t> carry_at(P.size(), -1), count_at(P.size(), -1);
-    std::vector<Segment> meta;
+    std::vector<CopySegment> meta;
     for (std::uint32_t l = first; l < end; ++l) {
         const auto& r = P[l];
         const auto& c = caches(l);
@@ -396,7 +371,7 @@ void AttentionState::capture_state(std::uint32_t first, std::uint32_t end, std::
     }
     if (meta.size() > kMaxSegments) fail("capture_state", "too many layers");
     if (!meta.empty()) {
-        enqueue_gather(meta, X.dev_meta, stream);
+        STRIX_CUDA_CHECK(gather_device_segments(meta, X.dev_meta, stream));
         STRIX_CUDA_CHECK(cudaMemcpyAsync(X.host_meta, X.dev_meta, meta.size() * 4U, cudaMemcpyDeviceToHost, stream));
         ++copies;
         STRIX_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -414,7 +389,7 @@ void AttentionState::capture_state(std::uint32_t first, std::uint32_t end, std::
     auto& f = X.frame;
     f.next_token = next_token;
     X.reserve(static_cast<std::size_t>(f.total));
-    std::vector<Segment> segs;
+    std::vector<CopySegment> segs;
     const std::uint32_t cap = ring_capacity();
     for (std::uint32_t l = first; l < end; ++l) {
         const auto& r = P[l];
@@ -438,7 +413,7 @@ void AttentionState::capture_state(std::uint32_t first, std::uint32_t end, std::
     }
     STRIX_CUDA_CHECK(cudaEventRecord(X.ev[0], stream));
     STRIX_CUDA_CHECK(cudaMemsetAsync(X.dev, 0, f.pieces_end, stream));  // empty ring slots, an invalid carry, the frame's gaps
-    enqueue_gather(segs, X.dev, stream);
+    STRIX_CUDA_CHECK(gather_device_segments(segs, X.dev, stream));
     STRIX_CUDA_CHECK(cudaEventRecord(X.ev[1], stream));
     STRIX_CUDA_CHECK(cudaMemcpyAsync(X.host, X.dev, f.pieces_end, cudaMemcpyDeviceToHost, stream));
     ++copies;

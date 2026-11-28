@@ -7397,7 +7397,9 @@ if(STRIX_ENABLE_CUDA_DS41)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/StrixCudaBackend.cmake)
     set(STRIX_DS41_CUDA_SOURCES src/cuda/models/ds41/ds41_cuda_common.cu src/cuda/models/ds41/ds41_core.cu src/cuda/models/ds41/ds41_core_norm.cu
         src/cuda/models/ds41/ds41_core_moe.cu src/cuda/models/ds41/ds41_core_io.cu ${STRIX_CUDA_CORE_DENSE_SOURCES} src/cuda/models/ds41/ds41_core_mma.cu src/cuda/models/ds41/ds41_router_v2.cu
-        src/cuda/models/ds41/ds41_core_layer.cu)
+        src/cuda/models/ds41/ds41_core_layer.cu
+        src/cuda/core/dense/q8_a8_packed.cu src/cuda/core/device_image.cu src/cuda/core/engram_rows.cu
+        src/cuda/core/route_select_ordered.cu)
     # Every deepseek41 CUDA binary resolves its device through the start gate before its first allocation.
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/StrixDevice.cmake)
     add_library(strix_ds41_cuda STATIC ${STRIX_DS41_CUDA_SOURCES})
@@ -7467,7 +7469,7 @@ if(STRIX_ENABLE_CUDA_DS41)
         list(APPEND strix_ds41_cuda_targets strix-cuda-ds41-moe-fast-tests)
     endif()
     add_library(strix_ds41_cuda_attn STATIC src/cuda/models/ds41/ds41_attention.cu src/cuda/models/ds41/ds41_attention_state.cu src/cuda/models/ds41/ds41_attention_export.cu
-        src/cuda/models/ds41/ds41_fast_attention.cu src/cuda/models/ds41/ds41_fast_index.cu)
+        src/cuda/models/ds41/ds41_fast_attention.cu src/cuda/models/ds41/ds41_fast_index.cu src/cuda/core/gather_device_segments.cu)
     target_link_libraries(strix_ds41_cuda_attn PUBLIC strix_ds41_cuda strix_ds41_attention strix_ds41_runtime)  # runtime: the decode state format
     list(APPEND strix_ds41_cuda_targets strix_ds41_cuda_attn)
     if(BUILD_TESTING)
