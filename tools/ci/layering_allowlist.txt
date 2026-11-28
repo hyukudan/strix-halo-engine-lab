@@ -82,7 +82,6 @@ model-kernel src/glm/engine/engine.hip 7
 model-kernel src/glm/engine/glm_fast_attn.hip 2
 model-kernel src/glm/engine/glm_kvshard.hip 11
 model-kernel src/glm/engine/glm_r1b.hip 6
-model-kernel src/glm/kernels/glm_dsa.hip 6
 model-kernel src/glm/kernels/glm_tier_a.hip 3
 model-kernel src/glm/moe/glm_moe.hip 3
 model-kernel src/glm/prefill/glm_pf_exact.hip 5
