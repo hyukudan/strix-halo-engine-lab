@@ -66,6 +66,7 @@ NATIVE_HEADERS = {
     "src/attn_core/kv_q_read.hpp",  # HIP body of the quantised KV read.
     "src/attn_core/masks.hpp",
     "src/attn_core/prepared_bf16_attention.hpp",
+    "src/attn_core/recurrent_gated_rms.hpp",
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
     "src/attn_core/select.hpp",
     "src/attn_core/select_radix3.hpp",
@@ -99,6 +100,7 @@ NATIVE_HEADERS = {
     "src/core/hc_core.hpp",
     "src/core/hc_expand_rows.hpp",
     "src/core/hc_lane_chain.hpp",
+    "src/core/hc_packed_rows.hpp",
     "src/core/hip_host_ready.hpp",
     "src/core/hip_screened_head.hpp",
     "src/core/hip_weight_uploader.hpp",

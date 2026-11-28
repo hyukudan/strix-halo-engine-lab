@@ -30,6 +30,10 @@ void hc_final(const float* X, float* h, unsigned rows, hipStream_t s);
 //   qkv [rows][3 * heads * 128], f / gate [rows][heads * 128], b [rows][heads]
 //   S [rows][heads][128][128], conv_state [rows][3 * heads * 128][3]; conv_w [3 * heads * 128][4] BF16
 //   scratch [rows][heads][4][128] (q, k, v, g) + beta [rows][heads]; y [rows][heads * 128]
+struct KdaReadout {
+    static constexpr unsigned width = kKdaDim;
+    static constexpr float epsilon = kEps;
+};
 struct KdaDev {
     unsigned heads;
     const std::uint16_t* conv_w;

@@ -2,6 +2,7 @@
 // kda_prep / kda_update / kda_out, glm_dsa.hip dsa_store), unchanged; only the row loop and what is stored differ.
 // Build with -ffp-contract=off -fno-fast-math -fno-gpu-flush-denormals-to-zero.
 #include "glm/spec/glm_spec_dev.hpp"
+#include "attn_core/recurrent_gated_rms.hpp"
 #include "glm/kernels/glm_tree.hpp"
 #include "strix/attn/group_pool.hpp"
 #include "strix/env_flags.hpp"
@@ -159,17 +160,6 @@ __global__ __launch_bounds__(128) void kda_verify_update_kernel(unsigned H, floa
                        kk, GLMSPEC_MUTANT == 4 ? flag : (row_flag ? row_flag + r : nullptr), o + (static_cast<std::size_t>(r) * H + h) * kKdaDim);
 }
 
-// 4c: one block per (head, row): R10 (glm_tier_a.hip kda_out_kernel, verbatim).
-__global__ __launch_bounds__(128) void kda_verify_out_kernel(KdaDev k, const float* o, const float* gate, float* y) {
-    __shared__ float s[128];
-    const unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x, H = k.heads;
-    const std::size_t at = (static_cast<std::size_t>(r) * H + h) * kKdaDim + i;
-    const float v = o[at];
-    const float ms = lds_tree<128>(s, __builtin_fmaf(v, v, 0.0F)) / static_cast<float>(kKdaDim);
-    const float rr = inv_sqrt(ms + kEps);
-    y[at] = ((v * rr) * bf16_to_float(k.o_norm[i])) * sigmoid(gate[at]);
-}
-
 // DSA rows: store (dsa_store_kernel's per-row part, verbatim) ...
 __global__ __launch_bounds__(128) void dsa_rows_store_kernel(DsaSlot sl, unsigned t0, const float* latent, IndexerDev w,
                                                              const float* key, const float* gs, unsigned* row_flag) {
@@ -234,7 +224,7 @@ void kda_verify(const KdaDev& k, const float* qkv_rep, const float* scr_rep, con
     }
     ok(hipGetLastError(), "glm kda_verify_update");
     if (n_new > 0) {
-        kda_verify_out_kernel<<<dim3(k.heads, n_new), 128, 0, s>>>(k, o, gate, y);
+        attn_core::recurrent_gated_rms_kernel<KdaReadout><<<dim3(k.heads, n_new), kKdaDim, 0, s>>>(k.heads, k.o_norm, o, gate, y);
         ok(hipGetLastError(), "glm kda_verify_out");
     }
 }

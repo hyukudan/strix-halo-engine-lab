@@ -3,6 +3,7 @@
 // tests/hip_glm_prefill_tests.hip (prefill == decode row by row, bitwise). Build with -ffp-contract=off -fno-fast-math
 // -fno-gpu-flush-denormals-to-zero.
 #include "strix/hip/legacy_intrinsics.hpp"
+#include "attn_core/recurrent_gated_rms.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "glm/common/glm_hc.hpp"
 #include "glm/prefill/glm_prefill.hpp"
@@ -516,17 +517,6 @@ __global__ __launch_bounds__(kScanLanes * kScanV) void kda_scan_v6_kernel(KdaDev
         bad = bad || !is_finite(st[i]);
     }
     if (bad && flag) atomicOr(flag, 1U);
-}
-
-// 4c: = kda_out_kernel (row-parallel already).
-__global__ __launch_bounds__(128) void kda_out_rows_kernel(KdaDev k, const float* o, const float* gate, float* y) {
-    __shared__ float s[128];
-    const unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x, H = k.heads;
-    const std::size_t at = (static_cast<std::size_t>(r) * H + h) * kKdaDim + i;
-    const float v = o[at];
-    const float ms = lds_tree<128>(s, __builtin_fmaf(v, v, 0.0F)) / static_cast<float>(kKdaDim);
-    const float rr = inv_sqrt(ms + kEps);
-    y[at] = ((v * rr) * bf16_to_float(k.o_norm[i])) * sigmoid(gate[at]);
 }
 
 // ---------------------------------------------------------------- DSA append
@@ -2702,7 +2692,7 @@ void kda_prefill(const KdaDev& k, const float* qkv, const float* f, const float*
         STRIX_HIP_LAUNCH(Rdna3Layout, kda_conv_commit_kernel<<<(channels + 255) / 256, 256, 0, s>>>(qkv, conv_state, channels, C));
         ok(hipGetLastError(), "glm pf kda_conv_commit");
         kda_mark(3, s);
-        STRIX_HIP_LAUNCH(Rdna3Layout, kda_out_rows_kernel<<<dim3(k.heads, C), 128, 0, s>>>(k, o, gate, y));
+        STRIX_HIP_LAUNCH(Rdna3Layout, attn_core::recurrent_gated_rms_kernel<dev::KdaReadout><<<dim3(k.heads, C), kKdaDim, 0, s>>>(k.heads, k.o_norm, o, gate, y));
         ok(hipGetLastError(), "glm pf kda_out_rows");
         kda_mark(4, s);
         return;
@@ -2718,7 +2708,7 @@ void kda_prefill(const KdaDev& k, const float* qkv, const float* f, const float*
     else STRIX_HIP_LAUNCH(Rdna3Layout, kda_scan_v5_kernel<<<dim3(k.heads, kKdaDim / kScanV), kScanLanes * kScanV, 0, s>>>(k.heads, S, scratch, beta, o, flag, C));
     ok(hipGetLastError(), "glm pf kda_scan");
     kda_mark(3, s);
-    STRIX_HIP_LAUNCH(Rdna3Layout, kda_out_rows_kernel<<<dim3(k.heads, C), 128, 0, s>>>(k, o, gate, y));
+    STRIX_HIP_LAUNCH(Rdna3Layout, attn_core::recurrent_gated_rms_kernel<dev::KdaReadout><<<dim3(k.heads, C), kKdaDim, 0, s>>>(k.heads, k.o_norm, o, gate, y));
     ok(hipGetLastError(), "glm pf kda_out_rows");
     kda_mark(4, s);
 }

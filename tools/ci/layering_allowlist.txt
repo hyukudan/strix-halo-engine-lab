@@ -83,7 +83,7 @@ model-kernel src/glm/engine/glm_fast_attn.hip 2
 model-kernel src/glm/engine/glm_kvshard.hip 11
 model-kernel src/glm/engine/glm_r1b.hip 6
 model-kernel src/glm/kernels/glm_dsa.hip 6
-model-kernel src/glm/kernels/glm_tier_a.hip 7
+model-kernel src/glm/kernels/glm_tier_a.hip 3
 model-kernel src/glm/moe/glm_moe.hip 3
 model-kernel src/glm/prefill/glm_pf_exact.hip 5
 model-kernel src/glm/prefill/glm_pf_exact_moe.hip 8
@@ -92,9 +92,8 @@ model-kernel src/glm/prefill/glm_pf_moe.hip 4
 model-kernel src/glm/prefill/glm_pf_path.hip 3
 model-kernel src/glm/prefill/glm_pf_router_wmma.hpp 1
 model-kernel src/glm/prefill/glm_pf_wmma_moe.inc 1
-model-kernel src/glm/prefill/glm_prefill.hip 42
-model-kernel src/glm/spec/glm_spec_dev.hip 5
-model-kernel src/glm/xfer/glm_post_exchange.hip 2
+model-kernel src/glm/prefill/glm_prefill.hip 41
+model-kernel src/glm/spec/glm_spec_dev.hip 4
 model-kernel src/glm/xfer/glm_post_fast.hip 7
 model-kernel src/glm/xfer/glm_xfer_exchange.hip 3
 model-kernel src/glm/xfer/glmxch_bench.hip 12

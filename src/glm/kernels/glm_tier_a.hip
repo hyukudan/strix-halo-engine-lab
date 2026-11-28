@@ -2,6 +2,8 @@
 // host emulation (src/glm/host/glm_host.cpp): R1 ascending fmaf chains, R2 lane-strided partials + LDS halving tree,
 // separate multiply/add elsewhere. Build with -ffp-contract=off -fno-fast-math -fno-gpu-flush-denormals-to-zero.
 #include "glm/common/glm_hc.hpp"
+#include "core/hc_packed_rows.hpp"
+#include "attn_core/recurrent_gated_rms.hpp"
 #include "glm_norm.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
@@ -50,64 +52,6 @@ struct GlmNormDeviceTraits : GlmNormTraits {
         return wload(w, wt, i);
     }
 };
-
-// ---------------------------------------------------------------- mHC
-__global__ __launch_bounds__(256) void hc_pre_kernel(const float* X, const float* fn, const float* base,
-                                                     const float* scale, float* F, float* mix, float* xc) {
-    constexpr unsigned n = kHc * kHidden;
-    __shared__ float s[256];
-    __shared__ float z[kHcMix];
-    __shared__ float m[kHcMix];
-    const unsigned r = blockIdx.x, l = threadIdx.x;
-    const float* Xr = X + static_cast<std::size_t>(r) * n;
-    float* Fr = F + static_cast<std::size_t>(r) * n;
-    float a = 0.0F;
-    for (unsigned i = l; i < n; i += 256) a = __builtin_fmaf(Xr[i], Xr[i], a);
-    const float ss = lds_tree<256>(s, a);
-    const float rr = inv_sqrt(ss / static_cast<float>(n) + kEps);
-    for (unsigned i = l; i < n; i += 256) Fr[i] = Xr[i] * rr;
-    __syncthreads();
-    if (l < kHcMix) {  // 24 chains over the normalized streams (each lane reads the F values it did not write: the
-                       // __syncthreads above orders global writes within the block)
-        float acc = 0.0F;
-        const float* row = fn + static_cast<std::size_t>(l) * n;
-        for (unsigned i = 0; i < n; ++i) acc = __builtin_fmaf(Fr[i], row[i], acc);
-        z[l] = acc;
-    }
-    __syncthreads();
-    if (l == 0) {  // R6 on lane 0 (host hc_mix order)
-        core::hc::mix_final_packed<HcR6>(z, scale, base, kHcEps, m);
-        for (unsigned k = 0; k < kHcMix; ++k) mix[static_cast<std::size_t>(r) * kHcMix + k] = m[k];
-    }
-    __syncthreads();
-    float* xr = xc + static_cast<std::size_t>(r) * kHidden;
-    for (unsigned d = l; d < kHidden; d += 256)
-        xr[d] = core::hc::packed_dot(m, Xr, d, kHidden);
-}
-
-__global__ void hc_expand_kernel(const float* X, const float* mix, const float* y, float* Xo, unsigned* flag, unsigned flag_stride) {
-    const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
-    if (d >= kHidden) return;
-    if (flag) flag += static_cast<std::size_t>(r) * flag_stride;  // stride 0: one flag for the call; 1: per-row flags (spec)
-    const float* m = mix + static_cast<std::size_t>(r) * kHcMix;
-    const float* c = m + 2 * kHc;
-    const float* Xr = X + static_cast<std::size_t>(r) * kHc * kHidden;
-    const float yd = y[static_cast<std::size_t>(r) * kHidden + d];
-    for (unsigned i = 0; i < kHc; ++i) {
-        const float mx = ((c[0 * kHc + i] * Xr[d] + c[1 * kHc + i] * Xr[kHidden + d]) + c[2 * kHc + i] * Xr[2 * kHidden + d]) +
-                         c[3 * kHc + i] * Xr[3 * kHidden + d];
-        const float v = m[kHc + i] * yd + mx;
-        flag_if(flag, v);
-        Xo[static_cast<std::size_t>(r) * kHc * kHidden + i * kHidden + d] = v;
-    }
-}
-
-__global__ void hc_final_kernel(const float* X, float* h) {
-    const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
-    if (d >= kHidden) return;
-    const float* Xr = X + static_cast<std::size_t>(r) * kHc * kHidden;
-    h[static_cast<std::size_t>(r) * kHidden + d] = (((Xr[d] + Xr[kHidden + d]) + Xr[2 * kHidden + d]) + Xr[3 * kHidden + d]) * 0.25F;
-}
 
 // ---------------------------------------------------------------- KDA
 // 4a: one block per (head, row); lane = channel within the head (128). Conv for its q, k and v channel (R8), then
@@ -166,17 +110,6 @@ __global__ __launch_bounds__(128) void kda_update_kernel(unsigned H, float* S, c
         const float ov = lds_tree<128>(s, 0.0F + sn * q);
         if (kk == 0) o[(static_cast<std::size_t>(r) * H + h) * kKdaDim + vv] = ov;
     }
-}
-
-// 4c: one block per (head, row): R10.
-__global__ __launch_bounds__(128) void kda_out_kernel(KdaDev k, const float* o, const float* gate, float* y) {
-    __shared__ float s[128];
-    const unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x, H = k.heads;
-    const std::size_t at = (static_cast<std::size_t>(r) * H + h) * kKdaDim + i;
-    const float v = o[at];
-    const float ms = lds_tree<128>(s, __builtin_fmaf(v, v, 0.0F)) / static_cast<float>(kKdaDim);
-    const float rr = inv_sqrt(ms + kEps);
-    y[at] = ((v * rr) * bf16_to_float(k.o_norm[i])) * sigmoid(gate[at]);
 }
 
 // ---------------------------------------------------------------- router, combine, swiglu, argmax
@@ -244,16 +177,16 @@ void rmsnorm(const float* x, const void* w, WType wt, unsigned n, float eps, flo
 }
 void hc_pre(const float* X, const float* fn, const float* base, const float* scale, float* F, float* mix, float* xc,
             unsigned rows, hipStream_t s) {
-    hc_pre_kernel<<<rows, 256, 0, s>>>(X, fn, base, scale, F, mix, xc);
+    core::hc::packed_pre_kernel<HcPackedRows, false><<<rows, 256, 0, s>>>(X, fn, base, scale, F, mix, xc);
     ok(hipGetLastError(), "glm hc_pre");
 }
 void hc_expand(const float* X, const float* mix, const float* y, float* Xo, unsigned* flag, unsigned rows, hipStream_t s,
                unsigned flag_stride) {
-    hc_expand_kernel<<<dim3(kHidden / 256, rows), 256, 0, s>>>(X, mix, y, Xo, flag, flag_stride);
+    core::hc::packed_expand_checked_kernel<HcPackedRows><<<dim3(kHidden / 256, rows), 256, 0, s>>>(X, mix, y, Xo, flag, flag_stride);
     ok(hipGetLastError(), "glm hc_expand");
 }
 void hc_final(const float* X, float* h, unsigned rows, hipStream_t s) {
-    hc_final_kernel<<<dim3(kHidden / 256, rows), 256, 0, s>>>(X, h);
+    core::hc::packed_mean_kernel<HcPackedRows><<<dim3(kHidden / 256, rows), 256, 0, s>>>(X, h);
     ok(hipGetLastError(), "glm hc_final");
 }
 void kda_step(const KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S, float* conv_state,
@@ -262,7 +195,7 @@ void kda_step(const KdaDev& k, const float* qkv, const float* f, const float* ga
     ok(hipGetLastError(), "glm kda_prep");
     kda_update_kernel<<<dim3(k.heads, kKdaDim / 32, rows), 128, 0, s>>>(k.heads, S, scratch, beta, o, flag);
     ok(hipGetLastError(), "glm kda_update");
-    kda_out_kernel<<<dim3(k.heads, rows), 128, 0, s>>>(k, o, gate, y);
+    attn_core::recurrent_gated_rms_kernel<KdaReadout, true><<<dim3(k.heads, rows), kKdaDim, 0, s>>>(k.heads, k.o_norm, o, gate, y);
     ok(hipGetLastError(), "glm kda_out");
 }
 void route(const float* logits, const float* bias, std::uint32_t* ids, float* w, unsigned rows, hipStream_t s) {
