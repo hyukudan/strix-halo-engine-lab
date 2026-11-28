@@ -2,11 +2,15 @@
 //   check: device rows == the host dequantised reference within the kernel's FP32 accumulation bound, every row of a
 //          multi-row launch bitwise equal to its one-row launch, the softcap head on SP4 == softcap of the rows;
 //   --bench: B1 (1 / 2 / 8 / 16 rows) of the Inkling 2 Mini head shape 200058 x 2304, SP4 against q4_g64 on the same
-//            f16 group-scale route, interleaved (GPU).
+//            f16 group-scale route, interleaved (GPU);
+//   --pack PATH [--limit N]: every strix.sp4t entry of a real Strix lowbit pack, device rows == host decode of its bytes.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "core/resident_q8_rows.hpp"
 #include "strix/weight/host_lowbit_gptq.hpp"
+#include "strix/weight/lowbit_pack.hpp"
+
+#include <cstdint>
 
 #include <algorithm>
 #include <array>
@@ -198,6 +202,73 @@ void check_grouped(std::mt19937& rng) {
               << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..33 == standalone bitwise)\n";
 }
 
+// Real packs (--pack PATH [--limit N]): every strix.sp4t entry of a Strix lowbit pack (the first N) through the resident
+// SP4 rows on the device, two activation rows, against the host reference decode of the stored bytes (sp::decode, FP64
+// sum of fp16(x) x w) within the FP32 envelope of check_rows. Synthetic matrices do not exercise the real headers, tensor
+// bases, scale bytes and code patterns of a transcoded or calibrated pack.
+void check_pack(const std::string& path, std::size_t limit, std::mt19937& rng) {
+    weight::LowbitPack pack;
+    if (const auto status = weight::LowbitPack::inspect(path, pack); !status)
+        throw std::runtime_error("pack " + path + ": " + status.detail);
+    constexpr unsigned rows = 2U;
+    std::uniform_real_distribution<float> act(-3.0F, 3.0F);
+    std::size_t checked = 0;
+    double worst = 0.0;
+    std::string worst_entry;
+    for (const auto& entry : pack.entries()) {
+        if (entry.storage != weight::kSP4TWeightStorage || !entry.sp_header) continue;
+        if (checked == limit) break;
+        weight::MappedBytes mapped;
+        if (const auto status = pack.map_tensor(entry.tensor, mapped); !status)
+            throw std::runtime_error("pack entry " + entry.tensor + ": " + status.detail);
+        const auto n = static_cast<std::size_t>(entry.rows), k = static_cast<std::size_t>(entry.columns);
+        const std::size_t row_bytes = S::row_bytes(k);
+        if (mapped.bytes.size() != n * row_bytes) throw std::runtime_error("pack entry " + entry.tensor + ": byte count");
+        const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(mapped.bytes.data()), mapped.bytes.size());
+        Buffer<std::uint8_t> w(bytes.size());
+        w.upload(bytes);
+        std::vector<float> x(rows * k), got(rows * n), decoded(k);
+        for (auto& v : x) v = act(rng);
+        Buffer<float> dx(x.size()), dy(got.size());
+        dx.upload(x);
+        const auto v = view(w.data, bytes.size(), weight::kSP4TWeightStorage, n, k, row_bytes, entry.sp_header->base);
+        hip_check(core::enqueue_resident_q8_rows(v, static_cast<unsigned>(n), dx.data, rows, dy.data, nullptr,
+                                                 core::LowBitArithmetic::f16_group_scale), "sp4 pack rows");
+        hip_check(hipDeviceSynchronize(), "sync");
+        dy.download(got);
+        double entry_worst = 0.0;
+        for (std::size_t c = 0; c < n; ++c) {
+            const std::uint8_t* row = bytes.data() + c * row_bytes;
+            for (std::size_t i = 0; i < k; ++i)
+                decoded[i] = sp::decode<S>(row + (i / S::elements) * S::bytes, static_cast<unsigned>(i % S::elements),
+                                           *entry.sp_header);
+            for (unsigned r = 0; r < rows; ++r) {
+                double ref = 0.0, mag = 0.0;
+                for (std::size_t i = 0; i < k; ++i) {
+                    const double t = static_cast<double>(fp16_round(x[r * k + i])) * static_cast<double>(decoded[i]);
+                    ref += t;
+                    mag += std::fabs(t);
+                }
+                const double err = std::fabs(static_cast<double>(got[r * n + c]) - ref);
+                const double bound = 0x1p-16 * mag + 1e-30;
+                entry_worst = std::max(entry_worst, err / bound);
+                if (!(err <= bound))
+                    throw std::runtime_error("SP4 pack entry " + entry.tensor + " row " + std::to_string(r) + " col " +
+                                             std::to_string(c) + " err " + std::to_string(err) + " > bound " +
+                                             std::to_string(bound));
+            }
+        }
+        if (entry_worst > worst) {
+            worst = entry_worst;
+            worst_entry = entry.tensor;
+        }
+        ++checked;
+    }
+    if (checked == 0) throw std::runtime_error("pack " + path + ": no strix.sp4t entry");
+    std::cout << "sp4 real pack check PASS (" << checked << " strix.sp4t entries of " << path << ", rows " << rows
+              << ", worst err/bound " << worst << " at " << worst_entry << ")\n";
+}
+
 void bench(std::mt19937& rng) {
     // Same bytes per weight (68 per 128); the time does not depend on the values: random codes, sane scales.
     constexpr std::size_t n = 200058, k = 2304;
@@ -258,6 +329,13 @@ int main(int argc, char** argv) {
         check_rows(rng);
         check_grouped(rng);
         if (argc == 2 && std::string_view(argv[1]) == "--bench") bench(rng);
+        // --pack PATH [--limit N]: the real-pack check after the synthetic ones (GPU run lanes, a pack beside the model).
+        if (argc >= 3 && std::string_view(argv[1]) == "--pack") {
+            std::size_t limit = SIZE_MAX;
+            if (argc == 5 && std::string_view(argv[3]) == "--limit") limit = static_cast<std::size_t>(std::stoull(argv[4]));
+            else if (argc != 3) throw std::invalid_argument("usage: --pack PATH [--limit N]");
+            check_pack(argv[2], limit, rng);
+        }
     } catch (const std::exception& error) {
         std::cerr << "FAIL sp4 rows: " << error.what() << '\n';
         return 1;
