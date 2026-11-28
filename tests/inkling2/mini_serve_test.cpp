@@ -742,6 +742,31 @@ void profile_parity() {
                     mini::MiniPromptExecution{"sm_120 test product", lo, 2048U}, false),
                 "STRIX_INKLING_DECODE_SPLIT=0 is the off switch in the band too");
         set_env("STRIX_INKLING_DECODE_SPLIT", nullptr);
+
+        // The promotion key of the CUDA rows (request-sized capacity): spelled only with a known scope, and the same for
+        // every request inside the band apart from its prompt coordinate (a sealed row binds the band, not a capacity).
+        const std::string product = "sm_120:test|RTX PRO 6000|cu188|mem100|clk2600|cuda13000|drv58000";
+        const std::string pack(64, 'a');
+        const strix::profile::PromotionScope scope{product, pack, "cli", 1U};
+        const mini::MiniPromptExecution keyed{product, lo, 2048U, "cuda", &scope};
+        const auto decode_key = mini::mini_promotion_execution(keyed, mini::mini_decode_workload(keyed, {lo, 1U}));
+        const auto prefill_key = mini::mini_promotion_execution(keyed, mini::mini_prompt_workload(keyed, lo - 256U));
+        constexpr auto npos = std::string::npos;
+        require(decode_key.find(" context=request lanes=1 chunk=2048 prefill_rows=0 decode_rows=1 ") != npos &&
+                    decode_key.find("settings=pack=" + pack + "|route=cli|ranks=1") != npos,
+                "the decode promotion key is request-sized and names the run scope");
+        require(prefill_key.find(" context=request lanes=1 chunk=2048 prefill_rows=2048 decode_rows=0 ") != npos,
+                "the prefill promotion key is request-sized (prompt + generation budget)");
+        require(mini::mini_promotion_execution({product, lo, 2048U, "cuda"}, mini::mini_decode_workload(keyed, {lo, 1U}))
+                    .empty(),
+                "a run without a promotion scope spells no promotion key");
+        const mini::MiniPromptExecution longer{product, hi, 2048U, "cuda", &scope};
+        const auto longer_key = mini::mini_promotion_execution(longer, mini::mini_decode_workload(longer, {hi, 1U}));
+        require(!longer_key.empty() && longer_key.substr(longer_key.find(" context=")) ==
+                                           decode_key.substr(decode_key.find(" context=")),
+                "requests of another length share the key apart from the prompt coordinate");
+        require(!mini::mini_decode_split_in_regime(parse_cli("exact", "cuda").weights, "sm_120", {lo, 1U}, keyed, false),
+                "EXACT never runs the split with a promotion key either");
     }
     selection.arguments[3] = "hip";
     selection.arguments.back() = "fast";

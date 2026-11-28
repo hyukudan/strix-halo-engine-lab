@@ -567,7 +567,11 @@ int main(int argc, char** argv) {
                            controller_one_plane = mini_controller_one_plane(options.tier),
                            projected_bias = mini_attn_projected_bias(options.tier),
                            screened_head = mini_screened_head(options.tier)](const serve::SerialGenerationLoad& load) {
-                const MiniPromptExecution run{product, load.positions, load.prefill_chunk};
+                // The promotion key (STRIX_PROMOTION_KEY=1, or a sealed promotion row of the ladder): this checkpoint's
+                // pack content identity, the command-line route, one rank.
+                const auto promotion = strix::profile::promotion_scope(mini_promotion_key_wanted(), product,
+                                                                       load.checkpoint, "cli", 1U);
+                const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
                 // The decode split in this run's decode regime (prompt + generated positions, one lane).
                 const bool decode_split = mini_decode_split_in_regime(options.weights, device, {load.positions, 1U}, run);
                 return program_load(load, mini_prompt_moe(options.weights, device, load.prompt_tokens, false, &options.tier,
@@ -599,8 +603,12 @@ int main(int argc, char** argv) {
                 MiniPromptExecution{product, load.positions, load.prefill_chunk},
                 kMiniWeightBackend == strix::weight::Backend::hip);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
+            // The promotion key of the CUDA rows (the decode split, the prefill W4A4 class): as the program route.
+            const auto promotion = kMiniBuildBackend == "cuda"
+                ? strix::profile::promotion_scope(mini_promotion_key_wanted(), product, load.checkpoint, "cli", 1U)
+                : strix::profile::PromotionScope{};
             const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent,
-                MiniPromptExecution{product, load.positions, load.prefill_chunk});
+                MiniPromptExecution{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion});
             if (const auto decline = mini_lowbit_row_decline(options.tier.profile, weight_options, kMiniWeightBackend,
                                                              extent);
                 !decline.empty())
@@ -609,7 +617,8 @@ int main(int argc, char** argv) {
             const auto moe_w4a4 = mini_prompt_moe(weight_options, loaded->scope.device_class,
                                                  load.prompt_tokens, false, &options.tier,
                                                  MiniPromptExecution{loaded->scope.cost_device, load.positions,
-                                                                     load.prefill_chunk});
+                                                                     load.prefill_chunk, kMiniBuildBackend,
+                                                                     &promotion});
             mini_record_decode_entry(options.tier, lowbit_head);
             return load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options, loaded->scope.view(),
                                      extent, "cli", [&](MiniLowBitRows lowbit) {

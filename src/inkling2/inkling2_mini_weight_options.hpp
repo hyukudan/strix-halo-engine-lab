@@ -757,13 +757,35 @@ struct MiniPromptExecution {
     std::uint64_t context = 0;
     std::uint32_t chunk = 0;
     std::string_view backend = kMiniBuildBackend;  // the backend the run executes on (host tests name another)
+    // The run's promotion scope (profile::promotion_scope: pack content identity, route, ranks); null or unknown: the
+    // run spells no promotion key and no sealed promotion row decides.
+    const profile::PromotionScope* promotion = nullptr;
 };
+
+[[nodiscard]] inline profile::JointWorkload mini_prompt_workload(const MiniPromptExecution& run, std::uint64_t tokens) {
+    return {tokens, std::max(run.context, tokens), 1U, run.chunk, run.chunk, 0U, 0U, 0U};
+}
 
 // The spelling of Regime::execution of one prompt (strix::profile::ladder_execution): the same function for the command
 // line, the gate and the server, so a band receipt binds one reference whatever the entry point.
 inline std::string mini_ladder_execution(const MiniPromptExecution& run, std::uint64_t tokens) {
-    const auto capacity = std::max(run.context, tokens);
-    return profile::ladder_execution({run.backend, run.product, {tokens, capacity, 1U, run.chunk, run.chunk, 0U, 0U, 0U}});
+    return profile::ladder_execution({run.backend, run.product, mini_prompt_workload(run, tokens)});
+}
+
+// The promotion key of the same workload (profile::ladder_promotion_execution). The capacity is request-sized: the
+// command line reserves prompt + generation budget and a decode regime prices its resident positions, so a sealed row
+// binds every request inside its band instead of one capacity. Empty without a known scope.
+inline std::string mini_promotion_execution(const MiniPromptExecution& run, const profile::JointWorkload& workload) {
+    if (run.promotion == nullptr || !run.promotion->known()) return {};
+    return profile::ladder_promotion_execution({run.backend, run.product, workload, {}, run.promotion->scope()},
+                                               profile::PromotionCapacity::request_sized);
+}
+
+// The profile receipt of a resolution that spelled the promotion key, one line on stderr tagged with its phase
+// (tools/strix-gate/promote.py drafts a manifest entry from the promotion_reference of the lever it promotes).
+inline void mini_print_promotion_receipt(const profile::Resolution& resolution, profile::Phase phase) {
+    std::cerr << "strix-profile-receipt/v1 phase=" << (phase == profile::Phase::prefill ? "prefill" : "decode") << ' '
+              << resolution.json() << '\n';
 }
 
 // One scoped selection for serial CLI, the gate and each served prompt. Explicit
@@ -776,9 +798,12 @@ inline moe_core::grouped_w4a4::Activations mini_prompt_moe(const MiniWeightOptio
                                                          const MiniPromptExecution& run = {}) {
     auto inputs = options.tier;
     const auto execution = mini_ladder_execution(run, tokens);
+    const auto promoted = mini_promotion_execution(run, mini_prompt_workload(run, tokens));
     inputs.regime = {profile::Phase::prefill, tokens, 1, device, execution};
+    inputs.regime.promotion_execution = promoted;
     auto selected = resolve_mini_weight_profile(options, inputs);
     admit_mini_strixpack_receipt(selected);
+    if (!promoted.empty()) mini_print_promotion_receipt(selected, profile::Phase::prefill);
     if (print)
         for (const auto& entry : selected.entries)
             if (!entry.ladder.empty()) std::cerr << entry.ladder << '\n';
@@ -811,9 +836,12 @@ inline bool mini_prompt_moe_may_select(const MiniWeightOptions& options, std::st
 // The spelling of Regime::execution of one instance's decode (strix::profile::ladder_execution) over its weight extent
 // (serial CLI: prompt + generated positions, one lane; server: configured context, slot cap). Unknown product, context,
 // lanes or chunk: empty, and no timing row decides.
+[[nodiscard]] inline profile::JointWorkload mini_decode_workload(const MiniPromptExecution& run,
+                                                                 weight::WeightLoadExtent extent) {
+    return {extent.context, extent.context, extent.lanes, run.chunk, 0U, extent.lanes, 0U, 0U};
+}
 inline std::string mini_decode_execution(const MiniPromptExecution& run, weight::WeightLoadExtent extent) {
-    return profile::ladder_execution({run.backend, run.product,
-        {extent.context, extent.context, extent.lanes, run.chunk, 0U, extent.lanes, 0U, 0U}});
+    return profile::ladder_execution({run.backend, run.product, mini_decode_workload(run, extent)});
 }
 
 // The SP4 attention + head column (kMiniLowBitHead) in the instance's decode regime: the command line (at load: prompt +
@@ -842,10 +870,15 @@ inline bool mini_decode_split_in_regime(const MiniWeightOptions& options, std::s
                                         weight::WeightLoadExtent extent, const MiniPromptExecution& run,
                                         bool print = true) {
     auto inputs = options.tier;
-    inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device, mini_decode_execution(run, extent)};
+    // Both keys outlive the resolution (Regime holds views).
+    const auto execution = mini_decode_execution(run, extent);
+    const auto promoted = mini_promotion_execution(run, mini_decode_workload(run, extent));
+    inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device, execution};
+    inputs.regime.promotion_execution = promoted;
     const auto decoded = resolve_mini_weight_profile(options, inputs);
     if (const auto* entry = decoded.find(kMiniDecodeSplit); print && entry != nullptr && !entry->ladder.empty())
         std::cerr << entry->ladder << '\n';
+    if (!promoted.empty()) mini_print_promotion_receipt(decoded, profile::Phase::decode);
     return mini_decode_split(decoded);
 }
 
