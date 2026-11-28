@@ -44,17 +44,16 @@ FAST identities it applies). See [methodology](docs/methodology.md) for measurem
 | Qwen3.8-27B | 1 node | CLI | MTP (default) | FAST (TURBO = FAST) | 2,048 / 8,192 | 2K 35.2, 8K 25.0–25.1 | 2K 188–196, 8K 115–117 | `ca2de6ae8` |
 | Qwen3.8-27B | pair (TP) | CLI | MTP (default) | EXACT / FAST | 2,048 | 45.4 / 45.5 | — | `ca2de6ae8` |
 | Qwen3.8-27B | pair (TP) | CLI | plain | EXACT | 2,048 | 20.22 | — | `ca2de6ae8` |
-| Hy4-flash | 1 node | CLI | plain | FAST (default, BASE reference; prompt rows 4096 by the tier) | 1,024 / 8,192 | 1K 17.5, 8K 14.25 | 1K 602, 8K 755 / 782 | `ca2de6ae8` |
-| Hy4-flash | 1 node | CLI | plain | FAST, prompt rows 2048 set by hand | 2,048 / 8,192 / 32,500 | 16.9–17.0 | 2K 689–810, 8K 721–766, 32K 699 / 693 | `ca2de6ae8` |
-| Hy4-flash | 1 node | CLI | plain | `exact` (BASE; prompt position by position) | 2,048 | 15.75 | 15.2 | `ca2de6ae8` |
-| Hy4-flash | 1 node | CLI | plain | `exact` (BASE), prompt rows 2048 set by hand | 8,192 / 32,500 | 16.5–16.6 | 8K 687–723, 32K 661 (one run) | `ca2de6ae8` |
-| Hy4-flash | 1 node | CLI | plain | TURBO (prompt rows 4096 by the tier) | 8,192 | 15.65 | 739 / 728 | `ca2de6ae8` |
 | Hy4-flash | pair (layer split) | CLI | plain | FAST (the pair always runs a batched prompt) | 4,096 / 8,192 / 32,500 | 12.3–14.0 | 4K 1,265 / 1,216, 8K 1,327 / 1,387, 32K 1,328 (one run) | `ca2de6ae8` |
 | Hy4-flash | pair (TP) | CLI | plain | FAST / `exact` | 1,024 | 22.64 / 22.42 | — | `ca2de6ae8` |
 | Inkling 2 Mini | 1 node | HTTP served | plain | EXACT | 2,280 / 9,116 / 35,170; decode after 396 | 23.6 / 23.6 (after 35,170: 20.9) | 2K 591 / 591, 8K 601 / 595, 32K 578 / 568 | `ca2de6ae8` |
 
 This table is a historical receipt for the named build and assets. Consult the
 [performance ledger](docs/records/best_on_record.md) for measurements by regime.
+
+**Hy4-flash, one node with default MTP.** At 8K on build `68e8f8a1c`, CLI decode measured
+22.44 tok/s in EXACT (BASE), 22.55 in FAST and 22.43 in TURBO. The older plain-decode rows
+are in the [Hy4-flash measurements](docs/models/hy4-flash/README.md#historical-one-node-results).
 
 ### RTX PRO 6000 (CUDA)
 

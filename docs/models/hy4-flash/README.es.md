@@ -173,6 +173,19 @@ dispositivo, ruta de gather por el host), un nodo | par | un nodo en una secuenc
 ejecución más larga). Cada rango lee cerca del 56 % de los bytes por token de un nodo; el resto del paso son los 128
 gathers.
 
+### Resultados históricos en un nodo
+
+Estas ejecuciones CLI usaron decodificación plana en un nodo el 25-11-2026. Los anchos de prompt explícitos
+de la tabla eran controles de esa revisión. La página principal recoge las medidas posteriores con MTP por defecto.
+
+| Modelo | Hardware | Ruta | Modo de decode | Perfil | Prompt (tokens) | Decode (tok/s) | Prefill (tok/s) | Main |
+|---|---|---|---|---|---|---|---|---|
+| Hy4-flash | 1 nodo | CLI | plain | FAST (por defecto, referencia BASE; el tier elige filas de prompt 4096) | 1,024 / 8,192 | 1K 17.5, 8K 14.25 | 1K 602, 8K 755 / 782 | `ca2de6ae8` |
+| Hy4-flash | 1 nodo | CLI | plain | FAST, filas de prompt 2048 fijadas a mano | 2,048 / 8,192 / 32,500 | 16.9–17.0 | 2K 689–810, 8K 721–766, 32K 699 / 693 | `ca2de6ae8` |
+| Hy4-flash | 1 nodo | CLI | plain | `exact` (BASE; prompt posición a posición) | 2,048 | 15.75 | 15.2 | `ca2de6ae8` |
+| Hy4-flash | 1 nodo | CLI | plain | `exact` (BASE), filas de prompt 2048 fijadas a mano | 8,192 / 32,500 | 16.5–16.6 | 8K 687–723, 32K 661 (una ejecución) | `ca2de6ae8` |
+| Hy4-flash | 1 nodo | CLI | plain | TURBO (el tier elige filas de prompt 4096) | 8,192 | 15.65 | 739 / 728 | `ca2de6ae8` |
+
 ## Pruebas
 
 | prueba | necesita pesos | comprueba |

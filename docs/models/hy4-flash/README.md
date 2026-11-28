@@ -180,6 +180,19 @@ node | pair | one node in one sequence: 16.52 | 19.92 | 16.51 tok/s (step median
 ids equal one node's on both ranks (and 300 of 300 in a longer run). Each rank reads about 56 % of the one-node
 bytes per token; the rest of the step is the 128 gathers.
 
+### Historical one-node results
+
+The following CLI runs used plain decode on one node on 2026-11-25. The explicit prompt widths shown in the
+table were controls for that build. The main results page has the later measurements with default MTP.
+
+| Model | Hardware | Route | Decode mode | Profile | Prompt (tokens) | Decode (tok/s) | Prefill (tok/s) | Main |
+|---|---|---|---|---|---|---|---|---|
+| Hy4-flash | 1 node | CLI | plain | FAST (default, BASE reference; prompt rows 4096 by the tier) | 1,024 / 8,192 | 1K 17.5, 8K 14.25 | 1K 602, 8K 755 / 782 | `ca2de6ae8` |
+| Hy4-flash | 1 node | CLI | plain | FAST, prompt rows 2048 set by hand | 2,048 / 8,192 / 32,500 | 16.9–17.0 | 2K 689–810, 8K 721–766, 32K 699 / 693 | `ca2de6ae8` |
+| Hy4-flash | 1 node | CLI | plain | `exact` (BASE; prompt position by position) | 2,048 | 15.75 | 15.2 | `ca2de6ae8` |
+| Hy4-flash | 1 node | CLI | plain | `exact` (BASE), prompt rows 2048 set by hand | 8,192 / 32,500 | 16.5–16.6 | 8K 687–723, 32K 661 (one run) | `ca2de6ae8` |
+| Hy4-flash | 1 node | CLI | plain | TURBO (prompt rows 4096 by the tier) | 8,192 | 15.65 | 739 / 728 | `ca2de6ae8` |
+
 ## Tests
 
 | test | needs weights | checks |
