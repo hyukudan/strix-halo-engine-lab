@@ -89,6 +89,77 @@ struct ExpertSpChunk {
             return (low >> 1U) != 0U ? -m : m;
         }
     }
+
+    // In-register decode (the device body). The signed level of a weight, offset by 32, is one byte of an 8-byte
+    // per-tensor table: u = 32 + t for the positive levels, 32 - t for the negative ones (|t| <= 31, so 1 <= u <= 63),
+    // picked by a byte permute whose selector byte is the weight's table index (code | sign << 2 for SP3, the 2-bit code
+    // for SP2, whose high bit is the sign). The weight is fma(u, scale, -32 * scale) = (u - 32) * scale: u * scale and
+    // 32 * scale are exact (6-bit and 1-bit by 4-bit significands) and so is the representable result, so every weight
+    // equals value() bit for bit, with 4 weights per permute instead of a select chain per weight.
+    struct PermTable {
+        std::uint32_t lo;  // selector bytes 0..3
+        std::uint32_t hi;  // selector bytes 4..7 (SP3 negative levels)
+    };
+
+    STRIX_EXPERT_SP_HD static PermTable perm_table(const std::uint8_t* table) {
+        PermTable p{0U, 0U};
+        for (unsigned i = 0; i < kLevels; ++i) {
+            const std::uint32_t pos = 32U + table[i];
+            const std::uint32_t neg = 32U - table[i];
+            if constexpr (Bits == 3U) {
+                p.lo |= pos << (8U * i);
+                p.hi |= neg << (8U * i);
+            } else {
+                p.lo |= pos << (8U * i);
+                p.lo |= neg << (8U * (i + 2U));
+            }
+        }
+        return p;
+    }
+
+    // Table indices of weights 4q .. 4q + 3 of the chunk, one per selector byte (every byte 0..7).
+    STRIX_EXPERT_SP_HD static std::uint32_t quad_selector(const Chunk& c, unsigned q) {
+        const std::uint32_t b = (c.low[q / 4U] >> (8U * (q % 4U))) & 0xffU;  // four 2-bit codes
+        const std::uint32_t t = b | (b << 6U);                                 // codes 0, 1 at bits 0, 8
+        const std::uint32_t codes = (t | ((t >> 4U) << 16U)) & 0x03030303U;    // codes 2, 3 at bits 16, 24
+        if constexpr (Bits == 3U) {
+            const std::uint32_t n = (c.sign >> (4U * q)) & 0xfU;
+            return codes | ((n * 0x810204U) & 0x04040404U);  // sign bit j at bit 2 of byte j (copies do not overlap)
+        } else {
+            return codes;
+        }
+    }
+
+    // Byte permute of {hi, lo} (v_perm_b32 for selector bytes 0..7).
+    STRIX_EXPERT_SP_HD static std::uint32_t permute(std::uint32_t hi, std::uint32_t lo, std::uint32_t selector) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_amdgcn_perm(hi, lo, selector);
+#else
+        std::uint32_t out = 0;
+        for (unsigned k = 0; k < 4U; ++k) {
+            const unsigned s = (selector >> (8U * k)) & 7U;
+            const std::uint32_t byte = s < 4U ? (lo >> (8U * s)) & 0xffU : (hi >> (8U * (s - 4U))) & 0xffU;
+            out |= byte << (8U * k);
+        }
+        return out;
+#endif
+    }
+
+    STRIX_EXPERT_SP_HD static float scale_value(std::uint32_t scale_byte, int base) {
+        const std::uint32_t bits = weight::sp::scale_bits(static_cast<std::uint8_t>(scale_byte), base);
+        float scale = 0.0F;
+        __builtin_memcpy(&scale, &bits, sizeof scale);
+        return scale;
+    }
+
+    // Weights 4q .. 4q + 3 of the chunk; neg32 = -32 * scale.
+    STRIX_EXPERT_SP_HD static void quad(const Chunk& c, PermTable table, float scale, float neg32, unsigned q,
+                                        float (&w)[4]) {
+        const std::uint32_t u = permute(table.hi, table.lo, quad_selector(c, q));
+        for (unsigned k = 0; k < 4U; ++k) {
+            w[k] = __builtin_fmaf(static_cast<float>((u >> (8U * k)) & 0xffU), scale, neg32);
+        }
+    }
 };
 
 // The bytes of one Strix pack tensor as a device consumer reads them: a blob = the 16-byte tensor header followed by the
@@ -101,6 +172,7 @@ struct SpTensorView {
     std::uint64_t columns{};        // multiple of 128
     std::uint8_t table[8]{};        // header bytes 8..15
     int base{};                     // header byte 4 (signed)
+    typename Trait::PermTable perm{0U, 0U};  // the table as permute sources (Trait::perm_table)
 
     STRIX_EXPERT_SP_HD static SpTensorView from_blob(const std::uint8_t* blob, std::uint64_t cols) {
         SpTensorView v;
@@ -108,6 +180,7 @@ struct SpTensorView {
         v.columns = cols;
         for (unsigned i = 0; i < 8U; ++i) v.table[i] = blob[8U + i];
         v.base = static_cast<std::int8_t>(blob[4]);
+        v.perm = Trait::perm_table(v.table);
         return v;
     }
     // Start of the superblock holding column k of row `row`.

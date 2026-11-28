@@ -59,20 +59,21 @@ template <unsigned Bits, unsigned Outputs, class Input>
 __device__ __forceinline__ void decode_chunk(const SpOperand<Bits>& weights, LaneChunk<SpOperand<Bits>, Outputs>& chunk,
                                              Input input, unsigned k, float (&out)[Outputs]) {
     using Trait = ExpertSpChunk<Bits>;
-    // The activations of the chunk are read once; each output then decodes its chunk against them (one output's
-    // scaled magnitudes live at a time), every accumulator in ascending K.
+    // The activations of the chunk are read once; each output then decodes its chunk against them, four weights per
+    // table permute (Trait::quad, the same values as Trait::value), every accumulator in ascending K.
     InputQuad x[Trait::kColumns / 4U];
 #pragma unroll
     for (unsigned quad = 0; quad < Trait::kColumns / 4U; ++quad) x[quad] = load_inputs(input, k + quad * 4U);
 #pragma unroll
     for (unsigned i = 0; i < Outputs; ++i) {
-        const auto scaled = Trait::scaled(weights.table, chunk.c[i].scale, weights.base);
+        const float scale = Trait::scale_value(chunk.c[i].scale, weights.base);
+        const float neg32 = -32.0F * scale;
 #pragma unroll
         for (unsigned quad = 0; quad < Trait::kColumns / 4U; ++quad) {
+            float w[4];
+            Trait::quad(chunk.c[i], weights.perm, scale, neg32, quad, w);
 #pragma unroll
-            for (unsigned t = 0; t < 4U; ++t) {
-                out[i] = __fmaf_rn(Trait::value(chunk.c[i], scaled, quad * 4U + t), x[quad][t], out[i]);
-            }
+            for (unsigned t = 0; t < 4U; ++t) out[i] = __fmaf_rn(w[t], x[quad][t], out[i]);
         }
     }
 }
