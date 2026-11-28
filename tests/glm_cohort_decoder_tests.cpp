@@ -291,8 +291,9 @@ private:
     int rank_;
 };
 
-void run_pair(std::uint32_t n, std::uint32_t kmax) {
-    const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax);
+// Returns the messages rank 1 handled. local = the served options (commit / release ride in the next call's frame).
+std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true) {
+    const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + (local ? " local" : " flush");
     std::cerr << name << '\n';
     auto wire = std::make_shared<Wire>();
     QueueTransport t0(wire, 0), t1(wire, 1);
@@ -301,12 +302,13 @@ void run_pair(std::uint32_t n, std::uint32_t kmax) {
     auto b0 = gs::make_glm_cohort(e0, cc);
     auto b1 = gs::make_glm_cohort(e1, cc);
     sv::ReplicaOptions options;
-    options.local_ops = false;
+    options.local_ops = local;
     options.collective_reads = true;
     std::string follower_error;
+    std::uint64_t messages = 0;
     std::thread follower([&] {
         try {
-            (void)sv::follow_cohort(*b1, t1, options);
+            messages = sv::follow_cohort(*b1, t1, options);
         } catch (const std::exception& e) {
             follower_error = e.what();
         }
@@ -332,6 +334,7 @@ void run_pair(std::uint32_t n, std::uint32_t kmax) {
     check(e0.log == e1.log, name + ": both ranks' engines made the same calls in the same order (" +
                                 std::to_string(e0.log.size()) + " vs " + std::to_string(e1.log.size()) + ")");
     if (kmax != 0U) check(e0.accepted_drafts != 0U, name + ": drafts are accepted on the pair");
+    return messages;
 }
 
 }  // namespace
@@ -371,8 +374,12 @@ int main() {
             run_single(n, 0U, 4U);
         }
         for (const std::uint32_t n : {1U, 4U, 8U}) {
-            run_pair(n, 3U);
-            run_pair(n, 0U);
+            const auto local = run_pair(n, 3U);
+            const auto flush = run_pair(n, 3U, false);
+            // the commit's engine work rides in the next call: no commit message per drafted step
+            check(local < flush, "pair n=" + std::to_string(n) + ": local commits send fewer messages (" +
+                                     std::to_string(local) + " vs " + std::to_string(flush) + ")");
+            (void)run_pair(n, 0U);
         }
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

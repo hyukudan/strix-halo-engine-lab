@@ -1543,7 +1543,9 @@ int main(int argc, char** argv) {
             auto local = gs::make_glm_cohort(ops, cc);
             (void)ch.hello(hello, false, &ops.turbo_prefill_pair);
             sv::ReplicaOptions replica;
-            replica.local_ops = false;        // commit runs the drafter catch-up forward on both ranks
+            // commit is rank-local bookkeeping: its engine work (kept rows + drafter catch-up) is settled by the next
+            // engine call, which both ranks make (rank 1 applies the commit record carried by that call's frame)
+            replica.local_ops = true;
             replica.collective_reads = true;  // propose runs drafter forwards on both ranks
             std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d\n", opt.rank, cc.slots,
                         cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0);

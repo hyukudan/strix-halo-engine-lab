@@ -9,14 +9,15 @@
 //    instead (spec_stage + spec_keep), so every lane's drafter chain stays seeded (G2 with k = 0).
 //  - stage_slot_rows / commit_slot_rows (the mixed pass) = ONE Engine::verify_multi of every lane's window
 //    (spec_stage), then per lane Engine::commit of the kept rows and the drafter catch-up over them (spec_keep): the
-//    split of EngineOps::spec_verify, which composes the same two halves.
+//    split of EngineOps::spec_verify, which composes the same two halves. commit_slot_rows only records the kept rows;
+//    the next engine call (prefill, decode, stage, propose) settles them first, so a step sends no commit message.
 //  - propose_slot = the lane's MTP drafter chain (SlotSpec seeded by the prefill bootstrap or the last catch-up),
 //    extended by spec_draft up to the room the decoder asks for.
 //  - prefill_slot_first = Engine::prefill / prefill_mtp in the lead's chunks (cut points at multiples of the chunk from
 //    position 0, `last` on the prompt's final chunk), returning the greedy id of the prompt's last row.
 // Every engine call is collective on the pair (both ranks make it; ids are merged): rank 1 runs the same adapter behind
-// follow_cohort with ReplicaOptions{local_ops = false (commit runs the drafter forward), collective_reads = true
-// (propose runs drafter forwards)}.
+// follow_cohort with ReplicaOptions{local_ops = true (commit and release are bookkeeping; their engine work rides in
+// the next call), collective_reads = true (propose runs drafter forwards)}.
 //
 // Exactness: Engine::step and verify_multi are batch invariant per row (each lane's ids equal its run alone), the kept
 // rows are the greedy acceptance of the decoder (longest prefix where draft j + 1 equals the target's pick at row j),
@@ -78,6 +79,7 @@ public:
 
     std::uint32_t prefill_slot_first(std::uint32_t slot, std::span<const std::uint32_t> tokens, bool first) {
         check_slot(slot);
+        settle_keeps();
         if (tokens.empty()) throw std::invalid_argument("GLM cohort decoder: empty prompt piece");
         if (first) {
             ops_.reset(slot);
@@ -117,6 +119,7 @@ public:
                       std::span<std::uint32_t> top) {
         if (window.size() != tokens.size() || top.size() != tokens.size() || window.empty() || window.size() > kMaxRows)
             throw std::invalid_argument("GLM cohort decoder: decode rows do not match the lanes");
+        settle_keeps();
         order_by_slot(window);
         rows_.clear();
         for (const auto k : order_) rows_.push_back(row(window[k], tokens[k], 0U));
@@ -151,6 +154,7 @@ public:
     void stage_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
         if (staged_) throw std::logic_error("GLM cohort decoder: a staged pass is still open");
+        settle_keeps();
         lane_offset_.assign(lanes.size(), 0U);
         std::size_t at = 0;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -202,7 +206,8 @@ public:
             // catch-up pairs (h_j, x_{j+1}) of the kept rows: the accepted drafts, then the target's pick after them
             catch_up_.assign(tokens.begin() + lane_offset_[i] + 1, tokens.begin() + lane_offset_[i] + keep[i]);
             catch_up_.push_back(staged_out_.id[row0 + keep[i] - 1U]);
-            ops_.spec_keep(lanes[i].slot, row0, pos_[lanes[i].slot], keep[i], std::span<const std::uint32_t>(catch_up_));
+            // settled by the next engine call (settle_keeps): the commit itself is rank-local bookkeeping
+            kept_.push_back({lanes[i].slot, row0, pos_[lanes[i].slot], keep[i], catch_up_});
             pos_[lanes[i].slot] += keep[i];
         }
     }
@@ -213,6 +218,7 @@ public:
     void propose_slot(std::uint32_t slot, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                       std::vector<double>& probability) {
         check_slot(slot);
+        settle_keeps();
         tokens.clear();
         probability.clear();
         if (!drafts_on() || room == 0U) return;
@@ -228,11 +234,29 @@ public:
         for (std::size_t j = 0; j < n; ++j) probability.push_back(j < st.conf.size() ? double(st.conf[j]) : 0.0);
     }
 
-    void release_slot(std::uint32_t slot) { check_slot(slot); }  // the next prompt resets the slot (Engine::reset)
+    // The next prompt resets the slot (Engine::reset): a released lane's unsettled keep is dropped (its commit and
+    // catch-up would only feed state the reset discards).
+    void release_slot(std::uint32_t slot) {
+        check_slot(slot);
+        std::erase_if(kept_, [slot](const Kept& k) { return k.slot == slot; });
+    }
 
     [[nodiscard]] std::uint64_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
+    // One lane's committed window, not yet applied to the engine: Engine::commit of its kept rows and the drafter
+    // catch-up over them (spec_keep), run at the start of the next engine call on each rank, in commit order.
+    struct Kept {
+        std::uint32_t slot = 0, row0 = 0;
+        std::uint64_t pos = 0;
+        std::uint32_t keep = 0;
+        std::vector<std::uint32_t> catch_up;
+    };
+    void settle_keeps() {
+        for (const auto& k : kept_)
+            ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, std::span<const std::uint32_t>(k.catch_up));
+        kept_.clear();
+    }
     [[nodiscard]] bool drafts_on() const noexcept { return cfg_.kmax != 0U; }
     [[nodiscard]] bool usable(std::uint32_t slot) const {
         const auto& st = ops_.spec_state(slot);
@@ -270,6 +294,7 @@ private:
     std::vector<std::uint32_t> lane_offset_, staged_row0_, catch_up_;
     SpecStageOut staged_out_;
     bool staged_ = false;
+    std::vector<Kept> kept_;  // committed windows the next engine call settles (commit order)
 };
 
 // The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain only (no context drafts, as the
