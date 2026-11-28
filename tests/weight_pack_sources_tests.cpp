@@ -241,19 +241,21 @@ void gguf_q8_0_source() {
         }
     }
     { std::ofstream out("q8_source.gguf", std::ios::binary); out.write(file.data(), static_cast<std::streamsize>(file.size())); }
-    wei::PackCheckpoint checkpoint;
-    require(bool(wei::PackCheckpoint::open("q8_source.gguf", checkpoint)), "GGUF checkpoint opens");
-    const auto* tensor = checkpoint.find(name);
-    require(tensor != nullptr, "GGUF tensor indexed");
-    wei::PackMatrixSource source;
-    require(bool(wei::PackMatrixSource::bind(checkpoint, *tensor, source)) && source.encoding == wei::PackMatrixSource::Encoding::q8_0 &&
-            source.rows == 2U && source.columns == 64U, "Q8_0 binds as a 2 x 64 q8_0 matrix");
-    std::vector<float> values;
-    wei::Digest256 digest{}, again{};
-    require(bool(source.decode(values, &digest)) && values.size() == expect.size(), "Q8_0 decodes");
-    for (std::size_t i = 0; i < values.size(); ++i)
-        require(std::bit_cast<std::uint32_t>(values[i]) == std::bit_cast<std::uint32_t>(expect[i]), "Q8_0 value = float(d) * q");
-    require(bool(source.digest(again)) && again.bytes == digest.bytes, "decode and digest name the same source bytes");
+    {
+        wei::PackCheckpoint checkpoint;
+        require(bool(wei::PackCheckpoint::open("q8_source.gguf", checkpoint)), "GGUF checkpoint opens");
+        const auto* tensor = checkpoint.find(name);
+        require(tensor != nullptr, "GGUF tensor indexed");
+        wei::PackMatrixSource source;
+        require(bool(wei::PackMatrixSource::bind(checkpoint, *tensor, source)) && source.encoding == wei::PackMatrixSource::Encoding::q8_0 &&
+                source.rows == 2U && source.columns == 64U, "Q8_0 binds as a 2 x 64 q8_0 matrix");
+        std::vector<float> values;
+        wei::Digest256 digest{}, again{};
+        require(bool(source.decode(values, &digest)) && values.size() == expect.size(), "Q8_0 decodes");
+        for (std::size_t i = 0; i < values.size(); ++i)
+            require(std::bit_cast<std::uint32_t>(values[i]) == std::bit_cast<std::uint32_t>(expect[i]), "Q8_0 value = float(d) * q");
+        require(bool(source.digest(again)) && again.bytes == digest.bytes, "decode and digest name the same source bytes");
+    }
     std::filesystem::remove("q8_source.gguf");
 }
 
