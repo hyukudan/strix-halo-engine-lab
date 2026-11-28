@@ -8,6 +8,8 @@
 #include "../../core/lookup_cuda.cuh"
 #include "../../core/mma_tile.cuh"
 #include "strix/env_flags.hpp"
+#include "strix/ggml_dequant.hpp"
+#include "strix/iq4_nl.hpp"
 
 #include <cuda_fp16.h>
 
@@ -102,20 +104,7 @@ void ple_hash_rows(const PleHashContract& c, const std::uint32_t* tokens, std::u
 }
 
 namespace {
-constexpr std::int8_t kIq4Codebook[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 __constant__ std::int8_t d_iq4_codebook[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-
-// src/iq4_nl.cpp fp16_bits_to_float (exact widening)
-float host_half(std::uint16_t bits) {
-    const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000U) << 16U, e = (bits >> 10U) & 0x1fU, m = bits & 0x3ffU;
-    std::uint32_t f;
-    if (e == 0) {
-        if (m == 0) f = sign;
-        else { std::uint32_t n = m, s = 0; while ((n & 0x400U) == 0) { n <<= 1U; ++s; } n &= 0x3ffU; f = sign | ((127U - 15U - s + 1U) << 23U) | (n << 13U); }
-    } else if (e == 0x1fU) f = sign | 0x7f800000U | (m << 13U) | (m ? 0x00400000U : 0U);
-    else f = sign | ((e + 112U) << 23U) | (m << 13U);
-    float out; std::memcpy(&out, &f, 4); return out;
-}
 }  // namespace
 
 void ple_gather_iq4nl_host(const std::uint8_t* table, std::uint64_t table_rows, const std::uint64_t* row_ids,
@@ -130,17 +119,17 @@ void ple_gather_iq4nl_host(const std::uint8_t* table, std::uint64_t table_rows, 
                     const std::uint64_t id = row_ids[r * kPleHeads + h];
                     if (id >= table_rows) throw std::out_of_range("PLE row id exceeds table row count");
                     const std::uint8_t* row = table + id * kIq4RowBytes;
-                    for (std::uint32_t b = 0; b < kPleHeadDim / 32U; ++b) {
-                        const std::uint8_t* blk = row + b * 18U;
-                        const float d = host_half(static_cast<std::uint16_t>(blk[0] | (blk[1] << 8U)));
-                        if (!std::isfinite(d)) throw std::invalid_argument("IQ4_NL PLE scale must be finite");
-                        for (std::uint32_t e = 0; e < 32U; ++e) {
-                            const std::uint8_t p = blk[2U + e % 16U];
-                            const std::uint8_t code = e < 16U ? (p & 0x0fU) : (p >> 4U);
-                            const float v = d * static_cast<float>(kIq4Codebook[code]);   // exact (11 x 7 bits)
-                            decoded[h * kPleHeadDim + b * 32U + e] = f2bf(v);
-                        }
+                    const auto packed = std::as_bytes(std::span(row, kIq4RowBytes));
+                    for (std::size_t offset = 0; offset < packed.size(); offset += iq4_nl::block_bytes) {
+                        const std::span<const std::byte, iq4_nl::block_bytes> block(packed.data() + offset, iq4_nl::block_bytes);
+                        if (!std::isfinite(iq4_nl::fp16_bits_to_float(iq4_nl::scale_bits(block))))
+                            throw std::invalid_argument("IQ4_NL PLE scale must be finite");
                     }
+                    constexpr auto iq4_type = static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl);
+                    float values[kPleHeadDim];
+                    ggml_dequant::dequantize_row(iq4_type, packed, values);
+                    for (std::uint32_t e = 0; e < kPleHeadDim; ++e)
+                        decoded[h * kPleHeadDim + e] = f2bf(values[e]);
                 }
                 std::memcpy(out + r * out_stride, decoded, sizeof(decoded));
             }
