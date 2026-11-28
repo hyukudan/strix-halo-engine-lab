@@ -91,7 +91,7 @@ inline MiniServeCohort make_mini_device_cohort(
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
     unsigned chunk_rows = opt.prefill_rows;
     std::uint64_t admission_free = 0;
-    auto cohort = load_mini_weights(opt.checkpoint, weights, opt.tier, weight_options, scope.view(), extent, [&](MiniLowBitRows lowbit) {
+    auto cohort = load_mini_weights(opt.checkpoint, weights, opt.tier, weight_options, scope.view(), extent, "serve", [&](MiniLowBitRows lowbit) {
         const bool calibrated = lowbit.admitted != nullptr;
         const bool decode_only_pack = lowbit.decode_only;
         using Cohort = serve::FixedKvCohort<MiniResidentDecoder>;

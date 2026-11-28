@@ -6,6 +6,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/promotion_scope.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/probe_policy.hpp"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <limits>
@@ -73,19 +75,61 @@ struct MiniLowBitTiming {
     profile::Inputs inputs;
     std::string device, product, weights;
     std::uint32_t capacity;
+    // The promotion key of the same run (profile::ladder_promotion_execution): `promotion_weights` are the settings
+    // without the pack token (the pack content identity is the scope's), `promotion` the run's scope. Unknown scope
+    // (not wanted): no promotion row decides.
+    std::string promotion_weights{};
+    profile::PromotionScope promotion{};
+
+    // The ordinary execution (its spelling is bound by the literal rows and receipts: unchanged).
+    [[nodiscard]] std::string execution(profile::Phase phase, std::uint64_t context, unsigned lanes, unsigned rows,
+                                        unsigned chunk, std::string_view route) const {
+        return profile::ladder_execution({"hip", product, workload(phase, context, lanes, rows, chunk),
+                                          weights + std::string(route)});
+    }
+    // The promotion key: the same workload and settings, the pack token left out, the scope spelled once from `promotion`.
+    [[nodiscard]] std::string promotion_execution(profile::Phase phase, std::uint64_t context, unsigned lanes,
+                                                  unsigned rows, unsigned chunk, std::string_view route) const {
+        if (!promotion.known()) return {};
+        return profile::ladder_promotion_execution({"hip", product, workload(phase, context, lanes, rows, chunk),
+                                                    promotion_weights + std::string(route), promotion.scope()});
+    }
 
     core::LowBitArithmetic select(profile::Phase phase, std::uint64_t context, unsigned lanes, unsigned rows,
                                   unsigned chunk, std::string_view route) const {
         auto request = inputs;
         // A receipt prices one prompt chunk or one decode pass over an already resident context.
-        const auto execution = profile::ladder_execution({"hip", product,
-            {context, capacity, lanes, chunk, phase == profile::Phase::prefill ? rows : 0U,
-             phase == profile::Phase::decode ? rows : 0U, 0U, phase == profile::Phase::decode ? 1U : 0U},
-            weights + std::string(route)});
-        request.regime = {phase, context, lanes, device, execution};
+        const auto ordinary = execution(phase, context, lanes, rows, chunk, route);
+        const auto promoted = promotion_execution(phase, context, lanes, rows, chunk, route);
+        request.regime = {phase, context, lanes, device, ordinary};
+        request.regime.promotion_execution = promoted;
         return core::resident_lowbit_arithmetic(profile::resolve(kMiniProfile, request));
     }
+
+private:
+    [[nodiscard]] profile::JointWorkload workload(profile::Phase phase, std::uint64_t context, unsigned lanes,
+                                                  unsigned rows, unsigned chunk) const {
+        return {context, capacity, lanes, chunk, phase == profile::Phase::prefill ? rows : 0U,
+                phase == profile::Phase::decode ? rows : 0U, 0U, phase == profile::Phase::decode ? 1U : 0U};
+    }
 };
+
+// The admitted low-bit pack by its identity: " pack=<sha>" in the ordinary timing settings; the promotion key names it
+// " lowbit=<sha>" (its scope field pack is the checkpoint content identity, which does not cover the admitted pack).
+inline std::string mini_lowbit_pack_token(const weight::Digest256& identity, std::string_view name = "pack") {
+    std::string out = " " + std::string(name) + "=";
+    for (const auto byte : identity.bytes) {
+        out += "0123456789abcdef"[byte >> 4U];
+        out += "0123456789abcdef"[byte & 15U];
+    }
+    return out;
+}
+
+// Whether the run spells the promotion key (a sealed promotion row of the ladder, or STRIX_PROMOTION_KEY=1).
+inline bool mini_promotion_key_wanted() {
+    const char* request = std::getenv(std::string(profile::kPromotionKeySwitch).c_str());
+    return profile::promotion_key_wanted(kMiniProfile.ladder, request != nullptr ? request : "");
+}
 
 // The decode-only qualification arm keeps the incumbent BF16 tensors beside the compact
 // tensors. Ordinary weight qualification replaces the selected tensors.

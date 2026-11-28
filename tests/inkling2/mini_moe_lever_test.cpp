@@ -287,6 +287,31 @@ void test_ladder() {
 // The down-image lever: off in every profile unless selected explicitly (STRIX_INK_COMBINE_IMAGE=1), one value for every
 // entry point (the CLI, the gate and the server resolve through resolve_mini_profile), a malformed value is refused, and
 // only gfx1151 admits the image route.
+// The low-bit timing rows' promotion key: the ordinary execution keeps its spelling (pack token included); the promotion
+// execution leaves the pack token out and spells the scope (pack content identity, route, ranks) once.
+void test_promotion_key() {
+    const std::string product = "gfx1151|Radeon 8060S|cu40|mem131072|clk2900|hip7|drv70000";
+    const std::string sha(64, 'a');
+    const mini::MiniLowBitTiming timing{{}, "gfx1151", product, "weights=q4 head=sp4t scope" + mini::mini_lowbit_pack_token({}),
+                                        16384U, "weights=q4 head=sp4t scope" + mini::mini_lowbit_pack_token({}, "lowbit"),
+                                        {product, sha, "serve", 1U}};
+    const auto phase = profile::Phase::decode;
+    const auto ordinary = timing.execution(phase, 2000U, 1U, 1U, 128U, " packed=1");
+    require(ordinary.find("settings=weights=q4 head=sp4t scope pack=" + std::string(64, '0') + " packed=1") != std::string::npos,
+            "the ordinary timing execution keeps its spelling, pack token included");
+    const auto promoted = timing.promotion_execution(phase, 2000U, 1U, 1U, 128U, " packed=1");
+    require(promoted.find("settings=pack=" + sha + "|route=serve|ranks=1|weights=q4 head=sp4t scope lowbit=" +
+                          std::string(64, '0') + " packed=1") != std::string::npos,
+            "the promotion key spells pack, route and ranks once, then the settings with the admitted pack as lowbit=");
+    require(promoted.find(" pack=" + std::string(64, '0')) == std::string::npos, "the promotion key leaves the ordinary pack token out");
+    mini::MiniLowBitTiming unknown = timing;
+    unknown.promotion = {};
+    require(unknown.promotion_execution(phase, 2000U, 1U, 1U, 128U, " packed=1").empty(),
+            "an unknown scope spells no promotion key");
+    require(unknown.execution(phase, 2000U, 1U, 1U, 128U, " packed=1") == ordinary,
+            "the ordinary execution does not depend on the scope");
+}
+
 void test_combine_image() {
     const auto* lever = &mini::kMiniProfile.table[1];
     require(lever->name == mini::kMiniCombineImage && lever->name == "inkling2-mini-combine-down-image@1", "image identity");
@@ -940,6 +965,7 @@ int main() {
         test_served_route();
         test_resolution();
         test_ladder();
+        test_promotion_key();
         test_combine_image();
         test_controller_planes();
         test_configure();

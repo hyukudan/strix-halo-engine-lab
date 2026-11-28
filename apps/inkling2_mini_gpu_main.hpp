@@ -272,7 +272,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     const auto max_rows = std::min(options.generation.prefill_chunk, prefix_positions);
     const auto load_start = session::CliClock::now();
     MiniDecoderLevers levers;
-    auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent,
+    auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
             options.step_graphs.value_or(MiniResidentBackend::default_step_graphs), weights.roles(),
@@ -601,7 +601,7 @@ int main(int argc, char** argv) {
                                                                      load.prefill_chunk});
             mini_record_decode_entry(options.tier, lowbit_head);
             return load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options, loaded->scope.view(),
-                                     extent, [&](MiniLowBitRows lowbit) {
+                                     extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties);
