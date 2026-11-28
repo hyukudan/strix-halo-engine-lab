@@ -346,6 +346,32 @@ void lower_low_rank_controller_tail(unsigned width, unsigned rank, float epsilon
                                     const std::uint16_t* gain_weights, const std::uint16_t* norm, const Add& add,
                                     R1Forms forms = {}) {
     const auto stride = 2U * width;
+    if (forms.controller && scratch.size() > width) {
+        // Two launches in place of the five below (shared plan core/controller_block_plan.hpp); the message row stays
+        // outside the plan's scratch, which starts past the first `width` floats.
+        core::controller_block::Args fused{};
+        fused.raw = raw.data();
+        fused.message = message;
+        fused.down = down;
+        fused.forget = forget_weights;
+        fused.gain = gain_weights;
+        fused.scale = norm;
+        fused.output = output.data();
+        fused.rows = 1U;
+        fused.width = width;
+        fused.rank = rank;
+        fused.operand_epsilon = epsilon;
+        fused.norm_epsilon = epsilon;
+        fused.round_operands = true;
+        fused.round_latent = true;
+        fused.scratch = scratch.data() + width;
+        fused.scratch_elements = scratch.size() - width;
+        if (fits(ControllerTailDown{fused}) && fits(ControllerTailGate{fused})) {
+            add(ControllerTailDown{fused}, true);
+            add(ControllerTailGate{fused}, true);
+            return;
+        }
+    }
     auto* const forget = scratch.data() + width;
     auto* const gain = forget + width;
     auto* const conditioned = gain + width;

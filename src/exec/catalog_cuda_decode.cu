@@ -5,6 +5,7 @@
 #include "cuda/core/head_argmax.cuh"
 #include "cuda/core/head_screened.cuh"
 #include "cuda/core/dense/bf16_rows.hpp"
+#include "cuda/core/dense/controller_block_cuda.hpp"
 #include "cuda/core/dense/dense_mma.hpp"
 #include "cuda/core/dense/rows_bf16_narrow.cuh"
 #include "cuda/core/mix_cuda.cuh"
@@ -176,6 +177,14 @@ cudaError_t enqueue(const Bf16OutputSplitRound& a, cudaStream_t stream) {
     weight.out = a.outputs;
     weight.in = a.input_width;
     return cuda::dense_bf16_mma3_r1_output_split(weight, a.output, a.input, stream);
+}
+
+cudaError_t enqueue(const ControllerTailDown& a, cudaStream_t stream) {
+    return cuda::controller_block_down(a.args, stream);
+}
+
+cudaError_t enqueue(const ControllerTailGate& a, cudaStream_t stream) {
+    return cuda::controller_block_gate(a.args, stream);
 }
 
 cudaError_t enqueue(const PackedGateUpPipe& a, cudaStream_t stream) {
@@ -412,6 +421,10 @@ constexpr LauncherRef mix_tiled{"strix::cuda::mix::enqueue_tiled", "src/cuda/cor
     "bank_softmax.f32.native.tiled", 1};
 constexpr LauncherRef dense_split{"strix::cuda_core::dense_bf16_mma3_r1_output_split", "src/cuda/core/dense/dense_mma.cu",
     "mma3_round.output_split", 1};
+constexpr LauncherRef controller_down_launcher{"strix::cuda_core::controller_block_down",
+    "src/cuda/core/dense/dense_mma.cu", "controller.norms_down", 1};
+constexpr LauncherRef controller_gate_launcher{"strix::cuda_core::controller_block_gate",
+    "src/cuda/core/dense/dense_mma.cu", "controller.gate_norm", 1};
 constexpr LauncherRef gate_up_pipe{"strix::moe_core::microscaled_r1::pipe::launch_gate_up",
     "src/cuda/core/moe_r1_pipe.cuh", "r1.k8.pipe", 1};
 constexpr LauncherRef down_combine_pipe{"strix::moe_core::microscaled_r1::pipe::launch_down_combine",
@@ -488,7 +501,7 @@ enum Leaf { embed, rms_bf16, kv_store, flash, finite_check, conv, head_clip, ban
             linear_fp32_round, linear_fp32_softcap, conv_round, linear_independent, bank_mix_tiled, linear_mma3_split,
             gate_up_pipe_nvfp4, gate_up_pipe_mxfp8, down_pipe_nvfp4, down_pipe_mxfp8, screened_prep, screened_pass1,
             screened_compact, screened_pass2, screened_pick, screened_pick_rows, down_tail_nvfp4,
-            down_tail_mxfp8, bank_batch, transition, flash_split, flash_split_host, slice_store };
+            down_tail_mxfp8, bank_batch, transition, flash_split, flash_split_host, slice_store, controller_down, controller_gate };
 constexpr KernelEntry catalogue[] = {
     [] {
         auto instance = embedding;
@@ -593,8 +606,12 @@ constexpr KernelEntry catalogue[] = {
     }(),
     entry<Bf16SliceAtRow>(graph::Op::elementwise, "bf16.store.slice_at_row", {}, "cuda-sm120-pointwise-bf16-slice-at-row-v1",
         slice_at_row),
+    entry<ControllerTailDown, OperandClass::bf16_mma>(graph::Op::linear, "residual.controller.norms_down",
+        {"plain.bf16", 1}, "cuda-sm120-controller-norms-down-r1-v1", controller_down_launcher),
+    entry<ControllerTailGate, OperandClass::bf16_mma>(graph::Op::linear, "residual.controller.gate_norm",
+        {"plain.bf16", 1}, "cuda-sm120-controller-gate-norm-r1-v1", controller_gate_launcher),
 };
-static_assert(std::size(catalogue) == slice_store + 1U, "decode catalogue order follows Leaf");
+static_assert(std::size(catalogue) == controller_gate + 1U, "decode catalogue order follows Leaf");
 
 template <class Args>
 KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite& site = {}) {
@@ -619,6 +636,8 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case down_mxfp8:
     case down_tail_nvfp4:
     case down_tail_mxfp8:
+    case controller_down:  // Both bodies wait before their first non-constant read (weights only are prefetched before it).
+    case controller_gate:
     case bank_batch:  // The tiled body waits before it reads the bank.
     case transition:  // The row owner waits before its prologue reads the residual operands.
         bound.pdl.wait = PdlWait::before_step_io;
@@ -976,6 +995,22 @@ KernelBinding bind(const Bf16OutputSplitRound& a) {
     return bind_leaf(linear_mma3_split, cuda::bf16_narrow_geometry(a.input_width, a.outputs), a,
         {.weight_bytes = macs * sizeof(std::uint16_t), .state_bytes = std::uint64_t{a.input_width} * sizeof(float),
          .macs = macs, .scratch = {}, .bytes_written = std::uint64_t{a.outputs} * sizeof(float)});
+}
+
+KernelBinding bind(const ControllerTailDown& a) {
+    if (!fits(a)) throw std::invalid_argument("invalid CUDA R1 controller tail (norms and down)");
+    const auto macs = std::uint64_t{a.args.rank} * 2U * a.args.width;
+    return bind_leaf(controller_down, cuda::controller_down_geometry(), a,
+        {.weight_bytes = macs * sizeof(std::uint16_t), .state_bytes = 2ULL * a.args.width * sizeof(float),
+         .macs = macs, .scratch = {}, .bytes_written = std::uint64_t{a.args.rank} * sizeof(float)});
+}
+
+KernelBinding bind(const ControllerTailGate& a) {
+    if (!fits(a)) throw std::invalid_argument("invalid CUDA R1 controller tail (gate pair and final norm)");
+    const auto macs = 2ULL * a.args.width * a.args.rank;
+    return bind_leaf(controller_gate, cuda::controller_gate_geometry(a.args.width), a,
+        {.weight_bytes = macs * sizeof(std::uint16_t), .state_bytes = std::uint64_t{a.args.rank} * sizeof(float),
+         .macs = macs, .scratch = {}, .bytes_written = std::uint64_t{a.args.width} * sizeof(float)});
 }
 
 static_assert(packed::pipe::kTop == kPackedExpertsPerToken);

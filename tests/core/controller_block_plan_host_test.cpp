@@ -17,6 +17,12 @@ static_assert(cb::scratch_elements_for(1U, 2304U) == 2U * 2304U + 64U + 1U);
 static_assert(cb::scratch_elements_for(16U, 2304U) == 16U * (2U * 2304U + 64U + 1U));
 // its rows fit the controller scratch past its message rows (residual_mix LowRankController: 4 width + rank)
 static_assert(cb::scratch_elements_for(16U, 2304U) <= 16U * (4U * 2304U + 64U) - 16U * 2304U);
+// The scratch offsets the device bodies read: the layout scratch_elements_for sizes, tickets last.
+static_assert(cb::controlled_offset() == 0U && cb::latent_offset(1U, 2304U) == 2U * 2304U);
+static_assert(cb::ticket_offset(1U, 2304U) + 1U == cb::scratch_elements_for(1U, 2304U));
+static_assert(cb::ticket_offset(16U, 2304U) + 16U == cb::scratch_elements_for(16U, 2304U));
+// Tensor-core form: one row only.
+static_assert(cb::preferred_single_row(1U) && !cb::preferred_single_row(2U) && !cb::preferred_single_row(0U));
 
 namespace {
 

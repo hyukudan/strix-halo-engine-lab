@@ -5,6 +5,7 @@
 #include "core/residual_mix.hpp"
 #include "core/screened_head_plan.hpp"
 #include "core/short_convolution.hpp"
+#include "cuda/core/dense/controller_block_cuda_plan.hpp"
 #include "cuda/core/dense/rows_bf16_narrow_plan.hpp"
 #include "cuda/core/mix_cuda_latency_plan.hpp"
 #include "moe_core/expert_activation.hpp"
@@ -183,6 +184,7 @@ struct R1Forms {
     bool moe_pipe = false;      // microscaled .k8.pipe: packed gate-up and down-combine
     bool transition = false;    // residual.transition: residual add + bank readout + input norms in one row-owner launch
     bool bank_batch = false;    // residual.bank.batch: the single-query readouts of one captured bank in one launch
+    bool controller = false;    // residual.controller.down / .gate_norm: the controller tail after its message in two launches
 
     auto operator<=>(const R1Forms&) const = default;
 };
@@ -196,6 +198,15 @@ struct Bf16OutputSplitRound {
     const float* input;
     float* output;
     unsigned input_width, outputs;
+};
+
+// The fused one-row controller tail (shared plan: core/controller_block_plan.hpp, device bodies in
+// cuda/core/dense/controller_block_body.inc): two leaves, one launch each. Both read the same arguments.
+struct ControllerTailDown {
+    core::controller_block::Args args;
+};
+struct ControllerTailGate {
+    core::controller_block::Args args;
 };
 
 struct PackedGateUpPipe {
@@ -212,6 +223,8 @@ struct PackedDownCombinePipe {
 [[nodiscard]] inline bool fits(const BankReadoutTiled& a) {
     return ::strix::cuda::mix::latency_grid(a.args).tiles != 0U;
 }
+[[nodiscard]] inline bool fits(const ControllerTailDown& a) noexcept { return cuda_core::controller_block_admits(a.args); }
+[[nodiscard]] inline bool fits(const ControllerTailGate& a) noexcept { return cuda_core::controller_block_admits(a.args); }
 [[nodiscard]] inline bool fits(const Bf16OutputSplitRound& a) noexcept {
     return a.weight && a.input && a.output && static_cast<const void*>(a.input) != static_cast<const void*>(a.output) &&
            cuda_core::bf16_narrow_blocks(a.input_width, a.outputs) != 0U;
@@ -311,6 +324,8 @@ struct ScreenedHeadPickRows {
 [[nodiscard]] KernelBinding bind(const PackedDownCombine&);
 [[nodiscard]] KernelBinding bind(const BankReadoutTiled&);
 [[nodiscard]] KernelBinding bind(const Bf16OutputSplitRound&);
+[[nodiscard]] KernelBinding bind(const ControllerTailDown&);
+[[nodiscard]] KernelBinding bind(const ControllerTailGate&);
 [[nodiscard]] KernelBinding bind(const PackedGateUpPipe&);
 [[nodiscard]] KernelBinding bind(const PackedDownCombinePipe&);
 [[nodiscard]] KernelBinding bind(const PackedDownCombineTail&);
