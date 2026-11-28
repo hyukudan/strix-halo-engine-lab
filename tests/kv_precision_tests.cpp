@@ -116,6 +116,18 @@ void tiers() {
               t.note.find("turbo default fp8 unavailable on this engine: native kept") != std::string::npos &&
               t.note.find("--kv int8") != std::string::npos,
           "turbo without fp8 keeps native with a note (no silent switch to int8)");
+    // An engine that opts in (TierDefault::eight_bit_if_supported) reads its int8 form under turbo, stated as the tier
+    // default; fp8 still wins where it exists; native / exact are unchanged.
+    t = kvp::resolve(Name::turbo, none, kHip, kvp::TierDefault::eight_bit_if_supported);
+    check(t.precision == Precision::int8 && t.source == kvp::Source::tier && t.changes_output() && t.note.empty() &&
+              t.json().find("turbo-default") != std::string::npos,
+          "eight_bit_if_supported: turbo reads int8 on a backend without fp8, named in the receipt");
+    t = kvp::resolve(Name::turbo, none, kCuda, kvp::TierDefault::eight_bit_if_supported);
+    check(t.precision == Precision::fp8, "eight_bit_if_supported: fp8 first where it exists");
+    t = kvp::resolve(Name::turbo, request("native"), kHip, kvp::TierDefault::eight_bit_if_supported);
+    check(t.precision == Precision::bf16 && !t.changes_output(), "eight_bit_if_supported: --kv native opts out");
+    t = kvp::resolve(Name::fast, none, kHip, kvp::TierDefault::eight_bit_if_supported);
+    check(t.precision == Precision::bf16, "eight_bit_if_supported: fast keeps native (8-bit KV is a turbo default)");
     t = kvp::resolve(Name::turbo, none, kDs41);
     check(t.precision == Precision::fp8 && t.source == kvp::Source::native && !t.changes_output() &&
               t.form == "ds41-fp8-ring+fp4-compressed (model-defined)",
