@@ -495,6 +495,9 @@ struct Runtime::Impl {
         if(is_kda_layer(l)){ck(cudaMemsetAsync(kst(l),0,kda_state_bytes,compute.s));ck(cudaMemsetAsync(kcv(l),0,kda_conv_bytes,compute.s));return;}
         auto d=dstate(l);std::size_t c=capacity;ck(cudaMemsetAsync(d.latent,0,c*1024,compute.s));ck(cudaMemsetAsync(d.key,0,c*256,compute.s));ck(cudaMemsetAsync(d.gate,0,c*256,compute.s));ck(cudaMemsetAsync(d.pooled,0,(c/4)*512,compute.s));
     }
+    // Graph binding identity: the HC pre-site form selects different kernels, so a per-command switch must never
+    // replay a prefill graph captured with the other form (the key differs, the template recaptures).
+    std::string graph_identity(const std::string& identity)const{return dopt.hc_packed?identity+"+hc-packed":identity;}
     std::string session_key(unsigned P)const{return in_session?":s"+std::to_string(kda_block_start(P))+"/"+std::to_string(kda_open_rows(P)):"";}
     void zero_state(){for(Buffer* b:{&state,&conv,&latent,&key,&gate,&pooled})ck(cudaMemsetAsync(b->p,0,b->bytes,compute.s));}
     void pre(const Hc& hc,const U16* weight,const float* x,float* normalized_out,unsigned n){
@@ -579,7 +582,7 @@ struct Runtime::Impl {
                     }
                     post(X2.as<float>(),part.as<float>(),X.as<float>()+off*4,n);pm(int(l),DecodePhase::hc_post_ffn);
                 };
-                auto binding=prefill_binding(first,n,identity,legacy_index,session_key(P));
+                auto binding=prefill_binding(first,n,graph_identity(identity),legacy_index,session_key(P));
                 if(graphs&&!prof){auto& g=graph[l][chunk.bucket];g.launch(compute.s,binding,sequence);graph_binding_ms+=g.binding_ms;}else sequence();
                 // Census: this tile's router ids, in stream order before the next tile's router overwrites them.
                 if(!census_rows.empty()&&l>=3)ck(cudaMemcpy2DAsync(census_rows.data()+std::size_t(first)*routed_gated*routed_topk+std::size_t(l-3)*routed_topk,routed_gated*routed_topk*4,ids.p,routed_topk*4,routed_topk*4,n,cudaMemcpyDeviceToHost,compute.s));
@@ -603,7 +606,7 @@ struct Runtime::Impl {
         for(unsigned first=0;first<P;first+=mtp_tile){auto chunk=row_tile(first,P,mtp_tile);unsigned n=chunk.rows;auto off=std::size_t(first)*4096;
             auto sequence=[&]{embed<<<unsigned((std::size_t(n)*4096+255)/256),256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+first+1,embedding.as<float>(),n,1);
                 MtpCall v{n,first,w.m,dstate(45),embedding.as<float>(),hidden.as<float>()+off,part.as<float>(),flag.as<unsigned>(),mode};v.legacy_fp32_index=legacy_index;ck(enqueue_mtp(v,workspace.p,ws_bytes,compute.s,exec));};
-            auto binding=prefill_binding(first,n,identity,legacy_index,session_key(P));if(graphs&&!prof){auto& g=graph[45][chunk.bucket];g.launch(compute.s,binding,sequence);graph_binding_ms+=g.binding_ms;}else sequence();
+            auto binding=prefill_binding(first,n,graph_identity(identity),legacy_index,session_key(P));if(graphs&&!prof){auto& g=graph[45][chunk.bucket];g.launch(compute.s,binding,sequence);graph_binding_ms+=g.binding_ms;}else sequence();
             pm(45,DecodePhase::mtp);
         }
         if(prefill_via_cache)prefill_end(45);
