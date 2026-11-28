@@ -603,7 +603,7 @@ void test_drafter_resolver() {
     using strix::spec::DrafterSource;
     for (const auto tier : {strix::profile::Name::standard, strix::profile::Name::fast, strix::profile::Name::turbo}) {
         for (const bool hip : {true, false}) {
-            const bool by_default = hip && mini::mini_block_arm(tier).by_default;
+            const bool by_default = mini::mini_block_by_default(tier, hip);  // HIP, or CUDA through its block_lead row
             // The server's request (inkling2_mini_serve_device.hpp) == a command line that names nothing.
             const auto served = mini::mini_resolve_drafters({.speculating = true, .block_by_default = by_default}, ckpt, ok, ok);
             const auto cli = mini::mini_resolve_drafters({.dflash = {}, .dflash_off = false, .dspark = {}, .dspark_off = false,

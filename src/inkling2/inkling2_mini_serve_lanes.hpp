@@ -39,6 +39,11 @@ public:
         if (!dspark_ || !dflash_ || !restart(lane, position) || dflash_->failed()) return {};
         dspark_->start(anchor, static_cast<std::uint32_t>(position));
         dflash_->start(anchor, static_cast<std::uint32_t>(position));
+        // The backend's order (mini_arm_order, model data [speculation.block_lead]), as the command line's arms.
+        constexpr auto order = mini_arm_order(kMiniBuildBackend == "hip");
+        if (order.block_first)
+            return {{&*dflash_, "dflash2", 0.0, block_wins_ties_},
+                    {&*dspark_, "dspark", 0.0, false, order.sidecar_probe_max_tokens}};
         return {{&*dspark_, "dspark", 0.0, false}, {&*dflash_, "dflash2", 0.0, block_wins_ties_}};
     }
     // One drafter (the command line's chain_drafter: the block drafter when bound, else the sidecar).
