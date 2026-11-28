@@ -78,7 +78,7 @@ model-kernel src/gemma4/prefill/linear.hip 13
 model-kernel src/gemma4/prefill/target.hip 5
 model-kernel src/glm/attn/glm_attn_fast.hip 15
 model-kernel src/glm/attn/glm_attn_tierb.hip 1
-model-kernel src/glm/engine/engine.hip 7
+model-kernel src/glm/engine/engine.hip 3
 model-kernel src/glm/engine/glm_fast_attn.hip 2
 model-kernel src/glm/engine/glm_kvshard.hip 11
 model-kernel src/glm/engine/glm_r1b.hip 6
@@ -158,7 +158,7 @@ model-kernel src/hip_qsa_prefill_stages.inc 2
 model-kernel src/minimax/attn/index_proj_tests.hip 2
 model-kernel src/minimax/attn/msa_fused.hip 12
 model-kernel src/minimax/attn/msa_fused_tests.hip 2
-model-kernel src/minimax/dspark/hip_minimax_dspark.hip 25
+model-kernel src/minimax/dspark/hip_minimax_dspark.hip 24
 model-kernel src/minimax/engine/engine.hip 1
 model-kernel src/minimax/engine/mm_kernels.hpp 9
 model-kernel src/minimax/moe/mmx_moe.hip 23

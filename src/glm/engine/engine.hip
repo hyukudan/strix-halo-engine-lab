@@ -30,6 +30,8 @@
 #include "glm/engine/glm_fast_i4_defaults.hpp"
 #include "glm/engine/glm_fast_i4_pack.hpp"
 #include "core/host_free_memory.hpp"
+#include "core/hip_bf16_embedding_rows.hpp"
+#include "core/pointwise.hpp"
 #include "strix/host_memory.hpp"
 #include "core/iu4.hpp"
 #include "core/null_perturb.hpp"
@@ -91,25 +93,11 @@ using Clock = std::chrono::steady_clock;
 const std::string kP = "model.language_model.";
 
 // ---------------------------------------------------------------- small engine-only kernels
-__global__ void embed4_kernel(const std::uint16_t* table, const std::uint32_t* tokens, float* X) {
-    const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
-    if (d >= kHidden) return;
-    const float v = bf16_to_float(table[static_cast<std::size_t>(tokens[r]) * kHidden + d]);
-    for (unsigned c = 0; c < kHc; ++c) X[(static_cast<std::size_t>(r) * kHc + c) * kHidden + d] = v;  // 4 identical streams
-}
-__global__ void embed1_kernel(const std::uint16_t* table, const std::uint32_t* tokens, float* e) {
-    const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
-    if (d < kHidden) e[static_cast<std::size_t>(r) * kHidden + d] = bf16_to_float(table[static_cast<std::size_t>(tokens[r]) * kHidden + d]);
-}
 __global__ void cat2_kernel(const float* a, const float* b, float* y) {  // y[r] = [a[r] | b[r]], 2 x 4096
     const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
     if (d >= kHidden) return;
     y[static_cast<std::size_t>(r) * 2 * kHidden + d] = a[static_cast<std::size_t>(r) * kHidden + d];
     y[static_cast<std::size_t>(r) * 2 * kHidden + kHidden + d] = b[static_cast<std::size_t>(r) * kHidden + d];
-}
-__global__ void add_kernel(const float* a, const float* b, float* y, std::size_t n) {  // residual + branch (MTP, no mHC)
-    const std::size_t i = blockIdx.x * std::size_t{256} + threadIdx.x;
-    if (i < n) y[i] = a[i] + b[i];
 }
 // Drafter confidence: max M and Z = sum exp(l - M) of one row's rank slice (fixed tree order: identical per rank).
 __global__ __launch_bounds__(256) void lse_kernel(const float* l, unsigned n, float* mz) {
@@ -137,10 +125,6 @@ __global__ __launch_bounds__(256) void lse_kernel(const float* l, unsigned n, fl
         mz[0] = M;
         mz[1] = s[0];
     }
-}
-__global__ void sum2_kernel(const float* p0, const float* p1, float* y, std::size_t n) {  // R17: p0 + p1, rank order
-    const std::size_t i = blockIdx.x * std::size_t{256} + threadIdx.x;
-    if (i < n) y[i] = p0[i] + p1[i];
 }
 // Staged prefill exchange: the partial goes into the communicator's coherent TX view on the compute stream.
 __global__ void stage_copy_kernel(const float4* __restrict__ src, float4* __restrict__ dst, std::size_t n4) {
@@ -384,7 +368,7 @@ public:
         comm_.exchange(s, p, remote_, n * sizeof(float), tag);
         const float* p0 = rank_ == 0 ? p : remote_;
         const float* p1 = rank_ == 0 ? remote_ : p;
-        STRIX_HIP_LAUNCH(Rdna3Layout, sum2_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(p0, p1, p, n));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::contiguous_kernel<256><<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(n, core::pointwise::NativeAdd{p0, p1, p}));
         hip_ok(hipGetLastError(), "sum2");
     }
     void start_reduce(float* p, unsigned rows, hipStream_t s) override {
@@ -438,7 +422,7 @@ public:
         const std::size_t n = static_cast<std::size_t>(pending_rows_) * kHidden;
         const float *p0 = nullptr, *p1 = nullptr;
         finish_reduce_pair(s, &p0, &p1);
-        STRIX_HIP_LAUNCH(Rdna3Layout, sum2_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(p0, p1, p, n));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::contiguous_kernel<256><<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(n, core::pointwise::NativeAdd{p0, p1, p}));
         hip_ok(hipGetLastError(), "sum2 prefill pipeline");
         release_pair(s);
     }
@@ -2383,11 +2367,11 @@ struct Engine::Impl {
         } else if (seqpar) {
             for (unsigned i = 0; i < xfer::seqpar_tiles(R, opt.pf_pipeline); ++i) {
                 const auto embed_rows = xfer::seqpar_owner(xfer::seqpar_tile(R, opt.pf_pipeline, i), opt.rank);
-                STRIX_HIP_LAUNCH(Rdna3Layout, embed4_kernel<<<dim3(kHidden / 256, embed_rows.count), 256, 0, stream>>>(
+                STRIX_HIP_LAUNCH(Rdna3Layout, core::bf16_embedding_device_rows_kernel<kHidden, kHc><<<dim3(kHidden / 256, embed_rows.count), 256, 0, stream>>>(
                     embed, tok_d + embed_rows.first, X + embed_rows.elements(kHc * kHidden)));
             }
         } else {
-            STRIX_HIP_LAUNCH(Rdna3Layout, embed4_kernel<<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, X));
+            STRIX_HIP_LAUNCH(Rdna3Layout, core::bf16_embedding_device_rows_kernel<kHidden, kHc><<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, X));
         }
         hip_ok(hipGetLastError(), "embed");
         if (pfc && l0 == 0 && !embed_chunk.empty()) splice_embed_rows(embed_chunk, X, kHc, R, seqpar);
@@ -2944,7 +2928,7 @@ struct Engine::Impl {
         hip_ok(hipMemcpyAsync(slot_d, sl.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp slots");
         hip_ok(hipMemcpyAsync(pos_d, ps.data(), R * 8, hipMemcpyHostToDevice, stream), "mtp pos");
         const CallCtx c{&lib, rows, slot_d, pos_d, mtp_flag, stream, !pfc, nullptr};
-        STRIX_HIP_LAUNCH(Rdna3Layout, embed1_kernel<<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, m_e));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::bf16_embedding_device_rows_kernel<kHidden, 1><<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, m_e));
         if (embeds != nullptr && !embeds->empty()) splice_embed_rows(*embeds, m_e, 1U, R, false);  // every rank holds all drafter rows
         D::GlmNorm::run(m_e, w.enorm, D::WType::BF16, kHidden, kEps, m_en, R, stream);
         D::GlmNorm::run(h, w.hnorm, D::WType::BF16, kHidden, kEps, m_hn, R, stream);
@@ -2956,7 +2940,7 @@ struct Engine::Impl {
         else attn->dsa(w.dsaw, w.dst, c, xn, part);
         xch->reduce(part, R, stream);
         const std::size_t n = static_cast<std::size_t>(R) * kHidden;
-        STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(m_z, part, m_r, n));  // r = z + attn
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::contiguous_kernel<256><<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(n, core::pointwise::NativeAdd{m_z, part, m_r}));  // r = z + attn
         D::GlmNorm::run(m_r, w.post_norm, D::WType::BF16, kHidden, kEps, xn, R, stream);
         if (pfc) {
             pf_router(xn, w.moew, rlog, R, 0, stream);
@@ -2978,7 +2962,7 @@ struct Engine::Impl {
             moe->forward(w.moew, c, xn, ids, wts, part);
         }
         xch->reduce(part, R, stream);
-        STRIX_HIP_LAUNCH(Rdna3Layout, add_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(m_r, part, m_y, n));  // y = r + MoE
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::contiguous_kernel<256><<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(n, core::pointwise::NativeAdd{m_r, part, m_y}));  // y = r + MoE
         D::GlmNorm::run(m_y, w.head_norm, D::WType::BF16, kHidden, kEps, m_h, R, stream);  // h' = shared_head.norm(y)
     }
 

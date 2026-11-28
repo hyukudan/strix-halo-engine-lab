@@ -2,6 +2,7 @@
 // MiniMax DSpark drafter: gfx1151 kernels of "mm-dspark-v1" (see minimax_dspark.hpp for the declared orders) and the
 // DeviceDrafter. Build with -ffp-contract=off: every product and sum below is one FP32 operation, as in the host code.
 #include "hip_minimax_dspark.hpp"
+#include "core/pointwise.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -286,10 +287,6 @@ __global__ void ring_store_kernel(const std::uint16_t* k16, const float* v, std:
 __global__ void embed_block_kernel(const std::uint16_t* anchor, const std::uint16_t* noise, float* r) {
     const std::uint16_t* src = blockIdx.x == 0 ? anchor : noise;
     for (std::uint32_t i = threadIdx.x; i < hidden; i += 256U) r[static_cast<std::size_t>(blockIdx.x) * hidden + i] = bf16_value(src[i]);
-}
-__global__ void add_kernel(float* r, const float* o, std::size_t n) {
-    const std::size_t i = blockIdx.x * std::size_t{256} + threadIdx.x;
-    if (i < n) r[i] = r[i] + o[i];
 }
 __global__ void swiglu_kernel(float* g, const float* u, std::size_t n) {
     const std::size_t i = blockIdx.x * std::size_t{256} + threadIdx.x;
@@ -1020,13 +1017,15 @@ void DeviceDrafter::forward_block(std::uint32_t slot, const std::uint16_t* ancho
             hipLaunchKernelGGL(attn_combine_kernel, dim3(block * heads), dim3(head_dim), 0, st, att_po_, att_ps_, chunks, att_);
         }
         linear(L, lin_o, att_, block, o_, st);
-        hipLaunchKernelGGL(add_kernel, dim3(blocks_of(nr, 256)), dim3(256), 0, st, r_, o_, nr);
+        hipLaunchKernelGGL(core::pointwise::contiguous_kernel<256>, dim3(blocks_of(nr, 256)), dim3(256), 0, st,
+                           nr, core::pointwise::NativeAdd{r_, o_, r_});
         rms_norm(r_, w.post_norm, block, x_, st);
         linear_group(L, {lin_gate, lin_up}, x_, block, {gate_, up_}, st);
         hipLaunchKernelGGL(swiglu_kernel, dim3(blocks_of(static_cast<std::size_t>(block) * inter, 256)), dim3(256), 0, st, gate_, up_,
                            static_cast<std::size_t>(block) * inter);
         linear(L, lin_down, gate_, block, o_, st);
-        hipLaunchKernelGGL(add_kernel, dim3(blocks_of(nr, 256)), dim3(256), 0, st, r_, o_, nr);
+        hipLaunchKernelGGL(core::pointwise::contiguous_kernel<256>, dim3(blocks_of(nr, 256)), dim3(256), 0, st,
+                           nr, core::pointwise::NativeAdd{r_, o_, r_});
     }
     rms_norm(r_, dev_.final_norm, block, y_, st);
     hip_ok(hipGetLastError(), "block");

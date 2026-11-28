@@ -50,6 +50,13 @@ Status elements(std::size_t size, Transform transform, Stream stream) {
     return last_error();
 }
 
+// A single visit per element, with the block width fixed by the operation's launch plan.
+template <unsigned Threads, class Transform>
+static __global__ void contiguous_kernel(std::size_t size, Transform transform) {
+    const std::size_t i = blockIdx.x * std::size_t{Threads} + threadIdx.x;
+    if (i < size) transform(i);
+}
+
 struct Add {
     const float* lhs;
     const float* rhs;
@@ -57,6 +64,15 @@ struct Add {
 
     template <class Index>
     __device__ void operator()(Index i) const { output[i] = __fadd_rn(lhs[i], rhs[i]); }
+};
+
+// Use the binding translation unit's FP mode, including its denormal handling.
+struct NativeAdd {
+    const float* lhs;
+    const float* rhs;
+    float* output;
+
+    __device__ void operator()(std::size_t i) const { output[i] = lhs[i] + rhs[i]; }
 };
 
 }  // namespace strix::core::pointwise
