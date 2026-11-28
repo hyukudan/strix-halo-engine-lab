@@ -99,6 +99,8 @@ using Clock = std::chrono::steady_clock;
 
 constexpr unsigned kWorld = 2;
 constexpr unsigned kQLocal = kQ / kWorld, kKVLocal = kKV / kWorld, kIdxLocal = kIdxQ / kWorld;
+static_assert(kv::pieces[kv::key].layers == kLayers && kv::rows[kv::key].width == kKVLocal &&
+              kv::rows[kv::value].width == kKVLocal && kv::rows[kv::index_key].width == msa::kIdxDim);
 constexpr unsigned kDenseLocal = kDense / kWorld, kExpertLocal = strix::plan::uniform_rank_cut(kExpertI, kWorld);
 constexpr std::size_t kGatherRows = 256;  // G4's head gather chunk
 constexpr std::uint32_t kMaxStepRows = 8;
@@ -608,7 +610,7 @@ struct Engine::Impl {
     std::uint8_t *ctl_local = nullptr, *ctl_remote = nullptr;
     std::uint32_t *ids_d = nullptr, *idx = nullptr, *cnt = nullptr, *rows_d = nullptr, *tok_d = nullptr, *am_local = nullptr,
                   *am_remote = nullptr;
-    std::uint16_t *kc = nullptr, *vc = nullptr, *ikc = nullptr;  // [slot][layer][capacity][...]
+    std::array<std::uint16_t*, kv::rows.size()> cache{};  // each plane: [slot][layer][position]
     msa::RopeRow* d_rope = nullptr;
     std::uint64_t* d_pos = nullptr;
     std::uint64_t calls = 0, controls = 0;
@@ -1102,8 +1104,8 @@ struct Engine::Impl {
         }
     }
 
-    std::size_t cache_off(std::uint32_t slot, unsigned layer, std::size_t width) const {
-        return ((static_cast<std::size_t>(slot) * kLayers + layer) * opt.capacity) * width;
+    std::uint16_t* cache_rows(unsigned plane, std::uint32_t slot, unsigned layer, std::uint64_t position = 0) const {
+        return cache[plane] + kv::plane_offset(plane, slot, layer, opt.capacity, position);
     }
 
     // Synchronised phase timer (profiling only).
@@ -1458,7 +1460,7 @@ struct Engine::Impl {
     }
 
     void alloc() {
-        const std::size_t T = opt.max_rows, C = opt.capacity, S = opt.slots;
+        const std::size_t T = opt.max_rows, C = opt.capacity;
         h = dalloc<float>(T * kHidden);
         hn = dalloc<float>(T * kHidden);
         q = dalloc<float>(T * kQLocal);
@@ -1612,9 +1614,8 @@ struct Engine::Impl {
                 hip_ok(hipEventRecord(bank.last_r_use[c], nullptr), "prefill initial destination lifetime");
             }
         }
-        kc = dalloc<std::uint16_t>(S * kLayers * C * kKVLocal);
-        vc = dalloc<std::uint16_t>(S * kLayers * C * kKVLocal);
-        ikc = dalloc<std::uint16_t>(S * kLayers * C * 128);
+        for (unsigned plane = 0; plane < cache.size(); ++plane)
+            cache[plane] = dalloc<std::uint16_t>(kv::plane_offset(plane, opt.slots, 0, opt.capacity));
         const auto max_blocks = msa::block_count(C);
         // MSA scratch for up to 16 rows per call (fused prefill windows; decode uses <= 8)
         scores = dalloc<float>(16ULL * 2 * max_blocks);
@@ -2060,9 +2061,9 @@ struct Engine::Impl {
     void prefill_table(std::uint32_t slot) {
         if (pf_tab_slot == slot) return;
         for (unsigned L = 0; L < kLayers; ++L) {
-            pf_tab_h[L * 3 + 0] = kc + cache_off(slot, L, kKVLocal);
-            pf_tab_h[L * 3 + 1] = vc + cache_off(slot, L, kKVLocal);
-            pf_tab_h[L * 3 + 2] = ikc + cache_off(slot, L, 128);
+            pf_tab_h[L * 3 + 0] = cache_rows(kv::key, slot, L);
+            pf_tab_h[L * 3 + 1] = cache_rows(kv::value, slot, L);
+            pf_tab_h[L * 3 + 2] = cache_rows(kv::index_key, slot, L);
         }
         hip_ok(hipMemcpyAsync(pf_tab_d, pf_tab_h, std::size_t{kLayers} * 3 * sizeof(void*), hipMemcpyHostToDevice, nullptr), "prefill table");
         hip_ok(hipStreamSynchronize(nullptr), "prefill table");
@@ -2377,8 +2378,8 @@ struct Engine::Impl {
                     mfused::enqueue_decode(dv, nullptr);
                 }
             } else if (rows.empty()) {
-                std::uint16_t *kcl = kc + cache_off(slot, L, kKVLocal), *vcl = vc + cache_off(slot, L, kKVLocal),
-                              *ikl = ikc + cache_off(slot, L, 128);
+                std::uint16_t *kcl = cache_rows(kv::key, slot, L), *vcl = cache_rows(kv::value, slot, L),
+                              *ikl = cache_rows(kv::index_key, slot, L);
                 const auto max_blocks = static_cast<std::uint32_t>(msa::block_count(pos0 + n));
                 mh::PrepView pv{static_cast<std::uint32_t>(n), 32, 2, 2, q, k, v, iq, ik, y.norm[0], y.norm[1], y.norm[2], y.norm[3],
                                 d_rope + pos0, d_pos + pos0, kcl, vcl, ikl};
@@ -2440,8 +2441,8 @@ struct Engine::Impl {
             } else {
                 for (std::size_t r = 0; r < n; ++r) {  // each row in its own slot: one-row K1-K4 on that slot's caches
                     const Row& w = rows[r];
-                    std::uint16_t *kcl = kc + cache_off(w.slot, L, kKVLocal), *vcl = vc + cache_off(w.slot, L, kKVLocal),
-                                  *ikl = ikc + cache_off(w.slot, L, 128);
+                    std::uint16_t *kcl = cache_rows(kv::key, w.slot, L), *vcl = cache_rows(kv::value, w.slot, L),
+                                  *ikl = cache_rows(kv::index_key, w.slot, L);
                     const auto max_blocks = static_cast<std::uint32_t>(msa::block_count(w.pos + 1));
                     const std::uint64_t* pp = d_pos + w.pos;
                     mh::PrepView pv{1, 32, 2, 2, q + r * kQLocal, k + r * kKVLocal, v + r * kKVLocal, iq + r * kIdxLocal, ik + r * 128,
@@ -3437,14 +3438,12 @@ struct Engine::Impl {
         hip_ok(hipDeviceSynchronize(), "state fnv");
         std::uint64_t f = 14695981039346656037ULL;
         std::vector<std::uint16_t> buf(positions * kKVLocal);
-        const auto mix = [&](const std::uint16_t* src, std::size_t width) {
-            hip_ok(hipMemcpy(buf.data(), src, positions * width * 2, hipMemcpyDeviceToHost), "state fnv copy");
-            f = strix::session::state_image::fnv64(std::as_bytes(std::span(buf.data(), positions * width)), f);
-        };
         for (unsigned L = 0; L < kLayers; ++L) {
-            mix(kc + cache_off(slot, L, kKVLocal), kKVLocal);
-            mix(vc + cache_off(slot, L, kKVLocal), kKVLocal);
-            mix(ikc + cache_off(slot, L, 128), 128);
+            for (unsigned plane = 0; plane < cache.size(); ++plane) {
+                const auto bytes = pair::state::piece_bytes(kv::pieces[plane], 0, positions);
+                hip_ok(hipMemcpy(buf.data(), cache_rows(plane, slot, L), bytes, hipMemcpyDeviceToHost), "state fnv copy");
+                f = strix::session::state_image::fnv64(std::as_bytes(std::span(buf.data(), bytes / sizeof(buf[0]))), f);
+            }
         }
         return f;
     }
@@ -3484,9 +3483,9 @@ struct Engine::Impl {
                 for (unsigned L = 0; L < kLayers; ++L)
                     for (std::size_t r = 0; r < step_seqs; ++r) {
                         std::uint16_t** t = cache_tab_h + std::size_t{L} * 3 * kMaxStepRows;
-                        t[r] = kc + cache_off(rows[r].slot, L, kKVLocal);
-                        t[kMaxStepRows + r] = vc + cache_off(rows[r].slot, L, kKVLocal);
-                        t[2 * kMaxStepRows + r] = ikc + cache_off(rows[r].slot, L, 128);
+                        t[r] = cache_rows(kv::key, rows[r].slot, L);
+                        t[kMaxStepRows + r] = cache_rows(kv::value, rows[r].slot, L);
+                        t[2 * kMaxStepRows + r] = cache_rows(kv::index_key, rows[r].slot, L);
                     }
                 hip_ok(hipMemcpyAsync(cache_tab_d, cache_tab_h, std::size_t{kLayers} * 3 * kMaxStepRows * sizeof(void*),
                                       hipMemcpyHostToDevice, nullptr), "cache table");
@@ -3614,12 +3613,11 @@ struct Engine::Impl {
         no_task("copy_slot");
         if (dst >= opt.slots || src >= opt.slots || positions > opt.capacity) throw std::invalid_argument("copy_slot");
         for (unsigned L = 0; L < kLayers; ++L) {
-            hip_ok(hipMemcpy(kc + cache_off(dst, L, kKVLocal), kc + cache_off(src, L, kKVLocal), positions * kKVLocal * 2,
-                             hipMemcpyDeviceToDevice), "copy k");
-            hip_ok(hipMemcpy(vc + cache_off(dst, L, kKVLocal), vc + cache_off(src, L, kKVLocal), positions * kKVLocal * 2,
-                             hipMemcpyDeviceToDevice), "copy v");
-            hip_ok(hipMemcpy(ikc + cache_off(dst, L, 128), ikc + cache_off(src, L, 128), positions * 128 * 2,
-                             hipMemcpyDeviceToDevice), "copy ik");
+            for (unsigned plane = 0; plane < cache.size(); ++plane) {
+                const auto bytes = pair::state::piece_bytes(kv::pieces[plane], 0, positions);
+                hip_ok(hipMemcpy(cache_rows(plane, dst, L), cache_rows(plane, src, L), bytes,
+                                 hipMemcpyDeviceToDevice), "copy cache plane");
+            }
         }
     }
 
@@ -3630,15 +3628,13 @@ struct Engine::Impl {
         if (slot >= opt.slots || pos0 > opt.capacity || n > opt.capacity - pos0 || l1 > kLayers) throw std::invalid_argument("state rows: bad slot / range");
         const hipMemcpyKind kind = to_host ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
         for (unsigned L = l0; L < l1; ++L) {
-            std::uint8_t* b = host + static_cast<std::size_t>(L - l0) * n * 1280;
-            std::uint16_t* dev[3] = {kc + cache_off(slot, L, kKVLocal) + pos0 * kKVLocal, vc + cache_off(slot, L, kKVLocal) + pos0 * kKVLocal,
-                                     ikc + cache_off(slot, L, 128) + pos0 * 128};
-            const std::size_t bytes[3] = {n * kKVLocal * 2, n * kKVLocal * 2, n * 128 * 2};
-            std::size_t off = 0;
-            for (int i = 0; i < 3; ++i) {
-                if (to_host) hip_ok(hipMemcpy(b + off, dev[i], bytes[i], kind), "export rows");
-                else hip_ok(hipMemcpy(dev[i], b + off, bytes[i], kind), "import rows");
-                off += bytes[i];
+            auto* bytes_host = host + static_cast<std::size_t>(L - l0) * n * kv::layer_row_bytes;
+            for (unsigned plane = 0; plane < cache.size(); ++plane) {
+                auto* dev = cache_rows(plane, slot, L, pos0);
+                const auto bytes = pair::state::piece_bytes(kv::pieces[plane], pos0, pos0 + n);
+                if (to_host) hip_ok(hipMemcpy(bytes_host, dev, bytes, kind), "export rows");
+                else hip_ok(hipMemcpy(dev, bytes_host, bytes, kind), "import rows");
+                bytes_host += bytes;
             }
         }
     }

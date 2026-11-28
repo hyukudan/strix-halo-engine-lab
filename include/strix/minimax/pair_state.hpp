@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strix/attn/cache_rows.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/minimax_m3_1_flash.hpp"
 #include "strix/pair/state_owners.hpp"
@@ -48,3 +49,25 @@ static_assert(equal(minimax, previous_minimax::family), "MiniMax [pair] differs 
 static_assert(minimax.pieces.data() == minimax_pieces.data());
 
 }  // namespace strix::pair::state::decl
+
+namespace strix::minimax::kv {
+
+namespace spec = pair::state::decl;
+inline constexpr auto& pieces = spec::minimax_pieces;
+// The resident K, V and IK planes use the same BF16 geometry as the hand-off rows.
+enum Plane : unsigned { key, value, index_key };
+inline constexpr std::array<attn::cache_rows::Rows, pieces.size()> rows{{
+    {model::narrow<unsigned>(spec::minimax_data::state::bytes[key] / static_cast<std::int64_t>(sizeof(std::uint16_t))), 0},
+    {model::narrow<unsigned>(spec::minimax_data::state::bytes[value] / static_cast<std::int64_t>(sizeof(std::uint16_t))), 0},
+    {model::narrow<unsigned>(spec::minimax_data::state::bytes[index_key] / static_cast<std::int64_t>(sizeof(std::uint16_t))), 0},
+}};
+inline constexpr std::size_t layer_row_bytes =
+    pieces[key].bytes + pieces[value].bytes + pieces[index_key].bytes;
+
+[[nodiscard]] constexpr std::size_t plane_offset(unsigned plane, std::uint32_t slot, unsigned layer,
+                                                 std::uint64_t capacity, std::uint64_t position = 0) {
+    const auto row = (std::uint64_t{slot} * pieces[plane].layers + layer) * capacity + position;
+    return attn::cache_rows::row_offset(rows[plane], row);
+}
+
+}  // namespace strix::minimax::kv

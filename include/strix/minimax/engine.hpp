@@ -9,6 +9,7 @@
 // resident (O_DIRECT reads through one pinned staging buffer).
 #include "strix/dist/communicator.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/minimax/pair_state.hpp"
 #include "strix/minimax/prefill_types.hpp"
 
 #include <array>
@@ -171,7 +172,7 @@ public:
     // Prompt-state hand-off (RTX PRO prefill): this rank's cache rows of positions [pos0, pos0 + n)
     // of `slot`, every layer, as one host blob: for L = 0..59: K [n][256] BF16, V [n][256] BF16, index key [n][128] BF16
     // (rank r = KV heads 2r, 2r + 1; the index key is replicated). n * 60 * 1280 bytes. No exchange.
-    static constexpr std::size_t kStateRowBytes = 60 * 1280;
+    static constexpr std::size_t kStateRowBytes = kv::pieces[kv::key].layers * kv::layer_row_bytes;
     void export_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, void* host) const;
     void import_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, const void* host);
     // One layer's block of that blob (K [n][256], V [n][256], index key [n][128]): n * 1280 bytes.

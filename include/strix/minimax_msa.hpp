@@ -4,6 +4,7 @@
 // and grouped-query attention of 16 query heads per KV head over the selected blocks only.
 // Host references whose arithmetic is the declared order of the planned device kernels (docs/minimax-msa.md), so a
 // device implementation can be checked bit for bit; the scalar helpers below are shared by host and device code.
+#include "strix/attn/cache_rows.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/minimax_m3_1_flash.hpp"
 
@@ -36,11 +37,8 @@ inline constexpr float kScale = 0.08838834764831845F;  // 128^-0.5, main and ind
 
 MMSA_HD std::uint32_t f2u(float x) { return __builtin_bit_cast(std::uint32_t, x); }
 MMSA_HD float u2f(std::uint32_t x) { return __builtin_bit_cast(float, x); }
-MMSA_HD float bf16_to_float(std::uint16_t b) { return u2f(static_cast<std::uint32_t>(b) << 16U); }
-MMSA_HD std::uint16_t float_to_bf16(float x) {  // round to nearest even (finite inputs)
-    const std::uint32_t b = f2u(x);
-    return static_cast<std::uint16_t>((b + 0x7FFFU + ((b >> 16U) & 1U)) >> 16U);
-}
+MMSA_HD float bf16_to_float(std::uint16_t b) { return attn::cache_rows::decode(b); }
+MMSA_HD std::uint16_t float_to_bf16(float x) { return attn::cache_rows::encode(x); }
 MMSA_HD float pow2f(int e) { return u2f(static_cast<std::uint32_t>(e + 127) << 23U); }
 // exp: the deepseek41 declared exp (Cody-Waite + degree-8 polynomial, all fmaf); 0 below -87.
 MMSA_HD float exp_f(float x) {

@@ -1,6 +1,7 @@
 // CPU tests of the minimax-m3 MSA host reference: norm + RoPE and attention against double precision, the block
 // indexer and selection against a brute-force sort, and (STRIX_MINIMAX_MSA_CASE=DIR) a real case exported from the
 // float64 oracle by tools/minimax/export_msa_case.py.
+#include "strix/minimax/pair_state.hpp"
 #include "strix/minimax_msa.hpp"
 #include "strix/minimax_moe.hpp"
 
@@ -26,6 +27,91 @@ void check(bool ok, const char* what) {
         ++g_failures;
         std::fprintf(stderr, "FAIL: %s\n", what);
     }
+}
+
+void test_kv_cache_bits() {
+    namespace kv = strix::minimax::kv;
+    namespace cache = strix::attn::cache_rows;
+    constexpr unsigned count = 129, capacity = 137, slot = 1, layer = 2;
+    constexpr std::array<unsigned, 3> legacy_widths{256, 256, 128};
+    constexpr auto legacy_encode = [](float x) {
+        const auto b = std::bit_cast<std::uint32_t>(x);
+        return static_cast<std::uint16_t>((b + 0x7fffU + ((b >> 16U) & 1U)) >> 16U);
+    };
+
+    bool equal_rounding = true;
+    for (std::uint32_t upper = 0; upper < 0x10000U; ++upper) {
+        for (std::uint32_t lower : {0U, 0x7fffU, 0x8000U, 0x8001U, 0xffffU}) {
+            const auto x = std::bit_cast<float>((upper << 16U) | lower);
+            equal_rounding &= msa::float_to_bf16(x) == legacy_encode(x);
+        }
+    }
+    check(equal_rounding, "shared KV encoder preserves legacy BF16 bits");
+
+    std::array<std::vector<std::uint16_t>, 3> actual, expected;
+    for (unsigned plane = 0; plane < kv::rows.size(); ++plane) {
+        const auto width = legacy_widths[plane];
+        const auto base = kv::plane_offset(plane, slot, layer, capacity);
+        const auto legacy_base = ((slot * 60U + layer) * capacity) * width;
+        const auto size = kv::plane_offset(plane, slot + 1, 0, capacity);
+        check(size == (slot + 1U) * 60U * capacity * width, "full KV plane allocation size");
+        actual[plane].assign(size, 0x55aaU);
+        expected[plane].assign(size, 0x55aaU);
+        std::vector<float> source(count * width);
+        for (unsigned pos = 0; pos < count; ++pos)
+            for (unsigned d = 0; d < width; ++d) {
+                const auto x = static_cast<float>(static_cast<int>((pos * 31U + d * 7U + plane * 47U) % 251U)
+                                                  - 125) / 117.0F;
+                source[pos * width + d] = x;
+                expected[plane][legacy_base + pos * width + d] = legacy_encode(x);
+            }
+
+        constexpr unsigned prefix = 126;
+        check(cache::store_rows_ref(source.data(), width, nullptr, 0, prefix, kv::rows[plane], actual[plane].data() + base),
+              "shared KV append accepts a finite prefill chunk");
+        constexpr std::array<std::uint32_t, 3> decode_positions{126, 127, 128};
+        for (const auto pos : decode_positions)
+            check(cache::store_rows_ref(source.data() + pos * width, width, &pos, 0, 1, kv::rows[plane],
+                                        actual[plane].data() + base),
+                  "shared KV append accepts a single decode row");
+        check(actual[plane] == expected[plane], "exact full KV plane including unwritten rows");
+        check(kv::plane_offset(plane, slot, layer, capacity, prefix) == legacy_base + prefix * width,
+              "exact KV suffix start offset");
+        check(strix::pair::state::piece_bytes(kv::pieces[plane], prefix, count) ==
+                  (count - prefix) * width * sizeof(std::uint16_t),
+              "exact KV suffix byte span");
+    }
+
+    const auto attention = [&](const auto& planes, bool shared) {
+        const auto unpack = [&](unsigned plane, unsigned head) {
+            const auto width = legacy_widths[plane];
+            const auto base = shared ? kv::plane_offset(plane, slot, layer, capacity)
+                                     : ((slot * 60U + layer) * capacity) * width;
+            std::vector<float> out(count * msa::kHeadDim);
+            for (unsigned pos = 0; pos < count; ++pos)
+                for (unsigned d = 0; d < msa::kHeadDim; ++d) {
+                    const auto bits = planes[plane][base + pos * width + head * msa::kHeadDim + d];
+                    out[pos * msa::kHeadDim + d] = shared ? msa::bf16_to_float(bits)
+                        : std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16U);
+                }
+            return out;
+        };
+        std::array<float, msa::kHeadDim> q{};
+        for (unsigned d = 0; d < q.size(); ++d) q[d] = static_cast<float>(d + 1U) / 131.0F;
+        const auto index_keys = unpack(kv::index_key, 0);
+        std::array<float, 2> scores{};
+        msa::index_block_scores(q.data(), index_keys.data(), count, scores);
+        const auto blocks = msa::select_blocks(scores);
+        std::array<std::uint32_t, 2 * msa::kHeadDim> bits{};
+        for (unsigned head = 0; head < 2; ++head) {
+            const auto keys = unpack(kv::key, head), values = unpack(kv::value, head);
+            std::array<float, msa::kHeadDim> out{};
+            msa::sparse_attention(q.data(), 1, keys.data(), values.data(), count, blocks, out.data());
+            for (unsigned d = 0; d < out.size(); ++d) bits[head * msa::kHeadDim + d] = std::bit_cast<std::uint32_t>(out[d]);
+        }
+        return bits;
+    };
+    check(attention(actual, true) == attention(expected, false), "exact attention output with shared KV row contract");
 }
 
 double rel_err(const std::vector<float>& a, const std::vector<double>& ref) {
@@ -249,6 +335,7 @@ void test_real_case(const std::string& dir) {
 }  // namespace
 
 int main() {
+    test_kv_cache_bits();
     test_rope_bits();
     test_router_projection_bits();
     test_norm_rope();
