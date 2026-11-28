@@ -107,10 +107,16 @@ public:
 
     std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         if (mode_ != "auto" || !ready(lane)) return {};
-        return {{.name = std::string(draft_data::speculation::lookup_arm)},
-                {.chain = chain_drafter(lane, anchor, position), .name = std::string(dspark_declaration.id),
-                 .available = [](std::uint64_t at, std::uint32_t rows) { return rows > 1U && fits(at); },
-                 .copy = false}};
+        std::vector<spec::ChainArm> arms;  // the model's preference order (speculation.arms): arm 0 starts
+        for (const auto name : draft_data::speculation::arms) {
+            if (name == draft_data::speculation::lookup_arm)
+                arms.push_back({.name = std::string(name)});
+            else if (name == dspark_declaration.id)
+                arms.push_back({.chain = chain_drafter(lane, anchor, position), .name = std::string(name),
+                                .available = [](std::uint64_t at, std::uint32_t rows) { return rows > 1U && fits(at); },
+                                .copy = false});
+        }
+        return arms;
     }
     void tune(spec::BlockConfig& config) const override {
         if (!slot_.model_ready()) return;

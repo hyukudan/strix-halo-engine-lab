@@ -674,6 +674,22 @@ void window_pool_invariant() {
     const window_pool::Keys keys{window, ratio, positions};
     check(window_pool::Keys{128U, 128U, 0U}.last(127U) == 128U && window_pool::Keys{128U, 128U, 0U}.last(126U) == 126U,
           "the group of position 127 is visible to its own row");
+    // Window-only history (the drafter blocks, no compressor: ratio 0xffffffff): inside the first window the list is the
+    // dense causal prefix (slot k = row k, the rows the dense attend read); past it, the last 128 rows, never a pooled row.
+    {
+        const window_pool::Keys only{128U, 0xffffffffU, 1U << 20U};
+        bool prefix = true, slid = true;
+        for (unsigned t = 0; t < 128U; ++t) {
+            prefix = prefix && only.last(t) == t;
+            for (unsigned k = 0; k <= t; ++k) prefix = prefix && only.slot(t, k) == k;
+        }
+        for (unsigned t : {128U, 129U, 1000U, 32767U}) {
+            slid = slid && only.last(t) == 127U;
+            for (unsigned k = 0; k < 128U; ++k) slid = slid && only.slot(t, k) == t - 127U + k;
+        }
+        check(prefix, "window-only keys inside the first window = the dense prefix");
+        check(slid, "window-only keys past the first window = the last 128 rows, no pooled row");
+    }
     std::vector<float> rows(std::size_t{positions + groups} * width);
     for (auto& x : rows) x = numeric::round_to_bf16(next());
     std::vector<float> query(std::size_t{heads} * width), sink(heads);

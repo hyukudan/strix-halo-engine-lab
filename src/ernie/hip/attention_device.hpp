@@ -129,10 +129,17 @@ public:
     // interleaved RoPE (the drafter's blocks "model.mtp.I."; layer selects the HCA shape, e.g. 1). Defaults: the target layer.
     // `shared` (optional): the rank's transient buffers (AttentionScratch, launches of up to shared->rows() rows); without it
     // the object owns buffers for kMaxRows rows.
+    // `history`: pooled = the target HCA layer (window rows + one compressed row per completed 128-row group);
+    // window_only = a block without a compressor (the drafter, KvSource::own_ring of the sliding window): the key list of
+    // every position is its window rows alone (window_pool::Keys with no pooled rows), at any position below the bound,
+    // and a drafter block attends the window that ends at the block's last row.
+    enum class History { pooled, window_only };
     AttentionLayer(Weights& w, unsigned layer, unsigned max_positions, const std::string& tensor_prefix = {},
-                   double rope_base = 0.0, const AttentionScratch* shared = nullptr)
+                   double rope_base = 0.0, const AttentionScratch* shared = nullptr, History history = History::pooled)
         : w_(w), layer_(layer), mla_(layer_is_mla(layer)), shared_(shared), rows_cap_(shared != nullptr ? shared->rows() : kMaxRows),
-          fast_attend_(w.decoded_tile()) {
+          fast_attend_(w.decoded_tile()), ratio_(history == History::pooled ? kRatio : kNoPool) {
+        if (history == History::window_only && layer_is_mla(layer))
+            throw std::invalid_argument("ERNIE AttentionLayer: window-only history is an HCA-shape block");
         if (shared != nullptr && max_positions > shared->max_positions())
             throw std::invalid_argument("ERNIE AttentionLayer: positions past the shared scratch");
         namespace a = data::attention;
@@ -170,7 +177,8 @@ public:
             ctx_ = transient(32768U);
             hg_ = transient(32768U);
             og_ = transient(8192U);
-            keep_compressor_ = max_positions_ >= kRatio;  // the host keeps no compressor state for a shorter bound
+            // the host keeps no compressor state for a shorter bound; a window-only block has no compressor
+            keep_compressor_ = ratio_ == kRatio && max_positions_ >= kRatio;
             pool_rows_ = max_positions_ / kRatio + 1U;
             pool_base_ = max_positions_;
             cache_ = cache(std::size_t{max_positions_ + pool_rows_} * 512U);
@@ -317,6 +325,7 @@ private:
     [[nodiscard]] bool flash(unsigned rows) const { return fast_attend_ && rows >= kFlashRows; }
 
     static constexpr unsigned kQRank = 1024U, kMlaLimit = static_cast<unsigned>(data::dims::max_context), kRatio = 128U, kWindow = 128U, kHeadsMla = 64U,
+                              kNoPool = 0xffffffffU,  // window_only: (t + 1) / kNoPool = 0 pooled rows at every bound
                               kRowWidth = 4096U;  // x / out rows
 
 #define STRIX_ERNIE_ATT(expr) \
@@ -539,19 +548,20 @@ private:
         if (!block && flash(n)) {
             namespace sk = attn_core::sparse::keys;
             using Keys = attn_core::window_pool::Keys;
-            const Keys keys{kWindow, kRatio, pool_base_};
+            const Keys keys{kWindow, ratio_, pool_base_};
             const typename sk::Policy<HcaFlash, Keys>::Args a{cache_, keys, pos, q_, sinks_, ctx_};
             sk::attend<HcaFlash, Keys>(a, n, keys.last(pos + n - 1U) + 1U, stream);
         } else if (!block) {
             const dd::Params p{n, 64U, 1U, kWidth, 0U, pos, eps_, 1.0F / std::sqrt(static_cast<float>(kWidth)), 0.0, false};
-            const attn_core::window_pool::Keys keys{kWindow, kRatio, pool_base_};
+            const attn_core::window_pool::Keys keys{kWindow, ratio_, pool_base_};
             dd::attend_sink_keys<kWidth, dd::DeclaredExpMath>(p, q_, q_, cache_, cache_, ctx_, sinks_, keys, stream);
-        } else {  // bidirectional drafter block over [0, pos + n): dense rows, valid inside the window (the drafter
-                  // declines a block past the HCA window)
+        } else {  // bidirectional drafter block: every row attends the key list of the block's last row (pos + n - 1),
+                  // i.e. the window rows ending there (inside the first window: rows [0, pos + n), the dense prefix)
             const dd::Params p{1U, 64U, 1U, kWidth, 0U, pos + n - 1U, eps_, 1.0F / std::sqrt(static_cast<float>(kWidth)), 0.0, false};
+            const attn_core::window_pool::Keys keys{kWindow, ratio_, pool_base_};
             for (unsigned r = 0; r < n; ++r)
-                dd::attend_sink<kWidth, dd::DeclaredExpMath>(p, q_ + std::size_t{r} * kQ, q_ + std::size_t{r} * kQ, cache_, cache_,
-                                        ctx_ + std::size_t{r} * kQ, sinks_, stream);
+                dd::attend_sink_keys<kWidth, dd::DeclaredExpMath>(p, q_ + std::size_t{r} * kQ, q_ + std::size_t{r} * kQ, cache_,
+                                                                   cache_, ctx_ + std::size_t{r} * kQ, sinks_, keys, stream);
         }
         STRIX_ERNIE_ATT(hipGetLastError());
         STRIX_ERNIE_ATT(snap("ctx", ctx_, std::size_t{n} * kQ, stream));
@@ -708,6 +718,7 @@ private:
     unsigned rows_cap_ = kMaxRows;
     std::size_t carve_ = 0;  // bump offset into shared_ (this layer's carve)
     bool fast_attend_ = false;  // FAST profile: the flash attend of >= kFlashRows rows (see flash())
+    unsigned ratio_ = kRatio;   // pooled history: rows per compressed row; window_only: kNoPool
     const Matrix *q_down_ = nullptr, *q_up_ = nullptr, *kv_ = nullptr, *gate_proj_ = nullptr, *o_proj_ = nullptr,
                  *o_group_ = nullptr;
     const std::uint16_t *q_norm_ = nullptr, *kv_norm_ = nullptr;

@@ -134,9 +134,9 @@ inline constexpr std::string_view levers = "exact";
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace speculation {
-inline constexpr std::string_view arms[] = {"lookup", "dspark"};
+inline constexpr std::string_view arms[] = {"dspark", "lookup"};
 inline constexpr std::string_view block_arm = "dspark";
-inline constexpr std::int64_t context_positions = 127;
+inline constexpr std::int64_t context_positions = 32768;
 inline constexpr std::string_view default_arm = "auto";
 inline constexpr std::string_view lookup_arm = "lookup";
 inline constexpr std::int64_t pass_prior_ms = 25;

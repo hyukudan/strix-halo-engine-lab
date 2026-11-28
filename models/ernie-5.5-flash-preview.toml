@@ -178,11 +178,16 @@ default = "exact"
 levers = "exact"
 
 [speculation]
-arms = ["lookup", "dspark"]
+# Arm preference order: arm 0 starts the decode (the shared selector probes the others from measured passes) and the
+# first available arm takes over when the active one cannot draft. DSpark first: on the pair it emitted 4.2-5.7 tokens
+# per pass where it drafts (code 22.07 tok/s alone vs 19.84 starting on lookup), and the selector probes lookup.
+arms = ["dspark", "lookup"]
 block_arm = "dspark"
 default_arm = "auto"
 lookup_arm = "lookup"
-context_positions = 127
+# Position bound of the drafter (its sliding-window cache and RoPE tables are sized by it: ~3 KiB per position for the
+# three blocks). The drafter attends the last 128 rows (attention.sliding_window), so any bound past it is valid.
+context_positions = 32768
 pass_prior_ms = 25
 # Initial wall estimate of a verify window of 1..8 rows, one forward per rank (batched; measured one-rank costs plus the
 # routed-expert union of distinct tokens). The selector measures actual pass costs.

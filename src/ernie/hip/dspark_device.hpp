@@ -52,8 +52,10 @@ public:
             sites_.push_back(std::make_unique<ResidualSite>(w, p + "self_attention_hyper_connection.", p + "input_layernorm.weight", site_scratch_));
             sites_.push_back(std::make_unique<ResidualSite>(w, p + "mlp_hyper_connection.", p + "post_attention_layernorm.weight", site_scratch_));
             ffn_.push_back(std::make_unique<FfnLayer>(w, p, true, ffn_scratch_));
-            // layer 1 selects the HCA shape; the tensors are the drafter block's, RoPE is plain interleaved at theta 8M
-            attention_.push_back(std::make_unique<AttentionLayer>(w, 1U, positions, p, 8.0e6));
+            // layer 1 selects the HCA shape; the tensors are the drafter block's, RoPE is plain interleaved at theta 8M;
+            // no compressor: the key list is the sliding window alone (dspark_declaration kv = own_ring of the window)
+            attention_.push_back(std::make_unique<AttentionLayer>(w, 1U, positions, p, 8.0e6, nullptr,
+                                                                  AttentionLayer::History::window_only));
         }
         w.host().read("model.lm_head.multimax_ranges", hinges_.thresholds);
         w.host().read("model.lm_head.multimax_ts", hinges_.gains);
