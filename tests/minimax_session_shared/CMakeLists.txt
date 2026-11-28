@@ -118,8 +118,11 @@ set_tests_properties(minimax-session-replay PROPERTIES TIMEOUT 120 LABELS "cpu;s
 if(NOT MINIMAX_SESSION_BASELINE)
     include("${REPO_ROOT}/cmake/StrixStateCache.cmake")
     include("${REPO_ROOT}/cmake/StrixPower.cmake")
-    target_link_libraries(minimax_replay_family PUBLIC strix_state_cache strix_session_owner strix_power)
+    include("${REPO_ROOT}/cmake/StrixSpec.cmake")
+    # The lead binds the shared lane speculator (drafters on the served lanes).
+    target_link_libraries(minimax_replay_family PUBLIC strix_state_cache strix_session_owner strix_power strix_spec)
     target_sources(minimax_replay_family PRIVATE
+        "${REPO_ROOT}/src/serve/lane_speculation.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
         "${REPO_ROOT}/src/serve/token_memo.cpp"
         "${REPO_ROOT}/src/serve/ollama.cpp"
