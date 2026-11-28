@@ -16,7 +16,7 @@ LEGACY = ROOT / "tools/ci/profile_legacy_receipts.json"
 SHA = r"[0-9a-f]{64}"
 IDENTITY = r"[^\s{},;|=]+"
 SCOPE = re.compile(r"ladder-arm/v4;exec/v1 backend=(hip|cuda) device=([^;]+?) prompt=(\d+)"
-                   r" context=([1-9]\d*|prompt) lanes=(\d+) chunk=([1-9]\d*) prefill_rows=(\d+|prompt) decode_rows=\d+"
+                   r" context=([1-9]\d*|prompt|request) lanes=(\d+) chunk=([1-9]\d*) prefill_rows=(\d+|prompt) decode_rows=\d+"
                    r" verify_rows=\d+ generated=\d+ settings=([^;]+);([^;]+);candidate=([^;]+);tier=(fast|turbo)")
 LEGACY_FORMS = {
     "band": re.compile(r"\.band_bound\s*=\s*true\b"),

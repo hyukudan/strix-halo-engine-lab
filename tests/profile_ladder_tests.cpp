@@ -1988,6 +1988,30 @@ void promoted_band() {
     const p::LadderExecution inconsistent{"hip", kProductA, {1024, 1024, 1, 512, 512}, "tp2", kScope};
     require(p::ladder_promotion_execution(inconsistent, Capacity::prompt_sized).empty(),
             "the reported capacities must both equal the prompt length");
+
+    // A request-sized capacity (a command line reserving prompt + generation budget): one declaration for every request.
+    const auto request_run = [](std::uint32_t prompt, std::uint32_t capacity, p::PromotionCapacity policy) {
+        const p::LadderExecution execution{"hip", kProductA, {prompt, capacity, 1, 512, 512}, "tp2", kScope};
+        return Run{keep(p::ladder_execution(execution)), keep(p::ladder_promotion_execution(execution, policy))};
+    };
+    const auto request_capture = request_run(4096, 4096 + 256, Capacity::request_sized);
+    require(request_capture.ordinary.find("context=4352 lanes=1 chunk=512 prefill_rows=512") != std::string_view::npos &&
+            request_capture.promotion.find("context=request lanes=1 chunk=512 prefill_rows=512") !=
+                std::string_view::npos,
+            "the request-sized promotion key names the policy, the ordinary key the number");
+    band.over = measured_over(band, kExactArm, request_capture.promotion).over;
+    const std::array request_rows{band};
+    engine.ladder = request_rows;
+    require(runs(1024, 1, request_run(1024, 1024 + 300, Capacity::request_sized)) && runs(4096, 1, request_capture) &&
+            runs(8192, 1, request_run(8192, 8192, Capacity::request_sized)),
+            "a request-sized capture admits any request-sized capacity inside the band");
+    require(!runs(8193, 1, request_run(8193, 8193 + 256, Capacity::request_sized)),
+            "the prompt band still bounds admission");
+    require(!runs(4096, 1, request_run(4096, 4096 + 256, Capacity::fixed)),
+            "numeric capacity never aliases the request policy");
+    require(p::ladder_promotion_execution({"hip", kProductA, {4096, 4095, 1, 512, 512}, "tp2", kScope},
+                                          Capacity::request_sized).empty(),
+            "a request-sized capacity holds at least the prompt");
 }
 
 void recaptured_grant() {

@@ -88,6 +88,16 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prefill band"):
             validate({**entry, "phase": "decode"})
 
+    def test_request_sized_capacity_keeps_numeric_prefill_rows(self):
+        key = self.draft["reference"].replace("context=8192", "context=request")
+        entry = {**self.draft, "reference": key, "gate": {**self.proof, "receipt_sha256": "c" * 64},
+                 "timing": {"samples": self.timing["samples"], "receipt_sha256": "d" * 64}}
+        for phase in ("prefill", "decode"):
+            with self.subTest(phase=phase):
+                self.assertGreater(validate({**entry, "phase": phase}), 1.02)
+        with self.assertRaisesRegex(ValueError, "both capacities"):
+            validate({**entry, "reference": key.replace("prefill_rows=512", "prefill_rows=prompt")})
+
     def test_historical_allowances_only_shrink(self):
         validate_legacy_limits({"file": {"band": 1}}, {"file": {"band": 2}})
         with self.assertRaisesRegex(ValueError, "only shrink"):

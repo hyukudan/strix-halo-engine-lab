@@ -164,7 +164,10 @@ struct LadderExecution {
     std::string_view settings{};
     LadderScope scope{};
 };
-enum class PromotionCapacity { fixed, prompt_sized };
+// How a promotion key spells the context capacity: the number (fixed), the prompt (a prefill whose capacity and
+// prefill rows both equal the prompt), or the request (an adapter that sizes the capacity from each request, at least
+// the prompt: a command line reserving prompt + generation budget, or a decode regime over the resident positions).
+enum class PromotionCapacity { fixed, prompt_sized, request_sized };
 
 namespace detail {
 // The spelling of `execution` (empty when the backend, the device product, the prompt tokens, the context capacity,
@@ -176,8 +179,13 @@ namespace detail {
         return {};
     const bool prompt_sized = capacity == PromotionCapacity::prompt_sized;
     if (prompt_sized && (w.context_capacity != w.prompt_tokens || w.prefill_rows != w.prompt_tokens)) return {};
+    const bool request_sized = capacity == PromotionCapacity::request_sized;
+    if (request_sized && w.context_capacity < w.prompt_tokens) return {};
+    const std::string context = prompt_sized    ? std::string("prompt")
+                                : request_sized ? std::string("request")
+                                                : std::to_string(w.context_capacity);
     std::string out = "exec/v1 backend=" + std::string(execution.backend) + " device=" + std::string(execution.device);
-    out += " prompt=" + std::to_string(w.prompt_tokens) + " context=" + (prompt_sized ? "prompt" : std::to_string(w.context_capacity)) +
+    out += " prompt=" + std::to_string(w.prompt_tokens) + " context=" + context +
            " lanes=" + std::to_string(w.lanes) + " chunk=" + std::to_string(w.prefill_chunk) +
            " prefill_rows=" + (prompt_sized ? "prompt" : std::to_string(w.prefill_rows)) + " decode_rows=" + std::to_string(w.decode_rows) +
            " verify_rows=" + std::to_string(w.verify_rows) + " generated=" + std::to_string(w.generated_tokens);
@@ -248,6 +256,8 @@ namespace detail {
 // a scope field of their own (the scope would be ambiguous). The ordinary execution keeps its own spelling, so every
 // row recorded over it still binds. A prefill adapter can declare context and prefill capacity both equal to the
 // request length. Such a promotion key spells both as `prompt` and compares only to keys with the same declaration.
+// An adapter that sizes the capacity from each request (request_sized, any phase) spells `context=request`; its
+// prefill rows stay numeric, and it too compares only to keys with the same declaration.
 [[nodiscard]] inline std::string ladder_promotion_execution(const LadderExecution& execution,
                                                              PromotionCapacity capacity = PromotionCapacity::fixed) {
     if (!full_device_product(execution.backend, execution.device) || !ladder_scope_defect(execution.scope).empty() ||
