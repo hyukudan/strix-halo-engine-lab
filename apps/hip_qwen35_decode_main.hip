@@ -376,8 +376,10 @@ int main(int argc, char** argv) try {
             E->export_state(layer, layer + 1U, img.data());
             return img;
         };
+        // Receiver-side length guard of the shared relay: the exact bytes of one layer of this engine's state at the
+        // committed prompt, checked against each header before its payload is allocated or read.
+        rops.layer_bytes = [&](std::uint32_t layer) { return std::uint64_t{E->state_bytes(layer, layer + 1U)}; };
         rops.load = [&](std::uint32_t layer, std::span<const std::byte> img) {
-            if (img.size() != E->state_bytes(layer, layer + 1U)) throw std::runtime_error("state hand-off: byte count differs from this engine's layer");
             E->import_state(layer, layer + 1U, E->committed(), img.data());
         };
         rops.checksum = [](std::span<const std::byte> img) { return strix::dist::crc32c(img); };
