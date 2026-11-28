@@ -1479,10 +1479,10 @@ struct HipEngine::Impl {
             return;
         }
         auto& y = mtp.blk;
-        STRIX_HIP_LAUNCH(Rdna3Layout, embed_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, mtp.ids, mtp.tA));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, mtp.ids, mtp.tA));
         rmsnorm(mtp.tA, mtp.enorm, H, cfg.rms_eps, mtp.mxn, n, stream);
         rmsnorm(hidden_dev, mtp.hnorm, H, cfg.rms_eps, mtp.tB, n, stream);
-        STRIX_HIP_LAUNCH(Rdna3Layout, concat2_kernel<<<(n * H + 255U) / 256U, 256, 0, stream>>>(mtp.mxn, mtp.tB, mtp.cat, n, H));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::concat_equal_rows_kernel<<<(n * H + 255U) / 256U, 256, 0, stream>>>(mtp.mxn, mtp.tB, mtp.cat, n, H));
         linear(mtp.eh, mtp.cat, mtp.mx, n, stream, wide, iu4);
         rmsnorm(mtp.mx, y.attn_norm, H, cfg.rms_eps, mtp.mxn, n, stream);
         linear(y.k, mtp.mxn, kk, n, stream, wide, iu4);
