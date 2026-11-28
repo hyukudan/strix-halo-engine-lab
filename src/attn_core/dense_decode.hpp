@@ -427,4 +427,14 @@ inline void launch(const Params& p, const float* q_in, const float* k_in, const 
     attend<Dim>(p, q_scratch, q_in, k_cache, v_cache, ctx, stream);
 }
 
+// K/V-only prep of a window whose attention output nobody reads (an MTP catch-up chunk): prep_kernel with no q heads, so the
+// grid is (rows, 2 * kv_heads) and only the k (RMSNorm + RoPE -> BF16) and v (-> BF16) cache rows are written. Every block is
+// the one prep_kernel computes for that (row, kv head) in launch(): the same K/V bytes, with the q slots and attend skipped.
+template <unsigned Dim>
+inline void launch_kv(Params p, const float* k_in, const float* v_in, const float* k_gain, std::uint16_t* k_cache,
+                      std::uint16_t* v_cache, hipStream_t stream) {
+    p.heads = 0;
+    prep_kernel<Dim><<<dim3(p.rows, 2U * p.kv_heads), Dim, 0, stream>>>(p, nullptr, k_in, v_in, nullptr, k_gain, nullptr, k_cache, v_cache);
+}
+
 } // namespace strix::attn_core::dense_decode

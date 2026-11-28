@@ -123,6 +123,13 @@ check(forbidden_fast_math("target_compile_options(strix-route-lane-dot-contract-
 check(forbidden_fast_math("target_compile_options(strix-hip-dense-decode-rows PRIVATE -ffp-contract=fast)"),
       "CMake guard: reject fast contraction on a HIP target")
 
+# K/V-only prep (the MTP catch-up of HipEngine::mtp_kv): the one prep_kernel with no q heads, never a second K/V formula.
+kv_launch = body(header, "inline void launch_kv(")
+check(kv_launch and "p.heads = 0;" in kv_launch and "prep_kernel<Dim><<<dim3(p.rows, 2U * p.kv_heads)" in kv_launch,
+      "launch_kv must be prep_kernel with heads = 0 on a (rows, 2 * kv_heads) grid")
+check(kv_launch and "attend" not in kv_launch and "rope" not in kv_launch,
+      "launch_kv has no attend or rope code of its own")
+
 for f in failures:
     print("FAIL:", f)
 print(("FAIL" if failures else "PASS") + f": dense_decode exact form ({len(failures)} failure(s))")
