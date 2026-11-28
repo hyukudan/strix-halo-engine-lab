@@ -4549,6 +4549,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_compile_options(strix-hip-grouped-row-image-test PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
         set_target_properties(strix-hip-grouped-row-image-test PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Keys-trait flash policy on the shared sparse flash core (FAST): layout bits vs the latent policy, window + pooled
+        # rows vs FP64 with the sink; `bench`: 2048-token throughput.
+        add_executable(strix-hip-attn-core-sparse-keys-tests tests/hip_attn_core_sparse_keys_tests.hip)
+        target_link_libraries(strix-hip-attn-core-sparse-keys-tests PRIVATE strix_tiled_core)
+        target_include_directories(strix-hip-attn-core-sparse-keys-tests PRIVATE include src)
+        strix_target_warnings(strix-hip-attn-core-sparse-keys-tests)
+        target_compile_options(strix-hip-attn-core-sparse-keys-tests PRIVATE -O3 -mno-wavefrontsize64)
+        set_target_properties(strix-hip-attn-core-sparse-keys-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # No-model bench of the packed tile schedules (grouped expert projection, Inkling shapes); not a ctest.
         add_executable(strix-hip-grouped-tile-schedules tests/moe_core/grouped_tile_schedules_hip.hip)
         target_link_libraries(strix-hip-grouped-tile-schedules PRIVATE strix_tiled_core)
