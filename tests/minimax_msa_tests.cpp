@@ -4,6 +4,7 @@
 #include "strix/minimax_msa.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,26 @@ double rel_err(const std::vector<float>& a, const std::vector<double>& ref) {
         den += ref[i] * ref[i];
     }
     return std::sqrt(num / std::max(den, 1e-300));
+}
+
+void test_rope_bits() {
+    static_assert(msa::kRotaryDim == 64U && msa::kRopeTheta == 1e7);
+    constexpr std::uint64_t positions[]{0, 1, 63, 64, 127, 128, 4095, 4096, 32768, 200000, UINT64_MAX};
+    for (double theta : {msa::kRopeTheta, 10000.0}) {
+        for (std::uint64_t position : positions) {
+            const auto actual = msa::rope_row(position, theta);
+            for (unsigned i = 0; i < 32U; ++i) {
+                const double inv = 1.0 / std::pow(theta, static_cast<double>(2U * i) / 64.0);
+                const double angle = static_cast<double>(position) * inv;
+                check(std::bit_cast<std::uint32_t>(actual.cos[i]) ==
+                          std::bit_cast<std::uint32_t>(static_cast<float>(std::cos(angle))),
+                      "RoPE cosine bits");
+                check(std::bit_cast<std::uint32_t>(actual.sin[i]) ==
+                          std::bit_cast<std::uint32_t>(static_cast<float>(std::sin(angle))),
+                      "RoPE sine bits");
+            }
+        }
+    }
 }
 
 void test_norm_rope() {
@@ -194,6 +215,7 @@ void test_real_case(const std::string& dir) {
 }  // namespace
 
 int main() {
+    test_rope_bits();
     test_norm_rope();
     test_selection();
     test_attention();

@@ -4,6 +4,9 @@
 // and grouped-query attention of 16 query heads per KV head over the selected blocks only.
 // Host references whose arithmetic is the declared order of the planned device kernels (docs/minimax-msa.md), so a
 // device implementation can be checked bit for bit; the scalar helpers below are shared by host and device code.
+#include "strix/model/bind.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +21,11 @@
 
 namespace strix::minimax::msa {
 
-inline constexpr unsigned kHeadDim = 128, kRotaryDim = 64, kRotaryHalf = 32;
+inline constexpr unsigned kHeadDim = 128;
+inline constexpr unsigned kRotaryDim = model::narrow<unsigned>(model_data::minimax_m3_1_flash::attention::rotary_dim);
+static_assert(kRotaryDim > 0 && kRotaryDim % 2 == 0 && kRotaryDim <= kHeadDim);
+inline constexpr unsigned kRotaryHalf = kRotaryDim / 2;
+inline constexpr double kRopeTheta = model_data::minimax_m3_1_flash::attention::rope_theta;
 inline constexpr unsigned kQHeads = 64, kKvHeads = 4, kGroup = kQHeads / kKvHeads;
 inline constexpr unsigned kIdxHeads = 4, kIdxDim = 128;  // index head g selects for KV head g
 inline constexpr unsigned kBlock = 128, kTopK = 16, kInitBlocks = 0, kLocalBlocks = 1;

@@ -23,6 +23,8 @@ vocab_rank_pad = 100096
 
 [attention]
 kind = "msa"
+rotary_dim = 64
+rope_theta = 10000000.0
 
 [moe]
 first_layer = 3

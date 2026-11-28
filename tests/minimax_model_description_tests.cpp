@@ -108,8 +108,10 @@ void contract_tests(const std::string& path) {
     require(!model.fields.empty(), "load shipped contract");
     for (const auto& [field, value] : flatten(model)) {
         auto bad = model;
-        erase(bad, field);
-        refuses([&] { mm::validate(bad); }, field);
+        if (field != "attention.rotary_dim" && field != "attention.rope_theta") {
+            erase(bad, field);
+            refuses([&] { mm::validate(bad); }, field);
+        }
         bad = model;
         ::field(bad, field) = {std::string("wrong type/value")};
         refuses([&] { mm::validate(bad); }, field);
@@ -126,6 +128,10 @@ void contract_tests(const std::string& path) {
             refuses([&] { mm::validate(bad); }, field);
         }
     }
+    auto legacy = model;
+    erase(legacy, "attention.rotary_dim");
+    erase(legacy, "attention.rope_theta");
+    mm::validate(legacy);
     auto bad = model;
     field(bad, "dims.hidden") = {std::int64_t{1}};
     field(bad, "moe.experts") = {std::int64_t{2}};

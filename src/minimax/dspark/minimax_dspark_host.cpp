@@ -1,5 +1,6 @@
 // MiniMax DSpark drafter: host reference in the declared arithmetic "mm-dspark-v1" (see minimax_dspark.hpp).
 #include "minimax_dspark.hpp"
+#include "strix/attn/hybrid_rope.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -113,12 +114,8 @@ void rms_norm(const float* x, const std::uint16_t* weight, std::size_t rows, flo
 }
 
 void rope_table(std::uint64_t position, float* cos_out, float* sin_out) {
-    for (std::uint32_t i = 0; i < rope_dim / 2U; ++i) {
-        const double inv = 1.0 / std::pow(rope_theta, static_cast<double>(2U * i) / static_cast<double>(rope_dim));
-        const double a = static_cast<double>(position) * inv;
-        cos_out[i] = static_cast<float>(std::cos(a));
-        sin_out[i] = static_cast<float>(std::sin(a));
-    }
+    strix::attn::hybrid_rope_row(position, rope_theta, nullptr,
+                                 std::span(cos_out, rope_dim / 2U), std::span(sin_out, rope_dim / 2U));
 }
 
 void head_norm_rope(float* x, std::uint32_t count, const std::uint16_t* weight, const float* cos_v, const float* sin_v) {

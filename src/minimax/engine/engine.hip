@@ -1660,7 +1660,7 @@ struct Engine::Impl {
         std::vector<std::uint64_t> pos(C);
         for (std::size_t t = 0; t < C; ++t) {
             pos[t] = t;
-            rope[t] = msa::rope_row(t, 1e7);
+            rope[t] = msa::rope_row(t, msa::kRopeTheta);
         }
         d_rope = dupload(rope);
         d_pos = dupload(pos);

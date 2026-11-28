@@ -1,4 +1,5 @@
 #include "strix/minimax_msa.hpp"
+#include "strix/attn/hybrid_rope.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,12 +11,7 @@ namespace strix::minimax::msa {
 
 RopeRow rope_row(std::uint64_t position, double theta) {
     RopeRow row;
-    for (unsigned i = 0; i < kRotaryHalf; ++i) {
-        const double inv = 1.0 / std::pow(theta, static_cast<double>(2 * i) / static_cast<double>(kRotaryDim));
-        const double angle = static_cast<double>(position) * inv;
-        row.cos[i] = static_cast<float>(std::cos(angle));
-        row.sin[i] = static_cast<float>(std::sin(angle));
-    }
+    strix::attn::hybrid_rope_row(position, theta, nullptr, row.cos, row.sin);
     return row;
 }
 

@@ -12,6 +12,8 @@ namespace strix::model_data::minimax_m3_1_flash {
 
 namespace attention {
 inline constexpr std::string_view kind = "msa";
+inline constexpr double rope_theta = 0x1.312dp+23 /* 1e+07 */;
+inline constexpr std::int64_t rotary_dim = 64;
 } // namespace attention
 namespace catalogue {
 inline constexpr std::string_view engines[] = {"minimax", "minimax-m3.1-flash"};
