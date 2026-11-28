@@ -1701,7 +1701,7 @@ public:
         };
         for (auto& s : slots_) {
             if (s->prefilling && !s->waits_for && (!prompt || ahead(*s, *prompt))) prompt = s.get();
-            if (s->active && !s->prefilling) decoding = true;
+            if (!startup_prefill_only_ && s->active && !s->prefilling) decoding = true;
         }
         if (!prompt) prompt_debt_ms_ = 0.0;
         if (prompt && (!decoding || prompt_debt_ms_ <= 0.0)) {
@@ -1748,6 +1748,11 @@ public:
         if constexpr (track_completion) return run_decode_round() || serial_completed;
         else (void)run_decode_round();
     }
+    void step_startup_prefill() {
+        struct Reset { bool& flag; ~Reset() { flag = false; } } reset{startup_prefill_only_};
+        startup_prefill_only_ = true;
+        step();
+    }
 private:
     void step_single_prompt(Slot& s) {
         try {
@@ -1767,6 +1772,7 @@ private:
         return !paused_;
     }
     bool run_decode_round() {
+        if (startup_prefill_only_) return false;
         using clock=std::chrono::steady_clock;
         last_decode_round_=clock::now();
         std::vector<Slot*> live;
@@ -2665,6 +2671,7 @@ private:
             serve::PromptJoinLimits{prompt_groups_on(),nest_ratio_})==serve::PromptJoin::group;
     }
     bool service_mode_=false;
+    bool startup_prefill_only_ = false;
     Slot* leaf_=nullptr;
     std::function<std::size_t()> has_queued_work_;
     AdmissionPump admission_pump_;

@@ -389,31 +389,29 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
 // queued requests into free slots between decode cycles (each prompt runs as a single request's would)
 // and decodes every active request together; a request leaves when it ends, without stopping the others.
 // By default a request with temperature > 0 samples (sampling-v1) with its own policy and seed.
-// Shared serve warm-up (strix/serve/startup_warmup.hpp) on the batched runner: one prompt of the slots' tile T and one
-// token through admit/step before the owner and the listener exist, so the first-use prefill scratch of the T row class
-// grows here and not on the first request. Nothing is kept: no prefix store, no drafting, no peers.
 inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options) {
-    const auto plan = serve::plan_startup_warmup(serve::startup_warmup_enabled(), runner.tile_rows(), options.context_tokens);
-    // A warm-up request the runner finishes with an error (or never finishes: not admitted) is reported and the server
-    // starts lazily (StartupWarmupFailed, bounded fail-open); an exception out of admit/step still fails the start.
-    const auto warm = serve::run_startup_warmup(plan, runner.vocabulary(), [&](std::vector<std::uint32_t> prompt) {
-        MtpBatchRequest request;
-        request.cache_retention = serve::CacheRetention::no_store;
-        request.prompt = std::move(prompt);
-        request.max_tokens = plan.outputs;
-        request.ngram_draft = false;
-        request.tool_draft = false;
-        request.ngram_peers = false;
-        request.on_tokens = [](std::span<const std::uint32_t>) { return true; };
-        bool finished = false;
-        std::string error;
-        request.on_finish = [&](const MtpServeResult& result) { finished = true; error = result.error; };
-        (void)runner.admit(std::move(request));
-        while (runner.active()) runner.step();
-        if (!finished || !error.empty())
-            throw serve::StartupWarmupFailed(error.empty() ? std::string("no completion") : error);
-    });
-    std::cerr << serve::startup_warmup_line("strix serve", plan, warm) << std::endl;
+    const auto run = [&](const serve::StartupWarmupPlan& plan) {
+        const auto warm = serve::run_startup_warmup_round(plan, runner.vocabulary(),
+            [&](std::vector<std::uint32_t> prompt, std::uint32_t outputs, const auto& finish) {
+                MtpBatchRequest request;
+                request.cache_retention = serve::CacheRetention::no_store;
+                request.prompt = std::move(prompt);
+                request.max_tokens = outputs;
+                request.ngram_draft = false;
+                request.tool_draft = false;
+                request.ngram_peers = false;
+                request.on_tokens = [](std::span<const std::uint32_t>) { return true; };
+                request.on_finish = [finish](const MtpServeResult& result) { finish(result.error); };
+                (void)runner.admit(std::move(request));
+            },
+            [&] { while (runner.prefilling()) runner.step_startup_prefill(); },
+            [&] { while (runner.active()) runner.step(); });
+        std::cerr << serve::startup_warmup_line("strix serve", plan, warm) << std::endl;
+        return warm.failure.empty();
+    };
+    const auto tile = serve::plan_startup_warmup(serve::startup_warmup_enabled(), runner.tile_rows(), options.context_tokens);
+    if (run(tile) && tile.rows && runner.slots() > 1U)
+        run(serve::plan_startup_cohort_warmup(serve::startup_cohort_warmup_enabled(), runner.slots(), options.context_tokens));
 }
 
 inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::string engine_description,

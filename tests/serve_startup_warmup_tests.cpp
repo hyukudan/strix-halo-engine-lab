@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <stdexcept>
 #include <string>
 
@@ -29,6 +30,12 @@ int main() {
     require(plan_startup_warmup(true, 0U, 40960U).rows == 0U, "no tile");
     require(plan_startup_warmup(true, 8192U, 2U).rows == 0U && plan_startup_warmup(true, 8192U, 0U).rows == 0U, "no room");
     static_assert(plan_startup_warmup(true, 16384U, 131072U).rows == 16384U, "constexpr plan");
+    const auto cohort = plan_startup_cohort_warmup(true, 12U, 8192U);
+    require(cohort.lanes == 8U && cohort.rows == 32U && cohort.outputs == 3U, "bounded cohort warm-up");
+    require(plan_startup_cohort_warmup(true, 2U, 5U).rows == 1U, "cohort leaves room to decode");
+    require(plan_startup_cohort_warmup(true, 2U, 4U).rows == 0U, "cohort cannot decode in context");
+    require(plan_startup_cohort_warmup(true, 1U, 8192U).rows == 0U, "single slot needs only tile warm-up");
+    require(plan_startup_cohort_warmup(false, 8U, 8192U).rows == 0U, "cohort warm-up can be disabled");
 
     // Synthetic ids: deterministic, inside [1, vocabulary / 2), varied.
     const auto a = startup_warmup_prompt(8192U, 248320U);
@@ -94,6 +101,25 @@ int main() {
             "failed warm-up line");
     require(startup_warmup_line("strix serve", plan_startup_warmup(false, 8192U, 40960U), 0.0) ==
                 "strix serve warm-up: none (off)", "off line");
+    require(startup_warmup_line("strix serve", cohort, 20.0) ==
+                "strix serve warm-up: 8 lanes, 32 rows + 3 tokens (short prompt) 20 ms before listening", "cohort line");
+    std::vector<std::function<void(std::string_view)>> finish;
+    bool prefilling_done = false;
+    const auto wave = run_startup_warmup_round(cohort, 248320U,
+        [&](std::vector<std::uint32_t> prompt, std::uint32_t outputs, const auto& done) {
+            require(prompt == startup_warmup_prompt(cohort.rows, 248320U, finish.size()) && outputs == 3U, "lane request");
+            if (!finish.empty()) require(prompt != startup_warmup_prompt(cohort.rows, 248320U), "distinct prompt");
+            finish.emplace_back(done);
+        },
+        [&] {
+            require(finish.size() == cohort.lanes, "all lanes admitted before prefill");
+            prefilling_done = true;
+        },
+        [&] {
+            require(prefilling_done, "all prompts before decode");
+            for (auto& done : finish) done({});
+        });
+    require(wave.failure.empty(), "cohort completes");
     std::puts("serve startup warm-up tests: PASS");
     return 0;
 }
