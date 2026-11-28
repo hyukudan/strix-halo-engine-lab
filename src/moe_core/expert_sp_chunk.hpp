@@ -91,4 +91,30 @@ struct ExpertSpChunk {
     }
 };
 
+// The bytes of one Strix pack tensor as a device consumer reads them: a blob = the 16-byte tensor header followed by the
+// payload (rows of superblocks, 4-byte aligned). The per-tensor table and base are copied out of the header (uniform
+// across the wave), the rows are addressed by superblock.
+template <unsigned Bits>
+struct SpTensorView {
+    using Trait = ExpertSpChunk<Bits>;
+    const std::uint8_t* payload{};  // after the 16-byte tensor header
+    std::uint64_t columns{};        // multiple of 128
+    std::uint8_t table[8]{};        // header bytes 8..15
+    int base{};                     // header byte 4 (signed)
+
+    STRIX_EXPERT_SP_HD static SpTensorView from_blob(const std::uint8_t* blob, std::uint64_t cols) {
+        SpTensorView v;
+        v.payload = blob + weight::sp::kHeaderBytes;
+        v.columns = cols;
+        for (unsigned i = 0; i < 8U; ++i) v.table[i] = blob[8U + i];
+        v.base = static_cast<std::int8_t>(blob[4]);
+        return v;
+    }
+    // Start of the superblock holding column k of row `row`.
+    STRIX_EXPERT_SP_HD const std::uint8_t* block(std::size_t row, std::size_t k) const {
+        const std::uint64_t row_bytes = columns / 128U * Trait::Storage::bytes;
+        return payload + row * row_bytes + k / 128U * Trait::Storage::bytes;
+    }
+};
+
 }  // namespace strix::moe_core

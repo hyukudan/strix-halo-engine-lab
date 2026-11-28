@@ -4,7 +4,7 @@
 // its main only reports that the kernels exist. A bit check against the host reference needs a GPU ticket.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
-#include "moe_core/microscaled_r1_sp.hpp"
+#include "moe_core/microscaled_r1_sp_launch.hpp"
 
 #include <cstdio>
 
@@ -42,6 +42,17 @@ template __global__ void sp_rows<3, 4, true>(r1::SpOperand<3>, const float*, flo
 template __global__ void sp_rows<3, 1, false>(r1::SpOperand<3>, const float*, float*, unsigned, unsigned);
 template __global__ void sp_rows<2, 4, false>(r1::SpOperand<2>, const float*, float*, unsigned, unsigned);
 template __global__ void sp_rows<2, 4, true>(r1::SpOperand<2>, const float*, float*, unsigned, unsigned);
+
+// The launch kernels of microscaled_r1_sp_launch.hpp (one-row bodies on the family's Args), the shapes the Inkling
+// expert bank takes: gate_up 2 columns (4 outputs) in SP3 / SP2, down 4 columns in SP3 and 2 / 4 columns in SP2.
+template __global__ void r1::detail::gate_up_sp<3, 8, 2, false>(r1::Args);
+template __global__ void r1::detail::gate_up_sp<3, 8, 2, true>(r1::Args);
+template __global__ void r1::detail::gate_up_sp<2, 8, 2, false>(r1::Args);
+template __global__ void r1::detail::down_combine_sp<3, 8, 4, false>(r1::Args);
+template __global__ void r1::detail::down_combine_sp<3, 8, 4, true>(r1::Args);
+template __global__ void r1::detail::down_combine_sp<2, 8, 2, false>(r1::Args);
+template __global__ void r1::detail::down_combine_sp<2, 8, 2, true>(r1::Args);
+template __global__ void r1::detail::down_combine_sp<2, 8, 4, false>(r1::Args);
 
 }  // namespace
 

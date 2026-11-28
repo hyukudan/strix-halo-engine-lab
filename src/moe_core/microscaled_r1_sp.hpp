@@ -13,7 +13,7 @@
 namespace strix::moe_core::microscaled_r1 {
 
 template <unsigned Bits>
-struct SpOperand {
+struct SpOperand : SpTensorView<Bits> {
     using Trait = ExpertSpChunk<Bits>;
     static constexpr unsigned kLaneValues = Trait::kColumns;
     static constexpr unsigned kSpBits = Bits;
@@ -22,22 +22,15 @@ struct SpOperand {
         const std::uint8_t* row;  // superblocks of the row, row start
     };
 
-    const std::uint8_t* payload{};  // after the 16-byte tensor header; 4-byte aligned
-    std::uint64_t columns{};        // multiple of 128
-    std::uint8_t table[8]{};        // header bytes 8..15
-    int base{};                     // header byte 4 (signed)
-
-    static SpOperand from_header(const std::uint8_t* header, const std::uint8_t* payload_bytes, std::uint64_t cols) {
+    // The PackedMatrix of an SP expert matrix: `codes` = the tensor blob (16-byte header, then the 4-byte aligned
+    // payload), `columns` the logical columns (a multiple of 128). block_scales is unused.
+    __host__ __device__ static SpOperand from_matrix(const packed::PackedMatrix& matrix) {
         SpOperand o;
-        o.payload = payload_bytes;
-        o.columns = cols;
-        for (unsigned i = 0; i < 8U; ++i) o.table[i] = header[8U + i];
-        o.base = static_cast<std::int8_t>(header[4]);
+        static_cast<SpTensorView<Bits>&>(o) = SpTensorView<Bits>::from_blob(matrix.codes, matrix.columns);
         return o;
     }
     __host__ __device__ Tile16Address tile16_address(std::size_t row, std::size_t k) const {
-        const std::uint64_t row_bytes = columns / 128U * Trait::Storage::bytes;
-        return {payload + row * row_bytes + k / 128U * Trait::Storage::bytes};
+        return {this->block(row, k)};
     }
 };
 

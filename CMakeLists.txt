@@ -546,6 +546,11 @@ if(BUILD_TESTING)
     target_include_directories(moe_expert_sp_chunk_tests PRIVATE src include)
     strix_target_warnings(moe_expert_sp_chunk_tests)
     add_test(NAME moe-expert-sp-chunk COMMAND moe_expert_sp_chunk_tests)
+    add_executable(moe_sp_expert_blob_tests tests/moe_sp_expert_blob_tests.cpp)
+    target_link_libraries(moe_sp_expert_blob_tests PRIVATE strix-weight)
+    target_include_directories(moe_sp_expert_blob_tests PRIVATE src include)
+    strix_target_warnings(moe_sp_expert_blob_tests)
+    add_test(NAME moe-sp-expert-blob COMMAND moe_sp_expert_blob_tests)
     add_executable(weight_strixpack_conformance tests/weight_strixpack_conformance.cpp src/moe_plan.cpp)
     target_link_libraries(weight_strixpack_conformance PRIVATE strix-weight)
     target_include_directories(weight_strixpack_conformance PRIVATE src)
@@ -4588,6 +4593,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_compile_options(strix-hip-microscaled-r1-sp-isa PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off
             -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
         set_target_properties(strix-hip-microscaled-r1-sp-isa PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Device bit fixture of the Strix pack expert launches against a plain reference on the host decoder's weights
+        # (prints `sp3 expert fixture: rows=8 layers=1 mismatches=N`); not a ctest (needs a GPU).
+        add_executable(strix-hip-microscaled-r1-sp-fixture tests/moe_core/microscaled_r1_sp_fixture_hip.hip)
+        target_link_libraries(strix-hip-microscaled-r1-sp-fixture PRIVATE strix_core)
+        strix_target_warnings(strix-hip-microscaled-r1-sp-fixture)
+        target_compile_options(strix-hip-microscaled-r1-sp-fixture PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off
+            -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+        set_target_properties(strix-hip-microscaled-r1-sp-fixture PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # No-model bench of the expert-union launches against the served rows launch (R = 4 / 8 / 16): bitwise ID lines
         # and TIME lines; not a ctest (needs a GPU).
