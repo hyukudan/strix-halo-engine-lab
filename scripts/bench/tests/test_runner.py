@@ -68,6 +68,13 @@ class Receipts(unittest.TestCase):
         # busy 0.9 x 2.9 GHz x 0.8 s / 8192 tokens
         self.assertAlmostEqual(r["gpu_clocks_per_token"], 0.9 * 2.9e9 * r["window_s"] / 8192, delta=1.0)
 
+    def test_clocks_follow_busy_and_frequency_in_each_sample(self):
+        d = os.path.join(self.out, "clocks")
+        make_run(d, [(3, "prefill-wall-ms=2000")],
+                 [sample(0), sample(1, busy=100, sclk=3e9), sample(2, busy=0, sclk=1e9), sample(3)])
+        r = self.summarize(d)
+        self.assertEqual(r["gpu_clocks_per_token"], round(3e9 / r["tokens"], 1))
+
     def test_eviction_inside_window_invalidates_load_eviction_warns(self):
         lines = [(100.0, "load"), (105.0, "prefill-wall-ms=2000.0")]
         d = os.path.join(self.out, "in")
