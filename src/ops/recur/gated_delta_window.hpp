@@ -89,14 +89,14 @@ __device__ __forceinline__ float sum128(float* scratch, std::uint32_t lane, floa
 template <class B, unsigned Rows, bool ParallelGates = false>
 __device__ __forceinline__ void prepare_rows(const RowSet<Rows>& rows, typename B::Codec::Slot* conv_state,
     const void* conv_weights, typename B::Load::Kind conv_kind, const void* dt, typename B::Load::Kind dt_kind, const void* a,
-    typename B::Load::Kind a_kind, const SavedRows& saved, const typename B::Control* control, std::uint32_t key_heads,
+    typename B::Load::Kind a_kind, const SavedRows& saved, typename B::Control control, std::uint32_t key_heads,
     std::uint32_t value_heads, std::uint32_t head_dim, float epsilon, float* scratch) {
     using Codec = typename B::Codec;
     using Load = typename B::Load;
     using Slot = typename Codec::Slot;
     constexpr std::uint32_t taps = B::taps, max_rows = B::max_rows;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x), block = static_cast<std::uint32_t>(blockIdx.x);
-    const auto pending = pending_rows<max_rows>(control), slot = control->pending_slot & 1U, next = slot ^ 1U;
+    const auto pending = pending_rows<max_rows>(&control), slot = control.pending_slot & 1U, next = slot ^ 1U;
     const auto key_width = key_heads * head_dim;
     if (block >= key_heads * 2U + value_heads) {
         if constexpr (ParallelGates) {
@@ -156,7 +156,7 @@ void prepare_kernel(RowSet<Rows> rows, typename B::Codec::Slot* conv_state, cons
     std::uint32_t value_heads, std::uint32_t head_dim, float epsilon) {
     __shared__ float scratch[kWindowThreads];
     prepare_rows<B, Rows, ParallelGates>(rows, conv_state, conv_weights, conv_kind, dt, dt_kind, a, a_kind, saved,
-        control, key_heads, value_heads, head_dim, epsilon, scratch);
+        *control, key_heads, value_heads, head_dim, epsilon, scratch);
 }
 // Cohorts: the prepare / recurrence of every session's segment (its own state, history, saved rows and control) in one
 // launch, blockIdx.y = segment; each segment runs the per-session kernel's body.
@@ -167,6 +167,11 @@ template <class B> struct Segment {
     float* matrix;
     SavedRows saved;
     const typename B::Control* control;
+    typename B::Control replay;
+
+    __device__ __forceinline__ typename B::Control replay_control() const {
+        return control ? *control : replay;
+    }
 };
 template <class B> struct Segments { Segment<B> segment[B::max_rows]; };
 template <unsigned Rows, unsigned All> __device__ __forceinline__ RowSet<Rows> rows_prefix(const RowSet<All>& all) {
@@ -188,11 +193,11 @@ void prepare_segments_kernel(Segments<B> segments, const void* conv_weights, typ
     const auto& s = segments.segment[blockIdx.y];
     switch (s.count) {
     case 2: prepare_rows<B, 2, ParallelGates>(rows_prefix<2>(s.rows), s.conv_state, conv_weights, conv_kind, dt, dt_kind,
-        a, a_kind, s.saved, s.control, key_heads, value_heads, head_dim, epsilon, scratch); break;
+        a, a_kind, s.saved, s.replay_control(), key_heads, value_heads, head_dim, epsilon, scratch); break;
     case 4: prepare_rows<B, 4, ParallelGates>(rows_prefix<4>(s.rows), s.conv_state, conv_weights, conv_kind, dt, dt_kind,
-        a, a_kind, s.saved, s.control, key_heads, value_heads, head_dim, epsilon, scratch); break;
+        a, a_kind, s.saved, s.replay_control(), key_heads, value_heads, head_dim, epsilon, scratch); break;
     default: prepare_rows<B, 8, ParallelGates>(rows_prefix<8>(s.rows), s.conv_state, conv_weights, conv_kind, dt, dt_kind,
-        a, a_kind, s.saved, s.control, key_heads, value_heads, head_dim, epsilon, scratch); break;
+        a, a_kind, s.saved, s.replay_control(), key_heads, value_heads, head_dim, epsilon, scratch); break;
     }
 }
 template <GdnRecurrentStorage Storage>
@@ -320,7 +325,7 @@ __device__ __forceinline__ void round_state(float (&retained)[4][Columns]) {
 template <class B, unsigned Rows, GdnRecurrentStorage Storage, std::uint32_t Columns = kWindowColumns, bool Scatter = false,
     bool WholeHead = false, RecurrentStateType S = RecurrentStateType::f32>
 __device__ __forceinline__ void recurrence(const RowSet<Rows ? Rows : 1U>& rows, float* state_raw,
-    const SavedRows& saved, const typename B::Control* control, std::uint32_t key_heads, std::uint32_t head_dim) {
+    const SavedRows& saved, typename B::Control control, std::uint32_t key_heads, std::uint32_t head_dim) {
     constexpr std::uint32_t max_rows = B::max_rows;
     auto* state = reinterpret_cast<typename rstate::Codec<S>::Elem*>(state_raw);
     const auto lane = WholeHead ? static_cast<std::uint32_t>(threadIdx.x) & 31U : static_cast<std::uint32_t>(threadIdx.x);
@@ -378,7 +383,7 @@ __device__ __forceinline__ void recurrence(const RowSet<Rows ? Rows : 1U>& rows,
             retained[part][column] = rstate::Codec<S>::load(
                 state[state_index<Storage>(value_head, part * 32U + lane, value_base + column, head_dim)]);
     }
-    const auto pending = pending_rows<max_rows>(control), slot = control->pending_slot & 1U;
+    const auto pending = pending_rows<max_rows>(&control), slot = control.pending_slot & 1U;
     if (pending) {
         auto next = pending_inputs(slot, 0U);
         for (std::uint32_t row = 0; row < pending; ++row) {
@@ -502,7 +507,7 @@ template <class B, unsigned Rows, GdnRecurrentStorage Storage, std::uint32_t Col
 __global__ __launch_bounds__(32)
 void recurrent_kernel(RowSet<Rows> rows, float* state, SavedRows saved,
     const typename B::Control* control, std::uint32_t key_heads, std::uint32_t head_dim) {
-    recurrence<B, Rows, Storage, Columns, Scatter, false, S>(rows, state, saved, control, key_heads, head_dim);
+    recurrence<B, Rows, Storage, Columns, Scatter, false, S>(rows, state, saved, *control, key_heads, head_dim);
 }
 template <class B, GdnRecurrentStorage Storage, std::uint32_t Columns, RecurrentStateType S = RecurrentStateType::f32>
 __global__ __launch_bounds__(32)
@@ -510,9 +515,9 @@ void recurrent_segments_kernel(Segments<B> segments, std::uint32_t key_heads, st
     static_assert(B::max_rows == 8U);
     const auto& s = segments.segment[blockIdx.y];
     switch (s.count) {
-    case 2: recurrence<B, 2, Storage, Columns, false, false, S>(rows_prefix<2>(s.rows), s.matrix, s.saved, s.control, key_heads, head_dim); break;
-    case 4: recurrence<B, 4, Storage, Columns, false, false, S>(rows_prefix<4>(s.rows), s.matrix, s.saved, s.control, key_heads, head_dim); break;
-    default: recurrence<B, 8, Storage, Columns, false, false, S>(rows_prefix<8>(s.rows), s.matrix, s.saved, s.control, key_heads, head_dim); break;
+    case 2: recurrence<B, 2, Storage, Columns, false, false, S>(rows_prefix<2>(s.rows), s.matrix, s.saved, s.replay_control(), key_heads, head_dim); break;
+    case 4: recurrence<B, 4, Storage, Columns, false, false, S>(rows_prefix<4>(s.rows), s.matrix, s.saved, s.replay_control(), key_heads, head_dim); break;
+    default: recurrence<B, 8, Storage, Columns, false, false, S>(rows_prefix<8>(s.rows), s.matrix, s.saved, s.replay_control(), key_heads, head_dim); break;
     }
 }
 // Separate entry points for any count 1..8: adding cases must not change the register allocation of the established
@@ -527,7 +532,7 @@ void prepare_anyseg_kernel(Segments<B> segments, const void* conv_weights, typen
     const auto& s = segments.segment[blockIdx.y];
 #define STRIX_RECUR_WINDOW_PREPARE_CASE(N) case N: \
     prepare_rows<B, N, ParallelGates>(rows_prefix<N>(s.rows), s.conv_state, conv_weights, conv_kind, \
-        dt, dt_kind, a, a_kind, s.saved, s.control, key_heads, value_heads, head_dim, epsilon, scratch); break
+        dt, dt_kind, a, a_kind, s.saved, s.replay_control(), key_heads, value_heads, head_dim, epsilon, scratch); break
     switch (s.count) {
     STRIX_RECUR_WINDOW_PREPARE_CASE(1); STRIX_RECUR_WINDOW_PREPARE_CASE(2); STRIX_RECUR_WINDOW_PREPARE_CASE(3);
     STRIX_RECUR_WINDOW_PREPARE_CASE(4); STRIX_RECUR_WINDOW_PREPARE_CASE(5); STRIX_RECUR_WINDOW_PREPARE_CASE(6);
@@ -541,7 +546,7 @@ void recurrent_anyseg_kernel(Segments<B> segments, std::uint32_t key_heads, std:
     static_assert(B::max_rows == 8U);
     const auto& s = segments.segment[blockIdx.y];
 #define STRIX_RECUR_WINDOW_RECURRENT_CASE(N) case N: \
-    recurrence<B, N, Storage, Columns, false, false, S>(rows_prefix<N>(s.rows), s.matrix, s.saved, s.control, key_heads, head_dim); break
+    recurrence<B, N, Storage, Columns, false, false, S>(rows_prefix<N>(s.rows), s.matrix, s.saved, s.replay_control(), key_heads, head_dim); break
     switch (s.count) {
     STRIX_RECUR_WINDOW_RECURRENT_CASE(1); STRIX_RECUR_WINDOW_RECURRENT_CASE(2); STRIX_RECUR_WINDOW_RECURRENT_CASE(3);
     STRIX_RECUR_WINDOW_RECURRENT_CASE(4); STRIX_RECUR_WINDOW_RECURRENT_CASE(5); STRIX_RECUR_WINDOW_RECURRENT_CASE(6);
@@ -558,7 +563,7 @@ void commit_kernel(float* state, typename B::Codec::Slot* conv_state, SavedRows 
     constexpr std::uint32_t taps = B::taps, max_rows = B::max_rows;
     const auto tiles = value_heads * (head_dim / kWindowColumns);
     if (blockIdx.x < tiles) {
-        recurrence<B, 0U, Storage, kWindowColumns, false, false, S>({}, state, saved, control, key_heads, head_dim);
+        recurrence<B, 0U, Storage, kWindowColumns, false, false, S>({}, state, saved, *control, key_heads, head_dim);
         return;
     }
     const auto pending = pending_rows<max_rows>(control), slot = control->pending_slot & 1U;
