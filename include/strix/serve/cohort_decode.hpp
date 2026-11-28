@@ -147,6 +147,11 @@ public:
 
     // Optional hooks. Each default keeps the behaviour of a backend that does not bind it.
 
+    // Select a resident weight route before the first prompt row or prefix restore.
+    // positions includes the prompt and the maximum output allowed by the request.
+    // A non-null result names the effective route in the request's completion receipt.
+    virtual const char* request_weight_route(std::uint32_t /*lane*/, std::uint64_t /*positions*/) { return nullptr; }
+
     // Device drafter (MTP head, EAGLE, ...): the proposal the backend's last forward made for the lane's next window,
     // at most `room` draft rows after the pending token; probability[r] = the drafter's chance of row r given the rows
     // before it (empty or short = the decoder's prior). Asked for greedy lanes before each decode round. The decoder
@@ -322,6 +327,8 @@ struct CohortResult {
     // Lone-lane speculation receipt (CohortConfig::lane_speculation; empty when the lane never ran a speculator step):
     // one JSON object of integers and booleans (CohortDecoder::finish).
     std::string lane_speculation{};  // a default member initialiser: positional initialisers may stop before it
+    std::uint64_t weight_extent = 0;
+    const char* weight_route = nullptr;  // backend route name with static storage
 };
 
 struct CohortConfig;

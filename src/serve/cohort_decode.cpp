@@ -439,6 +439,8 @@ void CohortDecoder::admit() {
         // the engine's per-request words reach the backend (every rank under ReplicatedCohort) before any prompt row;
         // a request without traits makes no bind call, so plain requests make exactly the round-1 backend calls
         if (!l.request.traits.empty()) backend_.bind_lane(index, l.request.id, l.request.traits);
+        l.result.weight_extent = l.request.prompt.size() + token_limit(l.request);
+        l.result.weight_route = backend_.request_weight_route(index, l.result.weight_extent);
         if (l.request.reuse) {
             // A retained prefix replaces the first prompt rows; the last prompt token stays the first decode row.
             const auto& p = l.request.prompt;
@@ -485,6 +487,12 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
         else lane.result.finish = r.context_tokens != 0 && ids.size() >= r.context_tokens ? "context" : "length";
     }
     lane.result.done_ms = now_ms();
+    if (lane.result.weight_route != nullptr) {
+        std::fprintf(stderr, "strix-request-weights {\"id\":%llu,\"positions\":%llu,\"effective\":\"%s\",\"wall_ms\":%.3f}\n",
+                     static_cast<unsigned long long>(lane.result.id),
+                     static_cast<unsigned long long>(lane.result.weight_extent), lane.result.weight_route,
+                     lane.result.done_ms - lane.result.submit_ms);
+    }
     if (lane.sampler) lane.result.sampling_receipt = job_sampling_receipt(*lane.sampler);
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         if (lanes_[i].get() != &lane) continue;

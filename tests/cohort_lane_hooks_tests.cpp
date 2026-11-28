@@ -123,7 +123,14 @@ public:
         }
     }
 
+    const char* request_weight_route(std::uint32_t, std::uint64_t positions) override {
+        if (!track_weight_routes) return nullptr;
+        request_extents.push_back(positions);
+        return positions >= 916U && positions <= 2141U ? "compact" : "incumbent";
+    }
+
     std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
+        if (track_weight_routes) check(request_extents.size() == ++restores, "route selected before prefix restore");
         std::size_t best = 0;
         const std::vector<std::uint32_t>* from = nullptr;
         for (const auto& kept : retained) {
@@ -160,7 +167,9 @@ public:
         }
     }
 
-    bool drafts_on = false;
+    bool drafts_on = false, track_weight_routes = false;
+    std::size_t restores = 0;
+    std::vector<std::uint64_t> request_extents;
     std::uint32_t batch_rows = 0;
     std::uint32_t wrong = 2;
     std::uint64_t group_members = 1;
@@ -216,6 +225,25 @@ void test_device_drafts(bool context) {
     }
     check(be.proposals > 0, name + ": the backend was asked for proposals");
     check(accepted > 0 && be.forwards < tokens, name + ": device drafts accepted, fewer forwards than tokens");
+}
+
+void test_request_weight_routes() {
+    HookBackend be(1, 16);
+    be.track_weight_routes = true;
+    CohortDecoder dec(be, CohortConfig{});
+    for (const auto positions : {915U, 916U, 2141U, 2142U}) {
+        auto r = request(positions, positions - 4U, 8U, 3U);
+        r.context_tokens = 4U;
+        r.retain = false;
+        dec.submit(std::move(r));
+        const auto result = run_all(dec).at(positions);
+        check(result.error.empty() && result.ids.size() == 4U, "request weight route: limit applied");
+        const std::string_view expected = positions == 916U || positions == 2141U ? "compact" : "incumbent";
+        check(result.weight_extent == positions && result.weight_route != nullptr && result.weight_route == expected,
+              "request weight route: receipt uses prompt plus effective generation limit");
+    }
+    check(be.request_extents == std::vector<std::uint64_t>{915, 916, 2141, 2142},
+          "request weight route: resolve once on each reuse of the slot");
 }
 
 void test_retained_prefix() {
@@ -421,6 +449,7 @@ int main() {
     test_uniform_verify_windows(64, 5);
     test_uniform_verify_windows(39, 4);
     test_retained_prefix();
+    test_request_weight_routes();
     test_grouped_prompts();
     test_selection(false);
     test_selection(true);

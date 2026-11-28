@@ -852,13 +852,18 @@ inline std::string mini_decode_execution(const MiniPromptExecution& run, weight:
 // weight load. The column runs only where a decode row of kMiniLadder measured a gain (profile::apply_ladder); elsewhere
 // the tier below (builtin "0"), the route line saying why. An explicit setting was applied at parsing
 // (apply_mini_lowbit_head) and stands. Returns the regime's entry (mini_record_decode_entry stamps it into the receipt).
-inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::string_view device,
-                                              weight::WeightLoadExtent extent, const MiniPromptExecution& run,
-                                              bool hip) {
+inline profile::Resolution mini_resolve_decode_weights(const MiniWeightOptions& options, std::string_view device,
+                                                       weight::WeightLoadExtent extent, const MiniPromptExecution& run) {
     auto inputs = options.tier;
     const auto execution = mini_decode_execution(run, extent);
     inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device, execution};
-    const auto decoded = resolve_mini_weight_profile(options, inputs);
+    return resolve_mini_weight_profile(options, inputs);
+}
+
+inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::string_view device,
+                                              weight::WeightLoadExtent extent, const MiniPromptExecution& run,
+                                              bool hip) {
+    const auto decoded = mini_resolve_decode_weights(options, device, extent, run);
     const auto* entry = decoded.find(kMiniLowBitHead);
     if (entry == nullptr) return {};
     if (!mini_lowbit_head_explicit(*entry)) apply_mini_lowbit_head(options, decoded, hip);
@@ -899,13 +904,8 @@ inline std::optional<profile::Decline> mini_lowbit_head_decline(const MiniWeight
     const std::string wanted = decided.status == profile::Status::pending ? decided.target : decided.requested;
     const auto residency = profile::may_select(kMiniProfile, kMiniLowBitHead, wanted, profile::Phase::decode,
         device, extent.context, extent.lanes, [&](std::uint64_t context, std::uint32_t lanes) {
-            auto inputs = requested.tier;
             // Probes come from the extent (32-bit) or a row's band edge, never above the extent's context.
-            const auto probe_context = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(context, std::numeric_limits<std::uint32_t>::max()));
-            const std::string execution = mini_decode_execution(run, weight::WeightLoadExtent{probe_context, lanes});
-            inputs.regime = {profile::Phase::decode, context, lanes, device, execution};
-            return resolve_mini_weight_profile(requested, std::move(inputs));
+            return mini_resolve_decode_weights(requested, device, {static_cast<std::uint32_t>(context), lanes}, run);
         });
     std::string reason = profile::entry_decline_reason(decided) + "; " + residency.reason;
     if (residency.resident)
