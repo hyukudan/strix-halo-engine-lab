@@ -100,8 +100,9 @@ Packed pack(wd::Format format, const std::vector<std::uint16_t>& bits, unsigned 
         }
         break;
     }
-    case wd::Format::e4m3_b128:  // FP8 and MXFP4 row formats of the ERNIE bindings: not columns of this bench
+    case wd::Format::e4m3_b128:  // FP8, MXFP4 and SP2 row formats of the ERNIE bindings: not columns of this bench
     case wd::Format::mxfp4_b32:
+    case wd::Format::sp2_b32:
         std::exit(3);
     }
     return p;
