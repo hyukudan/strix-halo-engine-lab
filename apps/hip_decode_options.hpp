@@ -36,6 +36,7 @@
 #include "strix/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
 #include "qwen_mtp_bundle.hpp"
+#include "strix/session/mtp_draft_discovery.hpp"
 #include "strix/session/drafter_discovery.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "strix/spec/wide_window.hpp"
@@ -245,21 +246,24 @@ inline bool mtp_ngram_draft_admissible(const MtpCliOptions& m) noexcept {
 inline bool mtp_ngram_draft_requested(const MtpCliOptions& m) noexcept {
     return m.ngram_draft || (!m.ngram_off && mtp_ngram_draft_admissible(m));
 }
-// Prompt lookup on the batched HTTP route: preserve its historical off-by-default policy while honoring
-// explicit --mtp-ngram-draft[=on|copy|ctx|wide]. The single-request auto policy is NOT a batch opt-in.
+// Prompt lookup on the batched HTTP route. A native bundle admits the default context drafter;
+// explicit --mtp-ngram-draft modes and the environment still take precedence.
 // STRIX_BATCH_NGRAM overrides it when set: 0 / off none, 1 / on the engine's source, ctx the context drafter with its
 // default configuration when the engine mode is not a context mode. A request's "ngram_draft" field still forces it.
 struct MtpBatchLookup {
     bool on = false;
     bool default_context = false; // build the default context drafter instead of the engine mode's source
 };
-inline MtpBatchLookup mtp_batch_lookup(const MtpCliOptions& m, const char* env) noexcept {
+inline MtpBatchLookup mtp_batch_lookup(const MtpCliOptions& m, const char* env, bool native_bundle = false) noexcept {
     if(env && *env) {
         const std::string_view v(env);
         const bool context = v == "ctx";
         return {v == "1" || v == "on" || context, context && !m.ngram_context};
     }
-    return {m.ngram_draft && !m.ngram_off, false};
+    if (m.ngram_off) return {};
+    if (m.ngram_draft) return {true, false};
+    const bool use_context = native_bundle && !m.ngram_mode_explicit && mtp_ngram_draft_admissible(m);
+    return {use_context, use_context};
 }
 // Fill the sidecar pins of --mtp-draft-profile that were not given; a given pin must agree.
 inline void apply_mtp_draft_profile(MtpCliOptions& m) {
@@ -1470,7 +1474,12 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
             options.known_prefix_wide_only_tail_rows.push_back(wide);
         }
 }
+inline void apply_mtp_copy_wide_default(Options& o,
+    bool serve_switch = strix::envcfg::flag("STRIX_MTP_SERVE_WIDE", true));
+
 inline void apply_default_known_prefill_tails(Options& options, const char* schedule = nullptr) {
+    if (!options.http_serve && options.mtp_native_bundle && mtp_tiled_prompt(options))
+        apply_mtp_copy_wide_default(options);
     apply_default_known_prefill_tail_rows(options, schedule);
     settle_mtp_copy_wide_default(options);
 }
@@ -1732,19 +1741,18 @@ inline void validate_resolved_gdn_islands(const Options& options) {
     t.narrow_rows=8U;t.narrow_ms=78.2;t.wide={{32U,166.7},{16U,142.0}};t.keep_stride=0U;t.full_accept=0.60;
     return t;
 }
-// The served default of the wide copy cycle. An --http-serve MTP command that names neither --mtp-ngram-draft nor
+// The wide copy default for serving and native bundle generation. An --http-serve MTP command that names neither --mtp-ngram-draft nor
 // --mtp-copy-wide-rows, where n-gram drafting is admissible on the tiled prompt and no fixed-MTP session route is asked
 // for, takes the auto sizes of the shared rule with the observing copy drafter of =wide. The n-gram extension keeps
-// its own default policy (ngram_draft stays false: the batch route's lookup default and the survival-controller
-// exclusion are unchanged). Per cycle, a wide forward runs only on a unanimous 16-token copy anchor of a lone greedy
+// its own policy (ngram_draft stays false; the batch route resolves the context drafter separately). Per cycle, a wide forward runs only on a unanimous 16-token copy anchor of a lone greedy
 // request; other cycles and requests run the ordinary windows with the same tokens. The resolved prompt route can
 // still withdraw it (settle_mtp_copy_wide_default). Off: --mtp-copy-wide-rows 0, an explicit --mtp-ngram-draft mode, or
 // STRIX_MTP_SERVE_WIDE=0.
-inline void apply_mtp_copy_wide_default(Options& o,
-    bool serve_switch=strix::envcfg::flag("STRIX_MTP_SERVE_WIDE",true)) {
+inline void apply_mtp_copy_wide_default(Options& o, bool serve_switch) {
     auto& m=o.mtp;
     const bool tiled=mtp_tiled_prompt(o) || http_prefill_pending(o) || (o.mtp_native_bundle && !o.known_prefix_window);
-    if(!o.http_serve || !serve_switch || !m.enabled || m.ngram_mode_explicit || m.copy_wide_explicit ||
+    if ((!o.http_serve && !o.mtp_native_bundle) || !serve_switch || !m.enabled ||
+        !m.golden_dump.empty() || m.ngram_mode_explicit || m.copy_wide_explicit ||
        !mtp_ngram_draft_admissible(m) || !tiled || o.session_mtp_fixed || o.baseline)
         return;
     m.copy_wide_rows=strix::spec::wide_window_sizes(hip_qwen_wide_copy_table(),&m.copy_wide_reason);
@@ -2319,7 +2327,7 @@ inline Options parse_options(
         if (bundle.empty() && !bundle_json_present && !explicit_mtp && !no_mtp && !yarn) {
             // Placement alone does not bind a draft: the model must declare the draft's target identity.
             const std::filesystem::path model_path(argv[1]);
-            const auto candidates=mtp_drafter_candidates(model_path,mtp_target_shape(model_path),&rejected_drafters);
+            const auto candidates=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&rejected_drafters);
             if (!candidates.empty())
                 profile_drafter=strix::session::discover_drafter_sidecar(argv[1],candidates,
                     mtp_recommended_draft_profile,&rejected_drafters);
@@ -3930,7 +3938,6 @@ inline Options parse_options(
             options.baseline);
     options.rotary = strix::validate_qwen_rotary_request(yarn_factor,
         options.context_explicit, options.context_tokens, options.baseline);
-    options.mtp_native_bundle = !options.mtp_bundle_path.empty() && options.rotary.mode()!=strix::RotaryMode::yarn;
     if (options.rotary.mode() == strix::RotaryMode::yarn) {
         const auto reason = yarn_route_refusal(options);
         if (!reason.empty()) throw std::invalid_argument(reason);
@@ -3944,6 +3951,7 @@ inline Options parse_options(
         throw std::invalid_argument(
             "context must be non-zero");
     }
+    options.mtp_native_bundle = !options.mtp_bundle_path.empty() && options.rotary.mode()!=strix::RotaryMode::yarn;
     // The served form has no known prompt for the resolver to size the context from: an explicit capacity other than
     // the qualified 8192 is the same automatic unqualified-context decision the CLI resolver makes beyond 8192
     // (docs/models/qwen3.8/README.md), not a reason to drop the qualified profile or to refuse the server.

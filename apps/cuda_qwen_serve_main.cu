@@ -51,6 +51,9 @@
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/prefix_join.hpp"
 #include "strix/serve/request_fields.hpp"
+#include "strix/serve/lane_speculation.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/spec/declared_arms.hpp"
 #include "strix/serve/short_first.hpp"
 
 #include <algorithm>
@@ -82,6 +85,7 @@ namespace qc = strix::cuda::qwen_cohort;
 namespace px = strix::cuda::qwen_prefix;
 namespace qo = strix::cuda::qwen_options;
 namespace serve = strix::serve;
+namespace sp = strix::spec;
 using Clock = std::chrono::steady_clock;
 
 namespace {
@@ -254,6 +258,7 @@ Options parse(int argc, char** argv) {
         o.min_p_source = r.source;
     }
     if (o.mtp_depth == 0 && request.engine.mtp_sidecar_gguf.empty()) request.no_mtp = true;
+    request.auto_mtp = o.mtp_depth != 0U;
     const auto resolved = qo::resolve(request, qo::Entry::serve);
     o.engine = resolved.config;
     if (!request.print_effective_config) {
@@ -289,6 +294,73 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("--prefix-cache-stride must be 0 or a multiple of --prefix-cache-block");
     return o;
 }
+
+// Adapter for an already-prefilled session on the serialized serve route.
+class QwenGreedyLane final : public serve::CohortBackend, public sp::ChainDrafter {
+public:
+    QwenGreedyLane(qp::Prefill& engine, std::uint64_t pos, std::uint32_t depth, float min_p, bool copy,
+                   std::optional<qp::SessionId> slot = {})
+        : engine_(engine), position_(pos), depth_(depth), min_p_(min_p), copy_(copy), slot_(slot) {}
+    void resume(std::uint64_t position) { position_ = position; }
+
+    [[nodiscard]] std::uint32_t lanes() const override { return 1U; }
+    [[nodiscard]] std::uint32_t rows_per_forward() const override { return qc::kWindowRows; }
+    [[nodiscard]] std::uint32_t max_positions() const override { return engine_.max_positions(); }
+    void prefill(std::uint32_t, std::span<const std::uint32_t>, bool) override {
+        throw std::logic_error("serialized Qwen lane expects a prefilled session");
+    }
+    void release(std::uint32_t) override {}
+    void verify(std::span<const serve::CohortGroup>, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        auto result = slot_
+            ? std::move(engine_.verify_cohort({{*slot_, tokens.data(), static_cast<std::uint32_t>(tokens.size()), position_}}).front())
+            : engine_.verify(tokens.data(), static_cast<std::uint32_t>(tokens.size()), position_);
+        if (!result.ok) {
+            engine_.commit_cohort({0U});
+            throw std::runtime_error(result.error);
+        }
+        if (result.argmax.size() < top.size()) throw std::logic_error("Qwen verify returned too few rows");
+        std::copy_n(result.argmax.begin(), top.size(), top.begin());
+        next_ = std::move(result.argmax);
+    }
+    void commit(std::span<const std::uint32_t> keep) override {
+        if (slot_) engine_.commit_cohort({keep.front()});
+        else engine_.commit(keep.front());
+        position_ += keep.front();
+        pending_ = next_[keep.front() - 1U];
+        const auto session = slot_.value_or(0);
+        if (depth_ != 0U && engine_.mtp_deferred(session)) engine_.mtp_settle(session);
+    }
+
+    [[nodiscard]] sp::ChainDrafter* lane_chain_drafter(std::uint32_t, std::uint32_t anchor, std::uint64_t) override {
+        pending_ = anchor;
+        return depth_ ? this : nullptr;
+    }
+    [[nodiscard]] std::vector<sp::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
+                                                           std::uint64_t position) override {
+        return sp::bind_declared_arms(strix::model_data::qwen3_8_flash_next::drafter::arms,
+            [&](std::string_view name) { return name == "mtp" ? lane_chain_drafter(lane, anchor, position) : nullptr; });
+    }
+    void tune_lane_speculation(sp::BlockConfig& config) const override {
+        config.copy = copy_;
+        config.chain_max_k = std::max(depth_, 1U);
+    }
+    void draft(std::span<const std::uint32_t>, std::uint32_t depth, std::vector<std::uint32_t>& out) override {
+        out.clear();
+        const auto session = slot_.value_or(0);
+        if (!engine_.mtp_deferred(session)) out = engine_.draft(session, pending_, depth, min_p_).tokens;
+    }
+    void accept(std::span<const std::uint32_t>) override {}  // the engine advances the draft context at target commit
+
+private:
+    qp::Prefill& engine_;
+    std::uint64_t position_;
+    std::uint32_t depth_, pending_ = 0;
+    float min_p_;
+    bool copy_;
+    std::optional<qp::SessionId> slot_;
+    std::vector<std::uint32_t> next_;
+};
 
 std::string read_key(const std::string& path) {
     if (path.empty()) return {};
@@ -378,11 +450,54 @@ public:
         st.finish = "length";
         bool first = true;
         std::vector<std::uint32_t> emitted;
+        const auto deliver = [&](std::span<const std::uint32_t> verified) {
+            std::vector<std::uint32_t> out;
+            bool stopped = false;
+            for (const auto id : verified) {
+                if (st.generated_tokens + out.size() == job.max_tokens) break;
+                out.push_back(id);
+                if (std::find(job.stop_tokens.begin(), job.stop_tokens.end(), id) != job.stop_tokens.end()) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if (first && job.observed) st.first_token_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            first = false;
+            st.generated_tokens += out.size();
+            emitted.insert(emitted.end(), out.begin(), out.end());
+            if (job.on_tokens && !job.on_tokens(out)) { st.finish = "cancelled"; return false; }
+            if (stopped) { st.finish = "stop"; return false; }
+            return true;
+        };
+        const bool copy = job.ngram_draft.value_or(qc::context_mode_default() != qc::ContextMode::off);
+        QwenGreedyLane lane(e_, pos, mtp ? std::min(depth, qc::kWindowRows - 1U) : 0U, o_.min_p, copy);
+        std::optional<serve::LaneSpeculator> speculator;
+        serve::CohortConfig::LaneSpeculation lane_config;
+        if (!sampler && !transaction && (mtp || copy)) {
+            speculator.emplace(lane, 0U, lane_config, lane.rows_per_forward());
+            speculator->start(pending, job.prompt);
+        }
         // Measured-cost depth controller (STRIX_MTP_CONTROLLER=depth, shared with the HIP engine): picks the draft depth
         // and the verified rows per window; committed ids are unchanged (greedy verify, row-count invariant).
         strix::MtpDepthHost dh(o_.mtp_depth, o_.min_p, mtp && strix::mtp_depth_controller_enabled());
         while (st.generated_tokens < job.max_tokens) {
             if (pos + 1 >= cap) { st.finish = "context"; break; }
+            if (speculator) {
+                sp::StepParams params;
+                params.remaining = params.max_rows = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>({cap - pos, job.max_tokens - st.generated_tokens, lane.rows_per_forward()}));
+                params.context = pos;
+                if (job.stop_tokens.size() == 1U) params.eos = job.stop_tokens.front();
+                std::vector<std::uint32_t> out;
+                const auto record = speculator->step(out, params);
+                if (out.empty()) throw std::logic_error("Qwen lane verify emitted no token");
+                ++st.cycles;
+                st.proposed += record.proposed;
+                st.accepted += record.accepted;
+                pos += out.size();
+                if (!deliver(out)) break;
+                continue;
+            }
             const auto tw = Clock::now();
             std::vector<std::uint32_t> rows{pending};
             std::vector<float> probs;
@@ -455,19 +570,7 @@ public:
             st.accepted += keep - 1;
             pos += keep;
             pending = verified[keep - 1];
-            // emit the verified tokens up to max_tokens and the first stop token (included)
-            std::vector<std::uint32_t> out;
-            bool stopped = false;
-            for (std::uint32_t j = 0; j < keep && st.generated_tokens + out.size() < job.max_tokens; ++j) {
-                out.push_back(verified[j]);
-                if (std::find(job.stop_tokens.begin(), job.stop_tokens.end(), verified[j]) != job.stop_tokens.end()) { stopped = true; break; }
-            }
-            if (first && job.observed) st.first_token_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            first = false;
-            st.generated_tokens += out.size();
-            emitted.insert(emitted.end(), out.begin(), out.end());
-            if (job.on_tokens && !job.on_tokens(out)) { st.finish = "cancelled"; break; }
-            if (stopped) { st.finish = "stop"; break; }
+            if (!deliver(verified.first(keep))) break;
         }
         st.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
         char head[200];
@@ -476,7 +579,10 @@ public:
                       st.prefill_ms, st.decode_ms);
         std::string extra = head;
         for (std::size_t i = 0; i < emitted.size() && i < 4096; ++i) extra += (i ? "," : "") + std::to_string(emitted[i]);
-        extra += "],\"prefix_cached\":" + std::to_string(st.cached_tokens) + ",\"prefix_restore_ms\":" + std::to_string(prefix_restore_ms)
+        extra += ']';
+        if (speculator && speculator->selector())
+            extra += ",\"speculation_selector\":" + serve::Json(sp::selector_receipt(*speculator->selector())).dump();
+        extra += ",\"prefix_cached\":" + std::to_string(st.cached_tokens) + ",\"prefix_restore_ms\":" + std::to_string(prefix_restore_ms)
             + ",\"prefix_capture_ms\":" + std::to_string(prefix_capture_ms) + ",\"draft_chain\":" + e_.draft_stats() + "}";
         st.engine_extra.emplace_back("rtx", extra);
         if (selection) st.constraint = selection->verdict(st.finish, mtp ? "mtp-host" : "serial-host");
@@ -603,6 +709,8 @@ private:
         double prefix_restore_ms = 0, prefix_capture_ms = 0;
         qc::Stream stream;
         std::optional<strix::TokenSampler> sampler{};
+        std::unique_ptr<QwenGreedyLane> lane;
+        std::unique_ptr<serve::LaneSpeculator> lane_spec;
         std::unique_ptr<qc::ContextDraft> ctx;  // context copy/n-gram drafter of this request (STRIX_QRTX_CONTEXT_DRAFT)
         // the drafter over the prompt, built on a worker while the prompt prefills (14-22 ms of host work at 8K that
         // otherwise sits between the prefill and the first token); taken when the slot starts decoding
@@ -998,6 +1106,50 @@ private:
         chunk_done(s, length, std::chrono::duration<double, std::milli>(Clock::now() - tc).count(), false);
     }
 
+    qc::StreamStep step_lone(Slot& s, qc::Stream& stream, std::uint32_t depth) {
+        const auto& job = s.job->job;
+        if (job.draft_depth_max) depth = std::min(depth, job.draft_depth_max);
+        if (!s.lane) {
+            s.lane = std::make_unique<QwenGreedyLane>(e_, stream.position, mtp_ ? depth : 0U, o_.min_p,
+                                                      s.ctx != nullptr, stream.session);
+            s.lane_spec = std::make_unique<serve::LaneSpeculator>(*s.lane, 0U,
+                serve::CohortConfig::LaneSpeculation{}, s.lane->rows_per_forward());
+        }
+        if (!s.lane_spec->active()) {
+            auto history = job.prompt;
+            history.insert(history.end(), s.emitted.begin(), s.emitted.end());
+            s.lane->resume(stream.position);
+            s.lane_spec->start(stream.pending, history);
+        }
+        sp::StepParams params;
+        params.remaining = params.max_rows = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>({o_.engine.max_positions - stream.position, job.max_tokens - s.st.generated_tokens,
+                                     s.lane->rows_per_forward()}));
+        params.context = stream.position;
+        if (job.stop_tokens.size() == 1U) params.eos = job.stop_tokens.front();
+        qc::StreamStep step;
+        const auto record = s.lane_spec->step(step.tokens, params);
+        if (step.tokens.empty()) throw std::logic_error("Qwen lane verify emitted no token");
+        step.rows = step.window_rows = record.rows;
+        step.window_sessions = 1;
+        if (record.source == sp::Source::lookup) {
+            step.context_proposed = record.proposed;
+            step.context_accepted = record.accepted;
+        } else {
+            step.mtp_proposed = record.proposed;
+            step.mtp_accepted = record.accepted;
+        }
+        if (s.ctx) {
+            // Preserve lookup history when a second lane joins the packed round.
+            std::vector<double> unused;
+            (void)s.ctx->drafter.begin_cycle(stream.pending, {}, 0, 0, unused, o_.min_p);
+            s.ctx->drafter.finish_cycle(step.tokens);
+        }
+        stream.pending = step.tokens.back();
+        stream.position += step.tokens.size();
+        return step;
+    }
+
     void decode_step() {
         std::vector<Slot*> live;
         std::vector<qc::Stream> streams;
@@ -1021,7 +1173,15 @@ private:
         std::vector<qc::StreamStep> r;
         const auto ts = Clock::now();
         try {
-            r = qc::step(e_, streams, opt);
+            const bool lane = live.size() == 1U && !opt.sample_row && !inflight_ &&
+                !live.front()->transaction && !streams.front().copy_rows && !streams.front().window_rows &&
+                (mtp_ || live.front()->ctx);
+            if (lane) {
+                r.push_back(step_lone(*live.front(), streams.front(), std::min(o_.mtp_depth, qc::kWindowRows - 1U)));
+            } else {
+                for (auto* slot : live) if (slot->lane_spec) slot->lane_spec->suspend();
+                r = qc::step(e_, streams, opt);
+            }
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - ts).count();
             step_ms_ = step_ms_ > 0 ? 0.5 * step_ms_ + 0.5 * ms : ms;
         } catch (const std::exception& ex) {
@@ -1097,6 +1257,8 @@ private:
         std::string extra = head;
         for (std::size_t i = 0; i < s.emitted.size() && i < 4096; ++i) extra += (i ? "," : "") + std::to_string(s.emitted[i]);
         extra += "]";
+        if (s.lane_spec && s.lane_spec->selector())
+            extra += ",\"speculation_selector\":" + serve::Json(sp::selector_receipt(*s.lane_spec->selector())).dump();
         if (s.ctx) extra += std::string(",\"context_draft\":\"") + qc::context_mode_name(s.ctx->mode) + "\",\"copy_first_steps\":" +
             std::to_string(s.ctx->copy_first_steps) + ",\"context_extended_steps\":" + std::to_string(s.ctx->extended_steps) +
             ",\"context_rows\":" + std::to_string(s.ctx->context_rows) + ",\"copy_first_accepted\":" + std::to_string(s.ctx->context_accepted) +
@@ -1178,8 +1340,8 @@ int main(int argc, char** argv) {
             << " (effective " << ((qc::copy_wide_switch() < 0 ? qc::copy_wide_pays(qc::copy_rows_default(), qc::copy_wide_model()) : qc::copy_wide_switch() == 1) ? "on" : "off")
             << ": wide " << qc::copy_wide_model().wide_ms << " ms vs 8-row " << qc::copy_wide_model().narrow_a_ms + 8 * qc::copy_wide_model().narrow_b_ms
             << " ms), copy_wide_accept=" << qc::copy_wide_accept_default()
-            << ", context_draft_effective=" << qc::context_mode_name(o.http_slots > 1 ? qc::context_mode_default() : qc::ContextMode::off)
-            << ", context_draft_applicable=" << (o.http_slots > 1 ? "cohort" : "no (single-slot loop)") << std::endl;
+            << ", context_draft_effective=" << qc::context_mode_name(qc::context_mode_default())
+            << ", context_draft_applicable=" << (o.http_slots > 1 ? "cohort" : "single lane") << std::endl;
         qp::Prefill engine(o.engine);
         o.engine.max_positions = engine.max_positions();  // resolved limit for admission, cache and capabilities
         std::cerr << "strix-cuda-qwen-serve: loaded " << engine.describe() << std::endl;

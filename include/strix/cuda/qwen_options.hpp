@@ -11,6 +11,7 @@
 #include "strix/mtp_draft_profiles.hpp"
 #include "strix/session/drafter_discovery.hpp"
 #include "strix/session/speculation_default.hpp"
+#include "strix/session/mtp_draft_discovery.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -39,6 +40,8 @@ struct Request {
     pr::Inputs inputs;                     // lever options (cli) and the environment lookup (empty: process env)
     bool print_effective_config = false;   // --print-effective-config
     std::optional<bool> release_by_layer;  // typed explicitly
+    bool no_mtp = false;
+    bool auto_mtp = true;
     bool blocks_typed = false;             // --blocks / --block-rows typed: the schedule is the caller's
     bool no_mtp = false;                   // --no-mtp: skip the default sidecar or disable a typed one
     ::strix::session::kv_precision::Request kv;  // --kv (strix/session/kv_precision.hpp)
@@ -102,6 +105,7 @@ inline bool take(int argc, char** argv, int& i, Request& r) {
         else if(value==qwen_packs::gsq_i8_turbo_contract) c.expert_arithmetic=qwen_packs::ExpertArithmetic::gsq_i8_turbo;
         else throw std::invalid_argument("--expert-arithmetic requires incumbent, gsq-iq3s-a8-dot4-cuda-v1, gsq-iq-bf16mma-cuda-v1 or gsq-iq-i8mma-turbo-cuda-v1");
     }
+    else if (a == "--no-mtp") r.no_mtp = true;
     else if (a == "--mtp-sidecar") c.mtp_sidecar_gguf = next();
     else if (::strix::session::speculation_opt_out_argument(a)) r.no_mtp = true;
     else if (a == "--draft-vocab") c.draft_vocab = next();
@@ -238,6 +242,10 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         out.choice = cp::choose(out.resolution);
     }
     apply(out.choice, c);
+    if (r.no_mtp) {
+        c.mtp_sidecar_gguf.clear();
+        c.draft_vocab.clear();
+    }
     c.route_policy.reset(); // a new request resolves its supplied environment once
     c = resolve_route(std::move(c), r.inputs.env);
     out.choice.moe_route_bf16 = c.route_policy->enabled;
@@ -262,17 +270,12 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
     const auto name = [&](std::string n, std::string v, std::string why) { out.differences.push_back({std::move(n), std::move(v), std::move(why)}); };
     const auto* mtp_env = r.inputs.env ? r.inputs.env(::strix::session::speculation_environment)
                                        : ::strix::envcfg::text(::strix::session::speculation_environment);
-    if (r.no_mtp || ::strix::session::speculation_environment_off(mtp_env)) {
+    // The speculation switch (--no-mtp or the shared environment switch) clears the draft assets; otherwise a served
+    // run discovers its MTP sidecar below (one discovery, after the expert arithmetic is settled).
+    const bool mtp_off = r.no_mtp || ::strix::session::speculation_environment_off(mtp_env);
+    if (mtp_off) {
         c.mtp_sidecar_gguf.clear();
         c.draft_vocab.clear();
-    } else if (entry == Entry::serve && c.mtp_sidecar_gguf.empty() && !c.model_gguf.empty() && !c.route_policy->enabled) {
-        std::vector<::strix::session::DrafterCandidate> candidates;
-        for (const auto& draft : ::strix::mtp_draft_profiles)
-            candidates.push_back({draft.name, draft.source_path, draft.logical_name, draft.sidecar_bytes, ::strix::mtp_drafter_dir});
-        if (const auto found = ::strix::session::discover_drafter_sidecar(c.model_gguf, candidates, ::strix::mtp_recommended_draft_profile)) {
-            c.mtp_sidecar_gguf = found->path.string();
-            name("mtp_sidecar", "on", found->how);
-        }
     }
     if (entry == Entry::serve) {
         if (r.release_by_layer.value_or(false))
@@ -312,6 +315,18 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
     if (entry != Entry::serve && c.model_gguf.empty() && !default_model.empty()) {
         c.model_gguf = std::string(default_model);
         name("model_gguf", c.model_gguf, "prefill service default file name when --model is absent");
+    }
+    // Served MTP by default: a registry draft trained for this target (its declared architecture and shape) beside the
+    // model; never with the incumbent arithmetic replaced, a route policy or narrowed experts; --mtp-depth 0 skips it.
+    if (entry == Entry::serve && r.auto_mtp && !mtp_off && c.mtp_sidecar_gguf.empty() &&
+        !c.model_gguf.empty() && !c.route_policy->enabled && !c.expert_narrow &&
+        c.expert_arithmetic == qwen_packs::ExpertArithmetic::incumbent) {
+        const std::filesystem::path model(c.model_gguf);
+        const auto candidates = session::mtp_drafter_candidates(model, session::mtp_target_shape(model));
+        if (const auto draft = session::discover_drafter_sidecar(model, candidates, mtp_recommended_draft_profile)) {
+            c.mtp_sidecar_gguf = draft->path.string();
+            name("mtp_sidecar_gguf", c.mtp_sidecar_gguf, draft->how);
+        }
     }
     if (c.model_gguf.empty() || c.tables_dir.empty() || c.rope_table.empty())
         throw std::invalid_argument("--model, --tables and --rope-table are required");
