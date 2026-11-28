@@ -1,4 +1,5 @@
 """End-to-end source, planner and per-layer pack CLI checks."""
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -21,8 +22,8 @@ def write_shard(path, tensors):
     return len(payload)
 
 
-def write_moments(path, consumer, width, full=False):
-    ids = struct.pack("<I", 42)
+def write_moments(path, consumer, width, full=False, token=42):
+    ids = struct.pack("<I", token)
     tag = "v4" if full else "diagonal-v1"
     header = (f"strix-calib-moments/{tag} 1 1 0\nwindow {hashlib.sha256(ids).hexdigest()} 1\n").encode()
     diagonal = [float(1 + 15 * (i % 3 == 0)) for i in range(width)]
@@ -126,9 +127,56 @@ def run(packer, planner, work):
     assert read_pack("importance.lp")[0] == checkpoint
     assert read_pack("full.lp")[1][a][2] != outputs[a][2], "feedback emitted the RTN bytes"
 
+    # Score via separate evaluation windows, then write the same calibrated candidate from the selected widths.
+    for i, name in enumerate([a, b]):
+        write_moments(work / f"{i}.eval", name, 128, token=43)
+    selection = ["--model", ".", "--plan", "plan.tsv", "--threads", "4",
+                 "--moments", "full.moments", "--moments", "1.moments",
+                 "--eval", "0.eval", "--eval", "1.eval", "--heldout", "gate.txt", "--table", "auto"]
+    (work / "plan.tsv").write_text(
+        f"tensor\tformat\tbytes\tcoder\n{a}\tsp3\t104\tboth\n{b}\tsp3\t104\timportance\n", encoding="ascii")
+    layer_map = work / "layers.tsv"
+    layer_map.write_text(f"tensor\tlayer\n{a}\tfirst\n{b}\tsecond\n", encoding="ascii")
+    wide = ["--sp-layer-map", "layers.tsv"]
+    study = [*wide, "--sp-max-bits", "3"]
+    cli(packer, *selection, *wide, "--sp-error-limit", "100", "--sp-plan-out", "all.tsv",
+        "--report", "sensitivity.tsv")
+    with (work / "sensitivity.tsv").open(encoding="ascii", newline="") as report:
+        errors = {(row["tensor"], row["format"]): float(row["rel_error"])
+                  for row in csv.DictReader(report, delimiter="\t")}
+    limit = max(errors[a, "sp3"], errors[b, "sp2"])
+    assert limit < errors[a, "sp2"]
+    cli(packer, *selection, *study, "--sp-error-limit", str(limit), "--sp-plan-out", "mixed.tsv")
+    assert (work / "mixed.tsv").read_text(encoding="ascii").splitlines()[1:] == [
+        f"{a}\tsp3\t104\tboth", f"{b}\tsp2\t72\timportance"]
+    tight = max(errors[a, "sp4"], errors[b, "sp2"])
+    assert tight < errors[a, "sp3"]
+    cli(packer, *selection, *wide, "--sp-error-limit", str(tight), "--sp-plan-out", "wide.tsv")
+    assert (work / "wide.tsv").read_text(encoding="ascii").splitlines()[1:] == [
+        f"{a}\tsp4\t136\tboth", f"{b}\tsp2\t72\timportance"]
+    mixed = selection.copy()
+    mixed[mixed.index("plan.tsv")] = "mixed.tsv"
+    cli(packer, *mixed, "--out", "mixed.lp")
+    mixed_identity, packed = read_pack("mixed.lp")
+    assert mixed_identity == checkpoint and [packed[x][0] for x in (a, b)] == ["strix.sp3", "strix.sp2"]
+    assert packed[a][2] != outputs[a][2]
+    layer_map.write_text(f"tensor\tlayer\n{a}\tsame\n{b}\tsame\n", encoding="ascii")
+    cli(packer, *selection, *study, "--sp-error-limit", str(limit), "--sp-plan-out", "same.tsv")
+    assert (work / "same.tsv").read_text(encoding="ascii").splitlines()[1:] == [
+        f"{a}\tsp3\t104\tboth", f"{b}\tsp3\t104\timportance"]
+    assert "no permitted SP width" in cli(
+        packer, *selection, *study, "--sp-error-limit", "0", "--sp-plan-out", "refused.tsv", exit_code=1).stderr
+    assert not (work / "refused.tsv").exists()
+    overlap = selection.copy()
+    overlap[overlap.index("0.eval")] = "full.moments"
+    assert "calibration and evaluation statistics share" in cli(
+        packer, *overlap, *study, "--sp-error-limit", "100",
+        "--sp-plan-out", "overlap.tsv", exit_code=1).stderr
+
     # Change only the companion scale in a different shard.
     payloads[1][a + "_scale_inv"] = ("F8_E8M0", [2, 4], bytes([125]) + scales[1:])
     write_shard(work / "1.safetensors", payloads[1])
+    (work / "plan.tsv").write_text(plan.stdout, encoding="utf-8")
     cli(packer, *base, "--technique", "rtn", "--out", "changed.lp")
     changed, outputs = read_pack("changed.lp")
     assert changed != checkpoint and outputs[a][1] != first_source

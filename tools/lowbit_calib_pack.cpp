@@ -30,8 +30,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -107,6 +107,9 @@ struct Rule {
 
 struct Args {
     std::string model, out, report, dequant_out, plan, probe, checked_role;
+    std::string layer_map, sensitivity_plan;
+    std::optional<double> sp_error_limit;
+    unsigned sp_max_bits = 4U;
     std::vector<std::string> moments, eval, heldout;
     std::size_t moments_bytes = std::numeric_limits<std::size_t>::max();
     std::vector<Rule> rules;
@@ -139,6 +142,21 @@ Args parse(int argc, char** argv) {
         else if (arg == "--moments") a.moments.push_back(value());
         else if (arg == "--eval") a.eval.push_back(value());
         else if (arg == "--plan") a.plan = value();
+        else if (arg == "--sp-layer-map") a.layer_map = value();
+        else if (arg == "--sp-plan-out") a.sensitivity_plan = value();
+        else if (arg == "--sp-error-limit") {
+            const auto text = value();
+            std::size_t end = 0;
+            const double limit = std::stod(text, &end);
+            if (end != text.size() || !std::isfinite(limit) || limit < 0.0)
+                throw std::invalid_argument("--sp-error-limit must be finite and nonnegative");
+            a.sp_error_limit = limit;
+        }
+        else if (arg == "--sp-max-bits") {
+            const auto bits = integer(value());
+            if (bits < 2U || bits > 4U) throw std::invalid_argument("--sp-max-bits must be 2, 3 or 4");
+            a.sp_max_bits = static_cast<unsigned>(bits);
+        }
         else if (arg == "--probe-source") a.probe = value();
         else if (arg == "--moments-bytes") {
             const auto bytes = integer(value());
@@ -168,6 +186,12 @@ Args parse(int argc, char** argv) {
     }
     if (!std::isfinite(a.damp) || a.damp < 0.0) throw std::invalid_argument("--damp must be finite and nonnegative");
     if (a.model.empty()) throw std::invalid_argument("need --model");
+    if (!a.layer_map.empty() || !a.sensitivity_plan.empty() || a.sp_error_limit || a.sp_max_bits != 4U) {
+        if (a.layer_map.empty() || a.sensitivity_plan.empty() || !a.sp_error_limit || a.eval.empty() ||
+            !a.out.empty() || !a.dequant_out.empty() || !a.checked_role.empty() || !a.probe.empty() || a.compare)
+            throw std::invalid_argument("SP sensitivity needs --sp-layer-map, --sp-plan-out, --sp-error-limit and "
+                                        "independent --eval; use a separate invocation to write the pack");
+    }
     if (!a.probe.empty()) {
         if (!a.plan.empty() || !a.rules.empty() || !a.out.empty() || !a.dequant_out.empty() || !a.report.empty() ||
             !a.moments.empty() || !a.eval.empty() || !a.heldout.empty() || !a.checked_role.empty() || a.compare)
@@ -266,6 +290,81 @@ std::map<std::string, Selection, std::less<>> select(const Args& args, const wei
         })) throw std::invalid_argument("calibrated matrices require --moments");
     return selected;
 }
+
+constexpr std::array<Format, 3> kSpFormats{Format::sp2, Format::sp3, Format::sp4};
+
+class LayerSensitivity {
+public:
+    LayerSensitivity(const Args& args, const std::map<std::string, Selection, std::less<>>& selected)
+        : limit_(*args.sp_error_limit), formats_(std::span(kSpFormats).first(args.sp_max_bits - 1U)) {
+        std::ifstream in(args.layer_map);
+        std::string line;
+        if (!std::getline(in, line)) throw std::invalid_argument("cannot read " + args.layer_map);
+        if (line.ends_with('\r')) line.pop_back();
+        if (line != "tensor\tlayer") throw std::invalid_argument("invalid sensitivity layer map header");
+        while (std::getline(in, line)) {
+            if (line.ends_with('\r')) line.pop_back();
+            const auto tab = line.find('\t');
+            if (tab == std::string::npos || tab == 0U || tab + 1U == line.size() ||
+                line.find('\t', tab + 1U) != std::string::npos)
+                throw std::invalid_argument("invalid sensitivity layer map row");
+            const auto name = line.substr(0, tab);
+            const auto source = selected.find(name);
+            if (source == selected.end() || !is_sp(source->second.format) || source->second.technique == Technique::rtn)
+                throw std::invalid_argument("sensitivity map tensor must select calibrated SP storage: " + name);
+            const auto layer = layers_.try_emplace(line.substr(tab + 1U)).first;
+            if (!matrices_.emplace(name, Matrix{&layer->second}).second)
+                throw std::invalid_argument("duplicate sensitivity map tensor " + name);
+        }
+        if (!in.eof()) throw std::runtime_error("cannot finish reading " + args.layer_map);
+        if (matrices_.size() != selected.size())
+            throw std::invalid_argument("sensitivity map must list every selected tensor");
+    }
+
+    [[nodiscard]] std::span<const Format> formats() const { return formats_; }
+
+    void record(const std::string& name, Format format, std::size_t rows, std::size_t columns, double error) {
+        const auto candidate = static_cast<std::size_t>(std::ranges::find(formats_, format) - formats_.begin());
+        auto& matrix = matrices_.at(name);
+        matrix.rows = rows;
+        matrix.columns = columns;
+        matrix.layer->worst[candidate] = std::max(matrix.layer->worst[candidate], error);
+    }
+
+    void write(const std::string& path, const std::map<std::string, Selection, std::less<>>& selected) {
+        for (auto& [layer, scores] : layers_) {
+            const auto end = scores.worst.begin() + static_cast<std::ptrdiff_t>(formats_.size());
+            const auto best = std::find_if(scores.worst.begin(), end, [&](double error) { return error <= limit_; });
+            if (best == end) throw std::runtime_error("no permitted SP width within the proxy error limit for " + layer);
+            scores.format = formats_[static_cast<std::size_t>(best - scores.worst.begin())];
+        }
+        std::ofstream out(path);
+        if (!out) throw std::runtime_error("cannot open " + path);
+        out << "tensor\tformat\tbytes\tcoder\n";
+        for (const auto& [name, matrix] : matrices_) {
+            const auto* label = format_name(matrix.layer->format);
+            const auto size = wei::strixpack_matrix_bytes(wei::strixpack_format(label), matrix.rows, matrix.columns);
+            out << name << '\t' << label << '\t' << size << '\t' << technique_name(selected.at(name).technique) << '\n';
+        }
+        out.close();
+        if (!out) throw std::runtime_error("cannot finish " + path);
+    }
+
+private:
+    struct Layer {
+        std::array<double, kSpFormats.size()> worst{};
+        Format format = Format::sp4;
+    };
+    struct Matrix {
+        Layer* layer;
+        std::size_t rows{}, columns{};
+    };
+
+    std::map<std::string, Layer, std::less<>> layers_;
+    std::map<std::string, Matrix, std::less<>> matrices_;
+    double limit_;
+    std::span<const Format> formats_;
+};
 
 struct Coded {
     std::vector<std::uint8_t> bytes;
@@ -412,6 +511,8 @@ constexpr std::string_view kUsage =
     "  --out FILE               calibrated pack; --checked-role ROLE checks one projection role of it\n"
     "  --report FILE            per-matrix numerical report\n"
     "  --technique NAME --damp X --threads N --compare --proxy-stride N --table fixed|auto\n"
+    "  --sp-layer-map FILE --sp-error-limit X --sp-plan-out FILE [--sp-max-bits 2|3|4]\n"
+    "                           score calibrated SP widths with separate --eval moments and write a layer plan\n"
     "  --dequant-out FILE       dequantised copy for diagnostics\n"
     "  --probe-source FILE      read-only standalone probe\n"
     "See docs/engine/lowbit-calibration.md.\n";
@@ -455,11 +556,13 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto selected = select(args, checkpoint, resolve);
+        std::optional<LayerSensitivity> sensitivity;
+        if (args.sp_error_limit) sensitivity.emplace(args, selected);
         const bool report_sp = std::ranges::any_of(selected, [](const auto& item) { return is_sp(item.second.format); });
         // Diagnostics and the pack take new paths, including when their names
         // resolve through equivalent parent paths.
         std::set<std::filesystem::path> outputs;
-        for (const auto* path : {&args.out, &args.report, &args.dequant_out})
+        for (const auto* path : {&args.out, &args.report, &args.dequant_out, &args.sensitivity_plan})
             if (!path->empty() && (std::filesystem::exists(std::filesystem::symlink_status(*path)) ||
                                    !outputs.insert(std::filesystem::weakly_canonical(std::filesystem::absolute(*path))).second))
                 throw std::invalid_argument("output already exists or aliases another output: " + *path);
@@ -477,6 +580,7 @@ int main(int argc, char** argv) {
         if (!args.report.empty()) {
             report.open(args.report, std::ios::trunc);
             if (!report) throw std::runtime_error("cannot open report " + args.report);
+            if (sensitivity) report << std::setprecision(std::numeric_limits<double>::max_digits10);
             report << "tensor\tinput\tcal_rows\teval_rows\tformat\ttechnique\trel_error\tselected";
             if (report_sp) report << "\ttable\tweight_sqnr_db";
             report << '\n';
@@ -534,6 +638,11 @@ int main(int argc, char** argv) {
                 arms.push_back({Format::q4, false, Technique::rtn});
                 if (selection.technique != Technique::rtn) arms.push_back({Format::q4, false, selection.technique});
             }
+            if (sensitivity) {
+                arms.clear();
+                for (const auto candidate : sensitivity->formats())
+                    arms.push_back({candidate, fit, selection.technique});
+            }
             for (const auto& a : arms) {
                 const auto tech = a.tech;
                 auto coded = arm(a);
@@ -545,7 +654,8 @@ int main(int argc, char** argv) {
                         throw std::runtime_error(name + ": proxy signal on input " + input_name +
                                                  " is zero or not finite, relative error unavailable");
                 }
-                const bool chosen = a.format == format && a.fit == fit && tech == selection.technique;
+                if (sensitivity) sensitivity->record(name, a.format, n, k, err.relative());
+                const bool chosen = !sensitivity && a.format == format && a.fit == fit && tech == selection.technique;
                 if (a.format == format && a.fit == fit && tech == Technique::rtn) total_rtn += err.error;
                 if (chosen) total_sel += err.error;
                 if (!args.report.empty()) {
@@ -655,6 +765,12 @@ int main(int argc, char** argv) {
         if (!args.report.empty()) {
             report.close();
             if (!report) throw std::runtime_error("cannot finish report " + args.report);
+        }
+        if (sensitivity) {
+            sensitivity->write(args.sensitivity_plan, selected);
+            std::cout << "strix-lowbit-calib-pack/v1 sensitivity matrices " << selected.size()
+                      << " seconds " << seconds_since(t0) << '\n';
+            return 0;
         }
         if (writer)
             if (const auto status = writer->finish(); !status) throw std::runtime_error("write pack: " + status.detail);
