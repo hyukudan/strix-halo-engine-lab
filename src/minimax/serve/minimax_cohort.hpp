@@ -308,10 +308,14 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
 }
 
 // The decoder's configuration for this route: a prompt is ONE prefill call (the private path's prefill rows), and the
-// lanes draft from their context (the private lead's prompt lookup) beside the device drafter's blocks.
+// lanes draft from their context (the private lead's prompt lookup) beside the device drafter's blocks. Prompt pacing:
+// the private lead admits the next whole prompt without waiting for decode time (it reconsiders the next candidate at
+// once), so a waiting prompt owes no decode time (prompt_share 0: one prompt call and one decode pass per step). The
+// shared default share 1 would hold each admission until the decoders got as many ms as the previous prefill took.
 [[nodiscard]] inline strix::serve::CohortConfig config(std::uint64_t capacity, bool windows = true) {
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);
+    c.prompt_share = 0.0;
     if (!windows) {
         c.context_draft = false;
         c.max_draft = 0U;

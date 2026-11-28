@@ -588,6 +588,8 @@ void admission_hooks() {
     const auto drafts = mc::config(4096);
     check(drafts.prompt_slice == 4096U && drafts.context_draft && drafts.max_draft != 0U,
           "config: the route's default keeps the lookup drafts");
+    check(config.prompt_share == 0.0 && drafts.prompt_share == 0.0,
+          "config: a waiting prompt owes no decode time (the lead admits whole prompts back to back)");
     const auto options = mc::replica_options();
     check(options.local_ops && options.collective_reads && options.frame_words == 16384U,
           "replica options: local commits, collective reads, 64 KiB frames");
