@@ -516,6 +516,8 @@ public:
     void prefill_mtp_cancel();
     // True only when every piece can honor an exact layer-unit budget.
     [[nodiscard]] bool prefill_units_admit(std::uint64_t rows) const;
+    // True when prefill pieces are cut even (sequence-parallel prefill on): layer-unit totals follow LayerUnits::even.
+    [[nodiscard]] bool prefill_pieces_even() const;
     [[nodiscard]] std::uint32_t prefill_units_done() const;
     [[nodiscard]] std::uint32_t prefill_units_total() const;
     [[nodiscard]] bool prefill_units_active() const;

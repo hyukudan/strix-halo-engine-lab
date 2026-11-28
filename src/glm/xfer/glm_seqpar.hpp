@@ -2,6 +2,7 @@
 // Host-only TP2 token ownership and wire offsets. Odd chunks use the legacy path:
 // Channel exchanges equal byte counts in each direction.
 #include "glm_traits.hpp"
+#include "strix/session/prefill_session.hpp"
 #include <stdexcept>
 #include <algorithm>
 #include <limits>
@@ -39,6 +40,11 @@ struct SeqparRows {
     }
 };
 [[nodiscard]] constexpr bool seqpar_admits(unsigned rows) { return rows >= 2 && rows % 2 == 0; }
+// Rows of the next prefill piece: with sequence-parallel prefill on, every multi-row piece is even (an odd piece
+// gives its last row to the next piece), so an odd prompt keeps seqpar for all but a final 1-row piece.
+[[nodiscard]] constexpr unsigned seqpar_piece_rows(unsigned remaining, unsigned max_rows, bool seqpar_on) {
+    return strix::session::even_piece_rows(remaining, max_rows, seqpar_on);
+}
 [[nodiscard]] constexpr SeqparRows seqpar_rows(unsigned rows, unsigned rank) {
     if (!seqpar_admits(rows) || rank > 1) throw std::invalid_argument("glm seqpar: even rows >= 2 and rank 0/1 required");
     return {rank * (rows / 2), rows / 2};

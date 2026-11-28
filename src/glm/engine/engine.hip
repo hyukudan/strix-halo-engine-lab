@@ -2622,8 +2622,8 @@ struct Engine::Impl {
         const std::size_t C = std::max<std::size_t>(1, opt.max_rows);
         no_mtp.at(slot) = 1;  // before the first chunk mutates the slot (an exception mid-prefill keeps MTP refused)
         std::vector<Row> rows;
-        for (std::size_t c0 = 0; c0 < tokens.size(); c0 += C) {
-            const std::size_t n = std::min(C, tokens.size() - c0);
+        for (std::size_t c0 = 0, n = 0; c0 < tokens.size(); c0 += n) {
+            n = xfer::seqpar_piece_rows(static_cast<unsigned>(tokens.size() - c0), static_cast<unsigned>(C), pf_seqpar);
             rows.resize(n);
             for (std::size_t i = 0; i < n; ++i) rows[i] = Row{slot, tokens[c0 + i], pos0 + c0 + i};
             embed_chunk = embeds.empty() ? strix::session::EmbedSplice{} : embeds.slice(c0, c0 + n);
@@ -2710,7 +2710,7 @@ struct Engine::Impl {
         return opt.pf_pipeline != 2 && !kv_shard;
     }
     bool prefill_units_admit(std::uint64_t rows) const {
-        const strix::session::LayerUnits lu{rows, static_cast<std::uint32_t>(std::max<std::size_t>(1, opt.max_rows)), opt.layers};
+        const strix::session::LayerUnits lu{rows, static_cast<std::uint32_t>(std::max<std::size_t>(1, opt.max_rows)), opt.layers, pf_seqpar};
         return opt.prefill_units && lu.all_pieces_pausable([this](std::uint32_t r) { return unit_pausable(r); });
     }
     RowSet row_set() const { return {X, X2, F, hz, hrr, mix, xc, xn, part, hfin, hidden, rlog, wts, ids, tok_d, slot_d, pos_d}; }
@@ -2765,7 +2765,7 @@ struct Engine::Impl {
         units.pos0 = pos0;
         units.tokens.assign(tokens.begin(), tokens.end());
         units.embeds = std::move(embeds);
-        const strix::session::LayerUnits lu{tokens.size(), static_cast<std::uint32_t>(std::max<std::size_t>(1, opt.max_rows)), opt.layers};
+        const strix::session::LayerUnits lu{tokens.size(), static_cast<std::uint32_t>(std::max<std::size_t>(1, opt.max_rows)), opt.layers, pf_seqpar};
         units.total = static_cast<std::uint32_t>(lu.total());
     }
     // At most `n` layer units (~0U: the rest). true: the prompt is complete, `out` as prefill_mtp's (`ctl` is used
@@ -2788,7 +2788,7 @@ struct Engine::Impl {
             std::uint32_t budget = n;
             while (budget != 0 && units.c0 < tokens.size()) {
                 const std::size_t c0 = units.c0;
-                const auto R = static_cast<unsigned>(std::min(C, tokens.size() - c0));
+                const auto R = xfer::seqpar_piece_rows(static_cast<unsigned>(tokens.size() - c0), static_cast<unsigned>(C), pf_seqpar);
                 std::vector<Row>& rows = units.rows;
                 if (units.layer == 0) {
                     rows.resize(R);
@@ -3288,6 +3288,7 @@ bool Engine::prefill_mtp_advance(std::uint32_t units, Exchange::MergeCtl& ctl, M
 void Engine::prefill_mtp_cancel() { impl_->prefill_mtp_cancel(); }
 std::uint32_t Engine::prefill_units_done() const { return impl_->units.done; }
 bool Engine::prefill_units_admit(std::uint64_t rows) const { return impl_->prefill_units_admit(rows); }
+bool Engine::prefill_pieces_even() const { return impl_->pf_seqpar; }
 std::uint32_t Engine::prefill_units_total() const { return impl_->units.total; }
 bool Engine::prefill_units_active() const { return impl_->units.active; }
 std::vector<std::uint32_t> Engine::step(std::span<const Row> rows) { return impl_->step(rows); }

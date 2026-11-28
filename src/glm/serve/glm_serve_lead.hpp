@@ -144,6 +144,7 @@ struct LeadConfig {
     // engine's max_rows), `prefill_units_layers` units per piece (strix/session/prefill_session.hpp LayerUnits).
     std::uint32_t prefill_units_rows = 0;
     std::uint32_t prefill_units_layers = 45;
+    bool prefill_units_even = false;  // the engine cuts even pieces (sequence-parallel prefill): LayerUnits::even
     // Engine admission for all pieces of the remaining prompt; absent means token chunks.
     std::function<bool(std::uint64_t)> prefill_units_admit;
     // 1: one `prefill-timeline` line per chunked prompt on stderr.
@@ -654,12 +655,12 @@ private:
                         (!cfg_.pin_admits || cfg_.pin_admits(n, p.done, n)))) {  // the session's max_rows pieces must be admitted calls
             const bool start = !p.units;
             if (start) {
-                const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers};
+                const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers, cfg_.prefill_units_even};
                 p.units = true;
                 p.units_done = 0;
                 p.units_total = lu.total();
             }
-            const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers};
+            const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers, cfg_.prefill_units_even};
             const std::uint64_t base = lu.base_units(p.chunk, p.units_done);
             const auto plan = cfg_.interleave.plan(base, p.units_total - p.units_done, lanes, base, p.ms_per_unit);
             u = plan.tokens;
