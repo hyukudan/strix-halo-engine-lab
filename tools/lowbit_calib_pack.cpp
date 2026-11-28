@@ -105,6 +105,11 @@ struct Rule {
     Format format;
 };
 
+struct ExpertRule {
+    std::string layers;
+    Format gate_up, down;
+};
+
 struct Args {
     std::string model, out, report, dequant_out, plan, probe, checked_role;
     std::string layer_map, sensitivity_plan;
@@ -113,6 +118,7 @@ struct Args {
     std::vector<std::string> moments, eval, heldout;
     std::size_t moments_bytes = std::numeric_limits<std::size_t>::max();
     std::vector<Rule> rules;
+    std::vector<ExpertRule> experts;
     Technique technique = Technique::both;
     double damp = 0.01;
     unsigned threads = 0, proxy_stride = 1;
@@ -139,6 +145,20 @@ Args parse(int argc, char** argv) {
         };
         if (arg == "--model") a.model = value();
         else if (arg == "--inkling2-mini") a.inkling2_mini = true;
+        else if (arg == "--inkling-experts") {
+            const auto text = value();
+            const auto equal = text.find('=');
+            if (equal == std::string::npos || equal == 0U)
+                throw std::invalid_argument("--inkling-experts LAYERS=sp2|sp3[/sp2|sp3]");
+            const auto formats = std::string_view(text).substr(equal + 1U);
+            const auto slash = formats.find('/');
+            const auto gate_up = parse_format(formats.substr(0, slash));
+            const auto down = slash == std::string_view::npos ? gate_up : parse_format(formats.substr(slash + 1U));
+            const auto admitted = [](Format f) { return f == Format::sp2 || f == Format::sp3; };
+            if (!admitted(gate_up) || !admitted(down))
+                throw std::invalid_argument("--inkling-experts supports SP2 and SP3");
+            a.experts.push_back({text.substr(0, equal), gate_up, down});
+        }
         else if (arg == "--moments") a.moments.push_back(value());
         else if (arg == "--eval") a.eval.push_back(value());
         else if (arg == "--plan") a.plan = value();
@@ -193,14 +213,17 @@ Args parse(int argc, char** argv) {
                                         "independent --eval; use a separate invocation to write the pack");
     }
     if (!a.probe.empty()) {
-        if (!a.plan.empty() || !a.rules.empty() || !a.out.empty() || !a.dequant_out.empty() || !a.report.empty() ||
+        if (!a.plan.empty() || !a.rules.empty() || !a.experts.empty() || !a.out.empty() || !a.dequant_out.empty() || !a.report.empty() ||
             !a.moments.empty() || !a.eval.empty() || !a.heldout.empty() || !a.checked_role.empty() || a.compare)
             throw std::invalid_argument("--probe-source is a read-only standalone operation");
         return a;
     }
     if (!a.checked_role.empty() && a.out.empty()) throw std::invalid_argument("--checked-role requires --out");
-    if (a.rules.empty() == a.plan.empty())
-        throw std::invalid_argument("need --storage rules or --plan");
+    if (!a.experts.empty() && !a.inkling2_mini) throw std::invalid_argument("--inkling-experts needs --inkling2-mini");
+    if (!a.experts.empty() && a.sp_error_limit && a.sp_max_bits > 3U)
+        throw std::invalid_argument("Inkling expert sensitivity needs --sp-max-bits 2 or 3");
+    if ((a.rules.empty() && a.experts.empty()) == a.plan.empty())
+        throw std::invalid_argument("need --storage or --inkling-experts rules, or --plan");
     if (!a.eval.empty() && a.eval.size() != a.moments.size())
         throw std::invalid_argument("need one --eval file for each --moments file");
     if (a.moments.empty() && a.compare) throw std::invalid_argument("--compare requires --moments");
@@ -211,6 +234,18 @@ Args parse(int argc, char** argv) {
 }
 
 using ResolveSource = std::function<wei::PackMatrixSource(std::string_view)>;
+
+#if defined(STRIX_PACK_INKLING2_MINI)
+void require_shared_expert_input(const wei::calib::MomentSet& set, std::string_view gate, std::string_view up) {
+    const auto* first = set.find(gate);
+    const auto* second = set.find(up);
+    if (!first || !second || std::ranges::find(first->consumers, gate) == first->consumers.end() ||
+        std::ranges::find(second->consumers, up) == second->consumers.end() ||
+        first->width != second->width || first->layout != second->layout || first->window_rows != second->window_rows ||
+        first->h != second->h)
+        throw std::runtime_error(std::string(gate) + ": fused gate/up requires matching moments for both halves");
+}
+#endif
 
 void probe(const wei::PackCheckpoint& checkpoint, const std::string& name, const ResolveSource& resolve) {
     const auto* tensor = checkpoint.find(name);
@@ -283,6 +318,21 @@ std::map<std::string, Selection, std::less<>> select(const Args& args, const wei
             });
             if (rule != args.rules.end()) selected.emplace(tensor.name, Selection{tensor.name, rule->format, args.technique});
         }
+#if defined(STRIX_PACK_INKLING2_MINI)
+        for (const auto& rule : args.experts) {
+            for (const auto layer : strix::inkling2::parse_mini_layer_list(rule.layers)) {
+                for (unsigned expert = 0; expert < strix::inkling2::kExperts; ++expert) {
+                    const auto add = [&](std::string_view role, Format format) {
+                        auto name = strix::inkling2::mini_expert_pack_name(layer, expert, role);
+                        if (!selected.emplace(name, Selection{name, format, args.technique}).second)
+                            throw std::invalid_argument("matrix selected twice: " + name);
+                    };
+                    add("gate_up", rule.gate_up);
+                    add("down", rule.down);
+                }
+            }
+        }
+#endif
     }
     if (selected.empty()) throw std::invalid_argument("no matrices selected");
     if (args.moments.empty() && std::ranges::any_of(selected, [](const auto& item) {
@@ -506,6 +556,7 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
 constexpr std::string_view kUsage =
     "usage: strix-lowbit-calib-pack --model INDEX (--storage SUBSTRING=q4|q6|sp4|sp3|sp2 ... | --plan FILE) [options]\n"
     "  --inkling2-mini          read the model through the Inkling 2 Mini source adapter\n"
+    "  --inkling-experts LAYERS=sp2|sp3[/sp2|sp3]  select whole physical layers (gate_up/down)\n"
     "  --moments FILE           activation moments (repeatable); --moments-bytes N caps the bytes read\n"
     "  --eval FILE / --heldout FILE   scoring inputs (repeatable)\n"
     "  --out FILE               calibrated pack; --checked-role ROLE checks one projection role of it\n"
@@ -728,10 +779,21 @@ int main(int argc, char** argv) {
                     for (const auto& name : input.consumers) {
                         const auto it = selected.find(name);
                         if (it != selected.end()) inputs.push_back(&it->second);
+#if defined(STRIX_PACK_INKLING2_MINI)
+                        if (!args.inkling2_mini || name != input.name) continue;
+                        const auto fused = strix::inkling2::mini_fused_expert_names(name);
+                        const auto joint = selected.find(fused.gate_up);
+                        if (joint == selected.end() || cal.find(joint->first)) continue;
+                        require_shared_expert_input(cal, name, fused.up);
+                        if (eval) require_shared_expert_input(*eval, name, fused.up);
+                        inputs.push_back(&joint->second);
+#endif
                     }
                     if (inputs.empty()) continue;
                     const auto* held = proxy.find(input.name);
                     if (!held) throw std::runtime_error("evaluation statistics lack " + input.name);
+                    if (sensitivity && held->consumers != input.consumers)
+                        throw std::runtime_error(input.name + ": evaluation and calibration list different consumers");
                     wei::calib::require_rows(input, "calibration");
                     wei::calib::require_rows(*held, eval ? "evaluation" : "calibration");
                     const bool needs_factor = std::ranges::any_of(inputs, [&](const Selection* item) {

@@ -155,6 +155,9 @@ routes.json. The diagonal moments track the row presented to each projection. Em
 records unit channel gains and a separate per-token count. Route counts sum logical visits into
 physical layers. A gate or up expert entry names one logical half of the fused source, decoded with
 the same BF16 conversion as the exact CPU projection.
+For whole expert layers, use `--inkling2-mini --inkling-experts LAYERS=sp2|sp3[/sp2|sp3]` with optional
+separate down width. The packer reuses the existing separate gate and up moments for the fused
+`gate_up` tensor after checking that the two captures agree. The CPU study can score a fused pack.
 
 The qualification script's inventory command records geometry and retained bytes. Its arm command
 writes a description for one role, format and coder. A matrices entry has name, rows, columns,

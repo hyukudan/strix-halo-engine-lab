@@ -247,6 +247,7 @@ struct MiniHostDecoder::Impl {
                 if (projection == MiniExpertProjection::down) {
                     if (study_project(mini_expert_pack_name(layer, expert, "down"), row, output)) return;
                 } else {
+                    if (study->project(mini_expert_pack_name(layer, expert, "gate_up"), row, output, 0U)) return;
                     gate_packed = study_project(mini_expert_pack_name(layer, expert, "gate"), row, output.first(kExpertWidth));
                     up_packed = study_project(mini_expert_pack_name(layer, expert, "up"), row, output.last(kExpertWidth));
                     if (gate_packed && up_packed) return;

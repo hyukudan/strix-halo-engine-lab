@@ -1,5 +1,6 @@
 #include "inkling2/inkling2_mini_checkpoint.hpp"
 #include "inkling2/inkling2_mini_attention_prepare.hpp"
+#include "inkling2/inkling2_mini_pack_source.hpp"
 #include "inkling2/inkling2_mini_resident_weights.hpp"
 #include "strix/serve/json.hpp"
 
@@ -361,6 +362,28 @@ bool check_weight_reads(HeaderSource& source, const wei::TensorIndex& index) {
                  wei::Error::unsupported_shape))
         return false;
 
+    wei::PackCheckpoint checkpoint;
+    wei::PackMatrixSource gate_up;
+    std::vector<float> joint;
+    if (!expects(mini::mini_pack_source(checkpoint, text, mini::mini_expert_pack_name(19, expert, "gate_up"), gate_up),
+                 wei::Error::ok) ||
+        gate_up.rows != 2U * mini::kExpertWidth || gate_up.columns != mini::kHiddenWidth ||
+        !expects(gate_up.decode(joint), wei::Error::ok) || joint[0] != 2.0F || joint[gate_up.columns] != 1.0F ||
+        joint[mini::kExpertWidth * gate_up.columns] != 8.0F || source.payload_reads() != 10U)
+        return false;
+    const auto halves = mini::mini_fused_expert_names(mini::mini_expert_pack_name(19, expert, "gate"));
+    if (halves.gate_up != mini::mini_expert_pack_name(19, expert, "gate_up") ||
+        halves.up != mini::mini_expert_pack_name(19, expert, "up") ||
+        !mini::mini_fused_expert_names("model.llm.layers.19.mlp.gate.weight").gate_up.empty()) return false;
+    if (mini::parse_mini_layer_list("2,5-7") != std::vector<unsigned>{2, 5, 6, 7}) return false;
+    for (const auto invalid : {"2,", "1-2,2", "24", "7-5"}) {
+        try {
+            (void)mini::parse_mini_layer_list(invalid);
+            return false;
+        } catch (const std::invalid_argument&) {
+        }
+    }
+
     constexpr std::string_view bf16_name = "model.llm.embed.weight";
     constexpr std::string_view f32_name = "model.llm.layers.0.mlp.gate.bias";
     const auto* bf16 = text.find(bf16_name);
@@ -375,7 +398,7 @@ bool check_weight_reads(HeaderSource& source, const wei::TensorIndex& index) {
            scalars[0] == 1.0F && scalars[1] == -2.0F &&
            expects(text.read(f32_name, std::span(scalars).first(1), 1), wei::Error::ok) && scalars[0] == 3.5F &&
            expects(text.read(f32_name, scalars, 127), wei::Error::unsupported_shape) &&
-           source.payload_reads() == 8;
+           source.payload_reads() == 12;
 }
 
 // The attention certificate admits the one-plane class only for finite, bounded weights and gains; an empty one
