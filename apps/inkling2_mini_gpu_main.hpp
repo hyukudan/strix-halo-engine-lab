@@ -15,6 +15,7 @@
 #include "inkling2/inkling2_mini_resident_dspark.hpp"
 #include "inkling2/inkling2_mini_weight_device.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/serve/inkling2_chat.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/embed_splice.hpp"
@@ -87,8 +88,11 @@ public:
             // and the drafter's acceptance with it and measured no gain (ink_rtx s4, block drafter, 5 prompts: geometric
             // mean 0.967x), so a drafting load keeps the tier below (EXACT bits) on its one-row steps.
             const bool split = decode_split && !dspark && !dflash;
-            if (decode_split && !split) std::cerr << "inkling2 decode attention split declined (drafting load: the band row "
-                                                     "was measured without speculation)\n";
+            if (decode_split && !split)
+                strix::profile::record_decline({std::string(kMiniDecodeSplit), "1", "0",
+                                                strix::profile::DeclineOrigin::conflict, {},
+                                                "drafting load: the band row was measured without speculation"},
+                                               std::cerr);
             plain_->select_decode_split(split);
             decoder_.set_plain_row_route([this](unsigned token, std::span<float> logits) {
                 return plain_->decode(token, logits);
