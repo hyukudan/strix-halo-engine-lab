@@ -22,6 +22,11 @@ golden dumped with the tiled command. The server names any missing flag before l
 The two commands, verified on a 124 GiB Strix Halo node with the 111.3 GB UD-Q4_K_XL target, are in
 [engine/serving/serving.md](engine/serving/serving.md#one-node-explicit-sidecar-mtp-recipe).
 
+The [HTTP execution guide](engine/serving/serving.md#drafter-selection-in-serving)
+covers drafter selection, grouped prompt prefill and replica routing. Use
+[effective configuration inspection](toggles.md#inspect-the-effective-configuration)
+to see which startup levers the route admits.
+
 ## Exposing the servers
 
 Qwen and DeepSeek publish executed features at `GET /v1/capabilities`; each response's `strix` object

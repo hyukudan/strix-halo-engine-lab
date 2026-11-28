@@ -9,6 +9,22 @@ This page keeps every published Qwen measurement with its build and conditions, 
 the tuning switches. How the tables are read and what "exact" covers: [methodology](../../methodology.md). Build
 instructions: [getting started](../../getting-started/README.md).
 
+## Tier defaults
+
+| Tier | HIP | CUDA |
+|---|---|---|
+| EXACT | Dense-A8 reference prefill with exact tiled scheduling where admitted. MTP auto with a matching draft bundle | Reference arithmetic with the exact expert decode tile |
+| FAST (model preset) | Eligible FP16 WMMA prefill and HC output WMMA. BF16 routing, FP16 GDN chunks and the reduced QSA budget in the admitted short prefill band | Eligible HC and QSA tensor-core prefill, deferred prompt work for MTP and the FAST expert arithmetic with compatible weights |
+| TURBO | Admitted FAST, measured `cap9` MoE route pruning at 4,096–32,768 prompt tokens on the one-lane gfx1151 prefill route, plus the calibrated low-bit decode pack when admitted | Native profile admission can select the integer expert prefill with a compatible pack and enough rows |
+
+The HIP tiled route enables expert union and router rows in all tiers where they fit.
+The TURBO HIP preset discovers the named calibrated pack beside the model. It replaces
+the GDN input/output projections and shared-expert decode rows. Attention projections
+retain their native weights. An absent pack falls back to native weights with a recorded
+reason. Explicit weight settings take precedence. `--turbo-weights off` keeps native weights.
+MTP remains asset- and route-dependent. Two full-model workers can use the
+[replica router](../../engine/serving/serving.md#replica-routing).
+
 <a id="qwen-recommended-command"></a>
 
 ## Run
@@ -29,7 +45,7 @@ Add `--print-effective-config` to inspect before HIP initialization. See [Defaul
 Eligible plain CLI prompts automatically select known-prefix tiled prefill (T8192 for long prompts,
 T4096 at 4K), expert union, router rows and the tier's prefill arithmetic: `--profile fast` and `--profile turbo` run
 `fast-prefill-f16wmma-v1` with `hc_output_wmma`; `--profile exact` runs the bit-exact dense-A8 reference
-prefill with `hc_output_wmma` off; a run without `--profile` resolves the FAST preset (the model's `presets.default`, as `strix run` does). EXACT is the reference and costs about +4.4 s at 32K and +66.9 s at 262K against the default (audit verification, not a new measurement). Context is sized automatically;
+prefill with `hc_output_wmma` off; a run without `--profile` resolves the FAST preset (the model's `presets.default`, as `strix run` does). Context is sized automatically;
 beyond 8192 the resolver adds `--unqualified-context`. Registered residency (`--residency register`)
 is the default on UMA; automatic page locking warns and continues unlocked on failure, as before.
 An explicit `STRIX_MODEL_REGISTER_MLOCK=1` refuses startup if locking fails; `STRIX_MODEL_REGISTER_MLOCK=0` disables locking, see [Registered page lock](../../operations/model-weight-residency.md#registered-page-lock). FP16 prefill has its own exact reference and is not bit-identical to dense-A8 serial prefill.

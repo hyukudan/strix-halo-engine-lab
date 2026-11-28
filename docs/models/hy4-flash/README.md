@@ -94,12 +94,28 @@ strix-hy4-rank PART1.gguf PART2.gguf --ids-file prompt.ids --gen 128 --context 4
 `--ids-file` holds token ids (comma or space separated). `--prompt-rows R` runs the prompt in batched windows of R rows.
 Without it the prompt runs position by position under the default tier word. `--top 0` prints only the greedy id.
 
-The speculative decode drafts with the pack's next-token block. The DFly2 block drafter is opt-in:
-`--dfly-arm sel` runs it beside the next-token block under the shared per-regime selector (`--dfly-arm only`: alone),
-its shard from `--dfly FILE` or beside the pack; the server takes `--dfly FILE|beside`. A shard beside the pack is never
-bound by discovery alone. The selector stays opt-in until its policy fix (bar measured after warm-up, re-probe) lands
-and an ABAB per regime shows it never slower: measured as the default it ran 44.90 vs 45.67 tok/s in the record regime
-and 45.10 vs 48.55 tok/s (-7.1 %) in the agentic regime, with equal ids.
+The speculative decode drafts with the pack's next-token block. `--dfly-arm sel` opts in to
+DFlash 2 alongside MTP under the [per-regime selector](../../architecture/09-speculative-decoding.md#per-regime-drafter-selector).
+`--dfly-arm only` selects the block alone. Both modes read a shard named by `--dfly FILE` or
+found beside the pack. A named file also opts into `sel` when no arm mode is given.
+The server accepts `--dfly FILE|beside` for the shared selector with MTP enabled.
+
+## Tier defaults
+
+| Tier | HIP prefill and head | Speculation |
+|---|---|---|
+| EXACT (BASE reference) | Position-by-position prompt on one node unless a window is requested. Layer-split pairs use a window | Bundled MTP on eligible one-node or TP decode |
+| FAST (model preset) | Qualified batched prompt, Q8 head copy and one-node MHA prefill in the measured regimes | Bundled MTP on eligible one-node or TP decode |
+| TURBO | Admitted FAST rows | Bundled MTP on eligible one-node or TP decode |
+
+The FAST one-node prompt schedule can use 2,048 or 4,096 rows according to the regime.
+Each distinct routed expert is read once per eligible multirow verification window in
+all tiers. `STRIX_HY4_ROWS_EXPERT_UNION=0` restores per-row dispatch. The HIP prefill
+A8 producer and the Q8 and prefill store epilogues are on where admitted. The proposed
+IU4 attention pack remains pending. Two whole-model workers can use the
+[replica router](../../engine/serving/serving.md#replica-routing).
+
+### Pair launch
 
 Two nodes (rank 0 holds the embedding and layers [0, K); rank 1 holds layers [K, 42) and the head; K defaults to 21):
 

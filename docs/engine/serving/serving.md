@@ -77,6 +77,33 @@ The process prints `strix serve: listening on ADDR:PORT` on stderr once it accep
 one-line JSON receipt (`"mode":"native-mtp-http-serve"`, the number of served requests) on stdout
 when it stops.
 
+## Drafter selection in serving
+
+The [per-regime drafter selector](../../architecture/09-speculative-decoding.md#per-regime-drafter-selector)
+is being bound in the server. Hy4 HIP's whole-model server binds the selector when started with
+`--dfly FILE|beside` and MTP enabled. The request reports its route in `hy4_drafters`.
+Inkling's automatic MTP sidecar route can speculate with one live lane. Its HIP CLI
+DFlash 2 selector defaults apply to the CLI. Selector measurements on that route describe
+single-request CLI decode.
+
+## Grouped prompt prefill
+
+DeepSeek V4.1's HIP pair and Inkling 2 Mini's HIP resident server enable automatic grouped
+prompt prefill in all three tiers where the route qualifies. Waiting whole short prompts of
+the same route class can share a pass with separate state and a bounded row budget. DeepSeek
+negotiates the common capacity across ranks. Inkling groups on the eligible BF16 prompt path.
+An ineligible prompt runs separately. Start with `STRIX_SERVE_PREFILL_GROUP=0` to serve
+prompts separately, or use the `STRIX_SERVE_PREFILL_GROUP_MEMBERS` and
+`STRIX_SERVE_PREFILL_GROUP_ROWS` limits to bound a group.
+
+## Replica routing
+
+Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5 Bolt E4B declare the
+whole-model replica form. A single worker uses the one-node form. A router deployment can
+use two eligible whole-model workers for independent requests. Match model assets, backend and
+effective tier across workers. A request stays on one worker and keeps that node's execution
+identity. See [replica launch and checks](../../models/inkling2-mini/README.md#two-nodes-replicas).
+
 ## Default prompt prefill
 
 On the qualified native Qwen checkpoint and target, HTTP serving resolves its known-prefix

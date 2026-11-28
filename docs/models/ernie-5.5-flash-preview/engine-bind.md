@@ -99,6 +99,12 @@ soft-capped SwiGLU with a sigmoid on the raw gate. Hard-cap and plain SwiGLU
 are available for operator probes. Native captures are still required for
 checkpoint parity at the compression boundary and for activation quantization.
 
+## Tier defaults
+
+The model data selects EXACT. The profile registry is empty. The inventory and
+host binding declare no automatic FAST or TURBO acceleration, drafter selector,
+or production serving defaults.
+
 ## Next tasks for a target-only first token
 
 1. **Freeze the numerical contract.** Obtain independent fixtures for SiTU at

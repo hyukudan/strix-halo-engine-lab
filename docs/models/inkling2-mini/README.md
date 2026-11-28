@@ -126,6 +126,37 @@ before the first pass, the picks are published after the last one, and every
 lane of the cohort is retired if a pass fails. The packed route uses one kernel for gate/up with BF16
 activation and one for down with ordered expert combine.
 
+## Tier defaults
+
+The model preset is EXACT. The resident HIP CLI uses the MTP sidecar and DFlash 2
+under the [per-regime selector](../../architecture/09-speculative-decoding.md#per-regime-drafter-selector)
+when greedy auto speculation admits a valid `mtp.safetensors` and `dflash2/` beside the
+checkpoint. The server's MTP sidecar proposes only with one live lane. The CUDA CLI
+discovers the MTP sidecar and takes DFlash 2 only when named.
+
+| Tier | HIP resident CLI block arm | Block `wins_ties` | Additional HIP arithmetic |
+|---|---|---|---|
+| EXACT | Automatic with a valid asset | true | BF16 attention and head, BF16 expert operand image |
+| FAST | Automatic with a valid asset | true | SP4 attention projections and head for one decode lane at 916–2,141 resident positions, with the matching pack |
+| TURBO | Automatic with a valid asset | true | FAST SP4 where eligible. IU4 expert prefill at 1,143–35,170 prompt tokens on one lane |
+
+SP4 changes decode arithmetic and prefills on the BF16 route. An eligible resident instance
+can keep the pack for the requests that match its band. `STRIX_INK_LOWBIT_HEAD=0` disables SP4.
+The TURBO IU4 prefill band applies on gfx1151 and uses the BF16 tile outside the band.
+`STRIX_INK_MOE_W4A4=0` disables it. The checkpoint's NVFP4/MXFP8 expert storage is available
+in every tier. Native NVFP4 expert compute and calibrated TURBO decode remain explicit.
+The HIP controller fuses eligible decode, verify and cohort calls of 1–16 rows in every tier.
+`STRIX_RESIDUAL_CONTROLLER_FUSED=0` restores the separate launches. Prepared attention round
+folding and the shared multirow expert union are on in every HIP tier where admitted.
+`STRIX_MOE_R1_UNION=0` restores per-row dispatch. The served CLI-style prefill route is the default. CUDA also
+defaults to projected attention bias and the screened decode head. See
+[serving defaults](../../engine/serving/serving.md#grouped-prompt-prefill) for grouping and replica routing.
+
+| Tier | Device | Regime | Date and base receipt | Result |
+|---|---|---|---|---|
+| FAST | One Strix Halo node (gfx1151) | Resident CLI, one greedy request, SP4 attention and head, five code and two prose prompts with two repetitions | 2026-11-28, `47f64ab942` | Selector with block ties 1.089× geometric mean vs MTP alone, minimum 0.978×. Token IDs agree |
+| TURBO | One Strix Halo node (gfx1151) | HTTP prefill, first request at 35,170 tokens, 36,864-position capacity | 2026-11-28, `a729d50b2e` | BF16 tile 18.215 / 18.268 s, IU4 16.774 / 16.810 s |
+
 ## Two nodes: replicas
 
 The model fits one node, so two nodes serve independent requests as

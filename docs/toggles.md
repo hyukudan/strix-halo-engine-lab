@@ -20,63 +20,52 @@ You only need this page to inspect a path, to debug, or to move the engine to di
 - A missing precondition (pack, library, memory) drops its item and prints one line on stderr.
 - Pair apps need the same value on both ranks.
 
-## Profiles: exact vs FAST
+<a id="profiles-exact-vs-fast"></a>
 
-| Profile | What it does |
-|---|---|
-| `--profile exact` (alias `default`) | Current production path; exports no profile overrides. This is the default. |
-| `--profile fast` | Adds every qualified bit-changing option, and the rows selected for fast ahead of their receipt (stamped "qualification in progress" in the receipt). Rows that are neither stay off (see `--allow-pending`). MiniMax: the qualified bundle `mm-fast-pf-v2` (the same members and prefill identity as `STRIX_MM_FAST_PREFILL=1`; refused with `--baseline`). GLM pair: nothing (`STRIX_GLM_PF_WMMA` is unqualified for fast: its FAST prefill set fails the 8K quality gate; it runs only when set explicitly). DeepSeek pair: the FAST bundle `ds41-fast-pf-v1` with its Engram / shared / MoE FP16 levers (selected together ahead of a full receipt: FAST gate v2, no replay, final PASS for prompts <= 8,192 on 882 rows; provisional above, 32K class 126 rows; the receipt says "qualification in progress"). A set switch, `0` included, wins. |
-| `--profile quality` | A higher-precision pack where one exists (Nemotron EXL3). Otherwise equal to `default`. |
-| `--profile` on `strix-cuda-ds41-prefill-service` | DS41 RTX prefill service: takes the same word (`exact`/`default`, `fast`; `STRIX_DS41_PROFILE`) and `--allow-pending` as the replica, through the same resolver (`strix/profiles/ds41_rtx.hpp`). Today every fast row is pending (listed in `levers`, never used), so `fast` runs as `exact`. |
+## Profiles and automatic admission
 
-Named profiles exist for Qwen, the DeepSeek pair, Gemma4/Nemotron and `strix-glm5-rank`. Every word parser, Gemma 4 and the GLM RTX producer included, takes `exact` (= `default`) through the shared tier parser; engines without a TURBO column refuse `turbo` with that reason.
-MiniMax takes the same words (`--profile exact|fast|...`); `--profile NAME:PROMPT.u32:STEPS` still runs a timed session.
-The CUDA Qwen dense 27B CLIs (`strix-cuda-qwen35-decode`, `strix-cuda-qwen35-spec`) take the same word, `--profile exact|default|fast|quality`
-(`exact` = `default`; `turbo` is refused: no TURBO bar for this engine yet). One table, `include/strix/profiles/qwen_dense_cuda.hpp`, resolved by
-the shared resolver for both CLIs: `fast` turns on each lever only in the regime where its gate passed; an explicit option wins and
-`exact` changes nothing (same options, same `--print-effective-config` bytes). Under `fast` the effective config adds a `profile:` block
-(each lever, its status, the identity a `profile` row turns on, and why a pending row is off) and a `profile-fingerprint`. The engine
-identity names every applied lever.
+`--profile exact|fast|turbo` sets the requested tier. EXACT (also spelled `default` where
+supported) preserves the engine's declared reference identity. FAST enables qualified
+arithmetic in the regimes covered by its receipts. TURBO is opt-in and inherits eligible
+FAST rows. A TURBO addition needs evidence of a gain over FAST in that regime. The model's
+omitted-profile preset is separate from the explicit `default` alias. Some backends project
+TURBO onto their FAST column. The model manifests and native profile tables define the
+effective defaults.
 
-| Lever (option) | `fast` turns it on when | Off switch |
+| Model | Omitted profile in model data | Tier and backend details |
 |---|---|---|
-| `--prefill-arith fast4` | decode CLI large prefill, `--turbo-weights onfly\|converted` (W4A4 gate 8K/32K passed) | `--prefill-arith exact` |
-| `--prefill-gdn chunk16tc` | same regime (FAST `gdn-chunk16-tf32-v2`, identity `-gdnc16t2`; gated with FAST4 at 8K and with FAST4 + attn8 at 32K) | `--prefill-gdn chunk16` (f32 scan) or `serial` |
-| `--prefill-gdn chunk16` | never under `fast` (explicit choice; f32 scan, gated together with FAST4) | `--prefill-gdn serial` |
-| `--prefill-hid bf16` | never (opt-in with `--prefill-arith fast4`; FAST `nvfp4-tile-h16-v1`, identity `-h16`, quality gate pending) | `--prefill-hid f32` |
-| `--prefill-attn8 on` | same regime, prompt of at least 8,192 tokens (8K and 32K gates passed) | `--prefill-attn8 off` |
-| `--split-k fast` | spec CLI (decode windows), `--turbo-weights onfly\|converted`: FAST `nvfp4-splitk-fast-v1` (gate passed; spec verify 0.6-0.7 % faster). Decode CLI: pending (its `fast` already applies FAST4; that combination has no gate yet) | `--split-k exact` |
-| `--decode-attn8 on` | pending on both CLIs (no qualified regime yet: gate at 8K / 28K / 64K not run). Decode / verify attention on e4m3 tensor cores over the e4m3 K/V shadow, identity `-d8`; verify rows give the same bits as one-row decode; on the spec CLI it also covers the prefill windows. Explicit `--decode-attn8 on` runs it in any regime | `--decode-attn8 off` |
+| Qwen3.8-Flash-Next | FAST | [HIP and CUDA](models/qwen3.8/README.md#tier-defaults) |
+| Qwen3.8-27B | FAST | [HIP and CUDA](models/qwen3.8-27b/README.md#tier-defaults) |
+| DeepSeek V4.1 Flash | FAST | [HIP pair and CUDA](models/deepseek-v4.1/production-defaults.md#product-profiles) |
+| GLM-5.3 Flash | FAST | [HIP pair and CUDA](models/glm-5.3/README.md#tier-defaults) |
+| MiniMax M3.1 Flash | FAST | [HIP pair](models/minimax-m3.1/README.md#tier-defaults) |
+| Hy4-flash | FAST | [HIP](models/hy4-flash/README.md#tier-defaults) |
+| Inkling 2 Mini | EXACT | [HIP and CUDA](models/inkling2-mini/README.md#tier-defaults) |
+| Nemotron 3.5 Bolt E4B | FAST | [Gemma4-family HIP](models/nemotron-3.5-bolt-e4b/README.md#profiles) |
+| ERNIE 5.5 Flash Preview | EXACT | [Inventory and host binding](models/ernie-5.5-flash-preview/engine-bind.md#tier-defaults) |
 
-The spec CLI prefills through decode windows, so only `split_k` and `decode_attn8` are offered there.
-GLM rank accepts `--profile exact|fast|quality|turbo` (also `--profile=NAME` and `default` as an alias for `exact`).
-Bare `--profile` still enables kernel timing and can be combined with a named profile. GLM `fast` selects no prefill
-lever. `turbo` selects the incumbent `STRIX_GLM_PF_WMMA=1`, which also enables MLA, KDA and fused attention WMMA
-when their own switches are unset or empty. Explicit settings win, and `--baseline` / `STRIX_GLM_BASELINE=1` vetoes
-the profile addition. `quality` uses default settings with a notice. Both ranks must agree on the effective WMMA
-settings. The existing startup guards still apply.
+### Inspect the effective configuration
 
-See the [Qwen profiles](optimizations.md#qwen-product-profiles),
-[DeepSeek pair profiles](optimizations.md#product-profiles-pair) and [GLM FAST row](optimizations.md#glm-pf-wmma-x).
-FAST changes the numerics. Use it when throughput matters more than bit-identical output.
+Use `--print-effective-config` with the same model, backend, tier and flags as the intended
+launch. It reports the decision with the information known at inspection time. Unknown
+prompt lengths, live lanes and load-time memory may leave entries pending. A pack can be kept
+resident for eligible requests across the instance's capacity, while each request selects it
+only inside its own measured band.
 
-| Switch | Engine | Default | What it does |
-|---|---|---|---|
-| `STRIX_QPF2K_MOE_ROUTE_BF16=1`, `--prefill-moe-route-bf16` | qwen | off (on in `fast`) | BF16 MoE routing in prefill. |
-| `STRIX_QPF2K_GDN_FP16_CHUNK=1`, `--gdn-fp16-chunk` | qwen | off (on in `fast`) | FP16 GDN chunk in prefill. |
-| `STRIX_RECURRENT_STATE=f32\|f16\|bf16` | qwen | `f32` | FAST, opt-in: storage type of the Gated DeltaNet state matrix (see below). |
-| `--prefill-exact-fp16` | qwen | off | Forces the exact FP16 prefill path. |
-| `STRIX_DS41_FAST_MOE=1` | deepseek | off (`fast`) | Relaxed MoE epilogue. |
-| `STRIX_DS41_FAST_PREFILL=1` | deepseek | off | Opt-in. Profile `ds41-fast-pf-v1` (one resolver, `include/strix/ds41_fast_profile.hpp`): `STRIX_DS41_FAST_ATTN=2` + `STRIX_DS41_FAST_MOE=1` + `STRIX_DS41_FAST_DENSE=1`; a lever variable that is set wins. Changes logits. Pair gate against exact (1,280 teacher-forced rows, 20 prompts, true next-token labels, both ranks equal): pooled KL 0.0108, top-1 97.7 %, dNLL +0.0049: passes KL <= 0.02, top-1 >= 93 % and the floor-relative dNLL limit +0.0155 (mean + 2 sd of three one-ulp layer-0 null arms on the same binary, `strix-gate --dnll-rule floor`; see [tools/strix-gate](../tools/strix-gate/README.md)). Warm pair prefill, engine, fresh process: 2,952 / 8,192 / 11,594 / 32,768 tokens 893 -> 1,037, 1,165 -> 1,377, 1,203 -> 1,425, 1,285 -> 1,546 tok/s; GPU clocks per token at 8K 2.17 M -> 1.89 M. Serve keeps its prefix and session caches off while `STRIX_DS41_FAST_ATTN=2` or `STRIX_DS41_FAST_DENSE=1` is in effect (`prefix_continuation_decline()`: flash runs only from position 0 and the FAST dense route follows the rows of each piece, so a restored state would continue on other arithmetic); the reason is printed at start and in `prefix_cache_declined`. |
-| `STRIX_DS41_FAST_ATTN=2` | deepseek | off | Opt-in. BF16 one-pass sparse attention on the shared flash core (`ds41-attn-bf16flash-v1`; `1` = the older f16 WMMA form, slower than exact). Gate alone (1,280 rows): KL 0.0108, top-1 97.2 %, dNLL +0.0120: passes the floor-relative limit +0.0155, fails the fixed 0.01 dNLL limit. |
-| `STRIX_DS41_FAST_DENSE=1` | deepseek | off | Opt-in. Dense Q8_0 x A8 products (q_b, o_a, o_b; calls of at least `STRIX_DS41_FAST_DENSE_MIN_ROWS`, default 128) in one FP16 WMMA chain on the shared dense core, policy `dense-q8a8-f16-v1` (`src/core/f16_dense_q8a8.hpp`; `STRIX_F16_Q8A8_WAVES=8\|16` forces the CTA height, same bits). Gate alone (1,280 rows): KL 0.0100, top-1 98.1 %, dNLL +0.0146: passes the floor-relative limit +0.0155, fails the fixed 0.01 dNLL limit. |
-| `STRIX_DS41_FAST_ENGRAM=1` | deepseek | off | Opt-in, explicit (not a member of `STRIX_DS41_FAST_PREFILL`). Policy `ds41-engram-f16wmma-v1`: the Engram KV projection (layers 1 and 14, x [rows][6144] x W FP16 [25600][6144]) on the shared dense FP16 WMMA core (`src/core/f16_dense_tall.hpp`) instead of the exact FP32 FMA chain; x rounded to FP16, a device scan sends views with \|x\| >= 2^16, Inf or NaN to the exact kernel. Pair, FAST + bounded replay R=256, warm: 2,952 tokens 2,238 -> 2,085 ms, 8,192 tokens 5,223 -> 4,784 ms. Gate (20 prompts x 65 rows, with FAST + R=256): KL 0.0109, top-1 96.6 %, dNLL -0.0019 (floor limit +0.0099): PASS. |
-| `STRIX_DS41_FAST_SHARED=1` | deepseek | off | Opt-in, explicit (not a member of `STRIX_DS41_FAST_PREFILL`). Policy `ds41-shared-f16-v1`: the prefill shared expert's gate, up and down (Q8_0 x A8) on the FAST dense core (`dense-q8a8-f16-v1`, FP16 WMMA) with the exact `swiglu_a8` epilogue between them, as the CUDA FAST shared expert. Calls under `STRIX_DS41_FAST_DENSE_MIN_ROWS` keep the exact kernels. Changes logits (FAST gate). |
-| `STRIX_DS41_FAST_MOE_F16=1` | deepseek | off | Opt-in, explicit, acts with `STRIX_DS41_FAST_MOE` (relaxed routed experts). Policy `ds41-moe-f16wmma-v1`: the relaxed kernels in their FP16-operand form (A8 rows times an exact per-row power of two and decoded weights each rounded once to FP16, `v_wmma_f32_16x16x16_f16`, FP32 accumulation over the whole K, no per-group epilogue). Changes logits (FAST gate). |
-| `STRIX_F16_Q8A8_WPACK=0` | shared (DeepSeek binds it) | on | Weight decode of policy `dense-q8a8-f16-v1`: on = two Q8_0 weights per packed FP16 operation (perm, packed subtract, packed multiply); `0` = one FP32 product per weight, the previous form. Same bits (all 65,536 scales x 256 codes through the stager, plus every DS41 shape); DS41 rank-0 dense at 11.6K about -1.2 % (1,024-row chunks) to -3.3 % (680-row tail). Kit: `ds41/dense-forms` (docs/benchmarking.md). |
-| `STRIX_GLM_PF_WMMA=1` | glm | on with `--profile turbo`, otherwise off | WMMA prefill. Set `=1` to opt in or `=0` to disable the umbrella even in `turbo`. |
+A requested lever that falls back records one `strix-decline/v1` line with the lever,
+requested and effective values, origin, regime and reason. Origins include resolution,
+load, request, memory, conflict and backend. The profile receipt includes `declined` when
+populated. Where the serving adapter exposes the record, check `/v1/capabilities` for startup
+decisions and the response's `strix` object for the applied request policy.
 
-`STRIX_RECURRENT_STATE` (FAST, opt-in, never part of a profile) stores the GDN recurrent state matrix as `f16` or `bf16` instead of `f32`: kernels widen each element, update in f32 and narrow on store (round to nearest even), so outputs differ from the f32 run. Equal storage types alone do not establish equality across routes with different rounding boundaries. One resolver (`strix::recurrent_state_policy()`) sets `ModelContract::recurrent_state`, the single source for HIP dispatch, matrix sizing (half the bytes) and session layout identity. Shared session restore rejects cross-type layouts. CUDA application startup currently refuses typed state until prefill rounding is independent of scheduling and prefix history; low-level typed CUDA kernels remain experimental. RTX handoff/import also refuses typed state on both ends until the wire protocol negotiates a producer state contract; equal f16/bf16 byte counts and an echoed consumer identity are insufficient. F32 behavior and identities are unchanged. Routes that still read the state as f32 refuse a 16-bit type through `recurrent_state_route_refusal`. Kernel-level ABAB of the storage types: `scripts/bench/gdn-state/run.sh BIN OUT` (fixture `bench-state16`); these measurements do not qualify application performance or model fidelity.
+### Promotion manifest
+
+New sealed promotion rows pair held-out quality evidence with an interleaved timing receipt.
+The resolver matches the lever and identity to the tier and execution regime, including the
+device product, pack content identity, route and rank count. A row applies only when that key
+and its measured band match. The checked-in
+[promotion manifest](../data/profile/promotion-receipts.json) currently has an empty
+`promotions` array. Existing admitted rows come from the recorded profile tables.
 
 ## All-on: `--all-on` (`STRIX_ALL_ON=1`)
 
@@ -335,7 +324,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_PF_SEQPAR` | glm | auto | [glm-pf-seqpar](optimizations.md#glm-pf-seqpar) |
 | `STRIX_GLM_PF_STAGED` | glm | 1 | [glm-pf-staged](optimizations.md#glm-pf-staged) |
 | `STRIX_GLM_PF_SUMEXP` | glm | 1, 1 | [glm-pf-sumexp](optimizations.md#glm-pf-sumexp) |
-| `STRIX_GLM_PF_WMMA` | glm | on with `--profile turbo`, otherwise off | [glm-pf-wmma-x](optimizations.md#glm-pf-wmma-x) |
+| `STRIX_GLM_PF_WMMA` | glm | on in eligible FAST and TURBO bands | [glm-pf-wmma-x](optimizations.md#glm-pf-wmma-x) |
 | `STRIX_GLM_PF_WMMA_LIVE_FRAG` | glm | 1 | [glm-pf-wmma-live-fragments](optimizations.md#glm-pf-wmma-live-fragments) |
 | `STRIX_GLM_PF_WMMA_SHARED128` | glm | 1 | [glm-pf-wmma-shared128](optimizations.md#glm-pf-wmma-shared128) |
 | `STRIX_HY4_PF_STORE_EPILOGUE` | hy4 | on | [hy4-pf-store-epilogue](optimizations.md#hy4-pf-store-epilogue) |

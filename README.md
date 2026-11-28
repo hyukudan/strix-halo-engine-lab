@@ -12,7 +12,7 @@ How we measure and what "exact" covers: [methodology](docs/methodology.md).
 
 ## Results
 
-Measured on 2026-11-25 on `main` at commit `ca2de6ae8`, on AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S, 128 GB per
+Historical results measured on 2026-11-25 on `main` at commit `ca2de6ae8`, on AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S, 128 GB per
 node), one Release HIP build per node (GCC 15.2, HIP clang 24.0, ROCm 10.1, Linux 7.4 with the in-tree `amdgpu`). A pair
 is two nodes over USB4 and runs the same binary on both. Power limits are the node defaults; the GPU clock and power were
 sampled during every request: long prefills ran at 1,950–2,900 MHz and 120–150 W per node.
@@ -34,7 +34,7 @@ FAST identities it applies). See [methodology](docs/methodology.md) for measurem
 | MiniMax M3.1 Flash | pair | HTTP served | plain | FAST | same | 27.1 / 26.9 | 1K 415 / 457, 8K 709 / 660, 32K 640 / 611 | `ca2de6ae8` |
 | MiniMax M3.1 Flash | pair | HTTP served | plain | TURBO | same | 26.7 / 26.6 | 1K 422 / 459, 8K 709 / 662, 32K 674 / 624 | `ca2de6ae8` |
 | GLM-5.3 Flash | pair | HTTP served | default | EXACT | 2,037 / 8,108 / 31,258; decode after 362 | 40.2 / 42.8 | 2K 531, 8K 629 / 604, 32K 578 / 552 | `ca2de6ae8` |
-| GLM-5.3 Flash | pair | HTTP served | default | FAST (resolves to the EXACT route) | same | 41.1 / 41.1 | 2K 530, 8K 628 / 596, 32K 568 / 545 | `ca2de6ae8` |
+| GLM-5.3 Flash | pair | HTTP served | default | FAST (exact prefill in this run) | same | 41.1 / 41.1 | 2K 530, 8K 628 / 596, 32K 568 / 545 | `ca2de6ae8` |
 | GLM-5.3 Flash | pair | HTTP served | default | TURBO (FP16 WMMA prefill) | same | 41.3 / 41.3 | 2K 718, 8K 949 / 941, 32K 879 / 854 | `ca2de6ae8` |
 | Qwen3.8-Flash-Next | 1 node | CLI | plain (no MTP drafter bundle on our nodes) | EXACT | 2,048 / 8,192 / 32,500 | 20.6–22.1 | 2K 1,435, 8K 1,667 / 1,840, 32K 1,669 / 1,677 | `ca2de6ae8` |
 | Qwen3.8-Flash-Next | 1 node | CLI | plain | FAST | same | 21.6–21.9 | 2K 1,673, 8K 1,865 / 1,880, 32K 1,681 / 1,663 | `ca2de6ae8` |
@@ -51,26 +51,10 @@ FAST identities it applies). See [methodology](docs/methodology.md) for measurem
 | Hy4-flash | 1 node | CLI | plain | TURBO (prompt rows 4096 by the tier) | 8,192 | 15.65 | 739 / 728 | `ca2de6ae8` |
 | Hy4-flash | pair (layer split) | CLI | plain | FAST (the pair always runs a batched prompt) | 4,096 / 8,192 / 32,500 | 12.3–14.0 | 4K 1,265 / 1,216, 8K 1,327 / 1,387, 32K 1,328 (one run) | `ca2de6ae8` |
 | Hy4-flash | pair (TP) | CLI | plain | FAST / `exact` | 1,024 | 22.64 / 22.42 | — | `ca2de6ae8` |
-| Inkling 2 Mini | 1 node | HTTP served | plain | EXACT (FAST and TURBO resolve to the same route on HIP) | 2,280 / 9,116 / 35,170; decode after 396 | 23.6 / 23.6 (after 35,170: 20.9) | 2K 591 / 591, 8K 601 / 595, 32K 578 / 568 | `ca2de6ae8` |
+| Inkling 2 Mini | 1 node | HTTP served | plain | EXACT | 2,280 / 9,116 / 35,170; decode after 396 | 23.6 / 23.6 (after 35,170: 20.9) | 2K 591 / 591, 8K 601 / 595, 32K 578 / 568 | `ca2de6ae8` |
 
-**Lower than the previous table (2026-11-21, `d3a89ae16` / `f42edd05e`).** The previous rows were mostly CLI runs
-with other prompt sets, so part of each change is the route and the prompt:
-- DeepSeek V4.1 Flash EXACT prefill at 2K (791.9 before) and 8K (1,123.8 before).
-- MiniMax M3.1 Flash EXACT prefill at 1K (472.3 before); the second 8K repeat (587) is below the previous 621.6.
-- GLM-5.3 Flash EXACT prefill at 32K (595 before).
-- Qwen3.8-27B prefill: this run used 64-row prompt windows, 2K 187–199 and 8K 115–117 against 644 / 606
-  (EXACT) and 684 / 635 (FAST) before. Plain TP pair decode 20.22 (20.61 before). The current HIP FAST
-  resolver has qualified 512-row windows for the single-rank IU4 decode application through 24,576 prompt tokens.
-  See the [model profile documentation](docs/models/qwen3.8-27b/README.md).
-- Qwen3.8-Flash-Next decode: 20.6–22.1 plain, against 51.0 with MTP before; the MTP drafter bundle is not installed
-  beside the model on our nodes, so the default resolves to plain decode.
-- Hy4-flash FAST decode with the tier's own 4096-row prompt: 14.25 at 8K (16.78 before).
-
-**Not measured on `ca2de6ae8`:** Nemotron 3.5 Bolt E4B (its tokenizer and RoPE tables are not on our nodes); Qwen3.8-27B
-at 32K (prefill did not finish inside the 470 s limit in that run); Qwen3.8-Flash-Next over HTTP
-(`strix-serve --model qwen3.8-flash-next` needs an MTP calibration golden and the tiled MTP recipe to start); per-content
-MTP and DSpark decode rows (code, prose, JSON, edit); Hy4-flash `exact` and TURBO pairs at 32K. TURBO rows marked
-"= FAST levers" resolve to the FAST lever set on that engine.
+This table is a historical receipt for the named build and assets. Consult the
+[performance ledger](docs/records/best_on_record.md) for measurements by regime.
 
 ### RTX PRO 6000 (CUDA)
 
@@ -269,7 +253,7 @@ models do not take images yet. Details: [image input](docs/engine/vision.md).
   ([model families](docs/models/model-families.md)).
 - The engine picks kernels by the number of rows in flight. One-row decode reads the smallest weights.
   Wide verify and prefill use the matrix-core and integer paths ([regime rule](docs/toggles.md#the-regime-rule)).
-- Speculative decoding (MTP, DSpark) keeps the exact contract.
+- Verified speculation includes a per-regime drafter selector on eligible routes. See the [drafter selector](docs/architecture/09-speculative-decoding.md#per-regime-drafter-selector) and [tier defaults](docs/toggles.md#profiles-and-automatic-admission).
 - The pair uses direct USB4 for tensor parallelism (TP2) or a layer pipeline depending on the engine ([pair](docs/pair.md)).
 - Every default has a measured gain and an off switch ([optimizations](docs/optimizations.md)).
 - Adding a model: [docs/engine/adding-a-model.md](docs/engine/adding-a-model.md).

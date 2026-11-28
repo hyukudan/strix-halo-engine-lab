@@ -150,7 +150,7 @@ serve C1 43.58 -> 48.00 tok/s; every run exact):
 | trellis mix-B at every dense site: `STRIX_DS41_TRELLIS=<packs>/ours-K4 STRIX_DS41_TRELLIS_MIX=head=<packs>/ours-K5 STRIX_DS41_TRELLIS_SITES=all STRIX_DS41_TRELLIS_DENSE_FULL=1 STRIX_DS41_TRELLIS_HEADOUT=1` (not the EP prefill app) | on when both packs are found and the build links the dense_r1 trellis library | `STRIX_DS41_TRELLIS=0` |
 | rank / batch `--tp-attention --engram-direct` | on (TP attention with two ranks) | `--no-tp-attention`, `--engram-mapped` |
 | prefill `STRIX_DS41_EXPERT_TP=0` (EP prefill) | on | an explicit value |
-| serve `--peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto` (largest piece of 16384 / 8192 / 4096 rows both ranks admit after the weights and the drafter load (32768-row pieces measured slower than 16384: 8.01 / 28.30 / 39.94 vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same logits and tokens); FAST / TURBO: a 32,768-row capacity first when it fits, so a fresh in-band prompt without cache capture runs as one D1 + R256 piece like the pair CLI (default pieces stay 16384), else 2048 when it fits; when no piece fits both ranks refuse before READY with the numbers (pass `--prefill-rows N` to override); Pair, context 49152, fresh prompts: 8,399 tokens 14.57 -> 10.34 s, 32,499 tokens 60.8 -> 39.1 s (16384 vs 2048 rows), same logits and tokens) | on | the explicit flag (`--prefill-rows N`) |
+| serve `--peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto` (largest piece of 16384 / 8192 / 4096 rows both ranks admit after the weights and the drafter load (32768-row pieces measured slower than 16384: 8.01 / 28.30 / 39.94 vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same logits and tokens); FAST / TURBO: a 32,768-row capacity first when it fits, so a fresh in-band prompt without cache capture can run as one D1 piece with the same replay admission as the pair CLI (default pieces stay 16384), else 2048 when it fits; when no piece fits both ranks refuse before READY with the numbers (pass `--prefill-rows N` to override); Pair, context 49152, fresh prompts: 8,399 tokens 14.57 -> 10.34 s, 32,499 tokens 60.8 -> 39.1 s (16384 vs 2048 rows), same logits and tokens) | on | the explicit flag (`--prefill-rows N`) |
 | serve `--dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab` | on when the draft (and the vocabulary's `core48k.bin` / `core32k.bin`) are found; off with `STRIX_DS41_BATCH_ROWS16=1` or `--prefix-session-snapshots` | `--no-dspark`, `--dspark-vocab full` |
 
 `<packs>` is `STRIX_DS41_PACKS` when set, else `<model dir>/packs`, else the model's directory (`STRIX_DS41_PACKS=0`:
@@ -200,6 +200,17 @@ snapshots, continuations, image rows, group passes and a server with a disk tier
 FAST; IU4 has no TURBO cell (measured slower). Explicit arithmetic switches still opt
 into experiments. Startup inspection reports D1 and R=512 pending because the prompt is
 unknown.
+
+DSpark is automatic in every tier for the eligible HIP pair route with its draft asset.
+Use the [DSpark guide](dspark-drafter.md) for discovery and overrides. The HTTP pair enables
+[grouped prompt prefill](../../engine/serving/serving.md#grouped-prompt-prefill) where its
+own group route admits it.
+
+On the CUDA replica, EXACT, FAST and TURBO keep the native decode defaults including
+lean state, Q8 R1, fused decode, automatic eviction, controller and draft policies,
+graph warm-up and the file-backed residency policy. The CUDA prefill service enables
+host promotion. CUDA TURBO projects onto FAST. Pending CUDA prefill rows retain their
+reference fallback. See [CUDA standalone](rtx-standalone.md) for deployment controls.
 
 ## Transport and USB4 layout (P17.4)
 

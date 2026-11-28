@@ -11,6 +11,20 @@ read and what "exact" covers: [methodology](../../methodology.md). Build instruc
 
 <a id="glm-pair"></a>
 
+## Tier defaults
+
+| Tier | HIP USB4 pair |
+|---|---|
+| EXACT | R1b decode identity, R1 prompt prefill and bundled MTP for eligible greedy decode |
+| FAST (model preset) | Keeps the decode and MTP defaults. Adds the WMMA prefill bundle for eligible fresh prompts of 1,024–8,192 tokens |
+| TURBO | Inherits FAST and admits the WMMA set at the matching 31,258-token CLI execution |
+
+The FAST band requires the measured Radeon 8060S pair and host-stream layout, one lane,
+a matching EXL3 route and admitted prefill capacity. Cached, interleaved or out-of-band
+requests use the fallback. `STRIX_GLM_PF_WMMA=0` disables the bundle and `--mtp 0` disables
+MTP. Sampled MTP is explicit. The CUDA preset projects TURBO onto FAST. Its pending pair
+arithmetic does not become a CUDA default.
+
 ## Run: the pair
 
 **Weights:** [hyukudan/GLM-5.3-Flash-exl3-mirror](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp/GLM-5.3-Flash-exl3`, 4.05 bpw, used as
@@ -208,10 +222,6 @@ workspace, install/staging, late safety and startup reserve terms in GiB.
 
 | Mode | Prompt / context | Measured | Build / exactness |
 |---|---|---:|---|
-| Prefill, FAST prefill set (explicit `STRIX_GLM_PF_WMMA=1`; unqualified: fails the 8K quality gate, not selected by `--profile fast`) | 8K, engine, fresh process, more than 110 GiB free memory on both nodes | **8.92 s = 918 tok/s**; with one node's memory full of page cache at launch the same run took 9.5-10.1 s (the driver pauses the GPU queues while pages are reclaimed during load): free memory on both nodes before a pair timing | main `ae06f9466`; logits and state hashes equal across runs |
-| Prefill, wave-parallel router (exact, default) and FAST shared expert on 128-row slices (opt-in with `STRIX_GLM_PF_WMMA=1`; unqualified for `--profile fast`; `STRIX_GLM_PF_WMMA_SHARED128=0` restores 64 rows) | 8K / 32K, engine, warm second prefill in the process, strict ABAB | exact 8K **12.366 s = 664 tok/s** vs 12.478 s (3 pairs), 32K 51.064 s = 642 tok/s vs 51.265 s (1 pair); `fast` 8K warm **8.571 s = 957 tok/s** vs 8.606 s (2 pairs); router kernel at 4,096 rows 1.116 -> 0.033 ms | #637; exact logits bitwise, FAST same bits as the 64-row slices |
-| Served prefill under load, FAST set (explicit `STRIX_GLM_PF_WMMA=1`; unqualified for `--profile fast`) | 8K prompt admitted while one stream decodes, ABAB x3 | TTFT **15.03-15.06 s** with chunks grouped by the decode cohort (default) vs 18.50-18.55 s with `STRIX_SERVE_PREFILL_INTERLEAVE=0`; decoding lane 2.32 vs 1.89 tok/s during the prefill, longest gap 1.80 vs 1.20 s | #590; 8K request tokens equal the request alone |
-| Served prefill under load, cut by layers, FAST set (explicit `STRIX_GLM_PF_WMMA=1`; unqualified for `--profile fast`) | same 8K prompt beside one decoding stream, 3 runs per arm | median TTFT **10.82 s** with layer units (default) vs 15.14 s with `STRIX_GLM_SERVE_PREFILL_UNITS=0` (-28.5 %); decoding lane 4.10-4.12 vs 3.20-3.30 tok/s, longest gap 0.96 vs 1.81 s; a 7,999-token prompt keeps token chunks (14.85 s); tokens equal idle vs load | #601 (measured on its final head) |
 | Greedy decode, R1 | 31-token chat prompt + 64 generated tokens | **45.29 ms/token = 22.1 tok/s**; **51 %** of calculated 23.2 ms floor | `1836c99c`; tokens equal the reference |
 | Batch decode, R1 | Eight independent rows, benchmark context unspecified | **122.0 ms/step = 65.5 tok/s aggregate** | `1836c99c`; tokens equal the earlier real-pair reference |
 | Exact chunked prefill | 1K / 8K / 32K benchmark prompts, kind unspecified | TTFT **4.268 / 34.70 / 144.75 s** (240 / 236 / 226 tok/s) | `875ca821`, integrated in `41d8cfdc`; both ranks' logits bitwise equal the previous exact prefill |
@@ -236,7 +246,7 @@ workspace, install/staging, late safety and startup reserve terms in GiB.
 | Exact chunked prefill, MLA scores v7 (on the PR #279 defaults) | 8K / 32K benchmark prompts, 8,192-row chunks | rank-0 scores kernel **2.60 → 2.27 s** at 32K (−12 %) and **0.533 → 0.485 s** at 8K (−9 %); TTFT not slower: 32K 65.68 → 65.54 s (−0.2 %, mean of both run orders: 65.574 → 65.524 new first, 65.778 → 65.549 previous first), 8K 16.23 → 16.12 s (−0.6 %, 4 arms) | logits bitwise equal v6 on both ranks; same binary, v6 via `STRIX_GLM_PF_SCORES=6`; rank 0 under the kernel tracer; the TTFT change is inside the ~1 s run-to-run spread at 32K |
 | Exact chunked prefill, dense rows v2 (default; `STRIX_GLM_PF_DENSE_ROWS=1` restores v1) | 1K / 8K benchmark prompts (1,024 / 8,192 tokens), interleaved v2 / v1 arms | TTFT 8K **15.06 → 14.92 s** (−0.9 %, 544 → 549 tok/s), 1K warm **2.80 → 2.75 s** (−1.9 %, 366 → 372 tok/s); every v2 arm faster than every v1 arm; KDA f_b / g_b kernels (128 → 4096) **1.19–1.21×** at 8,192 rows. Roofline: at 14.92 s for 8,192 tokens (549 tok/s) the exact pair prefill runs at about 16 % of its linears-only compute floor (31.8 GFLOP/token on 2 x 54 TF = 2.4 s); the binding limit is the exact kernel schedule rather than memory bandwidth or the cable: the MoE and dense linears run on FP32 VALU tiles to keep the bitwise identity, and this change only shortens the dense-row part of that schedule. | logits and state bitwise equal v1 on both ranks (same per-output ascending FMA chain); device gate 80/80 bitwise; the 16,384-long chains of the legacy mHC path keep the v1 tile |
 | Exact chunked prefill, mHC mix collapse + norm in one kernel (default; `STRIX_GLM_PF_MIXNORM=0` restores the two kernels) | 8K / 32K benchmark prompts (8,192 / 32,768 tokens), alternating on / off arms | TTFT 8K **15.07 → 14.95 s** (−0.8 %, 544 → 548 tok/s), 32K **63.23 → 62.23 s** (−1.6 %, 518 → 527 tok/s, against the mean of the bracketing off arms). Roofline: at 14.95 s for 8,192 tokens (548 tok/s) and 62.23 s for 32,768 tokens (527 tok/s) the exact pair prefill runs at about 16 % / 15 % of its linears-only compute floor (31.8 GFLOP/token on 2 x 54 TF = 2.4 s at 8K, 9.6 s at 32K); the binding limit is the exact kernel schedule rather than memory bandwidth or the cable: the MoE and dense linears run on FP32 VALU tiles to keep the bitwise identity, and this change only removes one memory round trip per hyper-connection site. | logits bitwise equal the anchors on the pair at 1K, 8K and 32K; device gate bitwise over 1 to 4096 rows and special values (only propagated NaN payloads may differ) |
-| FAST WMMA prefill linear cores (`glm-pf-wmma-x`, opt-in `STRIX_GLM_PF_WMMA=1`) | 8K / 32K benchmark prompts, 8,192-row chunks, fresh process per arm | TTFT **15.45 → 12.94 s (−16.3 %)** at 8K and **62.3 → 51.2 s (−17.8 %)** at 32K (mean of both run orders); rank-0 linear kernels at 8K: MoE 5.15 → 3.42 s, dense X3 2.61 → 1.71 s | FAST, not bitwise the exact prefill: pre-registered quality-parity check passed at 1K / 8K / 32K; off (`STRIX_GLM_PF_WMMA=0` or unset, the default) equals the exact logits anchors on both ranks |
+| FAST WMMA prefill linear cores (`glm-pf-wmma-x`, opt-in `STRIX_GLM_PF_WMMA=1`) | 8K / 32K benchmark prompts, 8,192-row chunks, fresh process per arm | TTFT **15.45 → 12.94 s (−16.3 %)** at 8K and **62.3 → 51.2 s (−17.8 %)** at 32K (mean of both run orders); rank-0 linear kernels at 8K: MoE 5.15 → 3.42 s, dense X3 2.61 → 1.71 s | FAST, not bitwise the exact prefill: pre-registered quality-parity check passed at 1K / 8K / 32K; off (`STRIX_GLM_PF_WMMA=0` to force the exact route) equals the exact logits anchors on both ranks |
 | FAST KDA plain-weight projections on WMMA (`glm-pf-kda-wmma-v1`, on with `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_KDA_WMMA=0` turns it off) | 8K / 32K benchmark prompts, fresh process per arm, against FAST without it | Prefill 8K **9.25 → 9.05 s (−2.1 %)** (2 alternating pairs), 32K **37.74 → 37.13 s (−1.6 %)** (2 off / 3 on runs; one disturbed run of each arm discarded) | FAST, not bitwise: teacher-forced 3 × 256 positions KL 0.0038 / 0.0004 / 0.0004 nats, top-1 98.0 / 100 / 100 %, NLL change −0.006 / +0.001 / +0.002; off keeps the previous bytes |
 | FAST MLA absorb / out GEMMs on the shared FP16 WMMA tile core (`glm-pf-mla-wmma-v1`, on with `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_MLA_WMMA=0` turns it off), with bf16 q-tilde and FP16 o-bar images | 8K / 32K benchmark prompts, fresh process per arm, against FAST without it | Prefill 8K **8.504 → 8.399 s warm (−1.2 %), 9.847 → 9.489 s cold (−3.6 %)** (3 alternating pairs, before the q-tilde / o-bar images; layer bench with both images −5.0 ms per call) | FAST, not bitwise: gate vs FAST KL 0.0053, top-1 98.2 %, dNLL -0.0002 (1,536 rows prose / code / chat) |
 | FAST fused MLA/DSA attention core (`glm-pf-attn-wmma`, on with `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_ATTN_WMMA=0` turns it off) | 8K / 32K benchmark prompts, 8,192-row chunks, fresh process per arm, against FAST without the core | Prefill 8K **10.600 → 9.695 s (−8.5 %)** (2 alternating pairs), 32K **44.30 → 40.26 s (−9.1 %)** (one off / on / off set); layer bench: scores + softmax + o-bar 2.6× / 3.2× faster at the 8K / 32K positions | FAST, not bitwise: prefill-logits KL 7.8e-4 nats at 8K, top-1 and greedy equal over 8 decode steps; exact mode unchanged (logits equal the anchors on both ranks); teacher-forced check over 3 prompts pending |
@@ -256,7 +266,7 @@ dNLL -0.0013 (se 0.0009), route-flip ratio 1.05. The band receipt is the lower o
 measured 31,258-token prompt (55.006 to 35.552 s against FAST); that row is CLI-only:
 the server asks the ladder only for a fresh whole prompt (no decoding cohort, so the
 engine cuts it into 8,192-row pieces as the CLI does) up to the FAST band's own upper
-edge (the band row's data). Prompts of 2,048 tokens or fewer and other prompts above
+edge (the band row's data). Prompts below 1,024 tokens and other prompts above
 8,192 tokens keep the exact cores; a served prompt above the band says so in its line
 (`outside measured execution: prompt above the FAST band`).
 

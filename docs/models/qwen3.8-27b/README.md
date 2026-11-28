@@ -32,10 +32,8 @@ Matrices are BF16 or Q8_0, everything else F32. **V-head order is TILED** (engin
 python tools/qwen35/convert.py HF_DIR OUT.gguf --pack bf16|q8_0        # streams tensor by tensor
 python tools/qwen35/convert.py --synthetic-hf DIR                        # tiny random HF model (real per-head dims)
 python tools/qwen35/ref_forward.py M.gguf --ids 3,100,400 --n 32 --out DIR   # ref.npz + summary.txt (f64 accumulation)
-python tools/qwen35/xcheck_transformers.py HF_DIR DIR/ref.npz            # one-shot Qwen3Next cross-check (torch)
 ```
-Cross-check on the synthetic model (GGUF bf16 -> ref_forward vs transformers Qwen3NextForCausalLM, f32): max |dlogit| 1.1e-5,
-top-1 8/8. Q8_0 uses ggml reference rounding (blocks of 32, d = amax/127 as f16, round half away from zero).
+Q8_0 uses ggml reference rounding (blocks of 32, d = amax/127 as f16, round half away from zero).
 Real pack (2026-11-16): CUDA exact q8_0 vs ref_forward f64 on a 15-token chat prompt + 31 greedy tokens: max |dlogit| 0.032
 (0.06 % of the logit range), top-1 46/46, greedy 31/31.
 
@@ -50,15 +48,27 @@ Measurement kits (`scripts/bench/qwen35/`, parametrised; hosts/paths are argumen
 ## Sizes (parameters: trunk 24.35 B + head 1.27 B; vision skipped)
 BF16 pack ~51.2 GB per decode pass; Q8_0 pack ~27.2 GB (34/32 bytes per weight). GDN state 151 MB, KV 64 KiB/position (bf16).
 
+## Tier defaults
+
+The bundled MTP block is used by the eligible speculative CLI routes. `--no-mtp` keeps
+plain decode. EXACT keeps the route's reference arithmetic. FAST (the model preset) adds the
+admitted 512-row single-node HIP prefill window on the IU4 pack. HIP TURBO inherits
+that row. The A4W4 layer candidate remains pending. See [HIP prefill bands](#fast-prefill-window-hip-decode-and-speculative-apps).
+
+On CUDA, FAST admits FAST4 prefill arithmetic, the chunked GDN, prefill attention and
+the speculative split-K schedule in their compatible routes and pack regimes. NVFP4
+native, on-load conversion and converted packs follow weight-source admission. A tier
+alone supplies no pack. TURBO inherits FAST and can add paired FP8 KV and decode attention
+where the joint row covers the execution. The resolver reports pending candidates separately.
+
 ## CUDA backend notes
 
 ### TURBO candidates
 
 `--profile turbo` on the CUDA decode and speculative CLIs inherits the admitted FAST options and
-prints a quality warning. Four model TOML defaults are pending. Each needs a final
-`tools/strix-gate/gate_v2.py qual --tier turbo` verdict and a positive workload receipt against FAST
-for its device, weight format and route. The drafter also needs complete token identity against the
-same target. The HIP CLIs decline the profile and name the unavailable FP8 attention arm.
+prints a quality warning. The joint FP8 KV and attention row needs a matching regime.
+The dense activation and longer drafter-window candidates remain pending. HIP TURBO
+inherits the qualified HIP FAST rows.
 
 | Candidate | Explicit qualification switch | Off switch |
 |---|---|---|
