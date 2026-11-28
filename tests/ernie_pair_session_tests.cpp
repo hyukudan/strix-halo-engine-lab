@@ -504,9 +504,17 @@ void options() {
     check(d.window == pr::kDefaultWindow, "default prompt window");
     check(d.draft == "auto" && !d.draft_given && parse({"--draft", "off"}).draft_given, "shared draft mode parser");
     check(parse({"--prefill-window", "1024"}).window == 1024U, "prefill window parsed");
+    // --window-costs: measured half-window ms per width -> the shared two-stage selector per prompt; none -> the fixed width
+    const auto wc = parse({"--prefill-window", "2048", "--window-costs", "512:900,1024:1500,2048:2800"});
+    check(wc.window_costs.size() == 3U && wc.window_costs[1].rows == 1024U && wc.window_costs[1].half_ms == 1500.0, "window costs parsed");
+    // 2K: 512 -> 5 x 900 = 4500, 1024 -> 3 x 1500 = 4500 (tie keeps the first), 2048 -> 2 x 2800 = 5600
+    check(pr::prompt_window(wc, 2048U) == 512U, "2K prompt takes the cheapest flow shop");
+    // 8K: 17 x 900 = 15300, 9 x 1500 = 13500, 5 x 2800 = 14000
+    check(pr::prompt_window(wc, 8192U) == 1024U, "8K prompt takes the cheapest flow shop");
+    check(pr::prompt_window(d, 8192U) == pr::kDefaultWindow, "no costs: the fixed window");
     check(d.rank == 2 && d.port == pr::kDefaultPort && d.context == pr::kContextLimit && !d.context_given, "defaults live in Settings");
     for (const auto& bad : std::vector<std::vector<std::string>>{{"--rank", "2"}, {"--rank", "x"}, {"--rank", "-1"}, {"--ctx", "1048577"}, {"--ctx", "1"},
-                                                                  {"--ctx", "0"}, {"--draft", "bogus"}, {"--prefill-window", "0"}, {"--prefill-window", "100"}, {"--prefill-window", "8320"}, {"--port", "0"}, {"--port", "70000"}, {"--model"}}) {
+                                                                  {"--ctx", "0"}, {"--draft", "bogus"}, {"--prefill-window", "0"}, {"--prefill-window", "100"}, {"--prefill-window", "8320"}, {"--window-costs", "1000:5"}, {"--window-costs", "1024"}, {"--window-costs", "1024:0"}, {"--port", "0"}, {"--port", "70000"}, {"--model"}}) {
         bool refused = false;
         try { (void)parse(bad); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "refused: " + bad[0]);

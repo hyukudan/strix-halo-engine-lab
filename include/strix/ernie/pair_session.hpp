@@ -89,7 +89,16 @@ struct Settings {
     std::string draft{draft_data::speculation::default_arm};
     bool draft_given = false;
     std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
+    // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;
+    // when given, each prompt takes layers::two_stage_window_rows over them (prompt_window), else `window`.
+    std::vector<::strix::pair::layers::WindowCost> window_costs;
 };
+
+// The prompt window of one request: the shared two-stage selector over the measured costs, else the fixed width.
+[[nodiscard]] inline std::uint32_t prompt_window(const Settings& settings, std::size_t prompt) {
+    const auto w = ::strix::pair::layers::two_stage_window_rows(prompt, settings.window_costs);
+    return w != 0U ? w : settings.window;
+}
 
 // Consumes args[i] (and its value) when it is a pair option; returns false for any other argument. Throws
 // std::invalid_argument on a missing or malformed value.
@@ -134,6 +143,23 @@ struct Settings {
             throw std::invalid_argument("--prefill-window must be a multiple of " + std::to_string(kAttentionPiece) +
                                         ", at most " + std::to_string(kMaxRows));
         settings.window = static_cast<std::uint32_t>(v);
+    } else if (a == "--window-costs") {
+        const std::string list = value();
+        std::vector<::strix::pair::layers::WindowCost> costs;
+        for (std::size_t at = 0; at <= list.size();) {
+            const auto end = std::min(list.find(',', at), list.size());
+            const auto item = list.substr(at, end - at);
+            const auto colon = item.find(':');
+            if (colon == std::string::npos) throw std::invalid_argument("--window-costs takes ROWS:MS[,ROWS:MS...]");
+            const auto rows = number(item.substr(0, colon));
+            const double ms = std::stod(item.substr(colon + 1U));
+            if (rows == 0UL || rows > kMaxRows || rows % kAttentionPiece != 0UL || !(ms > 0.0))
+                throw std::invalid_argument("--window-costs: rows a multiple of " + std::to_string(kAttentionPiece) + " up to " +
+                                            std::to_string(kMaxRows) + ", ms > 0");
+            costs.push_back({static_cast<std::uint32_t>(rows), ms});
+            at = end + 1U;
+        }
+        settings.window_costs = std::move(costs);
     } else return false;
     return true;
 }

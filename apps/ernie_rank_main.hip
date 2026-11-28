@@ -426,7 +426,7 @@ int run(int argc, char** argv) {
             request.max_tokens = generate;
             request.chat = static_cast<unsigned>(c);
             request.context = settings.context;
-            request.window = settings.window;
+            request.window = pr::prompt_window(settings, chat.prompt.size());
             request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
             const auto result = pr::generate(device, *link, request, settings.draft);
             unsigned equal = 0;

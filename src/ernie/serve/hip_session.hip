@@ -19,14 +19,15 @@ namespace {
 class Engine final : public sv::GenerationEngine {
     device::HipRank rank_;
     std::unique_ptr<dist::Transport> link_;
-    std::uint32_t context_, window_;
+    std::uint32_t context_;
+    pair::Settings settings_;  // the prompt window: --prefill-window or --window-costs (prompt_window)
     unsigned requests_ = 0;
     TokenSamplerOptions sampler_options_;
     std::string draft_;
 
 public:
     Engine(const Options& options, const TokenSamplerOptions& sampler)
-        : rank_(0U, options.pair.model, options.pair.context), context_(options.pair.context), window_(options.pair.window),
+        : rank_(0U, options.pair.model, options.pair.context), context_(options.pair.context), settings_(options.pair),
           sampler_options_(sampler), draft_(options.pair.draft) {
         link_ = ::strix::pair::open_link(0U, "ERNIE", options.pair.port);
     }
@@ -47,7 +48,7 @@ public:
         request.stops = job.stop_tokens;
         request.chat = requests_++;
         request.context = context_;
-        request.window = window_;
+        request.window = pair::prompt_window(settings_, request.prompt.size());
         if (sampler)
             request.sample = [sampler](std::span<const float> logits, std::uint64_t position) {
                 return sampler->decide(logits, position, nullptr).token;
