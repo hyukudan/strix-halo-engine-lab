@@ -482,7 +482,7 @@ void test_options() {
                 strix::inkling2::mini_speculation_verify_rows(2U, true) == 2U &&
                 strix::inkling2::mini_speculation_verify_rows(0U, false) == 0U,
             "a speculating run takes verify rows level >= 1");
-    require(strix::inkling2::mini_served_draft_by_live() == std::vector<std::uint32_t>({7U, 0U}),
+    require(strix::inkling2::mini_served_draft_by_live() == std::vector<std::uint32_t>({7U, 2U}),
             "served drafts by live lanes: the model's data");
     expect_invalid([] {
         (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});

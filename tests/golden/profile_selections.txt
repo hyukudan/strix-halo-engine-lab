@@ -820,8 +820,8 @@ F glm-rtx fast persistent_dense_fp16=0 s3
 F glm-rtx fast prefill_overlap=1 s0
 F glm-rtx fast dsa_short_skip=1 s0
 F glm-rtx fast decode_row_kernels=1 s0
-F glm-rtx fast mtp_self_spec=0 s3
-F glm-rtx fast lookup_drafts=0 s3
+F glm-rtx fast mtp_self_spec=1 s0
+F glm-rtx fast lookup_drafts=1 s0
 F glm-rtx fast prefill_tile_large=off s3
 F glm-rtx fast dsa_index_mma=fp32 s3
 G hy4 fast d0 t0 ctx=0 prompt_rows=0 s4
