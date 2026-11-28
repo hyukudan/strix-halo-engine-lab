@@ -209,6 +209,9 @@ int main() {
         check(text.find("prefill_arith = fast4 [profile] fast4 (nvfp4-tile-mma-f32-v1") != std::string::npos,
               "FAST text prints the identity of an applied lever");
         check(text.find("profile-fingerprint: ") != std::string::npos, "FAST fingerprint line");
+        // the pending split_k column is a lever the run asked for and does not run: one shared decline line, at a line start
+        check(text.find("\nstrix-decline/v1 lever=split_k ") != std::string::npos &&
+                  text.find("origin=resolver") != std::string::npos, "FAST text carries the shared decline line of split_k");
         const Options o32 = run(Name::fast, w, qp::Route::large_prefill, 32768);
         check(o32.prefill_arith == PrefillArith::fast4 && o32.prefill_gdn == PrefillGdn::chunk16tc && o32.prefill_attn8, "FAST 32K adds attn8");
     }

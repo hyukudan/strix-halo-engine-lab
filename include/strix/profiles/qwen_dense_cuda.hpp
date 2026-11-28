@@ -637,7 +637,11 @@ ExecutedRoute execute_route(const PromptRoute& p, const Admission* a) {
 // byte-identical to the build without a profile word.
 inline std::string describe(const Resolved& r) {
     const auto& res = r.resolution;
-    if (res.profile == Name::standard) return {};
+    // Every lever the run asked for and does not run (strix/profile/decline.hpp), one shared line each, after the profile
+    // text. The default profile stays empty unless a lever was asked for and declined.
+    std::string declined;
+    for (const auto& line : res.decline_lines()) declined += line + "\n";
+    if (res.profile == Name::standard) return declined;
     // a tier word that turned nothing on is not called "qualified" (its levers are builtin, pending, off or explicit)
     const std::string qual = res.profile_applied() ? res.qualification() : "nothing applied by the profile";
     std::string out = "  profile: " + std::string(sp::name(res.profile)) + " (" + std::string(res.engine->tag) + "; " +
@@ -654,7 +658,7 @@ inline std::string describe(const Resolved& r) {
         if (!e.ladder.empty()) out += e.ladder + "\n";
     }
     out += "  profile-fingerprint: " + sp::hex_identity(res.fingerprint()) + "\n";
-    return out;
+    return out + declined;
 }
 // KV precision (--kv, strix/session/kv_precision.hpp): native BF16; fp8 is the e4m3 K/V shadow read by the attn8 levers
 // (decode_attn8 on every route, prefill_attn8 on the large-prefill route). --kv folds into those lever options; a lever
