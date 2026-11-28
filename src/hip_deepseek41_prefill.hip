@@ -1711,7 +1711,15 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     // neither runs here nor changes this pass's arithmetic, so it is not a live lane.
     const auto resolution = pair_defaults::resolve_prefill_profile(
         startup, o, tokens.size(), 1U, scope ? strix::device::hip_cost_device_identity() : std::string{}, scope);
-    const auto* d1 = resolution ? resolution->find("d1_prefill") : nullptr;
+    // With a known promotion scope the prompt's profile receipt goes to stderr ("profile {json}"): the line the promotion
+    // draft reads levers.LEVER.promotion_reference from. Nothing is printed without the scope.
+    if (resolution && o.promotion.known())
+        for (const auto& entry : resolution->entries)
+            if (!entry.promotion_reference.empty()) {
+                std::fprintf(stderr, "profile %s\n", resolution->json().c_str());
+                break;
+            }
+    const auto* d1 =resolution ? resolution->find("d1_prefill") : nullptr;
     // R=256 runs only on top of an admitted D1 request (gate v2 D1R scored exactly that set).
     const auto* replay = resolution ? resolution->find("decoder_replay") : nullptr;
     bool local = d1 && d1->value == "1";
