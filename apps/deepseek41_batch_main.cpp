@@ -491,11 +491,13 @@ bool windows_gate(BatchForward& fwd, const Args& a, const std::vector<std::vecto
     return differ == 0U;
 }
 
-// One step's control packet from the planner (rank 0) to rank 1: the commits of the previous step, then the rows.
+// One step's control packet from the planner (rank 0) to rank 1: the commits of the previous step, then the rows. Sized
+// for the widest step (extended_max_rows): a step of 9..16 rows carries all its rows.
 struct SpecPacket {
+    static constexpr std::uint32_t capacity = BatchForward::extended_max_rows;
     std::uint32_t magic = 0x53504b31U, done = 0, rows = 0, commits = 0;
-    std::uint32_t row[BatchForward::max_rows][2]{};     // slot, token
-    std::uint32_t commit[BatchForward::max_rows][2]{};  // slot, kept
+    std::uint32_t row[capacity][2]{};     // slot, token
+    std::uint32_t commit[capacity][2]{};  // slot, kept
 };
 static_assert(sizeof(SpecPacket) <= strix::deepseek41::BatchSpeculator::round_bytes);
 
@@ -680,11 +682,17 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
                 if (!g.planned) continue;
                 any = true;
                 SpecPacket pk;  // rank 1: the commits not carried by a round yet, then this group's rows
+                const auto fits = [](std::size_t count) {
+                    if (count > SpecPacket::capacity) throw std::logic_error("spec gate: a step wider than the control packet");
+                };
+                fits(g.rows.size());
                 if (split) {
                     const auto c = spec.take_commits();
+                    fits(c.size());
                     pk.commits = static_cast<std::uint32_t>(c.size());
                     for (std::size_t k = 0; k < c.size(); ++k) pk.commit[k][0] = c[k] >> 16U, pk.commit[k][1] = c[k] & 0xFFFFU;
                 } else {
+                    fits(commits.size());
                     pk.commits = static_cast<std::uint32_t>(commits.size());
                     for (std::size_t c = 0; c < commits.size(); ++c) pk.commit[c][0] = commits[c].first, pk.commit[c][1] = commits[c].second;
                 }
