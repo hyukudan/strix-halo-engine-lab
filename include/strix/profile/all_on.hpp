@@ -16,6 +16,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/model_description.hpp"
 #include "strix/profile/all_on_engaged.hpp"   // kLeversEnv and engaged(): the engine side of the one record
+#include "strix/profile/all_on_tier.hpp"      // Tier
 
 #include <cstdint>
 #include <functional>
@@ -33,7 +34,6 @@ inline constexpr char kEnv[] = "STRIX_ALL_ON";
 inline constexpr char kBandEnv[] = "STRIX_ALL_ON_BAND";
 inline constexpr char kAppliedEnv[] = "STRIX_ALL_ON_APPLIED";  // set by the first shell so a second one does not repeat it
 
-enum class Tier : std::uint8_t { exact, fast, turbo };
 enum class Class : std::uint8_t { exact, fast, turbo, kv, unclassified };
 enum class Gate : std::uint8_t { none, pass, pending, fail };
 enum class Phase : std::uint8_t { any, prefill, decode };
