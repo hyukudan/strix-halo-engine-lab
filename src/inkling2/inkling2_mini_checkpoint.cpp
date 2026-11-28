@@ -1,4 +1,5 @@
 #include "inkling2_mini_checkpoint.hpp"
+#include "inkling2_mini_attention_prepare.hpp"
 #include "inkling2_mini_expert_layout.hpp"
 #include "inkling2_mini_schedule.hpp"
 
@@ -46,6 +47,13 @@ std::vector<MiniTextTensorSpec> mini_text_tensor_schema() {
         const auto layer_bf16 = [&](const std::string& suffix, Extents extents, std::optional<weight::Role> role = {}) {
             bf16(prefix + suffix, extents, role);
         };
+        using Projection = MiniAttentionProjection;
+        const auto attention = [&](Projection projection, std::optional<weight::Role> role = {}) {
+            const auto spec = mini_attention_projection_spec(projection);
+            const auto suffix = std::string(spec.tensor_suffix);
+            if (spec.transpose_for_rows) layer_bf16(suffix, {spec.input_width, spec.output_width}, role);
+            else layer_bf16(suffix, {spec.output_width, spec.input_width}, role);
+        };
         // The stored index names the preceding layer. The first layer uses the embedding
         // directly, and each full-attention layer has separate Q, K and V queries.
         if (layer + 1U < kPhysicalLayers) {
@@ -55,16 +63,16 @@ std::vector<MiniTextTensorSpec> mini_text_tensor_schema() {
         }
         tensor("attn_res.mlp_queries." + id, "F32", {kHiddenWidth});
 
-        layer_bf16("attn.wq_du.weight", {kQueryWidth, kHiddenWidth}, weight::Role::attention_q);
-        layer_bf16("attn.wk_dv.weight", {kKvWidth, kHiddenWidth}, weight::Role::attention_k);
-        layer_bf16("attn.wv_dv.weight", {kKvWidth, kHiddenWidth}, weight::Role::attention_v);
-        layer_bf16("attn.wo_ud.weight", {kHiddenWidth, kQueryWidth}, weight::Role::attention_o);
-        layer_bf16("attn.wr_du.weight", {kQueryHeads * kRelativeWidth, kHiddenWidth});
-        layer_bf16("attn.rel_logits_proj.proj", {kRelativeWidth, kRelativeExtent});
+        attention(Projection::query, weight::Role::attention_q);
+        attention(Projection::key, weight::Role::attention_k);
+        attention(Projection::value, weight::Role::attention_v);
+        attention(Projection::output, weight::Role::attention_o);
+        attention(Projection::relative);
+        attention(Projection::relative_bias);
         layer_bf16("attn.q_l2_clip.scale", {kQueryHeads, kHeadWidth});
         layer_bf16("attn.rel_l2_clip.scale", {kQueryHeads, kRelativeWidth});
-        layer_bf16("attn.attn_sink_proj.weight", {kQueryHeads, kHiddenWidth});
-        layer_bf16("attn.gate_attn.weight", {kQueryWidth, kHiddenWidth});
+        attention(Projection::sink);
+        attention(Projection::output_gate);
         layer_bf16("attn_sconv.weight", {kHiddenWidth, 1, kConvTaps});
         layer_bf16("mlp_norm.weight", {kHiddenWidth});
         layer_bf16("mlp_sconv.weight", {kHiddenWidth, 1, kConvTaps});
@@ -77,7 +85,7 @@ std::vector<MiniTextTensorSpec> mini_text_tensor_schema() {
             for (std::string_view path : {"k", "v"}) {
                 const auto stem = "attn." + std::string(path) + "_sconv.";
                 layer_bf16(stem + "static_w", {kConvTaps, kKvWidth});
-                layer_bf16(stem + "weight_proj", {kConvTaps * kKvHeads, kHiddenWidth});
+                attention(path == "k" ? Projection::key_taps : Projection::value_taps);
             }
         } else {
             layer_bf16("attn_norm.weight", {kHiddenWidth});
