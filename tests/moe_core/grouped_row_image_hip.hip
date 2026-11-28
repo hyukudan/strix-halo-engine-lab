@@ -248,8 +248,9 @@ void run(const Banks& banks, unsigned experts, unsigned rows, bool timing, hipSt
         round_bad += sf::f2u(o2[i]) != sf::f2u(sf::bf16_round(o[i])) ? 1U : 0U;
     }
 
-    // The exact sweep on the same images and plan (shared tile-rows policy; its own plan at the sweep's cap).
-    const unsigned policy = er::tile_rows(slots, experts), sweep_cap = policy == 0U ? 4U : policy;
+    // The exact sweep on the same images (its own plan): 4-row expert tiles below 12 rows per expert, else 16 (the
+    // measured choice of the engines that bind the sweep's expert tiles).
+    const unsigned sweep_cap = slots < std::size_t{experts} * 12U ? 4U : 16U;
     auto* plan2_d = dalloc<unsigned>(er::words<kMaxExperts, kTopK>(rows, kTileMin));
     er::Tables t2{};
     float *sg_d = dalloc<float>(slots * kWidth), *su_d = dalloc<float>(slots * kWidth), *so_d = dalloc<float>(slots * kWidth);

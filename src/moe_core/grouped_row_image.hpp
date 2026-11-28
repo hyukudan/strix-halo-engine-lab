@@ -55,7 +55,7 @@ constexpr bool fits(const Args& a, unsigned stage_k = 64U) {
 
 // Route rule (backend-neutral): a FAST / TURBO expert launch runs the grouped tile when its experts average at least
 // min_mean_rows rows (the tile's live-row share of a CTA); fewer rows per expert stay on the row sweep's expert tiles
-// (expert_rows::tile_rows), as do every EXACT launch and the decode / verify widths.
+// (core/dense_linear enqueue_expert_rows), as do every EXACT launch and the decode / verify widths.
 inline constexpr unsigned kMinMeanRows = 16U;
 constexpr bool use_grouped_tile(bool fast_arithmetic, std::uint64_t slots, unsigned experts,
                                 unsigned min_mean_rows = kMinMeanRows) {
