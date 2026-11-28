@@ -5,7 +5,7 @@
 // Shadow cache (written by kv_shadow_e4m3 from the BF16 cache, per kv head): K8 [P8][256] e4m3 with a per-position scale ks (k = K8 * ks),
 // V8T [256][P8] e4m3 transposed with a per-position scale vs (v = V8T * vs); inside every 32-key group the V8T keys are stored in the
 // mma k order (byte b of a group holds key 16 w + 2 q + (i & 1) + 8 (i >> 1), b = 8 q + 4 w + i), so a thread reads its B fragment
-// with one LDS.64. P8 = 0 rounds the shadow capacity up to a multiple of 64 (kAttn8Align).
+// with one LDS.64. P8 rounds the shadow capacity up to a multiple of 64 (kAttn8Align).
 //
 // CTA = 128 query rows x 1 query head, 8 warps of 16 rows, key tiles of 64 through a 3-stage cp.async ring (one barrier per tile).
 // Q is quantised per (row, head) to e4m3 in registers (scale sq = amax / 448). S = (Q8 K8^T) * sq * ks * scale (log2 domain), online
@@ -17,14 +17,21 @@
 
 #include "common.cuh"
 #include "attn_core/masks.hpp"
+#include "ptx.cuh"
+#include "strix/env_flags.hpp"
 
 namespace strix::cuda_core {
 namespace {
 
 namespace fp8 = strix::attn::fp8;
+namespace ptx = strix::cuda::core::ptx;
 constexpr int QB = 128, KT = fp8::capacity_alignment, D = fp8::head_dim, STAGES = 3;
 
 auto plan_for(const AttentionDims& d) { return fp8::make_plan(d.head_dim, d.heads, d.kv_heads, d.max_positions); }
+bool neutral_fp8_tail() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_FP8_NEUTRAL_TAIL", true, EnvFlagMatch::exact);
+    return enabled;
+}
 constexpr int K_TILE = KT * D;                       // 16 KiB: [64 keys][256 B], 32-B units swizzled by key & 3
 constexpr int V_TILE = D * KT;                       // 16 KiB: [256 dims][64 B], 32-B units swizzled by (dim >> 1) & 1
 constexpr int S_TILE = 2 * KT * 4;                   // ks[64], vs[64]
@@ -66,22 +73,53 @@ struct Shadow {
     std::uint32_t p8;
 };
 
-__device__ __forceinline__ void load_tile(std::uint32_t st, const Shadow& sh, std::uint32_t kvh, std::uint32_t key0, std::uint32_t nkeys) {
+__device__ __forceinline__ void load_tile(std::uint32_t st, const Shadow& sh, std::uint32_t kvh, std::uint32_t key0, std::uint32_t nkeys,
+                                         bool neutral_tail) {
+    const auto live = fp8::live_tile_keys(key0, nkeys);
+    const bool bounded = neutral_tail && live < fp8::capacity_alignment;
     const std::uint8_t* kb = sh.k8 + static_cast<std::size_t>(kvh) * sh.p8 * D;
     const std::uint8_t* vb = sh.v8t + static_cast<std::size_t>(kvh) * D * sh.p8;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const std::uint32_t idx = threadIdx.x + 256 * i;
         const std::uint32_t r = idx >> 4, ch = idx & 15;  // K: 64 rows x 16 chunks
-        const std::uint32_t key = min(key0 + r, nkeys - 1);
-        cp16(st + k_chunk(r, ch), kb + static_cast<std::size_t>(key) * D + ch * 16);
-        const std::uint32_t dim = idx >> 2, vc = idx & 3;  // V: 256 dims x 4 chunks (keys key0 .. key0 + 63, inside the padded capacity)
-        cp16(st + v_chunk(dim, vc), vb + static_cast<std::size_t>(dim) * sh.p8 + key0 + vc * 16);
+        const auto kd = st + k_chunk(r, ch);
+        if (bounded) {
+            const bool valid = r < live;
+            const auto key = key0 + (valid ? r : 0U);
+            ptx::cp_async16_zfill(kd, kb + static_cast<std::size_t>(key) * D + ch * 16, valid);
+        } else {
+            const auto key = key0 + min(r, live - 1U);
+            cp16(kd, kb + static_cast<std::size_t>(key) * D + ch * 16);
+        }
+        const std::uint32_t dim = idx >> 2, vc = idx & 3;  // V: 256 dims x 4 packed chunks
+        const auto vd = st + v_chunk(dim, vc);
+        const auto* vrow = vb + static_cast<std::size_t>(dim) * sh.p8 + key0;
+        const auto group = (vc & ~1U) * 16U;
+        if (!bounded || live >= group + 32U) {
+            cp16(vd, vrow + vc * 16U);
+        } else if (live <= group) {
+            ptx::cp_async16_zfill(vd, vrow, false);
+        } else {
+#pragma unroll
+            for (std::uint32_t w = 0; w < 16; w += 4) {
+                const auto packed = vc * 16U + w;
+                const auto bytes = fp8::live_value_word_bytes(packed, live);
+                ptx::cp_async4(vd + w, vrow + (bytes != 0U ? packed : 0U), bytes);
+            }
+        }
     }
     if (threadIdx.x < 32) {
         const std::uint32_t c = threadIdx.x & 15;
-        const float* src = (threadIdx.x < 16 ? sh.ks : sh.vs) + static_cast<std::size_t>(kvh) * sh.p8 + key0 + c * 4;
-        cp16(st + K_TILE + V_TILE + (threadIdx.x < 16 ? 0 : KT * 4) + c * 16, src);
+        const auto* src = (threadIdx.x < 16 ? sh.ks : sh.vs) + static_cast<std::size_t>(kvh) * sh.p8 + key0;
+        const auto dst = st + K_TILE + V_TILE + (threadIdx.x < 16 ? 0 : KT * 4) + c * 16;
+        const auto first = c * 4U;
+        if (bounded) {
+            const auto count = first < live ? min(4U, live - first) : 0U;
+            ptx::cp_async16(dst, src + (count != 0U ? first : 0U), count * static_cast<unsigned>(sizeof(float)));
+        } else {
+            cp16(dst, src + first);
+        }
     }
 }
 
@@ -121,7 +159,7 @@ __device__ __forceinline__ void quant_q8(const float* p0, const float* p1, std::
 
 __global__ void __launch_bounds__(256, 1)
     flash8_kernel(AttentionDims d, const float* q, GroupedView qv, const float* gate, GroupedView gv, Shadow sh, std::uint32_t pos0,
-                  std::uint32_t rows, float* out) {
+                  std::uint32_t rows, float* out, bool neutral_tail) {
     extern __shared__ __align__(16) unsigned char smem[];
     const std::uint32_t qb = gridDim.x - 1 - blockIdx.x;  // heavy (late) blocks first
     const std::uint32_t head = blockIdx.y, G = d.heads / d.kv_heads, kvh = head / G;
@@ -133,7 +171,7 @@ __global__ void __launch_bounds__(256, 1)
 
 #pragma unroll
     for (int st = 0; st < STAGES - 1; ++st) {
-        if (st < static_cast<int>(ntiles)) load_tile(smem_base + st * STAGE, sh, kvh, st * KT, nkeys);
+        if (st < static_cast<int>(ntiles)) load_tile(smem_base + st * STAGE, sh, kvh, st * KT, nkeys, neutral_tail);
         asm volatile("cp.async.commit_group;");
     }
 
@@ -160,7 +198,7 @@ __global__ void __launch_bounds__(256, 1)
             const std::uint32_t t_load = t + STAGES - 1;
             if (t_load < ntiles) {
                 const std::uint32_t ls = stage_idx == 0 ? STAGES - 1 : stage_idx - 1;
-                load_tile(smem_base + ls * STAGE, sh, kvh, t_load * KT, nkeys);
+                load_tile(smem_base + ls * STAGE, sh, kvh, t_load * KT, nkeys, neutral_tail);
             }
             asm volatile("cp.async.commit_group;");
         }
@@ -183,7 +221,7 @@ __global__ void __launch_bounds__(256, 1)
         }
         const std::uint32_t key0 = t * KT;
         const bool need_mask = key0 + KT - 1 > pos0 + wrow0;
-        float vmax = 0.0f;
+        float vmax = 0.0f;  // The tile scale uses the staged V scales; inactive slots contribute +0.
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
             const float2 kf = *reinterpret_cast<const float2*>(sks + nt * 8 + 2 * q4);
@@ -360,7 +398,7 @@ static_assert(CH8 % KT == 0, "a chunk is whole key tiles");
 // Writes per (chunk, kv head, pair): o = mu * O_acc [256] and (m, l) (log2 domain), only for pairs whose row reaches the chunk.
 __global__ void __launch_bounds__(256, 1)
     flash8_decode_kernel(AttentionDims d, const float* q, GroupedView qv, Shadow sh, DecodeRows rp, std::uint32_t rows, float* part_o,
-                         float2* part_ml) {
+                         float2* part_ml, bool neutral_tail) {
     extern __shared__ __align__(16) unsigned char smem[];
     const std::uint32_t G = d.heads / d.kv_heads, pairs = rows * G, mblocks = (pairs + MB - 1) / MB;
     const std::uint32_t nch = (row_pos(rp, rows - 1) + CH8) / CH8;  // chunks reached by the last (longest) row
@@ -379,7 +417,7 @@ __global__ void __launch_bounds__(256, 1)
         __syncthreads();  // the previous item's tiles are consumed before the ring is refilled
 #pragma unroll
         for (int st = 0; st < STAGES - 1; ++st) {
-            if (st < static_cast<int>(ntiles)) load_tile(smem_base + st * STAGE, sh, kvh, k0 + st * KT, kend);
+            if (st < static_cast<int>(ntiles)) load_tile(smem_base + st * STAGE, sh, kvh, k0 + st * KT, kend, neutral_tail);
             asm volatile("cp.async.commit_group;");
         }
         const std::uint32_t w0 = pb + warp * 16;
@@ -409,7 +447,7 @@ __global__ void __launch_bounds__(256, 1)
                 const std::uint32_t t_load = t + STAGES - 1;
                 if (t_load < ntiles) {
                     const std::uint32_t ls = stage_idx == 0 ? STAGES - 1 : stage_idx - 1;
-                    load_tile(smem_base + ls * STAGE, sh, kvh, k0 + t_load * KT, kend);
+                    load_tile(smem_base + ls * STAGE, sh, kvh, k0 + t_load * KT, kend, neutral_tail);
                 }
                 asm volatile("cp.async.commit_group;");
             }
@@ -586,7 +624,7 @@ cudaError_t attention_prefill_flash8(const AttentionDims& d, const float* q, con
     // Attributes belong to the current device; CUDA serializes the update.
     if (auto e = cudaFuncSetAttribute(flash8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM); e != cudaSuccess) return e;
     const Shadow s{sh.k8, sh.ks, sh.v8t, sh.vs, plan->padded_capacity};
-    flash8_kernel<<<dim3((rows + QB - 1) / QB, d.heads), 256, SMEM, stream>>>(d, q, qv, gate, gv, s, pos0, rows, out);
+    flash8_kernel<<<dim3((rows + QB - 1) / QB, d.heads), 256, SMEM, stream>>>(d, q, qv, gate, gv, s, pos0, rows, out, neutral_fp8_tail());
     return cudaGetLastError();
 }
 
@@ -625,7 +663,7 @@ cudaError_t attention_decode8(const AttentionDims& d, const float* q, const Grou
     auto* part_ml = reinterpret_cast<float2*>(scratch + no);
     const Shadow s{sh.k8, sh.ks, sh.v8t, sh.vs, plan->padded_capacity};
     const DecodeRows rp{pos0_dev, rm.pos};
-    flash8_decode_kernel<<<grid, 256, SMEM, stream>>>(d, q, qv, s, rp, rows, part_o, part_ml);
+    flash8_decode_kernel<<<grid, 256, SMEM, stream>>>(d, q, qv, s, rp, rows, part_o, part_ml, neutral_fp8_tail());
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
     flash8_combine_kernel<<<rows * d.heads, D, 0, stream>>>(d, rp, rows, part_o, part_ml, gate, gv, out);
     return cudaGetLastError();

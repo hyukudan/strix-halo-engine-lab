@@ -383,7 +383,8 @@ cudaError_t attention_prefill_flash_grid(const AttentionDims& d, FlashPipe pipe,
 // FAST8 prefill attention (bit-changing; under the FAST8 prefill policy and its quality gate only). An e4m3 SHADOW of the BF16 KV cache
 // (the BF16 cache stays the source of truth for decode and for every other path): per kv head K8 [P8][head_dim] e4m3 + ks [P8] FP32
 // (k = K8 * ks, ks = amax / 448 per position), V8T [head_dim][P8] e4m3 transposed + vs [P8] (v = V8T * vs); P8 = max_positions rounded up
-// to kAttn8Align. Allocate kv_shadow_e4m3_bytes and zero it once (positions never written must hold finite values).
+// to kAttn8Align. Allocate kv_shadow_e4m3_bytes and populate live positions before launching attention.
+// STRIX_CUDA_FP8_NEUTRAL_TAIL=0 restores padded reads for comparison and requires zero-initialized padding.
 constexpr std::uint32_t kAttn8Align = attn::fp8::capacity_alignment;
 struct KvShadowE4m3 {
     std::uint8_t* k8 = nullptr;   // [kv_heads][P8][head_dim]

@@ -69,6 +69,19 @@ void check_fp8_tail() {
     check(fp8::live_tile_keys(0U, 65U) == 64U && fp8::live_tile_keys(128U, 65U) == 0U &&
               fp8::live_tile_keys(0xfffffffeU, 0xffffffffU) == 1U,
           "live lane count handles whole, empty and maximum-index tiles");
+    for (unsigned live = 0; live <= tile; ++live) {
+        std::array<bool, tile> valid{};
+        for (unsigned key = 0; key < live; ++key) {
+            const auto col = (key & ~31U) + 8U * ((key & 7U) >> 1) + 4U * ((key >> 4) & 1U) +
+                             2U * ((key >> 3) & 1U) + (key & 1U);
+            valid[col] = true;
+        }
+        for (unsigned packed = 0; packed < tile; packed += 4) {
+            const auto bytes = fp8::live_value_word_bytes(packed, live);
+            for (unsigned i = 0; i < 4; ++i)
+                check(valid[packed + i] == (i < bytes), "packed V copies only the valid prefix of each word");
+        }
+    }
 }
 }  // namespace
 

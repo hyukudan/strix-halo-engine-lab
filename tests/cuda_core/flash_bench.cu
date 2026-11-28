@@ -2,7 +2,7 @@
 //
 //   cuda_core_flash_bench [--lens 32768,65536,131072,262144] [--rows 4096] [--heads 24] [--kv-heads 4] [--iters 3] [--pipes pad2,swz3]
 //                         [--check-only] [--no-f8]
-//   cuda_core_flash_bench --flash8-tail-check
+//   cuda_core_flash_bench --flash8-tail-check | --flash8-tail-control FILE
 //
 // Per length L: a filled BF16 KV cache of L positions (deterministic pseudo-random values), one prefill chunk of `rows` query rows at
 // positions L - rows .. L - 1 (the last chunk of an L-token prefill, the most expensive one). Every pipe runs on the same inputs; the
@@ -12,6 +12,7 @@
 // (relative RMS over all outputs, max abs; non-finite outputs fail the run).
 // --check-only: small lengths (and the partial last tile / short chunk edges) for ctest; exit 1 on any byte difference.
 // --flash8-tail-check: compare a zeroed shadow suffix with stale finite and non-finite suffixes; exit 1 on a difference.
+// --flash8-tail-control: write the clean prefill and grouped decode outputs as raw FP32.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -213,12 +214,13 @@ std::size_t run_case(const Case& c, std::uint32_t heads, std::uint32_t kvh, cons
     return bad_total;
 }
 
-int check_flash8_tail(std::uint32_t keys) {
+int check_flash8_tail(std::uint32_t keys, std::FILE* control) {
     constexpr std::uint32_t dim = 256, heads = 6;
-    const std::uint32_t position = keys - 1;
-    constexpr std::size_t query_size = heads * dim;
+    const auto rows = std::min(keys, 4U);
+    const auto position = keys - rows;
+    const std::size_t query_size = rows * heads * dim;
     const cc::AttentionDims d{heads, 1, dim, 1.0f / 16.0f, keys};
-    const cc::GroupedView qv{1, heads, dim, heads * dim, dim};
+    const cc::GroupedView qv{rows, heads, dim, heads * dim, dim};
     const std::size_t capacity = cc::attn8_capacity(d);
 
     cc::KvShadowE4m3 shadow;
@@ -233,11 +235,11 @@ int check_flash8_tail(std::uint32_t keys) {
     CK(cudaMalloc(&v, keys * dim * sizeof(*v)));
     CK(cudaMalloc(&q, query_size * sizeof(float)));
     CK(cudaMalloc(&out, query_size * sizeof(float)));
-    CK(cudaMalloc(&scratch, cc::attention_decode8_scratch_floats(d, 1) * sizeof(float)));
+    CK(cudaMalloc(&scratch, cc::attention_decode8_scratch_floats(d, rows) * sizeof(float)));
     CK(cudaMalloc(&device_position, sizeof(position)));
     CK(cudaMemcpy(device_position, &position, sizeof(position), cudaMemcpyHostToDevice));
-    CK(cudaMemset(q, 0, query_size * sizeof(float)));
-    CK(cudaMemset(k, 0, keys * dim * sizeof(*k)));
+    fill_f32<<<8, 256>>>(q, query_size, 37u, 2.5f);
+    fill_bf16<<<8, 256>>>(k, keys * dim, 11u, 1.7f);
     fill_bf16<<<8, 256>>>(v, keys * dim, 23u, 1.0f);
     CK(cudaGetLastError());
 
@@ -252,8 +254,8 @@ int check_flash8_tail(std::uint32_t keys) {
     };
     auto read_attention = [&](bool decode) {
         CK(cudaMemset(out, 0xFF, query_size * sizeof(float)));
-        if (decode) CK(cc::attention_decode8(d, q, qv, nullptr, qv, shadow, device_position, 1, out, scratch, nullptr));
-        else CK(cc::attention_prefill_flash8(d, q, qv, nullptr, qv, shadow, position, 1, out, nullptr));
+        if (decode) CK(cc::attention_decode8(d, q, qv, nullptr, qv, shadow, device_position, rows, out, scratch, nullptr));
+        else CK(cc::attention_prefill_flash8(d, q, qv, nullptr, qv, shadow, position, rows, out, nullptr));
         std::vector<float> values(query_size);
         CK(cudaMemcpy(values.data(), out, query_size * sizeof(float), cudaMemcpyDeviceToHost));
         return values;
@@ -265,27 +267,32 @@ int check_flash8_tail(std::uint32_t keys) {
         return std::count_if(values.begin(), values.end(), [](float x) { return !std::isfinite(x); });
     };
     const auto baseline_bad = count_nonfinite(prefill) + count_nonfinite(decode);
-    std::printf("flash8-tail-check keys=%u baseline_nonfinite=%td\n", keys, baseline_bad);
     bool failed = baseline_bad != 0;
-    auto compare = [&](const char* tail, bool is_decode, const std::vector<float>& baseline) {
-        const auto values = read_attention(is_decode);
-        std::size_t mismatches = 0;
-        for (std::size_t i = 0; i < values.size(); ++i)
-            if (std::memcmp(&values[i], &baseline[i], sizeof(float)) != 0) ++mismatches;
-        const auto nonfinite = count_nonfinite(values);
-        std::printf("flash8-tail-check %s %s mismatches=%zu nonfinite=%td\n", is_decode ? "decode" : "prefill", tail, mismatches, nonfinite);
-        failed |= mismatches != 0 || nonfinite != 0;
-    };
-    const auto compare_tail = [&](const char* name, int v_byte, float v_scale) {
-        fill_shadow(v_byte, v_scale);
-        compare(name, false, prefill);
-        compare(name, true, decode);
-    };
-    compare_tail("stale-finite", 0x7E, 1e30f);
-    compare_tail("positive-infinite-scale", 0x7E, std::numeric_limits<float>::infinity());
-    compare_tail("negative-infinite-scale", 0x7E, -std::numeric_limits<float>::infinity());
-    compare_tail("nan-scale", 0x7E, std::numeric_limits<float>::signaling_NaN());
-    compare_tail("nan-e4m3", 0x7F, 0.0f);
+    if (control != nullptr) {
+        for (const auto* values : {&prefill, &decode})
+            failed |= std::fwrite(values->data(), sizeof(float), values->size(), control) != values->size();
+    } else {
+        std::printf("flash8-tail-check keys=%u rows=%u baseline_nonfinite=%td\n", keys, rows, baseline_bad);
+        auto compare = [&](const char* tail, bool is_decode, const std::vector<float>& baseline) {
+            const auto values = read_attention(is_decode);
+            std::size_t mismatches = 0;
+            for (std::size_t i = 0; i < values.size(); ++i)
+                if (std::memcmp(&values[i], &baseline[i], sizeof(float)) != 0) ++mismatches;
+            const auto nonfinite = count_nonfinite(values);
+            std::printf("flash8-tail-check %s %s mismatches=%zu nonfinite=%td\n", is_decode ? "decode" : "prefill", tail, mismatches, nonfinite);
+            failed |= mismatches != 0 || nonfinite != 0;
+        };
+        const auto compare_tail = [&](const char* name, int v_byte, float v_scale) {
+            fill_shadow(v_byte, v_scale);
+            compare(name, false, prefill);
+            compare(name, true, decode);
+        };
+        compare_tail("stale-finite", 0x7E, 1e30f);
+        compare_tail("positive-infinite-scale", 0x7E, std::numeric_limits<float>::infinity());
+        compare_tail("negative-infinite-scale", 0x7E, -std::numeric_limits<float>::infinity());
+        compare_tail("nan-scale", 0x7E, std::numeric_limits<float>::signaling_NaN());
+        compare_tail("nan-e4m3", 0x7F, 0.0f);
+    }
 
     for (void* p : {static_cast<void*>(shadow.k8), static_cast<void*>(shadow.v8t), static_cast<void*>(shadow.ks),
                     static_cast<void*>(shadow.vs), static_cast<void*>(k), static_cast<void*>(v), static_cast<void*>(q),
@@ -296,10 +303,17 @@ int check_flash8_tail(std::uint32_t keys) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--flash8-tail-check") == 0) {
+    const bool tail_control = argc == 3 && std::strcmp(argv[1], "--flash8-tail-control") == 0;
+    if (tail_control || (argc == 2 && std::strcmp(argv[1], "--flash8-tail-check") == 0)) {
+        std::FILE* control = tail_control ? std::fopen(argv[2], "wb") : nullptr;
+        if (tail_control && control == nullptr) {
+            std::perror(argv[2]);
+            return 2;
+        }
         int failed = 0;
-        for (const std::uint32_t keys : {1U, 15U, 16U, 17U, 63U, 64U, 65U, 2047U, 2048U, 2049U})
-            failed |= check_flash8_tail(keys);
+        for (const std::uint32_t keys : {1U, 15U, 16U, 17U, 31U, 32U, 33U, 63U, 64U, 65U, 2047U, 2048U, 2049U})
+            failed |= check_flash8_tail(keys, control);
+        if (control != nullptr) failed |= std::fclose(control) != 0;
         return failed;
     }
     std::vector<std::uint32_t> lens{32768, 65536, 131072, 262144};

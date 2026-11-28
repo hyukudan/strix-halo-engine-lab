@@ -26,6 +26,18 @@ constexpr std::uint32_t live_tile_keys(std::uint32_t first, std::uint32_t end) n
     return remaining < capacity_alignment ? remaining : capacity_alignment;
 }
 
+// In each 32-key group of V, a packed word holds keys k, k+1, k+8, k+9.
+// They are in increasing order within the word, so the live bytes form a prefix.
+[[nodiscard]]
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr std::uint32_t live_value_word_bytes(std::uint32_t packed, std::uint32_t live) noexcept {
+    const auto first = (packed & ~31U) + 2U * ((packed & 31U) >> 3) + 16U * ((packed >> 2) & 1U);
+    const auto remaining = first < live ? live - first : 0U;
+    return (remaining < 2U ? remaining : 2U) + (remaining > 8U) + (remaining > 9U);
+}
+
 struct Plan {
     std::uint32_t capacity, padded_capacity, heads, kv_heads, group, splits;
 
