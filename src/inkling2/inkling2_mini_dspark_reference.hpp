@@ -1,6 +1,6 @@
 #pragma once
 
-#include "inkling2_mini_dspark_checkpoint.hpp"
+#include "inkling2_mini_dspark_cache.hpp"
 #include "strix/spec/block_parallel.hpp"
 
 #include <functional>
@@ -22,10 +22,6 @@ public:
     void accept(std::span<const std::uint32_t>) override {}  // tap publication is owned by the target
 
 private:
-    struct Context {
-        std::vector<float> keys, values;
-    };
-
     std::vector<float> read(std::string_view, std::size_t count, std::size_t first = 0) const;
     void run_layer(unsigned layer, std::uint64_t anchor, std::span<float> hidden, std::span<float> normalized) const;
     std::vector<float> readout(std::span<const float> hidden, unsigned proposals);
@@ -34,7 +30,7 @@ private:
 
     weight::TensorLookup weights_;
     ReadTarget read_target_;
-    std::array<Context, MiniDSparkCheckpoint::layers> context_;
+    std::array<session::GrowingVisitCache<float, 0>, MiniDSparkCheckpoint::layers> context_;
     std::array<float, 16> fusion_{};
     std::vector<float> last_markov_context_;
     std::vector<float> folded_head_, folded_bias_;

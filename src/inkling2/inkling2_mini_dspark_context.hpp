@@ -2,7 +2,7 @@
 
 #include "core/bf16_reference.hpp"
 #include "core/weight_slice_loader.hpp"
-#include "inkling2_mini_dspark_checkpoint.hpp"
+#include "inkling2_mini_dspark_cache.hpp"
 #include "inkling2_mini_resident_backend.hpp"
 #include "ops/rope/split_half_device.hpp"
 
@@ -116,31 +116,21 @@ inline void fuse(const std::uint16_t* taps, const float* coefficients, const std
     rms(output, gain, output, rows, kHiddenWidth, stream);
 }
 
-struct KvCache {
-    explicit KvCache(unsigned capacity, bool ring)
-        : keys(std::size_t{capacity} * kKvWidth), values(keys.span().size()), slots(capacity), wrapped(ring) {}
-
-    void store(const float* k, const float* v, unsigned first, unsigned rows, unsigned* failure,
-               mini_gpu::Stream stream) const {
+inline void store_context(session::VisitKvRows cache, const float* k, const float* v, unsigned first,
+                          unsigned rows, unsigned* failure, mini_gpu::Stream stream) {
 #if defined(__HIPCC__)
-        namespace cache = attn_core::cache_rows;
-        const attn::cache_rows::Rows layout{kKvWidth, wrapped ? slots : 0U};
-        mini_gpu::check(cache::store_pair({k, kKvWidth, nullptr, first, rows, layout, keys.data(), failure},
-                                         {v, kKvWidth, nullptr, first, rows, layout, values.data(), failure}, stream),
-                        "store DSpark KV");
+    const attn::cache_rows::Rows layout{kKvWidth, cache.wrapped ? cache.slots : 0U};
+    mini_gpu::check(attn_core::cache_rows::store_pair(
+        {k, kKvWidth, nullptr, first, rows, layout, cache.keys, failure},
+        {v, kKvWidth, nullptr, first, rows, layout, cache.values, failure}, stream), "store DSpark KV");
 #else
-        (void)failure;
-        const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, 1.0F, slots};
-        mini_gpu::check(cuda_core::kv_store_prepared_bf16(dims, k, v,
-            reinterpret_cast<__nv_bfloat16*>(keys.data()), reinterpret_cast<__nv_bfloat16*>(values.data()),
-            first, rows, wrapped, stream), "store DSpark KV");
+    (void)failure;
+    const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, 1.0F, cache.slots};
+    mini_gpu::check(cuda_core::kv_store_prepared_bf16(dims, k, v,
+        reinterpret_cast<__nv_bfloat16*>(cache.keys), reinterpret_cast<__nv_bfloat16*>(cache.values),
+        first, rows, cache.wrapped, stream), "store DSpark KV");
 #endif
-    }
-
-    mini_gpu::Buffer<std::uint16_t> keys, values;
-    unsigned slots;
-    bool wrapped;
-};
+}
 
 }  // namespace mini_dspark_device
 
@@ -151,9 +141,8 @@ class MiniDSparkDeviceContext {
 public:
     MiniDSparkDeviceContext(unsigned positions, const MiniDSparkDeviceWeights& weights)
         : weights_(weights), positions_(positions),
-          cache_{mini_dspark_device::KvCache{D::context_window + D::block, true},
-                 mini_dspark_device::KvCache{std::min(kMaxContext, positions + D::block - 1U), false},
-                 mini_dspark_device::KvCache{D::context_window + D::block, true}},
+          cache_plan_(std::min(kMaxContext, positions + D::block - 1U), 1U),
+          cache_(cache_plan_),
           mixed_(kChunk * kHiddenWidth), keys_(kChunk * kKvWidth), values_(kChunk * kKvWidth),
           markov_(kHiddenWidth) {}
 
@@ -183,7 +172,7 @@ public:
                                          gain, mixed_.data(), rows, stream);
                 backend.dense(mixed_.data(), kHiddenWidth, rows, projections);
                 mini_dspark_device::norm_rotary(keys_.data(), key_gain, rows, kKvHeads, first, stream);
-                cache_[layer].store(keys_.data(), values_.data(), first, rows, failure, stream);
+                mini_dspark_device::store_context(cache(layer), keys_.data(), values_.data(), first, rows, failure, stream);
                 first += rows;
             }
         }
@@ -195,14 +184,17 @@ public:
     // A new target sequence (a served slot reused): the next refresh projects its rows from position 0 again.
     void reset() noexcept { projected_ = 0U; }
 
-    [[nodiscard]] const mini_dspark_device::KvCache& cache(unsigned layer) const { return cache_.at(layer); }
+    [[nodiscard]] session::VisitKvRows cache(unsigned layer) {
+        return session::slice_kv_visit(cache_plan_, layer, cache_.planes());
+    }
     [[nodiscard]] const float* markov() const { return markov_.data(); }
 
 private:
     const MiniDSparkDeviceWeights& weights_;
     unsigned positions_;
     unsigned projected_ = 0U;
-    std::array<mini_dspark_device::KvCache, D::layers> cache_;
+    MiniDSparkCachePlan cache_plan_;
+    session::ResidentRowSlot<MiniDSparkCachePlan, mini_gpu::Buffer> cache_;
     mini_gpu::Buffer<float> mixed_, keys_, values_, markov_;
 };
 

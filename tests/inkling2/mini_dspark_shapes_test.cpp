@@ -1,9 +1,10 @@
-#include "inkling2/inkling2_mini_dspark_checkpoint.hpp"
+#include "inkling2/inkling2_mini_dspark_cache.hpp"
 #include "attn_core/block_gqa_reference.hpp"
 #include "attn_core/masks.hpp"
 #include "core/bf16_reference.hpp"
 #include "core/markov_head_reference.hpp"
 
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
@@ -15,6 +16,81 @@ namespace weight = strix::weight;
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+template <class T>
+struct TestBuffer {
+    explicit TestBuffer(std::size_t count) : elements(count) {}
+    std::span<T> span() { return elements; }
+    std::vector<T> elements;
+};
+
+void check_shared_context_cache() {
+    using namespace strix::inkling2;
+    namespace cr = strix::attn::cache_rows;
+    namespace session = strix::session;
+    constexpr unsigned block = MiniDSparkCheckpoint::block;
+    constexpr unsigned window = MiniDSparkCheckpoint::context_window;
+    constexpr unsigned anchor = window + block + 1U;
+    constexpr unsigned end = anchor + block;
+    const MiniDSparkCachePlan plan(end, 1U);
+    session::ResidentRowSlot<MiniDSparkCachePlan, TestBuffer> resident(plan);
+    const auto planes = resident.planes();
+    constexpr unsigned elements = end * kKvWidth;
+    std::vector<float> keys(elements), values(elements);
+    for (std::size_t i = 0; i < elements; ++i) {
+        keys[i] = (static_cast<float>(i % 23U) - 11.0F) * 0.013F;
+        values[i] = (static_cast<float>(i % 37U) - 18.0F) * 0.021F;
+    }
+    keys.front() = -0.0F;
+
+    for (const auto layer : MiniDSparkCacheTraits::schedule()) {
+        const bool wrapped = layer != 1U;
+        const auto history = wrapped ? window : anchor;
+        const auto prior_slots = wrapped ? window + block : end;
+        const auto rows = session::slice_kv_visit(plan, layer, planes);
+        require(rows.slots == prior_slots && rows.wrapped == wrapped, "DSpark cache layout changed");
+        std::vector<std::uint16_t> prior_k(prior_slots * kKvWidth), prior_v(prior_k.size());
+        for (unsigned p = 0; p < end; ++p) {
+            const auto dst = (wrapped ? p % prior_slots : p) * kKvWidth;
+            for (unsigned i = 0; i < kKvWidth; ++i) {
+                prior_k[dst + i] = cr::encode(keys[p * kKvWidth + i]);
+                prior_v[dst + i] = cr::encode(values[p * kKvWidth + i]);
+            }
+        }
+        const auto& layout = plan.visit(layer).kv;
+        // The context can arrive in prefill chunks, one decode row, then a draft block.
+        unsigned first = 0U;
+        for (auto count : {window, block, 1U, block}) {
+            require(cr::store_rows_ref(keys.data() + first * kKvWidth, kKvWidth, nullptr,
+                                       first, count, layout, rows.keys), "DSpark key write failed");
+            require(cr::store_rows_ref(values.data() + first * kKvWidth, kKvWidth, nullptr,
+                                       first, count, layout, rows.values), "DSpark value write failed");
+            first += count;
+        }
+        require(std::memcmp(rows.keys, prior_k.data(), prior_k.size() * sizeof(std::uint16_t)) == 0 &&
+                std::memcmp(rows.values, prior_v.data(), prior_v.size() * sizeof(std::uint16_t)) == 0,
+                "DSpark cache bytes changed");
+
+        std::vector<float> actual_k, actual_v, expected_k, expected_v;
+        for (unsigned p = anchor - history; p < end; ++p) {
+            const auto actual = cr::row_offset(layout, p);
+            const auto expected = (wrapped ? p % prior_slots : p) * kKvWidth;
+            for (unsigned i = 0; i < kKvWidth; ++i) {
+                actual_k.push_back(cr::decode(rows.keys[actual + i]));
+                actual_v.push_back(cr::decode(rows.values[actual + i]));
+                expected_k.push_back(cr::decode(prior_k[expected + i]));
+                expected_v.push_back(cr::decode(prior_v[expected + i]));
+            }
+        }
+        std::vector<float> query(kQueryWidth, 0.125F), actual(query.size()), expected(query.size());
+        strix::attn_core::bidirectional_gqa_reference(kQueryHeads, kKvHeads, kHeadWidth,
+                                                      query, actual_k, actual_v, actual);
+        strix::attn_core::bidirectional_gqa_reference(kQueryHeads, kKvHeads, kHeadWidth,
+                                                      query, expected_k, expected_v, expected);
+        require(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0,
+                "DSpark attention output bytes changed");
+    }
 }
 
 void validate_fixture() {
@@ -110,6 +186,7 @@ int main(int argc, char** argv) {
     try {
         validate_fixture();
         check_reference_math();
+        check_shared_context_cache();
         if (argc == 2) {
             weight::TensorLookup lookup;
             const auto status = lookup.open_safetensors(argv[1], MiniDSparkCheckpoint::schema());

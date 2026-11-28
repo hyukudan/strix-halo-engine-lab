@@ -17,13 +17,13 @@ struct HipAttentionPolicy
 };
 #endif
 
-inline void attend(unsigned window, unsigned anchor, const KvCache& cache, const float* q, const float* k,
+inline void attend(unsigned window, unsigned anchor, session::VisitKvRows cache, const float* q, const float* k,
                    const float* v, float* output, const std::uint16_t* zeros, unsigned* failure,
                    mini_gpu::Stream stream) {
     constexpr auto block = MiniDSparkCheckpoint::block;
 #if defined(__HIPCC__)
     const attn_core::PreparedGqaAttentionRows rows{q, k, v, nullptr, nullptr, output, anchor, block};
-    const attn_core::dense::PreparedBf16Cache view{cache.keys.data(), cache.values.data(), zeros, cache.slots, cache.wrapped};
+    const attn_core::dense::PreparedBf16Cache view{cache.keys, cache.values, zeros, cache.slots, cache.wrapped};
     mini_gpu::check(attn_core::dense::append_prepared_bf16<HipAttentionPolicy, true>(
         kKvHeads, window, 0U, rows, view, failure, stream, {}, 1U), "attend DSpark block");
 #else
@@ -31,7 +31,7 @@ inline void attend(unsigned window, unsigned anchor, const KvCache& cache, const
     const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, 0.08838834764831845F, cache.slots};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, cache.wrapped, true};
     mini_gpu::check(cuda_core::append_attention_prepared_bf16(dims, policy, q, k, v,
-        reinterpret_cast<__nv_bfloat16*>(cache.keys.data()), reinterpret_cast<__nv_bfloat16*>(cache.values.data()),
+        reinterpret_cast<__nv_bfloat16*>(cache.keys), reinterpret_cast<__nv_bfloat16*>(cache.values),
         anchor, block, output, stream, cuda_core::FlashPipe::pad2, failure), "attend DSpark block");
 #endif
 }

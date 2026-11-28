@@ -109,11 +109,12 @@ void check_attention(mini_gpu::Stream stream) {
     upload<float>(host_k, k, stream);
     upload<float>(host_v, v, stream);
     mini_gpu::clear(zeros.data(), zeros.span().size_bytes(), stream);
+    const MiniDSparkCachePlan cache_plan(anchor + block, 1U);
+    strix::session::ResidentRowSlot<MiniDSparkCachePlan, mini_gpu::Buffer> storage(cache_plan);
     for (const auto window : {0U, D::context_window}) {
-        const auto wrapped = window != 0U;
-        const mini_dspark_device::KvCache cache(wrapped ? window + block : anchor + block, wrapped);
+        const auto cache = strix::session::slice_kv_visit(cache_plan, window == 0U ? 1U : 0U, storage.planes());
         mini_gpu::clear(failure.data(), sizeof(unsigned), stream);
-        cache.store(k.data(), v.data(), 0U, anchor, failure.data(), stream);
+        mini_dspark_device::store_context(cache, k.data(), v.data(), 0U, anchor, failure.data(), stream);
         mini_dspark_device::attend(window, anchor, cache, q.data(), k.data() + anchor * kKvWidth,
                                    v.data() + anchor * kKvWidth, output.data(), zeros.data(), failure.data(), stream);
         const auto actual = download(output, stream);

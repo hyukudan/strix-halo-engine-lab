@@ -60,17 +60,15 @@ void MiniDSparkReference::append_context(std::span<const float> taps) {
     const auto count = taps.size() / tap_stride;
     for (unsigned layer = 0; layer < D::layers; ++layer) {
         auto& cache = context_[layer];
-        const auto local = D::window(layer);
-        const auto rows = local ? local : positions_ + count;
-        cache.keys.resize(static_cast<std::size_t>(rows) * kKvWidth);
-        cache.values.resize(cache.keys.size());
+        const auto layout = dspark_context_layout(layer, kMaxContext, 0U);
+        cache.prepare(layout, static_cast<unsigned>(positions_ + count - 1U));
         const auto gain = read(mini_layer_parameter(layer, "dflare_norm.weight"), kHiddenWidth);
         const auto k_gain = read(mini_layer_parameter(layer, "self_attn.k_norm_ctx.weight"), kHeadWidth);
         const auto k_weights = read(mini_layer_parameter(layer, "self_attn.k_proj_ctx.weight"), kKvWidth * kHiddenWidth);
         const auto v_weights = read(mini_layer_parameter(layer, "self_attn.v_proj_ctx.weight"), kKvWidth * kHiddenWidth);
         for (std::size_t row = 0; row < count; ++row) {
             const auto position = positions_ + row;
-            const auto row_offset = attn::cache_rows::row_offset({kKvWidth, local}, position);
+            const auto row_offset = attn::cache_rows::row_offset(layout.kv, position);
             const auto fused = core::mix_rms_norm_bf16_reference(taps.subspan(row * tap_stride, tap_stride),
                                    std::span(fusion_).subspan(layer * tap_count, tap_count), gain, epsilon);
             auto key = std::span(cache.keys).subspan(row_offset, kKvWidth);
@@ -103,13 +101,14 @@ void MiniDSparkReference::run_layer(unsigned layer, std::uint64_t anchor, std::s
     }
 
     const auto& ctx = context_[layer];
-    const auto local = D::window(layer);
+    const auto layout = dspark_context_layout(layer, kMaxContext, 0U);
+    const auto local = layout.window;
     const auto seen = local ? std::min<std::uint64_t>(local, anchor) : anchor;
     std::vector<float> keys, values;
     keys.reserve(static_cast<std::size_t>(seen + D::block) * kKvWidth);
     values.reserve(keys.capacity());
     for (auto position = anchor - seen; position < anchor; ++position) {
-        const auto offset = attn::cache_rows::row_offset({kKvWidth, local}, position);
+        const auto offset = attn::cache_rows::row_offset(layout.kv, position);
         const auto key = std::span(ctx.keys).subspan(offset, kKvWidth);
         const auto value = std::span(ctx.values).subspan(offset, kKvWidth);
         keys.insert(keys.end(), key.begin(), key.end());
