@@ -393,6 +393,10 @@ void linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStrea
 // store writes SiLU(gate) * up as down's x16 tiles (iu4a16::enqueue_glu_x16; same sums, same expression, same bits; no
 // FP32 gate / up outputs, no map2 pass). The h tiles go to wide.g (rows * I * 4 bytes >= the tiles' rows * I * 2), since
 // wide.xt is still being read. Not under the FAST4 emulation instrument (its quantiser stays in map2).
+// SiluMul = ops::glu::NativeUnclamped (same apply, same bits) under the name the pair sweep kernel had before the shared
+// operation: the kernel keeps its symbol, so tools/kernel_scratch_known.txt still records it (its scratch is the TC = 16
+// tall core's under the CI ROCm 7.2 compiler, like kernel_x16; none under the nodes' ROCm).
+struct SiluMul : ops::glu::NativeUnclamped {};
 void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, float* h, float* out, unsigned rows, hipStream_t s,
          const WideScratch& wide, const Iu4Scratch& iu4) {
     static const bool fuse = strix::envcfg::flag("STRIX_DENSE_GLU_X16", true);
@@ -418,7 +422,7 @@ void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, floa
         gv.second_scale = reinterpret_cast<const std::uint16_t*>(gv.second_weight + core::dense_iu4::packed_bytes(u.outputs, u.inputs));
         if (iu::glu_pair_supported(gv)) {
             x16_tiles(x, wide.xt, rows, g.inputs, s);
-            iu::enqueue_glu_x16<ops::glu::NativeUnclamped>(gv, wide.xt, s);
+            iu::enqueue_glu_x16<SiluMul>(gv, wide.xt, s);
             wide_iu4(d, h, out, rows, s, gv.h);  // h is not read by the x16 form
             return;
         }
