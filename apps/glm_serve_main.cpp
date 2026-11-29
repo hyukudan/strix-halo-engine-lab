@@ -30,7 +30,8 @@
 //     Exact trunk restore and emitted tokens; MTP rows retain the existing chunk scheduling rule.
 //     MTP snapshots use prompt + first greedy token as key, restoring at the prompt frontier.
 //   --selftest-prefix: with --selftest N and cache ON, compare two-turn streams against cleared-cache replays
-//           (--selftest-prefix-long L: first turns of ~L tokens, with warm vs cold timing lines).
+//           (--selftest-prefix-long L: first turns of ~L tokens, with warm vs cold timing lines), tokens and both ranks'
+//           state digests after each prefill (trunk bitwise; the MTP layer reported, not gated).
 //   --mtp-cycles N (verify cycles per control round on the C1 MTP path, default 1), --mtp-k K / --mtp-adaptive 0|1 /
 //   --mtp-spec 0|1 as strix-glm5-rank; STRIX_GLM_SERVE_MTP=0 disables the C1 MTP path (plain decode at every C).
 //   Batched self-speculation (G2, with MTP on): every decoding slot's window (anchor + adaptive drafts) in ONE multi-slot
@@ -1574,7 +1575,9 @@ int main(int argc, char** argv) {
         lc.quiesce_idle_transport = comm && comm->device_exchange();
         struct RtxState { std::mutex m; std::set<std::uint32_t> ids; std::string last_reply; };
         auto rtx_state = std::make_shared<RtxState>();  // failed RTX requests; the producer's last receipt (gate)
-        lc.state_digest = import_gate_on;
+        // --selftest-prefix on the pair also digests every request's state after its prefill: warm (restored) vs
+        // cleared-cache, per rank (Lead::digest_state splits the words per rank, so one node has no digest check).
+        lc.state_digest = import_gate_on || (selftest_prefix && opt.world == 2);
         if (!rtx_prefill.empty()) {
             if (import_listen.empty() || import_peer.empty())
                 throw std::invalid_argument("--rtx-prefill needs --import-listen (this rank) and --import-peer (rank 1's endpoint)");
@@ -1833,9 +1836,25 @@ int main(int argc, char** argv) {
                         // --selftest-prefix-long L: multi-chunk first turns (L tokens each) so the timing lines measure a real restore.
                         const auto prefix_prompts =
                             selftest_prefix_long > 0 ? selftest_long_prompts(*tokenizer, std::min(selftest, opt.slots), selftest_prefix_long) : prompts;
+                        // Per request: both ranks' component digests (Ops::state_digest), MTP layer marked from the
+                        // component layout (state_components; one "all" component when the sizes do not add up).
+                        const auto take = [&lead, world = opt.world] {
+                            std::vector<gs::SelftestDigest> d;
+                            for (auto& g : lead.take_digests()) {
+                                std::size_t total = 0;
+                                for (std::size_t w = 2; w + 1 < g.rank0.size(); w += 4)
+                                    total += static_cast<std::size_t>(g.rank0[w] | (std::uint64_t{g.rank0[w + 1]} << 32));
+                                std::vector<bool> mtp;
+                                for (const auto& c : state_components(total, world, g.frontier)) mtp.push_back(c.mtp);
+                                if (mtp.size() != g.rank0.size() / 4) mtp.clear();
+                                d.push_back({g.key, g.frontier, std::move(g.rank0), std::move(g.rank1), std::move(mtp)});
+                            }
+                            return d;
+                        };
                         result.exact = gs::run_prefix_selftest(queue, prefix_prompts, selftest_tokens, gs::default_stop_ids(), tokenizer->encode("\nPlease continue briefly.", false),
                             [&lead] { lead.clear_prefix_cache(); }, [&lead] { return lead.stats().prefix_hits; },
-                            [](const std::string& line) { std::printf("%s\n", line.c_str()); }, lc.prefix_reply_store && !lc.mtp);
+                            [](const std::string& line) { std::printf("%s\n", line.c_str()); }, lc.prefix_reply_store && !lc.mtp,
+                            lc.state_digest ? std::function<std::vector<gs::SelftestDigest>()>(take) : nullptr);
                     } else result = gs::run_selftest(queue, prompts, selftest_tokens, gs::default_stop_ids(), serial ? 1U : opt.slots,
                                               [](const std::string& line) { std::printf("%s\n", line.c_str()); }, hooks);
                 } catch (const std::exception& e) {

@@ -19,11 +19,20 @@
 
 namespace strix::glm::serve {
 
+// One request's state digest right after its prefill (LeadConfig::state_digest, Lead::take_digests): per rank, 4 words
+// per state component (Engine::state_digest). `mtp`: per component, true for the drafter (MTP) layer; empty = none.
+struct SelftestDigest {
+    const void* key = nullptr;  // the ticket
+    std::uint64_t frontier = 0;
+    std::vector<std::uint32_t> rank0, rank1;
+    std::vector<bool> mtp;
+};
 struct SelftestStream {
     std::vector<std::uint32_t> tokens;
     strix::serve::GenerationStats stats;
     std::string error;
     const void* key = nullptr;  // the ticket (trace key)
+    std::optional<SelftestDigest> digest;  // run_prefix_selftest with digests
 };
 // Steady-state window of a barrier-started level: from the last stream's first token (every stream past its prefill,
 // all rows decoding) to the first stream's finish.
@@ -101,12 +110,61 @@ inline std::vector<SelftestStream> selftest_batch(strix::serve::GenerationQueue&
 
 // PC2: replay the exact two-turn requests with the cache cleared before each reference
 // request. A warm arm must really hit: refused memory admission never counts as a pass.
+// `digests` (optional; the lead runs with LeadConfig::state_digest): every compared pair must also have equal per-rank
+// state digests after its prefill (warm restore + suffix vs the cleared-cache prefill), trunk components bitwise.
+// The MTP layer is reported, not gated: its last restored row pairs the prompt's last hidden with y0, a drafter-only
+// difference every chunk boundary of the chunked MTP prefill already makes (drafts are always verified).
 inline bool run_prefix_selftest(strix::serve::GenerationQueue& queue,
                                const std::vector<std::vector<std::uint32_t>>& prompts, std::uint32_t max_tokens,
                                const std::vector<std::uint32_t>& stops, const std::vector<std::uint32_t>& followup,
                                const std::function<void()>& clear, const std::function<std::uint64_t()>& hits,
-                               const std::function<void(const std::string&)>& out, bool expect_reply) {
+                               const std::function<void(const std::string&)>& out, bool expect_reply,
+                               const std::function<std::vector<SelftestDigest>()>& digests = {}) {
     unsigned equal = 0, total = 0, reply_hits = 0, reply_cases = 0;
+    unsigned digest_total = 0, digest_exact = 0, digest_rank[2] = {0, 0}, mtp_total = 0, mtp_equal = 0;
+    // Attaches each stream's digest (taken right after its call, so no stale entry can share a ticket address).
+    auto attach = [&](std::vector<SelftestStream>& v) {
+        if (!digests) return;
+        auto d = digests();
+        for (auto& st : v)
+            for (auto& g : d)
+                if (g.key == st.key && st.key) { st.digest = std::move(g); g.key = nullptr; break; }
+    };
+    // Per rank: trunk components must be bitwise equal; MTP components are counted separately.
+    auto compare_digest = [&](const SelftestStream& a, const SelftestStream& b) {
+        if (!digests) return;
+        ++digest_total;
+        const std::string n = std::to_string(total);
+        if (!a.digest || !b.digest || a.digest->frontier != b.digest->frontier) {
+            out("prefix selftest stream " + n + " state digest DIFF: missing digest or frontier mismatch");
+            return;
+        }
+        bool same[2] = {true, true};
+        for (int r = 0; r < 2; ++r) {
+            const auto& x = r ? a.digest->rank1 : a.digest->rank0;
+            const auto& y = r ? b.digest->rank1 : b.digest->rank0;
+            if (x.size() != y.size() || x.size() % 4 != 0 || x.empty()) {
+                same[r] = false;
+                out("prefix selftest stream " + n + " state digest DIFF: rank " + std::to_string(r) + " layout");
+                continue;
+            }
+            for (std::size_t c = 0; c < x.size() / 4; ++c) {
+                const bool eq = std::equal(x.begin() + static_cast<std::ptrdiff_t>(4 * c), x.begin() + static_cast<std::ptrdiff_t>(4 * c + 4),
+                                           y.begin() + static_cast<std::ptrdiff_t>(4 * c));
+                const bool mtp = c < a.digest->mtp.size() && a.digest->mtp[c];
+                if (mtp) { ++mtp_total; mtp_equal += eq ? 1U : 0U; continue; }
+                if (!eq) {
+                    if (same[r])
+                        out("prefix selftest stream " + n + " state digest DIFF: rank " + std::to_string(r) + " component " +
+                            std::to_string(c) + " at frontier " + std::to_string(a.digest->frontier));
+                    same[r] = false;
+                }
+            }
+        }
+        digest_rank[0] += same[0] ? 1U : 0U;
+        digest_rank[1] += same[1] ? 1U : 0U;
+        digest_exact += same[0] && same[1] ? 1U : 0U;
+    };
     std::uint64_t warm_hits = 0;
     // expect_reply: the server runs with the reply-end store on (plain decode): a follow-up turn (previous prompt +
     // previous reply + new ids) must restore at the END OF THE REPLY, i.e. hit_tokens beyond the first prompt and
@@ -123,12 +181,15 @@ inline bool run_prefix_selftest(strix::serve::GenerationQueue& queue,
     };
     auto run = [&](const std::vector<std::uint32_t>& p) {
         double wall = 0;
-        return selftest_batch(queue, {p}, {0}, max_tokens, stops, wall).at(0);
+        auto v = selftest_batch(queue, {p}, {0}, max_tokens, stops, wall);
+        attach(v);
+        return v.at(0);
     };
     auto compare = [&](const SelftestStream& a, const SelftestStream& b) {
         ++total;
         if (a.error.empty() && b.error.empty() && a.tokens == b.tokens) ++equal;
         else out("prefix selftest stream " + std::to_string(total) + " DIFF: " + a.error + " / " + b.error);
+        compare_digest(a, b);
     };
     // Each prompt alone exercises C1. The second arm admits all turn-2 requests together,
     // exercising decode-first suffix chunks and G2 when enabled and capacity allows it.
@@ -157,6 +218,7 @@ inline bool run_prefix_selftest(strix::serve::GenerationQueue& queue,
             double wall = 0;
             const auto before = hits();
             second = selftest_batch(queue, next, idx, max_tokens, stops, wall);
+            attach(second);
             warm_hits += hits() - before;
         }
         for (std::size_t i = 0; i < prompts.size(); ++i) {
@@ -181,8 +243,16 @@ inline bool run_prefix_selftest(strix::serve::GenerationQueue& queue,
         }
     }
     out("prefix selftest: " + std::to_string(equal) + "/" + std::to_string(total) + " EQUAL, hits " + std::to_string(warm_hits));
+    const bool digests_ok = !digests || (digest_total == total && digest_exact == total);
+    if (digests) {
+        const auto t = std::to_string(digest_total);
+        std::string l = "prefix selftest state digest: " + std::to_string(digest_exact) + "/" + t + " " + (digests_ok ? "EXACT" : "FAIL") +
+                        " (rank 0 " + std::to_string(digest_rank[0]) + "/" + t + ", rank 1 " + std::to_string(digest_rank[1]) + "/" + t + ")";
+        if (mtp_total) l += ", mtp layer " + std::to_string(mtp_equal) + "/" + std::to_string(mtp_total) + " components equal (drafter rows, not gated)";
+        out(l);
+    }
     if (expect_reply) out("prefix selftest reply-end: " + std::to_string(reply_hits) + "/" + std::to_string(reply_cases) + " restored at the reply end");
-    return total != 0 && equal == total && warm_hits >= 2 * prompts.size() && (!expect_reply || (reply_cases != 0 && reply_hits == reply_cases));
+    return total != 0 && equal == total && digests_ok && warm_hits >= 2 * prompts.size() && (!expect_reply || (reply_cases != 0 && reply_hits == reply_cases));
 }
 
 // The decode stall: the longest gap between two consecutive tokens of one stream that overlaps a prefill call of

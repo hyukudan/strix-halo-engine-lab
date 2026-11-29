@@ -170,7 +170,9 @@ the key includes the prompt's first greedy output token and restores at the orig
 The contract is exact trunk restoration and unchanged emitted tokens; MTP rows retain the existing
 chunk scheduling rule. `strix.prefix_cache` reports `hit_tokens`, `prefill_tokens`, and `restore_ms` when
 the cache is on. `--selftest N --selftest-prefix` compares two-turn streams against cleared-cache replays
-and requires hits; `--selftest-prefix-long L` uses first turns of about L tokens and prints the turn-2
+and requires hits; on the pair it also compares both ranks' state digests after each prefill (warm restore plus
+suffix against the cleared-cache prefill; trunk components bitwise, the MTP layer reported but not gated) and prints
+`prefix selftest state digest: N/N EXACT|FAIL (rank 0 .., rank 1 ..)`; `--selftest-prefix-long L` uses first turns of about L tokens and prints the turn-2
 admit-to-ready time from the cache and cold. The other selftests also restore repeated prompts from the
 cache; pass `--prefix-cache-gib 0` for cache-off figures.
 

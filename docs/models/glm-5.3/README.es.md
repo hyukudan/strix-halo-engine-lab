@@ -172,7 +172,10 @@ incluye el primer token greedy de salida y se restaura en la frontera del prompt
 El contrato exige restauración exacta del tronco y tokens emitidos iguales; las filas MTP conservan
 la regla existente de chunks. Con la caché activa, `strix.prefix_cache` informa de `hit_tokens`,
 `prefill_tokens` y `restore_ms`. `--selftest N --selftest-prefix` compara
-conversaciones de dos turnos con repeticiones tras vaciar la caché y exige aciertos;
+conversaciones de dos turnos con repeticiones tras vaciar la caché y exige aciertos; en el par compara además
+los digests de estado de ambos rangos tras cada prefill (restauración más sufijo frente al prefill con la caché vacía;
+componentes del tronco bit a bit, la capa MTP se informa sin bloquear) e imprime
+`prefix selftest state digest: N/N EXACT|FAIL (rank 0 .., rank 1 ..)`;
 `--selftest-prefix-long L` usa primeros turnos de unos L tokens e imprime el tiempo de admisión a listo
 del turno 2 desde la caché y en frío. Los demás selftests también restauran prompts repetidos desde la
 caché; use `--prefix-cache-gib 0` para cifras sin caché.

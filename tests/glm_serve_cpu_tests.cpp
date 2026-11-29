@@ -245,6 +245,10 @@ struct FakeEng {
         return tok(h[s]);
     }
     bool refuse_prefix = false, fail_prefix_restore = false;
+    // Slot state the tokens never read (the fake's stand-in for rows not yet consumed): only a state digest sees it.
+    // corrupt_restore: every prefix restore on this rank flips it, so the tokens stay equal and only the digest differs.
+    std::vector<std::uint32_t> side;
+    bool corrupt_restore = false;
     // One-shot store failures, armed by another thread: the next prefix_prepare on this rank refuses at its RAM floor
     // (refuse_next_store) or its snapshot copy throws (fail_next_snapshot).
     mutable std::atomic<bool> refuse_next_store{false};
@@ -266,6 +270,7 @@ struct FakeEng {
         std::memcpy(&h.at(s), bytes.data(), bytes.size());
         frontier[s] = p;
         spec[s] = {};
+        if (corrupt_restore) side.at(s) ^= 1U;
         log.push_back("restore " + std::to_string(s) + " @" + std::to_string(p));
     }
     void reset(std::uint32_t s) {
@@ -274,6 +279,8 @@ struct FakeEng {
         h.at(s) = 14695981039346656037ULL;
         frontier.at(s) = 0;
         ready.at(s) = true;
+        side.resize(slots);
+        side[s] = 0;
         ++calls;
         log.push_back("reset " + std::to_string(s));
     }
@@ -347,7 +354,8 @@ struct FakeEng {
     // state_digest (import gate): the slot's state words at a frontier (no state change)
     std::vector<std::uint32_t> state_digest(std::uint32_t s, std::uint64_t f) const {
         if (frontier.at(s) != f) throw std::runtime_error("fake state_digest: not at the slot frontier");
-        return {static_cast<std::uint32_t>(h[s]), static_cast<std::uint32_t>(h[s] >> 32), static_cast<std::uint32_t>(f), 0U};
+        return {static_cast<std::uint32_t>(h[s]), static_cast<std::uint32_t>(h[s] >> 32), static_cast<std::uint32_t>(f),
+                s < side.size() ? side[s] : 0U};
     }
     // import_abort (replay, after import_state threw): the slot reset, the failure reported.
     void import_abort(std::uint32_t s, std::uint32_t id, const std::string& why) {
@@ -585,12 +593,14 @@ struct PairRun {
     std::uint64_t follower_snapshot_copies = 0;
     std::vector<std::size_t> rows0, rows1;
     std::vector<std::string> log0, log1;
+    std::vector<std::string> lines;  // the prefix selftest's output
 };
 
 PairRun run_pair(unsigned n, std::uint32_t slots, bool batch, std::uint32_t tokens, std::uint32_t corrupt = 0,
                  gs::Hello h1 = hello_for(8, 4096, 2), bool mtp = false, unsigned chunk = 0, unsigned long_n = 0,
                  unsigned delay_us = 0, bool skip_basic = false, bool g2 = false, std::uint64_t* multi = nullptr,
-                 std::uint64_t import_min = 0, bool fail_import = false, bool fail_restore = false, std::uint8_t binding_salt = 0, bool prefix = false, bool refuse_prefix = false, std::uint64_t prefix_budget = 1ULL << 20, bool reply_keep = false, bool refuse_reply = false, bool oversized = false) {
+                 std::uint64_t import_min = 0, bool fail_import = false, bool fail_restore = false, std::uint8_t binding_salt = 0, bool prefix = false, bool refuse_prefix = false, std::uint64_t prefix_budget = 1ULL << 20, bool reply_keep = false, bool refuse_reply = false, bool oversized = false,
+                 bool digests = false, bool corrupt_restore = false) {
     PairRun out;
     Loopback lb;
     FakeEng e0(slots), e1(slots);
@@ -606,6 +616,7 @@ PairRun run_pair(unsigned n, std::uint32_t slots, bool batch, std::uint32_t toke
     gs::Hello h0 = hello_for(slots, 4096, 2);
     if (prefix) h0.prefix_cache_bytes = h1.prefix_cache_bytes = prefix_budget;
     e1.refuse_prefix = refuse_prefix;
+    e1.corrupt_restore = corrupt_restore;  // rank 1 only: rank 0's digests stay EXACT
     if (oversized) e1.snapshot_bound = prefix_budget + 1;
     if (h1.slots == 8 && slots != 8) h1.slots = slots;
     std::thread follower([&] {
@@ -620,6 +631,7 @@ PairRun run_pair(unsigned n, std::uint32_t slots, bool batch, std::uint32_t toke
     gs::LeadConfig lc;
     lc.prefix_cache_bytes = h0.prefix_cache_bytes;
     lc.prefix_reply_store = reply_keep && !refuse_reply;
+    lc.state_digest = digests;
     lc.slots = slots;
     lc.capacity = 4096;
     lc.batch = batch;
@@ -655,9 +667,15 @@ PairRun run_pair(unsigned n, std::uint32_t slots, bool batch, std::uint32_t toke
                     for (unsigned k = 0; k < 1000 + 37 * i; ++k) t.push_back(2000U + 7U * i + k % 911U);
                     hooks.long_prompts.push_back(std::move(t));
                 }
+                std::function<std::vector<gs::SelftestDigest>()> take;
+                if (digests) take = [&lead] {
+                    std::vector<gs::SelftestDigest> d;
+                    for (auto& g : lead.take_digests()) d.push_back({g.key, g.frontier, std::move(g.rank0), std::move(g.rank1), {}});
+                    return d;
+                };
                 if (prefix) out.result.exact = gs::run_prefix_selftest(queue, prompts(n), tokens, gs::default_stop_ids(), {17, 23},
                     [&lead] { lead.clear_prefix_cache(); }, [&lead] { return lead.stats().prefix_hits; },
-                    [](const std::string& line) { std::printf("%s\n", line.c_str()); }, reply_keep && !mtp);
+                    [&out](const std::string& line) { std::printf("%s\n", line.c_str()); out.lines.push_back(line); }, reply_keep && !mtp, take);
                 else out.result = gs::run_selftest(queue, prompts(n), tokens, gs::default_stop_ids(), slots, [](const std::string& l) {
                     std::printf("  %s\n", l.c_str());
                 }, hooks);
@@ -2084,6 +2102,35 @@ int main(int argc, char** argv) {
         CHECK(!f.result.exact && f.stats.prefix_hits == 0 && f.stats.prefix_stores == 0);
         // the lead counts the peer's refusal (it was invisible before: no keep-level refusal on either rank)
         CHECK(r.stats.prefix_refused == 0 && f.stats.prefix_refused > 0);
+    }
+
+    // State digests (--selftest-prefix): each warm (restored) request's per-rank state digest after its prefill equals
+    // the cleared-cache run of the same request. A restore that corrupts state the tokens have not read yet keeps every
+    // token equal (the token check alone passes) and fails only the digest check, on that rank only.
+    for (const bool mtp : {false, true}) {
+        const auto line = [](const PairRun& r, const char* what) {
+            for (const auto& l : r.lines) if (l.find(what) != std::string::npos) return l;
+            return std::string();
+        };
+        auto ok = run_pair(3, 4, true, 16, 0, hello_for(4, 4096, 2), mtp, 7, 0, 0, false, mtp,
+                           nullptr, 0, false, false, 0, true, false, 1ULL << 20, false, false, false, true);
+        CHECK(ok.lead_error.empty() && ok.follow_error.empty() && ok.driver_error.empty());
+        const auto d = line(ok, "prefix selftest state digest:");
+        CHECK(ok.result.exact && ok.stats.prefix_hits >= 3 && d.find("EXACT") != std::string::npos);
+        CHECK(d.find("12/12") != std::string::npos);  // 3 prompts x (turn 1 + turn 2) x (alone + batched)
+        auto bad = run_pair(3, 4, true, 16, 0, hello_for(4, 4096, 2), mtp, 7, 0, 0, false, mtp,
+                            nullptr, 0, false, false, 0, true, false, 1ULL << 20, false, false, false, true, true);
+        CHECK(bad.lead_error.empty() && bad.follow_error.empty() && bad.driver_error.empty());
+        const auto b = line(bad, "prefix selftest state digest:");
+        CHECK(!bad.result.exact && bad.stats.prefix_hits >= 3);
+        CHECK(line(bad, "prefix selftest:").find("12/12 EQUAL") != std::string::npos);  // tokens alone do not see it
+        CHECK(b.find("FAIL") != std::string::npos && b.find("rank 0 12/12") != std::string::npos &&
+              b.find("rank 1 12/12") == std::string::npos);
+        CHECK(!line(bad, "state digest DIFF").empty());
+        // the same corruption without digests: the token check passes, which is why the digest check exists
+        auto blind = run_pair(3, 4, true, 16, 0, hello_for(4, 4096, 2), mtp, 7, 0, 0, false, mtp,
+                              nullptr, 0, false, false, 0, true, false, 1ULL << 20, false, false, false, false, true);
+        CHECK(blind.result.exact && line(blind, "state digest").empty());
     }
 
     // A prompt-only run must fail the reply gate even when prompt hits and output equality succeed.
