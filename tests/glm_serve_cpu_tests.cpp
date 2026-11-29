@@ -1844,11 +1844,14 @@ int main(int argc, char** argv) {
         CHECK(gs::hello_mismatch(hello, peer).find("prefix_cache_bytes") != std::string::npos);
     }
     {
-        // A grant holding only one snapshot refuses new stores without a transient over-allocation.
+        // A grant holding only one snapshot replaces it (LRU, erased on both ranks before staging) instead of
+        // refusing every later store, still without a transient over-allocation (held + staged <= the grant).
+        // Refusing kept the first conversation's entries for the life of the server: a served GLM run (2026-11-28)
+        // filled its 4 GiB in 25 minutes and re-prefilled every later agent turn from row 0 all night.
         const auto r = run_pair(3, 4, true, 16, 0, hello_for(4, 4096, 2), false, 7, 0, 0, false, false,
                                 nullptr, 0, false, false, 0, true, false, 256);
         CHECK(r.lead_error.empty() && r.follow_error.empty() && r.driver_error.empty());
-        CHECK(r.stats.prefix_stores > 0 && r.stats.prefix_evictions == 0 && r.stats.prefix_bytes <= 256 && r.log0 == r.log1);
+        CHECK(r.stats.prefix_stores > 1 && r.stats.prefix_evictions > 0 && r.stats.prefix_bytes <= 256 && r.log0 == r.log1);
         // Native prefix caching must not replace the optional imported numerical identity.
         const auto imported = run_pair(2, 4, true, 16, 0, hello_for(4, 4096, 2), false, 7, 0, 0, false, false,
                                        nullptr, 1, false, false, 0, true);

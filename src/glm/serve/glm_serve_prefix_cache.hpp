@@ -142,6 +142,7 @@ public:
     bool can_stage(std::uint64_t bytes, std::size_t tokens) const { return keep_.can_stage(bytes, tokens); }
     std::vector<std::uint64_t> reclaim_plan(std::uint64_t target) const { return keep_.reclaim_plan(target); }
     std::vector<std::uint64_t> shrink_plan() const { return keep_.shrink_plan(); }
+    std::vector<std::uint64_t> room_plan(std::uint64_t bound, std::size_t tokens) const { return keep_.room_plan(bound, tokens); }
     void set_budget(std::uint64_t b) { keep_.set_budget(b); }
     void clear() { commit(false); keep_.clear(); payload_.clear(); }
     std::uint64_t bytes() const { return keep_.bytes(); }

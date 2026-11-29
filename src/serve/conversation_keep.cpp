@@ -166,6 +166,19 @@ std::vector<std::uint64_t> ConversationKeep::shrink_plan() const {
     return bytes_ > budget_ ? reclaim_plan(bytes_ - budget_) : std::vector<std::uint64_t>{};
 }
 
+std::vector<std::uint64_t> ConversationKeep::room_plan(std::uint64_t payload_bound, std::size_t tokens) const {
+    const auto charge = charged_bytes(payload_bound, tokens);
+    if (payload_bound == 0 || charge < payload_bound || pending_bytes() > budget_ || charge > budget_ - pending_bytes())
+        return {};
+    const std::uint64_t keep = budget_ - pending_bytes() - charge;  // retained bytes that still leave room
+    if (bytes_ <= keep) return {};
+    auto plan = reclaim_plan(bytes_ - keep);
+    std::uint64_t freed = 0;
+    for (const auto id : plan) freed += get(id)->bytes;
+    if (bytes_ - freed > keep) return {};
+    return plan;
+}
+
 std::uint64_t ConversationKeep::oldest() const {
     for (const auto& e : entries_) if (!e.leases) return e.id;
     return 0;

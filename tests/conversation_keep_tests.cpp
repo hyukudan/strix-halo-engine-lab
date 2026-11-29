@@ -207,6 +207,28 @@ void test_capacity() {
 
 }  // namespace
 
+// room_plan: the LRU entries (never a leased one) to erase so a payload of at most `bound` can be staged within the
+// grant (can_stage). A full keep otherwise refuses every later store and keeps its oldest entries forever.
+void test_room_plan() {
+    const auto n = one(1000, 4);
+    ConversationKeep k(n * 2);
+    expect(k.room_plan(1000, 4).empty() && k.can_stage(1000, 4), "empty keep: nothing to erase");
+    expect(k.store(cand(1, seq(1, 4), 4)) && k.store(cand(2, seq(10, 4), 4)), "two fit");
+    k.touch(1);  // LRU order is now 2, 1
+    expect(!k.can_stage(1000, 4), "full keep cannot stage");
+    expect(k.room_plan(1000, 4) == std::vector<std::uint64_t>{2}, "one LRU entry makes room");
+    expect(k.room_plan(1000 + n, 4) == (std::vector<std::uint64_t>{2, 1}), "a two-entry payload takes both");
+    expect(k.room_plan(1000 + 2 * n, 4).empty(), "larger than the grant: no plan");
+    expect(k.room_plan(0, 4).empty(), "zero bound: no plan");
+    expect(k.acquire(2), "lease 2");
+    expect(k.room_plan(1000, 4) == std::vector<std::uint64_t>{1}, "plan skips the leased entry");
+    expect(k.room_plan(1000 + n, 4).empty(), "leases leave too little: no partial plan");
+    k.release(2);
+    for (const auto id : k.room_plan(1000, 4)) expect(k.erase(id), "erase planned victim");
+    expect(k.can_stage(1000, 4) && k.get(1) && !k.get(2), "after the plan the payload stages");
+    expect(k.stats().evictions == 1, "plan erasures count as evictions");
+}
+
 int main() {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -217,6 +239,7 @@ int main() {
     test_hash_collision();
     test_replacement_lru_budget();
     test_leases();
+    test_room_plan();
     test_pressure();
     test_two_ranks_agree();
     test_capacity();

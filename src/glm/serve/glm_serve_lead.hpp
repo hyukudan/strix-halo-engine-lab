@@ -839,6 +839,14 @@ private:
         c.prefix_identity = cfg_.prefix_identity;
         c.pflags = (mtp ? kPrefillMtp : 0U) | (reply ? kPrefixReply : 0U);
         c.plen = static_cast<std::uint32_t>(key.size());
+        // A full grant makes room first: LRU entries go on both ranks (rank 1 replays) before either stages, so the
+        // peak (held + staged <= grant) still holds and the keep tracks the live conversations instead of refusing
+        // every store once its first entries fill it. The ranks use the same bound (prefix_prepare) and ledger.
+        if constexpr (requires { eng_.prefix_state_bound(rows); }) {
+            const std::uint64_t bound = eng_.prefix_state_bound(rows);
+            if (!prefix_cache_->can_stage(bound, key.size()))
+                for (const auto id : prefix_cache_->room_plan(bound, key.size())) evict_kept(id, false);
+        }
         const auto vote = control_round(c, &key);
         bool ok = vote.at(0) != 0;
         if (ok) {

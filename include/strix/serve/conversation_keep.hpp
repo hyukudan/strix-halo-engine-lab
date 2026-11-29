@@ -103,6 +103,11 @@ public:
     // go). shrink_plan() brings bytes under a lowered budget. set_budget() only moves the ceiling.
     std::vector<std::uint64_t> reclaim_plan(std::uint64_t target_bytes) const;
     std::vector<std::uint64_t> shrink_plan() const;
+    // Room: ordered LRU victims (never leased) whose erasure lets can_stage(payload_bound, tokens) pass; empty when
+    // nothing needs to go or when even erasing every unleased entry would not make room (never a partial plan).
+    // The lead erases these on every rank before a store, so a full keep replaces its oldest entries instead of
+    // refusing every later store while the grant's peak bound (retained + staged <= budget) still holds.
+    std::vector<std::uint64_t> room_plan(std::uint64_t payload_bound, std::size_t tokens) const;
     void set_budget(std::uint64_t budget) { budget_ = budget; }
 
     std::uint64_t budget() const { return budget_; }
