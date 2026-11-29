@@ -31,6 +31,8 @@ constexpr std::size_t cache_buffer_elements(std::uint64_t count) {
     return static_cast<std::size_t>(count);
 }
 
+// Stream loops below test stream != count: a visit with no convolution stream (Streams == 0) then compiles no unsigned
+// comparison against zero (nvcc rejects that under -Werror).
 template <std::size_t Streams>
 struct VisitCacheLayout {
     static constexpr auto stream_count = Streams;
@@ -80,7 +82,7 @@ public:
             auto layout = Traits::layout(visit, context_, max_chunk_);
             layout.kv_offset = kv_elements_;
             kv_elements_ += layout.kv_elements();
-            for (std::size_t stream = 0; stream < layout.convolution_offsets.size(); ++stream) {
+            for (std::size_t stream = 0; stream != layout.convolution_offsets.size(); ++stream) {
                 layout.convolution_offsets[stream] = convolution_elements_;
                 convolution_elements_ += layout.convolution_elements(stream);
             }
@@ -176,7 +178,7 @@ struct GrowingVisitCache {
         const auto elements = cache_buffer_elements<Element>(std::uint64_t{rows} * layout.kv.width);
         keys.resize(elements);
         values.resize(elements);
-        for (std::size_t stream = 0; stream < Streams; ++stream)
+        for (std::size_t stream = 0; stream != Streams; ++stream)
             history[stream].resize(cache_buffer_elements<float>(layout.convolution_elements(stream)));
     }
 };
@@ -366,7 +368,7 @@ public:
     VisitRows visit(Visit visit) const {
         const auto& layout = plan_.visit(visit);
         VisitRows rows{slice_kv_visit(plan_, visit, kv_), {}, {}};
-        for (std::size_t stream = 0; stream < rows.history.size(); ++stream) {
+        for (std::size_t stream = 0; stream != rows.history.size(); ++stream) {
             rows.history[stream] = history_.subspan(static_cast<std::size_t>(layout.convolution_offsets[stream]),
                                                    static_cast<std::size_t>(layout.convolution_elements(stream)));
             if (taping_ != 0U)
@@ -647,7 +649,7 @@ private:
         for (const auto visit : Plan::visits()) {
             const auto& layout = plan_.visit(visit);
             const auto& widths = layout.convolution_widths;
-            for (std::size_t stream = 0; stream < widths.size(); ++stream) {
+            for (std::size_t stream = 0; stream != widths.size(); ++stream) {
                 if (&layout == wanted && stream == target_stream) return offset;
                 offset += std::uint64_t{tape_rows_} * widths[stream];
             }
@@ -661,7 +663,7 @@ private:
         for (const auto visit : Plan::visits()) {
             const auto& layout = plan_.visit(visit);
             const std::size_t h = layout.history_rows;
-            for (std::size_t stream = 0; stream < layout.convolution_widths.size(); ++stream) {
+            for (std::size_t stream = 0; stream != layout.convolution_widths.size(); ++stream) {
                 const std::size_t width = layout.convolution_widths[stream];
                 if (h == 0U || width == 0U) continue;
                 const auto at = static_cast<std::size_t>(layout.convolution_offsets[stream]);
