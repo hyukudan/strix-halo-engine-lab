@@ -77,12 +77,15 @@ namespace strix::core::dense_linear {
 // p's own launch (bitwise equal).
 inline constexpr unsigned kTightGroupMax = 6U;  // 6 = the 3-column-role attention prepare (q, relative, sink, gate, k, v) of one layer
 using TightBlocks = decode::GroupIndex<kTightGroupMax>;
+inline constexpr unsigned kWideTightGroupMax = 8U;
 
 // Member p gets ceil(outputs[p] / block_outputs) blocks. outputs[p] > 0 for p < count, 1 <= count <= kTightGroupMax.
 // Returns false (plan untouched) on an empty member, a count outside 1..kTightGroupMax or a block total past 32 bits.
-constexpr bool plan_tight_blocks(const unsigned* outputs, unsigned count, unsigned block_outputs, TightBlocks& plan) {
-    if (count == 0U || count > kTightGroupMax || block_outputs == 0U) return false;
-    TightBlocks next{};
+template <unsigned Max>
+constexpr bool plan_tight_blocks(const unsigned* outputs, unsigned count, unsigned block_outputs,
+                                 decode::GroupIndex<Max>& plan) {
+    if (count == 0U || count > Max || block_outputs == 0U) return false;
+    decode::GroupIndex<Max> next{};
     for (unsigned p = 0; p < count; ++p) {
         if (outputs[p] == 0U) return false;
         const unsigned blocks = outputs[p] / block_outputs + (outputs[p] % block_outputs != 0U ? 1U : 0U);
@@ -93,6 +96,24 @@ constexpr bool plan_tight_blocks(const unsigned* outputs, unsigned count, unsign
     plan = next;
     return true;
 }
+// Row plan of enqueue_tight_row_chunks (exact prefill windows over a tight view): `chunks` whole 16-row chunks in one
+// grid (grid.y = chunk, launches of at most kMaxGridY chunks), then `tail` (0..15) rows in one enqueue_tight_rows call.
+// Chunk c covers rows [16 c, 16 c + 16): the rows of the 16-row loop's c-th call.
+struct TightRowChunks {
+    unsigned chunks = 0;
+    unsigned tail = 0;
+};
+inline constexpr unsigned kTightChunkRows = 16U, kMaxGridY = 65535U;
+[[nodiscard]] constexpr TightRowChunks tight_row_chunks(unsigned rows) {
+    return {rows / kTightChunkRows, rows % kTightChunkRows};
+}
+// The chunk grid only for narrow views: a 16-row call of at most kChunkGridMaxBlocks column blocks (<= 1.6 blocks of 128
+// threads per CU on a 40-CU device) is latency bound, so batching its chunks fills the device. A wider call already
+// fills it; batching its chunks only puts several chunks' 16 input rows in flight at once against the streaming weights
+// (measured, ERNIE EXACT 8K rank 0: 256-block views o_proj / fc2 +4..14 % per step, 32..64-block views -5..-27 %), so
+// those keep the 16-row loop. Either way the stored bits are the loop's.
+inline constexpr unsigned kChunkGridMaxBlocks = 64U;
+[[nodiscard]] constexpr bool use_chunk_grid(unsigned column_blocks) { return column_blocks <= kChunkGridMaxBlocks; }
 } // namespace strix::core::dense_linear
 
 #if defined(__HIPCC__)
@@ -132,7 +153,9 @@ __device__ __forceinline__ float silu(float x) { return x / (1.0F + expf(-x)); }
 // 100-456 B of scratch per lane); 4-row groups (and 2 outputs per wave at 16 rows, kTightTile) keep them in registers.
 // The other formats keep the incumbent grouping.
 template <weight_decode::Format Format>
-inline constexpr bool kLongDecode = Format == weight_decode::Format::e4m3_b128 || Format == weight_decode::Format::mxfp4_b32;
+inline constexpr bool kLongDecode = Format == weight_decode::Format::e4m3_b128 ||
+                                    Format == weight_decode::Format::mxfp4_b32 ||
+                                    Format == weight_decode::Format::sp2_b32;
 template <weight_decode::Format Format, unsigned Rows, unsigned Streams>
 inline constexpr unsigned kRowGroup = kLongDecode<Format> && Rows > 4U ? 4U : Rows > 8U ? (Streams == 2U ? 4U : 8U) : Rows;
 
@@ -180,6 +203,15 @@ __global__ void __launch_bounds__(128) kernel(View w, View up, const float* x, f
     body<Rows, T, Format, Ep>(w, up, x, out, nrows, blockIdx.x);
 }
 
+// Tall form of `kernel` (enqueue_tight_row_chunks): block (x, y) runs the incumbent Rows-row body of column block x on
+// the y-th whole Rows-row chunk of the launch. Each chunk is exactly one incumbent Rows-row call (same body, same
+// nrows = Rows), only many of them share one grid.
+template <unsigned Rows, unsigned T, weight_decode::Format Format, Epilogue Ep>
+__global__ void __launch_bounds__(128) chunk_kernel(View w, const float* x, float* out) {
+    const std::size_t first = std::size_t{blockIdx.y} * Rows;
+    body<Rows, T, Format, Ep>(w, w, x + first * w.inputs, out + first * w.outputs, Rows, blockIdx.x);
+}
+
 // Mapped decode rows (Rows 1, one output per wave): the launch computes *count outputs, output o on weight row ids[o],
 // each with the incumbent tight-row body (same lane split and order, so the same bits as the full launch's row ids[o]).
 // *count > capacity selects ALL w.outputs rows in order (ids unused). The grid is fixed by the caller and the blocks
@@ -208,12 +240,21 @@ struct TightGroup {
     TightBlocks blocks;
 };
 
-template <unsigned Rows, unsigned T, weight_decode::Format Format, Epilogue Ep>
-__global__ void __launch_bounds__(128) grouped_kernel(TightGroup g, const float* x, unsigned nrows) {
+// The wide form can bind separate tight activation rows for each member (e.g. gathered output groups).
+struct WideTightGroup {
+    View w[kWideTightGroupMax];
+    float* out[kWideTightGroupMax];
+    decode::GroupIndex<kWideTightGroupMax> blocks;
+    const float* in[kWideTightGroupMax];
+};
+
+template <unsigned Rows, unsigned T, weight_decode::Format Format, Epilogue Ep, class Group>
+__global__ void __launch_bounds__(128) grouped_kernel(Group g, const float* x, unsigned nrows) {
     static_assert(Ep != Epilogue::silu_mul, "grouped projections store one matrix each");
     unsigned projection = 0U;
     std::uint32_t block = 0U;
     decode::locate(g.blocks.first, g.blocks.count, blockIdx.x, projection, block);
+    if constexpr (requires { g.in; }) x = g.in[projection];
     body<Rows, T, Format, Ep>(g.w[projection], g.w[projection], x, g.out[projection], nrows, block);
 }
 
@@ -320,6 +361,24 @@ inline hipError_t enqueue_expert_rows(const ExpertRows& g, unsigned rows_per_til
     return hipGetLastError();
 }
 
+template <bool RoundBf16 = false>
+inline hipError_t enqueue_routed_rows(weight_decode::Format format, const ExpertRows& g, unsigned rows_per_tile,
+                                      unsigned tile_bound, unsigned slots, const std::uint32_t* ids, const float* x,
+                                      hipStream_t stream) {
+    const auto run = [&]<weight_decode::Format F>() {
+        if (g.inputs == 0U || g.inputs % weight_decode::block_elements(F) != 0U ||
+            g.row_bytes != weight_decode::row_bytes(F, g.inputs)) return hipErrorInvalidValue;
+        if (rows_per_tile != 0U) return enqueue_expert_rows<F, RoundBf16>(g, rows_per_tile, tile_bound, x, stream);
+        const SlotRows by_slot{{g.table[0], g.table[1]}, {g.out[0], g.out[1]}, g.inputs, g.outputs, g.input_divisor, g.row_bytes};
+        return enqueue_slot_rows<F, RoundBf16>(by_slot, g.projections, slots, ids, x, stream);
+    };
+    switch (format) {
+    case weight_decode::Format::mxfp4_b32: return run.template operator()<weight_decode::Format::mxfp4_b32>();
+    case weight_decode::Format::sp2_b32: return run.template operator()<weight_decode::Format::sp2_b32>();
+    default: return hipErrorInvalidValue;
+    }
+}
+
 // Any chunk format (weight_decode.hpp): w.row_bytes is the format's row image (weight_decode::row_bytes).
 template <unsigned Rows, weight_decode::Format Format, bool RoundBf16 = false>
 inline void launch_tight_rows(View w, const float* input, float* output, unsigned rows, hipStream_t stream) {
@@ -349,7 +408,7 @@ inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* outp
         outputs[p] = w[p].outputs;
     }
     if (!plan_tight_blocks(outputs, count, 4U * tile, group.blocks)) return hipErrorInvalidValue;
-    grouped_kernel<Rows, tile, weight_decode::Format::bf16, epilogue>
+    grouped_kernel<Rows, tile, weight_decode::Format::bf16, epilogue, TightGroup>
         <<<group.blocks.first[count], 128, 0, stream>>>(group, input, rows);
     return hipGetLastError();
 }
@@ -370,6 +429,27 @@ inline hipError_t enqueue_bf16_tight_rows(View w, const float* input, float* out
     return enqueue_tight_rows<weight_decode::Format::bf16, RoundBf16>(w, input, output, rows, stream);
 }
 
+// Grouped launch of the same per-member sweep, including its row bucket and BF16 store.
+template <weight_decode::Format Format, bool RoundBf16 = false>
+inline hipError_t enqueue_wide_tight_rows_group(WideTightGroup group, unsigned count, unsigned rows, hipStream_t stream) {
+    if (count == 0U || count > kWideTightGroupMax || rows == 0U || rows > 16U) return hipErrorInvalidValue;
+    unsigned outputs[kWideTightGroupMax]{};
+    for (unsigned i = 0; i < count; ++i) outputs[i] = group.w[i].outputs;
+    const auto launch = [&]<unsigned Rows>() {
+        constexpr unsigned tile = kTightTile<Rows, Format>;
+        constexpr auto epilogue = RoundBf16 ? Epilogue::store_tight_rows_bf16 : Epilogue::store_tight_rows;
+        if (!plan_tight_blocks(outputs, count, 4U * tile, group.blocks)) return hipErrorInvalidValue;
+        grouped_kernel<Rows, tile, Format, epilogue, WideTightGroup>
+            <<<group.blocks.total(), 128, 0, stream>>>(group, nullptr, rows);
+        return hipGetLastError();
+    };
+    if (rows == 1U) return launch.template operator()<1U>();
+    if (rows == 2U) return launch.template operator()<2U>();
+    if (rows <= 4U) return launch.template operator()<4U>();
+    if (rows <= 8U) return launch.template operator()<8U>();
+    return launch.template operator()<16U>();
+}
+
 // Same contract per view as enqueue_bf16_tight_rows; all views read the same input. One launch.
 template <bool RoundBf16 = false>
 inline hipError_t enqueue_bf16_tight_rows_group(const View* w, float* const* output, unsigned count,
@@ -379,6 +459,45 @@ inline hipError_t enqueue_bf16_tight_rows_group(const View* w, float* const* out
     if (rows <= 4U) return launch_bf16_tight_rows_group<4, RoundBf16>(w, output, count, input, rows, stream);
     if (rows <= 8U) return launch_bf16_tight_rows_group<8, RoundBf16>(w, output, count, input, rows, stream);
     return launch_bf16_tight_rows_group<16, RoundBf16>(w, output, count, input, rows, stream);
+}
+
+// Any row count over a tight view (exact prefill windows), the bits of the 16-row loop
+//   for (first = 0; first < rows; first += 16) enqueue_tight_rows(w, x + first row, y + first row, min(16, rest))
+// in far fewer launches: every whole 16-row chunk runs in ONE grid (chunk_kernel, grid.y = chunk), the tail (< 16 rows)
+// is one enqueue_tight_rows call. A 16-row launch of a narrow view has few column blocks (512 outputs: 32 blocks of 128
+// threads on 40 CUs), so the loop is latency bound; the chunk grid fills the device with the same per-block work.
+// Views wider than kChunkGridMaxBlocks column blocks keep the loop (use_chunk_grid).
+// Rows of one view are independent (per-row bits do not depend on the bucket or the chunk), so the stored values are
+// bitwise those of the loop (plan: tight_row_chunks above).
+
+template <weight_decode::Format Format, bool RoundBf16 = false>
+inline hipError_t enqueue_tight_row_chunks(View w, const float* input, float* output, unsigned rows, hipStream_t stream) {
+    constexpr unsigned tile = kTightTile<kTightChunkRows, Format>, block_outputs = 4U * tile;
+    constexpr auto epilogue = RoundBf16 ? Epilogue::store_tight_rows_bf16 : Epilogue::store_tight_rows;
+    if (rows == 0U) return hipSuccess;
+    if (rows <= kTightChunkRows) return enqueue_tight_rows<Format, RoundBf16>(w, input, output, rows, stream);
+    const auto plan = tight_row_chunks(rows);
+    const unsigned blocks = (w.outputs + block_outputs - 1U) / block_outputs;
+    if (!use_chunk_grid(blocks)) {  // a wide view: the incumbent 16-row loop
+        for (unsigned first = 0; first < rows; first += kTightChunkRows) {
+            const unsigned n = rows - first < kTightChunkRows ? rows - first : kTightChunkRows;
+            if (const auto status = enqueue_tight_rows<Format, RoundBf16>(w, input + std::size_t{first} * w.inputs,
+                                                                          output + std::size_t{first} * w.outputs, n, stream);
+                status != hipSuccess)
+                return status;
+        }
+        return hipSuccess;
+    }
+    for (unsigned c = 0; c < plan.chunks; c += kMaxGridY) {
+        const unsigned n = plan.chunks - c < kMaxGridY ? plan.chunks - c : kMaxGridY;
+        const std::size_t first = std::size_t{c} * kTightChunkRows;
+        chunk_kernel<kTightChunkRows, tile, Format, epilogue>
+            <<<dim3(blocks, n), 128, 0, stream>>>(w, input + first * w.inputs, output + first * w.outputs);
+        if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+    }
+    if (plan.tail == 0U) return hipSuccess;
+    const std::size_t first = std::size_t{plan.chunks} * kTightChunkRows;
+    return enqueue_tight_rows<Format, RoundBf16>(w, input + first * w.inputs, output + first * w.outputs, plan.tail, stream);
 }
 
 } // namespace strix::core::dense_linear

@@ -12,8 +12,9 @@ description = "models/ernie-5.5-flash-preview.toml"
 family = "ernie"
 profile_tag = "ernie"
 defaults = ["include/strix/profiles/ernie.hpp"]
-apps = ["apps/ernie_inventory_main.cpp"]
-adapter = ["include/strix/ernie/inventory.hpp", "src/ernie/inventory.cpp"]
+apps = ["apps/ernie_inventory_main.cpp", "apps/strix_serve_main.cpp", "apps/ernie_rank_main.hip"]
+adapter = ["include/strix/ernie/inventory.hpp", "src/ernie/inventory.cpp", "include/strix/ernie/pair_session.hpp",
+           "src/ernie/serve/session_service.cpp", "src/ernie/serve/hip_session.hip"]
 
 [models.qwen3_8_flash_next]
 name = "qwen3.8-flash-next"

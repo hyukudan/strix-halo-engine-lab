@@ -90,6 +90,11 @@ public:
     virtual ~FixedKvLaneBinding() = default;
     [[nodiscard]] virtual spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                             std::uint64_t position) = 0;
+    // Several drafters under the shared selector (CohortBackend::lane_chain_arms); empty = chain_drafter alone.
+    [[nodiscard]] virtual std::vector<spec::ChainArm> chain_arms(std::uint32_t /*lane*/, std::uint32_t /*anchor*/,
+                                                                 std::uint64_t /*position*/) {
+        return {};
+    }
     virtual void tune(spec::BlockConfig& /*config*/) const {}
     virtual void seed(spec::BlockDrafter& /*drafter*/) const {}
     [[nodiscard]] virtual bool ready(std::uint32_t lane) const = 0;
@@ -286,9 +291,14 @@ public:
     }
 
     // The most rows (pending token plus drafts) of a lane's group: the decoder's window bound, else one row.
-    [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override {
-        if constexpr (kWindows || kMixed) return std::max<std::uint32_t>(decoder_->max_slot_window(), 1U);
-        else return 1U;
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override {
+        if constexpr (kWindows || kMixed) {
+            const auto cap = std::max<std::uint32_t>(decoder_->max_slot_window(), 1U);
+            if constexpr (requires(const Decoder& decoder) { decoder.max_slot_window(lane); })
+                return std::clamp<std::uint32_t>(decoder_->max_slot_window(lane), 1U, cap);
+            return cap;
+        }
+        return 1U;
     }
 
     // A mixed decoder runs a rectangle (or any ragged set) of windows in one pass: its row bound.
@@ -355,6 +365,10 @@ public:
     [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {
         return lanes_binding_ ? lanes_binding_->chain_drafter(lane, anchor, position) : nullptr;
+    }
+    [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
+                                                              std::uint64_t position) override {
+        return lanes_binding_ ? lanes_binding_->chain_arms(lane, anchor, position) : std::vector<spec::ChainArm>{};
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override {
         if (lanes_binding_) lanes_binding_->tune(config);

@@ -2,6 +2,7 @@
 #include "hy4/ref/hy4_dfly_pack.hpp"
 
 #include "core/iu4_onfly.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/q8_0_rule.hpp"
 
 #include <cstring>
@@ -10,19 +11,6 @@
 
 namespace strix::hy4::dfly {
 namespace {
-
-std::uint16_t bf16_bits(float v) {  // the shard's values are BF16 already (exact); folded products round here (RNE)
-    std::uint32_t x = 0;
-    std::memcpy(&x, &v, 4U);
-    x += 0x7fffU + ((x >> 16U) & 1U);
-    return static_cast<std::uint16_t>(x >> 16U);
-}
-float bf16_round(float v) {
-    const std::uint32_t x = std::uint32_t{bf16_bits(v)} << 16U;
-    float r = 0.0F;
-    std::memcpy(&r, &x, 4U);
-    return r;
-}
 
 void put_f32(Pack& p, std::string name, std::span<const float> v) {
     PackTensor t{std::move(name), kGgmlF32, {v.size()}, std::vector<std::uint8_t>(v.size() * 4U)};
@@ -37,7 +25,7 @@ void put_linear(Pack& p, std::string name, std::span<const float> v, std::uint64
     if (f == PackFormat::bf16) {
         t.bytes.resize(v.size() * 2U);
         for (std::size_t i = 0; i < v.size(); ++i) {
-            const std::uint16_t b = bf16_bits(v[i]);
+            const std::uint16_t b = numeric::bf16_bits::float_to_bf16(v[i]);
             std::memcpy(t.bytes.data() + 2U * i, &b, 2U);
         }
     } else {
@@ -123,7 +111,7 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
         if (eh.size() != h * 2U * h || gate.size() != h) throw std::runtime_error("dfly pack: shape of mtp_fusion");
         std::vector<float> folded(eh.size());
         for (std::uint64_t o = 0; o < h; ++o)
-            for (std::uint64_t k = 0; k < 2U * h; ++k) folded[o * 2U * h + k] = bf16_round(gate[o] * eh[o * 2U * h + k]);
+            for (std::uint64_t k = 0; k < 2U * h; ++k) folded[o * 2U * h + k] = numeric::bf16_bits::round_bf16(gate[o] * eh[o * 2U * h + k]);
         put_linear(p, "dfly.eh_proj", folded, h, 2U * h, f);
     }
     put_f32(p, "dfly.final_norm", w.tensor("final_norm.weight"));

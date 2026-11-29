@@ -28,6 +28,7 @@ inline constexpr std::int64_t n_kv_heads = 2;
 inline constexpr std::int64_t vocab = 248320;
 } // namespace dims
 namespace drafter {
+inline constexpr std::string_view arms[] = {"mtp", "lookup"};
 inline constexpr std::string_view kind = "model";
 inline constexpr std::string_view weights = "q8_0";
 } // namespace drafter

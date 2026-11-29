@@ -16,6 +16,8 @@
 #include "glm/serve/glm_serve_import.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefill_interleave.hpp"
+#include "strix/spec/arm_selector.hpp"
+#include "strix/spec/drafting.hpp"
 #include "strix/session/prefill_session.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/session/mark_plan.hpp"
@@ -27,6 +29,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -144,6 +147,7 @@ struct LeadConfig {
     // engine's max_rows), `prefill_units_layers` units per piece (strix/session/prefill_session.hpp LayerUnits).
     std::uint32_t prefill_units_rows = 0;
     std::uint32_t prefill_units_layers = 45;
+    bool prefill_units_even = false;  // the engine cuts even pieces (sequence-parallel prefill): LayerUnits::even
     // Engine admission for all pieces of the remaining prompt; absent means token chunks.
     std::function<bool(std::uint64_t)> prefill_units_admit;
     // 1: one `prefill-timeline` line per chunked prompt on stderr.
@@ -156,6 +160,7 @@ struct LeadConfig {
     // out without any draft, the cycle is a plain step (no drafter calls); the drafters are re-seeded (one anchor-only
     // window cycle with catch-ups) when the slot count changes or after `g2_retry` plain steps.
     bool g2 = false;
+    bool spec_lookup = false;  // shared lookup and arm selection per greedy batch lane
     unsigned kmax = 3;
     unsigned g2_retry = 16;
     // RTX prefill route (off when unset): a prompt of >= import_min_tokens is announced to both ranks (import_expect)
@@ -215,6 +220,7 @@ struct LeadStats {
     double step_seconds = 0, prefill_seconds = 0;
     std::uint64_t mtp_rounds = 0, mtp_tokens = 0, mtp_enters = 0, mtp_leaves = 0, mtp_bootstraps = 0;
     double mtp_seconds = 0;
+    std::uint64_t g2_lookup_drafts = 0, g2_lookup_accepted = 0;
     std::uint64_t g2_cycles = 0, g2_rows = 0, g2_windows = 0, g2_drafts = 0, g2_accepted = 0, g2_tokens = 0, g2_draft_calls = 0;
     std::uint64_t g2_plain = 0, g2_reseeds = 0;  // plain steps chosen by the G2 policy (handover), re-seeding cycles
     double g2_seconds = 0;
@@ -338,6 +344,18 @@ public:
     }
 
 private:
+    struct LaneDrafts {
+        explicit LaneDrafts(std::span<const std::uint32_t> prompt) {
+            context.commit(prompt);
+            selector.add("mtp");
+            copy_arm = selector.add("lookup", 0.0, [this](std::uint64_t, std::uint32_t) { return !copy.tokens.empty(); });
+        }
+        strix::spec::ContextProposer context;
+        strix::spec::ArmSelector selector;
+        strix::spec::Proposal copy;
+        spec::Calibration confidence;
+        std::size_t copy_arm = strix::spec::ArmSelector::kNone;
+    };
     struct Active {
         session::KvHandle state;
         strix::serve::GenerationJob* request = nullptr; // borrowed until Runtime completion
@@ -351,6 +369,7 @@ private:
         std::vector<std::uint32_t> emitted;  // reply tokens (only with prefix_reply_store)
         std::optional<double> first_token_ms;
         bool mtp_ok = false;  // prefilled with the MTP bootstrap
+        std::unique_ptr<LaneDrafts> batch_drafts;
         std::optional<strix::TokenSampler> sampler;
         std::uint64_t imported = 0;  // prompt tokens restored from the RTX state (GenerationStats::imported_tokens)
         std::string route;           // RTX route receipt (JSON object; empty: the route was not tried)
@@ -654,12 +673,12 @@ private:
                         (!cfg_.pin_admits || cfg_.pin_admits(n, p.done, n)))) {  // the session's max_rows pieces must be admitted calls
             const bool start = !p.units;
             if (start) {
-                const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers};
+                const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers, cfg_.prefill_units_even};
                 p.units = true;
                 p.units_done = 0;
                 p.units_total = lu.total();
             }
-            const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers};
+            const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers, cfg_.prefill_units_even};
             const std::uint64_t base = lu.base_units(p.chunk, p.units_done);
             const auto plan = cfg_.interleave.plan(base, p.units_total - p.units_done, lanes, base, p.ms_per_unit);
             u = plan.tokens;
@@ -979,6 +998,10 @@ private:
             a.first_token_ms = std::chrono::duration<double, std::milli>(Clock::now() - runtime().inspect(a.state).submitted).count();
         trace(ticket_key(a), TraceEvent::token);
         const std::uint32_t one[1] = {t};
+        if (cfg_.g2 && cfg_.spec_lookup && cfg_.kmax != 0 && a.mtp_ok && !a.sampler) {
+            if (!a.batch_drafts) a.batch_drafts = std::make_unique<LaneDrafts>(request(a).prompt);
+            a.batch_drafts->context.commit(one);
+        }
         const bool open = runtime().publish(a.state, std::span<const std::uint32_t>(one, 1), true, true);
         const Next n = decide(t, a.generated, request(a).max_tokens, a.pos, cfg_.capacity, a.stops);
         if (n != Next::decode) return finish(s, finish_name(n));
@@ -1311,12 +1334,21 @@ private:
     // not yet proposed costs one drafter step), then ONE spec_verify; tokens emitted per slot.
     void g2_cycle() {
         if (mtp_slot_ >= 0) leave();
+        const auto n = decoding_count();
+        if (n * 2 > kMaxRows) {  // no room for a draft per window
+            g2_last_n_ = n;
+            return g2_plain_step();
+        }
+        const auto pass_start = Clock::now();
         struct Win {
             std::uint32_t s = 0;
             unsigned k = 0, kcap = 0;
             float surv = 1;
             std::uint32_t remaining = 0;
             std::vector<float> conf;
+            LaneDrafts* lane = nullptr;
+            std::size_t arm = strix::spec::ArmSelector::kNone;
+            bool copy() const { return lane && arm == lane->copy_arm; }
         };
         std::vector<Win> w;
         for (std::uint32_t s = 0; s < cfg_.slots; ++s) {
@@ -1327,13 +1359,15 @@ private:
             x.remaining = static_cast<std::uint32_t>(std::min<std::uint64_t>(request(a).max_tokens - a.generated, cfg_.capacity - a.pos));
             const SlotSpec& st = eng_.spec_state(s);
             const bool usable = st.seeded && !st.disabled && st.p == a.pos && !st.drafts.empty();
-            x.kcap = usable ? std::min(spec::draft_limit(cfg_.kmax, x.remaining, a.pos, cfg_.capacity), kMaxRows - 1U) : 0U;
+            const unsigned room = std::min(spec::draft_limit(cfg_.kmax, x.remaining, a.pos, cfg_.capacity), kMaxRows - 1U);
+            x.kcap = usable ? room : 0U;
+            x.lane = a.batch_drafts.get();
+            if (x.lane && room > 0) {
+                x.lane->context.propose(x.lane->copy, {}, room);
+                x.arm = x.lane->selector.begin_pass(a.pos, room + 1U);
+                if (x.copy()) x.kcap = static_cast<unsigned>(x.lane->copy.tokens.size());
+            }
             w.push_back(std::move(x));
-        }
-        const auto n = static_cast<unsigned>(w.size());
-        if (n * 2 > kMaxRows) {  // no room for a draft per window: plain steps until the slot count drops
-            g2_last_n_ = n;
-            return g2_plain_step();
         }
         bool any_usable = false;
         for (const auto& x : w) any_usable = any_usable || x.kcap > 0;
@@ -1352,8 +1386,10 @@ private:
             for (std::size_t i = 0; i < w.size(); ++i) {
                 if (w[i].k >= w[i].kcap) continue;
                 const SlotSpec& st = eng_.spec_state(w[i].s);
-                const float c = w[i].k < st.conf.size() ? st.conf[w[i].k] : st.conf.back();
-                const float g = w[i].surv * calib_[w[i].s].probability(w[i].k + 1, c);
+                const bool copy = w[i].copy();
+                const float c = copy ? 1.0F : w[i].k < st.conf.size() ? st.conf[w[i].k] : st.conf.back();
+                const auto& calibration = copy ? w[i].lane->confidence : calib_[w[i].s];
+                const float g = w[i].surv * calibration.probability(w[i].k + 1, c);
                 if (g > bg) {
                     bg = g;
                     best = static_cast<int>(i);
@@ -1361,7 +1397,7 @@ private:
             }
             if (best < 0) break;
             Win& x = w[static_cast<std::size_t>(best)];
-            const bool need = x.k >= eng_.spec_state(x.s).drafts.size();
+            const bool need = !x.copy() && x.k >= eng_.spec_state(x.s).drafts.size();
             const double extra = cost_ms(n, rows + 1) - cost_ms(n, rows) + (need ? draft_ms_ : 0.0);
             if ((n + gain + bg) / (cost + extra) <= (n + gain) / cost) break;
             if (need) {
@@ -1375,13 +1411,24 @@ private:
                 bg = x.surv * calib_[x.s].probability(x.k + 1, st.conf[x.k]);
             }
             cost += cost_ms(n, rows + 1) - cost_ms(n, rows);
-            x.conf.push_back(eng_.spec_state(x.s).conf[x.k]);
+            x.conf.push_back(x.copy() ? 1.0F : eng_.spec_state(x.s).conf[x.k]);
             ++x.k;
             ++rows;
             x.surv = bg;
             gain += bg;
         }
-        if (!reseed && rows == n) return g2_plain_step();  // the cost model gives no draft: skip the drafter entirely
+        if (!reseed && rows == n) {
+            // A selected copy can buy zero rows. Price that result so its probe
+            // cannot strand the lane in a regime where the copy pays nothing.
+            g2_plain_step();
+            const double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - pass_start).count();
+            for (const auto& x : w) {
+                if (x.arm == strix::spec::ArmSelector::kNone || !active_[x.s]) continue;
+                const std::uint32_t token = active_[x.s]->last;
+                x.lane->selector.end_pass(x.arm, std::span<const std::uint32_t>(&token, 1), wall_ms);
+            }
+            return;
+        }
         g2_plain_streak_ = 0;
         if (reseed) {
             std::lock_guard<std::mutex> l(m_);
@@ -1392,26 +1439,35 @@ private:
         for (std::size_t i = 0; i < w.size(); ++i) {
             const Active& a = *active_[w[i].s];
             c.row[c.nrows++] = {w[i].s, a.last, a.pos};
-            const SlotSpec& st = eng_.spec_state(w[i].s);
-            for (unsigned j = 0; j < w[i].k; ++j) c.row[c.nrows++] = {w[i].s, st.drafts[j], a.pos + 1 + j};
+            const auto& drafts = w[i].copy() ? w[i].lane->copy.tokens : eng_.spec_state(w[i].s).drafts;
+            for (unsigned j = 0; j < w[i].k; ++j) c.row[c.nrows++] = {w[i].s, drafts[j], a.pos + 1 + j};
             c.sbudget[i] = w[i].remaining;
         }
         const auto t0 = Clock::now();
         const auto out = engine_round(c);
-        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const auto finished = Clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(finished - t0).count();
+        const double wall_ms = std::chrono::duration<double, std::milli>(finished - pass_start).count();
         cost_[std::min(n, kMaxRows)][c.nrows] = 0.8 * cost_[std::min(n, kMaxRows)][c.nrows] + 0.2 * ms;
         std::size_t at = 0;
-        std::uint64_t drafts = 0, accepted = 0, emitted = 0;
+        std::uint64_t drafts = 0, accepted = 0, emitted = 0, lookup_drafts = 0, lookup_accepted = 0;
         for (std::size_t i = 0; i < w.size(); ++i) {
             if (at >= out.size()) throw std::logic_error("spec_verify: short output");
             const std::uint32_t cnt = out[at++];
             if (cnt == 0 || at + cnt > out.size()) throw std::logic_error("spec_verify: bad window output");
             const Win& x = w[i];
             const unsigned m = cnt - 1;  // accepted drafts when the window ended with a bonus
+            auto& calibration = x.copy() ? x.lane->confidence : calib_[x.s];
             if (cnt < x.remaining && m <= x.k)  // not terminal: a bonus ended it
-                for (unsigned d = 1; d <= x.k && d <= m + 1; ++d) calib_[x.s].observe(d, x.conf[d - 1], d <= m);
+                for (unsigned d = 1; d <= x.k && d <= m + 1; ++d) calibration.observe(d, x.conf[d - 1], d <= m);
+            if (x.arm != strix::spec::ArmSelector::kNone)
+                x.lane->selector.end_pass(x.arm, std::span<const std::uint32_t>(out).subspan(at, cnt), wall_ms);
             drafts += x.k;
             accepted += std::min<unsigned>(m, x.k);
+            if (x.copy()) {
+                lookup_drafts += x.k;
+                lookup_accepted += std::min<unsigned>(m, x.k);
+            }
             emitted += cnt;
             for (std::uint32_t j = 0; j < cnt; ++j) {
                 const std::uint32_t t = out[at++];
@@ -1426,6 +1482,8 @@ private:
         stats_.g2_windows += n;
         stats_.g2_drafts += drafts;
         stats_.g2_accepted += accepted;
+        stats_.g2_lookup_drafts += lookup_drafts;
+        stats_.g2_lookup_accepted += lookup_accepted;
         stats_.g2_tokens += emitted;
         stats_.g2_seconds += ms / 1000.0;
         ++stats_.rows_hist[c.nrows];

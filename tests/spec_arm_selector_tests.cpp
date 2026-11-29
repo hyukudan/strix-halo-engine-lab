@@ -4,10 +4,18 @@
 // equal the target's greedy stream and that the idle arm's chain followed every pass.
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_drafter.hpp"
+#include "strix/spec/greedy_prefix.hpp"
+#include "strix/model_data/qwen3_8_27b.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/spec/declared_arms.hpp"
+#include "strix/spec/cohort_arms.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -42,7 +50,8 @@ struct PolicyRun {
 
 // regime(pass) -> {arm0 shape, arm1 shape}
 template <class Regime>
-PolicyRun run_policy(std::uint32_t passes, double min_tokens1, Regime regime, std::uint64_t seed = 1, bool tie1 = true) {
+PolicyRun run_policy(std::uint32_t passes, double min_tokens1, Regime regime, std::uint64_t seed = 1, bool tie1 = true,
+                     double max_tokens1 = std::numeric_limits<double>::infinity()) {
     sp::BlockConfig bc;
     bc.clock_ms = [] { return g_clock; };
     sp::BlockDrafter a0(bc), a1(bc);
@@ -50,7 +59,7 @@ PolicyRun run_policy(std::uint32_t passes, double min_tokens1, Regime regime, st
     cfg.clock_ms = [] { return g_clock; };
     sp::ArmSelector sel(cfg);
     sel.add(a0, "bundled");
-    sel.add(a1, "block", min_tokens1, {}, tie1);
+    sel.add(a1, "block", min_tokens1, {}, tie1, max_tokens1);
     PolicyRun r;
     std::vector<std::uint32_t> emitted;
     for (std::uint32_t i = 0; i < passes; ++i) {
@@ -172,6 +181,7 @@ struct Target final : sp::VerifyTarget {
     const World& w;
     std::uint32_t committed = 0;
     std::size_t last_rows = 0;
+    std::vector<std::uint32_t> last_input;
     explicit Target(const World& world) : w(world) {}
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
         greedy.clear();
@@ -180,10 +190,13 @@ struct Target final : sp::VerifyTarget {
             greedy.push_back(pos + 1 < w.response.size() ? w.response[pos + 1] : 7U);
         }
         last_rows = tokens.size();
+        last_input.assign(tokens.begin(), tokens.end());
         g_clock += 50.0 + 10.0 * double(tokens.size());
     }
     void commit(std::uint32_t k) override {
         AS_CHECK(k >= 1 && k <= last_rows, "commit %u of %zu", k, last_rows);
+        for (std::uint32_t i = 0; i < k; ++i)
+            AS_CHECK(last_input[i] == w.response[committed + i], "target committed a divergent row");
         committed += k;
     }
 };
@@ -268,6 +281,48 @@ void test_speculator_two_arms() {
                 (unsigned long long)sel.switches());
 }
 
+void test_qwen_declared_arms() {
+    World world;
+    world.prompt = {2U, 3U, 4U, 5U, 6U, 7U};
+    for (std::uint32_t i = 0; i < 128; ++i) world.response.push_back(2U + i % 17U);
+    sp::BlockSetup setup;
+    setup.max_rows = 8U;
+    setup.tune = [](sp::BlockConfig& config) { config.clock_ms = [] { return g_clock; }; };
+    sp::ArmSelectorConfig policy;
+    policy.clock_ms = [] { return g_clock; };
+    for (const auto names : {
+             std::span<const std::string_view>(strix::model_data::qwen3_8_27b::drafter::arms),
+             std::span<const std::string_view>(strix::model_data::qwen3_8_flash_next::drafter::arms)}) {
+        for (const bool checkpoint_has_mtp : {false, true}) {
+            for (const bool synchronized : {false, true}) {
+                Chain chain(world, 0.8, 0.2, 64U, 0.0, 3.0);
+                sp::DeclaredArms bound(names, setup, [&](std::string_view name) -> sp::ChainDrafter* {
+                    return checkpoint_has_mtp && name == "mtp" ? &chain : nullptr;
+                }, synchronized, policy);
+                auto& selector = bound.selector();
+                AS_CHECK(selector.size() == (checkpoint_has_mtp && !synchronized ? 2U : 1U), "Qwen arm count");
+                AS_CHECK(selector.stats(0).name == (checkpoint_has_mtp ? "mtp" : "lookup"), "Qwen first arm");
+                Target target(world);
+                sp::BlockSpeculator spec(selector, target);
+                std::vector<std::uint32_t> out{world.response.front()};
+                selector.commit(world.prompt);
+                selector.commit(out);
+                spec.start(out.front());
+                while (out.size() < world.response.size()) {
+                    sp::StepParams step;
+                    step.context = world.prompt.size() + target.committed;
+                    step.max_rows = setup.max_rows;
+                    step.remaining = static_cast<std::uint32_t>(world.response.size() - out.size());
+                    AS_CHECK(spec.step(out, step).emitted > 0U, "Qwen step emitted nothing");
+                }
+                AS_CHECK(out == world.response && target.committed + 1U == out.size(), "Qwen verified stream or commit differs");
+                if (checkpoint_has_mtp) AS_CHECK(chain.drafts != 0U, "bundled MTP was never offered");
+                if (selector.size() == 2U) AS_CHECK(selector.stats(1).passes != 0U, "lookup was never probed");
+            }
+        }
+    }
+}
+
 // Constant passes (no noise): arm 0 emits 3 tokens in 100 ms; arm 1 (wins_ties) the same tokens at 100 / ratio ms.
 PolicyRun run_constant(double ratio, std::uint32_t passes) {
     sp::BlockConfig bc;
@@ -316,6 +371,39 @@ void test_wins_ties_lower_edge() {
                 (unsigned long long)slower.probes1, (unsigned long long)equal.switches);
 }
 
+// RTX one card (Inkling 2 Mini CLI FAST, code, 256 tokens): the block drafter leads (arm 0) at 5.1 tokens per 28.9 ms
+// pass (176.7 tok/s); the bundled sidecar (arm 1) emits 4.81 per 28.1 ms pass (171.2 tok/s). Mirror gate at 2 tokens
+// per pass: the sidecar is never probed while the block arm emits ~5; when the block arm's drafts are rejected (1.05
+// per 10.6 ms pass, synthetic regime) the sidecar is probed again and takes over.
+const Shape kRtxBlock{5.1, 28.9}, kRtxSidecar{4.81, 28.1}, kRtxBlockLow{1.05, 10.6}, kRtxSidecarLow{2.2, 15.0};
+
+void test_upper_gate() {
+    const auto gated = run_policy(60, 0.0, [](std::uint32_t) { return std::pair{kRtxBlock, kRtxSidecar}; }, 3, false, 2.0);
+    AS_CHECK(gated.probes1 == 0 && gated.passes1 == 0, "sidecar probed %llu times above its ceiling",
+             (unsigned long long)gated.probes1);
+    const auto open = run_policy(60, 0.0, [](std::uint32_t) { return std::pair{kRtxBlock, kRtxSidecar}; }, 3, false);
+    AS_CHECK(open.probes1 >= 1, "the unmeasured sidecar was never probed without a ceiling");
+    // regime change: the block arm falls to ~1 token per pass after pass 40; the sidecar opens and takes over
+    const auto low = run_policy(160, 0.0, [](std::uint32_t i) {
+        return i < 40 ? std::pair{kRtxBlock, kRtxSidecar} : std::pair{kRtxBlockLow, kRtxSidecarLow};
+    }, 3, false, 2.0);
+    AS_CHECK(low.probes1 >= 1 && low.final_active == 1, "sidecar not probed / not active below its ceiling (probes %llu)",
+             (unsigned long long)low.probes1);
+    bool threw = false;
+    try {
+        sp::BlockConfig bc;
+        sp::BlockDrafter d(bc);
+        sp::ArmSelector s;
+        (void)s.add(d, "x", 3.0, {}, false, 2.0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    AS_CHECK(threw, "probe_max_tokens below probe_min_tokens accepted");
+    std::printf("upper gate: gated %.2f tok/s (probes 0), ungated %.2f (probes %llu), regime change probes %llu\n",
+                gated.tokens / gated.ms * 1000.0, open.tokens / open.ms * 1000.0, (unsigned long long)open.probes1,
+                (unsigned long long)low.probes1);
+}
+
 void test_config_refused() {
     bool threw = false;
     try {
@@ -327,18 +415,120 @@ void test_config_refused() {
     }
     AS_CHECK(threw, "switch_in below 1 accepted");
 }
+
+void test_shared_frontier_arms() {
+    sp::ArmSelectorConfig config;
+    config.first_probe = 2;
+    config.probe_passes = 2;
+    sp::ArmSelector selector(config);
+    const auto mtp = selector.add("mtp");
+    const auto plain = selector.add("plain");
+    bool can_copy = true;
+    const auto copy = selector.add("copy", 0.0, [&](std::uint64_t, std::uint32_t) { return can_copy; });
+    const std::array<std::uint32_t, 2> mtp_tokens{7, 8};
+    const std::array<std::uint32_t, 4> copy_tokens{7, 8, 9, 10};
+    for (unsigned i = 0; i < 10; ++i) {
+        const auto arm = selector.begin_pass();
+        const std::span<const std::uint32_t> ids =
+            arm == copy ? std::span<const std::uint32_t>(copy_tokens)
+                        : std::span<const std::uint32_t>(mtp_tokens).first(arm == mtp ? 2U : 1U);
+        selector.end_pass(arm, ids, 1.0);
+    }
+    AS_CHECK(selector.stats(plain).probes > 0 && selector.active() == copy, "copy should win the measured regime");
+    can_copy = false;
+    AS_CHECK(selector.begin_pass() == mtp, "unavailable copy must fall back to MTP");
+}
+
+void test_verify_preserves_greedy_prefix_and_stop() {
+    const std::array<std::uint32_t, 4> greedy{7, 8, 9, 10};
+    const std::array<std::uint32_t, 3> exact{7, 8, 9};
+    const std::array<std::uint32_t, 3> divergent{7, 42, 9};
+    std::vector<std::uint32_t> out;
+    auto verify = [&](std::span<const std::uint32_t> drafts, std::uint32_t stop, std::size_t expected_reads) {
+        std::size_t reads = 0;
+        const auto accepted = sp::greedy_verified_tokens(drafts,
+            [&](std::size_t row) {
+                AS_CHECK(row == reads && reads++ < expected_reads, "read a rejected or terminal row");
+                return greedy.at(row);
+            },
+            [&](std::uint32_t token) { return token == stop; }, out);
+        AS_CHECK(reads == expected_reads, "incorrect committed row count");
+        AS_CHECK(out == std::vector<std::uint32_t>(greedy.begin(), greedy.begin() +
+                 static_cast<std::ptrdiff_t>(expected_reads)), "emission differs from one-row greedy");
+        return accepted;
+    };
+    AS_CHECK(verify(exact, 0, 4) == 3, "full acceptance");
+    AS_CHECK(verify(divergent, 0, 2) == 1, "partial acceptance");
+    AS_CHECK(verify(exact, 8, 2) == 2, "accepted stop");
+    AS_CHECK(verify(divergent, 8, 2) == 1, "replacement stop");
+    AS_CHECK(verify(std::span(divergent).subspan(1), 0, 1) == 0, "first row rejection");
+}
+
+void test_external_window_selection() {
+    sp::ArmSelectorConfig config;
+    config.first_probe = 1;
+    config.probe_passes = 1;
+    sp::ArmSelector selector(config);
+    selector.add("mtp");
+    selector.add("lookup");
+    const std::array<std::uint32_t, 3> ids{7, 8, 9};
+    auto arm = selector.begin_pass(10, 8);
+    AS_CHECK(arm == 0, "model arm starts");
+    selector.end_pass(arm, std::span(ids).first(1), 2.0);
+    arm = selector.begin_pass(11, 8);
+    AS_CHECK(arm == 1, "lookup is probed");
+    selector.end_pass(arm, ids, 1.0);
+    AS_CHECK(selector.begin_pass(14, 8) == 1 && selector.switches() == 1, "faster verified window wins");
+}
+
+void test_batched_arms() {
+    sp::ArmSelectorConfig config;
+    config.first_probe = 1;
+    config.probe_passes = 1;
+    sp::CohortDraftArms lane(true, 64, config);
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5, 1, 2};
+    const std::vector<std::uint32_t> emitted{3, 4, 5};
+    lane.commit(prompt);
+    const auto model = lane.choose(1, 6, 3, true, 2);
+    AS_CHECK(model.source == sp::Source::model, "model starts a regime when ready");
+    lane.observe(model, emitted, 4);
+    const auto serial = lane.choose(1, 6, 3, true, 2);
+    AS_CHECK(serial.source == sp::Source::serial, "probe the plain arm");
+    lane.observe(serial, std::span(emitted).first(1), 4);
+    const auto copy = lane.choose(1, 6, 3, true, 2);
+    AS_CHECK(copy.source == sp::Source::lookup && lane.copy().size() == 2 && lane.copy()[0] == 3,
+             "probe a real copy proposal");
+    lane.observe(copy, emitted, 1);
+    AS_CHECK(lane.choose(1, 6, 1, true, 2).arm == sp::ArmSelector::kNone, "no room for any proposal");
+    AS_CHECK(lane.choose(1, 6, 3, true, 2).source == sp::Source::lookup, "copy wins its measured regime");
+    AS_CHECK(lane.choose(8, 6, 2, true, 2).source == sp::Source::model, "eight-lane regime has its own rates");
+    AS_CHECK(sp::cohort_draft_rows(8, 16, 4) == 8 && sp::cohort_draft_rows(8, 16, 8) == 9 &&
+             sp::cohort_draft_rows(8, 8, 8) == 8, "reserve a verify row at saturation within capacity");
+
+    struct Row { std::uint32_t slot, token; };
+    const Row rows[] = {{0, 3}, {0, 9}, {0, 5}};
+    const auto kept = 1 + sp::greedy_matching_prefix(std::span<const Row>(rows), emitted, &Row::token);
+    AS_CHECK(kept == 2 && emitted[kept - 1] == 4, "reject the bad row and emit the exact correction");
+    AS_CHECK(sp::greedy_matching_prefix(std::span<const Row>{}, emitted, &Row::token) == 0, "keep the anchor alone");
+}
 }  // namespace
 
 int main() {
     test_config_refused();
+    test_external_window_selection();
     test_prose_gate();
     test_prose_ungated();
+    test_upper_gate();
     test_code_switch();
     test_regime_change();
     test_equal_arms_bounded();
     test_wins_ties_lower_edge();
     test_context_limit();
     test_speculator_two_arms();
+    test_shared_frontier_arms();
+    test_verify_preserves_greedy_prefix_and_stop();
+    test_qwen_declared_arms();
+    test_batched_arms();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

@@ -59,6 +59,18 @@ constexpr std::size_t scratch_elements_for(unsigned rows, unsigned width) noexce
     return std::size_t{rows} * (2U * std::size_t{width} + kRank + 1U);
 }
 
+// Scratch layout (float offsets; the one place the device bodies of every backend read it from): [rows][width] controller
+// values, [rows][width] readout rows (banks form), [rows][kRank] latents, then the tickets.
+constexpr std::size_t controlled_offset() noexcept { return 0U; }
+constexpr std::size_t latent_offset(unsigned rows, unsigned width) noexcept { return 2U * std::size_t{rows} * width; }
+constexpr std::size_t ticket_offset(unsigned rows, unsigned width) noexcept {
+    return latent_offset(rows, width) + std::size_t{rows} * kRank;
+}
+
+// Tensor-core form (the down and gate projections ride the MMA column dimension, bits fixed by the incumbent's fragment
+// and warp order): one row per launch pair; taller calls keep the tiled launches.
+constexpr bool preferred_single_row(unsigned rows) noexcept { return rows == 1U; }
+
 namespace detail {
 inline bool overlaps(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) noexcept {
     const auto a0 = reinterpret_cast<std::uintptr_t>(a), b0 = reinterpret_cast<std::uintptr_t>(b);

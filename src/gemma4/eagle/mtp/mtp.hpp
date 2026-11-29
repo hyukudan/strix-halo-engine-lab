@@ -18,6 +18,7 @@
 // Arithmetic: g4-v1 scalar recipe; HostDrafter and DeviceDrafter are bit-identical by construction.
 
 #include "gemma4/eagle/eagle.hpp"
+#include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 
 #include <array>
 #include <filesystem>
@@ -64,7 +65,7 @@ struct ConfidenceKeys { float tau = 0.0F; std::uint32_t max_k = 0, first = 0; };
 // itself, a model directory containing drafter-mtp/, or a model file whose directory contains it. Returns the
 // directory holding model.safetensors, or an empty path when there is no drafter (callers then run exact without one).
 [[nodiscard]] std::filesystem::path resolve_drafter(const std::filesystem::path& path);
-inline constexpr const char* drafter_subdirectory = "drafter-mtp";
+inline constexpr std::string_view drafter_subdirectory = model_data::nemotron_3_5_bolt_e4b::speculation::assistant;
 
 struct Layer {
     Matrix q, o, gate, up, down;

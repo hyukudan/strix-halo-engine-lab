@@ -57,8 +57,10 @@ inline constexpr std::string_view kTurboPrefillDevice = "gfx1151/Radeon-8060S";
 // list declines in the startup pair vote and runs the exact prefill cores. USB4 layout 2bq through the host route
 // (data0 host, data1 gpu_direct on both cables), lower band edge 2,049 ABAB: exact cores 3.821 / 3.824 s, bundle
 // 2.777 / 2.775 s (x1.377; layout 1 x1.37); the same bundle and exchange bits, one host stream per cable. The GPU-direct
-// route (+direct) is not a measured layout.
-inline constexpr std::string_view kMeasuredPrefillLayouts[] = {"usb4-host-2x2x40", "usb4-host-2x1x40"};
+// route (+direct) is not a measured layout. The same host route with both cables negotiated at 20 Gb/s
+// (usb4-host-2x1x20) was timed at the FAST row edges 1,024 / 2,048 / 2,049 / 4,096 / 8,192 (pair CLI, ordinary FAST
+// execution, exact cores vs the bundle, ABBA): the ratios are in docs/optimizations.md#glm-pf-wmma-x.
+inline constexpr std::string_view kMeasuredPrefillLayouts[] = {"usb4-host-2x2x40", "usb4-host-2x1x40", "usb4-host-2x1x20"};
 // The execution settings of a measured prefill: the link layout is part of the key, so a literal row decides only the
 // layout it was timed on. prefill_settings(kMeasuredPrefillLayouts[0], routed) spells the two constants below.
 inline std::string prefill_settings(std::string_view link, bool routed_scratch) {

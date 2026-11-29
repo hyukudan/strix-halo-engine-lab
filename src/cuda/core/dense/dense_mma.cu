@@ -9,6 +9,11 @@
 #include "dense_mma.hpp"
 #include "rows_bf16_narrow.cuh"
 #include "core/dense_bf16_narrow_plan.hpp"
+#include "controller_block_cuda.hpp"
+#include "core/controller_mix.hpp"
+#include "core/residual_mix.hpp"
+#include "ops/norm/norm_device.hpp"
+#include "../norms/row_math.cuh"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/core/rows.hpp"
 #include "strix/weight/registry.hpp"
@@ -281,6 +286,7 @@ __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGro
 #undef STRIX_MMA_TILE_BODY
 
 #include "rows_bf16_narrow_body.inc"
+#include "controller_block_body.inc"
 
 template <WeightFormat F>
 cudaError_t grouped_by_nt(const MmaGroupArgs& args, std::uint32_t row_count, cudaStream_t stream) {
@@ -434,6 +440,18 @@ cudaError_t dense_bf16_mma3_step(const float* input, unsigned in,
         else mma_step_kernel<Width, false><<<grid, device::decode_geometry::row_threads, 0, stream>>>(args, input, in, binding);
         return cudaGetLastError();
     });
+}
+
+cudaError_t controller_block_down(const core::controller_block::Args& args, cudaStream_t stream) {
+    if (!controller_block_admits(args)) return cudaErrorInvalidValue;
+    const auto geometry = controller_down_geometry();
+    return launch_pdl(controller_down_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
+}
+
+cudaError_t controller_block_gate(const core::controller_block::Args& args, cudaStream_t stream) {
+    if (!controller_block_admits(args)) return cudaErrorInvalidValue;
+    const auto geometry = controller_gate_geometry(args.width);
+    return launch_pdl(controller_gate_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
 }
 
 }  // namespace strix::cuda_core

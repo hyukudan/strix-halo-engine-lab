@@ -110,6 +110,12 @@ public:
     // send_copy this publishes readiness only, and receives into the consumer.
     // Uses a separate trailer exchange; the peer must use this same API.
     void send_host(const void* local, void* remote, std::size_t bytes, const Tag& tag);
+    // Host control message (tens of bytes, both ranks at the same point): `local` -> the peer, the peer's -> `remote`,
+    // both host memory, blocking. The same frame, trailer and checks as send() + recv() (inline CRC unless deferred,
+    // then sealed and checked before returning), with no device copy, publish kernel or stream wait: the stream is
+    // synchronized first (every earlier producer published, every earlier slot released), the CPU publishes the TX
+    // flag and waits for the RX flag itself. Every earlier send() must have been received.
+    void exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag);
     // The stream waits for the peer's message of the oldest send() not yet received; returns its payload (RX slot).
     [[nodiscard]] const void* recv();
     // As recv() without the stream wait packet: the consumer kernels wait in-kernel (glmx_wait), saving the command

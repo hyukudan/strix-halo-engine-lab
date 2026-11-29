@@ -1,6 +1,7 @@
 #include "profile.hpp"
 
 #include "strix/engine_profile.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 
 #include <cstdlib>
 #include <optional>
@@ -10,6 +11,7 @@ namespace strix::glm::rtxpf::profile {
 namespace {
 constexpr unsigned service = unsigned(App::decode_service);
 constexpr std::array<bool, 3> all{true, true, true}, none{false, false, false};
+namespace draft = model_data::glm_5_3_flash::speculation::rtx;
 // Profile columns: default, fast, quality. One row per lever; a qualification (PRO window, qualification band, maintainer decision)
 // flips its own row's `ready` (and `runnable` once the implementation is merged into this build).
 // Every exact row below is ON in all three profiles: they are the service's defaults today, so `default` (and no
@@ -87,19 +89,18 @@ constexpr Lever kTable[] = {
                "+r2dense/r2idx/r2hc/r2par) adds the rest of round two, opt-in: bitwise equal "
                "but not faster in one-load A/Bs (dense strips -8 %)", .identity = {{{"1", "v1"}}}},
     {.name = "mtp_self_spec", .env = "STRIX_GLM_RTX_MTP_SPEC", .options = {{{"--mtp-self-spec", "*"}}},
-     .value = {"1", "1", "1"}, .builtin = "0", .ready = none, .runnable = all, .kind = Kind::exact, .apps = service,
-     .source = "pending (not faster at every length): greedy verify of [pending, MTP draft] with the plain step's per-row "
+     .value = {"1", "1", "1"}, .builtin = "0", .ready = draft::mtp ? all : none, .runnable = all, .kind = Kind::exact, .apps = service,
+     .source = "greedy verify of [pending, MTP draft] with the plain step's per-row "
                "kernels; rejected rows rebuilt from the KDA block checkpoint / rewritten in DSA; up to 32 exported ids "
                "per layer. Tokens, every logits digest and the final state equal to plain decode (full card and 24 GiB "
                "VRAM + 32 GiB RAM, 1K/8K prompts). Full card, 24-step benches: 8K +27 % warm / +15 % cold, a cold "
-               "48-token generate +16 %, 1K warm about equal and cold -6 %. Adaptive: measured ms per emitted token picks "
-               "verify cycles or plain steps (runs of 32, probes of 4); always = every step. Tierstream only and not "
+               "48-token generate +16 %, 1K warm about equal and cold -6 %. The shared selector measures verified "
+               "tokens per millisecond; always pins speculative decode. Tierstream only and not "
                "with --routes-out (otherwise off)", .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = "lookup_drafts", .env = "STRIX_GLM_RTX_SPEC_LOOKUP", .options = {{{"--spec-lookup", "*"}}},
-     .value = {"1", "1", "1"}, .builtin = "0", .ready = none, .runnable = all, .kind = Kind::exact, .apps = service,
-     .source = "pending: exact (tokens and every logits digest equal to plain decode in PRO windows; prompt-lookup "
-               "drafts, up to 3, only propose tokens for the mtp_self_spec greedy verify) but not faster than MTP drafts "
-               "alone on the measured prompts", .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .value = {"1", "1", "1"}, .builtin = "0", .ready = draft::lookup ? all : none, .runnable = all, .kind = Kind::exact, .apps = service,
+     .source = "shared context lookup and copy proposals compete with MTP and one-row decode under the shared selector; "
+               "the same greedy verify decides every token", .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     // fast-only, pending
     {.name = "prefill_tile_large", .value = {"", "8192", ""}, .builtin = "off", .ready = none,
      .runnable = {false, true, false}, .kind = Kind::bit_changing, .apps = service,

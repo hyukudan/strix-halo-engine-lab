@@ -1,5 +1,6 @@
 #pragma once
 
+#include "attn_core/prepared_gqa_glue_hip.hpp"
 #include "inkling2_mini_attention_hip.hpp"
 #include "inkling2_mini_attention_prepare_device.hpp"
 #include "inkling2_mini_dense_hip.hpp"
@@ -42,6 +43,18 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
         return enabled && rows <= core::gemv_rows::max_rows;
     }
 
+    // The decode glue of a one-row visit as one grouped launch (attn_core::PreparedGqaGroupedGlue; same bits as the
+    // separate stages), with the round fold on. STRIX_INKLING_HIP_PREPARE_GLUE=0 keeps the separate stages.
+    static bool glue_enabled() {
+        static const bool enabled = strix::envcfg::flag("STRIX_INKLING_HIP_PREPARE_GLUE", true);
+        return enabled;
+    }
+    bool decode_glue_admitted() const { return glue_enabled(); }
+    static float value_rms_epsilon() { return kMiniHipRmsEpsilon; }
+    Status decode_glue(const attn_core::PreparedGqaGlueArgs& glue) const {
+        return attn_core::enqueue_prepared_gqa_glue<MiniPreparedGqaShape>(glue, stream);
+    }
+
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
                          std::span<const MiniAttentionLinear> views) const {
         if (use_wide_tight_group(rows)) {
@@ -64,7 +77,9 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     }
 
     Status rms_values(float* value, unsigned rows) const {
-        return enqueue_mini_hip_rms({value, nullptr, value, rows * kKvHeads, kHeadWidth, kHeadWidth, kHeadWidth}, stream);
+        // Ordered operands: the bits of the grouped glue's value norm, NaN payloads included (prepared_gqa.hpp).
+        return enqueue_mini_hip_rms<ops::norm::Bf16OrderedOperandsTraits>(
+            {value, nullptr, value, rows * kKvHeads, kHeadWidth, kHeadWidth, kHeadWidth}, stream);
     }
 };
 

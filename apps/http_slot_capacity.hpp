@@ -12,7 +12,7 @@ inline bool http_slot_should_grow(bool queued, std::size_t active, std::size_t b
     std::size_t capacity, bool memory_ok, bool spare = false) {
     return strix::serve::slot_should_grow(queued, active, built, capacity, memory_ok, spare);
 }
-inline std::uint32_t http_eager_slots(std::uint32_t capacity, std::uint32_t eager = 4) {
+inline std::uint32_t http_eager_slots(std::uint32_t capacity, std::uint32_t eager = strix::serve::kDefaultEagerSlots) {
     return strix::serve::eager_slots(capacity, eager);
 }
 inline bool http_slot_memory_fits(std::uint64_t retained, std::uint64_t active_peak,

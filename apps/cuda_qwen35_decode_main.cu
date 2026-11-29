@@ -21,12 +21,15 @@
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/device/cuda_enumerator.hpp"
-#include "strix/qwen35/cuda_engine.hpp"
+#include "strix/model_data/qwen3_8_27b.hpp"
+#include "strix/qwen35/cuda_spec.hpp"
+#include "strix/spec/declared_arms.hpp"
 #include "strix/qwen35/prefill_controls.hpp"
 #include "strix/profiles/qwen_dense_cuda.hpp"
 #include "strix/env_flags.hpp"
 
 namespace q = strix::qwen35;
+namespace sp = strix::spec;
 
 #define CK(x)                                                                                                  \
     do {                                                                                                       \
@@ -158,7 +161,7 @@ int main(int argc, char** argv) {
     const auto& binding = strix::device::bind_cuda_main(argc, argv);
     try {
         std::string model, dump, ids_arg, synth, dump_mtp, force_file, save_pack;
-        bool mtp_pre = false;
+        bool mtp_pre = false, no_mtp = false;
         std::uint32_t n_gen = 32, rows_cap = 16, max_pos = 4096, prompt_len = 0, ctx_fill = 0, layers_override = 0, decode_rows = 1, slots = 0, ab_pairs = 3;
         std::string arms_arg;
         bool slots_verify = false, graphs = true, multi = true, bwp = false, pdl = false, print_cfg = false;
@@ -253,6 +256,7 @@ int main(int argc, char** argv) {
             else if (a == "--dump-logits") dump = next();
             else if (a == "--dump-cont") dump_cont = next();  // last prompt row (big prefill or windows of --rows) + decode rows only
             else if (a == "--force-gen-file") force_file = next();  // teacher forcing: decode feeds these tokens (comma list), not its own argmax
+            else if (a == "--no-mtp") no_mtp = true;
             else if (a == "--dump-mtp") dump_mtp = next();
             else if (a == "--mtp-hidden") mtp_pre = next() == "pre";
             else throw std::runtime_error("unknown argument " + a);
@@ -284,7 +288,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error(
                 "usage: (--model F.gguf | --synthetic-full bf16|q8_0 [--layers N]) (--prompt-ids 1,2,3 | --prompt-len N) [--ctx-fill N] "
                 "[--dense-arith mma3|mma2|mma1|fp32] [--n-gen N] [--rows 1..32] [--decode-rows 1..32 (timing of an R-row window, committed fully)] [--max-pos N] "
-                "[--graphs 0|1] [--step-program] [--dump-logits F]");
+                "[--graphs 0|1] [--step-program] [--no-mtp] [--dump-logits F]");
         std::vector<std::uint32_t> prompt;
         if (!ids_arg.empty()) {
             if (ids_arg[0] == '@') {  // --prompt-ids @FILE: comma-separated ids in a file (long prompts exceed the command line)
@@ -317,6 +321,10 @@ int main(int argc, char** argv) {
             cost_device = strix::device::cuda_cost_device_identity();
             regime.cost_device = cost_device;
             regime.workload = {regime.prompt_tokens, context_capacity, 1, pf_chunk, rows_cap, decode_rows, 0, n_gen};
+            // The promotion scope (pack content identity, the run's route token, one rank): read once, only when this run
+            // spells the promotion key.
+            regime.promotion = strix::profile::promotion_scope(qp::promotion_key_wanted(), cost_device, model,
+                                                               qp::route_token(regime.route), 1U);
         }
         const auto resolved = qp::resolve(profile, regime, lever_cli);
         qp::apply(opt, *resolved);
@@ -468,6 +476,11 @@ int main(int argc, char** argv) {
             if (prompt.empty()) throw std::runtime_error("give --prompt-ids or --prompt-len");
         }
 
+        const bool speculate = !no_mtp && !model.empty() && n_gen > 1 && decode_rows == 1 && !step_program && !opt.qual_null_order &&
+                               dump.empty() && dump_cont.empty() && dump_mtp.empty() && pf_dump.empty() && force_file.empty();
+        std::optional<q::SpecEngine> spec_engine;
+        if (speculate) spec_engine.emplace(*E, mtp_pre);
+
         std::FILE* df = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
         if (!dump.empty() && !df) throw std::runtime_error("cannot open " + dump);
         std::FILE* df_open = nullptr;
@@ -484,6 +497,12 @@ int main(int argc, char** argv) {
             for (std::uint32_t rep = 0; rep < pf_repeat; ++rep) {
                 E->reset();
                 const auto t0 = std::chrono::steady_clock::now();
+                if (spec_engine && spec_engine->has_chain() && rep + 1 == pf_repeat) {
+                    const double sec = spec_engine->prefill_big(prompt.data(), static_cast<std::uint32_t>(prompt.size()), &next_tok) / 1000.0;
+                    std::fprintf(stderr, "prefill[%u/%u] %s %zu tokens in %.3f s = %.1f tok/s (LAST) top1 %u\n",
+                                 rep + 1, pf_repeat, pf_arith.c_str(), prompt.size(), sec, static_cast<double>(prompt.size()) / sec, next_tok);
+                    continue;
+                }
                 const auto o = E->prefill(prompt.data(), static_cast<std::uint32_t>(prompt.size()), q::LogitRows::last);
                 E->sync();
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -508,6 +527,10 @@ int main(int argc, char** argv) {
         for (std::size_t p = (!pf_arith.empty() && !df) ? prompt.size() : 0; p < prompt.size(); p += rows_cap) {
             const std::uint32_t rows = static_cast<std::uint32_t>(std::min<std::size_t>(rows_cap, prompt.size() - p));
             const bool last = p + rows == prompt.size();
+            if (spec_engine && spec_engine->has_chain()) {
+                spec_engine->prefill(prompt.data() + p, rows, last ? 0U : prompt[p + rows], last, &next_tok);
+                continue;
+            }
             const auto want = df ? q::LogitRows::all : (last ? q::LogitRows::last : q::LogitRows::none);
             const auto o = E->forward_rows(prompt.data() + p, rows, want);
             if (!dump_mtp.empty()) {
@@ -542,6 +565,44 @@ int main(int argc, char** argv) {
         }
         if (pf_arith.empty() || df)  // the windows loop ran (the large route prints its prefill[i/n] lines above)
             std::fprintf(stderr, "prefill %zu tokens in %.2f s (rows %u)\n", prompt.size(), prefill_s, rows_cap);
+
+        if (spec_engine) {
+            sp::BlockSetup setup;
+            setup.max_rows = rows_cap;
+            auto* const chain = spec_engine->has_chain() ? &spec_engine->make_chain() : nullptr;
+            sp::DeclaredArms drafters(strix::model_data::qwen3_8_27b::drafter::arms, setup,
+                [chain](std::string_view name) -> sp::ChainDrafter* { return name == "mtp" ? chain : nullptr; });
+            auto& selector = drafters.selector();
+            selector.commit(prompt);
+            selector.commit(std::span<const std::uint32_t>(&next_tok, 1));
+            sp::BlockSpeculator spec(selector, *spec_engine);
+            spec.start(next_tok);
+            std::vector<std::uint32_t> generated{next_tok};
+            const auto start = std::chrono::steady_clock::now();
+            std::uint64_t offered = 0, accepted = 0;
+            while (generated.size() < n_gen) {
+                sp::StepParams params;
+                params.remaining = n_gen - static_cast<std::uint32_t>(generated.size());
+                params.max_rows = rows_cap;
+                params.context = E->committed();
+                const auto result = spec.step(generated, params);
+                if (result.emitted == 0U) throw std::logic_error("Qwen verify emitted no token");
+                offered += result.proposed;
+                accepted += result.accepted;
+            }
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            std::printf("generated:");
+            for (auto token : generated) std::printf(" %u", token);
+            std::printf("\ndecode: %.2f tok/s, accepted %llu/%llu\n",
+                        static_cast<double>(generated.size() - 1U) / seconds,
+                        static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(offered));
+            for (std::size_t arm = 0; arm < selector.size(); ++arm) {
+                const auto& stats = selector.stats(arm);
+                std::printf("spec arm %s passes %llu probes %llu\n", stats.name.c_str(),
+                            static_cast<unsigned long long>(stats.passes), static_cast<unsigned long long>(stats.probes));
+            }
+            return 0;
+        }
 
         // greedy decode; decode_rows > 1 times an R-row window (tokens = the greedy token repeated, all committed)
         std::vector<std::uint32_t> gen;

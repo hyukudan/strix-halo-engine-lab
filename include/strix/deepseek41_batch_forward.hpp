@@ -4,6 +4,7 @@
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
 #include "strix/logprob_partials.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
 
 #include <array>
 #include <cstdint>
@@ -109,13 +110,21 @@ struct BatchStepStats {
 
 class BatchForward {
 public:
-    static constexpr std::uint32_t max_rows = 8;  // legacy step limit and maximum segment of one request
-    static constexpr std::uint32_t extended_max_rows = 16;
-    // Total independent rows, not the length of one request's verify window. The latter stays <=8
-    // so existing rings, snapshots and rollback semantics keep their layout.
+    // The model's step data ([speculation] in models/deepseek-v4.1-flash.toml): max_rows is the longest segment of one
+    // request (a verify window included), extended_max_rows the physical rows of one step over every request.
+    static constexpr std::uint32_t max_rows = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::speculation::window_rows);
+    static constexpr std::uint32_t extended_max_rows = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::speculation::forward_rows);
+    static_assert(max_rows == 8U && extended_max_rows >= max_rows && extended_max_rows <= 16U);
+    // Total independent rows, not the length of one request's verify window. The latter stays <= max_rows so existing
+    // rings, snapshots and rollback semantics keep their layout. The model data's default_rows by default;
+    // STRIX_DS41_BATCH_ROWS16=1 = extended_max_rows, =0 = max_rows; both ranks must agree (the serve hello checks it).
+    static constexpr std::uint32_t default_row_limit =
+        static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::speculation::default_rows);
+    static_assert(default_row_limit == max_rows || default_row_limit == extended_max_rows);
     [[nodiscard]] static std::uint32_t configured_row_limit() noexcept {
         const char* v = std::getenv("STRIX_DS41_BATCH_ROWS16");
-        return v && v[0] == '1' && v[1] == '\0' ? extended_max_rows : max_rows;
+        if (v && (v[0] == '0' || v[0] == '1') && v[1] == '\0') return v[0] == '0' ? max_rows : extended_max_rows;
+        return default_row_limit;
     }
     [[nodiscard]] std::uint32_t row_limit() const noexcept;
 

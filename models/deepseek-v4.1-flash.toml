@@ -85,6 +85,18 @@ dense = "q8_0"
 kind = "block"
 block = 5
 
+# Batched decode / verify step (serve::RowLimits::rows_per_forward): physical rows of one forward step over every
+# request, and the longest window of one request inside it. Sixteen rows let eight served requests each carry a
+# speculative window (with eight, a step at eight requests has no row left for a draft). forward_rows is the widest step
+# the forward and the rank packets carry; default_rows the step width without STRIX_DS41_BATCH_ROWS16 (=1: forward_rows,
+# =0: window_rows). Served FAST pair, decode B=1 + C8 8x128, three A/B pairs: sixteen-row steps 65.45-65.83 tok/s at C8
+# against 67.05-68.14 with eight (B=1 equal, 56.0-56.6): at eight requests the drafter runs for every request and
+# the window controller buys almost no window, so the default stays eight.
+[speculation]
+forward_rows = 16
+default_rows = 8
+window_rows = 8
+
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
 # FAST is the product default; the presets resolve the native granted cells, as the native CLI does for --profile fast.

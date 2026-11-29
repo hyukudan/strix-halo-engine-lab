@@ -1558,6 +1558,7 @@ int main(int argc, char** argv) {
         lc.prefill_chunk_mtp = prefill_chunk_mtp;
         lc.prefill_units_rows = opt.prefill_units && prefill_chunk_mtp ? opt.max_rows : 0U;  // max_rows after admission
         lc.prefill_units_layers = opt.layers;
+        lc.prefill_units_even = eng.prefill_pieces_even();
         lc.prefill_units_admit = [&eng](std::uint64_t rows) { return eng.prefill_units_admit(rows); };
         lc.mtp = mtp_on;
         lc.sampling = sampling;
@@ -1567,6 +1568,7 @@ int main(int argc, char** argv) {
         lc.sampler_options = sampler_options;
         lc.mtp_cycles = mtp_cycles;
         lc.g2 = g2_on;
+        lc.spec_lookup = eff.spec_arbiter && eff.adaptive;
         lc.kmax = eff.kmax;
         lc.heartbeat_seconds = heartbeat_ms / 1000.0;
         lc.quiesce_idle_transport = comm && comm->device_exchange();
@@ -1972,6 +1974,8 @@ int main(int argc, char** argv) {
             counter("strix_glm_serve_g2_rows_total", "Rows of the batched self-speculation verifies.", st.g2_rows);
             counter("strix_glm_serve_g2_drafts_total", "Drafts verified in batched self-speculation.", st.g2_drafts);
             counter("strix_glm_serve_g2_accepted_total", "Drafts accepted in batched self-speculation.", st.g2_accepted);
+            counter("strix_glm_serve_g2_lookup_drafts_total", "Lookup drafts verified in batched self-speculation.", st.g2_lookup_drafts);
+            counter("strix_glm_serve_g2_lookup_accepted_total", "Lookup drafts accepted in batched self-speculation.", st.g2_lookup_accepted);
             if (prefix_cache_bytes) {
                 counter("strix_glm_serve_prefix_hits_total", "Prefix cache hits.", st.prefix_hits);
                 counter("strix_glm_serve_prefix_misses_total", "Prefix cache misses.", st.prefix_misses);

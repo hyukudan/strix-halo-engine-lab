@@ -299,7 +299,11 @@ int main(int argc, char** argv) try {
     std::uint64_t capacity = std::max<std::uint64_t>(max_pos, prompt.size() + n_gen + 128U + (cost_table ? 512U : 0U));
     if (pf_bench) capacity = std::max<std::uint64_t>(capacity, std::uint64_t{pf_bench} + 64U);
     const std::string device_product = inspect ? std::string{} : strix::device::hip_cost_device_identity();
-    const auto prefill_run = q::hip_profile::run_regime(device_product, pf_tokens, capacity, n_gen, "app=spec|mtp=" + spec_args.mtp);
+    // The promotion scope (pack content identity, route, ranks): read once, only when this run spells the promotion key.
+    const bool promotion_wanted = !inspect && q::hip_profile::promotion_key_wanted(q::hip_profile::App::spec);
+    const auto promotion = strix::profile::promotion_scope(promotion_wanted, device_product, model, "cli", 1U);
+    const auto prefill_run = q::hip_profile::run_regime(device_product, pf_tokens, capacity, n_gen, "app=spec|mtp=" + spec_args.mtp,
+                                                        promotion);
     auto profile_inputs = command.inputs;
     profile_inputs.regime = prefill_run.regime(pf_tokens);
     const auto profile = q::hip_profile::resolve_prefill(q::hip_profile::App::spec, profile_inputs, pfl, q::HipEngine::max_rows(),

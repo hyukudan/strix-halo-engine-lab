@@ -48,7 +48,8 @@ if(TARGET strix_cohort_session AND TARGET strix_inkling2_mini_checkpoint)
     if(_inkling_backend STREQUAL "hip" AND TARGET strix-inkling2-mini-hip)
         add_library(strix_inkling2_mini_serve_device STATIC src/inkling2/inkling2_mini_serve_hip.hip)
         target_link_libraries(strix_inkling2_mini_serve_device PRIVATE strix_inkling2_mini_service
-            strix_inkling2_mini_checkpoint strix_tiled_core strix_hip_runtime strix_core strix_device_hip strix_device)
+            strix_inkling2_mini_checkpoint strix_tiled_core strix_hip_runtime strix_core strix_device_hip strix_device
+            strix_spec_dflash)  # the served lane's block drafter (the command line's)
         strix_target_warnings(strix_inkling2_mini_serve_device)
         target_compile_options(strix_inkling2_mini_serve_device PRIVATE
             -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
@@ -58,7 +59,7 @@ if(TARGET strix_cohort_session AND TARGET strix_inkling2_mini_checkpoint)
     elseif(_inkling_backend STREQUAL "cuda" AND TARGET strix-inkling2-mini-cuda)
         add_library(strix_inkling2_mini_serve_device STATIC src/inkling2/inkling2_mini_serve_cuda.cu)
         target_link_libraries(strix_inkling2_mini_serve_device PRIVATE strix_inkling2_mini_service
-            strix_inkling2_mini_checkpoint strix_cuda_core_kernels strix_core strix_device)
+            strix_inkling2_mini_checkpoint strix_cuda_core_kernels strix_core strix_device strix_spec_dflash)
         get_target_property(_inkling_cuda_options strix-inkling2-mini-cuda COMPILE_OPTIONS)
         target_compile_options(strix_inkling2_mini_serve_device PRIVATE ${_inkling_cuda_options})
     elseif(NOT _inkling_backend STREQUAL "auto")

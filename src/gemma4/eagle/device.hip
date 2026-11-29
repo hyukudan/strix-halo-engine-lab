@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 #include "device.hpp"
+#include "attn_core/kv_publication_device.hpp"
 #include "gemma4/kv/storage.hpp"
 
 #include <algorithm>
@@ -162,18 +163,6 @@ __global__ void heads_kernel(float* src, unsigned row_stride, unsigned q_heads, 
         flag(y[j], failure);
         dst[lane + 32U * j] = y[j];
     }
-}
-
-__global__ void publish_kernel(float* ring_k, float* ring_v, std::uint64_t* tags, const float* staged_k,
-                               const float* staged_v, const std::uint64_t* positions, unsigned rows, unsigned width,
-                               unsigned slots) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * width) return;
-    const unsigned row = i / width, d = i % width;
-    const auto slot = std::size_t(positions[row] % slots);
-    ring_k[slot * width + d] = staged_k[i];
-    ring_v[slot * width + d] = staged_v[i];
-    if (d == 0) tags[slot] = positions[row];
 }
 
 // Capped argmax over the draft vocabulary (low id on ties), top-1 probability with the fixed 1024-way strided
@@ -492,9 +481,9 @@ void DeviceDrafter::publish() {
         const auto n = unsigned(d.staged_positions.size()), kw = d.c.kv_width();
         const std::size_t H = d.c.hidden;
         d.begin();
-        hipLaunchKernelGGL(publish_kernel, dim3((n * kw + 255U) / 256U), dim3(256), 0, nullptr, d.ring_k.as<float>(),
-                           d.ring_v.as<float>(), d.tags.as<std::uint64_t>(), d.sk.as<float>(), d.sv.as<float>(),
-                           d.spos.as<std::uint64_t>(), n, kw, d.c.window);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::kv_publication::publish_ring_kernel<>), dim3((n * kw + 255U) / 256U), dim3(256), 0, nullptr, d.ring_k.as<float>(),
+                           d.ring_v.as<float>(), d.sk.as<float>(), d.sv.as<float>(),
+                           d.spos.as<std::uint64_t>(), n, kw, d.c.window, d.tags.as<std::uint64_t>());
         launched();
         checked(hipMemcpyAsync(d.last_x.data(), d.xbuf.as<float>() + (n - 1) * H, H * 4, hipMemcpyDeviceToDevice, nullptr));
         checked(hipMemcpyAsync(d.last_a.data(), d.abuf.as<float>() + (n - 1) * H, H * 4, hipMemcpyDeviceToDevice, nullptr));

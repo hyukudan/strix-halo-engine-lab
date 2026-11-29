@@ -64,7 +64,7 @@ CutArguments cut_arguments(int& argc, char** argv) {
 }
 std::vector<std::uint32_t> layercut_session(mm::Engine& eng, strix::handoff::Listener& listener,
     strix::handoff::Listener* relay_listener, const std::string& relay_to, const lc::Resolved& cfg,
-    const std::vector<std::uint32_t>& prompt, int steps, const std::string& name, const std::string& out_dir, unsigned req) {
+    const std::vector<std::uint32_t>& prompt, int steps, const std::string& name, const std::string& out_dir, unsigned req, bool speculate) {
     if (prompt.empty() || steps < 0) throw std::invalid_argument("layercut: empty prompt / negative steps");
     const bool relay = cfg.act == lc::Act::relay;      // rank 0 forwards ACT over TCP (--cut-relay)
     const bool link = cfg.act == lc::Act::link;        // the engine forwards rank 0's ACT over the pair link
@@ -261,10 +261,7 @@ std::vector<std::uint32_t> layercut_session(mm::Engine& eng, strix::handoff::Lis
         std::rethrow_exception(e);
     }
     std::vector<std::uint32_t> generated{next};
-    for (int s = 0; s < steps; ++s) {
-        const mm::Row row{0, generated.back(), prompt.size() + generated.size() - 1};
-        generated.push_back(eng.step({&row, 1})[0]);
-    }
+    (void)decode_session_tail(eng, prompt, steps, speculate, nullptr, generated);
     std::printf("rank %u layercut: prefill %.6f s, kv import %.6f s, wait-for-act %.6f s, first piece %.6f s / last piece %.6f s; %s #%u %s tokens fnv %016llx ids:",
         eng.rank(), prefill, imported, wait_act, first, last, name.c_str(), req, req == 0 ? "cold" : "warm",
         static_cast<unsigned long long>(fnv(generated.data(), generated.size() * 4)));

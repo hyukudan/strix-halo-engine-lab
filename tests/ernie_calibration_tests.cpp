@@ -1,8 +1,10 @@
 #include "strix/ernie/calibration.hpp"
 
 #include "core/multimax_reference.hpp"
+#include "moe_core/packed_expert_rows.hpp"
 #include "moe_core/reference.hpp"
 #include "strix/ernie/inventory.hpp"
+#include "strix/profiles/ernie.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/lowbit_pack.hpp"
@@ -28,6 +30,9 @@ using strix::model::narrow;
 constexpr auto kLatent = narrow<unsigned>(ernie::data::moe::moe_latent_size);
 constexpr auto kInner = narrow<unsigned>(ernie::data::moe::moe_intermediate_size);
 constexpr std::string_view kTensor = "model.layers.1.block_sparse_moe.experts.3.w1.weight";
+static_assert(!ernie::permits_expert_sidecar(strix::profile::Name::standard));
+static_assert(!ernie::permits_expert_sidecar(strix::profile::Name::fast));
+static_assert(ernie::permits_expert_sidecar(strix::profile::Name::turbo));
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -169,6 +174,66 @@ void logits_test() {
     rejects([&] { static_cast<void>(ernie::compare_logits(a, nonfinite)); }, "nonfinite logits accepted");
 }
 
+void resident_sp2_test(const Path& checkpoint, const Path& sidecar) {
+    using strix::moe_core::PackedExpertRows;
+    namespace wd = strix::core::weight_decode;
+    using Storage = wei::sp::SP2Storage;
+    constexpr auto role = ernie::data::weights::expert_pack::role;
+    static_assert(wd::sp2_row_bytes(kLatent) == 580U);
+    const auto expected = [](std::string_view name) { return name == kTensor; };
+    wei::PackCheckpoint source;
+    wei::Digest256 checkpoint_id{}, matrix_id{};
+    wei::PackMatrixSource matrix;
+    check(bool(wei::PackCheckpoint::open(checkpoint.string(), source)) && bool(source.digest(checkpoint_id)), "resident checkpoint");
+    const auto* raw = source.find(kTensor);
+    check(raw && wei::PackMatrixSource::bind(source, *raw, matrix) && matrix.digest(matrix_id), "resident source");
+
+    wei::sp::Header header;
+    header.bits = Storage::bits;
+    header.base = -45;
+    header.table = {2, 7, 0, 0, 0, 0, 0, 0};
+    const std::array<std::string_view, 1> names{kTensor};
+    std::vector<std::uint8_t> wire(Storage::bytes, 0xe4U); // Codes 0, 1, 2, 3.
+    constexpr std::array<std::uint8_t, 4> scales{0, 27, 129, 255};
+    std::copy(scales.begin(), scales.end(), wire.begin() + Storage::scale_offset);
+    {
+        wei::LowbitPackWriter writer(checkpoint_id, sidecar.string(), names, wei::PackVersion::checked);
+        writer.add(std::string(kTensor), wei::kSP2WeightStorage, 1, 128, matrix_id, wire, header,
+                   {std::string(role), "fixture@1", {}});
+        check(bool(writer.finish()), "checked resident sidecar publish");
+    }
+    {
+        const PackedExpertRows weights(checkpoint.string(), sidecar.string(), role, 1, 1, 128, expected);
+        const auto image = weights.sp2_image(kTensor);
+        check(image.size() == 40U, "resident row geometry");
+        for (unsigned start = 0; start < 128U; start += 16U) {
+            const wd::Chunk<wd::Format::sp2_b32> chunk(image.data(), start);
+            for (unsigned j = 0; j < 16U; ++j)
+                check(std::bit_cast<std::uint32_t>(chunk.at(j)) ==
+                      std::bit_cast<std::uint32_t>(wei::sp::decode<Storage>(wire.data(), start + j, header)),
+                      "SP2 sweep operand differs from the checked wire format");
+        }
+        rejects([&] { (void)weights.sp2_image("other.weight"); }, "missing resident matrix accepted");
+    }
+    const auto open = [&](const Path& model, std::string_view selected_role, unsigned count, unsigned width) {
+        return PackedExpertRows(model.string(), sidecar.string(), selected_role, count, 1, width, expected);
+    };
+    rejects([&] { (void)open(checkpoint, "wrong_role", 1, 128); }, "wrong resident role accepted");
+    rejects([&] { (void)open(checkpoint, role, 2, 128); }, "incomplete resident pack accepted");
+    rejects([&] { (void)open(checkpoint, role, 1, 256); }, "wrong resident width accepted");
+    rejects([&] { (void)open(checkpoint.parent_path() / "different.safetensors", role, 1, 128); }, "stale resident pack accepted");
+    {
+        std::fstream file(sidecar, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(-1, std::ios::end);
+        const auto last = file.get();
+        check(last != std::char_traits<char>::eof(), "read resident pack digest");
+        file.seekp(-1, std::ios::end);
+        file.put(static_cast<char>(last ^ 1));
+        check(bool(file), "resident pack corruption fixture");
+    }
+    rejects([&] { (void)open(checkpoint, role, 1, 128); }, "corrupt resident pack accepted");
+}
+
 void multimax_test() {
     const std::array ranges{-1.5078125F, 3.75F, -2.125F, 6.125F};
     const std::array strengths{0.31640625F, -0.2265625F, 0.07177734375F, -0.048095703125F};
@@ -216,6 +281,7 @@ int main() {
             write_checkpoint(dir / "different.safetensors", 34);
             check_override<wei::sp::SP2Storage>(checkpoint, dir / "sp2.pack", wei::kSP2WeightStorage);
             check_override<wei::sp::SP3Storage>(checkpoint, dir / "sp3.pack", wei::kSP3WeightStorage);
+            resident_sp2_test(checkpoint, dir / "resident-sp2.pack");
             logits_test();
             multimax_test();
         } catch (...) {

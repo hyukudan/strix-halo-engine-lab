@@ -64,7 +64,8 @@ int main() {
         expect(observations==9);
     }
     expect(http_shared_growth_headroom(4,3,99,2,99)==4);
-    expect(http_eager_slots(25) == 4U);
+    expect(http_eager_slots(25) == 25U);
+    expect(http_eager_slots(25, 4) == 4U);
     expect(http_eager_slots(2) == 2U);
     expect(http_eager_slots(25, 0) == 25U);
     expect(http_eager_slots(25, 1) == 1U);

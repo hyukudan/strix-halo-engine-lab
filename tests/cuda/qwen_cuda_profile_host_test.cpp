@@ -731,7 +731,22 @@ void moe_window_rows() {
     }
 }
 
+void drafter_opt_out() {
+    const Args assets{"--mtp-sidecar", "draft.gguf", "--draft-vocab", "vocab.bin"};
+    const auto explicit_drafter = one(assets, qo::Entry::serve);
+    check(explicit_drafter.config.mtp_sidecar_gguf == "draft.gguf" && explicit_drafter.config.draft_vocab == "vocab.bin",
+          "explicit CUDA draft assets win over discovery");
+    auto off_args = assets;
+    off_args.emplace_back("--no-mtp");
+    for (const auto& off : {one(off_args, qo::Entry::serve), one(assets, qo::Entry::serve, {{"STRIX_MTP", "0"}})}) {
+        check(off.config.mtp_sidecar_gguf.empty() && off.config.draft_vocab.empty(),
+              "speculation opt-out clears both CUDA draft assets");
+        check(off.contract == explicit_drafter.contract, "speculation opt-out keeps target arithmetic");
+    }
+}
+
 int main() {
+    drafter_opt_out();
     try {
         const Args expert={"--expert-arithmetic","gsq-iq3s-a8-dot4-cuda-v1"};
         same_request("explicit GSQ arithmetic",expert);

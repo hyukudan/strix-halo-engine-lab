@@ -99,6 +99,31 @@ soft-capped SwiGLU with a sigmoid on the raw gate. Hard-cap and plain SwiGLU
 are available for operator probes. Native captures are still required for
 checkpoint parity at the compression boundary and for activation quantization.
 
+## Device bindings (HIP gfx1151)
+
+Each operator binds a shared kernel family and is checked against the host
+calls of the engine on real checkpoint tensors with
+`strix-hip-ernie-device-fixture` (`tests/ernie/device_fixture_hip.hip`; a rank
+copy of the checkpoint is enough). No ERNIE kernel exists: the model supplies
+data (tile scales copied into rows, the mHC `fn` transposed to mix rows, the
+site `Spec`) and the shared families do the arithmetic.
+
+| Operator | Shared family | Fixture | Result |
+| --- | --- | --- | --- |
+| FP8 projections, 128×128 F32 tile scales | `core/dense_linear.hpp` row sweep with `weight_decode::Format::e4m3_b128` (row-local `{f32 scale, 128 E4M3}` blocks from `BlockScaledE4M3::pack_row_blocks`) | `proj MODEL TENSOR...` | 11 tensors of layers 0 and 7 (HCA, dense FFN, MLA, the 576-row KV tail): weight image equal to the host decode bit for bit, 1-row and 5-row launches equal bit for bit, relative RMS against the host FP32 sum 1.1e-7 to 5.5e-7 (device against F64: 5e-8 to 9e-8) |
+| mHC residual sites | `core/hc_core.hpp` (mixes with the RMS eps outside the root, Sinkhorn 20, FP32 collapse through a store-f32 `Spec`, expansion) and `ops/norm/rms_bf16_rows.hpp` with the rounded-numerator Traits | `hc MODEL LAYER` | layers 0, 7 and 21, both sites, five rows: mixes, collapse, expansion and the serial norm equal the host bit for bit; the parallel norm is within 1 BF16 ulp on at most 6 of 20,480 values |
+| Head closure, final norm, MultiMax | `core/hc_core.hpp` head site, `ops/norm/rms_bf16_rows.hpp`, `core/bf16_lm_head.hpp` `enqueue_logit_hinges` | `head MODEL` (rank-1 copy) | five rows: mixes, collapse and the serial norm equal the host bit for bit, the parallel norm within 1 BF16 ulp; MultiMax equal bit for bit on 201,216 logits (each checkpoint threshold and its neighbours, signed zeros, NaN, ±inf, a sweep), with and without the -inf mask |
+
+The numbers follow BASE identity (the same values from a different summation
+order); the device EXACT contract is the device's own bits, batch invariant.
+
+## Tier defaults
+
+The model data selects EXACT. The profile registry is empty. The routed expert
+pack is data (`[weights.expert_pack]`): EXACT and FAST read the checkpoint, and
+TURBO admits the SP2 rank option. The decoded tile and the FAST attend wait for
+their gate v2 verdict. No drafter selector or serving default is declared.
+
 ## Next tasks for a target-only first token
 
 1. **Freeze the numerical contract.** Obtain independent fixtures for SiTU at
@@ -162,6 +187,5 @@ checkpoint parity at the compression boundary and for activation quantization.
    the host oracle. Repeat across the first compression boundary and record
    decode and prefill independently. Extend context and add DSpark only after
    the target-only run passes. Treat the native result as BASE until it has
-   bitwise identity for EXACT. SP2/SP3 packing needs separate calibration,
-   a native consumer, and held-out gate and timing receipts through
-   `bind_band_receipts` before any tier admission.
+   bitwise identity for EXACT. The [SP2 rank option](device-pair.md#routed-experts-in-sp2)
+   provides a native candidate for held-out gate v2 and timing receipts.

@@ -77,7 +77,7 @@ void validate_format(const Value& value, const std::string& field) {
 void validate_drafter(const Value::Table& table) {
     const std::string path = "drafter";
     known_fields(table, path, {"kind", "block", "taps", "layers", "windows", "rank", "head_screen", "weights",
-                               "max_window", "rollback"});
+                               "max_window", "rollback", "arms", "asset_dir", "inflight", "lookup", "lookup_tokens"});
     const auto& kind = expect<std::string>(required(table, "kind", path), "drafter.kind", "a drafter kind");
     if (!one_of(kind, {"chain", "block", "lookup", "table", "model"}))
         bad_field("drafter.kind", "unknown drafter kind '" + kind + "'");
@@ -86,6 +86,16 @@ void validate_drafter(const Value::Table& table) {
         const auto field = path + "." + key;
         if (one_of(key, {"block", "layers", "rank", "max_window"})) {
             (void)count(value, field);
+        } else if (key == "asset_dir") {
+            const auto& dir = expect<std::string>(value, field, "a directory name");
+            if (dir.empty() || dir == "." || dir == ".." || dir.find_first_of("/\\:") != std::string::npos)
+                bad_field(field, "expected one directory name relative to the checkpoint");
+        } else if (key == "inflight") {
+            (void)count(value, field, 0);
+        } else if (key == "lookup") {
+            (void)expect<bool>(value, field, "a boolean");
+        } else if (key == "lookup_tokens") {
+            (void)count(value, field, 64);
         } else if (key == "taps" || key == "windows") {
             const auto& items = expect<Value::Array>(value, field, "an array");
             const bool named = key == "taps" && !items.empty() && std::holds_alternative<std::string>(items.front().data);
@@ -93,6 +103,15 @@ void validate_drafter(const Value::Table& table) {
                 if (named) {
                     if (expect<std::string>(item, field, "a tap name").empty()) bad_field(field, "empty tap name");
                 } else (void)count(item, field, 0);
+            }
+        } else if (key == "arms") {
+            const auto& items = expect<Value::Array>(value, field, "an array");
+            if (items.empty()) bad_field(field, "empty arm list");
+            std::set<std::string_view> seen;
+            for (const auto& item : items) {
+                const auto& arm = expect<std::string>(item, field, "a drafter arm name");
+                if (!one_of(arm, {"mtp", "block", "lookup"})) bad_field(field, "unknown arm '" + arm + "'");
+                if (!seen.insert(arm).second) bad_field(field, "duplicate arm '" + arm + "'");
             }
         } else if (key == "weights") {
             validate_format(value, field);

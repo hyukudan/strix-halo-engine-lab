@@ -21,7 +21,8 @@ struct Slot {
     std::uint32_t block;
 };
 // The device kernel's lookup: the shared decode::locate over the plan's prefix table.
-Slot locate(const TightBlocks& plan, unsigned block) {
+template <unsigned Max>
+Slot locate(const strix::decode::GroupIndex<Max>& plan, unsigned block) {
     Slot slot{};
     strix::decode::locate(plan.first, plan.count, block, slot.projection, slot.block);
     return slot;
@@ -35,8 +36,9 @@ void expect(bool ok, const char* what, unsigned a, unsigned b) {
 
 unsigned own_blocks(unsigned outputs, unsigned block_outputs) { return (outputs + block_outputs - 1U) / block_outputs; }
 
+template <unsigned Max = kTightGroupMax>
 void check_group(const std::vector<unsigned>& outputs, unsigned block_outputs) {
-    TightBlocks plan{};
+    strix::decode::GroupIndex<Max> plan{};
     const auto count = static_cast<unsigned>(outputs.size());
     expect(plan_tight_blocks(outputs.data(), count, block_outputs, plan), "plan accepted", count, block_outputs);
     std::vector<std::vector<unsigned>> seen(count);
@@ -70,6 +72,10 @@ int main() {
     };
     for (const auto width : widths)
         for (const auto& group : groups) check_group(group, width);
+
+    constexpr unsigned wide = strix::core::dense_linear::kWideTightGroupMax;
+    check_group<wide>({1024U, 1024U, 1024U, 1024U, 1024U, 1024U, 1024U, 1024U}, 4U);
+    check_group<wide>({521U, 259U, 1U, 512U, 512U, 257U, 511U, 16U}, 8U);
 
     TightBlocks plan{};
     const unsigned zero[] = {8U, 0U};

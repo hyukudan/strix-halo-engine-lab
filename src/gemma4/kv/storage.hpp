@@ -1,5 +1,6 @@
 #pragma once
 
+#include "attn_core/kv_publication_plan.hpp"
 #include "gemma4/kernels/ops.hpp"
 #include "layout.hpp"
 #include "gemma4/engine/native_memory.hpp"
@@ -108,18 +109,8 @@ struct Cache {
 struct Overlay {
     Buffer k, v;
 };
-struct Publication {
-    float* k = nullptr;
-    float* v = nullptr;
-    std::uint64_t* tags = nullptr;
-    const float* overlay_k = nullptr;
-    const float* overlay_v = nullptr;
-    std::uint32_t slots = 0, width = 0;
-    bool global = false;
-};
-// How a commit copies overlay rows into the caches: `ordered` = one block per producer walking the rows in position
-// order; `grid` = one block per (row, producer). Both leave the same bytes and tags (tests/gemma4_gpu/publish_grid.hip).
-enum class PublishOrder : std::uint8_t { ordered, grid };
+using attn_core::kv_publication::Publication;
+using attn_core::kv_publication::PublishOrder;
 [[nodiscard]] PublishOrder publish_order(); // default ordered; STRIX_G4_KV_PUBLISH_GRID=1 selects grid
 // `descriptors` is device memory; launches on `queue` (nullptr = null stream) without synchronizing.
 void launch_publication(const Publication* descriptors, unsigned producers, std::uint64_t start, unsigned rows,

@@ -141,7 +141,7 @@
         "generated_tokens": null,
         "requests": 1,
         "timing": "prefill",
-        "notes": "D1 plus R256 public band receipt, inherited in TURBO."
+        "notes": "Historical D1 plus R256 receipt. R256 now requires an explicit override."
       },
       "commit": "3d9c562e",
       "date": "2026-11-26",
@@ -155,7 +155,7 @@
         "generated_tokens": null,
         "requests": 1,
         "timing": "prefill",
-        "notes": "D1 plus R256 public band receipt, inherited in TURBO."
+        "notes": "Historical D1 plus R256 receipt. R256 now requires an explicit override."
       },
       "commit": "3d9c562e",
       "date": "2026-11-26",
@@ -218,7 +218,7 @@
         "generated_tokens": null,
         "requests": 1,
         "timing": "prefill",
-        "notes": "D1 plus R256 public band receipt, inherited in TURBO."
+        "notes": "Historical D1 plus R256 receipt. R256 now requires an explicit override."
       },
       "commit": "3d9c562e",
       "date": "2026-11-26",
@@ -232,7 +232,7 @@
         "generated_tokens": null,
         "requests": 1,
         "timing": "prefill",
-        "notes": "D1 plus R256 public band receipt, inherited in TURBO."
+        "notes": "Historical D1 plus R256 receipt. R256 now requires an explicit override."
       },
       "commit": "3d9c562e",
       "date": "2026-11-26",

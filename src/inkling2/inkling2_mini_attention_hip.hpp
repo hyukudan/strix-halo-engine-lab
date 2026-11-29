@@ -104,7 +104,7 @@ inline hipError_t enqueue_mini_hip_attention(
     MiniSessionKvPlanes planes, const std::uint16_t* zero_padding, unsigned* failure,
     hipStream_t stream, std::span<float> workspace = {}, unsigned splits = 1) {
     if (!session.admits(rows.first_position, rows.count)) return hipErrorInvalidValue;
-    const auto cache = mini_visit_kv_cache(session, visit, planes);
+    const auto cache = strix::session::slice_kv_visit(session, visit, planes);
     if (cache.slots == 0U) return hipErrorInvalidValue;
     return enqueue_mini_hip_attention(visit, rows,
         {cache.keys, cache.values, zero_padding, cache.slots, cache.wrapped}, failure, stream, workspace, splits);

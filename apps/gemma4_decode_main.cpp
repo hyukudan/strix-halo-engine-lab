@@ -9,6 +9,7 @@
 #include "strix/pair/link.hpp"
 #endif
 
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -20,7 +21,7 @@ using Json = strix::serve::Json;
 namespace {
 Json ids_json(std::span<const std::uint32_t> ids) { auto j = Json::array(); for (auto id : ids) j.push(std::uint64_t(id)); return j; }
 // Token IDs separated by whitespace and/or commas (the option_qual case files use commas).
-std::vector<std::uint32_t> read_ids(const std::string& path) {
+std::vector<std::uint32_t> read_ids(const std::filesystem::path& path) {
     auto text = e::read_text(path);
     for (auto& ch : text) if (ch == ',') ch = ' ';
     std::istringstream input(text); std::string word; std::vector<std::uint32_t> ids;

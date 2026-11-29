@@ -2,6 +2,7 @@
 
 #include "strix/model_description.hpp"
 #include "strix/model_graph.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 
 #include <string>
 #include <string_view>
@@ -9,11 +10,7 @@
 
 namespace strix::glm::model {
 
-namespace contract {
-inline constexpr double rms_eps = 1e-5, hc_eps = 1e-6, l2_eps = 1e-6, ln_eps = 1e-6;
-inline constexpr double gate_lower_bound = -5.0, clamp = 10.0, route_scale = 2.5, route_den_eps = 1e-20;
-inline constexpr double inv_sqrt128 = 0.088388347648318, inv_sqrt32 = 0.17677669529663687, mla_scale = 0.0625;
-}  // namespace contract
+namespace contract = ::strix::model_data::glm_5_3_flash::arithmetic;
 
 // Validation only. Compiled GLM tensor mappings, state effects, schedules and
 // printed numerical identities remain authoritative; description text is never

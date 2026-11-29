@@ -1,5 +1,5 @@
 #pragma once
-#include "../row_r2.hpp"
+#include "cuda/core/few_row_schedule.hpp"
 #include "strix/block_summary_state.hpp"
 #include <cstddef>
 #include <functional>
@@ -11,6 +11,14 @@
 #include <stdexcept>
 #include "verified_manifest.hpp"
 #include "disk_queue.hpp"
+namespace strix::glm::rtxpf {
+using strix::cuda::core::trellis_ops::r2_all;
+using strix::cuda::core::trellis_ops::r2_dense;
+using strix::cuda::core::trellis_ops::r2_hc;
+using strix::cuda::core::trellis_ops::r2_idx;
+using strix::cuda::core::trellis_ops::r2_par;
+using strix::cuda::core::trellis_ops::r2_pre;
+}
 namespace strix::glm::rtxpf::producer {
 // Decode expert-tier selection and tierstream startup budget (decode only).
 struct DecodeOptions {
@@ -69,7 +77,7 @@ struct DecodeOptions {
     bool skip_empty_expert_groups=false,persistent_dense_fp16=false;
     // Exact one-row decode kernels (profile row decode_row_kernels, pending until a window shows equal
     // digests): routed/shared/dense MoE as register-decoded MMA chains (row_moe), the hyper-connection
-    // mix chains from shared memory (row_hc), the router over 9 CTAs + a parallel top 8 (row_router),
+    // mix chains from shared memory (row_hc), row_router (kept for the lever spelling; the router logits are the shared serial route projection at every row count, then a parallel top 8),
     // the KDA qkv/out and DSA kva/qb/out trellis projections as the same MMA chains (row_kda, row_dsa).
     bool row_moe=false,row_hc=false,row_router=false,row_kda=false,row_dsa=false;
     // Exact removal of dead index-query work in one-row short-context DSA, including MTP.

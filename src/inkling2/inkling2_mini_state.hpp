@@ -42,9 +42,4 @@ using MiniSessionStatePlan = session::VisitCachePlan<MiniCacheTraits>;
 using MiniSessionKvPlanes = session::KvRowPlanes;
 using MiniVisitKvCache = session::VisitKvRows;
 
-inline MiniVisitKvCache mini_visit_kv_cache(const MiniSessionStatePlan& plan, LayerVisit visit,
-                                           MiniSessionKvPlanes planes) {
-    return session::slice_kv_visit(plan, visit, planes);
-}
-
 }  // namespace strix::inkling2

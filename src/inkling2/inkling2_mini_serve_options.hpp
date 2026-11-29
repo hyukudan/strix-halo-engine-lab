@@ -138,6 +138,8 @@ struct MiniServeCohort {
     // The served route lever as the load admitted it: the chunk ladder's first candidate runs the command line's route,
     // a smaller candidate (slot capacity) the held-back route.
     bool served_route = false;
+    // The admitted batched decode uses the same packed row arithmetic as an individual verify.
+    bool cohort_verify_matches_decode = false;
 };
 
 // The HIP tall prompt chunk (STRIX_INK_HIP_SERVED_TALL_CHUNK=1) of the HELD-BACK served route: the command line's chunk
@@ -189,13 +191,11 @@ inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPi
     return config;
 }
 
-// Served speculation of a cohort whose decoder stages verify windows (CohortBackend::max_window > 1), on either backend:
-// the shared lone-lane speculator (the command line's speculator step: drafter setup, arbiter, verify windows and the
-// backend's probe loss) while one lane is live; two or more live lanes take the round, one row each. One
-// strix-lane-spec line per finished request (the lane's receipt and drafter stats). No windows: off.
-inline serve::CohortConfig::LaneSpeculation mini_served_lane_speculation(bool windows, double probe_loss) {
+// A request can use the shared lane speculator at every admitted cohort size, with the model's per-regime row cap.
+inline serve::CohortConfig::LaneSpeculation mini_served_lane_speculation(bool windows, double probe_loss,
+                                                                      std::uint32_t lanes) {
     if (!windows) return {};
-    return {true, 1U, kMiniMaxVerifyRows, probe_loss, true};
+    return {true, lanes, kMiniMaxVerifyRows, probe_loss, true, mini_served_draft_by_live()};
 }
 
 MiniServeCohort make_mini_hip_cohort(const MiniServeOptions&);

@@ -151,7 +151,31 @@ bool throws(const auto& fn, const char* needle) {
 }
 }  // namespace
 
+// The promotion key of a run: the route token moves into the scope (the promotion settings omit route=), the ordinary
+// execution keeps its spelling, and an unknown scope leaves the promotion execution empty.
+void promotion_key() {
+    Options o;
+    o.turbo_weights = TurboWeights::converted;
+    auto regime = qp::regime_of(o, qp::Route::large_prefill, 8192);
+    regime.arch = "fixture";
+    const std::string product = "sm_120|NVIDIA RTX PRO 6000|cu188|mem103079215104|clk2617000|cuda13000|drv58000";
+    regime.cost_device = product;
+    regime.workload = {8192, 9216, 1, 2048, 32, 1, 0, 100};
+    const auto plain = qp::resolve(Name::fast, regime, {});
+    check(!plain->execution.empty() && plain->promotion_execution.empty(), "no scope: no promotion execution");
+    regime.promotion = strix::profile::PromotionScope{product, std::string(64, 'c'),
+                                                      qp::route_token(regime.route), 1U};
+    const auto keyed = qp::resolve(Name::fast, regime, {});
+    check(keyed->execution == plain->execution && keyed->execution.find("route=") != std::string::npos,
+          "the ordinary execution keeps its spelling (route= inside the settings)");
+    const std::string& key = keyed->promotion_execution;
+    check(key.find("pack=" + std::string(64, 'c') + "|route=large-prefill|ranks=1") != std::string::npos,
+          "a known scope spells pack / route / ranks in the promotion key");
+    check(key.find("route=", key.find("route=") + 1) == std::string::npos, "the route is spelled once (scope field, not settings)");
+}
+
 int main() {
+    promotion_key();
     const TurboWeights all_w[] = {TurboWeights::off, TurboWeights::native, TurboWeights::onfly, TurboWeights::converted};
     const qp::Route all_r[] = {qp::Route::large_prefill, qp::Route::windows};
     const std::uint64_t all_t[] = {0, 8192, 32768, 131072};
@@ -185,6 +209,9 @@ int main() {
         check(text.find("prefill_arith = fast4 [profile] fast4 (nvfp4-tile-mma-f32-v1") != std::string::npos,
               "FAST text prints the identity of an applied lever");
         check(text.find("profile-fingerprint: ") != std::string::npos, "FAST fingerprint line");
+        // the pending split_k column is a lever the run asked for and does not run: one shared decline line, at a line start
+        check(text.find("\nstrix-decline/v1 lever=split_k ") != std::string::npos &&
+                  text.find("origin=resolver") != std::string::npos, "FAST text carries the shared decline line of split_k");
         const Options o32 = run(Name::fast, w, qp::Route::large_prefill, 32768);
         check(o32.prefill_arith == PrefillArith::fast4 && o32.prefill_gdn == PrefillGdn::chunk16tc && o32.prefill_attn8, "FAST 32K adds attn8");
     }

@@ -26,6 +26,11 @@ strix_servespec_host_test(NAME strix-fixed-kv-cohort-tests
 strix_servespec_host_test(NAME strix-cohort-lane-hooks-tests
     SOURCES tests/cohort_lane_hooks_tests.cpp
     LIBS strix_serve)
+# Prompt rows inside the decode forward (CohortBackend::forward_prompt_rows / verify_with_prompts) over a fake engine:
+# ids == solo with the hook on or off, rows within the backend's limits, short prompts take no pass of their own.
+strix_servespec_host_test(NAME strix-cohort-forward-prompts-tests
+    SOURCES tests/cohort_forward_prompts_tests.cpp
+    LIBS strix_serve)
 # Lone-lane speculation (CohortConfig::lane_speculation) over a fake engine, a fake model drafter and a virtual clock:
 # the lane's decisions and ids == the command line's block continuation; hand-over at step boundaries, ids == solo.
 strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests

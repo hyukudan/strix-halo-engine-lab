@@ -1,4 +1,5 @@
-#include "../kda.cuh"
+#include "cuda/core/kda.cuh"
+#include "../operation_spec.hpp"
 #include "reference.hpp"
 #include <fstream>
 #include <map>
@@ -6,7 +7,8 @@
 #include <random>
 #include <chrono>
 
-using namespace strix::glm::rtxpf;
+using namespace strix::cuda::core::trellis_ops;
+using strix::glm::rtxpf::kda_identity;
 using namespace strix::glm::rtxpf::bench;
 void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 void need(bool b,const char* s){if(!b)throw std::runtime_error(s);}

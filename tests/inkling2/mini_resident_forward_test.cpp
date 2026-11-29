@@ -244,8 +244,8 @@ bool equal_committed_state(RingLane& lhs, RingLane& rhs) {
         !equal_rows(lhs.histories, rhs.histories)) return false;
     for (const auto visit : mini_schedule()) {
         const auto& layout = lhs.plan.visit(visit);
-        const auto left = mini_visit_kv_cache(lhs.plan, visit, {lhs.keys, lhs.values});
-        const auto right = mini_visit_kv_cache(rhs.plan, visit, {rhs.keys, rhs.values});
+        const auto left = strix::session::slice_kv_visit(lhs.plan, visit, {lhs.keys, lhs.values});
+        const auto right = strix::session::slice_kv_visit(rhs.plan, visit, {rhs.keys, rhs.values});
         const auto first = layout.window == 0U ? 0U : frontier - std::min(frontier, layout.window);
         for (unsigned pos = first; pos < frontier; ++pos) {
             const auto i = std::size_t{left.wrapped ? pos % left.slots : pos} * kKvWidth;
@@ -261,7 +261,7 @@ bool check_ring_append() {
     RingLane multi(2);
     RingLane single(1);
     const auto visit = mini_schedule().front();
-    const auto cache = mini_visit_kv_cache(single.plan, visit, {single.keys, single.values});
+    const auto cache = strix::session::slice_kv_visit(single.plan, visit, {single.keys, single.values});
     if (!cache.wrapped || cache.slots != kSlidingWindow || multi.plan.visit(visit).kv.ring != 2U * kSlidingWindow)
         return false;
     constexpr unsigned boundary = 2U * kSlidingWindow - 1U;

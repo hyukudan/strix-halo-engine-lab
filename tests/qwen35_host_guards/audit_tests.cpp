@@ -3,8 +3,10 @@
 #include "strix/spec/engine_target.hpp"
 #include "../../src/core/dense_linear.hpp"
 #include "../../src/core/tall_k_plan.hpp"
+#include "../../src/ops/glu/glu.hpp"
 #include "strix/env_flags.hpp"
 #include <algorithm>
+#include <bit>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -17,6 +19,7 @@
 namespace cc = strix::cuda_core;
 namespace q = strix::qwen35;
 namespace core = strix::core;
+namespace ops = strix::ops;
 #define CK(expr) do { if ((expr) != cudaSuccess) throw std::runtime_error("mock CUDA failure"); } while (0)
 namespace strix::cuda_core {
 DenseArith process_policy = DenseArith::mma3, head_policy = DenseArith::mma3;
@@ -115,7 +118,6 @@ bool wide_iu4_ok(const Tensor& t, const WideScratch& w, unsigned) { return w.cod
 void wide_iu4(const Tensor&, const float*, float*, unsigned, hipStream_t, const Half* = nullptr) { runtime_require(false); }
 // x16 tile form of the IU4 wide windows (core/f16_dense_tall.hpp producers); unreachable here (no type-200 weights).
 bool wide_iu4_x16(const Tensor&, const WideScratch&, unsigned) { return false; }
-struct SiluMul {};
 bool a4_ok(const Tensor&, const WideScratch&) { return false; }
 void a4_linear(const Tensor&, const float*, float*, unsigned, hipStream_t, const WideScratch&, bool = true) { runtime_require(false); }
 namespace strix::core::f16_dense_tall {
@@ -181,6 +183,14 @@ int main() {
     e.committed = 0xfffffff0U;
     check(rejects([&] { e.admit(ids.data(), 32); }), "686-1 capacity overflow");
     e.committed = 0;
+    for (float gate : {-104.0F, -1.0F, -0.0F, 0.0F, 0x1p-126F, 1.0F, 104.0F}) {
+        for (float up : {-2.0F, -0.0F, 0.0F, 0x1p-126F, 2.0F}) {
+            const float prior = (gate / (1.0F + expf(-gate))) * up;
+            const float shared = ops::glu::NativeUnclamped::apply(gate, up);
+            check(std::bit_cast<std::uint32_t>(shared) == std::bit_cast<std::uint32_t>(prior),
+                  "unclamped SwiGLU keeps the FP32 divide and product bits");
+        }
+    }
     for (unsigned n = 1; n <= 65; ++n) {
         std::vector<float> v(n); limit = n; base_out = v.data(); seen.clear();
         linear(Tensor{}, v.data(), v.data(), n, nullptr, WideScratch{}, Iu4Scratch{});

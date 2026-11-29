@@ -3,6 +3,7 @@
 #include "core/dense_row_plan.hpp"
 #include "core/resident_row_plan.hpp"
 #include "core/short_convolution.hpp"
+#include "prepared_gqa_glue.hpp"
 #include "strix/attn/group_pool.hpp"
 #include "strix/state/lane_view.hpp"
 
@@ -381,6 +382,19 @@ typename Backend::Status prepared_gqa_kv_convolution(
     return backend.convolve(plan, rows, activation, convolution, full ? dynamic : nullptr, history, output);
 }
 
+// A backend that runs the whole decode glue of a one-row visit (PreparedGqaGlueArgs, prepared_gqa_glue.hpp) as one
+// grouped launch with the arithmetic of the separate stages. decode_glue_admitted() is the backend's own decision
+// (opt-in, layout); the shared code admits only the visit shape the plan covers. The glue keeps the source operand
+// order of every add and multiply where two activations meet (core::ordered_fp: convolution taps and sums, value RMS
+// tree and product), so such a backend's rms_values norms with ops::norm::OrderedOperandsOf traits: then the grouped
+// launch and the separate stages agree bit for bit, also when NaNs of different payloads meet.
+template <class Backend>
+concept PreparedGqaGroupedGlue = requires(const Backend& backend, const PreparedGqaGlueArgs& glue) {
+    requires Backend::kFoldRounds;
+    { backend.decode_glue_admitted() } -> std::convertible_to<bool>;
+    { backend.decode_glue(glue) } -> std::same_as<typename Backend::Status>;
+};
+
 template <class Backend>
 concept PreparedGqaStepLaneBackend = requires(const Backend& backend, const core::ShortConvolution& plan, float* rows,
                                               const float* weights, const std::uint16_t* gain,
@@ -494,6 +508,40 @@ typename Backend::Status enqueue_prepared_gqa(
     // Publish every projection before the first KV consumer in any request group.
     if constexpr (requires { backend.finish_projections(); }) {
         if (auto status = backend.finish_projections(); status != Backend::success) return status;
+    }
+
+    // One decode row of one request on a folding backend that groups the glue: the stages below become one launch.
+    if constexpr (detail::PreparedGqaGroupedGlue<Backend>) {
+        if (rows == 1U && groups.size() == 1U && !step_lanes && !device_position && !groups[0].key_tape &&
+            !groups[0].value_tape && detail::folds_rounds(backend) && backend.decode_glue_admitted()) {
+            bool image = true;
+            if constexpr (requires { { backend.relative_bias_in_attention(rows) } -> std::convertible_to<bool>; })
+                image = !backend.relative_bias_in_attention(rows);
+            PreparedGqaGlueArgs glue{};
+            glue.full = full;
+            glue.relative_image = image;
+            glue.position = groups[0].first_position;
+            glue.query = output.query;
+            glue.query_gain = weights.query_gain;
+            glue.raw_keys = work.raw_keys;
+            glue.raw_values = work.raw_values;
+            glue.dynamic_keys = full ? work.dynamic_keys : nullptr;
+            glue.dynamic_values = full ? work.dynamic_values : nullptr;
+            glue.key_convolution = weights.key_convolution;
+            glue.value_convolution = weights.value_convolution;
+            glue.key_history = groups[0].key_history;
+            glue.value_history = groups[0].value_history;
+            glue.key = output.key;
+            glue.value = output.value;
+            glue.relative_features = work.relative_features;
+            glue.relative_gain = weights.relative_gain;
+            glue.relative_bias = relative_bias;
+            glue.relative_logits = output.relative_logits;
+            glue.sinks = output.sinks;
+            glue.failure = failure;
+            glue.value_rms_epsilon = backend.value_rms_epsilon();
+            return backend.decode_glue(glue);
+        }
     }
 
     // A device position (graph replay) applies to the one single-lane group only.
@@ -694,7 +742,10 @@ inline auto enqueue_bind_convolution_weights(std::span<const std::uint16_t> sour
 }
 
 // One HIP/CUDA implementation for all prepared elementwise stages. Backends
-// supply their dense and RMS launch adapters.
+// supply their dense and RMS launch adapters. The convolutions take the ordered
+// operation set (causal_conv::OrderedOps), as the grouped glue does: a channel
+// convolved here, in a lane step or in the glue launch has the same bits, NaN
+// payloads included.
 template<class Shape, class Stream>
 struct PreparedGqaRowsDevice {
     Stream stream;
@@ -702,7 +753,7 @@ struct PreparedGqaRowsDevice {
     template <bool RoundOutput = false, bool RoundInput = false>
     auto convolve(const core::ShortConvolution& plan, unsigned rows, const float* input, const float* lag_weights,
                   const float* dynamic, float* history, float* output) const {
-        return core::causal_conv::launch_with_store<RoundOutput, RoundInput>(
+        return core::causal_conv::launch_with_store<RoundOutput, RoundInput, core::causal_conv::OrderedOps>(
             plan, {rows, input, lag_weights, dynamic, history, output}, stream);
     }
 
@@ -710,7 +761,7 @@ struct PreparedGqaRowsDevice {
     template <bool RoundOutput = false, bool RoundInput = false, class History>
     auto convolve_lanes(const core::ShortConvolution& plan, unsigned lanes, const float* input, const float* lag_weights,
                         const float* dynamic, History history, float* output) const {
-        return core::causal_conv::launch_lanes<RoundOutput, RoundInput>(
+        return core::causal_conv::launch_lanes<RoundOutput, RoundInput, core::causal_conv::OrderedOps>(
             plan, core::causal_conv::LaneArgs<History>{lanes, input, lag_weights, dynamic, history, output}, stream);
     }
 

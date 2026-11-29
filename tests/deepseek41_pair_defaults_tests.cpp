@@ -271,11 +271,9 @@ void test_fallbacks() {
     }
     {
         World w;
-        w.env["STRIX_DS41_BATCH_ROWS16"] = "1";
+        w.env["STRIX_DS41_BATCH_ROWS16"] = "0";  // the step-row off switch keeps DSpark (windows fit either step size)
         const auto r = w.run(pd::App::serve, plain(receipts[3]));
-        check(!has_arg(r, "--dspark"), "serve: ROWS16: DSpark off");
-        check_notices(pd::App::serve, r, {"deepseek41 defaults: serve DSpark off (not qualified with STRIX_DS41_BATCH_ROWS16=1)"},
-                      "route not yet GPU-qualified: tp2-http-target", "serve: ROWS16 notices");
+        check(has_arg(r, "--dspark"), "serve: ROWS16=0: DSpark stays on");
         const auto p = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--prefix-session-snapshots"});
         check(!has_arg(p, "--dspark"), "serve: session snapshots: DSpark off");
         const auto implicit = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--cache-profile", "agent"});
@@ -447,6 +445,32 @@ void test_d1_request_profile() {
           composition.fast_moe && composition.fast_moe_f16 && composition.fast_engram && composition.fast_shared &&
           composition.fast_i4 == 0 && composition.decoder_replay_rows == 0U && composition.decoder_replay_override,
           "D1 applies the complete gate arm atomically");
+    {
+        // The promotion key (CI-04): a known scope spells pack / route / ranks in the promotion execution only; the
+        // ordinary execution does not change; an unknown scope spells no promotion key.
+        constexpr std::string_view product = "gfx1151|AMD Radeon Graphics|cu40|mem137438953472|clk2900000|hip70253211|drv70253211";
+        const auto plain = pd::prefill_executions(measured, 8128, 1U, product);
+        auto scoped = measured;
+        scoped.promotion = pr::PromotionScope{std::string(product), std::string(64, 'b'), "serve", 2U};
+        const auto keyed = pd::prefill_executions(scoped, 8128, 1U, product);
+        check(!plain.execution.empty() && plain.promotion.empty(), "no scope: no promotion execution");
+        check(keyed.execution == plain.execution, "the scope does not change the ordinary execution");
+        check(keyed.promotion.find("pack=" + std::string(64, 'b') + "|route=serve|ranks=2|ds41-1017-q2,") != std::string::npos,
+              "known scope: the promotion execution spells pack, route and ranks before the settings");
+        check(plain.execution.find("pack=") == std::string::npos && plain.execution.find("route=") == std::string::npos,
+              "the ordinary execution carries no scope field");
+        scoped.max_positions = 1134;
+        const auto serve = pd::prefill_executions(scoped, 1134, 1U, product);
+        scoped.promotion.route = "cli";
+        const auto cli = pd::prefill_executions(scoped, 1134, 1U, product);
+        check(serve.execution == cli.execution && serve.promotion.find("context=1134 lanes=1 chunk=1024 prefill_rows=1134") != std::string::npos &&
+              cli.promotion.find("context=prompt lanes=1 chunk=1024 prefill_rows=prompt") != std::string::npos,
+              "the CLI declares its prompt-sized allocation and the served route retains its numeric capacity");
+        scoped.max_rows = 1134;
+        check(pd::prefill_executions(scoped, 1134, 1U, product).promotion.find("context=1134") != std::string::npos,
+              "an explicit CLI row limit is fixed even when it equals the prompt");
+        check(!pd::promotion_key_wanted(nullptr) && pd::promotion_key_wanted("1"), "STRIX_PROMOTION_KEY=1 asks for the key");
+    }
     for (const auto app : {pd::App::prefill, pd::App::serve}) {
         for (const char* tier : {"exact", "fast", "turbo"}) {
             const std::vector<std::string> args{MODEL, "--rank", "0", "--transport",
@@ -510,6 +534,29 @@ void test_d1_request_profile() {
             const auto off_d1 = pd::resolve_prefill_profile(*explicit_off.profile, measured, 8128, 1U, device, true).value_or(*explicit_off.profile);
             check(off_d1.find("d1_prefill")->value == "0" && off_d1.find("moe_relaxed")->value == "0",
                   "bundle OFF cannot leak standalone relaxed MoE");
+            // Bands not sealed yet (promotion captures, --allow-pending): D1 FAST below its first row and TURBO R256 over FAST R512.
+            if (expect_d1) {
+                static constexpr std::string_view product = "gfx1151|AMD Radeon 8060S Graphics|cu40|mem131072|clk2900000|hip60342|drv1";
+                auto scoped = measured;
+                scoped.promotion = pr::PromotionScope{std::string(device), std::string(64, 'a'), "cli", 2U};
+                auto pending_args = args;
+                pending_args.push_back("--allow-pending");
+                const auto pending = w.run(app, pending_args);
+                const auto ends = [](const std::string& key, const std::string& tail) {
+                    return key.size() >= tail.size() && key.compare(key.size() - tail.size(), tail.size(), tail) == 0;
+                };
+                const auto pending_key = [&](std::uint64_t prompt, const char* lever) {
+                    const auto r = pd::resolve_prefill_profile(*pending.profile, scoped, prompt, 1U, product, true);
+                    const auto* entry = r ? r->find(lever) : nullptr;
+                    return entry == nullptr ? std::string{} : entry->promotion_reference;
+                };
+                if (std::string_view(tier) == "fast")
+                    check(ends(pending_key(2000, "d1_prefill"), ";candidate=d1_prefill=1{ds41-prefill-d1-v1};tier=fast"),
+                          "FAST D1 below 4,096 reports its promotion key");
+                else
+                    check(ends(pending_key(5000, "decoder_replay"), ";candidate=decoder_replay=256{ds41-replay-r256-v1};tier=turbo"),
+                          "TURBO R256 reports its promotion key");
+            }
         }
     }
 }

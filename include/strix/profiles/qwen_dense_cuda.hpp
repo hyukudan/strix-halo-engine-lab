@@ -9,11 +9,13 @@
 // Host-only: no CUDA types (options are templated).
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/profile/gate_records.hpp"
+#include "strix/profile/promotion_scope.hpp"
 #include "strix/session/kv_precision.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <span>
@@ -49,10 +51,15 @@ struct Regime {
     bool uniform_prompt_length = true;
     std::string_view cost_device{};
     sp::JointWorkload workload{};
+    // The run scope of the promotion key (pack content identity, route token, ranks), read once per process and only when
+    // promotion_key_wanted(): its route is the run's route_token(), moved out of the settings into the LadderScope.
+    sp::PromotionScope promotion{};
 };
 inline const char* weights_name(Weights w) {
     return w == Weights::nvfp4_rtn ? "nvfp4-rtn (onfly/converted)" : w == Weights::nvfp4_native ? "nvfp4-native" : "exact-pack";
 }
+// The route as a scope token (LadderScope::route: no spaces); route_name() is the ordinary spelling and stays as is.
+inline const char* route_token(Route r) { return r == Route::windows ? "windows" : "large-prefill"; }
 inline const char* route_name(Route r) { return r == Route::windows ? "windows (spec CLI)" : "large-prefill (decode CLI)"; }
 
 // Columns: default, fast, quality, turbo. The fast column is admitted per regime from `qualified` (ready is computed);
@@ -224,6 +231,15 @@ struct TurboEvidence {
 };
 inline constexpr std::span<const TurboEvidence> turbo_evidence{};
 
+// Whether a run spells the promotion key: a sealed promotion row among the ladder rows of the registered evidence, or
+// STRIX_PROMOTION_KEY=1. Only then does the app read its promotion scope (sp::promotion_scope()).
+[[nodiscard]] inline bool promotion_key_wanted(std::span<const TurboEvidence> evidence = turbo_evidence) {
+    const char* request = strix::profile::promotion_key_request();
+    const std::string_view word = request != nullptr ? request : "";
+    return std::ranges::any_of(evidence, [&](const TurboEvidence& record) { return sp::promotion_key_wanted(record.ladder, word); }) ||
+           sp::promotion_key_wanted({}, word);
+}
+
 struct TurboAdmission {
     bool ready = false;
     std::string reason;
@@ -253,6 +269,7 @@ struct Resolved {
     sp::Engine engine;
     sp::Resolution resolution;
     std::string execution;  // sp::Regime::execution of the timing lookup (owned here; empty: no ordinary row decides)
+    std::string promotion_execution;  // sp::Regime::promotion_execution (owned here; empty: no promotion row decides)
     Resolved() = default;
     Resolved(const Resolved&) = delete;
     Resolved& operator=(const Resolved&) = delete;
@@ -290,10 +307,18 @@ inline std::unique_ptr<Resolved> resolve(std::optional<Name> profile, const Regi
                                      route_name(regime.route) + "|arch=" + std::string(regime.arch) +
                                      (regime.drafter ? "|drafter" : "");
         out->execution = sp::ladder_execution({"cuda", regime.cost_device, regime.workload, settings});
+        // The promotion key: the same settings without the route (it is a scope field), plus the run scope.
+        if (regime.promotion.known()) {
+            const std::string promotion_settings = std::string("weights=") + weights_name(regime.weights) + "|arch=" +
+                                                   std::string(regime.arch) + (regime.drafter ? "|drafter" : "");
+            out->promotion_execution = sp::ladder_promotion_execution(
+                {"cuda", regime.cost_device, regime.workload, promotion_settings, regime.promotion.scope()});
+        }
     }
-    const sp::Regime timing_regime{sp::Phase::prefill,
-                                   regime.uniform_prompt_length && regime.linear_session ? regime.prompt_tokens : 0, 1,
-                                   regime.arch, out->execution};
+    sp::Regime timing_regime{sp::Phase::prefill,
+                             regime.uniform_prompt_length && regime.linear_session ? regime.prompt_tokens : 0, 1,
+                             regime.arch, out->execution};
+    timing_regime.promotion_execution = out->promotion_execution;
     const auto cuda_admission = [&](std::string_view identity) -> TurboAdmission {
         if (regime.arch != "sm_120") return {false, "requires CUDA sm_120"};
         return turbo_admission(identity, regime, evidence);
@@ -612,7 +637,11 @@ ExecutedRoute execute_route(const PromptRoute& p, const Admission* a) {
 // byte-identical to the build without a profile word.
 inline std::string describe(const Resolved& r) {
     const auto& res = r.resolution;
-    if (res.profile == Name::standard) return {};
+    // Every lever the run asked for and does not run (strix/profile/decline.hpp), one shared line each, after the profile
+    // text. The default profile stays empty unless a lever was asked for and declined.
+    std::string declined;
+    for (const auto& line : res.decline_lines()) declined += line + "\n";
+    if (res.profile == Name::standard) return declined;
     // a tier word that turned nothing on is not called "qualified" (its levers are builtin, pending, off or explicit)
     const std::string qual = res.profile_applied() ? res.qualification() : "nothing applied by the profile";
     std::string out = "  profile: " + std::string(sp::name(res.profile)) + " (" + std::string(res.engine->tag) + "; " +
@@ -629,7 +658,7 @@ inline std::string describe(const Resolved& r) {
         if (!e.ladder.empty()) out += e.ladder + "\n";
     }
     out += "  profile-fingerprint: " + sp::hex_identity(res.fingerprint()) + "\n";
-    return out;
+    return out + declined;
 }
 // KV precision (--kv, strix/session/kv_precision.hpp): native BF16; fp8 is the e4m3 K/V shadow read by the attn8 levers
 // (decode_attn8 on every route, prefill_attn8 on the large-prefill route). --kv folds into those lever options; a lever

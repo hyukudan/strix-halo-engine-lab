@@ -10,6 +10,7 @@
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 #include "inkling2/inkling2_mini_program_cuda.hpp"
 #endif
+#include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_resident_dflash.hpp"
 #include "inkling2/inkling2_mini_resident_dspark.hpp"
 #include "inkling2/inkling2_mini_weight_device.hpp"
@@ -174,14 +175,16 @@ public:
         return decoder_.max_verify_rows();
     }
 
-    // Both drafters bound: the incumbent MTP sidecar (arm 0, the fallback) and the block drafter under the shared
-    // per-regime selector. The block arm declares wins_ties from its tier's device receipts (mini_block_arm, model
-    // data) and needs no probe gate (its pass costs ~1 ms more).
+    // Both drafters bound under the shared per-regime selector, in the backend's order (mini_arm_order, model data
+    // [speculation.block_lead]): the MTP sidecar first (the fallback; the block arm probes without a gate, its pass
+    // costs ~1 ms more), or the block arm first with the sidecar probed only while the block arm's drafts are rejected
+    // (its tokens per pass at most the row's ceiling). The block arm declares wins_ties from its tier's device receipts
+    // (mini_block_arm).
     std::vector<ChainArm> chain_arms(std::uint32_t anchor, std::uint32_t position) override {
-        if (!dflash_ || !drafter_) return {};
-        drafter_->start(anchor, position);
-        dflash_->start(anchor, position);
-        return {{&*drafter_, "dspark", 0.0, false}, {dflash_.get(), "dflash2", 0.0, block_wins_ties_}};
+        if (drafter_) drafter_->start(anchor, position);
+        if (dflash_) dflash_->start(anchor, position);
+        return mini_draft_arms(drafter_ ? &*drafter_ : nullptr, dflash_.get(), block_wins_ties_,
+                              kMiniBuildBackend == "hip");
     }
 
     spec::ChainDrafter* chain_drafter(std::uint32_t anchor, std::uint32_t position) override {
@@ -272,7 +275,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     const auto max_rows = std::min(options.generation.prefill_chunk, prefix_positions);
     const auto load_start = session::CliClock::now();
     MiniDecoderLevers levers;
-    auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent,
+    auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
             options.step_graphs.value_or(MiniResidentBackend::default_step_graphs), weights.roles(),
@@ -357,8 +360,9 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
 
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 static_assert(kLatencyFormsMix == kMiniFormsMix && kLatencyFormsMoe == kMiniFormsMoe &&
-              kLatencyFormsAll == kMiniFormsAll && kMiniDefaultForms == kMiniFormsMix &&
-              kLatencyFormsBatch == kMiniFormsBatch && kLatencyFormsB3 == kMiniFormsB3);
+              kLatencyFormsAll == kMiniFormsAll && kMiniDefaultForms == kMiniFormsCtl &&
+              kLatencyFormsBatch == kMiniFormsBatch && kLatencyFormsB3 == kMiniFormsB3 &&
+              kLatencyFormsCtl == kMiniFormsCtl);
 
 using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(const serve::SerialGenerationLoad&,
                                                                                 moe_core::grouped_w4a4::Activations, bool, bool,
@@ -374,6 +378,7 @@ inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
         case kMiniFormsAll: return load_mini_cuda_program<on, kMiniFormsAll>;
         case kMiniFormsBatch: return load_mini_cuda_program<on, kMiniFormsBatch>;
         case kMiniFormsB3: return load_mini_cuda_program<on, kMiniFormsB3>;
+        case kMiniFormsCtl: return load_mini_cuda_program<on, kMiniFormsCtl>;
         default: return load_mini_cuda_program<on, 0U>;
         }
     };
@@ -409,13 +414,13 @@ int main(int argc, char** argv) {
 #endif
                      "]"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3] | --no-latency-forms]"
+                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl] | --no-latency-forms]"
 #endif
                      " [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]\n"
                      "       MODEL.safetensors --gate-manifest FILE --gate-out DIR --gate-arm NAME"
                      " --gate-rows N --gate-mode prefill|decode [--prefill-chunk N] [--packed-decode | --grouped-decode]"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3] | --no-latency-forms]"
+                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl] | --no-latency-forms]"
 #endif
                      "\n"
                      "       MODEL.safetensors --tokenize FILE [--tokenizer FILE]\n"
@@ -515,42 +520,29 @@ int main(int argc, char** argv) {
         // reserved for it; a directory it refuses is declined with its reason). When both bind, both run under the
         // shared per-regime selector (DeviceCliDecoder::chain_arms). An explicit --dspark FILE / off excludes the
         // registry's block drafter; --dflash off keeps the MTP sidecar alone, --dflash DIR --dspark off the block alone.
-        // HIP binds the block drafter beside the checkpoint by default in the tiers of the model data, each with its own
-        // tie declaration (mini_block_arm, models/inkling2-mini.toml [speculation.block_by_default] / block_wins_ties).
-        // CUDA keeps it until its own device receipt: there the block drafter binds only when named, and --dflash DIR
-        // alone runs it alone.
+        // The block drafter beside the checkpoint binds by default in the tiers of the model data, each with its own
+        // tie declaration (mini_block_arm, models/inkling2-mini.toml [speculation.block_by_default] / block_wins_ties):
+        // on HIP, and on CUDA through its [speculation.block_lead] row (the block arm leads there; mini_block_by_default).
+        // A backend without either binds the block drafter only when named, and --dflash DIR alone runs it alone.
         const auto block_arm = mini_block_arm(options.tier.profile);
-#if defined(__HIPCC__)
-        const bool block_by_default = block_arm.by_default;
-#else
-        constexpr bool block_by_default = false;
-#endif
+        const bool block_by_default = mini_block_by_default(options.tier.profile, kMiniBuildBackend == "hip");
         const bool may_draft = options.generation.speculation == serve::CliSpeculation::automatic &&
                                !options.gate_manifest && !options.generation.tokenize_file &&
                                !token_sampling_enabled(options.generation.sampling);
-        const auto block_drafter = [&] {
-            auto found = strix::spec::resolve_drafter_dir(
-                {.file = options.dflash ? std::string_view(options.dflash) : std::string_view{},
-                 .off = options.dflash_off ||
-                        (options.dflash == nullptr && (!block_by_default || options.dspark_off || options.dspark != nullptr)),
-                 .speculating = may_draft},
-                argv[1], strix::model_data::inkling2_mini::speculation::block_drafter);
-            if (found.source == strix::spec::DrafterSource::beside_model)
-                if (auto problem = strix::inkling2::MiniDFlashTarget::problem(found.path); !problem.empty())
-                    return strix::spec::decline_drafter(found, std::move(problem));
-            return found;
-        }();
-        const auto drafter = [&] {
-            auto found = strix::spec::resolve_drafter_file(
-                {.file = options.dspark ? std::string_view(options.dspark) : std::string_view{},
-                 .off = options.dspark_off || (!block_by_default && options.dflash != nullptr && options.dspark == nullptr),
-                 .speculating = may_draft},
-                argv[1], strix::model_data::inkling2_mini::speculation::drafter);
-            if (found.source == strix::spec::DrafterSource::beside_model)
-                if (auto problem = strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(found.path); !problem.empty())
-                    return strix::spec::decline_drafter(found, std::move(problem));
-            return found;
-        }();
+        // The shared resolver of the command line and the server (inkling2_mini_drafters.hpp).
+        const auto drafters = strix::inkling2::mini_resolve_drafters(
+            {.dflash = options.dflash ? std::string_view(options.dflash) : std::string_view{},
+             .dflash_off = options.dflash_off,
+             .dspark = options.dspark ? std::string_view(options.dspark) : std::string_view{},
+             .dspark_off = options.dspark_off,
+             .speculating = may_draft,
+             .block_by_default = block_by_default},
+            argv[1], [](const std::filesystem::path& dir) { return strix::inkling2::MiniDFlashTarget::problem(dir); },
+            [](const std::filesystem::path& file) {
+                return strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(file.string());
+            });
+        const auto& block_drafter = drafters.block;
+        const auto& drafter = drafters.dspark;
         const bool speculating = options.generation.speculation != serve::CliSpeculation::off;
         mini_record_verify_rows_idle(mini_verify_rows(options.tier), speculating, std::cerr);
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -601,7 +593,7 @@ int main(int argc, char** argv) {
                                                                      load.prefill_chunk});
             mini_record_decode_entry(options.tier, lowbit_head);
             return load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options, loaded->scope.view(),
-                                     extent, [&](MiniLowBitRows lowbit) {
+                                     extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties);

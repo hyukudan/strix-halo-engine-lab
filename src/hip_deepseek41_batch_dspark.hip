@@ -87,7 +87,9 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter& drafte
     : target_(target), drafter_(drafter), options_(std::move(options)), controller_(slots), slots_(std::make_unique<Slots>()) {
     if (options_.fixed_rows == 1U || options_.fixed_rows > ds::block_size + 1U)
         throw std::invalid_argument("deepseek41 batch dspark: a fixed window has 2..6 rows");
-    if (options_.max_rows == 0U || options_.max_rows > BatchForward::max_rows || options_.prompt_rows == 0U)
+    // the step budget spans every request (16 rows: eight requests with a window each); one window stays <= 6 rows
+    if (options_.max_rows == 0U) options_.max_rows = target_.row_limit();
+    if (options_.max_rows > target_.row_limit() || options_.prompt_rows == 0U || options_.prompt_rows > BatchForward::max_rows)
         throw std::invalid_argument("deepseek41 batch dspark: rows per step");
     if (slots == 0U || slots > ds::BatchWindowController::max_requests) throw std::invalid_argument("deepseek41 batch dspark: 1..8 slots");
     if (options_.world == 0U || options_.world > 2U || options_.rank >= options_.world || (options_.world == 2U && !options_.exchange))

@@ -6,6 +6,7 @@
 #include "strix/prefill_dense_plan.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/lever_cache.hpp"
+#include "strix/profile/promotion_scope.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -82,6 +83,9 @@ struct PrefillOptions {
     // buffers hold max_rows rows, the attention caches max_positions positions.
     std::uint32_t max_rows = 0;
     std::uint32_t rank = 0, world = 1;
+    // The promotion scope of the run (device pack content identity, route "cli" / "serve", rank count), read once per
+    // process by the binary only when pair_defaults::promotion_key_wanted(); unknown: no promotion key is spelled.
+    strix::profile::PromotionScope promotion{};
     dist::Communicator* communicator = nullptr;  // world 2 (not owned)
     std::uint32_t chunk_rows = 1024;     // rows per MoE / attention-projection / Engram chunk (half sums of a chunk <= 21 MB)
     std::uint32_t window_rows = 8;       // rows per attention window (1..attn::kMaxCallRows; also the unit of the row split)
@@ -196,6 +200,7 @@ struct PrefillResult {
     bool decoder_replay_oracle = false;
     bool decoder_deferred = false;     // set_decoder_deferral admitted: no logits / next token / seed, decode state completed by the next run
     std::vector<std::uint64_t> stream_hashes;  // last row, after each layer (stream_hashes)
+    std::uint64_t null_nudged = 0;             // null_ulp_layer: stream elements enqueued for the one-ulp null by this run on this rank
     bool embed_dead_hash_checked = false, embed_image_router_checked = false; // verify_embed_extras evidence
     // Local sampled evidence only: every observed image residual stays bitwise unchanged,
     // and a text residual in the same run changes in at least one Engram layer.

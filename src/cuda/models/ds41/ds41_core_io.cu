@@ -2,12 +2,10 @@
 // injection) and the greedy head selection. Bitwise the host reference of ds41_layer.hpp.
 
 #include "ds41_cuda_common.cuh"
+#include "../../core/engram_rows.cuh"
 #include "../../core/head_argmax.cuh"
 
 #include "strix/cuda/ds41_core.hpp"
-#include "strix/ds41_scalar_codecs.hpp"
-
-#include <cmath>
 
 namespace strix::ds41::cuda {
 namespace {
@@ -73,68 +71,7 @@ __global__ void embed_kernel(const std::uint16_t* __restrict__ table, std::uint3
     if (pre_carry && i < 4U) pre_carry[std::size_t{r} * 4U + i] = i == 0 ? 1.0F : 0.0F;
 }
 
-// ---- Engram --------------------------------------------------------------------------------------------------------
-__global__ void engram_gather_kernel(const std::uint8_t* __restrict__ table, const std::uint64_t* __restrict__ ids,
-                                     std::uint32_t count, std::uint8_t* __restrict__ out) {
-    const std::uint32_t k = blockIdx.x * (blockDim.x / 32U) + threadIdx.x / 32U, lane = threadIdx.x & 31U;
-    if (k >= count) return;
-    const auto* src = reinterpret_cast<const std::uint64_t*>(table + ids[k] * engram_row_bytes);
-    auto* dst = reinterpret_cast<std::uint64_t*>(out + std::size_t{k} * engram_row_bytes);
-    for (std::uint32_t i = lane; i < engram_row_bytes / 8U; i += 32U) dst[i] = src[i];
-}
-
-// emb[r][k * 256 + j] = round_to_bf16(e4m3(code j) * e8m0(scale j / 32)) of row (r, k).
-__global__ void engram_decode_kernel(const std::uint8_t* __restrict__ rows, std::uint32_t n_rows, float* __restrict__ emb) {
-    const std::size_t idx = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-    if (idx >= std::size_t{n_rows} * engram_row_elements) return;
-    const std::size_t row = idx / engram_row_elements, j = idx % engram_row_elements;
-    const std::uint8_t* p = rows + row * engram_row_bytes;
-    emb[idx] = round_to_bf16(codec::e4m3(p[j]) * codec::e8m0(p[256U + j / 32U]));
-}
-
-constexpr std::uint32_t kInjectThreads = 256, kMaxInjectChunks = 32;
-
-// grid (rows, 4 copies): the three chunked dots of engram_gates for copy c (h.h, key.key, (h * (q * k)).key), the
-// gate, then h = h + gate * value in place.
-__global__ void __launch_bounds__(kInjectThreads)
-engram_inject_kernel(float* stream, const float* __restrict__ kv, const float* __restrict__ qn, const float* __restrict__ kn,
-                     std::uint32_t hidden, float eps, float inv_sqrt_hidden) {
-    __shared__ float part[3][kMaxInjectChunks];
-    __shared__ float gate_s;
-    const std::uint32_t r = blockIdx.x, c = blockIdx.y, lane = threadIdx.x & 31U, warp = threadIdx.x / 32U, warps = blockDim.x / 32U;
-    float* h = stream + (std::size_t{r} * 4U + c) * hidden;
-    const float* key = kv + std::size_t{r} * 5U * hidden + std::size_t{c} * hidden;
-    const float* value = kv + std::size_t{r} * 5U * hidden + 4U * std::size_t{hidden};
-    const float* q = qn + std::size_t{c} * hidden;
-    const float* k = kn + std::size_t{c} * hidden;
-    const std::uint32_t chunks = (hidden + chunk - 1U) / chunk;
-    for (std::uint32_t ch = warp; ch < chunks; ch += warps) {
-        const std::uint32_t c0 = ch * chunk, len = hidden - c0 < chunk ? hidden - c0 : chunk;
-        const float* hh = h + c0;
-        const float* kk = key + c0;
-        const float* qq = q + c0;
-        const float* kq = k + c0;
-        const float a = detail::lane_dot([&](std::uint32_t i) { return hh[i]; }, [&](std::uint32_t i) { return hh[i]; }, len, lane);
-        const float b = detail::lane_dot([&](std::uint32_t i) { return kk[i]; }, [&](std::uint32_t i) { return kk[i]; }, len, lane);
-        const float d = detail::lane_dot([&](std::uint32_t i) { return hh[i] * (qq[i] * kq[i]); }, [&](std::uint32_t i) { return kk[i]; },
-                                         len, lane);
-        if (lane == 0) { part[0][ch] = a; part[1][ch] = b; part[2][ch] = d; }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float t[3] = {0.0F, 0.0F, 0.0F};
-        for (int s = 0; s < 3; ++s)
-            for (std::uint32_t ch = 0; ch < chunks; ++ch) t[s] = t[s] + part[s][ch];
-        const float rh = declared_rsqrt(t[0] / static_cast<float>(hidden) + eps);
-        const float rk = declared_rsqrt(t[1] / static_cast<float>(hidden) + eps);
-        const float dot = (t[2] * (rh * rk)) * inv_sqrt_hidden;
-        gate_s = engram_gate_of(dot);
-    }
-    __syncthreads();
-    const float g = gate_s;
-    for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) h[i] = h[i] + g * value[i];
-}
-
+// ---- Engram workspace
 std::size_t align256(std::size_t n) { return (n + 255U) / 256U * 256U; }
 
 // ---- argmax: the shared head pick (src/cuda/core/head_argmax.cuh); this adapter writes ArgmaxCandidate words --
@@ -177,8 +114,7 @@ void enqueue_embed(const EmbedView& v, cudaStream_t stream) {
 void enqueue_engram_gather(const std::uint8_t* table, const std::uint64_t* ids, std::uint32_t count, std::uint8_t* out,
                            cudaStream_t stream) {
     require(count > 0 && reinterpret_cast<std::uintptr_t>(table) % 8U == 0, "Engram gather geometry");
-    engram_gather_kernel<<<(count + 7U) / 8U, 256, 0, stream>>>(table, ids, count, out);
-    STRIX_CUDA_CHECK(cudaGetLastError());
+    STRIX_CUDA_CHECK(::strix::engram::cuda::gather_e4m3_e8m0_256(table, ids, count, out, stream));
 }
 
 std::size_t engram_workspace_bytes(std::uint32_t rows, std::uint32_t cols, std::uint32_t hidden) {
@@ -187,15 +123,14 @@ std::size_t engram_workspace_bytes(std::uint32_t rows, std::uint32_t cols, std::
 
 void enqueue_engram(const EngramView& v, cudaStream_t stream) {
     const std::uint32_t width = v.cols * engram_row_elements;
-    require(v.rows > 0 && v.cols > 0 && v.hidden > 0 && (v.hidden + chunk - 1U) / chunk <= kMaxInjectChunks && v.kv.width == width &&
+    require(v.rows > 0 && v.cols > 0 && v.hidden > 0 && (v.hidden + chunk - 1U) / chunk <= ::strix::engram::cuda::folded_max_chunks && v.kv.width == width &&
                 v.kv.rows == 5U * v.hidden && v.workspace,
             "Engram geometry");
     auto* base = static_cast<std::uint8_t*>(v.workspace);
     float* emb = reinterpret_cast<float*>(base);
     float* kv = v.kv_out ? v.kv_out : reinterpret_cast<float*>(base + align256(std::size_t{v.rows} * width * 4U));
     const std::size_t n = std::size_t{v.rows} * width;
-    engram_decode_kernel<<<static_cast<unsigned>((n + 255U) / 256U), 256, 0, stream>>>(v.row_bytes, v.rows * v.cols, emb);
-    STRIX_CUDA_CHECK(cudaGetLastError());
+    STRIX_CUDA_CHECK(::strix::engram::cuda::decode_e4m3_e8m0_256_bf16(v.row_bytes, v.rows * v.cols, n, emb, stream));
     F16RowsView f;
     f.weight = v.kv;
     f.count = v.kv.rows;
@@ -203,10 +138,8 @@ void enqueue_engram(const EngramView& v, cudaStream_t stream) {
     f.rows = v.rows;
     f.out = kv;
     enqueue_f16_rows(f, stream);
-    const float inv_sqrt_hidden = static_cast<float>(1.0 / std::sqrt(static_cast<double>(v.hidden)));
-    engram_inject_kernel<<<dim3(v.rows, 4), kInjectThreads, 0, stream>>>(v.stream, kv, v.q_norm, v.k_norm, v.hidden, v.eps,
-                                                                         inv_sqrt_hidden);
-    STRIX_CUDA_CHECK(cudaGetLastError());
+    STRIX_CUDA_CHECK(::strix::engram::cuda::inject_folded_four(
+        {::strix::engram::InjectForm::folded, v.stream, kv, v.q_norm, v.k_norm, nullptr, v.rows, v.hidden, 4, v.eps}, stream));
 }
 
 void enqueue_argmax(const ArgmaxView& v, cudaStream_t stream) {

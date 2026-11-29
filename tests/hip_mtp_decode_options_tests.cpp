@@ -275,7 +275,13 @@ void campaign_defaults_contract(){
     // Previously STRIX_BATCH_NGRAM was the only engine-level batch switch (off by default). The fix must honor
     // explicit --mtp-ngram-draft modes without silently enabling the single-request auto policy for HTTP batches.
     require(!mtp_batch_lookup(n,nullptr).on && !mtp_batch_lookup(n,"").on && !mtp_batch_lookup(n,nullptr).default_context,
-        "batch route: auto preserves the historical off-by-default policy");
+        "batch route: auto preserves the historical off-by-default policy for an explicit configuration");
+    require(mtp_batch_lookup(n, nullptr, true).on && mtp_batch_lookup(n, nullptr, true).default_context,
+        "native bundle defaults to the context drafter in a batch");
+    require(!mtp_batch_lookup(n, "0", true).on, "batch lookup environment opt-out overrides the bundle");
+    n.ngram_mode_explicit = true;
+    require(!mtp_batch_lookup(n, nullptr, true).on, "explicit auto keeps its previous batch behavior");
+    n.ngram_mode_explicit = false;
     n.ngram_draft=true;
     require(mtp_batch_lookup(n,nullptr).on,"batch route: explicit --mtp-ngram-draft enables prompt lookup");
     n.ngram_draft=false;
@@ -450,7 +456,13 @@ void campaign_defaults_contract(){
                 def.known_prefix_wide_only_tail_rows==std::vector<std::uint32_t>{32U},"the served default adds its wide-only tail block");
             require(!mtp_batch_lookup(def.mtp,nullptr).on,"the batch route's lookup default stays off under the served default");
             const auto cli_parsed=parse(cli_default);
-            require(!cli_parsed.mtp.copy_wide_default && cli_parsed.mtp.copy_wide_rows.empty() && !cli_parsed.mtp.ngram_context,"the CLI has no wide default");
+            require(!cli_parsed.mtp.copy_wide_default && cli_parsed.mtp.copy_wide_rows.empty() && !cli_parsed.mtp.ngram_context,
+                "explicit CLI configuration has no wide default");
+            auto cli_native = cli_parsed;
+            cli_native.mtp_native_bundle = true;
+            apply_mtp_copy_wide_default(cli_native, true);
+            require(cli_native.mtp.copy_wide_default && cli_native.mtp.copy_wide_rows == def.mtp.copy_wide_rows,
+                "a native bundle also admits the wide lookup default from the CLI");
             auto zero=served;zero.insert(zero.end(),{"--mtp-copy-wide-rows","0"});
             const auto zero_off=parse(zero);
             require(!zero_off.mtp.copy_wide_default && zero_off.mtp.copy_wide_rows.empty() && !zero_off.mtp.ngram_context &&

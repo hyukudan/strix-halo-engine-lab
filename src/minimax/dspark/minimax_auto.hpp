@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/model_data/minimax_m3_1_flash.hpp"
 // Host-only frozen admission prior. Structural cells are pending native qualification.
 #include <cstdint>
 #include <cstddef>
@@ -89,7 +90,7 @@ inline const char* mode_name(Mode mode) {
     return mode == Mode::off ? "off" : mode == Mode::on ? "on" : "auto";
 }
 inline std::uint32_t parse_inflight(const char* value) {
-    if (value == nullptr) return 1;
+    if (value == nullptr) return static_cast<std::uint32_t>(model_data::minimax_m3_1_flash::drafter::inflight);
     const std::string_view v(value);
     if (v.size() != 1 || v[0] < '0' || v[0] > '8')
         throw std::invalid_argument("STRIX_MM_SERVE_DSPARK_INFLIGHT: 0..8");

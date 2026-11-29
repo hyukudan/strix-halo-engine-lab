@@ -139,6 +139,30 @@ void check_spec() {
     std::uint64_t multi = 0;
     for (std::size_t r = 2; r < res.rows_hist.size(); ++r) multi += res.rows_hist[r];
     CHECK(multi > 0U);
+    CHECK(f.hist.size() == prompt.size() + plain.size() - 1U);
+    CHECK(std::ranges::equal(std::span(plain).first(plain.size() - 1U),
+                             std::span(f.hist).subspan(prompt.size())));
+
+    class Block final : public strix::spec::ChainDrafter {
+    public:
+        void draft(std::span<const std::uint32_t>, std::uint32_t k, std::vector<std::uint32_t>& out) override {
+            ++calls;
+            out.assign(k, 123U);  // deliberately wrong, so the target must correct the proposal
+        }
+        void accept(std::span<const std::uint32_t>) override {}
+        std::uint32_t calls = 0;
+    } block;
+    FakeForward selected;
+    selected.hist = prompt;
+    hb::rows::RowsTarget target(selected);
+    const auto arm = hb::rows::block_arm(block, hb::rows::block_options(o),
+        [](std::uint64_t pos, std::uint32_t width) { return pos < 40U && width >= 2U; }, false);
+    const strix::spec::ChainArm arms[]{arm, hb::rows::block_lookup_fallback(arm)};
+    const auto with_block = hb::rows::detail::spec_run(selected.position(), prompt, plain[0], n, o, target, arms);
+    CHECK(with_block.ids == plain);
+    CHECK(selected.hist == f.hist);
+    CHECK(block.calls != 0U && with_block.arms[0].passes != 0U && with_block.arms[1].passes != 0U);
+    CHECK(with_block.fallbacks == 1U);
     std::printf("spec: ids == plain over %u ids, %zu passes, %llu multi-row, accepted %llu of %llu proposed\n", n, res.steps.size(),
                 static_cast<unsigned long long>(multi), static_cast<unsigned long long>(res.accepted),
                 static_cast<unsigned long long>(res.proposed));
@@ -300,14 +324,8 @@ void check_spec_mtp() {
     const auto seeds = hb::rows::parse_verify_seeds("44.6,52.4,60,67.5,74.9,82.3,89.6,97");
     hb::rows::seed_spec_options(oo, 0, 2, 0, 0, seeds);
     CHECK(oo.verify_ms == seeds);
-    std::size_t published = 0;
-    oo.publish = [&](std::span<const std::uint32_t> ids) {
-        CHECK(std::ranges::equal(ids, std::span(plain).subspan(published, ids.size())));
-        published += ids.size();
-        return true;
-    };
     const auto result = hb::rows::spec_decode(seeded, prompt, anchor, n, oo, source);
-    CHECK(published == plain.size() && result.ids == plain);
+    CHECK(result.ids == plain);
 }
 
 // The stated confidence (BlockDrafter::seed_chain_survival -> Arbiter::seed_model_survival) raises the chain arm's

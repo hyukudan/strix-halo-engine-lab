@@ -74,7 +74,8 @@ text = (root / hip).read_text()
 a = text.index("void linear(const Tensor&", text.index("void glu16("))
 b = text.index("void rmsnorm(", a)
 code = text[a:b]
-code = code.replace("silu_mul_kernel<<<1024, 256, 0, s>>>", "silu_mul_host")
+code = code.replace("ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>", "silu_mul_host")
+code = code.replace(", ops::glu::NoPreparedStore{}", "")
 # The arch launch requirement is a device-side refusal; the host audit runs the bare call.
 code = re.sub(r"STRIX_HIP_LAUNCH\(\w+, (.*)\);", r"\1;", code)
 (out / "audit_hip.inc").write_text(parts[0] + "\n" + code)
@@ -115,8 +116,11 @@ b = text.index(";", a) + 1
 # The host window guard records scratch writes with its existing CPU mocks.
 # Project the shared scatter views into the mocks' by-value inputs.
 (out / "window_types.inc").write_text(f'#include "{(root / "src/core/step_inputs_plan.hpp").as_posix()}"\n' + r'''
+#include "strix/session/linear_verify_step.hpp"
+#include <array>
 #include <bit>
 #include <cstring>
+namespace session = strix::session;
 namespace exec = strix::exec;
 namespace si = strix::cuda::core::step_inputs;
 namespace spec = strix::spec;
@@ -124,7 +128,7 @@ constexpr auto kFeedHostRow = spec::DraftFeed::kHost;
 struct InputPack { std::uint32_t pos0, ids[si::kRows]; };
 struct FedPack { std::uint32_t pos0, ids[si::kRows], slot[si::kRows]; };
 struct TreePack { std::uint32_t leaf, pos[si::kRows], idx[si::kRows]; };
-''' + "\n".join([body(eng, "struct StepUpload {") + ";", body(eng, "void set_step_width("), body(eng, "void set_linear_rows(")]))
+''' + "\n".join([body(eng, "struct StepUpload {") + ";", body(eng, "exec::StepBlock linear_inputs(")]))
 parts = [body(eng, "void reset() {"), body(eng, "void window_prologue("), body(eng, "RowsOut forward("),
          body(eng, "RowsOut forward_fed("), body(eng, "RowsOut run_rows("), body(eng, "void commit_rows("),
          body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "void decode8_catch_up()")]

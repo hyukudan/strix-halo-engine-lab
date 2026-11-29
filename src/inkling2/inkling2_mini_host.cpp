@@ -2,6 +2,7 @@
 #include "inkling2_mini_expert_layout.hpp"
 
 #include "attn_core/causal_gqa_reference.hpp"
+#include "core/bf16_reference.hpp"
 #include "core/linear_microscaled_reference.hpp"
 #include "core/linear_reference.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
@@ -44,7 +45,7 @@ using VerifyWindow = session::GrowingVisitWindow<MiniCacheTraits, float>;
 }  // namespace
 
 void mini_cpu_finalize_logits(std::span<float> logits) {
-    mini_round_bf16(logits);
+    core::round_bf16_reference(logits);
     for (float& value : logits) {
         if (!std::isfinite(value)) throw std::runtime_error("nonfinite Inkling 2 Mini logits");
         value = kLogitSoftcap * std::tanh(value / kLogitSoftcap);
@@ -226,7 +227,7 @@ struct MiniHostDecoder::Impl {
             parameter(mini_layer_parameter(visit.physical_layer, suffix), kConvTaps * kHiddenWidth), kHiddenWidth);
         std::vector<float> output(kHiddenWidth);
         core::causal_short_convolution(plan, input, weights_by_lag, {}, state.history[after_moe ? 3U : 2U], output);
-        mini_round_bf16(output);
+        core::round_bf16_reference(output);
         return output;
     }
 

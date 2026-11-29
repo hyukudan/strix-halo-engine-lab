@@ -690,6 +690,42 @@ void check_transition(const exec::CudaRecipeProgram& base, const exec::CudaRecip
               << " adds=" << adds << " norms=" << norms << '\n';
 }
 
+// The controller tail form replaces, per controller, [pair norm, down, gate pair, controller, final norm] by two leaves
+// (norms + down, gate pair + controller + final norm) with the same operands: the operand rows, epsilon, weights and
+// the output of the chain, and nothing else changes.
+void check_controller_tail(const exec::CudaRecipeProgram& base, const exec::CudaRecipeProgram& fused) {
+    constexpr std::string_view pair = "cuda-sm120-controller-pair-norm-r1-v1";
+    constexpr std::string_view down = "cuda-sm120-controller-norms-down-r1-v1";
+    constexpr std::string_view gate = "cuda-sm120-controller-gate-norm-r1-v1";
+    std::size_t pairs = 0, downs = 0, gates = 0;
+    for (const auto& launch : base.program.launches) pairs += launch.identity == pair ? 1U : 0U;
+    for (const auto& launch : fused.program.launches) {
+        downs += launch.identity == down ? 1U : 0U;
+        gates += launch.identity == gate ? 1U : 0U;
+        check(launch.identity != pair, "controller tail form left a pair norm");
+    }
+    check(pairs != 0U && downs == pairs && gates == pairs, "controller tail leaves per controller");
+    check(base.program.launches.size() == fused.program.launches.size() + 3U * pairs,
+          "controller tail replaces five launches by two");
+    std::size_t k = 0;
+    for (const auto& launch : base.program.launches) {
+        if (launch.identity != pair) continue;
+        const auto norms = launch_args<residual::NormalizePairArgs>(base, launch);
+        std::size_t seen = 0;
+        for (const auto& other : fused.program.launches) {
+            if (other.identity != down || seen++ != k) continue;
+            const auto tail = launch_args<decode::ControllerTailDown>(fused, other).args;
+            check(tail.raw == norms.first.input && tail.message == norms.second.input &&
+                  tail.operand_epsilon == norms.first.epsilon && tail.width == norms.first.width && tail.rows == 1U &&
+                  tail.rank == 64U && tail.round_operands && tail.round_latent,
+                  "controller tail operands differ from the pair norm");
+        }
+        ++k;
+    }
+    std::cout << "inkling2_program_host controller tail nodes " << base.program.launches.size() << " -> "
+              << fused.program.launches.size() << " controllers=" << pairs << '\n';
+}
+
 // The bank batch removes the 96 per-controller message readouts of passes 1-2 and adds one batch per captured bank;
 // every pass 1-2 controller pair norm reads its message row from the batch rows.
 void check_bank_batch(const exec::CudaRecipeProgram& base, const exec::CudaRecipeProgram& batch, const float* message,
@@ -1231,6 +1267,8 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
                         key.grouped);
     check_transition(build_recipe(true, false, false, mini_latency_forms(kMiniFormsMix)),
                      build_recipe(true, false, false, mini_latency_forms(kMiniFormsMix | 16U)));
+    check_controller_tail(build_recipe(true, false, false, mini_latency_forms(kMiniFormsMix)),
+                          build_recipe(true, false, false, mini_latency_forms(kMiniFormsCtl)));
     weights.message_query_tensors = true;
     const auto tiled = build_recipe(true, false, false, mini_latency_forms(kMiniFormsMix));
     const auto batch = build_recipe(true, false, false, mini_latency_forms(kMiniFormsBatch));

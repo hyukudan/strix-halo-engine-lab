@@ -169,6 +169,7 @@ struct StepParams {
     std::uint32_t tree_rows = 0;    // widest tree window of the target (0: linear only; BlockSpeculator sets it)
     std::optional<std::uint32_t> eos{};  // emit this selection without consuming its draft row
     std::uint32_t live_lanes = 1;  // depth-policy index; the target still sets the physical row limit
+    std::span<const std::uint32_t> stop_tokens{};  // additional terminal selections (the lane's stop set)
 };
 
 // Rows of a block as the target sees them: tokens[0] = anchor; parent[r] = parent row (-1 for the anchor, < r);
@@ -229,7 +230,7 @@ public:
     explicit BlockDrafter(BlockConfig config = {}, ChainDrafter* chain = nullptr);
     void set_row_rule(const RowRule& rule);
     // Emitted stream tokens in order, once each (prompt first; the anchor is part of the stream).
-    void commit(std::span<const std::uint32_t> tokens) { proposer_.commit(tokens); }
+    void commit(std::span<const std::uint32_t> tokens) { if (proposer_) proposer_->commit(tokens); }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
     // Stated confidence of the chain drafter: conditional survival P(draft d accepted | drafts < d accepted), d = 1 ..,
@@ -273,7 +274,7 @@ private:
     void fold_chain_ms(std::uint32_t steps, double ms);  // chain_ms_ EWMA and the marginal step slope
     BlockConfig config_;
     ChainDrafter* chain_;
-    ContextProposer proposer_;
+    std::optional<ContextProposer> proposer_;
     Arbiter arbiter_;
     bool sampled_ = false;
     Proposal proposal_;

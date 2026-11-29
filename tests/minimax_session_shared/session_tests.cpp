@@ -48,7 +48,6 @@ struct WindowEngine : FakeEngine {
         for(unsigned i=0;i<d.tokens.size();++i) {
             const auto p=pos+i;
             d.tokens[i]=100+slot+static_cast<unsigned>(p%27==13 ? 7 : p%9%4);
-            d.confidence[i]=1;
         }
         return d;
     }

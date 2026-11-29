@@ -31,6 +31,7 @@ namespace strix::pair::layers {
 inline constexpr std::uint64_t seam_magic = 0x31454e4950594c53ULL;   // "SLYPINE1"
 inline constexpr std::uint64_t hidden_magic = 0x31444e4459414c53ULL; // decode hidden row
 inline constexpr std::uint64_t token_magic = 0x314e4b5459414c53ULL;  // decode token relay
+inline constexpr std::uint64_t stop_magic = 0x31504f5459414c53ULL;   // decode stop
 inline constexpr std::size_t decode_header_bytes = 4U * sizeof(std::uint64_t);
 inline constexpr std::uint64_t state_magic = 0x31544154535941ULL;    // end-of-prefill state relay to the decoder
 enum Word : std::size_t { w_magic = 0, w_start = 2, w_rows = 3, w_bytes = 4, w_identity = 5, w_tokens = 6, w_cut = 7 };
@@ -213,6 +214,10 @@ struct DecodeOps {
     //   rewrite every device row the guessed forward wrote). A family whose state cannot be undone leaves it empty.
     std::function<bool(std::uint32_t last, std::uint32_t& next)> guess;
     std::function<void()> rewind;
+    // Optional serial token visit, including the first token. The embedding stage may replace the next input token
+    // (e.g. sampling on that stage) or return false to terminate. All stages opt in to the in-band stop frame.
+    std::function<bool(std::uint32_t& token)> visit_token;
+    bool allow_early_stop = false;
 };
 struct DecodeStats {
     std::vector<std::uint32_t> ids;
@@ -221,12 +226,16 @@ struct DecodeStats {
 };
 
 // Greedy decode of `count` ids, the first one being `first_token` (known on the last stage only: the head of the
-// prefill). `up` / `down`: links to the previous / next stage (null at the ends). Returns the same ids on every stage.
+// prefill). `up` / `down`: links to the previous / next stage (null at the ends). A pure greedy run returns the same
+// ids on every stage. A sampling visitor on the embedding stage owns the published IDs for that run.
 inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::uint32_t count, const Link* up, const Link* down,
                           const DecodeOps& ops) {
     p.check();
     if ((up != nullptr) == p.embeds() || (down != nullptr) == p.head())
         throw std::invalid_argument("layer pipeline: links do not match the stage (up: not first, down: not last)");
+    const bool guessing = !up && down && ops.guess && ops.rewind;
+    if (guessing && (ops.visit_token || ops.allow_early_stop))
+        throw std::invalid_argument("layer pipeline: token visits require serial decode");
     std::vector<std::byte> message(decode_header_bytes + ops.row_bytes);
     const auto relay = [&](std::uint32_t token, std::uint64_t step) {   // last -> ... -> first
         std::uint64_t words[4] = {token_magic, step, token, 0};
@@ -242,9 +251,27 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
     const auto start = Clock::now();
     DecodeStats out;
     if (count == 0U) return out;
+    const auto visit = [&](std::uint32_t& token, std::uint64_t step) {
+        const bool keep = !ops.visit_token || ops.visit_token(token);
+        out.ids.push_back(token);
+        if (!keep && step + 1U < count) {
+            if (up || !ops.allow_early_stop)
+                throw std::logic_error("layer pipeline: stop requires the embedding stage and early stop admission");
+            if (down) {
+                const std::uint64_t words[4] = {stop_magic, step + 1U, 0, 0};
+                std::memcpy(message.data(), words, sizeof words);
+                std::ranges::fill(std::span(message).subspan(decode_header_bytes), std::byte{});
+                down->send(message);
+            }
+        }
+        return keep;
+    };
     std::uint32_t token = relay(p.head() ? first_token : 0U, 0U);
-    out.ids.push_back(token);
-    if (!up && down && ops.guess && ops.rewind) {  // first stage, pipelined speculation (see DecodeOps::guess)
+    if (!visit(token, 0U)) {
+        out.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        return out;
+    }
+    if (guessing) {  // first stage, pipelined speculation (see DecodeOps::guess)
         std::vector<std::byte> spare(message.size());
         bool ready = false;  // `message` already holds the row of this step (a guess that hit)
         for (std::uint64_t step = 1; step < count; ++step) {
@@ -277,6 +304,10 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
             up->receive(message);
             std::uint64_t h[4];
             std::memcpy(h, message.data(), sizeof h);
+            if (ops.allow_early_stop && h[0] == stop_magic && h[1] == step && h[2] == 0U && h[3] == 0U) {
+                if (down) down->send(message);
+                break;
+            }
             SeamCrc crc; crc.update(std::span(message).subspan(decode_header_bytes));
             if (h[0] != hidden_magic || h[1] != step || h[2] != ops.row_bytes || h[3] != crc.value())
                 throw std::runtime_error("layer pipeline decode row mismatch (order, size or CRC)");
@@ -291,7 +322,7 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
             down->send(message);
         }
         token = relay(p.head() ? ops.top() : 0U, step);
-        out.ids.push_back(token);
+        if (!visit(token, step)) break;
     }
     out.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     return out;
@@ -701,6 +732,9 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
     if (count == 0U) return out;
     std::uint32_t token = relay(head_rank ? first_token : 0U, 0U);
     out.ids.push_back(token);
+    const bool can_guess = map.owner(0U) == rank && !head_rank && ops.guess && ops.rewind;
+    std::vector<std::byte> guessed_row(can_guess ? ops.row_bytes : 0U);
+    bool ready = false;
     for (std::uint64_t step = 1; step < count; ++step) {
         for (std::uint32_t s = 0; s < stages; ++s) {
             if (map.owner(s) != rank) continue;
@@ -713,16 +747,29 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
                     throw std::runtime_error("layer pipeline decode row mismatch (order, size or CRC)");
                 ops.import_row(std::span<const std::byte>(message).subspan(decode_header_bytes));
             }
-            ops.range(token, map.cuts[s].layer, map.cuts[s + 1U].layer, s + 1U == stages);
+            if (s != 0U || !ready)
+                ops.range(token, map.cuts[s].layer, map.cuts[s + 1U].layer, s + 1U == stages);
             if (s + 1U < stages) {
-                ops.export_row(std::span(message).subspan(decode_header_bytes));
+                auto row = std::span(message).subspan(decode_header_bytes);
+                if (s == 0U && ready) std::ranges::copy(guessed_row, row.begin());
+                else ops.export_row(row);
                 SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
                 const std::uint64_t h[4] = {hidden_magic, step * stages + s, ops.row_bytes, crc.value()};
                 std::memcpy(message.data(), h, sizeof h);
                 peer.send(message);
             }
         }
+        std::uint32_t guess = 0U;
+        const bool guessed = can_guess && step + 1U < count && ops.guess(token, guess);
+        if (guessed) {
+            ops.range(guess, map.cuts[0].layer, map.cuts[1].layer, false);
+            ops.export_row(guessed_row);
+            ++out.guesses;
+        }
         token = relay(head_rank ? ops.top() : 0U, step);
+        ready = guessed && guess == token;
+        if (ready) ++out.hits;
+        else if (guessed) ops.rewind();
         out.ids.push_back(token);
     }
     out.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();

@@ -1,7 +1,11 @@
 // Hy4-flash DFly2 drafter host reference (contract: hy4_dfly_ref.hpp).
 #include "hy4/ref/hy4_dfly_ref.hpp"
 
+#include "ops/glu/glu.hpp"
+#include "ops/norm/norm.hpp"
+
 #include "strix/ds41_layer.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/weight_archive.hpp"
 
 #include <algorithm>
@@ -18,11 +22,12 @@ namespace strix::hy4::dfly {
 namespace {
 
 using Vec = std::vector<float>;
+namespace glu = ops::glu;
+namespace norm = ops::norm;
 constexpr const char* kPrefix = "model.dfly_layers.";
 
 float bf(float x) { return ds41::round_to_bf16(x); }
 float sigmoid(float x) { return ds41::declared_sigmoid(x); }
-float silu(float g) { return g / (1.0F + ds41::declared_exp(-g)); }
 
 float dot(const float* a, const float* b, std::size_t n) {
     float s = 0.0F;
@@ -56,7 +61,7 @@ Vec rms(std::span<const float> x, const Vec& w, float eps) {
     for (const float v : x) ss = ss + v * v;
     const float r = 1.0F / ds41::declared_sqrt(ss / static_cast<float>(x.size()) + eps);
     Vec y(x.size());
-    for (std::size_t i = 0; i < x.size(); ++i) y[i] = bf(w[i] * bf(x[i] * r));
+    for (std::size_t i = 0; i < x.size(); ++i) y[i] = norm::finish<norm::OutputForm::bf16_double>(x[i] * r, w[i], true);
     return y;
 }
 
@@ -85,7 +90,7 @@ Vec correction(const Geometry& g, Weights& w, std::span<const float> e, std::spa
     const auto gt = linear(w.tensor("hidden_correction.gate_proj.weight"), z, g.hidden);
     const auto up = linear(w.tensor("hidden_correction.up_proj.weight"), z, g.hidden);
     Vec m(g.hidden);
-    for (std::size_t i = 0; i < m.size(); ++i) m[i] = bf(bf(silu(gt[i])) * up[i]);
+    for (std::size_t i = 0; i < m.size(); ++i) m[i] = glu::swiglu<glu::DeclaredExp, glu::Round::bf16>(gt[i], up[i], glu::no_clamp);
     return linear(w.tensor("hidden_correction.down_proj.weight"), m, g.hidden);
 }
 
@@ -105,8 +110,7 @@ public:
             for (std::size_t i = 0; i < v.size(); ++i) {
                 std::uint16_t lo = 0;
                 std::memcpy(&lo, src + 2U * i, 2U);
-                const std::uint32_t bits = std::uint32_t{lo} << 16U;
-                std::memcpy(&v[i], &bits, 4U);
+                v[i] = numeric::bf16_bits::bf16_to_float(lo);
             }
             return cache_.emplace(name, std::move(v)).first->second;
         }
@@ -306,8 +310,8 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
                     for (std::size_t k = 0; k < kl; ++k) ol[k] = ol[k] + p * keys[a][k];
                 }
                 for (std::size_t e = 0; e < vd; ++e) {
-                    const float val = bf(dot(kvb.data() + (hd * (g.nope + vd) + g.nope + e) * kl, ol.data(), kl));
-                    o[hd * vd + e] = bf(val * bf(sigmoid(gate[j][hd * vd + e])));
+                    const float val = dot(kvb.data() + (hd * (g.nope + vd) + g.nope + e) * kl, ol.data(), kl);
+                    o[hd * vd + e] = glu::sigmoid_gate<glu::DeclaredExp, glu::Round::bf16>(val, gate[j][hd * vd + e]);
                 }
             }
             const auto att = rms(linear(w.tensor(layer(i, "self_attn.o_proj.weight")), o, H), w.tensor(layer(i, "self_attn.post_proj_norm.weight")), g.eps);
@@ -317,7 +321,7 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
             const auto gt = linear(w.tensor(layer(i, "mlp.gate_proj.weight")), xf, g.ff);
             const auto up = linear(w.tensor(layer(i, "mlp.up_proj.weight")), xf, g.ff);
             Vec mm(g.ff);
-            for (std::size_t c = 0; c < g.ff; ++c) mm[c] = bf(bf(silu(gt[c])) * up[c]);
+            for (std::size_t c = 0; c < g.ff; ++c) mm[c] = glu::swiglu<glu::DeclaredExp, glu::Round::bf16>(gt[c], up[c], glu::no_clamp);
             const auto down = linear(w.tensor(layer(i, "mlp.down_proj.weight")), mm, H);
             for (std::size_t c = 0; c < H; ++c) nx[j][c] = bf(nx[j][c] + down[c]);
         }

@@ -23,6 +23,7 @@
 namespace strix::ernie {
 namespace {
 
+namespace names = data::weights::checkpoint::tensor_names;
 namespace wei = weight;
 namespace cal = wei::calib;
 using serve::Json;
@@ -40,27 +41,25 @@ constexpr auto kMomentBytes = (std::size_t{kMoeLayers} * kExpertCount * (kLatent
 using RouteCounts = std::array<std::uint64_t, kExpertCount>;
 
 std::string expert_prefix(unsigned layer, unsigned expert) {
-    return target_layer_prefix(layer) + "block_sparse_moe.experts." + std::to_string(expert);
+    return target_layer_prefix(layer).append(names::moe_prefix).append(names::experts_prefix) + std::to_string(expert);
 }
 
 bool target_expert_matrix(std::string_view name) {
-    constexpr std::string_view prefix = "model.layers.";
-    constexpr std::string_view infix = ".block_sparse_moe.experts.";
-    if (!name.starts_with(prefix)) return false;
-    name.remove_prefix(prefix.size());
-    const auto read_id = [&](unsigned& id) {
-        if (name.empty()) return false;
-        const auto end = name.data() + name.size();
-        const auto result = std::from_chars(name.data(), end, id);
-        if (result.ec != std::errc{}) return false;
-        name.remove_prefix(static_cast<std::size_t>(result.ptr - name.data()));
-        return true;
-    };
-    unsigned layer = 0, expert = 0;
-    if (!read_id(layer) || !layer_has_moe(layer) || !name.starts_with(infix)) return false;
-    name.remove_prefix(infix.size());
-    return read_id(expert) && expert < kExpertCount &&
-           (name == ".w1.weight" || name == ".w2.weight" || name == ".w3.weight");
+    const auto layer = target_layer(name);
+    if (!layer || !layer_has_moe(*layer)) return false;
+    name.remove_prefix(name.find('.', names::layer_prefix.size()) + 1U);
+    if (!name.starts_with(names::moe_prefix)) return false;
+    name.remove_prefix(names::moe_prefix.size());
+    if (!name.starts_with(names::experts_prefix)) return false;
+    name.remove_prefix(names::experts_prefix.size());
+    const auto dot = name.find('.');
+    if (dot == std::string_view::npos) return false;
+    unsigned expert = 0;
+    const auto stop = name.data() + dot;
+    const auto [end, error] = std::from_chars(name.data(), stop, expert);
+    if (error != std::errc{} || end != stop || expert >= kExpertCount) return false;
+    const auto projection = name.substr(dot + 1U);
+    return projection == names::routed_gate || projection == names::routed_down || projection == names::routed_up;
 }
 
 void verify_counts(const cal::MomentSet& moments, const RouteCounts& routes, unsigned layer) {
@@ -106,7 +105,8 @@ void ExpertCalibration::observe(std::size_t window, unsigned layer, unsigned exp
         throw std::overflow_error("ERNIE expert route count exceeds pack plan range");
     const auto prefix = expert_prefix(layer, expert);
     const std::array<std::string, 2> names = latent ?
-        std::array{prefix + ".w1.weight", prefix + ".w3.weight"} : std::array{prefix + ".w2.weight", std::string{}};
+        std::array{(prefix + ".").append(names::routed_gate), (prefix + ".").append(names::routed_up)} :
+        std::array{(prefix + ".").append(names::routed_down), std::string{}};
     const auto consumers = std::span(names).first(latent ? 2U : 1U);
     auto* moment = &impl_->moments.declare(prefix + (latent ? ".latent" : ".inner"), width, consumers);
     impl_->moments.add(window, std::span(&moment, 1U), values.data(), 1U);
@@ -158,9 +158,9 @@ void ExpertCalibration::write_slice_plan(const std::filesystem::path& path, std:
         std::ranges::stable_sort(active, std::greater{}, [&](unsigned expert) { return routes[expert]; });
         for (const auto expert : std::span(active).first(experts_per_layer)) {
             const auto prefix = expert_prefix(layer, expert);
-            for (const auto projection : {".w1.weight", ".w2.weight", ".w3.weight"}) {
-                const bool down = std::string_view(projection) == ".w2.weight";
-                matrices.push_back({prefix + projection, down ? kLatentWidth : kInnerWidth,
+            for (const auto projection : {names::routed_gate, names::routed_down, names::routed_up}) {
+                const bool down = projection == names::routed_down;
+                matrices.push_back({(prefix + ".").append(projection), down ? kLatentWidth : kInnerWidth,
                                     down ? kInnerWidth : kLatentWidth});
             }
         }

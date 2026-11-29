@@ -1,6 +1,7 @@
 #include "inkling2_mini_cli.hpp"
 
 #include "inkling2/inkling2_mini_host.hpp"
+#include "inkling2/inkling2_mini_drafters.hpp"
 #if defined(STRIX_INKLING2_MEDIA)
 #include "inkling2_mini_media.hpp"
 #endif
@@ -61,12 +62,14 @@ public:
     std::uint32_t max_verify_rows(strix::serve::CliSpeculation mode) const override {
         // The CPU oracle computes each verify row serially.
         using strix::serve::CliSpeculation;
-        return mode == CliSpeculation::verify || mode == CliSpeculation::lookup ||
-               (mode == CliSpeculation::automatic && decoder_.has_dspark()) ? 8U : 0U;
+        return mode == CliSpeculation::off ? 0U : 8U;
     }
 
     strix::spec::ChainDrafter* chain_drafter(std::uint32_t anchor, std::uint32_t position) override {
         return decoder_.start_dspark(anchor, position);
+    }
+    std::vector<strix::spec::ChainArm> chain_arms(std::uint32_t anchor, std::uint32_t position) override {
+        return strix::inkling2::mini_draft_arms(decoder_.start_dspark(anchor, position), nullptr, false, false);
     }
 
 private:

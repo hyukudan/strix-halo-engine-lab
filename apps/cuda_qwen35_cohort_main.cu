@@ -70,10 +70,12 @@ struct ArmResult {
     sv::CycleCost fit{};
 };
 
-ArmResult run_arm(sv::CohortBackend& be, const std::vector<sv::CohortRequest>& reqs, std::uint32_t conc, bool draft,
+ArmResult run_arm(q::CudaCohortBackend& be, const std::vector<sv::CohortRequest>& reqs, std::uint32_t conc, bool draft,
                   const sv::CycleCost& prior) {
     sv::CohortConfig cfg;
+    be.set_drafting(draft);
     cfg.context_draft = draft;
+    cfg.lane_speculation.enabled = draft;
     cfg.prior = prior;
     sv::CohortDecoder dec(be, cfg);
     ArmResult a;

@@ -7,11 +7,14 @@
 #include "strix/attn/group_indexer.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/hc/hc_ref.hpp"
+#include "strix/moe/declared_exp.hpp"
 #include "strix/moe/route_policy.hpp"
 #include "strix/weight_archive.hpp"
 #include "ops/glu/glu.hpp"
+#include "ops/norm/norm.hpp"
 #include "ops/rope/rope.hpp"
 
+#include <algorithm>
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -85,7 +88,8 @@ Vec linear_rows_ref(Weights& w, const std::string& name, std::size_t first_row, 
 Vec rms_norm(const float* x, std::size_t n, const float* w, float eps) {
     const float r = 1.0F / ds41::declared_sqrt(dot(x, x, n) / static_cast<float>(n) + eps);
     Vec y(n);
-    for (std::size_t i = 0; i < n; ++i) y[i] = w ? bf(w[i] * bf(x[i] * r)) : bf(x[i] * r);
+    for (std::size_t i = 0; i < n; ++i)
+        y[i] = ops::norm::finish<ops::norm::OutputForm::bf16_double>(x[i] * r, w ? w[i] : 0.0F, w != nullptr);
     return y;
 }
 Vec rms_norm(const Vec& x, const Vec* w, float eps) { return rms_norm(x.data(), x.size(), w ? w->data() : nullptr, eps); }
@@ -434,12 +438,12 @@ std::unique_ptr<Weights> pack_weights(const std::vector<std::filesystem::path>& 
 namespace {
 Route route_row(const Vec& logits, const Vec& bias, std::uint32_t top_k, float scale, core::RoutedReference* operators) {
     const auto n = logits.size();
-    Vec score(n);
-    for (std::size_t e = 0; e < n; ++e) score[e] = sigmoid(logits[e]);
     auto policy = strix::hy4::preset::route;  // sigmoid score + bias selection, ordered keys, ids ascending, renormalised
     policy.experts = static_cast<std::uint32_t>(n);
     policy.top_k = top_k;
     policy.scale = scale;
+    Vec score(n);
+    moe::route_scores_ref<moe::declared_math::DeclaredGluMath>(policy.score, logits, score);
     Route out;
     out.ids.resize(top_k);
     out.weights.resize(top_k);
@@ -640,7 +644,7 @@ struct HostRef::State {
             for (std::uint32_t e = 0; e < vd; ++e) {
                 float acc = 0.0F;
                 for (std::size_t a = 0; a < visible.size(); ++a) acc = acc + bf(s[a] / z) * values[l][visible[a]][head * vd + e];
-                o[head * vd + e] = bf(bf(acc) * bf(sigmoid(gate[head * vd + e])));
+                o[head * vd + e] = ops::glu::sigmoid_gate<ops::glu::DeclaredExp, ops::glu::Round::bf16>(acc, gate[head * vd + e]);
             }
         }
         return rms_norm(linear(t(blk(l, "attn_output.weight")), o, c.hidden), &t(blk(l, "post_attention_norm.weight")), c.rms_eps);
@@ -721,14 +725,16 @@ struct HostRef::State {
         const auto wg = blk(l, "ffn_gate_exps.weight");
         const auto wu = blk(l, "ffn_up_exps.weight");
         const auto wd = blk(l, "ffn_down_exps.weight");
-        Vec acc(c.latent, 0.0F);
+        Vec expert_out(r.ids.size() * c.latent);
         for (std::size_t k = 0; k < r.ids.size(); ++k) {
             const std::size_t e = r.ids[k];
             auto g = expert_linear(wg, e * c.expert_ff, z, c.expert_ff);
             auto u = expert_linear(wu, e * c.expert_ff, z, c.expert_ff);
             const auto d = expert_linear(wd, e * c.latent, swiglu(g, u, c.swiglu_limit), c.latent);
-            for (std::size_t i = 0; i < c.latent; ++i) acc[i] = bf(acc[i] + bf(d[i] * r.weights[k]));
+            std::ranges::copy(d, expert_out.begin() + static_cast<std::ptrdiff_t>(k * c.latent));
         }
+        Vec acc(c.latent, 0.0F);
+        if (!r.ids.empty()) moe::combine_ref(preset::route_combine, 1U, c.top_k, c.latent, r.weights, expert_out, {}, acc);
         const auto routed = linear(t(blk(l, "ffn_routed_up.weight")), acc, c.hidden);
         const auto shared = linear(t(blk(l, "ffn_down_shexp.weight")),
                                    swiglu(linear(t(blk(l, "ffn_gate_shexp.weight")), xf, c.shared_ff),

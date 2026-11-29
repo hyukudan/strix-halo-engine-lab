@@ -1,6 +1,7 @@
 // MiniMax H3 single-node device forward driver (see device_forward.hpp).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "core/pointwise.hpp"
 #include <hip/hip_runtime.h>  // first: the device builtins used by the gemm reference header
 
 #include "h3/block/device_forward.hpp"
@@ -15,7 +16,7 @@
 #include "h3/block/glue.hpp"
 #include "h3/block/weights_device.hpp"
 #include "h3/gemm/api.hpp"
-#include "h3/gemm/dense.hpp"
+#include "core/bf16_wmma_rows.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/levers/fbc/fbc.hpp"
 #include "h3/levers/lora/turbo.hpp"
@@ -28,13 +29,10 @@ namespace fbcv = strix::h3::levers::fbc;
 namespace {
 
 // x[i] += d[i] (fp32, one rounding): the Turbo adaLN injection on the device adaLN output
-__global__ void add_f32_kernel(float* x, const float* d, std::uint64_t n) {
-    const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = x[i] + d[i];
-}
 void launch_add_f32(float* x, const float* d, std::uint64_t n, hipStream_t s) {
     if (!n) return;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, add_f32_kernel, dim3(static_cast<unsigned>((n + 255) / 256)), dim3(256), 0, s, x, d, n);
+    STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<dim3(static_cast<unsigned>((n + 255) / 256)), 256, 0, s>>>(
+        n, core::pointwise::Add{x, d, x}));
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("hip: add_f32 launch");
 }
 
@@ -152,7 +150,7 @@ void Bf16DeviceLinear::prepare(const std::shared_ptr<const BlockWeights>& b) {
 void Bf16DeviceLinear::run(std::uint32_t i, LinearKind kind, const std::uint16_t* x,
                           std::uint32_t m, std::uint16_t* y, void* stream) {
     const auto& w=impl_->blocks.at(i).at(static_cast<std::size_t>(kind));
-    gemm::dense_bf16(x,w.w.as<std::uint16_t>(),m,w.n,w.k,y,stream);
+    core::bf16_wmma_rows::dense_bf16(x,w.w.as<std::uint16_t>(),m,w.n,w.k,y,stream);
 }
 
 struct GemmDeviceLinear::Impl {
@@ -223,7 +221,7 @@ void GemmDeviceLinear::run(std::uint32_t block, LinearKind kind, const std::uint
     const Impl::BlockW& d = impl_->blocks.at(block);
     hipStream_t s = static_cast<hipStream_t>(stream);
     auto project=[&](const Impl::DevW& w, unsigned pitch) {
-        if (w.dense) gemm::dense_bf16(d_x,w.codes.as<std::uint16_t>(),m,w.w.n,w.w.k,d_y,stream);
+        if (w.dense) core::bf16_wmma_rows::dense_bf16(d_x,w.codes.as<std::uint16_t>(),m,w.w.n,w.w.k,d_y,stream);
         else gemm::linear(d_x,pitch,m,w.w,impl_->ws,d_y,w.w.n,s);
     };
     switch (kind) {

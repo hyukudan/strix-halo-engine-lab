@@ -2,18 +2,20 @@
 
 #include "strix/ernie/attention.hpp"
 
-#include <array>
+#include "strix/session/reference_sequence.hpp"
 
 namespace strix::ernie {
 
-using LayerObserver = std::function<void(std::size_t position, unsigned layer, const LayerResult&)>;
-using ReferenceRows = std::vector<std::vector<float>>;
-using LayerBoundaryObserver = std::function<void(unsigned layer, const ReferenceRows&)>;
+using LayerObserver = session::ReferenceLayerObserver<LayerResult>;
+using ReferenceRows = session::ReferenceRows;
+using LayerBoundaryObserver = session::ReferenceBoundaryObserver;
 
 // Candidate arithmetic for checkpoint exploration. The logits are the raw head
 // output. Keep this identity separate from a validated checkpoint reference.
 enum class CandidateActivation { swiglu, soft_clip, hard_clip };
-[[nodiscard]] ReferenceActivation candidate_activation(CandidateActivation activation);
+// declared: exp / tanh of the activation are the declared functions (moe::declared_math::DeclaredGluMath, the device's
+// bits on every platform; the host CLI's --order row-sweep), otherwise the platform libm.
+[[nodiscard]] ReferenceActivation candidate_activation(CandidateActivation activation, bool declared = false);
 
 class CpuReference {
 public:
@@ -33,17 +35,14 @@ public:
                                         const LayerObserver& observe = {}) const;
     [[nodiscard]] std::vector<float> head_input(std::span<const float> row) const;
 private:
-    void run_layer(ReferenceRows& rows, unsigned layer, AttentionHistory& history,
-                   std::size_t position, const LayerObserver& observe, bool index_prefill) const;
+    [[nodiscard]] LayerResult layer_row(unsigned layer, std::span<const float> streams, AttentionHistory& history,
+                                        bool index_prefill) const;
     ReferenceShape shape_;
     ReferenceRead read_;
     ReferenceProject project_;
     AttentionHeadExecutor execute_heads_;
     FirstRowReference block_;
-    std::array<AttentionHistory, kLayerCount> history_;
-    std::size_t max_rows_;
-    std::size_t position_ = 0;
-    bool failed_ = false;
+    session::ReferenceSequence<AttentionHistory, LayerResult, kLayerCount> sequence_;
 };
 
 } // namespace strix::ernie

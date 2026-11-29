@@ -16,7 +16,7 @@ LEGACY = ROOT / "tools/ci/profile_legacy_receipts.json"
 SHA = r"[0-9a-f]{64}"
 IDENTITY = r"[^\s{},;|=]+"
 SCOPE = re.compile(r"ladder-arm/v4;exec/v1 backend=(hip|cuda) device=([^;]+?) prompt=(\d+)"
-                   r" context=([1-9]\d*) lanes=(\d+) chunk=([1-9]\d*) prefill_rows=\d+ decode_rows=\d+"
+                   r" context=([1-9]\d*|prompt) lanes=(\d+) chunk=([1-9]\d*) prefill_rows=(\d+|prompt) decode_rows=\d+"
                    r" verify_rows=\d+ generated=\d+ settings=([^;]+);([^;]+);candidate=([^;]+);tier=(fast|turbo)")
 LEGACY_FORMS = {
     "band": re.compile(r"\.band_bound\s*=\s*true\b"),
@@ -32,6 +32,9 @@ ROW_FIELDS = {"id", "source", "lever", "value", "identity", "tier", "phase", "de
 TABLE = re.compile(r"\bLadderRow\s+\w+\s*\[[^]]*\]\s*=\s*\{")
 BINDING = re.compile(r'\bpromotion_band\s*\(\s*"([a-z0-9-]+)"\s*\)')
 LITERAL = re.compile(r"""R"([^ ()\\]{0,16})\(.*?\)\1"|/\*.*?\*/|//[^\n]*|"(?:[^"\\]|\\.)*"|(?<!\w)'(?:[^'\\]|\\.)+'""", re.S)
+# A LadderRow designated initializer `.promotion = ...` must be a literal promotion_band("id"); a member assignment
+# of a run scope (`regime.promotion = promotion_scope(...)`, `o.promotion = scope`) is not a manifest ID.
+DESIGNATED_PROMOTION = re.compile(r"(?<![\w)\]])\.promotion\s*=(?!=)")
 
 
 def check(valid, message):
@@ -91,7 +94,10 @@ def validate(entry):
     reference = entry["reference"]
     match = SCOPE.fullmatch(reference) if isinstance(reference, str) else None
     check(match, f"{key}: incomplete execution reference")
-    backend, product, prompt, _, lane, _, settings, denominator, candidate, tier = match.groups()
+    backend, product, prompt, capacity, lane, _, prefill_rows, settings, denominator, candidate, tier = match.groups()
+    if "prompt" in (capacity, prefill_rows):
+        check(capacity == prefill_rows == "prompt" and entry["phase"] == "prefill",
+              f"{key}: prompt-sized capacity requires both capacities in a prefill band")
     check(tag(product, re.escape(entry["device"]) + rf"(?::[^|]+)?\|[^|]+\|cu[1-9]\d*\|mem[1-9]\d*\|clk[1-9]\d*\|{backend}\d+\|drv\d+"),
           f"{key}: expected a full device product identity")
     arm_token = rf"({IDENTITY})=(?:{IDENTITY})?{{{IDENTITY}}}"
@@ -213,7 +219,7 @@ def source_inventory():
                 bindings[key] = name
             code = LITERAL.sub(" ", source)
             check(len(BINDING.findall(without_comments)) == len(re.findall(r"\bpromotion_band\s*\(", code))
-                  and not re.search(r"\.promotion\s*=(?!=)", code), f"{name}: use a literal promotion manifest ID")
+                  and not DESIGNATED_PROMOTION.search(code), f"{name}: use a literal promotion manifest ID")
             counts = {key: len(pattern.findall(code)) for key, pattern in LEGACY_FORMS.items() if pattern is not None}
             counts["unversioned-table-row"] = unversioned_table_rows(code)
             if any(counts.values()):

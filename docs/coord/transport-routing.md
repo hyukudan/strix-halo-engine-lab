@@ -4,6 +4,20 @@ Status: byte-movement implementation; new Qwen/MiniMax combinations await native
 build, exactness and complete-workload timing gates. The figures below are
 existing project measurements, not timings of this change.
 
+
+## USB4 stream integrity
+
+The shared USB4 host-stream transport enables integrity in every tier. Each stream
+checks sequence and CRC32C before delivery, acknowledges verified frames and retries
+damaged or missing pieces within a bounded budget. It reports `usb4 integrity` at
+startup and in its transport description. The host-stream guarantee covers only traffic
+carried by those streams. Payloads on other routes follow their own wire checks.
+
+A channel can defer its own payload CRC only when the transport verifies delivery.
+On a raw transport the channel checks the payload before publishing it to the consumer.
+`STRIX_DIST_USB4_INTEGRITY=0` selects raw USB4 host streams. Keep the setting consistent
+across the pair, including on legacy pairing plans.
+
 ## Evidence and message regimes
 
 The [communicator probe](../engine/transport/communicator.md#measurements-gpu-direct-on-2-rings-data1-of-both-cables-vs-the-host-path-on-2-streams-data0)

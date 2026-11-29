@@ -2,7 +2,8 @@
 // Deterministic greedy selection shared by the device argmax and host checks.
 // Order: logit descending, then vocabulary ID ascending. Numeric equality
 // (so +0 == -0) is a tie; nonfinite logits never win and reject the token.
-#include <cmath>
+#include "strix/head_argmax.hpp"
+
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -12,16 +13,14 @@
 #define GLM_HOST_DEVICE
 #endif
 namespace strix::glm::rtxpf::producer {
-inline constexpr std::uint32_t no_token=0xffffffffu;
-GLM_HOST_DEVICE inline bool head_better(float a,std::uint32_t ia,float b,std::uint32_t ib){
-    if(ib==no_token)return ia!=no_token;if(ia==no_token)return false;
-    return a>b||(a==b&&ia<ib);
+inline constexpr std::uint32_t no_token = ::strix::head_argmax::kNone;
+GLM_HOST_DEVICE inline bool head_better(float a, std::uint32_t ia, float b, std::uint32_t ib) {
+    return ::strix::head_argmax::better(a, ia, b, ib);
 }
 struct HeadChoice {std::uint32_t token=no_token;std::uint32_t nonfinite=0;float logit=0;};
-inline HeadChoice head_argmax(std::span<const float> logits){
-    HeadChoice c;
-    for(std::size_t j=0;j<logits.size();++j){float v=logits[j];if(!std::isfinite(v)){++c.nonfinite;continue;}if(head_better(v,std::uint32_t(j),c.logit,c.token)){c.logit=v;c.token=std::uint32_t(j);}}
-    return c;
+inline HeadChoice head_argmax(std::span<const float> logits) {
+    const auto pick = ::strix::head_argmax::reference(logits);
+    return {pick.index, pick.nonfinite, pick.value};
 }
 // The only accepted outcome: a finite winner and no nonfinite logits.
 inline std::uint32_t accept_choice(const HeadChoice& c){

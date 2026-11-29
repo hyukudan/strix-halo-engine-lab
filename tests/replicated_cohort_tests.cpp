@@ -268,6 +268,21 @@ public:
     bool restores = true;  // false: this rank's store cannot restore (a diverging replica)
     bool whole = false;    // prefill_emits_first: restore may return the whole prompt
     const std::vector<std::vector<std::uint32_t>>& state() const { return ctx_; }
+    ForwardPromptRows forward_prompt_rows() const override { return forward_limits; }
+    void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                             std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
+        std::string rec = "M";
+        for (const auto& m : prompts) {
+            if (m.first) ctx_.at(m.lane).clear();
+            ctx_.at(m.lane).insert(ctx_[m.lane].end(), m.tokens.begin(), m.tokens.end());
+            rec += std::to_string(m.lane) + (m.first ? "f:" : ":") + join(m.tokens) + ';';
+        }
+        log.push_back(rec);
+        ++mixed;
+        if (!groups.empty()) verify(groups, tokens, top);
+    }
+    ForwardPromptRows forward_limits{};  // prompt rows inside the decode forward (none by default)
+    std::uint64_t mixed = 0;
 
     std::vector<std::string> log;
     std::uint64_t forwards = 0, prefills = 0, commits = 0, releases = 0, binds = 0, controls = 0;
@@ -370,6 +385,49 @@ void run_identity(bool local_ops, const char* name) {
                                                  be0.controls + 1U;
     check(rounds == expect, n + ": control messages per call (" + std::to_string(rounds) + " vs " +
                                 std::to_string(expect) + ")");
+}
+
+// Prompt rows inside the decode forward replicate as ONE call per forward: rank 1 appends the same pieces and runs
+// the same verify rows; ids == solo, and the prompts that arrive while lanes decode take no prefill call.
+void run_forward_prompts(bool local_ops) {
+    const std::string name = std::string("forward prompts (") + (local_ops ? "local" : "sent") + ")";
+    const std::uint32_t vocab = 23, lanes = 4, rows = 8;
+    Pair link;
+    FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+    be0.forward_limits = be1.forward_limits = ForwardPromptRows{4U, 3U, 1U, 64U};
+    ReplicaOptions options;
+    options.local_ops = local_ops;
+    options.frame_words = 5;
+    Follower follower;
+    follower.start(be1, link.t1, options);
+    std::vector<CohortResult> res;
+    const auto reqs = requests(6, vocab);
+    std::uint64_t prefills_before = 0;
+    {
+        ReplicatedCohort rep(be0, link.t0, options);
+        CohortConfig cfg;
+        cfg.prompt_slice = 8;
+        cfg.prior = {13.3, 0.113, 0.13, 0.0};
+        CohortDecoder dec(rep, cfg);
+        dec.submit(reqs[0]);
+        for (int s = 0; s < 6; ++s) dec.step();
+        prefills_before = be0.prefills;
+        for (std::size_t i = 1; i < reqs.size(); ++i) dec.submit(reqs[i]);
+        dec.run();
+        res = dec.take_finished();
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty(), name + ": rank 1 finished cleanly (" + follower.error + ")");
+    check(res.size() == reqs.size(), name + ": every request finished");
+    for (const auto& r : res) {
+        const auto it = std::ranges::find_if(reqs, [&](const CohortRequest& q) { return q.id == r.id; });
+        check(it != reqs.end() && r.error.empty() && r.ids == solo(*it, vocab), name + ": ids == solo for " + std::to_string(r.id));
+    }
+    check(be0.mixed > 0 && be0.mixed == be1.mixed, name + ": mixed forwards ran on both ranks");
+    check(be0.prefills == prefills_before, name + ": no prefill call for prompts that arrived while a lane decoded");
+    check(be0.log == be1.log, name + ": rank 1 made exactly rank 0's backend calls");
+    check(be0.state() == be1.state(), name + ": per-lane state equal on both ranks");
 }
 
 // The optional hooks replicate: a group pass is a call; capture and a restore that found rows ride on the next
@@ -575,8 +633,7 @@ void run_score_reads(strix::dist::Transport& t0, strix::dist::Transport& t1) {
         const std::uint32_t tokens[2] = {4, 5};
         std::uint32_t top[2] = {};
         rep.verify(groups, tokens, top);
-        read0 = rep.read_final_logits(0)[0];
-        read1 = rep.read_final_logits(1)[0];
+        read0 = rep.read_final_logits(0)[0];  // lane 1 has no score consumer: never read
         const std::uint32_t accept[2] = {1, 1};
         rep.commit(accept);
         rep.close();
@@ -586,8 +643,9 @@ void run_score_reads(strix::dist::Transport& t0, strix::dist::Transport& t1) {
     follower.thread.join();
     check(follower.error.empty(), name + ": rank 1 finished cleanly (" + follower.error + ")");
     check(be0.log == be1.log, name + ": both ranks ran the same verify route and reads");
-    check(std::ranges::find(be1.log, "V0x1r;1x1r;4,5,") != be1.log.end(), name + ": rank 1 ran both groups as read");
-    check(read0 == 0.0F && read1 == 1.0F, name + ": both lanes' scores read back on rank 0");
+    check(std::ranges::find(be0.log, "V0x1r;1x1;4,5,") != be0.log.end(), name + ": rank 0 ran the scheduler's read flags");
+    check(std::ranges::find(be1.log, "V0x1r;1x1;4,5,") != be1.log.end(), name + ": rank 1 ran the same read flags");
+    check(read0 == 0.0F && read1 == -1.0F, name + ": the read lane's scores read back on rank 0");
 }
 
 void run_verify_allocation_failure() {
@@ -1023,6 +1081,8 @@ int main() {
     run_whole_restore(false, false);
     run_hooks(true, false);
     run_hooks(false, false);
+    run_forward_prompts(true);
+    run_forward_prompts(false);
     run_hooks(true, true);
     run_hooks(false, true);
     run_tamper();

@@ -11,6 +11,7 @@
 //      (for example `MTP/NAME.gguf`), by its logical name in the engine's drafter directory (`MTP/LOGICAL`), or by
 //      its logical name beside the model, with the registry's exact size.
 // A candidate named `preferred` (the recommended one) is tried first; the rest follow in registry order.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -49,6 +50,31 @@ inline std::optional<std::uint64_t> regular_file_size(const std::filesystem::pat
     return static_cast<std::uint64_t>(size);
 }
 } // namespace detail
+
+// Some bundles identify their sidecar by a published filename suffix. Use
+// the same deterministic order for real files and inspection probes.
+template <class List, class IsFile>
+std::string find_drafter_by_suffix(const std::string& directory, std::string_view suffix, List list, IsFile is_file) {
+    auto names = list(directory);
+    std::sort(names.begin(), names.end());
+    for (const auto& name : names) {
+        if (!name.ends_with(suffix)) continue;
+        const auto path = (std::filesystem::path(directory) / name).generic_string();
+        if (is_file(path)) return path;
+    }
+    return {};
+}
+
+inline std::string find_drafter_by_suffix(const std::filesystem::path& model, std::string_view suffix) {
+    const auto directory = model.has_parent_path() ? model.parent_path() : std::filesystem::path(".");
+    return find_drafter_by_suffix(directory.generic_string(), suffix, [](const std::string& root) {
+        std::vector<std::string> names;
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(root, error), end; !error && it != end; it.increment(error))
+            names.push_back(it->path().filename().string());
+        return names;
+    }, [](const std::string& file) { return detail::regular_file_size(file).value_or(0U) != 0U; });
+}
 
 // Finds the preferred drafter that exists with the registry size. `rejected` (optional) collects files that
 // exist under a registry name but have another size, so a fallback notice can say why a file was not taken.

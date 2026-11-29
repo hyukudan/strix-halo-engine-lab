@@ -527,6 +527,30 @@ state = "implemented"
 sources = ["apps/ernie_inventory_main.cpp","src/ernie/inventory.cpp"]
 note = "Host checkpoint inventory, tokenizer and operator references only. Native execution and qualification are pending."
 
+[[support]]
+family = "ernie"
+format = "safetensors-mxfp4-fp8"
+backend = "hip"
+arch = "gfx1151"
+os = "linux"
+function = "pair/multi-node"
+state = "connected"
+sources = ["apps/ernie_rank_main.hip","src/ernie/hip/rank_device.hpp","include/strix/ernie/pair_session.hpp"]
+entrypoint = "strix-ernie-rank --rank R --model RANK_COPY_DIR --generate N --chat PROMPT.u32:EXPECT.u32"
+note = "Device pair, layers [0,22) and [22,43) over the pair link. EXACT. Attention limits until the compressor and indexer land: 127 positions (high-compression cache), 2,176 (MLA cache). See the model page."
+
+[[support]]
+family = "ernie"
+format = "safetensors-mxfp4-fp8"
+backend = "hip"
+arch = "gfx1151"
+os = "linux"
+function = "serve"
+state = "connected"
+sources = ["src/ernie/serve/session_service.cpp","src/ernie/serve/hip_session.hip","src/serve/run.cpp"]
+entrypoint = "strix-serve --model ernie-5.5-flash-preview -- --rank R --model RANK_COPY_DIR"
+note = "Common-shell adapter on the Strix pair: rank 0 serves HTTP, rank 1 follows. Same attention limits as the pair row. Served receipt pending."
+
 [[consumer]]
 component = "FP16 tall dense core"
 operation = "Pack activation tiles"

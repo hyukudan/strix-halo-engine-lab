@@ -13,7 +13,12 @@
 // reach positions the warm-up did not); a full-context warm-up would cost a full-context prefill at every start. Nor
 // data that depends on the token ids: file-backed per-token rows the memory cannot keep resident are still read on
 // the first request that uses those tokens.
-// Opt-in: STRIX_SERVE_WARMUP=1 warms the request path; unset or 0 preserves the lazy start.
+// Default on: unset or STRIX_SERVE_WARMUP=1 warms the request path; STRIX_SERVE_WARMUP=0 keeps the lazy start.
+// Receipt (Qwen HIP batched serve, gfx1151, 8 slots, every slot built at start, same token ids in every request and
+// cohort, two starts): the first 2,136-token prompt 915..920 tok/s against 450..952 lazily, the first 4- and
+// 8-request cohorts 60.7..64.5 / 69.0..70.8 tok/s against 29..40 / 23..35 (a repeated 8-request cohort 71..73), and
+// the server listens sooner (77 s against 81..142 s: the warm-up's prefill pages the file-backed tensors in, so the
+// start re-warm reads 1.5..5 s instead of 30..88 s).
 //
 // Failure (bounded fail-open): the warm-up is one request of bounded size (at most T prompt rows and `outputs` tokens).
 // When the request path reports that request as failed (StartupWarmupFailed: the runner finished it with an error, as
@@ -35,7 +40,7 @@
 namespace strix::serve {
 
 inline constexpr lever::Decl startup_warmup_lever{
-    "serve-startup-warmup", "STRIX_SERVE_WARMUP", lever::Exactness::bitwise, false, {}, {},
+    "serve-startup-warmup", "STRIX_SERVE_WARMUP", lever::Exactness::bitwise, true, {}, {},
     "server start, first-use request-path scratch sized before listening (docs/toggles.md)"};
 
 [[nodiscard]] inline bool startup_warmup_enabled() { return lever::select(startup_warmup_lever, {}).on; }

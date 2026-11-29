@@ -371,13 +371,10 @@ void XferExchange::merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t 
     const std::size_t bytes = sizeof(MergeCtl) + static_cast<std::size_t>(n) * sizeof(MergeRow);
     std::memcpy(merge_tx_.data(), &ctl, sizeof(ctl));
     std::memcpy(merge_tx_.data() + sizeof(ctl), rows, n * sizeof(MergeRow));
-    Exchanger& x = ensure(s);
-    ok(hipMemcpyAsync(x.tx(), merge_tx_.data(), bytes, hipMemcpyHostToDevice, s), "merge up");
-    x.send(bytes, Tag{Kind::control, static_cast<std::uint32_t>(layer_ / 2), step_}, Publish::kernel);
-    const void* peer = x.recv();
-    ok(hipMemcpyAsync(merge_rx_.data(), peer, bytes, hipMemcpyDeviceToHost, s), "merge down");
-    ok(hipStreamSynchronize(s), "merge sync");
-    x.drain();  // validate identity, size and CRC before trusting the packet
+    // Host control on the shared channel: same frame and checks (identity, size, CRC) as a device message, verified
+    // before it returns, without the upload / publish kernel / stream wait / download round trip.
+    ensure(s).exchange_host(merge_tx_.data(), merge_rx_.data(), bytes,
+                            Tag{Kind::control, static_cast<std::uint32_t>(layer_ / 2), step_});
     MergeCtl pc{};
     std::array<MergeRow, 8> peer_rows{};
     std::memcpy(&pc, merge_rx_.data(), sizeof(pc));

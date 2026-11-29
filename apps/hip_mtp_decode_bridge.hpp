@@ -2980,7 +2980,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             return ngram;
         };
         // --mtp-ngram-draft=ctx|copy: the context drafter instead of the extension (same admission).
-        const auto enable_ngram=[&](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt){
+        const auto enable_ngram=[&](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
+                                    bool active_wide_context = false){
             if(!m.ngram_context) {greedy.enable_ngram_draft(prompt,ngram_config());return;}
             MtpContextDraftConfig context;context.copy_edit=m.ngram_copy_edit;
             // =wide proposes only from a 16-token unanimous anchor (ABA t28: json +1.7 % -> +0.2 %, rewrite -36.8 % ->
@@ -2992,9 +2993,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 if(end && *end==',') context.chain_resume=static_cast<std::uint32_t>(std::strtoul(end+1,nullptr,10));
             }
             if(const char* v=std::getenv("STRIX_MTP_WIDE_ANCHOR")) context.wide_anchor=static_cast<std::uint32_t>(std::strtoul(v,nullptr,10));
-            // =wide: the extension drafts every ordinary cycle; the context drafter only observes and proposes wide.
-            if(m.ngram_wide_only) greedy.enable_ngram_draft(prompt,ngram_config());
-            greedy.enable_context_draft(prompt,m.ngram_wide_only?mtp_context_observe_config(context):context,m.ngram_wide_only);
+            // In explicit wide mode, the context drafter only observes ordinary cycles. A native
+            // bundle's active context drafter also proposes inside the packed cohort's window.
+            const bool observe_only = m.ngram_wide_only && !active_wide_context;
+            if (observe_only) greedy.enable_ngram_draft(prompt, ngram_config());
+            greedy.enable_context_draft(prompt, observe_only ? mtp_context_observe_config(context) : context, observe_only);
         };
         const auto enable_draft_on=[&](HipMtpRuntime& draft_runtime,std::span<const std::uint32_t> prompt,
             const std::shared_ptr<TokenSampler>& draft_sampler) {
@@ -3295,12 +3298,13 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 runner.growth_memory_ok=parents->batch_memory_ok;
                 if(parents->grow_batch_slot) runner.grow_factory=[&] {return prepare_slot(parents->grow_batch_slot(), runner.slots());};
                 // Prompt lookup in batched decoding: the engine's --mtp-ngram-draft mode, resolved and built as for the
-                // single request's builder (mtp_batch_lookup + enable_ngram): only explicit =on/ctx/copy/wide enables it;
-                // =auto (the default) keeps the existing batch OFF behavior. STRIX_BATCH_NGRAM overrides it (0 = off). A request forces it
+                // single request's builder (mtp_batch_lookup + enable_ngram). Native bundles admit lookup
+                // by default. STRIX_BATCH_NGRAM overrides it (0 = off). A request forces it
                 // on/off. Solo cycles use it as a single request does; cohort cycles keep only context rows at the chain
                 // gate (STRIX_BATCH_NGRAM_GATE, default 0.9). Greedy requests only.
                 {
-                    const auto lookup=mtp_batch_lookup(m,std::getenv("STRIX_BATCH_NGRAM"));
+                    const auto lookup = mtp_batch_lookup(m, std::getenv("STRIX_BATCH_NGRAM"),
+                                                         options.mtp_native_bundle && !options.baseline);
                     runner.wide_rows=wide_rows;
                     if(!runner.wide_rows.empty()) {
                         // Startup check of the owners the wide cycle needs (same lookup the cycle builds from), so a
@@ -3314,7 +3318,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                                 throw std::invalid_argument(split_profile ? "--mtp-copy-wide-rows: no decode-profile wide owner of a listed size on the server"
                                                                   : "--mtp-copy-wide-rows requires an all-rows tiled tail block of each listed size on the server");
                         }
-                        runner.enable_wide=[&enable_ngram](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt){enable_ngram(greedy,prompt);};
+                        runner.enable_wide = [&enable_ngram, active = lookup.default_context && m.copy_wide_default](
+                            HipMtpGreedyRuntime& greedy, std::span<const std::uint32_t> prompt) {
+                            enable_ngram(greedy, prompt, active);
+                        };
                     }
                     runner.enable_context=[lookup,&enable_ngram,&m](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
                         const std::shared_ptr<TokenSampler>& request_sampler,std::optional<bool> request) {

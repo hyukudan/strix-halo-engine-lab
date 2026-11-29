@@ -21,6 +21,16 @@ namespace strix::core {
 
 #if defined(__HIPCC__)
 
+__host__ __device__ inline std::uint32_t greedy_reply_token(const HipGreedyRowsReply& reply) {
+    return reply.status != 0U ? head_argmax::kNone : reply.token;
+}
+
+struct StoreGreedyReplyToken {
+    const HipGreedyRowsReply* reply;
+    std::uint32_t* result;
+    __device__ void operator()(std::size_t) const { *result = greedy_reply_token(*reply); }
+};
+
 // Greedy over a contiguous logits matrix in one stream. The shared selector
 // handles rows in bounded launch groups and returns mapped replies. Read a
 // reply only after the producer and all groups have completed on that stream.
@@ -111,7 +121,7 @@ public:
     [[nodiscard]] unsigned token(std::size_t row = 0) const {
         if (row >= submitted_rows_) throw std::out_of_range("invalid resident HIP greedy reply row");
         const auto reply = replies_[row / hip_greedy_rows_max].get()[row % hip_greedy_rows_max];
-        return reply.status != 0U ? head_argmax::kNone : reply.token;
+        return greedy_reply_token(reply);
     }
 
 private:

@@ -46,8 +46,8 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     // the ladder noise (20,480 flat decoder row-layers against the 24,150-row exact cone). A run that needs every decoder
     // row (a deferred serve piece, in-run prefix snapshots, a group pass) takes the exact plan instead. Set, it enters
     // the profile fingerprint (rank agreement, prefix-cache identity).
-    {"decoder_replay", "STRIX_DS41_DECODER_REPLAY", "", {"", "512", "", ""}, "0", strix::profile::Kind::bit_changing,
-     {true, true, true, false}, {true, false, true, false}, "", "0",
+    {"decoder_replay", "STRIX_DS41_DECODER_REPLAY", "", {"", "512", "", "256"}, "0", strix::profile::Kind::bit_changing,
+     {true, true, true, false}, {true, false, true, true}, "", "0",
      "FAST bounded decoder replay R=512 (ds41-replay-r512-v1, key floor round_down(T - R, 256)) over D1, prompts "
      "4,096..8,192. Held-out gate v2 (heldout/v1, 13 windows / 819 rows): FAST PASS 8,128 (KL 0.0104, top-1 0.970, "
      "dNLL +0.0010 se 0.0067, flips 0.42 x null). R=256 (explicit only) fails FAST in both bands",

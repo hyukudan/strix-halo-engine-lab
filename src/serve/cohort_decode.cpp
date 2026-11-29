@@ -105,21 +105,34 @@ struct LaneSpecCounts {
     std::uint64_t steps = 0, suspends = 0, resumes = 0;
 };
 std::string lane_speculation_receipt(const LaneSpeculator& sp, std::uint32_t lane, const LaneSpecCounts& counts) {
-    const auto& drafter = sp.drafter();
-    const auto& stats = drafter.stats();
-    const auto& arbiter = drafter.arbiter();
+    // Every drafter's own passes (one drafter, or one per arm under the selector: an idle arm follows without passes).
+    const auto& arbiter = sp.drafter().arbiter();
+    std::uint64_t passes = 0, emitted = 0;
+    for (const auto* d : sp.drafters()) {
+        passes += d->stats().passes;
+        emitted += d->stats().emitted;
+    }
     const auto u = [](std::uint64_t v) { return std::to_string(v); };
     const auto b = [](bool v) { return std::string(v ? "true" : "false"); };
     const auto source = [&](spec::Source s) {
         const auto k = static_cast<std::size_t>(s);
-        return "{\"passes\":" + u(stats.source_passes[k]) + ",\"proposed\":" + u(stats.source_proposed[k]) +
-               ",\"accepted\":" + u(stats.source_accepted[k]) + "}";
+        std::uint64_t n = 0, proposed = 0, accepted = 0;
+        for (const auto* d : sp.drafters()) {
+            n += d->stats().source_passes[k];
+            proposed += d->stats().source_proposed[k];
+            accepted += d->stats().source_accepted[k];
+        }
+        return "{\"passes\":" + u(n) + ",\"proposed\":" + u(proposed) + ",\"accepted\":" + u(accepted) + "}";
     };
+    const auto* selector = sp.selector();
+    const std::string arms = selector ? ",\"arms\":" + u(selector->size()) + ",\"switches\":" + u(selector->switches()) +
+                                            ",\"selector\":\"" + spec::selector_receipt(*selector) + "\""
+                                      : std::string();
     return "{\"lane\":" + u(lane) + ",\"steps\":" + u(counts.steps) + ",\"suspends\":" + u(counts.suspends) +
            ",\"resumes\":" + u(counts.resumes) + ",\"chained\":" + b(sp.chained()) + ",\"lookup_only\":" +
            b(sp.lookup_only()) + ",\"chain_starts\":" + u(sp.chain_starts()) + ",\"ready_false\":" +
-           u(sp.ready_refusals()) + ",\"chain_null\":" + u(sp.chain_refusals()) + ",\"passes\":" + u(stats.passes) +
-           ",\"emitted\":" + u(stats.emitted) + ",\"model\":" + source(spec::Source::model) + ",\"lookup\":" +
+           u(sp.ready_refusals()) + ",\"chain_null\":" + u(sp.chain_refusals()) + arms + ",\"passes\":" + u(passes) +
+           ",\"emitted\":" + u(emitted) + ",\"model\":" + source(spec::Source::model) + ",\"lookup\":" +
            source(spec::Source::lookup) + ",\"serial\":" + source(spec::Source::serial) + ",\"episode_open\":" +
            b(arbiter.episode_open()) + ",\"episode_closed_loss\":" + b(arbiter.episode_loss_ms() >= 0.0) + "}";
 }
@@ -127,6 +140,12 @@ std::string lane_speculation_receipt(const LaneSpeculator& sp, std::uint32_t lan
 
 void CohortBackend::prefill_group(std::span<const CohortPrompt> members) {
     for (const auto& m : members) prefill(m.lane, m.tokens, m.first);
+}
+
+void CohortBackend::verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                                        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+    for (const auto& m : prompts) prefill(m.lane, m.tokens, m.first);
+    if (!groups.empty()) verify(groups, tokens, top);
 }
 
 struct CohortDecoder::Lane {
@@ -155,6 +174,7 @@ struct CohortDecoder::Lane {
     bool decoded = false;             // a decode pass ran since the prompt finished (burst follow-up group rule)
     bool whole = false;               // the backend's prefill reads the whole prompt and emits the first id
     bool first_due = false;           // whole prompt restored: the first id is due from the restored last row
+    bool riding = false;              // the prompt is served inside decode forwards (CohortConfig::forward_prompts)
     // Bounded slices (prompt_slice_decoding): the rows [region_start, region_end) the unbounded schedule passes in one
     // call and the end of the backend chunk being read (prompt_read units).
     std::uint64_t region_start = 0, region_end = 0, chunk_end = 0;
@@ -186,6 +206,9 @@ struct CohortDecoder::StepScratch {
     std::vector<GroupCandidate> candidates;
     std::vector<CohortPrompt> members;
     std::vector<Lane*> run;
+    std::vector<char> ride;              // per lane: its prompt rides in this step's decode forward
+    std::vector<CohortPrompt> riders;    // the prompt pieces of this step's decode forward
+    std::vector<Lane*> rider_run;        // their lanes
     std::vector<DecodeLane> decode;
     std::vector<LaneDemand> demands;
     std::vector<std::uint32_t> device;
@@ -596,12 +619,31 @@ void CohortDecoder::step() {
     for (auto& [l, error] : first_done) finish(*l, std::move(error));
     first_done.clear();
 
+    // 0. Prompts inside the decode forward (CohortConfig::forward_prompts): while a lane decodes, a fresh prompt within
+    // the backend's ForwardPromptRows rides in the decode round's forward; once riding, it rides to its end (its cuts
+    // stay within the backend's limits). Riding lanes take no part in the prompt service below.
+    const ForwardPromptRows fwd = config_.forward_prompts && !config_.uniform_verify_windows
+        ? backend_.forward_prompt_rows() : ForwardPromptRows{};
+    auto& ride = round.ride;
+    ride.assign(lanes_.size(), 0);
+    bool any_ride = false;
+    if (fwd.enabled()) {
+        const bool decoder_live = std::any_of(lanes_.begin(), lanes_.end(), [](const auto& l) { return l && l->prompt_left() == 0; });
+        for (std::size_t i = 0; i < lanes_.size(); ++i) {
+            const auto& l = lanes_[i];
+            if (!l || l->prompt_left() == 0) continue;
+            const bool fresh = l->prompt_read == l->prompt_start && l->prompt_left() <= fwd.prompt_rows;
+            ride[i] = l->riding || (decoder_live && fresh) ? 1 : 0;
+            any_ride = any_ride || ride[i] != 0;
+        }
+    }
+
     // 1. Prompt service: decode first, one bounded slice of the chosen prompt (short-first with aging, prompt debt).
     auto& step_lanes = round.step_lanes;
     step_lanes.clear();
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         const auto& l = lanes_[i];
-        if (!l) continue;
+        if (!l || ride[i] != 0) continue;
         StepLane s;
         s.lane = static_cast<std::uint32_t>(i);
         s.prompt = l->prompt_left() > 0;
@@ -665,7 +707,7 @@ void CohortDecoder::step() {
         std::int64_t oldest = -1;
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             const auto& c = lanes_[i];
-            if (c && c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
+            if (c && ride[i] == 0 && c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
                 (oldest < 0 || c->order < lanes_[static_cast<std::size_t>(oldest)]->order))
                 oldest = static_cast<std::int64_t>(i);
         }
@@ -697,7 +739,7 @@ void CohortDecoder::step() {
                 const auto& c = lanes_[i];
                 // a multi-pass group also takes waiting prompts older than the head (the planner's short-first pick):
                 // they are served earlier, never later, than they would be alone
-                if (c && i != head && c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
+                if (c && i != head && ride[i] == 0 && c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
                     (passes > 1U || c->order > h.order))
                     others.push_back(static_cast<std::uint32_t>(i));
             }
@@ -815,7 +857,11 @@ void CohortDecoder::step() {
     decode_ids.clear();
     double spec_ms = 0;
     std::size_t spec_lanes = 0;
-    const bool speculate = config_.lane_speculation.enabled && live() <= config_.lane_speculation.max_live;
+    const auto live_lanes = live();
+    const auto& lane_speculation = config_.lane_speculation;
+    const bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
+    const auto spec_rows = speculate ? 1U + spec::draft_depth_for_lanes(
+        lane_speculation.max_draft_by_live, live_lanes, lane_speculation.max_rows - 1U) : 0U;
     for (const auto id : plan.decode_lanes) {
         Lane& l = *lanes_[id];
         l.decoded = true;  // a decode pass (round or speculator step) runs for it in this step
@@ -846,11 +892,12 @@ void CohortDecoder::step() {
             const std::uint64_t room_pos = backend_.max_positions() - l.position;  // rows position .. position + R - 1
             const std::uint64_t window = std::max<std::uint32_t>(backend_.max_window(id), 1U);
             const auto room = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>({left, room_pos, std::uint64_t{lane_spec_rows_}, window}));
+                std::min<std::uint64_t>({left, room_pos, lane_spec_rows_, window, spec_rows}));
             spec::StepParams params;
             params.remaining = params.max_rows = room;
             params.context = l.position;
-            if (l.request.stop.size() == 1U) params.eos = l.request.stop.front();
+            params.live_lanes = live_lanes;
+            params.stop_tokens = l.request.stop;
             std::vector<std::uint32_t> out;
             const spec::StepRecord record = sp->step(out, params);
             if (record.emitted == 0U || out.empty() || out.size() > room)
@@ -895,6 +942,47 @@ void CohortDecoder::step() {
     auto& run = round.run;
     run.clear();
     for (const auto id : decode_ids) run.push_back(lanes_[id].get());
+    // The riding prompts' pieces, oldest first: after every decoding lane's certain row, before any draft row, within
+    // the backend's limits (the rows left after the certain rows; at least one while lanes <= rows_per_forward).
+    auto& riders = round.riders;
+    auto& rider_run = round.rider_run;
+    riders.clear();
+    rider_run.clear();
+    std::uint32_t rider_rows = 0;
+    if (any_ride) {
+        const std::uint32_t forward_rows = backend_.rows_per_forward();
+        std::uint64_t room = std::min<std::uint64_t>(fwd.rows, forward_rows > run.size() ? forward_rows - run.size() : 0U);
+        for (std::size_t i = 0; i < lanes_.size(); ++i)
+            if (ride[i] != 0) rider_run.push_back(lanes_[i].get());
+        std::sort(rider_run.begin(), rider_run.end(), [](const Lane* a, const Lane* b) { return a->order < b->order; });
+        std::size_t kept = 0;
+        for (Lane* l : rider_run) {
+            const std::uint64_t take = std::min<std::uint64_t>({fwd.piece(l->prompt_read == 0), l->prompt_left(), room});
+            if (take == 0U) continue;
+            const auto lane = static_cast<std::uint32_t>(std::find_if(lanes_.begin(), lanes_.end(), [&](const auto& p) {
+                                                             return p.get() == l;
+                                                         }) - lanes_.begin());
+            riders.push_back({lane, std::span<const std::uint32_t>(l->request.prompt.data() + l->prompt_read, take),
+                              l->prompt_read == 0});
+            rider_run[kept++] = l;
+            room -= take;
+            rider_rows += static_cast<std::uint32_t>(take);
+        }
+        rider_run.resize(kept);
+    }
+    // After the forward: the riders' rows are committed (prefill semantics), then their first ids (emit_first).
+    const auto advance_riders = [&] {
+        for (const auto& m : riders) {
+            Lane& l = *lanes_[m.lane];
+            l.riding = true;
+            l.prompt_read += m.tokens.size();
+            l.position += m.tokens.size();
+            if (l.request.prefilled) l.request.prefilled(l.prompt_read);
+        }
+        forward_prompt_rows_ += rider_rows;
+        ++forward_prompt_passes_;
+        for (const auto& m : riders) emit_first(m.lane);
+    };
     // trace_steps: one line per step, after its accounting (debt_ms is the decode still owed after this step).
     const auto trace = [&](std::size_t decode_lanes, double decode_ms) {
         if (!config_.trace_steps) return;
@@ -910,6 +998,30 @@ void CohortDecoder::step() {
                      end - step_start_ms, waiting, planner_.debt_ms());
         last_step_end_ms_ = end;
     };
+    if (run.empty() && !riders.empty()) {  // no decode round this step (lone-lane speculation): the riders alone
+        const double r0 = now_ms();
+        try {
+            backend_.verify_with_prompts(riders, std::span<const CohortGroup>(), std::span<const std::uint32_t>(),
+                                         std::span<std::uint32_t>());
+        } catch (const std::exception& ex) {
+            const auto fail = [&] {
+                fail_lanes(rider_run, std::string("prefill: ") + ex.what());
+                for (auto& [l, error] : done) finish(*l, std::move(error));
+                done.clear();
+            };
+            if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
+                cleanup_keeping_contract_error(fail);
+                throw;
+            }
+            fail();
+            return;
+        }
+        const double ms = now_ms() - r0;
+        prompt_ms += ms;
+        prompt_ms_ += ms;
+        prompt_rows += rider_rows;
+        advance_riders();
+    }
     if (run.empty()) {
         planner_.account(prompt_ms, spec_ms, 0.0, prompt_rows);
         trace(spec_lanes, spec_ms);
@@ -1020,7 +1132,7 @@ void CohortDecoder::step() {
         demands[k].waited_ms = l.waited_ms;
     }
     RowLimits row_limits;
-    row_limits.rows_per_forward = uniform ? batch_rows : backend_rows;
+    row_limits.rows_per_forward = uniform ? batch_rows : backend_rows - rider_rows;
     row_limits.uniform_windows = uniform;
     row_limits.drain = waiting_.empty();  // nobody waits for a lane: a lane that ends early frees nothing
     const RowPlan& rp = round.row_planner.plan(demands, fitted_cost(sums_, config_, static_cast<std::uint32_t>(n)),
@@ -1060,12 +1172,14 @@ void CohortDecoder::step() {
             if (auto& selection = run[k]->request.selection) selection->discard();
         verification_ = std::move(scratch);
         fail_lanes(std::span<Lane* const>(run.data(), n), std::string(what) + ": " + ex.what());
+        if (!rider_run.empty()) fail_lanes(rider_run, std::string(what) + ": " + ex.what());
         // Lanes that already finished in this step's speculator pass are not in `run`: finish them as well.
         for (auto& [l, error] : done) finish(*l, std::move(error));
         done.clear();
     };
     try {
-        backend_.verify(groups, tokens, top);
+        if (riders.empty()) backend_.verify(groups, tokens, top);
+        else backend_.verify_with_prompts(riders, groups, tokens, top);
     } catch (const std::logic_error& ex) {  // contract violations stay fatal after the cleanup
         cleanup_keeping_contract_error([&] { fail_forward("verify", ex); });
         throw;
@@ -1073,6 +1187,7 @@ void CohortDecoder::step() {
         fail_forward("verify", ex);
         return;
     }
+    if (!riders.empty()) advance_riders();
     keep.resize(n);
     // Round sampling: a backend that samples on the device may decide every sampled lane of the step in one call.
     auto& samples = round.samples;
@@ -1157,6 +1272,7 @@ void CohortDecoder::step() {
     std::uint32_t total_rows = 0;
     for (const auto& g : groups) total_rows += g.rows;
     rows_ += total_rows;
+    total_rows += rider_rows;  // the forward's rows: its prompt rows are priced as rows (the row cost fit)
     observe_cost(total_rows, static_cast<std::uint32_t>(n), decode_ms);
     // last_decode_ms_ prices the decode round a prompt pass waits beside (the gap bound). A round that carried draft
     // rows is priced without them (the fitted row cost per draft row): a prompt arriving raises the live lanes and the

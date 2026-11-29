@@ -1,7 +1,9 @@
 // MTP assistant drafter: safetensors loader, synthetic weights, host g4-v1 reference.
+#include "strix/env_flags.hpp"
 #include "mtp.hpp"
 #include "gemma4/kernels/ops.hpp"
 #include "gemma4/model/model.hpp"
+#include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -60,7 +62,7 @@ void Config::validate() const {
     require(embedding_scale == gemma4::embedding_scale, "embedding scale");
 }
 std::uint32_t top_k_from_environment(std::uint32_t fallback) {
-    const char* v = std::getenv("STRIX_G4_MTP_TOPK");
+    const char* v = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_TOPK");
     if (!v || !*v) return fallback;
     const auto k = std::strtoul(v, nullptr, 10);
     require(k >= 1 && k <= 64, "STRIX_G4_MTP_TOPK must be 1..64");
@@ -152,7 +154,7 @@ float builtin_confidence_tau(std::string_view sha) {
 Weights Weights::load(const std::filesystem::path& path, WeightFormat matrices) {
     (void)mtp_format_check(matrices);
     const auto directory = resolve_drafter(path);
-    require(!directory.empty(), "no MTP drafter at " + path.string() + " (model.safetensors or " + drafter_subdirectory + "/)");
+    require(!directory.empty(), "no MTP drafter at " + path.string() + " (model.safetensors or " + std::string(drafter_subdirectory) + "/)");
     ConfidenceKeys confidence;
     if (std::filesystem::exists(directory / "config.json")) {
         const auto cfg = read_json(directory / "config.json");

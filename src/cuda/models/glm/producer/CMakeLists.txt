@@ -77,10 +77,14 @@ add_test(NAME producer_decode_host COMMAND glm_native_decode_host "${CMAKE_BINAR
 set_tests_properties(producer_decode_host PROPERTIES FIXTURES_SETUP glm_decode_receipt)
 add_test(NAME producer_decode_python COMMAND python -B "${REPO}/tests/glm_native/test_decode.py" --build "${CMAKE_BINARY_DIR}" --receipt "${GLM_DECODE_RECEIPT}")
 set_tests_properties(producer_decode_python PROPERTIES FIXTURES_REQUIRED glm_decode_receipt)
-foreach(kind native kda dsa head)
-  add_library(producer_${kind} STATIC "../${kind}.cu")
-endforeach()
+set(CUDA_CORE "${REPO}/src/cuda/core")
+add_library(producer_native STATIC "${CUDA_CORE}/moe_trellis.cu")
+add_library(producer_head STATIC "${CUDA_CORE}/trellis_head.cu")
+add_library(producer_kda STATIC "${CUDA_CORE}/kda.cu")
+add_library(producer_dsa STATIC "../dsa.cu")
 add_library(producer_runtime STATIC runtime.cu)
+include("${REPO}/cmake/StrixSpec.cmake")
+target_link_libraries(producer_runtime PRIVATE strix_spec)
 # Shared device catalogue + memory budget resolver (strix/device/budget.hpp): --device-profile NAME.
 include("${REPO}/cmake/StrixDevice.cmake")
 add_executable(glm_native_service service.cpp)
@@ -98,7 +102,7 @@ add_executable(glm_kda_bench "${BENCH}/kda_bench.cu")
 target_link_libraries(glm_kda_bench PRIVATE producer_kda)
 add_executable(glm_dsa_bench "${BENCH}/dsa_bench.cu")
 target_link_libraries(glm_dsa_bench PRIVATE producer_dsa producer_native)
-# GPU exactness of the few-row trellis kernels (row_mma.cuh) vs the CUTLASS paths; run by hand on a GPU.
+# GPU exactness of the few-row trellis kernels vs the CUTLASS paths; run by hand on a GPU.
 add_executable(glm_row_mma_test "${BENCH}/row_mma_test.cu")
 target_link_libraries(glm_row_mma_test PRIVATE producer_native)
 # The shared tierstream cache library built from its read-only source into

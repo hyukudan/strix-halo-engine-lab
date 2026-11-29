@@ -176,6 +176,11 @@ public:
         std::uint32_t window = 0, drafted = 0;
         bool rule = true; // false: the window did not come from the confidence rule (prompt-lookup proposal)
     };
+    // Return the actual number of proposals when a drafter cannot fill its admitted window.
+    virtual Confident propose_admitted(std::uint32_t anchor, std::uint64_t position, std::uint32_t k, bool forced) {
+        (void)forced;
+        return {propose_window(anchor, position, k), k, k, false};
+    }
     [[nodiscard]] virtual bool confidence_capable() const { return false; }
     // The window configuration this session runs with: an env-explicit config as is, a per-drafter (default ON) one
     // resolved from the drafter's config file / builtin default. Non-capable sessions never run the window.

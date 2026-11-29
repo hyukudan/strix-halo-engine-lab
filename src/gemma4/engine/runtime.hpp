@@ -3,6 +3,7 @@
 #include "host_backend.hpp"
 #include "api.hpp"
 #include "strix/profiles/gemma4.hpp"
+#include "strix/profile/promotion_scope.hpp"
 #include "gemma4/eagle/session.hpp"
 #include "gemma4/eagle/mtp/session.hpp"
 
@@ -10,6 +11,7 @@ namespace strix::gemma4::engine {
 
 struct Options {
     std::filesystem::path model, rope, tokenizer, draft, draft_rope, draft_eagle, draft_mtp, chat, ids;
+    std::filesystem::path default_block_draft, default_block_rope;
     std::filesystem::path exl3_arm; // explicit changed-weight identity; model supplies BF16 exemptions
     std::vector<std::filesystem::path> fixtures;
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
@@ -35,13 +37,21 @@ struct Options {
 Options parse_options(int argc, char** argv);
 // The decode regime of one decode run on this device (prompt length and the ladder execution word): the single place
 // the one-prompt CLI and the server spell it. No regime off gfx1151 or without a device backend.
-struct DecodeRegime { std::uint64_t prompt_tokens = 0; std::string execution; };
+// promotion_execution: the promotion key of the same run (empty unless the run spells it: promotion_key_wanted()).
+struct DecodeRegime { std::uint64_t prompt_tokens = 0; std::string execution; std::string promotion_execution; };
 using DecodeRegimeProvider =
     std::function<std::optional<DecodeRegime>(std::uint64_t tokens, std::uint64_t max_tokens, std::uint32_t lanes)>;
 std::optional<DecodeRegime> device_decode_regime(std::uint64_t tokens, std::uint64_t max_tokens, std::uint32_t lanes);
+// The same regime over a known device product and promotion scope (an unknown scope: no promotion execution). The
+// ordinary execution word is unchanged by the scope.
+DecodeRegime decode_regime_of(std::string_view product, std::uint64_t tokens, std::uint64_t max_tokens, std::uint32_t lanes,
+                              const strix::profile::PromotionScope& scope);
+// The promotion scope of this process's run (read once per run, only when promotion_key_wanted()): the model pack,
+// route "cli" / "serve", one rank.
+strix::profile::PromotionScope run_promotion_scope(const Options& o, std::string_view route);
 // Server: the per-request decode attention resolver (empty unless TURBO on the device backend with the lever not set
 // explicitly). `regime_of` is the device regime; host tests inject their own.
-DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider regime_of = device_decode_regime);
+DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider regime_of = {});
 std::string read_text(const std::filesystem::path& path);
 class Runtime {
 public:

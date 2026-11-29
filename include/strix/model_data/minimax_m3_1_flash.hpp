@@ -12,6 +12,8 @@ namespace strix::model_data::minimax_m3_1_flash {
 
 namespace attention {
 inline constexpr std::string_view kind = "msa";
+inline constexpr double rope_theta = 0x1.312dp+23 /* 1e+07 */;
+inline constexpr std::int64_t rotary_dim = 64;
 } // namespace attention
 namespace catalogue {
 inline constexpr std::string_view engines[] = {"minimax", "minimax-m3.1-flash"};
@@ -31,8 +33,12 @@ inline constexpr std::int64_t vocab = 200064;
 inline constexpr std::int64_t vocab_rank_pad = 100096;
 } // namespace dims
 namespace drafter {
+inline constexpr std::string_view asset_dir = "dspark";
 inline constexpr std::int64_t block = 7;
+inline constexpr std::int64_t inflight = 8;
 inline constexpr std::string_view kind = "block";
+inline constexpr bool lookup = true;
+inline constexpr std::int64_t lookup_tokens = 65536;
 } // namespace drafter
 namespace graph {
 inline constexpr std::string_view custom_subgraphs[] = {"msa-indexer", "dense-prefix", "sparse-moe"};

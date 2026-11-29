@@ -10,17 +10,18 @@
 namespace strix::ernie {
 
 namespace draft_data = model_data::ernie_5_5_flash_preview;
+namespace draft_tensors = draft_data::weights::checkpoint::tensor_names;
 
 inline constexpr std::array<std::int32_t, 3> dspark_taps{
     model::narrow<std::int32_t>(draft_data::drafter::taps[0]), model::narrow<std::int32_t>(draft_data::drafter::taps[1]),
     model::narrow<std::int32_t>(draft_data::drafter::taps[2])};
 inline constexpr std::array<std::string_view, 2> dspark_target_weights{
-    "model.embed_tokens.weight", "lm_head.weight"};
+    draft_tensors::embedding, draft_tensors::head};
 
 inline constexpr spec::DraftDecl dspark_declaration{
-    .id = "ernie55-dspark",
+    .id = draft_data::speculation::block_arm,
     .kind = spec::DraftKind::block,
-    .tensors = "model.mtp.",
+    .tensors = draft_tensors::drafter_prefix,
     .feed = "post_mhc_stream_mean",
     .max_k = draft_data::drafter::block,
     .block = draft_data::drafter::block,

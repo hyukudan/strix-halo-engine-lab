@@ -116,12 +116,20 @@ const std::string& profile_json();
 // This process's resolved profile (Effective ran first): two-rank apps check it against the peer
 // (strix::profile::check_peer) on their control channel right after the communicator exists.
 const strix::profile::Resolution& profile_resolution();
+// The ordinary execution (ladder_execution) and the promotion key (PrefillOptions::promotion known: pack / route /
+// ranks first in its settings; else empty) of one pair prefill request, over the same device product.
+struct PrefillExecutions {
+    std::string execution, promotion;
+};
+[[nodiscard]] PrefillExecutions prefill_executions(const PrefillOptions& options, std::uint64_t prompt_tokens, std::uint32_t lanes,
+                                                   std::string_view device_product);
 // Fresh whole-prompt device prefill only. The adapter supplies its measured reference route, the live lane count of
 // the pass (sequences in one prefill forward) and runtime device facts; the band rows bound the lanes.
 // A drafter seed (options.draft_rows, the serve's DSpark: 128 rows) is admitted up to the replay bound when the band
 // also resolves a decoder_replay bound R >= draft_rows: plan_bounded_replay runs every decoder row from the cut, which
 // holds any seed <= R, so the seed adds no row and the logits and state stay the CLI's bits.
-// Without the replay (a cone widened by the seed) it declines.
+// Without a replay row the seed widens the exact cone by its rows (the captured last layers) and D1 still applies; a
+// replay bound below the seed declines.
 std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::profile::Resolution& startup,
     const PrefillOptions& options, std::uint64_t prompt_tokens, std::uint32_t lanes, std::string_view device_product,
     bool measured_reference);
@@ -146,6 +154,9 @@ struct PromptBand {
     [[nodiscard]] constexpr bool covers(std::uint32_t tokens) const noexcept { return max != 0U && tokens >= min && tokens <= max; }
 };
 PromptBand whole_prompt_band(const strix::profile::Resolution& startup);
+// Whether a run spells the promotion key (Regime::promotion_execution): this table holds a sealed promotion row, or
+// `request` (STRIX_PROMOTION_KEY) is "1". Only then the binary reads its pack content identity (PrefillOptions::promotion).
+[[nodiscard]] bool promotion_key_wanted(const char* request);
 // The largest whole prompt the band asks the served device prefill to hold in one piece (0: none).
 [[nodiscard]] constexpr std::uint32_t whole_prompt_capacity(PromptBand band, std::uint32_t context) noexcept {
     return band.max != 0U && band.min <= context ? (band.max < context ? band.max : context) : 0U;

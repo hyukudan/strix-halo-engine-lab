@@ -2,6 +2,7 @@
 // bit for bit; another layout, another version, a flipped byte, a truncated file and trailing bytes are refused.
 #include "strix/session/state_image.hpp"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -42,6 +43,15 @@ si::Image sample() {
 }  // namespace
 
 int main() {
+    constexpr std::array payload{std::byte{0}, std::byte{0x80}, std::byte{0xff}, std::byte{1}};
+    constexpr std::uint64_t legacy_digest = 0xf8e5b57d2a399515ULL;
+    const auto bytes_view = std::span(payload);
+    const auto partial = si::fnv64(bytes_view.first(2));
+    expect(si::fnv64(bytes_view) == legacy_digest &&
+               si::fnv64(bytes_view.last(2), partial) == legacy_digest &&
+               si::fnv64({}, partial) == partial,
+           "receipt digest is byte-identical across chunks, including empty chunks");
+
     const auto im = sample();
     const auto bytes = si::encode(im);
     const auto back = si::decode(bytes, im.layout);

@@ -133,6 +133,15 @@ inline constexpr std::string_view levers = "exact";
 } // namespace exact
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
+namespace speculation {
+inline constexpr std::string_view arms[] = {"lookup", "dspark"};
+inline constexpr std::string_view block_arm = "dspark";
+inline constexpr std::int64_t context_positions = 127;
+inline constexpr std::string_view default_arm = "auto";
+inline constexpr std::string_view lookup_arm = "lookup";
+inline constexpr std::int64_t pass_prior_ms = 25;
+inline constexpr std::int64_t verify_prior_ms[] = {74, 111, 148, 185, 222, 259, 296, 333};
+} // namespace speculation
 namespace tokens {
 inline constexpr std::int64_t bos_token_id = 1;
 inline constexpr std::int64_t eos_token_id = 2;
@@ -148,8 +157,45 @@ inline constexpr std::int64_t expert_block_columns = 32;
 inline constexpr std::string_view experts[] = {"mxfp4_e2m1_ue8m0"};
 inline constexpr std::string_view observed_dense_scale_dtype = "F32";
 inline constexpr std::int64_t shards = 128;
+namespace tensor_names {
+inline constexpr std::string_view attention = "self_attn.";
+inline constexpr std::string_view attention_hc = "self_attention_hyper_connection.";
+inline constexpr std::string_view attention_norm = "input_layernorm.weight";
+inline constexpr std::string_view dense_down = "mlp.down_proj.weight";
+inline constexpr std::string_view dense_gate = "mlp.gate_proj.weight";
+inline constexpr std::string_view dense_up = "mlp.up_proj.weight";
+inline constexpr std::string_view drafter_prefix = "model.mtp.";
+inline constexpr std::string_view embedding = "model.embed_tokens.weight";
+inline constexpr std::string_view experts_prefix = "experts.";
+inline constexpr std::string_view ffn_hc = "mlp_hyper_connection.";
+inline constexpr std::string_view ffn_norm = "post_attention_layernorm.weight";
+inline constexpr std::string_view head = "lm_head.weight";
+inline constexpr std::string_view head_base = "model.mhc_contract.hc_head_base";
+inline constexpr std::string_view head_fn = "model.mhc_contract.hc_head_fn";
+inline constexpr std::string_view head_norm = "model.norm.weight";
+inline constexpr std::string_view head_scale = "model.mhc_contract.hc_head_scale";
+inline constexpr std::string_view latent_down = "fc2_latent_proj.weight";
+inline constexpr std::string_view latent_norm = "latent_norm.weight";
+inline constexpr std::string_view latent_up = "fc1_latent_proj.weight";
+inline constexpr std::string_view layer_prefix = "model.layers.";
+inline constexpr std::string_view moe_prefix = "block_sparse_moe.";
+inline constexpr std::string_view routed_down = "w2.weight";
+inline constexpr std::string_view routed_gate = "w1.weight";
+inline constexpr std::string_view routed_up = "w3.weight";
+inline constexpr std::string_view router_bias = "e_score_correction_bias";
+inline constexpr std::string_view router_gain = "gate.routed_scaling_factor_param";
+inline constexpr std::string_view router_mix = "gate.weight_1";
+inline constexpr std::string_view router_select = "gate.weight";
+inline constexpr std::string_view shared_experts_prefix = "shared_experts.";
+} // namespace tensor_names
 inline constexpr std::int64_t weight_block_size[] = {128, 128};
 } // namespace checkpoint
+namespace expert_pack {
+inline constexpr std::string_view exact = "checkpoint";
+inline constexpr std::string_view fast = "checkpoint";
+inline constexpr std::string_view role = "routed_expert";
+inline constexpr std::string_view turbo = "sp2_explicit";
+} // namespace expert_pack
 } // namespace weights
 
 } // namespace strix::model_data::ernie_5_5_flash_preview

@@ -149,11 +149,12 @@ inline weight::WeightLoadExtent gate_weight_extent(std::span<const session::Head
 // 4 packed MoE pipe); the values mirror kMiniFormsMix/Moe/All (checked in the CUDA main).
 inline constexpr unsigned kLatencyFormsMix = 3U, kLatencyFormsMoe = 4U, kLatencyFormsAll = 7U;
 inline constexpr unsigned kLatencyFormsBatch = kLatencyFormsMix | 8U, kLatencyFormsB3 = kLatencyFormsBatch | 16U;
+inline constexpr unsigned kLatencyFormsCtl = kLatencyFormsMix | 32U;  // mix + the two-launch controller tail
 
 struct StepProgramOptions {
     bool requested = false;
     bool epilogue_fusion = true;
-    unsigned latency_forms = kLatencyFormsMix;  // default: mix; --no-latency-forms restores the incumbent leaves
+    unsigned latency_forms = kLatencyFormsCtl;  // default: mix + controller tail; --no-latency-forms restores the incumbent leaves
     bool latency_forms_set = false;
 };
 
@@ -179,7 +180,7 @@ inline StepProgramOptions extract_step_program(std::vector<char*>& args) {
             continue;
         }
         if (value == "--latency-forms" || value == "--latency-forms=mix" || value == "--latency-forms=moe" ||
-            value == "--latency-forms=batch" || value == "--latency-forms=b3" ||
+            value == "--latency-forms=batch" || value == "--latency-forms=b3" || value == "--latency-forms=ctl" ||
             value == "--no-latency-forms") {
             if (options.latency_forms_set) throw std::invalid_argument("duplicate latency forms option");
             options.latency_forms_set = true;
@@ -187,6 +188,7 @@ inline StepProgramOptions extract_step_program(std::vector<char*>& args) {
                                   : value == "--latency-forms=mix" ? kLatencyFormsMix
                                   : value == "--latency-forms=batch" ? kLatencyFormsBatch
                                   : value == "--latency-forms=b3" ? kLatencyFormsB3
+                                  : value == "--latency-forms=ctl" ? kLatencyFormsCtl
                                   : value == "--latency-forms=moe" ? kLatencyFormsMoe : kLatencyFormsAll;
             continue;
         }

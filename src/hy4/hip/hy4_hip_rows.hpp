@@ -10,10 +10,11 @@
 // before any read, which holds when every ring is sized for the verify rows (check_rewind below replays it).
 // Home: src/hy4 (binding: Hy4 positions / rings data); the controller, proposer and Arbiter are shared (strix::spec).
 #include "hy4/hip/hy4_hip_plan.hpp"
+#include "hy4/hy4_speculation.hpp"
 #include "strix/spec/arm_selector.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/chain_arm.hpp"
 #include "strix/spec/block_parallel.hpp"
-#include "strix/spec/engine_target.hpp"
+#include "strix/spec/greedy_continuation.hpp"
 #include "strix/spec/mtp_chain.hpp"
 #include "strix/spec/pair_round.hpp"
 #include "strix/spec/probe_policy.hpp"
@@ -26,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -43,12 +45,8 @@ inline constexpr double kVerifySeedGbps = 207.0;
 inline constexpr std::array<double, 6> kChainSurvival{0.714, 0.633, 0.436, 0.675, 0.256, 0.5};
 // DFly2 block arm seeds (estimated for the Q8_0 drafter and FAST head, refined online):
 // flush = one block pass (embedding, 5 draft layers, the head over the rows), step = one hidden-correction slot.
-inline constexpr double kDflySeedStepMs = 0.5, kDflySeedFlushMs = 8.0;
-// Per-regime selector (spec::ArmSelector, arm 0 = the next-token block, arm 1 = DFly2): the block arm is probed only while
-// the next-token arm emits >= this many tokens per pass. On one node, a block pass 9.0-9.5 ms = 2.6 next-token
-// drafts of 3.58 ms, so the block can only pay where ~2.5 drafts are accepted (prose 2.1 tokens/pass: DFly2 -22 %;
-// think 2.6: +1.4 %; code 3.05: +2.9 %, pair +6.9 %).
-inline constexpr double kDflyProbeMinTokens = 2.5;
+inline constexpr double kDflySeedStepMs = draft_data::block_step_ms, kDflySeedFlushMs = draft_data::block_flush_ms;
+inline constexpr double kDflyProbeMinTokens = draft_data::block_probe_min_tokens;
 // The selector's DFly2 arm starts from this stated confidence (conditional survival by depth, BlockDrafter::
 // seed_chain_survival): without it the arm's Arbiter opens depth one frontier probe at a time and a probe episode measures
 // only that cold start (measured code workload: 6 probe passes at 2.67 tokens / pass vs 3.88 for DFly2 alone). Flat 0.80 =
@@ -120,30 +118,6 @@ inline constexpr bool kExpertUnionDefault = true;  // measured bitwise (ROWS 30/
 }
 
 // ---- shared speculative layer over a forward with the rows contract ------------------------------------------------
-// Fwd: forward_rows(span tokens, bool logits) (synchronises), rows_greedy() -> span of R greedy ids, commit_rows(k),
-// position(). EngineVerifyTarget needs Engine::Rows, Engine::LogitRows::all, forward_rows / read_top / commit / sync.
-template <class Fwd>
-class VerifyEngine {
-public:
-    struct Rows { std::uint32_t count = 0; };
-    enum class LogitRows { all };
-    explicit VerifyEngine(Fwd& f) : f_(f) {}
-    Rows forward_rows(const std::uint32_t* tokens, std::uint32_t rows, LogitRows) {
-        f_.forward_rows(std::span<const std::uint32_t>(tokens, rows), false);
-        return {rows};
-    }
-    void read_top(const Rows& out, std::uint32_t rows, std::uint32_t* host) const {
-        const auto g = f_.rows_greedy();
-        if (rows != out.count || g.size() < rows) throw std::logic_error("hy4 rows: read_top rows");
-        std::copy(g.begin(), g.begin() + rows, host);
-    }
-    void commit(std::uint32_t k) { f_.commit_rows(k); }
-    void sync() {}
-
-private:
-    Fwd& f_;
-};
-
 // ---- native MTP drafter: the shared MtpChain (strix/spec/mtp_chain.hpp) over a forward with the next-token block ----
 // Fwd additionally: config().hidden, kNextnRows, nextn_rows(tokens, hidden, rows, pos0, want_top, outputs) -> {top, hidden_pre,
 // hidden_post}, read_ids(top, n, host) (synchronises), rows_hidden() (device rows of the last forward_rows pass: the
@@ -363,9 +337,9 @@ private:
 
 // Verify target of the chain arm: the rows contract plus the chain's view of each pass (the committed rows' hidden).
 template <class Fwd>
-class ChainVerifyTarget final : public spec::VerifyTarget {
+class RowsTarget final : public spec::VerifyTarget {
 public:
-    ChainVerifyTarget(Fwd& f, MtpDrafter<Fwd>& chain) : f_(f), chain_(chain) {}
+    explicit RowsTarget(Fwd& f, MtpDrafter<Fwd>* chain = nullptr) : f_(f), chain_(chain) {}
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
         const auto t0 = std::chrono::steady_clock::now();
         f_.forward_rows(tokens, false);  // synchronises
@@ -374,14 +348,15 @@ public:
         const auto R = static_cast<std::uint32_t>(tokens.size());
         if (g.size() < R) throw std::logic_error("hy4 rows: verify greedy rows");
         greedy.assign(g.begin(), g.begin() + R);
-        chain_.observe_verify(typename MtpEngine<Fwd>::Rows{nullptr, nullptr, f_.rows_hidden()}, R);
+        if constexpr (requires { f_.rows_hidden(); })
+            if (chain_) chain_->observe_verify(typename MtpEngine<Fwd>::Rows{nullptr, nullptr, f_.rows_hidden()}, R);
     }
     void commit(std::uint32_t k) override { f_.commit_rows(k); }
     [[nodiscard]] double verify_ms() const noexcept { return verify_ms_; }  // wall of the verify passes (receipt)
 
 private:
     Fwd& f_;
-    MtpDrafter<Fwd>& chain_;
+    MtpDrafter<Fwd>* chain_;
     double verify_ms_ = 0.0;
 };
 
@@ -395,11 +370,10 @@ struct SpecOptions {
     double chain_step_ms = 6.1, chain_flush_ms = 9.6;
     std::vector<double> chain_survival;
     double survival_weight = 8.0;
-    bool copy = true;  // the copy source (and the hybrid copy + chain block); false = chain only
+    bool copy = draft_data::lookup;  // the copy source (and the hybrid copy + chain block); false = chain only
     // tensor-parallel pair: the next-token block runs on both ranks with their shares (Forward::set_nextn_tp; rank 1 replays
     // the draft rounds on its own chain); false = the one-node block on rank 0 while rank 1 waits. Both ranks must agree.
     bool draft_tp = true;
-    std::function<bool(std::span<const std::uint32_t>)> publish = {};
 };
 // Exact prompt rows are a Hy4 adapter over the same target used by both launchers.
 template <class Fwd>
@@ -458,12 +432,28 @@ inline void seed_spec_options(SpecOptions& options, double plain_ms, std::uint32
     for (std::uint32_t r = 1; r <= options.max_rows; ++r) options.verify_ms.push_back(spec::seed_ms(cost, r));
 }
 
-struct SpecResult {
-    std::vector<std::uint32_t> ids;                   // emitted ids, ids[0] = the anchor
+struct SpecResult final : spec::RoundSink {
+    std::vector<std::uint32_t> ids;
     std::vector<spec::StepRecord> steps;
-    std::array<std::uint64_t, kMaxVerifyRows + 1> rows_hist{};  // passes by rows
+    std::array<std::uint64_t, kMaxVerifyRows + 1> rows_hist{};
     std::uint64_t proposed = 0, accepted = 0;
     double wall_ms = 0;
+    void round(const spec::RoundRecord& row) override {
+        spec::StepRecord step;
+        step.source = row.source;
+        step.rows = row.rows;
+        step.proposed = row.k;
+        step.accepted = row.accepted;
+        step.copy = row.copy;
+        step.ext = row.ext;
+        step.emitted = static_cast<std::uint32_t>(row.emitted.size());
+        step.verify_ms = row.verify_ms;
+        step.draft_ms = row.draft_ms;
+        steps.push_back(step);
+        ++rows_hist.at(row.rows);
+        proposed += row.k;
+        accepted += row.accepted;
+    }
     // chain arm: next-token block calls / rows, chain drafts, their wall (ms) and synchronising id reads
     std::uint64_t chain_calls = 0, chain_rows = 0, chain_drafts = 0, chain_reads = 0;
     double chain_ms = 0;
@@ -480,94 +470,91 @@ struct SpecResult {
     bool selector = false;
 };
 
-namespace detail {
-// The BlockDrafter of one arm: windows 1..max_rows, copy / chain / hybrid arms, the chain's wall seeds.
-inline spec::BlockConfig block_config(const SpecOptions& o, bool chain) {
+// The launchers supply the same target prices and arm settings to the shared
+// block setup. Device-specific inputs here describe the drafter and its taps.
+inline void tune_drafter(spec::BlockConfig& config, const SpecOptions& o) {
     if (o.max_rows < 1U || o.max_rows > kMaxVerifyRows) throw std::invalid_argument("hy4 rows: spec max rows outside 1..8");
-    spec::BlockConfig bc;
-    bc.max_block = o.max_rows;
-    bc.arbiter.windows.clear();
-    for (std::uint32_t w = 1; w <= o.max_rows; ++w) bc.arbiter.windows.push_back(w);
-    bc.copy = o.copy || !chain;
-    bc.chain = chain;
-    bc.hybrid = chain && o.copy;
-    bc.chain_max_k = o.max_rows > 1U ? o.max_rows - 1U : 1U;
-    bc.chain_seed_step_ms = o.chain_step_ms;
-    bc.chain_seed_flush_ms = o.chain_flush_ms;
-    bc.fixed_costs = !o.verify_ms.empty();
-    spec::apply_probe_loss(bc.arbiter, spec::kFixedReprobeInterval);  // no [speculation.probe_loss] row in hy4-flash.toml
-    return bc;
+    config.arbiter.windows.clear();
+    for (std::uint32_t w = 1; w <= o.max_rows; ++w) config.arbiter.windows.push_back(w);
+    config.copy = o.copy;
+    config.hybrid = o.copy;
+    config.chain_max_k = std::max(1U, o.max_rows - 1U);
+    config.chain_seed_step_ms = o.chain_step_ms;
+    config.chain_seed_flush_ms = o.chain_flush_ms;
+    config.fixed_costs = !o.verify_ms.empty();
 }
-inline void seed_arm(spec::BlockDrafter& d, const SpecOptions& o, bool chain, std::span<const double> survival) {
+inline void seed_drafter(spec::BlockDrafter& d, const SpecOptions& o, std::span<const double> survival) {
     for (std::uint32_t r = 1; r <= o.max_rows && r <= o.verify_ms.size(); ++r) d.seed_verify_ms(r, o.verify_ms[r - 1U]);
-    if (chain && !survival.empty()) d.seed_chain_survival(survival, o.survival_weight);
+    if (!survival.empty()) d.seed_chain_survival(survival, o.survival_weight);
 }
-// The decode loop over a speculator whose drafter(s) have seen the prompt and the anchor.
-template <class Fwd>
-SpecResult spec_loop(Fwd& f, std::uint32_t anchor, std::uint32_t n, const SpecOptions& o, spec::BlockSpeculator& sp) {
-    SpecResult res;
-    res.ids.push_back(anchor);
-    sp.start(anchor);
-    const auto t0 = std::chrono::steady_clock::now();
-    bool more = !o.publish || o.publish(res.ids);
-    while (more && res.ids.size() < n) {
-        spec::StepParams p;
-        p.remaining = n - static_cast<std::uint32_t>(res.ids.size());
-        p.max_rows = o.max_rows;
-        p.context = f.position();
-        const auto previous = res.ids.size();
-        const auto r = sp.step(res.ids, p);
-        if (r.emitted == 0U) break;
-        res.steps.push_back(r);
-        ++res.rows_hist[std::min<std::uint32_t>(r.rows, kMaxVerifyRows)];
-        res.proposed += r.proposed;
-        res.accepted += r.accepted;
-        if (o.publish) more = o.publish(std::span<const std::uint32_t>(res.ids).subspan(previous));
+
+inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const SpecOptions& options,
+                               spec::ArmSelector::Available room, bool with_mtp) {
+    spec::ChainArm arm{&chain, "dfly", with_mtp ? kDflyProbeMinTokens : 0.0, draft_data::block_wins_ties};
+    arm.available = std::move(room);
+    arm.tune = [options](spec::BlockConfig& c) { tune_drafter(c, options); };
+    arm.seed = [options](spec::BlockDrafter& d) {
+        seed_drafter(d, options, options.chain_survival.empty() ? std::span<const double>(kDflySurvival)
+                                                               : std::span<const double>(options.chain_survival));
+    };
+    return arm;
+}
+
+inline SpecOptions block_options(const SpecOptions& base) {
+    auto options = base;
+    options.chain_survival.clear();
+    options.chain_step_ms = kDflySeedStepMs;
+    options.chain_flush_ms = kDflySeedFlushMs;
+    return options;
+}
+
+// If DFly2 is the only resident model drafter, start there and use the
+// lookup arm when the block cannot read its shared KV at this position.
+inline spec::ChainArm block_lookup_fallback(const spec::ChainArm& block) {
+    spec::ChainArm fallback{nullptr, "lookup"};
+    fallback.available = [room = block.available](std::uint64_t position, std::uint32_t width) {
+        return !room(position, width);
+    };
+    return fallback;
+}
+
+namespace detail {
+inline SpecResult spec_run(std::uint64_t position, std::span<const std::uint32_t> prompt, std::uint32_t anchor,
+    std::uint32_t n, const SpecOptions& options, spec::VerifyTarget& target, std::span<const spec::ChainArm> arms,
+    const spec::ArmSelectorConfig& cfg = {}) {
+    std::vector<std::optional<spec::BlockDrafter>> drafters(arms.size());
+    spec::ArmSelector selector(cfg);
+    for (std::size_t i = 0; i < arms.size(); ++i) {
+        const auto& arm = arms[i];
+        spec::BlockSetup setup;
+        setup.max_rows = options.max_rows;
+        setup.tune = [&](spec::BlockConfig& c) { tune_drafter(c, options); };
+        setup.seed = [&](spec::BlockDrafter& d) {
+            seed_drafter(d, options, arm.chain && !arm.seed ? std::span<const double>(options.chain_survival)
+                                                          : std::span<const double>{});
+        };
+        spec::bind_chain_arm(setup, arm, arm.chain);
+        auto& drafter = spec::make_block_drafter(drafters[i], setup);
+        selector.add(drafter, arm.name, arm.probe_min_tokens, arm.available, arm.wins_ties, arm.probe_max_tokens);
     }
-    res.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (res.ids.size() > n) res.ids.resize(n);
-    return res;
-}
-// One speculative decode over `target` (the rows contract, with the chain's view when `chain` is set).
-template <class Fwd>
-SpecResult spec_run(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t anchor, std::uint32_t n, const SpecOptions& o,
-                    spec::ChainDrafter* chain, std::span<const double> survival, spec::VerifyTarget& target) {
-    spec::BlockDrafter drafter(block_config(o, chain != nullptr), chain);
-    seed_arm(drafter, o, chain != nullptr, survival);
-    drafter.commit(prompt);
-    drafter.commit(std::span<const std::uint32_t>(&anchor, 1));
-    spec::BlockSpeculator sp(drafter, target);
-    return spec_loop(f, anchor, n, o, sp);
-}
-// The per-regime selector over the two drafters: arm 0 = the next-token block (`mto`), arm 1 = DFly2 (`dfo`).
-// The DFly2 arm drafts only where its block has room (Forward::dfly_room: context and index-share budget); past it the
-// selector falls back to the next-token arm instead of the block refusing.
-template <class Fwd>
-SpecResult select_run(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t anchor, std::uint32_t n, const SpecOptions& mto,
-                      const SpecOptions& dfo, spec::ChainDrafter& mtp, spec::ChainDrafter& dfly, spec::VerifyTarget& target,
-                      const spec::ArmSelectorConfig& cfg) {
-    if (mto.max_rows != dfo.max_rows) throw std::invalid_argument("hy4 rows: selector arms with different max rows");
-    spec::BlockDrafter dm(block_config(mto, true), &mtp), dd(block_config(dfo, true), &dfly);
-    seed_arm(dm, mto, true, mto.chain_survival);
-    seed_arm(dd, dfo, true, dfo.chain_survival.empty() ? std::span<const double>(kDflySurvival) : std::span<const double>(dfo.chain_survival));
-    spec::ArmSelector sel(cfg);
-    sel.add(dm, "mtp");
-    // wins_ties: past the gate DFly2 won every measured regime (think +1.4 %, code +2.9 %, pair code +6.9 %)
-    sel.add(dd, "dfly", kDflyProbeMinTokens, [&f](std::uint64_t context, std::uint32_t rows) { return f.dfly_room(context, rows); },
-            true);
-    sel.commit(prompt);
-    sel.commit(std::span<const std::uint32_t>(&anchor, 1));
-    spec::BlockSpeculator sp(sel, target);
-    auto res = spec_loop(f, anchor, n, mto, sp);
-    res.selector = true;
-    for (std::size_t a = 0; a < 2; ++a) {
-        const auto& st = sel.stats(a);
-        res.arms[a] = {st.passes, st.tokens, st.probes, st.probe_passes, st.wins, st.ms};
+    SpecResult result;
+    // This runner uses a fixed token budget and lets the last ID remain pending.
+    constexpr auto no_eos = std::numeric_limits<std::uint32_t>::max();
+    const SerialTokenContinuationRequest request{anchor, position, std::uint64_t{no_eos} + 1U,
+        position + n, n, no_eos};
+    const auto start = std::chrono::steady_clock::now();
+    result.ids = spec::execute_block_token_continuation(
+        request, prompt, selector, target, options.max_rows, {}, {}, &result).generated_tokens;
+    result.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    result.selector = arms.size() == 2U && arms[0].name == "mtp";
+    for (std::size_t i = 0; i < arms.size(); ++i) {
+        const auto& st = selector.stats(i);
+        result.arms.at(i) = {st.passes, st.tokens, st.probes, st.probe_passes, st.wins, st.ms};
     }
-    res.switches = sel.switches();
-    res.fallbacks = sel.fallbacks();
-    res.probe_ledger_ms = sel.probe_ledger_ms();
-    return res;
+    result.switches = selector.switches();
+    result.fallbacks = selector.fallbacks();
+    result.probe_ledger_ms = selector.probe_ledger_ms();
+    return result;
 }
 }  // namespace detail
 
@@ -578,11 +565,11 @@ SpecResult select_run(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32
 template <class Fwd>
 SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t anchor, std::uint32_t n, const SpecOptions& o,
                        const spec::pair_round::Exchange* pair = nullptr) {
-    VerifyEngine<Fwd> engine(f);
-    spec::EngineVerifyTarget<VerifyEngine<Fwd>> target(engine);
-    if (pair == nullptr) return detail::spec_run(f, prompt, anchor, n, o, nullptr, {}, target);
+    RowsTarget<Fwd> target(f);
+    const spec::ChainArm copy[]{ {nullptr, "lookup"} };
+    if (pair == nullptr) return detail::spec_run(f.position(), prompt, anchor, n, o, target, copy);
     spec::pair_round::PairVerifyLeader lead(target, *pair, [&f] { return std::uint64_t{f.position()}; });
-    auto res = detail::spec_run(f, prompt, anchor, n, o, nullptr, {}, lead);
+    auto res = detail::spec_run(f.position(), prompt, anchor, n, o, lead, copy);
     lead.finish();
     return res;
 }
@@ -592,14 +579,16 @@ template <class Fwd>
 SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t anchor, std::uint32_t n, const SpecOptions& o,
                        MtpSource<Fwd>& mtp, const spec::pair_round::Exchange* pair = nullptr) {
     auto& ch = mtp.chain();
-    ChainVerifyTarget<Fwd> target(f, ch);
+    RowsTarget<Fwd> target(f, &ch);
     SpecResult res;
-    if (pair == nullptr) res = detail::spec_run(f, prompt, anchor, n, o, &ch, o.chain_survival, target);
+    spec::ChainArm arm[]{ {&ch, "mtp"} };
+    if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, o, target, arm);
     else {  // tensor-parallel pair, rank 0: the drafter here, every verify also on rank 1 (spec_follow); with draft_tp every
             // chain draft too (rank 1 runs the same draft calls on its own chain: draft rounds)
         spec::pair_round::PairVerifyLeader lead(target, *pair, [&f] { return std::uint64_t{f.position()}; });
         const NextnTp tp(f, o.draft_tp);
-        res = detail::spec_run(f, prompt, anchor, n, o, o.draft_tp ? &lead.chain(ch) : &ch, o.chain_survival, lead);
+        if (o.draft_tp) arm[0].chain = &lead.chain(ch);
+        res = detail::spec_run(f.position(), prompt, anchor, n, o, lead, arm);
         lead.finish();
     }
     res.chain_calls = ch.calls();
@@ -618,15 +607,16 @@ template <class Fwd>
 SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t anchor, std::uint32_t n, const SpecOptions& o,
                        DflySource<Fwd>& dfly, const spec::pair_round::Exchange* pair = nullptr) {
     auto& ch = dfly.chain();
-    VerifyEngine<Fwd> engine(f);
-    spec::EngineVerifyTarget<VerifyEngine<Fwd>> target(engine);
+    RowsTarget<Fwd> target(f);
     const auto blocks0 = f.dfly_blocks();
     const double ms0 = f.dfly_ms();
     SpecResult res;
-    if (pair == nullptr) res = detail::spec_run(f, prompt, anchor, n, o, &ch, {}, target);
+    const auto block = block_arm(ch, o, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, false);
+    const spec::ChainArm arms[]{block, block_lookup_fallback(block)};
+    if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, o, target, arms);
     else {
         spec::pair_round::PairVerifyLeader lead(target, *pair, [&f] { return std::uint64_t{f.position()}; });
-        res = detail::spec_run(f, prompt, anchor, n, o, &ch, {}, lead);
+        res = detail::spec_run(f.position(), prompt, anchor, n, o, lead, arms);
         lead.finish();
     }
     res.chain_calls = f.dfly_blocks() - blocks0;
@@ -648,15 +638,18 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
                        const spec::pair_round::Exchange* pair = nullptr, const spec::ArmSelectorConfig& cfg = {}) {
     auto& mc = mtp.chain();
     auto& dc = dfly.chain();
-    ChainVerifyTarget<Fwd> target(f, mc);
+    RowsTarget<Fwd> target(f, &mc);
     const auto blocks0 = f.dfly_blocks();
     const double dms0 = f.dfly_ms();
     SpecResult res;
-    if (pair == nullptr) res = detail::select_run(f, prompt, anchor, n, mto, dfo, mc, dc, target, cfg);
+    spec::ChainArm arms[]{ {&mc, "mtp"},
+        block_arm(dc, dfo, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, true) };
+    if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, mto, target, arms, cfg);
     else {
         spec::pair_round::PairVerifyLeader lead(target, *pair, [&f] { return std::uint64_t{f.position()}; });
         const NextnTp tp(f, mto.draft_tp);
-        res = detail::select_run(f, prompt, anchor, n, mto, dfo, mto.draft_tp ? lead.chain(mc) : mc, dc, lead, cfg);
+        if (mto.draft_tp) arms[0].chain = &lead.chain(mc);
+        res = detail::spec_run(f.position(), prompt, anchor, n, mto, lead, arms, cfg);
         lead.finish();
     }
     res.chain_calls = mc.calls();
@@ -674,8 +667,7 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
 // (strix/spec/pair_round.hpp) until its end message, which carries rank 0's position (checked).
 template <class Fwd>
 spec::pair_round::FollowResult spec_follow(Fwd& f, const spec::pair_round::Exchange& pair) {
-    VerifyEngine<Fwd> engine(f);
-    spec::EngineVerifyTarget<VerifyEngine<Fwd>> target(engine);
+    RowsTarget<Fwd> target(f);
     return spec::pair_round::pair_follow(target, pair, [&f] { return std::uint64_t{f.position()}; });
 }
 // The same with rank 0's drafter on both ranks (SpecOptions::draft_tp on both): `mtp` installed before this rank's prefill
@@ -683,7 +675,7 @@ spec::pair_round::FollowResult spec_follow(Fwd& f, const spec::pair_round::Excha
 template <class Fwd>
 spec::pair_round::FollowResult spec_follow(Fwd& f, const spec::pair_round::Exchange& pair, MtpSource<Fwd>& mtp) {
     auto& ch = mtp.chain();
-    ChainVerifyTarget<Fwd> target(f, ch);
+    RowsTarget<Fwd> target(f, &ch);
     const NextnTp tp(f, true);
     return spec::pair_round::pair_follow(target, pair, [&f] { return std::uint64_t{f.position()}; }, &ch);
 }

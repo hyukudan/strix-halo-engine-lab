@@ -26,9 +26,13 @@
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#endif
+#ifndef STRIX_HC_HD  // as hc_contract.hpp: __host__ __device__ under HIP and CUDA (src/cuda/core/hc_projection.cuh)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_HC_HD __host__ __device__
 #else
 #define STRIX_HC_HD
+#endif
 #endif
 
 #include <cstddef>
@@ -192,7 +196,9 @@ const float* consume_peer(const float* peer, const void* payload, Wait wait) {
 // inputs, block j: fmaf ascending from +0, then the pairwise tree p_i = p_i + p_{i+h} for h = Blocks / 2 .. 1.
 // Every helper is one stage of that order; schedules (block per j, last arrival, distributed tree) keep the bits.
 STRIX_HC_HD inline float projection_fma(float a, float b, float c) {
-#if defined(__HIPCC__) || defined(__GNUC__)
+#if defined(__CUDA_ARCH__)
+    return __fmaf_rn(a, b, c);  // the single rounding of fmaf
+#elif defined(__HIPCC__) || defined(__GNUC__)
     return __builtin_fmaf(a, b, c);
 #else
     return std::fma(a, b, c);

@@ -23,13 +23,14 @@ ArbiterConfig arbiter_config(const BlockConfig& c) {
 }
 
 BlockDrafter::BlockDrafter(BlockConfig config, ChainDrafter* chain)
-    : config_(std::move(config)), chain_(chain), proposer_(config_.proposer), arbiter_(arbiter_config(config_)),
+    : config_(std::move(config)), chain_(chain), arbiter_(arbiter_config(config_)),
       chain_ms_(chain_steps_cap + 1, 0.0), chain_w_(chain_steps_cap + 1, 0.0), warm_sum_(chain_steps_cap + 1, 0.0),
       wall_n_(chain_steps_cap + 1, 0U), step_ms_(config_.chain_seed_step_ms) {
     if (config_.max_block < 1 || config_.max_block > config_.arbiter.windows.back())
         throw std::invalid_argument("block drafter: max_block must be within the arbiter windows");
     if (config_.chain_max_k < 1 || config_.chain_max_k > ext_.size())
         throw std::invalid_argument("block drafter: chain_max_k in 1..16");
+    if (config_.copy) proposer_.emplace(config_.proposer);
     if (!config_.clock_ms) config_.clock_ms = [] {
         using clock = std::chrono::steady_clock;
         return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
@@ -137,7 +138,7 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
         return b;
     }
     const std::uint32_t max_rows = std::min(params.max_rows, config_.max_block);
-    if (config_.copy) proposer_.propose(proposal_, {}, config_.max_block - 1);
+    if (proposer_) proposer_->propose(proposal_, {}, config_.max_block - 1);
     else proposal_.tokens.clear();
     StepInput in;
     in.lookup = config_.copy ? &proposal_ : nullptr;
@@ -358,8 +359,13 @@ void Block::tree_rows(std::uint32_t anchor, TreeRows& out) const {
     }
 }
 
-TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> greedy,
-                       std::optional<std::uint32_t> eos) {
+static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
+                     std::span<const std::uint32_t> stop_tokens) {
+    return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
+}
+
+static TreeAccept accept_tree_stops(const TreeRows& rows, std::span<const std::uint32_t> greedy,
+                                    std::optional<std::uint32_t> eos, std::span<const std::uint32_t> stop_tokens) {
     if (greedy.size() != rows.tokens.size()) throw std::runtime_error("accept_tree: greedy rows != tree rows");
     TreeAccept a;
     a.path.assign(1, 0);
@@ -369,7 +375,7 @@ TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> gree
         std::int32_t next = -1;
         for (std::uint32_t r = cur + 1; r < rows.tokens.size(); ++r)
             if (rows.parent[r] == std::int32_t(cur) && rows.tokens[r] == g && (next < 0 || rows.node[r] > 0)) next = std::int32_t(r);
-        if (next < 0 || g == eos) break;
+        if (next < 0 || stops_at(g, eos, stop_tokens)) break;
         cur = std::uint32_t(next);
         a.path.push_back(cur);
         a.emitted.push_back(rows.tokens[cur]);
@@ -378,6 +384,11 @@ TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> gree
     }
     a.emitted.push_back(greedy[cur]);
     return a;
+}
+
+TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> greedy,
+                       std::optional<std::uint32_t> eos) {
+    return accept_tree_stops(rows, greedy, eos, {});
 }
 
 void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify_ms,
@@ -453,7 +464,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     arbiter_.observe(oa, emitted);
     stats_.cost_fit = arbiter_.cost_fit();  // printed in strix-spec-stats (context cost mode and coefficients)
     stats_.has_cost_fit = true;
-    proposer_.commit(emitted);
+    commit(emitted);
     if (chain_) {
         if (path.empty()) chain_->accept(emitted);
         else chain_->accept_path(emitted, path);
@@ -462,7 +473,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
 
 void BlockDrafter::follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path) {
     arbiter_.reset_pending();
-    proposer_.commit(emitted);
+    commit(emitted);
     if (chain_) {
         if (path.empty()) chain_->accept(emitted);
         else chain_->accept_path(emitted, path);
@@ -585,9 +596,10 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         }
         if (greedy_.size() != rows_.size()) throw std::runtime_error("block speculator: target returned the wrong row count");
         auto matches = greedy_matching_prefix(block.drafts, greedy_);
-        if (p.eos) {
+        if (p.eos || !p.stop_tokens.empty()) {
             const auto prefix = std::span(greedy_).first(matches);
-            matches = static_cast<std::size_t>(std::ranges::find(prefix, *p.eos) - prefix.begin());
+            const auto stop = std::ranges::find_if(prefix, [&](auto token) { return stops_at(token, p.eos, p.stop_tokens); });
+            matches = static_cast<std::size_t>(stop - prefix.begin());
         }
         accepted = static_cast<std::uint32_t>(matches);
         target_.commit(accepted + 1);
@@ -602,7 +614,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         const double t0 = drafter_->now_ms();
         target_.verify_tree(tree_, greedy_);
         if (greedy_.size() != tree_.tokens.size()) throw std::runtime_error("block speculator: target returned the wrong row count");
-        auto acc = accept_tree(tree_, greedy_, p.eos);
+        auto acc = accept_tree_stops(tree_, greedy_, p.eos, p.stop_tokens);
         target_.commit_path(acc.path);
         verify_ms = drafter_->now_ms() - t0;
         accepted = acc.main;

@@ -215,17 +215,18 @@ def request_windows(rows, anchor, request_ms, out, out_tl):
 
 
 def integrate(rows, t0, t1):
-    joules = cycles = busy = span = temp = 0.0
+    joules = cycles = active_cycles = busy = span = temp = 0.0
     for a, b in zip(rows, rows[1:]):
         lo, hi = max(a[0], t0), min(b[0], t1)
         if hi > lo:
             dt = hi - lo
             joules += a[1] / 1e6 * dt
             cycles += a[2] * dt
+            active_cycles += a[2] * (a[4] / 100) * dt
             busy += a[4] * dt
             span += dt
             temp = max(temp, a[3] / 1e3)
-    return joules, cycles, busy, span, temp
+    return joules, cycles, active_cycles, busy, span, temp
 
 
 def cmd_meta(args):
@@ -235,6 +236,9 @@ def cmd_meta(args):
     bindings = list(dict.fromkeys(line for line in logs.splitlines() if line.startswith("device: id=")))
     meta = dict(rc=args.rc, wall_ms=args.wall_ms, mem=args.mem.strip(), host=args.host_tag, bin_sha=args.bin_sha,
                 intentional_shutdown=args.intentional_shutdown, device_bindings=bindings)
+    preflight = read_text(os.path.join(args.dir, "preflight.json"))
+    if preflight:
+        meta["host_preflight"] = json.loads(preflight)
     with open(os.path.join(args.dir, "meta.json"), "w") as stream:
         json.dump(meta, stream)
 
@@ -284,7 +288,7 @@ def cmd_summarize(args):
     telemetry_t0, telemetry_t1 = anchor - warm / 1e3, anchor
     if req is not None:
         telemetry_t0, telemetry_t1 = (req["windows"]["prefill"][key] for key in ("t0", "t1"))
-    joules, cyc, busy, span, temp = integrate(rows, telemetry_t0, telemetry_t1)
+    joules, cyc, active_cycles, busy, span, temp = integrate(rows, telemetry_t0, telemetry_t1)
     sp = span or 1.0
     ev = [r[8] for r in rows]
     t0w = anchor - warm / 1e3
@@ -315,7 +319,7 @@ def cmd_summarize(args):
         tok_s_warm=(tokens / (warm / 1e3) if tokens and warm else 0.0),
         window_s=round(span, 3), joules=round(joules, 1), watts=round(joules / sp, 1),
         sclk_mhz=round(cyc / sp / 1e6, 0), busy_pct=round(busy / sp, 1), temp_max_c=round(temp, 0),
-        gpu_clocks_per_token=(round((busy / sp / 100.0) * (cyc / sp) * span / tokens, 1) if tokens and span else None),
+        gpu_clocks_per_token=(round(active_cycles / tokens, 1) if tokens and span else None),
         logits_sha=sha_file(os.path.join(d, "logits.f32")),
         gen_sha=(hashlib.sha256(json.dumps(gen).encode()).hexdigest()[:12] if gen is not None else "-"),
         identity=out_json.get("prefill_identity"), metrics=metrics,
@@ -325,6 +329,9 @@ def cmd_summarize(args):
     sampler_error = read_text(os.path.join(d, "sampler.error"))
     warnings = []
     common = process_reasons(meta)
+    if "host_preflight" in meta:
+        rec["host_preflight"] = meta["host_preflight"]
+        common.extend(meta["host_preflight"]["failures"])
     if klog:
         (common if args.strict_klog else warnings).append("klog %d events: %s" % (len(klog), klog[0][-80:]))
     if rows and not any(r[6] for r in rows):

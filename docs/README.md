@@ -23,7 +23,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [MiniMax H3](models/minimax-h3/README.md) ([Español](models/minimax-h3/README.es.md)): Opt-in audio + video build: the 405.5 s pair clip with its stage breakdown, install, model files, one command per clip, rollback, packages and switches.
 - [Model families](models/model-families.md): Model-family registry in the core and how to add a family; deepseek41 as worked example.
 - [deepseek41 decode attention (CSA2)](models/deepseek-v4.1/attention.md): deepseek41 CSA2 decode attention on gfx1151: shapes, indexer, RoPE, declared arithmetic, host references.
-- [Sixteen-row BatchForward steps](models/deepseek-v4.1/batch-rows16.md): STRIX_DS41_BATCH_ROWS16: up to sixteen rows per BatchForward step.
+- [Sixteen-row BatchForward steps](models/deepseek-v4.1/batch-rows16.md): up to sixteen rows per BatchForward step (model data; eight by default, STRIX_DS41_BATCH_ROWS16=1 on).
 - [deepseek41 CUDA attention (sm_120)](models/deepseek-v4.1/cuda-attention.md): deepseek41 CSA2 attention on CUDA sm_120, bitwise equal to host reference.
 - [CUDA prefill with bounded passes](models/deepseek-v4.1/cuda-bounded-pass-prefill.md): Experimental CUDA prefill with bounded passes (--pass-rows) for million-token contexts.
 - [Exact CUDA decode launch fusions](models/deepseek-v4.1/cuda-decode-fusions.md): Exact CUDA decode launch fusions --fuse-hc and --fuse-shared for decode and pipeline FRONT.

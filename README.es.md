@@ -36,7 +36,7 @@ su perfil (estado de calificación o las identidades FAST que aplica). Consulte 
 | MiniMax M3.1 Flash | par | HTTP servido | plain | FAST | igual | 27.1 / 26.9 | 1K 415 / 457, 8K 709 / 660, 32K 640 / 611 | `ca2de6ae8` |
 | MiniMax M3.1 Flash | par | HTTP servido | plain | TURBO | igual | 26.7 / 26.6 | 1K 422 / 459, 8K 709 / 662, 32K 674 / 624 | `ca2de6ae8` |
 | GLM-5.3 Flash | par | HTTP servido | por defecto | EXACT | 2,037 / 8,108 / 31,258; decode tras 362 | 40.2 / 42.8 | 2K 531, 8K 629 / 604, 32K 578 / 552 | `ca2de6ae8` |
-| GLM-5.3 Flash | par | HTTP servido | por defecto | FAST (resuelve a la ruta EXACT) | igual | 41.1 / 41.1 | 2K 530, 8K 628 / 596, 32K 568 / 545 | `ca2de6ae8` |
+| GLM-5.3 Flash | par | HTTP servido | por defecto | FAST (prefill exacto en esta ejecución) | igual | 41.1 / 41.1 | 2K 530, 8K 628 / 596, 32K 568 / 545 | `ca2de6ae8` |
 | GLM-5.3 Flash | par | HTTP servido | por defecto | TURBO (prefill WMMA FP16) | igual | 41.3 / 41.3 | 2K 718, 8K 949 / 941, 32K 879 / 854 | `ca2de6ae8` |
 | Qwen3.8-Flash-Next | 1 nodo | CLI | plain (sin bundle del drafter MTP en nuestros nodos) | EXACT | 2,048 / 8,192 / 32,500 | 20.6–22.1 | 2K 1,435, 8K 1,667 / 1,840, 32K 1,669 / 1,677 | `ca2de6ae8` |
 | Qwen3.8-Flash-Next | 1 nodo | CLI | plain | FAST | igual | 21.6–21.9 | 2K 1,673, 8K 1,865 / 1,880, 32K 1,681 / 1,663 | `ca2de6ae8` |
@@ -53,24 +53,10 @@ su perfil (estado de calificación o las identidades FAST que aplica). Consulte 
 | Hy4-flash | 1 nodo | CLI | plain | TURBO (el tier elige filas de prompt 4096) | 8,192 | 15.65 | 739 / 728 | `ca2de6ae8` |
 | Hy4-flash | par (reparto por capas) | CLI | plain | FAST (el par siempre usa prompt por lotes) | 4,096 / 8,192 / 32,500 | 12.3–14.0 | 4K 1,265 / 1,216, 8K 1,327 / 1,387, 32K 1,328 (una ejecución) | `ca2de6ae8` |
 | Hy4-flash | par (TP) | CLI | plain | FAST / `exact` | 1,024 | 22.64 / 22.42 | — | `ca2de6ae8` |
-| Inkling 2 Mini | 1 nodo | HTTP servido | plain | EXACT (FAST y TURBO resuelven a la misma ruta en HIP) | 2,280 / 9,116 / 35,170; decode tras 396 | 23.6 / 23.6 (tras 35,170: 20.9) | 2K 591 / 591, 8K 601 / 595, 32K 578 / 568 | `ca2de6ae8` |
+| Inkling 2 Mini | 1 nodo | HTTP servido | plain | EXACT | 2,280 / 9,116 / 35,170; decode tras 396 | 23.6 / 23.6 (tras 35,170: 20.9) | 2K 591 / 591, 8K 601 / 595, 32K 578 / 568 | `ca2de6ae8` |
 
-**Más bajo que la tabla anterior (2026-11-21, `d3a89ae16` / `f42edd05e`).** Las filas anteriores eran sobre todo
-ejecuciones CLI con otros prompts, así que parte de cada cambio se debe a la ruta y al prompt:
-- Prefill EXACT de DeepSeek V4.1 Flash a 2K (antes 791.9) y a 8K (antes 1,123.8).
-- Prefill EXACT de MiniMax M3.1 Flash a 1K (antes 472.3); la segunda repetición a 8K (587) queda por debajo de 621.6.
-- Prefill EXACT de GLM-5.3 Flash a 32K (antes 595).
-- Prefill de Qwen3.8-27B: la configuración por defecto usa ventanas de prompt de 64 filas, 2K 187–199 y 8K 115–117
-  frente a 644 / 606 (EXACT) y 684 / 635 (FAST) antes. Decode plain en par TP 20.22 (antes 20.61).
-- Decode de Qwen3.8-Flash-Next: 20.6–22.1 en plain, frente a 51.0 con MTP antes; el bundle del drafter MTP no está
-  instalado junto al modelo en nuestros nodos, así que el valor por defecto resuelve a decode plain.
-- Decode FAST de Hy4-flash con el prompt de 4096 filas que elige el tier: 14.25 a 8K (antes 16.78).
-
-**Sin medir en `ca2de6ae8`:** Nemotron 3.5 Bolt E4B (su tokenizador y sus tablas RoPE no están en nuestros nodos);
-Qwen3.8-27B a 32K (el prefill por defecto no terminó dentro de nuestro límite de 470 s por ejecución); Qwen3.8-Flash-Next
-por HTTP (`strix-serve --model qwen3.8-flash-next` necesita un golden de calibración MTP y la receta MTP en mosaico para
-arrancar); las filas de decode MTP y DSpark por contenido (código, prosa, JSON, edición); los pares `exact` y TURBO de
-Hy4-flash a 32K. Las filas TURBO marcadas "= palancas FAST" resuelven al conjunto de palancas FAST de ese motor.
+Esta tabla es un recibo histórico de la revisión y los activos indicados. Consulta
+el [registro de rendimiento](docs/records/best_on_record.md) para ver mediciones por régimen.
 
 ### RTX PRO 6000 (CUDA)
 
@@ -223,6 +209,10 @@ imagen y `session_id`. Los demás modelos aún no admiten imágenes. Detalles: [
 - Cada valor por defecto tiene una ganancia medida y un interruptor de apagado ([optimizaciones](docs/optimizations.md)).
 - Añadir un modelo: [docs/engine/adding-a-model.es.md](docs/engine/adding-a-model.es.md).
 - Mapa de los núcleos compartidos y qué modelo usa cada uno: [docs/engine/shared-cores.es.md](docs/engine/shared-cores.es.md).
+
+La especulación verificada incluye un selector de drafter por régimen en las rutas
+compatibles. Consulta el [selector](docs/architecture/09-speculative-decoding.md#per-regime-drafter-selector)
+y los [perfiles por modelo](docs/toggles.md#profiles-and-automatic-admission).
 
 ## Documentación
 

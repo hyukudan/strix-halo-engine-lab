@@ -4,6 +4,7 @@
 #include "strix/serve/json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <memory_resource>
 #include <new>
@@ -532,7 +533,23 @@ int main() {
     if (!check_controller_certificate()) return 90;
     if (!check_attention_staging()) return 92;
     Fixture fixture;
-    for (const auto& tensor : mini::mini_text_tensor_schema()) fixture.add(tensor);
+    const auto schema = mini::mini_text_tensor_schema();
+    const std::array attention{
+        wei::TensorSpec{"model.llm.layers.0.attn.wq_du.weight", "BF16", {3072, 2304}, true, wei::Role::attention_q},
+        wei::TensorSpec{"model.llm.layers.0.attn.wo_ud.weight", "BF16", {2304, 3072}, true, wei::Role::attention_o},
+        wei::TensorSpec{"model.llm.layers.0.attn.rel_logits_proj.proj", "BF16", {16, 1024}},
+        wei::TensorSpec{"model.llm.layers.5.attn.k_sconv.weight_proj", "BF16", {32, 2304}},
+        wei::TensorSpec{"model.llm.layers.5.attn.v_sconv.weight_proj", "BF16", {32, 2304}},
+    };
+    for (const auto& expected : attention) {
+        const auto found = std::ranges::find(schema, expected.name, &wei::TensorSpec::name);
+        if (found == schema.end() || found->wire_dtype != expected.wire_dtype || found->extents != expected.extents ||
+            found->resident != expected.resident || found->load_matrix_role != expected.load_matrix_role) {
+            std::cerr << "unexpected checkpoint schema for " << expected.name << '\n';
+            return 93;
+        }
+    }
+    for (const auto& tensor : schema) fixture.add(tensor);
     fixture.add({"model.visual.test.weight", "BF16", {4, 4}});
     if (!check_controller_residency(fixture)) {
         std::cerr << "controller routing must follow bytes staged from each checkpoint\n";

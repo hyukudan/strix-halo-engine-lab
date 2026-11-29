@@ -4,6 +4,8 @@
 // that already lives on the device. Output: CSR by expert (offsets), tiles of at most `rows_per_tile` assignments of ONE
 // expert (experts / begins), the assignment -> (row, slot) permutation (rows / slots) and the live tile count, all on the
 // device (no host read). A failed plan (id >= Experts, a repeated expert in a row, rows > 65535) leaves tile_count 0.
+#include "strix/moe/expert_union.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -25,6 +27,13 @@ constexpr unsigned tile_capacity(unsigned rows, unsigned top_k, unsigned experts
 constexpr unsigned tile_rows(std::uint64_t slots, unsigned experts) {
     if (experts == 0U || slots * 4U < experts) return 0U;
     return slots < std::uint64_t{experts} * 12U ? 4U : 16U;
+}
+
+// A short verify pass fits all assignments of each expert in one tile. Duplicate IDs within a row
+// are invalid, so the row count bounds every expert's assignment count. Keep the slot path for one row.
+constexpr unsigned verify_tile_rows(unsigned rows, unsigned top_k) {
+    if (rows <= 1U || !moe::expert_union::admits(rows, top_k)) return 0U;
+    return rows <= 4U ? 4U : 8U;
 }
 
 struct Tables {

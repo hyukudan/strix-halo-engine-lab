@@ -9,6 +9,7 @@
 #include "strix/serve/state_cache_stats.hpp"
 #include "strix/qwen/cache_admission.hpp"
 #include "strix/profiles/qwen.hpp"
+#include "strix/profile/promotion_scope.hpp"
 
 #include "qwen_prefill_options.hpp"
 #include "strix/decode_execution_options.hpp"
@@ -35,6 +36,7 @@
 #include "strix/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
 #include "qwen_mtp_bundle.hpp"
+#include "strix/session/mtp_draft_discovery.hpp"
 #include "strix/session/drafter_discovery.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "strix/spec/wide_window.hpp"
@@ -244,21 +246,24 @@ inline bool mtp_ngram_draft_admissible(const MtpCliOptions& m) noexcept {
 inline bool mtp_ngram_draft_requested(const MtpCliOptions& m) noexcept {
     return m.ngram_draft || (!m.ngram_off && mtp_ngram_draft_admissible(m));
 }
-// Prompt lookup on the batched HTTP route: preserve its historical off-by-default policy while honoring
-// explicit --mtp-ngram-draft[=on|copy|ctx|wide]. The single-request auto policy is NOT a batch opt-in.
+// Prompt lookup on the batched HTTP route. A native bundle admits the default context drafter;
+// explicit --mtp-ngram-draft modes and the environment still take precedence.
 // STRIX_BATCH_NGRAM overrides it when set: 0 / off none, 1 / on the engine's source, ctx the context drafter with its
 // default configuration when the engine mode is not a context mode. A request's "ngram_draft" field still forces it.
 struct MtpBatchLookup {
     bool on = false;
     bool default_context = false; // build the default context drafter instead of the engine mode's source
 };
-inline MtpBatchLookup mtp_batch_lookup(const MtpCliOptions& m, const char* env) noexcept {
+inline MtpBatchLookup mtp_batch_lookup(const MtpCliOptions& m, const char* env, bool native_bundle = false) noexcept {
     if(env && *env) {
         const std::string_view v(env);
         const bool context = v == "ctx";
         return {v == "1" || v == "on" || context, context && !m.ngram_context};
     }
-    return {m.ngram_draft && !m.ngram_off, false};
+    if (m.ngram_off) return {};
+    if (m.ngram_draft) return {true, false};
+    const bool use_context = native_bundle && !m.ngram_mode_explicit && mtp_ngram_draft_admissible(m);
+    return {use_context, use_context};
 }
 // Fill the sidecar pins of --mtp-draft-profile that were not given; a given pin must agree.
 inline void apply_mtp_draft_profile(MtpCliOptions& m) {
@@ -291,6 +296,9 @@ struct Options {
     strix::qwen::profile::Resolution product_profile;
     // Device class (architecture) and the device product identity (device/hip_cost_identity.hpp) the profile ladder reads.
     std::string profile_device_class, profile_device_product;
+    // The promotion scope of this run (pack content identity, route cli / serve, ranks), read once in parse_options and only
+    // when the run spells the promotion key (a sealed Qwen promotion row or STRIX_PROMOTION_KEY=1). Empty: no promotion row decides.
+    strix::profile::PromotionScope promotion;
     std::string mtp_bundle_path;
     // A bundle synthesized from a registry drafter has no file: its options (one argument per line) stand in for
     // the file's text wherever the bundle is identified again (calibration golden identity).
@@ -1466,7 +1474,12 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
             options.known_prefix_wide_only_tail_rows.push_back(wide);
         }
 }
+inline void apply_mtp_copy_wide_default(Options& o,
+    bool serve_switch = strix::envcfg::flag("STRIX_MTP_SERVE_WIDE", true));
+
 inline void apply_default_known_prefill_tails(Options& options, const char* schedule = nullptr) {
+    if (!options.http_serve && options.mtp_native_bundle && mtp_tiled_prompt(options))
+        apply_mtp_copy_wide_default(options);
     apply_default_known_prefill_tail_rows(options, schedule);
     settle_mtp_copy_wide_default(options);
 }
@@ -1728,19 +1741,18 @@ inline void validate_resolved_gdn_islands(const Options& options) {
     t.narrow_rows=8U;t.narrow_ms=78.2;t.wide={{32U,166.7},{16U,142.0}};t.keep_stride=0U;t.full_accept=0.60;
     return t;
 }
-// The served default of the wide copy cycle. An --http-serve MTP command that names neither --mtp-ngram-draft nor
+// The wide copy default for serving and native bundle generation. An --http-serve MTP command that names neither --mtp-ngram-draft nor
 // --mtp-copy-wide-rows, where n-gram drafting is admissible on the tiled prompt and no fixed-MTP session route is asked
 // for, takes the auto sizes of the shared rule with the observing copy drafter of =wide. The n-gram extension keeps
-// its own default policy (ngram_draft stays false: the batch route's lookup default and the survival-controller
-// exclusion are unchanged). Per cycle, a wide forward runs only on a unanimous 16-token copy anchor of a lone greedy
+// its own policy (ngram_draft stays false; the batch route resolves the context drafter separately). Per cycle, a wide forward runs only on a unanimous 16-token copy anchor of a lone greedy
 // request; other cycles and requests run the ordinary windows with the same tokens. The resolved prompt route can
 // still withdraw it (settle_mtp_copy_wide_default). Off: --mtp-copy-wide-rows 0, an explicit --mtp-ngram-draft mode, or
 // STRIX_MTP_SERVE_WIDE=0.
-inline void apply_mtp_copy_wide_default(Options& o,
-    bool serve_switch=strix::envcfg::flag("STRIX_MTP_SERVE_WIDE",true)) {
+inline void apply_mtp_copy_wide_default(Options& o, bool serve_switch) {
     auto& m=o.mtp;
     const bool tiled=mtp_tiled_prompt(o) || http_prefill_pending(o) || (o.mtp_native_bundle && !o.known_prefix_window);
-    if(!o.http_serve || !serve_switch || !m.enabled || m.ngram_mode_explicit || m.copy_wide_explicit ||
+    if ((!o.http_serve && !o.mtp_native_bundle) || !serve_switch || !m.enabled ||
+        !m.golden_dump.empty() || m.ngram_mode_explicit || m.copy_wide_explicit ||
        !mtp_ngram_draft_admissible(m) || !tiled || o.session_mtp_fixed || o.baseline)
         return;
     m.copy_wide_rows=strix::spec::wide_window_sizes(hip_qwen_wide_copy_table(),&m.copy_wide_reason);
@@ -2176,6 +2188,23 @@ inline std::string qwen_ladder_execution(const Options& o, std::uint64_t prompt_
     return strix::profile::ladder_execution({"hip", o.profile_device_product,
         {prompt_tokens, capacity, 1U, chunk, chunk, 0U, 0U, static_cast<std::uint32_t>(o.generate_tokens)}, settings});
 }
+// The promotion key of the same prefill: the same backend, device product, workload and settings, plus the run scope
+// (pack, route, ranks) held in Options::promotion. Empty while the scope is unknown (promotion row cannot decide).
+inline std::string qwen_promotion_execution(const Options& o, std::uint64_t prompt_tokens) {
+    if (!o.promotion.known()) return {};
+    const std::uint64_t capacity = std::max<std::uint64_t>(o.context_tokens, prompt_tokens);
+    const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        o.known_prefix_prefill_rows ? o.known_prefix_prefill_rows : prompt_tokens, 0xFFFFFFFFULL));
+    const std::string settings = "rotary-factor=" + std::to_string(o.rotary.factor()) + "|mtp=" + (o.mtp.enabled ? "1" : "0");
+    return strix::profile::ladder_promotion_execution({"hip", o.profile_device_product,
+        {prompt_tokens, capacity, 1U, chunk, chunk, 0U, 0U, static_cast<std::uint32_t>(o.generate_tokens)}, settings,
+        o.promotion.scope()});
+}
+// Whether this run spells the promotion key: a sealed promotion row of the Qwen ladder, or STRIX_PROMOTION_KEY=1.
+inline bool qwen_promotion_key_wanted() {
+    const char* request = strix::profile::promotion_key_request();
+    return strix::profile::promotion_key_wanted(strix::qwen::profile::ladder_rows, request != nullptr ? request : "");
+}
 // The profile of one prefill of `prompt_tokens`: the CLI prompt, or one HTTP request's prompt (same code, same
 // regime: phase, prompt length as context, one lane, device class, execution key).
 inline strix::qwen::profile::Resolution resolve_request_product_profile(const Options& o, std::uint64_t prompt_tokens) {
@@ -2183,6 +2212,7 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     auto inputs = o.product_profile_inputs;
     if (prompt_tokens != 0) inputs.max_prompt_tokens = prompt_tokens;
     inputs.regime = strix::profile::Regime{strix::profile::Phase::prefill, prompt_tokens, 1, o.profile_device_class, execution};
+    inputs.regime.promotion_execution = qwen_promotion_execution(o, prompt_tokens);
     return strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
 }
 
@@ -2297,7 +2327,7 @@ inline Options parse_options(
         if (bundle.empty() && !bundle_json_present && !explicit_mtp && !no_mtp && !yarn) {
             // Placement alone does not bind a draft: the model must declare the draft's target identity.
             const std::filesystem::path model_path(argv[1]);
-            const auto candidates=mtp_drafter_candidates(model_path,mtp_target_shape(model_path),&rejected_drafters);
+            const auto candidates=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&rejected_drafters);
             if (!candidates.empty())
                 profile_drafter=strix::session::discover_drafter_sidecar(argv[1],candidates,
                     mtp_recommended_draft_profile,&rejected_drafters);
@@ -3908,7 +3938,6 @@ inline Options parse_options(
             options.baseline);
     options.rotary = strix::validate_qwen_rotary_request(yarn_factor,
         options.context_explicit, options.context_tokens, options.baseline);
-    options.mtp_native_bundle = !options.mtp_bundle_path.empty() && options.rotary.mode()!=strix::RotaryMode::yarn;
     if (options.rotary.mode() == strix::RotaryMode::yarn) {
         const auto reason = yarn_route_refusal(options);
         if (!reason.empty()) throw std::invalid_argument(reason);
@@ -3922,6 +3951,7 @@ inline Options parse_options(
         throw std::invalid_argument(
             "context must be non-zero");
     }
+    options.mtp_native_bundle = !options.mtp_bundle_path.empty() && options.rotary.mode()!=strix::RotaryMode::yarn;
     // The served form has no known prompt for the resolver to size the context from: an explicit capacity other than
     // the qualified 8192 is the same automatic unqualified-context decision the CLI resolver makes beyond 8192
     // (docs/models/qwen3.8/README.md), not a reason to drop the qualified profile or to refuse the server.
@@ -4004,6 +4034,8 @@ inline Options parse_options(
     options.product_profile_inputs.regimes = strix::qwen::profile::fast_regimes;
     options.profile_device_class = std::string(device_class);
     options.profile_device_product = std::string(device_product);
+    options.promotion = strix::profile::promotion_scope(qwen_promotion_key_wanted(), std::string(device_product),
+        options.model_path, options.http_serve ? "serve" : "cli", 1U);
     // A serving capacity is not a request's actual prompt length: HTTP keeps the startup regime (no execution key), so
     // the band rows (for example TURBO cap9 on 4,096-32,768 prompt tokens) are CLI-only. The server's levers are process
     // global; a per-request resolution needs request-scoped levers first.

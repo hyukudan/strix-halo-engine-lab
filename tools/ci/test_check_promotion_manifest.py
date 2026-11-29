@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from check_promotion_manifest import GATE_FIELDS, header, seal, validate, validate_legacy_limits, validate_sources
+from check_promotion_manifest import DESIGNATED_PROMOTION, GATE_FIELDS, header, seal, validate, validate_legacy_limits, validate_sources
 
 
 class PromotionTests(unittest.TestCase):
@@ -69,6 +69,24 @@ class PromotionTests(unittest.TestCase):
                 validate(broken)
         with self.assertRaisesRegex(ValueError, "new incumbent receipt"):
             validate_sources([], {}, {"fixture": {"incumbent": 1}}, {})
+
+    def test_literal_rule_reads_designated_initializers_only(self):
+        self.assertTrue(DESIGNATED_PROMOTION.search('LadderRow{.phase = p, .promotion = id}'))
+        self.assertTrue(DESIGNATED_PROMOTION.search("{\n    .promotion = name,"))
+        for assignment in ("regime.promotion = promotion_scope(wanted, d, m, r, 1U);", "o.promotion = scope;",
+                           "rows[0].promotion = x;", "make().promotion = x;", "if (a.promotion == b) {}"):
+            self.assertIsNone(DESIGNATED_PROMOTION.search(assignment), assignment)
+
+    def test_prompt_sized_capacity_requires_matching_prefill_fields(self):
+        key = self.draft["reference"].replace("context=8192", "context=prompt").replace("prefill_rows=512", "prefill_rows=prompt")
+        entry = {**self.draft, "reference": key, "gate": {**self.proof, "receipt_sha256": "c" * 64},
+                 "timing": {"samples": self.timing["samples"], "receipt_sha256": "d" * 64}}
+        self.assertGreater(validate(entry), 1.02)
+        for field in ("context", "prefill_rows"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "both capacities"):
+                validate({**entry, "reference": key.replace(f"{field}=prompt", f"{field}=1024")})
+        with self.assertRaisesRegex(ValueError, "prefill band"):
+            validate({**entry, "phase": "decode"})
 
     def test_historical_allowances_only_shrink(self):
         validate_legacy_limits({"file": {"band": 1}}, {"file": {"band": 2}})

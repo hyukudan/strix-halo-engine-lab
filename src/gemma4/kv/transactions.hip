@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 #include "storage.hpp"
+#include "attn_core/kv_publication_device.hpp"
 #include "gemma4/kernels/internal.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/env_flags.hpp"
@@ -13,69 +14,6 @@ namespace {
 void fork_checked(hipError_t e) {
     if (e != hipSuccess)
         throw std::runtime_error(std::string("gemma4 stream fork: ") + hipGetErrorString(e));
-}
-__device__ void publish_rows(float* k, float* v, std::uint64_t* tags, const float* ok, const float* ov,
-                             std::uint64_t start, unsigned rows, unsigned slots, unsigned width, bool global) {
-    // One block per producer: rows published in position order even if a prompt spans a ring.
-    for (unsigned r = 0; r < rows; ++r) {
-        const auto p = start + r, slot = global ? p : p % slots;
-        for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
-            k[slot * width + i] = ok[std::size_t(r) * width + i];
-            v[slot * width + i] = ov[std::size_t(r) * width + i];
-        }
-        __syncthreads();
-        if (threadIdx.x == 0)
-            tags[slot] = p;
-        __syncthreads();
-    }
-}
-__global__ void publish_kernel(float* k, float* v, std::uint64_t* tags, const float* ok, const float* ov,
-                               std::uint64_t start, unsigned rows, unsigned slots, unsigned width, bool global) {
-    publish_rows(k, v, tags, ok, ov, start, rows, slots, width, global);
-}
-__global__ void publish_batch_kernel(const detail::Publication* descriptors, std::uint64_t start, unsigned rows) {
-    const auto d = descriptors[blockIdx.x];
-    if (d.width)
-        publish_rows(d.k, d.v, d.tags, d.overlay_k, d.overlay_v, start, rows, d.slots, d.width, d.global);
-}
-// One block per (row, producer). The committed state equals the ordered loop above: every row of a commit owns a
-// distinct slot except on a ring that the commit itself wraps, where only the last `slots` rows survive the ordered
-// loop, so earlier rows are skipped here. Each row's tag is stored after that row's K/V; nothing reads the cache
-// before commit synchronizes the queue.
-__global__ void publish_grid_kernel(const detail::Publication* descriptors, std::uint64_t start, unsigned rows) {
-    const auto d = descriptors[blockIdx.y];
-    const unsigned r = blockIdx.x;
-    if (!d.width || (!d.global && rows - r > d.slots))
-        return;
-    const auto p = start + r;
-    const auto slot = d.global ? p : p % d.slots;
-    const std::size_t dst = std::size_t(slot) * d.width, src = std::size_t(r) * d.width;
-    if (d.width % 4 == 0) {
-        const auto* ok = reinterpret_cast<const float4*>(d.overlay_k + src);
-        const auto* ov = reinterpret_cast<const float4*>(d.overlay_v + src);
-        auto* k = reinterpret_cast<float4*>(d.k + dst);
-        auto* v = reinterpret_cast<float4*>(d.v + dst);
-        for (unsigned i = threadIdx.x; i < d.width / 4; i += blockDim.x) {
-            const float4 a = ok[i], b = ov[i];
-            k[i] = a;
-            v[i] = b;
-        }
-    } else
-        for (unsigned i = threadIdx.x; i < d.width; i += blockDim.x) {
-            const float a = d.overlay_k[src + i], b = d.overlay_v[src + i];
-            d.k[dst + i] = a;
-            d.v[dst + i] = b;
-        }
-    __syncthreads();
-    if (threadIdx.x == 0)
-        d.tags[slot] = p;
-}
-__global__ void store_kernel(const float* k, const float* v, const KvWrite* dst, unsigned width) {
-    const auto r = blockIdx.x;
-    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
-        dst[r].k[std::size_t(dst[r].row) * width + i] = k[std::size_t(r) * width + i];
-        dst[r].v[std::size_t(dst[r].row) * width + i] = v[std::size_t(r) * width + i];
-    }
 }
 void stream_checked(hipError_t e) {
     if (e != hipSuccess)
@@ -96,9 +34,9 @@ void launch_publication(const Publication* descriptors, unsigned producers, std:
         return;
     const auto stream = static_cast<hipStream_t>(queue);
     if (order == PublishOrder::grid)
-        hipLaunchKernelGGL(publish_grid_kernel, dim3(rows, producers), dim3(128), 0, stream, descriptors, start, rows);
+        hipLaunchKernelGGL(attn_core::kv_publication::publish_grid_kernel, dim3(rows, producers), dim3(128), 0, stream, descriptors, start, rows);
     else
-        hipLaunchKernelGGL(publish_batch_kernel, dim3(producers), dim3(128), 0, stream, descriptors, start, rows);
+        hipLaunchKernelGGL(attn_core::kv_publication::publish_batch_kernel, dim3(producers), dim3(128), 0, stream, descriptors, start, rows);
     launch_checked();
 }
 PublishOrder publish_order() {
@@ -114,7 +52,7 @@ DeviceStream::Impl::~Impl() {
         (void)hipHostFree(pinned_publication);
 }
 void store_overlay(const float* k, const float* v, const KvWrite* dst, unsigned rows, unsigned width, Queue q) {
-    hipLaunchKernelGGL(store_kernel, dim3(rows), dim3(128), 0, static_cast<hipStream_t>(q), k, v, dst, width);
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::kv_publication::store_overlay_kernel<KvWrite>), dim3(rows), dim3(128), 0, static_cast<hipStream_t>(q), k, v, dst, width);
     launch_checked();
 }
 DeviceStream::Impl::Txn::Txn(std::shared_ptr<Impl> s)
@@ -164,7 +102,7 @@ void DeviceStream::Impl::Txn::commit(std::size_t count) {
                 auto& c = stream->cache[l];
                 if (!c.width)
                     continue;
-                hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(128), 0, static_cast<hipStream_t>(stream->queue),
+                hipLaunchKernelGGL(attn_core::kv_publication::publish_ordered_kernel, dim3(1), dim3(128), 0, static_cast<hipStream_t>(stream->queue),
                                    c.k.as<float>(), c.v.as<float>(),
                                    c.tags.as<std::uint64_t>(), overlay[l].k.as<float>(), overlay[l].v.as<float>(),
                                    start, unsigned(count), c.slots, c.width, c.global);

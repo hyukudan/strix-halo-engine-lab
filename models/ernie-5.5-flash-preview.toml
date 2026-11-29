@@ -127,6 +127,43 @@ observed_dense_scale_dtype = "F32"
 experts = ["mxfp4_e2m1_ue8m0"]
 expert_block_columns = 32
 
+[weights.checkpoint.tensor_names]
+attention = "self_attn."
+attention_hc = "self_attention_hyper_connection."
+attention_norm = "input_layernorm.weight"
+dense_down = "mlp.down_proj.weight"
+dense_gate = "mlp.gate_proj.weight"
+dense_up = "mlp.up_proj.weight"
+drafter_prefix = "model.mtp."
+embedding = "model.embed_tokens.weight"
+experts_prefix = "experts."
+ffn_hc = "mlp_hyper_connection."
+ffn_norm = "post_attention_layernorm.weight"
+head = "lm_head.weight"
+head_base = "model.mhc_contract.hc_head_base"
+head_fn = "model.mhc_contract.hc_head_fn"
+head_norm = "model.norm.weight"
+head_scale = "model.mhc_contract.hc_head_scale"
+latent_down = "fc2_latent_proj.weight"
+latent_norm = "latent_norm.weight"
+latent_up = "fc1_latent_proj.weight"
+layer_prefix = "model.layers."
+moe_prefix = "block_sparse_moe."
+routed_down = "w2.weight"
+routed_gate = "w1.weight"
+routed_up = "w3.weight"
+router_bias = "e_score_correction_bias"
+router_gain = "gate.routed_scaling_factor_param"
+router_mix = "gate.weight_1"
+router_select = "gate.weight"
+shared_experts_prefix = "shared_experts."
+
+[weights.expert_pack]
+role = "routed_expert"
+exact = "checkpoint"
+fast = "checkpoint" # SP2 requires a gate v2 pass and a measured gain.
+turbo = "sp2_explicit"
+
 [drafter]
 kind = "block"
 layers = 3
@@ -139,6 +176,16 @@ default = "exact"
 
 [presets.exact]
 levers = "exact"
+
+[speculation]
+arms = ["lookup", "dspark"]
+block_arm = "dspark"
+default_arm = "auto"
+lookup_arm = "lookup"
+context_positions = 127
+pass_prior_ms = 25
+# Initial wall estimate for a two-stage window. The selector measures actual pass costs.
+verify_prior_ms = [74, 111, 148, 185, 222, 259, 296, 333]
 
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]

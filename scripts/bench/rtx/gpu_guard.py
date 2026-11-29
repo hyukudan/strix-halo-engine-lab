@@ -11,18 +11,21 @@ What it does (read-only on the machine: it never changes driver, power, registry
   * while CMD runs: `nvidia-smi -i UUID --query-gpu=... -l 1` to DIR/smi.csv, a persistent System-log watcher
     (winevents.ps1: WHEA-Logger any id, nvlddmkm any id, Display 4101) to DIR/events.log, PCIe replay counter every
     --replay-every-s, child stdout/stderr to DIR/child.log (and echoed);
-  * aborts on the FIRST: guarded event, telemetry silence > --stale-s (GPU gone), GPU missing from nvidia-smi, temperature
-    margin to the slowdown limit (temperature.gpu.tlimit) < --tlimit-min-c or temperature >= --temp-max-c, PCIe replay
+  * aborts on the FIRST: guarded event, telemetry silence > --stale-s (GPU gone), GPU missing from nvidia-smi, PCIe replay
     increase, a child output line matching --fail-pattern (CUDA "unknown error", illegal address, launch failure), or the
     wall limit. Abort = kill the owned workload, write the configured latch (reason + time), exit non-zero;
+  * temperature never aborts (the GPU throttles itself at its slowdown limit): a margin to the slowdown limit
+    (temperature.gpu.tlimit) below --tlimit-min-c or a temperature >= --temp-max-c is logged once per episode
+    (guard.log WARN) and counted in guard.json temperature_warnings;
   * after all workload processes exit: --post-s more seconds of monitoring; a non-zero child rc is a failure.
   * DIR/guard.json + one 'GUARD ...' summary line (peak W, max C, min margin, max MiB, largest 1 s power step up/down).
 
-Exit codes: child rc when only the child failed; 90 event, 91 GPU lost / telemetry silent, 92 temperature, 93 PCIe
+Exit codes: child rc when only the child failed; 90 event, 91 GPU lost / telemetry silent, 92 unused (temperature only logs), 93 PCIe
 replay, 94 wall limit, 95 fail pattern, 96 refused before launch (nothing ran), 97 guard failure, 130 interruption.
 All arms/agents must explicitly share --latch FILE (or GPU_GUARD_LATCH); omission disables cross-run STOP.
 Windows event coverage is machine-wide, including faults on other devices; Linux has no event-log coverage.
-Temperature, thermal margin and replay counter are required; unavailable sensors refuse/trip. The replay counter must
+Temperature, thermal margin and replay counter are required; unavailable sensors refuse/trip (a missing thermal
+sensor means lost telemetry, code 91). The replay counter must
 be read at startup; a LATER read that is unavailable or hangs is retried once and then recorded as a warning (guard.log WARN,
 guard.json replay_unavailable) while the last good sample stands: only a counter that rose trips. Measurement-only
 fields may be unavailable and receipts include busy-power/clock sample counts. Startup requires healthy monitors.
@@ -152,6 +155,8 @@ class Guard:
         self.replay_at = None       # Start of the last successful counter read.
         self.replay_done_at = None  # Start of the last finished attempt: a read or a recorded warning.
         self.replay_unavailable = 0
+        self.temperature_warnings = 0
+        self.temperature_hot = False  # Inside an episode over a temperature threshold (one WARN per episode).
         self.replay_request = threading.Event()
 
     def fire(self, code, reason):
@@ -367,10 +372,12 @@ class Guard:
                     self.fire(91, "required thermal telemetry unavailable")
                     continue
                 self.samples.append(s)
-                if s["tlimit"] < self.a.tlimit_min_c:
-                    self.fire(92, f"temperature margin {s['tlimit']} C < {self.a.tlimit_min_c} C (temp {s['temp']} C)")
-                if s["temp"] >= self.a.temp_max_c:
-                    self.fire(92, f"temperature {s['temp']} C >= {self.a.temp_max_c} C")
+                hot = s["tlimit"] < self.a.tlimit_min_c or s["temp"] >= self.a.temp_max_c
+                if hot and not self.temperature_hot:
+                    self.temperature_warnings += 1
+                    self.log(f"WARN temperature {s['temp']} C, margin {s['tlimit']} C (log thresholds: margin < "
+                             f"{self.a.tlimit_min_c} C or temp >= {self.a.temp_max_c} C); temperature never trips")
+                self.temperature_hot = hot
                 self.last_smi = time.monotonic()
 
     def event_reader(self, proc):
@@ -420,7 +427,8 @@ class Guard:
              "busy_w_samples": len(watts), "busy_sm_samples": len(clocks),
              "coverage": {"windows_events": WIN, "thermal_samples": len(S),
                           "replay_available": self.replay_at is not None,
-                          "replay_unavailable": self.replay_unavailable}, "latch_error": self.latch_error,
+                          "replay_unavailable": self.replay_unavailable},
+             "temperature_warnings": self.temperature_warnings, "latch_error": self.latch_error,
              "pcie_gen_min": mn("gen"), "pcie_width_min": mn("width"), "events": self.events,
              "cmd": self.a.cmd}
         with open(os.path.join(self.a.out, "guard.json"), "w", encoding="utf-8") as f:

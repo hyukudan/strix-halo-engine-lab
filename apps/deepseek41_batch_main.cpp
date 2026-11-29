@@ -491,11 +491,13 @@ bool windows_gate(BatchForward& fwd, const Args& a, const std::vector<std::vecto
     return differ == 0U;
 }
 
-// One step's control packet from the planner (rank 0) to rank 1: the commits of the previous step, then the rows.
+// One step's control packet from the planner (rank 0) to rank 1: the commits of the previous step, then the rows. Sized
+// for the widest step (extended_max_rows): a step of 9..16 rows carries all its rows.
 struct SpecPacket {
+    static constexpr std::uint32_t capacity = BatchForward::extended_max_rows;
     std::uint32_t magic = 0x53504b31U, done = 0, rows = 0, commits = 0;
-    std::uint32_t row[BatchForward::max_rows][2]{};     // slot, token
-    std::uint32_t commit[BatchForward::max_rows][2]{};  // slot, kept
+    std::uint32_t row[capacity][2]{};     // slot, token
+    std::uint32_t commit[capacity][2]{};  // slot, kept
 };
 static_assert(sizeof(SpecPacket) <= strix::deepseek41::BatchSpeculator::round_bytes);
 
@@ -680,11 +682,17 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
                 if (!g.planned) continue;
                 any = true;
                 SpecPacket pk;  // rank 1: the commits not carried by a round yet, then this group's rows
+                const auto fits = [](std::size_t count) {
+                    if (count > SpecPacket::capacity) throw std::logic_error("spec gate: a step wider than the control packet");
+                };
+                fits(g.rows.size());
                 if (split) {
                     const auto c = spec.take_commits();
+                    fits(c.size());
                     pk.commits = static_cast<std::uint32_t>(c.size());
                     for (std::size_t k = 0; k < c.size(); ++k) pk.commit[k][0] = c[k] >> 16U, pk.commit[k][1] = c[k] & 0xFFFFU;
                 } else {
+                    fits(commits.size());
                     pk.commits = static_cast<std::uint32_t>(commits.size());
                     for (std::size_t c = 0; c < commits.size(); ++c) pk.commit[c][0] = commits[c].first, pk.commit[c][1] = commits[c].second;
                 }
@@ -850,7 +858,8 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     std::vector<std::uint32_t> ns;
     for (const auto& s : split(a.n_list, ',')) ns.push_back(static_cast<std::uint32_t>(std::stoul(s)));
     const std::uint32_t n_max = *std::max_element(ns.begin(), ns.end());
-    if (n_max == 0U || n_max > BatchForward::configured_row_limit()) throw std::invalid_argument("--n exceeds STRIX_DS41_BATCH_ROWS16 step limit (8, or 16 when enabled)");
+    if (n_max == 0U || n_max > BatchForward::configured_row_limit())
+        throw std::invalid_argument("--n exceeds the step row limit (the model's default_rows; 16 with STRIX_DS41_BATCH_ROWS16=1, 8 with =0)");
     std::vector<std::vector<std::uint32_t>> prompt_list;
     for (const auto& f : split(a.prompts, ',')) prompt_list.push_back(read_ids(f));
     if (prompt_list.empty()) throw std::invalid_argument("--prompts needs at least one ids file");
@@ -869,9 +878,6 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.slice_logits = a.check && !a.gather;
     o.gather_logits = a.check && a.gather;
     const bool spec = a.mode == "spec";
-    // DSpark windows (controller, spec packet, staging) are qualified at 8 rows: not combined with ROWS16
-    if (spec && BatchForward::configured_row_limit() > BatchForward::max_rows)
-        throw std::invalid_argument("--mode spec is not qualified with STRIX_DS41_BATCH_ROWS16=1 (DSpark windows stay at 8 rows)");
     o.capture_main_hidden = spec && (rank == 0U || a.draft_ranks == 2U);  // the drafters' input rows
     BatchForward fwd(a.model, o);
     std::unique_ptr<strix::ds41::hetero::Stage> stage;

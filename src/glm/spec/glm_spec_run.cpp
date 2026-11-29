@@ -1,10 +1,13 @@
 #include "glm/spec/glm_spec_run.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
 
 namespace strix::glm::spec {
 namespace {
+namespace draft = model_data::glm_5_3_flash::speculation::hip;
+enum DraftArm : std::size_t { kModelArm, kPlainArm, kLookupArm };
 using Clock = std::chrono::steady_clock;
 double ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 struct IdentityScope {
@@ -85,11 +88,10 @@ GreedyDecoder::GreedyDecoder(engine::Engine& e, std::uint32_t slot, Seed seed, c
     p_ = seed.p;
     if (policy.spec_arbiter) {
         proposer_ = std::make_unique<strix::spec::ContextProposer>();
-        // learn_costs off: decide() is a pure function of the seeds (the merged cost table, replicated) and the emitted
-        // tokens, so both TP2 ranks take the same decision with no extra exchange.
-        strix::spec::ArbiterConfig config;
-        config.learn_costs = false;
-        arbiter_ = std::make_unique<strix::spec::Arbiter>(config);
+        selector_ = std::make_unique<strix::spec::ArmSelector>();
+        selector_->add("mtp");
+        selector_->add("plain");
+        selector_->add("lookup", 0.0, [this](std::uint64_t, std::uint32_t) { return lookup_available_; });
         if (policy.context) proposer_->commit(*policy.context);
         proposer_->commit(std::span<const std::uint32_t>(&seed.y0, 1));
     }
@@ -126,39 +128,29 @@ bool GreedyDecoder::cycle() {
     const unsigned limit = draft_limit(adaptive ? policy.kmax : std::min(policy.kmax, policy.fixed_k),
                                        remaining, p, policy.capacity);
     if (drafts.size() > limit) { drafts.resize(limit); confidences.resize(limit); }
-    // Shared arbiter (adaptive cycles only): lookup / MTP chain / plain, priced with the merged table (+ the catch-up
-    // every cycle pays). Lookup drafts replace the MTP seed; the catch-up below re-seeds MTP from the committed tokens.
+    // Both ranks price each arm from the same published table. Local timings
+    // feed receipts and the rank-0 publisher, never a rank-local decision.
     namespace ss = strix::spec;
     ss::Source source = ss::Source::model;
+    std::size_t arm = ss::ArmSelector::kNone;
     ss::Proposal proposal;
-    if (arbiter_ && adaptive) {
-        for (std::uint32_t r = 1; r <= 8; ++r) arbiter_->seed_cost(r, table.verify_ms[r] + table.catchup_ms);
-        // <= 7 lookup drafts: the catch-up then feeds acc.m + 1 <= 8 tokens to Engine::mtp (its n <= 8 contract);
-        // a longer verify window must split that catch-up first.
-        constexpr unsigned kLookupMax = 7;
-        static_assert(kLookupMax + 1 <= 8, "catch-up of a lookup cycle exceeds Engine::mtp's 8 rows");
+    if (selector_ && adaptive) {
+        constexpr auto kLookupMax = static_cast<unsigned>(draft::max_lookup_drafts);
+        static_assert(kLookupMax + 1 <= 8);  // Engine::mtp catch-up window
         const unsigned lk_limit = draft_limit(kLookupMax, remaining, p, policy.capacity);
         const auto t0 = Clock::now();
         proposal = proposer_->propose({}, lk_limit);
         stats_.lookup_time(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
-        ss::StepInput in;
-        in.lookup = &proposal;
-        in.max_rows = lk_limit + 1;
-        in.context = p;
-        if (!drafts.empty() && limit > 0) {
-            in.model_max_k = limit;
-            in.model_pass_tokens = mtp_n_ > 0 ? mtp_tokens_ / mtp_n_ : 0.0;
-            in.model_pass_ms = mtp_n_ > 0 ? mtp_ms_ / mtp_n_ : 1.0;
-        }
-        const auto d = arbiter_->decide(in);
-        source = d.source;
-        if (source == ss::Source::lookup) {
-            if (d.k > proposal.tokens.size() || d.k > lk_limit)
-                throw std::logic_error("spec arbiter: lookup window beyond the proposal or the draft limit");
-            drafts.assign(proposal.tokens.begin(), proposal.tokens.begin() + d.k);
-            confidences.assign(d.k, 1.0F);
-        } else if (source == ss::Source::serial) {
-            drafts.clear(); confidences.clear();
+        lookup_available_ = !proposal.tokens.empty() && lk_limit > 0;
+        arm = selector_->begin_pass(p, lk_limit + 1);
+        if (arm == kLookupArm) {
+            source = ss::Source::lookup;
+            drafts.assign(proposal.tokens.begin(), proposal.tokens.end());
+            confidences.assign(drafts.size(), 1.0F);
+        } else if (arm == kPlainArm) {
+            source = ss::Source::serial;
+            drafts.clear();
+            confidences.clear();
         }
     }
     const bool lookup_cycle = source == ss::Source::lookup;
@@ -232,28 +224,6 @@ bool GreedyDecoder::cycle() {
     const auto emitted_from = out.tokens.size();
     out.tokens.insert(out.tokens.end(), drafts.begin(), drafts.begin() + acc.m);
     if (acc.has_bonus) out.tokens.push_back(acc.bonus);
-    if (arbiter_) {
-        const std::span<const std::uint32_t> emitted(out.tokens.data() + emitted_from, out.tokens.size() - emitted_from);
-        if (adaptive) {
-            const auto s = rec.k == 0 ? ss::Source::serial : source;
-            // verify_ms 0: local walls never feed a decision (both ranks must decide the same)
-            const ss::Outcome o{s, proposal.bucket(), rec.k, acc.m, rec.k + 1, 0.0, 0.0, p};
-            arbiter_->observe(o, emitted);
-            auto shown = o;  // the stats line shows this rank's walls
-            shown.verify_ms = rec.verify;
-            shown.draft_ms = rec.extend;
-            stats_.record(shown, static_cast<std::uint32_t>(emitted.size()));
-            if (s == ss::Source::model) {
-                constexpr double decay = 0.95;
-                const double priced = table.verify_ms[rec.k + 1] + (rec.k > 0 ? static_cast<float>(rec.k - 1) * table.step_ms : 0.0F) +
-                                      table.catchup_ms;
-                mtp_tokens_ = mtp_tokens_ * decay + static_cast<double>(emitted.size());
-                mtp_ms_ = mtp_ms_ * decay + priced;
-                mtp_n_ = mtp_n_ * decay + 1;
-            }
-        }
-        proposer_->commit(emitted);
-    }
     const auto tm = Clock::now();
     e.commit(slot, acc.rows, p);
     rec.commit = ms(tm, Clock::now());
@@ -268,8 +238,8 @@ bool GreedyDecoder::cycle() {
     rec.checksum = 2166136261U;
     for (const auto x : {control.cycle, rec.k, rec.table_version, acc.m, acc.rows})
         rec.checksum = (rec.checksum ^ x) * 16777619U;
-    // arbiter on: the source is part of the trace too (a cross-rank choice divergence shows); off: trace unchanged
-    if (arbiter_) rec.checksum = (rec.checksum ^ (lookup_cycle ? 1U : 0U)) * 16777619U;
+    // Include the lookup route in the replicated trace.
+    if (selector_) rec.checksum = (rec.checksum ^ (lookup_cycle ? 1U : 0U)) * 16777619U;
     if (!acc.stop) {
         if (!acc.has_bonus) throw std::logic_error("nonterminal acceptance without bonus");
         std::vector<std::uint32_t> cu(drafts.begin(), drafts.begin() + acc.m);
@@ -286,6 +256,18 @@ bool GreedyDecoder::cycle() {
         set_seed(policy.pick_draft && !disabled ? policy.pick_draft(acc.m, p + acc.rows + 1, 0) : m.id.at(acc.m), m.confidence);
         hp = e.mtp_hidden() + static_cast<std::size_t>(acc.m) * 4096;
     }
+    if (selector_) {
+        const auto emitted = std::span<const std::uint32_t>(out.tokens).subspan(emitted_from);
+        if (arm != ss::ArmSelector::kNone) {
+            const double extend_price = source == ss::Source::model && rec.k > 1
+                ? static_cast<double>(rec.k - 1) * table.step_ms : 0.0;
+            const double price = table.verify_ms[rec.k + 1] + extend_price + table.catchup_ms;
+            selector_->end_pass(arm, emitted, price);
+            const auto actual = rec.k == 0 ? ss::Source::serial : source;
+            stats_.record({actual, proposal.bucket(), rec.k, acc.m, rec.k + 1, rec.verify, rec.extend, p}, rec.emitted);
+        }
+        proposer_->commit(emitted);
+    }
     p += acc.rows;
     ++control.cycle;
     ++out.cycles;
@@ -300,7 +282,7 @@ void GreedyDecoder::finish() {
     finished_ = true;
     const auto tail = Clock::now();
     out_.loop_ms = ms(start_, tail);
-    if (arbiter_) {
+    if (selector_) {
         stats_.index_bytes = proposer_->bytes();
         out_.spec_stats = stats_.json();
     }

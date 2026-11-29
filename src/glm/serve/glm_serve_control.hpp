@@ -1,5 +1,7 @@
 #pragma once
+#include "strix/fnv.hpp"
 #include "strix/serve/pair_sampling.hpp"
+#include "strix/serve/resident_plan.hpp"
 // GLM TP2 server control channel (host-only, no HIP): rank 0 (lead) -> rank 1 (follower) command blocks.
 //
 // One fixed-size 512-byte block per round, both ranks exchange at the same time (the follower answers with its own
@@ -22,6 +24,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "glm/serve/glm_serve_import.hpp"
@@ -196,17 +199,22 @@ static_assert(offsetof(Hello, model_hash) == 0 && offsetof(Hello, identity_hash)
                   offsetof(Hello, route_fingerprint) == 60 && offsetof(Hello, import_model_hash) == 64 && offsetof(Hello, prefix_cache_bytes) == 72,
               "GLMC v7 Hello layout changed: bump kControlVersion and update these offsets");
 
-inline std::uint32_t fnv1a32(std::span<const std::uint32_t> tokens, std::uint32_t h = 2166136261U) {
-    for (const std::uint32_t t : tokens)
-        for (unsigned b = 0; b < 4; ++b) h = (h ^ ((t >> (8 * b)) & 255U)) * 16777619U;
+inline std::uint32_t fnv1a32(std::span<const std::uint32_t> tokens,
+                             std::uint32_t h = ::strix::serve::resident::kFnv32Offset) {
+    for (const auto token : tokens) {
+        // Control echoes hash the wire bytes in little-endian token order.
+        const char bytes[] = {static_cast<char>(token), static_cast<char>(token >> 8U),
+                              static_cast<char>(token >> 16U), static_cast<char>(token >> 24U)};
+        h = ::strix::serve::resident::fnv1a32(std::string_view(bytes, sizeof(bytes)), h);
+    }
     return h;
 }
-inline std::uint64_t fnv1a64(const void* p, std::size_t n, std::uint64_t h = 14695981039346656037ULL) {
-    const auto* b = static_cast<const unsigned char*>(p);
-    for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ULL;
-    return h;
+inline std::uint64_t fnv1a64(const void* data, std::size_t size, std::uint64_t h = ::strix::host_fnv::offset64) {
+    return size == 0 ? h : ::strix::host_fnv::text(std::string_view(static_cast<const char*>(data), size), h);
 }
-inline std::uint64_t fnv1a64(const std::string& s, std::uint64_t h = 14695981039346656037ULL) { return fnv1a64(s.data(), s.size(), h); }
+inline std::uint64_t fnv1a64(const std::string& text, std::uint64_t h = ::strix::host_fnv::offset64) {
+    return ::strix::host_fnv::text(text, h);
+}
 
 using strix::pair::ProtocolError;
 
@@ -405,7 +413,7 @@ private:
     Wire wire_;
     strix::pair::Lockstep lock_;
     std::uint64_t echo_round_ = kNoRound;
-    std::uint32_t echo_count_ = 0, echo_token_ = 0, echo_hash_ = 2166136261U;
+    std::uint32_t echo_count_ = 0, echo_token_ = 0, echo_hash_ = ::strix::serve::resident::kFnv32Offset;
 };
 
 // A sampled MTP command as the engine adapter sees it: the pair's channel (its sampling exchanges), the lead's sampler

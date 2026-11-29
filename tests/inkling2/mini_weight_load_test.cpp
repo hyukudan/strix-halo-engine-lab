@@ -1,5 +1,6 @@
 #include "core/resident_row_plan.hpp"
 #include "inkling2/inkling2_mini_checkpoint.hpp"
+#include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_expert_layout.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_resident_weights.hpp"
@@ -13,6 +14,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <memory>
 #include <string>
@@ -586,6 +588,73 @@ void test_block_arm_per_tier() {
     require(!quality.by_default && !quality.wins_ties, "a tier without a row: named only, no ties");
 }
 
+void test_drafter_resolver() {
+    // ONE resolver for the command line and the server (inkling2_mini_drafters.hpp): the server asks it with nothing
+    // named, exactly as a command line that names no drafter; the backend's default row decides the block drafter.
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "inkling2-mini-drafters-test";
+    fs::remove_all(dir);
+    fs::create_directories(dir / strix::model_data::inkling2_mini::speculation::block_drafter);
+    std::ofstream(dir / strix::model_data::inkling2_mini::speculation::drafter) << "x";
+    std::ofstream(dir / strix::model_data::inkling2_mini::speculation::block_drafter / "config.json") << "{}";
+    const fs::path ckpt = dir / "model-00001-of-00001.safetensors";
+    const auto ok = [](const fs::path&) { return std::string(); };
+    const auto refuse = [](const fs::path&) { return std::string("refused"); };
+    using strix::spec::DrafterSource;
+    for (const auto tier : {strix::profile::Name::standard, strix::profile::Name::fast, strix::profile::Name::turbo}) {
+        for (const bool hip : {true, false}) {
+            const bool by_default = mini::mini_block_by_default(tier, hip);  // HIP, or CUDA through its block_lead row
+            // The server's request (inkling2_mini_serve_device.hpp) == a command line that names nothing.
+            const auto served = mini::mini_resolve_drafters({.speculating = true, .block_by_default = by_default}, ckpt, ok, ok);
+            const auto cli = mini::mini_resolve_drafters({.dflash = {}, .dflash_off = false, .dspark = {}, .dspark_off = false,
+                                                          .speculating = true, .block_by_default = by_default},
+                                                         ckpt, ok, ok);
+            require(served.block.path == cli.block.path && served.block.source == cli.block.source &&
+                        served.dspark.path == cli.dspark.path && served.dspark.source == cli.dspark.source,
+                    "server drafters == command line drafters");
+            require(served.dspark.source == DrafterSource::beside_model, "the sidecar beside the checkpoint binds");
+            require(served.block.enabled() == by_default, "the block drafter binds by default only on the default row");
+        }
+    }
+    // The command line's names (unchanged rules): --dflash off keeps the sidecar alone; --dspark FILE excludes the block
+    // drafter beside the checkpoint; --dflash DIR without the default row runs the block drafter alone; a refused
+    // drafter beside the checkpoint is declined with its reason.
+    auto r = mini::mini_resolve_drafters({.dflash_off = true, .speculating = true, .block_by_default = true}, ckpt, ok, ok);
+    require(!r.block.enabled() && r.dspark.enabled(), "--dflash off: the sidecar alone");
+    r = mini::mini_resolve_drafters({.dspark = "s.safetensors", .speculating = true, .block_by_default = true}, ckpt, ok, ok);
+    require(!r.block.enabled() && r.dspark.source == DrafterSource::explicit_file, "--dspark FILE: no block drafter");
+    r = mini::mini_resolve_drafters({.dflash = "d", .speculating = true, .block_by_default = false}, ckpt, ok, ok);
+    require(r.block.source == DrafterSource::explicit_file && !r.dspark.enabled(), "--dflash DIR off the row: block alone");
+    r = mini::mini_resolve_drafters({.dflash = "d", .speculating = true, .block_by_default = true}, ckpt, ok, ok);
+    require(r.block.enabled() && r.dspark.enabled(), "--dflash DIR on the row: both");
+    r = mini::mini_resolve_drafters({.speculating = true, .block_by_default = true}, ckpt, refuse, ok);
+    require(!r.block.enabled() && r.block.source == DrafterSource::rejected && r.dspark.enabled(),
+            "a refused block drafter is declined, the sidecar stays");
+    r = mini::mini_resolve_drafters({.speculating = false, .block_by_default = true}, ckpt, ok, ok);
+    require(!r.block.enabled() && !r.dspark.enabled(), "no speculation: no drafter");
+    fs::remove_all(dir);
+}
+
+void test_block_lead_per_backend() {
+    // The arms' order is model data per backend (models/inkling2-mini.toml [speculation.block_lead]): HIP has no row
+    // (sidecar first, block arm probed without a ceiling, block drafter by default in the tiers of block_by_default);
+    // CUDA's row puts the block arm first, probes the sidecar only at <= the row's tokens per pass and makes the
+    // selector the default in the same tiers.
+    using strix::profile::Name;
+    constexpr auto hip = mini::mini_arm_order(true), cuda = mini::mini_arm_order(false);
+    require(!hip.block_first && hip.sidecar_probe_max_tokens == std::numeric_limits<double>::infinity(),
+            "HIP: sidecar first, no probe ceiling");
+    require(cuda.block_first && cuda.sidecar_probe_max_tokens == strix::model_data::inkling2_mini::speculation::block_lead::cuda &&
+                cuda.sidecar_probe_max_tokens > 0.0,
+            "CUDA: block arm first, sidecar probe ceiling from the TOML row");
+    for (const bool on_hip : {true, false}) {
+        require(mini::mini_block_by_default(Name::standard, on_hip) && mini::mini_block_by_default(Name::fast, on_hip) &&
+                    mini::mini_block_by_default(Name::turbo, on_hip),
+                "block drafter by default in the measured tiers");
+        require(!mini::mini_block_by_default(Name::quality, on_hip), "a tier without a row: named only");
+    }
+}
+
 void test_calibrated_row_speculation_admission() {
     // One rule for the command line and the server (mini_speculation_policy): speculation and a requested low-bit row
     // never share a run; the explicit request wins.
@@ -776,6 +845,8 @@ int main() {
         test_capacity_and_pack_fallback();
         test_calibrated_row_speculation_admission();
         test_block_arm_per_tier();
+        test_drafter_resolver();
+        test_block_lead_per_backend();
         test_calibrated_pack_requires_complete_inventory();
         test_token_bytes();
     } catch (const std::exception& error) {

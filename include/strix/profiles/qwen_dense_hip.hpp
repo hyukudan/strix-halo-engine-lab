@@ -3,12 +3,14 @@
 // Both use the shared profile resolver with the route their native parser selected.
 #include "strix/engine_profile.hpp"
 #include "strix/gguf_reader.hpp"
+#include "strix/profile/promotion_scope.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <span>
 #include <string>
@@ -81,22 +83,26 @@ struct Scope {
 
 // The prefill regime of a run: device class (the product identity up to its first '|' or ':'), prompt tokens and the
 // app's execution spelling (strix::profile::ladder_execution). Empty device product (inspection): unknown execution.
+// `promotion_execution` is the promotion key of the same run (strix::profile::ladder_promotion_execution): the same
+// execution plus the run scope (pack, route, ranks); empty while the scope is unknown.
 struct RunRegime {
-    std::string device_class, execution;
+    std::string device_class, execution, promotion_execution;
     [[nodiscard]] sp::Regime regime(std::uint64_t prompt_tokens) const {
-        return {sp::Phase::prefill, prompt_tokens, 1U, device_class, execution};
+        sp::Regime out{sp::Phase::prefill, prompt_tokens, 1U, device_class, execution};
+        out.promotion_execution = promotion_execution;
+        return out;
     }
 };
 [[nodiscard]] inline RunRegime run_regime(const std::string& device_product, std::uint64_t prompt_tokens,
-                                          std::uint64_t capacity, std::uint32_t generated, const std::string& settings) {
+                                          std::uint64_t capacity, std::uint32_t generated, const std::string& settings,
+                                          const sp::PromotionScope& scope = {}) {
     RunRegime out;
     out.device_class = device_product.substr(0, std::min(device_product.find('|'), device_product.find(':')));
     if (device_product.empty()) return out;
-    out.execution = sp::ladder_execution(
-        {"hip", device_product,
-         {prompt_tokens, capacity, 1U, static_cast<std::uint32_t>(std::min<std::uint64_t>(prompt_tokens, 0xFFFFFFFFU)), 0U, 0U, 0U,
-          generated},
-         settings});
+    const sp::JointWorkload workload{prompt_tokens, capacity, 1U,
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(prompt_tokens, 0xFFFFFFFFU)), 0U, 0U, 0U, generated};
+    out.execution = sp::ladder_execution({"hip", device_product, workload, settings});
+    if (scope.known()) out.promotion_execution = sp::ladder_promotion_execution({"hip", device_product, workload, settings, scope.scope()});
     return out;
 }
 
@@ -165,6 +171,14 @@ inline constexpr std::string_view kTime32k =
 }
 inline constexpr auto kBandRows = window_band_rows("wide_rows");
 inline constexpr auto kSpecBandRows = window_band_rows("prefill_rows");
+
+// Whether a run of `app` spells the promotion key: a sealed promotion row among its band rows, or STRIX_PROMOTION_KEY=1.
+// Only then does the app read its promotion scope (strix::profile::promotion_scope()).
+[[nodiscard]] inline bool promotion_key_wanted(App app) {
+    const char* request = strix::profile::promotion_key_request();
+    const auto rows = app == App::decode ? std::span<const sp::LadderRow>(kBandRows) : std::span<const sp::LadderRow>(kSpecBandRows);
+    return sp::promotion_key_wanted(rows, request != nullptr ? request : "");
+}
 
 [[nodiscard]] inline const Qualified* qualification(std::string_view lever, std::string_view value,
                                                     const sp::Regime& regime) {

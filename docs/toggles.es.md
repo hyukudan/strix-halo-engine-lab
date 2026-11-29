@@ -20,58 +20,25 @@ Solo necesitas esta página para inspeccionar una ruta, depurar o llevar el moto
 - Si falta una precondición (pack, biblioteca, memoria), el elemento se descarta y se imprime una línea en stderr.
 - Las apps de par necesitan el mismo valor en los dos ranks.
 
-## Perfiles: exacto frente a FAST
+<a id="perfiles-exacto-frente-a-fast"></a>
 
-| Perfil | Qué hace |
-|---|---|
-| `--profile exact` (alias `default`) | Ruta de producción actual; no exporta cambios de perfil. Es el valor por defecto. |
-| `--profile fast` | Añade todas las opciones cualificadas que cambian bits y las filas elegidas para fast antes de su recibo (marcadas "qualification in progress" en el recibo). Las demás siguen apagadas (ver `--allow-pending`). MiniMax: el paquete cualificado `mm-fast-pf-v2` (los mismos miembros e identidad de prefill que `STRIX_MM_FAST_PREFILL=1`; rechazado con `--baseline`). Par GLM: nada (`STRIX_GLM_PF_WMMA` no está cualificado para fast: su conjunto FAST de prefill falla la puerta de calidad a 8K; solo corre si se pone explícitamente). Par DeepSeek: el paquete FAST `ds41-fast-pf-v1` con sus palancas Engram / experto compartido / MoE FP16 (elegidos juntos antes del recibo completo: puerta FAST v2, sin replay, PASS final para prompts <= 8.192 con 882 filas; provisional por encima, clase 32K de 126 filas; el recibo dice "qualification in progress"). Un interruptor puesto, `0` incluido, manda. |
-| `--profile quality` | Un pack de mayor precisión donde existe (Nemotron EXL3). Si no, igual que `default`. |
-| `--profile` en `strix-cuda-ds41-prefill-service` | Servicio de prefill DS41 RTX: acepta la misma palabra (`exact`/`default`, `fast`; `STRIX_DS41_PROFILE`) y `--allow-pending` que la réplica, con el mismo resolutor (`strix/profiles/ds41_rtx.hpp`). Hoy todas las filas fast están pendientes (listadas en `levers`, nunca usadas), así que `fast` se ejecuta como `exact`. |
+## Perfiles y admisión automática
 
-Existen perfiles con nombre para Qwen, el par DeepSeek, Gemma4/Nemotron y `strix-glm5-rank`. Todos los analizadores de la palabra, Gemma 4 y el productor GLM RTX incluidos, aceptan `exact` (= `default`) con el analizador compartido; los motores sin columna TURBO rechazan `turbo` con ese motivo.
-MiniMax acepta las mismas palabras (`--profile exact|fast|...`); `--profile NAME:PROMPT.u32:STEPS` sigue ejecutando una sesión con tiempos.
-Las CLI CUDA de Qwen denso 27B (`strix-cuda-qwen35-decode`, `strix-cuda-qwen35-spec`) aceptan la misma palabra, `--profile exact|default|fast|quality`
-(`exact` = `default`; `turbo` se rechaza: este motor aún no tiene barra TURBO). Una sola tabla, `include/strix/profiles/qwen_dense_cuda.hpp`, resuelta por
-el resolvedor compartido para ambas CLI: `fast` enciende cada palanca solo en el régimen donde pasó su gate; una opción explícita gana y
-`exact` no cambia nada (mismas opciones, mismos bytes de `--print-effective-config`). Con `fast` la configuración efectiva añade un bloque
-`profile:` (cada palanca, su estado, la identidad que enciende una fila `profile` y por qué una fila pendiente sigue apagada) y un
-`profile-fingerprint`. La identidad del motor nombra cada palanca aplicada.
+`--profile exact|fast|turbo` solicita un nivel. EXACT conserva la identidad de referencia del
+motor. FAST habilita las variantes cualificadas en sus regímenes medidos. TURBO se solicita
+de forma explícita, hereda las filas FAST admisibles y aplica las adicionales donde hay una
+ganancia medida frente a FAST. El perfil que el modelo elige si se omite la opción se
+declara por separado. Consulta la [tabla de perfiles por modelo](toggles.md#profiles-and-automatic-admission).
 
-| Palanca (opción) | `fast` la enciende cuando | Interruptor de apagado |
-|---|---|---|
-| `--prefill-arith fast4` | prefill grande de la CLI de decode, `--turbo-weights onfly\|converted` (gate W4A4 8K/32K superado) | `--prefill-arith exact` |
-| `--prefill-gdn chunk16tc` | mismo régimen (FAST `gdn-chunk16-tf32-v2`, identidad `-gdnc16t2`; gate con FAST4 a 8K y con FAST4 + attn8 a 32K superados) | `--prefill-gdn chunk16` (escaneo f32) o `serial` |
-| `--prefill-gdn chunk16` | nunca bajo `fast` (elección explícita; escaneo f32, cualificado junto con FAST4) | `--prefill-gdn serial` |
-| `--prefill-hid bf16` | nunca (opt-in con `--prefill-arith fast4`; FAST `nvfp4-tile-h16-v1`, identidad `-h16`, gate de calidad pendiente) | `--prefill-hid f32` |
-| `--prefill-attn8 on` | mismo régimen, prompt de al menos 8.192 tokens (gates 8K y 32K superados) | `--prefill-attn8 off` |
-| `--split-k fast` | CLI spec (ventanas de decode), `--turbo-weights onfly\|converted`: FAST `nvfp4-splitk-fast-v1` (gate superado; verify de spec 0,6-0,7 % más rápido). CLI de decode: pendiente (su `fast` ya aplica FAST4; esa combinación aún no tiene gate) | `--split-k exact` |
-| `--decode-attn8 on` | pendiente en ambas CLI (sin régimen cualificado: gate a 8K / 28K / 64K sin ejecutar). Atención de decode / verify en tensor cores e4m3 sobre la sombra e4m3 del K/V, identidad `-d8`; las filas de verify dan los mismos bits que el decode de una fila; en la CLI spec cubre también las ventanas de prefill. `--decode-attn8 on` explícito lo ejecuta en cualquier régimen | `--decode-attn8 off` |
+`--print-effective-config` muestra la decisión con los datos disponibles antes de cargar el
+motor. Un prompt, una capacidad o un número de peticiones aún desconocidos pueden dejar
+una decisión pendiente. Si una palanca solicitada no se aplica, `strix-decline/v1`
+indica el valor solicitado, el efectivo, el origen, el régimen y el motivo.
 
-La CLI spec hace el prefill con ventanas de decode, así que allí solo se ofrecen `split_k` y `decode_attn8`.
-GLM rank acepta `--profile exact|fast|quality|turbo` (también `--profile=NAME` y `default` como alias de `exact`).
-`--profile` sin valor sigue activando los tiempos de kernels y se puede combinar con un perfil con nombre. En GLM,
-`fast` no selecciona ninguna palanca de prefill. `turbo` selecciona el ajuste existente `STRIX_GLM_PF_WMMA=1`, que
-también activa WMMA en MLA, KDA y atención fusionada si sus propios interruptores están vacíos o sin definir.
-Los valores explícitos prevalecen y `--baseline` / `STRIX_GLM_BASELINE=1` veta la adición del perfil. `quality` usa
-los ajustes por defecto y lo avisa. Ambos rangos deben acordar los valores efectivos de WMMA. Siguen vigentes
-las guardas de arranque existentes.
-
-Véanse los [perfiles Qwen](optimizations.md#qwen-product-profiles),
-[perfiles del par DeepSeek](optimizations.md#product-profiles-pair) y la [fila FAST de GLM](optimizations.md#glm-pf-wmma-x).
-FAST cambia la numérica. Úsalo cuando el rendimiento importe más que una salida idéntica bit a bit.
-
-| Interruptor | Motor | Por defecto | Qué hace |
-|---|---|---|---|
-| `STRIX_QPF2K_MOE_ROUTE_BF16=1`, `--prefill-moe-route-bf16` | qwen | off (on en `fast`) | Enrutado MoE en BF16 durante el prefill. |
-| `STRIX_QPF2K_GDN_FP16_CHUNK=1`, `--gdn-fp16-chunk` | qwen | off (on en `fast`) | Chunk GDN en FP16 durante el prefill. |
-| `--prefill-exact-fp16` | qwen | off | Fuerza la ruta de prefill FP16 exacta. |
-| `STRIX_DS41_FAST_MOE=1` | deepseek | off (`fast`) | Epílogo MoE relajado. |
-| `STRIX_DS41_FAST_PREFILL=1` | deepseek | off | Opcional. Perfil `ds41-fast-pf-v1` (un solo resolvedor, `include/strix/ds41_fast_profile.hpp`): `STRIX_DS41_FAST_ATTN=2` + `STRIX_DS41_FAST_MOE=1` + `STRIX_DS41_FAST_DENSE=1`; una variable de palanca fijada manda. Cambia los logits. Puerta del par frente a exacto (1,280 filas teacher-forced, 20 prompts, etiquetas reales del siguiente token, ambos ranks iguales): KL agregada 0.0108, top-1 97.7 %, dNLL +0.0049: pasa KL <= 0.02, top-1 >= 93 % y el límite de dNLL relativo al suelo +0.0155 (media + 2 sd de tres brazos nulos de un ulp en la capa 0 con el mismo binario, `strix-gate --dnll-rule floor`; ver [tools/strix-gate](../tools/strix-gate/README.md)). Prefill del par en caliente, motor, proceso nuevo: 2,952 / 8,192 / 11,594 / 32,768 tokens 893 -> 1,037, 1,165 -> 1,377, 1,203 -> 1,425, 1,285 -> 1,546 tok/s; ciclos de GPU por token a 8K 2.17 M -> 1.89 M. |
-| `STRIX_DS41_FAST_ATTN=2` | deepseek | off | Opcional. Atención dispersa BF16 de una pasada sobre el núcleo flash compartido (`ds41-attn-bf16flash-v1`; `1` = la forma f16 WMMA anterior, más lenta que exacto). Puerta sola (1,280 filas): KL 0.0108, top-1 97.2 %, dNLL +0.0120: pasa el límite relativo al suelo +0.0155, falla el límite fijo de dNLL 0.01. |
-| `STRIX_DS41_FAST_DENSE=1` | deepseek | off | Opcional. Productos densos Q8_0 x A8 (q_b, o_a, o_b; llamadas de al menos `STRIX_DS41_FAST_DENSE_MIN_ROWS`, por defecto 128) en una cadena FP16 WMMA sobre el núcleo denso compartido, política `dense-q8a8-f16-v1`. Puerta sola (1,280 filas): KL 0.0100, top-1 98.1 %, dNLL +0.0146: pasa el límite relativo al suelo +0.0155, falla el límite fijo de dNLL 0.01. |
-| `STRIX_F16_Q8A8_WPACK=0` | compartido (lo enlaza DeepSeek) | on | Decodificación de pesos de la política `dense-q8a8-f16-v1`: on = dos pesos Q8_0 por operación FP16 empaquetada (perm, resta y producto empaquetados); `0` = un producto FP32 por peso, la forma anterior. Mismos bits (las 65.536 escalas x 256 códigos por el stager y todas las formas DS41); denso DS41 rango 0 a 11,6K entre -1,2 % (trozos de 1.024 filas) y -3,3 % (cola de 680). Kit: `ds41/dense-forms` (docs/benchmarking.md). |
-| `STRIX_GLM_PF_WMMA=1` | glm | activo con `--profile turbo`, inactivo en los demás perfiles | Prefill WMMA. `=1` lo activa explícitamente y `=0` desactiva el interruptor general incluso en `turbo`. |
+El [manifiesto de promoción](../data/profile/promotion-receipts.json) vincula calidad y
+rendimiento al producto del dispositivo, el contenido del pack, la ruta y el número
+de rangos. En esta versión el manifiesto está vacío y se aplican las filas ya
+admitidas en las tablas de perfil.
 
 ## La regla de régimen
 
@@ -242,7 +209,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_PREFIX_CACHE` | qwen | ON on the qualified single tiled-MTP ... | [certified-mtp-subset](engine/serving/prefix-state-cache.md#certified-mtp-subset) |
 | `STRIX_PREFIX_QUEUE_PROTECT` | qwen | off | Una petición en espera retiene una referencia al estado de prefijo compatible más largo del nivel host; el desalojo lo salta hasta que la petición se admite, se cancela o se rechaza (con tope de bytes). |
 | `STRIX_SERVE_STARTUP_OVERLAP` | servidor compartido (enlazado: minimax) | on | Arranque del servidor: el trabajo de host que no depende de los pesos del modelo (el fichero del drafter de MiniMax) se lee en su propio hilo junto a la carga de pesos y se recoge donde antes se leía. Mismos bytes; `0` mantiene el arranque en serie. |
-| `STRIX_SERVE_WARMUP` | servidor compartido (enlazado: serve por lotes HIP de qwen; DS41 mantiene su `STRIX_DS41_SERVE_WARM`) | off (activar con `1`) | Arranque del servidor: un prompt sintético del tile de prefill T del serve más un token recorre el camino de petición del propio motor antes de escuchar (sin almacén de prefijos ni borradores), de modo que el scratch de dispositivo de primer uso de la clase de T filas se reserva al arrancar y no en la primera petición. Las peticiones siguientes hacen la misma aritmética (mismos ids); cuesta un prompt de T filas al arrancar. No cubre el crecimiento que depende de posiciones de contexto más allá de T ni las filas por token respaldadas por fichero que no caben en memoria. Si la petición de calentamiento falla (el runner la informa como cualquier petición fallida), el servidor arranca igualmente, en modo perezoso, y la línea de arranque dice FAILED; un fallo del motor durante ella sigue deteniendo el arranque. Sin configurar o con `0` se conserva el arranque perezoso anterior; `1` activa el calentamiento. |
+| `STRIX_SERVE_WARMUP` | servidor compartido (enlazado: serve por lotes HIP de qwen; DS41 mantiene su `STRIX_DS41_SERVE_WARM`) | on (`0` mantiene el arranque perezoso) | Arranque del servidor: un prompt sintético del tile de prefill T del serve más un token recorre el camino de petición del propio motor antes de escuchar (sin almacén de prefijos ni borradores), de modo que el scratch de dispositivo de primer uso de la clase de T filas se reserva al arrancar y no en la primera petición. Las peticiones siguientes hacen la misma aritmética (mismos ids); cuesta un prompt de T filas al arrancar. No cubre el crecimiento que depende de posiciones de contexto más allá de T ni las filas por token respaldadas por fichero que no caben en memoria. Si la petición de calentamiento falla (el runner la informa como cualquier petición fallida), el servidor arranca igualmente, en modo perezoso, y la línea de arranque dice FAILED; un fallo del motor durante ella sigue deteniendo el arranque. Activado por defecto; `0` conserva el arranque perezoso. |
 | `STRIX_PREFIX_CACHE_DISK` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_DURABLE` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_INFLIGHT` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
@@ -299,7 +266,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_PF_SEQPAR` | glm | auto | [glm-pf-seqpar](optimizations.md#glm-pf-seqpar) |
 | `STRIX_GLM_PF_STAGED` | glm | 1 | [glm-pf-staged](optimizations.md#glm-pf-staged) |
 | `STRIX_GLM_PF_SUMEXP` | glm | 1, 1 | [glm-pf-sumexp](optimizations.md#glm-pf-sumexp) |
-| `STRIX_GLM_PF_WMMA` | glm | activo con `--profile turbo`, inactivo en los demás perfiles | [glm-pf-wmma-x](optimizations.md#glm-pf-wmma-x) |
+| `STRIX_GLM_PF_WMMA` | glm | activo en las bandas FAST y TURBO admisibles | [glm-pf-wmma-x](optimizations.md#glm-pf-wmma-x) |
 | `STRIX_GLM_PF_WMMA_LIVE_FRAG` | glm | 1 | [glm-pf-wmma-live-fragments](optimizations.md#glm-pf-wmma-live-fragments) |
 | `STRIX_GLM_PF_WMMA_SHARED128` | glm | 1 | [glm-pf-wmma-shared128](optimizations.md#glm-pf-wmma-shared128) |
 | `STRIX_HY4_PF_STORE_EPILOGUE` | hy4 | on | [hy4-pf-store-epilogue](optimizations.md#hy4-pf-store-epilogue) |
@@ -439,7 +406,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_DS41_WB_STREAM` | deepseek-rtx | ON | [rtx-wb-stream](optimizations.md#rtx-wb-stream) |
 | `STRIX_GLM_MTP_SPEC` | glm | on (Xfer verify exchange, KDA tree 2,... | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
 | `STRIX_GLM_SPEC_XCH` | glm | on (Xfer verify exchange, KDA tree 2,... | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
-| `STRIX_HTTP_EAGER_SLOTS` | qwen | AUTO capacity; at most 4 eager slots;... | [batched-decoding](engine/serving/serving.md#batched-decoding) |
+| `STRIX_HTTP_EAGER_SLOTS` | qwen | AUTO capacity; every slot built at start (0);... | [batched-decoding](engine/serving/serving.md#batched-decoding) |
 | `STRIX_MMX_LINEAR_V11` | minimax | 1 | [mm-linear-v11](optimizations.md#mm-linear-v11) |
 | `STRIX_MMX_PREFILL_PIPE_PAIR` | minimax | auto | [mm-pf-pipe-pair](optimizations.md#mm-pf-pipe-pair) |
 | `STRIX_MM_XFER` | minimax | XFER on, PFX loaded, interleave on | [mm-routes](optimizations.md#mm-routes) |

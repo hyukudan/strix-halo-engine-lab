@@ -2,14 +2,14 @@
 // GLM-5.3-Flash engine: declared arithmetic shared by the host emulation (Tier A reference) and the device kernels
 // (design notes section 1, approved arithmetic contract). Every function here is __host__ __device__ and uses basic IEEE
 // binary32 operations only; compile with -ffp-contract=off -fno-fast-math (device: -fno-gpu-flush-denormals-to-zero).
-//   declared_exp / declared_sqrt: copied verbatim from DS ds41_moe.hpp (Cody-Waite + degree-7 Horner, exp(x) = +inf
-//   above 88 and +0 below -103; sqrt correctly rounded, through double on the device).
 //   Reductions: R1 = ascending fmaf chain; R2 = lane-strided fmaf partials over L lanes + pairwise halving tree.
 #include "../rtxpf/import/glm_dims.hpp"  // the model dimensions (shared with the RTX import state layout)
 #include "../../../include/strix/attn/cache_rows.hpp"  // relative: GLM host targets build with only src/ on the path
 #include "../../../include/strix/model/bind.hpp"
 #include "../../../include/strix/model_data/glm_5_3_flash.hpp"
 #include "../../../include/strix/moe/route_policy.hpp"
+#include "../../../include/strix/numeric/bf16_bits.hpp"
+#include "../../../include/strix/numeric/declared.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -22,8 +22,21 @@
 namespace strix::glm {
 
 // ---------------------------------------------------------------- model constants (checked against config.json at load)
-inline constexpr float kEps = 1e-5F, kHcEps = 1e-6F, kL2Eps = 1e-6F, kLnEps = 1e-6F, kGateLow = -5.0F;
-inline constexpr float kClamp = 10.0F, kRouteScale = 2.5F, kRouteDenEps = 1e-20F;
+namespace arithmetic = ::strix::model_data::glm_5_3_flash::arithmetic;
+inline constexpr float kEps = ::strix::model::nearest_float(arithmetic::rms_eps);
+inline constexpr float kHcEps = ::strix::model::nearest_float(arithmetic::hc_eps);
+inline constexpr float kL2Eps = ::strix::model::nearest_float(arithmetic::l2_eps);
+inline constexpr float kLnEps = ::strix::model::nearest_float(arithmetic::ln_eps);
+inline constexpr float kGateLow = ::strix::model::nearest_float(arithmetic::gate_lower_bound);
+inline constexpr float kClamp = ::strix::model::nearest_float(arithmetic::clamp);
+inline constexpr float kRouteScale = ::strix::model::nearest_float(arithmetic::route_scale);
+inline constexpr float kRouteDenEps = ::strix::model::nearest_float(arithmetic::route_den_eps);
+inline constexpr float kInvSqrt128 = ::strix::model::nearest_float(arithmetic::inv_sqrt128);
+inline constexpr float kInvSqrt32 = ::strix::model::nearest_float(arithmetic::inv_sqrt32);
+inline constexpr float kMlaScale = ::strix::model::nearest_float(arithmetic::mla_scale);
+static_assert(kEps == 1e-5F && kHcEps == 1e-6F && kL2Eps == 1e-6F && kLnEps == 1e-6F);
+static_assert(kGateLow == -5.0F && kClamp == 10.0F && kRouteScale == 2.5F && kRouteDenEps == 1e-20F);
+static_assert(kInvSqrt128 == 0.088388347648318F && kInvSqrt32 == 0.17677669529663687F && kMlaScale == 0.0625F);
 // The router, bound from models/glm-5.3-flash.toml [moe.route]: sigmoid + selection bias, ordered keys, ids ascending,
 // renormalised, x 2.5 (host route, Tier A route_wave_kernel).
 inline constexpr ::strix::moe::RoutePolicy kRoutePolicy = [] {
@@ -42,75 +55,29 @@ static_assert(kRoutePolicy.score == ::strix::moe::RouteScore::sigmoid && kRouteP
               kRoutePolicy.renorm_eps == kRouteDenEps && kRoutePolicy.scale == kRouteScale,
               "kRoutePolicy == the former shared preset glm5 {sigmoid, bias, ordered_bits, ascending_id, 288, 8, 1, 1, "
               "true, true, 1e-20F, 2.5F}");
-inline constexpr float kInvSqrt128 = 0.088388347648318F;   // RN32(128^-1/2): KDA q scale, indexer score scale
-inline constexpr float kInvSqrt32 = 0.17677669529663687F;  // RN32(32^-1/2): indexer head weights
-inline constexpr float kMlaScale = 0.0625F;                // 256^-1/2 (exact)
 
 constexpr bool is_kda_layer(unsigned l) { return l < kLayers && l % 4 != 3; }
 constexpr bool is_moe_layer(unsigned l) { return l >= kFirstMoe; }
 
-// ---------------------------------------------------------------- transcendentals (DS ds41_moe.hpp, verbatim)
-namespace detail {
-STRIX_GLM_HD inline float pow2(int k) { return __builtin_bit_cast(float, static_cast<std::uint32_t>(k + 127) << 23U); }
-}  // namespace detail
+// Scalar operators for the GLM arithmetic identities.
+using ::strix::numeric::declared_exp;
+using ::strix::numeric::declared_sqrt;
+using ::strix::numeric::f16_to_float;
+using ::strix::numeric::bf16_bits::bf16_to_float;
 
-STRIX_GLM_HD inline float declared_exp(float x) {
-    if (!(x == x)) return x;
-    if (x > 88.0F) return __builtin_huge_valf();
-    if (x < -103.0F) return 0.0F;
-    const float n = __builtin_rintf(x * 1.44269504F);
-    const float r = (x - n * 0.693359375F) - n * -2.12194440e-4F;
-    float p = 1.98412698e-4F;
-    p = p * r + 1.38888889e-3F;
-    p = p * r + 8.33333333e-3F;
-    p = p * r + 4.16666667e-2F;
-    p = p * r + 1.66666667e-1F;
-    p = p * r + 0.5F;
-    p = p * r + 1.0F;
-    p = p * r + 1.0F;
-    const int k = static_cast<int>(n), k1 = k / 2, k2 = k - k1;
-    return (p * detail::pow2(k1)) * detail::pow2(k2);
-}
 struct GlmDeclaredExp {
     STRIX_GLM_HD static float exp(float x) { return declared_exp(x); }
 };
-STRIX_GLM_HD inline float declared_sqrt(float x) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return static_cast<float>(__dsqrt_rn(static_cast<double>(x)));
-#else
-    return __builtin_sqrtf(x);
-#endif
-}
-// sigmoid saturates by IEEE rules: exp(-x) = +inf -> 1 / inf = +0; exp(-x) = +0 -> 1.
-STRIX_GLM_HD inline float sigmoid(float x) { return 1.0F / (1.0F + declared_exp(-x)); }
+STRIX_GLM_HD inline float sigmoid(float x) { return ::strix::numeric::declared_sigmoid(x); }
 STRIX_GLM_HD inline float silu(float x) { return x * sigmoid(x); }
-STRIX_GLM_HD inline float inv_sqrt(float x) { return 1.0F / declared_sqrt(x); }  // D8: no rsqrt op
+STRIX_GLM_HD inline float inv_sqrt(float x) { return ::strix::numeric::declared_rsqrt(x); }
 
-// ---------------------------------------------------------------- formats
-STRIX_GLM_HD inline float f16_to_float(std::uint16_t h) {  // exact (DS ds41_layer.hpp)
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16U;
-    const std::uint32_t exponent = (h >> 10U) & 0x1fU, mantissa = h & 0x3ffU;
-    if (exponent == 0x1fU) return __builtin_bit_cast(float, sign | 0x7f800000U | (mantissa << 13U));
-    if (exponent == 0) {
-        if (mantissa == 0) return __builtin_bit_cast(float, sign);
-        const float v = static_cast<float>(mantissa) * 5.9604644775390625e-8F;
-        return sign ? -v : v;
-    }
-    return __builtin_bit_cast(float, sign | ((exponent + 112U) << 23U) | (mantissa << 13U));
-}
-STRIX_GLM_HD inline float bf16_to_float(std::uint16_t b) { return __builtin_bit_cast(float, static_cast<std::uint32_t>(b) << 16U); }
-// RNE to bfloat16 of a finite float (the cache write site C3 checks the result for +-inf afterwards): the shared
-// cache-row encoding (strix/attn/cache_rows.hpp).
-STRIX_GLM_HD inline std::uint16_t float_to_bf16(float x) { return strix::attn::cache_rows::encode(x); }
-STRIX_GLM_HD inline bool is_finite(float x) { return strix::attn::cache_rows::finite(x); }
-STRIX_GLM_HD inline bool bf16_is_finite(std::uint16_t b) { return strix::attn::cache_rows::finite(b); }
+// The cache writer checks for overflow after conversion.
+STRIX_GLM_HD inline std::uint16_t float_to_bf16(float x) { return ::strix::attn::cache_rows::encode(x); }
+STRIX_GLM_HD inline bool is_finite(float x) { return ::strix::attn::cache_rows::finite(x); }
+STRIX_GLM_HD inline bool bf16_is_finite(std::uint16_t b) { return ::strix::attn::cache_rows::finite(b); }
 
-// R5 ordered key of a finite score: larger score -> larger key; -0 maps to +0.
-STRIX_GLM_HD inline std::uint32_t ordered_key(float s) {
-    std::uint32_t u = __builtin_bit_cast(std::uint32_t, s);
-    if (u == 0x80000000U) u = 0;
-    return (u & 0x80000000U) ? ~u : (u | 0x80000000U);
-}
+STRIX_GLM_HD inline std::uint32_t ordered_key(float s) { return ::strix::moe::route_ordered_key(s); }
 
 // ---------------------------------------------------------------- host emulation of the lane reductions
 // R1: acc = +0; acc = fmaf(a(i), b(i), acc) for i ascending.

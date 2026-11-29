@@ -4,6 +4,7 @@
 // armed-only ring.
 #include "minimax/serve/minimax_api.hpp"
 #include "minimax/serve/minimax_observe.hpp"
+#include "strix/route_receipt.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
@@ -678,7 +679,11 @@ void test_options_and_utf8() {
 }
 // The serve scheduler's side: its per-request extras in the reply's timings (non-stream and the stream's final chunk)
 // and in the ring (max_gap_ms), taken once on every path; its mm_* lines with HELP/TYPE; /admin/sched.
+// The shared route receipt (default on) appends its own "route" object after these keys; it is pinned off here so the
+// exact order below is the scheduler's alone, whatever STRIX_ROUTE_RECEIPT says.
 void test_scheduler_side() {
+    const bool route_receipt = strix::route::enabled();
+    strix::route::set_enabled(false);
     mo::observe_reset_for_tests();
     mo::observe_arm();
     Rig rig(true);
@@ -772,6 +777,7 @@ void test_scheduler_side() {
     Writer n;
     plain.api.handle(get("/admin/sched"), n);
     check(n.status == 404, "no /admin/sched without the scheduler's hook");
+    strix::route::set_enabled(route_receipt);
 }
 void test_sessions() {
     for (bool enabled : {false, true}) {

@@ -1,5 +1,5 @@
 #include "../dsa_semantics.hpp"
-#include "../paired_index_model.hpp"
+#include "../../../core/paired_half_dot.hpp"
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -92,7 +92,7 @@ void split_combine(){
     }
 }
 int main(){try{
-    using strix::glm::rtxpf::paired_half_model;
+    using strix::cuda::core::trellis_ops::paired_half_model;
     need(paired_half_model(-1,1,0x1p-12f,0x1p-13f,1)==0x1p-25f,"paired dot cancellation");
     need(paired_half_model(65504,65504,0x1p-24f,0x1p-24f,-float(double(65504)*65504))==float(double(65504)*65504-double(float(double(65504)*65504))+0x1p-48),"paired dot large exponent gap");
     need(paired_half_model(1,1,0x1p-12f,0x1p-12f,0)==1.f,"paired dot ties to even");

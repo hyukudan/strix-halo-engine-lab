@@ -164,20 +164,30 @@ struct LadderExecution {
     std::string_view settings{};
     LadderScope scope{};
 };
+enum class PromotionCapacity { fixed, prompt_sized };
+
+namespace detail {
 // The spelling of `execution` (empty when the backend, the device product, the prompt tokens, the context capacity,
 // the lanes or the prefill chunk is not known: no ordinary timing row decides such a run).
-[[nodiscard]] inline std::string ladder_execution(const LadderExecution& execution) {
+[[nodiscard]] inline std::string format_ladder_execution(const LadderExecution& execution, PromotionCapacity capacity) {
     const auto& w = execution.workload;
     if (execution.backend.empty() || execution.device.empty() || w.prompt_tokens == 0 || w.context_capacity == 0 ||
         w.lanes == 0 || w.prefill_chunk == 0)
         return {};
+    const bool prompt_sized = capacity == PromotionCapacity::prompt_sized;
+    if (prompt_sized && (w.context_capacity != w.prompt_tokens || w.prefill_rows != w.prompt_tokens)) return {};
     std::string out = "exec/v1 backend=" + std::string(execution.backend) + " device=" + std::string(execution.device);
-    out += " prompt=" + std::to_string(w.prompt_tokens) + " context=" + std::to_string(w.context_capacity) +
+    out += " prompt=" + std::to_string(w.prompt_tokens) + " context=" + (prompt_sized ? "prompt" : std::to_string(w.context_capacity)) +
            " lanes=" + std::to_string(w.lanes) + " chunk=" + std::to_string(w.prefill_chunk) +
-           " prefill_rows=" + std::to_string(w.prefill_rows) + " decode_rows=" + std::to_string(w.decode_rows) +
+           " prefill_rows=" + (prompt_sized ? "prompt" : std::to_string(w.prefill_rows)) + " decode_rows=" + std::to_string(w.decode_rows) +
            " verify_rows=" + std::to_string(w.verify_rows) + " generated=" + std::to_string(w.generated_tokens);
     if (!execution.settings.empty()) out += " settings=" + std::string(execution.settings);
     return out;
+}
+}  // namespace detail
+
+[[nodiscard]] inline std::string ladder_execution(const LadderExecution& execution) {
+    return detail::format_ladder_execution(execution, PromotionCapacity::fixed);
 }
 
 // The digits of a product field "<prefix><number>" (a leading zero only where `zero` allows a zero value).
@@ -236,8 +246,10 @@ struct LadderExecution {
 // "pack=<sha256>|route=<route>|ranks=<n>[|<settings>]". Empty (no promotion row decides) when the ordinary execution
 // is not known, the device is not a full product identity, the scope is incomplete, or the settings carry a ';' or
 // a scope field of their own (the scope would be ambiguous). The ordinary execution keeps its own spelling, so every
-// row recorded over it still binds.
-[[nodiscard]] inline std::string ladder_promotion_execution(const LadderExecution& execution) {
+// row recorded over it still binds. A prefill adapter can declare context and prefill capacity both equal to the
+// request length. Such a promotion key spells both as `prompt` and compares only to keys with the same declaration.
+[[nodiscard]] inline std::string ladder_promotion_execution(const LadderExecution& execution,
+                                                             PromotionCapacity capacity = PromotionCapacity::fixed) {
     if (!full_device_product(execution.backend, execution.device) || !ladder_scope_defect(execution.scope).empty() ||
         execution.settings.find(';') != execution.settings.npos || settings_name_scope(execution.settings))
         return {};
@@ -246,7 +258,7 @@ struct LadderExecution {
     if (!execution.settings.empty()) settings.append("|").append(execution.settings);
     auto scoped = execution;
     scoped.settings = settings;
-    return ladder_execution(scoped);
+    return detail::format_ladder_execution(scoped, capacity);
 }
 
 // The last value of `name` among repeated `key=value` settings: the dispatch precedence of every CLI parser that
@@ -458,8 +470,9 @@ struct ReceiptKey {
     // The same key over the promotion execution (LadderArms::promotion_over()): what a sealed promotion row must equal.
     std::string_view promotion_reference{};
 };
-// The capture records one actual execution. Only the two measured band coordinates can be
-// different at runtime. In particular, context capacity, prefill chunk, pack and route stay fixed.
+// The capture records one actual execution. Prompt length and lane count are the measured band coordinates.
+// A prompt-sized prefill binds both capacities to the prompt coordinate. Fixed capacities and the prefill chunk,
+// pack and route are part of the equality check.
 inline constexpr std::string_view kLadderArmVersion = "ladder-arm/v4";
 
 struct BandReference {
@@ -516,6 +529,7 @@ struct BandReference {
     return ladder_band(recorded.prompt, ladder_min_context(row), row.max_context, recorded.lanes,
                        std::uint64_t{row.min_lanes}, std::uint64_t{row.max_lanes}) &&
            actual.prompt == regime.context && actual.lanes == regime.lanes &&
+           (recorded.capacity != " context=prompt" || row.phase == Phase::prefill) &&
            recorded.product == actual.product && recorded.capacity == actual.capacity &&
            recorded.remainder == actual.remainder;
 }

@@ -13,8 +13,7 @@ switches. How the tables are read and what "exact" covers: [methodology](../../m
 
 ## Profiles
 
-One switch selects everything: `--profile default|fast|quality|turbo` (default: `default`; `turbo` runs the fast
-cells until a higher cell has a measured regime). An explicit option or
+One switch selects everything: `--profile default|fast|quality|turbo` (`default` is an alias for EXACT). An explicit option or
 environment variable always wins over the profile. Every receipt records the profile, each lever's value and source,
 and any pending row. A pending (not yet qualified) row is never applied: the profile runs every ready row, the pending
 row keeps the exact behaviour, the receipt lists it with its declared target, and one stderr line says so. A profile
@@ -24,13 +23,21 @@ build does not contain.
 | Profile | Decode | Prefill | Guarantee |
 |---|---|---|---|
 | `default` | `g4-v1` (FP32 activations, Q4_K_M weights) + MTP drafter at C1 | `prefill-exact` | Exact: output bytes equal the declared serial path for every batch size (C4 == C1) and with the drafter on or off |
-| `fast` | `g4-a8-v1` (int8 activations, qualified) + MTP drafter; decode attention exact: `g4-dattn-f2` (int8 KV copies for the global layers) fails FAST gate v2 per window and passes TURBO (2K-64K, KL <= 0.0032, top-1 >= 0.981); `turbo` runs it for decode runs of 8,192..65,536 prompt tokens at one live request on gfx1151 (x1.09 at 8K, x1.46 at 32K, x1.82 at 64K): the CLI at start, the server per request with the same band rows | `g4-wmma-pf-v1` prompt prefill on Q4_K_M packs (FP16 WMMA linears, `g4-flash-attn-v1` prompt attention; the last <= 8 prompt rows and the anchor run the `g4-a8-v1` decode; qualified same-weight against exact prefill), `a8` on other non-EXL3 packs (prompt rows equal the a8 decode rows); neither is bitwise vs exact prefill; `STRIX_G4_PREFILL_IDENTITY=a8` keeps the previous route, `=exact` restores exact prefill | Named profile, qualified against frozen fidelity bands |
+| `fast` | `g4-a8-v1` (int8 activations, qualified) + MTP drafter; exact decode attention | `g4-wmma-pf-v1` prompt prefill on Q4_K_M packs (FP16 WMMA linears, `g4-flash-attn-v1` prompt attention; the last <= 8 prompt rows and the anchor run the `g4-a8-v1` decode; qualified same-weight against exact prefill), `a8` on other non-EXL3 packs (prompt rows equal the a8 decode rows); neither is bitwise vs exact prefill; `STRIX_G4_PREFILL_IDENTITY=a8` keeps the previous route, `=exact` restores exact prefill | Named profile, qualified against frozen fidelity bands |
 | `quality` | EXL3 pack (`--exl3-arm DIR`), identity chosen once per pack and session (`g4-exl3-v1`/`v3`) | `prefill-exact` | Exact within its EXL3 identity; higher fidelity than Q4_K_M at similar size |
 
 The identity of the EXL3 route is fixed at startup from the pack and `--streams`, never per step, so a session's
 output does not depend on load. With automatic selection M4 and M6 use `g4-exl3-v3`, and M5 uses `g4-exl3-v3` at
 eight or more streams and `g4-exl3-v1` below. `STRIX_G4_EXL3_IDENTITY=v1|v2|v3` forces it; an explicit value
 selects the same core on the command line and the server at every stream or slot count.
+
+The model manifest's omitted-profile preset is FAST. The `default` profile word
+explicitly selects EXACT, which the native binary also uses when the flag is omitted.
+In every tier, admitted single-request decode can use the
+MTP package and prompt lookup. The lookup policy is local to the engine. TURBO
+inherits the admitted FAST rows and can use `g4-dattn-f2` on gfx1151 at one live request
+with 8,192–65,536 prompt tokens. `STRIX_G4_DECODE_ATTN=exact` restores the reference
+attention. Two whole-model workers can use the [replica router](../../engine/serving/serving.md#replica-routing).
 
 ## Assets
 
@@ -81,15 +88,13 @@ turns it off.
 
 One Strix Halo node (gfx1151, 128 GB), official Q4_K_M GGUF for `default` and `fast`, EXL3 pack for `quality`;
 256-token English chat decode, greedy. C4 and C8 are aggregate tok/s across concurrent requests. Unless a cell is
-marked, every number in this section comes from one measuring session of one engine build, and each llama.cpp value
-was measured in the same turn as the row it is compared with.
+marked, the figures describe one engine build and measurement session.
 
 | Profile | C1 shipped ([MTP drafter](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-MTP-Drafter) + prompt lookup) | C1, drafting off | C4 | C8 | Prefill 512 / 2K / 8K |
 |---|---:|---:|---:|---:|---:|
 | `default` (exact, `g4-v1`) | **91.9** | 55.8 | 169.8 | 237.9 | 532 / 535 / 509 |
 | `fast` (`g4-a8-v1`, qualified) | **99.5** | 54.0 | 206.5 | 340.6 | 551 / 538 / 509 exact; `g4-wmma-pf-v1` prefill: see below |
 | `quality` ([EXL3 M4 pack](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-EXL3), `g4-exl3-v3`) | **96.4** | 50.2 | 184.8 | 303.0 | 794 / 815 / 746 |
-| llama.cpp `74a4fb00`, same Q4_K_M | — | 55.5 | 193.3 | 279.9 | 2,077 / 2,062 / 1,881 |
 
 C1 shipped is the configuration a user gets by default: the MTP drafter found in `MODEL_DIR/drafter-mtp/` plus prompt
 lookup, measured as three interleaved rounds against drafting off with token ids and the committed state equal in
@@ -154,8 +159,6 @@ use `v3`. For one M5 core at every slot count, set `STRIX_G4_EXL3_IDENTITY` expl
 | Mixed prompts (chat, code, one ~1.3K-token document): batching on, aggregate tok/s | 72.6 | **76.7** | **76.1** |
 | Same, one request at a time (`STRIX_G4_SERVE_BATCH=0`) | — | 65.4 | 66.9 |
 | Same, time to first token p50, on / off | 0.1 s | **0.3** / 5.1 s | **0.6** / 13.8 s |
-| llama.cpp `74a4fb00` server (`-np 8`, same Q4_K_M, same turn) | 52.5 | 123.0 | 227.1 |
-| Short chat prompts, 256 tokens: batching on / llama.cpp server | — | — | **160.4** / 244.1 |
 
 The table above was measured before the next two serving changes (prompt chunks while others decode and the prompt prefix cache).
 Later, on main `d7069831d` (short chat prompts, 128 tokens, prefix cache off, `default`): C1 / C4 / C8
@@ -183,11 +186,8 @@ document but diverge after it do not share it yet.
 Gemma-4-E4B-it MTP assistant, 78.8M parameters) proposes the next few tokens and the main model verifies them, so the
 output is identical to decoding without it; only the speed changes. The speed-up comes from the MTP assistant
 architecture and the engine's exact speculative decoding: C1 decode goes from 51.8 to 91.9 tok/s in English
-(`default`, drafting off and on interleaved in the same turn, x1.78); [Google's untuned assistant](https://huggingface.co/google/gemma-4-E4B-it-assistant) is about as fast in
-this engine (see the drafter comparison in this section). We lightly fine-tuned it on about 6.3M tokens that Nemotron 3.5 Bolt E4B
-generated from 17,865 prompts in eight languages plus code, tool calls and reasoning; on a held-out set of 697 prompts
-that adds about 1.5 % expected tokens per cycle (English 3.61 -> 3.65, Japanese 2.52 -> 2.60); with the confidence window it is
-+1.4 % faster than the untuned assistant (geometric mean over English, Spanish, Japanese and code). Download it into `MODEL_DIR/drafter-mtp/`; the engine uses it automatically.
+(`default`, drafting off and on interleaved in the same turn, x1.78). Put the package in
+`MODEL_DIR/drafter-mtp/` to use automatic discovery.
 
 **EXL3 M4 pack (`quality` profile)** - [hyukudan/Nemotron-3.5-Bolt-E4B-EXL3](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-EXL3). An EXL3 (trellis-coded,
 scaled-Hessian) quantization of the BF16 model: MLP at 4 bits, attention q/o at 5, k/v and the output head at 6,
@@ -199,57 +199,24 @@ to BF16; stay on `default` or `fast` with Q4_K_M for the highest speed. `quality
 (50.2 without drafting, token ids unchanged) and prefills at 815 tok/s at 2K tokens; its prefill and decode
 are still being optimised.
 
-**Compared with NVIDIA's official releases.** NVIDIA publishes the main model as [BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16) and as one
-quantization, the [Q4_K_M GGUF](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB), plus a [DFlash drafter](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash). Measured cells only; an empty cell was not
-measured. Same machine, greedy, 256-token chat decode, tok/s.
-
-| Model (engine profile) | Download GB | Weight bytes read per token | Top-1 vs BF16 | Mean KL vs BF16 | C1 shipped | C1 plain | C4 | C8 | Prefill 2K | Prefill 8K |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Official BF16, reference ¹ | 16.06 | 9.29 GB | 100 % | 0 | 38.1 | 19.8 | 72.4 | 156.7 | 565 | 534 |
-| Official Q4_K_M, `default` | 6.18 | 3.13 GB | 87.0 % | 0.141 | 91.9 | 55.8 | 169.8 | 237.9 | 535 | 509 |
-| Official Q4_K_M, `fast` | 6.18 | 3.13 GB | 86.7 % | 0.150 | 99.5 | 54.0 | 206.5 | 340.6 | 538 | 509 |
-| **EXL3 M4**, `quality` | 9.71 | **2.70 GB** | **92.94 %** | **0.0367** | 96.4 | 50.2 | 184.8 | 303.0 | 815 | 746 |
-| llama.cpp `74a4fb00`, official Q4_K_M | 6.18 | 3.13 GB | | | | 55.5 | 193.3 | 279.9 | 2,062 | 1,881 |
-
-Weight bytes per token: all linear layers plus one row of the embedding and per-layer tables (the EXL3 download is
-larger because it carries those tables in BF16). Fidelity: the held-out 40-document, 8-language set against the
-official BF16 logits; the `fast` row comes from the int8-activation evaluation, which measured `default` at
-86.95 % / 0.144 side by side. C1 shipped = MTP drafter + prompt lookup; C4 and C8 run without drafting.
-¹ BF16 row from an earlier session (MTP drafter before the confidence window, prefill before the current exact
-prefill kernels); every other speed cell comes from the session of the tables above.
-
-Drafters on the official Q4_K_M (`default`, C1, token ids identical to drafting off for every drafter; MTP drafters
-with the confidence window at their own thresholds, 0.4 for ours and 0.6 for Google's). This table comes from an
-earlier session than the tables above (before prompt lookup); the DFlash columns from an earlier session still:
-
-| Prompt | Our MTP drafter: tokens / step | tok/s | Google assistant, untuned: tokens / step | tok/s | NVIDIA DFlash (360M): tokens / step | tok/s | Drafting off: tok/s |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| English | 2.39 | 93.8 | 2.59 | **97.6** | 2.21 | 69.0 | 52.1 |
-| Spanish | 2.10 | **86.7** | 2.10 | 83.4 | 1.55 | 58.5 | 52.0 |
-| Japanese | 2.13 | **85.9** | 2.19 | 85.0 | 1.56 | 59.9 | 52.0 |
-| Code | 3.46 | **113.3** | 3.32 | 108.1 | 2.15 | 73.6 | 52.0 |
-
-DFlash gets more tokens per step in English, but each of its draft steps costs about 10 ms on this machine against
-about 1 ms for the MTP assistant, so its speed-up is lower (x1.12-1.41 vs x1.60-2.18).
-
 Long-context decode (`default`, one request, Q4_K_M, tok/s at the given context depth; earlier session; global-layer
 attention reads each K/V chunk once per pass, byte-identical, `STRIX_G4_ATTN_KV_SHARED=0` restores the previous kernel):
 
-| Context | Before | Now | llama.cpp `74a4fb00`, same depth |
-|---|---:|---:|---:|
-| 8K | 33.9 | **38.7** | 49.4 |
-| 32K | 9.8 | **26.7** | 42.6 |
-| 64K | 5.7 | **18.4** | 36.2 |
+| Context | Before | Now |
+|---|---:|---:|
+| 8K | 33.9 | **38.7** |
+| 32K | 9.8 | **26.7** |
+| 64K | 5.7 | **18.4** |
 
 Prefill (tok/s; exact prefill in every column):
 
-| Prompt | `default` | `fast` | `quality` | llama.cpp |
-|---|---:|---:|---:|---:|
-| 512 | 532 | 551 | 794 | 2,077 |
-| 2K | 535 | 538 | 815 | 2,062 |
-| 8K | 509 | 509 | 746 | 1,881 |
-| 16K | 462 | 465 | 638 | 1,689 |
-| 32K | 397 | 399 | 533 | 1,376 |
+| Prompt | `default` | `fast` | `quality` |
+|---|---:|---:|---:|
+| 512 | 532 | 551 | 794 |
+| 2K | 535 | 538 | 815 |
+| 8K | 509 | 509 | 746 |
+| 16K | 462 | 465 | 638 |
+| 32K | 397 | 399 | 533 |
 
 Exact prefill uses FP32 arithmetic without contraction, so token ids and state are identical at every length;
 `quality` runs the exact many-row EXL3 prefill. `STRIX_G4_PREFILL_EXACT_MANYROW=0` restores the eight-row passes with
@@ -349,11 +316,6 @@ Both change logits, so they are not exact. `fast` runs v1 on Q4_K_M with the `g4
 | 8K | 481 | **1,957** | 1,349 |
 
 The routes keep canonical attention, byte-identical to the decode attention. Its score grid runs row tiles first in groups of 8 and its D512 values run in 512-thread blocks that share one staged probability tile: attention 8K 1,333 → 1,265 ms (−5.3 %), 32K 16.83 → 15.91 s (−5.5 %), same bytes; off with `STRIX_G4_PREFILL_CANON_WIDE=0 STRIX_G4_PREFILL_CANON_GROUP=0` (`STRIX_G4_PREFILL_CANON_ROWS_MAJOR=0` restores key tiles first).
-
-llama.cpp commands: C1 `llama-bench -m Q4_K_M.gguf -fa 1 -ngl 99 -n 128 -p 0 -r 3`; C4/C8
-`llama-batched-bench -m Q4_K_M.gguf -fa on -ngl 99 -c 2048 -npp 64 -ntg 32 -npl 1,4,8`; prefill
-`llama-bench -m Q4_K_M.gguf -fa 1 -ngl 99 -n 0 -r 2 -p 512,2048,8192` and `-r 1 -p 16384,32768`; the llama.cpp `74a4fb00` server with
-`-m Q4_K_M.gguf -ngl 99 -fa on -c 16384 -np 8 --jinja`.
 
 Numbers vary with node load (shared LPDDR5X bandwidth); compare runs from the same session only.
 

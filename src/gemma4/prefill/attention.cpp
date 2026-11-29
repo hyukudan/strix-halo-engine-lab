@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "attention.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -15,11 +16,11 @@ const char* attention_name(AttentionMode mode) {
     return mode == AttentionMode::wmma ? attention_identity : mode == AttentionMode::flash ? flash_attention_identity : "canonical";
 }
 AttentionMode attention_mode() {
-    static const auto mode = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_ATTN"); return resolve_attention(p ? p : ""); }();
+    static const auto mode = [] { const auto* p = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_ATTN"); return resolve_attention(p ? p : ""); }();
     return mode;
 }
 bool attention_pack_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_ATTN_PACK"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_ATTN_PACK"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 namespace {

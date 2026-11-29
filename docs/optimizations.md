@@ -174,6 +174,13 @@ Uses the same independent contiguous row dots as the whole matrix. A synthetic t
 | Inkling2 Mini, Qwen3.8 Flash Next, Qwen3.8 27B, DeepSeek V4.1 Flash, GLM 5.3 Flash, MiniMax M3.1 Flash, Hy4 Flash, Nemotron 3.5 Bolt E4B | Unaffected |
 
 
+<a id="ernie-device-operator-binds"></a>
+### ERNIE device operator bindings
+
+The FP8 projections, the mHC residual sites, the head closure and the MultiMax epilogue run on shared HIP families: the dense row sweep with a row-local 128-block FP8 chunk format, the hyper-connection core, the BF16 RMS rows with a rounded-numerator Traits and a logit-hinge epilogue beside the softcap. The model supplies data only. `strix-hip-ernie-device-fixture` compares each operator with the host calls of the engine on real checkpoint tensors (FP8 weights bit for bit and sums within 5.5e-7 relative RMS; mHC bitwise; norms within 1 BF16 ulp). No engine route uses them yet, so there is no timing. The fixture lives in `tests/ernie/device_fixture_hip.hip`; the bindings are described in [the model notes](models/ernie-5.5-flash-preview/engine-bind.md#device-bindings-hip-gfx1151).
+
+Engine matrix: inkling2-mini=unaffected, qwen3.8-flash-next=unaffected, qwen3.8-27b=unaffected, deepseek-v4.1-flash=unaffected, glm-5.3-flash=unaffected, minimax-m3.1-flash=unaffected, hy4-flash=unaffected, nemotron-3.5-bolt-e4b=unaffected
+
 <a id="ds41-single-attention-read-ahead"></a>
 ### Single DeepSeek attention read-ahead
 
@@ -2061,7 +2068,7 @@ Resolve timeout 120, device prefill, 8 slots and `--prefill-rows auto`: the larg
 
 Discover a DSpark-MXFP4 GGUF and auto vocabulary beside the model/packs.
 
-- **Preconditions:** Draft asset; core48k.bin and core32k.bin for vocabulary; not BATCH_ROWS16 or prefix-session snapshots.
+- **Preconditions:** Draft asset; core48k.bin and core32k.bin for vocabulary; not prefix-session snapshots.
 - **Automatic selection:** Missing draft disables drafting; missing vocabulary keeps full vocabulary.
 - **Fallback notice:** Missing resolver prerequisites print a `deepseek41 defaults:` notice; ordinary operator shape dispatch has no universal decline notice. Explicit incompatible configurations retain errors.
 - **Exactness evidence:** Both-rank reference gates compare prefill logits/state digests, greedy token IDs, verify rows and batch rows with fixed Q2 experts, dense overlay and trellis packs; pack identity changes require their separate quality reference.
@@ -4802,18 +4809,17 @@ cache in chunks during prefill. Committed tokens are the target's greedy tokens.
 
 <a id="glm-mtp-arbiter"></a>
 
-### MTP drafting arbiter (prompt lookup)
+### MTP and context lookup selection
 
 **Engine:** `glm`. **Control:** `STRIX_SPEC_ARBITER`. **Default:** on.
 
-Each MTP cycle asks the shared `strix::spec` ContextProposer + Arbiter for plain / the MTP chain / a prompt-lookup
-window (up to 7 drafts). Costs are seeded every cycle from the replicated merged cost table with learning off, so both
-TP2 ranks take the same decision without an extra exchange. The serve keeps the lookup context per request.
+The CLI and lone-lane MTP loop use the shared arm selector to choose between
+the bundled MTP head, one-row verification, and context lookup and copy.
+Both ranks use the same published pass costs. In a mixed verify pass each
+greedy lane has its own context index and selector. The target verifies each
+proposal and commits the greedy-equal prefix.
 
-- **Exactness evidence:** committed tokens are the greedy verify tokens in every arm; token fnv equal ON vs OFF on 3 prompts.
-- **Off switch:** STRIX_SPEC_ARBITER=0 (or --baseline) keeps the MTP chain alone.
-- **Measured gain:** pair ABBA, 256 tokens: 20.4 -> 15.1 ms/token (1K), 21.1 -> 15.0 (6K), 19.7 -> 13.7 (copy prompt).
-- **Implementation / evidence:** [resolver](../src/glm/load/glm_rank_defaults.hpp), [spec runtime](../src/glm/spec/glm_spec_run.cpp)
+`STRIX_SPEC_ARBITER=0` keeps the MTP chain as the only drafter.
 
 <a id="glm-pf-indexer-v2"></a>
 
@@ -5014,6 +5020,12 @@ inherit it).
   R1b identity, chunked prefill with the 2-stage pipeline (routed or full scratch arena), 8,192-row chunks (`max-rows` auto admits
   them at about 112 GiB available memory; with 4,096-row chunks the exact cores run), one lane, a fresh whole prompt
   (served: greedy text request without a cached prefix), both ranks voting the same device class and link.
+  Measured link layouts (`kMeasuredPrefillLayouts`): usb4-host 2x2x40, 2x1x40 and 2x1x20 (both cables negotiated at
+  20 Gb/s, host route). 2x1x20 edge ABBA, pair CLI, ordinary FAST execution (capacity 36,864, decode 64), exact cores
+  vs the bundle, one arm per process, prefill seconds A/B/B/A: 1,024 2.25/1.69/1.69/2.18 (x1.31); 2,048
+  3.76/2.81/2.80/3.68 (x1.33); 2,049 3.95/2.82/2.84/3.89 (x1.39); 4,096 6.91/4.79/4.79/6.71 (x1.42); 8,192
+  13.21/8.81/8.80/12.70 (x1.47). Every ratio is at or above its row's (x1.31, x1.37); outside the list the pair
+  declines and runs the exact cores.
 - **Automatic selection:** one shared resolver for the command line and the server. The FAST cell is qualified by its
   gate (below) and timed by a band receipt bound to the run's own execution (`profile::bind_band_receipts`): device
   gfx1151/Radeon-8060S, prefill, one lane, 2,049..8,192 tokens, x1.37 noise 0.10 (gated at 8,192 tokens; timed at
@@ -6479,8 +6491,14 @@ Shapes it does not take run the staged tile. Same bits either way.
 
 ## Inkling 2 Mini CUDA step program: exact R1 latency forms
 
-**Engine:** `inkling2-mini` (CUDA step program). **Control:** `--latency-forms[=mix|moe|batch|b3]`, `--no-latency-forms`.
-**Default:** `mix` (tiled bank readout and controller output split); the packed MoE pipe (`moe`) stays opt-in.
+**Engine:** `inkling2-mini` (CUDA step program). **Control:** `--latency-forms[=mix|moe|batch|b3|ctl]`, `--no-latency-forms`.
+**Default:** `mix` (tiled bank readout and controller output split) plus the one-row controller tail in two launches
+(norms + down, then gate pair + controller + final norm); `--latency-forms=mix` drops the tail; the packed MoE pipe
+(`moe`) stays opt-in.
+
+Controller tail receipt (RTX PRO CLI, 256 tokens, same binary, ids equal in every pair; fixture byte-identical to the
+five-launch tail and the unsplit chain): EXACT code 97.4 -> 100.5 tok/s with speculation off (+3.2 %), 97.5 -> 100.2
+with default speculation (+2.8 %); FAST code +2.6 % / +2.9 %; EXACT prose +2.8 %; 11.60 -> 9.59 us per controller.
 
 The step program binds the shared exact R1 decode recipe leaves (`exec` CUDA decode catalogue) in place of the
 incumbent leaves; the receipt names the bound forms.
@@ -7523,7 +7541,7 @@ grid dimension, so the groups read each plane row together; the screen is now si
 With both drafters beside the checkpoint (the MTP sidecar and the `dflash2` block-diffusion directory), the HIP EXACT CLI
 binds both and runs them under the shared per-regime selector, in every tier the model data names
 (models/inkling2-mini.toml [speculation.block_by_default] / [speculation.block_wins_ties]; the block arm wins ties in all
-three). CUDA keeps the MTP sidecar alone and binds the block drafter only when it is named.
+three). CUDA (models/inkling2-mini.toml [speculation.block_lead] cuda = 2): the block arm leads and the MTP sidecar is probed only while the block arm emits at most 2 tokens per pass; the block drafter binds by default in the same tiers. RTX PRO CLI, one request, 256 tokens, ids equal, vs the sidecar alone on the same binary: EXACT code 177.0 vs 177.2 (0.999x), prose 98.2 vs 98.4 (0.999x), reasoning 153.8 vs 144.7 (1.063x); FAST code 180.8 vs 177.3 (1.020x, 2 pairs), prose 99.2 vs 98.9 (1.003x); TURBO code 182.6 vs 178.8 (1.021x).
 
 - **Shared home:** include/strix/spec/arm_selector.hpp, src/serve/serial_generation_cli.cpp (chain_arms), include/strix/spec/drafter_source.hpp; binding in apps/inkling2_mini_gpu_main.hpp
 - **Tier and regime:** EXACT, FAST, TURBO; one-request CLI decode with speculation

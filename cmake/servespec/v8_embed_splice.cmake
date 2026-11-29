@@ -2,7 +2,7 @@
 # only), its device kernel (strix_embed_splice_hip; CUDA: src/cuda/core/embed_splice.cu in strix_cuda_core_kernels) and
 # the prefills that take it.
 if(STRIX_ENABLE_HIP_RUNTIME)
-    add_library(strix_embed_splice_hip STATIC "${CMAKE_SOURCE_DIR}/src/session/embed_splice.hip")
+    add_library(strix_embed_splice_hip STATIC "${CMAKE_SOURCE_DIR}/src/core/embed_splice.hip")
     set_target_properties(strix_embed_splice_hip PROPERTIES
         HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_compile_options(strix_embed_splice_hip PRIVATE

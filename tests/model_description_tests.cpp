@@ -16,6 +16,8 @@
 #include <type_traits>
 
 namespace md = strix::model_description;
+// Serving step rows ([speculation], generated model data) are launch metadata in every family, like [drafter].
+static_assert(md::is_launch_metadata("speculation") && md::is_launch_metadata("drafter") && !md::is_launch_metadata("dims"));
 namespace qd = strix::qwen_description;
 namespace {
 int checks = 0, failures = 0;

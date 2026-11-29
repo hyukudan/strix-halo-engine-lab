@@ -2,6 +2,7 @@
 #include "mm_common.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/minimax/model_description.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -42,13 +43,6 @@ void pread_all(int fd, void* dst, std::uint64_t n, std::uint64_t off, const std:
         off += static_cast<std::uint64_t>(r);
         n -= static_cast<std::uint64_t>(r);
     }
-}
-
-float bf16f(std::uint16_t b) {
-    const std::uint32_t u = static_cast<std::uint32_t>(b) << 16U;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
 }
 
 }  // namespace
@@ -170,7 +164,7 @@ std::vector<float> PackReader::floats(const std::string& name) {
         for (std::size_t i = 0; i < out.size(); ++i) {
             std::uint16_t b;
             std::memcpy(&b, raw.data() + 2 * i, 2);
-            out[i] = bf16f(b);
+            out[i] = numeric::bf16_bits::bf16_to_float(b);
         }
     } else if (t.dtype == "F32") {
         out.resize(t.bytes / 4);

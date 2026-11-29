@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/bf16_reference.hpp"
 #include "inkling2_mini_messages.hpp"
 
 #include <optional>
@@ -12,10 +13,6 @@ inline std::string mini_layer_parameter(unsigned physical_layer, std::string_vie
     return "layers." + std::to_string(physical_layer) + "." + std::string(suffix);
 }
 
-inline void mini_round_bf16(std::span<float> row) {
-    for (float& value : row) value = attn::group_indexer::bf16_round(value);
-}
-
 inline std::vector<float> mini_rms_norm(std::span<const float> input, std::span<const float> scale) {
     if (input.size() != kHiddenWidth || scale.size() != kHiddenWidth) {
         throw std::invalid_argument("invalid Inkling 2 Mini RMS norm row");
@@ -23,7 +20,7 @@ inline std::vector<float> mini_rms_norm(std::span<const float> input, std::span<
     const float inverse = attn::group_pool::rms_inv(input.data(), kHiddenWidth, 1e-6F);
     std::vector<float> result(kHiddenWidth);
     for (unsigned i = 0; i < kHiddenWidth; ++i) result[i] = (input[i] * inverse) * scale[i];
-    mini_round_bf16(result);
+    core::round_bf16_reference(result);
     return result;
 }
 
@@ -97,7 +94,7 @@ public:
         const auto expert_sum = backend_.moe(visit, moe_input);
         const auto branch = backend_.convolve(visit, true, expert_sum);
         for (unsigned i = 0; i < kHiddenWidth; ++i) hidden_[i] = residual[i] + branch[i];
-        mini_round_bf16(hidden_);
+        core::round_bf16_reference(hidden_);
     }
 
 private:

@@ -47,6 +47,7 @@ dense = ["iu4", "q8_0"]
 
 [drafter]
 kind = "model"
+arms = ["mtp", "lookup"]
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]

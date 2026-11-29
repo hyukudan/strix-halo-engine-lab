@@ -1,11 +1,14 @@
 // MiniMax DSpark drafter: host reference in the declared arithmetic "mm-dspark-v1" (see minimax_dspark.hpp).
 #include "minimax_dspark.hpp"
+#include "strix/attn/hybrid_rope.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <thread>
+
+#include "strix/spec/greedy_prefix.hpp"
 
 namespace strix::minimax::dspark {
 namespace {
@@ -113,12 +116,8 @@ void rms_norm(const float* x, const std::uint16_t* weight, std::size_t rows, flo
 }
 
 void rope_table(std::uint64_t position, float* cos_out, float* sin_out) {
-    for (std::uint32_t i = 0; i < rope_dim / 2U; ++i) {
-        const double inv = 1.0 / std::pow(rope_theta, static_cast<double>(2U * i) / static_cast<double>(rope_dim));
-        const double a = static_cast<double>(position) * inv;
-        cos_out[i] = static_cast<float>(std::cos(a));
-        sin_out[i] = static_cast<float>(std::sin(a));
-    }
+    strix::attn::hybrid_rope_row(position, rope_theta, nullptr,
+                                 std::span(cos_out, rope_dim / 2U), std::span(sin_out, rope_dim / 2U));
 }
 
 void head_norm_rope(float* x, std::uint32_t count, const std::uint16_t* weight, const float* cos_v, const float* sin_v) {
@@ -292,7 +291,7 @@ Draft sample(const Weights& w, std::uint32_t anchor, const float* base, const fl
 Verdict verify_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> greedy) {
     if (greedy.size() != drafts.size() + 1) throw std::invalid_argument("verify_greedy: greedy needs k + 1 values");
     Verdict v;
-    while (v.accepted < drafts.size() && drafts[v.accepted] == greedy[v.accepted]) ++v.accepted;
+    v.accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(drafts, greedy));
     v.emitted.assign(greedy.begin(), greedy.begin() + v.accepted + 1);
     return v;
 }

@@ -56,6 +56,16 @@ struct PackedOperand {
     static constexpr std::size_t kBlockColumns = kNvfp4 ? kNvfp4BlockColumns : kMxfp8BlockColumns;
     static constexpr std::size_t kTileColumns = 16;
     static constexpr std::size_t kCodes = kNvfp4 ? kTileColumns / 2U : kTileColumns;
+    // Format trait of the grouped expert family (moe_core/microscaled_r1.hpp reads these instead of testing the format):
+    // values one lane streams per chunk, values per code byte, code bytes per decoded pair, block scale codes per lane
+    // chunk, and the weight bytes of a row of `columns` values (codes plus block scales).
+    static constexpr unsigned kLaneValues = kNvfp4 ? 32U : 16U;
+    static constexpr unsigned kValuesPerCodeByte = kNvfp4 ? 2U : 1U;
+    static constexpr unsigned kCodesPerPair = kNvfp4 ? 1U : 2U;
+    static constexpr unsigned kLaneScales = kNvfp4 ? 2U : 1U;
+    STRIX_MICROSCALED_HD static constexpr std::uint64_t row_bytes(unsigned columns) {
+        return kNvfp4 ? columns / 2U + columns / 16U : columns + columns / 32U;
+    }
 
     struct Tile16 {
         std::uint8_t codes[kCodes];

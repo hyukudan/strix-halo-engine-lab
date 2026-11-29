@@ -48,16 +48,17 @@ core_passes = 3
 residual_block_layers = 6
 
 # Speculation: the MTP block drafter's sidecar beside the checkpoint (strix/spec/drafter_source.hpp), and the draft
-# rows per lane by live lanes of the served cohort (serve::CohortConfig::max_draft_by_live): a served window is its
-# own forward, so lanes draft only while one lane is live.
+# rows per lane by live lanes of the served cohort (serve::CohortConfig::LaneSpeculation).
 [speculation]
 drafter = "mtp.safetensors"
 # The block-diffusion drafter (DFlash 2, src/spec/dflash_resident.hpp): a directory beside the checkpoint (config.json +
 # model.safetensors). The HIP CLI resident route binds it when present and valid, beside the MTP sidecar, both under the
-# shared per-regime selector, in the tiers of [speculation.block_by_default]; CUDA binds it only when named (--dflash DIR).
+# shared per-regime selector, in the tiers of [speculation.block_by_default]; CUDA binds it so where
+# [speculation.block_lead] has its row, else only when named (--dflash DIR).
 # Never fetched by the engine.
 block_drafter = "dflash2"
-max_draft_by_live = [7, 0]
+max_draft_by_live = [7, 2]
+lookup = true
 
 # Charged re-probe episodes of the shared arbiter (include/strix/spec/probe_policy.hpp), per backend with a receipt.
 # cuda: RTX CLI EXACT, 256 tokens, ids equal: code 130.2 / 131.4 tok/s vs 116.0 with the fixed interval (90.8 with
@@ -81,6 +82,19 @@ turbo = true
 exact = true
 fast = true
 turbo = true
+
+# The block arm leads the selector (arm 0: the incumbent and the fallback) on a backend with a row, and the selector over
+# both drafters is that backend's default in the tiers of [speculation.block_by_default]. The value is the most tokens
+# per pass of the active block arm at which the MTP sidecar is probed (spec::ArmSelector probe_max_tokens). Without a
+# row: HIP keeps the sidecar first (rows above); CUDA binds the block drafter only when named.
+# cuda: RTX CLI, one request, 256 tokens, ids equal, sidecar alone vs block alone on the same binary: tokens per pass
+# code 4.81 / 5.10, reasoning 2.58 / 4.64, prose 1.05 / 1.08; tok/s EXACT code 172.3 / 173.4, reasoning 144.2 / 150.6,
+# prose 99.9 / 99.8, FAST code 170.8 / 176.7, prose 99.6 / 99.2. The sidecar-first selector ran 3.5 % (reasoning) and
+# 2.4 % (FAST code) under the sidecar alone: its block probe met a cold arbiter and lost.
+# Device receipt of this row (RTX CLI, same binary, ids equal, selector block-first vs sidecar alone): EXACT code 0.999x,
+# prose 0.999x, reasoning 153.8 / 144.7 (1.063x); FAST code 180.8 / 177.3 (1.020x), prose 1.003x; TURBO code 1.021x.
+[speculation.block_lead]
+cuda = 2.0
 
 # Chat: the reasoning effort of a request that names none, one default for the command line (--messages) and the
 # server (serve::inkling2_reasoning_effort); a request's own reasoning_effort overrides it. "none" = the served effort.

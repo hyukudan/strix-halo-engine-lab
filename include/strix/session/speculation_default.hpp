@@ -3,6 +3,7 @@
 // sidecars, self-speculation). An engine only declares what it has; this file
 // decides whether the production command uses it and words the one fallback
 // line. One opt-out for every engine: `--no-mtp` or STRIX_MTP=0.
+#include "strix/env_flags.hpp"
 #include <string>
 #include <string_view>
 
@@ -58,6 +59,10 @@ inline bool speculation_neutral_inline_option(std::string_view argument) {
 inline bool speculation_environment_off(const char* value) {
     const std::string_view text = value ? value : "";
     return text == "0" || text == "off";
+}
+
+inline bool speculation_environment_requested_off() {
+    return speculation_environment_off(envcfg::lookup_unrecorded(speculation_environment));
 }
 
 inline SpeculationDecision resolve_speculation_default(const SpeculationCapability& capability,

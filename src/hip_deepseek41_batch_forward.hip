@@ -1003,7 +1003,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.trellis_device = m.trellis->device_bytes() + m.trellis->staging_bytes() + (m.trellis_oa ? m.trellis_oa->staging_bytes() : 0U);
     }
     m.shexp_tp = !m.trellis_shexp_tp.empty();
-    ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty(), BatchForward::configured_row_limit());
+    ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty());
     {  // STRIX_DS41_SHARED_DOWN_FUSED: inventory of every shared down site + startup probe, before any capture
         std::vector<const ds41::TrellisSite*> downs;
         std::size_t shared_layers = 0;

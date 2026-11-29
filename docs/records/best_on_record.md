@@ -14,14 +14,14 @@ Generated from [the ledger](best_on_record.json). See the [integration guide](RE
 | deepseek-v4.1/pair/exact/served/prefill-2k | 782 | 1971 | — | 1 | prefill | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) |  |
 | deepseek-v4.1/pair/exact/served/prefill-32k | 1273 | 30975 | — | 1 | prefill | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) |  |
 | deepseek-v4.1/pair/exact/served/prefill-8k | 1111 | 7994 | — | 1 | prefill | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) |  |
-| deepseek-v4.1/pair/fast/cli/prefill-32k | 1981 | 32768 | — | 1 | prefill | 3d9c562e (receipt) | 2026-11-26 | [Evidence](../../docs/band-edges.md) | D1 plus R256 public band receipt, inherited in TURBO. |
-| deepseek-v4.1/pair/fast/cli/prefill-8k | 1855 | 8192 | — | 1 | prefill | 3d9c562e (receipt) | 2026-11-26 | [Evidence](../../docs/band-edges.md) | D1 plus R256 public band receipt, inherited in TURBO. |
+| deepseek-v4.1/pair/fast/cli/prefill-32k | 1981 | 32768 | — | 1 | prefill | 3d9c562e (receipt) | 2026-11-26 | [Evidence](../../docs/band-edges.md) | Historical D1 plus R256 receipt. R256 now requires an explicit override. |
+| deepseek-v4.1/pair/fast/cli/prefill-8k | 1855 | 8192 | — | 1 | prefill | 3d9c562e (receipt) | 2026-11-26 | [Evidence](../../docs/band-edges.md) | Historical D1 plus R256 receipt. R256 now requires an explicit override. |
 | deepseek-v4.1/pair/fast/served/decode-b1 | 53.7 | 344 | 128 | 1 | decode | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) | DSpark, short chat. |
 | deepseek-v4.1/pair/fast/served/prefill-2k | 969 | 1971 | — | 1 | prefill | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) |  |
 | deepseek-v4.1/pair/fast/served/prefill-32k | 1708 | 30975 | — | 1 | prefill | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) |  |
 | deepseek-v4.1/pair/fast/served/prefill-8k | 1588 | 7994 | — | 1 | prefill | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) |  |
-| deepseek-v4.1/pair/turbo/cli/prefill-32k | 1981 | 32768 | — | 1 | prefill | 3d9c562e (receipt) | 2026-11-26 | [Evidence](../../docs/band-edges.md) | D1 plus R256 public band receipt, inherited in TURBO. |
-| deepseek-v4.1/pair/turbo/cli/prefill-8k | 1855 | 8192 | — | 1 | prefill | 3d9c562e (receipt) | 2026-11-26 | [Evidence](../../docs/band-edges.md) | D1 plus R256 public band receipt, inherited in TURBO. |
+| deepseek-v4.1/pair/turbo/cli/prefill-32k | 1981 | 32768 | — | 1 | prefill | 3d9c562e (receipt) | 2026-11-26 | [Evidence](../../docs/band-edges.md) | Historical D1 plus R256 receipt. R256 now requires an explicit override. |
+| deepseek-v4.1/pair/turbo/cli/prefill-8k | 1855 | 8192 | — | 1 | prefill | 3d9c562e (receipt) | 2026-11-26 | [Evidence](../../docs/band-edges.md) | Historical D1 plus R256 receipt. R256 now requires an explicit override. |
 | deepseek-v4.1/pair/turbo/served/prefill-32k | 1710 | 30975 | — | 1 | prefill | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) |  |
 | deepseek-v4.1/pair/turbo/served/prefill-8k | 1591 | 7994 | — | 1 | prefill | ca2de6ae8 | 2026-11-25 | [Evidence](../../README.md#results) |  |
 | glm-5.3/pair/exact/cli/aggregate-c8 | 71.3 | — | — | 8 | decode | ec76191f2 | 2026-11-04 | [Evidence](../../docs/models/glm-5.3/README.md#measured-results-the-pair) | R8 device batch, rate from step time. |

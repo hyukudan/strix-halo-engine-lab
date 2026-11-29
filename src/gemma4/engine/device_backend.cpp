@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "runtime.hpp"
 #include "pair.hpp"
 #include "gemma4/kernels/device.hpp"
@@ -16,7 +17,7 @@
 namespace strix::gemma4::engine {
 namespace {
 bool enabled(const char* name) {
-    const auto* value = std::getenv(name);
+    const auto* value = strix::envcfg::lookup_unrecorded(name);
     return !value || std::string(value) != "0";
 }
 class DeviceState final : public StreamState {
@@ -81,10 +82,10 @@ public:
                 "STRIX_G4_EXL3_OUTPUT_TILE","STRIX_G4_EXL3_COLUMN_CACHE",
                 "STRIX_G4_PREFILL_EXACT_MANYROW","STRIX_G4_ATTN_KV_SHARED","STRIX_G4_EXL3_FFN_FUSE",
                 "STRIX_G4_EXL3_COOP_SADDR","STRIX_G4_EXL3_INPUT_PRELOAD","STRIX_G4_EXL3_HASH16"}) switches.set(name,enabled(name));
-        const auto* tiling = std::getenv("STRIX_G4_OUTPUT_TILE");
+        const auto* tiling = strix::envcfg::lookup_unrecorded("STRIX_G4_OUTPUT_TILE");
         switches.set("STRIX_G4_OUTPUT_TILE",enabled("STRIX_G4_CHUNK_DECODE") && tiling && std::string(tiling) == "1");
         switches.set("STRIX_G4_HOST_PARALLEL","not used by device target or device drafter");
-        const auto* depth = std::getenv("STRIX_G4_EXL3_COOP_DEPTH");
+        const auto* depth = strix::envcfg::lookup_unrecorded("STRIX_G4_EXL3_COOP_DEPTH");
         switches.set("STRIX_G4_EXL3_COOP_DEPTH",std::string(depth && *depth ? depth : "auto"));
         metadata_.set("off_switches",switches);
         // Prompt prefill: exact or a8 many-row chunks match their decode linears;
@@ -94,7 +95,7 @@ public:
         // EXL3 packs: STRIX_G4_EXL3_PREFILL=wmma selects the pack's qualified held-out
         // prefill identity g4-exl3-wmma-pf-v1 (FP16 panels decoded once, WMMA
         // GEMMs, canonical attention); bit-changing against the exact route.
-        const auto* exl3_route = std::getenv("STRIX_G4_EXL3_PREFILL");
+        const auto* exl3_route = strix::envcfg::lookup_unrecorded("STRIX_G4_EXL3_PREFILL");
         if (exl3_route && *exl3_route && std::string(exl3_route) != "exact" && std::string(exl3_route) != "wmma")
             throw std::invalid_argument("STRIX_G4_EXL3_PREFILL must be exact or wmma");
         const bool exl3_wmma = many_row && exl3_route && std::string(exl3_route) == "wmma" &&
@@ -103,14 +104,14 @@ public:
         // attention: g4-wmma-pf-v1 (FP16 operands) or g4-wmma-pf-v2 (the declared hilo policy); "fast"
         // (the fast profile's value) runs v1 on Q4_K_M packs, the pack its qualification covers, and
         // prefill-exact on others; exact (or unset) keeps prefill-exact. A8 requires g4-a8-v1 decode.
-        const auto* selected = std::getenv("STRIX_G4_IDENTITY");
+        const auto* selected = strix::envcfg::lookup_unrecorded("STRIX_G4_IDENTITY");
         const std::string decode_identity{selected && *selected ? selected : arithmetic_id};
         // A FAST decode attention (STRIX_G4_DECODE_ATTN) changes decode rows: no prefill route equals them then
         // (the a8 route still runs; prefill_matches_decode is false).
         // Per-request bands: some requests run g4-dattn-f2, so the decode attention is not "exact" for the process.
         const std::string decode_attention{bands_ && gpu::fast_decode_attention_format() == gpu::MirrorFormat::none ?
             std::string("per-request") : std::string(gpu::fast_decode_attention_name(gpu::fast_decode_attention_format()))};
-        const auto* identity = std::getenv("STRIX_G4_PREFILL_IDENTITY");
+        const auto* identity = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_IDENTITY");
         const auto choice = profile::prefill_route_for_decode(profile::prefill_route(identity ? identity : "",model.gguf_file_type,
             bind_host_weights(model).layer.front().gate.format == WeightFormat::exl3_mul1),decode_identity);
         if (!choice.notice.empty()) std::cerr << choice.notice << '\n';
@@ -121,7 +122,7 @@ public:
         // WMMA prefill routes only: STRIX_G4_PREFILL_ATTN=canonical|wmma|flash picks the prompt attention (the fast
         // profile exports flash: g4-flash-attn-v1, the shared dense flash core). Exact, a8 and EXL3 routes keep canonical attention
         // whatever the switch says, so the default and quality profiles stay byte-identical.
-        const auto* attention_switch = std::getenv("STRIX_G4_PREFILL_ATTN");
+        const auto* attention_switch = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_ATTN");
         const auto attention = wmma_route ? prefill::resolve_attention(attention_switch ? attention_switch : "")
                                           : prefill::AttentionMode::canonical;
         if (wmma_route) metadata_.set("prefill_attention",prefill::attention_name(attention));
@@ -238,7 +239,7 @@ public:
     // 1024); an explicit STRIX_G4_PREFILL_CHUNK and the two-node pair route (pipeline fill) keep their chunk.
     std::size_t prefill_chunk_rows() const override {
         static const std::size_t rows = [] {
-            const char* v = std::getenv("STRIX_G4_PREFILL_CHUNK");
+            const char* v = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_CHUNK");
             if (!v || !*v) return std::size_t(0);
             char* end = nullptr; const auto n = std::strtoul(v,&end,10);
             if (*end || n < 64 || n > prefill::chunk_rows || n % 64) throw std::invalid_argument("STRIX_G4_PREFILL_CHUNK must be 64..512, a multiple of 64");

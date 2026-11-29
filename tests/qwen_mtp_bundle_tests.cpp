@@ -88,7 +88,7 @@ int main(int argc,char** argv) try {
         mtp_sha256_text(selected.mtp.golden_sha256),"admission pins the selected golden digest for the serving check");
     ++selected.context_tokens;select_mtp_bundle_golden(selected,model);
     require(selected.mtp.golden.empty() && selected.mtp.golden_sha256.empty(),"changed geometry misses cache and clears the pin");
-    env("XDG_CACHE_HOME","");
+    env("XDG_CACHE_HOME",(dir/"remaining-cache").string());
     auto explicit_bundle_args=base;
     explicit_bundle_args.push_back("--mtp");
     for(const auto& [key,value]:opts.as_object()) {

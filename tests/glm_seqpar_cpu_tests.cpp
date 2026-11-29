@@ -1,5 +1,6 @@
 #include "glm/xfer/glm_seqpar.hpp"
 #include "xport/wire.hpp"
+#include "strix/session/prefill_session.hpp"
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -221,7 +222,47 @@ void moe_pieces(unsigned rows) {
     }
     require(first == rows && calls == (rows + 8191U) / 8192U);
 }
+// Even prefill pieces: every multi-row piece is even while seqpar is on; planning (LayerUnits) equals execution.
+static void even_pieces() {
+    static_assert(seqpar_piece_rows(2037, 8192, false) == 2037 && seqpar_piece_rows(9000, 8192, false) == 8192);
+    static_assert(seqpar_piece_rows(2037, 8192, true) == 2036 && seqpar_piece_rows(1, 8192, true) == 1);
+    static_assert(seqpar_piece_rows(2048, 8192, true) == 2048 && seqpar_piece_rows(5000, 2049, true) == 2048);
+    static_assert(seqpar_piece_rows(1, 1, true) == 1 && seqpar_piece_rows(3, 1, true) == 1);
+    for (unsigned max_rows : {1U, 2U, 3U, 7U, 64U, 2048U, 2049U, 8192U})
+        for (unsigned prompt : {1U, 2U, 3U, 63U, 64U, 65U, 2037U, 2048U, 2049U, 8191U, 8192U, 8193U, 20001U}) {
+            for (bool on : {false, true}) {
+                unsigned done = 0, count = 0;
+                std::vector<unsigned> sizes;
+                while (done < prompt) {
+                    const unsigned n = seqpar_piece_rows(prompt - done, max_rows, on);
+                    require(n >= 1 && n <= max_rows && n <= prompt - done);
+                    if (on && n > 1) require(n % 2 == 0);
+                    if (on && max_rows >= 2 && n == 1) require(done + 1 == prompt);  // only a final 1-row piece
+                    sizes.push_back(n);
+                    done += n;
+                    ++count;
+                }
+                require(done == prompt);
+                const strix::session::LayerUnits lu{prompt, max_rows, 3, on};
+                require(lu.pieces() == count && lu.total() == 3ULL * count);
+                std::uint64_t first = 0;
+                for (std::size_t k = 0; k < sizes.size(); ++k) {
+                    for (unsigned layer = 0; layer < 3; ++layer) require(lu.piece_rows_at(k * 3 + layer) == sizes[k]);
+                    first += sizes[k];
+                }
+                require(lu.all_pieces_pausable([=](std::uint32_t r) { return !on || r == 1 || seqpar_admits(r); }));
+                if (on && prompt % 2 == 1 && max_rows >= 2 && prompt > 1)
+                    require(!lu.all_pieces_pausable([](std::uint32_t r) { return seqpar_admits(r); }));  // the 1-row tail
+            }
+        }
+    const strix::session::LayerUnits off{2037, 8192, 45};
+    require(off.pieces() == 1 && off.piece_rows_at(0) == 2037);
+    const strix::session::LayerUnits on{2037, 8192, 45, true};
+    require(on.pieces() == 2 && on.total() == 90 && on.piece_rows_at(44) == 2036 && on.piece_rows_at(45) == 1);
+}
+
 int main() {
+    even_pieces();
     static_assert(seqpar_compute_streams() == 2);
     static_assert(seqpar_compute_streams("1") == 1);
     static_assert(seqpar_compute_streams("2") == 2);

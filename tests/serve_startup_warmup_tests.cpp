@@ -16,7 +16,7 @@ void require(bool ok, const char* what) {
 
 int main() {
     using namespace strix::serve;
-    require(!startup_warmup_lever.default_on, "warm-up preserves the lazy-start default");
+    require(startup_warmup_lever.default_on, "warm-up is on by default");
     require(startup_warmup_lever.exactness == strix::lever::Exactness::bitwise, "warm-up is bitwise for later requests");
 
     // The tile bounds the rows; a short context leaves room for the output token.
@@ -44,12 +44,12 @@ int main() {
     require(hi - lo > 100000U && repeats < 4U, "ids spread over the range");
     for (const auto id : startup_warmup_prompt(64U, 3U)) require(id == 1U, "tiny vocabulary stays valid");
 
-    // Unset and 0 preserve lazy start; an explicit 1 enables warm-up. All other values are refused.
+    // Unset and 1 warm up; an explicit 0 keeps the lazy start. All other values are refused.
     namespace lever = strix::lever;
-    require(!lever::select(startup_warmup_lever, {}, nullptr).on && !lever::select(startup_warmup_lever, {}, "").on,
-            "unset switch: warm-up off (existing lazy start)");
+    require(lever::select(startup_warmup_lever, {}, nullptr).on && lever::select(startup_warmup_lever, {}, "").on,
+            "unset switch: warm-up on (default)");
     require(!lever::select(startup_warmup_lever, {}, "0").on && lever::select(startup_warmup_lever, {}, "1").on,
-            "STRIX_SERVE_WARMUP=0 off, =1 opt-in on");
+            "STRIX_SERVE_WARMUP=0 off, =1 on");
     bool refused = false;
     try {
         (void)lever::select(startup_warmup_lever, {}, "yes");
@@ -58,9 +58,9 @@ int main() {
     const auto off = plan_startup_warmup(lever::select(startup_warmup_lever, {}, "0").on, 8192U, 40960U);
     const auto unset = plan_startup_warmup(lever::select(startup_warmup_lever, {}, nullptr).on, 8192U, 40960U);
     const auto enabled = plan_startup_warmup(lever::select(startup_warmup_lever, {}, "1").on, 8192U, 40960U);
-    require(off.rows == 0U && off.reason == "off" && unset.rows == 0U && unset.reason == "off",
-            "disabled/default: no synthetic request");
-    require(enabled.rows == 8192U && enabled.outputs == 1U, "explicit opt-in warm-up");
+    require(off.rows == 0U && off.reason == "off", "disabled: no synthetic request");
+    require(unset.rows == 8192U && unset.outputs == 1U && unset.reason == "tile", "default: tile warm-up");
+    require(enabled.rows == 8192U && enabled.outputs == 1U, "explicit warm-up");
 
     // The run wrapper hands the planned prompt to the engine and does nothing without a plan.
     std::size_t seen = 0;

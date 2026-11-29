@@ -1,13 +1,12 @@
 // No CUDA runtime API calls or cudart linkage. Runs on the CPU only.
-#include "../trellis.cuh"
-#include "../c1_layout.cuh"
+#include "../../../core/trellis_layout.cuh"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
-using namespace strix::glm::rtxpf;
+using namespace strix::cuda::core::trellis_ops;
 void need(bool b,const char* s) { if(!b) { std::fprintf(stderr,"FAIL %s\n",s); std::exit(1); } }
 // Emulation of the node's packed u16 multiply/MAD and SAD instructions,
 // followed by its half FMA. Deliberately independent of book's numerator.

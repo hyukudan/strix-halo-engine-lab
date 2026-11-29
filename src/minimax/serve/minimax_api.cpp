@@ -2,10 +2,10 @@
 #include "minimax/serve/minimax_chat.hpp"
 #include "minimax/serve/minimax_tokenizer.hpp"
 #include "strix/serve/request_fields.hpp"
+#include "strix/serve/resident_plan.hpp"
 #include "strix/serve/token_memo.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
@@ -128,11 +128,6 @@ ApiTokenizer api_tokenizer(std::shared_ptr<const MinimaxTokenizer> tokenizer) {
 }
 
 sv::Json reply_timings(const sv::GenerationStats& st, const RequestExtra& x) {
-    auto hex = [](std::uint64_t v) {
-        char b[24];
-        std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
-        return std::string(b);
-    };
     sv::Json timings = sv::Json::object();
     timings.set("queue_ms", sv::Json(st.queue_ms));
     timings.set("prefill_ms", sv::Json(st.prefill_ms));
@@ -146,8 +141,8 @@ sv::Json reply_timings(const sv::GenerationStats& st, const RequestExtra& x) {
     timings.set("cycles", sv::Json(static_cast<std::int64_t>(x.cycles)));
     timings.set("drafted", sv::Json(static_cast<std::int64_t>(x.drafted)));
     timings.set("accepted", sv::Json(static_cast<std::int64_t>(x.accepted)));
-    timings.set("ids_fnv", sv::Json(hex(x.ids_fnv)));
-    timings.set("prompt_fnv", sv::Json(hex(x.prompt_fnv)));
+    timings.set("ids_fnv", sv::Json(sv::resident::hex64(x.ids_fnv)));
+    timings.set("prompt_fnv", sv::Json(sv::resident::hex64(x.prompt_fnv)));
     timings.set("sched", sv::Json(x.sched));
     timings.set("effective_sched", sv::Json(x.fallback_reason.empty() ? x.sched : x.fallback_reason == "sched_off" ? "off" : "unlimited"));
     timings.set("service_ms", sv::Json(x.service_ms));

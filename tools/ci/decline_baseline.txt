@@ -20,4 +20,3 @@ src/inkling2/inkling2_mini_resident_decoder.hpp|Inkling CUDA cohort width=%u cap
 src/inkling2/inkling2_mini_resident_decoder.hpp|declined:
 src/inkling2/inkling2_mini_serve_device.hpp|Inkling served_route declined: the command line's chunk
 src/inkling2/inkling2_mini_serve_device.hpp|declined (unproven for this profile)
-src/inkling2/inkling2_mini_serve_device.hpp|verify windows declined

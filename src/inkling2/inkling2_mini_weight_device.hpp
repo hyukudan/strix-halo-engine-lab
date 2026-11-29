@@ -137,7 +137,7 @@ inline void require_mini_calibrated_cli_slot(const MiniLowBitRows& lowbit, std::
 template <class Load>
 auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, profile::Name tier,
                        const MiniWeightOptions& options, const weight::WeightLoadScope& scope,
-                       weight::WeightLoadExtent extent, Load load) {
+                       weight::WeightLoadExtent extent, [[maybe_unused]] std::string_view route, Load load) {
     const bool lowbit = mini_lowbit_storage(plan.storage) || mini_lowbit_storage(plan.head_storage);
     const auto arithmetic = core::resident_lowbit_arithmetic(profile::resolve(kMiniProfile, options.tier));
     const auto group_scale_storage = [](weight::FormatId storage) {
@@ -176,15 +176,18 @@ auto load_mini_weights(const std::string& model, weight::WeightLoadPlan& plan, p
                 (plan.gate_storage != weight::kBf16WeightStorage ? " gate=" + weight::serialize_id(plan.gate_storage) : "") +
                 " " + weight::weight_load_scope_receipt(scope) +
                 " small_rows=" + std::to_string(row_plan.small_rows) + " wide_panels=" + std::to_string(row_plan.wide_panels);
+            // The promotion key spells the scope itself (pack content identity, route, ranks): its settings keep the
+            // ordinary ones with the admitted pack under its own name (lowbit=), never the scope field pack=.
+            std::string promotion_settings = settings;
             if (rows.admitted) {
-                settings += " pack=";
-                for (const auto byte : rows.admitted->identity().bytes) {
-                    settings += "0123456789abcdef"[byte >> 4U];
-                    settings += "0123456789abcdef"[byte & 15U];
-                }
+                settings += mini_lowbit_pack_token(rows.admitted->identity());
+                promotion_settings += mini_lowbit_pack_token(rows.admitted->identity(), "lowbit");
             }
-            rows.timing.emplace(MiniLowBitTiming{options.tier, std::string(scope.device_class),
-                device::hip_cost_device_identity(), std::move(settings), extent.context});
+            const auto product = device::hip_cost_device_identity();
+            const bool wanted = mini_promotion_key_wanted();
+            rows.timing.emplace(MiniLowBitTiming{options.tier, std::string(scope.device_class), product, std::move(settings),
+                extent.context, std::move(promotion_settings),
+                profile::promotion_scope(wanted, wanted ? product : std::string{}, model, std::string(route), 1U)});
         }
 #endif
         return load(std::move(rows));

@@ -141,6 +141,18 @@ inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
+namespace speculation {
+namespace hip {
+inline constexpr bool lookup = true;
+inline constexpr std::int64_t max_lookup_drafts = 7;
+inline constexpr bool mtp = true;
+} // namespace hip
+namespace rtx {
+inline constexpr bool lookup = true;
+inline constexpr std::int64_t max_lookup_drafts = 3;
+inline constexpr bool mtp = true;
+} // namespace rtx
+} // namespace speculation
 namespace weights {
 namespace format {
 inline constexpr std::string_view dense = "exl3";

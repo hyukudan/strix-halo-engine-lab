@@ -1,14 +1,15 @@
 #include "strix/ernie/checkpoint.hpp"
 
 #include "strix/weight/formats/fp8_block.hpp"
-#include "strix/weight/formats/microscaled_matrix.hpp"
-#include "strix/weight/typed_slice.hpp"
+#include "strix/weight/microscaled_slice.hpp"
 
 #include <stdexcept>
 #include <utility>
 
 namespace strix::ernie {
 namespace {
+
+namespace names = data::weights::checkpoint::tensor_names;
 
 using Fp8 = weight::BlockScaledE4M3<
     model::narrow<std::size_t>(data::weights::checkpoint::weight_block_size[0]),
@@ -26,12 +27,6 @@ void read_plain(std::string_view name, const Tensor& tensor, std::span<float> ou
     raw.wire_dtype = tensor.wire_dtype;
     raw.payload = tensor.payload;
     require(weight::read_float_slice(raw, out, first));
-}
-
-std::vector<std::uint8_t> read_codes(const Tensor& tensor) {
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(tensor.payload.range.bytes));
-    require(weight::read_slice(tensor.payload, std::as_writable_bytes(std::span(bytes))));
-    return bytes;
 }
 
 } // namespace
@@ -72,7 +67,7 @@ TensorConsumer tensor_consumer(std::string_view name, const Tensor& tensor) noex
     case Module::mla:
     case Module::sparse_indexer:
     case Module::flash_indexer: return mla_layer_candidate;
-    case Module::lm_head: return name == "lm_head.weight" ? first_row_reference : vocabulary_activation;
+    case Module::lm_head: return name == names::head ? first_row_reference : vocabulary_activation;
     case Module::draft_input:
     case Module::draft_markov:
     case Module::draft_confidence: return draft_pending;
@@ -109,42 +104,16 @@ void CheckpointWeights::read(std::string_view name, std::span<float> out, std::s
         read_plain(name, tensor, out, first_element);
         return;
     }
-    const bool fp8 = tensor.wire_dtype == "F8_E4M3";
-    if (!fp8 && tensor.wire_dtype != "I8")
-        throw std::invalid_argument("ERNIE: expected a matrix code plane, got " + std::string(name));
-    if (first_element != 0 || tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0)
-        throw std::invalid_argument("ERNIE: expected a complete quantized matrix");
-    const auto rows = static_cast<std::size_t>(tensor.shape[0]);
-    const auto packed_width = static_cast<std::size_t>(tensor.shape[1]);
-    const auto columns = fp8 ? packed_width : packed_width * 2U;
-    if (out.size() / columns != rows || out.size() % columns != 0)
-        throw std::invalid_argument("ERNIE: output does not match logical matrix shape");
-    const auto scale_name = inverse_scale_name(name);
-    const auto& scale = inventory_.tensors.at(scale_name);
-    const auto scale_rows = fp8 ? Fp8::scale_rows(rows) : rows;
-    const auto scale_columns = fp8 ? Fp8::scale_columns(columns) : columns / kMxfp4Columns;
-    if (scale.shape != std::vector<std::uint64_t>{scale_rows, scale_columns} ||
-        scale.wire_dtype != (fp8 ? "F32" : "F8_E8M0") || (!fp8 && columns % kMxfp4Columns != 0))
-        throw std::invalid_argument("ERNIE: invalid scale plane for " + std::string(name));
-
-    const auto codes = read_codes(tensor);
-    if (codes.size() / packed_width != rows || codes.size() % packed_width != 0)
-        throw std::invalid_argument("ERNIE: code slice does not match matrix shape");
-    const auto schedule = [&](std::size_t count, const auto& work) {
-        if (execute) execute(count, work);
-        else work(std::size_t{0}, count);
-    };
-    if (fp8) {
-        std::vector<float> scales(scale_rows * scale_columns);
-        read_plain(scale_name, scale, scales);
-        weight::microscaled::dequantize_fp8_block_matrix<Fp8>(codes, scales, rows, columns, out, schedule);
-    } else {
-        const auto scales = read_codes(scale);
-        if (scales.size() / scale_columns != rows || scales.size() % scale_columns != 0)
-            throw std::invalid_argument("ERNIE: scale slice does not match MXFP4 matrix shape");
-        weight::microscaled::dequantize_mxfp4_matrix(
-            codes, scales, rows, columns, out, {policy_.table_mxfp4}, schedule);
-    }
+    const auto format = tensor.wire_dtype == "F8_E4M3" ? weight::MicroscaledWire::e4m3_f32
+                       : tensor.wire_dtype == "I8" ? weight::MicroscaledWire::mxfp4_e8m0
+                                                  : weight::MicroscaledWire::unsupported;
+    weight::read_microscaled_slice<Fp8>(
+        name, tensor.payload, tensor.shape, format, first_element, out, {policy_.table_mxfp4}, execute,
+        [&] {
+            const auto scale_name = inverse_scale_name(name);
+            const auto& scale = inventory_.tensors.at(scale_name);
+            return weight::MicroscaledScaleSlice{scale_name, scale.wire_dtype, scale.shape, scale.payload};
+        });
 }
 
 } // namespace strix::ernie

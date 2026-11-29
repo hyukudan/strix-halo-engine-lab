@@ -1,4 +1,5 @@
-#include "../native.cuh"
+#include "cuda/core/moe_trellis.cuh"
+#include "../operation_spec.hpp"
 #include "reference.hpp"
 #include <fstream>
 #include <random>
@@ -8,9 +9,11 @@
 #include <memory>
 #include <cstring>
 
-namespace n = strix::glm::rtxpf;
+namespace n = strix::cuda::core::trellis_ops;
+using strix::glm::rtxpf::cutlass_identity;
+using strix::glm::rtxpf::identity;
 using namespace n;
-using namespace n::bench;
+using namespace strix::glm::rtxpf::bench;
 void ck(cudaError_t e) { if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e)); }
 void need(bool b,const char* s) { if(!b)throw std::runtime_error(s); }
 struct Buffer {

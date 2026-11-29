@@ -907,11 +907,19 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                             ++s.out.confidence_cycles; s.out.confidence_drafted += c.drafted;
                             s.out.confidence_unverified += c.drafted-c.window;
                         }
-                        else w.proposals = s.draft->propose_window(anchor,position,k);
+                        else {
+                            const auto draft = s.draft->propose_admitted(anchor, position, k,
+                                s.request.dflash == DraftMode::on);
+                            require(draft.window <= draft.drafted && draft.drafted <= k, "invalid proposal window");
+                            w.proposals = draft.tokens;
+                            w.k = draft.window;
+                            w.rows = w.k + 1;
+                        }
                     }
                     catch (...) { s.out.draft_ms += elapsed(begin); throw; }
                     w.draft_ms = elapsed(begin); s.out.draft_ms += w.draft_ms;
-                    for (const auto id : w.proposals) require(id < backend_.config().vocab, "draft token outside vocabulary");
+                    for (const auto id : std::span(w.proposals).first(w.k))
+                        require(id < backend_.config().vocab, "draft token outside vocabulary");
                 }
             }
             const bool hidden = s.input_mode || demand(s) != HiddenDemand::none;

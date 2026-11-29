@@ -1,6 +1,8 @@
+#include "core/bf16_reference.hpp"
 #include "core/streamed_linear_reference.hpp"
 #include "cpu/core/dense.hpp"
 #include "strix/ernie/forward.hpp"
+#include "strix/hc/hc_ref.hpp"
 #include "strix/numeric/logit_comparison.hpp"
 #include "strix/weight/formats/microscaled.hpp"
 
@@ -11,10 +13,33 @@ namespace {
 void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
+void residual_preparation_bits() {
+    namespace hc = strix::hc;
+    constexpr unsigned hidden = 4096U, streams = 4U;
+    const hc::Spec site{.streams = streams, .hidden = hidden, .site = hc::Site::sublayer, .comb = hc::Comb::sinkhorn,
+                        .sinkhorn_iters = 20U, .fn = hc::FnType::f32, .store = hc::Store::bf16};
+    auto collapse = site;
+    collapse.store = hc::Store::f32;
+    const auto order = strix::attn::ReferenceOrder::declared;
+    constexpr float epsilon = 1.0e-6F;
+    const float pre[] = {0.135F, 0.3325F, 0.9211F, 0.0171F};
+    std::vector<float> residual(hidden * streams), gain(hidden), separate(hidden), fused(hidden);
+    for (unsigned i = 0; i < residual.size(); ++i)
+        residual[i] = static_cast<float>(static_cast<int>((i * 29U) % 1063U) - 531) / 217.0F;
+    for (unsigned i = 0; i < hidden; ++i) gain[i] = 0.5F + static_cast<float>(i % 64U) / 128.0F;
+    hc::collapse(collapse, residual, pre, separate);
+    strix::core::rms_norm_bf16_reference(separate, gain, epsilon, true, order);
+    hc::collapse_rms_bf16(site, residual, pre, gain, epsilon, hc::CollapseVariance::before_store, fused, order);
+    check(std::ranges::equal(separate, fused, [](float a, float b) {
+        return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+    }), "fused residual preparation changed the FP32 variance or BF16 numerator bits");
+}
+
 }
 
 int main() try {
     using namespace strix;
+    residual_preparation_bits();
     const auto soft = ernie::candidate_activation(ernie::CandidateActivation::soft_clip);
     const auto hard = ernie::candidate_activation(ernie::CandidateActivation::hard_clip);
     check(soft(0, 3, 4, 25) == 0, "zero gate");

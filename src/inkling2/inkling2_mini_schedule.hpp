@@ -4,6 +4,8 @@
 #include "core/looped_layers.hpp"
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
 #include "strix/serve/prompt_piece.hpp"
 
 #include <array>
@@ -14,11 +16,12 @@
 namespace strix::inkling2 {
 
 using core::LayerVisit;
-inline constexpr unsigned kPhysicalLayers = 24;
-inline constexpr unsigned kCoreFirst = 6;
-inline constexpr unsigned kCoreLast = 18;
-inline constexpr unsigned kCorePasses = 3;
-inline constexpr unsigned kResidualBlockLayers = 6;
+namespace mini_layer_schedule = model_data::inkling2_mini::schedule;
+inline constexpr auto kPhysicalLayers = model::narrow<unsigned>(model_data::inkling2_mini::dims::layers);
+inline constexpr auto kCoreFirst = model::narrow<unsigned>(mini_layer_schedule::core_first);
+inline constexpr auto kCoreLast = model::narrow<unsigned>(mini_layer_schedule::core_last);
+inline constexpr auto kCorePasses = model::narrow<unsigned>(mini_layer_schedule::core_passes);
+inline constexpr auto kResidualBlockLayers = model::narrow<unsigned>(mini_layer_schedule::residual_block_layers);
 using MiniLayers = core::LoopedLayers<kPhysicalLayers, kCoreFirst, kCoreLast, kCorePasses>;
 inline constexpr unsigned kLogicalVisits = MiniLayers::visits;
 

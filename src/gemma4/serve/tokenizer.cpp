@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "tokenizer.hpp"
 
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -162,7 +163,7 @@ std::shared_ptr<const Tokenizer> Tokenizer::load(const std::filesystem::path& pa
         field(model, "continuing_subword_prefix").is_null() && field(model, "end_of_word_suffix").is_null());
     auto out = std::shared_ptr<Tokenizer>(new Tokenizer);
     auto& p = *out->impl_;
-    if (const auto* mode = std::getenv("STRIX_G4_TOKENIZER_HEAP")) {
+    if (const auto* mode = strix::envcfg::lookup_unrecorded("STRIX_G4_TOKENIZER_HEAP")) {
         require(std::string_view(mode) == "0" || std::string_view(mode) == "1");
         p.ranked_queue = std::string_view(mode) != "0";
     }

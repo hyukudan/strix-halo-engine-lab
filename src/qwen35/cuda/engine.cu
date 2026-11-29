@@ -27,11 +27,13 @@
 #include "strix/cuda_core/submit_window.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/gguf_writer.hpp"
+#include "strix/session/linear_verify_step.hpp"
 #include "strix/spec/draft_rows.hpp"
 #include "strix/wave_fit.hpp"
 #include "../../core/dense_linear.hpp"
 #include "../../cuda/core/head_emit.cuh"
 #include "../../cuda/core/step_inputs.cuh"
+#include "../../cuda/core/synthetic_weight_fill.cuh"
 #ifdef STRIX_QWEN27_STEP_PROGRAM
 #include "qwen27_program_cuda.hpp"
 #endif
@@ -98,40 +100,6 @@ struct FillSpec {
     Fill kind = Fill::weight;
     float base = 0.0f, amp = 1.0f;  // value = base + amp * u, u in [-1, 1)
 };
-
-__device__ __forceinline__ std::uint64_t mix64(std::uint64_t x) {
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
-__device__ __forceinline__ float urand(std::uint64_t seed, std::uint64_t idx) {
-    const std::uint64_t h = mix64(seed ^ mix64(idx));
-    return static_cast<float>(static_cast<std::int32_t>(h >> 40)) * (1.0f / 8388608.0f) - 1.0f;  // exact in float: 24-bit / 2^23 - 1
-}
-
-__global__ void fill_bf16_kernel(std::uint16_t* p, std::uint64_t n, std::uint64_t seed, float base, float amp) {
-    for (std::uint64_t i = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x; i < n;
-         i += static_cast<std::uint64_t>(gridDim.x) * blockDim.x)
-        p[i] = __bfloat16_as_ushort(__float2bfloat16_rn(base + amp * urand(seed, i)));
-}
-__global__ void fill_f32_kernel(float* p, std::uint64_t n, std::uint64_t seed, float base, float amp) {
-    for (std::uint64_t i = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x; i < n;
-         i += static_cast<std::uint64_t>(gridDim.x) * blockDim.x)
-        p[i] = base + amp * urand(seed, i);
-}
-// q8_0: block = {f16 d, int8 q[32]}; value ~ amp * u: q = round(127 * u), d = amp / 127 (x (0.75 + 0.25 u2) per block).
-__global__ void fill_q8_kernel(unsigned char* p, std::uint64_t nblocks, std::uint64_t seed, float amp) {
-    for (std::uint64_t b = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x; b < nblocks;
-         b += static_cast<std::uint64_t>(gridDim.x) * blockDim.x) {
-        unsigned char* q = p + b * 34;
-        const float d = amp / 127.0f * (0.75f + 0.25f * urand(seed ^ 0x5555ull, b));
-        const std::uint16_t hb = __half_as_ushort(__float2half_rn(d));
-        q[0] = static_cast<unsigned char>(hb & 0xFF);
-        q[1] = static_cast<unsigned char>(hb >> 8);
-        for (int j = 0; j < 32; ++j) q[2 + j] = static_cast<unsigned char>(static_cast<std::int8_t>(std::lrintf(127.0f * urand(seed, b * 32 + j))));
-    }
-}
 
 std::uint64_t fnv(const std::string& s) {
     std::uint64_t h = 1469598103934665603ull;
@@ -308,12 +276,11 @@ void set_step_width(exec::StepBlock& step, std::uint32_t rows) {
     step.h.valid_mask = 0xffffffffU >> (si::kRows - rows);
 }
 
-void set_linear_rows(exec::StepBlock& step, const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0) {
-    set_step_width(step, rows);
-    for (std::uint32_t i = 0; i < rows; ++i) {
-        step.row[i] = {tokens ? tokens[i] : 0U, pos0 + i, 0U, i == 0 ? exec::kStepNoParent : i - 1,
-                       step.h.valid_mask >> (rows - i - 1), exec::step_valid, 0U, 0U};
-    }
+exec::StepBlock linear_inputs(const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0) {
+    constexpr std::array<std::uint32_t, exec::kStepMaxRows> feed_placeholders{};
+    // Exact attention can read each row's own K/V through the ancestor mask.
+    return session::linear_verify_step({std::bit_ceil(rows), pos0, 0U, 0U, session::LinearVerifyRows::inclusive_valid},
+                                       {tokens ? tokens : feed_placeholders.data(), rows});
 }
 
 struct SlotDev {
@@ -407,9 +374,10 @@ struct CudaEngine::Impl {
     std::unique_ptr<StepProgram> step_program;
 #endif
     std::uint64_t last_nodes = 0;
-    // One-row MTP body graphs keyed by the hidden input pointer (the chain's carry buffer); pointers seen once ran eagerly.
-    std::vector<std::pair<const float*, Graph>> mtp_graphs;
-    std::vector<const float*> mtp_eager;
+    // A one-row MTP graph captures both the hidden input and the session's cache.
+    using MtpGraphKey = std::pair<const float*, const __nv_bfloat16*>;
+    std::vector<std::pair<MtpGraphKey, Graph>> mtp_graphs;
+    std::vector<MtpGraphKey> mtp_eager;
 
     template <class T>
     T* alloc(std::size_t n, bool zero = false) {
@@ -746,7 +714,7 @@ struct CudaEngine::Impl {
         core::validate_token_ids(tokens, rows, c.vocab);
         window_prologue(rows);
         StepUpload in{};
-        set_linear_rows(in.step, tokens, rows, committed);
+        in.step = linear_inputs(tokens, rows, committed);
         if (tree) {
             in.tree = {};
             in.tree.leaf = tree->leaf;
@@ -782,7 +750,7 @@ struct CudaEngine::Impl {
         if (rows == 0 || rows > RM || nhost > rows) throw std::runtime_error("forward_rows_fed: rows must be 1..32");
         core::validate_token_ids(host_ids, nhost, c.vocab);
         StepUpload in{};
-        set_linear_rows(in.step, nullptr, rows, committed);
+        in.step = linear_inputs(nullptr, rows, committed);
         for (std::uint32_t i = 0; i < rows; ++i) in.feed_indices[i] = spec::DraftFeed::kHost;
         for (std::uint32_t i = 0; i < nhost; ++i) in.step.row[i].token = host_ids[i];
         for (std::uint32_t j = 0; j < k; ++j) {
@@ -881,7 +849,7 @@ struct CudaEngine::Impl {
         const auto& program = recipe.program;
         executor.submit_resident(program, recipe.binding, s, [&] {
             StepUpload in{};
-            set_linear_rows(in.step, &token, 1, committed);
+            in.step = linear_inputs(&token, 1, committed);
             upload_step(d_step, in);
             CK(si::enqueue(&d_step->step, si::Linear{{d_pos, d_ids}}, s));
         });
@@ -982,6 +950,7 @@ struct CudaEngine::Impl {
         std::unordered_map<std::uint32_t, Graph> graphs;
         std::uint32_t last_groups = 0, last_rows = 0;
         std::vector<SlotRows> last;
+        __nv_bfloat16 *mtp_k = nullptr, *mtp_v = nullptr;
         std::size_t kv_stride = 0, conv_stride = 0, delta_stride = 0;
     } ss;
 
@@ -1020,7 +989,7 @@ struct CudaEngine::Impl {
         return t;
     }
 
-    void configure_slots(std::uint32_t n) {
+    void configure_slots(std::uint32_t n, bool mtp) {
         if (opt.dense_activation || opt.decode_attn8 || opt.qual_null_order)
             throw std::invalid_argument("configure_slots: narrow activations, FP8 decode and the qualification null require a single session");
         if (n == 0) throw std::runtime_error("configure_slots: n must be >= 1");
@@ -1029,6 +998,10 @@ struct CudaEngine::Impl {
         try {
         ss.n = n;
         ss.kv_stride = static_cast<std::size_t>(c.kv_heads) * opt.max_positions * c.head_dim;
+        if (mtp && mtp_ok) {
+            ss.mtp_k = alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true);
+            ss.mtp_v = alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true);
+        }
         ss.conv_stride = static_cast<std::size_t>(gd.conv_channels()) * 3;
         ss.delta_stride = 2 * static_cast<std::size_t>(gd.value_heads) * gd.key_dim * gd.value_dim;
         for (std::uint32_t l = 0; l < c.layers; ++l) {
@@ -1071,6 +1044,13 @@ struct CudaEngine::Impl {
 
     void check_slot(std::uint32_t slot) const {
         if (slot >= ss.n) throw std::runtime_error("slot out of range (configure_slots first)");
+    }
+
+    void select_mtp_slot(std::uint32_t slot) {
+        check_slot(slot);
+        if (!ss.mtp_k) throw std::logic_error("slot MTP cache is unavailable");
+        mkc = ss.mtp_k + slot * ss.kv_stride;
+        mvc = ss.mtp_v + slot * ss.kv_stride;
     }
 
     void reset_slot(std::uint32_t slot) {
@@ -1805,7 +1785,7 @@ struct CudaEngine::Impl {
     // output is produced (the chain's catch-up chunks whose block output and draft are never read). Eager (no graph).
     void mtp_linear_inputs(const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0) {
         StepUpload in{};
-        set_linear_rows(in.step, tokens, rows, pos0);
+        in.step = linear_inputs(tokens, rows, pos0);
         upload_step(d_mstep, in);
         CK(si::enqueue(&d_mstep->step, si::Linear{{d_mpos, d_mids}}, s));
     }
@@ -1855,7 +1835,7 @@ struct CudaEngine::Impl {
             mtp_linear_inputs(in_host, 1, pos);
         } else {  // the slot holds an argmax id of an earlier step (< vocab by construction)
             StepUpload in{};
-            set_linear_rows(in.step, nullptr, 1, pos);
+            in.step = linear_inputs(nullptr, 1, pos);
             in.feed_indices[0] = in_slot;
             upload_step(d_mstep, in, offsetof(StepUpload, feed_indices) + sizeof(in_slot));
             CK(si::enqueue(&d_mstep->step, si::FedRow{{d_mpos, d_mids}, {d_feed, d_mstep->feed_indices}}, s));
@@ -1930,14 +1910,16 @@ struct CudaEngine::Impl {
             mtp_body(hidden_dev, rows);
             return;
         }
+        const MtpGraphKey key{hidden_dev, mkc};
+        const auto sessions = std::size_t{ss.n} + 1U;
         for (auto& [p, g] : mtp_graphs)
-            if (p == hidden_dev) {
+            if (p == key) {
                 CK(cudaGraphLaunch(g.exec.get(), s));
                 return;
             }
-        if (std::find(mtp_eager.begin(), mtp_eager.end(), hidden_dev) == mtp_eager.end()) {
-            if (mtp_eager.size() >= 8) mtp_eager.erase(mtp_eager.begin());
-            mtp_eager.push_back(hidden_dev);
+        if (std::find(mtp_eager.begin(), mtp_eager.end(), key) == mtp_eager.end()) {
+            if (mtp_eager.size() >= 8U * sessions) mtp_eager.erase(mtp_eager.begin());
+            mtp_eager.push_back(key);
             mtp_body(hidden_dev, rows);
             return;
         }
@@ -1957,8 +1939,8 @@ struct CudaEngine::Impl {
         std::size_t n = 0;
         CK(cudaGraphGetNodes(g.get(), nullptr, &n));
         gr.nodes = n;
-        if (mtp_graphs.size() >= 4) mtp_graphs.erase(mtp_graphs.begin());
-        mtp_graphs.emplace_back(hidden_dev, std::move(gr));
+        if (mtp_graphs.size() >= 4U * sessions) mtp_graphs.erase(mtp_graphs.begin());
+        mtp_graphs.emplace_back(key, std::move(gr));
         CK(cudaGraphLaunch(mtp_graphs.back().second.exec.get(), s));
     }
     // Runner-up slot of a feed slot (nullptr stays nullptr).
@@ -2184,11 +2166,11 @@ std::unique_ptr<CudaEngine> CudaEngine::synthetic(const Config& cfg, PackFormat 
         const std::uint64_t sd = seed ^ fnv(t.name);
         const std::uint64_t n = t.in * t.out;
         if (t.type == 0) {
-            fill_f32_kernel<<<static_cast<unsigned>(std::min<std::uint64_t>((n + 255) / 256, 4096)), 256>>>(reinterpret_cast<float*>(dst), n, sd, f.base, f.amp);
+            ::strix::cuda::core::synthetic_weights::fill_f32_kernel<<<static_cast<unsigned>(std::min<std::uint64_t>((n + 255) / 256, 4096)), 256>>>(reinterpret_cast<float*>(dst), n, sd, f.base, f.amp);
         } else if (t.type == 30) {
-            fill_bf16_kernel<<<4096, 256>>>(reinterpret_cast<std::uint16_t*>(dst), n, sd, f.base, f.amp);
+            ::strix::cuda::core::synthetic_weights::fill_bf16_kernel<<<4096, 256>>>(reinterpret_cast<std::uint16_t*>(dst), n, sd, f.base, f.amp);
         } else {
-            fill_q8_kernel<<<4096, 256>>>(dst, n / 32, sd, f.amp);
+            ::strix::cuda::core::synthetic_weights::fill_q8_kernel<<<4096, 256>>>(dst, n / 32, sd, f.amp);
         }
         CK(cudaGetLastError());
         if (t.fp4) {
@@ -2383,7 +2365,8 @@ void CudaEngine::read_hidden(const float* dev, std::uint32_t rows, float* host) 
     CK(cudaMemcpyAsync(host, dev, static_cast<std::size_t>(rows) * p_->c.hidden * 4, cudaMemcpyDeviceToHost, p_->s));
     CK(cudaStreamSynchronize(p_->s));
 }
-void CudaEngine::configure_slots(std::uint32_t n) { p_->configure_slots(n); }
+void CudaEngine::configure_slots(std::uint32_t n, bool mtp) { p_->configure_slots(n, mtp); }
+void CudaEngine::select_mtp_slot(std::uint32_t slot) { p_->select_mtp_slot(slot); }
 std::uint32_t CudaEngine::slot_count() const { return p_->ss.n; }
 std::uint32_t CudaEngine::slot_committed(std::uint32_t slot) const {
     p_->check_slot(slot);

@@ -209,18 +209,7 @@ endif()
 include(cmake/StrixStateCache.cmake)
 
 # Prompt-lookup (n-gram) index shared by the engines' drafting (it only proposes draft tokens: verification decides).
-add_library(strix_lookup STATIC src/lookup/index.cpp)
-target_include_directories(strix_lookup PUBLIC include)
-target_compile_features(strix_lookup PUBLIC cxx_std_20)
-strix_target_warnings(strix_lookup)
-# Shared drafting layer: context proposer (copy cursor, long proposals), lookup/drafter/serial arbiter, stats line.
-include(cmake/StrixTokenSampling.cmake)
-add_library(strix_spec STATIC src/spec/drafting.cpp src/spec/block_drafter.cpp src/spec/draft_rows.cpp
-    src/spec/block_parallel.cpp src/spec/row_rule.cpp src/spec/draft_reference.cpp
-    src/spec/arm_selector.cpp)
-target_include_directories(strix_spec PRIVATE src)
-target_link_libraries(strix_spec PUBLIC strix_lookup strix_token_sampling)
-strix_target_warnings(strix_spec)
+include(cmake/StrixSpec.cmake)
 # Shared block-diffusion drafter (DFlash family) host reference: the drafter's config.json as data, its safetensors
 # file, the forward over the target's committed taps (include/strix/spec/dflash_drafter.hpp).
 add_library(strix_spec_dflash STATIC src/spec/dflash_drafter.cpp)
@@ -511,6 +500,11 @@ if(BUILD_TESTING)
     target_include_directories(weight_lowbit_tests PRIVATE src include)
     strix_target_warnings(weight_lowbit_tests)
     add_test(NAME weight-lowbit COMMAND weight_lowbit_tests)
+    add_executable(decoded_f16_staging_tests tests/decoded_f16_staging_tests.cpp)
+    target_link_libraries(decoded_f16_staging_tests PRIVATE strix-weight)
+    target_include_directories(decoded_f16_staging_tests PRIVATE src include)
+    strix_target_warnings(decoded_f16_staging_tests)
+    add_test(NAME decoded-f16-staging COMMAND decoded_f16_staging_tests)
     add_executable(weight_e4m3_rows_tests tests/weight_e4m3_rows_tests.cpp)
     target_link_libraries(weight_e4m3_rows_tests PRIVATE strix-weight)
     target_include_directories(weight_e4m3_rows_tests PRIVATE src include)
@@ -536,6 +530,16 @@ if(BUILD_TESTING)
     target_include_directories(weight_strixpack_tests PRIVATE src include)
     strix_target_warnings(weight_strixpack_tests)
     add_test(NAME weight-strixpack COMMAND weight_strixpack_tests)
+    add_executable(moe_expert_sp_chunk_tests tests/moe_expert_sp_chunk_tests.cpp)
+    target_link_libraries(moe_expert_sp_chunk_tests PRIVATE strix-weight)
+    target_include_directories(moe_expert_sp_chunk_tests PRIVATE src include)
+    strix_target_warnings(moe_expert_sp_chunk_tests)
+    add_test(NAME moe-expert-sp-chunk COMMAND moe_expert_sp_chunk_tests)
+    add_executable(moe_sp_expert_blob_tests tests/moe_sp_expert_blob_tests.cpp)
+    target_link_libraries(moe_sp_expert_blob_tests PRIVATE strix-weight)
+    target_include_directories(moe_sp_expert_blob_tests PRIVATE src include)
+    strix_target_warnings(moe_sp_expert_blob_tests)
+    add_test(NAME moe-sp-expert-blob COMMAND moe_sp_expert_blob_tests)
     add_executable(weight_strixpack_conformance tests/weight_strixpack_conformance.cpp src/moe_plan.cpp)
     target_link_libraries(weight_strixpack_conformance PRIVATE strix-weight)
     target_include_directories(weight_strixpack_conformance PRIVATE src)
@@ -1284,6 +1288,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-microscaled-tile-host-tests)
     add_test(NAME strix-microscaled-tile-host-tests COMMAND strix-microscaled-tile-host-tests)
     set_tests_properties(strix-microscaled-tile-host-tests PROPERTIES LABELS "cpu;moe;exactness")
+    add_executable(strix-grouped-row-image-host-tests tests/moe_core/grouped_row_image_host_tests.cpp)
+    target_include_directories(strix-grouped-row-image-host-tests PRIVATE src)
+    target_link_libraries(strix-grouped-row-image-host-tests PRIVATE strix_core)
+    strix_target_warnings(strix-grouped-row-image-host-tests)
+    add_test(NAME strix-grouped-row-image-host-tests COMMAND strix-grouped-row-image-host-tests)
+    set_tests_properties(strix-grouped-row-image-host-tests PROPERTIES LABELS "cpu;moe;exactness")
     add_executable(strix-grouped-tall-plan-test tests/moe_core/grouped_tall_plan_test.cpp)
     target_include_directories(strix-grouped-tall-plan-test PRIVATE src)
     target_link_libraries(strix-grouped-tall-plan-test PRIVATE strix_core)
@@ -1742,9 +1752,6 @@ if(MSVC)
 else()
     target_compile_options(strix_ernie_engine PRIVATE -ffp-contract=off)
 endif()
-add_library(strix_ernie_serve STATIC src/ernie/serve.cpp)
-target_link_libraries(strix_ernie_serve PUBLIC strix_serve)
-strix_target_warnings(strix_ernie_serve)
 add_executable(strix-ernie-engine-plan apps/ernie_engine_plan_main.cpp)
 target_link_libraries(strix-ernie-engine-plan PRIVATE strix_ernie_engine)
 strix_target_warnings(strix-ernie-engine-plan)
@@ -1793,6 +1800,17 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-ernie-calibration-tests)
     add_test(NAME strix-ernie-calibration-tests COMMAND strix-ernie-calibration-tests)
     set_tests_properties(strix-ernie-calibration-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+    add_executable(strix-ernie-index-select-tests tests/ernie_index_select_tests.cpp)
+    target_include_directories(strix-ernie-index-select-tests PRIVATE src)
+    target_link_libraries(strix-ernie-index-select-tests PRIVATE strix_ernie_engine)
+    strix_target_warnings(strix-ernie-index-select-tests)
+    if(MSVC)
+        target_compile_options(strix-ernie-index-select-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-ernie-index-select-tests PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME strix-ernie-index-select-tests COMMAND strix-ernie-index-select-tests)
+    set_tests_properties(strix-ernie-index-select-tests PROPERTIES LABELS "cpu;model" TIMEOUT 60)
     add_executable(strix-ernie-attention-tests tests/ernie_attention_tests.cpp)
     target_include_directories(strix-ernie-attention-tests PRIVATE src)
     target_link_libraries(strix-ernie-attention-tests PRIVATE strix_ernie_engine)
@@ -1804,6 +1822,33 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-ernie-attention-tests COMMAND strix-ernie-attention-tests)
     set_tests_properties(strix-ernie-attention-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+    add_executable(strix-ernie-dspark-tests tests/ernie_dspark_tests.cpp)
+    target_link_libraries(strix-ernie-dspark-tests PRIVATE strix_spec)
+    strix_target_warnings(strix-ernie-dspark-tests)
+    if(MSVC)
+        target_compile_options(strix-ernie-dspark-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-ernie-dspark-tests PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME strix-ernie-dspark-tests COMMAND strix-ernie-dspark-tests)
+    set_tests_properties(strix-ernie-dspark-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+    add_executable(strix-ernie-expert-rows-plan-tests tests/ernie_expert_rows_plan_tests.cpp)
+    target_include_directories(strix-ernie-expert-rows-plan-tests PRIVATE include src)
+    target_link_libraries(strix-ernie-expert-rows-plan-tests PRIVATE strix_ernie_engine)
+    strix_target_warnings(strix-ernie-expert-rows-plan-tests)
+    if(MSVC)
+        target_compile_options(strix-ernie-expert-rows-plan-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-ernie-expert-rows-plan-tests PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME strix-ernie-expert-rows-plan-tests COMMAND strix-ernie-expert-rows-plan-tests)
+    set_tests_properties(strix-ernie-expert-rows-plan-tests PROPERTIES LABELS "cpu;model" TIMEOUT 60)
+    add_executable(strix-ernie-pair-session-tests tests/ernie_pair_session_tests.cpp)
+    target_include_directories(strix-ernie-pair-session-tests PRIVATE src)
+    target_link_libraries(strix-ernie-pair-session-tests PRIVATE strix_ernie_engine strix_serve Threads::Threads)
+    strix_target_warnings(strix-ernie-pair-session-tests)
+    add_test(NAME strix-ernie-pair-session-tests COMMAND strix-ernie-pair-session-tests)
+    set_tests_properties(strix-ernie-pair-session-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
     add_executable(strix-ernie-pair-plan-tests tests/ernie_pair_plan_tests.cpp)
     target_link_libraries(strix-ernie-pair-plan-tests PRIVATE strix_ernie_engine Threads::Threads)
     strix_target_warnings(strix-ernie-pair-plan-tests)
@@ -2458,7 +2503,7 @@ if(BUILD_TESTING)
     add_test(NAME strix-hy4-hip-plan-tests COMMAND strix-hy4-hip-plan-tests ${STRIX_HY4_GGUF})
     # Hy4 verify rows (host): ring rewind replay for R <= 8, position words, speculative decode ids == plain greedy.
     add_executable(strix-hy4-rows-tests tests/hy4_rows_tests.cpp src/attn/group_indexer_ref.cpp)
-    target_link_libraries(strix-hy4-rows-tests PRIVATE strix_hy4_ref strix_spec)
+    target_link_libraries(strix-hy4-rows-tests PRIVATE strix_hy4_ref strix_spec strix_core)
     strix_target_warnings(strix-hy4-rows-tests)
     add_test(NAME strix-hy4-rows-tests COMMAND strix-hy4-rows-tests ${STRIX_HY4_GGUF})
     # Rows tile of the head-family dense kernel: tile map and tree map (bits of the single-row reduction).
@@ -4426,6 +4471,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_executable(strix-hip-inkling2-mini-attention-prepare-test tests/inkling2/mini_attention_prepare_hip.hip)
         add_executable(strix-hip-inkling2-mini-attention-projected-bias-test tests/inkling2/mini_attention_projected_bias_hip.hip)
         add_executable(strix-hip-inkling2-mini-prepared-round-fold-test tests/inkling2/mini_prepared_round_fold_hip.hip)
+        add_executable(strix-hip-inkling2-mini-prepared-glue-test tests/inkling2/mini_prepared_glue_hip.hip)
         add_executable(strix-hip-inkling2-mini-dense-test tests/inkling2/mini_dense_hip.hip)
         add_executable(strix-hip-inkling2-mini-gemv-test tests/inkling2/mini_gemv_hip.hip)
         add_executable(strix-hip-inkling2-mini-residual-test tests/inkling2/mini_residual_device.hip)
@@ -4468,7 +4514,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_executable(strix-hip-round-store-incumbent-test tests/core/round_store_incumbent_hip.hip)
         add_executable(strix-hip-combine-image-test tests/moe_core/combine_image_hip.hip)
         foreach(target strix-hip-inkling2-mini-attention-prepare-test strix-hip-inkling2-mini-attention-projected-bias-test
-                       strix-hip-inkling2-mini-prepared-round-fold-test
+                       strix-hip-inkling2-mini-prepared-round-fold-test strix-hip-inkling2-mini-prepared-glue-test
                        strix-hip-inkling2-mini-dense-test strix-hip-inkling2-mini-residual-test
                        strix-hip-inkling2-mini-gemv-test
                        strix-hip-inkling2-mini-attention-test strix-hip-inkling2-mini-short-conv-test
@@ -4494,6 +4540,46 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             add_test(NAME ${target} COMMAND ${target})
             set_tests_properties(${target} PROPERTIES LABELS "hip;inkling2")
         endforeach()
+        # ERNIE device-vs-host identity fixtures on real checkpoint tensors (needs a rank copy, so not a ctest)
+        add_executable(strix-hip-ernie-device-fixture tests/ernie/device_fixture_hip.hip)
+        target_link_libraries(strix-hip-ernie-device-fixture PRIVATE strix_ernie_engine strix_hc strix_tiled_core)
+        target_include_directories(strix-hip-ernie-device-fixture PRIVATE include src)
+        strix_target_warnings(strix-hip-ernie-device-fixture)
+        target_compile_options(strix-hip-ernie-device-fixture PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+        set_target_properties(strix-hip-ernie-device-fixture PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_executable(strix-hip-ernie-attention-fixture tests/ernie/attention_fixture_hip.hip)
+        target_link_libraries(strix-hip-ernie-attention-fixture PRIVATE strix_ernie_engine strix_hc strix_tiled_core)
+        target_include_directories(strix-hip-ernie-attention-fixture PRIVATE include src)
+        strix_target_warnings(strix-hip-ernie-attention-fixture)
+        target_compile_options(strix-hip-ernie-attention-fixture PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+        set_target_properties(strix-hip-ernie-attention-fixture PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_executable(strix-hip-ernie-ffn-fixture tests/ernie/ffn_fixture_hip.hip)
+        target_link_libraries(strix-hip-ernie-ffn-fixture PRIVATE strix_ernie_engine strix_hc strix_tiled_core)
+        target_include_directories(strix-hip-ernie-ffn-fixture PRIVATE include src)
+        strix_target_warnings(strix-hip-ernie-ffn-fixture)
+        target_compile_options(strix-hip-ernie-ffn-fixture PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+        set_target_properties(strix-hip-ernie-ffn-fixture PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # ERNIE pair rank runner: native device forward on shared families (src/ernie/hip), seam over the pair link
+        add_executable(strix-ernie-rank apps/ernie_rank_main.hip)
+        target_link_libraries(strix-ernie-rank PRIVATE strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve)
+        target_include_directories(strix-ernie-rank PRIVATE include src)
+        strix_target_warnings(strix-ernie-rank)
+        target_compile_options(strix-ernie-rank PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+        set_target_properties(strix-ernie-rank PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # ERNIE serve device binding: the pair session protocol over the same HipRank as the native rank; linked into the
+        # serve shell by cmake/StrixErnieServe.cmake
+        add_library(strix_ernie_hip_session STATIC src/ernie/serve/hip_session.hip)
+        target_link_libraries(strix_ernie_hip_session PUBLIC strix_ernie_engine strix_hc strix_tiled_core
+            strix_dist strix_serve)
+        target_include_directories(strix_ernie_hip_session PUBLIC include src)
+        strix_target_warnings(strix_ernie_hip_session)
+        target_compile_options(strix_ernie_hip_session PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+        set_target_properties(strix_ernie_hip_session PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # resident picker over a reply the screened head produced (enqueue_produced)
         target_link_libraries(strix-hip-screened-head-test PRIVATE strix_hip_runtime)
         # lanes form of the screened head: several activation rows against one head (verify rows, cohort lanes)
@@ -4522,6 +4608,33 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_compile_options(strix-hip-dense-flash-projected-bias-test PRIVATE -fdenormal-fp-math=ieee
             -fhip-fp32-correctly-rounded-divide-sqrt)
         target_compile_options(strix-hip-dense-linear-tight-rows-test PRIVATE -fdenormal-fp-math=ieee)
+        # Grouped row-image expert GEMM (MXFP4 sweep images on the packed tile, FAST): FP64 / sweep identity; --timing.
+        add_executable(strix-hip-grouped-row-image-test tests/moe_core/grouped_row_image_hip.hip)
+        target_link_libraries(strix-hip-grouped-row-image-test PRIVATE strix_tiled_core)
+        target_include_directories(strix-hip-grouped-row-image-test PRIVATE include src)
+        strix_target_warnings(strix-hip-grouped-row-image-test)
+        target_compile_options(strix-hip-grouped-row-image-test PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+        set_target_properties(strix-hip-grouped-row-image-test PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Keys-trait flash policy on the shared sparse flash core (FAST): layout bits vs the latent policy, window + pooled
+        # rows vs FP64 with the sink; `bench`: 2048-token throughput.
+        add_executable(strix-hip-attn-core-sparse-keys-tests tests/hip_attn_core_sparse_keys_tests.hip)
+        target_link_libraries(strix-hip-attn-core-sparse-keys-tests PRIVATE strix_tiled_core)
+        target_include_directories(strix-hip-attn-core-sparse-keys-tests PRIVATE include src)
+        strix_target_warnings(strix-hip-attn-core-sparse-keys-tests)
+        target_compile_options(strix-hip-attn-core-sparse-keys-tests PRIVATE -O3 -mno-wavefrontsize64)
+        set_target_properties(strix-hip-attn-core-sparse-keys-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Folded value head mix, tile form vs the per-element form: bit for bit (ctest); `bench` times both.
+        add_executable(strix-hip-value-head-mix-tests tests/hip_value_head_mix_tests.hip)
+        target_link_libraries(strix-hip-value-head-mix-tests PRIVATE strix_tiled_core)
+        target_include_directories(strix-hip-value-head-mix-tests PRIVATE include src)
+        strix_target_warnings(strix-hip-value-head-mix-tests)
+        target_compile_options(strix-hip-value-head-mix-tests PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+        set_target_properties(strix-hip-value-head-mix-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_test(NAME strix-hip-value-head-mix-tests COMMAND strix-hip-value-head-mix-tests)
+        set_tests_properties(strix-hip-value-head-mix-tests PROPERTIES LABELS "hip;attn")
         # No-model bench of the packed tile schedules (grouped expert projection, Inkling shapes); not a ctest.
         add_executable(strix-hip-grouped-tile-schedules tests/moe_core/grouped_tile_schedules_hip.hip)
         target_link_libraries(strix-hip-grouped-tile-schedules PRIVATE strix_tiled_core)
@@ -4557,6 +4670,23 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
         set_target_properties(strix-hip-microscaled-r1-bench PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Compile / ISA probe of the Strix pack operand in the streamed expert body (not a ctest, no GPU run).
+        add_executable(strix-hip-microscaled-r1-sp-isa tests/moe_core/microscaled_r1_sp_hip.hip)
+        target_link_libraries(strix-hip-microscaled-r1-sp-isa PRIVATE strix_core)
+        strix_target_warnings(strix-hip-microscaled-r1-sp-isa)
+        target_compile_options(strix-hip-microscaled-r1-sp-isa PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off
+            -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+        set_target_properties(strix-hip-microscaled-r1-sp-isa PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        # Device bit fixture of the Strix pack expert launches against a plain reference on the host decoder's weights
+        # (prints `sp3 expert fixture: rows=8 layers=1 mismatches=N`); not a ctest (needs a GPU).
+        add_executable(strix-hip-microscaled-r1-sp-fixture tests/moe_core/microscaled_r1_sp_fixture_hip.hip)
+        target_link_libraries(strix-hip-microscaled-r1-sp-fixture PRIVATE strix_core)
+        strix_target_warnings(strix-hip-microscaled-r1-sp-fixture)
+        target_compile_options(strix-hip-microscaled-r1-sp-fixture PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off
+            -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+        set_target_properties(strix-hip-microscaled-r1-sp-fixture PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # No-model bench of the expert-union launches against the served rows launch (R = 4 / 8 / 16): bitwise ID lines
         # and TIME lines; not a ctest (needs a GPU).
         add_executable(strix-hip-microscaled-r1-union-bench tests/moe_core/microscaled_r1_union_hip.hip)
@@ -4579,7 +4709,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
                        strix-hip-mix-serial-registers-test
                        strix-hip-rms-wave-rows-test
                        strix-hip-inkling2-mini-attention-projected-bias-test
-                       strix-hip-inkling2-mini-prepared-round-fold-test)
+                       strix-hip-inkling2-mini-prepared-round-fold-test strix-hip-inkling2-mini-prepared-glue-test)
             target_compile_options(${target} PRIVATE -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
         endforeach()
         target_link_libraries(strix-hip-inkling2-mini-moe-test PRIVATE strix_core)
@@ -4778,7 +4908,7 @@ int main() { return 0; }"
         src/hip_moe_experts_launcher.hip
         src/hip_ple_launcher.hip
         src/hip_mtp_resources.hip
-        src/session/cycle_pack.hip
+        src/core/cycle_pack.hip
         src/hip_mtp_runtime.hip
         src/hip_mtp_draft_head.hip
         src/hip_mtp_fast_draft.hip
@@ -5600,6 +5730,16 @@ int main() { return 0; }"
         target_link_libraries(strix-hip-dense-f16-tiled-tests PRIVATE strix_hip_runtime)
         strix_target_warnings(strix-hip-dense-f16-tiled-tests)
         add_test(NAME strix-hip-dense-f16-tiled-tests COMMAND strix-hip-dense-f16-tiled-tests)
+        # Decoded row images (e4m3_b128 / mxfp4_b32) on the f16 projection tile (FAST) vs FP64 reference + row sweep.
+        add_executable(strix-hip-decoded-f16-staging-tests tests/hip_decoded_f16_staging_tests.hip)
+        set_target_properties(strix-hip-decoded-f16-staging-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-decoded-f16-staging-tests PRIVATE
+            ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+        target_include_directories(strix-hip-decoded-f16-staging-tests PRIVATE src include)
+        target_link_libraries(strix-hip-decoded-f16-staging-tests PRIVATE strix_hip_runtime strix-weight)
+        strix_target_warnings(strix-hip-decoded-f16-staging-tests)
+        add_test(NAME strix-hip-decoded-f16-staging-tests COMMAND strix-hip-decoded-f16-staging-tests)
 
         if(STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
             add_executable(strix-hip-moe-q4k-a8-known-rows-tests tests/hip_moe_q4k_a8_known_rows_tests.hip)
@@ -6158,6 +6298,10 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_executable(strix-hip-xport-bounded-wait-tests tests/hip_xport_bounded_wait_tests.hip)
         target_link_libraries(strix-hip-xport-bounded-wait-tests PRIVATE strix_dist strix_xport)
         target_include_directories(strix-hip-xport-bounded-wait-tests PRIVATE src include)
+        # Host control messages on the shared channel (exchange_host): one GPU, memory pair, interleaved with device messages
+        add_executable(strix-hip-xport-host-exchange-tests tests/hip_xport_host_exchange_tests.hip)
+        target_link_libraries(strix-hip-xport-host-exchange-tests PRIVATE strix_dist strix_xport)
+        target_include_directories(strix-hip-xport-host-exchange-tests PRIVATE src include)
         add_executable(strix-hip-dist-hostpath-tests tests/hip_dist_hostpath_tests.cpp)
         target_link_libraries(strix-hip-dist-hostpath-tests PRIVATE strix_dist)
         strix_target_warnings(strix-hip-dist-hostpath-tests)
@@ -6446,6 +6590,31 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-hc-projection-tests COMMAND strix-hc-projection-tests)
     set_tests_properties(strix-hc-projection-tests PROPERTIES LABELS cpu)
+    # Shared CUDA HC projection schedule (src/cuda/core/hc_projection.cuh) replayed on the host vs the scalar oracle.
+    add_executable(strix-hc-projection-schedule-tests tests/hc_projection_schedule_tests.cpp)
+    target_include_directories(strix-hc-projection-schedule-tests PRIVATE include src)
+    target_compile_features(strix-hc-projection-schedule-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-hc-projection-schedule-tests)
+    if(MSVC)
+        target_compile_options(strix-hc-projection-schedule-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-hc-projection-schedule-tests PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME strix-hc-projection-schedule-tests COMMAND strix-hc-projection-schedule-tests)
+    set_tests_properties(strix-hc-projection-schedule-tests PROPERTIES LABELS cpu)
+    # Serial-lane route projection plan + both CUDA forms (src/cuda/core/route_project_serial.cuh) replayed on the host
+    # vs RouteLaneDot<RouteAccFma, 1> (include/strix/moe/route_project.hpp).
+    add_executable(strix-route-serial-plan-tests tests/route_serial_plan_tests.cpp)
+    target_include_directories(strix-route-serial-plan-tests PRIVATE include src)
+    target_compile_features(strix-route-serial-plan-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-route-serial-plan-tests)
+    if(MSVC)
+        target_compile_options(strix-route-serial-plan-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-route-serial-plan-tests PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME strix-route-serial-plan-tests COMMAND strix-route-serial-plan-tests)
+    set_tests_properties(strix-route-serial-plan-tests PROPERTIES LABELS "cpu;moe;exactness")
 endif()
 target_compile_features(strix_ds41_attention PUBLIC cxx_std_20)
 strix_target_warnings(strix_ds41_attention)
@@ -7228,7 +7397,9 @@ if(STRIX_ENABLE_CUDA_DS41)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/StrixCudaBackend.cmake)
     set(STRIX_DS41_CUDA_SOURCES src/cuda/models/ds41/ds41_cuda_common.cu src/cuda/models/ds41/ds41_core.cu src/cuda/models/ds41/ds41_core_norm.cu
         src/cuda/models/ds41/ds41_core_moe.cu src/cuda/models/ds41/ds41_core_io.cu ${STRIX_CUDA_CORE_DENSE_SOURCES} src/cuda/models/ds41/ds41_core_mma.cu src/cuda/models/ds41/ds41_router_v2.cu
-        src/cuda/models/ds41/ds41_core_layer.cu)
+        src/cuda/models/ds41/ds41_core_layer.cu
+        src/cuda/core/dense/q8_a8_packed.cu src/cuda/core/device_image.cu src/cuda/core/engram_rows.cu
+        src/cuda/core/route_select_ordered.cu)
     # Every deepseek41 CUDA binary resolves its device through the start gate before its first allocation.
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/StrixDevice.cmake)
     add_library(strix_ds41_cuda STATIC ${STRIX_DS41_CUDA_SOURCES})
@@ -7298,7 +7469,7 @@ if(STRIX_ENABLE_CUDA_DS41)
         list(APPEND strix_ds41_cuda_targets strix-cuda-ds41-moe-fast-tests)
     endif()
     add_library(strix_ds41_cuda_attn STATIC src/cuda/models/ds41/ds41_attention.cu src/cuda/models/ds41/ds41_attention_state.cu src/cuda/models/ds41/ds41_attention_export.cu
-        src/cuda/models/ds41/ds41_fast_attention.cu src/cuda/models/ds41/ds41_fast_index.cu)
+        src/cuda/models/ds41/ds41_fast_attention.cu src/cuda/models/ds41/ds41_fast_index.cu src/cuda/core/gather_device_segments.cu)
     target_link_libraries(strix_ds41_cuda_attn PUBLIC strix_ds41_cuda strix_ds41_attention strix_ds41_runtime)  # runtime: the decode state format
     list(APPEND strix_ds41_cuda_targets strix_ds41_cuda_attn)
     if(BUILD_TESTING)
@@ -7577,7 +7748,7 @@ if(STRIX_FAMILY_MINIMAX)
             # Host-only spelling of the same rounding operation; no device TU.
             target_compile_definitions(strix-minimax-lead-tests PRIVATE __builtin_rintf=rintf)
         endif()
-        target_link_libraries(strix-minimax-lead-tests PRIVATE strix_lookup strix_session_owner)
+        target_link_libraries(strix-minimax-lead-tests PRIVATE strix_serve strix_lookup strix_session_owner)
         target_include_directories(strix-minimax-lead-tests PRIVATE src include)
         target_compile_features(strix-minimax-lead-tests PRIVATE cxx_std_20)
         strix_target_warnings(strix-minimax-lead-tests)
@@ -8652,12 +8823,12 @@ if(STRIX_FAMILY_HY4)
     target_link_libraries(strix_hy4_hip PRIVATE strix_hy4_dfly_ref strix_spec)  # DFly2 drafter pack (host) + its block preset
     strix_target_warnings(strix_hy4_hip)
     add_executable(strix-hy4-rank apps/hy4_rank_main.cpp)
-    target_link_libraries(strix-hy4-rank PRIVATE strix_state_cache strix_hy4_hip strix_dist strix_device strix_spec strix_tp_xport)  # pair: shared layer pipeline + link (gather channel); copy proposer
+    target_link_libraries(strix-hy4-rank PRIVATE strix_state_cache strix_hy4_hip strix_dist strix_device strix_spec strix_tp_xport strix_core)
     target_link_libraries(strix-hy4-rank PRIVATE strix_model_preset)
     target_compile_definitions(strix-hy4-rank PRIVATE STRIX_HY4_MODEL_DESCRIPTION="${CMAKE_CURRENT_SOURCE_DIR}/models/hy4-flash.toml")
     strix_target_warnings(strix-hy4-rank)
     add_executable(strix-hy4-rows apps/hy4_rows_main.cpp)  # verify rows bench + speculative decode (hy4_hip_rows)
-    target_link_libraries(strix-hy4-rows PRIVATE strix_hy4_hip strix_spec strix_dist strix_tp_xport)  # --tp-rank: pair gather + round messages
+    target_link_libraries(strix-hy4-rows PRIVATE strix_hy4_hip strix_spec strix_dist strix_tp_xport strix_core)
     strix_target_warnings(strix-hy4-rows)
 endif()
 

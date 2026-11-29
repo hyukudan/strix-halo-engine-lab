@@ -21,7 +21,7 @@ using Json = strix::serve::Json;
 constexpr std::string_view prefix = "STRIX_G4_PAIR";
 constexpr std::uint16_t tcp_port = 29873;
 unsigned env_cut(const ModelConfig& config) {
-    const char* value = std::getenv("STRIX_G4_PAIR_CUT");
+    const char* value = strix::envcfg::lookup_unrecorded("STRIX_G4_PAIR_CUT");
     if (!value || !*value) return pair_default_cut;
     char* end = nullptr;
     const auto cut = std::strtoul(value, &end, 10);

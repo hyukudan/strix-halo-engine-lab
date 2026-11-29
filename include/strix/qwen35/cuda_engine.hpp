@@ -325,7 +325,9 @@ public:
     // composition below is model-specific. Slots have their own KV, GDN/conv state, parity and length; the single-session API above
     // is a separate session (do not interleave its pending window with a slot batch: both reuse the window buffers).
     // Arithmetic per row is bitwise equal to running that session alone (every reduction is independent of the row count/mix).
-    void configure_slots(std::uint32_t n);  // allocate state for n sessions (once, before graphs); n >= 1
+    void configure_slots(std::uint32_t n, bool mtp = false);  // once, before graphs; n >= 1
+    // Select the MTP cache for the next drafter invocation. The trunk state is independent.
+    void select_mtp_slot(std::uint32_t slot);
     [[nodiscard]] std::uint32_t slot_count() const;
     [[nodiscard]] std::uint32_t slot_committed(std::uint32_t slot) const;
     void reset_slot(std::uint32_t slot);

@@ -3,6 +3,7 @@
 served-decode receipts and prompt files. CPU only, standard library only."""
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COMMON = os.path.join(HERE, "..", "common")
 sys.path.insert(0, COMMON)
 import abab  # noqa: E402
+import host_preflight  # noqa: E402
 import receipt  # noqa: E402
 import serve_receipts  # noqa: E402
 
@@ -68,6 +70,24 @@ class Receipts(unittest.TestCase):
         # busy 0.9 x 2.9 GHz x 0.8 s / 8192 tokens
         self.assertAlmostEqual(r["gpu_clocks_per_token"], 0.9 * 2.9e9 * r["window_s"] / 8192, delta=1.0)
 
+    def test_clocks_follow_busy_and_frequency_in_each_sample(self):
+        d = os.path.join(self.out, "clocks")
+        make_run(d, [(3, "prefill-wall-ms=2000")],
+                 [sample(0), sample(1, busy=100, sclk=3e9), sample(2, busy=0, sclk=1e9), sample(3)])
+        r = self.summarize(d)
+        self.assertEqual(r["gpu_clocks_per_token"], round(3e9 / r["tokens"], 1))
+
+    def test_host_preflight_reports_failed_guard_in_receipt(self):
+        d = os.path.join(self.out, "guard")
+        make_run(d, [], [], rc=2)
+        path = Path(d) / "preflight.json"
+        path.write_text(json.dumps({"tctl_c": 98, "failures": ["Tctl exceeds limit"]}), encoding="utf-8")
+        receipt.main(["meta", d, "--rc", "2", "--wall-ms", "0", "--mem", "avail=100"])
+        r = self.summarize(d)
+        self.assertFalse(r["valid"])
+        self.assertEqual(r["host_preflight"]["tctl_c"], 98)
+        self.assertIn("Tctl exceeds limit", r["invalid_reasons"])
+
     def test_eviction_inside_window_invalidates_load_eviction_warns(self):
         lines = [(100.0, "load"), (105.0, "prefill-wall-ms=2000.0")]
         d = os.path.join(self.out, "in")
@@ -104,6 +124,42 @@ class Receipts(unittest.TestCase):
         r = self.summarize(d, "--min-avail-gb", "4")
         self.assertTrue(r["valid"], r["invalid_reasons"])
         self.assertTrue(any("not sampled" in w for w in r["warnings"]))
+
+
+class HostPreflight(unittest.TestCase):
+    def test_collects_labelled_temperature_and_link_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, value in {
+                "sys/class/hwmon/hwmon4/temp3_label": "Tctl\n",
+                "sys/class/hwmon/hwmon4/temp3_input": "87500\n",
+                "sys/class/hwmon/hwmon1/temp1_label": "edge\n",
+                "sys/class/hwmon/hwmon1/temp1_input": "103000\n",
+                "sys/bus/thunderbolt/devices/0-1/rx_lanes": "2\n",
+                "proc/cmdline": "quiet amdgpu.iommu_perfopt=1\n",
+                "proc/meminfo": "MemAvailable:  2097152 kB\n",
+            }.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(value, encoding="utf-8")
+            data = host_preflight.collect(root)
+        self.assertEqual(data["tctl_c"], 87.5)
+        self.assertEqual(data["mem_available_bytes"], 2**31)
+        self.assertEqual(data["iommu_perfopt"], "1")
+        self.assertEqual(data["usb4_links"]["0-1"]["rx_lanes"], "2")
+        self.assertIsNone(data["usb4_clx_policy"])
+
+    def test_missing_measurements_and_active_build_fail_declared_guards(self):
+        data = {"tctl_c": None, "mem_available_bytes": None, "filesystems": {}}
+        self.assertEqual(host_preflight.assess(data, {}), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "build.lock"
+            lock.touch()
+            failures = host_preflight.assess(data, {"KIT_MAX_TCTL_C": "95", "KIT_MIN_MEM_GIB": "4",
+                                                    "KIT_MAX_SHM_USED_GIB": "1", "KIT_BUILD_LOCK": str(lock)})
+        self.assertEqual(len(failures), 4)
+        self.assertIn("Build lock is held", failures)
+        self.assertEqual(len(host_preflight.assess(data, {"KIT_MAX_TCTL_C": "nan"})), 1)
 
 
 class Abab(unittest.TestCase):

@@ -172,6 +172,16 @@ void validate(const Model& model) {
     string("name", "minimax-m3.1-flash");
     string("graph.template", "minimax-m3.1-flash");
     string("attention.kind", "msa");
+    // Older deployment descriptions predate these optional declarations.
+    if (model.find("attention.rotary_dim"))
+        integer("attention.rotary_dim", static_cast<std::uint64_t>(c::toml::attention::rotary_dim));
+    if (const auto* theta = model.find("attention.rope_theta")) {
+        fields.insert("attention.rope_theta");
+        const auto* d = std::get_if<double>(&theta->data);
+        if (!d || *d != c::toml::attention::rope_theta)
+            check.errors.push_back("attention.rope_theta: expected " + std::to_string(c::toml::attention::rope_theta) +
+                                   ", actual " + repr(theta));
+    }
     integer("dims.hidden", c::kHidden); integer("dims.q", c::kQ); integer("dims.kv", c::kKV);
     integer("dims.index_q", c::kIdxQ); integer("dims.layers", c::kLayers); integer("dims.intermediate", c::kDense);
     integer("dims.head_dim", 128); integer("dims.n_heads", c::kQ / 128); integer("dims.n_kv_heads", c::kKV / 128);

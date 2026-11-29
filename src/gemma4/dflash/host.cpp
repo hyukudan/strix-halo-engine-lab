@@ -1,5 +1,7 @@
 // Host-only DFlash loader/reference and target-owned greedy verification.
+#include "strix/env_flags.hpp"
 #include "dflash.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "strix/gguf_reader.hpp"
 
@@ -266,22 +268,14 @@ Verdict verify_greedy(std::span<const std::uint32_t> proposals, std::span<const 
                       std::size_t budget, std::span<const std::uint32_t> eos, Acceptance* stats) {
     require(proposals.size() <= max_drafts && greedy.size() == proposals.size() + 1, "invalid verify window");
     Verdict v;
-    while (v.emitted.size() < budget) {
-        const std::size_t i = v.accepted;
-        bool accepted = false;
-        if (i < proposals.size()) {
-            ++v.eligible;
-            accepted = proposals[i] == greedy[i];
-        }
-        const std::uint32_t token = accepted ? proposals[i] : greedy[i];
-        v.emitted.push_back(token);
-        if (accepted) ++v.accepted;
-        if (std::find(eos.begin(), eos.end(), token) != eos.end()) {
-            v.stopped = true;
-            break;
-        }
-        if (!accepted) break;
-    }
+    const auto matches = spec::greedy_matching_prefix(proposals, greedy);
+    const auto available = greedy.first(std::min(budget, matches + 1));
+    const auto stop = std::ranges::find_first_of(available, eos);
+    v.stopped = stop != available.end();
+    const auto emitted = static_cast<std::size_t>(stop - available.begin()) + std::size_t(v.stopped);
+    v.emitted.assign(available.begin(), available.begin() + std::ptrdiff_t(emitted));
+    v.eligible = static_cast<std::uint32_t>(std::min(proposals.size(), emitted));
+    v.accepted = static_cast<std::uint32_t>(std::min(matches, emitted));
     v.processed = static_cast<std::uint32_t>(v.emitted.size());
     if (stats) {
         ++stats->cycles;
@@ -308,7 +302,7 @@ std::uint32_t admit_window(std::uint32_t requested, std::uint64_t position, std:
 }
 
 bool enabled_from_environment() {
-    const char* value = std::getenv("STRIX_G4_DFLASH");
+    const char* value = strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
     return !value || std::string(value) != "0";
 }
 

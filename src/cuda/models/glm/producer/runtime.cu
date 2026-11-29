@@ -1,8 +1,12 @@
 // CUDA port of project-owned node mHC kernels; retain ascending chains and FP32 nonlinear arithmetic.
+// Shared CUDA bodies first: <windows.h> (below) defines `small`, a name the shared numeric headers use.
+#include "cuda/core/route_project_serial.cuh"
+#include "cuda/core/hc_serial_projection.cuh"
 #include "strix/device/graph_inspection.hpp"
-#include "../kda.cuh"
-#include "../mtp.cuh"
-#include "../head.cuh"
+#include "cuda/core/kda.cuh"
+#include "cuda/core/indexed_mtp.cuh"
+#include "cuda/core/trellis_head.cuh"
+#include "../operation_spec.hpp"
 #include "session.hpp"
 #include "expert_tier.hpp"
 #include "tierstream_binding.hpp"
@@ -16,6 +20,10 @@
 #include "state_slices.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/spec/arm_selector.hpp"
+#include "strix/spec/drafting.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 #include "glm/rtxpf/import/glm_state_layout.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -24,6 +32,7 @@
 #include <psapi.h>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <future>
 #include <algorithm>
 #include <cstring>
@@ -37,163 +46,18 @@
 #include "verified_io.hpp"
 
 namespace strix::glm::rtxpf::producer {
+using namespace strix::cuda::core::trellis_ops;
 namespace {
-constexpr unsigned kHc=4,kHidden=4096,kHcMix=24,kHcIters=20;
-constexpr float kEps=1.e-5f,kHcEps=1.e-6f;
+constexpr HeadShape head_shape{head_hidden,head_vocab,head_bits};
+using HcPlan = HcOperationPlan<strix::cuda::core::hc_serial::PolynomialArithmetic>;
+using namespace strix::cuda::core::hc_serial;
 using strix::serve::Json;
 void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 void need(bool b,const char* s){if(!b)throw std::runtime_error(s);}
 __device__ float bf16_to_float(U16 v){return __uint_as_float(U32(v)<<16);}
-__device__ float inv_sqrt(float x){return 1.f/sqrtf(x);}
 __device__ float sigmoid(float x){return 1.f/(1.f+declared_exp(-x));}
 __device__ U32 ordered(float v){U32 bits=__float_as_uint(v);if((bits&0x7fffffffu)==0)bits=0;return bits&0x80000000u?~bits:bits^0x80000000u;}
 __device__ void flag_if(unsigned* f,float x){if(f&&!isfinite(x))atomicOr(f,1u);}
-template<unsigned L> __device__ float lds_tree(float* s,float a){unsigned l=threadIdx.x;s[l]=a;__syncthreads();for(unsigned h=L/2;h;h/=2){if(l<h)s[l]+=s[l+h];__syncthreads();}float v=s[0];__syncthreads();return v;}
-// The mix (lane 0, R6 in the host hc_mix order) and the collapsed row, shared by both hc_pre kernels.
-__device__ void hc_mix_finish(const float* z, float* m, const float* base, const float* scale, const float* Xr, float* mix, float* xc,
-                              unsigned r, unsigned l) {
-    if (l == 0) {  // R6 on lane 0 (host hc_mix order)
-        for (unsigned j = 0; j < kHc; ++j) m[j] = sigmoid(z[j] * scale[0] + base[j]) + kHcEps;
-        for (unsigned j = 0; j < kHc; ++j) m[kHc + j] = 2.0F * sigmoid(z[kHc + j] * scale[1] + base[kHc + j]);
-        float* c = m + 2 * kHc;
-        for (unsigned k = 0; k < kHc * kHc; ++k) c[k] = z[2 * kHc + k] * scale[2] + base[2 * kHc + k];
-        for (unsigned j = 0; j < kHc; ++j) {
-            float mx = c[j * kHc];
-            for (unsigned k = 1; k < kHc; ++k) mx = c[j * kHc + k] > mx ? c[j * kHc + k] : mx;
-            float e[kHc];
-            for (unsigned k = 0; k < kHc; ++k) e[k] = declared_exp(c[j * kHc + k] - mx);
-            const float sum = ((e[0] + e[1]) + e[2]) + e[3];
-            for (unsigned k = 0; k < kHc; ++k) c[j * kHc + k] = e[k] / sum + kHcEps;
-        }
-        for (unsigned it = 0; it < kHcIters; ++it) {
-            if (it > 0) {  // rows
-                float sr[kHc];
-                for (unsigned j = 0; j < kHc; ++j)
-                    sr[j] = (((c[j * kHc + 0] + c[j * kHc + 1]) + c[j * kHc + 2]) + c[j * kHc + 3]) + kHcEps;
-                for (unsigned j = 0; j < kHc; ++j)
-                    for (unsigned k = 0; k < kHc; ++k) c[j * kHc + k] = c[j * kHc + k] / sr[j];
-            }
-            float sc[kHc];  // columns
-            for (unsigned k = 0; k < kHc; ++k)
-                sc[k] = (((c[0 * kHc + k] + c[1 * kHc + k]) + c[2 * kHc + k]) + c[3 * kHc + k]) + kHcEps;
-            for (unsigned j = 0; j < kHc; ++j)
-                for (unsigned k = 0; k < kHc; ++k) c[j * kHc + k] = c[j * kHc + k] / sc[k];
-        }
-        for (unsigned k = 0; k < kHcMix; ++k) mix[static_cast<std::size_t>(r) * kHcMix + k] = m[k];
-    }
-    __syncthreads();
-    float* xr = xc + static_cast<std::size_t>(r) * kHidden;
-    for (unsigned d = l; d < kHidden; d += 256)
-        xr[d] = ((m[0] * Xr[d] + m[1] * Xr[kHidden + d]) + m[2] * Xr[2 * kHidden + d]) + m[3] * Xr[3 * kHidden + d];
-}
-__global__ __launch_bounds__(256) void hc_pre_kernel(const float* X, const float* fn, const float* base,
-                                                     const float* scale, float* F, float* mix, float* xc) {
-    constexpr unsigned n = kHc * kHidden;
-    __shared__ float s[256];
-    __shared__ float z[kHcMix];
-    __shared__ float m[kHcMix];
-    const unsigned r = blockIdx.x, l = threadIdx.x;
-    const float* Xr = X + static_cast<std::size_t>(r) * n;
-    float* Fr = F + static_cast<std::size_t>(r) * n;
-    float a = 0.0F;
-    for (unsigned i = l; i < n; i += 256) a = __fmaf_rn(Xr[i], Xr[i], a);
-    const float ss = lds_tree<256>(s, a);
-    const float rr = inv_sqrt(ss / static_cast<float>(n) + kEps);
-    for (unsigned i = l; i < n; i += 256) Fr[i] = Xr[i] * rr;
-    __syncthreads();
-    if (l < kHcMix) {  // 24 chains over the normalized streams (each lane reads the F values it did not write: the
-                       // __syncthreads above orders global writes within the block)
-        float acc = 0.0F;
-        const float* row = fn + static_cast<std::size_t>(l) * n;
-        for (unsigned i = 0; i < n; ++i) acc = __fmaf_rn(Fr[i], row[i], acc);
-        z[l] = acc;
-    }
-    __syncthreads();
-    hc_mix_finish(z, m, base, scale, Xr, mix, xc, r, l);
-}
-
-// hc_pre_kernel with the 24 chains fed from shared memory: all 256 threads stage F (recomputed as
-// Xr[i]*rr, the value F holds) and the 24 rows in 256-column chunks, the next chunk in registers
-// while lanes 0..23 run the same ascending __fmaf_rn chains. Every value is hc_pre_kernel's. V4 (row-kernels
-// round 2, and the 2-4 row verify): rows padded to 260 floats, four operands per shared-memory read.
-template <bool V4>
-__global__ __launch_bounds__(256) void hc_pre_staged(const float* X, const float* fn, const float* base,
-                                                     const float* scale, float* F, float* mix, float* xc) {
-    constexpr unsigned n = kHc * kHidden, C = 256;
-    __shared__ float s[256];
-    __shared__ float z[kHcMix];
-    __shared__ float m[kHcMix];
-    __shared__ __align__(16) float sf[C];
-    __shared__ __align__(16) float srow[kHcMix][V4 ? C + 4 : C + 1];  // V4 stride 260: 16-byte reads, conflict-free per quarter warp
-    const unsigned r = blockIdx.x, l = threadIdx.x;
-    const float* Xr = X + static_cast<std::size_t>(r) * n;
-    float* Fr = F + static_cast<std::size_t>(r) * n;
-    float a = 0.0F;
-    for (unsigned i = l; i < n; i += 256) a = __fmaf_rn(Xr[i], Xr[i], a);
-    const float ss = lds_tree<256>(s, a);
-    const float rr = inv_sqrt(ss / static_cast<float>(n) + kEps);
-    for (unsigned i = l; i < n; i += 256) Fr[i] = Xr[i] * rr;
-    float pf = Xr[l] * rr, pr[kHcMix];
-#pragma unroll
-    for (unsigned q = 0; q < kHcMix; ++q) pr[q] = fn[static_cast<std::size_t>(q) * n + l];
-    float acc = 0.0F;
-    for (unsigned c = 0; c < n; c += C) {
-        sf[l] = pf;
-#pragma unroll
-        for (unsigned q = 0; q < kHcMix; ++q) srow[q][l] = pr[q];
-        __syncthreads();
-        if (c + C < n) {
-            pf = Xr[c + C + l] * rr;
-#pragma unroll
-            for (unsigned q = 0; q < kHcMix; ++q) pr[q] = fn[static_cast<std::size_t>(q) * n + c + C + l];
-        }
-        if (l < kHcMix) {  // the same ascending chain
-            if constexpr (V4) {
-                const float4* f4 = reinterpret_cast<const float4*>(sf);
-                const float4* w4 = reinterpret_cast<const float4*>(srow[l]);
-#pragma unroll 8
-                for (unsigned i = 0; i < C / 4; ++i) {
-                    const float4 f = f4[i], w = w4[i];
-                    acc = __fmaf_rn(f.x, w.x, acc); acc = __fmaf_rn(f.y, w.y, acc);
-                    acc = __fmaf_rn(f.z, w.z, acc); acc = __fmaf_rn(f.w, w.w, acc);
-                }
-            } else {
-#pragma unroll 16
-                for (unsigned i = 0; i < C; ++i) acc = __fmaf_rn(sf[i], srow[l][i], acc);
-            }
-        }
-        __syncthreads();
-    }
-    if (l < kHcMix) z[l] = acc;
-    __syncthreads();
-    hc_mix_finish(z, m, base, scale, Xr, mix, xc, r, l);
-}
-
-__global__ void hc_expand_kernel(const float* X, const float* mix, const float* y, float* Xo, unsigned* flag, unsigned flag_stride) {
-    const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
-    if (d >= kHidden) return;
-    if (flag) flag += static_cast<std::size_t>(r) * flag_stride;  // stride 0: one flag for the call; 1: per-row flags (spec)
-    const float* m = mix + static_cast<std::size_t>(r) * kHcMix;
-    const float* c = m + 2 * kHc;
-    const float* Xr = X + static_cast<std::size_t>(r) * kHc * kHidden;
-    const float yd = y[static_cast<std::size_t>(r) * kHidden + d];
-    for (unsigned i = 0; i < kHc; ++i) {
-        const float mx = ((c[0 * kHc + i] * Xr[d] + c[1 * kHc + i] * Xr[kHidden + d]) + c[2 * kHc + i] * Xr[2 * kHidden + d]) +
-                         c[3 * kHc + i] * Xr[3 * kHidden + d];
-        const float v = m[kHc + i] * yd + mx;
-        flag_if(flag, v);
-        Xo[static_cast<std::size_t>(r) * kHc * kHidden + i * kHidden + d] = v;
-    }
-}
-
-__global__ void hc_final_kernel(const float* X, float* h) {
-    const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
-    if (d >= kHidden) return;
-    const float* Xr = X + static_cast<std::size_t>(r) * kHc * kHidden;
-    h[static_cast<std::size_t>(r) * kHidden + d] = (((Xr[d] + Xr[kHidden + d]) + Xr[2 * kHidden + d]) + Xr[3 * kHidden + d]) * 0.25F;
-}
-
-
 __global__ void norm(const float* x,const U16* w,float* y,unsigned rows){
     __shared__ float s[256];unsigned r=blockIdx.x,l=threadIdx.x;float a=0;
     for(unsigned d=l;d<4096;d+=256){float v=x[std::size_t(r)*4096+d];a=__fmaf_rn(v,v,a);}
@@ -205,41 +69,15 @@ __global__ void embed(const U16* e,const U32* ids,float* x,unsigned rows,unsigne
     unsigned r=j/(streams*4096),d=j%4096;x[j]=bf16_to_float(e[std::size_t(ids[r])*4096+d]);
 }
 __global__ void add(const float* a,const float* b,float* y,std::size_t n,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<n){float v=a[j]+b[j];flag_if(flag,v);y[j]=v;}}
-__global__ void router(const float* x,const U16* w,const float* bias,U32* ids,float* rates,unsigned* flag){
-    __shared__ float sg[288];__shared__ U32 keys[288];unsigned r=blockIdx.x,e=threadIdx.x;
-    if(e<288){float v=0;for(unsigned k=0;k<4096;++k)v=__fmaf_rn(x[std::size_t(r)*4096+k],hf(w[std::size_t(e)*4096+k]),v);flag_if(flag,v);sg[e]=sigmoid(v);keys[e]=ordered(sg[e]+bias[e]);}__syncthreads();if(e)return;
-    bool used[288]{};unsigned pick[8];for(unsigned j=0;j<8;++j){unsigned best=288;for(unsigned k=0;k<288;++k)if(!used[k]&&(best==288||keys[k]>keys[best]))best=k;used[best]=true;pick[j]=best;}
-    for(unsigned j=1;j<8;++j)for(unsigned k=j;k&&pick[k-1]>pick[k];--k){unsigned t=pick[k-1];pick[k-1]=pick[k];pick[k]=t;}
-    float den=0;for(unsigned j=0;j<8;++j)den+=sg[pick[j]];den+=1.e-20f;
-    for(unsigned j=0;j<8;++j){ids[std::size_t(r)*8+j]=pick[j];rates[std::size_t(r)*8+j]=sg[pick[j]]/den*2.5f;}
-}
-// router, same values per row (blockIdx.y; rows <= 4): 9 CTAs of 32 experts; each expert's ascending __fmaf_rn chain over
-// 4096 inputs reads 128-column chunks staged in shared memory (the next chunk in registers), then
-// router_select picks the same top 8 as router's greedy scan + index sort (the eight largest keys,
-// ties to the lower index, ascending) and normalizes them in the same order.
-__global__ __launch_bounds__(128) void router_scores(const float* x,const U16* w,const float* bias,float* sg,U32* keys,unsigned* flag){
-    constexpr unsigned C=128,E=32,W=C/2+1; // row stride W words: lane e reads its row conflict-free
-    __shared__ U32 sw[E*W];__shared__ float sx[C];
-    const unsigned t=threadIdx.x,e0=blockIdx.x*E,r=blockIdx.y;x+=std::size_t(r)*4096;sg+=std::size_t(r)*288;keys+=std::size_t(r)*288;
-    const U32* rows=reinterpret_cast<const U32*>(w+std::size_t(e0)*4096);
-    U32 pw[16];float px=x[t];
-    #pragma unroll
-    for(unsigned q=0;q<16;++q){unsigned j=t+128*q;pw[q]=rows[std::size_t(j/64)*2048+j%64];}
-    float v=0;
-    for(unsigned c=0;c<4096;c+=C){
-        #pragma unroll
-        for(unsigned q=0;q<16;++q){unsigned j=t+128*q;sw[j/64*W+j%64]=pw[q];}
-        sx[t]=px;__syncthreads();
-        if(c+C<4096){px=x[c+C+t];
-            #pragma unroll
-            for(unsigned q=0;q<16;++q){unsigned j=t+128*q;pw[q]=rows[std::size_t(j/64)*2048+(c+C)/2+j%64];}}
-        if(t<E){const U16* wr=reinterpret_cast<const U16*>(sw+t*W);
-            #pragma unroll 16
-            for(unsigned k=0;k<C;++k)v=__fmaf_rn(sx[k],hf(wr[k]),v);}
-        __syncthreads();
-    }
-    if(t<E){const unsigned e=e0+t;flag_if(flag,v);const float g=sigmoid(v);sg[e]=g;keys[e]=ordered(g+bias[e]);}
-}
+// Router logits: the shared serial-lane route projection (src/cuda/core/route_project_serial.cuh, the one-lane
+// RouteLaneDot<RouteAccFma, 1>: each expert's ascending fmaf chain over the 4096 inputs from +0, FP16 weights
+// widened exactly; its plan stages one block row per token up to 4 rows and 64 x 64 tiles above). GLM's part is
+// this epilogue (nonfinite flag on the logit, sg = sigmoid(z), key = ordered(sg + bias)) and router_select, which
+// picks the eight largest keys (ties to the lower index, ascending) and normalizes them in that order.
+struct RouteScore{
+    float* sg;U32* keys;const float* bias;unsigned* flag;
+    __device__ void operator()(std::size_t r,unsigned e,float v)const{flag_if(flag,v);const float g=sigmoid(v);sg[r*288+e]=g;keys[r*288+e]=ordered(g+bias[e]);}
+};
 __global__ __launch_bounds__(288) void router_select(const float* sg,const U32* keys,U32* ids,float* rates){
     __shared__ U32 k[288];__shared__ unsigned chosen[288];__shared__ unsigned pick[8];
     const unsigned e=threadIdx.x,r=blockIdx.x;sg+=std::size_t(r)*288;keys+=std::size_t(r)*288;ids+=std::size_t(r)*8;rates+=std::size_t(r)*8;k[e]=keys[e];__syncthreads();
@@ -249,6 +87,12 @@ __global__ __launch_bounds__(288) void router_select(const float* sg,const U32* 
     __syncthreads();if(e)return;
     float den=0;for(unsigned j=0;j<8;++j)den+=sg[pick[j]];den+=1.e-20f;
     for(unsigned j=0;j<8;++j){ids[j]=pick[j];rates[j]=sg[pick[j]]/den*2.5f;}
+}
+// sg / keys: rows x 288 scratch, read by router_select only.
+cudaError_t route_rows(const float* x,const U16* w,const float* bias,float* sg,U32* keys,U32* ids,float* rates,unsigned* flag,unsigned rows,cudaStream_t s){
+    namespace sr=strix::cuda::route;
+    if(const auto e=sr::enqueue_route_serial<strix::moe::RouteAccFma,sr::WeightF16,4096>(x,w,rows,288,RouteScore{sg,keys,bias,flag},s);e!=cudaSuccess)return e;
+    router_select<<<rows,288,0,s>>>(sg,keys,ids,rates);return cudaGetLastError();
 }
 __global__ void check_finite(const float* x,std::size_t n,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<n)flag_if(flag,x[j]);}
 // Tierstream adapter: guarded slot -> GLM descriptor for each selected ID,
@@ -545,7 +389,7 @@ struct Runtime::Impl {
             if(l<3)w->dense=expert(p+"mlp.",12288);else {w->router=u16(p+"mlp.gate.weight");w->bias=f32(p+"mlp.gate.e_score_correction_bias");w->shared=expert(p+"mlp.shared_experts.",2048);w->descriptors.allocate(288*sizeof(Expert));}
             w->shared_descriptor.allocate(sizeof(Expert));auto descriptor=l<3?w->dense:w->shared;
             ck(cudaMemcpyAsync(w->shared_descriptor.p,&descriptor,sizeof descriptor,cudaMemcpyHostToDevice,h2d.s));ck(cudaStreamSynchronize(h2d.s));
-            if(l==45){w->m.layer=45;w->m.eh=matrix(p+"eh_proj",8192,4096);w->m.attention=w->d;w->m.enorm=u16(p+"enorm.weight");w->m.hnorm=u16(p+"hnorm.weight");w->m.input_norm=w->input;w->m.post_norm=w->post;w->m.head_norm=u16(p+"shared_head.norm.weight");w->m.router=w->router;w->m.router_bias=w->bias;w->m.experts=w->descriptors.as<Expert>();w->m.shared=w->shared_descriptor.as<Expert>();}
+            if(l==mtp_layer){w->m.eh=matrix(p+"eh_proj",8192,4096);w->m.attention=w->d;w->m.enorm=u16(p+"enorm.weight");w->m.hnorm=u16(p+"hnorm.weight");w->m.input_norm=w->input;w->m.post_norm=w->post;w->m.head_norm=u16(p+"shared_head.norm.weight");w->m.router=w->router;w->m.router_bias=w->bias;w->m.experts=w->descriptors.as<Expert>();w->m.shared=w->shared_descriptor.as<Expert>();}
             if(l>=3&&!init.startup_descriptors)ck(cudaMemsetAsync(w->descriptors.p,0,288*sizeof(Expert),h2d.s)); // bound per layer by prefill_begin
             else if(l>=3){auto& b=*blobs.at(expert_name(l));const void* base=b.device.p?b.device.p:ring[l%2].device.p;
                 w->host_descriptors.allocate(288*sizeof(Expert),true);auto* desc=w->host_descriptors.as<Expert>();
@@ -574,7 +418,7 @@ struct Runtime::Impl {
             profile.set("requested_max_device_layers",int(requested_device_layers));profile.set("requested_max_pinned_layers",int(requested_pinned_layers));}
         std::uint64_t request_bytes=0;for(auto& [name,b]:blobs)if(name!="base.bin"&&name!="head.bin"&&!b->device.p&&!b->host.p)request_bytes+=b->bytes;
         if(decode_on){auto d=Json::object();d.set("identity",decode_identity);d.set("qualification","DRAFT");d.set("expert_tier",tier->backend());d.set("head_arithmetic",head_arithmetic);d.set("head_identity",head_identity);d.set("kda_block_policy",kda_block_policy);d.set("kda_chunk_identity",kda_chunk_identity());
-            auto sb=session_state_bytes(cap);d.set("session_state_bytes",sb.total);d.set("replay_state_bytes",sb.replay);d.set("head_decoded_bytes",std::uint64_t(head_decoded_bytes()));d.set("expert_unit_stride",catalog->unit_stride());d.set("fetched_expert_cache",tier->backend()==std::string("reference")?"none (uncached reference reads; test backend)":"tierstream");if(!tier_plan.is_null())d.set("tier_plan",tier_plan);profile.set("decode",d);}profile.set("file_tier_bytes_per_request",request_bytes);profile.set("estimated_file_tier_host_ms",source_load_bytes?double(request_bytes)*source_load_ms/double(source_load_bytes):0.0);profile.set("cost_estimate_basis","resident load throughput; excludes overlapped GPU compute; cold storage may differ");profile.set("device_layers",int(device_count));profile.set("pinned_layers",int(host_count));profile.set("file_layers",int(file_count));profile.set("compressed_rings",init.rings?2:0);profile.set("decoded_buffers",init.rings?2:0);profile.set("prefill_mode",prefill_via_cache?"cache":"rings");profile.set("workspace_bytes",std::uint64_t(ws_bytes));profile.set("read_ahead_layers",init.rings?1:0);profile.set("h2d_streams",1);
+            auto sb=session_state_bytes(cap);d.set("session_state_bytes",sb.total);d.set("replay_state_bytes",sb.replay);d.set("head_decoded_bytes",std::uint64_t(head_decoded_bytes(head_shape)));d.set("expert_unit_stride",catalog->unit_stride());d.set("fetched_expert_cache",tier->backend()==std::string("reference")?"none (uncached reference reads; test backend)":"tierstream");if(!tier_plan.is_null())d.set("tier_plan",tier_plan);profile.set("decode",d);}profile.set("file_tier_bytes_per_request",request_bytes);profile.set("estimated_file_tier_host_ms",source_load_bytes?double(request_bytes)*source_load_ms/double(source_load_bytes):0.0);profile.set("cost_estimate_basis","resident load throughput; excludes overlapped GPU compute; cold storage may differ");profile.set("device_layers",int(device_count));profile.set("pinned_layers",int(host_count));profile.set("file_layers",int(file_count));profile.set("compressed_rings",init.rings?2:0);profile.set("decoded_buffers",init.rings?2:0);profile.set("prefill_mode",prefill_via_cache?"cache":"rings");profile.set("workspace_bytes",std::uint64_t(ws_bytes));profile.set("read_ahead_layers",init.rings?1:0);profile.set("h2d_streams",1);
         ck(cudaMemGetInfo(&free,&total));profile.set("device_free_bytes",std::uint64_t(free));profile.set("device_used_bytes",std::uint64_t(total-free));
         if(ts_mode)profile.set("memory",memory_json("startup"));
         auto [remaining_physical,remaining_commit]=host_free();profile.set("host_available_physical_bytes",remaining_physical);profile.set("host_available_commit_bytes",remaining_commit);
@@ -640,12 +484,12 @@ struct Runtime::Impl {
     std::string session_key(unsigned P)const{return in_session?":s"+std::to_string(kda_block_start(P))+"/"+std::to_string(kda_open_rows(P)):"";}
     void zero_state(){for(Buffer* b:{&state,&conv,&latent,&key,&gate,&pooled})ck(cudaMemsetAsync(b->p,0,b->bytes,compute.s));}
     void pre(const Hc& hc,const U16* weight,const float* x,float* normalized_out,unsigned n){
-        if(n==1&&dopt.row_hc&&!(dopt.row_r2&r2_hc))hc_pre_staged<false><<<1,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
-        else if(n<=4&&dopt.row_hc)hc_pre_staged<true><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
-        else hc_pre_kernel<<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
+        if(n==1&&dopt.row_hc&&!(dopt.row_r2&r2_hc))hc_pre_staged<HcPlan,false><<<1,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
+        else if(n<=4&&dopt.row_hc)hc_pre_staged<HcPlan,true><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
+        else hc_pre_kernel<HcPlan><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         norm<<<n,256,0,compute.s>>>(collapsed.as<float>(),weight,normalized_out,n);
     }
-    void post(const float* x,const float* y,float* out,unsigned n){hc_expand_kernel<<<dim3(16,n),256,0,compute.s>>>(x,mix.as<float>(),y,out,flag.as<unsigned>(),0);}
+    void post(const float* x,const float* y,float* out,unsigned n){hc_expand_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(x,mix.as<float>(),y,out,flag.as<unsigned>(),0);}
     void export_state(unsigned l,unsigned P,const StateSink& sink,strix::state::RawRows index_rows){
         ck(cudaStreamSynchronize(compute.s));unsigned bad=0;ck(cudaMemcpy(&bad,flag.p,4,cudaMemcpyDeviceToHost));need(!bad,"nonfinite prefix; abort handoff");
         auto release=Json::object();release.set("layer",int(l));release.set("state_ready_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-request_start).count());releases.push(release);
@@ -670,7 +514,7 @@ struct Runtime::Impl {
             for(auto pair:{std::pair<const void*,unsigned>{d.latent,2},{d.key,3},{d.gate,4},{d.pooled,5}}){const bool idx=pair.second==3||pair.second==4;auto bytes=pair.second==2?std::size_t(P)*1024:pair.second==5?std::size_t(P/4)*512:std::size_t(index.rows)*256;if(!bytes)continue;auto out=download(static_cast<const std::byte*>(pair.first)+(idx?std::size_t(index.first)*256:0),bytes);for(unsigned rank=0;rank<2;++rank)sink(rank,l,pair.second,out);}
         }
     }
-    DsaIndex index(const std::string& id){if(id=="glm-pf-rtx-native-v1"||id==dsa_identity)return DsaIndex::fp32;for(auto v:{DsaIndex::mma,DsaIndex::mma_proj_fp32_score,DsaIndex::fp32_proj_mma_score,DsaIndex::tf32x3})if(id==dsa_index_identity(v))return v;throw std::runtime_error("unsupported producer identity");}
+    DsaIndex index(const std::string& id){if(id=="glm-pf-rtx-native-v1"||id==dsa_identity)return DsaIndex::fp32;for(auto v:{DsaIndex::mma,DsaIndex::mma_proj_fp32_score,DsaIndex::fp32_proj_mma_score,DsaIndex::tf32x3})if(id==dsa_index_ids[static_cast<unsigned>(v)])return v;throw std::runtime_error("unsupported producer identity");}
     void run(std::span<const U32> input,const std::string& identity,const StateSink& sink,strix::state::RawRows index_rows=strix::state::RawRows::full){
         choose_tile(input.size());
         try{run_prefill(input,identity,sink,index_rows);record_tile();record_prefill_cache();write_census_rows();}
@@ -710,7 +554,7 @@ struct Runtime::Impl {
                     post(X.as<float>()+off*4,part.as<float>(),X2.as<float>(),n);pm(int(l),DecodePhase::hc_post_attn);
                     pre(w.ffn,w.post,X2.as<float>(),normalized.as<float>(),n);pm(int(l),DecodePhase::hc_pre_ffn);
                     if(l<3){Call v{n,1,4096,12288,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));pm(int(l),DecodePhase::dense_ffn);}
-                    else {router<<<n,320,0,compute.s>>>(normalized.as<float>(),w.router,w.bias,ids.as<U32>(),rates.as<float>(),flag.as<unsigned>());pm(int(l),DecodePhase::router);
+                    else {ck(route_rows(normalized.as<float>(),w.router,w.bias,shared.as<float>(),reinterpret_cast<U32*>(shared.as<float>()+std::size_t(n)*288),ids.as<U32>(),rates.as<float>(),flag.as<unsigned>(),n,compute.s));pm(int(l),DecodePhase::router);
                         Call v{n,288,4096,2048,normalized.as<float>(),ids.as<U32>(),rates.as<float>(),w.descriptors.as<Expert>(),routed.as<float>()};ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec,prof?moe_pool.next(int(l),n):nullptr));pm(int(l),DecodePhase::routed_moe);
                         Call sh{n,1,4096,2048,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),shared.as<float>()};predecoded(sh,w);ck(enqueue_cutlass(sh,workspace.p,ws_bytes,compute.s,exec));pm(int(l),DecodePhase::shared_expert);
                         add<<<unsigned((std::size_t(n)*4096+255)/256),256,0,compute.s>>>(routed.as<float>(),shared.as<float>(),part.as<float>(),std::size_t(n)*4096,flag.as<unsigned>());pm(int(l),DecodePhase::combine);
@@ -732,7 +576,7 @@ struct Runtime::Impl {
             else if(is_kda_layer(l))check_finite<<<unsigned((kda_state_bytes/4+255)/256),256,0,compute.s>>>(kst(l),kda_state_bytes/4,flag.as<unsigned>());
             if(l>=3)ck(cudaEventRecord(ring[l%2].retired.e,compute.s));
         }
-        for(unsigned first=0;first<P;first+=tile){auto chunk=row_tile(first,P,tile);unsigned n=chunk.rows;auto off=std::size_t(first)*4096;hc_final_kernel<<<dim3(16,n),256,0,compute.s>>>(X.as<float>()+off*4,part.as<float>());norm<<<n,256,0,compute.s>>>(part.as<float>(),u16("model.language_model.norm.weight"),hidden.as<float>()+off,n);}
+        for(unsigned first=0;first<P;first+=tile){auto chunk=row_tile(first,P,tile);unsigned n=chunk.rows;auto off=std::size_t(first)*4096;hc_final_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(X.as<float>()+off*4,part.as<float>());norm<<<n,256,0,compute.s>>>(part.as<float>(),u16("model.language_model.norm.weight"),hidden.as<float>()+off,n);}
         pm(-1,DecodePhase::head);
         zero_layer(45);auto stage_start=std::chrono::steady_clock::now();stage(45);staging_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-stage_start).count();auto& w=*layers[45];pm(45,DecodePhase::stage);
         // Each exact row tile pairs hidden[t] with input[t+1]. Absolute DSA
@@ -838,19 +682,27 @@ struct Runtime::Impl {
     bool decode_mode=false;SessionFrontier sess;std::unique_ptr<ExpertCatalog> catalog;std::unique_ptr<UnitBinding> unit_binding;std::unique_ptr<ExpertTier> tier;
     Buffer kda_s,kda_c,ck_s,ck_c,tail,dlat,dkey,dgate,dpool,head_dec,head_suh,head_svh,head_ws,logits,argres,rx,rx2,hrow,emb,route,mtp_out,host_small,route_sg,route_keys,dlogits;
     bool have_draft=false;U32 draft_host=0; // mtp_self_spec: the device draft (argres + 16) is valid
-    // Adaptive self-speculation (mtp_self_spec 1; "always" drafts every step): which path emits tokens faster is
-    // measured, as ms per emitted token (EMA), for verify cycles and for plain steps. A session starts with 8
-    // verify cycles and 4 plain steps; then a run of 32 steps on the faster path is followed by a probe of 4 on the
-    // other. Both paths emit the plain greedy tokens, so the choice changes speed only.
-    struct SpecControl {bool plain=false;unsigned left=8;double ms[2]{0,0};bool known[2]{false,false};bool probe=false;};
-    SpecControl spec_ctl;
-    void spec_observe(bool plain,double ms_per_token){auto& m=spec_ctl.ms[plain];m=spec_ctl.known[plain]?0.75*m+0.25*ms_per_token:ms_per_token;spec_ctl.known[plain]=true;}
-    void spec_next(){if(--spec_ctl.left)return;auto& c=spec_ctl;
-        const bool best_plain=c.known[0]&&c.known[1]&&c.ms[1]<c.ms[0];
-        if(c.probe||!c.known[!c.plain]){if(c.probe){c.probe=false;c.plain=best_plain;c.left=32;}else{c.probe=true;c.plain=!c.plain;c.left=4;}}
-        else{c.probe=true;c.plain=!best_plain;c.left=4;}}
-    // Routed ids exported per gated layer and step: rows x top-k (2 rows under mtp_self_spec).
-    static constexpr unsigned spec_drafts=3; // drafts per verify (rows <= 4: the row MoE path, one 16-row MMA tile)
+    enum SpecArm : std::size_t { mtp_arm, plain_arm, lookup_arm };
+    std::optional<strix::spec::ArmSelector> spec_selector;
+    std::optional<strix::spec::ContextProposer> spec_context;
+    strix::spec::Proposal lookup_proposal;
+    static constexpr unsigned spec_drafts =
+        static_cast<unsigned>(::strix::model_data::glm_5_3_flash::speculation::rtx::max_lookup_drafts);
+    static_assert(spec_drafts >= 1 && spec_drafts <= 3);  // four rows fit the native decode workspace
+    void reset_speculation() {
+        have_draft = false;
+        spec_selector.reset();
+        spec_context.reset();
+        lookup_proposal = {};
+    }
+    void bind_speculation() {
+        spec_selector.emplace();
+        spec_selector->add("mtp", 0.0, [](std::uint64_t, std::uint32_t rows) { return rows >= 2; });
+        spec_selector->add("plain");
+        spec_selector->add("lookup", 0.0, [this](std::uint64_t, std::uint32_t rows) {
+            return rows >= 2 && !lookup_proposal.tokens.empty();
+        });
+    }
     unsigned tier_ids()const{return dopt.mtp_spec?(spec_drafts+1)*routed_topk:routed_topk;}
     std::vector<std::vector<std::byte>> snapshot;std::vector<std::uint32_t> snapshot_tokens;
     static void check_device(){
@@ -993,7 +845,7 @@ struct Runtime::Impl {
     bool prefill_via_cache=false;struct TierstreamTier;TierstreamTier* ts_tier=nullptr;
     void prefill_begin(unsigned l);void prefill_end(unsigned l);
     unsigned requested_device_layers=0,requested_pinned_layers=0;WholeDeviceIn budget_in;Json startup_budget;bool unit_journal=false,whole_device=false;
-    static std::uint64_t decode_device_bytes(unsigned cap){auto b=session_state_bytes(cap);return b.total+b.replay+head_decoded_bytes()+8192+309760+head_workspace_bytes(1)+std::uint64_t(vocab_size)*4+2*65536+4*16384+(64ULL<<20)+8*16ULL*1024*1024;}
+    static std::uint64_t decode_device_bytes(unsigned cap){auto b=session_state_bytes(cap);return b.total+b.replay+head_decoded_bytes(head_shape)+8192+309760+head_workspace_bytes(head_shape,1)+std::uint64_t(vocab_size)*4+2*65536+4*16384+(64ULL<<20)+8*16ULL*1024*1024;}
     DsaState sdstate(unsigned l){std::size_t j=dsa_slot(l),c=capacity;return {dlat.as<U16>()+j*c*512,dkey.as<U16>()+j*c*128,dgate.as<U16>()+j*c*128,dpool.as<float>()+j*(c/4)*128,capacity};}
     void load_blob_device(Blob& b,Buffer& staging){
         b.device.allocate(b.bytes);
@@ -1010,8 +862,8 @@ struct Runtime::Impl {
         // Head: stream head.bin to the device once, decode K6 -> FP16, keep scales, free the compressed blob.
         auto& hb=*blobs.at("head.bin");{Charge h(head_blob_part);load_blob_device(hb,staging);}
         auto hm=matrix("lm_head",head_hidden,head_vocab);need(hm.bits==6,"lm_head must be K6");
-        Charge head_charge(head_part);head_dec.allocate(head_decoded_bytes());head_suh.allocate(8192);head_svh.allocate(309760);head_ws.allocate(head_workspace_bytes(dopt.mtp_spec?spec_drafts+1:1));logits.allocate(std::size_t(vocab_size)*4*(dopt.mtp_spec?spec_drafts+1:1));if(dopt.mtp_spec)dlogits.allocate(std::size_t(vocab_size)*4);
-        ck(decode_head(hm,head_dec.as<U16>(),h2d.s));ck(cudaMemcpyAsync(head_suh.p,hm.suh,8192,cudaMemcpyDeviceToDevice,h2d.s));ck(cudaMemcpyAsync(head_svh.p,hm.svh,309760,cudaMemcpyDeviceToDevice,h2d.s));
+        Charge head_charge(head_part);head_dec.allocate(head_decoded_bytes(head_shape));head_suh.allocate(8192);head_svh.allocate(309760);head_ws.allocate(head_workspace_bytes(head_shape,dopt.mtp_spec?spec_drafts+1:1));logits.allocate(std::size_t(vocab_size)*4*(dopt.mtp_spec?spec_drafts+1:1));if(dopt.mtp_spec)dlogits.allocate(std::size_t(vocab_size)*4);
+        ck(decode_head(head_shape,hm,head_dec.as<U16>(),h2d.s));ck(cudaMemcpyAsync(head_suh.p,hm.suh,8192,cudaMemcpyDeviceToDevice,h2d.s));ck(cudaMemcpyAsync(head_svh.p,hm.svh,309760,cudaMemcpyDeviceToDevice,h2d.s));
         ck(cudaStreamSynchronize(h2d.s));ck(cudaGetLastError());hb.device.reset();
         // One mutually exclusive selection. Tierstream ALWAYS authenticates its
         // unit file (unit_auth.hpp: held handle first, pinned manifest, contents
@@ -1273,9 +1125,8 @@ struct Runtime::Impl {
             need(rows==pred_rows,"prediction rows differ from the step's promise");
             ck(cudaMemcpyAsync(pred_in.p,x,std::size_t(rows)*4096*4,cudaMemcpyDeviceToDevice,st));
             ck(cudaEventRecord(fork.e,st));ck(cudaStreamWaitEvent(side.s,fork.e,0));
-            if(r.dopt.row_router){router_scores<<<dim3(9,rows),128,0,side.s>>>(pred_in.as<float>(),w.router,w.bias,pred_sg.as<float>(),pred_keys.as<U32>(),pred_flag.as<unsigned>());
-                router_select<<<rows,288,0,side.s>>>(pred_sg.as<float>(),pred_keys.as<U32>(),pred_ids.as<U32>(),pred_rates.as<float>());}
-            else router<<<rows,320,0,side.s>>>(pred_in.as<float>(),w.router,w.bias,pred_ids.as<U32>(),pred_rates.as<float>(),pred_flag.as<unsigned>());
+            need(rows<=4,"predicted router: up to 4 rows");
+            ck(route_rows(pred_in.as<float>(),w.router,w.bias,pred_sg.as<float>(),pred_keys.as<U32>(),pred_ids.as<U32>(),pred_rates.as<float>(),pred_flag.as<unsigned>(),rows,side.s));
             ck(cudaGetLastError());
             api->enqueue_predict(gated_ordinal(l),reinterpret_cast<const std::int32_t*>(pred_ids.p),routed_topk*rows,side.s);
             ck(cudaEventRecord(join.e,side.s));join_pending=true;}
@@ -1410,7 +1261,7 @@ struct Runtime::Impl {
         // Same drain/ring reset as a failed prefill before any reuse.
         try{run(input,"glm-pf-rtx-native-v1",StateSink{});}catch(...){in_session=false;session_failed();
             for(auto& r:ring){r.layer=-1;if(r.read.valid())try{r.read.get();}catch(...){}cudaEventRecord(r.retired.e,compute.s);}cudaStreamSynchronize(compute.s);throw;}
-        in_session=false;sess.begin(input);have_draft=false;spec_ctl=SpecControl{};routes_header("session-"+std::to_string(++route_sessions),input.size());auto j=Json::object();j.set("frontier",int(sess.frontier()));j.set("prefill_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());j.set("prefill_timings",last_timings);j.set("row_tile",int(tile));j.set("row_tile_choice",tile_choice);
+        in_session=false;sess.begin(input);reset_speculation();routes_header("session-"+std::to_string(++route_sessions),input.size());auto j=Json::object();j.set("frontier",int(sess.frontier()));j.set("prefill_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());j.set("prefill_timings",last_timings);j.set("row_tile",int(tile));j.set("row_tile_choice",tile_choice);
         // The prefill's own expert cache traffic (counter delta since the last read: reset_open or the last token), so
         // file units read during prefill are visible per request and the first decode token counts only its own traffic.
         if(prefill_via_cache&&ts_tier&&tier.get()==ts_tier){try{j.set("prefill_expert_cache",ts_tier->collect_stats());}catch(const std::exception& e){j.set("prefill_expert_cache_error",std::string(e.what()));}}
@@ -1418,8 +1269,8 @@ struct Runtime::Impl {
     }
     static void predecoded(Call& v,Layer& w){if(w.fp16_g.p){v.fp16_gate=w.fp16_g.as<U16>();v.fp16_up=w.fp16_u.as<U16>();v.fp16_down=w.fp16_d.as<U16>();}}
     void moe(unsigned l,Layer& w,const float* x,float* y,unsigned rows=1){
-        if(rows<=4&&dopt.row_router){router_scores<<<dim3(9,rows),128,0,compute.s>>>(x,w.router,w.bias,route_sg.as<float>(),route_keys.as<U32>(),flag.as<unsigned>());router_select<<<rows,288,0,compute.s>>>(route_sg.as<float>(),route_keys.as<U32>(),ids.as<U32>(),rates.as<float>());}
-        else router<<<rows,320,0,compute.s>>>(x,w.router,w.bias,ids.as<U32>(),rates.as<float>(),flag.as<unsigned>());
+        need(rows<=4,"decode router: up to 4 rows");
+        ck(route_rows(x,w.router,w.bias,route_sg.as<float>(),route_keys.as<U32>(),ids.as<U32>(),rates.as<float>(),flag.as<unsigned>(),rows,compute.s));
         timeline.mark(int(l),DecodePhase::router,compute.s);
         tier->acquire(l,ids.as<U32>(),8*rows,compute.s);timeline.mark(int(l),DecodePhase::export_wait,compute.s);
         if(ts_tier&&tier.get()==ts_tier&&ts_tier->predict){ts_tier->predict_next(l,x,compute.s,rows);timeline.mark(int(l),DecodePhase::predict,compute.s);}
@@ -1454,8 +1305,8 @@ struct Runtime::Impl {
             else moe(l,w,normalized.as<float>(),part.as<float>(),rows);
             post(rx2.as<float>(),part.as<float>(),rx.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_post_ffn,compute.s);
         }
-        hc_final_kernel<<<dim3(16,rows),256,0,compute.s>>>(rx.as<float>(),part.as<float>());norm<<<rows,256,0,compute.s>>>(part.as<float>(),u16("model.language_model.norm.weight"),hrow.as<float>(),rows);
-        ck(enqueue_head(head(),hrow.as<float>(),logits.as<float>(),rows,head_ws.p,head_ws.bytes,compute.s));
+        hc_final_kernel<HcPlan><<<dim3(16,rows),256,0,compute.s>>>(rx.as<float>(),part.as<float>());norm<<<rows,256,0,compute.s>>>(part.as<float>(),u16("model.language_model.norm.weight"),hrow.as<float>(),rows);
+        ck(enqueue_head(head_shape,head(),hrow.as<float>(),logits.as<float>(),rows,head_ws.p,head_ws.bytes,compute.s));
         ck(enqueue_argmax(logits.as<float>(),vocab_size,rows,argres.as<U32>(),argres.as<U32>()+64,compute.s));
     }
     void promote_kda(unsigned l){ck(cudaMemcpyAsync(cks(l),kst2(l),kda_state_bytes,cudaMemcpyDeviceToDevice,compute.s));ck(cudaMemcpyAsync(ckc(l),kcv2(l),kda_conv_bytes,cudaMemcpyDeviceToDevice,compute.s));}
@@ -1504,40 +1355,71 @@ struct Runtime::Impl {
     // over the MTP output of the last committed row (dlogits; the trunk's logits stay the digest source); it
     // stays on the device (argres + 16) and is read back with the cycle's last synchronization.
     void enqueue_draft(unsigned row,U32* host){
-        ck(enqueue_head(head(),mtp_out.as<float>()+std::size_t(row)*4096,dlogits.as<float>(),1,head_ws.p,head_ws.bytes,compute.s));
+        ck(enqueue_head(head_shape,head(),mtp_out.as<float>()+std::size_t(row)*4096,dlogits.as<float>(),1,head_ws.p,head_ws.bytes,compute.s));
         ck(enqueue_argmax(dlogits.as<float>(),vocab_size,1,argres.as<U32>()+16,argres.as<U32>()+64,compute.s));ck(cudaMemcpyAsync(host,argres.as<U32>()+16,12,cudaMemcpyDeviceToHost,compute.s));
     }
     void take_draft(const U32* h){have_draft=h[0]<vocab_size&&h[1]==0;draft_host=h[0];}
-    // One cycle: verify [pending, d1..dK] at P..P+K with the plain step's per-row ops (trunk rows = K+1 <= 4),
-    // accept greedily (the longest prefix of drafts equal to the targets, then the target after it), commit
-    // m+1 tokens, MTP over the committed rows, next MTP draft. Drafts: the prompt lookup (spec_lookup, up to
-    // spec_drafts tokens) when the session's suffix occurred before, else the MTP draft (one token). The rows stay
-    // inside one KDA block. A plain step instead when no draft exists or one token is wanted. Rejected rows need no
-    // undo: the KDA working state and the tail are rebuilt from the block checkpoint every step (promotion only
-    // when the last committed row ends the block), and their DSA rows (and pools) are rewritten by later steps.
-    // A non-finite verify flag falls back to the plain step at P (the flag cannot tell the rows apart).
-    Json decode_spec(bool qualification,unsigned max_tokens){
-        need(decode_mode&&dopt.mtp_spec,"decode_spec needs the service opened with mtp_self_spec");
-        Json restored;if(restore_pending&&sess.open())restored=run_pending_restore();
-        const bool plain=!dopt.spec_always&&spec_ctl.plain;const auto begin=std::chrono::steady_clock::now();Json out;
-        if(plain){out=decode_step(qualification,spec_ctl.left==1); // the last plain step drafts for the next cycle
-            auto t=Json::array();t.push(out.find("token")->as_int());out.set("tokens",t);
-            if(qualification){auto g=Json::array();g.push(out.find("logits_sha256")->as_string());out.set("logits",g);}out.set("drafted",0);out.set("accepted",0);}
-        else out=decode_spec_step(qualification,max_tokens);
-        const auto n=out.find("tokens")->as_array().size();
-        if(!dopt.spec_always){if(!(plain&&spec_ctl.left==1))spec_observe(plain,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count()/double(n));
-            out.set("spec_path",plain?"plain":"verify");spec_next();}
-        if(restored.is_object())out.set("deferred_restore",restored);observe(out);return out;}
-    Json decode_spec_step(bool qualification,unsigned max_tokens){
-        const unsigned P=sess.position();
-        std::vector<U32> drafts;bool from_mtp=false;
-        if(dopt.spec_lookup)drafts=lookup_draft(sess.tokens(),spec_drafts);
-        if(drafts.empty()&&have_draft){drafts.assign(1,draft_host);from_mtp=true;}
-        const unsigned R=std::min({unsigned(drafts.size())+1,kda_block-P%kda_block,max_tokens,capacity-1-P});
-        if(R<2){auto r=decode_step(qualification,true);
-            auto t=Json::array();t.push(r.find("token")->as_int());r.set("tokens",t);
-            if(qualification){auto g=Json::array();g.push(r.find("logits_sha256")->as_string());r.set("logits",g);}r.set("drafted",0);r.set("accepted",0);return r;}
-        drafts.resize(R-1);
+    Json decode_spec(bool qualification, unsigned max_tokens, std::span<const U32> stop = {}) {
+        need(decode_mode && dopt.mtp_spec, "decode_spec needs the service opened with mtp_self_spec");
+        need(max_tokens > 0, "decode_spec needs a positive token budget");
+        Json restored;
+        if (restore_pending && sess.open()) restored = run_pending_restore();
+        const unsigned pos = sess.position();
+        const unsigned rows = std::min({spec_drafts + 1, kda_block - pos % kda_block,
+                                        max_tokens, capacity - 1 - pos});
+        const auto begin = std::chrono::steady_clock::now();
+        lookup_proposal.tokens.clear();
+        if (dopt.spec_lookup && rows >= 2) {
+            if (!spec_context) spec_context.emplace();
+            const auto stream = std::span<const U32>(sess.tokens());
+            spec_context->commit(stream.subspan(static_cast<std::size_t>(spec_context->tokens())));
+            spec_context->propose(lookup_proposal, {}, rows - 1);
+        }
+
+        if (!spec_selector) bind_speculation();
+        const auto arm = rows < 2 ? spec_selector->active()
+            : dopt.spec_always ? (lookup_proposal.tokens.empty() ? mtp_arm : lookup_arm)
+            : spec_selector->begin_pass(pos, rows);
+        const std::span<const U32> drafts = arm == lookup_arm ? std::span<const U32>(lookup_proposal.tokens)
+            : arm == mtp_arm && have_draft && rows >= 2 ? std::span<const U32>(&draft_host, 1)
+            : std::span<const U32>();
+        auto out = drafts.empty() ? decode_spec_plain(qualification, arm != plain_arm)
+                                  : verify_drafts(qualification, drafts, arm == mtp_arm, stop);
+        if (!dopt.spec_always && rows >= 2) {
+            std::array<U32, spec_drafts + 1> emitted{};
+            const auto& tokens = out.find("tokens")->as_array();
+            for (std::size_t i = 0; i < tokens.size(); ++i) emitted[i] = static_cast<U32>(tokens[i].as_int());
+            const auto* digest = out.find("digest_ms");
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            spec_selector->end_pass(arm, std::span<const U32>(emitted).first(tokens.size()),
+                                    ms - (digest ? digest->as_double() : 0.0));
+        }
+        out.set("spec_path", drafts.empty() ? "plain" : "verify");
+        out.set("spec_arm", spec_selector->stats(arm).name);
+        if (restored.is_object()) out.set("deferred_restore", restored);
+        observe(out);
+        return out;
+    }
+    Json decode_spec_plain(bool qualification, bool seed) {
+        auto out = decode_step(qualification, seed);
+        auto tokens = Json::array();
+        tokens.push(out.find("token")->as_int());
+        out.set("tokens", tokens);
+        if (qualification) {
+            auto digests = Json::array();
+            digests.push(out.find("logits_sha256")->as_string());
+            out.set("logits", digests);
+        }
+        out.set("drafted", 0);
+        out.set("accepted", 0);
+        return out;
+    }
+    // Verify inside one KDA block. Rejected rows are rebuilt from its checkpoint
+    // and DSA rewrites them when later steps reach those positions.
+    Json verify_drafts(bool qualification, std::span<const U32> drafts, bool from_mtp,
+                       std::span<const U32> stop) {
+        const unsigned P = sess.position();
+        const unsigned R = static_cast<unsigned>(drafts.size()) + 1;
         try{
             auto begin=std::chrono::steady_clock::now();index_query_pool.reset();timeline.start(compute.s);ck(cudaMemsetAsync(flag.p,0,4,compute.s));
             // host_small: argres rows 0..15, flag 24, verify tokens 32.., MTP tokens 40.., draft 48..50
@@ -1546,11 +1428,13 @@ struct Runtime::Impl {
             else ck(cudaMemcpyAsync(tokens.as<U32>()+P,hs+32,4*R,cudaMemcpyHostToDevice,compute.s));
             trunk(P,R);
             ck(cudaMemcpyAsync(hs,argres.p,16*R,cudaMemcpyDeviceToHost,compute.s));ck(cudaMemcpyAsync(hs+24,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::head,compute.s);ck(cudaStreamSynchronize(compute.s));
-            if(hs[24]){tier->end_token();have_draft=false;return decode_spec_step(qualification,1);}
+            if(hs[24]){tier->end_token();have_draft=false;return decode_spec_plain(qualification,true);}
             auto choice=[&](unsigned j){HeadChoice c{hs[4*j],hs[4*j+1],0};std::memcpy(&c.logit,hs+4*j+2,4);return c;};
-            std::vector<U32> out;unsigned m=0;U32 t=accept_choice(choice(0));
-            while(m+1<R&&drafts[m]==t){out.push_back(drafts[m]);++m;t=accept_choice(choice(m));}
-            out.push_back(t);const unsigned c=m+1; // committed rows P..P+m, emitted d1..dm then t
+            std::vector<U32> out;
+            const auto m = strix::spec::greedy_verified_tokens(
+                drafts, [&](std::size_t row) { return accept_choice(choice(static_cast<unsigned>(row))); },
+                [&](U32 token) { return std::find(stop.begin(), stop.end(), token) != stop.end(); }, out);
+            const unsigned c = static_cast<unsigned>(out.size());
             auto record=Json::object();auto tok=Json::array(),dig=Json::array();for(auto y:out)tok.push(std::uint64_t(y));
             double digest_ms=0;
             if(qualification){auto digest_begin=std::chrono::steady_clock::now();std::vector<float> host(vocab_size);
@@ -1588,7 +1472,7 @@ struct Runtime::Impl {
     std::vector<Buffer*> session_buffers(){return {&kda_s,&kda_c,&ck_s,&ck_c,&tail,&dlat,&dkey,&dgate,&dpool};}
     void snapshot_session(){need(decode_mode&&sess.open(),"no open session");ck(cudaStreamSynchronize(compute.s));snapshot.clear();
         for(auto* b:session_buffers()){snapshot.emplace_back(b->bytes);ck(cudaMemcpy(snapshot.back().data(),b->p,b->bytes,cudaMemcpyDeviceToHost));}snapshot_tokens=sess.tokens();}
-    void restore_session(){need(decode_mode&&!snapshot.empty(),"no session snapshot");have_draft=false;spec_ctl=SpecControl{};ck(cudaStreamSynchronize(compute.s));std::size_t j=0;
+    void restore_session(){need(decode_mode&&!snapshot.empty(),"no session snapshot");reset_speculation();ck(cudaStreamSynchronize(compute.s));std::size_t j=0;
         for(auto* b:session_buffers())ck(cudaMemcpy(b->p,snapshot[j++].data(),b->bytes,cudaMemcpyHostToDevice));sess.reset();sess.begin(snapshot_tokens);}
 };
 Runtime::Runtime(const std::string& path,unsigned cap,unsigned rows,bool source,bool graphs,unsigned floor_gib,bool legacy,bool serial,const VerifiedManifest* verified,unsigned max_device,unsigned max_pinned,bool require_file,bool decode,const DecodeOptions& dopts):p_(std::make_unique<Impl>(path,cap,rows,source,graphs,floor_gib,verified,max_device,max_pinned,require_file,decode,dopts)){
@@ -1685,10 +1569,9 @@ std::string Runtime::generate(std::span<const U32> prompt,unsigned max_new,std::
     auto start=std::chrono::steady_clock::now();auto prefill=p_->begin_session(prompt);receipt.set("prefill",prefill);
     auto loop=std::chrono::steady_clock::now();auto steps=Json::array(),generated=Json::array();std::string reason="max_new_tokens";double first_ms=0;
     std::uint64_t logical=0,h2d=0,file=0,sel[3]{},lookups=0,misses=0,file_reads=0,pinned_hits=0,device_hits=0;
-    // mtp_self_spec: each step is one verify cycle emitting 1..4 tokens (the plain greedy tokens); tokens after a stop
-    // token are not emitted (the session frontier may lie past it).
+    // Each speculative pass commits only verified tokens through the first stop.
     const bool spec=p_->dopt.mtp_spec;bool stopped=false;
-    for(unsigned i=0;i<max_new&&!stopped;){auto r=spec?p_->decode_spec(qualification,max_new-i):p_->decode_one(qualification);
+    for(unsigned i=0;i<max_new&&!stopped;){auto r=spec?p_->decode_spec(qualification,max_new-i,stop):p_->decode_one(qualification);
         if(i==0)first_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         const auto& e=*r.find("experts");auto num=[&](const char* k){auto* v=e.find(k);return v?std::uint64_t(v->as_int()):0ULL;};
         logical+=num("logical_bytes");h2d+=num("h2d_bytes");file+=num("file_bytes");sel[0]+=num("device_selections");sel[1]+=num("pinned_selections");sel[2]+=num("file_selections");lookups+=num("lookups");misses+=num("misses");file_reads+=num("file_reads");pinned_hits+=num("pinned_hits");device_hits+=num("device_hits");

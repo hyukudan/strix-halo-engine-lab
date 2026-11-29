@@ -6,6 +6,47 @@ Speculative decoding is an execution optimization, not a semantic mode.
 
 For a fixed engine configuration, accepted speculative output MUST match the corresponding serial decoding contract.
 
+## Per-regime drafter selector
+
+`ArmSelector` schedules the drafters an engine binds for one greedy decode. An arm owns its
+proposal policy and can price serial, lookup, learned drafts and combinations of lookup and
+learned drafts. Lookup proposes continuations that already occur in the prompt or emitted
+text. Each target verification pass decides the committed tokens under the active profile.
+Idle arms follow those tokens so the selector can switch without restarting the sequence.
+
+Startup resolves the tier, backend, execution route and admitted assets. The first arm starts
+as incumbent. During decode the selector probes available alternatives and compares decayed
+verified tokens per elapsed pass time, including draft and verification work. Losing probes
+back off and an incumbent rate drop can trigger a new probe. An arm can require enough
+accepted tokens or context room before it is eligible. `wins_ties` lets a challenger take over
+when an extended probe leaves it close to the incumbent. An unavailable arm falls back to an
+available one.
+
+| Engine and route | Tier | Default learned arm(s) | Block `wins_ties` when both bind |
+|---|---|---|---|
+| Inkling 2 Mini HIP resident CLI, greedy auto | EXACT | MTP sidecar plus DFlash 2 when both assets are valid | true |
+| Inkling 2 Mini HIP resident CLI, greedy auto | FAST | MTP sidecar plus DFlash 2 when both assets are valid | true |
+| Inkling 2 Mini HIP resident CLI, greedy auto | TURBO | MTP sidecar plus DFlash 2 when both assets are valid | true |
+| Inkling 2 Mini CUDA resident CLI, greedy auto | EXACT / FAST / TURBO | MTP sidecar when admitted. Name both assets to use the selector | true |
+| Hy4-flash HIP, eligible whole-model decode | EXACT | Bundled MTP. DFlash 2 selector opt-in | true |
+| Hy4-flash HIP, eligible whole-model decode | FAST | Bundled MTP. DFlash 2 selector opt-in | true |
+| Hy4-flash HIP, eligible whole-model decode | TURBO | Bundled MTP. DFlash 2 selector opt-in | true |
+
+In Inkling's receipts `dspark` is the name of the MTP sidecar arm and `dflash2` is
+the block arm. DeepSeek's DSpark, Qwen and GLM MTP, MiniMax's DSpark and lookup policy, and
+Nemotron's MTP and prompt lookup have their own admission and proposal policies. The table
+lists the engine bindings of this shared multi-arm selector.
+
+| Route | Startup | After decode | Force an arm |
+|---|---|---|---|
+| Inkling CLI | `strix-speculation-drafter/v1` lines for `resident` and `resident-block` show asset discovery, explicit selection, or absence | `strix-speculation-selector/v1` lists arms, passes, tokens, wall time, probes and the final active arm | `--dflash off` keeps MTP. `--dflash DIR --dspark off` selects the block. `--speculation lookup` selects lookup, and `--speculation off` disables drafting |
+| Hy4 CLI | `drafter dfly source=… arm=…` reports the resolved block shard and mode | `spec selector` reports arm counts, switches and fallbacks | `--dfly-arm sel` selects both, `--dfly-arm only` selects the block, and `--dfly off` keeps MTP. `--no-mtp` disables speculation |
+
+See [Inkling 2 Mini](../models/inkling2-mini/README.md#tier-defaults) and
+[Hy4-flash](../models/hy4-flash/README.md#tier-defaults) for asset and route constraints.
+The selector is being bound in HTTP serving. See
+[serving integration](../engine/serving/serving.md#drafter-selection-in-serving) for the current route coverage.
+
 ## Required state
 
 A speculative step may affect:

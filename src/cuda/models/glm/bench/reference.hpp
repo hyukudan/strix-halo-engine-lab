@@ -1,5 +1,5 @@
 #pragma once
-#include "../trellis.cuh"
+#include "../../../core/trellis_math.cuh"
 #include <vector>
 #include <cstring>
 #include <stdexcept>
@@ -7,6 +7,7 @@
 #include <cstdio>
 
 namespace strix::glm::rtxpf::bench {
+using namespace strix::cuda::core::trellis_ops;
 struct HostMatrix { unsigned input,output,bits; std::vector<U16> packed,suh,svh; };
 struct HostExpert { HostMatrix gate,up,down; };
 // Increasing-k scalar FP32 FMA chain, with the exact decoded FP16 weights.

@@ -30,6 +30,20 @@ using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
 constexpr std::size_t kTxFlag = 0, kRxFlag = 8, kHeadFlag = 16;  // u64 index: separate 64-byte lines
+
+// The one bounded wait on the channel's host flags: true once flags[index] >= sequence; false when stop() asks (every
+// poll) or the deadline passes (checked every 1024 polls). The caller reports which one and fails or aborts.
+template<class Stop>
+bool wait_host_flag(const std::uint64_t* flags, std::size_t index, std::uint64_t sequence, Clock::time_point deadline,
+                    Stop stop) {
+    unsigned n = 0;
+    while (__atomic_load_n(&flags[index], __ATOMIC_ACQUIRE) < sequence) {
+        if (stop()) return false;
+        if ((++n & 1023U) == 0 && Clock::now() > deadline) return false;
+        _mm_pause();
+    }
+    return true;
+}
 constexpr std::size_t kAbortWord = 24;  // u64 index: sticky device wait abort (RxView::abort), 0 = none
 constexpr std::size_t kHeadCounter = 8;  // unsigned index in counter_dev_ (64 bytes): the head producer's own counter
 
@@ -459,6 +473,42 @@ void Channel<Traits>::send_host(const void* local, void* remote, std::size_t byt
 }
 
 template<class Traits>
+void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag) {
+    check();
+    if (!local || !remote || bytes == 0 || bytes > options_.capacity)
+        throw std::invalid_argument("xport: host exchange payload outside 1..capacity");
+    if (head_next_ != 0 || fold_next_ != RowFold::none)
+        throw std::logic_error("xport: split_head() / fold_next() before exchange_host() (host messages are one plain frame)");
+    if (received_ != next_) throw std::logic_error("xport: exchange_host() with an earlier message not received");
+    // After the stream drains no GPU work writes the TX flag any more (the CPU may publish the next sequence itself)
+    // and every recv() wait enqueued so far was satisfied (slot s - depth is free).
+    hip_check(hipStreamSynchronize(options_.stream), "host exchange: stream drain");
+    check();
+    const std::uint64_t s = next_ + 1;
+    std::byte* tx = tx_slot(s);
+    if (options_.tx_memory == Memory::host_coherent) std::memcpy(tx, local, bytes);
+    else hip_check(hipMemcpy(tx, local, bytes, hipMemcpyHostToDevice), "host exchange: TX slot");
+    next_ = s;
+    tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
+    if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
+    __atomic_store_n(&flags_host_[kTxFlag], s, __ATOMIC_RELEASE);
+    post(Job{s, bytes, tag, false});
+    // A failure releases the RX flag with ~0, so only the deadline ends the wait unanswered.
+    if (!wait_host_flag(flags_host_, kRxFlag, s, Clock::now() + options_.timeout, [] { return false; })) {
+        transport_->abort("xport: host exchange deadline");
+        throw std::runtime_error("xport: host exchange of sequence " + std::to_string(s) + " not answered within the timeout");
+    }
+    check();
+    received_ = s;
+    last_local_ = tx_dev_ + (tx - tx_host_);
+    last_folded_ = nullptr;
+    if (tail_deferred_) drain();  // a deferred payload CRC travels in the seal and is checked before the bytes are used
+    const std::byte* rx = rx_slot(s);
+    if (options_.rx_memory == Memory::host_coherent) std::memcpy(remote, rx, bytes);
+    else hip_check(hipMemcpy(remote, rx, bytes, hipMemcpyDeviceToHost), "host exchange: RX slot");
+}
+
+template<class Traits>
 void argmax_exchange(Channel<Traits>& x, const float* logits, unsigned rows, unsigned vn, unsigned ld, std::uint32_t id0, std::uint64_t step,
                      std::uint32_t* out_ids) {
     if (rows == 0 || vn == 0 || ld < vn) throw std::invalid_argument("glmxfer argmax: bad shape");
@@ -562,14 +612,11 @@ void Channel<Traits>::process(const Job& job) {
     const auto t0 = Clock::now();
     const auto deadline = t0 + options_.timeout;
     const auto wait_flag = [&](std::size_t index, const char* what) {
-        unsigned n = 0;
-        while (__atomic_load_n(&flags_host_[index], __ATOMIC_ACQUIRE) < job.sequence) {
-            if (stop_.load(std::memory_order_relaxed)) fail(std::string("glmxfer: stopped while waiting for a ") + what);
-            if ((++n & 1023U) == 0 && Clock::now() > deadline)
-                fail(std::string("glmxfer: ") + what + " of sequence " + std::to_string(job.sequence) +
-                     " not published within the timeout");
-            _mm_pause();
-        }
+        const auto stopped = [&] { return stop_.load(std::memory_order_relaxed); };
+        if (wait_host_flag(flags_host_, index, job.sequence, deadline, stopped)) return;
+        if (stopped()) fail(std::string("glmxfer: stopped while waiting for a ") + what);
+        fail(std::string("glmxfer: ") + what + " of sequence " + std::to_string(job.sequence) +
+             " not published within the timeout");
     };
     // Split-producer frame: the head moves (no trailer) while the GPU still produces the tail. Plain bytes of the same
     // stream, so the peer's head lands in the same RX bytes as in the one-frame form; nothing is released before the

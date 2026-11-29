@@ -98,6 +98,8 @@
 #include "strix/ds41_rtx_budget.hpp"
 #include "strix/ds41_rtx_drafter_select.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
+#include "strix/session/drafter_discovery.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
 #include "cuda_ds41_session_draft.hpp"
@@ -108,6 +110,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -436,6 +439,7 @@ int main(int argc, char** argv) {
     const char* wbs_env = std::getenv("STRIX_DS41_WB_STREAM");
     bool wb_stream = !(wbs_env && std::string(wbs_env) == "0");
     std::string draft_file, draft_vocab = "auto", window_arg = "controller", controller_scope = "chat";
+    bool phases_explicit = false;
     // --drafter auto|on|off (strix/ds41_rtx_drafter_select.hpp; STRIX_DS41_DRAFTER): whether --draft loads; auto = off
     // when a file tier is certain on one read location (plain decode measured faster there), else on; --baseline = on
     strix::ds41::rtx::DrafterMode drafter_mode = strix::ds41::rtx::DrafterMode::automatic;
@@ -577,7 +581,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefetch-layer") pf_layer = u32();
         else if (a == "--prefetch-token") pf_token = u32();
         else if (a == "--pressure-spares") pressure_spares = u32();
-        else if (a == "--phases") phases_arg = next();
+        else if (a == "--phases") { phases_arg = next(); phases_explicit = true; }
         else if (a == "--routes") routes = next();
         else if (a == "--seqmod") seqmod = next();
         else if (a == "--chats") chats_arg = next();
@@ -813,6 +817,22 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ds41-replica: memory budget %s\n", budget.json().c_str());
     }
     namespace fs = std::filesystem;
+    const auto has_spec_phase = [&] {
+        return std::ranges::any_of(split(phases_arg, ','), [](const auto& phase) {
+            return !strix::ds41::rtx::plain_phase(phase).empty();
+        });
+    };
+    const bool default_chat_draft = !phases_explicit && serve_dir.empty() && max_rows != 1U;
+    if (draft_file.empty() && drafter_mode != strix::ds41::rtx::DrafterMode::off &&
+        (!serve_dir.empty() || default_chat_draft || has_spec_phase())) {
+        using namespace strix::deepseek41;
+        const auto& asset = pinned_file(PinnedFileKind::draft_mxfp4);
+        const std::array candidates{strix::session::DrafterCandidate{"dspark", {}, asset.file_name, asset.bytes}};
+        if (const auto found = strix::session::discover_drafter_sidecar(model, candidates, "dspark"))
+            draft_file = found->path.string();
+    }
+    if (default_chat_draft && !draft_file.empty() && drafter_mode != strix::ds41::rtx::DrafterMode::off)
+        phases_arg = "exact0,pressure,exact8,schats8,schats0";
     // --drafter: decided before the load (the arena default and the planner then see no drafter when it is off). The
     // expert room is a pre-load estimate (strix/ds41_rtx_drafter_select.hpp): caps minus margins minus the trunk's
     // declared GGUF bytes on the device; an explicit --vram-expert-gib / --ram-expert-gib bounds its side too.
@@ -821,9 +841,7 @@ int main(int argc, char** argv) {
         dsel::DrafterSelectIn in;
         in.mode = drafter_mode;
         in.draft_given = !draft_file.empty();
-        bool phase_drafts = false;
-        for (const auto& ph : split(phases_arg, ',')) phase_drafts = phase_drafts || !dsel::plain_phase(ph).empty();
-        in.wanted = in.draft_given && (!serve_dir.empty() || phase_drafts);
+        in.wanted = in.draft_given && (!serve_dir.empty() || has_spec_phase());
         in.file_tier = file_tier;
         in.read_locations = dsel::read_locations(model, o.weight_read.weight_dirs);
         const std::uint64_t vtier = arena_auto || arena_gib < 0.0 ? 0U : dsel::budget_bytes(arena_gib);
@@ -2319,8 +2337,8 @@ int main(int argc, char** argv) {
                 WindowTimes wt;
                 census_phase = phase;
                 const auto s = run_window(rows, wt);
-                std::uint32_t a = 0;
-                while (a < k && d.tokens[a + 1U] == s.tokens[a]) ++a;
+                const auto a = static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
+                    std::span<const std::uint32_t>(rows).subspan(1), s.tokens));
                 const std::uint32_t kept = a + 1U, after = s.tokens[a];
                 if (trace_out && drafted && (probe_here || fixed_drafts || compare || qual)) {  // acceptance record (host logging only; never a timed controller arm)
                     std::ostringstream ts;
@@ -3692,8 +3710,8 @@ int main(int argc, char** argv) {
                                     for(std::uint32_t j=1;j<=k;++j)rows.push_back(d.tokens[j]);
                                 }
                                 WindowTimes wt;const auto result=run_window(rows,wt);
-                                std::uint32_t accepted=0;
-                                while(accepted<k&&rows[accepted+1]==result.tokens[accepted])++accepted;
+                                const auto accepted = static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
+                                    std::span<const std::uint32_t>(rows).subspan(1), result.tokens));
                                 const auto kept=accepted+1;next=result.tokens[accepted];
                                 session_request->session_output.insert(session_request->session_output.end(),rows.begin(),rows.begin()+kept);
                                 save_rows(rows,result,kept,true);p.commit_window(kept,next);

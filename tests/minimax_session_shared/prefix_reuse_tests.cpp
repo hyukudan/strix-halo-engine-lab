@@ -83,7 +83,7 @@ struct Fixture {
         shared.policy.sched=ms::Sched::off;shared.policy.nest=false;shared.policy.lookup=false;
         if(draft){pair.dd=&pair;shared.policy.dspark_mode=ml::ds::Mode::on;pair.taps=true;}
         lead=std::make_unique<ml::Lead<Pair,Pair,FakeClock>>(pair,pair,queue,shared,4096,draft,stop,
-            std::function<std::string(const std::vector<unsigned>&)>{},service);
+            service);
     }
     auto submit(std::vector<unsigned> p,sv::CacheRetention retention=sv::CacheRetention::server_policy,unsigned output=1) {
         sv::GenerationJob j;j.prompt=std::move(p);j.max_tokens=output;j.cache_retention=retention;

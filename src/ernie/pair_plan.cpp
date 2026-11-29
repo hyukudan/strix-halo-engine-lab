@@ -16,6 +16,8 @@
 namespace strix::ernie {
 namespace {
 
+namespace names = data::weights::checkpoint::tensor_names;
+
 namespace layers = pair::layers;
 
 constexpr auto kWindow = model::narrow<std::uint32_t>(data::attention::sliding_window);
@@ -168,7 +170,7 @@ PairPlan build_pair_plan(const Inventory& inventory, const device::Topology& top
         if (!owns(first ? 0U : 1U)) continue; // Peer-owned tensor in a shard both ranks read.
         if (tensor.layer) ++layer_tensor_count[*tensor.layer];
         embedding |= !tensor.layer && tensor.module == Module::embedding;
-        head |= !tensor.layer && tensor.module == Module::lm_head && name == "lm_head.weight";
+        head |= !tensor.layer && tensor.module == Module::lm_head && name == names::head;
         plan.ranks[first ? 0U : 1U].tensors.push_back(
             {name, verified.source->shard_name(), tensor.module, tensor.layer, tensor.wire_dtype,
              tensor.shape, std::move(verified), 0});
@@ -213,9 +215,9 @@ PairPlan build_pair_plan(const Inventory& inventory, const device::Topology& top
 } // namespace
 
 std::optional<std::uint32_t> pair_owner(std::string_view name, std::uint32_t cut) {
-    if (name.starts_with("model.mtp.")) return std::nullopt;
+    if (name.starts_with(names::drafter_prefix)) return std::nullopt;
     if (const auto layer = target_layer(name)) return *layer < cut ? 0U : 1U;
-    return name == "model.embed_tokens.weight" ? 0U : 1U;
+    return name == names::embedding ? 0U : 1U;
 }
 
 PairPlan make_pair_plan(const Inventory& inventory, const device::Topology& topology,

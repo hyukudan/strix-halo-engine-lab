@@ -1,6 +1,7 @@
 #include "strix/exec/profiler.hpp"
 
 #include "executor_cuda.hpp"
+#include "cuda/core/dispatch_probes.cuh"
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/fnv.hpp"
@@ -26,6 +27,9 @@ using receipt::detail::nullable;
 using receipt::detail::object;
 using serve::Json;
 namespace native = device::native;
+namespace probes = ::strix::cuda::core::dispatch_probes;
+using probes::Stamp;
+using probes::StampArgs;
 
 double elapsed(Clock::time_point start, Clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - start).count();
@@ -105,33 +109,6 @@ Args read_args(std::span<const std::byte> bytes) {
     return args;
 }
 
-struct Stamp {
-    std::uint64_t start, end;
-};
-
-__device__ std::uint64_t timestamp() {
-    std::uint64_t ticks;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ticks) :: "memory");
-    return ticks;
-}
-
-struct StampArgs {
-    Stamp* stamps;
-    std::uint32_t index;
-    bool pdl;
-};
-
-__global__ void stamp_node(StampArgs args) {
-    const auto start = timestamp();
-    if (args.pdl) {
-        // Trigger after waiting so at most one successor occupies the pre-wait region.
-        cudaGridDependencySynchronize();
-        cudaTriggerProgrammaticLaunchCompletion();
-    }
-    const auto end = timestamp();
-    args.stamps[args.index] = {start, end};
-}
-
 void enqueue_stamp(std::span<const std::byte> bytes, const Grid&, void* stream) {
     const auto args = read_args<StampArgs>(bytes);
     cudaLaunchAttribute attr{};
@@ -143,7 +120,7 @@ void enqueue_stamp(std::span<const std::byte> bytes, const Grid&, void* stream) 
     config.stream = static_cast<cudaStream_t>(stream);
     config.attrs = &attr;
     config.numAttrs = args.pdl ? 1U : 0U;
-    check(cudaLaunchKernelEx(&config, stamp_node, args), "enqueue launch gap probe");
+    check(cudaLaunchKernelEx(&config, probes::stamp_node, args), "enqueue launch gap probe");
 }
 
 // X2c's default ticket copies the output slot after the graph. The probes
@@ -209,33 +186,6 @@ Json launch_case(const bench::Options& options, const char* mode, bool replay, b
         {"edge_gap_ns", gap_ns / options.repeats / edges}, {"early_edges", early}});
 }
 
-__global__ void read_probe(const uint4* data, std::size_t vectors, unsigned* sink) {
-    const auto first = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-    const auto stride = std::size_t{gridDim.x} * blockDim.x;
-    unsigned sum = 0;
-    for (auto i = first; i < vectors; i += stride) {
-        const uint4 loaded = data[i];
-        sum += loaded.x + loaded.y + loaded.z + loaded.w;
-    }
-    for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffffU, sum, offset);
-    if (threadIdx.x % 32U == 0) sink[first / 32U] = sum;
-}
-
-__device__ unsigned mix_bits(unsigned value) {
-    value = (value ^ (value >> 16U)) * 0x7feb352dU;
-    value = (value ^ (value >> 15U)) * 0x846ca68bU;
-    return value ^ (value >> 16U);
-}
-
-__global__ void seed_probe(uint4* data, std::size_t vectors) {
-    const auto first = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-    const auto stride = std::size_t{gridDim.x} * blockDim.x;
-    for (auto i = first; i < vectors; i += stride) {
-        const auto word = static_cast<unsigned>(i * 4);
-        data[i] = make_uint4(mix_bits(word), mix_bits(word + 1), mix_bits(word + 2), mix_bits(word + 3));
-    }
-}
-
 class Event {
 public:
     Event() { check(cudaEventCreate(&event_), "allocate probe timing event"); }
@@ -281,14 +231,14 @@ Json byte_cases(const bench::Options& options, const device::Bound& bound, const
         native::Buffer<unsigned> sink(sink_elements);
         native::StreamOwner stream;
         const auto queue = stream.get();
-        seed_probe<<<blocks, threads, 0, queue>>>(input.data(), vectors);
+        probes::seed_probe<<<blocks, threads, 0, queue>>>(input.data(), vectors);
         check(cudaGetLastError(), "initialize byte probe buffer");
         native::synchronize(queue);
         cases.push_back(byte_case("copy", bytes, 2 * bytes, options.repeats, queue, [&] {
             native::copy(output.data(), input.data(), static_cast<std::size_t>(bytes), native::device_to_device, queue);
         }));
         cases.push_back(byte_case("read", bytes, bytes, options.repeats, queue, [&] {
-            read_probe<<<blocks, threads, 0, queue>>>(input.data(), vectors, sink.data());
+            probes::read_probe<<<blocks, threads, 0, queue>>>(input.data(), vectors, sink.data());
             check(cudaGetLastError(), "enqueue read bandwidth probe");
         }));
     }

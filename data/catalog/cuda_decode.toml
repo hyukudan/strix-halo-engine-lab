@@ -16,6 +16,38 @@ mode = "mma3_round.output_split"
 cost = "unpriced_single_launch"
 workspace = "none"
 
+[[instance]]
+id = "cuda_decode_controller_norms_down"
+backend = "cuda"
+arch = "sm120"
+op = "linear"
+form = "residual.controller.norms_down"
+weights = [["plain.bf16", 1]]
+act = "bf16_mma"
+max_rows = 1
+identity = "cuda-sm120-controller-norms-down-r1-v1"
+source = "src/cuda/core/dense/dense_mma.cu"
+launcher = "strix::cuda_core::controller_block_down"
+mode = "controller.norms_down"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "cuda_decode_controller_gate_norm"
+backend = "cuda"
+arch = "sm120"
+op = "linear"
+form = "residual.controller.gate_norm"
+weights = [["plain.bf16", 1]]
+act = "bf16_mma"
+max_rows = 1
+identity = "cuda-sm120-controller-gate-norm-r1-v1"
+source = "src/cuda/core/dense/dense_mma.cu"
+launcher = "strix::cuda_core::controller_block_gate"
+mode = "controller.gate_norm"
+cost = "unpriced_single_launch"
+workspace = "none"
+
 # Launch metadata from the shared CUDA R1 decode fragment. The native fragment
 # retains responsibility for typed argument validation and enqueue thunks.
 # Its incumbent residual.bank R1 shares the K8c key in mix.toml.

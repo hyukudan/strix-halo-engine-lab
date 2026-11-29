@@ -1054,6 +1054,27 @@ void hy4_measured_window_schedule() {
         {"prompt_window_schedule", "2048", p::Name::fast, p::Phase::prefill, "gfx1151", 8192, 8192,
          1, 1, 1.05, 0.02, "fixture warm timing over FAST 4096"}};
     receipt.timing.over = reference;
+    // The promotion key: scope known -> pack, route and ranks spelled once from the scope, the settings keep neither field;
+    // scope unknown -> empty; the ordinary execution keeps its spelling (route= and pack= in its settings).
+    {
+        const std::string sha(64, 'c');
+        const strix::profile::PromotionScope scope{std::string(rank.device), sha, std::string(h::kRankRoute), 1U};
+        const auto promoted = h::rank_promotion_execution(rank, in, scope);
+        require(promoted.find("settings=pack=" + sha + "|route=rank/single/full/device-greedy|ranks=1|warmups=1,decode_fuse=1") !=
+                    std::string::npos,
+                "Hy4 promotion key spells pack, route and ranks from the scope");
+        require(promoted.find("fixture-q4_k_m") == std::string::npos, "Hy4 promotion key leaves the ordinary pack spelling out");
+        require(execution.find("settings=route=rank/single/full/device-greedy,pack=fixture-q4_k_m,warmups=1,decode_fuse=1") !=
+                    std::string::npos,
+                "Hy4 ordinary execution keeps its spelling");
+        require(h::rank_promotion_execution(rank, in, {}).empty(), "Hy4 without a scope spells no promotion key");
+        auto replay = in;
+        replay.env = [](const char* name) -> const char* {
+            return std::string_view(name) == "STRIX_MOE_ROUTES_IN" ? "routes.bin" : nullptr;
+        };
+        require(h::rank_promotion_execution(rank, replay, scope).empty(), "Hy4 route replay spells no promotion key");
+        require(h::promotion_key_wanted("1") && !h::promotion_key_wanted(""), "Hy4 spells the key on request only without a sealed row");
+    }
     auto regime = legacy;
     regime.execution = execution;
     const auto resolve = [&](const h::Regime& run) {
@@ -1080,6 +1101,17 @@ void hy4_measured_window_schedule() {
         other = regime;
         other.execution = cold;
         require(resolve(other)->find("prompt_rows")->value == "4096", "Hy4 cold run keeps 4096");
+        // The decode the generated tokens run is part of the timed workload: a run with the speculative decode is not the
+        // receipt's (it spelled no decode), and the two decode modes spell different keys.
+        different = rank;
+        different.decode = "mtp";
+        const auto speculative = h::rank_execution(different, in);
+        require(speculative.find(",decode_fuse=1,decode=mtp") != std::string::npos, "Hy4 key spells the decode mode");
+        different.decode = "plain";
+        require(h::rank_execution(different, in) != speculative, "Hy4 decode modes spell different keys");
+        other = regime;
+        other.execution = speculative;
+        require(resolve(other)->find("prompt_rows")->value == "4096", "Hy4 speculative-decode run is outside a plain receipt");
         different = rank;
         different.device = "gfx1151|Fixture B|cu40|mem137438953472|clk2900000|hip70000000|drv70000000";
         const auto device = h::rank_execution(different, in);
@@ -1931,6 +1963,31 @@ void promoted_band() {
     require(!runs(4096, 2, inside), "changing the candidate implementation retires the receipt");
     require(resolve(engine, p::Name::standard, regime(4096, 2, inside)).find(kLever)->value == "off",
             "EXACT selection shares no part of the promoted cell");
+
+    const auto prompt_run = [](std::uint32_t prompt, p::LadderScope scope, p::PromotionCapacity capacity,
+                               std::uint32_t chunk = 512) {
+        const p::LadderExecution execution{"hip", kProductA, {prompt, prompt, 1, chunk, prompt}, "tp2", scope};
+        return Run{keep(p::ladder_execution(execution)), keep(p::ladder_promotion_execution(execution, capacity))};
+    };
+    using Capacity = p::PromotionCapacity;
+    const auto prompt_capture = prompt_run(4096, kScope, Capacity::prompt_sized);
+    require(prompt_capture.ordinary.find("context=4096 lanes=1 chunk=512 prefill_rows=4096") != std::string_view::npos &&
+            prompt_capture.promotion.find("context=prompt lanes=1 chunk=512 prefill_rows=prompt") != std::string_view::npos,
+            "only the promotion key describes the capacity relationship");
+    band.over = measured_over(band, kExactArm, prompt_capture.promotion).over;
+    const std::array prompt_rows{band};
+    engine.table = kRows;
+    engine.ladder = prompt_rows;
+    require(runs(1024, 1, prompt_run(1024, kScope, Capacity::prompt_sized)) && runs(4096, 1, prompt_capture) &&
+            runs(8192, 1, prompt_run(8192, kScope, Capacity::prompt_sized)),
+            "a prompt-sized capture admits both edges of the measured band");
+    require(!runs(8193, 1, prompt_run(8193, kScope, Capacity::prompt_sized)), "the prompt band still bounds admission");
+    require(!runs(4096, 1, prompt_run(4096, kScope, Capacity::fixed)), "numeric capacity never aliases the prompt policy");
+    require(!runs(1024, 1, prompt_run(1024, kScope, Capacity::prompt_sized, 1024)), "prefill chunk remains part of the key");
+    require(!runs(1024, 1, prompt_run(1024, {kPackA, "serve", 1}, Capacity::prompt_sized)), "route remains part of the key");
+    const p::LadderExecution inconsistent{"hip", kProductA, {1024, 1024, 1, 512, 512}, "tp2", kScope};
+    require(p::ladder_promotion_execution(inconsistent, Capacity::prompt_sized).empty(),
+            "the reported capacities must both equal the prompt length");
 }
 
 void recaptured_grant() {

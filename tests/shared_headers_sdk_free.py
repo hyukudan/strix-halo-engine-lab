@@ -61,21 +61,27 @@ NATIVE_HEADERS = {
     "src/attn_core/group_select_kernel.hpp",
     "src/attn_core/index_score_band.hpp",
     "src/attn_core/index_score_wmma.hpp",
+    "src/attn_core/kv_publication_device.hpp",  # HIP / CUDA staged FP32 KV publication kernels.
     "src/attn_core/masks.hpp",
     "src/attn_core/prepared_bf16_attention.hpp",
+    "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
     "src/attn_core/select.hpp",
     "src/attn_core/select_radix3.hpp",
     "src/attn_core/select_threshold.hpp",
     "src/attn_core/selected_exact_mla.hpp",
+    "src/attn_core/sparse_flash_keys.hpp",
     "src/attn_core/sparse_flash_keysplit.hpp",
     "src/attn_core/sparse_flash_rowgroup.hpp",
     "src/attn_core/sparse_flash_wmma.hpp",
+    "src/attn_core/value_head_mix.hpp",
     "src/attn_core/wmma_types.hpp",
     "src/core/a4_tiles.hpp",
     "src/core/backend_hip.hpp",
     "src/core/controller_block_rows.hpp",  # HIP launch of the block-per-row residual controller.
+    "src/core/decoded_f16_staging.hpp",  # HIP launch of the decoded FP16 row-image staging.
     "src/core/dense_linear.hpp",
     "src/core/dense_linear_iu4.hpp",
+    "src/core/embedding_rows_hip.hpp",  # HIP embedding row gather kernel.
     "src/core/f16_dense_iu4.hpp",
     "src/core/f16_dense_q8a8.hpp",
     "src/core/f16_dense_tall.hpp",
@@ -87,6 +93,7 @@ NATIVE_HEADERS = {
     "src/core/gemv_rows.hpp",
     "src/core/gemv_tree.hpp",  # HIP block-tree GEMV body of the launchers' reference projections.
     "src/core/hadamard.hpp",
+    "src/core/hc_collapse_rms.hpp",  # HIP-only collapse/RMS kernel and launch.
     "src/core/hc_core.hpp",
     "src/core/hc_expand_rows.hpp",
     "src/core/hc_lane_chain.hpp",
@@ -124,7 +131,9 @@ NATIVE_HEADERS = {
     "src/moe_core/grouped_iu4a4.hpp",  # Native launch binding; grouped_iu4a4_contract.hpp and plan remain checked.
     "src/moe_core/grouped_microscaled.hpp",
     "src/moe_core/grouped_rows.hpp",
+    "src/moe_core/grouped_row_image.hpp",  # HIP launch of the grouped row-image expert tile.
     "src/moe_core/microscaled_r1.hpp",
+    "src/moe_core/microscaled_r1_sp_launch.hpp",  # HIP launches of the Strix pack (SP2/SP3) expert body.
     "src/moe_core/route.hpp",
     "src/moe_core/route_prune.hpp",
     "src/moe_core/route_tap_hip.hpp",

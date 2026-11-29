@@ -45,6 +45,7 @@ struct Options {
     fs::path capture, packed, replay, resume;
     bool bf16 = false, fixed_gain = false, oracle = false, bos = false, save_layers = false, profile = false;
     bool simd = false, parallel_mla = false, dump_logits = false;
+    bool row_sweep = false;  // --order row-sweep: every projection in the device row-sweep order (Chunk16Dot)
     bool rescore_layers = false, head_f32 = false;
     bool trace_sites = false;
 };
@@ -81,6 +82,11 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--threads") opts.threads = number(argv[i]);
         else if (arg == "--cache-mib") opts.cache_mib = number(argv[i]);
         else if (arg == "--prompt-index") opts.prompt = number(argv[i]);
+        else if (arg == "--order") {
+            if (std::string_view(argv[i]) == "row-sweep") opts.row_sweep = opts.contracts.declared_order = true;  // + attention / norm order
+            else if (std::string_view(argv[i]) == "ordered-fma") opts.row_sweep = opts.contracts.declared_order = false;
+            else throw std::invalid_argument("--order takes ordered-fma or row-sweep");
+        }
         else if (arg == "--activation") opts.activation = argv[i];
         else if (arg == "--multimax") multimax_override = argv[i];
         else if (arg == "--capture") opts.capture = argv[i];
@@ -130,9 +136,9 @@ void transform_logits(std::span<float> logits, std::string_view mode, const core
     if (mode == "checkpoint") core::apply_logit_epilogue(logits, policy);
 }
 
-ernie::ReferenceActivation activation(std::string_view name) {
+ernie::ReferenceActivation activation(std::string_view name, bool declared) {
     using enum ernie::CandidateActivation;
-    if (name == "soft-clip") return ernie::candidate_activation(soft_clip);
+    if (name == "soft-clip") return ernie::candidate_activation(soft_clip, declared);
     if (name == "hard-clip") return ernie::candidate_activation(hard_clip);
     if (name == "swiglu") return ernie::candidate_activation(swiglu);
     throw std::invalid_argument("unknown activation candidate");
@@ -239,13 +245,17 @@ ernie::ReferenceRows project_oracle_head(const ernie::ReferenceRows& rows, const
                                         core::HostLane& lane, strix::cpu::OrderedFma kernel) {
     // Read each head block once for all positions and preserve each dot's accumulation order.
     std::optional<strix::cpu::OrderedLinearBatch> batch;
-    if (opts.simd) batch.emplace(rows, kernel);
+    if (opts.simd && !opts.row_sweep) batch.emplace(rows, kernel);
+    const auto sweep = strix::cpu::chunk16_kernel();
     return core::streamed_head_projection(
         lane, opts.threads, rows.size(), shape.vocab, shape.hidden, 1024, head_stores_bf16(opts),
         [&](std::span<float> matrix, std::size_t offset) { read("lm_head.weight", matrix, offset); },
         [&](std::span<const float> weight, ernie::ReferenceRows& logits, std::size_t col) {
             if (batch) {
                 batch->column(weight, logits, col);
+            } else if (opts.row_sweep) {
+                for (std::size_t row = 0; row < rows.size(); ++row)
+                    logits[row][col] = sweep.run(weight.data(), rows[row].data(), static_cast<std::uint32_t>(weight.size()));
             } else {
                 for (std::size_t row = 0; row < rows.size(); ++row) logits[row][col] = core::dot_f32(weight, rows[row]);
             }
@@ -267,7 +277,7 @@ void run_oracle(std::vector<std::uint32_t> ids, const Options& opts, const fs::p
     const auto targets = std::span<const std::uint32_t>(ids).subspan(1);
     const auto width = std::size_t{shape.hidden} * ernie::data::extras::hc_mult;
     const auto logit_transform = load_logit_transform(opts.multimax, read);
-    ernie::CpuReference ref(shape, read, activation(opts.activation), project, {}, execute_heads);
+    ernie::CpuReference ref(shape, read, activation(opts.activation, opts.row_sweep), project, {}, execute_heads);
     const auto started = Clock::now();
     ernie::ReferenceRows rows;
     if (opts.resume.empty()) {
@@ -390,7 +400,7 @@ void run_oracle(std::vector<std::uint32_t> ids, const Options& opts, const fs::p
         {"bos", opts.bos}, {"first_layer", std::uint64_t{opts.start_layer}}, {"end_layer", std::uint64_t{opts.end_layer}},
         {"cache_prefix", opts.resume.generic_string()}, {"threads", std::uint64_t{opts.threads}},
         {"cache_mib", std::uint64_t{opts.cache_mib}}, {"positions", std::uint64_t{targets.size()}},
-        {"linear_isa", strix::cpu::isa_name(kernel.isa)}, {"parallel_mla", opts.parallel_mla},
+        {"linear_isa", strix::cpu::isa_name(kernel.isa)}, {"order", opts.row_sweep ? "row-sweep" : "ordered-fma"}, {"parallel_mla", opts.parallel_mla},
         {"table_mxfp4", opts.decode.table_mxfp4},
         {"mean_nll", loss / count}, {"perplexity", std::exp(loss / count)}, {"top1_hit_rate", hits / count},
         {"unigram_nll", unigram / count}, {"uniform_nll", std::log(static_cast<double>(shape.vocab))},
@@ -495,7 +505,7 @@ void run_prompt(const Json& request, unsigned index, const strix::serve::BpeToke
                                  strix::moe::ExpertProjection::gate_up, value);
         };
     }
-    ernie::CpuReference reference(shape, read, activation(opts.activation), project, expert_observer, execute_heads,
+    ernie::CpuReference reference(shape, read, activation(opts.activation, opts.row_sweep), project, expert_observer, execute_heads,
                                   ids.size() + opts.steps - 1);
     RunFiles files(folder);
     const auto observer = [&](auto pos, auto layer, const auto& result) {
@@ -558,7 +568,7 @@ void run_prompt(const Json& request, unsigned index, const strix::serve::BpeToke
         {"bos", opts.bos}, {"minimum_new_tokens", std::uint64_t{opts.min_new_tokens}},
         {"bf16_projections", opts.bf16}, {"multiply_fixed_gain", opts.fixed_gain},
         {"pack", !opts.packed.empty()}, {"teacher_forced", replay.has_value()},
-        {"ordered_simd", opts.simd}, {"table_mxfp4", opts.decode.table_mxfp4}, {"parallel_mla", opts.parallel_mla},
+        {"ordered_simd", opts.simd}, {"order", opts.row_sweep ? "row-sweep" : "ordered-fma"}, {"table_mxfp4", opts.decode.table_mxfp4}, {"parallel_mla", opts.parallel_mla},
         {"threads", static_cast<std::uint64_t>(opts.threads)}, {"cache_mib", static_cast<std::uint64_t>(opts.cache_mib)},
         {"prompt_tokens", static_cast<std::uint64_t>(ids.size())},
         {"generated_tokens", static_cast<std::uint64_t>(generated.size())},
@@ -585,13 +595,13 @@ int main(int argc, char** argv) try {
                      " [--bos] [--limit N] [--save-layers] [--dump-logits] [--resume TRACE_DIR]"
                      " [--rescore-layers] [--lens-stride N] [--head-store-f32] [--trace-sites]"
                      " [--start-layer N] [--end-layer N] [--threads N] [--cache-mib N] [--profile-host]"
-                     " [--ordered-simd] [--table-mxfp4] [--parallel-mla]"
+                     " [--ordered-simd] [--order ordered-fma|row-sweep] [--table-mxfp4] [--parallel-mla]"
                      " [--multimax checkpoint|identity]\n";
         return 2;
     }
     const fs::path checkpoint = argv[1], folder = argv[3];
     const auto opts = parse_options(argc, argv);
-    (void)activation(opts.activation);
+    (void)activation(opts.activation, opts.row_sweep);
     if (!fs::create_directory(folder)) throw std::invalid_argument("trace directory must be new");
 
     const auto tokenizer = strix::serve::load_ernie_tokenizer((checkpoint / "tokenizer.json").string());
@@ -629,10 +639,14 @@ int main(int argc, char** argv) try {
     if (opts.parallel_mla) execute_heads = [&](auto heads, const auto& work) {
         core::reference_row_ranges(lane, opts.threads, heads, work);
     };
+    if (opts.row_sweep && !opts.packed.empty()) throw std::invalid_argument("--order row-sweep does not combine with --pack");
     const auto kernel = strix::cpu::ordered_fma_kernel(opts.simd);
+    const auto sweep_kernel = strix::cpu::chunk16_kernel();
     const auto linear = [&](std::string_view name, auto matrix, auto in, auto out, unsigned groups = 1) {
         const auto started = opts.profile ? Clock::now() : Clock::time_point{};
-        if (opts.simd && kernel.isa != strix::cpu::Isa::scalar) {
+        if (opts.row_sweep) {
+            strix::cpu::parallel_row_sweep_matvec(sweep_kernel, lane, opts.threads, matrix, in, out, groups);
+        } else if (opts.simd && kernel.isa != strix::cpu::Isa::scalar) {
             strix::cpu::parallel_ordered_matvec(kernel, lane, opts.threads, matrix, in, out, groups);
         } else {
             core::parallel_linear_reference(lane, opts.threads, matrix, in, out, groups);

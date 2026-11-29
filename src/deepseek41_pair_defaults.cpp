@@ -229,6 +229,10 @@ bool startup_explicit(const strix::profile::Resolution& startup) {
 }
 }  // namespace
 
+bool promotion_key_wanted(const char* request) {
+    return strix::profile::promotion_key_wanted(ladder_rows, request != nullptr ? request : "");
+}
+
 PromptBand whole_prompt_band(const strix::profile::Resolution& startup) {
     namespace p = strix::profile;
     if ((startup.profile != p::Name::fast && !startup.is_turbo()) || startup_explicit(startup)) return {};
@@ -242,6 +246,24 @@ PromptBand whole_prompt_band(const strix::profile::Resolution& startup) {
         band.max = std::max(band.max, hi);
     }
     return band;
+}
+
+PrefillExecutions prefill_executions(const PrefillOptions& o, std::uint64_t prompt_tokens, std::uint32_t lanes,
+                                    std::string_view device_product) {
+    namespace p = strix::profile;
+    // The settings carry no pack / route / ranks: the promotion key spells those from the run's scope.
+    const std::string settings = "ds41-1017-q2,usb4-host-pair,ep,tp-attention," + std::string(o.row_split ? "row-split," : "no-row-split,") +
+            (o.cone ? "cone," : "no-cone,") + "head" + std::to_string(o.quality_head_rows) +
+            ",window8,attention-lanes4," + (o.moe_chunk_rows == 0U ? "moe-chunk-auto" : "moe-chunk-auto4096");
+    const p::JointWorkload workload{prompt_tokens, o.max_positions, lanes, o.chunk_rows,
+                                    o.max_rows == 0U ? o.max_positions : o.max_rows};
+    const auto capacity = o.promotion.route == "cli" && o.max_rows == 0U && o.max_positions == prompt_tokens
+        ? p::PromotionCapacity::prompt_sized : p::PromotionCapacity::fixed;
+    // The promotion key beside the ordinary execution (empty: the run did not read its scope, so no sealed promotion
+    // row decides). The ordinary spelling is the one the literal rows and receipts bind through.
+    return {p::ladder_execution({"hip", device_product, workload, settings}),
+            o.promotion.known() ? p::ladder_promotion_execution({"hip", device_product, workload, settings, o.promotion.scope()}, capacity)
+                                : std::string{}};
 }
 
 std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::profile::Resolution& startup,
@@ -260,20 +282,22 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
         o.decoder_replay_rows != 0U || o.trace || startup_explicit(startup))
         return std::nullopt;
 
-    const auto execution = p::ladder_execution({"hip", device_product,
-        {prompt_tokens, o.max_positions, lanes, o.chunk_rows, o.max_rows == 0U ? o.max_positions : o.max_rows},
-        "ds41-1017-q2,usb4-host-pair,ep,tp-attention," + std::string(o.row_split ? "row-split," : "no-row-split,") +
-            (o.cone ? "cone," : "no-cone,") + "head" + std::to_string(o.quality_head_rows) +
-            ",window8,attention-lanes4," + (o.moe_chunk_rows == 0U ? "moe-chunk-auto" : "moe-chunk-auto4096")});
+    const auto [execution, promotion] = prefill_executions(o, prompt_tokens, lanes, device_product);
     p::Inputs inputs;
     inputs.profile = startup.profile;
     inputs.env = [](const char*) -> const char* { return nullptr; };
+    // --allow-pending (the capture of a band that is not sealed yet): an unmeasured FAST cell runs as a benchmark opt-in and
+    // TURBO decoder_replay=256 is judged (its promotion_reference is reported); nothing changes without the switch.
+    inputs.allow_pending = startup.allow_pending;
     inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
+    inputs.regime.promotion_execution = promotion;
     auto out = p::resolve(profile_engine(), inputs);
-    // A drafter seed rides only on the bounded replay (its rows above the cut, seed <= R); D1 alone would widen its cone.
+    // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
+    // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
+    // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).
     if (const auto* d1 = out.find("d1_prefill"); o.draft_rows != 0U && d1 != nullptr && d1->value == "1") {
         const auto bound = resolved_replay_rows(out);
-        if (bound == 0U || o.draft_rows > bound) return std::nullopt;
+        if (bound != 0U && o.draft_rows > bound) return std::nullopt;
     }
     return out;
 }
@@ -471,13 +495,10 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     }
     if (app == App::serve) {
         def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows", "auto"});
-        const char* rows16 = env("STRIX_DS41_BATCH_ROWS16");
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||
             model.empty()) {
         } else if (strix::session::speculation_environment_off(env(strix::session::speculation_environment))) {
             notice("serve DSpark off (STRIX_MTP=0)");
-        } else if (rows16 != nullptr && rows16[0] == '1') {
-            notice("serve DSpark off (not qualified with STRIX_DS41_BATCH_ROWS16=1)");
         } else if ([&] {
             ServeCachePolicy cache;
             for (std::size_t i = 0; i < user.size(); ++i) {
