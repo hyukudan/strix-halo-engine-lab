@@ -224,12 +224,12 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
         }
         return;
     }
-    const std::uint32_t heads = c.engram_heads();
-    const std::size_t slot = std::size_t{heads} * c.engram_dim, bytes = std::size_t{heads} * c.engram_dim;
+    const std::uint32_t eheads = c.engram_heads();
+    const std::size_t slot = std::size_t{eheads} * c.engram_dim, bytes = std::size_t{eheads} * c.engram_dim;
     for (std::uint32_t r = 0; r < R; ++r) {
         auto& ids = engram_row_ids;
         auto& req = engram_row_requests;
-        ids.resize(heads);
+        ids.resize(eheads);
         engram_hash->at(tokens, vr.p0 + r, ordinal, ids);
         req.clear();
         for (const auto id : ids) req.push_back({0U, id});
@@ -242,13 +242,13 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
     pv.form = strix::engram::RowPrepForm::head_rms_bf16;
     pv.fmt = strix::engram::RowFormat{96U, strix::engram::RowScale::none};
     pv.rows = vr.erows;
-    pv.row_count = std::size_t{R} * heads;
+    pv.row_count = std::size_t{R} * eheads;
     pv.out = vr.e;
     pv.norm_weight = t(blk(l, "engram_lookup_norm.weight")).f();
-    pv.heads = heads;
+    pv.heads = eheads;
     pv.eps = c.engram_norm_eps;
     strix::engram::hip::enqueue_row_prep<strix::engram::RowPrepForm::head_rms_bf16, strix::engram::RowScale::none, 96U>(pv, s);
-    linear_vrows(blk(l, "engram_kv.weight"), vr.e, heads * c.engram_dim, 5U * c.hidden, R, vr.kvout, true, t(blk(l, "engram_kv_b.weight")).f());
+    linear_vrows(blk(l, "engram_kv.weight"), vr.e, eheads * c.engram_dim, 5U * c.hidden, R, vr.kvout, true, t(blk(l, "engram_kv_b.weight")).f());
     strix::engram::InjectView iv;
     iv.form = strix::engram::InjectForm::normalized_bf16;
     iv.stream = vr.x0;
