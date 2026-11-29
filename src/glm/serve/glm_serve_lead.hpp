@@ -1352,10 +1352,10 @@ private:
         Control c;
         c.cmd = static_cast<std::uint32_t>(Cmd::spec_draft);
         c.pslot = s;
-        const auto& sampler = active_[s]->sampler;
+        auto& sampler = active_[s]->sampler;
         c.pflags = request_draft_flags(sampler);
         strix::serve::PairSamplingRow choice;
-        if (c.pflags != 0) choice.sampler = &*active_[s]->sampler;
+        if (c.pflags != 0) choice.sampler = &*sampler;
         const auto t0 = Clock::now();
         (void)engine_round(c, nullptr, choice.sampler ? std::span(&choice, 1) : std::span<strix::serve::PairSamplingRow>{});
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
