@@ -137,6 +137,17 @@ void test_helpers() {
     const std::uint32_t pair[] = {1, 2};
     check(qgate_ids_sha256(pair) == "34fb5c825de7ca4aea6e712f19d439c1da0c92c37b423936c5f618545ca4fa1f",
           "ids digest = gate_v2.ids_digest");
+    // The Q-gate hashes little-endian u32 bytes via core::Sha256. Check padding/block boundaries.
+    check(qgate_ids_sha256(std::vector<std::uint32_t>(13U, 0x61616161U)) ==
+          "6c1b3dc7a706b9dc81352a6716b9c666c608d8626272c64b914ab05572fc6e84", "SHA-256 known answer: 52 bytes");
+    check(qgate_ids_sha256(std::vector<std::uint32_t>(14U, 0x61616161U)) ==
+          "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a", "SHA-256 known answer: 56 bytes");
+    check(qgate_ids_sha256(std::vector<std::uint32_t>(15U, 0x61616161U)) ==
+          "11ee391211c6256460b6ed375957fadd8061cafbb31daf967db875aebd5aaad4", "SHA-256 known answer: 60 bytes");
+    check(qgate_ids_sha256(std::vector<std::uint32_t>(16U, 0x61616161U)) ==
+          "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb", "SHA-256 known answer: 64 bytes");
+    check(qgate_ids_sha256(std::vector<std::uint32_t>(17U, 0x61616161U)) ==
+          "574c61e5f2aad36ec528ecf4c6de44793f9dab06b38d1c5a41f8a9d64b4ed53b", "SHA-256 known answer: 68 bytes");
     const float row[] = {0.0F, 0.0F};
     check(std::abs(qgate_row_nll(row, 1) - std::log(2.0)) < 1e-12, "nll of a uniform pair");
     for (std::size_t n = 0; n < 6; ++n) {
