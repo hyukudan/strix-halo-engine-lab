@@ -5,6 +5,7 @@
 // resolver.
 #include "strix/ernie/pair_speculation.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <condition_variable>
 #include <cstring>
@@ -452,14 +453,13 @@ void missing_model_arm() {
 
 void default_arms_identity() {
     constexpr std::uint32_t period = 8U;
-    std::uint32_t proposals = 0, latest = 0;
+    std::uint32_t proposals = 0;
     pr::FollowerDraft hooks;
     hooks.start = [](std::uint32_t prompt) { return prompt && prompt <= 120U; };
     hooks.keep = [](std::uint32_t, std::uint32_t) {};
-    hooks.propose = [&](std::span<const float>, std::uint32_t anchor, std::uint32_t position,
+    hooks.propose = [&](std::span<const float>, std::uint32_t anchor, std::uint32_t,
                         std::span<std::uint32_t> ids) {
         ++proposals;
-        latest = position;
         for (auto& id : ids) {
             anchor = (anchor + 1U) % period;
             id = anchor;
@@ -489,13 +489,54 @@ void default_arms_identity() {
           "default arms preserve committed input state after rejection and the compressor boundary");
     check(serial.follow_device.last_hashes == automatic.follow_device.last_hashes,
           "default arms preserve the bits of the committed logits");
-    check(selected.speculation.find("\"arms\":2") != std::string::npos && proposals != 0U && latest <= 120U,
-          "the selector probes the model and retires it beyond its frontier");
+    check(selected.speculation.find("\"arms\":2") != std::string::npos && proposals != 0U,
+          "the selector exercises the model arm");
     check(selected.speculation.find(" | lookup passes ") != std::string::npos &&
               selected.speculation.find(" | lookup passes 0 ") == std::string::npos,
           "the shared selector runs the lookup arm");
     check(pr::verify_room(126U) == 2U && pr::verify_room(127U) == 1U && pr::verify_room(128U) == pr::kVerifyRows,
           "verification respects each compressor group");
+}
+
+// The adaptive selector uses measured wall-clock costs. Test the actual model frontier
+// independently of which arm wins a short synthetic decode on a loaded CI runner.
+void draft_frontier() {
+    struct Slot {
+        unsigned calls = 0;
+        bool model_ready() const { return true; }
+        void propose(std::uint32_t anchor, std::uint32_t depth, std::vector<std::uint32_t>& out) {
+            ++calls;
+            out.assign(depth, anchor);
+        }
+    } slot;
+    namespace er = strix::ernie;
+    constexpr std::uint64_t last = er::draft_data::speculation::context_positions - er::dspark_declaration.block;
+    pr::PairDraft<Slot> automatic(slot, "auto");
+    const auto arms = automatic.chain_arms(0U, 7U, last);
+    const auto it = std::find_if(arms.begin(), arms.end(), [](const auto& arm) {
+        return arm.name == er::dspark_declaration.id;
+    });
+    check(it != arms.end() && it->chain && it->available, "auto declares the bounded DSpark arm");
+    if (it == arms.end() || !it->chain || !it->available) return;
+    check(it->available(last - 1U, 2U) && it->available(last, 2U) &&
+          !it->available(last + 1U, 2U) && !it->available(last, 1U),
+          "DSpark availability honors the actual context frontier and verify width");
+    std::vector<std::uint32_t> out;
+    it->chain->draft({}, 1U, out);
+    check(slot.calls == 1U && out == std::vector<std::uint32_t>{7U}, "last legal position still drafts");
+    const std::uint32_t emitted[]{8U};
+    it->chain->accept(emitted);
+    it->chain->draft({}, 1U, out);
+    check(slot.calls == 1U && out.empty(), "crossing the frontier declines without sending a proposal or retaining stale ids");
+
+    pr::PairDraft<Slot> explicit_model(slot, er::dspark_declaration.id);
+    auto* chain = explicit_model.chain_drafter(0U, 9U, last + 1U);
+    check(chain != nullptr, "explicit DSpark has a chain binding");
+    if (chain) {
+        out.push_back(99U);
+        chain->draft({}, 1U, out);
+        check(slot.calls == 1U && out.empty(), "explicit DSpark also declines past its frontier");
+    }
 }
 
 void options() {
@@ -547,6 +588,7 @@ int main() {
         verify_rollback();
         missing_model_arm();
         default_arms_identity();
+        draft_frontier();
         options();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
