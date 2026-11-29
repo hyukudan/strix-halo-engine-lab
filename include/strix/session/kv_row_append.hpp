@@ -47,7 +47,12 @@ struct VisitCacheLayout {
     constexpr std::uint64_t kv_elements() const { return std::uint64_t{kv_rows} * kv.width; }
     constexpr std::uint64_t kv_bytes() const { return kv_elements() * sizeof(std::uint16_t) * 2U; }
     constexpr std::uint64_t convolution_elements(std::size_t stream) const {
-        return std::uint64_t{history_rows} * convolution_widths.at(stream);
+        if constexpr (Streams == 0U) {  // no stream: every index is out of range (and no unreachable product for MSVC)
+            static_cast<void>(stream);
+            throw std::out_of_range("visit cache layout: no convolution stream");
+        } else {
+            return std::uint64_t{history_rows} * convolution_widths.at(stream);
+        }
     }
 };
 
