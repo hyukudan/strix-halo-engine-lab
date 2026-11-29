@@ -25,9 +25,9 @@ LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 ANNOUNCES = re.compile(r"declin|unmeasured regime", re.IGNORECASE)
 # Counters and statistics ("declined=%llu", "declined=" followed by a value) report a count, not a lever decision.
 COUNTER = re.compile(r"declined\s*=\s*(%|$)", re.IGNORECASE)
-# A pure whitespace-separated row of unsigned long long counters is also telemetry.
-# Require numeric fields on both sides, and match the whole literal (not a decline reason).
-SPACE_COUNTER_ROW = re.compile(r"(?:[a-z]+(?: [a-z]+)* %llu )+declined %llu(?: [a-z]+(?: [a-z]+)* %llu)+(?:\\n)?")
+# The shared turn/checkpoint telemetry row predates the key=value counter convention.
+# Match its exact field names: arbitrary numeric labels can still describe a real decline.
+SPACE_COUNTER_ROW = re.compile(r"turns kept %llu refused %llu checkpoints %llu declined %llu capture failed %llu(?:\\n)?")
 STREAM = re.compile(r"\bstd::cerr\b|\bcerr\s*<<|\bstderr\b|\bstd::clog\b")
 RECORDED = re.compile(r"\brecord_decline\s*\(|[.>]decline\s*\(|\ball_on::engaged\s*\(|\bdeclined\.(push_back|emplace_back)\s*\("
                       r"|\bDecline\s*\{")
