@@ -36,7 +36,7 @@ int main() {
         try { (void)ds::parse_mode(value); } catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "strict mode parser");
     }
-    check(ds::parse_inflight(nullptr) == 8 && ds::parse_inflight("8") == 8 && ds::parse_inflight("0") == 0, "inflight guard");
+    check(ds::parse_inflight(nullptr) == 1 && ds::parse_inflight("8") == 8 && ds::parse_inflight("0") == 0, "inflight guard");
     for (const auto& value : {"", "-1", "9", "1.5", "nan", "4294967296", "1x"}) {
         bool rejected = false;
         try { (void)ds::parse_inflight(value); } catch (const std::invalid_argument&) { rejected = true; }
