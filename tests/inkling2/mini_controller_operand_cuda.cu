@@ -123,10 +123,10 @@ int main() {
     }
     Buffer<std::uint16_t> down(std::size_t{kRank} * kController.down_operand_elements());
     Buffer<std::uint16_t> forget(std::size_t{kWidth} * kRank), gain(forget.size), norm(kWidth);
-    std::ranges::fill(down.span(), 0x3C00U);
-    std::ranges::fill(forget.span(), 0x3C00U);
-    std::ranges::fill(gain.span(), 0x3C00U);
-    std::ranges::fill(norm.span(), 0x3F80U);
+    std::ranges::fill(down.span(), std::uint16_t{0x3C00U});
+    std::ranges::fill(forget.span(), std::uint16_t{0x3C00U});
+    std::ranges::fill(gain.span(), std::uint16_t{0x3C00U});
+    std::ranges::fill(norm.span(), std::uint16_t{0x3F80U});
 
     const auto test = [&](std::string_view name, core::Bf16Operand expected, bool require_difference = false) {
         return run_case(name, context.get(), down, forget, gain, raw.span(), message.span(), norm.data,
@@ -136,7 +136,7 @@ int main() {
     forget.data[0] = 0x7F80U;
     const bool infinite = test("infinite forget", core::Bf16Operand::fp32, true);
     forget.data[0] = 0x3C00U;
-    std::ranges::fill(down.span(), 0x7F00U);
+    std::ranges::fill(down.span(), std::uint16_t{0x7F00U});
     const bool oversized = test("oversized finite down", core::Bf16Operand::fp32, true);
     return finite && infinite && oversized ? 0 : 1;
 }

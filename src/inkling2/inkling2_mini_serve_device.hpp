@@ -40,8 +40,9 @@ inline MiniServeCohort make_mini_device_cohort(
     // budget: lane-banded gains do not select).
     const weight::WeightLoadExtent extent{opt.context, opt.slots ? rows : 0U};
     auto weight_options = opt.weight_options;
-    const bool request_weights_enabled = kServeHip && opt.slots == 1U &&
-        opt.served_cli_route && serve::request_weight_routing_enabled();
+    bool request_weights_enabled = false;  // HIP serving only; set at run time so CUDA builds see no constant condition
+    if constexpr (kServeHip)
+        request_weights_enabled = opt.slots == 1U && opt.served_cli_route && serve::request_weight_routing_enabled();
     bool profiled_dual_image = false;
     bool expanded_residency = false;
     // The SP4 attention + head column in this instance's decode regime (the command line's rule with its own extent).
