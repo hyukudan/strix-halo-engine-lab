@@ -282,7 +282,7 @@ struct Q4KFactors {
 STRIX_LOWPREC_HD Q4KFactors q4k_factors(const std::uint8_t* packed, unsigned group) noexcept {
     if (group < 4U) return {packed[group] & 63U, packed[group + 4U] & 63U};
     return {(packed[group + 4U] & 15U) | ((static_cast<unsigned>(packed[group - 4U]) >> 6U) << 4U),
-            (static_cast<unsigned>(packed[group + 4U]) >> 4U) | ((packed[group] >> 6U) << 4U)};
+            (static_cast<unsigned>(packed[group + 4U]) >> 4U) | ((static_cast<unsigned>(packed[group]) >> 6U) << 4U)};
 }
 
 // Raw bits for scalar and nibble-packed operands. SP and Q4K use dedicated
