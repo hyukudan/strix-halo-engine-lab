@@ -34,7 +34,11 @@ void check_shared_context_cache() {
     constexpr unsigned anchor = window + block + 1U;
     constexpr unsigned end = anchor + block;
     const MiniDSparkCachePlan plan(end, 1U);
+    static_assert(MiniDSparkCachePlan::Layout::stream_count == 0U);
+    require(plan.convolution_elements() == 0U && plan.convolution_bytes() == 0U &&
+            plan.convolution_row_elements() == 0U, "DSpark must not reserve convolution history");
     session::ResidentRowSlot<MiniDSparkCachePlan, TestBuffer> resident(plan);
+    require(resident.history().empty(), "DSpark resident convolution history must be empty");
     const auto planes = resident.planes();
     constexpr unsigned elements = end * kKvWidth;
     std::vector<float> keys(elements), values(elements);
