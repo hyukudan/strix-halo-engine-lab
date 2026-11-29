@@ -37,6 +37,8 @@ def main():
     check("a real decline alongside telemetry still fails", len(cd.scan_text("src/a.hpp", mixed)[0]) == 1)
     single = ('void f() { std::fprintf(stderr, "lever declined %llu rows\\n", a); }\n')
     check("a decline with a numeric reason still fails", len(cd.scan_text("src/a.hpp", single)[0]) == 1)
+    ambiguous = ('void f() { std::fprintf(stderr, "lever %llu declined %llu requested rows %llu\\n", a, b, c); }\n')
+    check("numeric labels around a real decline still fail", len(cd.scan_text("src/a.hpp", ambiguous)[0]) == 1)
     check("a literal never written to the error stream is not a site", cd.scan_text("src/a.hpp", NOT_STREAM) == ([], 0))
     found, recorded = cd.scan_text("src/a.hpp", ENGAGED)
     check("the --all-on record counts as recorded", found == [] and recorded == 2)
