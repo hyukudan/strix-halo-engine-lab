@@ -65,7 +65,7 @@ struct CohortNative {
                std::vector<double>& probability) {
         const auto d = run.draft(slot, anchor, pos);
         tokens.assign(d.tokens.begin(), d.tokens.end());
-        probability.assign(d.confidence.begin(), d.confidence.end());
+        probability.clear();  // the device block carries tokens only (greedy DSpark), as the cohort's propose_slot
     }
     void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
                         std::span<std::uint32_t> out) {
