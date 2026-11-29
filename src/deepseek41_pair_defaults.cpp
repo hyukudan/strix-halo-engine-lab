@@ -295,9 +295,23 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
     // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
     // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).
+    // A seed wider than the band's R cannot ride on the bounded replay (the run refuses draft_rows > R): only the
+    // replay lever declines, to the no-replay-row composition above (D1 alone, its own qualified ladder rows), and the
+    // receipt states it; declining the whole profile ran the prompt on the exact route.
     if (const auto* d1 = out.find("d1_prefill"); o.draft_rows != 0U && d1 != nullptr && d1->value == "1") {
         const auto bound = resolved_replay_rows(out);
-        if (bound != 0U && o.draft_rows > bound) return std::nullopt;
+        if (bound != 0U && o.draft_rows > bound)
+            for (auto& entry : out.entries)
+                if (entry.lever != nullptr && entry.lever->name == std::string_view("decoder_replay")) {
+                    if (entry.requested.empty()) entry.requested = entry.value;
+                    entry.value = "0";
+                    // the route line is the decline's reason; the R cell's references are not claimed by this run
+                    entry.ladder = "drafter seed of " + std::to_string(o.draft_rows) + " rows exceeds R = " +
+                                   std::to_string(bound) + ": D1 keeps the seed in its exact cone";
+                    entry.ladder_lowered = true;
+                    entry.ladder_reference.clear();
+                    entry.promotion_reference.clear();
+                }
     }
     return out;
 }

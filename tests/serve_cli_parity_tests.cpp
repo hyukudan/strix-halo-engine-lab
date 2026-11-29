@@ -547,9 +547,14 @@ void ds41() {
         ds::PrefillOptions seeded;
         seeded.world = 2;
         seeded.max_positions = 36864;
-        seeded.draft_rows = 513;  // a seed wider than R: the bounded plan refuses it, so the band declines
-        check(cells(seeded, "0", 8192U, pd::App::serve, "fast").at("d1_prefill") == "declined",
-              "ds41: a seed wider than the replay bound declines D1");
+        seeded.draft_rows = 513;  // a seed wider than R: the bounded plan refuses it, so only the replay declines
+        {
+            const auto wide = cells(seeded, "0", 8192U, pd::App::serve, "fast");
+            check(wide.at("d1_prefill") == "1" && wide.at("decoder_replay") == "0",
+                  "ds41: a seed wider than the replay bound keeps D1 without the replay");
+            check(wide.at("profile.receipt").find("exceeds R = 512") != std::string::npos,
+                  "ds41: the receipt states the replay decline of a seed wider than R");
+        }
         // Where the band has no replay row (8,193..32,768) the seed does not decline, whatever its width.
         for (const std::uint32_t seed : {128U, 513U}) {
             seeded.draft_rows = seed;
