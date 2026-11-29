@@ -6,6 +6,7 @@
 #include "glm/serve/glm_serve_lead.hpp"
 #include "glm/serve/glm_serve_import.hpp"
 #include "glm/serve/glm_serve_selftest.hpp"
+#include "glm/serve/glm_serve_spec_window.hpp"
 #include "glm/serve/glm_serve_vision.hpp"
 #include "glm/rtxpf/import/glm_import_socket.hpp"
 
@@ -167,6 +168,7 @@ struct FakeEng {
         spec[s] = {};
         spec[s].seeded = true;
         spec[s].p = frontier[s];
+        spec[s].anchor = anchor[s];
         const auto g = guess(fold(h[s], anchor[s]));
         spec[s].drafts.push_back(g.first);
         spec[s].conf.push_back(g.second);
@@ -907,9 +909,147 @@ struct SampledFake : FakeEng {
         FakeEng::mtp_enter(r, w, from_seed);
     }
     void mtp_enter(std::uint32_t r, const gs::WireRow& w, bool from_seed, gs::SampledRun run) {
-        if (from_seed || (run.flags & gs::kRunSampleDrafts) == 0) throw std::runtime_error("fake sampled mtp_enter: flags");
+        if ((run.flags & gs::kRunSampleDrafts) == 0) throw std::runtime_error("fake sampled mtp_enter: flags");
+        if (from_seed) {  // the C1 decoder takes over a chain the batched verify drew under the request's flags
+            const auto& st = spec.at(w.slot);
+            if (st.flags != gs::draft_flags_of(run.flags) || (run.sampler != nullptr) != (st.kept.size() == st.drafts.size()) ||
+                (run.sampler && (st.kept.empty() || st.kept[0].token != st.drafts[0] || st.kept[0].position != w.pos + 1)))
+                throw std::runtime_error("fake sampled mtp_enter: the batched chain was not drawn under the request's flags");
+            ++sampled_seed_enters;
+            FakeEng::mtp_enter(r, w, true);
+            return;
+        }
         ++sampled_enters;
         mtp_enter(r, w, from_seed);
+    }
+    // ---- batched verify (G2) of sampled windows, through the server's window rule (gs::decide_spec_window). A slot
+    // whose last window was sampled follows the logits model (its drafter: argmax_draft, or drawn from draft_slice).
+    using FakeEng::spec_verify;
+    std::vector<bool> logit_slot = std::vector<bool>(8, false);
+    std::uint64_t g2_sampled_windows = 0, g2_sampled_drafted = 0, g2_multi_sampled = 0, spec_draws = 0, sampled_seed_enters = 0;
+    static std::uint32_t argmax_draft(std::uint64_t x) { return ((x >> 17) % 4U) != 0 ? peak(x) : (peak(x) + 1U) % kFakeVocab; }
+    // the next draft of slot s's chain (state x after its anchor and drafts) in the logits model
+    void push_logit_draft(std::uint32_t s, std::uint64_t x, std::uint32_t flags, gs::Channel& ch, strix::TokenSampler* sampler,
+                          gs::SampleWire& wire) {
+        auto& st = spec.at(s);
+        std::uint32_t d = argmax_draft(x);
+        if (flags != 0) {
+            strix::TokenDraft kept;
+            std::vector<float> local;
+            const bool paired = ch.paired();
+            d = gs::draw_spec_draft(gs::SampledRun{&ch, sampler, flags}, wire, paired ? kFakeSlice : 0U, kFakeVocab,
+                                    st.p + 1U + st.drafts.size(),
+                                    [&] { local = draft_slice(x, paired); return std::span<const float>(local); }, &kept);
+            if (sampler) st.kept.push_back(std::move(kept));
+            ++spec_draws;
+        }
+        st.drafts.push_back(d);
+        st.conf.push_back(d == peak(x) ? 0.85F : 0.35F);
+    }
+    std::uint32_t spec_draft(std::uint32_t s) {
+        if (!logit_slot.at(s)) return FakeEng::spec_draft(s);
+        plain_call();
+        if (!spec[s].seeded || spec[s].drafts.empty() || spec[s].flags != 0) throw std::runtime_error("fake spec_draft: no argmax chain");
+        auto& st = spec[s];
+        const auto x = chain(s);
+        const auto d = argmax_draft(x);
+        st.drafts.push_back(d);
+        st.conf.push_back(d == peak(x) ? 0.85F : 0.35F);
+        ++spec_drafts;
+        log.push_back("draft " + std::to_string(s));
+        return d;
+    }
+    std::uint32_t spec_draft(std::uint32_t s, gs::SampledRun run) {
+        plain_call();
+        auto& st = spec.at(s);
+        if (!logit_slot.at(s) || !st.seeded || st.drafts.empty() || st.flags != run.flags)
+            throw std::runtime_error("fake sampled spec_draft: the chain was not drawn under these flags");
+        gs::SampleWire wire{run.ch, 0};
+        push_logit_draft(s, chain(s), run.flags, *run.ch, run.sampler, wire);
+        ++spec_drafts;
+        log.push_back("draft " + std::to_string(s));
+        return st.drafts.back();
+    }
+    std::vector<std::uint32_t> spec_verify(std::span<const gs::WireRow> rows, std::span<const std::uint32_t> budgets,
+                                           gs::SpecSampling sampling) {
+        plain_call();
+        namespace sp = strix::glm::spec;
+        const auto win = gs::windows_of(rows, slots, 1U << 30);
+        if (budgets.size() != win.size()) throw std::runtime_error("fake spec_verify: budgets");
+        const bool paired = sampling.ch->paired(), lead = sampling.ch->rank() == 0;
+        gs::SampleWire wire{sampling.ch, 0};
+        // every window is decided before any commit or catch-up (the server reads all verify rows first)
+        std::vector<sp::Accepted> acc(win.size());
+        std::vector<std::vector<std::uint32_t>> drafts(win.size());
+        unsigned sampled_windows = 0;
+        std::string l = "verify";
+        for (std::size_t i = 0; i < win.size(); ++i) {
+            const auto& w = win[i];
+            const auto s = w.slot;
+            const std::uint32_t f = sampling.window(i);
+            if (rows[w.row0].pos != frontier[s]) throw std::runtime_error("fake spec_verify: anchor position");
+            for (std::uint32_t j = 1; j < w.n; ++j) {
+                drafts[i].push_back(rows[w.row0 + j].token);
+                if (j > spec[s].drafts.size() || spec[s].drafts[j - 1] != drafts[i].back()) throw std::runtime_error("fake spec_verify: drafts");
+            }
+            if (w.n > 1 && spec[s].flags != gs::draft_flags_of(f)) throw std::runtime_error("fake spec_verify: drafts drawn under other flags");
+            std::vector<std::uint32_t> target;
+            std::vector<std::uint64_t> xs;
+            std::uint64_t x = h[s];
+            for (std::uint32_t j = 0; j < w.n; ++j) {
+                x = fold(x, rows[w.row0 + j].token);
+                xs.push_back(x);
+                target.push_back(f == 0 ? tok(x) : peak(x));
+            }
+            if (f == 0 && rows[w.row0].token != anchor[s]) throw std::runtime_error("fake spec_verify: anchor");
+            std::vector<float> local;
+            acc[i] = gs::decide_spec_window(f, lead, paired ? kFakeSlice : 0U, kFakeVocab, lead && f ? &sampling.choices[i] : nullptr,
+                rows[w.row0].pos, drafts[i], spec[s].kept, target, sp::kNoFlag, budgets[i], wire,
+                [&](std::size_t r) { local = slice(xs.at(r), paired); return std::span<const float>(local); });
+            if (f != 0) {
+                ++sampled_windows;
+                ++g2_sampled_windows;
+                if (w.n > 1) ++g2_sampled_drafted;
+                if (lead) {
+                    lead_accepted = sampling.choices[i].sampler->stats().accepted;
+                    lead_rejected = sampling.choices[i].sampler->stats().rejected;
+                    lead_coupled = sampling.choices[i].sampler->coupled();
+                }
+            }
+            l += " " + std::to_string(s) + "@" + std::to_string(rows[w.row0].pos) + "+" + std::to_string(w.n) + (f ? "s" : "");
+        }
+        if (sampled_windows > 1) ++g2_multi_sampled;
+        std::vector<std::uint32_t> out;
+        for (std::size_t i = 0; i < win.size(); ++i) {
+            const auto& w = win[i];
+            const auto s = w.slot;
+            const std::uint32_t f = sampling.window(i);
+            for (unsigned j = 0; j < acc[i].rows; ++j) (void)row(s, rows[w.row0 + j].token);
+            std::vector<std::uint32_t> emitted(drafts[i].begin(), drafts[i].begin() + acc[i].m);
+            if (acc[i].has_bonus) emitted.push_back(acc[i].bonus);
+            anchor[s] = emitted.back();
+            out.push_back(static_cast<std::uint32_t>(emitted.size()));
+            out.insert(out.end(), emitted.begin(), emitted.end());
+            logit_slot.at(s) = f != 0;
+            if (acc[i].stop) {
+                spec[s] = {};
+            } else if (f == 0) {
+                seed_spec(s);
+            } else {  // the catch-up seed in the logits model, drawn on the lead when the request draws its drafts
+                spec[s] = {};
+                spec[s].seeded = true;
+                spec[s].p = frontier[s];
+                spec[s].anchor = anchor[s];
+                spec[s].flags = gs::draft_flags_of(f);
+                push_logit_draft(s, fold(h[s], anchor[s]), spec[s].flags, *sampling.ch,
+                                 lead ? sampling.choices[i].sampler : nullptr, wire);
+            }
+        }
+        ++spec_verifies;
+        if (win.size() > 1) ++multi_slot_verifies;
+        log.push_back(l);
+        wait();
+        return out;
     }
     std::vector<std::uint32_t> mtp_run(std::uint32_t s, std::uint32_t budget, std::uint32_t n, gs::SampledRun run) {
         if (dec && dec_flags != run.flags) throw std::runtime_error("fake sampled mtp_run: flags changed under an open decoder");
@@ -1006,6 +1146,9 @@ struct SampledServe {
     std::string error;
     std::uint64_t window_rows = 0, stop_cuts_row0 = 0;
     std::vector<std::uint64_t> leave_frontier0, leave_frontier1;  // the committed frontier at each mtp_leave, per rank
+    std::vector<std::string> log1;
+    std::uint64_t g2_sampled_windows = 0, g2_sampled_drafted = 0, g2_multi_sampled = 0, spec_draws = 0, sampled_seed_enters = 0;
+    std::uint64_t g2_seed_enters = 0;  // mtp_enter from a batched chain (any request)
 };
 // One pair (loopback) serving `jobs`; sequential = one request at a time (the C1 route), otherwise all queued at once.
 SampledServe serve_sampled(const std::vector<sv::GenerationJob>& jobs, bool sampled_mtp, bool sequential, bool g2 = false,
@@ -1028,7 +1171,7 @@ SampledServe serve_sampled(const std::vector<sv::GenerationJob>& jobs, bool samp
         }
     });
     std::atomic<bool> stop{false};
-    sv::GenerationQueue queue(16);
+    sv::GenerationQueue queue(std::max<std::size_t>(16, jobs.size()));
     gs::LeadConfig lc;
     lc.slots = 4;
     lc.capacity = 4096;
@@ -1099,6 +1242,13 @@ SampledServe serve_sampled(const std::vector<sv::GenerationJob>& jobs, bool samp
     out.stop_cuts_row0 = e0.stop_cuts_row0;
     out.leave_frontier0 = e0.leave_frontier;
     out.leave_frontier1 = e1.leave_frontier;
+    out.log1 = e1.log;
+    out.g2_sampled_windows = e0.g2_sampled_windows;
+    out.g2_sampled_drafted = e0.g2_sampled_drafted;
+    out.g2_multi_sampled = e0.g2_multi_sampled;
+    out.spec_draws = e0.spec_draws;
+    out.sampled_seed_enters = e0.sampled_seed_enters;
+    for (const auto& l : e0.log) out.g2_seed_enters += l.rfind("enter-seed", 0) == 0;
     return out;
 }
 
@@ -1288,10 +1438,199 @@ void test_sampled_mtp_replay() {
         const bool threw = throws_with([&] { first = gs::replay(units, solo, pf, prompt, true, 2, 64, nullptr, choice); }, "");
         CHECK(!threw && first.size() == 1 && first[0] == gs::kPrefillPending);
     }
-    static_assert(gs::kControlVersion == 16);
     std::printf("sampled MTP replay: flags and the lead's sampler reach the engine; unknown flags and engines refused\n");
 }
 
+
+// ---- sampled requests in batched verify (G2)
+// Concurrent sampled requests with G2 on decode through multi-slot verify windows (both ranks make the same engine calls
+// in the same order) and, under coupled acceptance, keep the tokens of plain sampling of the same seeds: drafts drawn
+// (T 0.9) or argmax (T 0.5), forced rejections, greedy neighbours, stop ids and the hand-over to the C1 decoder.
+void test_sampled_g2_serve() {
+    std::vector<sv::GenerationJob> hot, cool;
+    for (unsigned i = 0; i < 3; ++i) {
+        hot.push_back(sampled_job(i, 0.9, 40));
+        cool.push_back(sampled_job(i, 0.5, 40));
+    }
+    const auto report = [](const char* what, const SampledServe& r) {
+        if (!r.error.empty()) std::fprintf(stderr, "sampled G2 %s error: %s\n", what, r.error.c_str());
+    };
+    const auto hot_plain = serve_sampled(hot, false, true);
+    const auto hot_g2 = serve_sampled(hot, true, false, true);
+    report("hot", hot_g2);
+    CHECK(hot_plain.error.empty() && hot_g2.error.empty() && hot_g2.tokens == hot_plain.tokens);
+    CHECK(hot_g2.g2_cycles > 0 && hot_g2.g2_sampled_windows > 0 && hot_g2.g2_sampled_drafted > 0 && hot_g2.g2_multi_sampled > 0);
+    CHECK(hot_g2.spec_draws > 0 && hot_g2.lead_accepted > 0 && hot_g2.log0 == hot_g2.log1);
+    const auto cool_plain = serve_sampled(cool, false, true);
+    const auto cool_g2 = serve_sampled(cool, true, false, true);
+    report("cool", cool_g2);
+    CHECK(cool_plain.error.empty() && cool_g2.error.empty() && cool_g2.tokens == cool_plain.tokens);
+    CHECK(cool_g2.g2_sampled_drafted > 0 && cool_g2.g2_multi_sampled > 0 && cool_g2.spec_draws == 0 && cool_g2.log0 == cool_g2.log1);
+    // a rejection whose token equals its draft, at row 0 of every window and at every depth in turn
+    for (const std::uint32_t row : {0U, strix::TokenSamplerOptions::forced_rejection_rotate}) {
+        const auto forced = serve_sampled(hot, true, false, true, strix::SampledAcceptance::coupled, row);
+        report("forced", forced);
+        CHECK(forced.error.empty() && forced.tokens == hot_plain.tokens && forced.lead_rejected > 0 && forced.g2_sampled_drafted > 0);
+        CHECK(forced.log0 == forced.log1);
+    }
+    // greedy neighbours: the greedy request's tokens equal its run alone, the sampled ones plain sampling's
+    std::vector<sv::GenerationJob> mixed = hot;
+    mixed.insert(mixed.begin() + 1, sampled_job(5, 0.0, 40));
+    const auto greedy_alone = serve_sampled({mixed[1]}, true, true);
+    const auto both = serve_sampled(mixed, true, false, true);
+    report("mixed", both);
+    CHECK(both.error.empty() && both.tokens.size() == 4 && greedy_alone.tokens.size() == 1);
+    if (both.tokens.size() == 4 && greedy_alone.tokens.size() == 1) {
+        CHECK(both.tokens[1] == greedy_alone.tokens[0]);
+        CHECK(both.tokens[0] == hot_plain.tokens[0] && both.tokens[2] == hot_plain.tokens[1] && both.tokens[3] == hot_plain.tokens[2]);
+    }
+    CHECK(both.g2_sampled_windows > 0 && both.log0 == both.log1);
+    // stop ids: each request stops at a token of its free-running output; the window ends there on both ranks
+    std::vector<sv::GenerationJob> stopping = hot;
+    std::vector<std::vector<std::uint32_t>> want;
+    for (std::size_t i = 0; i < stopping.size(); ++i) {
+        const auto& all = hot_plain.tokens.at(i);
+        std::size_t k = 6 + 5 * i;
+        while (k + 1 < all.size() && std::find(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k), all[k]) != all.begin() + static_cast<std::ptrdiff_t>(k)) ++k;
+        stopping[i].stop_tokens = {all.at(k)};
+        want.emplace_back(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k) + 1);
+    }
+    const auto stop_plain = serve_sampled(stopping, false, true);
+    const auto stop_g2 = serve_sampled(stopping, true, false, true);
+    report("stops", stop_g2);
+    CHECK(stop_plain.error.empty() && stop_g2.error.empty() && stop_plain.tokens == want && stop_g2.tokens == want);
+    CHECK(stop_g2.g2_sampled_windows > 0 && stop_g2.log0 == stop_g2.log1);
+    // hand-over: requests of different lengths; the last one alone opens the C1 decoder from its batched chain
+    std::vector<sv::GenerationJob> uneven = hot, uneven_cool = cool;
+    for (auto* v : {&uneven, &uneven_cool}) {
+        (*v)[0].max_tokens = 12;
+        (*v)[1].max_tokens = 24;
+        (*v)[2].max_tokens = 64;
+    }
+    const auto uneven_plain = serve_sampled(uneven, false, true), uneven_g2 = serve_sampled(uneven, true, false, true);
+    const auto ucool_plain = serve_sampled(uneven_cool, false, true), ucool_g2 = serve_sampled(uneven_cool, true, false, true);
+    report("hand-over", uneven_g2);
+    report("hand-over cool", ucool_g2);
+    CHECK(uneven_g2.error.empty() && uneven_g2.tokens == uneven_plain.tokens && uneven_g2.log0 == uneven_g2.log1);
+    CHECK(ucool_g2.error.empty() && ucool_g2.tokens == ucool_plain.tokens && ucool_g2.log0 == ucool_g2.log1);
+    CHECK(uneven_g2.sampled_seed_enters > 0 && uneven_g2.mtp_rounds > 0 && ucool_g2.g2_seed_enters > 0 && ucool_g2.mtp_rounds > 0);
+    std::printf("sampled G2: coupled tokens == plain sampling (T0.9 %llu sampled windows, %llu multi-slot, %llu drawn drafts; "
+                "T0.5; forced rejection row 0 / rotate; beside greedy; stop ids; hand-over to C1 %llu / %llu seed enters)\n",
+                static_cast<unsigned long long>(hot_g2.g2_sampled_windows), static_cast<unsigned long long>(hot_g2.g2_multi_sampled),
+                static_cast<unsigned long long>(hot_g2.spec_draws), static_cast<unsigned long long>(uneven_g2.sampled_seed_enters),
+                static_cast<unsigned long long>(ucool_g2.g2_seed_enters));
+}
+
+// Rejection acceptance in G2 is exact in distribution, not per seed: every emitted token of many seeded requests is
+// scored against the target distribution of its own row (the fake's logits along the emitted history, the request's
+// sampling transform). Bins by the token's rank in that distribution; Pearson's statistic over the pooled expected
+// counts must stay below the 0.001 critical value (3 degrees of freedom), for plain sampling and for rejection in G2,
+// while the same tokens scored against the drafter's distribution must fail (the sample size separates p from q).
+struct RankBins {
+    std::array<double, 4> expected{}, observed{};
+    static std::size_t bin(std::size_t rank) { return rank == 0 ? 0U : rank < 4 ? 1U : rank < 16 ? 2U : 3U; }
+    void add(const strix::TokenDistribution& d, std::uint32_t token) {
+        std::vector<std::pair<double, std::uint32_t>> by;
+        for (std::uint32_t t = 0; t < kFakeVocab; ++t) by.push_back({d.probability(t), t});
+        std::stable_sort(by.begin(), by.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (std::size_t r = 0; r < by.size(); ++r) {
+            expected[bin(r)] += by[r].first;
+            if (by[r].second == token) observed[bin(r)] += 1.0;
+        }
+    }
+    [[nodiscard]] double chi2() const {
+        double x = 0;
+        for (std::size_t b = 0; b < expected.size(); ++b)
+            if (expected[b] > 0) x += (observed[b] - expected[b]) * (observed[b] - expected[b]) / expected[b];
+        return x;
+    }
+};
+std::pair<RankBins, RankBins> score_sampled(const std::vector<sv::GenerationJob>& jobs, const std::vector<std::vector<std::uint32_t>>& tokens) {
+    RankBins target, draft;
+    for (std::size_t i = 0; i < jobs.size() && i < tokens.size(); ++i) {
+        const auto sampler = sv::make_pair_sampler(jobs[i]);
+        std::uint64_t x = 14695981039346656037ULL;  // the fake's reset state, then the prompt
+        for (const auto t : jobs[i].prompt) x = FakeEng::fold(x, t);
+        for (const auto t : tokens[i]) {
+            std::vector<float> lp(kFakeVocab), lq(kFakeVocab);
+            for (std::uint32_t v = 0; v < kFakeVocab; ++v) {
+                lp[v] = SampledFake::logit(x, v);
+                lq[v] = SampledFake::draft_logit(x, v);
+            }
+            target.add(strix::make_token_distribution(lp, {}, sampler->policy()), t);
+            draft.add(strix::make_token_distribution(lq, {}, sampler->policy()), t);
+            x = FakeEng::fold(x, t);
+        }
+    }
+    return {target, draft};
+}
+void test_sampled_g2_rejection_distribution() {
+    std::vector<sv::GenerationJob> jobs;
+    for (unsigned i = 0; i < 48; ++i) {
+        auto j = sampled_job(0, 0.9, 24);
+        j.sampling.seed = 7000U + i;
+        jobs.push_back(std::move(j));
+    }
+    const auto plain = serve_sampled(jobs, false, false);
+    const auto rej = serve_sampled(jobs, true, false, true, strix::SampledAcceptance::rejection);
+    if (!rej.error.empty()) std::fprintf(stderr, "sampled G2 rejection error: %s\n", rej.error.c_str());
+    CHECK(plain.error.empty() && rej.error.empty() && rej.log0 == rej.log1);
+    CHECK(!rej.lead_coupled && rej.g2_sampled_drafted > 0 && rej.g2_multi_sampled > 0 && rej.spec_draws > 0);
+    CHECK(rej.lead_accepted > 0 && rej.lead_rejected > 0);
+    for (const auto& t : rej.tokens) CHECK(t.size() == 24);
+    CHECK(rej.tokens != plain.tokens);  // per-seed tokens depend on the drafts (that is why it is FAST / TURBO only)
+    const auto [plain_p, plain_q] = score_sampled(jobs, plain.tokens);
+    const auto [rej_p, rej_q] = score_sampled(jobs, rej.tokens);
+    constexpr double kCritical = 16.27;  // chi-square, 3 degrees of freedom, p = 0.001
+    CHECK(plain_p.chi2() < kCritical && rej_p.chi2() < kCritical);
+    CHECK(plain_q.chi2() > kCritical && rej_q.chi2() > kCritical);
+    std::printf("sampled G2 rejection: %zu tokens, chi2 vs target %.2f (plain %.2f), vs drafter %.1f (plain %.1f), critical %.2f; "
+                "%llu accepted / %llu rejected\n",
+                jobs.size() * 24, rej_p.chi2(), plain_p.chi2(), rej_q.chi2(), plain_q.chi2(), kCritical,
+                static_cast<unsigned long long>(rej.lead_accepted), static_cast<unsigned long long>(rej.lead_rejected));
+}
+
+// The flags of spec_verify / spec_draft: four bits per window, checked on both ranks before any engine call.
+void test_sampled_g2_replay() {
+    gs::Channel solo({}, 0);
+    solo.hello(hello_for(4, 64, 1));
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 0.8F;
+    strix::TokenSampler sampler(policy, strix::TokenSamplerOptions{});
+    std::vector<std::uint32_t> none;
+    const std::uint32_t drawn = gs::kRunSample | gs::kRunSampleDrafts;
+    for (std::size_t i = 0; i < gs::kMaxRows; ++i) CHECK(gs::spec_window_flags(gs::spec_window_pflags(drawn | gs::kRunRejection, i), i) == (drawn | gs::kRunRejection));
+    CHECK(gs::draft_flags_of(gs::kRunSample) == 0 && gs::draft_flags_of(drawn) == drawn);
+    gs::Control v;
+    v.cmd = static_cast<std::uint32_t>(gs::Cmd::spec_verify);
+    v.nrows = 3;
+    v.row[0] = {0, 5, 3};
+    v.row[1] = {0, 6, 4};
+    v.row[2] = {2, 7, 9};
+    v.sbudget[0] = v.sbudget[1] = 4;
+    const std::array<sv::PairSamplingRow, 2> choices{{{&sampler, 4}, {nullptr, 10}}};
+    FakeEng plain(4);  // no sampled entry points: a sampled window is a protocol error, not a greedy decision
+    v.pflags = gs::spec_window_pflags(gs::kRunSample, 0);
+    CHECK(throws_with([&] { (void)gs::replay(plain, solo, v, none, true, 4, 64, nullptr, choices); }, "sampled batched verify unavailable"));
+    v.pflags = gs::spec_window_pflags(gs::kRunSample, 2);  // a window that does not exist
+    CHECK(throws_with([&] { (void)gs::replay(plain, solo, v, none, true, 4, 64, nullptr, choices); }, "spec_verify flags"));
+    v.pflags = gs::spec_window_pflags(gs::kRunSample | gs::kRunRejection, 0);  // rejection needs drawn drafts
+    CHECK(throws_with([&] { (void)gs::replay(plain, solo, v, none, true, 4, 64, nullptr, choices); }, "spec_verify flags"));
+    v.pflags = gs::spec_window_pflags(gs::kRunSampleDrafts, 0);  // drawn drafts need sampled rows
+    CHECK(throws_with([&] { (void)gs::replay(plain, solo, v, none, true, 4, 64, nullptr, choices); }, "spec_verify flags"));
+    v.pflags = gs::spec_window_pflags(gs::kRunSample, 1);  // the lead's window 1 has no sampler
+    CHECK(throws_with([&] { (void)gs::replay(plain, solo, v, none, true, 4, 64, nullptr, choices); }, "without a sampler"));
+    gs::Control d;
+    d.cmd = static_cast<std::uint32_t>(gs::Cmd::spec_draft);
+    d.pslot = 1;
+    d.pflags = gs::kRunSample;  // an argmax draft carries no flags
+    CHECK(throws_with([&] { (void)gs::replay(plain, solo, d, none, true, 4, 64, nullptr, choices); }, "spec_draft flags"));
+    d.pflags = drawn;
+    CHECK(throws_with([&] { (void)gs::replay(plain, solo, d, none, true, 4, 64, nullptr, choices); }, "sampled batched drafts unavailable"));
+    CHECK(throws_with([&] { (void)gs::replay(plain, solo, d, none, true, 4, 64); }, "sampled draft without a sampler"));
+    static_assert(gs::kControlVersion == 17);
+    std::printf("sampled G2 replay: per-window flags checked, unknown windows / flags and engines refused\n");
+}
 }  // namespace
 
 // Host protocol regressions: geometry decline and imports ready inside/between pieces.
@@ -1921,6 +2260,9 @@ int main(int argc, char** argv) {
     test_sampled_mtp_serve();
     test_sampled_mtp_stop();
     test_sampled_drafts_serve();
+    test_sampled_g2_replay();
+    test_sampled_g2_serve();
+    test_sampled_g2_rejection_distribution();
     if (argc == 2 && std::string(argv[1]) == "--prefix-root") {
         prefix_root_sibling();
         return failures == 0 ? 0 : 1;

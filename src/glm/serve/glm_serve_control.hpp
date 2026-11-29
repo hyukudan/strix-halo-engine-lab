@@ -36,7 +36,7 @@
 namespace strix::glm::serve {
 
 inline constexpr std::uint32_t kControlMagic = 0x434D4C47U;  // "GLMC" (little-endian bytes)
-inline constexpr std::uint32_t kControlVersion = 16;  // v16: bilateral prefix-cache pressure probe
+inline constexpr std::uint32_t kControlVersion = 17;  // v17: spec_verify / spec_draft carry sampled window flags
 inline constexpr std::uint32_t kPrefillMtp = 1U;   // prefill pflags: exact chunked MTP bootstrap (prefill_mtp)
 inline constexpr std::uint32_t kPrefillLast = 2U;  // prefill pflags: the prompt's last chunk (MTP: its seed is kept)
 // prefill pflags (with kPrefillMtp): a prefill_mtp session of layer units; `budget` = units to run (0: cancel it).
@@ -80,9 +80,11 @@ using strix::pair::kNoRound;
 // mtp_run: up to `cycles` verify cycles of slot pslot (the first run opens the decoder from the seed with `budget`).
 // mtp_leave: close the slot's decoder (its deferred KDA rows are applied: plain steps may follow).
 // spec_verify: batched self-speculation, ONE verify of every decoding slot's window (row[] sorted by slot: anchor, then
-//   drafts at consecutive positions; sbudget[i] = tokens window i may still emit), then per slot greedy acceptance,
+//   drafts at consecutive positions; sbudget[i] = tokens window i may still emit), then per window its acceptance
+//   (greedy, or the lead's sampler for a sampled window: pflags holds four flag bits per window, spec_window_flags),
 //   commit and the drafter catch-up (both ranks, from the merged results). Produces per window: count, tokens.
-// spec_draft: one more draft for slot pslot (an MTP extension step of its drafter chain).
+// spec_draft: one more draft for slot pslot (an MTP extension step of its drafter chain); pflags: the slot's draft flags
+//   (draft_flags_of; nonzero: the draft is drawn from the drafter row by the lead's sampler).
 enum class Cmd : std::uint32_t { reply = 0, hello = 1, prefill = 2, step = 3, heartbeat = 4, shutdown = 5,
                                  mtp_enter = 6, mtp_run = 7, mtp_leave = 8, spec_verify = 9, spec_draft = 10,
                                  import_state = 11, import_expect = 12, state_digest = 13, import_drop = 14, prefix_prepare = 15, prefix_commit = 16, prefix_restore = 17, prefix_clear = 18, prefix_evict = 19, prefix_pressure = 20 };
@@ -297,11 +299,16 @@ inline std::vector<Window> windows_of(std::span<const WireRow> rows, std::uint32
 
 // A slot's drafter state in batched self-speculation (both ranks hold the same; rank 0's lead reads it to size the
 // windows): the drafts proposed for its next window and their merged confidences; `p` = the anchor position they follow.
+// flags: the sampled flags the drafts were drawn under (draft_flags_of; 0: the drafter's argmax), anchor: the token at p
+// the chain follows (the lead uses a chain only when it follows the slot's last token), kept: the lead's drawn drafts
+// with their distributions (rejection acceptance reads them; empty on the follower).
 struct SlotSpec {
     bool seeded = false, disabled = false;
     std::uint64_t p = 0;
     std::vector<std::uint32_t> drafts;
     std::vector<float> conf;
+    std::uint32_t flags = 0, anchor = 0;
+    std::vector<strix::TokenDraft> kept;
 };
 
 // KDA batches one call only when rows[r].slot == rows[0].slot + r (engine glm_fast_attn); otherwise per-row launches.
@@ -454,6 +461,65 @@ inline SampledRun sampled_run(const Control& c, Channel& ch, bool sender, std::s
         if (choices.empty() || choices[0].sampler == nullptr) throw std::logic_error("control channel: sampled MTP without a sampler");
         run.sampler = choices[0].sampler;
         run.stops = choices[0].stops;
+    }
+    return run;
+}
+
+// spec_verify pflags: four bits per window (window i: bits 4i .. 4i + 3; at most kMaxRows windows), the window's sampled
+// run flags (kRunSample, kRunSampleDrafts, kRunRejection as for mtp_run; 0: a greedy window).
+inline constexpr unsigned kSpecFlagBits = 4;
+inline constexpr std::uint32_t kSpecFlagMask = 0xFU;
+static_assert(kSpecFlagBits * kMaxRows == 32, "spec_verify: the window flags fill pflags");
+[[nodiscard]] inline std::uint32_t spec_window_flags(std::uint32_t pflags, std::size_t window) noexcept {
+    return window < kMaxRows ? (pflags >> (kSpecFlagBits * window)) & kSpecFlagMask : 0U;
+}
+[[nodiscard]] inline std::uint32_t spec_window_pflags(std::uint32_t flags, std::size_t window) noexcept {
+    return window < kMaxRows ? (flags & kSpecFlagMask) << (kSpecFlagBits * window) : 0U;
+}
+// One window's (or one draft's) sampled flags: 0, or kRunSample with kRunSampleDrafts optional and kRunRejection only
+// with kRunSampleDrafts (rejection needs drawn drafts).
+[[nodiscard]] inline bool valid_sampled_flags(std::uint32_t f) noexcept {
+    if (f == 0) return true;
+    if ((f & ~(kRunSample | kRunSampleDrafts | kRunRejection)) != 0 || (f & kRunSample) == 0) return false;
+    return (f & kRunRejection) == 0 || (f & kRunSampleDrafts) != 0;
+}
+// The flags a slot's drafts are drawn under for a request of `run_flags`: the run flags when its drafts are drawn from
+// the drafter rows (kRunSampleDrafts), otherwise 0 (the drafter's argmax, as for a greedy request).
+[[nodiscard]] inline std::uint32_t draft_flags_of(std::uint32_t run_flags) noexcept {
+    return (run_flags & kRunSampleDrafts) != 0 ? run_flags : 0U;
+}
+
+// The sampled windows of one spec_verify as an engine adapter sees them: the pair's channel, the per-window flags and
+// (lead only) one PairSamplingRow per window (sampler null for a greedy window; stops: the request's stop ids).
+struct SpecSampling {
+    Channel* ch = nullptr;
+    std::uint32_t flags = 0;
+    std::span<const strix::serve::PairSamplingRow> choices{};
+    [[nodiscard]] std::uint32_t window(std::size_t i) const noexcept { return spec_window_flags(flags, i); }
+};
+
+// spec_verify's flags, checked on both ranks before any engine call (windows: the windows of its rows).
+inline SpecSampling spec_sampling(const Control& c, std::size_t windows, Channel& ch, bool sender,
+                                  std::span<const strix::serve::PairSamplingRow> choices) {
+    SpecSampling s{&ch, c.pflags, {}};
+    for (std::size_t i = 0; i < kMaxRows; ++i) {
+        const std::uint32_t f = spec_window_flags(c.pflags, i);
+        if ((i >= windows && f != 0) || !valid_sampled_flags(f)) throw ProtocolError("control channel: spec_verify flags");
+        if (f != 0 && sender && (i >= choices.size() || choices[i].sampler == nullptr))
+            throw std::logic_error("control channel: sampled batched verify without a sampler");
+    }
+    if (sender) s.choices = choices;
+    return s;
+}
+
+// spec_draft's flags: 0 (the drafter's argmax) or the draft flags of a sampled request (drafts drawn, draft_flags_of).
+inline SampledRun spec_draft_run(const Control& c, Channel& ch, bool sender, std::span<const strix::serve::PairSamplingRow> choices) {
+    if (!valid_sampled_flags(c.pflags) || (c.pflags != 0 && (c.pflags & kRunSampleDrafts) == 0))
+        throw ProtocolError("control channel: spec_draft flags");
+    SampledRun run{&ch, nullptr, c.pflags};
+    if (c.pflags != 0 && sender) {
+        if (choices.empty() || choices[0].sampler == nullptr) throw std::logic_error("control channel: sampled draft without a sampler");
+        run.sampler = choices[0].sampler;
     }
     return run;
 }
@@ -811,6 +877,7 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
         case Cmd::mtp_enter: {
             if (c.pslot >= kMaxRows || c.row[0].slot >= slots || c.row[0].pos + 1 >= capacity)
                 throw ProtocolError("control channel: mtp_enter out of range");
+            // kEnterSeed with sampled flags: the C1 decoder takes over a batched-spec chain drawn under those flags
             const SampledRun run = sampled_run(c, ch, sender, choices, kEnterSeed, "mtp_enter");
             if (run.flags == 0) {
                 eng.mtp_enter(c.pslot, c.row[0], (c.pflags & kEnterSeed) != 0);
@@ -838,12 +905,27 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
             const auto w = windows_of(rows, slots, capacity);
             for (std::size_t i = 0; i < w.size(); ++i)
                 if (c.sbudget[i] == 0) throw ProtocolError("control channel: spec window without budget");
-            out = eng.spec_verify(rows, std::span<const std::uint32_t>(c.sbudget, w.size()));
+            const SpecSampling sampling = spec_sampling(c, w.size(), ch, sender, choices);
+            const std::span<const std::uint32_t> budgets(c.sbudget, w.size());
+            if (sampling.flags == 0) {
+                out = eng.spec_verify(rows, budgets);
+            } else if constexpr (requires { eng.spec_verify(rows, budgets, sampling); }) {
+                out = eng.spec_verify(rows, budgets, sampling);
+            } else {
+                throw ProtocolError("control channel: sampled batched verify unavailable");
+            }
             break;
         }
         case Cmd::spec_draft: {
             if (c.pslot >= slots) throw ProtocolError("control channel: spec_draft out of range");
-            out.push_back(eng.spec_draft(c.pslot));
+            const SampledRun run = spec_draft_run(c, ch, sender, choices);
+            if (run.flags == 0) {
+                out.push_back(eng.spec_draft(c.pslot));
+            } else if constexpr (requires { eng.spec_draft(c.pslot, run); }) {
+                out.push_back(eng.spec_draft(c.pslot, run));
+            } else {
+                throw ProtocolError("control channel: sampled batched drafts unavailable");
+            }
             break;
         }
         case Cmd::mtp_leave: {
