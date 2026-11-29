@@ -1149,6 +1149,7 @@ struct SampledServe {
     std::vector<std::string> log1;
     std::uint64_t g2_sampled_windows = 0, g2_sampled_drafted = 0, g2_multi_sampled = 0, spec_draws = 0, sampled_seed_enters = 0;
     std::uint64_t g2_seed_enters = 0;  // mtp_enter from a batched chain (any request)
+    std::uint64_t g2_sampled_drafts = 0, g2_sampled_accepted = 0;  // the lead's G2 counters of sampled windows
 };
 // One pair (loopback) serving `jobs`; sequential = one request at a time (the C1 route), otherwise all queued at once.
 SampledServe serve_sampled(const std::vector<sv::GenerationJob>& jobs, bool sampled_mtp, bool sequential, bool g2 = false,
@@ -1225,6 +1226,8 @@ SampledServe serve_sampled(const std::vector<sv::GenerationJob>& jobs, bool samp
         out.mtp_rounds = lead.stats().mtp_rounds;
         out.steps = lead.stats().steps;
         out.g2_cycles = lead.stats().g2_cycles;
+        out.g2_sampled_drafts = lead.stats().g2_sampled_drafts;
+        out.g2_sampled_accepted = lead.stats().g2_sampled_accepted;
         out.lookup_drafts = lead.stats().g2_lookup_drafts;
         out.lookup_accepted = lead.stats().g2_lookup_accepted;
     } catch (const std::exception& e) {
@@ -1576,7 +1579,7 @@ void test_sampled_g2_rejection_distribution() {
     if (!rej.error.empty()) std::fprintf(stderr, "sampled G2 rejection error: %s\n", rej.error.c_str());
     CHECK(plain.error.empty() && rej.error.empty() && rej.log0 == rej.log1);
     CHECK(!rej.lead_coupled && rej.g2_sampled_drafted > 0 && rej.g2_multi_sampled > 0 && rej.spec_draws > 0);
-    CHECK(rej.lead_accepted > 0 && rej.lead_rejected > 0);
+    CHECK(rej.g2_sampled_accepted > 0 && rej.g2_sampled_drafts > rej.g2_sampled_accepted);
     for (const auto& t : rej.tokens) CHECK(t.size() == 24);
     CHECK(rej.tokens != plain.tokens);  // per-seed tokens depend on the drafts (that is why it is FAST / TURBO only)
     const auto [plain_p, plain_q] = score_sampled(jobs, plain.tokens);
@@ -1585,9 +1588,9 @@ void test_sampled_g2_rejection_distribution() {
     CHECK(plain_p.chi2() < kCritical && rej_p.chi2() < kCritical);
     CHECK(plain_q.chi2() > kCritical && rej_q.chi2() > kCritical);
     std::printf("sampled G2 rejection: %zu tokens, chi2 vs target %.2f (plain %.2f), vs drafter %.1f (plain %.1f), critical %.2f; "
-                "%llu accepted / %llu rejected\n",
+                "G2 drafts %llu, %llu accepted\n",
                 jobs.size() * 24, rej_p.chi2(), plain_p.chi2(), rej_q.chi2(), plain_q.chi2(), kCritical,
-                static_cast<unsigned long long>(rej.lead_accepted), static_cast<unsigned long long>(rej.lead_rejected));
+                static_cast<unsigned long long>(rej.g2_sampled_drafts), static_cast<unsigned long long>(rej.g2_sampled_accepted));
 }
 
 // The flags of spec_verify / spec_draft: four bits per window, checked on both ranks before any engine call.

@@ -11,6 +11,7 @@
 // Exactness: Engine::step is batch invariant per row and prefill is per slot, so each request's tokens equal its run
 // alone; the self-test checks it.
 #include "glm/serve/glm_serve_control.hpp"
+#include "glm/serve/glm_serve_spec_window.hpp"
 #include "strix/serve/conversation_keep.hpp"
 #include "glm/spec/glm_spec_host.hpp"
 #include "glm/serve/glm_serve_import.hpp"
@@ -180,11 +181,15 @@ struct LeadConfig {
     // to rank 1 over the pair link before the restore.
     bool import_dsa_once = false;
     bool sampling = false;
-    // Sampled requests (temperature > 0) decode through MTP at one request (C1): the lead's sampler decides every verify
-    // row with the resolved acceptance (strix::serve::decide_pair_window); coupled keeps the tokens of plain sampling of
-    // the same seed when verify rows equal plain-step rows bit for bit (gate SP1a). Never in batched verify (G2). Off:
-    // plain steps. Set only from the resolved row serve_sampled_mtp (rank_defaults::resolve_sampled_mtp).
+    // Sampled requests (temperature > 0) decode through MTP: the lead's sampler decides every verify row with the
+    // resolved acceptance (strix::serve::decide_pair_window); coupled keeps the tokens of plain sampling of the same seed
+    // when verify rows equal plain-step rows bit for bit (gate SP1a; in G2 the multi-slot verify rows). Off: plain steps.
+    // Set only from the resolved row serve_sampled_mtp (rank_defaults::resolve_sampled_mtp).
     bool sampled_mtp = false;
+    // With sampled_mtp and g2: sampled requests take part in batched verify (each sampled window decided by its own
+    // sampler, glm_serve_spec_window.hpp); off (STRIX_GLM_SERVE_G2_SAMPLED=0): one sampled request decoding turns
+    // every slot to batched plain steps, as before.
+    bool g2_sampled = true;
     // The entry point's sampler options (strix::validate_sampling_startup_environment with the acceptance rule the row
     // resolved: coupled or rejection with sampled MTP on; off: the shared default, which plain steps ignore).
     TokenSamplerOptions sampler_options{};
@@ -195,6 +200,10 @@ struct LeadConfig {
 inline std::uint32_t sampled_run_flags(const strix::TokenSampler& sampler) {
     const bool argmax_drafts = sampler.coupled() && sampler.draft_policy().top_k == 1U;
     return kRunSample | (argmax_drafts ? 0U : kRunSampleDrafts) | (sampler.coupled() ? 0U : kRunRejection);
+}
+// The flags a request's batched-verify drafts are drawn under (0: the drafter's argmax; greedy requests).
+inline std::uint32_t request_draft_flags(const std::optional<strix::TokenSampler>& sampler) {
+    return sampler ? draft_flags_of(sampled_run_flags(*sampler)) : 0U;
 }
 
 
@@ -225,6 +234,7 @@ struct LeadStats {
     std::uint64_t g2_lookup_drafts = 0, g2_lookup_accepted = 0;
     std::uint64_t g2_cycles = 0, g2_rows = 0, g2_windows = 0, g2_drafts = 0, g2_accepted = 0, g2_tokens = 0, g2_draft_calls = 0;
     std::uint64_t g2_plain = 0, g2_reseeds = 0;  // plain steps chosen by the G2 policy (handover), re-seeding cycles
+    std::uint64_t g2_sampled_windows = 0, g2_sampled_drafts = 0, g2_sampled_accepted = 0;  // windows of sampled requests
     double g2_seconds = 0;
     std::uint64_t imports = 0, import_fallbacks = 0;  // slots restored from the RTX / prefilled after a failed import
     double import_wait_seconds = 0;                   // announce -> both ranks staged (imported prompts)
@@ -1245,13 +1255,19 @@ private:
         if (!a.mtp_ok) return false;
         if (mtp_slot_ != static_cast<int>(s)) {
             const SlotSpec& st = eng_.spec_state(s);
-            if (!a.sampler && seed_slot_ != static_cast<int>(s) && st.seeded && !st.disabled && st.drafts.size() == 1 && st.p == a.pos) {
-                // from batched self-speculation: the slot's drafter seed of its last window
+            const std::uint32_t df = request_draft_flags(a.sampler);
+            if (seed_slot_ != static_cast<int>(s) && st.seeded && !st.disabled && st.drafts.size() == 1 && st.p == a.pos &&
+                st.flags == df && (!a.sampler || st.anchor == a.last)) {
+                // from batched self-speculation: the slot's drafter seed of its last window (a sampled request's chain
+                // drawn under its own flags; rejection reads the seed draft's distribution)
                 Control e;
                 e.cmd = static_cast<std::uint32_t>(Cmd::mtp_enter);
-                e.pflags = kEnterSeed;
+                e.pflags = kEnterSeed | df;
                 e.row[0] = {s, a.last, a.pos};
-                (void)engine_round(e);
+                strix::serve::PairSamplingRow seed_choice;
+                if (df != 0) seed_choice.sampler = &*a.sampler;
+                (void)engine_round(e, nullptr, seed_choice.sampler ? std::span(&seed_choice, 1) :
+                                   std::span<strix::serve::PairSamplingRow>{});
                 seed_slot_ = static_cast<int>(s);
                 std::lock_guard<std::mutex> l(m_);
                 ++stats_.mtp_enters;
@@ -1315,7 +1331,8 @@ private:
         if (!g2_on_.load() || !mtp_on_.load()) return false;
         unsigned n = 0;
         for (const auto& a : active_) {
-            if (a && (!a->mtp_ok || a->sampler)) return false;  // batched verify decides greedily
+            if (a && !a->mtp_ok) return false;
+            if (a && a->sampler && !(cfg_.sampled_mtp && cfg_.g2_sampled)) return false;  // sampled windows off
             n += a ? 1U : 0U;
         }
         return n > 0;
@@ -1329,13 +1346,18 @@ private:
     }
     double cost_ms(unsigned n, unsigned rows) const { return cost_[std::min(n, kMaxRows)][std::min(rows, kMaxRows)]; }
 
-    // One more draft for slot s (an MTP extension step of its drafter chain).
+    // One more draft for slot s (an MTP extension step of its drafter chain; a sampled request's drafts are drawn by
+    // its sampler when it draws them).
     void draft_round(std::uint32_t s) {
         Control c;
         c.cmd = static_cast<std::uint32_t>(Cmd::spec_draft);
         c.pslot = s;
+        const auto& sampler = active_[s]->sampler;
+        c.pflags = request_draft_flags(sampler);
+        strix::serve::PairSamplingRow choice;
+        if (c.pflags != 0) choice.sampler = &*active_[s]->sampler;
         const auto t0 = Clock::now();
-        (void)engine_round(c);
+        (void)engine_round(c, nullptr, choice.sampler ? std::span(&choice, 1) : std::span<strix::serve::PairSamplingRow>{});
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         draft_ms_ = 0.8 * draft_ms_ + 0.2 * ms;
         std::lock_guard<std::mutex> l(m_);
@@ -1371,7 +1393,9 @@ private:
             x.s = s;
             x.remaining = static_cast<std::uint32_t>(std::min<std::uint64_t>(request(a).max_tokens - a.generated, cfg_.capacity - a.pos));
             const SlotSpec& st = eng_.spec_state(s);
-            const bool usable = st.seeded && !st.disabled && st.p == a.pos && !st.drafts.empty();
+            // a sampled request drafts only from a chain that follows its last (sampled) token, drawn under its flags
+            const bool usable = st.seeded && !st.disabled && st.p == a.pos && !st.drafts.empty() &&
+                                st.flags == request_draft_flags(a.sampler) && (!a.sampler || st.anchor == a.last);
             const unsigned room = std::min(spec::draft_limit(cfg_.kmax, x.remaining, a.pos, cfg_.capacity), kMaxRows - 1U);
             x.kcap = usable ? room : 0U;
             x.lane = a.batch_drafts.get();
@@ -1449,21 +1473,31 @@ private:
         }
         Control c;
         c.cmd = static_cast<std::uint32_t>(Cmd::spec_verify);
+        // a sampled request's window is decided by its sampler (rows from a.pos + 1, its stop ids end the window)
+        std::array<strix::serve::PairSamplingRow, kMaxRows> choices{};
+        std::uint64_t sampled_windows = 0;
         for (std::size_t i = 0; i < w.size(); ++i) {
-            const Active& a = *active_[w[i].s];
+            Active& a = *active_[w[i].s];
             c.row[c.nrows++] = {w[i].s, a.last, a.pos};
             const auto& drafts = w[i].copy() ? w[i].lane->copy.tokens : eng_.spec_state(w[i].s).drafts;
             for (unsigned j = 0; j < w[i].k; ++j) c.row[c.nrows++] = {w[i].s, drafts[j], a.pos + 1 + j};
             c.sbudget[i] = w[i].remaining;
+            if (a.sampler) {
+                c.pflags |= spec_window_pflags(sampled_run_flags(*a.sampler), i);
+                choices[i] = {&*a.sampler, a.pos + 1, a.stops};
+                ++sampled_windows;
+            }
         }
         const auto t0 = Clock::now();
-        const auto out = engine_round(c);
+        const auto out = engine_round(c, nullptr, sampled_windows ? std::span<const strix::serve::PairSamplingRow>(choices.data(), w.size()) :
+                                      std::span<const strix::serve::PairSamplingRow>{});
         const auto finished = Clock::now();
         const double ms = std::chrono::duration<double, std::milli>(finished - t0).count();
         const double wall_ms = std::chrono::duration<double, std::milli>(finished - pass_start).count();
         cost_[std::min(n, kMaxRows)][c.nrows] = 0.8 * cost_[std::min(n, kMaxRows)][c.nrows] + 0.2 * ms;
         std::size_t at = 0;
         std::uint64_t drafts = 0, accepted = 0, emitted = 0, lookup_drafts = 0, lookup_accepted = 0;
+        std::uint64_t sampled_drafts = 0, sampled_accepted = 0;
         for (std::size_t i = 0; i < w.size(); ++i) {
             if (at >= out.size()) throw std::logic_error("spec_verify: short output");
             const std::uint32_t cnt = out[at++];
@@ -1477,6 +1511,10 @@ private:
                 x.lane->selector.end_pass(x.arm, std::span<const std::uint32_t>(out).subspan(at, cnt), wall_ms);
             drafts += x.k;
             accepted += std::min<unsigned>(m, x.k);
+            if (active_[x.s] && active_[x.s]->sampler) {
+                sampled_drafts += x.k;
+                sampled_accepted += std::min<unsigned>(m, x.k);
+            }
             if (x.copy()) {
                 lookup_drafts += x.k;
                 lookup_accepted += std::min<unsigned>(m, x.k);
@@ -1497,6 +1535,9 @@ private:
         stats_.g2_accepted += accepted;
         stats_.g2_lookup_drafts += lookup_drafts;
         stats_.g2_lookup_accepted += lookup_accepted;
+        stats_.g2_sampled_windows += sampled_windows;
+        stats_.g2_sampled_drafts += sampled_drafts;
+        stats_.g2_sampled_accepted += sampled_accepted;
         stats_.g2_tokens += emitted;
         stats_.g2_seconds += ms / 1000.0;
         ++stats_.rows_hist[c.nrows];
