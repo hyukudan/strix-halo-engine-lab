@@ -365,6 +365,32 @@ void check_survival_seed() {
     std::printf("chain survival seed: first decision k %u -> %u, expected tokens %.2f -> %.2f\n", bf.decision.k, bs.decision.k,
                 bf.decision.expected_tokens, bs.decision.expected_tokens);
 }
+// The verify window's batched token keys + group tail for the closing rows only (Forward::cache_vrows) and the Engram window
+// form's pad fallback: the closing rows are exactly the rows whose position closes a group of `ratio` slots (the per-row loop's
+// index_keys pooled at those rows and only there), in row order, each group closed once, and the pool reads slots <= its own
+// position (every ring slot stored before the reads, the order check_rings replays).
+void check_window_groups() {
+    namespace rows = strix::hy4::hipbind::rows;
+    for (std::uint32_t ratio : {4U, 8U})
+        for (std::uint32_t R = 1; R <= rows::kMaxVerifyRows; ++R)
+            for (std::uint32_t p0 = 0; p0 < 64; ++p0) {
+                std::uint32_t closing = 0, last_group = 0;
+                for (std::uint32_t r = 0; r < R; ++r) {
+                    const auto w = rows::position_words(p0 + r, ratio);
+                    if (!rows::closes_group(p0 + r, ratio)) continue;
+                    CHECK(w[2] * ratio + ratio - 1U == p0 + r);  // the closing group's last slot is this row
+                    CHECK(closing == 0U || w[2] == last_group + 1U);
+                    last_group = w[2];
+                    ++closing;
+                }
+                CHECK(closing == (p0 + R) / ratio - p0 / ratio);
+            }
+    const std::vector<std::uint32_t> toks{5, 6, 7, 0, 9, 10, 11, 12};
+    CHECK(rows::window_has_pad(toks, 0, 8, 0U));
+    CHECK(rows::window_has_pad(toks, 3, 1, 0U));
+    CHECK(!rows::window_has_pad(toks, 4, 4, 0U));
+    CHECK(!rows::window_has_pad(toks, 0, 3, 0U));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -376,6 +402,7 @@ int main(int argc, char** argv) {
         check_rings(wide, "window 512");
         if (argc > 1 && std::filesystem::exists(argv[1])) check_rings(strix::hy4::Config::from_gguf(argv[1]), "pack");
         check_words();
+        check_window_groups();
         check_nextn_rows(wide, "window 512");
         check_spec();
         check_spec_mtp();

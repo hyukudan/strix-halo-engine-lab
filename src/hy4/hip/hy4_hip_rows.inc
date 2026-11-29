@@ -52,6 +52,8 @@ struct VerifyRows {
     std::uint32_t* pos_host = nullptr;          // [max][4] position words
     strix::HipGreedyRowsReply* replies = nullptr;  // host-mapped coherent, [max]
     std::uint8_t* engram_host = nullptr;        // [max] x the step's Engram staging (one slot per ordinal)
+    std::uint8_t* erows = nullptr;              // [max][heads x dim] the window's Engram rows (batched form)
+    float *e = nullptr, *kvout = nullptr, *ik = nullptr;  // [max] Engram prepared rows / kv rows (5 x hidden) / indexer key rows
     std::vector<float> logits_host;
     std::vector<std::uint32_t> greedy;
 };
@@ -83,6 +85,11 @@ void allocate_verify() {
     vr.routed = alloc<float>(R * h); vr.shared = alloc<float>(R * h);
     vr.dpos = alloc<std::uint32_t>(4U * R);
     vr.pos_host = static_cast<std::uint32_t*>(vr.pos_pin.get(4U * R * sizeof(std::uint32_t), hipHostMallocDefault));
+    {
+        const std::size_t eh = std::max<std::size_t>(1U, std::size_t{c.engram_heads()} * c.engram_dim);
+        vr.erows = alloc<std::uint8_t>(R * eh); vr.e = alloc<float>(R * eh); vr.kvout = alloc<float>(R * 5U * h);
+        vr.ik = alloc<float>(R * kIdxDim);
+    }
     vr.engram_row_bytes = std::max<std::size_t>(1U, c.engram_layers.size()) * c.engram_heads() * c.engram_dim;
     vr.engram_host = static_cast<std::uint8_t*>(vr.engram_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
     if (last == c.layers) {
@@ -203,6 +210,59 @@ void absorb_vrows(const std::uint8_t* wt, std::uint32_t heads, std::uint32_t wid
     strix::q8_rows::launch_heads_rows_f32(wt, heads, width, head_outputs, x, x_stride, x_row, y, y_stride, y_row, R, s);
 }
 
+// Engram of the window's R rows (rows vr.p0 .. vr.p0 + R - 1) into the stream vr.x0 [R][4 x hidden]: the host steps (n-gram
+// hash, table read into the row's pinned slot) stay per row in row order; the device side is one launch per stage over the R
+// rows: row prep (one wave per head row), engram_kv (shared rows Linear, the weight read once), inject (one block per row).
+// Every stage's per-row arithmetic does not depend on the row count, so a row keeps the bits of the single-row engram().
+// A window with a masked (pad) row, or R = 1, runs the per-row path.
+void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
+    const std::size_t n = 4U * std::size_t{c.hidden};
+    if (R < 2U || rows::window_has_pad(tokens, vr.p0, R, c.pad_token)) {
+        for (std::uint32_t r = 0; r < R; ++r) {
+            const RowBind bind(*this, r);
+            engram(l, ordinal, vr.x0 + r * n);
+        }
+        return;
+    }
+    const std::uint32_t heads = c.engram_heads();
+    const std::size_t slot = std::size_t{heads} * c.engram_dim, bytes = std::size_t{heads} * c.engram_dim;
+    for (std::uint32_t r = 0; r < R; ++r) {
+        auto& ids = engram_row_ids;
+        auto& req = engram_row_requests;
+        ids.resize(heads);
+        engram_hash->at(tokens, vr.p0 + r, ordinal, ids);
+        req.clear();
+        for (const auto id : ids) req.push_back({0U, id});
+        if (ids.size() * c.engram_dim > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
+        const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * slot, ids.size() * c.engram_dim);
+        engram_reader->read(req, host);
+        check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
+    }
+    strix::engram::RowPrepView pv;
+    pv.form = strix::engram::RowPrepForm::head_rms_bf16;
+    pv.fmt = strix::engram::RowFormat{96U, strix::engram::RowScale::none};
+    pv.rows = vr.erows;
+    pv.row_count = std::size_t{R} * heads;
+    pv.out = vr.e;
+    pv.norm_weight = t(blk(l, "engram_lookup_norm.weight")).f();
+    pv.heads = heads;
+    pv.eps = c.engram_norm_eps;
+    strix::engram::hip::enqueue_row_prep<strix::engram::RowPrepForm::head_rms_bf16, strix::engram::RowScale::none, 96U>(pv, s);
+    linear_vrows(blk(l, "engram_kv.weight"), vr.e, heads * c.engram_dim, 5U * c.hidden, R, vr.kvout, true, t(blk(l, "engram_kv_b.weight")).f());
+    strix::engram::InjectView iv;
+    iv.form = strix::engram::InjectForm::normalized_bf16;
+    iv.stream = vr.x0;
+    iv.kv = vr.kvout;
+    iv.w0 = t(blk(l, "engram_gate.weight")).f();
+    iv.w1 = engram_w1.at(l);
+    iv.rows = R;
+    iv.hidden = c.hidden;
+    iv.copies = 4;
+    iv.eps = c.engram_norm_eps;
+    strix::engram::hip::enqueue_inject<strix::engram::InjectForm::normalized_bf16>(iv, s);
+    check(hipGetLastError(), "engram verify rows launch");
+}
+
 // The cache side of attention_vrows: rows vr.p0 .. vr.p0 + R - 1 of layer l's latent (kv_a -> kv norm -> rope -> store) and,
 // indexed, its token / group keys, from vr.xn alone (never from the rows' attention or FFN output). attention_vrows calls
 // it at this point of its launch order; nextn_rows calls it alone for the rows whose outputs the caller never reads.
@@ -220,11 +280,25 @@ void cache_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> latent[l] (+ t
     check(hipGetLastError(), "rmsnorm verify rows launch");
     rp::launch<rp::Round::bf16>({vr.ckv, R, 1U, row, row, kl, rope / 2U, idx ? cos_idx : cos_swa, idx ? sin_idx : sin_swa, positions, false}, s);
     check(dcr::store_rows({vr.ckv, row, positions, 0U, R, latent_rows[l], latent[l], flag}, s), "latent verify rows store");
-    if (idx && !dfly_block_id(l))  // a DFly2 block has no indexer: it never writes the KV-share layer's keys
-        for (std::uint32_t r = 0; r < R; ++r) {
-            const RowBind bind(*this, r);
-            index_keys(l, false);  // verify rows: no shared same-input projection ran, project here
+    if (idx && !dfly_block_id(l)) {  // a DFly2 block has no indexer: it never writes the KV-share layer's keys
+        if (R >= 2U) {
+            // The R rows' token keys in one launch each (projection, norm, ring store: the weight read once, one block per
+            // row, the row's own bits); then the group tail for the rows that close a group, in row order.
+            linear_vrows(blk(l, "indexer.attn_k.weight"), vr.xn, c.hidden, kIdxDim, R, vr.ik);
+            norm_rows(vr.ik, t(blk(l, "indexer.k_norm.weight")).f(), kIdxDim, R, vr.ik);
+            check(dcr::store_rows({vr.ik, kIdxDim, positions, 0U, R, tk_rows[l], tkeys[l], flag}, s), "token key verify rows store");
+            for (std::uint32_t r = 0; r < R; ++r) {
+                if (!rows::closes_group(vr.p0 + r, kIdxRatio)) continue;
+                const RowBind bind(*this, r);
+                index_group(l);
+            }
+        } else {
+            for (std::uint32_t r = 0; r < R; ++r) {
+                const RowBind bind(*this, r);
+                index_keys(l, false);  // verify rows: no shared same-input projection ran, project here
+            }
         }
+    }
 }
 
 // Text layers and the next-token block (l = c.layers, the rows form of nextn_rows): heads_of / indexed_of read its form.
@@ -622,10 +696,7 @@ void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
     for (std::uint32_t l = first; l < last; ++l) {
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
         if (found != c.engram_layers.end())
-            for (std::uint32_t r = 0; r < R; ++r) {
-                const RowBind bind(*this, r);
-                engram(l, static_cast<std::uint32_t>(found - c.engram_layers.begin()), vr.x0 + r * n);
-            }
+            engram_vrows(l, static_cast<std::uint32_t>(found - c.engram_layers.begin()), R);
         if (tp.world == 2U) {  // Forward::enable_tp: both ranks run this pass with their shares
             site_vrows(l, "hc_attn", "attn_norm.weight", R, [&] { attention_vrows_tp(l, R); });
             site_vrows(l, "hc_ffn", "ffn_norm.weight", R, [&] { ffn_vrows_tp(l, R); });

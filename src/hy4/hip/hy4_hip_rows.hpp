@@ -61,6 +61,19 @@ inline constexpr bool kExpertUnionDefault = true;  // measured bitwise (ROWS 30/
 [[nodiscard]] constexpr std::array<std::uint32_t, 4> position_words(std::uint32_t p, std::uint32_t ratio) {
     return {p, p / ratio * ratio, p / ratio, 0U};
 }
+// A row at position p closes its indexer group when p is the group's last slot: only those rows pool / rotate / store a
+// group key; every row stores its token key. The verify window issues the token keys of all R rows as one launch set and
+// runs the group tail for the closing rows only, in row order (the per-row loop's order).
+[[nodiscard]] constexpr bool closes_group(std::uint32_t p, std::uint32_t ratio) {
+    return (p + 1U) % ratio == 0U;
+}
+// A window has an Engram row that is masked (pad token) when any of its tokens[p0 .. p0 + R) is the pad: masked rows leave
+// the stream untouched, so such a window keeps the per-row path (the batched launch has no per-row skip).
+[[nodiscard]] inline bool window_has_pad(std::span<const std::uint32_t> tokens, std::uint32_t p0, std::uint32_t R, std::uint32_t pad) {
+    for (std::uint32_t r = 0; r < R; ++r)
+        if (tokens[std::size_t{p0} + r] == pad) return true;
+    return false;
+}
 // Rows form of a next-token block call (Forward::nextn_rows): the call's rows run in chunks through the verify rows form;
 // the chunk starting at row `off` of an R-row call holds min(R - off, verify_rows) rows (verify_rows < 2: one row per
 // chunk = the per-row loop). Every row r of the call keeps its own pinned position slot r (no host sync inside a call).
