@@ -27,6 +27,7 @@ REQUIRED = {
         "src/ds41_*",
         "src/deepseek41_*",
         "apps/cuda_ds41_*",
+        "apps/cuda_qwen_*",
         "tests/cuda/ds41_*",
         "src/qwen35/**",
         "src/inkling2/**",
