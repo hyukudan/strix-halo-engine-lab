@@ -19,6 +19,7 @@
 #include <string>
 #include <type_traits>
 #include <hip/hip_runtime.h>
+#include "attn_core/packed_row_read.hpp"
 #include "core/wave_uniform.hpp"
 #include "strix/attn_row_share.hpp"
 #include "strix/env_flags.hpp"
@@ -188,6 +189,7 @@ __global__ void __launch_bounds__(32U * waves) attend_main_kernel(Params p, cons
     constexpr unsigned per_lane = Dim / 32U;
     static_assert(per_lane % 8U == 0U);
     static_assert(CacheWidth > 0U && CacheWidth <= Dim);
+    static_assert(CacheWidth == Dim || CacheWidth % 8U == 0U);
     __shared__ float m_s[waves], l_s[waves];
     __shared__ float acc_s[waves][Dim];
     const unsigned row = blockIdx.x, head = blockIdx.y, wave = threadIdx.x / 32U, lane = threadIdx.x % 32U;
@@ -203,21 +205,35 @@ __global__ void __launch_bounds__(32U * waves) attend_main_kernel(Params p, cons
         const std::size_t stride = std::size_t(p.kv_heads) * CacheWidth;
         const std::size_t at = std::size_t(kh) * CacheWidth;
         const unsigned column = lane * per_lane;
-        const auto read = [&](Cache cache, unsigned d) {
-            if constexpr (CacheWidth < Dim) {
-                if (d >= CacheWidth) return 0.0F;
-            }
-            return from_bf16(cache_row(cache, pos, stride)[at + d]);
-        };
         float s = 0.0F;
-        for (unsigned e = 0; e < per_lane; ++e)
-            s = __builtin_fmaf(q[e], read(k_cache, column + e), s);
+        [[maybe_unused]] float kr[per_lane], vr[per_lane];
+        // Packed rows (CacheWidth < Dim): eight columns per 16-byte load (packed_row_read.hpp), the absent suffix is +0.
+        // Same terms in the same order as the scalar form below.
+        [[maybe_unused]] const auto load_row = [&](Cache cache, float (&out)[per_lane]) {
+            const auto* const at_row = cache_row(cache, pos, stride) + at;
+            for (unsigned c = 0; c < per_lane; c += 8U)
+                packed_row::load8<CacheWidth>(at_row, column + c, out + c);
+        };
+        if constexpr (CacheWidth < Dim) {
+            load_row(k_cache, kr);
+            for (unsigned e = 0; e < per_lane; ++e)
+                s = __builtin_fmaf(q[e], kr[e], s);
+        } else {
+            for (unsigned e = 0; e < per_lane; ++e)
+                s = __builtin_fmaf(q[e], from_bf16(cache_row(k_cache, pos, stride)[at + column + e]), s);
+        }
 #pragma unroll
         for (unsigned o = 16U; o > 0U; o >>= 1U)
             s += __shfl_xor(s, int(o), 32);
         const Step st = online_step(s, p.scale, m, l, Math{});
-        for (unsigned e = 0; e < per_lane; ++e)
-            acc[e] = acc_step(acc[e], st.corr, st.w, read(v_cache, column + e));
+        if constexpr (CacheWidth < Dim) {
+            load_row(v_cache, vr);
+            for (unsigned e = 0; e < per_lane; ++e)
+                acc[e] = acc_step(acc[e], st.corr, st.w, vr[e]);
+        } else {
+            for (unsigned e = 0; e < per_lane; ++e)
+                acc[e] = acc_step(acc[e], st.corr, st.w, from_bf16(cache_row(v_cache, pos, stride)[at + column + e]));
+        }
         m = st.mn;
     }
     for (unsigned e = 0; e < per_lane; ++e)

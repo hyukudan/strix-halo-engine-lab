@@ -852,6 +852,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-attention-row-walk-host-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-attention-row-walk-host-tests)
     add_test(NAME strix-attention-row-walk-host-tests COMMAND strix-attention-row-walk-host-tests)
+    # Vector read of packed BF16 cache rows (attn_core/packed_row_read.hpp) == the scalar per-column read.
+    add_executable(strix-attn-core-packed-row-read-host-tests tests/attn_core_packed_row_read_host_tests.cpp)
+    target_include_directories(strix-attn-core-packed-row-read-host-tests PRIVATE include src)
+    target_compile_features(strix-attn-core-packed-row-read-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-attn-core-packed-row-read-host-tests)
+    add_test(NAME strix-attn-core-packed-row-read-host-tests COMMAND strix-attn-core-packed-row-read-host-tests)
     # Transposed butterfly halving of the CUDA decode attention scores: bits == the contract's per-dot xor butterfly.
     add_executable(strix-attention-score-reduce-host-tests tests/attention_score_reduce_host_tests.cpp)
     target_include_directories(strix-attention-score-reduce-host-tests PRIVATE include)
