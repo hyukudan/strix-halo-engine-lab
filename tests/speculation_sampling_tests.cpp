@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -136,8 +137,10 @@ void check_legacy_parity() {
         p[0] += 1.0;
         const auto proposed = trial % vocab;
         q[proposed] += 1.0;
+        // The reference is the original long-double implementation, so the request selects the legacy
+        // identity explicitly: the default identity is binary64_v1 and differs from long double on x87.
         const strix::SpeculativeSamplingStepRequest request{p, q, proposed, identity, 100U + trial,
-            trial % 13U, trial % 17U};
+            trial % 13U, trial % 17U, strix::SpeculationProbabilityIdentity::legacy};
         const auto old = legacy_verify(request);
         const auto next = strix::verify_speculative_sample(request);
         match = match && old.token == next.token && old.accepted == next.accepted &&
@@ -156,9 +159,34 @@ void check_legacy_parity() {
               << max_mass_delta << '\n';
 }
 
+void check_default_identity() {
+    using strix::SpeculationProbabilityIdentity;
+    expect(strix::kDefaultSpeculationProbabilityIdentity == SpeculationProbabilityIdentity::binary64_v1,
+           "default speculation probability identity is binary64_v1");
+    expect(strix::SpeculativeSamplingStepRequest{}.probability_identity == SpeculationProbabilityIdentity::binary64_v1,
+           "new step requests default to binary64_v1");
+    expect(std::string(strix::speculation_probability_identity_name(SpeculationProbabilityIdentity::binary64_v1)) ==
+               "binary64-v1",
+           "binary64_v1 receipt name");
+    // Unnormalised, non-dyadic row: normalisation arithmetic decides the cut points.
+    const std::vector<double> row{0.3, 0.1, 0.7, 0.2, 0.9, 0.05, 0.4, 0.33};
+    constexpr std::array<std::uint32_t, 16> expected{4, 4, 7, 4, 2, 0, 4, 4, 5, 4, 2, 2, 4, 0, 4, 4};
+    for (std::uint32_t position = 0; position < expected.size(); ++position) {
+        const auto def = strix::sample_speculation_target_token(row, rng(), position, 0);
+        const auto explicit_b64 = strix::sample_speculation_target_token(
+            row, rng(), position, 0, SpeculationProbabilityIdentity::binary64_v1);
+        const auto legacy =
+            strix::sample_speculation_target_token(row, rng(), position, 0, SpeculationProbabilityIdentity::legacy);
+        expect(def == explicit_b64, "default sampling equals explicit binary64_v1");
+        expect(def == expected[position], "binary64_v1 fixed-seed token ids match the golden list");
+        expect(legacy < row.size(), "explicit legacy long-double path still runs");
+    }
+}
+
 }  // namespace
 
 int main() {
+    check_default_identity();
     check_binary64_golden();
     check_legacy_parity();
     {

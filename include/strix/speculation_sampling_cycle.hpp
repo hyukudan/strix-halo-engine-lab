@@ -39,7 +39,7 @@ struct SampledSpeculationFinalizeRequest {
     SpeculationRngIdentity rng;
     std::uint32_t token_budget = 1;
     std::span<const std::uint32_t> eos_tokens;
-    SpeculationProbabilityIdentity probability_identity = SpeculationProbabilityIdentity::legacy;
+    SpeculationProbabilityIdentity probability_identity = kDefaultSpeculationProbabilityIdentity;
 };
 
 struct SampledSpeculationCyclePlan {

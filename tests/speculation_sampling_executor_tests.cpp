@@ -337,6 +337,22 @@ int main() try {
     }
 
     {
+        // Identity change: the default is binary64_v1; legacy is only used when selected explicitly.
+        Fixture fixture;
+        fixture.session.next_position = 1;
+        fixture.session.committed_tokens = 1;
+        FakeBackend backend;
+        backend.target = {{0x1.e36df62d0e73fp-2, 0x1.0e4904e978c60p-1, 0x1p-53, 0x1p-53}};
+        strix::SampledSpeculationExecutionRequest request;
+        request.rng = {1234, 0x1111ULL, 0x2222ULL};
+        expect(request.probability_identity == strix::SpeculationProbabilityIdentity::binary64_v1,
+               "execution request defaults to binary64_v1");
+        const auto result = strix::execute_sampled_speculation_cycle(fixture.model, fixture.compiled,
+            fixture.resources, fixture.session, request, allocator, generations, transfer, backend);
+        expect(result.plan.emitted_tokens == std::vector<std::uint32_t>{1}, "executor default identity is binary64");
+    }
+
+    {
         Fixture fixture;
         FakeBackend backend;
         backend.target = {

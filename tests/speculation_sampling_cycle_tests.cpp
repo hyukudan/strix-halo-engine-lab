@@ -71,6 +71,28 @@ int main() {
     }
 
     {
+        // Identity change: new finalize requests default to binary64_v1 (previously the platform long-double
+        // legacy identity); legacy stays selectable explicitly.
+        const std::vector<std::uint32_t> candidates;
+        auto request = base_request(candidates);
+        request.base_position = 1;
+        request.committed_tokens = 1;
+        const auto preparation = strix::prepare_sampled_speculation_cycle(model, layout, request);
+        const std::vector<std::vector<double>> target{{0x1.e36df62d0e73fp-2, 0x1.0e4904e978c60p-1, 0x1p-53, 0x1p-53}};
+        strix::SampledSpeculationFinalizeRequest finalize;
+        finalize.target_probabilities = target;
+        finalize.rng = {1234, 0x1111ULL, 0x2222ULL};
+        finalize.token_budget = 1;
+        expect(finalize.probability_identity == strix::SpeculationProbabilityIdentity::binary64_v1,
+               "finalize request defaults to binary64_v1");
+        const auto plan = strix::finalize_sampled_speculation_cycle(model, layout, preparation, finalize);
+        expect(plan.emitted_tokens == std::vector<std::uint32_t>{1}, "default identity gives the binary64 token");
+        finalize.probability_identity = strix::SpeculationProbabilityIdentity::legacy;
+        const auto legacy = strix::finalize_sampled_speculation_cycle(model, layout, preparation, finalize);
+        expect(legacy.emitted_tokens.size() == 1 && legacy.emitted_tokens[0] < 4, "explicit legacy still finalizes");
+    }
+
+    {
         const std::vector<std::uint32_t> candidates{0, 1};
         auto request =
             base_request(candidates);
