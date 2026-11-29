@@ -56,10 +56,11 @@ struct IntegerOperand {
         }
         std::uint32_t words[rdna_wmma::kTile / per_word]{};
 #pragma unroll
-        for (unsigned i = 0U; i < rdna_wmma::kTile; ++i) {
-            if (i >= count) break;
-            const auto code = static_cast<std::uint32_t>(operand::code(matrix, row, k + i));
-            words[i / per_word] |= (code & mask) << (i % per_word * Bits);
+        for (unsigned i = 0U; i < rdna_wmma::kTile; ++i) {  // one exit (no break), so the full unroll always applies
+            if (i < count) {
+                const auto code = static_cast<std::uint32_t>(operand::code(matrix, row, k + i));
+                words[i / per_word] |= (code & mask) << (i % per_word * Bits);
+            }
         }
         __builtin_memcpy(dest, words, sizeof(Fragment));
     }
