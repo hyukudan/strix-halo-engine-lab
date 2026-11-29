@@ -245,11 +245,16 @@ struct FakeEng {
         return tok(h[s]);
     }
     bool refuse_prefix = false, fail_prefix_restore = false;
+    // One-shot store failures, armed by another thread: the next prefix_prepare on this rank refuses at its RAM floor
+    // (refuse_next_store) or its snapshot copy throws (fail_next_snapshot).
+    mutable std::atomic<bool> refuse_next_store{false};
+    std::atomic<bool> fail_next_snapshot{false};
     std::uint64_t snapshot_bound = sizeof(std::uint64_t), snapshot_copies = 0;
     std::uint64_t prefix_state_bound(std::uint64_t) const { return snapshot_bound; }
-    bool prefix_store_allowed(std::uint64_t) const { return !refuse_prefix; }
+    bool prefix_store_allowed(std::uint64_t) const { return !refuse_prefix && !refuse_next_store.exchange(false); }
     std::vector<std::uint8_t> state_bytes_upto(std::uint32_t s, std::uint64_t p) {
         ++snapshot_copies;
+        if (fail_next_snapshot.exchange(false)) throw std::runtime_error("fake snapshot failure");
         if (frontier.at(s) != p) throw std::runtime_error("fake snapshot frontier");
         std::vector<std::uint8_t> bytes(sizeof(std::uint64_t));
         std::memcpy(bytes.data(), &h.at(s), bytes.size());
@@ -1721,6 +1726,165 @@ void prefix_root_sibling() {
     std::printf("prefix root sibling: %s\n", failures == 0 ? "PASS" : "FAIL");
 }
 
+// A full keep erases its LRU entries on both ranks BEFORE the paired prepare (room_plan, prefix_evict), so a store the
+// peer then refuses (its RAM floor, or a failed snapshot copy) cannot give those entries back. Required: both ranks'
+// ledgers stay identical after every store, no pending/staged bytes survive on either rank, and every request's
+// tokens equal the run without a cache. The lost entries are the documented cost (glm_serve_lead.hpp store_snapshot).
+void prefix_refusal_after_eviction() {
+    enum class Fail { none, floor, snapshot };
+    struct Ledger {
+        std::uint64_t bytes = 0, pending = 0, stores = 0, evictions = 0, refused = 0;
+        std::size_t size = 0;
+        bool operator==(const Ledger&) const = default;
+    };
+    const auto ledger_of = [](const gs::PrefixCache& k) {
+        const auto st = k.stats();
+        return Ledger{k.bytes(), k.pending_bytes(), st.stores, st.evictions, st.refused, k.size()};
+    };
+    std::vector<std::vector<std::uint32_t>> prompts;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        std::vector<std::uint32_t> t;
+        for (std::uint32_t k = 0; k < 12; ++k) t.push_back(4000U + 100U * i + k);
+        prompts.push_back(std::move(t));
+    }
+    // A, then B (A must go to make room; the peer refuses B), then C (stores into the emptied keep), then A again
+    // (a miss now: its entry was lost to B's refused store), each followed by its expected ledger.
+    const std::vector<std::size_t> order = {0, 1, 2, 0};
+    // One 12-token entry fits, two do not.
+    const std::uint64_t one = strix::serve::ConversationKeep::charged_bytes(sizeof(std::uint64_t), 12);
+    struct Arm {
+        std::vector<std::vector<std::uint32_t>> out;
+        std::vector<Ledger> lead_after, follow_after;  // per request / per prefix_commit
+        std::vector<gs::LeadStats> stats;
+        std::uint64_t final_ids_equal = 0;
+        bool final_equal = false;
+        std::string error;
+    };
+    const auto run_arm = [&](bool cache, bool mtp, Fail fail) {
+        Arm arm;
+        const std::uint32_t slots = 2;
+        Loopback lb;
+        FakeEng e0(slots), e1(slots);
+        Pipe pipe;
+        e0.pipe = e1.pipe = &pipe;
+        e1.rank = 1;
+        gs::Channel c0(lb.side(0), 0), c1(lb.side(1), 1);
+        gs::Hello h0 = hello_for(slots, 4096, 2), h1 = hello_for(slots, 4096, 2);
+        if (cache) h0.prefix_cache_bytes = h1.prefix_cache_bytes = one + one / 2;
+        std::string follow_error, lead_error, driver_error;
+        std::optional<gs::PrefixCache> k1;  // gs::follow with the follower's keep visible to the test
+        std::thread follower([&] {
+            try {
+                c1.hello(h1);
+                if (h1.prefix_cache_bytes) k1.emplace(h1.prefix_cache_bytes);
+                for (;;) {
+                    gs::Control reply;
+                    reply.cmd = static_cast<std::uint32_t>(gs::Cmd::reply);
+                    const gs::ImportReport r = e1.import_report();
+                    reply.import_id = r.id;
+                    reply.import_status = r.status;
+                    reply.import_token = r.token;
+                    const gs::Control c = c1.exchange(reply);
+                    if (static_cast<gs::Cmd>(c.cmd) == gs::Cmd::shutdown) return;
+                    std::vector<std::uint32_t> prompt;
+                    (void)gs::replay(e1, c1, c, prompt, false, slots, 4096, k1 ? &*k1 : nullptr);
+                    if (k1 && static_cast<gs::Cmd>(c.cmd) == gs::Cmd::prefix_commit) arm.follow_after.push_back(ledger_of(*k1));
+                }
+            } catch (const std::exception& e) { follow_error = e.what(); }
+        });
+        std::atomic<bool> stop{false};
+        sv::GenerationQueue queue(16);
+        gs::LeadConfig lc;
+        lc.prefix_cache_bytes = h0.prefix_cache_bytes;
+        lc.slots = slots;
+        lc.capacity = 4096;
+        lc.heartbeat_seconds = 0.01;
+        lc.mtp = mtp;
+        lc.mtp_cycles = 2;
+        lc.interleave.select = sv::PrefillInterleave::Select::off;
+        try {
+            c0.hello(h0);
+            gs::Lead<FakeEng> lead(e0, c0, queue, lc, stop);
+            std::thread driver([&] {
+                try {
+                    for (std::size_t i = 0; i < order.size(); ++i) {
+                        if (i == 1 && fail == Fail::floor) e1.refuse_next_store.store(true);
+                        if (i == 1 && fail == Fail::snapshot) e1.fail_next_snapshot.store(true);
+                        sv::GenerationJob job;
+                        job.prompt = prompts[order[i]];
+                        job.max_tokens = 10;
+                        job.stop_tokens = gs::default_stop_ids();
+                        auto t = queue.submit(std::move(job));
+                        if (!t) throw std::runtime_error("refusal: queue refused a job");
+                        std::vector<std::uint32_t> got;
+                        for (bool done = false; !done;) {
+                            const auto part = t->wait(std::chrono::milliseconds(200), done);
+                            got.insert(got.end(), part.begin(), part.end());
+                        }
+                        arm.out.push_back(std::move(got));
+                        const auto s = lead.stats();  // the store ran before the request's first token
+                        arm.stats.push_back(s);
+                        arm.lead_after.push_back({s.prefix_bytes, 0, s.prefix_stores, s.prefix_evictions, s.prefix_refused, 0});
+                    }
+                } catch (const std::exception& e) { driver_error = e.what(); }
+                stop.store(true);
+            });
+            try { lead.loop(); } catch (const std::exception& e) { lead_error = e.what(); queue.shutdown(); }
+            driver.join();
+            follower.join();
+            if (const auto* k0 = lead.prefix_cache(); k0 && k1) {
+                arm.final_equal = ledger_of(*k0) == ledger_of(*k1);
+                for (std::uint64_t id = 1; id <= 16; ++id) {
+                    const auto* a = k0->get(id);
+                    const auto* b = k1->get(id);
+                    const bool same = (!a && !b) || (a && b && a->bytes == b->bytes && a->frontier == b->frontier &&
+                                                     a->ids == b->ids && *k0->state(id) == *k1->state(id));
+                    arm.final_ids_equal += same ? 1U : 0U;
+                }
+            }
+        } catch (const std::exception& e) {
+            lead_error = e.what();
+            if (follower.joinable()) follower.join();
+        }
+        if (follower.joinable()) follower.join();
+        arm.error = lead_error + follow_error + driver_error;
+        return arm;
+    };
+    for (const bool mtp : {false, true}) {
+        const auto cold = run_arm(false, mtp, Fail::none);
+        CHECK(cold.error.empty() && cold.out.size() == order.size());
+        for (const Fail fail : {Fail::none, Fail::floor, Fail::snapshot}) {
+            const auto a = run_arm(true, mtp, fail);
+            const char* name = fail == Fail::none ? "none" : fail == Fail::floor ? "peer RAM floor" : "peer snapshot";
+            CHECK(a.error.empty());
+            if (!a.error.empty()) std::printf("refusal (%s, mtp %d): %s\n", name, mtp ? 1 : 0, a.error.c_str());
+            CHECK(a.out == cold.out);  // the live requests' tokens never depend on a store's outcome
+            CHECK(a.follow_after.size() == order.size() && a.lead_after.size() == order.size());
+            for (std::size_t i = 0; i < a.follow_after.size() && i < a.lead_after.size(); ++i) {
+                auto f = a.follow_after[i];
+                CHECK(f.pending == 0);  // nothing staged survives the commit round on rank 1
+                f.size = 0;
+                CHECK(f == a.lead_after[i]);
+            }
+            CHECK(a.final_equal && a.final_ids_equal == 16);  // rank 0's keep (incl. pending 0) == rank 1's
+            if (a.stats.size() != order.size()) continue;
+            const auto& s = a.stats;
+            CHECK(s[0].prefix_stores == 1 && s[0].prefix_evictions == 0);
+            if (fail == Fail::none) {
+                // every store replaces the single LRU entry; A's second turn misses (C replaced it)
+                CHECK(s[1].prefix_stores == 2 && s[1].prefix_evictions == 1 && s[3].prefix_stores == 4 && s[3].prefix_evictions == 3);
+            } else {
+                // B's store evicted A on both ranks, then the peer refused: both keeps empty, A is gone
+                CHECK(s[1].prefix_stores == 1 && s[1].prefix_evictions == 1 && s[1].prefix_bytes == 0 && s[1].prefix_refused >= 1);
+                CHECK(s[2].prefix_stores == 2 && s[2].prefix_evictions == 1);  // C stores into the emptied keep
+                CHECK(s[3].prefix_stores == 3 && s[3].prefix_evictions == 2);  // A misses and replaces C
+            }
+            CHECK(s[3].prefix_hits == 0 && s[3].prefix_bytes > 0 && s[3].prefix_bytes <= one + one / 2);
+        }
+    }
+    std::printf("prefix refusal after eviction: %s\n", failures == 0 ? "PASS" : "FAIL");
+}
+
 int main(int argc, char** argv) {
     pair_idle_quiesce();
     test_sampled_mtp_replay();
@@ -1729,6 +1893,10 @@ int main(int argc, char** argv) {
     test_sampled_drafts_serve();
     if (argc == 2 && std::string(argv[1]) == "--prefix-root") {
         prefix_root_sibling();
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--prefix-refusal") {
+        prefix_refusal_after_eviction();
         return failures == 0 ? 0 : 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--audit656-import") {
@@ -1750,6 +1918,7 @@ int main(int argc, char** argv) {
     const bool prefix_only = argc == 2 && std::string(argv[1]) == "--prefix-only";
     image_prompts();
     prefix_root_sibling();
+    prefix_refusal_after_eviction();
     // ---- admission order: LeadConfig::short_first feeds SessionRuntime::reserve_fifo(wait, short_first), which takes
     // from the shared queue with this selection; off keeps FIFO
     {

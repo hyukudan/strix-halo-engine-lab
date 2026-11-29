@@ -318,6 +318,8 @@ public:
         prefix_clear_.store(true);
         while (prefix_clear_.load() && !stop_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    // This rank's keep (nullptr without a grant). Engine thread only, or after loop() returned (tests compare ledgers).
+    [[nodiscard]] const PrefixCache* prefix_cache() const noexcept { return prefix_cache_ ? &*prefix_cache_ : nullptr; }
     // RTX route for prompts admitted from now on (any thread; the gate's own-prefill arm turns it off).
     void set_route(bool on) { route_on_.store(on); }
     // Import gate digests (LeadConfig::state_digest): per request (key = its ticket), rank 0's then rank 1's words.
@@ -861,6 +863,11 @@ private:
         // A full grant makes room first: LRU entries go on both ranks (rank 1 replays) before either stages, so the
         // peak (held + staged <= grant) still holds and the keep tracks the live conversations instead of refusing
         // every store once its first entries fill it. The ranks use the same bound (prefix_prepare) and ledger.
+        // The erasure is final: if the store is then refused (either rank's RAM floor, a failed snapshot copy, a layout
+        // mismatch) both ranks discard it at prefix_commit and the erased entries stay gone. Ledgers stay identical and
+        // no request's tokens change; only those old entries are lost (tests/glm_serve_cpu_tests.cpp
+        // prefix_refusal_after_eviction). A paired preflight would cost an extra round per store whenever the keep is
+        // full, which is the steady state of a busy server, and still could not cover a failed snapshot copy.
         if constexpr (requires { eng_.prefix_state_bound(rows); }) {
             const std::uint64_t bound = eng_.prefix_state_bound(rows);
             if (!prefix_cache_->can_stage(bound, key.size()))

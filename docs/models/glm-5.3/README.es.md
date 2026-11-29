@@ -161,7 +161,12 @@ y cada uno por separado e informa EXACT/FAIL con tok/s por nivel de concurrencia
 (4 por defecto; `--prefix-cache-gib 0` la desactiva; ambos rangos deben usar el mismo presupuesto). Solo se guarda si ambos rangos
 confirman su snapshot y cada uno tiene MemAvailable para el snapshot más el margen de RAM de la admisión de carga
 (8 GiB, `STRIX_GLM_MEM_MARGIN_GIB`); sin lectura de memoria o si
-el snapshot supera el presupuesto, se rechaza el guardado. Un acierto restaura la clave de prefijo
+el snapshot supera el presupuesto, se rechaza el guardado. Con la caché llena, el lead libera antes de preparar el
+guardado justo las entradas menos usadas recientemente (nunca una que se esté restaurando) en ambos rangos para la cota
+del nuevo snapshot, de modo que lo retenido más lo preparado no supera el presupuesto y los guardados posteriores
+reemplazan entradas antiguas en lugar de rechazarse. Esa liberación no se deshace si el guardado se rechaza después
+(suelo de memoria de un rango, fallo al copiar el snapshot): un guardado fallido con la caché llena puede perder
+entradas antiguas, nunca tokens ni la coincidencia de los registros de ambos rangos. Un acierto restaura la clave de prefijo
 estricto más larga y procesa el sufijo con el planificador de chunks habitual. Con MTP, la clave
 incluye el primer token greedy de salida y se restaura en la frontera del prompt original.
 El contrato exige restauración exacta del tronco y tokens emitidos iguales; las filas MTP conservan
