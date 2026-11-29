@@ -149,8 +149,8 @@ std::array<std::uint8_t, 32> Sha256::finish() {
     for (int i = 0; i < 8; ++i) len[i] = std::uint8_t(bits >> (56 - 8 * i));
     update(len, 8);
     std::array<std::uint8_t, 32> out{};
-    for (int i = 0; i < 8; ++i)
-        for (int j = 0; j < 4; ++j) out[4 * i + j] = std::uint8_t(h_[i] >> (24 - 8 * j));
+    for (std::size_t i = 0; i < 8; ++i)
+        for (std::size_t j = 0; j < 4; ++j) out[4 * i + j] = std::uint8_t(h_[i] >> (24 - 8 * j));
     return out;
 }
 
@@ -158,7 +158,7 @@ std::string Sha256::finish_hex() {
     static const char* hx = "0123456789abcdef";
     const auto d = finish();
     std::string s(64, '0');
-    for (int i = 0; i < 32; ++i) { s[2 * i] = hx[d[i] >> 4]; s[2 * i + 1] = hx[d[i] & 15]; }
+    for (std::size_t i = 0; i < d.size(); ++i) { s[2 * i] = hx[d[i] >> 4]; s[2 * i + 1] = hx[d[i] & 15]; }
     return s;
 }
 
