@@ -217,7 +217,7 @@ void absorb_vrows(const std::uint8_t* wt, std::uint32_t heads, std::uint32_t wid
 // A window with a masked (pad) row, or R = 1, runs the per-row path.
 void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
     const std::size_t n = 4U * std::size_t{c.hidden};
-    if (R < 2U || rows::window_has_pad(tokens, vr.p0, R, c.pad_token)) {
+    if (R < 2U || !verify_window || rows::window_has_pad(tokens, vr.p0, R, c.pad_token)) {
         for (std::uint32_t r = 0; r < R; ++r) {
             const RowBind bind(*this, r);
             engram(l, ordinal, vr.x0 + r * n);
@@ -281,7 +281,7 @@ void cache_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> latent[l] (+ t
     rp::launch<rp::Round::bf16>({vr.ckv, R, 1U, row, row, kl, rope / 2U, idx ? cos_idx : cos_swa, idx ? sin_idx : sin_swa, positions, false}, s);
     check(dcr::store_rows({vr.ckv, row, positions, 0U, R, latent_rows[l], latent[l], flag}, s), "latent verify rows store");
     if (idx && !dfly_block_id(l)) {  // a DFly2 block has no indexer: it never writes the KV-share layer's keys
-        if (R >= 2U) {
+        if (R >= 2U && verify_window) {
             // The R rows' token keys in one launch each (projection, norm, ring store: the weight read once, one block per
             // row, the row's own bits); then the group tail for the rows that close a group, in row order.
             linear_vrows(blk(l, "indexer.attn_k.weight"), vr.xn, c.hidden, kIdxDim, R, vr.ik);

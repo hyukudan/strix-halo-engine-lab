@@ -282,6 +282,9 @@ struct Forward::Impl {
     // STRIX_DECODE_FUSE (same switch name and default as the Qwen HIP decode): FFN input group + combine with the rounded
     // expert outputs (bits unchanged); 0 = the separate launches.
     bool decode_fuse = strix::envcfg::flag("STRIX_DECODE_FUSE", true);
+    // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
+    // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
+    bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
     std::map<std::string, Tensor> w;
