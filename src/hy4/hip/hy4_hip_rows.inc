@@ -227,14 +227,14 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
     const std::uint32_t eheads = c.engram_heads();
     const std::size_t slot = std::size_t{eheads} * c.engram_dim, bytes = std::size_t{eheads} * c.engram_dim;
     for (std::uint32_t r = 0; r < R; ++r) {
-        auto& ids = engram_row_ids;
+        auto& row_ids = engram_row_ids;
         auto& req = engram_row_requests;
-        ids.resize(eheads);
-        engram_hash->at(tokens, vr.p0 + r, ordinal, ids);
+        row_ids.resize(eheads);
+        engram_hash->at(tokens, vr.p0 + r, ordinal, row_ids);
         req.clear();
-        for (const auto id : ids) req.push_back({0U, id});
-        if (ids.size() * c.engram_dim > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
-        const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * slot, ids.size() * c.engram_dim);
+        for (const auto id : row_ids) req.push_back({0U, id});
+        if (row_ids.size() * c.engram_dim > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
+        const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * slot, row_ids.size() * c.engram_dim);
         engram_reader->read(req, host);
         check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
     }
