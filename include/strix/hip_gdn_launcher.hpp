@@ -133,8 +133,6 @@ struct GdnWindowCohortSegment {
     GdnWindowLayer layer;
     std::span<const GdnWindowRow> rows;
     const GdnWindowControl* control = nullptr;
-    // Optional CPU snapshot of the same control word, owned by this round until enqueue returns.
-    const GdnWindowControl* replay = nullptr;
 };
 void gdn_window_cohort_enqueue(std::span<const GdnWindowCohortSegment> segments, const HipGdnLauncherConfig& config,
     void* stream);
@@ -146,7 +144,6 @@ void gdn_window_cohort_enqueue(std::span<const GdnWindowCohortSegment> segments,
 struct HipGdnWindowCohortSegment {
     std::span<const ExecutionDispatchContext> rows;
     const HipGdnWindowConfig* config = nullptr;
-    const GdnWindowControl* replay = nullptr;
 };
 void gdn_window_cohort_rows_preflight(std::span<const HipGdnWindowCohortSegment> segments);
 void gdn_window_cohort_rows_launch(std::span<const HipGdnWindowCohortSegment> segments);

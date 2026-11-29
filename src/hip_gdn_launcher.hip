@@ -1638,7 +1638,7 @@ void gdn_window_recurrent_norm_kernel(GdnWindowRows<Rows> rows, float* state, Gd
     const GdnWindowControl* control, std::uint32_t key_heads, const void* norm_weights, SmallWeightKind norm_kind,
     float epsilon, std::int8_t* a8_codes, float* a8_deltas, std::uint32_t a8_width) {
     constexpr std::uint32_t head_dim = 128U;
-    gwin::recurrence<GdnWindowBinder, Rows, Storage, 8U, false, true, S>(rows, state, saved, *control, key_heads, head_dim);
+    gwin::recurrence<GdnWindowBinder, Rows, Storage, 8U, false, true, S>(rows, state, saved, control, key_heads, head_dim);
     __syncthreads();
     __shared__ float scratch[512];
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
@@ -5304,9 +5304,7 @@ static void enqueue_gdn_window_segments(std::span<const GdnWindowCohortSegment> 
             g.rows.core[r] = g.rows.gate[r] + shape.value_heads;
         }
         g.conv_state = segment.layer.conv_state; g.matrix = segment.layer.matrix;
-        g.saved = gdn_window_saved(config.model, segment.layer.retained);
-        g.control = segment.replay ? nullptr : segment.control;
-        if (segment.replay) g.replay = *segment.replay;
+        g.saved = gdn_window_saved(config.model, segment.layer.retained); g.control = segment.control;
     }
     const auto& layer = segments[0].layer;
     const auto count = static_cast<std::uint32_t>(segments.size());
@@ -5433,8 +5431,7 @@ void gdn_window_cohort_rows_launch(std::span<const HipGdnWindowCohortSegment> se
     const auto bound = bind_gdn_window_cohort(segments);
     std::array<GdnWindowCohortSegment, gdn_window_cohort_max_segments> layers{};
     for (std::size_t s = 0; s < bound.count; ++s)
-        layers[s] = {bound.segments[s].layer, {bound.segments[s].rows.data(), bound.segments[s].count},
-            segments[s].config->control, segments[s].replay};
+        layers[s] = {bound.segments[s].layer, {bound.segments[s].rows.data(), bound.segments[s].count}, segments[s].config->control};
     gdn_window_cohort_enqueue({layers.data(), bound.count}, segments[0].config->gdn, hip_execution_stream());
 }
 

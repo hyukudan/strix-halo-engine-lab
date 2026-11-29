@@ -351,7 +351,6 @@ void cohort_scenarios(Fixture& f, unsigned& cases) {
             std::vector<GdnWindowCohortSegment> segments;
             std::vector<std::vector<GdnWindowRow>> together_rows(count), alone_rows(count);
             std::vector<unsigned> first_rows(count), pending(count), keep(count);
-            std::vector<GdnWindowControl> replay(count);
             for (std::size_t k = 0; k < count; ++k) {
                 auto& session = sessions[k];
                 for (auto* side : {&session.together, &session.alone}) {
@@ -374,9 +373,7 @@ void cohort_scenarios(Fixture& f, unsigned& cases) {
                 control(session.control_together, pending[k], 0U); control(session.control_alone, pending[k], 0U);
                 together_rows[k] = f.rows(session.together, 8U, shape.sizes[k]);
                 alone_rows[k] = f.rows(session.alone, 8U, shape.sizes[k]);
-                replay[k] = {pending[k], 0U};
-                segments.push_back({f.layer(session.together), together_rows[k], device(session.control_together),
-                    variant == 0U ? nullptr : &replay[k]});
+                segments.push_back({f.layer(session.together), together_rows[k], device(session.control_together)});
             }
             f.owner.finish();
             gdn_window_cohort_enqueue(segments, f.config, f.owner.stream);
