@@ -1,6 +1,7 @@
 // GLM PackReader input validation (host-only, Linux), including declared external shards and bounded reads.
 // Optional: GLM_PACK_DIR=<real pack> also checks every tensor of a real pack against a plain header walk.
 #include "glm/engine/glm_pack.hpp"
+#include "strix/weight/resolve.hpp"
 #include "strix/weight/source.hpp"
 #include "weight/posix_read.hpp"
 
