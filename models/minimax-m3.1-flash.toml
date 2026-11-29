@@ -57,7 +57,7 @@ experts = "exl3"
 kind = "block"
 block = 7
 asset_dir = "dspark"
-inflight = 8
+inflight = 1
 lookup = true
 lookup_tokens = 65536
 
