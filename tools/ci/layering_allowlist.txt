@@ -437,7 +437,7 @@ spin-wait src/minimax/pfx/pf_exchange.hip 4
 spin-wait src/moe_core/hip_moe_prefill_p1.inc 1
 spin-wait src/moe_core/hip_moe_prefill_p1da16.inc 1
 spin-wait src/xport/channel_device.hpp 2
-spin-wait src/xport/channel_impl.hip 3
+spin-wait src/xport/channel_impl.hip 1
 tu-include src/cuda/models/minimax/bench/core_bench.cu 1
 tu-include src/cuda/models/minimax/mm_fp32_identity_tests.cu 1
 tu-include src/glm/xfer/glm_xfer.hip 1
