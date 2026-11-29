@@ -13,8 +13,8 @@
 #   KIT_PEER         ssh alias of the second node for pair arms   KIT_PEER_ROOT repo checkout on the peer (default: same path)
 #   KIT_SAMPLE_S     sampler period (default 0.2)                 KIT_KEEP_ENV  space-separated STRIX_* names kept by kit_clean_env
 #   KIT_PYTHON       python interpreter (default python3)
-#   KIT_MAX_TCTL_C and KIT_MIN_MEM_GIB guard the start of a run
-#   KIT_MAX_SHM_USED_GIB caps shared-memory use and KIT_BUILD_LOCK names the build lock on each rank
+#   KIT_GUARD_KEYS (below) guard the start of a run on each rank: see host_preflight.py for every limit
+#   KIT_RECEIPT_COPY_DIR durable directory: kit_summary_done copies summary.txt and every receipt there
 # shellcheck disable=SC2034
 KIT_LIB=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 KIT_ROOT=$(cd -- "$KIT_LIB/../../.." && pwd)
@@ -53,9 +53,20 @@ kit_peer() {
 }
 kit_peer_root() { echo "${KIT_PEER_ROOT:-$KIT_ROOT}"; }
 
+# The preflight limits a kit may declare (host_preflight.py): forwarded unchanged to the peer rank.
+KIT_GUARD_KEYS=(KIT_MAX_TCTL_C KIT_MAX_GPU_C KIT_MAX_NVME_C KIT_MIN_MEM_GIB KIT_MAX_SHM_USED_GIB KIT_MAX_OWN_SHM_GIB
+    KIT_BUILD_LOCK KIT_BUILD_EXCLUSIVE KIT_GPU_EXCLUSIVE KIT_LAST_TURN_FILE KIT_MIN_GAP_S KIT_REQUIRE_LOCALE_C
+    KIT_REQUIRE_IOMMU_PERFOPT KIT_REQUIRE_USB4_CLX)
 kit_host_guard_env() {
-    printf '%q ' "LC_ALL=C" "KIT_MAX_TCTL_C=${KIT_MAX_TCTL_C:-}" "KIT_MIN_MEM_GIB=${KIT_MIN_MEM_GIB:-}" \
-        "KIT_MAX_SHM_USED_GIB=${KIT_MAX_SHM_USED_GIB:-}" "KIT_BUILD_LOCK=${KIT_BUILD_LOCK:-}"
+    local key out=("LC_ALL=C")
+    for key in "${KIT_GUARD_KEYS[@]}"; do out+=("$key=${!key:-}"); done
+    printf '%q ' "${out[@]}"
+}
+# kit_host_guarded: true when the kit declared at least one preflight limit.
+kit_host_guarded() {
+    local key
+    for key in "${KIT_GUARD_KEYS[@]}"; do [[ -n ${!key:-} ]] && return 0; done
+    return 1
 }
 
 # Run both admission checks before either process starts. Preserve each rank's diagnostic on failure.
@@ -228,6 +239,21 @@ kit_run() {
 # kit_receipt DIR TAG [receipt.py options]: write receipt.json and print one summary line.
 kit_receipt() { kit_py receipt.py summarize "$1" --tag "$2" "${@:3}"; }
 
+# kit_copy_receipts OUT: when KIT_RECEIPT_COPY_DIR is set, copy summary.txt and every receipt.json / meta.json /
+# preflight JSON under OUT to KIT_RECEIPT_COPY_DIR/<basename OUT>/ keeping relative paths (kit scratch may be
+# cleaned by TTL; the copy is the durable record). A failed copy is logged, never fatal.
+kit_copy_receipts() {
+    local out=$1 dest rel f
+    [[ -n ${KIT_RECEIPT_COPY_DIR:-} ]] || return 0
+    dest=$KIT_RECEIPT_COPY_DIR/$(basename -- "$out")
+    mkdir -p -- "$dest" || { kit_log "receipt copy: cannot create $dest"; return 0; }
+    while IFS= read -r -d '' f; do
+        rel=${f#"$out"/}
+        { mkdir -p -- "$dest/$(dirname -- "$rel")" && cp -p -- "$f" "$dest/$rel"; } || kit_log "receipt copy failed: $rel"
+    done < <(find "$out" -type f \( -name receipt.json -o -name meta.json -o -name preflight.json \
+        -o -name '*.preflight.json' -o -name summary.txt \) -print0)
+}
+
 # kit_summary_done OUT: final step of every ticket: summary.txt (<= 60 lines) and a .done marker.
 kit_summary_done() {
     local out=$1
@@ -241,6 +267,7 @@ kit_summary_done() {
     head -60 "$out/summary.full" >"$out/summary.tmp"
     mv -f "$out/summary.tmp" "$out/summary.txt"
     rm -f "$out/summary.full"
+    kit_copy_receipts "$out"
     touch "$out/.done"
 }
 
@@ -255,7 +282,7 @@ kit_pair_arm() {
     root=$(kit_peer_root)
     pdir=${KIT_PEER_OUT:-$KIT_OUT}/$(basename "$base")-r1
     preflight_env=$(kit_host_guard_env)
-    if [[ -n ${KIT_MAX_TCTL_C:-}${KIT_MIN_MEM_GIB:-}${KIT_MAX_SHM_USED_GIB:-}${KIT_BUILD_LOCK:-} ]]; then
+    if kit_host_guarded; then
         kit_pair_preflight "$base-r0.preflight.json" "$base-r1.preflight.json" || kit_die 'pair preflight failed'
     fi
     kit_peer "cd $(printf %q "$root") && env $preflight_env KIT_TAG=$(printf %q "${KIT_TAG:-x}-r1") KIT_ARM=$(printf %q "${KIT_ARM:-x}@r1") \
