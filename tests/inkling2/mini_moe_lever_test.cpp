@@ -277,6 +277,42 @@ void test_ladder() {
     options.tier = inputs(profile::Name::fast, "iu4");
     require(mini::mini_prompt_moe_may_select(options, "sm_120", A::iu4_rot, known), "an explicit iu4 load builds them");
 
+    // FAST r2 on CUDA runs in the prefill regimes of its sealed promotion row only (sm_120, one lane, the request-sized
+    // command-line key on the sealed device product and pack, 8,192-row chunks, 8,217..32,793 prompt tokens); TURBO
+    // inherits it there; the tier below elsewhere and without the key; EXACT never; the off switch stands in the band.
+    {
+        const auto row = std::find_if(mini::kMiniLadder.begin(), mini::kMiniLadder.end(),
+                                      [](const profile::LadderRow& r) { return r.promotion == "inkling2-mini-cuda-w4a4-r2-prefill-fast"; });
+        require(row != mini::kMiniLadder.end() && row->lever == mini::kMiniMoeW4a4 && row->value == "r2" &&
+                    row->tier == profile::Name::fast && row->phase == profile::Phase::prefill && row->device == "sm_120" &&
+                    !row->over.empty(),
+                "the r2 prefill band is a sealed promotion row");
+        const std::string_view over = row->over;
+        const auto device_at = over.find(" device=") + 8U;
+        const std::string sealed_product(over.substr(device_at, over.find(" prompt=") - device_at));
+        const strix::profile::PromotionScope sealed{sealed_product, std::string(over.substr(over.find("pack=") + 5U, 64U)),
+                                                    "cli", 1U};
+        const auto lo = row->min_context, hi = row->max_context;
+        const auto sealed_run = [&](std::uint64_t tokens, std::uint32_t chunk = 8192U) {
+            return mini::MiniPromptExecution{sealed_product, static_cast<std::uint32_t>(tokens + 8U), chunk, "cuda", &sealed};
+        };
+        for (const auto tokens : {lo, hi, (lo + hi) / 2U})
+            for (const auto tier : {profile::Name::fast, profile::Name::turbo})
+                require(prompt(tier, "sm_120", tokens, nullptr, sealed_run(tokens)) == A::nvfp4_r2,
+                        "FAST r2 runs in its sealed band (TURBO inherits it)");
+        require(prompt(profile::Name::standard, "sm_120", lo, nullptr, sealed_run(lo)) == A::bf16, "EXACT never runs r2");
+        for (const auto tokens : {lo - 1U, hi + 1U})
+            require(prompt(profile::Name::fast, "sm_120", tokens, nullptr, sealed_run(tokens)) == A::bf16,
+                    "outside the band the tier below runs");
+        require(prompt(profile::Name::fast, "sm_120", 4096U, nullptr, sealed_run(4096U, 4096U)) == A::bf16,
+                "a shorter chunk is another execution");
+        require(prompt(profile::Name::fast, "gfx1151", lo, nullptr, sealed_run(lo)) == A::bf16, "other devices keep BF16");
+        require(prompt(profile::Name::fast, "sm_120", lo, nullptr,
+                       mini::MiniPromptExecution{sealed_product, static_cast<std::uint32_t>(lo + 8U), 8192U, "cuda"}) == A::bf16,
+                "a run that spells no promotion key keeps the tier below");
+        require(prompt(profile::Name::fast, "sm_120", lo, "0", sealed_run(lo)) == A::bf16, "the off switch stands in the band");
+    }
+
     // strix-serve resolves under a model preset, which admits only ready cells: the server selects what the CLI
     // selects for the same prompt (served prompts of the receipts: 1,148 / 4,307 / 8,234 / 32,758 tokens).
     {

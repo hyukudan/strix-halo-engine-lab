@@ -403,7 +403,14 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // candidate capture): PASS, KL 0.00145, top-1 0.9851, dNLL -0.0018. ABBA on the gate binary, decode ms per 256
 // tokens, split off / on: 734 positions x1.120, 8,473 positions x1.416. Shorter or longer contexts and more than one
 // lane (served cohort passes keep the lanes path) are unmeasured and keep the tier below.
-inline constexpr std::array<profile::LadderRow, 5> kMiniLadder{{
+// FAST prefill band of the W4A4 expert class r2 (kMiniMoeW4a4 = r2, nvfp4-r2@1) on sm_120 (RTX PRO 6000): the sealed
+// promotion inkling2-mini-cuda-w4a4-r2-prefill-fast. Serial CLI, one lane, prompt prefill of 8,217..32,793 tokens (one
+// 8,192-row chunk and more), under the request-sized promotion key of the command line. Held-out gate v2 prefill on 16
+// new prose windows of 8,217 ids (1,008 rows, plan frozen before any candidate capture): PASS, replay KL 0.00025, top-1
+// 0.9940, dNLL +0.0015; free-running KL 0.0041, top-1 0.9732, dNLL -0.0035, route flips x1.08 of the null. ABBA on the
+// gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
+// 8,192 rows), longer ones, more lanes and the server keep the tier below.
+inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 916, .max_context = 2141, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.08, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
@@ -420,6 +427,7 @@ inline constexpr std::array<profile::LadderRow, 5> kMiniLadder{{
      .device = "gfx1151", .min_context = 8237, .max_context = 35170, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.068, .noise = 0.01, .receipt = kMiniIu4PrefillReceipt, .identity = "v1", .band_bound = true,
      .band_evidence = {{8234, 8236, 35170, 35170}, {}, kMiniIu4Gate}},
+    profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
 }};
 
