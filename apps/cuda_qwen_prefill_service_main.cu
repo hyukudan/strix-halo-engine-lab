@@ -49,6 +49,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <netdb.h>
+#endif
+
 namespace qp = strix::cuda::qwen_prefill;
 namespace qh = strix::qwen_handoff;
 namespace qo = strix::cuda::qwen_options;

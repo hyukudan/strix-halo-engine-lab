@@ -61,7 +61,6 @@ model-kernel src/cuda/models/qwen/qwen_mtp_draft.cu 8
 model-kernel src/cuda/models/qwen/qwen_plemtp.cu 22
 model-kernel src/cuda/models/qwen/qwen_prefill_driver.cu 2
 model-kernel src/cuda/models/qwen/qwen_transcode.cu 2
-model-kernel src/gemma4/dflash/device.hip 6
 model-kernel src/gemma4/eagle/device.hip 4
 model-kernel src/gemma4/eagle/mtp/device.hip 7
 model-kernel src/gemma4/exl3/device.hip 16
