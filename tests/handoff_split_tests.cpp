@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -98,6 +99,23 @@ void edges() {
     m.ratio_rows = 0.5;
     CHECK(throws([&] { (void)choose_split(m, 10, false); }));
     CHECK(throws([&] { (void)choose_split(qwen_flash(8), 0, false); }));
+    const double inf = std::numeric_limits<double>::infinity();
+    for (double SplitModel::* field : {&SplitModel::goodput_MBps, &SplitModel::row_bytes, &SplitModel::fixed_bytes,
+                                      &SplitModel::ratio_rows, &SplitModel::ratio_fixed, &SplitModel::remote_fixed_s,
+                                      &SplitModel::rate_remote_tok_s}) {
+        m = qwen_flash(8);
+        m.*field = inf;
+        CHECK(throws([&] { (void)choose_split(m, 10, false); }));
+    }
+    m = qwen_flash(8);
+    m.local.front().tok_s = inf;
+    CHECK(throws([&] { (void)choose_split(m, 10, false); }));
+    // The second checkpoint would wrap to zero without a subtraction-based termination guard.
+    const auto max_rows = std::numeric_limits<std::uint64_t>::max();
+    m = qwen_flash(max_rows / 2 + 1);
+    plan = choose_split(m, max_rows, false);
+    CHECK(plan.local_rows == 0 || plan.local_rows == m.unit);
+    CHECK(plan.predicted_s <= plan.remote_only_s);
 }
 
 // The chosen T equals the exhaustive minimum over every admissible cut, for random models.
@@ -132,7 +150,7 @@ void exhaustive() {
 void parse() {
     const auto v = parse_rate_points("8192:1883,32768:1851.5", "--coop-local-rate");
     CHECK(v.size() == 2 && v[0].rows == 8192 && v[1].tok_s == 1851.5);
-    for (const char* bad : {"", "8192", "8192:", ":1", "8192:0", "8192:-1", "4096:1,2048:1", "1:1,", "x:1", "1:1x", "0:5"})
+    for (const char* bad : {"", "8192", "8192:", ":1", "8192:0", "8192:-1", "4096:1,2048:1", "1:1,", "x:1", "1:1x", "0:5", "-1:5", " -1:5", "+1:5", "1:inf", "1:nan"})
         CHECK(throws([&] { (void)parse_rate_points(bad, "--coop-local-rate"); }));
     CHECK(split_rate_at(v, 1000) == 1883.0 && split_rate_at(v, 1e6) == 1851.5);
     CHECK(std::fabs(split_rate_at(v, 16384) - (1883.0 + 1851.5) / 2) < 1e-9);  // log2 midpoint
