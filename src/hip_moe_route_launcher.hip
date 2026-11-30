@@ -1029,7 +1029,9 @@ __global__ void __launch_bounds__(32U * (staged_router_chain_waves<Rows, Experts
         const auto row = lane % Rows, expert = first_expert + local;
         const auto* hidden = static_cast<const Activation*>(rows.hidden[row]);
         float sum = 0.0F;
-        if constexpr (Chunk != 128U) {
+        // F32 activations with StageAct read each float4 from the LDS copy at its FMA too: the register pack pair
+        // (next + raw, 2 x 32 uint4 = 256 VGPRs per chain lane) spilled to scratch. Same values, same order.
+        if constexpr (Chunk != 128U || (StageAct && sizeof(Activation) == 4U)) {
             (void)hidden;
             constexpr std::uint32_t packs = chunk / per_vector;
 #pragma unroll 1
