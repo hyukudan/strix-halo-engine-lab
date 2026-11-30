@@ -1846,14 +1846,17 @@ void test_draft_premium_gate(bool price_mixed) {
         dec.submit(r);
     }
     dec.run();
-    for (const auto& r : dec.take_finished())
+    const auto results = dec.take_finished();
+    check(results.size() == reqs.size(), "premium: every request finished");
+    for (const auto& r : results)
         check(r.error.empty() && r.ids == solo(reqs.at(r.id - 300), vocab), "premium: ids == solo " + std::to_string(r.id));
     if (price_mixed)
         check(be.drafted_rounds != 0U, "mixed price: a drafted round was measured");
     else
         check(dec.premium_stripped_rounds() > 0U, "premium: drafted rounds that do not pay are stripped");
     check(be.drafted_rounds < be.forwards / 2U, "premium: most rounds run plain");
-    check(dec.round_arms_receipt(4) == dec.round_arms_receipt(5), "bands: 4 and 5 lanes share one regime");
+    check(!dec.round_arms_receipt(4).empty() && dec.round_arms_receipt(4) == dec.round_arms_receipt(5),
+          "bands: 4 and 5 lanes share one populated regime");
     std::cout << "draft premium: forwards " << be.forwards << " drafted " << be.drafted_rounds << " stripped "
               << dec.premium_stripped_rounds() << '\n';
 }
