@@ -61,6 +61,8 @@ struct RatePoint {
         try {
             std::size_t used = 0;
             const std::string rows(item.substr(0, colon)), rate(item.substr(colon + 1));
+            // stoull accepts a leading minus sign and wraps it into an unsigned value.
+            if (rows.empty() || rows.find_first_not_of("0123456789") != std::string::npos) throw bad();
             p.rows = std::stoull(rows, &used);
             if (used != rows.size()) throw bad();
             p.tok_s = std::stod(rate, &used);
@@ -103,11 +105,13 @@ struct SplitPlan {
 };
 
 inline void validate(const SplitModel& m) {
-    if (!(m.goodput_MBps > 0.0) || !(m.row_bytes >= 0.0) || !(m.fixed_bytes >= 0.0) || !(m.ratio_rows >= 1.0) ||
+    if (!std::isfinite(m.goodput_MBps) || !std::isfinite(m.row_bytes) || !std::isfinite(m.fixed_bytes) ||
+        !std::isfinite(m.ratio_rows) || !std::isfinite(m.ratio_fixed) || !std::isfinite(m.remote_fixed_s) ||
+        !std::isfinite(m.rate_remote_tok_s) || !(m.goodput_MBps > 0.0) || !(m.row_bytes >= 0.0) || !(m.fixed_bytes >= 0.0) || !(m.ratio_rows >= 1.0) ||
         !(m.ratio_fixed >= 1.0) || !(m.remote_fixed_s >= 0.0) || !(m.rate_remote_tok_s >= 0.0) || m.unit == 0)
         throw std::invalid_argument("handoff split model: goodput > 0, bytes >= 0, codec ratios >= 1, unit > 0");
     for (std::size_t i = 0; i < m.local.size(); ++i)
-        if (m.local[i].rows == 0 || !(m.local[i].tok_s > 0.0) || (i && m.local[i].rows <= m.local[i - 1].rows))
+        if (m.local[i].rows == 0 || !(m.local[i].tok_s > 0.0) || !std::isfinite(m.local[i].tok_s) || (i && m.local[i].rows <= m.local[i - 1].rows))
             throw std::invalid_argument("handoff split model: local rates need ascending rows and positive tok/s");
 }
 
@@ -145,6 +149,8 @@ inline void validate(const SplitModel& m) {
                 best.local_s = l;
                 best.remote_s = r;
             }
+            // Stop before the next checkpoint reaches P or wraps uint64_t.
+            if (m.unit >= position - q) break;
         }
         if (allow_local_only && best.local_only_s < best.predicted_s) {
             best.kind = SplitKind::local_only;
