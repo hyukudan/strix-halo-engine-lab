@@ -4,6 +4,7 @@
 #include "xport/row_slabs.hpp"
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -156,6 +157,18 @@ void check_slab_bytes() {
             require(b % (16 * row) == 0 && xp::row_slab_count(n * row, b) >= 2 && xp::row_slab_count(n * row, b) <= std::max(2U, s));
         }
     require(xp::row_slab_count(7, 0) == 1);
+    constexpr auto max_size = std::numeric_limits<std::size_t>::max();
+    constexpr auto max_unsigned = std::numeric_limits<unsigned>::max();
+    require(xp::row_slab_bytes(max_size, 8, 1, 1) == max_size / 8 + 1);
+    require(xp::row_slab_bytes(max_size - 1, 2, 1, 1) == (max_size - 1) / 2);
+    require(xp::row_slab_bytes(max_size, 2, 1, 1) == 0);  // odd: no two full slabs
+    require(xp::row_slab_bytes(64, 8, max_size) == 0);     // message size cannot fit
+    require(xp::row_slab_bytes(1024, 9, row) == 0);       // unsupported slab count
+    require(xp::row_slab_count(max_size, 1) == max_unsigned);
+    require(xp::row_slabs_landed(max_size, max_size / 2 + 1, max_size, 0) == 1);
+    require(xp::row_slabs_landed(16, 4, 16, 0) == 3);     // final slab remains gated
+    require(xp::row_slabs_landed(16, 4, 3, 2) == 2);      // publication stays monotone
+    require(xp::row_slabs_landed(0, 4, 0, 0) == 0);
 }
 void check_slab_identity() {
     Options options;
