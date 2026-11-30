@@ -297,6 +297,7 @@ void test_weighted_histogram() {
     ModelBytes m = small_model();
     m.top_k = 2;
     PlannerConfig cfg;
+    cfg.margin_reuses = 0.0; // isolate eviction protection from promotion hysteresis
     cfg.promotion_budget_bytes = m.expert_bytes[0];
     std::uint32_t counts[16]{};
     counts[0] = 1;
@@ -316,6 +317,7 @@ void test_weighted_histogram() {
     REQUIRE(weighted.plan()[0].expert == 3);
     REQUIRE(receipt_json(legacy.receipt()) == receipt_json(binary.receipt()));
     REQUIRE(weighted.receipt().active_bytes == binary.receipt().active_bytes);
+    REQUIRE(weighted.receipt().active_bytes == 3 * m.expert_bytes[0]);
     weighted.commit(weighted.plan()[0]);
     // One rare hit is enough to protect the resident even after a stronger competing demand.
     counts[0] = 16;
@@ -324,10 +326,15 @@ void test_weighted_histogram() {
     weighted.observe_counts(0, counts, true);
     weighted.end_step();
     REQUIRE(weighted.plan().empty() && weighted.receipt().hit_bytes == m.expert_bytes[0]);
+    REQUIRE(weighted.receipt().active_bytes == 6 * m.expert_bytes[0]);
     const std::uint32_t zero[16]{};
     weighted.observe_counts(0, zero, true);
     weighted.end_step();
     REQUIRE(weighted.receipt().hit_bytes == m.expert_bytes[0]);
+    REQUIRE(weighted.receipt().active_bytes == 6 * m.expert_bytes[0]);
+    const auto released = weighted.plan();
+    REQUIRE(released.size() == 1);
+    if (!released.empty()) REQUIRE(released[0].expert == 5 && released[0].evict == 3);
 }
 
 void test_planner() {
