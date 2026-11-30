@@ -34,18 +34,19 @@ static_assert(std::is_trivially_copyable_v<RowSlotMap>);
 // cache row (slots * stride) addressable as an unsigned 32-bit row index.
 inline RowSlotMap make_row_slot_map(const SlotBook::Group* groups, std::size_t n_groups, std::uint32_t slots,
                                     std::uint32_t stride) {
-    if (n_groups == 0U || n_groups > kRowMapRows) throw std::invalid_argument("row slot map: 1..16 groups");
+    if (groups == nullptr || n_groups == 0U || n_groups > kRowMapRows) throw std::invalid_argument("row slot map: 1..16 groups");
     if (slots == 0U || stride == 0U || std::uint64_t(slots) * stride > std::numeric_limits<std::uint32_t>::max())
         throw std::invalid_argument("row slot map: slots * stride must fit 32-bit cache rows");
     RowSlotMap m;
-    std::vector<bool> seen(slots, false);
     for (std::size_t gi = 0; gi < n_groups; ++gi) {
         const auto& g = groups[gi];
-        if (g.slot >= slots || seen[g.slot]) throw std::invalid_argument("row slot map: slot out of range or repeated");
-        if (g.rows == 0U || g.row0 != m.rows || m.rows + g.rows > kRowMapRows)
+        if (g.slot >= slots) throw std::invalid_argument("row slot map: slot out of range or repeated");
+        // At most 16 groups: reuse the fixed-size group table, without allocating by cache capacity.
+        for (std::uint32_t prev = 0; prev < m.groups; ++prev)
+            if (m.slot[prev] == g.slot) throw std::invalid_argument("row slot map: slot out of range or repeated");
+        if (g.rows == 0U || g.row0 != m.rows || g.rows > kRowMapRows - m.rows)
             throw std::invalid_argument("row slot map: groups must be consecutive non-empty rows, 16 in total at most");
         if (std::uint64_t(g.pos0) + g.rows > stride) throw std::invalid_argument("row slot map: rows past the slot capacity");
-        seen[g.slot] = true;
         m.row0[m.groups] = g.row0;
         m.count[m.groups] = g.rows;
         m.slot[m.groups] = g.slot;

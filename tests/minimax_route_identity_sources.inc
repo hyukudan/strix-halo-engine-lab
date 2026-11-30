@@ -82,7 +82,7 @@
 {"include/strix/session/resident_kv_pages.hpp", 0x611fb6dec9b66bebULL},
 {"include/strix/session/ring_plan.hpp", 0x5ee300ce261acfcfULL},
 {"include/strix/session/slot_book.hpp", 0xe1f4cb81d6992ef1ULL},
-{"include/strix/session/slot_row_map.hpp", 0x42ab359bfcb0a80bULL},
+{"include/strix/session/slot_row_map.hpp", 0x527d79453c1606cfULL},
 {"include/strix/session/slot_rows.hpp", 0xa3173ae430c4fa56ULL},
 {"include/strix/session/speculation_default.hpp", 0x4f0f7370773bb4caULL},
 {"include/strix/session/state_image.hpp", 0x75fc8f32061849ffULL},
