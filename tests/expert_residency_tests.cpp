@@ -316,6 +316,7 @@ void test_weighted_histogram() {
     REQUIRE(weighted.plan()[0].expert == 3);
     REQUIRE(receipt_json(legacy.receipt()) == receipt_json(binary.receipt()));
     REQUIRE(weighted.receipt().active_bytes == binary.receipt().active_bytes);
+    REQUIRE(weighted.receipt().active_bytes == 3 * m.expert_bytes[0]);
     weighted.commit(weighted.plan()[0]);
     // One rare hit is enough to protect the resident even after a stronger competing demand.
     counts[0] = 16;
@@ -324,10 +325,13 @@ void test_weighted_histogram() {
     weighted.observe_counts(0, counts, true);
     weighted.end_step();
     REQUIRE(weighted.plan().empty() && weighted.receipt().hit_bytes == m.expert_bytes[0]);
+    REQUIRE(weighted.receipt().active_bytes == 6 * m.expert_bytes[0]);
     const std::uint32_t zero[16]{};
     weighted.observe_counts(0, zero, true);
     weighted.end_step();
     REQUIRE(weighted.receipt().hit_bytes == m.expert_bytes[0]);
+    REQUIRE(weighted.receipt().active_bytes == 6 * m.expert_bytes[0]);
+    REQUIRE(!weighted.plan().empty()); // zero observation releases the resident's eviction protection
 }
 
 void test_planner() {
