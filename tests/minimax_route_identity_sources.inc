@@ -368,7 +368,7 @@
 {"src/xport/kvshard_traits.hpp", 0x839a6f64dd19d5d0ULL},
 {"src/xport/pair_device_link.hpp", 0xfaa72dcf8f342cb1ULL},
 {"src/xport/row_fold.hpp", 0x98aa973c89eb0872ULL},
-{"src/xport/row_slabs.hpp", 0xf5688c16d29e0586ULL},
+{"src/xport/row_slabs.hpp", 0x08e45a62635209f3ULL},
 {"src/xport/small_progress.hpp", 0x93e3cbdff5892db8ULL},
 {"src/xport/split_frame.hpp", 0xa159917541eb2a64ULL},
 {"src/xport/staging.hpp", 0x8d7ac900d9b462ebULL},
