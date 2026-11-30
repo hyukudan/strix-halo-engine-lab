@@ -1713,14 +1713,14 @@ struct HipEngine::Impl {
             unsigned rows = 0;
             for (unsigned i = 0; i < groups.count; ++i) {
                 const auto& item = packed[i];
-                const auto& slot = slots[item.group.slot];
+                const auto& slot = slots[item.slot];
                 groups.group[i] = {
-                    item.row, item.group.rows,
+                    item.row0, item.rows,
                     slot.conv + gi * cb / sizeof(std::uint16_t),
                     slot.matrix + gi * sb / sizeof(float),
                     i >= eager ? slot.spare + gi * sb / sizeof(float) : nullptr,
                 };
-                rows += item.group.rows;
+                rows += item.rows;
             }
             hip_gdn_decode_step_slots(gdn_step(y, rows), groups, stream);
             return;
