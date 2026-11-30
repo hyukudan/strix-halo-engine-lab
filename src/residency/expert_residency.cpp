@@ -356,7 +356,7 @@ void Planner::end_step() {
     for (std::uint32_t l = 0; l < layers_; ++l)
         for (std::uint32_t e = 0; e < experts_; ++e) {
             score_[l][e] = score_[l][e] * cfg_.decay + used_[l][e];
-            if (used_[l][e]) {
+            if (used_[l][e] != 0.0) {
                 rc_.active_bytes += bytes_[l];
                 if (table_[l][e] >= 0) rc_.hit_bytes += bytes_[l];
             }
@@ -381,7 +381,7 @@ std::vector<Move> Planner::plan() const {
         for (std::uint32_t s = 0; s < slots_; ++s) {
             const std::int32_t e = slot_expert_[l][s];
             if (e < 0) free_slots.push_back(s);
-            else if (!used_[l][std::uint32_t(e)]) victims.push_back(std::uint32_t(e));
+            else if (used_[l][std::uint32_t(e)] == 0.0) victims.push_back(std::uint32_t(e));
         }
         std::sort(cands.begin(), cands.end(), [&](std::uint32_t a, std::uint32_t b) {
             return score_[l][a] != score_[l][b] ? score_[l][a] > score_[l][b] : a < b;
