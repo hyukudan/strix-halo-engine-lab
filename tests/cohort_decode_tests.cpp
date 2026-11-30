@@ -5,8 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
-#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -1814,10 +1812,12 @@ public:
                 std::span<std::uint32_t> top) override {
         bool drafted = false;
         for (const auto& g : groups) drafted = drafted || g.rows > 1U;
-        std::this_thread::sleep_for(std::chrono::milliseconds(drafted ? 40 : 2));
-        drafted_rounds += drafted ? 1U : 0U;
         FakeBackend::verify(groups, tokens, top);
+        drafted_rounds += drafted ? 1U : 0U;
+        // Same modelled cost as the dear arm in test_round_arms; independent of runner load.
+        clock->advance_fake_clock(10.0 + (drafted ? 240.0 : 0.0) + 0.1 * static_cast<double>(tokens.size()));
     }
+    CohortDecoder* clock = nullptr;
     std::uint64_t drafted_rounds = 0;
 };
 
@@ -1826,24 +1826,30 @@ void test_draft_premium_gate() {
     SlowDraftBackend be(lanes, 32, vocab);
     CohortConfig cfg;
     cfg.context_draft = true;
-    cfg.prompt_slice = 64;
     cfg.prior = {13.3, 0.113, 0.13, 0.0};
     CohortDecoder dec(be, cfg);
+    be.clock = &dec;
+    dec.set_fake_clock(1e-6);
+    // Use the recurrent draft workload of the dear-arm fixture, not an arbitrary
+    // prompt that may run out of lookup proposals before the premium can be tested.
     std::vector<CohortRequest> reqs;
     for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest r;
         r.id = 300 + i;
-        for (std::uint32_t k = 0; k < 20; ++k) r.prompt.push_back((i * 13U + k * 5U) % vocab);
-        r.max_tokens = 120;
+        for (std::uint32_t k = 0; k < 6; ++k) r.prompt.push_back((i * 3U + k) % vocab);
+        r.max_tokens = 200;
         reqs.push_back(r);
         dec.submit(r);
     }
     dec.run();
-    for (const auto& r : dec.take_finished())
+    const auto results = dec.take_finished();
+    check(results.size() == reqs.size(), "premium: every request finished");
+    for (const auto& r : results)
         check(r.error.empty() && r.ids == solo(reqs.at(r.id - 300), vocab), "premium: ids == solo " + std::to_string(r.id));
     check(dec.premium_stripped_rounds() > 0U, "premium: drafted rounds that do not pay are stripped");
     check(be.drafted_rounds < be.forwards / 2U, "premium: most rounds run plain");
-    check(dec.round_arms_receipt(4) == dec.round_arms_receipt(5), "bands: 4 and 5 lanes share one regime");
+    check(!dec.round_arms_receipt(4).empty() && dec.round_arms_receipt(4) == dec.round_arms_receipt(5),
+          "bands: 4 and 5 lanes share one populated regime");
     std::cout << "draft premium: forwards " << be.forwards << " drafted " << be.drafted_rounds << " stripped "
               << dec.premium_stripped_rounds() << '\n';
 }
