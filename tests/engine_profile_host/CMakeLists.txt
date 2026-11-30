@@ -73,7 +73,8 @@ profile_host_test(strix-cluster-serve-cli-parity-tests "${STRIX_ROOT}/tests/serv
 unset(ARG_TEST_ARGS)
 # The DeepSeek prefix-cache piece plan lives with the host state cache closure (standalone adopter module).
 include("${STRIX_ROOT}/cmake/StrixStateCache.cmake")
-target_link_libraries(strix-cluster-serve-cli-parity-tests PRIVATE strix_state_cache strix_device)
+include("${STRIX_ROOT}/cmake/StrixSpec.cmake")
+target_link_libraries(strix-cluster-serve-cli-parity-tests PRIVATE strix_state_cache strix_device strix_spec)
 target_link_libraries(strix-deepseek41-pair-defaults-tests PRIVATE strix_device)
 target_link_libraries(strix-optimization-table PRIVATE strix_device)
 target_compile_definitions(strix-cluster-serve-cli-parity-tests PRIVATE
