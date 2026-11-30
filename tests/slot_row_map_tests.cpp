@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 
 namespace ss = strix::session;
@@ -44,6 +45,14 @@ int main() {
     CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 9, 0, 0}, G{1, 8, 9, 0}}, 4, 100); }));      // 17 rows
     CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 1, 0, 0}}, 65536, 65536); }));               // 32-bit cache rows
     CHECK(ss::make_row_slot_map({G{0, 1, 0, 0}}, 65535, 65536).cache_row0[0] == 0U);
+    CHECK(throws([] { (void)ss::make_row_slot_map(nullptr, 1, 4, 100); }));
+    constexpr auto max_u32 = std::numeric_limits<std::uint32_t>::max();
+    CHECK(throws([=] { (void)ss::make_row_slot_map({G{0, 1, 0, 0}, G{1, max_u32, 1, 0}}, 2, 100); }));
+    // A sparse, very large cache does not require a per-slot allocation.
+    const auto sparse = ss::make_row_slot_map({G{max_u32 - 1U, 1, 0, 0}}, max_u32, 1);
+    CHECK(sparse.rows == 1 && sparse.groups == 1 && sparse.cache_row0[0] == max_u32 - 1U);
+    const auto full = ss::make_row_slot_map({G{0, 8, 0, 0}, G{1, 8, 8, 0}}, 2, 8);
+    CHECK(full.rows == 16 && full.groups == 2 && full.pos[15] == 7 && full.cache_row0[15] == 8);
     std::puts("slot_row_map_tests: OK");
     return 0;
 }
