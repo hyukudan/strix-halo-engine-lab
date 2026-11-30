@@ -95,7 +95,7 @@ model-kernel src/deepseek41/dspark/hip_ds41_dspark.hip 19
 model-kernel src/gemma4/exl3/device.hip 16
 model-kernel src/gemma4/kernels/a8.hip 3
 model-kernel src/gemma4/kernels/attention.hip 14
-model-kernel src/gemma4/kernels/attention_fast_decode.hip 3
+model-kernel src/gemma4/kernels/attention_fast_decode.hip 1
 model-kernel src/gemma4/kernels/linear.hip 8
 model-kernel src/gemma4/kernels/ple.hip 16
 model-kernel src/gemma4/kernels/rows_linear.hip 2
