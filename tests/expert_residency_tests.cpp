@@ -297,6 +297,7 @@ void test_weighted_histogram() {
     ModelBytes m = small_model();
     m.top_k = 2;
     PlannerConfig cfg;
+    cfg.margin_reuses = 0.0; // isolate eviction protection from the promotion hysteresis
     cfg.promotion_budget_bytes = m.expert_bytes[0];
     std::uint32_t counts[16]{};
     counts[0] = 1;
