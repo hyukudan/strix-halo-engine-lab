@@ -120,6 +120,109 @@ std::uint32_t pair_cut(const PairLimits& limits) {
     return plan.cuts[1];
 }
 
+std::vector<pair::split::Stage> decode_split_stages(const Inventory& inventory, std::uint32_t context) {
+    namespace split = pair::split;
+    namespace att = data::attention;
+    enum Kind : std::size_t { attn_in, attn_heads, attn_gate_o, attn_out, dense_gu, dense_down, ffn, shared_gu, experts, kKinds };
+    constexpr double kBf16 = 2.0, kF32 = 4.0;
+    const auto heads = model::narrow<std::uint32_t>(data::dims::n_heads);
+    const auto hidden = model::narrow<std::uint32_t>(data::dims::hidden);
+    const auto blocks = [](std::uint64_t rows) { return model::narrow<std::uint32_t>((rows + 63U) / 64U); };
+    std::array<std::array<double, kKinds>, kLayerCount> bytes{};
+    std::array<bool, kLayerCount> grouped_o{};
+    std::array<std::uint64_t, kLayerCount> dense_rows{}, shared_rows{};
+    double embed_bytes = 0.0, embed_rows = 0.0, head_bytes = 0.0, tail_bytes = 0.0, vocab_rows = 0.0;
+    for (const auto& [name, tensor] : inventory.tensors) {
+        if (tensor.drafter) continue;
+        const auto b = static_cast<double>(tensor.payload.range.bytes);
+        const auto rows = tensor.shape.empty() ? std::uint64_t{0} : tensor.shape.front();
+        const auto has = [&name](std::string_view part) { return name.find(part) != std::string::npos; };
+        if (!tensor.layer) {
+            if (tensor.module == Module::embedding) { embed_bytes += b; embed_rows = std::max(embed_rows, static_cast<double>(rows)); }
+            else if (tensor.module == Module::lm_head) { head_bytes += b; vocab_rows = std::max(vocab_rows, static_cast<double>(rows)); }
+            else tail_bytes += b;
+            continue;
+        }
+        const auto layer = *tensor.layer;
+        if (layer >= kLayerCount) throw std::invalid_argument("ERNIE split stages: layer out of range for " + name);
+        auto& at = bytes[layer];
+        switch (tensor.module) {
+        case Module::routed_expert: at[experts] += b; break;
+        case Module::shared_expert:
+            if (has("w2")) at[ffn] += b;
+            else { at[shared_gu] += b; if (!has("_scale_inv")) shared_rows[layer] = std::max(shared_rows[layer], rows); }
+            break;
+        case Module::router: case Module::latent_projection: at[ffn] += b; break;
+        case Module::dense_mlp:
+            if (has("down_proj")) at[dense_down] += b;
+            else { at[dense_gu] += b; if (!has("_scale_inv")) dense_rows[layer] = std::max(dense_rows[layer], rows); }
+            break;
+        case Module::attention_gate: at[attn_gate_o] += b; break;
+        case Module::hca: case Module::mla:
+            if (has("o_proj")) at[attn_out] += b;
+            else if (has("linear_o_group_proj")) { at[attn_gate_o] += b; grouped_o[layer] = true; }
+            else if (has("linear_q_up_proj") || has("q_b_proj") || has("kv_b_proj")) at[attn_heads] += b;
+            else at[attn_in] += b;
+            break;
+        default: at[attn_in] += b; break;  // norms, hyper-connections, compressor, indexers, value-head mix
+        }
+    }
+    if (inventory.tensors.empty()) throw std::invalid_argument("ERNIE split stages: empty inventory");
+    std::vector<split::Stage> out;
+    const auto add = [&out](std::string_view name, std::uint32_t layer, split::Axis axis, std::uint32_t units, double b,
+                            split::Join join, double join_bytes) {
+        split::Stage st;
+        st.name = name;
+        st.layer = layer;
+        st.axis = axis;
+        st.units = units;
+        st.bytes = b;
+        st.join = join;
+        st.join_bytes_per_row = join_bytes;
+        out.push_back(st);
+        return &out.back();
+    };
+    {
+        auto* e = add("embed", 0U, split::Axis::replicated, 1U, 0.0, split::Join::none, 0.0);
+        e->bytes_per_row = embed_rows > 0.0 ? embed_bytes / embed_rows : 0.0;
+    }
+    const auto top_k = model::narrow<std::uint32_t>(data::moe::num_experts_per_tok);
+    const auto pool = model::narrow<std::uint32_t>(data::moe::n_routed_experts);
+    const auto latent = static_cast<double>(data::moe::moe_latent_size);
+    for (std::uint32_t layer = 0; layer < kLayerCount; ++layer) {
+        const auto& at = bytes[layer];
+        const auto state = describe_layer(layer, context);
+        const bool mla = layer_is_mla(layer);
+        const double head_out = static_cast<double>(heads) *
+            static_cast<double>(mla ? data::attention::mla::v_head_dim : data::attention::v_head_dim);
+        add("attn_in", layer, split::Axis::replicated, 1U, at[attn_in], split::Join::none, 0.0);
+        add("attn_heads", layer, split::Axis::heads, heads, at[attn_heads], split::Join::gather, head_out * kBf16)
+            ->bytes_per_row = static_cast<double>(state.kv_bytes);
+        const auto groups = grouped_o[layer] ? model::narrow<std::uint32_t>(att::o_groups) : heads;
+        const double gated = grouped_o[layer] ? static_cast<double>(att::o_groups) * static_cast<double>(att::o_lora_rank) : head_out;
+        add("attn_gate_o", layer, split::Axis::heads, groups, at[attn_gate_o], split::Join::gather, gated * kBf16);
+        add("attn_out", layer, split::Axis::columns, blocks(hidden), at[attn_out], split::Join::gather, hidden * kF32);
+        if (!layer_has_moe(layer)) {
+            if (at[dense_gu] + at[dense_down] > 0.0) {
+                add("dense_gu", layer, split::Axis::columns, std::max(1U, blocks(dense_rows[layer])), at[dense_gu],
+                    split::Join::gather, static_cast<double>(dense_rows[layer]) * kBf16);
+                add("dense_down", layer, split::Axis::columns, blocks(hidden), at[dense_down], split::Join::gather, hidden * kF32);
+            }
+            continue;
+        }
+        add("ffn", layer, split::Axis::replicated, 1U, at[ffn], split::Join::none, 0.0);
+        add("shared_gu", layer, split::Axis::columns, std::max(1U, blocks(shared_rows[layer])), at[shared_gu], split::Join::none, 0.0);
+        auto* slots = add("experts", layer, split::Axis::slots, top_k, at[experts] / static_cast<double>(pool),
+                          split::Join::slots, latent * kBf16);
+        slots->pool = pool;
+        slots->resident = true;
+    }
+    add("tail", kLayerCount - 1U, split::Axis::replicated, 1U, tail_bytes, split::Join::none, 0.0);
+    add("head", kLayerCount - 1U, split::Axis::vocab, std::max(1U, blocks(static_cast<std::uint64_t>(vocab_rows))), head_bytes,
+        split::Join::pick, 8.0);
+    return out;
+}
+
 namespace {
 
 PairPlan build_pair_plan(const Inventory& inventory, const device::Topology& topology,

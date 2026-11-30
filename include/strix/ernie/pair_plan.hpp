@@ -7,9 +7,11 @@
 #include "strix/pair/chain.hpp"
 #include "strix/pair/first_token.hpp"
 #include "strix/pair/rank_memory.hpp"
+#include "strix/pair/split_plan.hpp"
 
 #include <array>
 #include <optional>
+#include <vector>
 
 namespace strix::ernie {
 
@@ -103,6 +105,21 @@ struct PairChainInput {
 // Admit the existing target-only bring-up layout against both observed devices.
 [[nodiscard]] deploy::Plan resolve_pair_deployment(deploy::Spec spec, const PairPlan& pair);
 // Rank owning a target tensor in the fixed cut; empty for drafter tensors.
+
+// ERNIE's one-row decode pass as the shared split stages (strix/pair/split_plan.hpp), from the inventory's tensor bytes
+// (drafter tensors excluded) and the attention state at `context`. Per layer:
+//   attn_in      replicated: q down, kv, compressor, indexer, norms, hyper-connections, value-head mix, sinks;
+//   attn_heads   heads (n_heads): q up (HCA) / q_b + kv_b (MLA) and the attend over the cache (bytes per row), then the
+//                all-gather of the per-head outputs (the value-head mix reads every head);
+//   attn_gate_o  heads: the value gate (+ the grouped o projection of HCA layers, units = o groups), gathered;
+//   attn_out     columns (64-row blocks): o_proj, gathered;
+//   dense layer: dense_gu (gate/up rows, gathered) and dense_down (rows, gathered);
+//   MoE layer: ffn (replicated: router, latent down/up, latent norm, shared down), shared_gu (shared gate/up rows, no
+//                join of its own), experts (resident slots: units = top_k of a pool of routed experts, one slot = one
+//                expert's bytes, slot rows gathered and combined in the one-rank order).
+// Globals: embed (replicated, one row), the final norm / HC contract (replicated), head (vocabulary, pick).
+// Every join is exact (gather / slots / pick): the tensor form keeps the one-rank bits. Throws on an empty inventory.
+[[nodiscard]] std::vector<pair::split::Stage> decode_split_stages(const Inventory& inventory, std::uint32_t context);
 
 using PairWeightWrite = std::function<void(std::uint64_t resident_offset, std::span<const std::byte>)>;
 

@@ -76,6 +76,46 @@ void minimax_tests() {
     const auto json = strix::serve::parse_json(large.to_json());
     require(json.find("deployment_id")->as_string() == large.hash(),"canonical HTTP plan id");
 }
+// The two-node Gemma route (engine/pair.hpp) on the shared resolver: staged topologies only when the route is built
+// and pinned, one slot, per-rank footprints (prompt stage vs serving decoder), the seam staging on both ranks.
+void gemma_pair_tests(const strix::gemma4::engine::DeploymentModel& m) {
+    namespace g = strix::gemma4::engine;
+    // Seam row at the measured cut 21: 7 hidden rows + K/V of producers 0..20 (18 sliding x 256, 3 global x 512).
+    require(g::pair_seam_bytes(m,21,1) == 4ULL*(2560*7 + 2*2*(18*256 + 3*512)),"seam row bytes at cut 21");
+    require(g::pair_seam_bytes(m,21,512) == 512*g::pair_seam_bytes(m,21,1),"seam bytes scale with rows");
+    require(g::pair_seam_bytes(m,30,1) == g::pair_seam_bytes(m,24,1),"consumer layers past the producers add no K/V");
+    require(g::pair_seam_bytes(m,0,1) == 4ULL*2560*7,"cut 0 moves only the residual rows");
+    const g::FootprintProvider absent(m,true), pair(m,true,4*GiB,false,{21,512});
+    require(absent.topologies().size() == 1,"no staged topology without the built route");
+    const auto t = pair.topologies();
+    require(t.size() == 3 && t[1] == "disaggregated" && t[2] == "pipeline","staged topologies advertised");
+    Spec s; s.nodes = 2; s.link = "usb4-auto"; s.context = 32768; s.topology = "disaggregated";
+    require(resolve(s,{device(64),device(64)},absent).refused,"absent route refuses the staged pin");
+    auto p = resolve(s,{device(64),device(64)},pair);
+    require(!p.refused && p.chosen.topology == "disaggregated" && p.chosen.slots == 1 && p.ranks.size() == 2,
+            "staged pin admits one slot on two ranks");
+    const auto seam = 2*g::pair_seam_bytes(m,21,512);
+    bool staging0 = false, staging1 = false, prefix0 = false;
+    for (const auto& [name, bytes] : p.ranks[0].footprint.extra) {
+        staging0 |= name == "pair_seam_staging" && bytes == seam;
+        prefix0 |= name == "prefix_cache_cap" && bytes != 0;
+    }
+    for (const auto& [name, bytes] : p.ranks[1].footprint.extra) staging1 |= name == "pair_seam_staging" && bytes == seam;
+    require(staging0 && staging1,"both ranks reserve the two-slot seam");
+    require(!prefix0,"the prompt stage keeps no prefix cache");
+    require(p.ranks[0].required_bytes < p.ranks[1].required_bytes,"rank 0 holds one prompt stream, rank 1 the serving state");
+    require(p.ranks[0].footprint.weights == p.ranks[1].footprint.weights,"both ranks load the whole model");
+    s.slots = 2;
+    require(resolve(s,{device(64),device(64)},pair).refused,"the seam carries one prompt: more slots refuse");
+    s.slots = 0; s.topology = "pipeline";
+    require(resolve(s,{device(64),device(64)},pair).chosen.topology == "pipeline","pipeline names the same route");
+    s.topology = "auto";
+    require(resolve(s,{device(64),device(64)},pair).chosen.topology == "replica","auto never selects the pair");
+    s.topology = "disaggregated"; s.link = "auto";
+    require(resolve(s,{device(64),device(64)},pair).refused,"staged pin needs an explicit link");
+    s.link = "usb4-auto";
+    require(resolve(s,{device(64)},pair).refused,"staged pin needs two measured nodes");
+}
 void gemma_tests() {
     namespace g = strix::gemma4::engine;
     g::DeploymentModel m; m.weights = 6*GiB; m.largest_tensor = GiB;
@@ -107,6 +147,7 @@ void gemma_tests() {
     require(no_cache.ranks[0].required_bytes+4*GiB == p1.ranks[0].required_bytes,"prefix OFF restores full cache cap");
     s.format.decode = "exl3";
     require(resolve(s,{device(64),device(64)},g::FootprintProvider(m,true)).refused,"unsupported format pin refusal");
+    gemma_pair_tests(m);
 }
 void metadata_tests(const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir);

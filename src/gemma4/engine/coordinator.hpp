@@ -66,6 +66,15 @@ public:
 // 2 kv8) of a request with `prompt_tokens`, a stream admitting `admitted` positions and `lanes` live requests. It is
 // the profile resolution the one-prompt CLI uses (profile::resolve + its decode regime), called per request.
 using DecodeAttentionBands = std::function<std::int32_t(std::uint32_t prompt_tokens, std::uint32_t admitted, std::uint32_t lanes)>;
+// Many-row prompt prefill observer, bound by the two-node route (pair.hpp PairDecoder) and empty otherwise: begin()
+// runs before the first chunk of a prompt prefilled from position 0, chunk() after every single-stream chunk call.
+// While begin() has engaged the observer (it returns true) a multi-stream prefill call refuses.
+struct PromptPrefillHook {
+    std::function<bool(std::span<const std::uint32_t> prompt)> begin;
+    std::function<void()> chunk;
+    std::function<bool()> engaged;
+};
+inline PromptPrefillHook prompt_prefill_hook;
 // Rows of one exact many-row prefill call (no logits): taps per row and, when
 // requested, the final-norm hidden rows that RowPlan::export_hidden returns: every row for HiddenDemand::all_rows;
 // for last_committed at least the call's (each item's) last row: one row, or every row from a backend that

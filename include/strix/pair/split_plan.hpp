@@ -12,7 +12,10 @@
 // Exactness is a property of the join, so the plan says per stage whether the split keeps the one-rank bits:
 //   gather - all-gather of output shares, every element computed by one rank in the one-rank arithmetic: exact;
 //   slots  - routed slots (experts selected per row) computed whole by one rank each, the slot rows exchanged unreduced
-//            and combined by every rank over all slots in slot order (the one-rank combine): exact;
+//            and combined by every rank over all slots in slot order (the one-rank combine): exact. Whole-model ranks
+//            take any slot (counts by assign_slots); a `resident` stage (split weights: rank r keeps a range of expert
+//            ids, strix/pair/expert_residency.hpp) runs each slot on the rank keeping its expert, so the counts follow
+//            the route and the barrier is priced as an expectation over them (two ranks);
 //   pick   - argmax candidates (value, index) folded in rank order, ties to the lowest index (tp_layout.hpp ArgPick): exact;
 //   reduce - partial sums over a split K added in rank order: FAST (bits change unless the one-rank engine adds the same
 //            partials); refused unless the caller allows bit-changing forms.
@@ -34,6 +37,7 @@
 #include <vector>
 
 #include "strix/pair/column_split.hpp"
+#include "strix/pair/expert_residency.hpp"
 
 namespace strix::pair::split {
 
@@ -56,6 +60,7 @@ struct Stage {
     Join join = Join::none;            // exchange after the stage
     double join_bytes_per_row = 0.0;   // gather / reduce / pick: bytes of the joined row; slots: bytes of ONE slot row
     double extra_join_bytes = 0.0;     // slots: bytes per row of the always-present unit's output
+    bool resident = false;             // slots: each slot runs on the rank keeping its expert (needs pool, Join::slots)
 };
 
 enum class Regime : std::uint8_t { decode, verify, prefill };
@@ -109,6 +114,7 @@ struct Costs {
     tp::TripCost link;                 // one exchange: latency + bytes / rate (measured on the pair transport)
     double hop_bytes_per_row = 0.0;    // layers form: residual row crossing a cut
     bool allow_fast = false;           // admit bit-changing joins (reduce)
+    bool split_weights = false;        // the whole model does not fit one rank: the single form is not admissible
 };
 
 struct Estimate {
@@ -142,6 +148,8 @@ inline void check(std::span<const Stage> stages, const Costs& c) {
         if (i && s.layer < stages[i - 1U].layer) throw std::invalid_argument("split: stages must be in layer order");
         if (s.bytes < 0.0 || s.bytes_per_row < 0.0 || s.ms_per_row < 0.0 || s.fixed_ms < 0.0 || s.join_bytes_per_row < 0.0)
             throw std::invalid_argument("split: negative cost");
+        if (s.resident && (s.axis != Axis::slots || s.join != Join::slots || s.pool < s.units || s.pool == 0U))
+            throw std::invalid_argument("split: a resident stage needs the slots axis, a slots join and a pool >= units");
     }
 }
 }  // namespace detail
@@ -182,7 +190,9 @@ struct Calibration {
 }
 
 // Tensor form over all ranks of `c.rates`: per stage each rank's share (split_units over the axis units; slots by
-// assign_slots), a barrier + exchange at every join.
+// assign_slots), a barrier + exchange at every join. A resident slot stage on two ranks: the pool kept by rate
+// (experts::Residency::by_rates), the barrier = E[max over the ranks] over the hypergeometric count of the touched slots
+// rank 0 keeps; rank_bytes and the exchange use the expected counts. More than two ranks with a resident stage: refused.
 [[nodiscard]] inline Estimate tensor(std::span<const Stage> stages, const Pass& p, const Costs& c) {
     detail::check(stages, c);
     const std::size_t n = c.rates.size();
@@ -198,6 +208,29 @@ struct Calibration {
         std::vector<double> bytes(n, 0.0);
         if (s.axis == Axis::replicated) {
             for (std::size_t r = 0; r < n; ++r) bytes[r] = detail::alone_bytes(s, p.rows);
+        } else if (s.axis == Axis::slots && s.resident && n > 1U) {
+            if (n != 2U) throw std::invalid_argument("split: resident slots are priced for two ranks");
+            const auto touched = touched_slots(s, p.rows);
+            const auto keep = experts::Residency::by_rates(s.pool, c.rates);
+            const auto rank_ms = [&](std::size_t r, std::uint32_t x) {
+                const double f = static_cast<double>(x) / static_cast<double>(touched);
+                const double b = static_cast<double>(x) * s.bytes + (r == 0U ? s.extra_slot_bytes : 0.0) + s.bytes_per_row * rows * f;
+                return seg[r] + detail::stage_ms(s, b, s.ms_per_row * rows * f, c.rates[r]);
+            };
+            pass_compute += experts::expected_max2(s.pool, keep.count(0U), touched, [&](std::uint32_t x) { return rank_ms(0U, x); },
+                                                   [&](std::uint32_t x) { return rank_ms(1U, x); });
+            std::fill(seg.begin(), seg.end(), 0.0);
+            double sent_max = 0.0;
+            for (std::size_t r = 0; r < n; ++r) {
+                const double share = static_cast<double>(keep.count(static_cast<std::uint32_t>(r))) / static_cast<double>(s.pool);
+                e.rank_bytes[r] += static_cast<double>(touched) * share * s.bytes + (r == 0U ? s.extra_slot_bytes : 0.0) +
+                                   s.bytes_per_row * rows * share;
+                sent_max = std::max(sent_max, rows * (static_cast<double>(s.units) * share * s.join_bytes_per_row +
+                                                      (r == 0U ? s.extra_join_bytes : 0.0)));
+            }
+            pass_link += c.link.ms(sent_max);
+            ++e.trips;
+            continue;
         } else if (s.axis == Axis::slots) {
             const auto touched = touched_slots(s, p.rows);
             const auto count = assign_slots(touched, s.bytes, s.extra_slot_bytes, c.rates);
@@ -285,6 +318,7 @@ struct Plan {
     Plan out;
     out.single.form = Form::single;
     out.single.ms = std::numeric_limits<double>::infinity();
+    out.single.admissible = !c.split_weights || c.rates.size() == 1U;
     for (std::size_t r = 0; r < c.rates.size(); ++r) {
         const double ms = single_pass_ms(stages, p, c.rates[r]) * static_cast<double>(std::max(p.windows, 1U));
         if (ms < out.single.ms) {
@@ -292,9 +326,10 @@ struct Plan {
             out.single_rank = static_cast<std::uint32_t>(r);
         }
     }
-    out.chosen = out.single;
     out.layers = layers(stages, p, c);
     out.tensor = tensor(stages, p, c);
+    out.chosen = out.single;
+    if (!out.single.admissible) out.chosen.ms = std::numeric_limits<double>::infinity();  // split weights: any multi-rank form wins
     if (c.rates.size() > 1U) {
         if (out.layers.admissible && out.layers.ms < out.chosen.ms) out.chosen = out.layers;
         if (out.tensor.admissible && out.tensor.ms < out.chosen.ms) out.chosen = out.tensor;

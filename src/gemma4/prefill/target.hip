@@ -767,7 +767,12 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         // reads its producer's KV (layers >= 24) reuses that producer's pack.
         unsigned packed_producer[2] = {~0U, ~0U};
         bool x_ready = false; // FUSE_EPILOGUE: x already holds this layer's input norm
-        // The seam's pieces in order: residual, x, taps, then K and V of each producer layer below the cut.
+        // The seam's pieces in order: residual, x, taps (only when stage B's requests read them: a drafter is
+        // attached; otherwise stage B's tap rows are never consumed), then K and V of each producer layer below the
+        // cut from pair_kv_first_row on (prefill/pair.hpp).
+        const bool seam_taps = ps.taps;
+        if (stage_b && taps && !seam_taps) throw std::logic_error("pair prefill: stage B reads taps the seam does not carry");
+        const auto seam_bytes = [&] { return pair_seam_bytes(c, ps.cut, n, parts.front().tx->start, ps.prompt_rows, seam_taps); };
         const auto seam = [&](strix::pair::PipeFrame& frame, bool save) {
             std::size_t offset = 0;
             const auto piece = [&](void* device, std::size_t bytes, bool wanted = true) {
@@ -776,11 +781,13 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             };
             const auto rows_bytes = std::size_t(n) * c.hidden * sizeof(float);
             piece(b.residual.data(), rows_bytes); piece(b.x.data(), rows_bytes);
-            piece(b.taps.data(), 5 * rows_bytes, save || want_taps);
+            if (seam_taps) piece(b.taps.data(), 5 * rows_bytes, save || want_taps);
             auto* tx = parts.front().tx;
             for (unsigned l = 0; l < ps.cut; ++l) if (c.layer[l].producer == l) {
-                const auto kv_bytes = std::size_t(n) * tx->stream->cache[l].width * sizeof(float);
-                piece(tx->overlay[l].k.data(), kv_bytes); piece(tx->overlay[l].v.data(), kv_bytes);
+                const auto row_bytes = std::size_t(tx->stream->cache[l].width) * sizeof(float);
+                const auto first = pair_kv_first_row(c, ps.cut, l, tx->start, n, ps.prompt_rows);
+                const auto at = [&](auto& buffer) { return static_cast<void*>(static_cast<char*>(static_cast<void*>(buffer.data())) + first * row_bytes); };
+                piece(at(tx->overlay[l].k), (n - first) * row_bytes); piece(at(tx->overlay[l].v), (n - first) * row_bytes);
             }
             return offset;
         };
@@ -796,7 +803,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             ps.wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - waited).count();
             const auto& h = frame.header;
             if (h[PairWord::start] != parts.front().tx->start || h[PairWord::rows] != n || h[PairWord::tokens] != chunk_hash() ||
-                h[PairWord::bytes] != pair_seam_bytes(c, ps.cut, n))
+                h[PairWord::bytes] != seam_bytes())
                 throw std::runtime_error("pair prefill seam chunk does not match this stage's chunk (position, rows, tokens)");
             (void)seam(frame, false);
             x_ready = h[PairWord::x_ready] != 0;
@@ -997,7 +1004,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             h[PairWord::magic] = pair_seam_magic; h[1] = ps.sequence; h[PairWord::start] = parts.front().tx->start;
             h[PairWord::rows] = n; h[PairWord::cut] = ps.cut; h[PairWord::identity] = ps.identity;
             h[PairWord::tokens] = chunk_hash(); h[PairWord::x_ready] = x_ready ? 1U : 0U;
-            h[PairWord::bytes] = pair_seam_bytes(c, ps.cut, n); h[41] = ps.pipe->count();
+            h[PairWord::bytes] = seam_bytes(); h[41] = ps.pipe->count();
             frame.resize(std::size_t(h[PairWord::bytes]));
             if (seam(frame, true) != h[PairWord::bytes]) throw std::logic_error("pair prefill seam layout");
             frame.staging->seal(std::size_t(h[PairWord::bytes]));

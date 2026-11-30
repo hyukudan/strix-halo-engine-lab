@@ -504,18 +504,37 @@ ServePreparation prepare_serve(int argc,char** argv) {
                 "profiles: --profile exact|fast|turbo|quality (default: exact; explicit options and env win); the MTP drafter is found at\n"
                 "  <model dir>/drafter-mtp unless --draft-mtp DIR is given; --draft off or STRIX_G4_DRAFT=0 disables it\n"
                 "common: --slots N (alias of --streams, 1..8), --context N (context capacity in positions, default the native limit)\n"
-                "deployment: --deploy FILE|auto [--deploy-check] [--deploy-node INDEX for replica inventory]\n";
+                "deployment: --deploy FILE|auto [--deploy-check] [--deploy-node INDEX for replica inventory]\n"
+                "  a spec pinning topology pipeline|disaggregated runs the two-node prompt pipeline: --rank 0|1 --peer HOST\n"
+                "  [--transport usb4auto|usb4gpu|tcp]; rank 1 serves (one slot), rank 0 runs the prompt stage\n";
             prepared.exit_code=0;prepared.output=report.str();return prepared;
         }
         std::shared_ptr<const strix::deploy::Plan> deployment_plan;
         auto& deployment=prepared.deployment;
         if (options.deploy_check && options.deploy.empty()) options.deploy = "auto";
+        if (options.deploy.empty() && pair_route_selected())
+            throw std::invalid_argument("served Gemma pair route needs --deploy FILE pinning topology pipeline|disaggregated");
+        PairRoute pair_route;
         if (!options.deploy.empty()) {
             auto spec = strix::deploy::load_spec(options.deploy);
             if (!options.exl3_arm.empty() || !options.draft.empty() || !options.draft_mtp.empty() || !options.draft_eagle.empty())
                 throw std::invalid_argument("deployment Q4_K_M target only: disable drafts with --draft off");
-            if (const auto* p = strix::envcfg::lookup_unrecorded("STRIX_G4_PAIR"); p && std::string_view(p) != "0")
-                throw std::invalid_argument("Gemma pair route is not present in this build");
+            // The two-node route (pair.hpp) only when the spec pins a staged topology; STRIX_G4_PAIR alone never
+            // turns another topology into it.
+            if (strix::deploy::staged_topology(spec.topology) != pair_route_selected())
+                throw std::invalid_argument("STRIX_G4_PAIR needs a deploy spec pinning topology pipeline|disaggregated");
+#ifdef STRIX_GEMMA4_DEVICE_BACKEND
+            if (pair_route_selected()) {
+                pair_route.chunk_rows = pair_max_chunk_rows;
+                // Each rank replaces its own entry of the declared inventory with its probe.
+                const char* rank = strix::envcfg::lookup_unrecorded("STRIX_G4_PAIR_RANK");
+                if (!options.deploy_check && (!rank || (std::string_view(rank) != "0" && std::string_view(rank) != "1")))
+                    throw std::invalid_argument("served Gemma pair route requires --rank 0|1");
+                if (rank && *rank == '1') options.deploy_node = 1;
+            }
+#else
+            if (pair_route_selected()) throw std::invalid_argument("Gemma pair route is not present in this build");
+#endif
             if (spec.profile != "auto" && spec.profile != strix::profile::name(options.profile.name))
                 throw std::invalid_argument("deployment profile differs from active --profile");
             for (const auto& entry : options.profile.entries)
@@ -544,7 +563,8 @@ ServePreparation prepare_serve(int argc,char** argv) {
             const auto* identity = strix::envcfg::lookup_unrecorded("STRIX_G4_IDENTITY");
             const bool prepared_prefill = (prefill && std::string_view(prefill) != "exact") ||
                 (identity && std::string_view(identity) == "g4-a8-v1");
-            auto plan = strix::deploy::resolve(spec,facts,FootprintProvider(model,facts.size()>1,prefix_bytes,prepared_prefill));
+            if (pair_route.chunk_rows) pair_route.cut = pair_cut(model.layers);
+            auto plan = strix::deploy::resolve(spec,facts,FootprintProvider(model,facts.size()>1,prefix_bytes,prepared_prefill,pair_route));
             if (options.deploy_check) { report << plan.to_json() << '\n'; prepared.exit_code=plan.refused?2:0;prepared.output=report.str();return prepared; }
             strix::deploy::require_plan(plan);
             options.deployment_context = plan.chosen.context;

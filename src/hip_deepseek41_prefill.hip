@@ -3078,12 +3078,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             mark_part(2);
                             first_q_b_done = true;
                         }
+                        mark_part(0);  // timing: the wait for the peer's entries into its own part (5), not the projections
                         recv_words = static_cast<const std::uint32_t*>(entries_exchange->finish(st));
+                        mark_part(5);
                     } else {
                         start_gather();
                         index_projections();  // while the entries cross
+                        mark_part(0);
                         exchange_rows(m.pack_send.p, own_words, m.pack_recv.p, peer_words, 4U, layer);
                         join_gather();
+                        mark_part(5);
                     }
                     for (std::uint32_t sg = 0; sg < nseg; ++sg) {
                         const FinalEntries fe = entries_of(sg, sec_pe[sg], m.ppos64.p, const_cast<std::uint32_t*>(recv_words) + sec_pe[sg].off);
@@ -3114,6 +3118,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const Field kv{m.kv.p + std::size_t{L0.k0} * D, m.peer_kv.p + std::size_t{pk0} * D, D * 4U};
                     const Field ckv{m.ckv.p + std::size_t{L0.x0} * D, m.peer_ckv.p + std::size_t{px0} * D, D * 4U};
                     const Field cscore{m.cscore.p + std::size_t{L0.x0} * D, m.peer_cscore.p + std::size_t{px0} * D, D * 4U};
+                    mark_part(0);  // timing: the exchange and its wait into part 5
                     if (!r.owns_kv) {
                         exchange_fields({kv}, Tn - L0.k0, Tp - pk0, layer);
                     } else if (R0.x0 == R0.k0) {  // the same rows for all three (every encoder layer)
@@ -3125,6 +3130,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         else exchange_fields({ckv}, Tn - L0.x0, Tp - px0, layer);
                     }
                     join_gather();
+                    mark_part(5);
                 }
                 if (P0 != 0U) {  // extend: the layer's last window positions before the run, into their slots of the run's ring
                     const std::uint32_t first = P0 > attn::kWindow ? P0 - attn::kWindow : 0U;

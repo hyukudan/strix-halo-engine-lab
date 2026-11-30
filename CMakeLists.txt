@@ -4579,6 +4579,16 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix-inkling2-mini-hip PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 
+    # Inkling 2 Mini pair route: prefill on two ranks (visit cut), state relay, decode on one (strix/pair/first_token.hpp).
+    add_executable(strix-inkling2-mini-pair apps/inkling2_mini_pair_main.hip)
+    target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core
+        strix_serve strix_device_hip strix_device strix_dist)
+    target_include_directories(strix-inkling2-mini-pair PRIVATE src)
+    strix_target_warnings(strix-inkling2-mini-pair)
+    target_compile_options(strix-inkling2-mini-pair PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
+        -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+    set_target_properties(strix-inkling2-mini-pair PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+
     if(BUILD_TESTING)
         add_executable(strix-hip-resident-q8-tile-tests tests/hip_resident_q8_tile_tests.hip)
         set_target_properties(strix-hip-resident-q8-tile-tests PROPERTIES
@@ -8890,6 +8900,14 @@ if(BUILD_TESTING)
     target_link_libraries(strix-pair-layer-pipeline-tests PRIVATE Threads::Threads)
     strix_target_warnings(strix-pair-layer-pipeline-tests)
     add_test(NAME strix-pair-layer-pipeline-tests COMMAND strix-pair-layer-pipeline-tests)
+    # Pair prefill + state relay to one decoder (strix/pair/first_token.hpp prefill_relay): tail windows == one-node chunks,
+    # looped visit ranges compose, visit state regions, two in-process ranks (decoder state == one rank).
+    add_executable(strix-pair-prefill-relay-tests tests/pair_prefill_relay_tests.cpp)
+    target_include_directories(strix-pair-prefill-relay-tests PRIVATE include src)
+    target_compile_features(strix-pair-prefill-relay-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-pair-prefill-relay-tests PRIVATE strix_core Threads::Threads)
+    strix_target_warnings(strix-pair-prefill-relay-tests)
+    add_test(NAME strix-pair-prefill-relay-tests COMMAND strix-pair-prefill-relay-tests)
     # Exact tensor-parallel decode shares (strix/pair/column_split.hpp): units by rate, joined shares == one rank.
     add_executable(strix-pair-column-split-tests tests/pair_column_split_tests.cpp)
     target_include_directories(strix-pair-column-split-tests PRIVATE include)
@@ -8903,6 +8921,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-pair-split-plan-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-pair-split-plan-tests)
     add_test(NAME strix-pair-split-plan-tests COMMAND strix-pair-split-plan-tests)
+    # Split-weight expert residency by id (strix/pair/expert_residency.hpp) + resident slot pricing in split_plan:
+    # split combine bitwise == one rank, hypergeometric slot counts, single form inadmissible with split weights.
+    add_executable(strix-pair-expert-residency-tests tests/pair_expert_residency_tests.cpp)
+    target_include_directories(strix-pair-expert-residency-tests PRIVATE include)
+    target_compile_features(strix-pair-expert-residency-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-pair-expert-residency-tests)
+    add_test(NAME strix-pair-expert-residency-tests COMMAND strix-pair-expert-residency-tests)
     # Rank-local head layouts + all-gather join + split argmax (strix/pair/tp_layout.hpp): joined == one rank.
     add_executable(strix-pair-tp-layout-tests tests/pair_tp_layout_tests.cpp)
     target_include_directories(strix-pair-tp-layout-tests PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)

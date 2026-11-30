@@ -765,6 +765,8 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 }
                 const auto call_start = Clock::now();
                 if (call.size() > 1) {
+                    require(!prompt_prefill_hook.engaged || !prompt_prefill_hook.engaged(),
+                            "two-node prompt prefill serves one stream at a time");
                     std::vector<PrefillItem> items;
                     for (const auto& c : call) {
                         const auto& s = *slots_[c.slot];
@@ -774,8 +776,11 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                     require(results.size() == call.size(), "backend batched prefill returned another segment count");
                 } else {
                     const auto& s = *slots_[call.front().slot];
+                    if (prompt_prefill_hook.begin && call.front().position == 0 && s.prompt_processed == 0)
+                        (void)prompt_prefill_hook.begin(s.request.prompt);
                     results.push_back(backend_.prefill_rows(*call.front().tx,{s.request.prompt.data()+s.prompt_processed,call.front().rows},
                         call.front().hidden,s.draft && s.draft->wants_taps()));
+                    if (prompt_prefill_hook.chunk) prompt_prefill_hook.chunk();
                 }
                 const auto call_ms = elapsed(call_start);
                 for (std::size_t k = 0; k < call.size(); ++k) {

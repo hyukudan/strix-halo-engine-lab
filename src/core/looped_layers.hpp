@@ -36,9 +36,18 @@ struct LoopedLayers {
     // The adapter captures the previous pass before restoring the entry.
     // Persistent state is only addressed by run_layer's visit.
     template <class Adapter>
-    static void run(Adapter& adapter) {
+    static void run(Adapter& adapter) { run(adapter, 0U, visits); }
+
+    // Visits [first, last) in execution order with the same pass hooks: a stage of a layer pipeline cut on visits
+    // (strix/pair/layer_pipeline.hpp, the cut key of a looped model is the visit ordinal, not the physical layer). The
+    // adapter must hold, before `first`, the transient state the full walk had there (its seam, e.g. the core entry and
+    // the previous pass's captures); run(a, 0, k) then run(a, k, visits) issues the same hooks and visits as run(a).
+    template <class Adapter>
+    static void run(Adapter& adapter, unsigned first, unsigned last) {
+        if (first > last || last > visits) throw std::out_of_range("invalid looped visit range");
         constexpr auto order = schedule();
-        for (const LayerVisit visit : order) {
+        for (unsigned ordinal = first; ordinal < last; ++ordinal) {
+            const LayerVisit visit = order[ordinal];
             if (visit.physical_layer == First) {
                 if (visit.pass == 0) {
                     adapter.save_core_entry();

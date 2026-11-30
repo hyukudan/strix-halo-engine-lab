@@ -189,6 +189,43 @@ VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPl
             layout.kv_rows, layout.kv.ring != 0U};
 }
 
+// The persistent state of one visit as element ranges of the session planes, for moving it between devices (the
+// pair's state relay to a single decoder, strix/pair/layer_pipeline.hpp relay_state). Backend-neutral: the binder
+// copies each range with its own device API, the sender and the receiver walk the same list (same plan, same
+// committed frontier), so the concatenated bytes are the message. KV: the committed rows of a full cache (slot =
+// position), the whole ring of a windowed one (its slots are position % ring); keys then values. Convolution: every
+// stream's history rows. Rows beyond the frontier are not state (the next append overwrites them before a read).
+enum class VisitStatePlane : std::uint8_t { keys, values, history };
+struct VisitStateRegion {
+    VisitStatePlane plane{};
+    std::uint64_t offset{};    // elements from the plane base
+    std::uint64_t elements{};
+    std::size_t element_bytes{};
+    constexpr std::uint64_t bytes() const { return elements * element_bytes; }
+};
+template <class Plan>
+std::vector<VisitStateRegion> visit_state_regions(const Plan& plan, typename Plan::Visit visit, unsigned committed) {
+    if (!plan.valid(visit)) throw std::invalid_argument("visit state regions: invalid visit");
+    const auto& layout = plan.visit(visit);
+    std::vector<VisitStateRegion> out;
+    const std::uint64_t rows = layout.kv.ring != 0U ? layout.kv_rows : std::min<std::uint64_t>(committed, layout.kv_rows);
+    const std::uint64_t kv = rows * layout.kv.width;
+    if (kv != 0U) {
+        out.push_back({VisitStatePlane::keys, layout.kv_offset, kv, sizeof(std::uint16_t)});
+        out.push_back({VisitStatePlane::values, layout.kv_offset, kv, sizeof(std::uint16_t)});
+    }
+    for (std::size_t stream = 0; stream < layout.convolution_offsets.size(); ++stream)
+        if (const auto n = layout.convolution_elements(stream); n != 0U)
+            out.push_back({VisitStatePlane::history, layout.convolution_offsets[stream], n, sizeof(float)});
+    return out;
+}
+template <class Plan>
+std::uint64_t visit_state_bytes(const Plan& plan, typename Plan::Visit visit, unsigned committed) {
+    std::uint64_t total = 0;
+    for (const auto& r : visit_state_regions(plan, visit, committed)) total += r.bytes();
+    return total;
+}
+
 template <std::size_t Streams>
 struct VisitCacheRows {
     VisitKvRows kv;

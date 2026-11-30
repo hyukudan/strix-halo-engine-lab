@@ -225,8 +225,8 @@ void print_result(const char* who, const strix::deepseek41::PrefillResult& r, st
     std::printf("  sum      %8.2f  attention %8.2f  moe %8.2f  other %7.2f  | exchange wall %7.2f blocked %7.2f\n", tot * 1e3, at * 1e3,
                 mo * 1e3, (tot - at - mo) * 1e3, ex * 1e3, bl * 1e3);
     const auto& ap = r.attention_parts;
-    std::printf("  attention parts: projections %.2f  window K/V + compressor %.2f  q_b %.2f  windows %.2f  o_a + wo_b %.2f ms\n",
-                ap[0] * 1e3, ap[1] * 1e3, ap[2] * 1e3, ap[3] * 1e3, ap[4] * 1e3);
+    std::printf("  attention parts: projections %.2f  window K/V + compressor %.2f  q_b %.2f  windows %.2f  o_a + wo_b %.2f  entries exchange %.2f ms\n",
+                ap[0] * 1e3, ap[1] * 1e3, ap[2] * 1e3, ap[3] * 1e3, ap[4] * 1e3, ap[5] * 1e3);
 }
 
 void write_receipts(const Args& a, const strix::deepseek41::DevicePrefill& pre,

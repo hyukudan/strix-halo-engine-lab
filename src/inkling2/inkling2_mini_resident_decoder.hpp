@@ -265,6 +265,39 @@ public:
         return append_prefill(slots_.front()->state(), prompt, true, logits);
     }
 
+    // Pair prefill stage on a visit cut (apps/inkling2_mini_pair_main.hip over strix/pair/first_token.hpp
+    // prefill_relay): contiguous appends run visits [first, last) only. A stage after the first finds its window's seam
+    // images (mini_seam_layout(first)) in seam_arena(); a stage before the last leaves them there and projects no head.
+    // Each window is the one-node chunk (layers::windows with prefill_tail_for), so every visit sees the same rows.
+    void set_visit_range(unsigned first, unsigned last) {
+        if (first >= last || last > kLogicalVisits) throw std::invalid_argument("Inkling 2 Mini: invalid visit range");
+        visit_first_ = first;
+        visit_last_ = last;
+    }
+    [[nodiscard]] unsigned prefill_tail_for(std::size_t prompt) const noexcept {
+        return served_cli_route_ ? call_tail_rows(prompt) : tail_rows_;
+    }
+    [[nodiscard]] unsigned prefill_window(std::span<const unsigned> ids, bool pick) {
+        backend_.abandon_step_capture();
+        auto& state = slots_.front()->state();
+        validate_inputs(state, ids, {});
+        if (pick && visit_last_ != kLogicalVisits) throw std::logic_error("Inkling 2 Mini: only the last stage picks");
+        return append(state, ids, pick, {});
+    }
+    // Device arena of the activation images (image i of a window of `rows` rows at i * rows * kHiddenWidth floats).
+    [[nodiscard]] float* seam_arena() noexcept { return activations_.span().data(); }
+    void synchronize() { mini_gpu::synchronize(stream_.get()); }
+    [[nodiscard]] auto stream() { return stream_.get(); }
+    [[nodiscard]] unsigned committed() { return slots_.front()->state().committed(); }
+    // One visit's persistent state (session::visit_state_regions at the committed frontier) to / from host bytes.
+    [[nodiscard]] std::uint64_t visit_state_bytes(unsigned visit) {
+        return session::visit_state_bytes(layout_, mini_schedule().at(visit), committed());
+    }
+    void export_visit_state(unsigned visit, std::span<std::byte> out) { move_visit_state(visit, out.data(), out.size(), true); }
+    void import_visit_state(unsigned visit, std::span<const std::byte> in) {
+        move_visit_state(visit, const_cast<std::byte*>(in.data()), in.size(), false);
+    }
+
     // Prefill whose `splice` rows (e.g. the projected rows of an image) replace the looked-up rows. They pass
     // embed_norm like the token rows: the checkpoint keeps the table and proj_out rows unit-norm and puts the
     // channel profile only in the embed_norm gain. Text rows keep their arithmetic; an empty splice is prefill().
@@ -1795,6 +1828,7 @@ private:
         try {
             backend_.set_step_token(decode_step ? std::optional<unsigned>{ids.front()} : std::nullopt);
             MiniResidentForward forward(backend_, state, workspace(&state));
+            forward.set_visits(visit_first_, visit_last_);
             forward.append({state.committed(), rows}, embeddings, hidden_.span().first(elements),
                 [&](MiniResidentChunk, MiniConstRows hidden) {
                     if (!pick_next && host_logits.empty()) return;
@@ -2004,6 +2038,26 @@ private:
         return mini_group_refusal(facts);
     }
 
+    void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save) {
+        const auto regions = session::visit_state_regions(layout_, mini_schedule().at(visit), committed());
+        auto& slot = *slots_.front();
+        const auto planes = slot.planes();
+        const auto history = slot.history();
+        std::size_t at = 0;
+        for (const auto& r : regions) {
+            void* device = r.plane == session::VisitStatePlane::keys ? static_cast<void*>(planes.keys.data() + r.offset)
+                : r.plane == session::VisitStatePlane::values ? static_cast<void*>(planes.values.data() + r.offset)
+                : static_cast<void*>(history.data() + r.offset);
+            const auto n = static_cast<std::size_t>(r.bytes());
+            if (at + n > bytes) throw std::invalid_argument("Inkling 2 Mini: visit state buffer too small");
+            if (save) mini_gpu::copy(host + at, device, n, mini_gpu::device_to_host, stream_.get());
+            else mini_gpu::copy(device, host + at, n, mini_gpu::host_to_device, stream_.get());
+            at += n;
+        }
+        if (at != bytes) throw std::invalid_argument("Inkling 2 Mini: visit state bytes differ from the layout");
+        mini_gpu::synchronize(stream_.get());
+    }
+
     unsigned append_prefill(MiniResidentSessionState& state, std::span<const unsigned> prompt, bool project_final,
                             std::span<float> logits = {}) {
         validate_inputs(state, prompt, logits);
@@ -2064,6 +2118,7 @@ private:
     mini_gpu::Buffer<std::uint8_t> weight_storage_;
     mini_gpu::Buffer<std::uint8_t> narrow_storage_;  // narrow expert image (empty without the lever)
     mini_gpu::Buffer<float> activations_, history_backup_;
+    unsigned visit_first_ = 0U, visit_last_ = kLogicalVisits;   // set_visit_range (pair prefill stage)
     mini_gpu::Buffer<std::uint16_t> kv_backup_;
     mini_gpu::Buffer<float> embeddings_, hidden_, logits_;
     std::optional<mini_gpu::Buffer<std::uint16_t>> splice_staging_;  // allocated by the first provided-rows prefill

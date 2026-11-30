@@ -238,8 +238,9 @@ struct PrefillResult {
     bool last_row_local = true;
     std::uint32_t local_rows = 0;
     // timing: attention of every layer in parts (projections for compressor / indexer, window K/V + compressor,
-    // q_b, windows (index, select, attention; TP: the previous chunk's halves), o_a + wo_b)
-    std::array<double, 5> attention_parts{};
+    // q_b, windows (index, select, attention; TP: the previous chunk's halves), o_a + wo_b, world 2: the attention-entries
+    // exchange (the host wait for the peer's window K/V and compressor inputs, and their wire; split off the projections)
+    std::array<double, 6> attention_parts{};
 };
 
 // ---- resumable prefill (gap #2: a prefill that other requests' decode steps can interleave with) ----

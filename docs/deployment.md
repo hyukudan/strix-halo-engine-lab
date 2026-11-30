@@ -18,7 +18,7 @@ required; a successful inspection is not that qualification.
 | Engine | Deployment choices | Launch requirements under `--deploy` | Checked on the lab nodes |
 |---|---|---|---|
 | Qwen | Native encoding; single node, two replicas, explicit two-node pipelined prefill | Registered eager tiled route; HTTP needs the tiled MTP serving arguments. Unpinned slots use the native per-stack state/scratch/metadata and bridge bounds; `--http-batch N` caps the search (`0` keeps the single runner). Default session RAM is fitted from the remainder after slots and mandatory owners; explicit `--session-ram-bytes` never shrinks. Pipeline is CLI prefill with rank-0 continuation, not HTTP. YaRN, copy and graph routes refuse. | Served (`--deploy auto`, HTTP): plan, `deployment_id`, capacity and drain as specified; 24 greedy tokens equal to the same launch without `--deploy`. The previous adapter forced 1 slot where the plain launch served 4; the new slot/session sizing has host coverage and awaits a node re-check. |
-| Nemotron | Q4_K_M; single node or independent replicas | `--draft off`. EXL3/drafter sizing and pair execution are not bound. The prefill prepared-panel bound is conservative. | Served (`--deploy auto`, single node): 8 slots at 65,536 context, the same as the plain launch; plan, `deployment_id`, capacity and drain as specified; 24 greedy tokens equal to the launch without `--deploy`. |
+| Nemotron | Q4_K_M; single node, independent replicas, or the two-node prompt pipeline (`pipeline` / `disaggregated`, one slot) | `--draft off`. EXL3/drafter sizing is not bound; tensor-parallel decode (`tp2`) is not built. The prefill prepared-panel bound is conservative. | Served (`--deploy auto`, single node): 8 slots at 65,536 context, the same as the plain launch; plan, `deployment_id`, capacity and drain as specified; 24 greedy tokens equal to the launch without `--deploy`. |
 | DeepSeek | Native encoding; TP2 | `--cache-profile off`, `--no-dspark`, no session RAM or heterogeneous stage, trellis off (`STRIX_DS41_TRELLIS=0`: its workspace is not sized). Unsupported prefill estimates refuse. | Served pair (`--deploy auto`): one agreed plan (84.6 GiB required per rank; the load reports 79.8 GiB of weights and 0.88 GiB of prefill-owned weights); capacity and drain as specified; 24 greedy tokens equal to the launch without `--deploy`. That build did not yet publish the plan on `GET /v1/deployment` or `/health`; fixed afterwards (strict build passes), served re-check pending. |
 | GLM | EXL3; TP2 | Default profile only. The prompt snapshot cache is a plan owner (`prefix_keep` in the plan extras): the default 4 GiB per rank is fitted after every mandatory owner and may shrink to 0; an explicit `--prefix-cache-gib G` is mandatory and the candidate must hold it; the pair uses the smaller rank grant. Default and explicit `STRIX_GLM_PF_PIPELINE=2` use the same bound (shared full-row scratch plus sequence-parallel rings and the coherent normalized-row buffer). Prefix import, external exchange and truncated stacks refuse. | Served pair (`--deploy auto`): one agreed plan (94.0 GiB required per rank; the engine's own load plan is 81.3 GiB physical); plan, `deployment_id`, capacity and drain as specified; 24 greedy tokens equal to the launch without `--deploy`. |
 | MiniMax | EXL3; TP2 | `--dspark-mode off` (DSpark is found next to the model otherwise), `STRIX_SESSION_CACHE=0` (environment control) and no session save/restore; `--max-rows` at most 4096. | Served pair (`--deploy auto`): both ranks agreed on one plan (100.0 GiB required per rank against 109.2 GiB budget; the load reports 90.3 GiB device used); plan, `deployment_id`, capacity and drain as specified; 24 greedy tokens equal to the launch without `--deploy`. |
@@ -151,6 +151,15 @@ prefill = "q4_k_m"
 Launch each replica independently with `--deploy-node 0` or `--deploy-node 1`
 and `--draft off`; the local indexed observation is remeasured at execution.
 The link field does not turn replicas into a tensor-parallel pair.
+
+Nemotron two-node prompt pipeline: the same file with `mode = "disaggregated"`
+(or `"pipeline"`, the same route) and an explicit `link`. Start
+`strix-gemma4-serve ... --deploy pair.toml --rank 0 --peer HOST` on the prompt
+node and `... --rank 1 --peer HOST` on the serving node; the CLI takes the same
+flags. Rank 1 serves HTTP with one slot and decodes alone; for every prompt of
+two or more chunks it sends rank 0 the prompt ids, rank 0 runs the first layers
+of each chunk while rank 1 runs the rest of the previous one, and rank 1 commits
+the complete state (greedy ids equal to one node). `auto` never selects it.
 
 DeepSeek pair (`deepseek.toml`; the active model identifier is intentionally inferred):
 

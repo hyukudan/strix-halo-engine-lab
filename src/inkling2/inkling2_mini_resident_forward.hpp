@@ -56,6 +56,45 @@ inline constexpr std::size_t mini_resident_activation_elements(unsigned rows) {
     return rows * per_row;
 }
 
+// The transient rows a visit cut carries (pair prefill seam, strix/pair/layer_pipeline.hpp): what the walk holds just
+// before visit `visit` and reads at or after it. Arena image indices (ChunkForward carves them in this order): 0 hidden,
+// 1 core entry, 2..5 residual blocks, 6..7 previous-pass message bank. The counters are the walk's at that point.
+struct MiniSeamLayout {
+    unsigned block_count = 0, entry_blocks = 0, count = 0;
+    std::array<unsigned, 8> images{};
+    [[nodiscard]] constexpr std::size_t row_bytes() const { return std::size_t{count} * kHiddenWidth * sizeof(float); }
+};
+inline constexpr unsigned kMiniSeamEntryImage = 1, kMiniSeamFirstBlockImage = 2, kMiniSeamFirstBankImage = 6;
+constexpr MiniSeamLayout mini_seam_layout(unsigned visit) {
+    if (visit == 0U || visit >= kLogicalVisits) throw std::out_of_range("Mini seam: a cut lies strictly inside the walk");
+    constexpr auto order = MiniLayers::schedule();
+    unsigned count = 0, entry = 0;
+    bool bank = false;
+    for (unsigned at = 0; at < visit; ++at) {
+        const auto v = order[at];
+        if (v.physical_layer == kCoreFirst) {
+            if (v.pass == 0U) entry = count;
+            else { bank = true; count = entry; }
+        }
+        if (starts_residual_block(v)) ++count;
+    }
+    const auto here = order[visit];
+    const bool pass_start = here.physical_layer == kCoreFirst && here.pass != 0U;   // captures a new bank itself
+    const bool restores_later = visit > kCoreFirst && visit <= kCoreFirst + (kCorePasses - 1U) * MiniLayers::core_width;
+    MiniSeamLayout out;
+    out.block_count = count;
+    out.entry_blocks = entry;
+    out.images[out.count++] = 0U;
+    if (restores_later) out.images[out.count++] = kMiniSeamEntryImage;
+    for (unsigned b = 0; b < count; ++b) out.images[out.count++] = kMiniSeamFirstBlockImage + b;
+    if (bank && !pass_start && visit < MiniLayers::core_end_visit) {
+        out.images[out.count++] = kMiniSeamFirstBankImage;
+        out.images[out.count++] = kMiniSeamFirstBankImage + 1U;
+    }
+    return out;
+}
+static_assert(mini_seam_layout(24).count == 6U && mini_seam_layout(24).block_count == 2U);
+
 inline constexpr std::size_t mini_resident_max_kv_checkpoint_elements() {
     return MiniSessionStatePlan(kMaxContext, 1U).kv_checkpoint_elements();
 }
@@ -148,7 +187,7 @@ public:
             else if constexpr (requires { backend_.capture_descriptor(); })
                 capturing = backend_.capture_descriptor() != nullptr;
             ChunkForward<false> forward(*this, chunk, image_elements, capturing ? plane : taps);
-            forward.run(embeddings, output);
+            forward.run(embeddings, output, visit_first_, visit_last_);
             if constexpr (!std::is_same_v<Finalize, std::nullptr_t>) finalize(chunk, MiniConstRows(output));
         }, [&] {
             if constexpr (!std::is_same_v<Validate, std::nullptr_t>) validate();
@@ -221,9 +260,21 @@ private:
             residual_ = take();
         }
 
-        void run(MiniConstRows embeddings, MiniMutableRows output) {
-            backend_.copy(embeddings, hidden_);
-            MiniLayers::run(*this);
+        // Visits [first, last) (default: the whole walk). first > 0: the seam images of mini_seam_layout(first) are
+        // already in the arena (the pair seam loads them there); last < visits: the walk stops with its transient
+        // rows in the arena for the seam and no head rows are produced.
+        void run(MiniConstRows embeddings, MiniMutableRows output, unsigned first = 0U,
+                 unsigned last = kLogicalVisits) {
+            if (first == 0U) {
+                backend_.copy(embeddings, hidden_);
+            } else {
+                const auto seam = mini_seam_layout(first);
+                block_count_ = seam.block_count;
+                entry_blocks_ = seam.entry_blocks;
+                for (unsigned b = 0; b < block_count_; ++b) blocks_[b] = block_storage_[b];
+            }
+            MiniLayers::run(*this, first, last);
+            if (last != kLogicalVisits) return;
             residual_read(hidden_, "attn_res.output_query", 1);
             backend_.norm(MiniConstRows(readout_[0]), "norm.weight", output);
             capture_draft_tap(kLogicalVisits, output);
@@ -455,6 +506,15 @@ private:
     Backend& backend_;
     MiniResidentSessionState* session_ = nullptr;
     MiniResidentForwardWorkspace workspace_;
+    unsigned visit_first_ = 0U, visit_last_ = kLogicalVisits;
+
+public:
+    // Contiguous appends run visits [first, last) only (a pair prefill stage on a visit cut; packed batches stay whole).
+    void set_visits(unsigned first, unsigned last) {
+        if (first >= last || last > kLogicalVisits) throw std::invalid_argument("invalid Mini visit range");
+        visit_first_ = first;
+        visit_last_ = last;
+    }
 };
 
 }  // namespace strix::inkling2

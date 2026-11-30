@@ -1,6 +1,9 @@
 #include "strix/ernie/pair_plan.hpp"
 
 #include <algorithm>
+#include <array>
+#include <optional>
+#include <string>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -252,9 +255,60 @@ void first_token(const PairPlan& plan, bool mismatch) {
     }
 }
 
-} // namespace
+// The decode pass as shared split stages: every join exact, resident expert slots, 3 attention joins per layer plus one
+// per MoE layer (two per dense FFN), the head pick; with split weights and an idle link the planner keeps tensor.
+void split_stages() {
+    const std::array bytes{std::byte{1}};
+    const auto a = strix::weight::memory_source(bytes, "a.safetensors");
+    Inventory inv;
+    const auto put = [&](std::string name, Module module, std::optional<unsigned> layer, std::uint64_t rows, std::uint64_t size) {
+        inv.tensors.emplace(std::move(name), Tensor{module, false, layer, "F8_E4M3", {rows, 1U}, {a, {0U, size}}});
+    };
+    put("model.embed_tokens.weight", Module::embedding, {}, 201216U, 201216ULL * 8192U);
+    put("lm_head.weight", Module::lm_head, {}, 201216U, 201216ULL * 4096U);
+    put("model.norm.weight", Module::final_norm, {}, 4096U, 8192U);
+    for (unsigned l = 0; l < kLayerCount; ++l) {
+        const auto p = target_layer_prefix(l);
+        const bool mla = layer_is_mla(l);
+        put(p + "self_attn.q_down", mla ? Module::mla : Module::hca, l, 1024U, 4U << 20U);
+        put(p + (mla ? "self_attn.q_b_proj.weight" : "self_attn.linear_q_up_proj.weight"), mla ? Module::mla : Module::hca, l,
+            32768U, 32U << 20U);
+        if (!mla) put(p + "self_attn.linear_o_group_proj", Module::hca, l, 8192U, 32U << 20U);
+        put(p + "self_attn.gate_proj.weight", Module::attention_gate, l, 8192U, 8U << 20U);
+        put(p + "self_attn.o_proj.weight", mla ? Module::mla : Module::hca, l, 4096U, 32U << 20U);
+        if (!layer_has_moe(l)) {
+            put(p + "mlp.gate_proj.weight", Module::dense_mlp, l, 14336U, 56U << 20U);
+            put(p + "mlp.down_proj.weight", Module::dense_mlp, l, 4096U, 56U << 20U);
+            continue;
+        }
+        put(p + "mlp.gate.weight", Module::router, l, 512U, 4U << 20U);
+        put(p + "mlp.shared_experts.w1.weight", Module::shared_expert, l, 2048U, 8U << 20U);
+        put(p + "mlp.shared_experts.w2.weight", Module::shared_expert, l, 4096U, 8U << 20U);
+        put(p + "mlp.experts.all", Module::routed_expert, l, 512U, 512ULL * 6700000U);
+    }
+    const auto stages = decode_split_stages(inv, 2048U);
+    std::uint32_t joins = 0, resident = 0, expected = 1U;
+    for (unsigned l = 0; l < kLayerCount; ++l) expected += 3U + (layer_has_moe(l) ? 1U : 2U);
+    for (const auto& st : stages) {
+        joins += st.join != strix::pair::split::Join::none ? 1U : 0U;
+        resident += st.resident ? 1U : 0U;
+        check(strix::pair::split::exact(st.join), "every ERNIE join is exact");
+        if (st.resident) check(st.pool == 512U && st.units == 10U && st.bytes == 6700000.0, "expert slot = one expert of 512, top 10");
+    }
+    check(joins == expected && stages.front().name == "embed" && stages.back().name == "head", "stage list shape");
+    const strix::pair::split::Costs costs{{200e6, 200e6}, strix::pair::tp::TripCost{0.05, 0.0}, 0.0, false, true};
+    const auto plan = strix::pair::split::plan(stages, {}, costs);
+    std::printf("ERNIE fake decode: layers %.2f ms, tensor %.2f ms (%u trips, link %.2f ms)\n", plan.layers.ms, plan.tensor.ms,
+                plan.tensor.trips, plan.tensor.link_ms);
+    check(!plan.single.admissible && plan.chosen.form == strix::pair::split::Form::tensor && plan.tensor.exact &&
+          plan.tensor.trips == expected, "split weights + idle link: exact tensor form");
+    rejects([] { (void)decode_split_stages(Inventory{}, 2048U); }, "empty inventory accepted");
+}
+
+}  // namespace
 
 int main() try {
+    split_stages();
     auto inventory = fake_checkpoint();
     auto topology = fake_devices();
     deployment(inventory, topology);

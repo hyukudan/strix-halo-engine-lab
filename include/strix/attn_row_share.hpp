@@ -126,6 +126,25 @@ inline constexpr Band sm120_mp188_g6_kv4_d256[] = {
       {12U, 1U}, {12U, 1U}, {12U, 1U}, {12U, 1U}, {12U, 1U}}},
 };
 
+// gfx1151 with 40 CUs (HIP multiProcessorCount 20), group 64 x 1 kv head, Dim 768 (the ERNIE 5.5 MLA latent row: 576
+// bf16 of cache, 64 q heads on one latent kv head): no-model bench tests/hip_dense_decode_sink_share_tests.hip --bench
+// (cluster2 11-30, identity 217 arms bitwise first): linear walks of 512 and 2176 positions and key lists of 2176 positions
+// (index top 2048 + window 128, at 8K and 64K), rows 1-16, forms (pairs, walk) 11 / 12 / 22 / 21 / 31.
+// - row 1: the main schedule (2 pairs ties it at 2176: 0.320 vs 0.321 ms; loses at 512: 0.089 vs 0.082).
+// - rows 2-16: 2 pairs, 1 position per step: x1.03-1.45 linear at 2176, x1.04-1.70 on lists (2 rows: 0.456 vs 0.639 ms;
+//   16 rows: 3.19 vs 4.07 linear, x1.67 list 64K); at 512 rows 3 is 5 % slower than main (0.201 vs 0.191), every other
+//   row faster. 3 pairs win some linear rows (8, 11, 13, 14, 16: 5-12 % over 2 pairs) but a key list cannot hold them
+//   (per_row_keys: 3 does not divide 64 -> one pair), so the band keeps 2 pairs for both key forms.
+// Every MLA walk is at most 2176 positions (lists cap it, linear walks are shorter than the list threshold): one band.
+inline constexpr Band gfx1151_mp20_g64_kv1_d768[] = {
+    {~0U,
+     {{1U, 1U},
+      {1U, 1U}, {2U, 1U}, {2U, 1U},
+      {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U},
+      {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U},
+      {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U}, {2U, 1U}}},
+};
+
 // Device key: a table holds for the device and head shape it was measured on, nothing else. arch = the backend's
 // architecture name without feature suffix (HIP gcnArchName up to ':'; CUDA "sm_" + major * 10 + minor),
 // multiprocessors = the runtime's multiprocessor count as reported (HIP multiProcessorCount: work-group processors on
@@ -141,6 +160,8 @@ inline constexpr DeviceTable dense_decode_tables[] = {
      unsigned(sizeof(gfx1151_mp20_g6_kv4_d256) / sizeof(Band))},
     {"sm_120", 188U, 6U, 4U, 256U, sm120_mp188_g6_kv4_d256,
      unsigned(sizeof(sm120_mp188_g6_kv4_d256) / sizeof(Band))},
+    {"gfx1151", 20U, 64U, 1U, 768U, gfx1151_mp20_g64_kv1_d768,
+     unsigned(sizeof(gfx1151_mp20_g64_kv1_d768) / sizeof(Band))},
 };
 // The measured table of (device, shape), or nullptr: an unknown device or shape keeps the main schedule.
 constexpr const DeviceTable* find_table(std::string_view arch, unsigned multiprocessors, unsigned group,

@@ -158,8 +158,15 @@ int main() {
               "group 64: 3 pairs would span rows -> one pair");
         check(rs::per_row_keys(rs::Plan{2U, rs::blocks_for(4U, 64U, 2U), 1U}, 4U, 64U).pairs == 2U,
               "group 64: 2 pairs stay in one row");
-        check(rs::find_table("gfx1151", 20U, 64U, 1U, 768U) == nullptr,
-              "group 64 x 1 kv, Dim 768: no table until measured (main schedule)");
+        const rs::DeviceTable* mla = rs::find_table("gfx1151", 20U, 64U, 1U, 768U);
+        check(mla != nullptr, "group 64 x 1 kv, Dim 768: measured gfx1151 table");
+        bool mla_ok = mla != nullptr && rs::plan_device(1U, 64U, 2176U, mla).pairs == 1U;
+        for (unsigned rows = 2U; mla != nullptr && rows <= 64U; ++rows) {
+            const auto p = rs::plan_device(rows, 64U, 2176U, mla);
+            mla_ok = mla_ok && p.pairs == 2U && p.walk == 1U && rs::per_row_keys(p, rows, 64U).pairs == 2U;
+        }
+        check(mla_ok, "ERNIE MLA table: main at 1 row, 2 pairs from 2 rows, kept by key lists");
+        check(rs::find_table("gfx1151", 20U, 64U, 1U, 512U) == nullptr, "HCA Dim 512: no table (main schedule)");
     }
     std::printf("%s: attn_row_share plan (%d failure(s))\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

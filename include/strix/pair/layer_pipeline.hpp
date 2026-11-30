@@ -75,11 +75,18 @@ struct Placement {
 
 // Prompt windows (same windows on every stage and on the single-rank path: the bits depend on them).
 struct Window { std::uint32_t start = 0, rows = 0; };
-inline std::vector<Window> windows(std::size_t prompt, std::uint32_t width) {
+// Windows of `width` rows in prompt order. tail_rows (0 = plain windows): the final window absorbs a remainder of up to
+// tail_rows, the one-node chunk rule of session::prompt_windows::append_chunks, so a binding whose one-node prefill
+// absorbs its tail runs the same windows (same row counts -> same per-window forms -> same bits) on the pipeline.
+inline std::vector<Window> windows(std::size_t prompt, std::uint32_t width, std::uint32_t tail_rows = 0) {
     if (width == 0U) throw std::invalid_argument("layer pipeline: window width must be positive");
     std::vector<Window> out;
-    for (std::size_t at = 0; at < prompt; at += width)
-        out.push_back({static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(std::min<std::size_t>(width, prompt - at))});
+    for (std::size_t at = 0; at < prompt;) {
+        const std::size_t left = prompt - at;
+        const std::size_t rows = left <= std::size_t{width} + tail_rows ? left : std::size_t{width};
+        out.push_back({static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(rows)});
+        at += rows;
+    }
     return out;
 }
 
@@ -158,14 +165,15 @@ struct PrefillStats {
 
 // One prefill on this rank. `in`: consumer pipe from the previous stage (null on the first), `out`: producer pipe to the
 // next stage (null on the last). Both pipes must have been built with count == windows().size().
+// tail_rows: windows(prompt, width, tail_rows) (0 = plain windows); every rank of the line passes the same value.
 inline PrefillStats prefill(const Placement& p, std::span<const std::uint32_t> prompt, std::uint32_t width, std::uint64_t identity,
-                            Pipe* in, Pipe* out, const StageOps& ops) {
+                            Pipe* in, Pipe* out, const StageOps& ops, std::uint32_t tail_rows = 0) {
     using Clock = std::chrono::steady_clock;
     const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
     p.check();
     if ((in != nullptr) == p.embeds() || (out != nullptr) == p.head())
         throw std::invalid_argument("layer pipeline: pipes do not match the stage (in: not first, out: not last)");
-    const auto ws = windows(prompt.size(), width);
+    const auto ws = windows(prompt.size(), width, tail_rows);
     if ((in && in->count() != ws.size()) || (out && out->count() != ws.size()))
         throw std::invalid_argument("layer pipeline: pipe count differs from the window count");
     PrefillStats stats;
@@ -425,11 +433,11 @@ template <class Transport>
 PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t> prompt, std::uint32_t width,
                                std::uint64_t identity, Transport& link, const StageOps& ops, PipeOptions options,
                                std::function<std::shared_ptr<PipeStaging>()> staging = {},
-                               std::string abort_reason = "layer pipeline: prefill pipe failed") {
+                               std::string abort_reason = "layer pipeline: prefill pipe failed", std::uint32_t tail_rows = 0) {
     p.check();
     if (p.stages() != 2U) throw std::invalid_argument("layer pipeline: prefill_two_stage needs two stages");
-    const auto count = windows(prompt.size(), width).size();
-    options.validate = validator(identity, count, p.cuts.at(1), width, ops.row_bytes);
+    const auto count = windows(prompt.size(), width, tail_rows).size();
+    options.validate = validator(identity, count, p.cuts.at(1), width + tail_rows, ops.row_bytes);
     const auto pipe = std::make_unique<Pipe>(
         p.stage, count, [&link](std::span<const std::byte> d) { link.send(d); },
         [&link](std::span<std::byte> d) { link.receive(d); },
@@ -437,7 +445,8 @@ PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t
             if constexpr (requires { link.abort(std::string{}); }) link.abort(abort_reason);
         },
         std::move(options), std::move(staging));
-    return prefill(p, prompt, width, identity, p.embeds() ? nullptr : pipe.get(), p.head() ? nullptr : pipe.get(), ops);
+    return prefill(p, prompt, width, identity, p.embeds() ? nullptr : pipe.get(), p.head() ? nullptr : pipe.get(), ops,
+                   tail_rows);
 }
 
 // One bulk message with end-to-end integrity: {magic, id, bytes, checksum, extra} + payload. The receiver answers every

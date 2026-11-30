@@ -4,6 +4,7 @@
 #include "gemma4_prefill_ab.hpp"
 #include "bitcalc_measurement.hpp"
 #include "strix/env_flags.hpp"
+#include "gemma4/engine/deployment.hpp"
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
 #include "gemma4/engine/pair.hpp"
 #include "strix/pair/link.hpp"
@@ -52,10 +53,14 @@ int main(int argc, char** argv) {
     strix::device::bind_hip_main(argc, argv);
     for (int i = 1; i < argc; ++i) if (std::string_view(argv[i]) == "--ab-switch") return prefill_ab::run(argc, argv);
     try {
+        // A --deploy spec pinning a staged topology (pipeline | disaggregated) selects the two-node route like
+        // STRIX_G4_PAIR=1; --rank/--peer/--transport then belong to the route, not the option parser.
+        if (e::deploy_pins_pair(argc,argv)) e::select_pair_route();
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
-        // STRIX_G4_PAIR=1: --rank/--peer/--transport belong to the two-node route, not the option parser.
         std::vector<char*> pair_arguments;
         if (e::pair_enabled()) pair_arguments = strix::pair::strip_flags(argc,argv,"STRIX_G4_PAIR");
+#else
+        if (e::pair_route_selected()) throw std::invalid_argument("Gemma pair route is not present in this build");
 #endif
         const auto options = e::parse_options(argc,argv);
         if (options.help) {
