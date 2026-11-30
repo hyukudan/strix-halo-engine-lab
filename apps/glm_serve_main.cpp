@@ -1701,7 +1701,7 @@ int main(int argc, char** argv) {
             // pair receipts decide it; STRIX_SERVE_PREFILL_GROUP=auto turns it on (members / rows: the shared knobs).
             scheduling.prompt_group = sv::PrefillGroupPolicy::from_env(
                 [](const char* k) -> std::string {
-                    const char* v = std::getenv(k);
+                    const char* v = ::strix::envcfg::lookup_unrecorded(k);
                     return v ? std::string(v) : std::string();
                 },
                 scheduling.prompt_group.mode, scheduling.prompt_group.short_rows);
