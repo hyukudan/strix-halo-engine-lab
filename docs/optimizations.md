@@ -5412,14 +5412,30 @@ off for those requests): exact in distribution, but the tokens of a seed then de
 `--profile fast` or `turbo` admits it (the resolution names it as an engine override; the default and quality profiles
 refuse it at startup).
 
-- **Preconditions:** `strix-glm5-serve` with MTP on and sampling available (both ranks vote for it in the hello); one sampled request decoding (C1).
-- **Automatic selection:** none; batched MTP verify (G2) never takes a sampled request (with one decoding, the server uses batched plain steps).
+With batched MTP verify on ([G2](#glm-serve-g2)), sampled requests also take part in the multi-slot verify: each window
+of a sampled request carries its sampling flags (four bits per window in the `spec_verify` block, control protocol v17)
+and is decided by that request's own sampler with the same rule as above (`decide_spec_window` in
+[glm_serve_spec_window.hpp](../src/glm/serve/glm_serve_spec_window.hpp), used by the server adapter and the host fake
+pair alike), in slot order, every window before any commit or catch-up; greedy windows of the same call keep greedy
+acceptance. A request that draws its drafts draws the catch-up draft and every extension draft (`spec_draft`, flags
+carried) from the drafter row with the uniform of the position it proposes; rank 0 keeps each drawn draft's
+distribution per slot for rejection acceptance. A slot drafts only from a chain that follows its last token and was
+drawn under its flags (otherwise its window is the anchor row alone, which seeds the chain). The hand-over to the
+single-request decoder (`mtp_enter` from the batched chain) carries the flags and the seed draft's distribution.
+With `STRIX_GLM_SERVE_G2_BATCH_CATCHUP` on, a window of a request that draws its drafts keeps its own drafter catch-up
+(its next chain's first draft is drawn from that call's row); the other windows' catch-ups still run as one batch. The
+shared cohort route (`--cohort`) still serves greedy requests only.
+`STRIX_GLM_SERVE_G2_SAMPLED=0` restores the earlier behaviour (one sampled request decoding turns every slot to
+batched plain steps). Rejection stays admitted by `--profile fast` / `turbo` only (the same resolution).
+
+- **Preconditions:** `strix-glm5-serve` with MTP on and sampling available (both ranks vote for it in the hello); C1, or any concurrency G2 serves with draft rows (2 x decoding slots <= 8 rows; with `STRIX_GLM_SERVE_G2_SPARSE`, up to 7 decoding slots and not every window drafted).
+- **Automatic selection:** with the row on and G2 on, sampled requests decode in batched verify too (`STRIX_GLM_SERVE_G2_SAMPLED=0`: batched plain steps whenever a sampled request decodes beside others).
 - **Fallback notice:** every sampled response carries `sampling_receipt`: its acceptance rule (`coupled` / `rejection`), drafted rows accepted and rejected (both zero when it decoded by plain steps) and drafts drawn from the drafter rows. The startup line `serve sampled-mtp=off|coupled|rejection` states the resolved route.
-- **Exactness evidence (this tree, host):** host fake pair: three sampled requests x 40 tokens equal plain sampling of the same seeds, with greedy drafts (T 0.5), with drafts drawn from the drafter rows (T 0.9), with a rejection forced at row 0 of every window (its token equals the draft), and beside a greedy request with G2 on; rejection completes with accepted and rejected rows (not token-compared by design). Shared tests: coupled windows equal plain sampling on both ranks with the accepted count agreed, a same-token rejection accepts no draft, cut windows send no extra rows, the follower refuses a row past the budget, rejection windows equal `decide_rows`, drafts picked across the pair equal the sampler's own draft. Pair gates of this tree (seeded tokens and committed-row logits / state against plain sampling, forced rejection, batch handover, prefix restore, stops; rejection through an acceptance / state oracle and a distribution gate): pending.
+- **Exactness evidence (this tree, host):** host fake pair: three sampled requests x 40 tokens equal plain sampling of the same seeds, with greedy drafts (T 0.5), with drafts drawn from the drafter rows (T 0.9), with a rejection forced at row 0 of every window (its token equals the draft), and beside a greedy request with G2 on; rejection completes with accepted and rejected rows (not token-compared by design). Batched verify (G2) on the host fake pair: three concurrent sampled requests decoded through multi-slot sampled windows equal plain sampling of the same seeds (drawn drafts at T 0.9, argmax drafts at T 0.5, a rejection forced at row 0 and at every depth in turn, beside a greedy request whose tokens equal its run alone, stop ids taken from the free-running output, uneven lengths that hand over to the single-request decoder from the batched chain); both ranks make identical engine call sequences. Rejection in G2: 48 seeded requests x 24 tokens, every token scored against its own row's target distribution (bins by rank, Pearson statistic below the p = 0.001 value; the same tokens scored against the drafter's distribution fail it). Shared tests: coupled windows equal plain sampling on both ranks with the accepted count agreed, a same-token rejection accepts no draft, cut windows send no extra rows, the follower refuses a row past the budget, rejection windows equal `decide_rows`, drafts picked across the pair equal the sampler's own draft. Pair gates of this tree (seeded tokens and committed-row logits / state against plain sampling, forced rejection, batch handover, prefix restore, stops; rejection through an acceptance / state oracle and a distribution gate): pending.
 - **Timing:** not measured on this tree; published with its pair gates.
-- **Off switch:** unset or `STRIX_GLM_SERVE_SAMPLED_MTP=0` (plain steps); a set `STRIX_MTP_SAMPLED_ACCEPT` must name the row's rule; `STRIX_GLM_SERVE_MTP=0` turns off MTP for every request
+- **Off switch:** unset or `STRIX_GLM_SERVE_SAMPLED_MTP=0` (plain steps); `STRIX_GLM_SERVE_G2_SAMPLED=0` keeps sampled requests out of batched verify; a set `STRIX_MTP_SAMPLED_ACCEPT` must name the row's rule; `STRIX_GLM_SERVE_MTP=0` turns off MTP for every request
 - **Draft counters:** on the GLM pair server `strix.mtp_cycles`, `strix.mtp_accepted` and `strix.mtp_proposed` in responses read 0 for every request, greedy and sampled, while MTP runs. Sampled requests report their drafts in `strix.sampling_receipt` (`drafts`, `accepted`, `rejected`); greedy requests report none in the response. Every request's counts are on rank 0's stderr as one `strix-spec-stats` line.
-- **Implementation / evidence:** [lead loop](../src/glm/serve/glm_serve_lead.hpp), [server adapter](../apps/glm_serve_main.cpp), [decoder hook](../src/glm/spec/glm_spec_run.cpp), [tests](../tests/glm_serve_cpu_tests.cpp)
+- **Implementation / evidence:** [lead loop](../src/glm/serve/glm_serve_lead.hpp), [server adapter](../apps/glm_serve_main.cpp), [decoder hook](../src/glm/spec/glm_spec_run.cpp), [batched windows](../src/glm/serve/glm_serve_spec_window.hpp), [tests](../tests/glm_serve_cpu_tests.cpp)
 
 <a id="glm-serve-prefill-chunk"></a>
 
