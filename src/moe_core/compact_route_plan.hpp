@@ -13,6 +13,9 @@ inline bool selected() {
     return enabled;
 }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
 constexpr unsigned slices(unsigned count, unsigned limit) {
     return count == 0U ? 0U : limit == 0U ? 1U : 1U + (count - 1U) / limit;
 }
