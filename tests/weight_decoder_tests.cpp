@@ -636,10 +636,22 @@ void q6_requant() {
         q6p::register_tensor(exact_copy, t);
         check(q6p::lossy_copies(both, 1U) && !q6p::lossy_copies(both, 2U) && !q6p::lossy_copies(both, 0U),
               "q6 registry lossy flag");
+        check(q6p::find(q8.data()) && q6p::registered(q8.data()), "explicit lossy copy serves decode");
+        {
+            const q6p::iu4::SuspendScope golden;
+            check(!q6p::find(q8.data()) && !q6p::registered(q8.data()) && !q6p::lossy_copies(both, 1U),
+                  "explicit lossy copy is hidden from exact replay and dispatch");
+            check(q6p::find(exact_copy) && q6p::registered(exact_copy), "exact copy remains visible during replay");
+        }
+        check(q6p::find(q8.data()) && q6p::lossy_copies(both, 1U), "explicit lossy copy returns after replay");
         q6p::register_tensor(exact_copy, t, true);
         check(q6p::lossy_copies(both, 2U), "q6 registry lossy flag on re-registration");
         q6p::register_tensor(exact_copy, t);  // replacing with an exact copy clears the flag
-        check(!q6p::lossy_copies(both, 2U), "q6 registry exact replacement keeps the lossy flag");
+        check(!q6p::lossy_copies(both, 2U), "q6 registry exact replacement clears the lossy flag");
+        {
+            const q6p::iu4::SuspendScope golden;
+            check(q6p::find(exact_copy) && q6p::registered(exact_copy), "exact replacement clears replay exclusion");
+        }
         const void* none[1] = {other};
         check(!q6p::lossy_copies(none, 1U), "q6 registry lossy flag without a copy");
         q6p::unregister_tensor(q8.data(), one.data());
