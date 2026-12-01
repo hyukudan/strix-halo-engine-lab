@@ -474,6 +474,13 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             "Qwen HTTP: a one-slot cohort samples");
         // --serve-route auto (the default) serves batched HTTP through the cohort route unless the deployment needs
         // what only the private route serves; private / cohort pin it.
+        for (const auto* tier : {"exact", "fast", "turbo"}) {
+            auto tier_args = args;
+            tier_args.insert(tier_args.end(), {"--profile", tier});
+            const auto tier_route = parse(tier_args);
+            expect(tier_route.serve_route == "auto" && serve_route_cohort(tier_route),
+                   "Qwen HTTP: each profile keeps the shared route for ordinary batched serving");
+        }
         auto route=parse(args);
         expect(route.serve_route=="auto" && serve_route_cohort(route),"Qwen HTTP: the default route of a batched server is the cohort");
         auto route_pinned=args;

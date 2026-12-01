@@ -37,6 +37,15 @@ public:
     std::uint32_t rows_per_forward() const override { return 2; }
     std::uint32_t max_positions() const override { return 32; }
     sv::PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
+    sv::PrefillGroupCapacity prompt_group_capacity() const override {
+        return group_prefill ? sv::PrefillGroupCapacity{.members = 2, .rows = 32, .reason = "fixture-group"}
+                             : CohortBackend::prompt_group_capacity();
+    }
+    void prefill_group(std::span<const sv::CohortPrompt> members) override {
+        backend_contract(group_prefill && members.size() == 2, "unavailable group pass ran");
+        ++group_calls;
+        for (const auto& member : members) prefill(member.lane, member.tokens, member.first);
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) override {
         backend_contract(pending.empty(), "prefill overlaps an uncommitted batch");
         auto& context = contexts.at(lane);
@@ -104,7 +113,8 @@ public:
     std::array<std::vector<std::uint32_t>, 2> contexts, retained;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
-    bool sampled = false, retain = false;
+    bool sampled = false, retain = false, group_prefill = false;
+    std::uint32_t group_calls = 0;
     std::array<float, 3> logits{-4.0F, 3.0F, 2.0F};
 };
 
@@ -614,6 +624,44 @@ void set_env(const char* name, const char* value) {
 // slot taken the turn never waits; the ids of both requests are their solo ids either way. The shared default is on
 // (kArrivalGather, every engine on the session); STRIX_SERVE_ARRIVAL_GATHER_MS replaces the engine's value (0 = off).
 // Arms: 0 = engine 400 ms, 1 = engine 0, 2 = default hooks + env 400, 3 = engine 400 + env 0.
+void exercise_group_capabilities() {
+    for (const bool native_group : {false, true}) {
+        for (const bool enabled : {false, true}) {
+            Backend backend;
+            backend.group_prefill = native_group;
+            sv::GenerationQueue queue;
+            sv::CohortConfig config;
+            config.prompt_slice = 32;
+            config.context_draft = false;
+            if (!enabled) config.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
+            const bool grouped = native_group && enabled;
+            sv::CohortSessionHooks hooks;
+            hooks.scheduler_admin = true;
+            sv::CohortSession session(queue, backend, config, hooks);
+            sv::ApiConfig api;
+            session.configure_api(api);
+            auto value = sv::Json::object();
+            api.capabilities_extra(value);
+            const auto* group = value.find("prefill_group");
+            check(value.find("scheduler")->as_string() == "cohort" && value.find("arrival_gather_us")->as_int() == 15000,
+                  "cohort capabilities omitted the shared scheduler or gather policy");
+            check(group && group->find("effective")->as_bool() == grouped &&
+                      group->find("max_members")->as_int() == (grouped ? 2 : 1), "group receipt disagrees with binding");
+            const auto first = job({11, 12, 13}, 3), second = job({21, 22}, 3);
+            const auto a = queue.submit(first), b = queue.submit(second);
+            drain_owner(session.runtime(), queue);
+            check(backend.group_calls == (grouped ? 1U : 0U), "shared session did not honor the group receipt");
+            sv::HttpRequest request;
+            request.method = "GET";
+            request.path = "/admin/sched";
+            const auto stats = api.route_data(request);
+            check(stats && stats->find("counters")->find("grouped_prompts")->as_int() == (grouped ? 2 : 0),
+                  "scheduler did not count the executed group members");
+            check(drain(a) == solo(first) && drain(b) == solo(second), "grouped session changed per-request ids");
+        }
+    }
+}
+
 void exercise_arrival_gather() {
     {
         const sv::CohortSessionHooks defaults;
@@ -702,6 +750,7 @@ int main() {
         exercise_hooks();
         exercise_idle_and_annotate();
         exercise_scheduler();
+        exercise_group_capabilities();
         exercise_arrival_gather();
         exercise_compatibility();
         std::cout << "cohort session: concurrent streams, cancellation, reuse, stop and no-prefix policy PASS\n";

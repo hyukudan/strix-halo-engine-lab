@@ -108,6 +108,7 @@ private:
     double queue_max_wait_ms_;
     const std::uint32_t prompt_slice_;
     const std::uint32_t prompt_slice_decoding_;
+    const PrefillGroupPolicy prompt_group_;
     std::unique_ptr<CohortLaneStore> home_;  // before cohort_: the decoder borrows it (CohortConfig::lane_home)
     CohortDecoder cohort_;
     session::KvStore store_;
@@ -117,7 +118,7 @@ private:
     std::chrono::steady_clock::time_point last_idle_{};
     struct SchedulerCounters {
         std::uint64_t steps = 0, decode_passes = 0, step_rows = 0, units = 0, prompt_rows = 0;
-        std::uint64_t mixed_prefill_passes = 0, gap_overshoots = 0;
+        std::uint64_t mixed_prefill_passes = 0, prompt_groups = 0, grouped_prompts = 0, gap_overshoots = 0;
         double step_s = 0, prefill_s = 0;
         [[nodiscard]] SchedulerCounters since(const SchedulerCounters&) const noexcept;
     };

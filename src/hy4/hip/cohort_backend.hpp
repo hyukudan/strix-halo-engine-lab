@@ -40,8 +40,10 @@ public:
           cohort_(engine_, lanes, rows::kMaxVerifyRows, forward.max_positions(),
                   SlotDrafts::Declared{Forward::kNextnRows, cohort_arms()}) {
         const bool shared = group_prompts && forward.slot_prefill_uses_verify_rows();
-        cohort_.set_prompt_passes({.rows = prompt_rows, .members = shared ? lanes : 1U, .ride = shared,
-                                   .group_rows = shared ? rows::kMaxVerifyRows : 0U});
+        auto passes = ::strix::serve::packed_short_prompt_passes(prompt_rows, rows::kMaxVerifyRows, 0U,
+                                                                shared, shared);
+        if (!forward.slot_prefill_uses_verify_rows()) passes.group_reason = "hy4-solo-tiled-prefill";
+        cohort_.set_prompt_passes(passes);
     }
     HipCohortBackend(const HipCohortBackend&) = delete;
     HipCohortBackend& operator=(const HipCohortBackend&) = delete;

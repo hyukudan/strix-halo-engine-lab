@@ -89,16 +89,15 @@ struct ArmResult {
 sv::CohortConfig base_config(Backend& be, const q::HipEngine& engine, std::uint32_t packed_rows,
                              const sv::PrefillGroupPolicy& groups) {
     const auto solo = engine.slot_prompt_rows();
-    const auto grouped = engine.slot_group_rows();
     const bool cuttable = solo > packed_rows;  // EXACT prefill may be cut at any row
-    be.set_prompt_passes({.rows = solo, .members = grouped != 0U ? 0U : 1U, .group_rows = grouped,
-                          .pieces = {cuttable ? 1U : 0U, 0U}});
+    const auto passes = sv::packed_short_prompt_passes(solo, packed_rows, engine.slot_group_rows(),
+        be.lanes() > 1U && groups.groups(), true, {cuttable ? 1U : 0U, 0U});
+    be.set_prompt_passes(passes);
     sv::CohortConfig config;
     config.prompt_slice = solo;
     config.prompt_slice_decoding = cuttable ? packed_rows : 0U;
     config.prompt_group = groups;
-    config.burst_admission = grouped != 0U;
-    if (grouped == 0U) config.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
+    config.burst_admission = passes.group_rows != 0U;
     config.prompt_share = 0;
     config.forward_prompts = true;
     return config;

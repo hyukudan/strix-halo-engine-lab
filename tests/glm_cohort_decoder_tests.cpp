@@ -390,7 +390,7 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
 }
 
 // Grouped prompt admission: requests that are ready together share one prefill_mtp_group call (STRIX_SERVE_PREFILL_GROUP
-// on); ids equal solo runs; every member is a whole prompt of at most one chunk; off (the GLM default) = no group call;
+// auto); ids equal solo runs; every member is a whole prompt of at most one chunk; explicit off = no group call;
 // an engine without the grouped MTP bootstrap reports one member (no grouping).
 void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = true) {
     const std::string name = "group n=" + std::to_string(n) + " chunk=" + std::to_string(chunk) + (on ? " on" : " off") +
@@ -401,9 +401,9 @@ void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = t
     const auto cc = config(3U, chunk);
     auto backend = gs::make_glm_cohort(eng, cc);
     auto sched = gs::glm_cohort_scheduling(cc);
-    check(!sched.prompt_group.groups(), name + ": grouping is off by default for GLM");
+    check(sched.prompt_group.groups(), name + ": grouping is on by default for eligible GLM prefill");
     check(sched.prompt_group.short_rows == gs::kGroupShortRows, name + ": the GLM short-prompt limit");
-    if (on) sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::automatic;
+    if (!on) sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
     sv::CohortDecoder dec(*backend, std::move(sched));
     const auto reqs = requests(n);
     for (const auto& r : reqs) dec.submit(r);
@@ -446,7 +446,6 @@ void run_group_pair(std::uint32_t n, bool packed_mtp = false) {
     try {
         sv::ReplicatedCohort rep(*b0, t0, options);
         auto sched = gs::glm_cohort_scheduling(cc);
-        sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::automatic;
         sv::CohortDecoder dec(rep, std::move(sched));
         for (const auto& r : reqs) dec.submit(r);
         dec.run();

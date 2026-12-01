@@ -130,18 +130,17 @@ using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
 
 sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Options& o, const q::HipDenseSpecPlan& spec) {
     const auto solo = engine.slot_prompt_rows();
-    const auto grouped = engine.slot_group_rows();
     const auto decode = o.engine.packed_rows;
     // EXACT prefill may be cut at any row. Paged KV already uses the decode-sized solo slice.
     const bool cuttable = solo > decode;
-    backend.set_prompt_passes({.rows = solo, .members = grouped != 0U ? 0U : 1U, .group_rows = grouped,
-                               .pieces = {cuttable ? 1U : 0U, 0U}});
+    const auto passes = sv::packed_short_prompt_passes(solo, decode, engine.slot_group_rows(),
+        o.slots > 1U && o.prompt_groups.groups(), o.mixed, {cuttable ? 1U : 0U, 0U});
+    backend.set_prompt_passes(passes);
     sv::CohortConfig config;
     config.prompt_slice = solo;
     config.prompt_slice_decoding = cuttable ? decode : 0U;
     config.prompt_group = o.prompt_groups;
-    config.burst_admission = grouped != 0U;
-    if (grouped == 0U) config.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
+    config.burst_admission = passes.group_rows != 0U;
     config.prompt_share = 0;
     config.forward_prompts = o.mixed;
     config.context_draft = !spec.speculation_off;
@@ -199,7 +198,7 @@ private:
         config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = !spec_.speculation_off,
                                      mtp = engine_->has_mtp(), paged = o.engine.packed_paged_kv,
-                                     group_rows = engine_->slot_group_rows()](sv::Json& value) {
+                                     group_rows = backend_.prompt_group_capacity().burst_rows](sv::Json& value) {
             cohort(value);
             value.set("scheduler", "cohort");
             value.set("mixed_prefill", mixed);
@@ -247,10 +246,10 @@ void serve_pair(const Options& options) {
     hello.offers[1] = engine->packed_slot_state_bytes(local_options.max_positions);
     const auto peer = sv::agree_pair_cohort(backend, *link, hello);
 
-    const auto group_rows = options.prompt_groups.groups()
-        ? std::max(rows, static_cast<std::uint32_t>(std::min(hello.offers[0], peer.offers[0]))) : 0U;
-    backend.set_prompt_passes({.rows = rows, .members = group_rows == 0U ? 1U : 0U, .ride = options.mixed,
-                               .group_rows = group_rows, .pieces = {1U, 0U}});
+    const auto wide_rows = static_cast<std::uint32_t>(std::min(hello.offers[0], peer.offers[0]));
+    const auto grouping = sv::bind_pair_packed_prompts(backend, *link, options.prompt_groups,
+        sv::packed_short_prompt_passes(rows, rows, wide_rows, true, options.mixed, {1U, 0U}));
+    const auto group_rows = backend.prompt_group_capacity().burst_rows;
     sv::ReplicaOptions replica;
     replica.collective_reads = true;
     if (rank != 0U) {
@@ -262,7 +261,7 @@ void serve_pair(const Options& options) {
     config.prompt_slice = rows;
     config.prompt_slice_decoding = rows;
     config.prompt_share = 0;
-    config.prompt_group = options.prompt_groups;
+    config.prompt_group = grouping;
     config.burst_admission = group_rows != 0U;
     config.forward_prompts = options.mixed;
     config.context_draft = !spec.speculation_off;

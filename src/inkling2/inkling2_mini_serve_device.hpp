@@ -289,7 +289,10 @@ inline MiniServeCohort make_mini_device_cohort(
                 };
                 // Route classification and execution resolve the same request. Integer prompts keep their solo pass.
                 decoder->set_prompt_integer_rows([select_prompt](std::uint64_t tokens, std::uint64_t positions) {
-                    return select_prompt(tokens, positions, false, nullptr) == moe_core::grouped_w4a4::Activations::iu4_rot;
+                    profile::Resolution selected;
+                    const auto activations = select_prompt(tokens, positions, false, &selected);
+                    return activations != moe_core::grouped_w4a4::Activations::bf16 ||
+                           (kServeHip && mini_dense_a4w4(selected) != 0U);
                 });
             }
             // A forward's row budget holds a lone lane's whole window even under --slots 1 (the verify width is not the

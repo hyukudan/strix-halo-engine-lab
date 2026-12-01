@@ -274,9 +274,9 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
         const auto* value = envcfg::text(name);
         return std::string(value ? value : "");
     }, sv::PrefillGroupPolicy::Mode::automatic);
-    local->backend.set_prompt_passes({.rows = rows::kMaxVerifyRows, .members = grouping.groups() ? 0U : 1U,
-                                     .group_rows = grouping.groups() ? rows::kMaxVerifyRows : 0U,
-                                     .pieces = {1U, 0U}});
+    const auto width = rows::kMaxVerifyRows;
+    const auto group_policy = sv::bind_pair_packed_prompts(local->backend, *link, grouping,
+        sv::packed_short_prompt_passes(width, width, 0U, true, true, {1U, 0U}));
     sv::ReplicaOptions replica;
     replica.collective_reads = true;
     SessionAssets assets;
@@ -288,8 +288,8 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     schedule.prompt_slice = rows::kMaxVerifyRows;
     schedule.prompt_slice_decoding = rows::kMaxVerifyRows;
     schedule.prompt_share = 0;
-    schedule.prompt_group = grouping;
-    schedule.burst_admission = grouping.groups();
+    schedule.prompt_group = group_policy;
+    schedule.burst_admission = local->backend.prompt_group_capacity().burst_rows != 0U;
     schedule.forward_prompts = true;
     schedule.context_draft = false;
     schedule.max_draft = 0;
@@ -376,7 +376,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
             const auto* value = envcfg::text(name);
             return std::string(value ? value : "");
-        }, sv::PrefillGroupPolicy::Mode::off);
+        });
         auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows, grouping.groups());
         slots->backend.set_drafting(enabled);
         SessionAssets assets;

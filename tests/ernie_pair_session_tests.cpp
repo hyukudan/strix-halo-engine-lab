@@ -920,15 +920,11 @@ void served_concurrency() {
     namespace sv = strix::serve;
     using Slots = pr::LocalSlots<CohortDevice>;
     constexpr std::uint32_t context = 128U;
-    pr::Settings settings;
-    settings.context = context;
-    settings.draft = "off";
-    const auto run = [&](std::uint32_t concurrency, std::uint32_t first, std::uint32_t count) {
+    const auto run = [&](const pr::Settings& settings, std::uint32_t concurrency, std::uint32_t first, std::uint32_t count) {
         CohortDevice device(concurrency);
         sv::FixedKvCohort<Slots> backend(std::make_unique<Slots>(device, settings, concurrency),
                                         context, pr::kServeRows, concurrency);
-        sv::CohortConfig config;
-        config.context_draft = false;
+        auto config = pr::cohort_config(context, "off", 0U);
         config.prompt_group.max_members = concurrency;
         sv::CohortDecoder decoder(backend, config);
         for (std::uint32_t id = first; id < first + count; ++id) {
@@ -953,12 +949,20 @@ void served_concurrency() {
                   "scheduler groups prompts and target verify to the configured concurrency");
         return results;
     };
-    for (const auto concurrency : {1U, 2U, 4U, 8U, 16U}) {
-        const auto grouped = run(concurrency, 1U, concurrency);
-        for (const auto& result : grouped) {
-            const auto solo = run(1U, static_cast<std::uint32_t>(result.id), 1U);
-            check(result.error.empty() && result.ids == solo.at(0U).ids && result.ids.size() == 11U,
-                  "scheduler output matches every solo request including seeded sampling");
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        pr::Settings settings;
+        std::vector<std::string> flags{"--profile", tier};
+        pr::resolve_profile(flags, settings, [](const char*) -> const char* { return nullptr; });
+        settings.context = context;
+        settings.draft = "off";
+        settings.draft_depth = 0U;
+        for (const auto concurrency : {1U, 2U, 4U, 8U, 16U}) {
+            const auto grouped = run(settings, concurrency, 1U, concurrency);
+            for (const auto& result : grouped) {
+                const auto solo = run(settings, 1U, static_cast<std::uint32_t>(result.id), 1U);
+                check(result.error.empty() && result.ids == solo.at(0U).ids && result.ids.size() == 11U,
+                      "scheduler output matches every solo request including seeded sampling");
+            }
         }
     }
 }

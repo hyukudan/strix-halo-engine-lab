@@ -856,6 +856,9 @@ void profile_parity() {
                 mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered,
                                          .draft_taps = mini::mini_serve_group_refuses_draft_taps(1U)};
                 const auto* reason = mini::mini_group_refusal(group);
+                const auto group_policy = mini::mini_serve_prompt_group(loaded->prefill_rows,
+                    [](const char*) { return std::string{}; });
+                require(group_policy.groups(), "every tier requests grouping for eligible BF16 prompts");
                 require(slots == 1U ? reason && std::string_view(reason) == "one-slot" : reason == nullptr,
                         "HIP whole prompts can group with captured taps only when the slots allow a cohort");
                 set_env(group_switch, "1");

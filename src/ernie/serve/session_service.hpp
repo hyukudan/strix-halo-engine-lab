@@ -67,7 +67,7 @@ struct LeaderAssets {
     sv::CohortConfig config;
     sv::CohortRetention retention;
     std::function<std::shared_ptr<const sv::CohortTurn>(const sv::GenerationJob&)> turn;
-    std::chrono::microseconds arrival_gather{};
+    std::chrono::microseconds arrival_gather{sv::CohortSessionHooks::kArrivalGather};
     bool greedy_id_only = false;
     std::function<void()> abort;   // a failed request leaves the pair link out of step: stop it (optional)
 };

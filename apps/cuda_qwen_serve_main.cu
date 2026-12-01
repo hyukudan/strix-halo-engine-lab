@@ -1060,7 +1060,8 @@ private:
         };
         offer(*first);
         const auto row_cap = e_.prefill_group_rows(candidates.front().rows);
-        if (row_cap == 0U || (candidates.front().route_class != 0U && !prompt_groups_.explicit_mode)) return {first};
+        // The native capacity rejects profiles and forms whose grouped rows differ from their solo rows.
+        if (row_cap == 0U) return {first};
         const serve::PrefillGroupCapacity capacity{.members = 8, .rows = row_cap, .member_rows = row_cap};
         for (Slot* s : lanes)
             if (s != first && !s->job->ticket->cancelled()) offer(*s);

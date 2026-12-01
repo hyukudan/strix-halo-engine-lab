@@ -497,9 +497,7 @@ private:
     config.prior = ::strix::serve::CycleCost{30.0, 11.0, 2.5, 0.0};
     config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);
     config.prompt_share = 0.0;
-    // Grouped prompt admission (prefill_group_first): off by default until the pair receipts decide it; the app reads
-    // STRIX_SERVE_PREFILL_GROUP (PrefillGroupPolicy::from_env with this mode and short limit).
-    config.prompt_group.mode = ::strix::serve::PrefillGroupPolicy::Mode::off;
+    // The backend offers groups only for the bitwise-eligible chunked MTP bootstrap.
     config.prompt_group.short_rows = kGroupShortRows;
     // Draft depth per live lane count = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live),
     // with optional ragged windows when only a subset of lanes can draft. Every extra proposed draft is

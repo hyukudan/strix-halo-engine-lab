@@ -3,10 +3,13 @@
 #include "strix/pair/handshake.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
+#include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/run.hpp"
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <utility>
 
 namespace strix::serve {
@@ -107,6 +110,32 @@ private:
     hello.transport_capabilities = (hello.transport_capabilities & 0x7fffffffU) |
                                    (link.verifies_delivery() ? 0x80000000U : 0U);
     return pair::exchange_hello(hello, [&](auto out, auto in) { link.exchange(out, in); });
+}
+
+// Called by both ranks after the shape handshake, before the follower enters its loop.
+[[nodiscard]] inline PrefillGroupAgreement agree_pair_prefill_group(dist::Transport& link,
+    const PrefillGroupPolicy& policy, const PrefillGroupCapacity& capacity) {
+    const auto mine = prefill_group_words(policy, capacity);
+    std::array<std::uint64_t, kPrefillGroupWords> peer{};
+    link.exchange(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)));
+    auto agreed = agree_prefill_group(policy, capacity, peer);
+    if (policy.groups() && !agreed.policy.groups()) agreed.capacity.reason = "peer-prefill-group-off";
+    return agreed;
+}
+
+template <class Engine, class Drafts>
+[[nodiscard]] PrefillGroupPolicy bind_pair_packed_prompts(PackedSlotCohort<Engine, Drafts>& backend,
+    dist::Transport& link, const PrefillGroupPolicy& policy, PackedPromptPasses passes) {
+    backend.set_prompt_passes(passes);
+    auto agreed = agree_pair_prefill_group(link, policy, backend.prompt_group_capacity());
+    if (!agreed.policy.groups() || agreed.capacity.members < 2U || agreed.policy.max_rows < 2U) {
+        passes.members = 1U;
+        passes.group_rows = 0U;
+        passes.group_reason = agreed.capacity.reason;
+        backend.set_prompt_passes(passes);
+    }
+    agreed.policy.mode = policy.mode;  // report the local request while the backend enforces the agreement
+    return agreed.policy;
 }
 
 inline void bind_pair_turns(CohortSessionHooks& hooks, ApiConfig& api, std::string topology,

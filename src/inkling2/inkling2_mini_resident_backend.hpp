@@ -548,6 +548,14 @@ public:
 #endif
     }
 
+    [[nodiscard]] bool dense_a4w4_selected() const noexcept {
+#if defined(__HIPCC__)
+        return a4w4_on_;
+#else
+        return false;
+#endif
+    }
+
     bool set_combine_image(bool selected) {
 #if defined(__HIPCC__)
         if (!selected || moe_nan_seen_) return moe_nan_seen_.has_value();

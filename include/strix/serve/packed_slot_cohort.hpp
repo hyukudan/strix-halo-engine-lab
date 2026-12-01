@@ -28,7 +28,16 @@ struct PackedPromptPasses {
     std::uint32_t group_rows = 0;
     PromptPieceRule pieces{};  // optional bit-safe cuts of a lone prompt chunk
     bool emits_first = true;   // false holds back the prompt's last token for decode
+    const char* group_reason = "packed-slot-rows";
 };
+
+// A wider native prefill window is optional. When the packed forward has the solo
+// row arithmetic, its own width is still available for short whole prompts.
+[[nodiscard]] constexpr PackedPromptPasses packed_short_prompt_passes(std::uint32_t solo_rows,
+    std::uint32_t packed_rows, std::uint32_t wide_rows, bool group, bool ride, PromptPieceRule pieces = {}) noexcept {
+    return {.rows = solo_rows, .members = group ? 0U : 1U, .ride = ride,
+            .group_rows = group ? std::max(packed_rows, wide_rows) : 0U, .pieces = pieces};
+}
 
 // No device drafter (the default Drafts of PackedSlotCohort).
 struct NoSlotDrafts {
@@ -88,6 +97,7 @@ public:
         ride_ = passes.ride;
         pieces_ = passes.pieces;
         emits_first_ = passes.emits_first;
+        group_reason_ = passes.group_reason;
         const auto rows = std::max(prompt_rows_, group_rows_);
         if (picks_.size() < rows) picks_.resize(rows);
     }
@@ -108,7 +118,7 @@ public:
         const auto rows = group_rows_ != 0U ? group_rows_ : prompt_rows_;
         const auto window = group_rows_ != 0U ? group_rows_ : row_limit_;
         return {.members = prompt_members_, .rows = rows, .member_rows = rows, .windows = prompt_members_,
-                .local_rows = rows, .window_rows = window, .burst_rows = group_rows_};
+                .local_rows = rows, .window_rows = window, .reason = group_reason_, .burst_rows = group_rows_};
     }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -117,7 +127,10 @@ public:
     }
 
     void prefill_group(std::span<const CohortPrompt> prompts) override {
-        verify_with_prompts(prompts, {}, {}, {});
+        if (prompts.size() > prompt_members_)
+            throw std::invalid_argument("packed cohort prompt pass above its members");
+        const auto limit = prompts.size() > 1U && group_rows_ != 0U ? group_rows_ : prompt_rows_;
+        forward(prompts, {}, {}, {}, limit);
     }
 
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
@@ -127,16 +140,19 @@ public:
 
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
+        // A mixed round can lose its final decode lane to speculation or cancellation.
+        // Its riders still have the ordinary packed geometry.
+        forward(prompts, groups, tokens, top, row_limit_);
+    }
+
+private:
+    void forward(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                 std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, std::uint32_t limit) {
         if (pending_groups_ != 0U) throw std::logic_error("packed cohort: unresolved verify window");
         groups_.clear();
         ids_.clear();
         packed_rows_ = 0;
         std::ranges::fill(starts_, kAbsent);
-        // Fully eager lone and grouped prompts may have their own budgets.
-        const auto prompt_limit = prompts.size() > 1U && group_rows_ != 0U ? group_rows_ : prompt_rows_;
-        const auto limit = groups.empty() ? prompt_limit : row_limit_;
-        if (groups.empty() && prompts.size() > prompt_members_)
-            throw std::invalid_argument("packed cohort prompt pass above its members");
         for (const auto& prompt : prompts) {
             if (prompt.tokens.size() > limit)
                 throw std::invalid_argument("packed cohort prompt exceeds the forward");
@@ -174,6 +190,7 @@ public:
         }
     }
 
+public:
     std::uint32_t prefill_top(std::uint32_t lane) override {
         return picks_[row(lane, widths_.at(lane) - 1U)];
     }
@@ -254,6 +271,7 @@ private:
     Engine& engine_;
     std::uint32_t slots_, row_limit_, context_;
     std::uint32_t prompt_rows_ = row_limit_, prompt_members_ = slots_, group_rows_ = 0;
+    const char* group_reason_ = "packed-slot-rows";
     bool ride_ = true, emits_first_ = true;
     PromptPieceRule pieces_{};
     std::vector<std::uint32_t> starts_, widths_, picks_, ids_;

@@ -1769,6 +1769,12 @@ __device__ __forceinline__ void gate_up_union_expert(Args args, unsigned expert,
     }
 }
 
+// ROCm 7.2.4 (the CI image) cannot fully unroll some constant-trip loops of the union kernels after inlining and
+// reports -Wpass-failed; the loops then stay rolled (same results). The gfx1151 nodes' compiler unrolls them.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpass-failed"
+#endif
 // gate_up over the expert union of `rows` <= MaxRows routed rows: blockIdx.y = union group g (the g-th distinct expert
 // of the live assignments, ascending id); CTAs past the union exit. Each warp streams its columns of that expert once
 // for all assignments that selected it and stores each assignment's activation row exactly as gate_up does (same dot
@@ -1967,6 +1973,9 @@ void down_verify_union(Args args, unsigned rows, const verify_union::Plan* plan)
     }
     store_union_row<TopK>(args, terms, row, col, live);
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned DownColumns = kDownColumns, class Entry = EntryComplete,
           class... Tail>

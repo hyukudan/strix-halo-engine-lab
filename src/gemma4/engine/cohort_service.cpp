@@ -15,6 +15,7 @@ namespace {
 
 namespace sv = strix::serve;
 constexpr std::uint32_t kRows = 8U;  // the native decode/verify frame
+constexpr std::uint32_t kSoloPrompt = 1U;
 
 class Slots {
 public:
@@ -26,37 +27,84 @@ public:
         slots_.at(lane).scores = !traits.empty() && traits.front() != 0U;
     }
     void prefill_scope(const sv::CohortPrefillScope& scope) {
-        admitted_ = scope.positions == 0U ? backend_.config().max_positions
-            : static_cast<std::uint32_t>(std::min<std::uint64_t>(scope.positions, backend_.config().max_positions));
+        admitted_ = scope.positions;
     }
 
     std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) {
         if (!first || ids.empty()) throw std::logic_error("Gemma4 cohort requires a whole prompt");
         auto& slot = slots_.at(lane);
-        auto& state = slot.state;
-        state = backend_.create_stream(admitted_);
-        state->bind_request(static_cast<std::uint32_t>(ids.size()), 1U);
+        auto& state = open(lane, ids.size(), admitted_);
         for (std::size_t at = 0; at + 1U < ids.size();) {
-            const auto width = prompt_chunk_rows(ids.size(), at, state->frontier(), backend_.prefill_chunk_rows());
+            const auto width = prompt_chunk_rows(ids.size(), at, state.frontier(), backend_.prefill_chunk_rows());
             if (width != 0U) {
-                auto txn = state->begin();
+                auto txn = state.begin();
                 backend_.prefill_rows(*txn, ids.subspan(at, width), HiddenDemand::none, false);
                 txn->commit(width);
                 at += width;
             } else {
                 const auto rows = std::min<std::size_t>(kRows, ids.size() - at - 1U);
-                auto txn = state->begin();
-                std::array<RowPlan, kRows> plan{};
-                for (std::size_t i = 0; i < rows; ++i)
-                    plan[i] = {lane, 0U, txn->frontier() + i, ids[at + i], txn.get(), i, true, false, false, false};
-                (void)backend_.forward_rows(std::span(plan).first(rows));
-                txn->commit(rows);
+                const sv::CohortPrompt body{lane, ids.subspan(at, rows), false};
+                prefill_body(std::span(&body, 1U));
                 at += rows;
             }
         }
         std::uint32_t top = 0U;
         decode_slots(std::span(&lane, 1U), ids.last(1U), std::span(&top, 1U), slot.scores);
         return top;
+    }
+
+    [[nodiscard]] sv::PrefillGroupCapacity prefill_group_capacity() const {
+        const auto chunk = backend_.prefill_batch_supported() ? backend_.prefill_chunk_rows() : 0U;
+        return {.members = slots_.size(), .rows = chunk != 0U ? chunk : kRows * kRows,
+                .rejected_class_mask = kSoloPrompt, .reason = "gemma4-matched-prompt-routes"};
+    }
+
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows) const {
+        if (rows == 0U || rows > backend_.config().max_positions) return kSoloPrompt;
+        const auto size = static_cast<std::size_t>(rows);
+        const auto body = prompt_chunk_rows(size, 0U, 0U, backend_.prefill_chunk_rows());
+        if (body == 0U && size <= kRows + 1U) return 0U;
+        if (body + 1U != size) return kSoloPrompt;
+        const auto route = backend_.prefill_batch_class(body, HiddenDemand::none);
+        return route != 0U ? route << 1U : kSoloPrompt;
+    }
+
+    void prefill_group_first(std::span<const sv::CohortPrompt> members, std::span<std::uint32_t> top) {
+        if (members.size() < 2U || members.size() > kRows || members.size() != top.size())
+            throw std::invalid_argument("Gemma4 cohort prompt group extent");
+        const auto route = prefill_route_class(members.front().tokens.size());
+        if (route == kSoloPrompt) throw std::invalid_argument("Gemma4 prompt route runs alone");
+        std::array<std::uint32_t, kRows> lanes{}, last_ids{};
+        std::array<sv::CohortPrompt, kRows> body{};
+        std::size_t body_count = 0U;
+        bool scores = false;
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto& member = members[i];
+            if (!member.first || prefill_route_class(member.tokens.size()) != route)
+                throw std::invalid_argument("Gemma4 grouped prompts require one matching cold route");
+            (void)open(member.lane, member.tokens.size(), member.positions);
+            lanes[i] = member.lane;
+            last_ids[i] = member.tokens.back();
+            scores |= slots_[member.lane].scores;
+            if (member.tokens.size() > 1U)
+                body[body_count++] = {member.lane, member.tokens.first(member.tokens.size() - 1U), false};
+        }
+        const auto work = std::span(body).first(body_count);
+        if (route == 0U) {
+            std::size_t start = 0U, used = 0U;
+            for (std::size_t i = 0; i < work.size(); ++i) {
+                if (used + work[i].tokens.size() > kRows) {
+                    prefill_body(work.subspan(start, i - start));
+                    start = i;
+                    used = 0U;
+                }
+                used += work[i].tokens.size();
+            }
+            if (start != work.size()) prefill_body(work.subspan(start));
+        } else {
+            prefill_tiled(work);
+        }
+        decode_slots(std::span(lanes).first(members.size()), std::span(last_ids).first(members.size()), top, scores);
     }
 
     [[nodiscard]] bool final_logits_supported() const { return true; }
@@ -90,6 +138,43 @@ public:
     }
 
 private:
+    StreamState& open(std::uint32_t lane, std::size_t rows, std::uint64_t positions) {
+        const auto max = backend_.config().max_positions;
+        const auto context = positions == 0U ? max : static_cast<std::uint32_t>(std::min<std::uint64_t>(positions, max));
+        auto& state = slots_.at(lane).state;
+        state = backend_.create_stream(context);
+        state->bind_request(static_cast<std::uint32_t>(rows), 1U);
+        return *state;
+    }
+
+    void prefill_body(std::span<const sv::CohortPrompt> body) {
+        std::array<std::unique_ptr<KvTxn>, kRows> transactions;
+        std::array<RowPlan, kRows> plan{};
+        std::size_t row = 0U;
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            const auto& member = body[i];
+            auto& txn = transactions[i];
+            txn = slots_[member.lane].state->begin();
+            for (std::size_t j = 0; j < member.tokens.size(); ++j, ++row)
+                plan[row] = {member.lane, 0U, txn->frontier() + j, member.tokens[j], txn.get(), row,
+                             true, false, false, false};
+        }
+        (void)backend_.forward_rows(std::span(plan).first(row));
+        for (std::size_t i = 0; i < body.size(); ++i) transactions[i]->commit(body[i].tokens.size());
+    }
+
+    void prefill_tiled(std::span<const sv::CohortPrompt> body) {
+        std::array<std::unique_ptr<KvTxn>, kRows> transactions;
+        std::array<PrefillItem, kRows> items{};
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            transactions[i] = slots_[body[i].lane].state->begin();
+            items[i] = {transactions[i].get(), body[i].tokens};
+        }
+        if (backend_.prefill_rows_batch(std::span(items).first(body.size()), HiddenDemand::none, false).size() != body.size())
+            throw std::runtime_error("Gemma4 grouped prefill returned a different segment count");
+        for (std::size_t i = 0; i < body.size(); ++i) transactions[i]->commit(body[i].tokens.size());
+    }
+
     [[nodiscard]] std::span<const float> logits(std::size_t row) const {
         const auto vocab = logit_width();
         if (row >= reply_.rows || reply_.logits.size() != reply_.rows * vocab)
@@ -99,7 +184,7 @@ private:
     Backend& backend_;
     struct Lane { std::unique_ptr<StreamState> state; bool scores = false; };
     std::vector<Lane> slots_;
-    std::uint32_t admitted_ = 0U;
+    std::uint64_t admitted_ = 0U;
     ForwardResult reply_;
 };
 
@@ -108,6 +193,10 @@ sv::CohortConfig schedule(std::uint32_t context) {
     config.prompt_slice = context;
     config.context_draft = false;
     config.max_draft = 0U;
+    config.prompt_group = sv::PrefillGroupPolicy::from_env([](const char* name) {
+        const auto* value = envcfg::text(name);
+        return std::string(value ? value : "");
+    });
     config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
     return config;
 }

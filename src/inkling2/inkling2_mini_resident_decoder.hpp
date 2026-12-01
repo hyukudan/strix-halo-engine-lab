@@ -694,6 +694,8 @@ public:
                              std::span<unsigned> tops) {
         if (const char* why = group_refusal())
             throw std::logic_error(std::string("Inkling 2 Mini: grouped prefill refused: ") + why);
+        if (backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound() || backend_.dense_a4w4_selected())
+            throw std::logic_error("Inkling 2 Mini: grouped prefill requires the BF16 prompt route");
         const std::size_t members = slots.size();
         if (members < 2U || members != prompts.size() || members != tops.size() || members > decode_rows_)
             throw std::invalid_argument("Inkling 2 Mini: invalid prompt group size");
@@ -2244,7 +2246,9 @@ private:
         facts.decode_rows = decode_rows_;
         facts.lowbit_timing = static_cast<bool>(lowbit_timing_);
         facts.compact_prompt_weights = backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U);
-        facts.integer_class = backend_.integer_prefill() || backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound();
+        // Static integer projections are load-wide. Request-scoped classes are checked per candidate.
+        facts.integer_class = backend_.integer_prefill() || (!prompt_integer_rows_ &&
+            (backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound() || backend_.dense_a4w4_selected()));
         facts.narrow_expert_image = weight_plan_.narrow_bytes() != 0U;
         facts.draft_taps = !draft_taps_.span().empty() &&
             (group_refuse_draft_taps_ ? *group_refuse_draft_taps_ : envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true));

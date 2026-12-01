@@ -124,7 +124,11 @@ public:
     // Grouped whole prompts (serve::plan_prefill_group): the runner's own prompt groups (segmented tiled blocks and
     // serial-suffix window cohorts, MtpBatchRunner::lane_prompt_group); every member's bits equal its lone prompt.
     [[nodiscard]] serve::PrefillGroupCapacity prompt_group_capacity() const override {
-        if (!MtpBatchRunner::prompt_batching()) return CohortBackend::prompt_group_capacity();
+        if (!runner_.prompt_groups_on() && !runner_.prompt_cohort_on()) {
+            auto capacity = CohortBackend::prompt_group_capacity();
+            capacity.reason = "qwen-prompt-group-and-window-off";
+            return capacity;
+        }
         serve::PrefillGroupCapacity c;
         c.members = lanes_;
         c.reason = "hip-mtp-runner-groups";

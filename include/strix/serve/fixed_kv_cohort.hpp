@@ -37,7 +37,8 @@ namespace strix::serve {
 // A decoder with shared scratch may bind its row capacity, per-call row
 // requirement and completion fence (kPrefillArena). Successful prefill calls
 // complete synchronously. A failed call fences the arena and its member slots.
-// A decoder that also offers prefill_group_first(slots, prompts, firsts), prefill_group_capacity() and
+// A decoder that also offers prefill_group_first(slots, prompts, firsts) or
+// prefill_group_first(members, firsts), prefill_group_capacity() and
 // prefill_route_class(rows) runs waiting whole prompts as ONE grouped work on the emits-first route (the scheduler's
 // plan_prefill_group): each member's state and first id equal its prefill_slot_first run, and its final scores are the
 // group's row of its position among the members (read_slot_logits(row)).
@@ -265,10 +266,11 @@ public:
                     if (prefill_policy_) prefill_policy_(*decoder_, {member.tokens.size(), member.positions}, true);
                     if (member.lane < generations_.size()) generations_[member.lane] = {};
                     group_slots_.push_back(member.lane);
-                    group_prompts_.push_back(member.tokens);
+                    if constexpr (!kScopedGroups) group_prompts_.push_back(member.tokens);
                 }
                 group_tops_.assign(members.size(), 0U);
-                decoder_->prefill_group_first(group_slots_, group_prompts_, group_tops_);
+                if constexpr (kScopedGroups) decoder_->prefill_group_first(members, group_tops_);
+                else decoder_->prefill_group_first(group_slots_, group_prompts_, group_tops_);
                 if (lease) lease->complete();
                 group_lanes_ = group_slots_;  // the member order is the decoder's score row order
                 return;
@@ -792,13 +794,18 @@ private:
         { decoder.prefill_call_chunk_rows(std::uint64_t{}) } -> std::convertible_to<std::uint64_t>;
     };
 
-    static constexpr bool kGroups = requires(Decoder& decoder, const Decoder& view, std::span<const std::uint32_t> slots,
-                                             std::span<const std::span<const std::uint32_t>> prompts,
-                                             std::span<std::uint32_t> firsts) {
-        decoder.prefill_group_first(slots, prompts, firsts);
+    static constexpr bool kScopedGroups = requires(Decoder& decoder, std::span<const CohortPrompt> members,
+                                                   std::span<std::uint32_t> firsts) {
+        decoder.prefill_group_first(members, firsts);
+    };
+    static constexpr bool kGroups = requires(const Decoder& view) {
         { view.prefill_group_capacity() } -> std::convertible_to<PrefillGroupCapacity>;
         { view.prefill_route_class(std::uint64_t{}) } -> std::convertible_to<std::uint32_t>;
-    };
+    } && (kScopedGroups || requires(Decoder& decoder, std::span<const std::uint32_t> slots,
+                                    std::span<const std::span<const std::uint32_t>> prompts,
+                                    std::span<std::uint32_t> firsts) {
+        decoder.prefill_group_first(slots, prompts, firsts);
+    });
     static constexpr bool kEmitsFirst = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         { decoder.prefill_slot_first(std::uint32_t{}, tokens, bool{}) } -> std::convertible_to<std::uint32_t>;
     };

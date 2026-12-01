@@ -8,6 +8,7 @@
 //   in the queue; a submitted job is served at once; while a request runs idle() is not called; unset = unchanged.
 #include "strix/dist/exchange_transport.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 
 #include <algorithm>
@@ -72,6 +73,31 @@ struct Pipe {
         });
     }
 };
+
+void pair_prefill_group_agreement() {
+    for (const bool peer_off : {false, true}) {
+        Pipe pipe;
+        auto a = pipe.transport(0), b = pipe.transport(1);
+        sv::PrefillGroupPolicy p0, p1;
+        p1.max_members = 3U;
+        p1.max_rows = 12U;
+        p1.short_rows = 6U;
+        if (peer_off) p1.mode = sv::PrefillGroupPolicy::Mode::off;
+        const sv::PrefillGroupCapacity cap{.members = 8U, .rows = 16U};
+        sv::PrefillGroupAgreement follower;
+        std::thread peer([&] { follower = sv::agree_pair_prefill_group(b, p1, cap); });
+        const auto lead = sv::agree_pair_prefill_group(a, p0, cap);
+        peer.join();
+        check(lead.policy.groups() == !peer_off && follower.policy.groups() == !peer_off,
+              "packed pair must agree before it sends its first prompt group");
+        check(lead.policy.max_members == 3U && follower.policy.max_members == 3U &&
+              lead.policy.max_rows == 12U && follower.policy.max_rows == 12U &&
+              lead.policy.short_rows == 6U && follower.policy.short_rows == 6U,
+              "packed pair must plan within the tighter prompt policy");
+        if (peer_off) check(std::string_view(lead.capacity.reason) == "peer-prefill-group-off",
+                            "lead reports the peer's explicit off");
+    }
+}
 
 void exchange_transport() {
     Pipe pipe;
@@ -324,6 +350,7 @@ void annotate_hook() {
 int main() {
     try {
         exchange_transport();
+        pair_prefill_group_agreement();
         replicated_over_exchange();
         idle_hook();
         annotate_hook();

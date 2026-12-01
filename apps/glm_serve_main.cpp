@@ -1722,8 +1722,7 @@ int main(int argc, char** argv) {
                 };
             }
             auto scheduling = gs::glm_cohort_scheduling(cc);
-            // Grouped prompt admission (one pass for short prompts ready together): GLM family default off until its
-            // pair receipts decide it; STRIX_SERVE_PREFILL_GROUP=auto turns it on (members / rows: the shared knobs).
+            // The shared policy groups short prompts whenever the loaded bootstrap offers the same bits as solo.
             scheduling.prompt_group = sv::PrefillGroupPolicy::from_env(
                 [](const char* k) -> std::string {
                     const char* v = strix::envcfg::text(k);
