@@ -94,12 +94,26 @@ struct PrefillGroupPolicy {
     std::uint32_t max_rows = kDefaultMaxRows;      // summed rows of one group pass
     std::uint32_t short_rows = kDefaultShortRows;  // the family's short limit: only rows < short_rows group
     bool explicit_mode = false;                    // STRIX_SERVE_PREFILL_GROUP was set (auto or 0)
+    bool explicit_rows = false;                    // STRIX_SERVE_PREFILL_GROUP_ROWS was set (sized_to_pass keeps it)
     std::uint32_t route_lookahead = 0;              // how many differently routed followers may be bypassed
 
     [[nodiscard]] constexpr bool groups() const noexcept { return mode == Mode::automatic && max_members > 1U && short_rows > 1U; }
     [[nodiscard]] constexpr const char* name() const noexcept { return mode == Mode::off ? "off" : "auto"; }
     [[nodiscard]] constexpr std::uint32_t storage_rows(std::uint32_t context) const noexcept {
         return groups() ? std::min({context, short_rows - 1U, max_rows}) : 0U;
+    }
+    // A shared scheduler whose owner runs one group pass over at most `pass_rows` rows (its device chunk) sizes the
+    // limits from that pass instead of the short-prompt defaults: a pass sums up to pass_rows rows (max_rows, unless
+    // STRIX_SERVE_PREFILL_GROUP_ROWS set it) and a member holds at most half of one pass (short_rows = pass_rows / 2 + 1),
+    // so two prompts of equal length always share a pass while the per-member storage (storage_rows) stays half a pass.
+    // A family limit that is already larger is kept; mode, members and the switch are unchanged.
+    // Scheduling only: which prompts share a pass, never a member's bits (CohortBackend::prefill_group contract).
+    [[nodiscard]] constexpr PrefillGroupPolicy sized_to_pass(std::uint32_t pass_rows) const noexcept {
+        PrefillGroupPolicy p = *this;
+        if (pass_rows < 2U) return p;
+        if (!p.explicit_rows) p.max_rows = std::max(p.max_rows, pass_rows);
+        p.short_rows = std::max(p.short_rows, pass_rows / 2U + 1U);
+        return p;
     }
     [[nodiscard]] std::string describe() const {
         return std::string("prefill_group: ") + name() + " (members " + std::to_string(max_members) +
@@ -132,6 +146,7 @@ struct PrefillGroupPolicy {
             const long long v = std::stoll(s);
             if (v < 1 || v > (1LL << 30)) throw std::invalid_argument("STRIX_SERVE_PREFILL_GROUP_ROWS must be at least 1");
             p.max_rows = static_cast<std::uint32_t>(v);
+            p.explicit_rows = true;
         }
         return p;
     }

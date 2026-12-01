@@ -641,6 +641,15 @@ const serve::PrefillGroupPolicy& prefill_group_policy() {
     return policy;
 }
 
+// --serve-route cohort: the shared CohortSession plans the groups, so its limits come from the device prefill's group
+// pass (one chunk, PrefillOptions::chunk_rows; serve::PrefillGroupPolicy::sized_to_pass) instead of the native lead's
+// whole-prefill threshold above (sched min_rows): the meas15 C8 burst of eight ~347-row prompts shares passes two by
+// two instead of eight solo passes. The native lead groups only below its min_rows and keeps the short storage.
+const serve::PrefillGroupPolicy& route_group_policy(const Args& a) {
+    static const auto sized = prefill_group_policy().sized_to_pass(strix::deepseek41::PrefillOptions{}.chunk_rows);
+    return a.cohort ? sized : prefill_group_policy();
+}
+
 // DAYAUDIT 4: both ranks right after building their prefill (before the disk reconcile), with the prefill present on
 // both or on neither (the hello agrees the prefill path): rank 0 plans groups with the pair's minimum, so it never
 // sends a group that rank 1 (group off, fewer members or rows) cannot hold.
@@ -686,7 +695,7 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     // The options the object will run with come from the device prefill's own resolver (FAST shared / MoE FP16 /
     // Engram and FP16 dense included), not a partial copy of it.
     const auto resolved = strix::deepseek41::DevicePrefill::resolved_options(o);
-    if (const auto gp = prefill_group_policy();
+    if (const auto& gp = route_group_policy(a);
         gp.storage_rows(a.context) >= kMinRows && strix::deepseek41::DevicePrefill::group_options_supported(resolved)) {
         o.group_members = gp.max_members;
         o.group_rows = gp.storage_rows(a.context);
@@ -4405,9 +4414,11 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
                              "lanes' context copies\n", rank);
     auto prefill = make_prefill(a.prefill_rows);  // both ranks at the same point, as lead() / follow()
     if (!prefill) throw std::logic_error("cohort route: no device prefill");
-    // grouped short prompts: both ranks agree the pair minimum at the same point as lead() / follow() (before warm-up)
-    const auto group_pair = pair_group_agreement(fwd, prefill_group_policy(),
-                                                 serve::qualify_fast(prefill->group_capacity(), prefill_group_policy(),
+    // grouped prompts (limits sized to one device pass, route_group_policy): both ranks agree the pair minimum at the
+    // same point as lead() / follow() (before warm-up)
+    const auto& group_policy = route_group_policy(a);
+    const auto group_pair = pair_group_agreement(fwd, group_policy,
+                                                 serve::qualify_fast(prefill->group_capacity(), group_policy,
                                                                      strix::ds41::kGroupFastQualified));
     warm_up(a, fwd, prefill.get(), nullptr, dog, rank);
     CohortEngineOps ops{fwd, *prefill, dog, a.context, std::vector<std::vector<std::uint32_t>>(a.slots), {}, {}, {}, 0.0, 0U, {}, {}};

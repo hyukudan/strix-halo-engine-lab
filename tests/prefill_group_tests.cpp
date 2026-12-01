@@ -121,6 +121,30 @@ int main() {
     // Off: every prompt alone (the previous path).
     PrefillGroupPolicy off = def; off.mode = PrefillGroupPolicy::Mode::off;
     check(plan_prefill_group(c8, off, kDs41, kInf) == ids({100}), "off: oldest alone");
+    // Limits sized to the owner's pass (sized_to_pass): the meas15 C8 burst of eight ~347-row prompts. With the short
+    // defaults (64 / 512) every prompt runs alone; with a 1,024-row pass two equal prompts share each pass, a third does not fit.
+    {
+        const auto mid8 = burst({347, 347, 347, 347, 347, 347, 347, 347});
+        PrefillGroupCapacity cap;
+        cap.rows = 1024U;
+        check(plan_prefill_group(mid8, def, kDs41, kInf, cap) == ids({100}), "short defaults: a 347-row prompt runs alone");
+        const auto sized = def.sized_to_pass(1024U);
+        check(sized.max_rows == 1024U && sized.short_rows == 513U && sized.storage_rows(8192U) == 512U,
+              "sized to a 1024-row pass: rows 1024, members up to 512 rows");
+        cap.member_rows = sized.storage_rows(8192U);
+        check(plan_prefill_group(mid8, sized, kDs41, kInf, cap) == ids({100, 101}), "two 347-row prompts share one pass");
+        check(plan_prefill_group(burst({512, 512, 1}), sized, kDs41, kInf, cap) == ids({100, 101}), "two half-pass members fill it");
+        check(plan_prefill_group(burst({513, 20}), sized, kDs41, kInf, cap) == ids({100}), "over half a pass runs alone");
+        check(plan_prefill_group(c8, sized, kDs41, kInf, cap) == plan_prefill_group(c8, def, kDs41, kInf, cap),
+              "short bursts group as before");
+        check(def.sized_to_pass(1U).short_rows == def.short_rows && def.sized_to_pass(64U).short_rows == def.short_rows &&
+              def.sized_to_pass(64U).max_rows == def.max_rows, "a pass below the defaults never lowers them");
+        PrefillGroupPolicy fam = def; fam.short_rows = 1025U; fam.explicit_rows = true; fam.max_rows = 300U;
+        const auto kept = fam.sized_to_pass(1024U);
+        check(kept.short_rows == 1025U && kept.max_rows == 300U, "a larger family limit and explicit rows are kept");
+        PrefillGroupPolicy offp = def; offp.mode = PrefillGroupPolicy::Mode::off;
+        check(!offp.sized_to_pass(1024U).groups() && offp.sized_to_pass(1024U).storage_rows(8192U) == 0U, "off stays off");
+    }
     // Order is enforced.
     bool threw = false;
     try { auto bad = burst({20, 17}); bad[1].arrival_seq = 1; (void)plan_prefill_group(bad, def, kDs41, kInf); }
@@ -143,6 +167,7 @@ int main() {
     e["STRIX_SERVE_PREFILL_GROUP_ROWS"] = "128";
     const auto p = PrefillGroupPolicy::from_env(env);
     check(p.max_members == 4 && p.max_rows == 128, "members and rows from the environment");
+    check(p.explicit_rows && p.sized_to_pass(1024U).max_rows == 128U, "explicit rows survive sized_to_pass");
     for (const char* bad : {"maybe", "2"}) {
         e["STRIX_SERVE_PREFILL_GROUP"] = bad;
         threw = false;
