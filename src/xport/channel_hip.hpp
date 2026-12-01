@@ -184,7 +184,7 @@ private:
     void init();
     void release_buffers() noexcept;  // idempotent: the destructor and a failed init()
     void run();
-    void process(const Job& job);
+    void process(const Job& job, const Job& previous_job);
     void post(const Job& job);
     void require_run_ahead_slot();
     Job& job_at(std::uint64_t sequence) noexcept {
