@@ -39,7 +39,7 @@ void pack_block(unsigned char* row, BlockOffsets o, const unsigned char (&c)[32]
     for (unsigned j = 0; j < 2U; ++j)
         for (unsigned i = 0; i < 4U; ++i) {
             unsigned v = 0;
-            for (unsigned f = 0; f < 4U; ++f) v |= (c[16U * j + 4U * f + i] >> 4U) << (2U * f);
+            for (unsigned f = 0; f < 4U; ++f) v |= (static_cast<unsigned>(c[16U * j + 4U * f + i]) >> 4U) << (2U * f);
             row[o.qh + 4U * j + i] = static_cast<unsigned char>(v);
         }
     row[o.d] = static_cast<unsigned char>(scale & 255U);
