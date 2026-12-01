@@ -71,6 +71,26 @@ void verbatim_blocks_are_identical() {
     check(back == q8, "Q6P32 round trip returns the emulated Q8_0 bytes");
 }
 
+// Every valid code at every lane, including the final short 256-weight chunk.
+void exhaustive_pack_layout() {
+    constexpr std::uint64_t rows = 64U, cols = 288U, blocks = cols / 32U;
+    std::vector<std::uint8_t> q8(rows * blocks * 34U), back(q8.size());
+    std::vector<std::uint8_t> q6(strix::q6p::q6p32_bytes(rows, cols));
+    for (std::uint64_t row = 0; row < rows; ++row)
+        for (std::uint64_t b = 0; b < blocks; ++b) {
+            auto* p = q8.data() + (row * blocks + b) * 34U;
+            p[0] = static_cast<std::uint8_t>(row + b);
+            p[1] = static_cast<std::uint8_t>(0x30U + b);
+            for (unsigned e = 0; e < 32U; ++e) {
+                const int code = static_cast<int>((row + b + e) % 64U) - 32;
+                p[2U + e] = static_cast<std::uint8_t>(static_cast<std::int8_t>(code));
+            }
+        }
+    check(strix::q6p::to_q6p32(q8.data(), rows, cols, q6.data()), "all six-bit codes pack");
+    strix::q6p::to_q8_0(q6.data(), rows, cols, back.data());
+    check(back == q8, "all codes and scale bytes survive full and short chunk packing");
+}
+
 void requantised_blocks() {
     constexpr std::uint64_t rows = 64, cols = 2560;
     const std::uint64_t blocks = rows * cols / 32U;
@@ -197,6 +217,7 @@ int main() {
     tier_admission();
     lossy_copies_hidden_from_exact_golden();
     verbatim_blocks_are_identical();
+    exhaustive_pack_layout();
     requantised_blocks();
     qwen_selection_and_census();
     if (failures) {
