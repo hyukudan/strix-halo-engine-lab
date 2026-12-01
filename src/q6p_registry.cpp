@@ -57,7 +57,11 @@ std::uint16_t read_scale(const unsigned char* p) {
 void register_tensor(const void* original_address, const Tensor& tensor, bool lossy) {
     auto& r = registry();
     const std::unique_lock lock(r.mutex);
-    r.tensors[original_address] = tensor;
+    auto& registered = r.tensors[original_address];
+    registered = tensor;
+    // The explicit replacement flag must also hide this copy from exact replay.
+    // Preserve the legacy Tensor::lossy flag without changing its narrow-kernel dispatch policy.
+    registered.lossy = tensor.lossy || lossy;
     if (lossy) r.lossy.insert(original_address); else r.lossy.erase(original_address);
 }
 
@@ -97,7 +101,7 @@ bool registered(const void* original_address) noexcept {
 }
 
 bool lossy_copies(const void* const* original_addresses, unsigned count) noexcept {
-    if (count == 0U || !kernels_enabled()) return false;
+    if (count == 0U || !kernels_enabled() || iu4::suspended()) return false;
     auto& r = registry();
     const std::shared_lock lock(r.mutex);
     for (unsigned i = 0; i < count; ++i)
