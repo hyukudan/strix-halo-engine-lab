@@ -103,8 +103,27 @@ static void first_failure_log() {
     require(std::fgets(line, sizeof(line), file.get()) == nullptr);
 }
 
+static void producer_timeout_log() {
+    using namespace strix::xport;
+    ProducerTimeout s{112416, 112416, 0, 0, 112494, 112416,
+        {112417, 1, 6, 3324, 65536, 0, false},
+        {112416, 2, 5, 3324, 65536, 0, false}};
+    const auto detail = producer_timeout_details(s);
+    require(detail.find("tx=112416 rx=112416 head=0 abort=0 posted=112494 done=112416") != std::string::npos);
+    require(detail.find("current={seq=112417,kind=1,layer=6,step=3324,bytes=65536,head=0,seal=0}") != std::string::npos);
+    require(detail.find("previous={seq=112416,kind=2,layer=5,step=3324,bytes=65536,head=0,seal=0}") != std::string::npos);
+    std::string failure;
+    require(remember_first_failure(failure, detail));
+    s.rx = ~std::uint64_t{0}; // later failure must not overwrite the original snapshot
+    require(!remember_first_failure(failure, producer_timeout_details(s)));
+    require(failure == detail);
+    s.previous = {};
+    require(producer_timeout_details(s).find("previous={none}") != std::string::npos);
+}
+
 int main() {
     first_failure_log();
+    producer_timeout_log();
     minimax_publication_modes();
     Runtime r;
     // Simulate earlier control traffic on the same Channel before this adapter.
