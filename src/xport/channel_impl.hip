@@ -627,7 +627,7 @@ void Channel<Traits>::fail(const std::string& why, pair::FailureReason reason) c
 }
 
 template<class Traits>
-void Channel<Traits>::process(const Job& job) {
+void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     const auto t0 = Clock::now();
     const auto deadline = t0 + options_.timeout;
     const auto stopped = [&] {
@@ -637,8 +637,22 @@ void Channel<Traits>::process(const Job& job) {
     const auto wait_flag = [&](std::size_t index, const char* what) {
         if (wait_host_flag(flags_host_, index, job.sequence, deadline, stopped)) return;
         if (stopped()) fail(std::string("glmxfer: stopped while waiting for a ") + what);
+        // Only the local timeout path reads these mapped coherent words. Do not
+        // touch device-only counter/gate allocations or synchronize HIP here.
+        // Capture before fail() releases RX with the all-ones sentinel.
+        const auto describe = [](const Job& j) {
+            return TimeoutJob{j.sequence, static_cast<std::uint64_t>(j.tag.kind),
+                j.tag.layer, j.tag.step, j.bytes, j.head, j.seal};
+        };
+        const ProducerTimeout snapshot{
+            __atomic_load_n(&flags_host_[kTxFlag], __ATOMIC_ACQUIRE),
+            __atomic_load_n(&flags_host_[kRxFlag], __ATOMIC_ACQUIRE),
+            __atomic_load_n(&flags_host_[kHeadFlag], __ATOMIC_ACQUIRE),
+            __atomic_load_n(&flags_host_[kAbortWord], __ATOMIC_ACQUIRE),
+            posted_.load(std::memory_order_acquire), done_.load(std::memory_order_acquire),
+            describe(job), previous_job.sequence == 0 ? TimeoutJob{} : describe(previous_job)};
         fail(std::string("glmxfer: ") + what + " of sequence " + std::to_string(job.sequence) +
-             " not published within the timeout", pair::FailureReason::deadline);
+             " not published within the timeout" + producer_timeout_details(snapshot), pair::FailureReason::deadline);
     };
     // Split-producer frame: the head moves (no trailer) while the GPU still produces the tail. Plain bytes of the same
     // stream, so the peer's head lands in the same RX bytes as in the one-frame form; nothing is released before the
@@ -739,6 +753,7 @@ template<class Traits>
 void Channel<Traits>::run() {
     auto last = Clock::now();
     const auto idle = std::chrono::microseconds(options_.idle_spin_us);
+    Job previous_job{};
     try {
         while (!stop_.load(std::memory_order_relaxed)) {
             const std::uint64_t d = done_.load(std::memory_order_relaxed);
@@ -747,7 +762,9 @@ void Channel<Traits>::run() {
                 // Capture before publishing done_: the producer may then reuse this slot.
                 const bool small = options_.small_spin && !job.seal &&
                     SmallProgress::eligible(job.bytes + sizeof(typename Traits::Trailer));
-                process(job);
+                process(job, previous_job);
+                // Copy before done_ allows the submitting thread to reuse the slot.
+                previous_job = job;
                 done_.store(d + 1, std::memory_order_release);
                 last = Clock::now();
                 if (small) {
