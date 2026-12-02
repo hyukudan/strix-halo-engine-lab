@@ -273,11 +273,20 @@ struct Bf16KChains {
     std::size_t scratch_floats = 0;
 };
 
-// For a BF16 MMA3 launch. Keep the singleton schedule and spread K for
-// several rows only if even independent row stripes fall short of one wave.
-[[nodiscard]] inline Bf16KChains bf16_k_chains(const Plan& plan, const Launch& launch, bool fill_waves) {
+enum class Bf16KChainPolicy : std::uint8_t { automatic, force_multirow };
+
+[[nodiscard]] constexpr bool bf16_k_chain_width(unsigned live, Bf16KChainPolicy policy) {
+    // The widened schedule added launch and fold costs at the measured widths.
+    // Retain the singleton policy and reserve multirow split-K for qualification.
+    return live == 1U || (policy == Bf16KChainPolicy::force_multirow && live >= 2U && live <= kMaxBf16RowsSplitK);
+}
+
+// For a BF16 MMA3 launch. In the qualification arm, spread K for several
+// rows only if even independent row stripes fall short of one wave.
+[[nodiscard]] inline Bf16KChains bf16_k_chains(const Plan& plan, const Launch& launch, bool fill_waves,
+                                              Bf16KChainPolicy policy = Bf16KChainPolicy::automatic) {
     const auto live = plan.rows();
-    if (!fill_waves || live == 0U || live > kMaxBf16RowsSplitK) return {};
+    if (!fill_waves || !bf16_k_chain_width(live, policy)) return {};
     const auto target = plan.target_tiles();
     const auto tiles = launch.tiles.total();
     const auto tile_cells = live * kTileOut;

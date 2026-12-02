@@ -85,7 +85,8 @@ inline std::optional<cudaError_t> try_fused_bf16_rows(const Bf16DenseRowGroup& g
 inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGroup> groups, unsigned rows,
                                                  const device::Profile& profile, cudaStream_t stream,
                                                  bool verify_rows = false, std::span<float> split_scratch = {},
-                                                 bool* split_admitted = nullptr) {
+                                                 bool* split_admitted = nullptr,
+                                                 Bf16KChainPolicy split_policy = Bf16KChainPolicy::automatic) {
     namespace plan_rows = core::rows;
     if (split_admitted) *split_admitted = false;
     if (rows == 0 || rows > (verify_rows ? kMaxWideBf16Rows : kMaxShortRows) || groups.empty() || groups.size() > plan_rows::kMaxJobs || profile.units == 0)
@@ -119,12 +120,12 @@ inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGro
         const auto plan = plan_rows::plan({std::span(jobs).first(job_count), rows, 0, plan_rows::Packing::fewest_launches,
                                           domain}, profile);
         if (split_admitted) {
-            const auto need = dense_mma3_rows_split_floats(plan);
+            const auto need = dense_mma3_rows_split_floats(plan, split_policy);
             if (!verify_rows || need == 0U || need > split_scratch.size()) return cudaSuccess;
             *split_admitted = true;
         }
         if (const auto status = enqueue_fp32(); status != cudaSuccess) return status;
-        return dense_mma3_rows_grouped(plan, stream, verify_rows, split_scratch);
+        return dense_mma3_rows_grouped(plan, stream, verify_rows, split_scratch, split_policy);
     } catch (const std::invalid_argument&) {
         return cudaErrorInvalidValue;
     } catch (const std::bad_alloc&) {
@@ -137,6 +138,7 @@ inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGro
 struct Bf16RowsSplit {
     const device::Profile* profile = nullptr;
     std::span<float> scratch{};
+    Bf16KChainPolicy policy = Bf16KChainPolicy::automatic;
 };
 
 // Tall MMA projections share a split activation with the arithmetic's term
@@ -167,10 +169,11 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
                 return aligned(p.weights) && detail::bf16_mma3_tile(input_width, p.outputs);
             }) && core::image_routes_order_free(input, input_width, rows, projections, true);
     };
-    if (split.profile && !split.scratch.empty() && rows > 1U && rows <= kMaxBf16RowsSplitK && short_mma3_group()) {
+    if (split.profile && !split.scratch.empty() && rows > 1U && core::rows::bf16_k_chain_width(rows, split.policy) &&
+        short_mma3_group()) {
         bool admitted = false;
         const auto status = enqueue_bf16_dense_row_groups(std::span(&group, 1), rows, *split.profile, stream,
-                                                          true, split.scratch, &admitted);
+                                                          true, split.scratch, &admitted, split.policy);
         if (status != cudaSuccess || admitted) return status;
     }
     if (route == serve::ResidentDenseRows::packed_window) {

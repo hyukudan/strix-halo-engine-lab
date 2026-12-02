@@ -53,14 +53,17 @@ cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, i
 // contiguous, 16-byte-aligned FP32 [rows][in] inputs and empty prologues.
 inline constexpr std::uint16_t kRowsAddResidual = 1;
 inline constexpr std::uint16_t kRowsRoundBf16 = 2;
-// An optional device scratch plane lets underfilled small-row BF16 jobs
-// spread their existing K chains across CTAs. A short plane keeps the unsplit launch.
-// The plane is disjoint from all job operands and owned by this stream.
+// Device scratch lets underfilled singleton BF16 jobs spread fixed K chains
+// across CTAs. Qualification may also request multirow split-K. A short plane
+// keeps the unsplit launch. The stream owns the plane, disjoint from all operands.
 using core::rows::kBf16RowsSplitChains;
 using core::rows::kMaxBf16RowsSplitK;
-std::size_t dense_mma3_rows_split_floats(const core::rows::Plan& plan);
+using core::rows::Bf16KChainPolicy;
+std::size_t dense_mma3_rows_split_floats(const core::rows::Plan& plan,
+                                        Bf16KChainPolicy policy = Bf16KChainPolicy::automatic);
 cudaError_t dense_mma3_rows_grouped(const core::rows::Plan& plan, cudaStream_t stream, bool fill_waves = false,
-                                    std::span<float> split_scratch = {});
+                                    std::span<float> split_scratch = {},
+                                    Bf16KChainPolicy policy = Bf16KChainPolicy::automatic);
 
 // Packed Q8_0 decode consumers of one shared normalized activation. An
 // A8 image replaces the FP32 input only in a FAST/TURBO gate arm or for a
