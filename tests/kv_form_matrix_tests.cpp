@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -366,8 +367,8 @@ void inkling_fp8_policy() {
         check(refused == !turbo, "Inkling CUDA FP8 is explicit TURBO");
     }
     const auto hip = resolve_mini_kv(Name::turbo, {}, "hip");
-    check(hip.precision == kvp::Precision::bf16 && hip.note.find("int4 needs the paged KV layout") != std::string::npos,
-          "Inkling HIP TURBO on a linear cache names the native fallback");
+    check(hip.precision == kvp::Precision::bf16 && hip.note.find("resident capacity gain") != std::string::npos,
+          "Inkling HIP TURBO names the condition for selecting compact KV");
     const auto hy4 = kf::resolve(kf::Engine::hy4, kf::Backend::hip, Name::turbo, {});
     check(hy4.receipt().starts_with("kv=bf16 ") && hy4.note.find("fp8 unavailable") != std::string::npos,
           "Hy4 TURBO names the native fallback");
@@ -716,24 +717,22 @@ void paged_inkling_policy() {
     kvp::Request cuda_int8;
     kvp::set(cuda_int8, "int8");
     check(!mini_kv_paged("cuda", Name::fast, 0U, cuda_int8), "CUDA page-only forms still require the layout switch");
-    // HIP: the gated tier defaults (FAST int8, TURBO int4) read pages; EXACT and an explicit bf16 / native request keep
-    // the linear BF16 cache (the OFF switch); an explicit page-only form selects pages without the layout switch.
-    // CUDA: no gate receipt, BF16 in every tier.
     for (const std::string_view backend : {"cuda", "hip"}) {
         const bool hip = backend == "hip";
         for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
-            const auto want = !hip || tier == Name::standard ? kvp::Precision::bf16
-                              : tier == Name::fast           ? kvp::Precision::int8
-                                                             : kvp::Precision::int4;
             const bool pages = mini_kv_paged(backend, tier, 0U);
-            check(pages == (want != kvp::Precision::bf16), "tier default selects the paged layout only for a lossy form");
+            check(!pages, "implicit KV starts with the linear layout");
             const auto selected = resolve_mini_kv(tier, {}, backend, pages);
-            check(selected.precision == want, "gated tier defaults per backend");
-            if (want != kvp::Precision::bf16)
-                check(selected.source == (tier == Name::fast ? kvp::Source::fast_tier : kvp::Source::tier) &&
-                          selected.receipt().find("tier=" + std::string(tier == Name::fast ? "fast" : "turbo")) !=
-                              std::string::npos,
-                      "the receipt names the tier default");
+            check(selected.precision == kvp::Precision::bf16 && selected.source == kvp::Source::native,
+                  "ungauged tier uses native KV");
+            const auto compact = strix::inkling2::mini_kv_capacity_candidate(backend, tier, {});
+            const bool admits_compact = hip && (tier == Name::fast || tier == Name::turbo);
+            check(compact.has_value() == admits_compact, "only qualified HIP tiers offer compact KV");
+            if (compact)
+                check(compact->paged && compact->precision.source == kvp::Source::capacity &&
+                      compact->precision.precision == (tier == Name::fast ? kvp::Precision::int8 : kvp::Precision::int4) &&
+                      compact->precision.form == strix::kv::name(strix::inkling2::mini_kv_form(compact->precision)),
+                      "capacity candidate binds the gated tier's paged form");
             for (const std::string_view off : {"bf16", "native"}) {
                 kvp::Request request;
                 kvp::set(request, off);
@@ -741,6 +740,8 @@ void paged_inkling_policy() {
                 check(!off_pages, "the OFF switch keeps the linear cache");
                 check(resolve_mini_kv(tier, request, backend, off_pages).precision == kvp::Precision::bf16,
                       "the OFF switch reads BF16");
+                check(!strix::inkling2::mini_kv_capacity_candidate(backend, tier, request),
+                      "explicit BF16 and native override resident capacity policy");
             }
             if (hip && tier != Name::standard) {
                 kvp::Request int4;
@@ -792,6 +793,61 @@ void paged_inkling_policy() {
         refused = std::string_view(error.what()).find("STRIX_INK_KV_PAGED") != std::string_view::npos;
     }
     check(refused, "linear layout refuses a page-only form with the activation switch");
+}
+
+void resident_kv_regimes() {
+    using strix::profile::Name;
+    using strix::serve::ResidentKvMode;
+    using strix::serve::load_resident_kv_regime;
+    const auto compact = strix::inkling2::mini_kv_capacity_candidate("hip", Name::fast, {});
+    check(!kf::capacity_candidate(kf::Engine::inkling, kf::Backend::hip, Name::fast, {}, false),
+          "page-off disables the automatic compact candidate");
+    struct Admission {
+        std::shared_ptr<unsigned> allocation;
+        std::uint32_t slots;
+    };
+    const auto test = [&](unsigned target, unsigned context, unsigned native_slots, unsigned compact_slots,
+                          bool native_oom, bool compact_oom, unsigned load_count, bool expect_compact) {
+        ResidentKvMode effective{strix::inkling2::resolve_mini_kv(Name::fast, {}, "hip"), false};
+        unsigned loads = 0;
+        std::weak_ptr<unsigned> previous;
+        auto result = load_resident_kv_regime(effective, compact, target, context,
+            [&](const ResidentKvMode& mode, bool probe) -> Admission {
+                ++loads;
+                check(previous.expired(), "the preceding format releases its memory before a probe");
+                if ((mode.paged ? compact_oom : native_oom) && probe)
+                    throw strix::DeviceAllocationError("fixture", 1);
+                const unsigned slots = mode.paged ? compact_slots : native_slots;
+                auto allocation = std::make_shared<unsigned>(loads);
+                previous = allocation;
+                return {std::move(allocation), slots};
+            });
+        check(loads == load_count && result.allocation && *result.allocation == loads,
+              "returned service owns the final allocation");
+        check(effective.paged == expect_compact && result.slots == (expect_compact ? compact_slots : native_slots),
+              "native fits or compact increases the admitted slot count");
+        check(effective.precision.json().find("requested_slots=" + std::to_string(target)) != std::string::npos &&
+              effective.precision.json().find("context=" + std::to_string(context)) != std::string::npos,
+              "receipt explains the requested regime");
+    };
+    test(1U, 4096U, 1U, 1U, false, false, 1U, false);
+    test(64U, 4096U, 64U, 64U, false, false, 1U, false);
+    test(64U, 131072U, 20U, 39U, false, false, 2U, true);
+    test(20U, 131072U, 20U, 20U, false, false, 1U, false);
+    test(64U, 131072U, 20U, 20U, false, false, 3U, false);
+    test(64U, 131072U, 20U, 0U, false, true, 3U, false);
+    test(64U, 131072U, 0U, 39U, true, false, 2U, true);
+    ResidentKvMode effective{strix::inkling2::resolve_mini_kv(Name::fast, {}, "hip"), false};
+    bool reported_native_error = false;
+    try {
+        (void)load_resident_kv_regime(effective, compact, 64U, 131072U,
+            [](const ResidentKvMode& mode, bool) -> Admission {
+                throw strix::DeviceAllocationError(mode.paged ? "compact allocation" : "native allocation", 1);
+            });
+    } catch (const strix::DeviceAllocationError& error) {
+        reported_native_error = std::string_view(error.what()) == "native allocation";
+    }
+    check(reported_native_error, "both OOM arms preserve the original allocation error");
 }
 
 // RTX ticket i30-e3_kvgate faulted (illegal address, nvlddmkm 153) on CUDA int8 paged128 KV: context 4096, 512-row
@@ -901,6 +957,7 @@ int main() {
     paged_resident_slots();
     grouped_read_pieces();
     paged_inkling_policy();
+    resident_kv_regimes();
     compact_paged_nvfp4();
     cuda_paged_quantized_decline();
     if (failures != 0) {

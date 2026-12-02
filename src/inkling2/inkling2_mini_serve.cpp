@@ -149,6 +149,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
     out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows, kv_request);
     out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend, out.kv_paged);
+    out.kv_capacity = mini_kv_capacity_candidate(resolved.backend, out.tier, kv_request);
     require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
     if (out.kv_host_tail_rows >= out.context)
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
@@ -378,7 +379,8 @@ private:
                                      requested = opt.served_route_requested, admitted = device_.served_route,
                                      co_forward = device_.backend->forward_prompt_rows().co_forward_rows,
                                      weights = device_.weights, conversation_bytes = opt.conversation_cache_bytes,
-                                     kv = serve::parse_json(opt.kv.json()), page_rows = device_.backend->paged_kv_block_rows(),
+                                     kv = serve::parse_json(device_.kv.value_or(opt.kv).json()),
+                                     page_rows = device_.backend->paged_kv_block_rows(),
                                      prefix_bytes = serve::paged_prefix_enabled() ? device_.backend->paged_prefix_budget() : 0U,
                                      speculation = std::string(mini_served_speculation_name(opt))](serve::Json& value) {
             cohort(value);
@@ -532,10 +534,12 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             (const auto& selection) {
             const auto resolved = resolve(selection, backends);
             const auto& backend = resolved.backend == "hip" ? backends.hip : backends.cuda;
-            session::kv_precision::emit_receipt(resolved.options.kv);
+            if (!resolved.options.kv_capacity) session::kv_precision::emit_receipt(resolved.options.kv);
             auto [tokens, device] = serve::load_startup_assets(
                 [&] { return serve::measure_startup("tokenizer", [&] { return tokenizer(resolved.options.tokenizer); }); },
                 [&] { return serve::measure_startup("backend", [&] { return backend(resolved.options); }); });
+            if (resolved.options.kv_capacity)
+                session::kv_precision::emit_receipt(device.kv.value_or(resolved.options.kv));
             return serve::measure_startup("session_setup", [&] {
                 return std::make_unique<MiniService>(selection, resolved.options, std::move(device), std::move(tokens), chat);
             });

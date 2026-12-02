@@ -880,12 +880,19 @@ void profile_parity() {
                 require(mini::mini_tensor_weights(cli_startup, hip).drafter == expected_draft &&
                             mini::mini_tensor_weights(server_startup, hip).drafter == expected_draft,
                         "CLI and server select the same startup draft image");
-                const auto expected_kv = exact || !hip ? strix::session::kv_precision::Precision::bf16
-                    : std::string_view(tier) == "fast" ? strix::session::kv_precision::Precision::int8
-                                                        : strix::session::kv_precision::Precision::int4;
-                require(cli.kv.precision == expected_kv && loaded->kv.precision == expected_kv &&
+                using strix::session::kv_precision::Precision;
+                require(cli.kv.precision == Precision::bf16 && loaded->kv.precision == Precision::bf16 &&
                             cli.kv_paged == loaded->kv_paged,
-                        "CLI and server resolve the same KV form and layout");
+                        "CLI and server resolve the same native KV form and layout before admission");
+                const bool compact = hip && !exact;
+                require(cli.kv_capacity.has_value() == compact && loaded->kv_capacity.has_value() == compact,
+                        "CLI and server offer compact KV for the same tiers");
+                if (compact) {
+                    const auto form = std::string_view(tier) == "fast" ? Precision::int8 : Precision::int4;
+                    require(cli.kv_capacity->precision.precision == form && loaded->kv_capacity->precision.precision == form &&
+                                cli.kv_capacity->paged && loaded->kv_capacity->paged,
+                            "CLI and server offer the same compact KV form and layout");
+                }
                 require(loaded->checkpoint == "MODEL.safetensors" &&
                         loaded->tier == cli.tier.profile &&
                         loaded->experts_nvfp4 == narrow && loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&

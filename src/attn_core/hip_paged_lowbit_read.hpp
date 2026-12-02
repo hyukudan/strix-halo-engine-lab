@@ -21,19 +21,26 @@ inline bool hip_paged_4bit_read_enabled() {
 template <kv::Form Form, bool Packed, bool Paired>
 inline void note_hip_paged_read() {
     static const int receipt = std::fprintf(stderr,
-        "%s op=read attention=%s loader=%s event=enqueue\n", paged_kv::hip_paged_receipt<Form>,
-        Packed ? "packed" : "dense", Paired ? "paired-bf16" : "generic");
+        "%s op=read attention=%s loader=%s%s event=enqueue\n", paged_kv::hip_paged_receipt<Form>,
+        Packed ? "packed" : "dense", Paired ? "paired-bf16" : "generic",
+        Form == kv::Form::int8_token && Paired ? " addressing=cached-page" : "");
     static_cast<void>(receipt);
 }
 
 __device__ __forceinline__ std::uint32_t round_bf16_high(float x) {
     const auto u = __builtin_bit_cast(std::uint32_t, x);
     const auto rounded = u + 0x7fffU + ((u >> 16U) & 1U);
-    return (u & 0x7fffffffU) > 0x7f800000U ? u | 0x00400000U : rounded;
+    return __builtin_amdgcn_class(x, 3U) ? u | 0x00400000U : rounded; // signaling or quiet NaN
 }
 
-// Resolve the FP32 scale and code base once per token/head/plane in packed
-// decode. The BF16 rounding and exceptional values match the generic reader.
+// The dense loop keeps these three words in flight until it stages the tile.
+struct HipPagedInt8Packet {
+    std::uint32_t low, high;
+    float scale;
+};
+
+// Bind one head's code base and scale per token and plane. Round to the same
+// BF16 bits as the generic reader, including nonfinite inputs.
 struct HipPagedInt8Head {
     using Layout = attn::kv_grouped_rows::Row<kv::Form::int8_token>;
     using Pair = std::uint32_t;
@@ -47,7 +54,9 @@ struct HipPagedInt8Head {
 
     template <unsigned Byte>
     __device__ __forceinline__ float scaled(Pair codes4) const {
-        const auto code = static_cast<std::int8_t>(codes4 >> (8U * Byte));
+        // Keep the sign extension in i32 so the compiler can fold it into
+        // one signed byte extract before the FP32 conversion.
+        const auto code = __builtin_bit_cast(std::int32_t, codes4 << (24U - 8U * Byte)) >> 24U;
         return static_cast<float>(code) * scale;
     }
 
@@ -78,9 +87,19 @@ struct HipPagedInt8Head {
     template <class Vector>
     __device__ __forceinline__ Vector load(unsigned column) const {
         if (!codes) return Vector{};
+        return expand<Vector>(prefetch(column));
+    }
+
+    __device__ __forceinline__ HipPagedInt8Packet prefetch(unsigned column) const {
+        if (!codes) return {};
         const auto packet = *reinterpret_cast<const std::uint64_t*>(codes + column);
-        const auto lo = static_cast<Pair>(packet), hi = static_cast<Pair>(packet >> 32U);
-        return Vector{pair<0U>(lo), pair<2U>(lo), pair<0U>(hi), pair<2U>(hi)};
+        return {static_cast<Pair>(packet), static_cast<Pair>(packet >> 32U), scale};
+    }
+
+    template <class Vector>
+    __device__ __forceinline__ static Vector expand(HipPagedInt8Packet p) {
+        const HipPagedInt8Head head{nullptr, p.scale};
+        return Vector{head.pair<0U>(p.low), head.pair<2U>(p.low), head.pair<0U>(p.high), head.pair<2U>(p.high)};
     }
 };
 

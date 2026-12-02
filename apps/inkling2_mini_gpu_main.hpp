@@ -165,6 +165,16 @@ public:
         if (const char* path = strix::envcfg::text("STRIX_INKLING_DUMP_TAPS"); path && *path) taps_path_ = path;
     }
 
+    [[nodiscard]] std::uint32_t resident_paged_kv_slots() const {
+        std::uint64_t device_limit = 0;
+#if defined(__HIPCC__)
+        if (const auto* bound = device::hip_bound()) device_limit = bound->budget.device_bytes;
+#endif
+        const auto memory = device::native::memory_info();
+        return serve::ResidentKvBudget{device_limit, 0U, 1U}
+            .plan(memory.free, memory.total, decoder_.slot_footprint(false), 0U).slots;
+    }
+
     // Receipt of the verify window programs over the run: equal to the load line's prewarmed count when no width was
     // captured inside the decode.
     ~DeviceCliDecoder() override {
@@ -707,10 +717,13 @@ int main(int argc, char** argv) {
 #else
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
-        strix::session::kv_precision::emit_receipt(options.kv);
-        std::cerr << "kv_layout=" << serve::resident_kv_layout_name(options.kv, options.kv_paged) << '\n';
-        if (options.kv_paged || options.kv.changes_output() || options.kv_host_tail_rows != 0U)
-            std::cerr << "Inkling KV schedule=eager-resident\n";
+        const auto emit_kv = [&options](const serve::ResidentKvMode& mode) {
+            strix::session::kv_precision::emit_receipt(mode.precision);
+            std::cerr << "kv_layout=" << serve::resident_kv_layout_name(mode.precision, mode.paged) << '\n';
+            if (mode.paged || mode.precision.changes_output() || options.kv_host_tail_rows != 0U)
+                std::cerr << "Inkling KV schedule=eager-resident\n";
+        };
+        if (!options.kv_capacity) emit_kv({options.kv, options.kv_paged});
         require_mini_expert_consumer(options.tier, true, cli::kMiniHipSchedule);
         const bool expert_width_route = mini_expert_width_trial(options.tier);
 #if defined(STRIX_INKLING2_MEDIA)
@@ -843,8 +856,6 @@ int main(int argc, char** argv) {
         const bool named_block_verify = strix::spec::served_block_verify_enabled(options.dflash && block_drafter.enabled());
         const bool resident_candidate = resident_sampling ||
             (auto_speculation && strix::exec::resident_draft_verify_requested(named_block_verify));
-        const auto step_graphs = options.step_graphs.value_or(
-            MiniForwardBackend::resolve_step_graphs(resident_candidate, mini_kv_form(options.kv)));
         family.sampled_speculation = resident_sampling && (block_drafter.enabled() || drafter.enabled());
         const bool speculating = options.generation.speculation != serve::CliSpeculation::off;
         mini_record_verify_rows_idle(mini_verify_rows(options.tier), speculating, std::cerr);
@@ -884,7 +895,7 @@ int main(int argc, char** argv) {
             };
         else
 #endif
-        family.load = [&loaded, &resolve_weights, &options, &weight_options, step_graphs, &drafter, &block_drafter, plain_program,
+        family.load = [&loaded, &resolve_weights, &options, &weight_options, &emit_kv, &drafter, &block_drafter, plain_program,
                        block_arm, integer, resident_candidate, named_block_verify, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
@@ -926,20 +937,32 @@ int main(int argc, char** argv) {
             const auto draft_verify_rows = strix::spec::served_block_verify_rows(
                 verify_rows, cli::kMiniHipSchedule && resident_candidate && (dflash || dspark),
                 named_block_verify, options.tier.profile != strix::profile::Name::standard);
+            serve::ResidentKvMode effective{options.kv, options.kv_paged};
             auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
                 cli::bind_startup_expert_image(options, loaded->scope.device_class);
-                return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
-                    moe_w4a4, combine_image, round_fold, mini_experts_nvfp4(options.tier), controller_one_plane,
-                    projected_bias, screened_head,
-                    draft_verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
-                    integer, options.tier.profile, mini_dense_a4w4(options.tier), mini_kv_form(options.kv),
-                    options.kv_host_tail_rows, sp3, route_prune, options.kv_paged,
-                    mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
-                    mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
-                    mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
-                    block_scaled_moe_decode, named_block_verify, expert_width_route, loaded->scope.cost_device);
+                effective = {options.kv, options.kv_paged};
+                auto admitted = serve::load_resident_kv_regime(effective, options.kv_capacity, 1U, load.positions,
+                    [&](const serve::ResidentKvMode& mode, bool capacity_probe) {
+                        const auto kv_form = mini_kv_form(mode.precision);
+                        const auto step_graphs = options.step_graphs.value_or(
+                            MiniForwardBackend::resolve_step_graphs(resident_candidate, kv_form));
+                        auto candidate = std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(),
+                            dspark, moe_w4a4, combine_image, round_fold, mini_experts_nvfp4(options.tier),
+                            controller_one_plane, projected_bias, screened_head, draft_verify_rows, lowbit, plain_program,
+                            dflash, block_arm.wins_ties, decode_split, integer, options.tier.profile,
+                            mini_dense_a4w4(options.tier), kv_form, options.kv_host_tail_rows, sp3, route_prune, mode.paged,
+                            mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
+                            mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
+                            mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
+                            block_scaled_moe_decode, named_block_verify, expert_width_route,
+                            loaded->scope.cost_device);
+                        const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
+                        return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
+                    });
+                return std::move(admitted.service);
             });
+            if (options.kv_capacity) emit_kv(effective);
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
             mini_record_decode_entry(options.tier, lowbit_head,

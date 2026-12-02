@@ -64,6 +64,7 @@ struct MiniServeOptions {
     bool route_prune = false;
     profile::Name tier = profile::Name::standard;
     session::kv_precision::Resolution kv;
+    std::optional<serve::ResidentKvMode> kv_capacity;
     unsigned kv_host_tail_rows = 0U;
     bool kv_paged = false;
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off): the served prefill runs
@@ -242,6 +243,7 @@ struct MiniServeCohort {
     // a smaller candidate (slot capacity) the held-back route.
     bool served_route = false;
     serve::ServedLanePolicy lane_policy{};
+    std::optional<session::kv_precision::Resolution> kv{};
 };
 
 // The HIP tall prompt chunk (STRIX_INK_HIP_SERVED_TALL_CHUNK=1) of the HELD-BACK served route: the command line's chunk

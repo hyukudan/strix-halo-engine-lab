@@ -10,6 +10,7 @@
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/serve/resident_head_policy.hpp"
 #include "strix/serve/resident_kv_format.hpp"
+#include "strix/serve/resident_kv_regime.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 #include "strix/weight/levers.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
@@ -71,16 +72,26 @@ inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
     namespace forms = session::kv_forms;
     namespace kvp = session::kv_precision;
     const auto& row = forms::row(forms::Engine::inkling, backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip);
-    // The layout follows the precision the run reads: the explicit --kv when given (native / bf16 keep the linear
-    // cache: the OFF switch of a promoted tier default), else the tier default of the gated capability table. A form
-    // that only exists in HIP pages selects them. CUDA paged layout remains explicitly selected.
-    // The layout switch remains authoritative for same-build A/B.
+    // Explicit HIP formats that require pages select them. Automatic compact
+    // KV binds its layout after resident memory admission.
     const kvp::Precision read = request.native ? row.native : request.value.value_or(forms::tier_default(row, tier));
     const bool hip_pages = backend == "hip" && read != row.native && (row.paged_only & kvp::bit(read)) != 0U;
     const bool paged = envcfg::flag("STRIX_INK_KV_PAGED", hip_pages);
     if (paged && host_tail_rows != 0U)
         throw std::invalid_argument("STRIX_INK_KV_PAGED=1 is exclusive with --kv-host-tail");
     return paged;
+}
+
+[[nodiscard]] inline std::optional<serve::ResidentKvMode> mini_kv_capacity_candidate(
+    std::string_view backend, profile::Name tier, const session::kv_precision::Request& request) {
+    namespace forms = session::kv_forms;
+    const auto device = backend == "hip" ? forms::Backend::hip : forms::Backend::cuda;
+    const bool pages = envcfg::flag("STRIX_INK_KV_PAGED", true);
+    auto candidate = forms::capacity_candidate(forms::Engine::inkling, device, tier, request, pages);
+    if (!candidate) return std::nullopt;
+    if (candidate->precision == session::kv_precision::Precision::int4)
+        candidate->form = kv::name(mini_kv_form(*candidate));
+    return serve::ResidentKvMode{std::move(*candidate), pages};
 }
 
 // The resident binding supplies its consumer formats and complete-model receipts. The lever is the shared

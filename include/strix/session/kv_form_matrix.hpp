@@ -21,6 +21,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -90,6 +91,7 @@ struct Row {
     unsigned paged_only = 0U;          // format needs the paged storage binding
     unsigned fast_turbo_only = 0U;     // explicit forms also refused by the quality tier
     rf::Geometry compressed_geometry{}; // additional compressed attention row where the engine also has MLA
+    bool capacity_only = false;        // tier candidates require a resident slot-capacity gain
     [[nodiscard]] constexpr const Cell& cell(kvp::Precision p) const { return cells[form_index(p)]; }
 };
 
@@ -141,16 +143,16 @@ inline constexpr std::array<Row, 20> kRows{{
     // Inkling2 mini: paged writer and prepared attention reader. HIP gate v2 (route=kv vs paged BF16, gfx1151, 36
     // held-out windows, 2,268 rows): int8 FAST+TURBO PASS (replay KL 0.0002), int4 / nvfp4 TURBO PASS only (FAST fails
     // 11 / 12 windows, flip ratio 2.83 / 2.97), fp8 FAST+TURBO PASS but slower than int8 (no packed decode body).
-    // Capacity at 131,072 context: BF16 20 slots, int8 39, int4 / nvfp4 >= 64. FAST reads int8, TURBO int4 (paged);
-    // --kv bf16 / native keeps the linear BF16 cache.
+    // At 131,072 context BF16 admitted 20 slots, INT8 39, INT4 / NVFP4 64. Use the gated tier candidates
+    // under resident memory pressure. At 4K the served INT8 timing trailed BF16, which also met the slot target.
     {Engine::inkling, Backend::hip, "inkling2-hip", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
      detail::heads(8, 128), false,
-     {detail::D(write | decode | prefill | paged, Gate::fast_turbo, "INT8 token heads; FAST default"),
-      detail::D(write | decode | prefill | paged, Gate::turbo, "INT4 groups of 16; TURBO default"), detail::C,
+     {detail::D(write | decode | prefill | paged, Gate::fast_turbo, "INT8 token heads; FAST capacity candidate"),
+      detail::D(write | decode | prefill | paged, Gate::turbo, "INT4 groups of 16; TURBO capacity candidate"), detail::C,
       detail::D(write | decode | prefill | paged, Gate::turbo, "NVFP4 with power-of-two scales; TURBO explicit"), detail::C},
      kvp::Precision::int8, kvp::Precision::int4, {},
      attn::kv_grouped_rows::Fp8::identity, kvp::bit(kvp::Precision::fp8) | kvp::bit(kvp::Precision::int8) |
-     kvp::bit(kvp::Precision::int4) | kvp::bit(kvp::Precision::nvfp4), kvp::bit(kvp::Precision::int8)},
+     kvp::bit(kvp::Precision::int4) | kvp::bit(kvp::Precision::nvfp4), kvp::bit(kvp::Precision::int8), {}, true},
     {Engine::inkling, Backend::cuda, "inkling2-cuda", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),
      detail::heads(8, 128), false,
      {detail::D(write | decode | prefill | paged, Gate::none, "INT8 token heads"),
@@ -220,8 +222,33 @@ inline constexpr std::array<Row, 20> kRows{{
            std::string(kvp::word(p)) + ": " + std::string(state_name(r.cells[i].state)) + " (" + std::string(r.cells[i].note) + ")";
 }
 
-[[nodiscard]] constexpr kvp::Precision tier_default(const Row& r, profile::Name tier) {
+[[nodiscard]] constexpr kvp::Precision tier_candidate(const Row& r, profile::Name tier) {
     return tier == profile::Name::fast ? r.fast_default : tier == profile::Name::turbo ? r.turbo_default : r.native;
+}
+
+[[nodiscard]] constexpr kvp::Precision tier_default(const Row& r, profile::Name tier) {
+    return r.capacity_only ? r.native : tier_candidate(r, tier);
+}
+
+// The resident loader decides whether this gated candidate admits more slots.
+[[nodiscard]] inline std::optional<kvp::Resolution> capacity_candidate(
+    Engine e, Backend b, profile::Name tier, const kvp::Request& request, bool pages) {
+    const Row& r = row(e, b);
+    const auto want = tier_candidate(r, tier);
+    if (!r.capacity_only || request.given() || want == r.native || !caps(r).supports(want) ||
+        (!pages && (r.paged_only & kvp::bit(want)) != 0U))
+        return std::nullopt;
+    const auto index = form_index(want);
+    if (index == kForms.size()) return std::nullopt;
+    const auto gate = r.cells[index].gate;
+    if (gate != Gate::fast_turbo && (tier != profile::Name::turbo || gate != Gate::turbo))
+        return std::nullopt;
+    const auto active = caps(r);
+    auto selected = kvp::resolve(tier, {}, active, kvp::TierDefault::resolved_by_levers);
+    selected.precision = want;
+    selected.form = active.form(want);
+    selected.source = kvp::Source::capacity;
+    return selected;
 }
 
 // Resolve --kv for an engine/backend through the table (engines without their own kKvCaps bind here). Refusals name the
@@ -255,6 +282,8 @@ inline constexpr std::array<Row, 20> kRows{{
             res.note = std::string(profile::name(tier)) + " default " + std::string(kvp::word(want)) +
                        " needs the paged KV layout (switched off): native kept";
         }
+        if (r.capacity_only && tier_candidate(r, tier) != r.native)
+            res.note = "compact KV requires a resident capacity gain";
     }
     return res;
 }

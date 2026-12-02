@@ -478,7 +478,7 @@ int main(int argc, char** argv) {
             std::fputs("prepared BF16 pages differ at an unaligned ring wrap\n", stderr);
             return 1;
         }
-        for (const auto form : {Form::int4_g16, Form::nvfp4_g16_paged}) {
+        for (const auto form : {Form::int8_token, Form::int4_g16, Form::nvfp4_g16_paged}) {
             if (!prepared_row_pages(form, false, 1085U, 1022U)) {
                 std::fprintf(stderr, "prepared pages differ at split ring wrap for %s\n", strix::kv::name(form).data());
                 return 1;

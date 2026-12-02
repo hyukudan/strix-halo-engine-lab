@@ -43,6 +43,7 @@ struct Options {
     bool gate_order_null{};
     profile::Resolution tier;
     session::kv_precision::Resolution kv;
+    std::optional<serve::ResidentKvMode> kv_capacity;
     unsigned kv_host_tail_rows = 0U;
     bool kv_paged = false;
     moe_core::grouped_w4a4::Activations moe_w4a4 = moe_core::grouped_w4a4::Activations::bf16;
@@ -123,6 +124,8 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
     options.kv_paged = !generation.tokenize_file && mini_kv_paged(backend, options.tier.profile, options.kv_host_tail_rows, kv_request);
     options.kv = resolve_mini_kv(options.tier.profile, kv_request, backend, options.kv_paged);
+    if (!gate && !generation.tokenize_file && !options.forced_verify_rows && !options.step_graphs.value_or(false))
+        options.kv_capacity = mini_kv_capacity_candidate(backend, options.tier.profile, kv_request);
     require_mini_kv_host_tail(options.kv_host_tail_rows, backend);
     if ((options.kv_paged || options.kv.changes_output() || options.kv_host_tail_rows != 0U) &&
         (options.step_graphs.value_or(false) || generation.tokenize_file || options.forced_verify_rows))

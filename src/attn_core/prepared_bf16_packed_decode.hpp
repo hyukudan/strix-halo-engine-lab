@@ -196,6 +196,7 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
     __shared__ __attribute__((aligned(16))) std::uint16_t value_tile[D * columns];
     __shared__ __attribute__((aligned(16))) tile::Frag probability_tile[columns];
     __shared__ float row_scale[columns];
+    [[maybe_unused]] PagedTileCursor page_cursor;
     for (unsigned t = first_tile; t < last_tile; ++t) {
         const unsigned key_begin = t * columns, key_end = key_begin + columns;
         const bool active = write && t >= tiles.begin && t < tiles.end;
@@ -221,7 +222,17 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
             });
         };
         const auto scores = [&] {
-            if constexpr (DensePagedPieces<Policy>) {
+            if constexpr (DenseCachedPagedInt8<Policy>) {
+                const auto page = Policy::read_kv_tile_pieces(args, key_begin, kv_head, page_cursor);
+                const auto* token = page.int8_token_base(column);
+                const auto key = HipPagedInt8Head::bind(page.layout,
+                    wave == 0U && token ? token + page.pages.key_offset : nullptr, kv_head);
+                const auto value = HipPagedInt8Head::bind(page.layout,
+                    token ? token + page.pages.value_offset : nullptr, kv_head);
+                return tile_score.template operator()<true>([&](unsigned d, bool values) {
+                    return (values ? value : key).template load<tile::U4>(d);
+                });
+            } else if constexpr (DensePagedPieces<Policy>) {
                 const auto page = Policy::read_kv_tile_pieces(args, key_begin, kv_head);
                 const auto pointer = [&](bool value) -> const std::uint8_t* {
                     if (column < page.begin || column >= page.end) return nullptr;

@@ -339,10 +339,13 @@ struct PreparedPagedRowPolicy : Base {
         attn::kv_grouped_rows::Pages pages;
     };
     static constexpr auto kv_form = F;
+    static constexpr bool kPagedPieces = true;
     static constexpr bool kPairedPagedKv = PairedPagedKv;
     static constexpr bool kKvStoreCanSkip = F != kv::Form::bf16;
-    static constexpr bool kPrefetchPacked = PairedPagedKv && paged_kv::hip_paged_4bit(F);
-    using KvPrefetchPiece = std::conditional_t<kPrefetchPacked, HipPaged4BitPacket, U4>;
+    static constexpr bool kCacheInt8Pages = PairedPagedKv && F == kv::Form::int8_token;
+    static constexpr bool kPrefetchPacked = PairedPagedKv;
+    using KvPrefetchPiece = std::conditional_t<kCacheInt8Pages, HipPagedInt8Packet,
+        std::conditional_t<kPrefetchPacked, HipPaged4BitPacket, U4>>;
 
     __device__ __forceinline__ static U4 expand_kv_piece(KvPrefetchPiece packet) requires kPrefetchPacked {
         return HipPagedHead<F>::template expand<U4>(packet);
@@ -377,19 +380,34 @@ struct PreparedPagedRowPolicy : Base {
         }
 
         template <bool Contiguous>
+        __device__ __forceinline__ HipPagedInt8Head int8_head(unsigned row, bool value) const requires kCacheInt8Pages {
+            return row < begin || row >= end ? HipPagedInt8Head{}
+                : HipPagedInt8Head::bind(layout, row_pointer<Contiguous>(row, value), head);
+        }
+
+        // Packed decode consumes K and V from the same token. Even when a
+        // tile straddles a ring wrap, use one directory entry per token.
+        __device__ __forceinline__ const std::uint8_t* int8_token_base(unsigned row) const requires kCacheInt8Pages {
+            if (row < begin || row >= end) return nullptr;
+            const auto physical = block ? slot + row : attn::kv_grouped_rows::physical_slot(slot + row, ring);
+            const auto* page = block ? block : pages.block(physical);
+            return page + pages.row_index(physical) * layout.bytes();
+        }
+
+        template <bool Contiguous>
         __device__ __forceinline__ KvPrefetchPiece piece(unsigned row, unsigned col, bool value) const {
             if (row < begin || row >= end) return {};
             const auto* src = row_pointer<Contiguous>(row, value);
             if constexpr (kPrefetchPacked)
                 return HipPagedHead<F>::bind(layout, src, head).prefetch(col);
-            else if constexpr (PairedPagedKv)
-                return HipPagedHead<F>::bind(layout, src, head).template load<U4>(col);
             else
                 return attn::kv_grouped_rows::read_piece<U4>(layout, src, head, col);
         }
     };
 
-    __device__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head) {
+    template <bool CachePage = false>
+    __device__ __forceinline__ static Tile bind_kv_tile(const Args& a, unsigned key, unsigned head,
+                                                       PagedTileCursor* cursor = nullptr) {
         namespace grouped = attn::kv_grouped_rows;
         constexpr unsigned rows = kDecodeKeyTileRows;
         const unsigned ring = a.wrapped ? a.cache_slots : 0U;
@@ -402,8 +420,30 @@ struct PreparedPagedRowPolicy : Base {
         // rings. Small or unaligned rings can wrap inside a tile.
         const bool one_block = (ring == 0U || ring - slot >= rows) &&
                                a.pages.block_rows - a.pages.row_index(slot) >= rows;
-        auto* block = one_block && begin < live ? a.pages.block(slot) : nullptr;
+        std::uint8_t* block = nullptr;
+        if (one_block && begin < live) {
+            if constexpr (CachePage) {
+                // Consecutive aligned tiles reuse the same directory entry.
+                const unsigned page = slot - a.pages.row_index(slot);
+                if (cursor->page != page) {
+                    cursor->block = a.pages.block(slot);
+                    cursor->page = page;
+                }
+                block = cursor->block;
+            } else {
+                block = a.pages.block(slot);
+            }
+        }
         return {a.pages, {a.kv_heads, Base::Shape::dim}, block, slot, ring, head, begin, live};
+    }
+
+    __device__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head) {
+        return bind_kv_tile(a, key, head);
+    }
+
+    __device__ __forceinline__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head,
+                                                              PagedTileCursor& cursor) requires kCacheInt8Pages {
+        return bind_kv_tile<true>(a, key, head, &cursor);
     }
 };
 

@@ -78,6 +78,7 @@
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_launch.hpp"
 
+#include <climits>
 #include <cstdint>
 #include <type_traits>
 
@@ -135,9 +136,15 @@ template <class P> constexpr unsigned projected_extent() {
 template <class P> concept DenseSink = requires(const typename P::Args& a, float& z) { z = P::sink(a, 0U, 0U); };
 template <class P> concept DenseRebasedSink = DenseSink<P> && requires { P::kRebaseSink; } && P::kRebaseSink;
 template <class P> concept DenseValueRows = requires { P::kValueRows; } && P::kValueRows;
-template <class P> concept DensePagedPieces = requires(const typename P::Args& a) {
+// The marker makes prepared page policies visible to the HIP host pass too.
+template <class P> concept DensePagedPieces = requires { requires P::kPagedPieces; } || requires(const typename P::Args& a) {
     P::read_kv_tile_pieces(a, 0U, 0U);
 };
+struct PagedTileCursor {
+    std::uint8_t* block{};
+    unsigned page = UINT_MAX;
+};
+template <class P> concept DenseCachedPagedInt8 = requires { requires P::kCacheInt8Pages; };
 template <class P> concept DenseRopeKey = requires { P::kRope; };
 template <class P> concept DenseCanonicalDecode = requires { P::kCanonicalDecode; } && P::kCanonicalDecode;
 template <class P> concept DenseFarNear = requires { P::kFarNearPrefill; } && P::kFarNearPrefill;
@@ -337,16 +344,24 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     KvPrefetch kreg[S::per_thread], vreg[S::per_thread];
     [[maybe_unused]] U4 klreg[Two ? S::per_thread : 1], vlreg[Two ? S::per_thread : 1];
     [[maybe_unused]] const unsigned read_begin = window_lo(pos_first, window);
+    [[maybe_unused]] PagedTileCursor page_cursor;
     const auto fetch = [&](unsigned kt) {
         constexpr bool paged = requires { P::read_kv_tile(a, kt, kvh, pos_last + 1U); };
         constexpr bool packed = DensePagedPieces<P>;
         static_assert(!(paged || packed) || (VRows && !Two && KR == 0U));
         [[maybe_unused]] const auto page = [&] {
-            if constexpr (packed) return P::read_kv_tile_pieces(a, kt, kvh);
+            if constexpr (DenseCachedPagedInt8<P>) return P::read_kv_tile_pieces(a, kt, kvh, page_cursor);
+            else if constexpr (packed) return P::read_kv_tile_pieces(a, kt, kvh);
             else if constexpr (paged) return P::read_kv_tile(a, kt, kvh, pos_last + 1U);
             else return 0U;
         }();
         const auto load = [&]<bool Contiguous>() {
+            [[maybe_unused]] const auto value = [&] {
+                if constexpr (DenseCachedPagedInt8<P>) {
+                    // The lane's V pieces have the same token (T is a multiple of 16).
+                    return page.template int8_head<Contiguous>(tid % 16U, true);
+                } else return 0U;
+            }();
 #pragma unroll
             for (unsigned i = 0; i < S::per_thread; ++i) {
                 const unsigned idx = tid + i * T;
@@ -366,7 +381,9 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                         }
                         kreg[i] = *reinterpret_cast<const U4*>(k + 8U * c);
                     }
-                    if constexpr (packed) {
+                    if constexpr (DenseCachedPagedInt8<P>) {
+                        vreg[i] = value.prefetch(8U * (idx / 16U));
+                    } else if constexpr (packed) {
                         vreg[i] = page.template piece<Contiguous>(idx % 16U, 8U * (idx / 16U), true);
                     } else if constexpr (VRows) {  // piece = 8 columns of one key row; consecutive threads = consecutive keys
                         const unsigned row = idx % 16U;

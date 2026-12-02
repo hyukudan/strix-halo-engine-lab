@@ -169,7 +169,7 @@ inline profile::Name scan_tier(int argc, const char* const* argv) {
 
 // lever: an engine's per-phase lever (its profile cell or its own option) selected the precision; the engine reports it.
 // fast_tier: an engine's FAST default whose 8-bit form holds a FAST gate v2 receipt (named by the engine profile).
-enum class Source : std::uint8_t { native = 0, tier = 1, explicit_option = 2, lever = 3, fast_tier = 4 };
+enum class Source : std::uint8_t { native = 0, tier = 1, explicit_option = 2, lever = 3, fast_tier = 4, capacity = 5 };
 [[nodiscard]] constexpr std::string_view source_name(Source s) noexcept {
     switch (s) {
         case Source::native: return "native";
@@ -177,6 +177,7 @@ enum class Source : std::uint8_t { native = 0, tier = 1, explicit_option = 2, le
         case Source::explicit_option: return "explicit";
         case Source::lever: return "lever";
         case Source::fast_tier: return "fast-default";
+        case Source::capacity: return "resident-capacity";
     }
     return "?";
 }

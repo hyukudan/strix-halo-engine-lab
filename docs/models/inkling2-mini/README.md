@@ -199,9 +199,14 @@ retires. Slot admission still budgets the maximum context of each accepted
 slot. Paged attention currently uses eager resident launches.
 
 - EXACT accepts `--kv native` and `--kv bf16`.
+- Inkling HIP FAST and TURBO start with BF16. If the admitted memory budget
+  limits the requested slots at the configured context, FAST tries paged INT8
+  and TURBO tries paged INT4. The compact form is selected when it admits more
+  slots. The startup receipt records the reason and the slot counts. An explicit
+  `--kv` takes precedence, and `STRIX_INK_KV_PAGED=0` disables the paged candidates.
 - With paging enabled, FAST and TURBO accept explicit `fp8`, `int8` and
   `int4` on both backends. CUDA also accepts `nvfp4` with power-of-two
-  scales. BF16 remains the default while gate v2 and timing are pending.
+  scales. CUDA defaults to BF16.
 - With paging disabled, CUDA retains its explicit TURBO
   `--kv fp8` option. FP8 uses E4M3 codes and one E8M0 scale per 32 values.
 
