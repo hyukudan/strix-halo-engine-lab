@@ -45,6 +45,10 @@ void grouped_tile_capacity() {
     static_assert(grouped::slices(0U, 0U) == 0U);
     static_assert(grouped::slices(32U, 0U) == 1U);
     static_assert(grouped::slices(17U, 16U) == 2U);
+    static_assert(grouped::slices(0U, 16U) == 0U);
+    static_assert(grouped::slices(16U, 16U) == 1U);
+    static_assert(grouped::slices(32U, 16U) == 2U);
+    static_assert(grouped::slices(~0U, 1U) == ~0U);
     static_assert(grouped::tile_capacity(0U, kTopK, kExperts) == 0U);
     static_assert(grouped::tile_capacity(512U, kTopK, kExperts) == 383U);
     std::mt19937 rng(9143U);

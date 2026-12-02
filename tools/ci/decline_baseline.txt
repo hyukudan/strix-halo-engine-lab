@@ -4,7 +4,6 @@
 apps/inkling2_mini_gpu_main.hpp|inkling2 verify window programs declined (unproven for this profile: the identity
 apps/inkling2_mini_gpu_main.hpp|strix-lowbit-pack/v2 declined (
 src/glm/engine/engine.hip|glm prefill seqpar auto declined: %s; legacy path\n
-src/glm/engine/engine.hip|glm prefill seqpar: rows=%u declined (requires even rows >= 2); legacy path\n
 src/hip_deepseek41_prefill.hip|declined
 src/hip_hyper_mix_launcher.hip|persistent HC inject fold declined: %s\n
 src/hip_hyper_mix_launcher.hip|qpf2k HC fold declined: %s\n
