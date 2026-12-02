@@ -2,6 +2,7 @@
 
 #include "core/residual_mix.hpp"
 #include "core/short_convolution.hpp"
+#include "strix/exec/route_counters.hpp"
 
 namespace strix::core::causal_conv {
 namespace detail {
@@ -45,7 +46,9 @@ hipError_t launch_with_residual(const ShortConvolution& plan, const Args& args, 
         const pointwise::Add add{lhs, rhs, sum};
         detail::convolve_add_kernel<RoundConv, Ops><<<blocks, LaunchPlan::threads, 0, stream>>>(plan, args, add);
     }
-    return hipGetLastError();
+    const auto status = hipGetLastError();
+    if (status == hipSuccess) exec::record_fusion_site(exec::FusionSite::scalar_conv_add);
+    return status;
 }
 
 // Each lane (or the head of a taped window) owns both operations on the
@@ -68,7 +71,9 @@ hipError_t launch_lanes_with_residual(const ShortConvolution& plan, const LaneAr
         const pointwise::Add tail{add.lhs, add.rhs, add.output};
         detail::convolve_lanes_add_kernel<RoundConv, Ops><<<grid, LaunchPlan::threads, 0, stream>>>(plan, args, tail);
     }
-    return hipGetLastError();
+    const auto status = hipGetLastError();
+    if (status == hipSuccess) exec::record_fusion_site(exec::FusionSite::lane_conv_add);
+    return status;
 }
 
 }  // namespace strix::core::causal_conv

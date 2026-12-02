@@ -198,12 +198,14 @@ public:
     ForwardGraph(const ForwardGraph&) = delete;
     ForwardGraph& operator=(const ForwardGraph&) = delete;
     ForwardGraph(ForwardGraph&& other) noexcept
-        : executable_(std::exchange(other.executable_, nullptr)), nodes_(std::exchange(other.nodes_, 0U)) {}
+        : executable_(std::exchange(other.executable_, nullptr)), nodes_(std::exchange(other.nodes_, 0U)),
+          route_counter_(std::exchange(other.route_counter_, {})) {}
     ForwardGraph& operator=(ForwardGraph&& other) noexcept {
         if (this != &other) {
             reset();
             executable_ = std::exchange(other.executable_, nullptr);
             nodes_ = std::exchange(other.nodes_, 0U);
+            route_counter_ = std::exchange(other.route_counter_, {});
         }
         return *this;
     }
@@ -212,10 +214,12 @@ public:
     template <class Work>
     bool record(Stream stream, bool& capturing, Work& work, bool allow_events = false) {
         reset();
+        const exec::GraphRecording recording;
         const auto graph = device::native::record_step_graph(stream, capturing, work);
         if (!graph) return false;
         const auto status = install(graph, allow_events);
         (void)STRIX_FORWARD_GRAPH_RT(GraphDestroy)(graph);
+        if (status == STRIX_FORWARD_GRAPH_RT(Success)) route_counter_.installed(recording);
         return status == STRIX_FORWARD_GRAPH_RT(Success);
     }
 
@@ -235,12 +239,14 @@ public:
 
     void launch(Stream stream) const {
         device::native::check(STRIX_FORWARD_GRAPH_RT(GraphLaunch)(executable_, stream), "launch forward graph");
+        route_counter_.launched();
     }
 
     void reset() noexcept {
         if (executable_) (void)STRIX_FORWARD_GRAPH_RT(GraphExecDestroy)(executable_);
         executable_ = nullptr;
         nodes_ = 0U;
+        route_counter_ = {};
     }
 
     [[nodiscard]] bool installed() const noexcept { return executable_ != nullptr; }
@@ -249,6 +255,7 @@ public:
 private:
     STRIX_FORWARD_GRAPH_RT(GraphExec_t) executable_{};
     std::size_t nodes_ = 0U;
+    exec::GraphRouteCounter route_counter_;
 };
 
 // One serial owner per workspace and stream. Stages that share a binding are

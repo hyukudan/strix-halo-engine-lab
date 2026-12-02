@@ -332,6 +332,7 @@ public:
                 propose(&next->verify, &next->context, storage);
             };
             tail_pending_ = true;
+            const exec::GraphRouteScope route(exec::GraphRoute::resident_lookahead);
             if (!slot.graph.try_launch_resident(stream_, width, work)) {
                 work();
                 ++eager_passes_;
@@ -363,6 +364,7 @@ public:
                 sampler ? sampler->policy() : TokenSamplingPolicy{},
                 sampler ? sampler->options().acceptance : SampledAcceptance::coupled,
                 sampler ? sampler->options().argmax_draft_below : 0.0F};
+            const exec::GraphRouteScope route(exec::GraphRoute::resident_verify);
             if (graphs_.try_launch(stream_, key, input, width, work)) return;
         }
         *eager_staging_.data = input;
@@ -535,6 +537,7 @@ private:
         if (slot.binding != binding) {
             slot.binding = binding;
             bool capturing = false;
+            const exec::GraphRouteScope route(exec::GraphRoute::resident_preview);
             if (!slot.graph.record(stream_, capturing, work)) {
 #if defined(__HIPCC__)
                 (void)hipGetLastError();

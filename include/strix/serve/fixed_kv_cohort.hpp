@@ -226,6 +226,8 @@ public:
     using PrefillPolicy = std::function<void(Decoder&, const CohortPrefillScope&, bool)>;
     using RequestWeightPolicy = std::function<const char*(Decoder&, const CohortPrefillScope&)>;
 
+    [[nodiscard]] exec::RouteCounters startup_route_counters() const noexcept override { return startup_routes_; }
+
     // Run after the slot allocation and prefix reservation of the selected
     // service. The pre-slot snapshot prices the full lazy slot promises.
     template <class Memory, class ReadMemory>
@@ -236,6 +238,7 @@ public:
             return {0U, 0U, "resident route"};
         }
         const auto captures = measure_startup("verify_graph_warmup", [&] {
+            const exec::RouteCounterScope count(exec::route_counters_enabled() ? &startup_routes_ : nullptr);
             return decoder_->prewarm_window_programs(true);
         });
         const auto bytes = decoder_->window_program_bytes();
@@ -1699,6 +1702,7 @@ private:
         return logits_;
     }
 
+    exec::RouteCounters startup_routes_;
     std::unique_ptr<Decoder> decoder_;
     std::uint64_t paged_prefix_budget_ = 0U;
     std::unique_ptr<session::PrefillArena> prefill_arena_;  // fence borrows decoder_

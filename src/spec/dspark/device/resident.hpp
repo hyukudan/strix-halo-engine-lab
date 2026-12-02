@@ -500,6 +500,7 @@ private:
                 // The block reads the anchor and frontier from its replay input.
                 const SoloGraphKey key{request.k, confidence, target_.graph_identity(), serve::launch_epoch()};
                 const exec::ResidentDraftVerifyInput input{.lease = {}, .frontier = position, .anchor = token};
+                const exec::GraphRouteScope route(exec::GraphRoute::draft);
                 if (solo_graphs_.try_launch(stream_, key, input, request.k,
                         [&](const exec::ResidentDraftVerifyInput* descriptor) {
                             enqueue_block_rows(0U, 0U, descriptor);

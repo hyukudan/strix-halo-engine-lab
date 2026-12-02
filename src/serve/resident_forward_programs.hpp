@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace strix::serve {
@@ -158,6 +159,8 @@ public:
     template <class Graphs, class Submission, class MakeLanes, class Work>
     bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
                                 Work& work, const exec::CohortProgramKey& key) {
+        const exec::GraphRouteScope route(key.step == exec::CohortStepClass::mixed ? exec::GraphRoute::mixed :
+            std::is_same_v<Graphs, exec::CohortTableGraphs> ? exec::GraphRoute::cohort_wide : exec::GraphRoute::cohort);
         return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block,
             [&] {
                 struct Leave {
@@ -267,9 +270,16 @@ public:
     template <class Work>
     bool try_window_graph(session::KvAppendChunk chunk, Work& work, bool taped) {
         window_replayed_ = false;
-        if (!window_program_ || (!step_graphs_ && !window_program_->resident_submit) ||
-            window_program_->block.h.rows != chunk.rows) return false;
-        if (!admits_resident_window() || !model_.admits_window_rows(chunk.rows, taped)) return false;
+        const auto decline = [](exec::WindowDecline reason) {
+            exec::record_window_decline(reason);
+            return false;
+        };
+        if (!step_graphs_ && (!window_program_ || !window_program_->resident_submit))
+            return decline(exec::WindowDecline::replay_off);
+        if (!window_program_) return decline(exec::WindowDecline::no_binding);
+        if (window_program_->block.h.rows != chunk.rows) return decline(exec::WindowDecline::row_mismatch);
+        if (!admits_resident_window() || !model_.admits_window_rows(chunk.rows, taped))
+            return decline(exec::WindowDecline::unsupported);
         const auto& program = *window_program_;
 #if !defined(__HIPCC__)
         if (program.pack_dense && resident_verify_profile_.units == 0U) {
@@ -296,11 +306,13 @@ public:
         };
         if (program.resident_submit) {
             (*program.resident_submit)(enqueue);
+            exec::record_window_admission();
             return true;
         }
         auto binding = program.binding;
         binding.taped = taped;
         binding.alternate_experts = alternate_experts_;
+        const exec::GraphRouteScope route(exec::GraphRoute::window);
 #if defined(__HIPCC__)
         const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding,
                                                   !prewarmed_windows_only_);
@@ -309,7 +321,9 @@ public:
 #endif
         window_replayed_ = ran;
         window_runs_ += ran ? 1U : 0U;
-        return ran;
+        if (!ran) return decline(exec::WindowDecline::unavailable);
+        exec::record_window_admission();
+        return true;
     }
 
     template <class Work>
@@ -337,6 +351,7 @@ public:
 #else
         constexpr bool capture_upload = false;
 #endif
+        const exec::GraphRouteScope route(exec::GraphRoute::plain);
         if (graph_.try_launch(stream_, step_graphs_, chunk.rows, true, model_.host_taps_off(),
                               {chunk.first_position, *step_token_}, enqueue, capture_upload)) {
             step_replayed_ = true;

@@ -3,6 +3,7 @@
 #include "strix/serve/decode_route.hpp"
 #include "strix/spec/verify/batched_sampled_window.hpp"
 #include "strix/exec/descriptor.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/mtp_context_draft.hpp"
 #include "strix/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
@@ -214,6 +215,7 @@ struct CohortPrefixImage {
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
+    [[nodiscard]] virtual exec::RouteCounters startup_route_counters() const noexcept { return {}; }
     // Bind host lookahead only around this forward. The callback has no device,
     // transport or user-visible side effects. Default backends run as before.
     [[nodiscard]] virtual bool supports_decode_overlap() const { return false; }

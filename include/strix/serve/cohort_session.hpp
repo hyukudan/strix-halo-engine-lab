@@ -97,6 +97,8 @@ private:
     void turn(SessionRuntime&);
     void apply_scheduler();
     void publish_scheduler();
+    void publish_route_counters(std::size_t finished);
+    [[nodiscard]] Json route_stats() const;
     [[nodiscard]] Json scheduler_admin(const HttpRequest&) const;
     [[nodiscard]] std::string scheduler_metrics() const;
 
@@ -112,6 +114,14 @@ private:
     std::unique_ptr<CohortLaneStore> home_;  // before cohort_: the decoder borrows it (CohortConfig::lane_home)
     CohortDecoder cohort_;
     session::KvStore store_;
+    // Written by the serial owner, copied only at completion boundaries.
+    struct RouteSnapshot {
+        exec::RouteCounters counts;
+        std::uint64_t finished_requests = 0;
+    };
+    exec::RouteCounters route_counters_;
+    mutable std::mutex route_snapshot_mutex_;
+    RouteSnapshot route_snapshot_;
     SessionRuntime runtime_;
     std::map<std::uint64_t, session::KvHandle> requests_;
     std::uint64_t next_request_ = 0;

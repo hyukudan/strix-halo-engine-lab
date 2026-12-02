@@ -1962,6 +1962,7 @@ private:
                 key.slots[lane] = lanes[lane].slot;
                 input.rows[lane] = {lanes[lane].position, lanes[lane].anchor};
             }
+            const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
             return lane_graphs_.try_launch(stream_, key, input, key.blocks * c_.block, [&](const LaneGraphInputs* device) {
                 forward_lane_blocks(lanes, depth, device->rows);
             });
@@ -2001,6 +2002,7 @@ private:
             auto* programs = staged_lane_graphs_.programs(key);
             if (!programs) return false;
             const auto* staged = staged_graph_input_->data();
+            const exec::GraphRouteScope route(exec::GraphRoute::draft_staged_lanes);
             return staged_lane_graphs_.try_launch(*programs, 0U, stream_, [&] {
                 forward_lane_blocks(lanes, depth, nullptr, false, staged, sampled, true);
             }, [&] {
@@ -2159,6 +2161,7 @@ private:
             const auto metadata = stage_context(anchor, token, true, exact_width);
             const auto key = solo_context_graph_key(proposals, metadata.tap_rows, c_.block, target_.graph_identity(),
                                                     row_weights, exact_width ? serve::launch_epoch() : 0U);
+            const exec::GraphRouteScope route(exec::GraphRoute::draft);
             const bool launched = graphs_.try_launch(stream_, key, metadata, proposals,
                                                      [&](const exec::DraftGraphInput* input) {
                 if (key.shape.context_rows != 0U) project_captured_context(input, key.shape.context_rows);

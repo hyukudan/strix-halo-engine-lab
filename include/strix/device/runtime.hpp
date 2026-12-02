@@ -16,6 +16,7 @@
 #include <string>
 #include "strix/device/graph_inspection.hpp"
 #include "strix/exec/graph_submission.hpp"
+#include "strix/exec/route_counters.hpp"
 
 #include "strix/device_allocation_error.hpp"
 #endif
@@ -196,6 +197,7 @@ public:
         if (!replay_descriptor()) throw std::logic_error("step graph has no editable replay descriptor");
         check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "replay device step descriptor");
         submissions_.submitted(nodes_, rows);
+        route_counter_.launched();
     }
 
     void invalidate() noexcept {
@@ -257,6 +259,7 @@ public:
         const auto expected = rebind ? session::StepReplayAction::replay : session::StepReplayAction::capture;
         if (policy_.select_bound(rows) != expected || (exec_ != nullptr) != rebind)
             throw std::logic_error("CUDA graph update requires the captured step width");
+        const exec::GraphRecording recording;
         const auto graph = record_step_graph(capture_stream, capturing_, work);
         if (!graph) return fail();
         static_assert(noexcept(inspect(graph)));
@@ -270,12 +273,16 @@ public:
             installed = instantiate(graph, rows);
         }
         (void)cudaGraphDestroy(graph);
+        if (installed) route_counter_.installed(recording);
         return installed || fail();
     }
 
     // A launch error can report prior asynchronous work. The caller treats it
     // as terminal instead of replaying work whose submission is uncertain.
-    void launch_program(Stream stream) { check(cudaGraphLaunch(exec_, stream), "launch bound program graph"); }
+    void launch_program(Stream stream) {
+        check(cudaGraphLaunch(exec_, stream), "launch bound program graph");
+        route_counter_.launched();
+    }
 #endif
 
 private:
@@ -297,6 +304,7 @@ private:
             }, [&] {
                 check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "launch step graph");
                 submissions_.submitted(nodes_, rows);
+                route_counter_.launched();
             },
             [&] { fail(); });
     }
@@ -336,13 +344,17 @@ private:
                 copy(device_, staging_, sizeof(*device_), host_to_device, stream);
             work();
         };
+        const exec::GraphRecording recording;
         const auto graph = record_step_graph(stream, capturing_, capture);
         if (!graph) return false;
         std::size_t count{};
         const bool instantiated = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident) &&
                                   instantiate(graph, rows);
         (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
-        if (instantiated) nodes_ = count;
+        if (instantiated) {
+            nodes_ = count;
+            route_counter_.installed(recording);
+        }
         return instantiated;
     }
 
@@ -368,6 +380,7 @@ private:
     unsigned instantiations_{};
     std::size_t nodes_{};
     exec::StepGraphSubmissions submissions_;
+    exec::GraphRouteCounter route_counter_;
 };
 
 using StepGraph = BasicStepGraph<>;

@@ -18,6 +18,7 @@
 #include <vector>
 
 namespace sv = strix::serve;
+namespace ex = strix::exec;
 namespace {
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -36,6 +37,11 @@ class Backend final : public sv::CohortBackend {
 public:
     explicit Backend(std::uint32_t slots = 2U, std::uint32_t pass_rows = 2U)
         : contexts(slots), retained(slots), pass_rows_(pass_rows) {}
+    [[nodiscard]] ex::RouteCounters startup_route_counters() const noexcept override {
+        ex::RouteCounters counts;
+        if (record_routes) counts.graphs[static_cast<std::size_t>(ex::GraphRoute::window)].captures = 2U;
+        return counts;
+    }
     std::uint32_t lanes() const override { return static_cast<std::uint32_t>(contexts.size()); }
     std::uint32_t rows_per_forward() const override { return pass_rows_; }
     std::uint32_t rows_per_round() const override { return lanes(); }
@@ -61,6 +67,18 @@ public:
     void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> ids,
                 std::span<std::uint32_t> top) override {
         backend_contract(pending.empty(), "verify overlaps an uncommitted batch");
+        if (record_routes) {
+            if (!graph_installed_) {
+                const ex::GraphRouteScope route(ex::GraphRoute::cohort);
+                const ex::GraphRecording recording;
+                ex::record_fusion_site(ex::FusionSite::lane_conv_add);
+                graph_.installed(recording);
+                graph_installed_ = true;
+            }
+            graph_.launched();
+            ex::record_window_decline(ex::WindowDecline::unsupported);
+            ex::record_advance_use(ex::AdvanceRoute::plain);
+        }
         max_groups = std::max(max_groups, groups.size());
         backend_contract(groups.size() == ids.size() && ids.size() == top.size(), "batch shape mismatch");
         const auto passes = sv::plan_cohort_passes(static_cast<unsigned>(groups.size()), pass_rows_);
@@ -122,12 +140,14 @@ public:
     std::vector<std::vector<std::uint32_t>> contexts, retained;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
-    bool sampled = false, retain = false, group_prefill = false;
+    bool sampled = false, retain = false, group_prefill = false, record_routes = false;
     std::uint32_t group_calls = 0;
     unsigned max_passes = 0;
     std::array<float, 3> logits{-4.0F, 3.0F, 2.0F};
 private:
     std::uint32_t pass_rows_;
+    ex::GraphRouteCounter graph_;
+    bool graph_installed_ = false;
 };
 
 sv::GenerationJob job(std::vector<std::uint32_t> prompt, std::uint32_t count = 4) {
@@ -523,8 +543,43 @@ void exercise_idle_and_annotate() {
     }
 }
 
+void exercise_graph_route_accounting() {
+    ex::RouteCounters counts;
+    const ex::RouteCounterScope owner(&counts);
+    ex::GraphRouteCounter graph;
+    {
+        const ex::GraphRecording failed;
+        ex::record_fusion_site(ex::FusionSite::read_norm, 9U);
+    }
+    {
+        const ex::GraphRouteScope route(ex::GraphRoute::window);
+        const ex::GraphRecording recording;
+        ex::record_fusion_site(ex::FusionSite::read_norm, 2U);
+        graph.installed(recording);
+    }
+    graph.launched();
+    graph.launched();
+    ex::record_fusion_site(ex::FusionSite::read_norm, 3U);
+    ex::record_window_admission();
+    const auto& window = counts.graphs[static_cast<std::size_t>(ex::GraphRoute::window)];
+    check(window.captures == 1U && window.launches == 2U && window.replays == 1U &&
+          counts.fusion[static_cast<std::size_t>(ex::FusionSite::read_norm)] == 7U && counts.windows_admitted == 1U,
+          "graph fusion counted recording work or lost a replay");
+    ex::GraphRouteCounter joined;
+    {
+        const ex::GraphRouteScope route(ex::GraphRoute::speculative_full_step);
+        const ex::GraphRecording recording;
+        graph.launched();
+        joined.installed(recording);
+    }
+    joined.launched();
+    check(window.launches == 2U && counts.fusion[static_cast<std::size_t>(ex::FusionSite::read_norm)] == 9U,
+          "a graph included in a capture must count its fused work through the containing graph");
+}
+
 void exercise_scheduler() {
     Backend backend;
+    backend.record_routes = true;
     backend.retain = true;
     sv::GenerationQueue queue;
     sv::CohortConfig config;
@@ -583,6 +638,18 @@ void exercise_scheduler() {
     };
     check(http("GET", "/admin/sched", {}, false).status == 401, "scheduler admin bypassed authentication");
     check(http("GET", "/test").body == "\"original route\"", "scheduler setup replaced another route");
+    check(http("GET", "/stats", {}, false).status == 401, "route stats bypassed authentication");
+    const auto initial_stats = http("GET", "/stats");
+    const auto initial_payload = sv::parse_json(initial_stats.body);
+    const auto* initial_routes = initial_payload.find("route_counters");
+    check(initial_stats.status == 200 && (initial_routes != nullptr) == ex::route_counters_enabled(),
+          "route stats endpoint ignored the switch");
+    if (initial_routes) {
+        check(initial_routes->find("schema")->as_string() == "strix-route-counters/v1" &&
+              initial_routes->find("finished_requests")->as_int() == 0 &&
+              initial_routes->find("graphs")->find("window")->find("captures")->as_int() == 2,
+              "route stats omitted startup counters");
+    }
     auto a = queue.submit(job({10, 11, 12}, 1));
     auto b = queue.submit(job({20, 21, 22}, 1));
     drain_owner(session.runtime(), queue);
@@ -592,6 +659,18 @@ void exercise_scheduler() {
     const auto warm = queue.submit(follow);
     drain_owner(session.runtime(), queue);
     check(drain(warm) == solo(follow) && annotated, "prefix hit did not select lane 1 or reach annotate");
+    const auto after_warm = sv::parse_json(http("GET", "/stats").body);
+    if (const auto* routes = after_warm.find("route_counters")) {
+        const auto* graph = routes->find("graphs")->find("cohort");
+        const auto launches = graph->find("launches")->as_int();
+        check(routes->find("finished_requests")->as_int() == 3 && launches > 1 &&
+              graph->find("captures")->as_int() == 1 && graph->find("replays")->as_int() == launches - 1 &&
+              routes->find("fusion_sites")->find("lane_conv_add")->as_int() == launches &&
+              routes->find("window_declines")->find("unsupported")->as_int() == launches &&
+              routes->find("advance_used")->find("plain")->as_int() == launches,
+              "request-boundary stats lost or double-counted work");
+    }
+
     const auto cold = queue.submit(job({1, 2, 3}, 6));
     session.runtime().step(false);
     cold->cancel();
@@ -805,6 +884,7 @@ int main() {
         exercise_sampling();
         exercise_hooks();
         exercise_idle_and_annotate();
+        exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();
         exercise_arrival_gather();

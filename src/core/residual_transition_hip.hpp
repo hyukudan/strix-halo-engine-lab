@@ -10,6 +10,7 @@
 #include "core/residual_mix.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
 #include "ops/norm/row_reduction.hpp"
+#include "strix/exec/route_counters.hpp"
 
 #include <optional>
 
@@ -125,7 +126,12 @@ inline std::optional<Error> try_launch_residual_read_norm(
         args.norm[q] = {gains[q], normalized[q].data()};
     }
     if (!hip_transition_admits(args)) return std::nullopt;
-    return launch_transition(args, stream);
+    const auto status = launch_transition(args, stream);
+    if (status == hipSuccess) {
+        exec::record_fusion_site(exec::FusionSite::read_norm);
+        exec::record_fusion_site(exec::FusionSite::read_norm_queries, raw.size());
+    }
+    return status;
 }
 
 }  // namespace strix::core::residual_mix

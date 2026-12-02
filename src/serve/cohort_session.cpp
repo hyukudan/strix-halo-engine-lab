@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <locale>
 #include <sstream>
 
@@ -35,6 +36,42 @@ CohortConfig with_home(CohortConfig config, CohortLaneStore* home) {
     return config;
 }
 
+constexpr auto graph_names = std::to_array({"plain", "cohort", "cohort_wide", "mixed", "window", "draft",
+    "draft_lanes", "draft_staged_lanes", "speculative_round", "speculative_target", "speculative_continuation",
+    "speculative_full_step", "resident_verify", "resident_lookahead", "resident_preview"});
+constexpr auto window_decline_names = std::to_array({"no_binding", "replay_off", "row_mismatch", "unsupported", "unavailable"});
+constexpr auto fusion_names = std::to_array({"read_norm", "read_norm_queries", "scalar_conv_add", "lane_conv_add"});
+constexpr auto advance_names = std::to_array({"plain", "solo_verify", "mixed_verify"});
+static_assert(graph_names.size() == static_cast<std::size_t>(exec::GraphRoute::count));
+static_assert(window_decline_names.size() == static_cast<std::size_t>(exec::WindowDecline::count));
+static_assert(fusion_names.size() == static_cast<std::size_t>(exec::FusionSite::count));
+static_assert(advance_names.size() == static_cast<std::size_t>(exec::AdvanceRoute::count));
+constexpr const char* route_counter_schema = "strix-route-counters/v1";
+
+Json named_counts(const auto& names, const auto& values) {
+    Json::Object counts;
+    counts.reserve(names.size());
+    for (std::size_t i = 0U; i < names.size(); ++i) counts.emplace_back(names[i], Json(values[i]));
+    return Json(std::move(counts));
+}
+
+Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finished_requests) {
+    Json::Object graphs;
+    graphs.reserve(graph_names.size());
+    for (std::size_t i = 0U; i < graph_names.size(); ++i) {
+        const auto& graph = counts.graphs[i];
+        graphs.emplace_back(graph_names[i], Json(Json::Object{{"captures", Json(graph.captures)},
+            {"launches", Json(graph.launches)}, {"replays", Json(graph.replays)}}));
+    }
+    return Json(Json::Object{
+        {"schema", Json(route_counter_schema)}, {"finished_requests", Json(finished_requests)},
+        {"graphs", Json(std::move(graphs))}, {"window_admissions", Json(counts.windows_admitted)},
+        {"window_declines", named_counts(window_decline_names, counts.window_declines)},
+        {"fusion_sites", named_counts(fusion_names, counts.fusion)},
+        {"advance_used", named_counts(advance_names, counts.advance_used)},
+    });
+}
+
 } // namespace
 
 CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, CohortConfig config,
@@ -46,6 +83,8 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
       prompt_group_(config.prompt_group),
       home_(lane_home(backend, owner_.retention)), cohort_(backend, with_home(std::move(config), home_.get())),
       store_(slots_, 1U, request_lease_hooks()),
+      route_counters_(exec::route_counters_enabled() ? backend.startup_route_counters() : exec::RouteCounters{}),
+      route_snapshot_{route_counters_},
       runtime_(queue, *this, store_, {.enabled = false, .store = false}, [&] {
           SessionHooks hooks;
           hooks.disable_native_cache = true;
@@ -115,12 +154,11 @@ void CohortSession::configure_api(ApiConfig& config) const {
         value.set("queue_admission", Json(std::string(selection == QueueSelection::fifo ? "fifo"
             : selection == QueueSelection::short_first ? "shortest" : "longest")));
     };
-    if (owner_.scheduler_admin) {
-        config.route_data = [this, previous = std::move(config.route_data)](const HttpRequest& request) -> std::optional<Json> {
-            if (request.path == "/admin/sched") return scheduler_admin(request);
-            return previous ? previous(request) : std::nullopt;
-        };
-    }
+    config.route_data = [this, previous = std::move(config.route_data)](const HttpRequest& request) -> std::optional<Json> {
+        if (request.method == "GET" && request.path == "/stats") return route_stats();
+        if (owner_.scheduler_admin && request.path == "/admin/sched") return scheduler_admin(request);
+        return previous ? previous(request) : std::nullopt;
+    };
     if (owner_.scheduler_metrics) {
         if (config.metrics_data) {
             config.metrics_data = [this, previous = std::move(config.metrics_data)](const QueueSnapshot& queue) {
@@ -257,6 +295,28 @@ std::string CohortSession::scheduler_metrics() const {
     return lines.str();
 }
 
+void CohortSession::publish_route_counters(std::size_t finished) {
+    RouteSnapshot snapshot;
+    {
+        const std::lock_guard lock(route_snapshot_mutex_);
+        route_snapshot_.counts = route_counters_;
+        route_snapshot_.finished_requests += finished;
+        snapshot = route_snapshot_;
+    }
+    const auto body = route_counters_json(snapshot.counts, snapshot.finished_requests).dump();
+    std::fprintf(stderr, "%s %s\n", route_counter_schema, body.c_str());
+}
+
+Json CohortSession::route_stats() const {
+    if (!exec::route_counters_enabled()) return Json::object();
+    RouteSnapshot snapshot;
+    {
+        const std::lock_guard lock(route_snapshot_mutex_);
+        snapshot = route_snapshot_;
+    }
+    return Json(Json::Object{{"route_counters", route_counters_json(snapshot.counts, snapshot.finished_requests)}});
+}
+
 void CohortSession::prefill(std::span<const std::uint32_t>, session::KvHandle&) {
     throw std::logic_error("cohort session requires its shared owner");
 }
@@ -266,6 +326,8 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 }
 
 void CohortSession::turn(SessionRuntime& owner) {
+    const bool count_routes = exec::route_counters_enabled();
+    const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
     bool wait = cohort_.idle() && !owner_.idle;
     const bool from_idle = cohort_.idle();
@@ -333,7 +395,10 @@ void CohortSession::turn(SessionRuntime& owner) {
             queue_.wait_for_work_until(last_idle_ + owner_.idle_interval);
         }
     }
-    for (auto& result : cohort_.take_finished()) {
+    auto finished = cohort_.take_finished();
+    // Publish before completing the tickets, so a client can immediately poll /stats.
+    if (count_routes && !finished.empty()) publish_route_counters(finished.size());
+    for (auto& result : finished) {
         const auto handle = requests_.at(result.id);
         const auto& taken = owner.inspect(handle);
         const auto& job = taken.job;

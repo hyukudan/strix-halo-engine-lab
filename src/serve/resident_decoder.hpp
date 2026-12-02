@@ -1172,6 +1172,7 @@ public:
         slots_.front()->state().adopt_resident_tape({first, width}, history_backup_.span());
         resident_preview_ = false;
         ++solo_preview_used_;
+        exec::record_advance_use(exec::AdvanceRoute::solo_verify);
     }
 
     void discard_resident_preview() {
@@ -1870,6 +1871,7 @@ private:
         decode_slot_work_ = {decode_advance_width_, 1U, 0U, 1U, 0U, 0U, top.size_bytes(), 0U, decode_advance_width_};
         if (!async_decode_.pending()) decode_advance_width_ = 0U;
         ++plain_advance_used_;
+        exec::record_advance_use(exec::AdvanceRoute::plain);
         return true;
     }
 
@@ -2737,6 +2739,7 @@ private:
         }
         mixed_preview_->publish();
         ++mixed_preview_used_;
+        exec::record_advance_use(exec::AdvanceRoute::mixed_verify);
         return true;
     }
 

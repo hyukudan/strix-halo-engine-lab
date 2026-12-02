@@ -356,6 +356,7 @@ public:
             bucket.key = key;
         }
         const auto before = bucket.graph.instantiations();
+        const exec::GraphRouteScope route(exec::GraphRoute::speculative_round);
         const bool ran = bucket.graph.try_launch_resident(stream_, width, [&] {
             work(table_.data(), bucket.graph.capturing());
         }, static_cast<unsigned>(table_.span().size()));
@@ -393,6 +394,7 @@ public:
             if (target.full_step_binding == full_binding) {
                 const auto captures = target.full_step.instantiations();
                 const auto nodes = target.full_step.submissions().nodes;
+                const exec::GraphRouteScope route(exec::GraphRoute::speculative_full_step);
                 if (target.full_step.try_launch_resident(stream_, width, [&] {
                         before(table_.data());
                         forward(table_.data());
@@ -413,9 +415,12 @@ public:
             // Keep the installed bucket when another native route uses its
             // width. The lane directory works for the eager submission too.
             forward(table_.data());
-        } else if (!target.graph.try_launch_resident(stream_, width, [&] { forward(table_.data()); }, capacity)) {
-            device::native::synchronize(stream_);
-            return {};
+        } else {
+            const exec::GraphRouteScope route(exec::GraphRoute::speculative_target);
+            if (!target.graph.try_launch_resident(stream_, width, [&] { forward(table_.data()); }, capacity)) {
+                device::native::synchronize(stream_);
+                return {};
+            }
         }
         // A full bucket can retain its first compatible head and draft. A
         // change in live geometry runs the exact continuation without evicting
@@ -423,6 +428,7 @@ public:
         const auto initial_continuations = target.continuation.instantiations();
         if (compatible && continuation_binding && reply_rows == width) {
             if (!target.continuation_binding) target.continuation_binding = continuation_binding;
+            const exec::GraphRouteScope route(exec::GraphRoute::speculative_continuation);
             if (target.continuation_binding == continuation_binding &&
                 target.continuation.try_launch_resident(stream_, width, [&] {
                     complete(target.continuation.capturing());
