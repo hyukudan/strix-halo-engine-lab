@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/dist/run_ahead.hpp"
 #include "strix/env_flags.hpp"
 
 #include <cstddef>
@@ -11,15 +12,28 @@
 
 namespace strix::serve {
 
+// One reading of STRIX_SERVE_DECODE_ADVANCE, three states. Unset keeps the linear single-pass advance on and the
+// extended paged / split-cohort routes (resident_async_decode.hpp) off; exactly "1" asks for both; exactly "0"
+// disables every advance.
+[[nodiscard]] inline const char* decode_advance_setting() {
+    static const char* const raw = envcfg::text("STRIX_SERVE_DECODE_ADVANCE");
+    return raw;
+}
+
 [[nodiscard]] inline bool decode_advance_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_SERVE_DECODE_ADVANCE", true, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::parse_flag(decode_advance_setting(), true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+[[nodiscard]] inline bool extended_decode_advance_enabled() {
+    static const bool enabled = envcfg::parse_flag(decode_advance_setting(), false, EnvFlagMatch::exact);
     return enabled;
 }
 
 // Local HIP decode uses the shared device successor. Keep the existing
 // advance default and let the HIP switch opt out without disabling replay.
 [[nodiscard]] inline bool hip_resident_decode_advance_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_HIP_RUN_AHEAD", true);
+    static const bool enabled = envcfg::parse_flag(dist::hip_run_ahead_setting(), true);
     return enabled && decode_advance_enabled();
 }
 

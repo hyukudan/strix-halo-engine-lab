@@ -8,8 +8,15 @@
 
 namespace strix::dist {
 
+// One reading of STRIX_HIP_RUN_AHEAD, three states: unset, "0", "1". The pair transport run-ahead below is opt-in
+// (only a leading '1' enables it); the local resident HIP decode advance (serve/async_decode.hpp) is opt-out (only a
+// leading '0' disables it). Both read this value, so the switch has one owner and no second default.
+inline const char* hip_run_ahead_setting() {
+    return envcfg::text("STRIX_HIP_RUN_AHEAD");
+}
+
 inline bool hip_run_ahead_enabled() {
-    return envcfg::flag("STRIX_HIP_RUN_AHEAD", false);
+    return envcfg::parse_flag(hip_run_ahead_setting(), false);
 }
 
 // Capacity is chosen at setup from the largest admitted step. The progress

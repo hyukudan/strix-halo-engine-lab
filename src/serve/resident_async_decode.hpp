@@ -3,6 +3,7 @@
 #include "core/pointwise.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/step_lanes.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_mailbox.hpp"
 #include "strix/session/step_replay.hpp"
 
@@ -16,12 +17,9 @@
 
 namespace strix::serve {
 
-// Keep the new routes opt-in until their native identity gate. The original
-// linear single-pass path still follows the scheduler's default.
-[[nodiscard]] inline bool extended_decode_advance_enabled() {
-    static const bool enabled = env_flag_default_off("STRIX_SERVE_DECODE_ADVANCE");
-    return enabled;
-}
+// The new routes stay opt-in until their native identity gate
+// (extended_decode_advance_enabled, strix/serve/async_decode.hpp). The
+// original linear single-pass path still follows the scheduler's default.
 
 // The source is from the current target's picks. An invalid pick will
 // fail current-round validation; use a valid embedding address meanwhile.
