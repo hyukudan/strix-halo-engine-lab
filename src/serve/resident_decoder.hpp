@@ -921,7 +921,10 @@ public:
     // FixedKvCohort calls this before operations that may change the live
     // slot set or borrow the forward workspace.
     void discard_plain_decode_advance() {
-        if (async_decode_.pending()) ++plain_advance_discarded_;
+        if (async_decode_.pending()) {
+            ++plain_advance_discarded_;
+            trace_decode_advance("discard", async_decode_.rows().size(), decode_advance_work_);
+        }
         try {
             async_decode_.discard(stream_.get());
         } catch (...) {
@@ -930,7 +933,7 @@ public:
             throw;
         }
         decode_advance_replay_ = {};
-        decode_advance_width_ = 0U;
+        decode_advance_work_ = {};
     }
 
     void discard_mixed_decode_advance() { discard_mixed_preview(); }
@@ -1595,7 +1598,7 @@ private:
                     if (graphs.instantiations() != before) ++decode_slot_work_.captures;
                     else ++decode_slot_work_.replays;
                     if constexpr (!std::is_same_v<BindReplay, std::nullptr_t>)
-                        bind_replay(graphs, width, capture_head);
+                        bind_replay(graphs, width, capture_head, key);
                 }
             };
             if (width > exec::kStepMaskRows) {
@@ -1623,6 +1626,15 @@ private:
             std::cerr << Model::short_name << " HIP served cohort lanes rows=" << rows << '\n';
         return ran ? width : rows;
     }
+
+    struct HipSplitDecodePass {
+        unsigned first = 0U, rows = 0U;
+        ResidentAppendKind kind{};
+        exec::CohortProgramKey key{};
+        std::function<void()> head;
+    };
+
+    void replay_hip_split_decode(unsigned lanes);
 #endif
 
 #if !defined(__HIPCC__)
@@ -1754,8 +1766,7 @@ private:
         return checked_pick(greedy.token(row));
     }
 
-    // A replayable graph can use paged KV. A tentative successor needs its
-    // writes to be preallocated before the host reserves that next frontier.
+    // The speculative verify preview still requires linear resident BF16.
     [[nodiscard]] bool preview_kv_is_preallocated() const {
         return !layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
             layout_.host_kv_elements_per_plane() == 0U;
@@ -1769,9 +1780,33 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots, bool incumbent = false) {
+    // The append transaction owns the frontier. Page reservations only make
+    // the write destinations private and available in stream order.
+    [[nodiscard]] bool reserve_decode_advance_pages(std::span<const ResidentAsyncDecode::Row> rows,
+                                                    unsigned lead, bool current = false) {
+        if (!layout_.paged()) return true;
+        try {
+            for (const auto& row : rows) {
+                const auto position = current ? row.position - 1U : row.position + lead;
+                slots_[row.slot]->reserve_append_pages({position, 1U});
+            }
+        } catch (const DeviceAllocationError&) {
+            return false;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool reserve_decode_advance(std::span<const unsigned> slots, bool incumbent = false,
+                                              unsigned passes = 1U) {
+        const auto form = layout_.kv_form();
+        const bool hip_paged = Backend::kBackendHip && layout_.paged() &&
+            (form == kv::Form::bf16 || form == kv::Form::int8_token || form == kv::Form::int4_g16) && replayable_kv();
+        const bool extended = passes > 1U || hip_paged;
         const bool stable_image = decode_only_weight_routes_ ? incumbent : !calibrated_decode_;
-        if (!backend_.programs().advances_greedy() || !preview_kv_is_preallocated() ||
+        if (!backend_.programs().advances_greedy() || (!preview_kv_is_preallocated() && !hip_paged) ||
+            (extended && !extended_decode_advance_enabled()) ||
             !stable_image || has_incumbent_weight_timing() ||
             !draft_taps_.span().empty() || cohort_tap_rows_ != 0U || speculative_round_draft_) return false;
         async_rows_.clear();
@@ -1781,13 +1816,16 @@ private:
             if (!decode_advance_position(position)) return false;
             async_rows_.push_back({slot, position, owner.history()});
         }
-        if (!async_decode_.reserve(async_rows_, backend_.programs().decode_status_capacity())) return false;
+        // The current append must fit for every lane before any optional
+        // successor storage can consume the remaining capacity.
+        if (!reserve_decode_advance_pages(async_rows_, 0U, true)) return false;
+        if (!async_decode_.reserve(async_rows_, backend_.programs().decode_status_capacity(), passes)) return false;
         try {
             greedy_.reserve_device_only();
         } catch (const std::exception&) {
             return false;
         }
-        return true;
+        return reserve_decode_advance_pages(async_rows_, 0U);
     }
 
     enum class DecodeAdvance { current, submit, roll };
@@ -1795,7 +1833,8 @@ private:
 
     template <class Replay>
     void submit_decode_advance(DecodeAdvanceInput input, Replay replay, unsigned width = 1U) {
-        decode_advance_width_ = width;
+        decode_advance_work_ = {.physical_rows = width, .passes = 1U, .replays = 1U,
+                                .max_pass_rows = width};
         input.active_rows = static_cast<unsigned>(async_decode_.rows().size());
         decode_advance_replay_ = [this, input, replay, width] {
             device::native::check(core::pointwise::elements(width, input, stream_.get()),
@@ -1804,6 +1843,17 @@ private:
             backend_.programs().prepare_overlap();
         };
         queue_decode_reply(DecodeAdvance::submit);
+    }
+
+    void trace_decode_advance(const char* event, std::size_t slots, const CohortVerifyWork& work) const {
+        static const bool trace = envcfg::flag("STRIX_DECODE_ADVANCE_TRACE", false);
+        if (!trace) return;
+        std::fprintf(stderr, "strix-decode-advance-live/v1 model=%s event=%s kv=%.*s paged=%u slots=%zu "
+                     "passes=%u physical_rows=%u max_pass_rows=%u replays=%u submit=%llu use=%llu discard=%llu\n",
+                     Model::model_id, event, static_cast<int>(kv::name(layout_.kv_form()).size()),
+                     kv::name(layout_.kv_form()).data(), static_cast<unsigned>(layout_.paged()), slots,
+                     work.passes, work.physical_rows, work.max_pass_rows, work.replays,
+                     plain_advance_submitted_, plain_advance_used_, plain_advance_discarded_);
     }
 
     void queue_decode_reply(DecodeAdvance action) {
@@ -1825,12 +1875,15 @@ private:
                     break;
             }
         });
-        if (action != DecodeAdvance::current) ++plain_advance_submitted_;
         try {
             for (const auto pick : async_decode_.current_tokens()) (void)checked_pick(pick);
         } catch (...) {
             discard_plain_decode_advance();
             throw;
+        }
+        if (action != DecodeAdvance::current) {
+            ++plain_advance_submitted_;
+            trace_decode_advance("submit", async_decode_.rows().size(), decode_advance_work_);
         }
     }
 
@@ -1860,7 +1913,9 @@ private:
                     });
                     decode_advance_replay_ = {};
                 }
-            }, [] {}, [&] {
+            }, [&] {
+                if (std::exchange(roll, false)) roll = reserve_decode_advance_pages(async_decode_.rows(), 1U);
+            }, [&] {
                 for (const auto pick : top) (void)checked_pick(pick);
             });
         } catch (...) {
@@ -1872,10 +1927,12 @@ private:
 #if !defined(__HIPCC__)
         split_score_rows_ = 0U;
 #endif
-        decode_slot_work_ = {decode_advance_width_, 1U, 0U, 1U, 0U, 0U, top.size_bytes(), 0U, decode_advance_width_};
-        if (!async_decode_.pending()) decode_advance_width_ = 0U;
+        decode_slot_work_ = decode_advance_work_;
+        decode_slot_work_.d2h_bytes = top.size_bytes();
         ++plain_advance_used_;
         exec::record_advance_use(exec::AdvanceRoute::plain);
+        trace_decode_advance("use", slots.size(), decode_slot_work_);
+        if (!async_decode_.pending()) decode_advance_work_ = {};
         return true;
     }
 
@@ -2273,11 +2330,15 @@ private:
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
     core::ResidentGreedy greedy_;
-    unsigned decode_advance_width_ = 0U;
+    CohortVerifyWork decode_advance_work_{};
     unsigned long long plain_advance_submitted_ = 0U, plain_advance_used_ = 0U, plain_advance_discarded_ = 0U;
     ResidentAsyncDecode async_decode_;
     std::vector<ResidentAsyncDecode::Row> async_rows_;
     std::function<void()> decode_advance_replay_;
+#if defined(__HIPCC__)
+    std::vector<HipSplitDecodePass> hip_split_decode_passes_;
+    std::unique_ptr<device::native::Buffer<exec::StepBlock>> hip_split_decode_blocks_;
+#endif
     std::optional<core::CohortGreedyPrefix> mixed_greedy_prefix_;
     std::optional<device::native::Buffer<float>> verify_logits_;
     std::optional<core::ResidentGreedy> verify_greedy_;

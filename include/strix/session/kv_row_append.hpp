@@ -1380,6 +1380,18 @@ public:
 
     void restore_pages(const PageSnapshot& saved, unsigned rows) { pages_.value().restore(saved, rows); }
 
+    // Reserve writable pages for a validated current or future append. Page
+    // residency is separate from the logical frontier published by the state.
+    void reserve_append_pages(KvAppendChunk chunk) {
+        if (!pages_) return;
+        const auto& live = state();
+        if (live.staged() || live.poisoned() || chunk.first_position < live.committed())
+            throw std::logic_error("invalid resident KV reservation frontier");
+        if (!plan_.admits_sequence(chunk.first_position, chunk.rows))
+            throw std::invalid_argument("resident KV reservation exceeds the session context");
+        pages_->ensure(chunk.first_position, chunk.rows);
+    }
+
     // The slot keeps the convolution tape across resets (RowAppendState::bind_convolution_tape). It may be
     // bound before the first reset: the size check then uses the plan, and reset hands the tape to the state.
     void bind_convolution_tape(std::span<float> tape, unsigned rows) {

@@ -254,6 +254,21 @@ public:
         submissions_.submitted(nodes(last_width_), rows);
     }
 
+    // A logical round may visit several cache entries over the same block.
+    // Retain their keys, never pointers into the evictable program cache.
+    [[nodiscard]] std::size_t device_replay_nodes(unsigned width, const Binding& binding) const noexcept {
+        if (!this->external_upload_ || layout_ != GraphRows::cohort) return 0U;
+        const Key key{{WidthGraphKind::cohort, width, width}, binding};
+        return graphs_.nodes([&](const Key& candidate) { return candidate == key; });
+    }
+
+    void replay_device_descriptor(Stream stream, unsigned rows, unsigned width, const Binding& binding) {
+        const auto count = device_replay_nodes(width, binding);
+        if (count == 0U || !graphs_.replay_cached(Key{{WidthGraphKind::cohort, width, width}, binding}, stream))
+            throw std::logic_error("keyed graph lost its split decode replay program");
+        submissions_.submitted(count, rows);
+    }
+
     void invalidate() noexcept { last_program_ = nullptr; graphs_.clear(); }
     void reset() noexcept { invalidate(); }
     void reset_limit(std::size_t limit) noexcept {

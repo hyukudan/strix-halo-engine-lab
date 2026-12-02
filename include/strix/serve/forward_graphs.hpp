@@ -348,6 +348,14 @@ public:
         return programs && programs->stages ? programs->stages[0].graph.nodes() : 0U;
     }
 
+    bool replay_cached(const Key& key, Stream stream) {
+        const auto* programs = cache_.most_recent_if([&](const Key& candidate) { return candidate == key; });
+        if (!programs || !programs->stages || !programs->stages[0].graph.installed()) return false;
+        programs->stages[0].graph.launch(stream);
+        ++runs_;
+        return true;
+    }
+
     [[nodiscard]] bool capturing() const noexcept { return capturing_; }
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
     [[nodiscard]] std::uint64_t runs() const noexcept { return runs_; }

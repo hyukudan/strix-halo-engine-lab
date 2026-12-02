@@ -881,6 +881,81 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
     return 0;
 }
 
+inline int decode_advance_identity(const char* checkpoint, unsigned lanes, std::string_view form) {
+    if (!kFixtureHip || (lanes != 1U && lanes != 32U && lanes != 64U))
+        throw std::invalid_argument("advance identity requires HIP and 1, 32 or 64 lanes");
+    const auto kv_form = form == "int8" ? kv::Form::int8_token : form == "int4" ? kv::Form::int4_g16 : kv::Form::bf16;
+    if (form != "bf16" && form != "bf16-paged" && form != "int8" && form != "int4")
+        throw std::invalid_argument("advance identity KV must be bf16, bf16-paged, int8 or int4");
+    const bool paged = form != "bf16";
+    constexpr unsigned context = 256U, chunk = 128U, rounds = 4U;
+    MiniResidentDecoder decoder(checkpoint, context, chunk, true, true, weight::kBf16WeightStorage,
+        0U, false, lanes, 0U, false, false, false, MiniLowBitRows{}, lanes, false, true, kv_form, 0U, false, 0U, 0U, paged);
+    decoder.set_wide_served_rows(false);
+    decoder.allocate_slots(lanes);
+    const auto first = (paged ? decoder.paged_kv_block_rows() : 16U) - 2U;
+    std::vector<unsigned> slots(lanes), ids(lanes), picks(lanes);
+    for (unsigned slot = 0; slot < lanes; ++slot) {
+        slots[slot] = slot;
+        std::vector<unsigned> prompt(first + slot % 2U);
+        for (unsigned position = 0; position < prompt.size(); ++position)
+            prompt[position] = cohort_token(slot, position);
+        decoder.prefill_slot(slot, prompt, true);
+        ids[slot] = cohort_token(slot, static_cast<unsigned>(prompt.size()));
+    }
+    Fnv64 tokens;
+    for (unsigned round = 0; round < rounds; ++round) {
+        auto prepare = []() noexcept {};
+        serve::DecodeOverlap overlap(prepare, serve::decode_advance_enabled());
+        decoder.with_decode_overlap(overlap, [&] { decoder.decode_slots(slots, ids, picks, false); });
+        const auto work = decoder.decode_slot_work();
+        if (work.passes != (lanes == 1U ? 1U : lanes / 16U) || work.physical_rows != lanes)
+            throw std::logic_error("advance identity did not run the requested physical passes");
+        tokens.add(picks.data(), picks.size() * sizeof(unsigned));
+        ids.swap(picks);
+    }
+    decoder.discard_plain_decode_advance();
+    Fnv64 raw_kv, histories, continuation;
+    std::vector<std::uint8_t> row;
+    std::vector<float> history, scores(decoder.logit_width());
+    for (const auto slot : slots) {
+        const auto view = decoder.slot_view(slot);
+        if (view.committed != first + slot % 2U + rounds)
+            throw std::logic_error("advance identity published a wrong frontier");
+        for (const auto visit : MiniSessionStatePlan::visits()) {
+            const auto& layout = view.plan.visit(visit);
+            const auto kv_rows = session::slice_kv_visit(view.plan, visit, view.kv);
+            row.resize(layout.kv_row_words() * sizeof(std::uint16_t));
+            for (unsigned position = first; position < view.committed; ++position) {
+                const auto physical = kv_rows.wrapped ? position % kv_rows.slots : position;
+                for (const bool value : {false, true}) {
+                    const auto* device_row = paged ? kv_rows.host_pages.row(physical, value, row.size()) :
+                        reinterpret_cast<const std::uint8_t*>(value ? kv_rows.values : kv_rows.keys) + physical * row.size();
+                    mini_gpu::copy(row.data(), device_row, row.size(), mini_gpu::device_to_host, nullptr);
+                    mini_gpu::synchronize(nullptr);
+                    raw_kv.add(row.data(), row.size());
+                }
+            }
+        }
+        history.resize(view.history.size());
+        mini_gpu::copy(history.data(), view.history.data(), view.history.size_bytes(), mini_gpu::device_to_host, nullptr);
+        mini_gpu::synchronize(nullptr);
+        histories.add(history.data(), view.history.size_bytes());
+    }
+    // The following scored append reuses the discarded frontier and proves
+    // the restored histories and KV still produce the same raw continuation.
+    decoder.decode_slots(slots, ids, picks, true);
+    for (const auto slot : slots) {
+        decoder.read_slot_logits(slot, scores);
+        continuation.add(scores.data(), scores.size() * sizeof(float));
+    }
+    tokens.add(picks.data(), picks.size() * sizeof(unsigned));
+    std::cout << "ADVANCE-IDENTITY lanes=" << lanes << " kv=" << form << std::hex
+              << " ids=" << tokens.value << " raw_kv=" << raw_kv.value << " history=" << histories.value
+              << " resumed_logits=" << continuation.value << std::dec << '\n';
+    return 0;
+}
+
 inline int greedy_prefix_probe() {
     constexpr unsigned vocabulary = 16U, lanes = core::ResidentGreedy::max_device_pick_rows >= 128U ? 64U : 8U;
     constexpr unsigned rows = lanes * 2U, rounds = 200U;
@@ -1059,6 +1134,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
                  "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] "
                  "[--mixed-windows | --wide-mixed-windows] [--split-slots | --wide-slots]");
+        if (argc > 2 && std::string_view(argv[2]) == "--decode-advance-identity") {
+            if (argc != 5) throw std::invalid_argument("expected MODEL --decode-advance-identity LANES KV");
+            return inkling2::test::decode_advance_identity(argv[1], session::head_gate_u32(argv[3]), argv[4]);
+        }
 #if defined(__HIPCC__)
         if (argc > 2 && std::string_view(argv[2]) == "--wide-w6-gate") {
             if (argc != 8)

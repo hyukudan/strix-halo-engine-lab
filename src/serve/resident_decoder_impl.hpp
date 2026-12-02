@@ -693,6 +693,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     // The explicit form shares the packed passes without changing prompt admission.
     if (served_cli_route_ || explicit_packed_cohort_) {
         decode_slots_served(slots, ids, top, reads_scores);
+        if (!async_decode_.pending()) trace_decode_advance("synchronous", slots.size(), decode_slot_work_);
         return;
     }
 #endif
@@ -795,6 +796,28 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
 
 #if defined(__HIPCC__)
 template <class Binding>
+void ResidentDecoder<Binding>::replay_hip_split_decode(unsigned lanes) {
+    auto& graphs = backend_.programs().decode_cohort_graphs();
+    auto* const block = graphs.block();
+    for (unsigned index = 0; index < hip_split_decode_passes_.size(); ++index) {
+        const auto& pass = hip_split_decode_passes_[index];
+        const auto width = pass.key.width;
+        backend_.prepare_route(width, pass.kind, lanes);
+        device::native::check(core::pointwise::elements(width,
+            AdvanceSavedDecodeRows<ResidentAsyncDecode::PackedPicks>{async_decode_.pass_picks(pass.first), block,
+                hip_split_decode_blocks_->data() + index, Model::output_vocabulary, pass.rows},
+            stream_.get()), "prepare split device decode rows");
+        graphs.replay_device_descriptor(stream_.get(), pass.rows, width, pass.key);
+        if (pass.head) pass.head();
+        backend_.programs().publish_and_advance([&](auto flags, const unsigned* auxiliary) {
+            async_decode_.record_pass(stream_.get(), index, pass.first, pass.rows, greedy_.device_picks(false),
+                                      flags, auxiliary);
+        });
+    }
+    backend_.programs().prepare_overlap();
+}
+
+template <class Binding>
 void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
                          bool reads_scores) {
     if (slots.empty() || slots.size() != ids.size() || slots.size() != top.size() || slots.size() > decode_rows_)
@@ -824,16 +847,43 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
     AppendState::require_batch(groups_);
     bool screened = false;
     const auto limit = wide_served_rows_ ? decode_rows_ : kCohortPassRows;
-    ::strix::serve::run_cohort_passes(ids, top, Model::cohort_pass_cap(backend_.packed_decode(), limit),
-                                      pass_ids_, pass_picks_,
-                                      [&](unsigned first, unsigned rows, std::span<const unsigned> pass_ids,
-                                          std::span<unsigned> picks) {
+    const auto cap = Model::cohort_pass_cap(backend_.packed_decode(), limit);
+    const auto plan = plan_cohort_passes(lanes, cap);
+    const auto kind_of = [](unsigned rows) {
+        return rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode;
+    };
+    const auto capacity_of = [&](unsigned rows) {
+        return backend_.packed_decode() && rows <= kCohortPassRows ? std::min(decode_rows_, kCohortPassRows) : rows;
+    };
+    bool split_advance = !reads_scores && plan.count > 1U && plan.base > 1U && extended_decode_advance_enabled() &&
+        capacity_of(plan.rows(0U)) <= exec::kStepMaskRows && hip_eager_lanes_ &&
+        backend_.programs().admits_eager_lanes() && backend_.programs().cohort_step_graphs();
+    if (split_advance) {
+        bool incumbent = true;
+        for (unsigned pass = 0; pass < plan.count; ++pass) {
+            const auto rows = plan.rows(pass);
+            incumbent &= !backend_.lowbit_applies(kind_of(rows), rows, lanes);
+        }
+        split_advance = reserve_decode_advance(slots, incumbent, plan.count);
+    }
+    if (split_advance) {
+        try {
+            if (!hip_split_decode_blocks_ || hip_split_decode_blocks_->span().size() < plan.count)
+                hip_split_decode_blocks_ = std::make_unique<device::native::Buffer<exec::StepBlock>>(plan.count);
+            hip_split_decode_passes_.assign(plan.count, {});
+        } catch (const std::exception&) {
+            split_advance = false;
+        }
+    }
+
+    const auto run_pass = [&](unsigned first, unsigned rows, std::span<const unsigned> pass_ids,
+                              std::span<unsigned> picks, HipSplitDecodePass* split = nullptr, unsigned index = 0U) {
         const auto embeddings = embeddings_.span().first(std::size_t{rows} * Model::hidden_width);
         const auto hidden = hidden_.span().first(embeddings.size());
         const auto scores = logits_.span().subspan(::strix::head::logit_row_offset(first, kLogitPitch));
         const auto logits = scores.first(::strix::head::logit_rows_elements(rows, Model::output_vocabulary, kLogitPitch));
         // Verify routing gives each packed row the decode MoE and attention arithmetic.
-        const auto kind = rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode;
+        const auto kind = kind_of(rows);
         const auto groups = std::span<const AppendGroup>(groups_).subspan(first, rows);
         select_lowbit_cohort(groups, lanes);
         // Head (Model::served_pass_screened): a one-pass cohort whose scores nobody reads picks through the lanes
@@ -845,12 +895,11 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
         auto physical_rows = rows;
         // Short passes can reuse width classes. Wide packed passes use exactly
         // their live rows, without padding to the reservation or declining replay.
-        const auto replay_capacity = backend_.packed_decode() && rows <= kCohortPassRows
-            ? std::min(decode_rows_, kCohortPassRows) : rows;
+        const auto replay_capacity = capacity_of(rows);
         const auto pass_slots = slots.subspan(first, rows);
         const bool incumbent_cohort = !backend_.lowbit_applies(kind, rows, lanes);
-        const bool can_advance = !reads_scores && rows == lanes &&
-            backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots, incumbent_cohort);
+        const bool can_advance = split || (!reads_scores && rows == lanes &&
+            backend_.programs().cohort_step_graphs() && reserve_decode_advance(pass_slots, incumbent_cohort));
         bool head_due = false;
         bool head_captured = false;
         CohortDecodeReplay replay;
@@ -865,7 +914,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
             project_head_rows(hidden.data(), rows, scores.first(std::size_t{rows} * kLogitPitch));
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get(), !can_advance);
         };
-        AppendState::append_batch(groups, [&] {
+        const auto finish = [&] {
             const bool run_head = std::exchange(head_due, false);
             const auto next = std::exchange(replay, {});
             if (next.launch) {
@@ -884,7 +933,8 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
             } else {
                 backend_.programs().finish();
             }
-        }, [&] {
+        };
+        const auto work = [&] {
             const HipCohortHead head{
                 screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores, first, can_advance};
             physical_rows = submit_hip_cohort(pass_slots, pass_ids, groups, kind, lanes, replay_capacity,
@@ -902,25 +952,80 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                 const auto padded_embeddings = embeddings_.span().first(elements);
                 forward.run_batch(padded_groups_, width, padded_embeddings, hidden_.span().first(elements),
                     [&] { embed(pass_ids, padded_embeddings, width, kind, lanes); });
-            }, [&](auto& graphs, unsigned, bool capture_head) {
+            }, [&](auto& graphs, unsigned width, bool capture_head, const auto& key) {
                 head_captured = capture_head;
-                if (can_advance) replay.bind(graphs);
+                if (!split && can_advance) replay.bind(graphs);
+                if constexpr (std::is_same_v<typename std::remove_reference_t<decltype(graphs)>::DeviceRow, exec::StepBlock>) {
+                    if (split) {
+                        *split = {first, rows, kind, key, {}};
+                        device::native::copy(hip_split_decode_blocks_->data() + index, graphs.block(),
+                                             exec::step_block_bytes(width), device::native::device_to_device, stream_.get());
+                    }
+                }
             }, &head);
             head_due = !head_captured;
             if (head_captured && !can_advance) greedy_.replayed(rows);
-        }, [&] {
-            if (!can_advance)
-                for (unsigned row = 0; row < rows; ++row) (void)checked_token(greedy_, row);
-        });
+        };
+        if (split) {
+            work();
+            if (head_due) {
+                output();
+                split->head = output;
+            }
+            backend_.programs().publish_and_advance([&](auto flags, const unsigned* auxiliary) {
+                async_decode_.record_pass(stream_.get(), index, first, rows, greedy_.device_picks(false), flags, auxiliary);
+            });
+        } else {
+            AppendState::append_batch(groups, finish, work, [&] {
+                if (!can_advance)
+                    for (unsigned row = 0; row < rows; ++row) (void)checked_token(greedy_, row);
+            });
+            if (can_advance) std::ranges::copy(async_decode_.current_tokens(), picks.begin());
+            else for (unsigned row = 0; row < rows; ++row) picks[row] = greedy_.token(row);
+        }
         decode_slot_work_.physical_rows += physical_rows;
         decode_slot_work_.max_pass_rows = std::max(decode_slot_work_.max_pass_rows, physical_rows);
         ++decode_slot_work_.passes;
-        if (can_advance) std::ranges::copy(async_decode_.current_tokens(), picks.begin());
-        else for (unsigned row = 0; row < rows; ++row) picks[row] = greedy_.token(row);
-    }, [&] {
-        for (const auto& group : groups_) group.state->poison();
-        last_logit_rows_ = 0U;
-    });
+    };
+    if (split_advance) {
+        bool assembled = false;
+        AppendState::append_batch(groups_, [&] {
+            if (!std::exchange(assembled, false)) {
+                device::native::synchronize(stream_.get());
+                return;
+            }
+            const auto& graphs = backend_.programs().decode_cohort_graphs();
+            if (std::ranges::all_of(hip_split_decode_passes_, [&](const auto& pass) {
+                    return pass.key.width != 0U && graphs.device_replay_nodes(pass.key.width, pass.key) != 0U;
+                })) {
+                decode_advance_work_ = {.physical_rows = decode_slot_work_.physical_rows, .passes = plan.count,
+                    .replays = plan.count, .max_pass_rows = decode_slot_work_.max_pass_rows};
+                decode_advance_replay_ = [this, lanes] { replay_hip_split_decode(lanes); };
+                queue_decode_reply(DecodeAdvance::submit);
+            } else {
+                queue_decode_reply(DecodeAdvance::current);
+            }
+        }, [&] {
+            for (unsigned pass = 0; pass < plan.count; ++pass) {
+                const auto first = plan.first(pass);
+                const auto rows = plan.rows(pass);
+                // Only the initial host-driven round stages descriptors. The
+                // pinned staging slot must retire before the next upload.
+                if (pass != 0U) device::native::synchronize(stream_.get());
+                run_pass(first, rows, ids.subspan(first, rows), {}, &hip_split_decode_passes_[pass], pass);
+            }
+            assembled = true;
+        }, [] {});
+        std::ranges::copy(async_decode_.current_tokens(), top.begin());
+    } else {
+        ::strix::serve::run_cohort_passes(ids, top, cap, pass_ids_, pass_picks_,
+            [&](unsigned first, unsigned rows, std::span<const unsigned> pass_ids, std::span<unsigned> picks) {
+                run_pass(first, rows, pass_ids, picks);
+            }, [&] {
+                for (const auto& group : groups_) group.state->poison();
+                last_logit_rows_ = 0U;
+            });
+    }
     if (screened) {
         // The one pass's head inputs stay in hidden_ until the next forward (materialize_scores reads them).
         if (!async_decode_.pending()) pending_scores_ = {hidden_.data(), lanes, logits_.data()};

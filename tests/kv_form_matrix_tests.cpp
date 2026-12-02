@@ -590,6 +590,42 @@ void paged_resident_slots() {
     }
 }
 
+void paged_decode_reservation() {
+    namespace ss = strix::session;
+    using Plan = ss::VisitCachePlan<PagedTraits>;
+    using Slot = ss::ResidentRowSlot<Plan, TestBuffer>;
+    for (const auto form : {strix::kv::Form::int8_token, strix::kv::Form::int4_g16}) {
+        const Plan plan(768U, 128U, form, 0U, 32U);
+        unsigned clones = 0U;
+        Slot slot(plan, [](auto host, auto device) { std::ranges::copy(host, device.begin()); },
+            [&](auto source, auto target) {
+                ++clones;
+                std::ranges::copy(source, target.begin());
+            });
+        slot.reset([](auto history) { std::ranges::fill(history, 0.0F); });
+        auto& state = slot.state();
+        using State = std::remove_reference_t<decltype(state)>;
+        const std::array<typename State::AppendGroup, 1U> prefix{{{&state, {0U, 127U}}}};
+        State::append_batch(prefix, [] {}, [] {}, [] {});
+        const auto stride = plan.visit(0U).kv_row_words() * sizeof(std::uint16_t);
+        const auto pages = state.visit(0U).kv.host_pages;
+        auto* const shared_row = pages.row(126U, false, stride);
+        *shared_row = 219U;
+        const auto prefix_snapshot = slot.capture_pages(state.committed());
+        slot.reserve_append_pages({127U, 2U});
+        check(clones == 2U && state.committed() == 127U && !state.staged(),
+              "reserving across a page boundary does not publish an append");
+        auto* const private_row = pages.row(126U, false, stride);
+        check(private_row != shared_row && *private_row == 219U && pages.row(128U, false, stride) != nullptr,
+              "reservation detaches shared tails and maps the successor's writable page");
+        *pages.row(127U, false, stride) = 97U;
+        const std::array<typename State::AppendGroup, 1U> current{{{&state, {127U, 1U}}}};
+        State::append_batch(current, [] {}, [] {}, [] {});
+        check(state.committed() == 128U && *shared_row == 219U && !prefix_snapshot.empty(),
+              "committing the current token leaves the reserved successor and shared prefix untouched");
+    }
+}
+
 // The attention tile loaders (CUDA flash, HIP prepared paged) read compressed rows through read_piece. Its one-word
 // path must give the same BF16 bits as the per-value Row::read for every code, scale and head, aligned or not.
 void grouped_read_pieces() {
@@ -955,6 +991,7 @@ int main() {
     grouped_fp8_layout();
     mapped_host_tail();
     paged_resident_slots();
+    paged_decode_reservation();
     grouped_read_pieces();
     paged_inkling_policy();
     resident_kv_regimes();

@@ -1,5 +1,6 @@
 #include "serve/resident_async_decode.hpp"
 #include "serve/speculative_target_preview.hpp"
+#include "strix/exec/width_graphs.hpp"
 
 #include <array>
 #include <atomic>
@@ -209,6 +210,99 @@ void test_padded_descriptor() {
             "step block padding stays inactive and repeats the updated first row");
 }
 
+struct SplitForward {
+    const strix::exec::StepBlock* block;
+    unsigned* picks;
+    unsigned* flags;
+    float* histories;
+    unsigned increment;
+
+    __device__ void operator()(std::size_t row) const {
+        const auto& input = block->row[row];
+        if ((input.flags & strix::exec::step_valid) == 0U) return;
+        picks[row] = input.token + increment;
+        histories[input.slot] = static_cast<float>(input.position);
+        if (row == 0U) {
+            flags[0] = increment;
+            flags[1] = input.slot + 17U;
+        }
+    }
+};
+
+void test_split_decode() {
+    using namespace strix;
+    gpu::StreamOwner stream;
+    gpu::Buffer<unsigned> picks{2U}, flags{2U};
+    gpu::Buffer<float> histories{4U};
+    gpu::Buffer<exec::StepBlock> saved{2U};
+    exec::KeyedWidthStepGraphs<exec::CohortProgramKey, 2U> graphs;
+    graphs.use_external_upload();
+    auto* const block = graphs.block();
+    ResidentAsyncDecode reply;
+    const std::array<exec::CohortLane, 4U> lanes{{{2U, 5U, 10U}, {1U, 7U, 20U}, {0U, 9U, 30U}, {3U, 11U, 40U}}};
+    std::array<ResidentAsyncDecode::Row, 4U> rows{};
+    for (std::size_t lane = 0; lane < lanes.size(); ++lane)
+        rows[lane] = {lanes[lane].slot, lanes[lane].position + 1U, histories.span().subspan(lanes[lane].slot, 1U)};
+    require(reply.reserve(rows, 2U, 2U), "reserve split decode replies");
+    constexpr unsigned width = 4U, live = 2U;
+    const std::array keys{exec::CohortProgramKey{.width = width, .layout = 1U},
+                          exec::CohortProgramKey{.width = width, .layout = 3U}};
+    const auto record = [&](unsigned pass) {
+        reply.record_pass(stream.get(), pass, pass * live, live, Picks{picks.data()}, flags.span().first(1U),
+                          pass == 0U ? nullptr : flags.data() + 1U);
+    };
+    for (unsigned pass = 0; pass < keys.size(); ++pass) {
+        const auto input = exec::make_cohort_step(std::span(lanes).subspan(pass * live, live), width, 4U, 32U);
+        require(graphs.try_launch(stream.get(), true, true, input, [&] {
+            gpu::check(core::pointwise::elements(width, SplitForward{block, picks.data(), flags.data(), histories.data(),
+                static_cast<unsigned>(keys[pass].layout)}, stream.get()), "launch split fixture pass");
+        }, keys[pass]), "capture split fixture pass");
+        gpu::copy(saved.data() + pass, block, exec::step_block_bytes(width), gpu::device_to_device, stream.get());
+        record(pass);
+        if (pass + 1U < keys.size()) gpu::synchronize(stream.get());
+    }
+    const auto submit = [&] {
+        for (unsigned pass = 0; pass < keys.size(); ++pass) {
+            gpu::check(core::pointwise::elements(width, serve::AdvanceSavedDecodeRows<ResidentAsyncDecode::PackedPicks>{
+                reply.pass_picks(pass * live), block, saved.data() + pass, 64U, live},
+                stream.get()), "prepare split fixture pass");
+            graphs.replay_device_descriptor(stream.get(), live, width, keys[pass]);
+            record(pass);
+        }
+    };
+    unsigned checks = 0U;
+    const auto validate = [&](std::span<const unsigned> status, unsigned auxiliary) {
+        const auto pass = checks++ % 2U;
+        require(status.size() == 1U && status.front() == keys[pass].layout && auxiliary == (pass == 0U ? 0U : 17U),
+                "status is from the correct split graph");
+    };
+    reply.submit(stream.get(), Picks{picks.data()}, {}, nullptr, submit, validate);
+    require(std::ranges::equal(reply.current_tokens(), std::array{11U, 21U, 33U, 43U}),
+            "first split reply keeps logical lane order");
+    reply.advance(stream.get(), Picks{picks.data()}, {}, nullptr, submit, validate);
+    require(std::ranges::equal(reply.current_tokens(), std::array{12U, 22U, 36U, 46U}) && checks == 4U,
+            "split successor uses the correct descriptor, graph key and pick slice for each pass");
+    bool rejected = false;
+    std::array<unsigned, 4U> output{};
+    try {
+        reply.receive(output, [&](std::span<const unsigned> status, unsigned auxiliary) {
+            validate(status, auxiliary);
+            if (checks == 6U) throw std::runtime_error("injected second-pass failure");
+        });
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected && reply.pending() && std::ranges::all_of(output, [](unsigned id) { return id == 0U; }),
+            "failed split reply publishes no picks");
+    reply.discard(stream.get());
+    std::array<float, 4U> restored{};
+    gpu::copy(restored.data(), histories.data(), sizeof(restored), gpu::device_to_host, stream.get());
+    gpu::synchronize(stream.get());
+    require(restored == std::array{10.0F, 8.0F, 6.0F, 12.0F}, "discard restores every pass's last published history");
+    graphs.invalidate();
+    require(graphs.device_replay_nodes(width, keys.front()) == 0U, "a missing split graph cannot be replayed");
+}
+
 void test_bucket_churn() {
     using namespace strix;
     gpu::StreamOwner stream;
@@ -312,6 +406,7 @@ int main() {
         test_recorded_reply_dependency();
         test_draft_packing();
         test_padded_descriptor();
+        test_split_decode();
         test_bucket_churn();
         std::cout << "resident async decode: PASS\n";
         return 0;
