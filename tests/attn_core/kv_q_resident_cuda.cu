@@ -327,8 +327,9 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
                     "physical page permutation changed BF16 cache bits");
         }
     }
-    if (!bench && (form == kv::Form::bf16 || form == kv::Form::nvfp4_g16_row)) {
-        // Start both arms with identical live storage and distinct page order.
+    if (!bench) {
+        // Every grouped form: the captured step-lane route is the one served verify windows and
+        // speculative rounds replay. Start both arms with identical live storage and distinct page order.
         for (unsigned row = 0U; row < slots; ++row)
             for (const bool value : {false, true})
                 std::memcpy(solo_pages.row(row, value, stride), batch_pages.row(row, value, stride), stride);
@@ -392,6 +393,38 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
                                 [](float value) { return value == 0.0F; }), "padding read an invalid paged slot");
         }
         check(cudaGraphExecDestroy(batched));
+
+        // One staged verify window: eight consecutive positions of one slot that cross a page
+        // boundary and the ring wrap (slots 252..255 then 0..3), and one padding lane.
+        constexpr unsigned window_rows = 8U, window_lanes = window_rows + 1U;
+        constexpr unsigned window_first = 2U * slots - 4U;
+        static_assert(window_first > first_decode + grouped::page_rows + 1U, "positions only advance");
+        Managed<unsigned> window_positions(window_lanes), window_slots(window_lanes), window_valid(window_lanes);
+        for (unsigned lane = 0U; lane < window_rows; ++lane) {
+            window_positions.data[lane] = window_first + lane;
+            window_slots.data[lane] = 0U;
+            window_valid.data[lane] = strix::state::kLaneWrites;
+        }
+        window_positions.data[window_rows] = window_slots.data[window_rows] = UINT32_MAX;
+        window_valid.data[window_rows] = 0U;
+        const strix::attn::PagedStepLanes verify{
+            {window_positions.data, window_slots.data, window_valid.data, directory.data, 1U, 2U, window_lanes},
+            {0U, 0U}, batch_pages, 0U, window_lanes};
+        const auto staged = capture([&] {
+            check(core::append_attention_prepared_paged_step_lanes(dims, policy(0U), images, verify, form,
+                                                                   stream, failed.data));
+        });
+        std::fill_n(batch_out.data + window_rows * width, width, -99.0F);
+        check(cudaGraphLaunch(staged, stream));
+        for (unsigned lane = 0U; lane < window_rows; ++lane)
+            append(solo_pages, window_first + lane, 1U, lane, solo_out.data);
+        compare(window_rows);
+        require(std::all_of(batch_out.data + window_rows * width, batch_out.data + window_lanes * width,
+                            [](float value) { return value == 0.0F; }), "window padding read an invalid paged slot");
+        check(cudaGraphExecDestroy(staged));
+        const auto replayed = kv::name(form);
+        std::printf("prepared paged %.*s graph replay: 2 lanes x 2 slots + %u-row window across page and ring wrap OK\n",
+                    static_cast<int>(replayed.size()), replayed.data(), window_rows);
     }
     const auto name = kv::name(form);
     std::printf("prepared paged %.*s prefill and %u-row ring wrap OK\n",
