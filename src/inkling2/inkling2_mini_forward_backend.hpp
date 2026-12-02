@@ -309,6 +309,10 @@ public:
     void set_packed_paged_attention_split(bool selected) {
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
+
+    void set_step_attention_split(bool selected) {
+        step_attention_split_.configure(selected, kQueryHeads, kKvHeads, kHeadWidth);
+    }
 #endif
 
     // Lever inkling2-mini-attn-projected-bias@1 (bit-identical to the image route): single multi-row prompt chunks project the
@@ -1430,6 +1434,7 @@ private:
     moe_core::grouped_microscaled::Schedule moe_schedule_ = mini_cuda_moe_schedule();
     bool moe_w4a4_ = false, chunk_w4a4_ = false;
     serve::ResidentPackedPagedAttention packed_paged_attention_;
+    serve::ResidentStepAttentionSplit step_attention_split_;
     bool attention_projected_bias_ = false;  // lever inkling2-mini-attn-projected-bias@1 (resolved; set once after load)
     std::uint64_t projected_dispatches_ = 0;  // projected-bias appends submitted (projected_attention_dispatches)
     moe_core::grouped_w4a4::Activations moe_w4a4_class_ = moe_core::grouped_w4a4::Activations::nvfp4;

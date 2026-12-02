@@ -342,6 +342,8 @@ inline MiniServeCohort make_mini_device_cohort(
 #if !defined(__HIPCC__)
             decoder->set_packed_paged_attention_split(opt.kv_paged &&
                 serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env));
+            decoder->step_program_backend().set_step_attention_split(!opt.kv_paged && mini_kv_form(opt.kv) == kv::Form::bf16 &&
+                serve::step_attention_split_candidate(opt.tier, opt.weight_options.tier.env));
 #endif
             const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
                 {profile::Phase::prefill, opt.context, lanes, scope.device_class});

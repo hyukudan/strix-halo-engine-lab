@@ -12,6 +12,7 @@
 // Production FP flags (no FMA contraction, IEEE division/sqrt), sm_120a.
 #include "core/row_transforms.hpp"
 #include "core/short_convolution.hpp"
+#include "attn_core/decode_lane_tile.hpp"
 #include "strix/cuda_core/attention_step_lanes.hpp"
 #include "strix/exec/width_graphs.hpp"
 #include "strix/exec/step_lanes.hpp"
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace {
@@ -331,7 +333,8 @@ void bind_directory(Directory& directory, const AttnPool& pool, const Device<__n
 }
 
 bool attn_case(const char* name, bool sliding, cc::FlashPipe pipe, std::vector<std::uint32_t> slots,
-               std::vector<std::uint32_t> positions, std::uint32_t width, std::uint32_t seed) {
+               std::vector<std::uint32_t> positions, std::uint32_t width, std::uint32_t seed,
+               std::span<const ex::CohortWindow> windows = {}) {
     constexpr std::uint32_t kSlots = 7;
     const std::uint32_t cache_slots = sliding ? kWindow + 64U : 4096U;
     const AttnPool pool(kSlots, std::size_t{cache_slots} * kKvHeads * kDim, seed);
@@ -346,7 +349,12 @@ bool attn_case(const char* name, bool sliding, cc::FlashPipe pipe, std::vector<s
 
     Directory directory(2, kSlots);
     bind_directory(directory, pool, lane_image);
-    directory.upload_step(ex::make_cohort_step(lanes_of(slots, positions), width, kSlots, cache_slots));
+    if (windows.empty()) {
+        directory.upload_step(ex::make_cohort_step(lanes_of(slots, positions), width, kSlots, cache_slots));
+    } else {
+        const std::vector<std::uint32_t> tokens(slots.size(), 1U);
+        directory.upload_step(ex::make_cohort_window_step(windows, tokens, width, kSlots, sliding ? 4096U : cache_slots));
+    }
     const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F / std::sqrt(static_cast<float>(kDim)), 0U};
     const cc::PreparedBf16Flash shape{nullptr, nullptr, kExtent, sliding ? kWindow : 0U, false};
     const cc::PreparedBf16LaneImages images{dq.data(), dk.data(), dv.data(), db.data(), ds.data(), lane_out.data()};
@@ -366,10 +374,11 @@ bool attn_case(const char* name, bool sliding, cc::FlashPipe pipe, std::vector<s
 
 struct Request {
     std::vector<std::uint32_t> slots, positions;
+    std::vector<ex::CohortWindow> windows{};
 };
 
 bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const std::vector<Request>& steps,
-                std::uint32_t seed) {
+                std::uint32_t seed, unsigned splits = 1U) {
     constexpr std::uint32_t kSlots = 8;
     constexpr std::uint32_t cache_slots = 4096U;
     const strix::core::ShortConvolution plan{kKvHeads * kDim, 4, 0U, 1.0F, 2.0F};
@@ -395,7 +404,12 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
     const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F / std::sqrt(static_cast<float>(kDim)), 0U};
     const cc::PreparedBf16Flash shape{nullptr, nullptr, kExtent, 0U, false};
     const auto bytes = pool.offset() * sizeof(__nv_bfloat16);
-    const cc::PreparedBf16StepLanes attention{view, {0U, bytes}, {1U, bytes}, cache_slots, 0U};
+    using Split = strix::attn_core::DecodeStepKeySplit;
+    const auto scratch_size = splits > 1U ? Split::workspace_floats(width, kHeads, kDim, splits) : 0U;
+    constexpr float guard = -1234.0F;
+    const Device<float> scratch(std::vector<float>(scratch_size + 2U, guard));
+    const cc::PreparedBf16StepLanes attention{view, {0U, bytes}, {1U, bytes}, cache_slots, 0U,
+        {{scratch.data(), scratch_size}, splits}};
 
     // Fixed-address operands: a replayed program reads them where the capture saw them.
     const std::size_t q_rows = std::size_t{width} * kHeads * kDim, kv_rows = std::size_t{width} * kKvHeads * kDim;
@@ -425,7 +439,12 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
         reference_attention(pool, ref_image, rows, dq, ref_conv, dv, db, ds, ref_out.data(), ref_fail.data(), false, pipe,
                             request.slots, request.positions, cache_slots, stream);
         // Program: conv lanes then attention lanes, every per-request operand resolved from the replayed block.
-        const auto block = ex::make_cohort_step(lanes_of(request.slots, request.positions), width, kSlots, cache_slots);
+        const auto block = [&] {
+            if (request.windows.empty())
+                return ex::make_cohort_step(lanes_of(request.slots, request.positions), width, kSlots, cache_slots);
+            const std::vector<std::uint32_t> tokens(request.slots.size(), 1U);
+            return ex::make_cohort_window_step(request.windows, tokens, width, kSlots, cache_slots);
+        }();
         const bool launched = graphs.try_launch(stream, true, true, block, [&] {
             const conv::LaneArgs<strix::state::LaneState<float>> args{width, lane_k.data(), d_weights.data(), nullptr,
                                                                 {view, {2U, 0U}}, lane_conv.data()};
@@ -439,7 +458,20 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
             return false;
         }
         const auto ro = ref_out.download(), lo = lane_out.download();
-        for (std::size_t i = 0; i < request.slots.size(); ++i) ok = ok && same_rows(ro, lo, i, std::size_t{kHeads} * kDim);
+        constexpr std::size_t row_size = std::size_t{kHeads} * kDim;
+        const auto records = scratch.download();
+        for (std::size_t i = 0; i < request.slots.size(); ++i) {
+            if (splits == 1U || request.positions[i] + 1U < Split::crossover_keys) {
+                ok = ok && same_rows(ro, lo, i, row_size);
+            } else {
+                ok = ok && records[i] > 1.0F && records[i] <= static_cast<float>(splits);
+                for (std::size_t col = 0; col < row_size; ++col) {
+                    const auto at = i * row_size + col;
+                    ok = ok && std::abs(ro[at] - lo[at]) <= 0.002F;
+                }
+            }
+        }
+        ok = ok && records[scratch_size] == guard && records[scratch_size + 1U] == guard;
         ok = ok && same_bytes(ref_image.download(), lane_image.download()) &&
              same_bytes(ref_hist.download(), lane_hist.download()) && lane_fail.download()[0] == 0U &&
              ref_fail.download()[0] == 0U;
@@ -588,6 +620,10 @@ int main() {
         }
         run(attn_case("full-7of32-pad2", false, cc::FlashPipe::pad2, slots, positions, 32, 43));
     }
+    // The eight-row verify window starts at packed row 1 and crosses two old segment edges.
+    const ex::CohortWindow windows[] = {{0U, 100U, 1U, false}, {2U, 1150U, 8U, true}};
+    run(attn_case("sliding-unaligned-verify8", true, cc::FlashPipe::pad2, {0, 2, 2, 2, 2, 2, 2, 2, 2},
+                  {100, 1150, 1151, 1152, 1153, 1154, 1155, 1156, 1157}, 16, 44, windows));
     // graph: one capture per width, replayed for other slots and positions.
     run(graph_case("w4", cc::FlashPipe::pad2, 4,
                    {{{0, 2}, {10, 600}}, {{5, 1, 3}, {44, 3000, 1}}, {{2, 7, 6, 4}, {11, 9, 4000, 128}}}, 51));
@@ -596,5 +632,10 @@ int main() {
         return 1;
     }
     std::printf("step-lanes EXACT PASS cases=%d\n", cases);
-    return 0;
+    const bool split4 = graph_case("split-w4", cc::FlashPipe::pad2, 4,
+        {{{0, 2}, {10, 600}}, {{5, 1, 3}, {44, 3000, 1}}, {{2}, {4000}}}, 51, 16);
+    const bool split8 = graph_case("split-w8", cc::FlashPipe::pad2, 8,
+        {{{0, 0, 0, 0, 0, 0, 0, 0}, {2044, 2045, 2046, 2047, 2048, 2049, 2050, 2051}, {{0, 2044, 8, false}}},
+         {{1, 6}, {217, 4087}}}, 52, 16);
+    return split4 && split8 ? 0 : 1;
 }

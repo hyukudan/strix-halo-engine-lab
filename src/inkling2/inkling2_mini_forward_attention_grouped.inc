@@ -275,7 +275,8 @@
                     return;
                 }
                 const cuda_core::PreparedBf16StepLanes step_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.keys),
-                    replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U};
+                    replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U,
+                    step_attention_split_.launch()};
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
             }
