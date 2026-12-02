@@ -98,7 +98,10 @@ public:
     void release_window_graphs() noexcept {
         invalidate_window_graphs();
         window_graphs_.release_input();
+        prewarmed_windows_only_ = false;
     }
+    // Served HIP replays only the bindings priced in the startup slot budget.
+    void use_prewarmed_window_graphs() noexcept { prewarmed_windows_only_ = true; }
     [[nodiscard]] const auto& step_graph() const noexcept { return graph_; }
     [[nodiscard]] bool step_replayed() const noexcept { return step_replayed_; }
 
@@ -305,7 +308,12 @@ public:
         auto binding = program.binding;
         binding.taped = taped;
         binding.alternate_experts = alternate_experts_;
+#if defined(__HIPCC__)
+        const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding,
+                                                  !prewarmed_windows_only_);
+#else
         const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding);
+#endif
         window_replayed_ = ran;
         window_runs_ += ran ? 1U : 0U;
         return ran;
@@ -478,6 +486,7 @@ private:
     exec::BoundWidthStepGraphs<WindowBinding> window_graphs_{exec::GraphRows::inclusive_window};
 #endif
     const WindowProgram* window_program_{};        // set by the decoder around a staged verify append
+    bool prewarmed_windows_only_{};
 #if !defined(__HIPCC__)
     device::Profile resident_verify_profile_{};
 #endif

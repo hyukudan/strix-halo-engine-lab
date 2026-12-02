@@ -871,12 +871,16 @@ public:
     }
     [[nodiscard]] bool window_programs() const noexcept {
         const auto& programs = backend_.programs();
-        // A multi-slot instance already has a graph path for cohort steps.
-        if (slots_.size() > 1U && programs.cohort_step_graphs() && cohort_policy_.enabled) return false;
+        // A lone HIP served window can replay beside the independent cohort
+        // step cache. The existing CUDA admission still prefers cohort steps.
+        if ((!Backend::kBackendHip || !slot_windows_) && slots_.size() > 1U &&
+            programs.cohort_step_graphs() && cohort_policy_.enabled) return false;
         const bool available = window_programs_ && programs.step_graphs() && programs.admits_resident_window() &&
                                kv_windows_supported();
 #if defined(__HIPCC__)
-        return available && verify_rows_ && tape_rows_ > 1U;
+        // set_verify_rows binds the served tape independently of the
+        // constructor's resident-drafter tape reservation.
+        return available && verify_rows_ && (slot_windows_ || tape_rows_ > 1U);
 #else
         // The CUDA taped program is qualified on device-resident linear BF16 KV.
         return available && !layout_.paged() && !window_integer_projection_ && tape_rows_ > 1U;

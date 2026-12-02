@@ -208,19 +208,23 @@ public:
 
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable, const StepBlock& input,
-                    Work&& work, const Binding& binding) {
+                    Work&& work, const Binding& binding, bool allow_capture = true) {
         last_program_ = nullptr;
         if (!enabled || !stable) return false;
         validate_graph_rows(input, layout_);
+        const auto kind = layout_ == GraphRows::inclusive_window ? WidthGraphKind::verify :
+            layout_ == GraphRows::single ? WidthGraphKind::decode : WidthGraphKind::cohort;
+        const Key key{{kind, input.h.rows, kind == WidthGraphKind::cohort ? input.h.rows : 1U}, binding};
+        // A budgeted replay may only use an installed graph. A miss cannot
+        // allocate a descriptor, record a graph or evict a prepared binding.
+        if (!allow_capture && graphs_.nodes([&](const Key& candidate) { return candidate == key; }) == 0U)
+            return false;
         try {
             (void)block();
         } catch (...) {
             return false;
         }
-        const auto kind = layout_ == GraphRows::inclusive_window ? WidthGraphKind::verify :
-            layout_ == GraphRows::single ? WidthGraphKind::decode : WidthGraphKind::cohort;
-        const WidthGraphShape shape{kind, input.h.rows, kind == WidthGraphKind::cohort ? input.h.rows : 1U};
-        auto* programs = graphs_.programs({shape, binding});
+        auto* programs = graphs_.programs(key);
         if (!programs || !graphs_.try_launch(*programs, 0U, stream, [&] {
                 if (!this->external_upload_) this->enqueue_upload(stream, input);
                 work();

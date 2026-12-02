@@ -584,10 +584,14 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
     if (!window_programs()) return 0U;
     auto& state = slots_.front()->state();
     if (state.committed() != 0U || state.staged()) return 0U;
-    const auto max_rows = taped_window_program_limit(state);
+    auto max_rows = taped_window_program_limit(state);
     if (max_rows < 2U) return 0U;
+    const bool budgeted_hip = Backend::kBackendHip && slot_windows_ && allow_allocation_fallback;
+    if (budgeted_hip)
+        max_rows = std::min(max_rows, static_cast<unsigned>(exec::kWidthGraphCacheEntries) + 1U);
     const auto before = window_program_captures();
     const std::array<unsigned, Model::wide_verify_rows> ids{};
+    std::array<unsigned, Model::wide_verify_rows> picks{};
     unsigned active_rows = 0U;
     const auto record_failure = [&](std::string reason) {
         profile::record_decline({"serve-verify-window-prewarm", "on", "failed", profile::DeclineOrigin::backend,
@@ -601,7 +605,15 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
             if (backend_.lowbit_applies(ResidentAppendKind::verify, rows)) continue;
 #endif
             active_rows = rows;
-            (void)forward_rows(ids.data(), rows, LogitRows::all);
+            if (budgeted_hip) {
+                // Warm the actual greedy slot binding, including its head and
+                // MoE route. The history, taps and tape are physical operands.
+                const auto input = std::span(ids).first(rows);
+                stage_slot_window(0U, input, std::span(picks).first(rows));
+                commit_slot_window(0U, input, 0U);
+            } else {
+                (void)forward_rows(ids.data(), rows, LogitRows::all);
+            }
             reset_slot(0U);
         }
         synchronize();
@@ -623,6 +635,13 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
     }
     const auto free_after = device::native::memory_info().free;
     if (free_before > free_after) window_program_bytes_ += free_before - free_after;
+    if (budgeted_hip) {
+        backend_.programs().use_prewarmed_window_graphs();
+        unsigned retained = 0U;
+        for (unsigned rows = 2U; rows <= max_rows; ++rows)
+            if (backend_.programs().window_graphs().nodes(rows) != 0U) ++retained;
+        return retained;
+    }
     return window_program_captures() - before;
 }
 
