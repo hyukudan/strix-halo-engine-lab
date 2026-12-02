@@ -1,6 +1,7 @@
 // Convolution tape of RowAppendState: a partial commit of a staged chunk rebuilds the convolution histories by
 // copies and leaves exactly the state that restoring and replaying the kept rows leaves (the incumbent commit).
 #include "strix/session/kv_row_append.hpp"
+#include "strix/spec/verify/draft_verify_runner.hpp"
 
 #include <algorithm>
 #include <array>
@@ -243,18 +244,20 @@ void window_program_gate() {
 // whose window saved a ring row by its own replay). Refusals: a duplicate lane, shared checkpoints; a failed work
 // retires every lane of the batch.
 void staged_batch_equals_lone() {
-    using L = Lane<8>;
+    using L = Lane<13>;
     const unsigned prefixes[3] = {0U, 5U, 37U};
-    const unsigned rows[3] = {3U, 1U, 5U};
-    const unsigned keeps[4][3] = {{2U, 1U, 0U}, {3U, 1U, 5U}, {1U, 0U, 3U}, {0U, 1U, 1U}};
-    for (const bool taped : {false, true})
+    const unsigned rows[3] = {3U, 1U, 13U};
+    const unsigned keeps[4][3] = {{2U, 1U, 0U}, {3U, 1U, 13U}, {1U, 0U, 3U}, {0U, 1U, 1U}};
+    for (const unsigned variant : {0U, 1U, 2U})
         for (const auto& keep : keeps) {
+            const bool taped = variant != 0U;
+            const bool batch_repair = variant == 2U;
             L batch[3], lone[3];
             for (unsigned i = 0; i < 3U; ++i)
                 for (auto* l : {&batch[i], &lone[i]}) {
                     if (taped) {
-                        l->tape.resize(std::size_t{8} * l->state.convolution_row_elements());
-                        l->state.bind_convolution_tape(l->tape, 8);
+                        l->tape.resize(std::size_t{13} * l->state.convolution_row_elements());
+                        l->state.bind_convolution_tape(l->tape, 13U);
                     }
                     for (unsigned done = 0; done < prefixes[i];) {
                         const unsigned chunk = prefixes[i] - done < 8U ? prefixes[i] - done : 8U;
@@ -273,7 +276,7 @@ void staged_batch_equals_lone() {
                 for (unsigned i = 0; i < 3U; ++i) batch[i].forward(prefixes[i], rows[i]);
             }, [] {});
             check(works == 1U, "staged batch: one work for every lane");
-            const std::array<std::uint32_t, 5> tokens{};
+            const std::array<std::uint32_t, 13> tokens{};
             std::vector<State::StagedPrefix> commits;
             for (unsigned i = 0; i < 3U; ++i) {
                 check(batch[i].state.staged() && batch[i].state.committed() == prefixes[i], "staged batch: lane staged");
@@ -282,13 +285,30 @@ void staged_batch_equals_lone() {
                 lone[i].commit(keep[i]);
             }
             const auto before = batch[0].finishes;
+            unsigned repaired = 0U;
             State::commit_staged_batch(batch[0], commits, [&](State& state, std::span<const std::uint32_t> kept) {
                 for (auto& lane : batch) {
                     if (&lane.state != &state) continue;
                     ++lane.replays;
                     lane.append(static_cast<unsigned>(kept.size()), false);
                 }
+            }, [&](std::span<const State::StagedPrefix> staged) {
+                if (!batch_repair) return false;
+                for (const auto& prefix : staged) {
+                    const auto saved = prefix.state->staged_history_repair(prefix.keep);
+                    if (saved.empty()) continue;
+                    ++repaired;
+                    prefix.state->visit_resident_history(saved,
+                        [&](float* dst, const float* checkpoint, const float* tape, unsigned count, unsigned width) {
+                            const auto size = std::size_t{count} * width;
+                            for (std::size_t i = 0; i < size; ++i)
+                                dst[i] = session::resident_history_value(checkpoint, tape, size, width, prefix.keep, i);
+                        });
+                }
+                return repaired != 0U;
             });
+            if (batch_repair) check(repaired == unsigned{keep[0] != 0U && keep[0] < rows[0]},
+                                    "only positive short taped prefixes use batched repair");
             if (taped && keep[0] == 2U)
                 check(batch[0].finishes == before + 1U, "tape and rejected ring window share one copy fence");
             if (keep[0] == rows[0])
@@ -313,19 +333,28 @@ void staged_batch_equals_lone() {
             }
             if (taped) check(batch[0].replays == 0U, "staged batch: a taped lane without ring rows never replays");
         }
-    {
+    for (const bool batch_repair : {false, true}) {
         L a, b;
         using State = decltype(a.state);
+        if (batch_repair) {
+            a.tape.resize(std::size_t{2} * a.state.convolution_row_elements());
+            a.state.bind_convolution_tape(a.tape, 2U);
+        }
         a.append(2U, true);
         b.append(2U, true);
         const std::array<std::uint32_t, 2> tokens{};
-        const std::array commits{State::StagedPrefix{&a.state, tokens, 0U},
+        const std::array commits{State::StagedPrefix{&a.state, tokens, unsigned{batch_repair}},
                                  State::StagedPrefix{&b.state, tokens, 2U}};
         a.fail_finish = true;
         bool failed = false;
         try {
             State::commit_staged_batch(a, commits, [](State&, std::span<const std::uint32_t>) {
                 check(false, "copy-only staged batch should not replay");
+            }, [&](auto prefixes_to_repair) {
+                if (!batch_repair) return false;
+                check(!a.state.staged_history_repair(prefixes_to_repair.front().keep).empty(),
+                      "batched tape repair was eligible before the failed fence");
+                return true;  // the failed fence prevents these writes from being published
             });
         } catch (const std::runtime_error&) {
             failed = true;

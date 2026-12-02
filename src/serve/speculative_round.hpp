@@ -108,6 +108,21 @@ struct RoundHistoryView {
     [[nodiscard]] std::size_t elements() const noexcept { return stride * count; }
 };
 
+struct RepairTapedHistory {
+    RoundHistoryView view;
+    unsigned keep;
+};
+
+__device__ inline void repair_taped_history(const RoundHistoryRegion* regions, std::size_t stride,
+                                            unsigned keep, std::size_t i) {
+    const auto& region = regions[i / stride];
+    const auto n = std::size_t{region.rows} * region.width;
+    const auto element = i % stride;
+    if (element < n)
+        region.destination[element] = session::resident_history_value(
+            region.checkpoint, region.tape, n, region.width, keep, element);
+}
+
 struct RepairRoundHistory {
     const RoundHistoryRegion* regions;
     std::size_t stride;
@@ -118,12 +133,19 @@ struct RepairRoundHistory {
     __device__ void operator()(std::size_t i) const {
         const auto keep = keeps[lane];
         if (keep == 0U || keep >= windows->rows[lane + 1U] - windows->rows[lane]) return;
-        const auto& region = regions[i / stride];
-        const auto n = std::size_t{region.rows} * region.width;
-        const auto element = i % stride;
-        if (element < n)
-            region.destination[element] = session::resident_history_value(
-                region.checkpoint, region.tape, n, region.width, keep, element);
+        repair_taped_history(regions, stride, keep, i);
+    }
+};
+
+struct RepairCommittedHistories {
+    const RepairTapedHistory* lanes;
+    std::size_t elements_per_lane;
+
+    __device__ void operator()(std::size_t i) const {
+        const auto& lane = lanes[i / elements_per_lane];
+        const auto element = i % elements_per_lane;
+        if (element < lane.view.stride * lane.view.count)
+            repair_taped_history(lane.view.regions, lane.view.stride, lane.keep, element);
     }
 };
 

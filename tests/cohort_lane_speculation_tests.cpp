@@ -12,6 +12,7 @@
 #include "strix/serial_request.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/lane_speculation.hpp"
+#include "strix/serve/mixed_verify.hpp"
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_setup.hpp"
 #include "strix/spec/greedy_continuation.hpp"
@@ -1110,6 +1111,11 @@ void test_lane_cost_gate(unsigned width, unsigned physical, unsigned expected_de
 }
 
 void test_ragged_tap_batches() {
+    check(mixed_verify_tap_rows(4095U, 4U, 4096U) == 1U &&
+              mixed_verify_tap_rows(4096U, 4U, 4096U) == 0U &&
+              mixed_verify_tap_rows(0U, 8U, 0U) == 0U &&
+              mixed_verify_tap_rows(100U, 8U, 4096U) == 8U,
+          "mixed verification retains only rows with a tap destination");
     const std::array ranges{spec::LaneTapRange{11U, 15U}, spec::LaneTapRange{2U, 2U},
                             spec::LaneTapRange{27U, 36U}, spec::LaneTapRange{101U, 102U}};
     std::vector<std::array<unsigned, 4>> packed;
@@ -1153,6 +1159,7 @@ void test_joint_failure() {
 }  // namespace
 
 int main() {
+    check(!cheap_mixed_verify(strix::profile::Name::standard), "EXACT keeps incumbent mixed verification");
     test_one_lane(true, false, 120, 11);
     test_one_lane(true, true, 120, 11);
     test_one_lane(false, false, 120, 11);

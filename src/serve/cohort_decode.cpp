@@ -3019,15 +3019,17 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         end_lane_select(decode_ms + spec_ms);
     }
     if (config_.trace_steps && (batch_policy || price_mixed || adaptive || dynamic_depth)) {
+        const auto committed = std::accumulate(keep.begin(), keep.end(), 0U);
         std::fprintf(stderr,
                      "cohort lane round step=%llu lanes=%zu batch=%u budget=%u depth=%u adaptive=%u dynamic=%u "
-                     "resident_inputs=%u draft_jobs=%zu passes=%u rows=%u "
-                     "draft_ms=%.3f verify_ms=%.3f commit_ms=%.3f\n",
+                     "resident_inputs=%u draft_jobs=%zu passes=%u rows=%u logical_rows=%u max_pass_rows=%u committed=%u "
+                     "draft_ms=%.3f verify_ms=%.3f decision_ms=%.3f commit_ms=%.3f scheduler_step=%llu\n",
                      static_cast<unsigned long long>(decode_passes_), n, batch_speculate ? 1U : 0U, verify_budget,
                      draft_cap, adaptive ? 1U : 0U, dynamic_depth ? 1U : 0U, resident_drafts ? 1U : 0U,
                      proposals.size() + chain_jobs.size(), std::max(1U, work.passes),
-                     work.physical_rows != 0U ? work.physical_rows : total_rows,
-                     receipt.draft_ms, receipt.verify_ms, commit_ms);
+                     work.physical_rows != 0U ? work.physical_rows : total_rows, total_rows,
+                     work.max_pass_rows, committed, receipt.draft_ms, receipt.verify_ms, decision_ms, commit_ms,
+                     static_cast<unsigned long long>(steps_));
         for (std::size_t k = 0; k < n; ++k) {
             std::fprintf(stderr,
                          "cohort lane slot=%u generation=%llu room=%u offered=%zu model_prefix=%zu "

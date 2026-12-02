@@ -6,6 +6,7 @@
 #include "strix/cuda/token_sampling_device.hpp"
 #endif
 #include "strix/serve/device_sampled_windows.hpp"
+#include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "serve/resident_async_decode.hpp"
@@ -653,6 +654,8 @@ public:
 #endif
     }
     [[nodiscard]] serve::CohortVerifyWork mixed_slot_work() const noexcept { return mixed_slot_work_; }
+
+    void bind_mixed_verify_profile(profile::Name tier) { cheap_mixed_verify_ = cheap_mixed_verify(tier); }
     void stage_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top, bool reads_scores = false,
                          std::span<const std::span<const std::uint32_t>> stops = {}, std::span<std::uint32_t> keep = {}) {
@@ -1715,11 +1718,11 @@ private:
         });
     }
 
-    [[nodiscard]] ForwardWorkspace workspace(const AppendState* state = nullptr) {
+    [[nodiscard]] ForwardWorkspace workspace(const AppendState* state = nullptr, bool group_taps = true) {
         const auto taps = state ? bound_draft_taps(state) : std::span<std::uint16_t>{};
         ForwardWorkspace work{activations_.span(), history_backup_.span(), kv_backup_.span(),
             taps, !taps.empty() && taps.data() != draft_taps_.data()};
-        if (cohort_tap_rows_ != 0U) {
+        if (group_taps && cohort_tap_rows_ != 0U) {
             work.tap_owner = this;
             work.resolve_taps = [](void* owner, const AppendState* member) {
                 return static_cast<ResidentDecoder*>(owner)->bound_draft_taps(member);
@@ -2524,6 +2527,7 @@ private:
                                                     bool resident = false) const {
         if (!mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() ||
             !cohort_policy_.enabled || lanes.size() < 2U || slot_directory_.span().empty() || !kv_windows_supported()) return 0U;
+        if (cheap_mixed_verify_) return serve::forward_graph_width(rows, mixed_verify_rows_, false);
         if (cohort_policy_.widths != exec::CohortWidthMode::exact) {
             auto capacity = mixed_verify_rows_;
 #if !defined(__HIPCC__)
@@ -2549,7 +2553,7 @@ private:
 
     template <class Forward>
     bool mixed_program(std::span<const ::strix::session::SlotRows> lanes, std::uint32_t width, ResidentAppendKind kind,
-                       Forward& forward, exec::CohortTableGraphs& graphs) {
+                       Forward& forward, exec::CohortTableGraphs& graphs, bool store_taps) {
         const auto taped = describe_mixed_windows(lanes);
         cohort_table_.resize(width);
         const auto table = exec::fill_cohort_window_table(cohort_table_, mixed_windows_, pass_ids_,
@@ -2557,7 +2561,8 @@ private:
         backend_.prepare_route(width, kind);
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = exec::CohortEpilogue::scores,
-            .layout = static_cast<std::uint64_t>(kind) * 2U + unsigned{taped < lanes.size()},
+            .layout = (static_cast<std::uint64_t>(kind) * 2U + unsigned{taped < lanes.size()}) |
+                      (static_cast<std::uint64_t>(!store_taps) << 32U),
             .format = static_cast<std::uint64_t>(backend_.compact_weight_format())};
         const auto program = [&] { run_mixed_program(forward, width, kind, 0U, graphs.block()); };
         const auto bind = [&] {
@@ -2624,6 +2629,8 @@ private:
     }
 
     bool prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes);
+    bool bind_round_history(unsigned slot, const AppendState& state, std::span<const float> checkpoint);
+    bool enqueue_mixed_history_repair(std::span<const typename AppendState::StagedPrefix> prefixes);
 
     template <class Forward, class Output>
     serve::SpeculativeRoundGraph::Submission submit_speculative_round(
@@ -2812,6 +2819,7 @@ private:
     std::vector<exec::CohortTableRow> speculative_round_table_;
     struct RoundHistoryBinding {
         const float* tape = nullptr;
+        const float* checkpoint = nullptr;
         std::unique_ptr<serve::SpeculativeRoundHistory> plan;
     };
     std::vector<RoundHistoryBinding> speculative_round_histories_;
@@ -2819,6 +2827,10 @@ private:
     std::vector<std::uint32_t> speculative_round_history_slots_, speculative_round_keeps_;
     std::uint64_t speculative_round_history_epoch_ = 0U;
     bool speculative_round_allocation_failed_ = false;
+    bool cheap_mixed_verify_ = false;
+    bool mixed_history_repair_unavailable_ = false;
+    std::optional<serve::SpeculativeRoundHostBuffer<serve::RepairTapedHistory>> mixed_repair_host_;
+    std::optional<device::native::Buffer<serve::RepairTapedHistory>> mixed_repair_device_;
     bool resident_round_launch_failed_ = false;
     bool resident_sampled_launch_failed_ = false;
     std::optional<ResidentSampleInputReply> sampled_input_reply_;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "inkling2/inkling2_mini_resident_model.hpp"
+#include "../mixed_verify_repair_device.hpp"
 #if defined(__HIPCC__)
 #include "mini_window_program_device_fixture.hpp"
 #endif
@@ -220,6 +221,11 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
 int main(int argc, char** argv) {
     using namespace strix;
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--mixed-repair") {
+            serve::test::mixed_verify_repair(8U);
+            serve::test::mixed_verify_repair(64U);
+            return 0;
+        }
 #if defined(__HIPCC__)
         if (argc > 2 && std::string_view(argv[2]) == "--window-program")
             return inkling2::test::window_program_command(argv[1],

@@ -30,6 +30,7 @@
 #include "strix/spec/lane/block_batch.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/serve/forward_graphs.hpp"
+#include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/attn/cache_rows.hpp"
@@ -64,6 +65,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cmath>
 #include <concepts>
@@ -633,6 +635,7 @@ private:
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
           lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity()),
+          early_lane_reply_(serve::cheap_mixed_verify(tier)),
           sampled_batches_(batched_proposals_ && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
                            envcfg::flag("STRIX_DFLASH_BATCH_SAMPLED", true, EnvFlagMatch::exact)),
           draft_runner_({.id = "dflash", .kind = DraftKind::block, .graph = "dflash.block",
@@ -985,6 +988,7 @@ public:
         last_round_lanes_.clear();
         if (lanes.empty()) return {};
         return resident_draft_transaction([&] {
+            const auto start = draft_trace_stamp();
             lane_contexts_.resize(lane_slots_);
             lane_replies_.start_device(lanes.size(), max_drafts(), lane_slots_);
             if (readback) lane_replies_.reserve_pinned();
@@ -1011,8 +1015,10 @@ public:
                 const bool sampled = std::ranges::any_of(batch, [](const auto& lane) { return lane.sampler != nullptr; });
                 draft_lane_pass(batch, first, false, lane_input_device_->data() + first, sampled);
             });
+            if (readback && early_lane_reply_ && lanes.size() > 1U) lane_replies_.submit_pinned_read(stream_);
             pending_lanes_ = lanes.size();
             last_round_lanes_.assign(lanes.begin(), lanes.end());
+            if (trace_lane_drafts_) lane_submit_ms_ = draft_trace_ms(draft_trace_stamp() - start);
             return lane_replies_.device_rows();
         }, [&] { discard_lane_drafts(); });
     }
@@ -1056,7 +1062,18 @@ public:
         if (pending_lanes_ == 0U || offers.size() != pending_lanes_)
             throw std::logic_error("DFlash lane reply does not match the outstanding round");
         resident_draft_transaction([&] {
-            lane_replies_.read_pinned(stream_);
+            const auto start = draft_trace_stamp();
+            const bool early = early_lane_reply_ && pending_lanes_ > 1U;
+            if (early) lane_replies_.receive_pinned_read();
+            else lane_replies_.read_pinned(stream_);
+            if (trace_lane_drafts_) {
+                std::fprintf(stderr,
+                    "dflash-lane-reply lanes=%zu passes=%zu block_rows=%zu early_copy=%u "
+                    "submit_ms=%.3f reply_wait_ms=%.3f\n",
+                    pending_lanes_, (pending_lanes_ + batch_lanes_ - 1U) / batch_lanes_,
+                    pending_lanes_ * c_.block, unsigned{early}, lane_submit_ms_,
+                    draft_trace_ms(draft_trace_stamp() - start));
+            }
             const auto input = lane_input_host_->span().first(pending_lanes_);
             for (std::size_t i = 0; i < input.size(); ++i) {
                 lane_replies_.offer(i, input[i].count, vocab_out_, true, offers[i]);
@@ -1397,6 +1414,14 @@ private:
         if (weights_.w6_bound() || w6_head_.base) rows = std::min(rows, lowprec::w6::kMaxRows);
 #endif
         return block_batch_capacity(lane_slots_, rows, c_.block);
+    }
+
+    using DraftTraceClock = std::chrono::steady_clock;
+    [[nodiscard]] DraftTraceClock::time_point draft_trace_stamp() const {
+        return trace_lane_drafts_ ? DraftTraceClock::now() : DraftTraceClock::time_point{};
+    }
+    [[nodiscard]] static double draft_trace_ms(DraftTraceClock::duration duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
     }
     [[nodiscard]] std::size_t block_rows() const noexcept { return std::size_t{batch_lanes_} * c_.block; }
     [[nodiscard]] std::size_t proposal_rows() const noexcept { return std::size_t{batch_lanes_} * max_drafts(); }
@@ -2262,6 +2287,9 @@ private:
 #endif
     const unsigned lane_slots_;
     const unsigned batch_lanes_;
+    const bool early_lane_reply_;
+    const bool trace_lane_drafts_ = envcfg::flag("STRIX_SERVE_STEP_TRACE", false);
+    double lane_submit_ms_ = 0.0;
     const bool batched_proposals_ = envcfg::flag("STRIX_DFLASH_BATCH_PROPOSALS", true, EnvFlagMatch::exact);
     const bool batch_pointwise_ = envcfg::flag("STRIX_DFLASH_BATCH_POINTWISE", true, EnvFlagMatch::exact);
     const bool staged_graph_enabled_ = envcfg::flag("STRIX_DFLASH_STAGED_LANE_GRAPH", true, EnvFlagMatch::exact);

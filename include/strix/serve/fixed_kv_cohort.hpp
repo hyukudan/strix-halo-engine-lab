@@ -145,11 +145,11 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
 [[nodiscard]] inline bool explicit_block_rounds_requested(bool named, std::uint32_t slots) {
     return named && slots > 1U && envcfg::flag("STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS", true, EnvFlagMatch::exact);
 }
-[[nodiscard]] inline MixedVerifyPass mixed_verify_pass(bool prefer_single) {
+[[nodiscard]] inline MixedVerifyPass mixed_verify_pass(bool prefer_single, bool require_single = false) {
     constexpr auto control = "STRIX_SERVE_MIXED_SINGLE_PASS";
     constexpr auto match = EnvFlagMatch::first_character;
-    if (!envcfg::flag(control, prefer_single, match)) return MixedVerifyPass::split;
-    return env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
+    if (!envcfg::flag(control, prefer_single || require_single, match)) return MixedVerifyPass::split;
+    return require_single || env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
 }
 struct ServedLanePolicy {
     std::uint32_t max_live = 1U;

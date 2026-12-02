@@ -85,6 +85,7 @@ public:
     }
 
     [[nodiscard]] bool pending() const noexcept { return pending_; }
+    [[nodiscard]] unsigned physical_rows() const noexcept { return staged_width_; }
     [[nodiscard]] std::span<const Row> rows() const noexcept { return rows_; }
 
     [[nodiscard]] std::span<const float> checkpoint(std::size_t lane) const {

@@ -70,12 +70,18 @@ public:
     ReplyEvent(const ReplyEvent&) = delete;
     ReplyEvent& operator=(const ReplyEvent&) = delete;
 
-    void wait(device::native::Stream stream) {
+    void record(device::native::Stream stream) {
 #if defined(__HIPCC__)
         device::native::check(hipEventRecord(event_, stream), "record draft reply");
-        device::native::check(hipEventSynchronize(event_), "wait for draft reply");
 #else
         device::native::check(cudaEventRecord(event_, stream), "record draft reply");
+#endif
+    }
+
+    void wait() {
+#if defined(__HIPCC__)
+        device::native::check(hipEventSynchronize(event_), "wait for draft reply");
+#else
         device::native::check(cudaEventSynchronize(event_), "wait for draft reply");
 #endif
     }
@@ -149,10 +155,19 @@ public:
 
     void publish_pinned_read() { reply_ = pinned_->span().first(rows_); }
 
-    void read_pinned(Stream stream) {
+    void submit_pinned_read(Stream stream) {
         enqueue_pinned_read(stream);
-        event_->wait(stream);
+        event_->record(stream);
+    }
+
+    void receive_pinned_read() {
+        event_->wait();
         publish_pinned_read();
+    }
+
+    void read_pinned(Stream stream) {
+        submit_pinned_read(stream);
+        receive_pinned_read();
     }
 
     void abandon_pinned() noexcept {
