@@ -1,4 +1,5 @@
 #include "strix/exec/cohort_programs.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/resident_kv.hpp"
 
@@ -22,28 +23,26 @@ int main(int argc, char** argv) {
               "HIP full-step capture setting changed");
         return 0;
     }
-    if (argc == 7 && std::string_view(argv[1]) == "hip-resident") {
+    if (argc == 8 && std::string_view(argv[1]) == "hip-resident") {
         const auto on = [&](int arg) { return std::string_view(argv[arg]) == "on"; };
         using strix::serve::resolve_hip_resident_step_replay;
         using strix::serve::resident_kv_windows_supported;
         using enum strix::kv::Form;
-        check(resolve_hip_resident_step_replay(false, false, bf16) == on(2), "scalar HIP replay setting changed");
-        check(resolve_hip_resident_step_replay(true, false, bf16) == on(3), "resident request overrode the scalar setting");
-        check(resolve_hip_resident_step_replay(false, true, bf16) == on(4), "automatic scalar replay overrode HIP run-ahead");
-        check(resolve_hip_resident_step_replay(false, false, int8_token) == on(4),
+        check(resolve_hip_resident_step_replay(false, bf16) == on(2), "scalar HIP replay setting changed");
+        check(resolve_hip_resident_step_replay(true, bf16) == on(3), "resident request overrode the scalar setting");
+        check(resolve_hip_resident_step_replay(false, int8_token) == on(4),
               "binding without paged KV admission changed scalar replay");
         check(strix::serve::resolve_forward_graph_opt_in("STRIX_DSPARK_GRAPH") == on(5),
               "standalone DSpark graph setting changed");
         for (const auto form : {int4_g16, int8_token}) {
             const auto admitted = resident_kv_windows_supported(form, true, false);
-            check(resolve_hip_resident_step_replay(false, false, form, admitted) == on(6),
+            check(resolve_hip_resident_step_replay(false, form, admitted) == on(6),
                   "admitted paged KV did not follow the scalar replay policy");
-            check(resolve_hip_resident_step_replay(false, true, form, admitted) == on(4),
-                  "automatic paged replay overrode HIP run-ahead");
             const auto host_tail = resident_kv_windows_supported(form, true, true);
-            check(resolve_hip_resident_step_replay(false, false, form, host_tail) == on(4),
+            check(resolve_hip_resident_step_replay(false, form, host_tail) == on(4),
                   "automatic replay admitted paged KV with a host tail");
         }
+        check(strix::serve::hip_resident_decode_advance_enabled() == on(7), "local HIP advance setting changed");
         return 0;
     }
     check(argc == 8, "expected width, graph, cohort, mixed, DFlash, Hy4 and output settings");

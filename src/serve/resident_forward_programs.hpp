@@ -12,14 +12,8 @@
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/session/kv_row_append.hpp"
 
-#if defined(__HIPCC__)
-#include "exec/hip_run_ahead.hpp"
-#include "strix/dist/run_ahead.hpp"
-#endif
-
 #include <algorithm>
 #include <array>
-#include <cstdio>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -48,8 +42,7 @@ public:
                                                   [[maybe_unused]] kv::Form form = kv::Form::bf16,
                                                   [[maybe_unused]] bool paged_window_supported = false) {
 #if defined(__HIPCC__)
-        return resolve_hip_resident_step_replay(resident_requested, dist::hip_run_ahead_enabled(), form,
-                                                paged_window_supported);
+        return resolve_hip_resident_step_replay(resident_requested, form, paged_window_supported);
 #else
         return resident_requested || default_step_graphs;
 #endif
@@ -353,19 +346,6 @@ public:
         return false;
     }
 
-#if defined(__HIPCC__)
-    template <class Work>
-    bool submit_eager_step(session::KvAppendChunk chunk, Work& work) {
-        if (!run_ahead_ || !step_token_ || chunk.rows != 1U || !model_.host_taps_off()) return false;
-        run_ahead_->submit_and_retire(work);
-        if (!run_ahead_reported_) {
-            std::fprintf(stderr, "%s hip run-ahead active\n", Model::name);
-            run_ahead_reported_ = true;
-        }
-        return true;
-    }
-#endif
-
     bool abandon_capture() noexcept;
     // A prompt drops the one-row step program only. The verify window programs are position-free like the cohort
     // programs (row positions and the slot come from the step block, every other address is fixed for this backend's
@@ -382,6 +362,9 @@ public:
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
 
     [[nodiscard]] bool advances_greedy() const {
+#if defined(__HIPCC__)
+        if (!hip_resident_decode_advance_enabled()) return false;
+#endif
         return decode_overlap_ && decode_overlap_->advances_greedy() && model_.stable_weights();
     }
 
@@ -495,10 +478,6 @@ private:
     bool window_replayed_{};
     std::uint64_t window_runs_{};
     device::native::StepGraph graph_;
-#if defined(__HIPCC__)
-    std::optional<exec::HipRunAhead> run_ahead_;
-    bool run_ahead_reported_ = false;
-#endif
     bool step_replayed_{};
 };
 

@@ -16,6 +16,13 @@ namespace strix::serve {
     return enabled;
 }
 
+// Local HIP decode uses the shared device successor. Keep the existing
+// advance default and let the HIP switch opt out without disabling replay.
+[[nodiscard]] inline bool hip_resident_decode_advance_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_RUN_AHEAD", true);
+    return enabled && decode_advance_enabled();
+}
+
 // The scheduler lends one allocation-free host continuation to a synchronous
 // verify. A backend may invoke it once after submitting work, just before it
 // needs the result. Neither the continuation nor its binding escapes verify.

@@ -35,7 +35,8 @@ foreach(assignment IN LISTS record_off)
 endforeach()
 foreach(name STRIX_COHORT_GRAPHS STRIX_COHORT_WIDTHS STRIX_COHORT_GRAPH_OUTPUT STRIX_SERVE_FORWARD_GRAPHS
              STRIX_DFLASH_GRAPH STRIX_HY4_WIDTH_GRAPHS STRIX_INKLING_MIXED_PROGRAM
-             STRIX_DECODE_STEP_REPLAY STRIX_DSPARK_GRAPH STRIX_RESIDENT_PAGED_GRAPH STRIX_HIP_FULL_STEP_GRAPH)
+             STRIX_DECODE_STEP_REPLAY STRIX_DSPARK_GRAPH STRIX_RESIDENT_PAGED_GRAPH STRIX_HIP_FULL_STEP_GRAPH
+             STRIX_HIP_RUN_AHEAD STRIX_SERVE_DECODE_ADVANCE)
     list(APPEND unset_options "--unset=${name}")
 endforeach()
 
@@ -83,21 +84,24 @@ endforeach()
 check_policy(record-off exact on on off on on ${record_off} STRIX_SERVE_FORWARD_GRAPHS=1)
 check_policy(record-off-plus-forward-off exact off on off off off ${record_off} STRIX_SERVE_FORWARD_GRAPHS=0)
 
-function(check_hip_resident name step forced run_ahead dspark paged)
+function(check_hip_resident name step forced unsupported dspark paged advance)
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${unset_options} ${ARGN} --
-        "${STRIX_COHORT_GRAPH_TEST}" hip-resident "${step}" "${forced}" "${run_ahead}" "${dspark}" "${paged}"
+        "${STRIX_COHORT_GRAPH_TEST}" hip-resident "${step}" "${forced}" "${unsupported}" "${dspark}" "${paged}" "${advance}"
         RESULT_VARIABLE status ERROR_VARIABLE error)
     if(NOT status STREQUAL "0")
         message(FATAL_ERROR "${name}: ${error}")
     endif()
 endfunction()
 
-check_hip_resident(hip-default on on off on on)
-check_hip_resident(hip-forward-off off on off off off STRIX_SERVE_FORWARD_GRAPHS=0)
-check_hip_resident(hip-step-off off off off on off STRIX_DECODE_STEP_REPLAY=0)
-check_hip_resident(hip-dspark-off on on off off on STRIX_DSPARK_GRAPH=0)
-check_hip_resident(hip-paged-off on on off on off STRIX_RESIDENT_PAGED_GRAPH=0)
-check_hip_resident(hip-legacy-opt-in on on on on on
+check_hip_resident(hip-default on on off on on on)
+check_hip_resident(hip-ahead-on on on off on on on STRIX_HIP_RUN_AHEAD=1)
+check_hip_resident(hip-ahead-off on on off on on off STRIX_HIP_RUN_AHEAD=0)
+check_hip_resident(hip-advance-off on on off on on off STRIX_HIP_RUN_AHEAD=1 STRIX_SERVE_DECODE_ADVANCE=0)
+check_hip_resident(hip-forward-off off on off off off on STRIX_SERVE_FORWARD_GRAPHS=0)
+check_hip_resident(hip-step-off off off off on off on STRIX_HIP_RUN_AHEAD=1 STRIX_DECODE_STEP_REPLAY=0)
+check_hip_resident(hip-dspark-off on on off off on on STRIX_DSPARK_GRAPH=0)
+check_hip_resident(hip-paged-off on on off on off on STRIX_RESIDENT_PAGED_GRAPH=0)
+check_hip_resident(hip-legacy-opt-in on on on on on on
     STRIX_SERVE_FORWARD_GRAPHS=0 STRIX_DECODE_STEP_REPLAY=1 STRIX_DSPARK_GRAPH=1)
 
 function(check_hip_full_step name expected)

@@ -8,9 +8,6 @@ template <class Model>
 ResidentForwardPrograms<Model>::ResidentForwardPrograms(Model& model, device::native::Stream stream, bool step_graphs)
     : model_(model), stream_(stream), step_graphs_(step_graphs) {
     if (decode_advance_enabled()) cohort_graphs_.use_external_upload();
-#if defined(__HIPCC__)
-    if (dist::hip_run_ahead_enabled()) run_ahead_.emplace();
-#endif
 }
 
 template <class Model>

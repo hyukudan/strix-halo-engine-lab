@@ -789,11 +789,7 @@ public:
             }
             if (!graphed) {
                 if (graph_checkpoint) checkpoint_history();
-                if constexpr (requires { backend.submit_eager_step(chunk, work); }) {
-                    if (stage || !backend.submit_eager_step(chunk, work)) work();
-                } else {
-                    work();
-                }
+                work();
             }
             taping_ = 0U;
         } catch (...) {
