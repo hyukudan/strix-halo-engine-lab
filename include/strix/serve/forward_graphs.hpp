@@ -279,7 +279,9 @@ public:
     };
 
     ForwardGraphs() = default;
-    explicit ForwardGraphs(std::size_t stages, bool allow_events = false) : stages_(stages), allow_events_(allow_events) {}
+    explicit ForwardGraphs(std::size_t stages, bool allow_events = false, std::size_t limit = Capacity)
+        : cache_(limit), stages_(stages), allow_events_(allow_events) {}
+    void reset_limit(std::size_t limit) noexcept { cache_.reset_limit(limit); }
     ForwardGraphs(const ForwardGraphs&) = delete;
     ForwardGraphs& operator=(const ForwardGraphs&) = delete;
     ForwardGraphs(ForwardGraphs&&) noexcept = default;

@@ -254,7 +254,7 @@ void keyed_widths() {
         const ex::StepBlock* scratch = nullptr;
         unsigned tag = 0;
     };
-    ex::WidthGraphLru<Key, Programs, ex::kWidthGraphCacheEntries> cache;
+    ex::WidthGraphLru<Key, Programs, 2U * ex::kWidthGraphCacheEntries> cache(ex::kWidthGraphCacheEntries);
     ex::StepBlock device{}, staging{};
     constexpr auto descriptor_bytes = ex::width_graph_descriptor_bytes<ex::StepBlock>();
     const auto submit = [&](Key key, unsigned tag) {
@@ -291,6 +291,15 @@ void keyed_widths() {
     check(cache.size() == ex::kWidthGraphCacheEntries, "cache capacity grew on eviction");
     cache.clear();
     check(cache.size() == 0U && submit(decode, 99U) == 99U, "clear retained an executable");
+
+    cache.reset_limit(2U * ex::kWidthGraphCacheEntries);
+    check(cache.size() == 0U, "resizing retained a stale executable");
+    for (unsigned slot = 0U; slot < 2U; ++slot)
+        for (unsigned width = 2U; width < 2U + ex::kWidthGraphCacheEntries; ++width)
+            check(submit({{Kind::verify, width, 1U}, slot}, 100U * slot + width) == 100U * slot + width,
+                  "physical slot binding aliased another key");
+    check(cache.size() == 2U * ex::kWidthGraphCacheEntries && resident({{Kind::verify, 2U, 1U}, 0U}),
+          "secondary slot warmup evicted a first-slot executable");
 }
 
 void dry_arguments() {

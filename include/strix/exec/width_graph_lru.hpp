@@ -37,6 +37,15 @@ class WidthGraphLru {
                   std::is_nothrow_default_constructible_v<Programs>);
 
 public:
+    explicit WidthGraphLru(std::size_t limit = Capacity) noexcept
+        : limit_(std::clamp(limit, std::size_t{1U}, Capacity)) {}
+
+    // The owner retires submissions before dropping captured programs.
+    void reset_limit(std::size_t limit) noexcept {
+        clear();
+        limit_ = std::clamp(limit, std::size_t{1U}, Capacity);
+    }
+
     Programs& touch(const Key& key) {
         std::size_t rank = 0U;
         for (; rank < size_; ++rank) {
@@ -46,7 +55,7 @@ public:
                 return entry.programs;
             }
         }
-        if (size_ < Capacity) {
+        if (size_ < limit_) {
             order_[rank] = size_;
             ++size_;
         } else {
@@ -88,6 +97,7 @@ private:
 
     std::array<std::optional<Entry>, Capacity> entries_{};
     std::array<std::size_t, Capacity> order_{};
+    std::size_t limit_;
     std::size_t size_ = 0U;
 };
 

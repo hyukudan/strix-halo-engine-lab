@@ -887,9 +887,13 @@ public:
 #endif
     }
 
-    // Capture each supported taped width on the empty first slot. Returns
-    // the number of programs cached for this decoder's loaded weight images.
-    unsigned prewarm_window_programs(bool allow_allocation_fallback = false);
+    // Capture the supported taped widths on the empty first slot. A budgeted
+    // HIP server can also prewarm a bounded set of other empty slot bindings.
+    unsigned prewarm_window_programs(bool allow_allocation_fallback = false, bool extra_slots = false);
+    [[nodiscard]] bool multi_slot_window_programs() const noexcept {
+        return Backend::kBackendHip && slot_windows_ && slots_.size() > 1U &&
+               slots_[1]->convolution_tape_data();
+    }
     [[nodiscard]] std::uint64_t window_program_bytes() const noexcept { return window_program_bytes_; }
     [[nodiscard]] unsigned window_program_captures() const noexcept {
         return backend_.programs().window_graphs().instantiations();
@@ -1651,7 +1655,7 @@ private:
         auto& owner = *slots_[slot];
         program.binding = {{layout_.kv_form(), paged_kv_block_rows(), visit_first_, visit_last_, launch_epoch()},
                            owner.history().data(), state.convolution_tape_data(), workspace(&state).draft_taps.data(),
-                           state.convolution_tape_rows(), pick_rows, lanes_screened, screened, false, false};
+                           state.convolution_tape_rows(), pick_rows, lanes_screened, screened};
         const auto planes = owner.planes();
         program.lanes.lanes.entries = slot_directory_.data();
         program.lanes.lanes.slots = slot_capacity_;

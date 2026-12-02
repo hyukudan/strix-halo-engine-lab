@@ -666,6 +666,50 @@ struct AloneWindowDecoder : WindowDecoder {
     [[nodiscard]] bool slot_window_alone() const { return true; }
 };
 
+void test_window_prewarm_budget() {
+    struct Decoder : GreedyDecoder {
+        std::vector<bool> attempts;
+        std::uint64_t expanded_bytes = 0U, primary_bytes = 0U, resident_bytes = 0U;
+        bool enabled = true;
+        [[nodiscard]] bool window_programs() const { return enabled; }
+        [[nodiscard]] bool multi_slot_window_programs() const { return true; }
+        [[nodiscard]] std::uint64_t window_program_bytes() const { return resident_bytes; }
+        void set_window_programs(bool on) {
+            enabled = on;
+            if (!on) resident_bytes = 0U;
+        }
+        unsigned prewarm_window_programs(bool allow_fallback, bool extra_slots) {
+            check(allow_fallback && enabled && resident_bytes == 0U, "window warmup must start with an empty cache");
+            attempts.push_back(extra_slots);
+            resident_bytes = extra_slots ? expanded_bytes : primary_bytes;
+            return extra_slots ? 8U : 4U;
+        }
+    };
+    struct Memory { std::uint64_t free, total; };
+    constexpr std::uint64_t admission_free = 550U;
+    constexpr std::uint64_t ready_free = 150U;
+    const auto test = [&](std::uint64_t expanded_bytes, std::uint64_t primary_bytes,
+                          unsigned captures, std::uint64_t retained_bytes, std::vector<bool> attempts) {
+        auto decoder = std::make_unique<Decoder>();
+        auto* raw = decoder.get();
+        raw->expanded_bytes = expanded_bytes;
+        raw->primary_bytes = primary_bytes;
+        FixedKvCohort<Decoder> cohort(std::move(decoder), 64U, 4U, 4U);
+        Memory memory{ready_free, 1000U};
+        const auto result = cohort.prepare_window_programs({0U, 0U, 4U}, admission_free, {100U, 0U}, memory, [&] {
+            return Memory{ready_free - raw->resident_bytes, memory.total};
+        });
+        check(result.captures == captures && (result.decline == nullptr) == (captures != 0U),
+              "window warmup retained the wrong budgeted set");
+        check(raw->attempts == attempts && raw->resident_bytes == retained_bytes &&
+              memory.free == ready_free - retained_bytes && cohort.lanes() == 4U,
+              "window warmup retry failed to release memory or preserve capacity");
+    };
+    test(50U, 20U, 8U, 50U, {true});
+    test(120U, 20U, 4U, 20U, {true, false});
+    test(120U, 110U, 0U, 0U, {true, false});
+}
+
 struct ScoredWindowDecoder : WindowDecoder {
     std::vector<std::uint32_t> window_picks;
     [[nodiscard]] bool final_logits_supported() const { return true; }
@@ -1822,6 +1866,7 @@ int main() {
     test_prefill_route_selected();
     test_prompt_group();
     test_verify_windows();
+    test_window_prewarm_budget();
     test_classic_window_and_companion_scores();
     test_lane_binding();
     test_mixed_switches_default_off();

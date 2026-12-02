@@ -580,41 +580,72 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
 }
 
 template <class Binding>
-unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation_fallback) {
+unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation_fallback, bool extra_slots) {
     if (!window_programs()) return 0U;
     auto& state = slots_.front()->state();
-    if (state.committed() != 0U || state.staged()) return 0U;
+    if (state.committed() != 0U || state.staged() || state.poisoned() || staged_window_) return 0U;
     auto max_rows = taped_window_program_limit(state);
     if (max_rows < 2U) return 0U;
     const bool budgeted_hip = Backend::kBackendHip && slot_windows_ && allow_allocation_fallback;
+    const bool warm_extra_slots = budgeted_hip && extra_slots && multi_slot_window_programs();
     if (budgeted_hip)
         max_rows = std::min(max_rows, static_cast<unsigned>(exec::kWidthGraphCacheEntries) + 1U);
     const auto before = window_program_captures();
     const std::array<unsigned, Model::wide_verify_rows> ids{};
     std::array<unsigned, Model::wide_verify_rows> picks{};
-    unsigned active_rows = 0U;
+    unsigned active_rows = 0U, active_slot = 0U;
     const auto record_failure = [&](std::string reason) {
         profile::record_decline({"serve-verify-window-prewarm", "on", "failed", profile::DeclineOrigin::backend,
-            "rows=" + std::to_string(active_rows), std::move(reason)}, std::cerr);
+            "slot=" + std::to_string(active_slot) + " rows=" + std::to_string(active_rows), std::move(reason)}, std::cerr);
     };
     synchronize();
+#if defined(__HIPCC__)
+    if (budgeted_hip) {
+        backend_.programs().configure_window_prewarm(warm_extra_slots);
+        window_program_bytes_ = 0U;
+    }
+#endif
     const auto free_before = device::native::memory_info().free;
+    const auto warm_served_window = [&](unsigned slot, unsigned rows) {
+        active_slot = slot;
+        active_rows = rows;
+        // The real served greedy route binds its physical tape, history and taps.
+        const auto input = std::span(ids).first(rows);
+        stage_slot_window(slot, input, std::span(picks).first(rows));
+        commit_slot_window(slot, input, 0U);
+        reset_slot(slot);
+    };
     try {
         for (unsigned rows = 2U; rows <= max_rows; ++rows) {
 #if !defined(__HIPCC__)
             if (backend_.lowbit_applies(ResidentAppendKind::verify, rows)) continue;
 #endif
-            active_rows = rows;
             if (budgeted_hip) {
-                // Warm the actual greedy slot binding, including its head and
-                // MoE route. The history, taps and tape are physical operands.
-                const auto input = std::span(ids).first(rows);
-                stage_slot_window(0U, input, std::span(picks).first(rows));
-                commit_slot_window(0U, input, 0U);
+                warm_served_window(0U, rows);
             } else {
+                active_rows = rows;
                 (void)forward_rows(ids.data(), rows, LogitRows::all);
+                reset_slot(0U);
             }
-            reset_slot(0U);
+        }
+        if (warm_extra_slots) {
+            // Keep the first slot's widths and use the extra entries for the
+            // narrowest windows across the other slots first.
+            auto remaining = exec::kWidthGraphCacheEntries;
+            for (unsigned rows = 2U; rows <= max_rows && remaining != 0U; ++rows) {
+                for (unsigned slot = 1U; slot < slots_.size() && remaining != 0U; ++slot) {
+                    auto& owner = *slots_[slot];
+                    if (!owner.convolution_tape_data()) continue;
+                    if (const auto* bound = owner.active_state();
+                        bound && (bound->committed() != 0U || bound->staged() || bound->poisoned())) continue;
+                    active_slot = slot;
+                    active_rows = rows;
+                    if (!owner.active_state()) reset_slot(slot);
+                    if (rows > taped_window_program_limit(owner.state())) continue;
+                    --remaining;
+                    warm_served_window(slot, rows);
+                }
+            }
         }
         synchronize();
     } catch (const DeviceAllocationError& error) {
@@ -622,7 +653,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
         if (!allow_allocation_fallback) throw;
         synchronize();
         set_window_programs(false);
-        reset_slot(0U);
+        if (staged_window_ == active_slot) staged_window_.reset();
+        reset_slot(active_slot);
         synchronize();
         return 0U;
     } catch (const std::exception& error) {
@@ -635,13 +667,8 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
     }
     const auto free_after = device::native::memory_info().free;
     if (free_before > free_after) window_program_bytes_ += free_before - free_after;
-    if (budgeted_hip) {
-        backend_.programs().use_prewarmed_window_graphs();
-        unsigned retained = 0U;
-        for (unsigned rows = 2U; rows <= max_rows; ++rows)
-            if (backend_.programs().window_graphs().nodes(rows) != 0U) ++retained;
-        return retained;
-    }
+    if (budgeted_hip) backend_.programs().use_prewarmed_window_graphs();
+    // No budgeted key was evicted: the two loops are bounded by the cache limits.
     return window_program_captures() - before;
 }
 
@@ -1484,7 +1511,6 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
 #endif
     ) {
         window = window_program(state, ids, static_cast<unsigned>(verify_top.size()), lanes_screened, screened);
-        if (window) window->binding.compact = lowbit;
     }
     struct ClearWindow {
         Programs& programs;

@@ -31,6 +31,7 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
     constexpr unsigned prefill_chunk = 128U;
     if (wide && !packed) throw std::invalid_argument("--wide requires packed decode");
     const bool served_graphs = MiniForwardBackend::kBackendHip && served_window && graph_replays;
+    constexpr unsigned graph_slots = 3U;
     const unsigned max_width = mini_verify_limit(wide, packed);
     const unsigned decode_rows = max_width * (max_width + 1U) / 2U + (wide ? 3U * max_width : 0U);
     // Include full commits, one- and multi-row prefix replay, and discard.
@@ -41,7 +42,7 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
     const auto ids = std::span(tokens);
     MiniResidentDecoder decoder(checkpoint, static_cast<unsigned>(ids.size()), prefill_chunk,
                                  packed, MiniForwardBackend::resolve_step_graphs(), storage, served_graphs ? 0U : max_width,
-                                 false, served_graphs ? 2U : 1U, 0U, false, false, false, {}, 0U, wide);
+                                 false, served_graphs ? graph_slots : 1U, 0U, false, false, false, {}, 0U, wide);
     if (decoder.max_verify_rows() != max_width) throw std::logic_error("verify width was declined");
     const bool folded = round_fold && decoder.set_prepared_round_fold(true);
     const auto admitted = decoder.set_verify_rows(level);
@@ -68,7 +69,7 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
         throw std::logic_error("served verify window admission mismatch");
     auto& programs = decoder.step_program_backend().programs();
     if (served_graphs) {
-        decoder.allocate_slots(2U);
+        decoder.allocate_slots(graph_slots);
         if (!programs.cohort_step_graphs())
             throw std::logic_error("served verify graph fixture needs cohort step graphs enabled");
     }
@@ -84,11 +85,12 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
         next[row] = decoder.decode(ids[prefix_rows + row], serial_row(row));
 
     decoder.reset_gate_session();
-    unsigned prewarmed = 0U;
+    const auto graph_entries = static_cast<unsigned>(exec::kWidthGraphCacheEntries);
+    const auto primary_graphs = std::min(max_width - 1U, graph_entries);
     if (served_graphs) {
-        prewarmed = decoder.prewarm_window_programs(true);
-        if (prewarmed != std::min(max_width - 1U, static_cast<unsigned>(exec::kWidthGraphCacheEntries)))
-            throw std::runtime_error("served verify prewarm did not retain the expected widths");
+        const auto prewarmed = decoder.prewarm_window_programs(true, true);
+        if (prewarmed != primary_graphs + std::min((graph_slots - 1U) * primary_graphs, graph_entries))
+            throw std::runtime_error("served verify prewarm did not retain the expected slot and width bindings");
     }
     const auto warm_captures = decoder.window_program_captures();
     (void)decoder.prefill(prompt);
@@ -98,10 +100,29 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
         std::array<unsigned, 2U> top{};
         const auto runs = programs.window_runs();
         decoder.stage_slot_window(1U, window, top);
-        if (decoder.window_program_captures() != warm_captures || programs.window_runs() != runs ||
+        if (decoder.window_program_captures() != warm_captures || programs.window_runs() != runs + 1U ||
             !std::equal(top.begin(), top.end(), next.begin()))
+            throw std::runtime_error("served verify replay on slot 1 must match the eager picks");
+        decoder.commit_slot_window(1U, window, 1U);
+        const std::array slots{1U};
+        std::array<unsigned, 1U> picked{};
+        decoder.decode_slots(slots, window.last(1U), picked, true);
+        std::vector<float> logits(kOutputVocabulary);
+        decoder.read_slot_logits(0U, logits);
+        if (picked.front() != next[1] ||
+            std::memcmp(logits.data(), serial_row(1U).data(), serial_row(1U).size_bytes()) != 0)
+            throw std::runtime_error("served verify replay on slot 1 changed continuation after a partial commit");
+
+        decoder.prefill_slot(2U, prompt, true);
+        const auto cold_window = ids.subspan(prefix_rows, max_width);
+        std::array<unsigned, kMiniWideVerifyRows> cold_top{};
+        const auto cold_picks = std::span(cold_top).first(max_width);
+        decoder.stage_slot_window(2U, cold_window, cold_picks);
+        if (decoder.window_program_captures() != warm_captures || programs.window_runs() != runs + 1U ||
+            !std::equal(cold_picks.begin(), cold_picks.end(), next.begin()))
             throw std::runtime_error("served verify cache miss must run eagerly with identical picks");
-        decoder.commit_slot_window(1U, window, 0U);
+        decoder.commit_slot_window(2U, cold_window, 0U);
+        std::cout << "PASS Inkling Mini served window slot=1 replay and continuation, slot=2 eager miss\n";
     }
     std::vector<float> verified(std::size_t{max_width} * kOutputVocabulary);
     unsigned cursor = 0U;
@@ -115,7 +136,7 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
             std::array<unsigned, kMiniWideVerifyRows> top{};
             const auto runs = programs.window_runs();
             decoder.stage_slot_window(0U, window, std::span(top).first(width));
-            const auto expected = width - 1U <= prewarmed ? 1U : 0U;
+            const auto expected = width - 1U <= primary_graphs ? 1U : 0U;
             if (served_graphs && (programs.window_runs() - runs != expected ||
                                   decoder.window_program_captures() != warm_captures))
                 throw std::runtime_error("served verify replay mismatch at width " + std::to_string(width));

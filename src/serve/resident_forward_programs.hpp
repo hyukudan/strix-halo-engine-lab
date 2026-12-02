@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/resident_row_plan.hpp"
 #include "serve/paged_attention_device.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/device/runtime.hpp"
@@ -8,6 +9,7 @@
 #include "strix/serve/device_decode_readback.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/resident_append_kind.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_lanes.hpp"
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/session/kv_row_append.hpp"
@@ -94,6 +96,15 @@ public:
         window_graphs_.release_input();
         prewarmed_windows_only_ = false;
     }
+#if defined(__HIPCC__)
+    // Keep the command-line cache at its original limit. A budgeted server
+    // may use a second set of entries for physical bindings outside slot 0.
+    void configure_window_prewarm(bool extra_slots) noexcept {
+        window_graphs_.reset_limit(extra_slots ? 2U * exec::kWidthGraphCacheEntries : exec::kWidthGraphCacheEntries);
+        window_graphs_.release_input();
+        prewarmed_windows_only_ = false;
+    }
+#endif
     // Served HIP replays only the bindings priced in the startup slot budget.
     void use_prewarmed_window_graphs() noexcept { prewarmed_windows_only_ = true; }
     [[nodiscard]] const auto& step_graph() const noexcept { return graph_; }
@@ -221,7 +232,8 @@ public:
         bool lanes_screened;
         bool screened;
         bool taped{};
-        bool compact{};
+        ResidentCompactWeights compact{};
+        core::LowBitArithmetic arithmetic{};
         bool alternate_experts{};
         bool operator==(const WindowBinding&) const = default;
     };
@@ -314,6 +326,9 @@ public:
         binding.alternate_experts = alternate_experts_;
         const exec::GraphRouteScope route(exec::GraphRoute::window);
 #if defined(__HIPCC__)
+        binding.compact = model_.compact_weight_format();
+        if (binding.compact != ResidentCompactWeights::incumbent)
+            binding.arithmetic = model_.lowbit_arithmetic();
         const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding,
                                                   !prewarmed_windows_only_);
 #else
@@ -478,8 +493,8 @@ private:
     std::optional<ResidentCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
     bool speculative_round_lanes_ = false;
 #if defined(__HIPCC__)
-    exec::KeyedWidthStepGraphs<WindowBinding, exec::kWidthGraphCacheEntries> window_graphs_{
-        exec::GraphRows::inclusive_window};
+    exec::KeyedWidthStepGraphs<WindowBinding, 2U * exec::kWidthGraphCacheEntries> window_graphs_{
+        exec::GraphRows::inclusive_window, exec::kWidthGraphCacheEntries};
 #else
     exec::BoundWidthStepGraphs<WindowBinding> window_graphs_{exec::GraphRows::inclusive_window};
 #endif

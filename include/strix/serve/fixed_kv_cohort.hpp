@@ -237,20 +237,38 @@ public:
             decoder_->set_window_programs(false);
             return {0U, 0U, "resident route"};
         }
-        const auto captures = measure_startup("verify_graph_warmup", [&] {
-            const exec::RouteCounterScope count(exec::route_counters_enabled() ? &startup_routes_ : nullptr);
-            return decoder_->prewarm_window_programs(true);
-        });
-        const auto bytes = decoder_->window_program_bytes();
-        memory = read_memory();
         budget.slots = lanes_;
-        const auto plan = budget.plan(admission_free, memory.total, footprint, 0U, bytes, paged_prefix_budget());
-        if (captures != 0U && plan.slots == lanes_ && plan.keep_window_programs) {
-            return {captures, bytes, nullptr};
-        }
-        decoder_->set_window_programs(false);
-        memory = read_memory();
-        return {0U, bytes, captures == 0U ? "no captured widths" : "resident slot or prefix capacity"};
+        constexpr bool expands_slots = requires(Decoder& decoder) {
+            { decoder.multi_slot_window_programs() } -> std::convertible_to<bool>;
+            decoder.prewarm_window_programs(true, true);
+        };
+        const auto prepare = [&](bool extra_slots) -> ResidentWindowPreparation {
+            const auto captures = [&] {
+                const exec::RouteCounterScope count(exec::route_counters_enabled() ? &startup_routes_ : nullptr);
+                if constexpr (expands_slots) return decoder_->prewarm_window_programs(true, extra_slots);
+                else return decoder_->prewarm_window_programs(true);
+            }();
+            const auto bytes = decoder_->window_program_bytes();
+            memory = read_memory();
+            const auto plan = budget.plan(admission_free, memory.total, footprint, 0U, bytes, paged_prefix_budget());
+            if (captures != 0U && plan.slots == lanes_ && plan.keep_window_programs)
+                return {captures, bytes, nullptr};
+            decoder_->set_window_programs(false);
+            memory = read_memory();
+            return {0U, bytes, captures == 0U ? "no captured widths" : "resident slot or prefix capacity"};
+        };
+        return measure_startup("verify_graph_warmup", [&] {
+            if constexpr (expands_slots) {
+                if (decoder_->multi_slot_window_programs()) {
+                    const auto expanded = prepare(true);
+                    if (!expanded.decline) return expanded;
+                    // The expanded cache is gone before repricing slot 0's
+                    // incumbent programs against the same slots and prefix.
+                    decoder_->set_window_programs(true);
+                }
+            }
+            return prepare(false);
+        });
     }
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,

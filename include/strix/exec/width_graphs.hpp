@@ -204,7 +204,8 @@ private:
 template <class Binding, std::size_t Capacity>
 class KeyedWidthStepGraphs : public WidthStepStorage<false> {
 public:
-    explicit KeyedWidthStepGraphs(GraphRows layout = GraphRows::cohort) : layout_(layout) {}
+    explicit KeyedWidthStepGraphs(GraphRows layout = GraphRows::cohort, std::size_t limit = Capacity)
+        : layout_(layout), graphs_(1U, false, limit) {}
 
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable, const StepBlock& input,
@@ -255,6 +256,10 @@ public:
 
     void invalidate() noexcept { last_program_ = nullptr; graphs_.clear(); }
     void reset() noexcept { invalidate(); }
+    void reset_limit(std::size_t limit) noexcept {
+        last_program_ = nullptr;
+        graphs_.reset_limit(limit);
+    }
 
 private:
     struct Key {
