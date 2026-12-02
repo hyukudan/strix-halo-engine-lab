@@ -305,7 +305,12 @@ public:
         return effective;
     }
 
-#if !defined(__HIPCC__)
+#if defined(__HIPCC__)
+    bool bind_hip_attention_profile(profile::Name tier) {
+        hip_attention_wmma_ = attn_core::dense::packed_decode::resolve_hip_decode_wmma(tier);
+        return hip_attention_wmma_.enabled;
+    }
+#else
     void set_packed_paged_attention_split(bool selected) {
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
@@ -1428,6 +1433,9 @@ private:
     bool packed_decode_;
     bool wide_served_rows_ = false;
     serve::ResidentDensePolicy dense_policy_{};
+#if defined(__HIPCC__)
+    attn::HipDecodeWmma hip_attention_wmma_{};
+#endif
     bool cohort_rows_;  // packed cohort decode passes of up to max_rows_ lanes (mini_packed_cohort_rows)
     bool grouped_prefill_ = false;  // keep_prefill_grouped (served held-back route, CUDA)
 #if !defined(__HIPCC__)

@@ -16,6 +16,7 @@ namespace detail {
 struct MiniHipAttentionPolicy
     : attn_core::dense::PreparedBf16Policy<kHeadWidth, kQueryHeads / kKvHeads, true, true> {
     static_assert(kQueryHeads % kKvHeads == 0U);
+    static constexpr bool kHipDecodeWmma = true;
     static constexpr float kScaleLog2 = MiniPreparedGqaShape::kScoreScale * 1.4426950408889634F;
 };
 
@@ -76,7 +77,7 @@ template <bool ProducersCheckBiasAndSinks = false>
 inline hipError_t enqueue_mini_hip_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache, unsigned* failure,
     hipStream_t stream, std::span<float> workspace = {}, unsigned splits = 1,
-    const std::uint32_t* device_position = nullptr, bool kv_written = false) {
+    const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {}) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
     if (detail::mini_hip_prefill_rows(rows.count, splits))
         return attn_core::dense::append_prepared_bf16<detail::MiniHipAttentionPrefillPolicy, ProducersCheckBiasAndSinks>(
@@ -84,19 +85,19 @@ inline hipError_t enqueue_mini_hip_attention(
             device_position);
     return attn_core::dense::append_prepared_bf16<detail::MiniHipAttentionPolicy, ProducersCheckBiasAndSinks>(
         kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, workspace, splits,
-        device_position, kv_written);
+        device_position, kv_written, wmma);
 }
 
 inline hipError_t enqueue_mini_hip_paged_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
     MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits,
-    const std::uint32_t* device_position = nullptr, bool kv_written = false) {
+    const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {}) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
     namespace dense = attn_core::dense;
     const auto launch = [&]<class Policy>() {
         return dense::append_prepared_paged_rows<Policy, true>(
             kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache,
-            kv.pages, kv.form, failure, stream, workspace, splits, device_position, {}, kv_written);
+            kv.pages, kv.form, failure, stream, workspace, splits, device_position, {}, kv_written, wmma);
     };
     return detail::mini_hip_prefill_rows(rows.count, splits)
         ? launch.template operator()<detail::MiniHipAttentionPrefillPolicy>()
@@ -106,11 +107,12 @@ inline hipError_t enqueue_mini_hip_paged_attention(
 inline hipError_t enqueue_mini_hip_paged_lanes(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
     std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form, unsigned* failure,
-    hipStream_t stream, std::span<float> workspace, attn::kv_grouped_rows::DeviceLaneBlock metadata = {}) {
+    hipStream_t stream, std::span<float> workspace, attn::kv_grouped_rows::DeviceLaneBlock metadata = {},
+    attn::HipDecodeWmma wmma = {}) {
     if (!valid_mini_visit(visit)) return hipErrorInvalidValue;
     return attn_core::dense::append_prepared_paged_lanes<detail::MiniHipAttentionPolicy, true>(
         kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, lanes, form,
-        failure, stream, workspace, metadata);
+        failure, stream, workspace, metadata, wmma);
 }
 
 // Bind a staged resident BF16 visit. The caller pins the table and owns

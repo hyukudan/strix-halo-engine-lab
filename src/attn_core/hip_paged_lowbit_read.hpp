@@ -58,6 +58,23 @@ struct HipPagedInt8Head {
         return __builtin_amdgcn_perm(round_bf16_high(high), round_bf16_high(low), 0x07060302U);
     }
 
+    // A signed byte converts exactly to BF16. The caller applies scale to
+    // QK or P when using the scaled-dot numerical route.
+    template <class Vector>
+    __device__ __forceinline__ Vector load_unscaled(unsigned column) const {
+        if (!codes) return Vector{};
+        const auto packet = *reinterpret_cast<const std::uint64_t*>(codes + column);
+        Vector result;
+#pragma unroll
+        for (unsigned i = 0U; i < 4U; ++i) {
+            const auto lo = static_cast<std::int8_t>(packet >> (16U * i));
+            const auto hi = static_cast<std::int8_t>(packet >> (16U * i + 8U));
+            result[i] = __builtin_amdgcn_perm(__builtin_bit_cast(Pair, static_cast<float>(hi)),
+                                              __builtin_bit_cast(Pair, static_cast<float>(lo)), 0x07060302U);
+        }
+        return result;
+    }
+
     template <class Vector>
     __device__ __forceinline__ Vector load(unsigned column) const {
         if (!codes) return Vector{};

@@ -11,6 +11,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #if defined(__HIPCC__)
 #include "mini_cohort_grouped_gate.hpp"
+#include "mini_hip_decode_wmma_gate.hpp"
 #else
 #include "mini_cohort_grouped_gate_cuda.hpp"
 #endif
@@ -1064,6 +1065,15 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("expected MODEL --wide-w6-gate MANIFEST OUT ARM ROWS WIDTH");
             return inkling2::test::run_grouped_w6_gate(argv[1], argv[3], argv[4], argv[5],
                 session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]));
+        }
+        if (argc > 2 && std::string_view(argv[2]) == "--attn-wmma-gate") {
+            if (argc != 8)
+                throw std::invalid_argument("expected MODEL --attn-wmma-gate MANIFEST OUT ARM ROWS bf16|int8");
+            const std::string_view format = argv[7];
+            if (format != "bf16" && format != "int8")
+                throw std::invalid_argument("attention WMMA gate KV format must be bf16 or int8");
+            return inkling2::test::run_hip_decode_wmma_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), format == "int8" ? kv::Form::int8_token : kv::Form::bf16);
         }
 #else
         if (argc > 2 && std::string_view(argv[2]) == "--wide-gate") {

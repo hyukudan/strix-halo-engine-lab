@@ -1,4 +1,5 @@
 #include "attn_core/causal_gqa_reference.hpp"
+#include "strix/attn/hip_decode_wmma.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/attn/long_context_plan.hpp"
 
@@ -214,6 +215,20 @@ void test_million_row_page_run() {
     std::puts("LONGKV_HOST_PAGE_RUN context=1048576 address64=PASS");
 }
 
+void test_hip_decode_wmma_policy() {
+    using strix::attn::HipDecodeWmma;
+    using strix::kv::Form;
+    using strix::profile::Name;
+    static_assert(!HipDecodeWmma::resolve(Name::standard, "gfx1151", true).enabled);
+    static_assert(!HipDecodeWmma::resolve(Name::fast, "gfx1151", false).enabled);
+    static_assert(!HipDecodeWmma::resolve(Name::fast, "gfx1100", true).enabled);
+    static_assert(HipDecodeWmma::resolve(Name::fast, "gfx1151", true).admits(Form::bf16));
+    constexpr auto turbo = HipDecodeWmma::resolve(Name::turbo, "gfx1151", true);
+    static_assert(turbo.admits(Form::int8_token) && !turbo.admits(Form::int4_g16) && !turbo.admits(Form::nvfp4_g16_paged));
+    static_assert(turbo.for_decode(true).enabled && !turbo.for_decode(false).enabled);
+    std::puts("HIP_DECODE_WMMA_POLICY PASS");
+}
+
 void test_fp32_reassociation() {
     std::array<Partial<float>, 2> parts;
     Partial<float> serial;
@@ -244,6 +259,7 @@ int main() {
         test_page_descriptor();
         test_million_row_page_run();
         test_fp32_reassociation();
+        test_hip_decode_wmma_policy();
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "LONGKV_HOST_FAIL %s\n", failure.what());
         return 1;

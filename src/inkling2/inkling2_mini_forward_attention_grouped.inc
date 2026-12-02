@@ -73,6 +73,7 @@
             return splits > 1U || step ? attention_partials_.span() : std::span<float>{};
         };
         namespace dense = attn_core::dense;
+        const auto attention_wmma = hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill);
         const auto& front_kv = visits.front().state.kv;
         const bool cohort_capture = programs_.cohort_capturing();
         const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;
@@ -128,18 +129,18 @@
             if (group.kv_pages)
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
-                    failure, stream_, attention_partials_.span(), {cache.keys, cache.values, *group.kv_pages});
+                    failure, stream_, attention_partials_.span(), {cache.keys, cache.values, *group.kv_pages}, attention_wmma);
             if (!group.state.kv.pages && share_kv(group))
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
-                    failure, stream_, attention_partials_.span());
+                    failure, stream_, attention_partials_.span(), {}, attention_wmma);
             const auto launch = [&](const auto& window) {
                 const auto window_splits = key_splits(window);
                 if (group.state.kv.pages)
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
-                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written);
+                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
-                    workspace(window_splits), window_splits, device_position, kv_write.written);
+                    workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma);
             };
             // A window changes the key tile limits and, on HIP, the Split-K
             // partition. Use each query's decode geometry in verification.
@@ -167,7 +168,7 @@
             image.count = rows;
             return attn_core::dense::append_prepared_bf16_lanes<detail::MiniHipAttentionPolicy>(
                 kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image, lanes_, zero_padding_.data(),
-                failure, stream_, attention_partials_.span());
+                failure, stream_, attention_partials_.span(), attention_wmma);
         };
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
             const auto paged = bind_paged_lanes(lanes, !indirect);
@@ -188,20 +189,20 @@
                         kKvHeads, window, kRelativeExtent, packed,
                         dense::PreparedPagedStepLanes{indirect->lanes, indirect->plane(kResidentLaneKeys, kv.pages.blocks),
                             kv.pages, kv.slots, kv.wrapped},
-                        kv.form, zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits));
+                        kv.form, zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits, attention_wmma));
                     return;
                 }
                 check(attn_core::dense::append_prepared_bf16_step_lanes<detail::MiniHipAttentionPolicy>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
                     {indirect->lanes, indirect->plane(kResidentLaneKeys, kv.keys), indirect->plane(kResidentLaneValues, kv.values),
-                     kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span()));
+                     kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span(), 0U, attention_wmma));
                 return;
             }
             if (!paged.host.empty()) {
                 auto image = image_of(lanes.front(), 0U);
                 image.count = rows;
                 check(enqueue_mini_hip_paged_lanes(visit, image, cache_of(lanes.front()), paged.host,
-                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span(), paged.device));
+                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span(), paged.device, attention_wmma));
                 return;
             }
             if (decode_lanes || verify_lanes) {

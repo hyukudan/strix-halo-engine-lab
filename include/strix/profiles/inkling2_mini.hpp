@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/lowprec/tensor_projection.hpp"
+#include "strix/attn/hip_decode_wmma.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
@@ -368,7 +369,7 @@ inline constexpr std::array<profile::LadderRow, 2> kMiniStartupLadder{{
      .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 44> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 45> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -477,6 +478,7 @@ inline constexpr std::array<profile::Lever, 44> kMiniLevers{{
                "already ran the EXACT screened BF16 head. See kMiniSp4AttnGate",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"sp4t", "sp4t-head-v2"}, {"sp4t-attn", "sp4t-attention-head-v2"},
                   {"sp4t-attn-gate", "sp4t-attention-gate-head-v2"}}}},
+    attn::kHipDecodeWmmaLever,
     {.name = kMiniDecodeSplit, .env = "STRIX_INKLING_DECODE_SPLIT", .option = "",
      .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "1", .off = "0",

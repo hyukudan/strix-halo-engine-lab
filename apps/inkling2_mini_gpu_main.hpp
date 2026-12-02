@@ -78,6 +78,9 @@ public:
         decoder_.set_integer_projection(integer, tier);
         decoder_.set_request_expert_weights(expert_width_route);
         decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device);
+#if defined(__HIPCC__)
+        decoder_.step_program_backend().bind_hip_attention_profile(tier);
+#endif
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
                                                    dense_a4w4, fp8_attention, block_scaled_moe_decode);
@@ -433,6 +436,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             decoder->set_wide_grouped_decode(grouped);
             std::cerr << "Inkling grouped MoE " << lowprec::kHipRegisterDecodeIdentity << '\n';
         }
+        decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
 #endif
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
