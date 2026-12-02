@@ -259,6 +259,8 @@ public:
                                         std::span<std::uint32_t>) { return false; }
     // Optional data for the most recent verify. Zero passes means the binding did not supply counters.
     [[nodiscard]] virtual CohortVerifyWork verify_work() const { return {}; }
+    // Completed target round, including any independently verified lanes.
+    virtual void trace_decode_round(std::uint64_t, const CohortVerifyWork&, std::size_t, unsigned) const {}
     [[nodiscard]] virtual bool supports_final_logits() const { return false; }
     // Between verify and commit, reads the final row of a sampled lane from the pending window.
     // The returned span is valid until the next backend call.

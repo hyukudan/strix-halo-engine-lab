@@ -751,6 +751,12 @@ public:
     }
 
     [[nodiscard]] CohortVerifyWork verify_work() const override { return verify_work_; }
+    using DecodeRoundTrace = std::function<void(std::uint64_t, const CohortVerifyWork&, std::size_t, unsigned)>;
+    void bind_decode_round_trace(DecodeRoundTrace trace) { decode_round_trace_ = std::move(trace); }
+    void trace_decode_round(std::uint64_t round, const CohortVerifyWork& work,
+                            std::size_t solo_passes, unsigned solo_rows) const override {
+        if (decode_round_trace_) decode_round_trace_(round, work, solo_passes, solo_rows);
+    }
 
     [[nodiscard]] bool supports_final_logits() const override {
         if constexpr (kReadsLogits) return decoder_->final_logits_supported();
@@ -1740,6 +1746,7 @@ private:
     std::vector<std::uint32_t> window_;
     bool verify_pending_ = false;
     CohortVerifyWork verify_work_{};
+    DecodeRoundTrace decode_round_trace_;
     std::optional<std::uint32_t> co_forward_scores_;  // first verify score in a mixed pass
     std::uint32_t group_score_offset_ = 0U;
     std::vector<CohortForwardMember> co_forward_members_;

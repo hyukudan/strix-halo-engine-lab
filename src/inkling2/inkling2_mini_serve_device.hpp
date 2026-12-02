@@ -5,6 +5,9 @@
 #include "inkling2_mini_serve_lanes.hpp"
 #include "inkling2_mini_serve_options.hpp"
 #include "inkling2_mini_weight_device.hpp"
+#if defined(__HIPCC__)
+#include "moe_core/hip_grouped_round_receipt.hpp"
+#endif
 #include "strix/device/gate.hpp"
 #include "strix/profile/admission.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
@@ -376,6 +379,18 @@ inline MiniServeCohort make_mini_device_cohort(
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          round_rows);
+#if defined(__HIPCC__)
+            if (moe_core::hip_moe_round_trace_enabled()) {
+                moe_core::HipGroupedRoundReceipt trace(wide_grouped_moe, packed_decode);
+                const auto& resident_weights = observed->step_program_weights();
+                for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
+                    trace.bind_format(resident_weights.expert_format(layer));
+                    if (resident_weights.has_alternate_experts())
+                        trace.bind_format(resident_weights.expert_format(layer, true));
+                }
+                candidate->bind_decode_round_trace(trace);
+            }
+#endif
             candidate->bind_request_weights(
                 [request_weights, live_experts, tier = opt.tier, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
                  cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,

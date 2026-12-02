@@ -2004,6 +2004,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                      static_cast<unsigned long long>(work.d2h_bytes), static_cast<unsigned long long>(work.d2d_bytes));
     };
     const auto trace = [&](std::size_t decode_lanes, double decode_ms) {
+        if (decode_lanes != 0U)
+            backend_.trace_decode_round(steps_, run.empty() ? CohortVerifyWork{} : work, spec_lanes, spec_physical);
         if (!config_.trace_steps) return;
         const double end = now_ms();
         std::size_t waiting = 0;

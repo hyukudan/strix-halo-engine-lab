@@ -65,6 +65,14 @@ __global__ void diff(const std::uint32_t* a, const std::uint32_t* b, std::size_t
     if (local) atomicAdd(count, static_cast<unsigned long long>(local));
 }
 
+__global__ void diff_down_image(const float* sums, const std::uint16_t* image, std::size_t n,
+                                unsigned long long* count) {
+    unsigned local = 0U;
+    for (std::size_t i = blockIdx.x * std::size_t{blockDim.x} + threadIdx.x; i < n; i += std::size_t{gridDim.x} * blockDim.x)
+        local += strix::weight::scalar_float::bf16_encode(sums[i]) != image[i] ? 1U : 0U;
+    if (local) atomicAdd(count, static_cast<unsigned long long>(local));
+}
+
 template <class T> T* dalloc(std::size_t n) {
     void* p = nullptr;
     check(hipMalloc(&p, n * sizeof(T)), "hipMalloc");
@@ -152,6 +160,18 @@ struct Buffers {
 };
 
 struct RegisterDecode {};
+
+template <class Binding, bool Paired>
+void register_resources(const char* format, const char* projection) {
+    namespace rw = gm::register_wmma;
+    const auto kernel = rw::kernel<Binding, Paired, true>;
+    hipFuncAttributes attributes{};
+    check(hipFuncGetAttributes(&attributes, reinterpret_cast<const void*>(kernel)), "register WMMA attributes");
+    int blocks = 0;
+    check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, rw::kThreads, 0), "register WMMA occupancy");
+    std::printf("%s register WMMA %s M16/M32/M64 vgpr=%d lds=%zu local=%zu blocks_per_multiprocessor=%d\n",
+                format, projection, attributes.numRegs, attributes.sharedSizeBytes, attributes.localSizeBytes, blocks);
+}
 
 template <packed::MatrixFormat F, class Sched>
 hipError_t gate_up(const Plan& p, const Buffers& b, std::uint16_t* act_out, hipStream_t s) {
@@ -290,6 +310,41 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only, bool
         std::printf("%s %-26s bitwise gate_up %s (%llu words differ) down %s (%llu differ)\n", format, all[v].name,
                     dg ? "DIFF" : "EQUAL", dg, dd ? "DIFF" : "EQUAL", dd);
         ok = ok && dg == 0 && dd == 0;
+    }
+    if (register_decode) {
+        using GateUp = gm::IndirectRows<gm::ActivatedTileBinding<F, strix::moe_core::expert_activation::Form::softcapped_swiglu>>;
+        register_resources<GateUp, true>(format, "gate_up");
+        register_resources<gm::TileBinding<F>, false>(format, "down_fp32");
+        register_resources<gm::ImageTileBinding<F>, false>(format, "down_bf16_image");
+        auto* image = dalloc<std::uint16_t>(out_n);
+        auto* nan_seen = dalloc<unsigned>(1U);
+        check(hipMemsetAsync(image, 0xff, out_n * sizeof(*image), s), "image poison");
+        check(hipMemsetAsync(nan_seen, 0, sizeof(*nan_seen), s), "NaN flag clear");
+        check(hipMemsetAsync(scratch, 0, sizeof(*scratch), s), "image diff clear");
+        const auto& p = plans[1];
+        gm::DownImageArgs args{};
+        args.tiles = p.d_down;
+        args.count = p.count;
+        args.inputs = kInter;
+        args.outputs = kHidden;
+        args.max_tile_rows = p.rows_per_tile;
+        args.schedule = gm::Schedule::register_decode;
+        args.image_from = out_ref;
+        args.image = image;
+        args.nan_seen = nan_seen;
+        check(gm::launch_image<F>(args, s), "register down image");
+        hipLaunchKernelGGL(diff_down_image, dim3(4096), dim3(256), 0, s, out_ref, image, out_n, scratch);
+        check(hipGetLastError(), "down image diff");
+        check(hipStreamSynchronize(s), "down image sync");
+        unsigned long long image_diff = 0;
+        unsigned saw_nan = 0U;
+        check(hipMemcpy(&image_diff, scratch, sizeof image_diff, hipMemcpyDeviceToHost), "image diff copy");
+        check(hipMemcpy(&saw_nan, nan_seen, sizeof saw_nan, hipMemcpyDeviceToHost), "NaN flag copy");
+        std::printf("%s register down_bf16_image %s (%llu elements differ, nan_seen=%u)\n",
+                    format, image_diff == 0 && saw_nan == 0U ? "EQUAL" : "DIFF", image_diff, saw_nan);
+        ok = ok && image_diff == 0 && saw_nan == 0U;
+        check(hipFree(nan_seen), "free NaN flag");
+        check(hipFree(image), "free down image");
     }
     for (int r = 0; r < reps; ++r)
         for (std::size_t v = 0; v < all.size(); ++v) {
