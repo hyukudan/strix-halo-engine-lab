@@ -35,7 +35,7 @@ foreach(assignment IN LISTS record_off)
 endforeach()
 foreach(name STRIX_COHORT_GRAPHS STRIX_COHORT_WIDTHS STRIX_COHORT_GRAPH_OUTPUT STRIX_SERVE_FORWARD_GRAPHS
              STRIX_DFLASH_GRAPH STRIX_HY4_WIDTH_GRAPHS STRIX_INKLING_MIXED_PROGRAM
-             STRIX_DECODE_STEP_REPLAY STRIX_DSPARK_GRAPH STRIX_RESIDENT_PAGED_GRAPH)
+             STRIX_DECODE_STEP_REPLAY STRIX_DSPARK_GRAPH STRIX_RESIDENT_PAGED_GRAPH STRIX_HIP_FULL_STEP_GRAPH)
     list(APPEND unset_options "--unset=${name}")
 endforeach()
 
@@ -99,3 +99,17 @@ check_hip_resident(hip-dspark-off on on off off on STRIX_DSPARK_GRAPH=0)
 check_hip_resident(hip-paged-off on on off on off STRIX_RESIDENT_PAGED_GRAPH=0)
 check_hip_resident(hip-legacy-opt-in on on on on on
     STRIX_SERVE_FORWARD_GRAPHS=0 STRIX_DECODE_STEP_REPLAY=1 STRIX_DSPARK_GRAPH=1)
+
+function(check_hip_full_step name expected)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${unset_options} ${ARGN} --
+        "${STRIX_COHORT_GRAPH_TEST}" hip-full-step "${expected}"
+        RESULT_VARIABLE status ERROR_VARIABLE error)
+    if(NOT status STREQUAL "0")
+        message(FATAL_ERROR "${name}: ${error}")
+    endif()
+endfunction()
+
+check_hip_full_step(hip-full-step-default off)
+check_hip_full_step(hip-full-step-on on STRIX_HIP_FULL_STEP_GRAPH=1)
+check_hip_full_step(hip-full-step-off off STRIX_HIP_FULL_STEP_GRAPH=0)
+check_hip_full_step(hip-full-step-forward-off off STRIX_SERVE_FORWARD_GRAPHS=0 STRIX_HIP_FULL_STEP_GRAPH=1)

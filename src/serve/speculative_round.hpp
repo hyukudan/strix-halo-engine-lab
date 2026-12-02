@@ -300,6 +300,15 @@ class SpeculativeRoundGraph {
         device::native::StepGraph graph;
         std::optional<exec::CohortProgramKey> continuation_binding;
         device::native::StepGraph continuation;
+#if defined(__HIPCC__)
+        struct FullStepBinding {
+            SpeculativeForwardBinding target;
+            exec::CohortProgramKey continuation;
+            bool operator==(const FullStepBinding&) const = default;
+        };
+        std::optional<FullStepBinding> full_step_binding;
+        device::native::StepGraph full_step;
+#endif
     };
 
 public:
@@ -308,6 +317,7 @@ public:
         bool captured;
         bool eager_target = false;
         bool continuation_captured = false;
+        std::uint64_t full_step_nodes = 0U;
     };
 
     SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity)
@@ -368,10 +378,36 @@ public:
         if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
         if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
         auto& target = forwards_.touch(width);
+        const auto capacity = static_cast<unsigned>(table_.span().size());
+        const auto complete = [&](bool capturing) {
+            finish(table_.data(), capturing);
+            draft(capturing);
+        };
+#if defined(__HIPCC__)
+        if (continuation_binding && hip_full_step_graph_enabled()) {
+            const ForwardBucket::FullStepBinding full_binding{binding, *continuation_binding};
+            if (!target.full_step_binding) target.full_step_binding = full_binding;
+            // Metadata in the table can move. A different head extent or draft
+            // binding still changes native launches. Preserve the installed graph
+            // and use the split path for an incompatible round at the same width.
+            if (target.full_step_binding == full_binding) {
+                const auto captures = target.full_step.instantiations();
+                const auto nodes = target.full_step.submissions().nodes;
+                if (target.full_step.try_launch_resident(stream_, width, [&] {
+                        before(table_.data());
+                        forward(table_.data());
+                        complete(target.full_step.capturing());
+                    }, capacity)) {
+                    submit_native_reply();
+                    return {.launched = true, .captured = target.full_step.instantiations() != captures,
+                            .full_step_nodes = target.full_step.submissions().nodes - nodes};
+                }
+            }
+        }
+#endif
         if (!target.binding) target.binding = binding;
         before(table_.data());
         const auto captures = target.graph.instantiations();
-        const auto capacity = static_cast<unsigned>(table_.span().size());
         const bool compatible = target.binding == binding;
         if (!compatible) {
             // Keep the installed bucket when another native route uses its
@@ -385,12 +421,11 @@ public:
         // change in live geometry runs the exact continuation without evicting
         // the program or recording another graph for this width.
         const auto initial_continuations = target.continuation.instantiations();
-        if (compatible && continuation_binding) {
+        if (compatible && continuation_binding && reply_rows == width) {
             if (!target.continuation_binding) target.continuation_binding = continuation_binding;
             if (target.continuation_binding == continuation_binding &&
                 target.continuation.try_launch_resident(stream_, width, [&] {
-                    finish(table_.data(), target.continuation.capturing());
-                    draft(target.continuation.capturing());
+                    complete(target.continuation.capturing());
                 }, capacity)) {
                 submit_native_reply();
                 return {true, target.graph.instantiations() != captures, false,

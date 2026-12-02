@@ -2614,12 +2614,13 @@ private:
                     history_work = std::max(history_work, history.elements());
             }
             std::optional<exec::CohortProgramKey> continuation_binding;
-            if (!sampled && rows == width) {
+            if (!sampled) {
                 continuation_binding = exec::CohortProgramKey{.width = width, .step = exec::CohortStepClass::mixed,
                     .epilogue = epilogue, .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | cohort_width,
                     .format = (resident_draft_identity() << 8U) | (static_cast<std::uint64_t>(resident) << 4U) |
                               static_cast<std::uint64_t>(kind),
-                    .profile = history_work, .arena_epoch = draft_key, .capture_output = true};
+                    .profile = (static_cast<std::uint64_t>(rows) << 32U) | history_work,
+                    .arena_epoch = draft_key, .capture_output = true};
             }
             return finish_preview(speculative_round_graph_->submit_bucket(submission.rows, binding, rows,
                 continuation_binding, enqueue_inputs, enqueue_target, [&](const auto* table, bool capturing) {

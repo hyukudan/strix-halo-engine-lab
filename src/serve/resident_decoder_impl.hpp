@@ -1868,7 +1868,13 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                          resident_sampled ? 1U : 0U);
         if (stages_speculative_bucket()) {
             static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
-            if (trace)
+            if (trace && speculative.full_step_nodes != 0U)
+                std::fprintf(stderr, "strix-decode-graph/v1 model=%s route=hip-full-step width=%u "
+                    "lanes=%zu rows=%u nodes=%llu capture=%u resident_inputs=%u\n",
+                    Model::short_name, bucket, lanes.size(), rows,
+                    static_cast<unsigned long long>(speculative.full_step_nodes),
+                    unsigned{speculative.captured}, unsigned{resident});
+            else if (trace)
                 std::fprintf(stderr, "strix-decode-graph/v1 model=%s route=speculative-bucket width=%u "
                     "lanes=%zu rows=%u forward_capture=%u continuation_capture=%u eager_target=%u\n",
                     Model::short_name, bucket, lanes.size(), rows, unsigned{speculative.captured},

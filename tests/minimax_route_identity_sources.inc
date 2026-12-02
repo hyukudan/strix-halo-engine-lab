@@ -48,7 +48,7 @@
 {"include/strix/serve/decode_route.hpp", 0x29be0ae034b0d35cULL},
 {"include/strix/serve/engine.hpp", 0xa86cc8fd047e55f4ULL},
 {"include/strix/serve/fixed_kv_cohort.hpp", 0x9b7f9bf31e7c6006ULL},
-{"include/strix/serve/forward_graphs.hpp", 0x58d26798af69e50dULL},
+{"include/strix/serve/forward_graphs.hpp", 0xf0e031ecb646fafdULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0xa07fa4207176554aULL},
 {"include/strix/serve/proposal_depth.hpp", 0x84268813c0d6912fULL},
 {"include/strix/serve/replicated_cohort.hpp", 0x9e777b093c15275eULL},

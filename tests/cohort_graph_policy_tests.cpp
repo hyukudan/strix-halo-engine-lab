@@ -17,6 +17,11 @@ void check(bool ok, const char* message) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "hip-full-step") {
+        check(strix::serve::hip_full_step_graph_enabled() == (std::string_view(argv[2]) == "on"),
+              "HIP full-step capture setting changed");
+        return 0;
+    }
     if (argc == 7 && std::string_view(argv[1]) == "hip-resident") {
         const auto on = [&](int arg) { return std::string_view(argv[arg]) == "on"; };
         using strix::serve::resolve_hip_resident_step_replay;

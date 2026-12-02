@@ -157,6 +157,12 @@ private:
     return resolve_forward_graph_opt_in("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);
 }
 
+[[nodiscard]] inline bool hip_full_step_graph_enabled() {
+    static const bool enabled = forward_graphs_enabled() &&
+        envcfg::flag("STRIX_HIP_FULL_STEP_GRAPH", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 }  // namespace strix::serve
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
