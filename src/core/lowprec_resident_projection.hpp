@@ -124,7 +124,8 @@ public:
             (format == TensorWeight::w6_group32 || format == TensorWeight::e4m3_row);
         const auto a8 = tensor_w8a8_activation(format, device.caps, inputs);
         const bool native_fp8_attention = candidate && a8 == TensorActivation::e4m3_row && inputs % 32U == 0U;
-        const auto wide = activation8 || native_fp8_attention ? a8 : TensorActivation::bf16;
+        const bool cuda_fp8_attention = tensor_cuda_fp8_attention(format, schedule, device.caps, inputs);
+        const auto wide = activation8 || native_fp8_attention || cuda_fp8_attention ? a8 : TensorActivation::bf16;
         const auto source_row = std::uint64_t{inputs} * sizeof(std::uint16_t);
         if (!cap || !source.source || outputs == 0U || source.range.bytes / source_row != outputs ||
             source.range.bytes % source_row != 0U)
@@ -183,8 +184,13 @@ public:
             image->stage_row_weight(operand, layout, source, stream);
         } else {
             const auto contract = GemmQContract{.a = {Format::bf16}, .b = operand, .output = Format::fp32};
-            gpu::check(body::prepare_row_weight(contract, plan, cap->pdl, image->launch_, reuse),
-                       "bind tensor projection body");
+            const bool tight = (cuda_fp8_attention || (format == TensorWeight::int8_row && activation8 &&
+                device.caps.family == InstructionFamily::nv_blackwell)) && inputs % (plan.splits * 16U) == 0U;
+            const auto status = tight
+                ? body::prepare_tight_row_weight(contract, plan, device.caps, cap->pdl, image->launch_,
+                                                 cuda_fp8_attention ? device.units : 0U)
+                : body::prepare_row_weight(contract, plan, cap->pdl, image->launch_, reuse);
+            gpu::check(status, "bind tensor projection body");
             if (wide != TensorActivation::bf16)
                 gpu::check(body::prepare_row_weight_a8(operand, inputs, image->launch_.pdl, image->wide_launch_),
                            "bind W8A8 tensor projection body");
@@ -371,7 +377,7 @@ public:
     // individual bodies if the batch does not fit the active geometry.
     [[nodiscard]] static std::optional<gpu::Status> project_group(const float* input, unsigned first,
         unsigned rows, std::span<const Image* const> images, std::span<const core::ResidentRowProjection> projections,
-        TensorEpilogue epilogue, Workspace& work, gpu::Stream stream) {
+        TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, unsigned logical_rows) {
         if (!input || images.size() < 2U || images.size() > kTensorAttentionGroupMax ||
             images.size() != projections.size() || !images.front() || rows == 0U ||
             epilogue == TensorEpilogue::bf16_softcap) return std::nullopt;
@@ -380,9 +386,13 @@ public:
         const bool fp8 = first_image.native_fp8_attention_;
         const bool wide = rows > kTensorW6SmallRows;
 #if defined(__HIPCC__)
+        (void)logical_rows;
+        constexpr bool mixed = false;
         if (wide && (!first_image.tiled_w6_ || rows > w6::kMaxRows)) return std::nullopt;
 #else
         if (wide) return std::nullopt;
+        const bool mixed = logical_rows <= kTensorW8A16MaxRows &&
+            first_image.launch_.tight_mixed && first_image.launch_.local_producer;
 #endif
         const auto destination = [&](std::size_t i) {
             return projections[i].output + std::size_t{first} * projections[i].outputs;
@@ -391,8 +401,9 @@ public:
             if (!images[i] || !projections[i].output || images[i]->inputs_ != first_image.inputs_ ||
                 images[i]->outputs_ != projections[i].outputs) return std::nullopt;
             const auto& image = *images[i];
-            if (!image.attention_candidate_ || image.format_ != format || image.native_fp8_attention_ != fp8 ||
-                (!wide && !fp8 && !image.fuse_activation(input, destination(i), image.outputs_, rows))) return std::nullopt;
+            if ((!mixed && !image.attention_candidate_) || image.format_ != format || image.native_fp8_attention_ != fp8 ||
+                (!wide && !mixed && !fp8 && !image.fuse_activation(input, destination(i), image.outputs_, rows)))
+                return std::nullopt;
         }
 #if defined(__HIPCC__)
         body::detail::AttentionBatch batch{};
@@ -406,7 +417,7 @@ public:
         return body::project_attention_batch(batch, input, rows, format, work.partials.span(), stream,
                                              first_image.tiled_w6_, work.activations.span());
 #else
-        const auto& first_launch = fp8 ? first_image.launch_ : first_image.fused_launch_;
+        const auto& first_launch = fp8 || mixed ? first_image.launch_ : first_image.fused_launch_;
         if (!first_launch.local_producer) return std::nullopt;
         constexpr unsigned max_grid = 0x7fffffffU;
         body::LocalRowWeightBatch batch{};
@@ -414,7 +425,7 @@ public:
         unsigned tiles = 0U, max_splits = 0U;
         for (std::size_t i = 0U; i < images.size(); ++i) {
             const auto& image = *images[i];
-            const auto& launch = fp8 ? image.launch_ : image.fused_launch_;
+            const auto& launch = fp8 || mixed ? image.launch_ : image.fused_launch_;
             const auto splits = image.splits(rows);
             if (launch.local_producer != first_launch.local_producer || launch.pdl != first_launch.pdl ||
                 splits > kTensorAttentionMaxSplits) return std::nullopt;
@@ -425,17 +436,20 @@ public:
                 const auto narrow = work.narrow();
                 args.a = {.data = narrow.codes, .scales = narrow.scales};
             }
+            if (mixed) args.a = {.data = work.activations.data()};
             const auto plan = row_weight_plan(rows, image.outputs_, image.inputs_, splits);
-            const bool valid = fp8 ? body::bind_fp8_attention_args(launch, plan, args)
-                : body::bind_q6p_row_weight_args(launch, plan, image.w6_weights(), args);
+            const bool valid = mixed ? body::bind_tight_row_weight_args(launch, plan, args)
+                : fp8 ? body::bind_fp8_attention_args(launch, plan, args)
+                      : body::bind_q6p_row_weight_args(launch, plan, image.w6_weights(), args);
             if (!valid) return core::row_transforms::invalid;
             batch.members[i] = {args, tiles, splits};
             tiles += static_cast<unsigned>(columns);
             max_splits = std::max(max_splits, splits);
         }
         if (tiles < first_launch.local_min_blocks) return std::nullopt;
-        if (fp8) {
-            const auto status = prepare_activations(TensorActivation::e4m3_row, input, rows, first_image.inputs_, work, stream);
+        if (fp8 || mixed) {
+            const auto activation_format = fp8 ? TensorActivation::e4m3_row : TensorActivation::bf16;
+            const auto status = prepare_activations(activation_format, input, rows, first_image.inputs_, work, stream);
             if (status != success) return status;
         }
         const auto tail = epilogue == TensorEpilogue::bf16 ? RowWeightEpilogue::bf16 : RowWeightEpilogue::raw;
@@ -637,7 +651,8 @@ template <std::size_t Max, class Find, class Exact>
             const auto live = std::min(limit, rows - first);
             const auto* x = input + std::size_t{first} * width;
             if (const auto status = Image::project_group(x, first, live,
-                std::span(images).subspan(begin, i - begin), projections.subspan(begin, i - begin), epilogue, work, stream)) {
+                std::span(images).subspan(begin, i - begin), projections.subspan(begin, i - begin), epilogue, work, stream,
+                rows)) {
                 if (*status != success) return *status;
                 first += live;
                 continue;

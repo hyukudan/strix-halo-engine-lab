@@ -65,6 +65,14 @@ inline constexpr unsigned kTensorInt8DotMaxK =
     return TensorActivation::bf16;
 }
 
+// Row-scaled attention on CUDA uses A16 in decode and native A8 for the
+// wide pass. The independent experimental narrow FP8 route still opts in.
+[[nodiscard]] constexpr bool tensor_cuda_fp8_attention(TensorWeight weight, TensorSchedule schedule,
+    DeviceCaps device, unsigned k) noexcept {
+    return schedule == TensorSchedule::attention && k % 32U == 0U &&
+        tensor_w8a8_activation(weight, device, k) == TensorActivation::e4m3_row;
+}
+
 [[nodiscard]] constexpr TensorActivation tensor_projection_activation(
     TensorActivation wide, unsigned rows, bool native_fp8_attention = false) noexcept {
     return rows > kTensorW8A16MaxRows || (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;

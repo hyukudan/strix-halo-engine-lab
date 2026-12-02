@@ -168,6 +168,62 @@ void exercise(lp::Format a_format, lp::Operand b_operand, bool exercise_graph) {
     }
 }
 
+// Compare the staged W8A8 tile to the incumbent warp tile with the same
+// quantized operands. M=33 and N=71 cover both live tails, K=96 the K32 tail.
+void exercise_wide_tile(lp::Operand weights, const Graph& graph) {
+    constexpr std::size_t m = 33U, n = 71U, k = 96U, pitch = n + 5U;
+    const bool int8 = weights == lp::int8_row_weight;
+    const auto fill = [int8](auto& bytes, unsigned salt) {
+        for (std::size_t i = 0U; i < bytes.size(); ++i) {
+            auto code = static_cast<std::uint8_t>(i * 13U + i / 7U + salt);
+            if (!int8 && (code & 0x7fU) == 0x7fU) --code;
+            bytes[i] = code;
+        }
+    };
+    std::array<std::uint8_t, m * k> a;
+    std::array<std::uint8_t, n * k> b;
+    fill(a, 29U);
+    fill(b, 61U);
+    std::array<float, m> a_scales;
+    std::array<float, n> b_scales;
+    for (std::size_t i = 0U; i < a_scales.size(); ++i) a_scales[i] = 0.001F * static_cast<float>(i + 1U);
+    for (std::size_t i = 0U; i < b_scales.size(); ++i) b_scales[i] = 0.002F * static_cast<float>(i + 1U);
+    Device<std::uint8_t> da(a.size()), db(b.size());
+    Device<float> sa(a_scales.size()), sb(b_scales.size()), dy(m * pitch);
+    da.put(a);
+    db.put(b);
+    sa.put(a_scales);
+    sb.put(b_scales);
+    const lp::GemmQArgs args{{.data = da.data, .scales = sa.data}, {.data = db.data, .scales = sb.data},
+        {.data = dy.data, .row_stride_bytes = pitch * sizeof(float)}, m, n, k};
+    gpu::RowWeightA8Launch tiled;
+    check(gpu::prepare_row_weight_a8(weights, k, true, tiled));
+    require(tiled.tiled != nullptr, "bind staged W8A8 tile");
+    auto warp = tiled;
+    warp.tiled = nullptr;
+    constexpr float canary = -999.0F;
+    const auto run = [&](const gpu::RowWeightA8Launch& launch, lp::RowWeightEpilogue epilogue) {
+        std::array<float, m * pitch> actual;
+        actual.fill(canary);
+        dy.put(actual);
+        check(gpu::enqueue_row_weight_a8(launch, args, graph.stream, epilogue, 7.0F));
+        check(cudaStreamSynchronize(graph.stream));
+        dy.get(actual);
+        return actual;
+    };
+    for (const auto epilogue : {lp::RowWeightEpilogue::raw, lp::RowWeightEpilogue::bf16_softcap}) {
+        const auto expected = run(warp, epilogue);
+        const auto actual = run(tiled, epilogue);
+        for (std::size_t row = 0U; row < m; ++row)
+            for (std::size_t col = 0U; col < pitch; ++col) {
+                const auto cell = row * pitch + col;
+                require(std::bit_cast<std::uint32_t>(actual[cell]) == std::bit_cast<std::uint32_t>(expected[cell]),
+                        "staged and warp W8A8 dot parity");
+                if (col >= n) require(actual[cell] == canary, "staged W8A8 wrote beyond live vocabulary");
+            }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -180,18 +236,27 @@ int main(int argc, char** argv) try {
         const Graph fixture;
         if (argc > 1) {
             const std::string_view mode(argv[1]);
-            if (mode == "--projection-bench" && argc == 3) {
-                strix::test::projection_bench(argv[2], fixture.stream);
+            const bool row_w8 = mode == "--projection-bench-w8";
+            if ((mode == "--projection-bench" || row_w8) && argc == 3) {
+                strix::test::projection_bench(argv[2], fixture.stream, row_w8);
                 return 0;
             }
             const bool q6 = mode == "--packed-head-q6";
-            if (!q6 && mode != "--packed-head" && mode != "--packed-head-bench")
-                throw std::invalid_argument(
-                    "expected --packed-head, --packed-head-q6, --packed-head-bench or --projection-bench smoke|ab|ba");
+            const bool w8a8_head = mode == "--packed-head-w8a8-bench";
+            const bool bench = mode == "--packed-head-bench" || w8a8_head;
+            if (!q6 && !bench && mode != "--packed-head")
+                throw std::invalid_argument("expected --packed-head[-q6|-bench|-w8a8-bench] or "
+                                            "--projection-bench[-w8] smoke|ab|ba");
             const auto format = q6 ? lp::TensorWeight::w6_group32 : lp::TensorWeight::int8_row;
-            strix::test::packed_head_fixture(format, fixture.stream, mode == "--packed-head-bench");
+            strix::test::packed_head_fixture(format, fixture.stream, bench, w8a8_head);
             return 0;
         }
+        exercise_wide_tile(lp::int8_row_weight, fixture);
+        exercise_wide_tile(lp::e4m3_row_weight, fixture);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
+                                               lp::TensorSchedule::attention);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
+                                               lp::TensorSchedule::attention, 1152U, false, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true,
                                                lp::TensorSchedule::attention, 1152U, true, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,

@@ -167,6 +167,12 @@ void tensor_projection_capabilities() {
     require(lp::tensor_w8a8_activation(int8_row, cuda, lp::kTensorInt8DotMaxK) == i8 &&
             lp::tensor_w8a8_activation(int8_row, cuda, lp::kTensorInt8DotMaxK + 1U) == small,
             "W8A8 signed accumulator bound");
+    require(lp::tensor_cuda_fp8_attention(e4m3_row, attention, cuda, 2304U) &&
+            !lp::tensor_cuda_fp8_attention(e4m3_row, incumbent, cuda, 2304U) &&
+            !lp::tensor_cuda_fp8_attention(e4m3_row, attention, cuda, 2305U) &&
+            !lp::tensor_cuda_fp8_attention(e4m3_row, attention, halo, 2304U) &&
+            !lp::tensor_cuda_fp8_attention(int8_row, attention, cuda, 2304U),
+            "CUDA FP8 activation selection is specific to aligned attention");
     require(lp::tensor_projection_activation(f8, 16U) == small &&
             lp::tensor_projection_activation(f8, 17U) == f8 &&
             lp::tensor_projection_activation(i8, 64U) == i8 &&

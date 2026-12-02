@@ -1,8 +1,7 @@
 #pragma once
 
 #include "gemm_q.cuh"
-#include "../common.cuh"
-#include "core/row_transforms.hpp"
+#include "../dense/row_weight_tile.cuh"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/lowprec/q6p32.hpp"
 #include "strix/lowprec/row_weight.hpp"
@@ -86,7 +85,7 @@ __device__ inline Group6Pair group6_pair(lp::OperandView view, std::size_t row, 
     return {data, offset, scale, (view.row_stride_bytes % 4U == 0U || row % 2U == 0U)};
 }
 
-template <lp::Format A, lp::Format W>
+template <lp::Format A, lp::Format W, bool TightMixed = false>
 __device__ std::uint32_t mixed_word(std::uint32_t packed) {
     float lo, hi;
     if constexpr (W == lp::Format::int8) {
@@ -100,20 +99,14 @@ __device__ std::uint32_t mixed_word(std::uint32_t packed) {
         lo = __low2float(expanded);
         hi = __high2float(expanded);
     }
-    if constexpr (A == lp::Format::bf16)
+    if constexpr (TightMixed)
+        return pack_bf16_pair(lo, hi);
+    else if constexpr (A == lp::Format::bf16)
         return std::uint32_t{formats::scalar_float::bf16_encode(lo)} |
                (std::uint32_t{formats::scalar_float::bf16_encode(hi)} << 16U);
     else
         return std::uint32_t{__half_as_ushort(__float2half_rn(lo))} |
                (std::uint32_t{__half_as_ushort(__float2half_rn(hi))} << 16U);
-}
-
-__device__ inline float finish_row_weight(float value, lp::RowWeightEpilogue epilogue, float softcap) {
-    if (epilogue == lp::RowWeightEpilogue::bf16_softcap)
-        return ::strix::core::row_transforms::bf16_softcap(value, softcap);
-    if (epilogue == lp::RowWeightEpilogue::bf16)
-        return ::strix::core::row_transforms::bf16_round(value);
-    return value;
 }
 
 template <bool AlignedFp32 = false, bool Group6 = false, bool Fp8Activation = false>
@@ -141,7 +134,7 @@ __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contrac
     }
 }
 
-template <lp::Format A, lp::Format W, unsigned TilesM, bool Group6>
+template <lp::Format A, lp::Format W, unsigned TilesM, bool Group6, bool TightMixed = false>
 __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args, lp::RowWeightRange range,
                                                float (&acc)[TilesM][4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -165,7 +158,11 @@ __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args
                     b[1] = group.bf16(pair + 8U);
                 }
             } else tile.weights<2U>(b, [&](std::size_t row, unsigned j) {
-                if constexpr (TilesM == 1U) {
+                if constexpr (TightMixed) {
+                    if (row >= args.n) return std::uint32_t{0U};
+                    const auto* weight = static_cast<const std::uint8_t*>(args.b.data) + row * args.b.row_stride_bytes;
+                    return mixed_word<A, W, true>(streaming_row_pair(weight + base + j));
+                } else if constexpr (TilesM == 1U) {
                     return mixed_word<A, W>(pair_bytes<W>(args.b, row, args.n, base + j, range.end));
                 } else {
                     if (row >= args.n) return std::uint32_t{0U};
@@ -187,7 +184,7 @@ __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args
                         const auto* pair = reinterpret_cast<const float*>(activation) + base + j;
                         using ::strix::attn::cache_rows::encode;
                         return std::uint32_t{encode(pair[0])} | (std::uint32_t{encode(pair[1])} << 16U);
-                    } else if constexpr (TilesM == 1U) {
+                    } else if constexpr (TilesM == 1U && !TightMixed) {
                         return read_native<A>(args.a, row, args.m, base + j, range.end);
                     } else {
                         if (row >= args.m) return std::uint32_t{0U};
@@ -211,7 +208,7 @@ __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args
 #endif
 }
 
-template <lp::Format A, lp::Format W, unsigned TilesM = 1U, bool Group6 = false>
+template <lp::Format A, lp::Format W, unsigned TilesM = 1U, bool Group6 = false, bool TightMixed = false>
 __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t n_tiles,
                                    std::size_t tile_count, std::size_t splits, float* partials,
                                    lp::RowWeightEpilogue epilogue, float softcap) {
@@ -227,7 +224,7 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
     cuda_core::pdl_trigger();
     cuda_core::pdl_wait();
     float acc[TilesM][4]{};
-    row_weight_dot<A, W, TilesM, Group6>(tile, args, range, acc);
+    row_weight_dot<A, W, TilesM, Group6, TightMixed>(tile, args, range, acc);
     constexpr bool fp8_activation = A == lp::Format::fp8_e4m3;
 #pragma unroll
     for (unsigned m = 0U; m < TilesM; ++m) {
@@ -236,7 +233,7 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
             const auto row = tile.m + m * kTileM + tile.m_offset(slot), col = tile.n + tile.n_offset(slot);
             if (row >= args.m || col >= args.n) continue;
             if (splits == 1U)
-                store_mixed<TilesM != 1U || fp8_activation, Group6, fp8_activation>(
+                store_mixed<TilesM != 1U || fp8_activation || TightMixed, Group6, fp8_activation>(
                     args, contract, epilogue, softcap, row, col, acc[m][slot]);
             else partials[(split * args.m + row) * args.n + col] = acc[m][slot];
         }
@@ -254,7 +251,7 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
 #endif
 }
 
-template <bool Group6 = false, bool Fp8Activation = false>
+template <bool Group6 = false, bool Fp8Activation = false, bool TightMixed = false>
 __global__ void row_weight_reduce(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t splits,
                                   const float* partials, lp::RowWeightEpilogue epilogue, float softcap) {
     const auto cell = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
@@ -265,13 +262,13 @@ __global__ void row_weight_reduce(lp::GemmQArgs args, lp::GemmQContract contract
     float dot = partials[cell];
     for (std::size_t split = 1U; split < splits; ++split)
         dot = __fadd_rn(dot, partials[split * cells + cell]);
-    store_mixed<Fp8Activation, Group6, Fp8Activation>(args, contract, epilogue, softcap,
+    store_mixed<Fp8Activation || TightMixed, Group6, Fp8Activation>(args, contract, epilogue, softcap,
         cell / args.n, cell % args.n, dot);
 }
 
 // For shapes with enough output tiles, one CTA finishes a tile using the
 // same K partitions and ascending sum as the global scratch path.
-template <lp::Format A, lp::Format W, bool Group6>
+template <lp::Format A, lp::Format W, bool Group6, bool TightMixed = false>
 __global__ void row_weight_local_split(const __grid_constant__ LocalRowWeightBatch jobs, lp::GemmQContract contract,
                                        lp::RowWeightEpilogue epilogue, float softcap) {
     unsigned index = 0U;
@@ -286,7 +283,7 @@ __global__ void row_weight_local_split(const __grid_constant__ LocalRowWeightBat
     cuda_core::pdl_trigger();
     cuda_core::pdl_wait();
     float acc[1][4]{};
-    if (split < splits) row_weight_dot<A, W, 1U, Group6>(tile, args, plan.range(split), acc);
+    if (split < splits) row_weight_dot<A, W, 1U, Group6, TightMixed>(tile, args, plan.range(split), acc);
     __shared__ float dots[lp::kTensorAttentionMaxSplits][4][kWarpSize];
     if (splits > 1U) {
         if (split < splits) {
@@ -303,7 +300,7 @@ __global__ void row_weight_local_split(const __grid_constant__ LocalRowWeightBat
         if (row >= args.m || col >= args.n) continue;
         float dot = acc[0][slot];
         for (std::size_t s = 1U; s < splits; ++s) dot = __fadd_rn(dot, dots[s][slot][lane]);
-        store_mixed<fp8, Group6, fp8>(args, contract, epilogue, softcap, row, col, dot);
+        store_mixed<fp8 || TightMixed, Group6, fp8>(args, contract, epilogue, softcap, row, col, dot);
     }
 }
 
@@ -358,6 +355,7 @@ struct RowWeightLaunch {
     bool fp8_activation{};
     LocalProducer local_producer{};
     unsigned local_min_blocks{};
+    bool tight_mixed{};
 };
 
 // Keep the pack identity and image generation alongside this body identity.
@@ -376,7 +374,8 @@ inline std::string row_weight_execution_identity(const RowWeightLaunch& launch, 
 }
 
 namespace detail {
-inline auto row_weight_reducer(bool group6, bool fp8_activation) {
+inline auto row_weight_reducer(bool group6, bool fp8_activation, bool tight_mixed) {
+    if (tight_mixed) return row_weight_reduce<false, false, true>;
     if (fp8_activation) return row_weight_reduce<false, true>;
     return group6 ? row_weight_reduce<true> : row_weight_reduce<>;
 }
@@ -384,14 +383,15 @@ inline auto row_weight_reducer(bool group6, bool fp8_activation) {
 inline cudaError_t bind_row_weight_kernels(const lp::GemmQContract& contract, lp::RowWeightPlan plan,
     lp::DeviceCaps caps, bool request_pdl, RowWeightLaunch& output, unsigned reuse_min_blocks,
     RowWeightLaunch::Producer producer, RowWeightLaunch::Producer reuse, bool group6 = false,
-    bool fp8_activation = false, RowWeightLaunch::LocalProducer local = nullptr, unsigned local_min_blocks = 0U) {
+    bool fp8_activation = false, RowWeightLaunch::LocalProducer local = nullptr, unsigned local_min_blocks = 0U,
+    bool tight_mixed = false) {
     cudaFuncAttributes image{};
     if (const auto error = cudaFuncGetAttributes(&image, producer); error != cudaSuccess) return error;
     if (image.ptxVersion < (fp8_activation ? 89 : 80)) return cudaErrorNotSupported;
     bool pdl = request_pdl && image.ptxVersion >= 90 && cuda_core::pdl_enabled() &&
                (caps.family == lp::InstructionFamily::nv_wgmma || caps.family == lp::InstructionFamily::nv_blackwell);
     if (pdl && plan.splits > 1U) {
-        if (const auto error = cudaFuncGetAttributes(&image, row_weight_reducer(group6, fp8_activation)); error != cudaSuccess)
+        if (const auto error = cudaFuncGetAttributes(&image, row_weight_reducer(group6, fp8_activation, tight_mixed)); error != cudaSuccess)
             return error;
         pdl = image.ptxVersion >= 90;
     }
@@ -403,7 +403,7 @@ inline cudaError_t bind_row_weight_kernels(const lp::GemmQContract& contract, lp
         if (const auto error = cudaFuncGetAttributes(&image, local); error != cudaSuccess) return error;
         if (image.ptxVersion < (pdl ? 90 : fp8_activation ? 89 : 80)) local = nullptr;
     }
-    output = {producer, contract, plan, pdl, reuse, reuse_min_blocks, group6, fp8_activation, local, local_min_blocks};
+    output = {producer, contract, plan, pdl, reuse, reuse_min_blocks, group6, fp8_activation, local, local_min_blocks, tight_mixed};
     return cudaSuccess;
 }
 } // namespace detail
@@ -429,6 +429,25 @@ inline cudaError_t prepare_row_weight(const lp::GemmQContract& contract, lp::Row
     };
     return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse_min_blocks,
         select.template operator()<1U>(), reuse_min_blocks == 0U ? nullptr : select.template operator()<2U>());
+}
+
+// Resident row images have naturally aligned codes, activation storage and
+// FP32 scales. The generic launch continues to accept strided operands.
+inline cudaError_t prepare_tight_row_weight(const lp::GemmQContract& contract, lp::RowWeightPlan plan,
+    lp::DeviceCaps caps, bool request_pdl, RowWeightLaunch& output, unsigned local_min_blocks) {
+    using enum lp::Format;
+    if (contract.a != lp::Operand{bf16} || contract.output != fp32 ||
+        (contract.b != lp::int8_row_weight && contract.b != lp::e4m3_row_weight) ||
+        !caps.supports(lp::MatrixClass::bf16)) return cudaErrorNotSupported;
+    if (!plan || lp::row_weight_plan(plan.m, plan.n, plan.k, plan.splits) != plan ||
+        plan.k % plan.splits != 0U || plan.k / plan.splits % 16U != 0U) return cudaErrorInvalidValue;
+    const auto bind = [&]<lp::Format W>() {
+        return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, 0U,
+            detail::row_weight_produce<bf16, W, 1U, false, true>, nullptr, false, false,
+            local_min_blocks == 0U ? nullptr : detail::row_weight_local_split<bf16, W, false, true>,
+            local_min_blocks, true);
+    };
+    return contract.b == lp::int8_row_weight ? bind.template operator()<int8>() : bind.template operator()<fp8_e4m3>();
 }
 
 inline cudaError_t prepare_q6p_row_weight(lp::RowWeightPlan plan, lp::DeviceCaps caps, bool request_pdl,
@@ -464,9 +483,11 @@ inline cudaError_t prepare_fp8_attention(lp::RowWeightPlan plan, lp::DeviceCaps 
 
 struct RowWeightA8Launch {
     using Producer = void (*)(lp::GemmQArgs, lp::GemmQContract, std::size_t, lp::RowWeightEpilogue, float);
+    using TiledProducer = void (*)(lp::GemmQArgs, unsigned, lp::RowWeightEpilogue, float);
     Producer producer{};
     lp::GemmQContract contract{};
     bool pdl{}, tight{};
+    TiledProducer tiled{};
 };
 
 inline cudaError_t prepare_row_weight_a8(lp::Operand weights, unsigned width, bool request_pdl,
@@ -491,7 +512,13 @@ inline cudaError_t prepare_row_weight_a8(lp::Operand weights, unsigned width, bo
     cudaFuncAttributes image{};
     if (const auto status = cudaFuncGetAttributes(&image, producer); status != cudaSuccess) return status;
     if (image.ptxVersion < minimum_image) return cudaErrorNotSupported;
-    output = {producer, contract, request_pdl && image.ptxVersion >= 90, tight};
+    RowWeightA8Launch::TiledProducer tiled{};
+    if (tight && image.binaryVersion >= 120 && image.ptxVersion >= 120) {
+        tiled = weights == lp::int8_row_weight ? detail::row_weight_a8_tiled<int8> : detail::row_weight_a8_tiled<fp8_e4m3>;
+        if (const auto status = cudaFuncGetAttributes(&image, tiled); status != cudaSuccess) return status;
+        if (image.binaryVersion < 120 || image.ptxVersion < 120) tiled = nullptr;
+    }
+    output = {producer, contract, request_pdl && image.ptxVersion >= 90, tight, tiled};
     return cudaSuccess;
 }
 
@@ -514,6 +541,15 @@ inline cudaError_t enqueue_row_weight_a8(const RowWeightA8Launch& launch, lp::Ge
             return cudaErrorInvalidValue;
     }
     constexpr std::size_t max_grid = 0x7fffffffU;
+    if (launch.tiled && args.m > lp::kTensorW8A16MaxRows &&
+        args.output.row_stride_bytes % alignof(float) == 0U &&
+        reinterpret_cast<std::uintptr_t>(args.output.data) % alignof(float) == 0U) {
+        const auto n_tiles = detail::ceil_div(args.n, detail::kWideRowTile);
+        const auto m_tiles = detail::ceil_div(args.m, detail::kWideRowTile);
+        if (m_tiles > max_grid / n_tiles) return cudaErrorInvalidValue;
+        return detail::dispatch_mixed(launch.pdl, launch.tiled, static_cast<unsigned>(m_tiles * n_tiles),
+            detail::kWideRowThreads, stream, args, static_cast<unsigned>(n_tiles), epilogue, softcap);
+    }
     const auto n_tiles = detail::ceil_div(args.n, detail::kTileN);
     const auto m_tiles = detail::ceil_div(args.m, detail::kTileM);
     if (m_tiles > max_grid * detail::kWarpsPerBlock / n_tiles) return cudaErrorInvalidValue;
@@ -574,7 +610,7 @@ inline cudaError_t enqueue_bound_row_weight(const RowWeightLaunch& launch, lp::G
         detail::kWarpsPerBlock * detail::kWarpSize, stream, args, launch.contract, n_tiles, tiles, plan.splits,
         scratch.data(), epilogue, softcap);
     if (status != cudaSuccess || plan.splits == 1U) return status;
-    const auto reduce = detail::row_weight_reducer(launch.group6, launch.fp8_activation);
+    const auto reduce = detail::row_weight_reducer(launch.group6, launch.fp8_activation, launch.tight_mixed);
     return detail::dispatch_mixed(launch.pdl, reduce, static_cast<unsigned>(reduce_blocks),
         reduce_threads, stream, args, launch.contract, plan.splits, static_cast<const float*>(scratch.data()),
         epilogue, softcap);
@@ -600,6 +636,18 @@ inline cudaError_t enqueue_fp8_attention(const RowWeightLaunch& launch, lp::Gemm
     return enqueue_bound_row_weight(launch, args, scratch, stream, epilogue, softcap);
 }
 
+inline bool bind_tight_row_weight_args(const RowWeightLaunch& launch, lp::RowWeightPlan plan, lp::GemmQArgs& args) {
+    if (!plan || args.k % plan.splits != 0U || args.k / plan.splits % 16U != 0U ||
+        !detail::bind_args(launch.contract, args)) return false;
+    const auto aligned = [](const void* ptr, unsigned bytes) {
+        return reinterpret_cast<std::uintptr_t>(ptr) % bytes == 0U;
+    };
+    return args.a.column_stride_bytes == sizeof(std::uint16_t) && args.a.row_stride_bytes % 4U == 0U &&
+        aligned(args.a.data, 4U) && args.b.column_stride_bytes == 1U && args.b.row_stride_bytes % 2U == 0U &&
+        aligned(args.b.data, 2U) && args.b.scale_row_stride_bytes % 4U == 0U && aligned(args.b.scales, 4U) &&
+        args.output.row_stride_bytes % 4U == 0U && aligned(args.output.data, 4U);
+}
+
 inline cudaError_t enqueue_row_weight(const RowWeightLaunch& launch, const lp::Resolution<lp::GemmQContract>& resolution,
                                       lp::GemmQArgs args, std::span<float> scratch, cudaStream_t stream,
                                       lp::RowWeightEpilogue epilogue = lp::RowWeightEpilogue::raw, float softcap = 0.0F) {
@@ -608,7 +656,8 @@ inline cudaError_t enqueue_row_weight(const RowWeightLaunch& launch, const lp::R
         resolution.candidate.minimum_tier == lp::Tier::exact) return cudaErrorNotSupported;
     const auto& plan = launch.plan;
     if (!plan || args.m != plan.m || args.n != plan.n || args.k != plan.k ||
-        !detail::bind_args(launch.contract, args)) return cudaErrorInvalidValue;
+        !(launch.tight_mixed ? bind_tight_row_weight_args(launch, plan, args) : detail::bind_args(launch.contract, args)))
+        return cudaErrorInvalidValue;
     return enqueue_bound_row_weight(launch, args, scratch, stream, epilogue, softcap);
 }
 
