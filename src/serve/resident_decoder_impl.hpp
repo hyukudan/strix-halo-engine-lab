@@ -485,6 +485,14 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
     const bool screened = !screen_replaced_by_compact(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
         resident_screened_pick(screen_.has_value(), true, false, false);
     const bool batch_screened = sliced_prefill_group_ && screened && members <= screen_->max_lanes();
+    const auto heads = static_cast<unsigned>(members);
+#if defined(__HIPCC__)
+    // Collect each prompt's final activation, then project the full W6 head over the group.
+    const bool batch_full = !batch_screened && has_w6_head() &&
+                            heads > packed_head_screen_capacity(heads, packed_head_screen_lane_limit());
+#else
+    constexpr bool batch_full = false;
+#endif
     std::size_t shared_passes = 0U, slices = 0U;
     for (const auto& pass : passes) {
         shared_passes += pass.size() > 1U ? 1U : 0U;
@@ -521,7 +529,7 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
             const float* input = hidden_.data() + (at - 1U) * Model::hidden_width;
             device::native::copy(group_heads_->data() + m * Model::hidden_width, input, std::size_t{Model::hidden_width} * sizeof(float),
                            device::native::device_to_device, stream_.get());
-            if (batch_screened) continue;
+            if (batch_screened || batch_full) continue;
             if (screened) {
 #if defined(__HIPCC__)
                 greedy_.enqueue_produced([&](HipGreedyRowsReply* reply) {
@@ -544,13 +552,15 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
             tops[m] = checked_token(greedy_, 0U);
         }
     }
-    if (batch_screened) {
-        const auto heads = static_cast<unsigned>(members);
+    if (batch_screened || batch_full) {
 #if defined(__HIPCC__)
-        greedy_.enqueue_produced_rows(heads, [&](HipGreedyRowsReply* replies) {
-            return screen_->enqueue_lanes(group_heads_->data(), heads, Model::hidden_width, replies, stream_.get(),
-                                          resident_batched_head_enabled());
-        });
+        if (batch_screened) {
+            enqueue_screened_rows(group_heads_->data(), heads, greedy_);
+        } else {
+            const auto scores = logits_.span().first(std::size_t{heads} * kLogitPitch);
+            project_head_rows(group_heads_->data(), heads, scores);
+            greedy_.enqueue_rows(scores, heads, kLogitPitch, stream_.get());
+        }
 #else
         greedy_.enqueue_produced_rows(heads, [&](std::uint32_t* device_tokens) {
             return screen_->enqueue(group_heads_->data(),
@@ -560,15 +570,15 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
         device::native::synchronize(stream_.get());
         for (std::size_t m = 0; m < members; ++m) {
             tops[m] = checked_token(greedy_, m);
-            note_screened_pick();
+            if (batch_screened) note_screened_pick();
         }
     }
     if (sliced_prefill_group_)
         std::cerr << Model::log_name << " prefill_batch members=" << members << " passes=" << passes.size()
                   << " shared_passes=" << shared_passes << " row_budget=" << prefill_rows_
                   << " slices=" << slices << '\n';
-    last_logit_rows_ = static_cast<unsigned>(members);
-    if (screened) pending_scores_ = {group_heads_->data(), static_cast<unsigned>(members), logits_.data()};
+    last_logit_rows_ = heads;
+    if (screened && !batch_full) pending_scores_ = {group_heads_->data(), heads, logits_.data()};
 }
 
 template <class Binding>
@@ -733,6 +743,7 @@ void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std
     if (lanes_screened) {
         pending_scores_ = {hidden_.data(), rows, logits.data()};
         ++lanes_picks_;
+        if (has_w6_head()) note_resident_head(ResidentHeadPath::screened, rows, 1U);
     }
 #endif
     last_logit_rows_ = rows;
@@ -1596,6 +1607,8 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     }
 #if defined(__HIPCC__)
     if (lanes_screened) ++lanes_picks_;
+    if (has_w6_head() && (screened || lanes_screened))
+        note_resident_head(ResidentHeadPath::screened, screened ? 1U : static_cast<unsigned>(verify_top.size()), 1U);
 #endif
     return token;
 }

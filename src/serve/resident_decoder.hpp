@@ -30,6 +30,7 @@
 #include "core/hip_screened_head.hpp"
 #include "core/lowprec_hip/q6p32.hpp"
 #include "moe_core/microscaled_r1.hpp"
+#include "strix/serve/packed_head_width.hpp"
 #else
 #include "cuda/core/head_argmax.cuh"
 #include "cuda/core/head_screened.cuh"
@@ -211,6 +212,9 @@ public:
             if (has_tensor_head())
                 std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
                           << " identity " << core::screened_head_plan::kPackedCandidateIdentity;
+#if defined(__HIPCC__)
+            if (has_w6_head()) std::cerr << " screen_lane_limit " << packed_head_screen_lane_limit();
+#endif
         }
         std::cerr << '\n';
         return head_;
@@ -1885,6 +1889,12 @@ private:
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
 
+#if defined(__HIPCC__)
+    [[nodiscard]] bool has_w6_head() const noexcept {
+        return has_tensor_head() && tensor_weights_->head->format() == lowprec::TensorWeight::w6_group32;
+    }
+#endif
+
     [[nodiscard]] bool admit_packed_candidate_head() const noexcept {
         return has_tensor_head() && packed_candidate_head_enabled() && !tensor_formats_.head_activation8() &&
             supports_packed_candidate_head(tensor_weights_->head->format());
@@ -1901,7 +1911,12 @@ private:
     }
 
     void note_resident_head(ResidentHeadPath path, unsigned rows, unsigned batches) {
-        if (rows <= kLegacyResidentScreenRows || rows > exec::kCohortTableMaxRows || !resident_head_receipt_enabled())
+#if defined(__HIPCC__)
+        const unsigned min_rows = has_w6_head() ? 1U : kLegacyResidentScreenRows + 1U;
+#else
+        constexpr unsigned min_rows = kLegacyResidentScreenRows + 1U;
+#endif
+        if (rows < min_rows || rows > exec::kCohortTableMaxRows || !resident_head_receipt_enabled())
             return;
         const auto index = static_cast<std::size_t>(path);
         auto& seen = reported_head_rows_[index];
@@ -1933,6 +1948,7 @@ private:
             return screen_->enqueue_lanes(input, rows, Model::hidden_width, replies, stream_.get(),
                                           resident_batched_head_enabled());
         }, readback);
+        if (has_w6_head()) note_resident_head(ResidentHeadPath::screened, rows, 1U);
 #else
         greedy.enqueue_produced_rows(rows, [&](std::uint32_t* tokens) {
             return screen_->enqueue(input, ::strix::cuda::core::head_argmax::EmitIndexOrNone{tokens},
@@ -2100,10 +2116,13 @@ private:
     // plane rows together). Declined (the one-row screen kept) without a screened head or with fewer than two lanes.
     bool admit_lanes_pick() {
         if (!screen_) return false;
+        const auto native_capacity = resident_screen_capacity(core::screened_head_plan::kMaxLanes);
+        const auto capacity = has_w6_head()
+            ? packed_head_screen_capacity(native_capacity, packed_head_screen_lane_limit()) : native_capacity;
+        if (capacity < 2U) return false;
         int device = 0;
         device::native::check(hipGetDevice(&device), "query the resident head device");
         const auto group = core::hip_screened_head::pass1_lanes(Model::hidden_width, kMaxVerifyRows, device);
-        const auto capacity = resident_screen_capacity(core::screened_head_plan::kMaxLanes);
         const auto cohort = resident_batched_head_enabled() && wide_served_rows_
             ? decode_rows_ : std::min(decode_rows_, kCohortPassRows);
         const auto lanes = Model::screen_lanes(served_cli_route_ || explicit_packed_cohort_, served_head_wide_, group,

@@ -10,6 +10,7 @@
 #include "core/screened_head.hpp"
 #include "core/screened_head_plan.hpp"
 #include "core/screened_sampled_head.hpp"
+#include "strix/serve/packed_head_width.hpp"
 
 #include <algorithm>
 #include <array>
@@ -703,6 +704,13 @@ void unimodal_hinge_tests() {
 }
 
 int main() {
+    using strix::serve::kDefaultPackedHeadScreenLanes;
+    using strix::serve::packed_head_screen_capacity;
+    static_assert(packed_head_screen_capacity(64U, kDefaultPackedHeadScreenLanes) == 1U);
+    static_assert(packed_head_screen_capacity(64U, 0U) == 64U);
+    static_assert(packed_head_screen_capacity(32U, 64U) == 32U);
+    static_assert(packed_head_screen_capacity(4U, 3U) == 3U);
+    static_assert(packed_head_screen_capacity(0U, 1U) == 0U);
     shared_memory_grants_tests();
     test_packed_candidates();
     sampled_head_tests();

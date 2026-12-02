@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cmath>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -418,7 +419,19 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
     rp::Workspace workspace(shape);
     core::ResidentGreedy full(max_lanes, vocabulary), screened(max_lanes, vocabulary);
 
-    for (unsigned lanes : {1U, 8U, 32U, 64U}) {
+    constexpr std::array fixture_widths{1U, 8U, 32U, max_lanes};
+#if defined(__HIPCC__)
+    std::array<unsigned, max_lanes> bench_widths;
+    std::span<const unsigned> widths = fixture_widths;
+    if (bench) {
+        std::iota(bench_widths.begin(), bench_widths.end(), 1U);
+        widths = bench_widths;
+    }
+    unsigned screen_win_prefix = 0U;
+#else
+    const auto& widths = fixture_widths;
+#endif
+    for (const unsigned lanes : widths) {
         const auto project = [&] {
             gpu::check(image->project(x.data(), lanes, y.data(), pitch, lp::TensorEpilogue::bf16_softcap,
                 workspace, stream, cap), "run full packed head");
@@ -445,7 +458,11 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
         }
         if (!bench) continue;
         const auto elapsed_us = [&](const auto& operation) {
+#if defined(__HIPCC__)
+            constexpr unsigned samples = 6U;
+#else
             constexpr unsigned samples = 12U;
+#endif
             const auto start = std::chrono::steady_clock::now();
             for (unsigned i = 0U; i < samples; ++i) operation();
             gpu::synchronize(stream);
@@ -455,10 +472,16 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
         const double b = elapsed_us(shortlist);
         const double b2 = elapsed_us(shortlist);
         const double a2 = elapsed_us(project);
+#if defined(__HIPCC__)
+        if (lanes == screen_win_prefix + 1U && b < a && b2 < a2) ++screen_win_prefix;
+#endif
         const auto name = image->matrix().storage.name;
         std::printf("packed-head %.*s lanes=%u full/screened/screened/full %.1f/%.1f/%.1f/%.1f us\n",
             static_cast<int>(name.size()), name.data(), lanes, a, b, b2, a2);
     }
+#if defined(__HIPCC__)
+    if (bench) std::printf("packed-head screen_win_prefix=%u max_lanes=%u\n", screen_win_prefix, max_lanes);
+#endif
     std::puts("PACKED_HEAD PASS");
 }
 
