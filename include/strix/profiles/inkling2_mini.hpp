@@ -517,9 +517,10 @@ inline constexpr std::array<profile::Lever, 42> kMiniLevers{{
     {.name = kMiniWideGroupedMoe, .env = "STRIX_INK_WIDE_GROUPED_MOE", .option = "", .value = {}, .builtin = "0",
      .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true},
      .target = "1", .off = "0",
-     .source = "CUDA SM120 and HIP RDNA3 wide served decode with grouped BF16 expert tiles; requires Gate v2 and a workload speed receipt",
+     .source = "Grouped BF16 expert tiles. wmma selects HIP gfx1151 register WMMA for decode and verify; "
+               "automatic selection requires Gate v2 and workload speed receipts",
      .omit_builtin_fingerprint = true,
-     .identity = {{{"0", "v1"}, {"1", lowprec::kGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
+     .identity = {{{"0", "v1"}, {"1", lowprec::kGroupedBf16DecodeIdentity}, {"wmma", lowprec::kHipRegisterDecodeIdentity}}}, .omit_builtin_ladder = true},
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
     mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),
     mini_integer_measurement_lever(kMiniIntegerDecodeDense, "STRIX_INK_INTEGER_DECODE_DENSE"),
@@ -700,9 +701,15 @@ inline constexpr auto kMiniSp3Profile = [] {
 inline bool mini_wide_grouped_moe(const profile::Resolution& tier) {
     const auto* entry = tier.find(kMiniWideGroupedMoe);
     if (!entry || entry->value == "0") return false;
-    if (entry->value != "1" || (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo))
-        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=1 requires --profile fast or turbo");
+    if ((entry->value != "1" && entry->value != "wmma") ||
+        (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo))
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE accepts 0, or 1/wmma with --profile fast or turbo");
     return true;
+}
+
+inline bool mini_hip_register_grouped_moe(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniWideGroupedMoe);
+    return entry && entry->value == "wmma" && mini_wide_grouped_moe(tier);
 }
 
 inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::string_view backend) {

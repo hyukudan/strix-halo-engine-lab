@@ -43,8 +43,11 @@ enum class Decode : std::uint8_t { reference, shift };
 // fit. narrow: decode-height CTAs (few rows, few waves, a small stage) for launches whose live tile rows fit one of them,
 // so a 1..32-row expert tile neither stages nor holds LDS for 256 rows and more CTAs stay resident per compute unit;
 // refused where the shape does not fit its stage; a backend without a narrow body runs staged. automatic: the backend's
-// resolve_schedule below. A backend with a single schedule ignores the trait.
-enum class Schedule : std::uint8_t { automatic, staged, tall, narrow };
+// resolve_schedule below. register_decode: HIP wave32 M16/M32 decode with an A-only LDS stage and in-register B.
+// It preserves grouped BF16 tile bits. Choosing grouped BF16 in place of packed R1 is a FAST numerical change.
+enum class Schedule : std::uint8_t { automatic, staged, tall, narrow, register_decode };
+
+inline constexpr unsigned kRegisterDecodeStageK = 64U;
 
 // Resolution of Schedule::automatic (backend-neutral; the backend supplies its CTA heights and whether the launch shape
 // fits the K stage shared by its tall and narrow bodies): narrow when the host-known bound on live tile rows fits one

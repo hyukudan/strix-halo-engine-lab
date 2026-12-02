@@ -178,7 +178,12 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (native) apply_mini_lowbit_head(options.weights, options.tier, backend == "hip");
     else if (const auto* head = options.tier.find(kMiniLowBitHead); head != nullptr && head->value != "0")
         (void)strix::profile::all_on::engaged("STRIX_INK_LOWBIT_HEAD", false, "native HIP execution only", std::cerr);
-    mini_cli_decline_served_route(options.tier);
+    const bool register_gate = options.gate_mode == session::HeadGateMode::decode &&
+                               mini_hip_register_grouped_moe(options.tier);
+    if (register_gate && (backend != "hip" || !generation.packed_decode || mini_route_prune(options.tier) ||
+                          mini_integer_selection(options.tier).decode_moe != MiniIntegerMode::off))
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma gate requires packed HIP decode without MoE overrides");
+    mini_cli_decline_served_route(options.tier, register_gate);
     if (options.gate_order_null && (!gate || options.tier.profile != profile::Name::standard))
         throw std::invalid_argument("--gate-order-null requires an exact gate arm");
     if (!backend.empty()) options.moe_w4a4 = admit_mini_moe_w4a4(options.tier, backend);

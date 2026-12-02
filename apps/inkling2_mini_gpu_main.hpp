@@ -424,6 +424,16 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         decoder->set_request_expert_weights(mini_expert_width_trial(options.tier));
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product);
+#if defined(__HIPCC__)
+        if (mini_hip_register_grouped_moe(options.tier)) {
+            const auto* bound = device::hip_bound();
+            const auto grouped = lowprec::hip_register_decode_capability(bound ? bound->visible.arch : device);
+            if (!grouped.register_wmma)
+                throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
+            decoder->set_wide_grouped_decode(grouped);
+            std::cerr << "Inkling grouped MoE " << lowprec::kHipRegisterDecodeIdentity << '\n';
+        }
+#endif
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
         return decoder;

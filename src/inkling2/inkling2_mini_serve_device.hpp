@@ -50,7 +50,7 @@ inline MiniServeCohort make_mini_device_cohort(
     // The physical row cap of a CUDA pass: the explicit STRIX_CUDA_COHORT_ROWS override, else the cohort table cap.
     const auto cohort_override = exec::cuda_cohort_row_override();
     const auto row_limit = cohort_override != 0U ? cohort_override : exec::kCohortTableMaxRows;
-    const bool wide_rows = packed_decode && serve::wide_cohort_rows_enabled();
+    const bool wide_rows = packed_decode && serve::wide_cohort_rows_enabled(wide_grouped_moe.register_wmma);
     // Bind the same resolved sidecars as the CLI before sizing the verify rows.
     const auto block_arm = mini_block_arm(opt.tier);
     MiniDrafters drafters;
@@ -348,7 +348,8 @@ inline MiniServeCohort make_mini_device_cohort(
             const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
                 {profile::Phase::prefill, opt.context, lanes, scope.device_class});
             decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U &&
-                                    opt.prefill_rows_decoding == 0U && opt.prefill_gap_ms.value_or(0.0) == 0.0);
+                                    opt.prefill_rows_decoding == 0U && opt.prefill_gap_ms.value_or(0.0) == 0.0 &&
+                                    wide_grouped_moe.shares_prefill_program());
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.
             const auto forward_rows = std::max({row_plan.decode_pass, windows ? decoder->max_slot_window() : 1U,
@@ -454,8 +455,8 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
               << " wide_dense_candidate " << (dense_policy.candidate ? serve::ResidentDensePolicy::candidate_identity : "off")
-              << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
-                                    std::min(rows, lanes) >= wide_grouped_moe.min_rows
+              << " wide_moe " << (wide_grouped_moe.register_wmma ? lowprec::kHipRegisterDecodeIdentity :
+                  wide_grouped_moe.min_rows != 0U && std::min(rows, lanes) >= wide_grouped_moe.min_rows
                   ? lowprec::kGroupedBf16DecodeIdentity : std::string_view("off"))
               << " " << opt.kv.identity()
               << " KV and history bytes per slot " << slot_bytes

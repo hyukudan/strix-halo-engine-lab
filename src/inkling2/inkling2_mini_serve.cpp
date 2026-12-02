@@ -152,10 +152,14 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
+    out.hip_register_moe = mini_hip_register_grouped_moe(resolution);
+    if (out.hip_register_moe && resolved.backend != "hip")
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
     if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");
+    if (out.hip_register_moe) out.packed_decode_flag = true;
     out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
     // resolver and weight load as the command line (BF16 image prefills, the SP4 copies decode; needs
@@ -488,6 +492,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
                     << " wide_moe_requested " << (opt.wide_grouped_moe ? "on" : "off");
+            if (opt.hip_register_moe)
+                out << " wide_moe_requested " << lowprec::kHipRegisterDecodeIdentity;
             const auto extent = mini_serve_weight_extent(opt, capacity.slots);
             const bool sp4_pending = backend == weight::Backend::hip && std::ranges::any_of(kMiniLadder, [&](const auto& row) {
                 if (row.lever != kMiniLowBitHead) return false;

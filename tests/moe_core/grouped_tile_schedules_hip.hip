@@ -6,6 +6,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "moe_core/grouped_microscaled.hpp"
+#include "strix/lowprec/grouped_decode.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -149,13 +151,18 @@ struct Buffers {
     std::uint16_t* act_ref;  // pair-row base of every plan (rebase_from); down input
 };
 
+struct RegisterDecode {};
+
 template <packed::MatrixFormat F, class Sched>
 hipError_t gate_up(const Plan& p, const Buffers& b, std::uint16_t* act_out, hipStream_t s) {
     gm::IndirectArgs a{};
     a.tiles = p.d_gu; a.count = p.count; a.inputs = kHidden; a.outputs = 2U * kInter; a.max_tile_rows = p.rows_per_tile;
     a.rebase_from = b.act_ref; a.rebase_to = act_out; a.pair_rows = p.d_pair; a.gate_cap = 10.0F; a.up_cap = 10.0F;
     a.gather_rows = b.gather; a.gather_from = b.tokens;
-    if constexpr (std::is_void_v<Sched>) {
+    if constexpr (std::is_same_v<Sched, RegisterDecode>) {
+        a.schedule = gm::Schedule::register_decode;
+        return gm::launch_activated_indirect<F>(a, s);
+    } else if constexpr (std::is_void_v<Sched>) {
         return gm::launch_activated_indirect<F>(a, s);  // the production selection
     } else {
         const unsigned slices = gm::tile_row_slices(p.rows_per_tile, p.rows_per_tile, Sched::kRows);
@@ -170,7 +177,10 @@ hipError_t down(const Plan& p, const gm::TileRows* tiles, const Buffers& b, hipS
     gm::Args a{};
     a.tiles = tiles; a.count = p.count; a.inputs = kInter; a.outputs = kHidden; a.max_tile_rows = p.rows_per_tile;
     a.rebase_from = b.act_ref; a.rebase_to = b.act_ref;
-    if constexpr (std::is_void_v<Sched>) {
+    if constexpr (std::is_same_v<Sched, RegisterDecode>) {
+        a.schedule = gm::Schedule::register_decode;
+        return gm::launch<F>(a, s);
+    } else if constexpr (std::is_void_v<Sched>) {
         return gm::launch<F>(a, s);  // the production selection
     } else {
         const unsigned slices = gm::tile_row_slices(p.rows_per_tile, p.rows_per_tile, Sched::kRows);
@@ -195,7 +205,7 @@ double median(std::vector<double> v) {
 }
 
 template <packed::MatrixFormat F>
-bool run(const std::vector<unsigned>& n, int reps, const std::string& only) {
+bool run(const std::vector<unsigned>& n, int reps, const std::string& only, bool register_decode) {
     constexpr bool nvfp4 = F == packed::MatrixFormat::nvfp4;
     const char* format = nvfp4 ? "nvfp4" : "mxfp8";
     Weights w{};
@@ -208,13 +218,15 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only) {
     fill_dev(w.gu_codes, gu_codes, 11U, nvfp4 ? 0 : 1); fill_dev(w.dn_codes, dn_codes, 12U, nvfp4 ? 0 : 1);
     fill_dev(w.gu_scales, gu_scales, 13U, nvfp4 ? 2 : 3); fill_dev(w.dn_scales, dn_scales, 14U, nvfp4 ? 2 : 3);
 
-    auto* tokens = dalloc<std::uint16_t>(std::size_t{kTokens} * kHidden);
-    fill_dev(tokens, std::size_t{kTokens} * kHidden, 21U, 4);
-    std::vector<std::uint32_t> gather(kRouted);
-    for (unsigned i = 0; i < kRouted; ++i) gather[i] = mix(i, 77U) % kTokens;
-    auto* d_gather = dalloc<std::uint32_t>(kRouted);
-    check(hipMemcpy(d_gather, gather.data(), kRouted * 4U, hipMemcpyHostToDevice), "gather");
-    const std::size_t act_n = std::size_t{kRouted} * kInter, out_n = std::size_t{kRouted} * kHidden;
+    const auto routed = std::accumulate(n.begin(), n.end(), 0U);
+    const auto token_rows = std::min(routed, kTokens);
+    auto* tokens = dalloc<std::uint16_t>(std::size_t{token_rows} * kHidden);
+    fill_dev(tokens, std::size_t{token_rows} * kHidden, 21U, 4);
+    std::vector<std::uint32_t> gather(routed);
+    for (unsigned i = 0; i < routed; ++i) gather[i] = mix(i, 77U) % token_rows;
+    auto* d_gather = dalloc<std::uint32_t>(routed);
+    check(hipMemcpy(d_gather, gather.data(), routed * sizeof(gather[0]), hipMemcpyHostToDevice), "gather");
+    const std::size_t act_n = std::size_t{routed} * kInter, out_n = std::size_t{routed} * kHidden;
     auto* act_ref = dalloc<std::uint16_t>(act_n);
     auto* act_test = dalloc<std::uint16_t>(act_n);
     auto* out_ref = dalloc<float>(out_n);
@@ -235,12 +247,13 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only) {
     std::printf("%s tiles: plan128 %u, plan256 %u\n", format, plans[0].count, plans[1].count);
 
     using S0 = gemm::TileSchedule<2, 4, 32>;
-    const std::vector<Variant> all{
+    std::vector<Variant> all{
         variant<F, S0>("S0 incumbent r128 k32", 128U),
         variant<F, S0>("S0 on plan256 (2 slices)", 256U),
         variant<F, gm::TallSchedule>("S3 tall r256 w16 k64", 256U),
         variant<F, void>("P  production launch", 256U),
     };
+    if (register_decode) all.push_back(variant<F, RegisterDecode>("RW register M16/M32", 256U));
     hipStream_t s;
     check(hipStreamCreate(&s), "stream");
     // Reference outputs (incumbent on plan128).
@@ -314,7 +327,7 @@ bool run(const std::vector<unsigned>& n, int reps, const std::string& only) {
 // changes most outputs. MXFP8 weights are decoded by the format's own host row decoder. Arms: the production selection,
 // the staged incumbent over its row slices (129 rows: 2 slices of 128) and the tall K64 schedule. K = 96 also checks
 // that the direct entry point refuses the K64 schedule and that the production selection falls back to 2 staged slices.
-bool k16_order_oracle() {
+bool k16_order_oracle(bool register_decode) {
     constexpr auto F = packed::MatrixFormat::mxfp8;
     constexpr unsigned kRows = 129U, kOut = 128U;
     bool ok = true;
@@ -396,6 +409,11 @@ bool k16_order_oracle() {
         compare("production", gm::launch<F>(a, nullptr));
         compare("staged", gemm::gemm_packed_bf16<gm::TileBinding<F>>(a, K, kOut, 1U, nullptr, staged_slices));
         if (tall) compare("tall", gemm::gemm_packed_bf16<gm::TileBinding<F>, gm::TallSchedule>(a, K, kOut, 1U, nullptr, 1U));
+        if (register_decode) {
+            a.schedule = gm::Schedule::register_decode;
+            if (tall) compare("register", gm::launch<F>(a, nullptr));
+            else ok = gm::launch<F>(a, nullptr) == hipErrorInvalidValue && ok;
+        }
         for (void* p : {static_cast<void*>(d_codes), static_cast<void*>(d_scales), static_cast<void*>(d_input),
                         static_cast<void*>(d_out), static_cast<void*>(d_tile)})
             check(hipFree(p), "free");
@@ -405,18 +423,33 @@ bool k16_order_oracle() {
 
 }  // namespace
 
-// Usage: strix-hip-grouped-tile-schedules [reps=7] [nvfp4|mxfp8|both] [variant prefixes, e.g. "S2 S3"]
+// Usage: strix-hip-grouped-tile-schedules [reps=7] [nvfp4|mxfp8|both] [variant prefixes] [--decode]
 int main(int argc, char** argv) {
     const int reps = argc > 1 ? std::max(1, std::atoi(argv[1])) : 7;
     const std::string formats = argc > 2 ? argv[2] : "both";
     const std::string only = argc > 3 ? argv[3] : "";
-    const auto n = expert_rows();
-    unsigned lo = n[0], hi = n[0];
-    for (unsigned x : n) { lo = std::min(lo, x); hi = std::max(hi, x); }
-    std::printf("experts %u routed rows %u (per expert min %u max %u mean %u)\n", kExperts, kRouted, lo, hi, kRouted / kExperts);
-    bool ok = k16_order_oracle();
-    if (formats != "mxfp8") ok = run<packed::MatrixFormat::nvfp4>(n, reps, only) && ok;
-    if (formats != "nvfp4") ok = run<packed::MatrixFormat::mxfp8>(n, reps, only) && ok;
+    const bool decode = argc > 4 && std::string_view(argv[4]) == "--decode";
+    const auto& device = strix::hip::arch::detail::current_device_caps();
+    const bool register_decode = strix::lowprec::hip_register_decode_capability(device.arch).register_wmma;
+    if (decode && !register_decode) {
+        std::fprintf(stderr, "--decode requires gfx1151\n");
+        return 1;
+    }
+    auto n = decode ? std::vector<unsigned>(kExperts) : expert_rows();
+    if (decode) {
+        // Exercise both M16/M32 sides, an M16 tail after M32, and two full M32 panels.
+        constexpr unsigned counts[]{1U, 2U, 16U, 17U, 32U, 33U, 64U};
+        std::ranges::copy(counts, n.begin());
+        const auto remaining = 64U * kTopK - std::accumulate(n.begin(), n.end(), 0U);
+        for (unsigned i = 0; i < remaining; ++i) ++n[std::size(counts) + i % (kExperts - std::size(counts))];
+    }
+    const auto [lo, hi] = std::ranges::minmax_element(n);
+    const auto routed = std::accumulate(n.begin(), n.end(), 0U);
+    std::printf("experts %u routed rows %u (per expert min %u max %u mean %u)\n",
+                kExperts, routed, *lo, *hi, routed / kExperts);
+    bool ok = k16_order_oracle(register_decode);
+    if (formats != "mxfp8") ok = run<packed::MatrixFormat::nvfp4>(n, reps, only, decode) && ok;
+    if (formats != "nvfp4") ok = run<packed::MatrixFormat::mxfp8>(n, reps, only, decode) && ok;
     std::printf("%s\n", ok ? "ALL BITWISE EQUAL" : "BITWISE MISMATCH");
     return ok ? 0 : 1;
 }

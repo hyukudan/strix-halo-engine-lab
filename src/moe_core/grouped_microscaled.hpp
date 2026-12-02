@@ -10,6 +10,10 @@
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "core/work_submission.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lowprec/grouped_decode.hpp"
+
+#include <type_traits>
+#include <utility>
 
 namespace strix::moe_core::grouped_microscaled {
 
@@ -20,6 +24,8 @@ namespace gemm = strix::core::f16_tile_gemm;
 inline constexpr unsigned kRowsPerTile = 256U;
 
 inline bool fits(const Args& args) {
+    if (args.schedule == Schedule::register_decode &&
+        (args.form != Form::bf16_tile || args.inputs % kRegisterDecodeStageK != 0U)) return false;
     return args.form == Form::small_f16 ? fits_small(args) : fits_args(args, gemm::kBK, gemm::kBN);
 }
 
@@ -324,6 +330,16 @@ inline hipError_t launch_tile_schedule(const A& args, hipStream_t stream) {
 
 template <class Binding, class A>
 inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
+    if (args.schedule == Schedule::register_decode) {
+        using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
+                      std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
+            const auto& device = hip::arch::detail::current_device_caps();
+            if (lowprec::hip_register_decode_capability(device.arch).register_wmma)
+                return register_wmma::launch_decode<Binding>(args, stream);
+        }
+        return hipErrorInvalidValue;
+    }
     const bool k64 = args.inputs % TallSchedule::kStageK == 0U;
     switch (resolve_schedule(args.schedule, args.max_tile_rows, NarrowSchedule::kRows, k64, args.mean_tile_rows)) {
     case Schedule::tall:

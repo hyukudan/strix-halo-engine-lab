@@ -62,8 +62,10 @@
         const auto format = weights_.expert_format(layer, alternate);
         const auto image_layer = layer + (alternate ? kPhysicalLayers : 0U);
         const auto matrices = matrices_.span().subspan(std::size_t{image_layer} * kExperts, kExperts);
-        const bool grouped_decode = block_scaled_decode ||
-            (integer_kind_ == MiniAppendKind::decode &&
+        const bool register_decode = wide_grouped_decode_.register_wmma && chunk_kind_ != MiniAppendKind::prefill &&
+                                     wide_grouped_decode_.admits(rows, format);
+        const bool grouped_decode = block_scaled_decode || register_decode ||
+            (!wide_grouped_decode_.register_wmma && integer_kind_ == MiniAppendKind::decode &&
              wide_grouped_decode_.admits(rows, format));
 #if !defined(__HIPCC__)
         if (!block_scaled_decode && chunk_kind_ != MiniAppendKind::prefill)
@@ -92,6 +94,8 @@
 #if defined(__HIPCC__)
         const std::array projection{Projection{router.data(), kExperts, logits.data()}};
         dense(input.data(), kHiddenWidth, rows, projection);
+        using Schedule = moe_core::grouped_microscaled::Schedule;
+        const auto schedule = register_decode ? Schedule::register_decode : Schedule::automatic;
         if (weights_.sp3_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,
@@ -104,12 +108,14 @@
             check(enqueue_mini_hip_resident_moe_for<MiniMoeNarrowConfig>(layer, rows, input, logits, bias, output, buffers,
                                                                          matrices, csr, planned, workspace, stream_,
                                                                          gate_route_tap_, {},
-                                                                         integer_moe<MiniMoeNarrowConfig>(layer)));
+                                                                         integer_moe<MiniMoeNarrowConfig>(layer),
+                                                                         schedule));
         else
             check(enqueue_mini_hip_resident_moe(layer, rows, input, logits, bias, output, buffers,
                                                 matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                 iu4 ? moe_core::grouped_iu4a4::Selection{&iu4_images_[layer]}
-                                                    : moe_core::grouped_iu4a4::Selection{}, integer_moe<MiniMoeConfig>(layer)));
+                                                    : moe_core::grouped_iu4a4::Selection{}, integer_moe<MiniMoeConfig>(layer),
+                                                schedule));
 #else
         if (weights_.narrow_experts())
             check(enqueue_mini_cuda_resident_moe_decoded<MiniMoeNarrowConfig>(

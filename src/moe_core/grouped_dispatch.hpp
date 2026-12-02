@@ -85,6 +85,7 @@ struct HipBackend {
     // Rotated integer A4W4 operand class (moe_core/grouped_iu4a4.hpp; iu4 WMMA).
     static constexpr auto launch_iu4a4 = grouped_iu4a4::launch;
     static constexpr bool small_form = true;  // grouped_microscaled::Form::small_f16
+    static constexpr bool register_decode = true;
 #endif
 };
 #endif
@@ -673,6 +674,13 @@ inline bool preflight_visit(
         if (!grouped_microscaled::fits_small(gate_up) || !grouped_microscaled::fits_small(down))
             return false;
     }
+    if (plan.schedule == grouped_microscaled::Schedule::register_decode) {
+        if constexpr (!requires { Backend::register_decode; }) return false;
+        using enum weight::microscaled::MatrixFormat;
+        const auto format = Config::format(plan.physical_layer);
+        if ((format != nvfp4 && format != mxfp8) || plan.activations != grouped_w4a4::Activations::bf16 ||
+            plan.iu4.images || plan.native_mxfp8 || plan.block_scaled_decode) return false;
+    }
     if (!Backend::fits(gate_up) || !Backend::fits(down)) return false;
     if constexpr (requires { Backend::token_rows; })
         if (reinterpret_cast<std::uintptr_t>(workspace.bf16.data()) % 16U != 0U) return false;
@@ -986,6 +994,9 @@ inline typename Backend::Status enqueue_resident(
     const auto status_at = [&](const char* stage, typename Backend::Status status) {
         return detail::block_scaled_status<Backend>(block_scaled_decode, layer, rows, activations, stage, status);
     };
+    if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
+        if (schedule == grouped_microscaled::Schedule::register_decode && projection_override)
+            return Backend::invalid_value;
     if (form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, small_host_matrices))
         return status_at("small projection bank admission", Backend::invalid_value);
     unsigned descriptor_rows = Backend::rows_per_tile;

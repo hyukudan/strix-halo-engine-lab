@@ -52,6 +52,7 @@ struct MiniServeOptions {
     bool packed_decode_flag = false;
     bool grouped_decode_flag = false;
     bool wide_grouped_moe = false;
+    bool hip_register_moe = false;
     bool block_scaled_moe_decode = false;
     unsigned prefill_rows_decoding = 0;
     std::optional<double> prefill_gap_ms;

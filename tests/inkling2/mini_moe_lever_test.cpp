@@ -145,6 +145,12 @@ void test_wide_grouped_decode() {
             !hip.admits(64U, affine4), "HIP WMMA candidate covers the declared packed formats");
     require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
+    const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
+    require(reg.register_wmma && !reg.shares_prefill_program() && hip.shares_prefill_program() &&
+            reg.admits(1U, nvfp4) && reg.admits(2U, mxfp8) &&
+            reg.admits(17U, nvfp4) && reg.admits(64U, mxfp8) && !reg.admits(0U, nvfp4) &&
+            !reg.admits(64U, sp3) && !lp::hip_register_decode_capability("gfx1150").register_wmma,
+            "register WMMA admits supported formats at target and verify widths on gfx1151");
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto args = inputs(name);
         auto baseline = profile::resolve(mini::kMiniProfile, args);
@@ -159,6 +165,19 @@ void test_wide_grouped_decode() {
             require(name == profile::Name::standard, "FAST and TURBO expose the candidate for qualification");
         }
         require(admitted == (name != profile::Name::standard), "EXACT cannot select grouped MoE by the candidate switch");
+        args.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_WIDE_GROUPED_MOE") == 0 ? "wmma" : nullptr;
+        };
+        bool register_admitted = false;
+        try {
+            const auto register_arm = profile::resolve(mini::kMiniProfile, args);
+            register_admitted = mini::mini_hip_register_grouped_moe(register_arm);
+            require(register_arm.fingerprint() != baseline.fingerprint(),
+                    "register WMMA has a distinct decode fingerprint");
+        } catch (const std::invalid_argument&) {
+            require(name == profile::Name::standard, "FAST and TURBO expose register WMMA for qualification");
+        }
+        require(register_admitted == (name != profile::Name::standard), "EXACT excludes register WMMA");
     }
 }
 
