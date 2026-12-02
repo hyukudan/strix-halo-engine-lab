@@ -223,6 +223,72 @@ private:
     std::uint32_t proposed_rows_ = 0U;
 };
 
+void test_deterministic_mixed_rounds() {
+    using Window = std::pair<std::uint32_t, std::uint32_t>;
+    struct PricedVerify : ProposalDepthFixture {
+        PricedVerify(std::uint32_t width, double extra_ms) : ProposalDepthFixture(width, 0U), draft_ms(extra_ms) {}
+
+        void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                    std::span<std::uint32_t> top) override {
+            ProposalDepthFixture::verify(groups, tokens, top);
+            auto& shape = shapes.emplace_back();
+            for (const auto& group : groups) shape.emplace_back(group.lane, group.rows);
+            const bool drafted = tokens.size() > groups.size();
+            if (drafted) {
+                // Model a target whose rounding can change a pick in a wider pass.
+                top.back() = (top.back() + 1U) % vocab_;
+                if (groups.size() == lanes_) ++full_width_mixed_passes;
+            }
+            decoder->advance_fake_clock(10.0 + (drafted ? draft_ms : 0.0) + 0.1 * static_cast<double>(tokens.size()));
+        }
+
+        CohortDecoder* decoder = nullptr;
+        double draft_ms;
+        std::uint32_t full_width_mixed_passes = 0U;
+        std::vector<std::vector<Window>> shapes;
+    };
+
+    for (const auto width : {4U, 64U}) {
+        const auto run = [width](bool deterministic, double draft_ms) {
+            PricedVerify backend(width, draft_ms);
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            cfg.burst_admission = true;
+            cfg.prompt_group.max_members = width;
+            cfg.prior = {20.0, 0.1, 0.0, 0.0};
+            cfg.max_draft = 2U;
+            cfg.lane_speculation.enabled = true;
+            cfg.lane_speculation.max_live = width;
+            cfg.lane_speculation.max_rows = cfg.max_draft + 1U;
+            cfg.lane_speculation.select_by_live = true;
+            cfg.lane_speculation.batch_verify = true;
+            cfg.price_mixed_rows = true;
+            cfg.adaptive_draft_depth = true;
+            cfg.deterministic_mixed_rounds = deterministic;
+            CohortDecoder decoder(backend, cfg);
+            backend.decoder = &decoder;
+            decoder.set_fake_clock(1e-6);
+            for (std::uint32_t lane = 0; lane < width; ++lane) decoder.submit({lane, {lane + 1U}, 128U, {}});
+            decoder.run();
+            auto results = decoder.take_finished();
+            check(results.size() == width && backend.max_groups == width, "mixed determinism reaches the requested width");
+            check(backend.full_width_mixed_passes > 0U, "mixed determinism exercises drafted passes at the requested width");
+            std::vector<std::vector<std::uint32_t>> ids(width);
+            for (auto& result : results) {
+                check(result.error.empty() && result.ids.size() == 128U, "mixed determinism finishes each request");
+                ids.at(result.id) = std::move(result.ids);
+            }
+            return std::pair{std::move(backend.shapes), std::move(ids)};
+        };
+
+        const auto cheap = run(false, 0.0);
+        const auto expensive = run(false, 300.0);
+        check(cheap.first != expensive.first && cheap.second != expensive.second,
+              "clock-priced mixed passes can change both verify geometry and IDs");
+        check(run(true, 0.0) == run(true, 300.0), "deterministic mixed rounds repeat the verify geometry and every ID");
+    }
+}
+
 std::array<std::uint64_t, 2> run_proposal_depth(std::uint32_t lanes, bool dynamic) {
     const auto budget = 2U * lanes + 4U;
     const bool unified = unified_token_budget_enabled();
@@ -2775,6 +2841,7 @@ void test_decode_overlap() {
 int main() {
     test_decode_overlap();
     test_lane_spec_regime();
+    test_deterministic_mixed_rounds();
     test_proposal_depth();
     test_resident_width_prices();
     test_resident_round_inputs();

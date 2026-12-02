@@ -506,6 +506,16 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         config_.uniform_verify_windows ? 1U : 0U, 0U, 1U);
     config_.uniform_verify_windows = uniform_verify != 0U && backend_.max_batch_verify_rows() > 1U;
     config_.adaptive_draft_depth = envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth);
+    if (config_.deterministic_mixed_rounds) {
+        // A wall-clock choice can change the physical target pass and thereby
+        // the next ID. Keep the admitted draft arm and price rows from the
+        // fixed prior. Acceptance can still adjust each lane's draft depth.
+        config_.lane_speculation.select_by_live = false;
+        config_.adaptive_draft_depth = false;
+        config_.price_mixed_rows = false;
+        config_.round_arms.enabled = false;
+        config_.learn_cost = false;
+    }
     config_.dynamic_draft_depth = dynamic_draft_depth_enabled(config_.dynamic_draft_depth);
     config_.resident_drafts_with_lookup = config_.resident_drafts_with_lookup &&
         envcfg::flag("STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP", true, EnvFlagMatch::exact);

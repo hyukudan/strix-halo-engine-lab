@@ -864,6 +864,10 @@ struct CohortConfig {
     // A batched draft may change position-wise draws under rejection
     // sampling. Only position-coupled samples share this exact draft route.
     bool batch_coupled_drafts_only = false;
+    // Bind for mixed rounds whose target arithmetic depends on verify width.
+    // Draft geometry uses admitted limits, the configured prior and acceptance
+    // history, independently of measured round times and timing experiments.
+    bool deterministic_mixed_rounds = false;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.

@@ -314,6 +314,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.plain_incumbent = lane_policy.automatic_block;
     config.exact_schedule = opt.tier == profile::Name::standard;
+    config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
     if (mixed_rounds) {
         config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();

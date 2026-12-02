@@ -2111,7 +2111,7 @@ private:
             device_ops::transform(blocks, device_ops::BatchPaths<true>{edges_.data(), cand_.data(), lanes, depth,
                 K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch sample paths");
         } else {
-            device_ops::transform(blocks, device_ops::BatchPaths<false>{edges_.data(), cand_.data(), lanes, depth,
+            device_ops::transform(blocks, device_ops::BatchPaths<false>{path_scores(), cand_.data(), lanes, depth,
                 K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch greedy paths");
         }
     }
