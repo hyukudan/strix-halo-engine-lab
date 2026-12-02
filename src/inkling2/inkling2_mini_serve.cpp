@@ -141,6 +141,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
+    out.sp4_cohort = serve::sp4_batch_dense_policy(resolution,
+        resolved.backend.empty() ? static_cast<bool>(backends.hip) : resolved.backend == "hip");
     out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)

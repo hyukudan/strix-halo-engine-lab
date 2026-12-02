@@ -1127,8 +1127,10 @@ public:
 
     [[nodiscard]] device::native::Stream resident_draft_stream() const { return stream_.get(); }
     [[nodiscard]] std::uint64_t resident_draft_identity() const {
-        return (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 1U) |
-               static_cast<std::uint64_t>(backend_.lowbit_chunk());
+        const auto format = backend_.compact_weight_format();
+        return (static_cast<std::uint64_t>(format == ResidentCompactWeights::sp4_dense) << 32U) |
+               (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 1U) |
+               static_cast<std::uint64_t>(format == ResidentCompactWeights::all);
     }
 
     [[nodiscard]] unsigned resident_draft_context() const { return cohort_context_; }
@@ -1319,7 +1321,9 @@ public:
         if (backend_.select_expert_image(alternate)) backend_.programs().select_expert_image(alternate);
     }
 
-    void set_request_compact_weights(bool enabled) noexcept { backend_.set_request_compact_weights(enabled); }
+    void set_request_compact_weights(ResidentCompactWeights format) noexcept {
+        backend_.set_request_compact_weights(format);
+    }
     void set_gate_route_tap(moe::RouteTap* tap) { backend_.set_gate_route_tap(tap); }
     void set_calibration_moments(weight::calib::MomentSet* moments) { backend_.set_calibration_moments(moments); }
     void set_expert_calibration(weight::calib::MomentSet* moments) { backend_.set_expert_calibration(moments); }
@@ -1570,7 +1574,7 @@ private:
             const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::decode,
                 .epilogue = capture_head ? head->epilogue : exec::CohortEpilogue::picks,
                 .layout = score_layout | static_cast<std::uint64_t>(kind),
-                .format = static_cast<std::uint64_t>(backend_.lowbit_chunk()),
+                .format = static_cast<std::uint64_t>(backend_.compact_weight_format()),
                 .profile = static_cast<std::uint64_t>(capture_head && head->device_only), .capture_output = capture_head};
             const auto launch = [&](auto& graphs, const auto& input) {
                 const auto before = graphs.instantiations();
@@ -1905,7 +1909,7 @@ private:
     // An alternative attention image can coexist with a packed head. Only a
     // change of the head itself disqualifies its screen.
     [[nodiscard]] bool screen_replaced_by_compact(ResidentAppendKind kind, unsigned rows) const noexcept {
-        return !has_tensor_head() && backend_.lowbit_applies(kind, rows);
+        return !has_tensor_head() && backend_.compact_weight_format(kind, rows) == ResidentCompactWeights::all;
     }
 
     [[nodiscard]] bool tensor_head_w8a8(unsigned rows) const noexcept {
@@ -2487,7 +2491,7 @@ private:
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = exec::CohortEpilogue::scores,
             .layout = static_cast<std::uint64_t>(kind) * 2U + unsigned{taped < lanes.size()},
-            .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
+            .format = static_cast<std::uint64_t>(backend_.compact_weight_format())};
         const auto program = [&] { run_mixed_program(forward, width, kind, 0U, graphs.block()); };
         const auto bind = [&] {
             auto view = cohort_lanes(lanes.front().slot, width, graphs.block());
@@ -2599,10 +2603,10 @@ private:
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = epilogue,
             .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | taped,
-            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 3U) |
-                      (static_cast<std::uint64_t>(sampled_inputs.picks != nullptr) << 2U) |
-                      (static_cast<std::uint64_t>(resident) << 1U) |
-                      static_cast<std::uint64_t>(backend_.lowbit_chunk()),
+            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 4U) |
+                      (static_cast<std::uint64_t>(sampled_inputs.picks != nullptr) << 3U) |
+                      (static_cast<std::uint64_t>(resident) << 2U) |
+                      static_cast<std::uint64_t>(backend_.compact_weight_format()),
             .profile = (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
             .arena_epoch = draft_key, .capture_output = true};

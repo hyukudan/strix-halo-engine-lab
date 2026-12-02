@@ -1299,7 +1299,7 @@ void ResidentDecoder<Binding>::project_head_rows(const float* input, unsigned ro
         throw std::invalid_argument("resident decoder: head rows exceed the score rows");
     if (project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
     static_assert(kLogitPitch <= Model::vocabulary);
-    if (weights_.compact_head_bound() && backend_.lowbit_chunk() && rows > 1U) {
+    if (weights_.compact_head_bound() && backend_.compact_weight_format() == ResidentCompactWeights::all && rows > 1U) {
         backend_.check(core::enqueue_resident_q8_softcap_head_rows(
             weights_.compact_head(), Model::output_vocabulary, static_cast<unsigned>(kLogitPitch), input, rows,
             scores.first(std::size_t{rows} * kLogitPitch), Model::logit_softcap, stream_.get(), backend_.lowbit_arithmetic()));
@@ -1384,7 +1384,7 @@ void ResidentDecoder<Binding>::project_head(const float* input, std::span<float>
     if (rows == 0U || (softcap && rows != 1U) || row_scores.size() / Model::output_vocabulary < rows)
         throw std::invalid_argument("invalid head projection rows");
     if (project_tensor_head(input, rows, row_scores, Model::output_vocabulary, softcap)) return;
-    if (weights_.compact_head_bound() && backend_.lowbit_chunk()) {
+    if (weights_.compact_head_bound() && backend_.compact_weight_format() == ResidentCompactWeights::all) {
         const auto& head = weights_.compact_head();
         if (softcap) {
             backend_.check(core::enqueue_resident_q8_softcap_head(head, Model::output_vocabulary, input, 1U,
@@ -1444,13 +1444,14 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool decode_step = kind == ResidentAppendKind::decode && rows == 1U && &state == slots_.front()->active_state();
     // A calibrated decode uses its admitted head for both single and lanes picks.
     const bool lowbit = backend_.lowbit_applies(kind, rows);
+    const bool compact_head = screen_replaced_by_compact(kind, rows);
     // A captured step graph replays its bound head. A change of head drops the graph for recapture.
     bool need_scores = !host_logits.empty() || (has_tensor_head() && scores_read);
 #if defined(__HIPCC__)
     // Level 2 keeps the full single-row head for announced score reads and screens unread verify windows in lanes.
     need_scores = need_scores || (verify_lanes_pick_ && scores_read);
     const bool lanes_screened = resident_screened_rows(
-        (!lowbit || has_tensor_head()) && verify_lanes_pick_ && pick_next && multi_pick,
+        !compact_head && verify_lanes_pick_ && pick_next && multi_pick,
         need_scores, static_cast<unsigned>(verify_top.size()), verify_screen_lanes());
 #else
     // A CUDA verify window whose scores nobody reads (no host rows, no announced read) picks every row through the
@@ -1459,10 +1460,10 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     // once per row. Under the screened-head lever only, like the one-row pick.
     need_scores = need_scores || (kind == ResidentAppendKind::verify && scores_read);
     const bool lanes_screened = resident_screened_rows(
-        (!lowbit || has_tensor_head()) && pick_next && multi_pick && screen_ && head_.reason == HeadReason::lever,
+        !compact_head && pick_next && multi_pick && screen_ && head_.reason == HeadReason::lever,
         need_scores || scores_read, static_cast<unsigned>(verify_top.size()), screen_ ? screen_->max_lanes() : 0U);
 #endif
-    const bool screened = resident_screened_pick((!lowbit || has_tensor_head()) && screen_,
+    const bool screened = resident_screened_pick(!compact_head && screen_,
                                                  pick_next, multi_pick, need_scores);
     const unsigned slot0 = 0U;
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&

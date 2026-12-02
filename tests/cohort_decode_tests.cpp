@@ -1483,9 +1483,12 @@ public:
     std::uint32_t max_positions() const override { return 8192; }
     bool prefill_emits_first() const override { return true; }
     bool live_decode_weight_routes() const override { return track_weights; }
+    bool live_decode_weight_widths() const override { return track_weight_widths; }
     const char* request_weight_route_scoped(std::uint32_t, const strix::serve::CohortPrefillScope& scope) override {
         if (!track_weights) return nullptr;
         weight_turns.push_back(scope.live_lanes);
+        if (scope.live_lanes > 1U)
+            weight_extents.emplace_back(scope.min_decode_positions, scope.max_decode_positions);
         compact_ = scope.live_lanes == 1U;
         return compact_ ? "compact" : "dense";
     }
@@ -1530,7 +1533,9 @@ public:
     void release(std::uint32_t) override {}
     unsigned solo_prefills = 0;
     bool track_weights = false;
+    bool track_weight_widths = false;
     std::vector<std::uint32_t> weight_turns;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> weight_extents;
     std::vector<std::size_t> group_members;
     std::vector<std::uint64_t> group_rows;
 
@@ -1604,9 +1609,10 @@ void test_group_passes() {
         dec.run();
         check(first_ids == 8U, "latency-first grouping finishes all queued prompts");
     }
-    {
+    for (const bool by_width : {false, true}) {
         GroupPassesBackend be(1U);
         be.track_weights = true;
+        be.track_weight_widths = by_width;
         CohortDecoder dec(be, passes_config());
         auto first = make(1U, 40U);
         first.max_tokens = 6U;
@@ -1617,8 +1623,13 @@ void test_group_passes() {
         dec.submit(make(2U, 40U));
         dec.run();
         const auto done = dec.take_finished();
-        check(be.weight_turns == std::vector<std::uint32_t>{1U, 2U, 1U},
+        const auto expected_turns = by_width ? std::vector<std::uint32_t>{1U, 2U, 2U, 1U} :
+                                               std::vector<std::uint32_t>{1U, 2U, 1U};
+        check(be.weight_turns == expected_turns,
               "a running solo lane widens on overlap and returns to the solo route after it clears");
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> expected_extents{{0U, 0U}};
+        if (by_width) expected_extents.emplace_back(43U, 46U);
+        check(be.weight_extents == expected_extents, "the width-aware policy gets both extents once both lanes decode");
         const auto result = std::ranges::find(done, 1U, &CohortResult::id);
         check(result != done.end() && result->error.empty() && result->ids == solo(first, GroupPassesBackend::kVocab) &&
                   std::string_view(result->weight_route ? result->weight_route : "") == "mixed",

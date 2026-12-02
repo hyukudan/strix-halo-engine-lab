@@ -15,6 +15,7 @@
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
 #include "strix/weight/lowbit_rows_select_profile.hpp"
 #include "strix/weight/sp4_split_k_profile.hpp"
+#include "strix/serve/sp4_batch_profile.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
 #include "strix/weight/registry.hpp"
 
@@ -369,7 +370,7 @@ inline constexpr std::array<profile::LadderRow, 2> kMiniStartupLadder{{
      .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 45> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 46> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -570,6 +571,7 @@ inline constexpr std::array<profile::Lever, 45> kMiniLevers{{
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kBlockScaledDecodeIdentity}}}, .omit_builtin_ladder = true},
     weight::kSp4SplitKLever,
+    serve::kSp4BatchDenseLever,
 }};
 
 // The iu4 cell left the TURBO column on 2026-12-01 (ink_gate2): held-out gate v2 decode on gfx1151 (36 windows of real

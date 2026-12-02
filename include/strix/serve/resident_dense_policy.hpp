@@ -8,6 +8,7 @@
 #include "strix/serve/resident_append_kind.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <span>
 #include <string_view>
 
@@ -16,6 +17,41 @@ namespace strix::serve {
 enum class ResidentDenseRows { automatic, packed, tensor, packed_window };
 enum class ResidentCudaDenseBand { off, all, rows32, rows33_to64, wide, automatic };
 enum class ResidentCudaRouterBand { inherit, off, all, rows32, rows33_to64 };
+enum class ResidentCompactWeights { incumbent, all, sp4_dense };
+
+// The singleton keeps its qualified attention and head arm. A cohort binds
+// only SP4 dense projections, with the BF16 head and prompt image.
+struct ResidentSp4CohortPolicy {
+    static constexpr unsigned max_lanes = 64U;
+    bool batched = false;
+
+    template <class Eligible>
+    [[nodiscard]] constexpr ResidentCompactWeights select(unsigned live_lanes, std::uint64_t positions,
+        std::uint64_t min_positions, std::uint64_t max_positions, const Eligible& eligible) const {
+        if (live_lanes == 1U)
+            return eligible(positions) ? ResidentCompactWeights::all : ResidentCompactWeights::incumbent;
+        if (batched && live_lanes >= 2U && live_lanes <= max_lanes &&
+            min_positions != 0U && max_positions >= min_positions &&
+            eligible(min_positions) && (max_positions == min_positions || eligible(max_positions)))
+            return ResidentCompactWeights::sp4_dense;
+        return ResidentCompactWeights::incumbent;
+    }
+};
+
+[[nodiscard]] constexpr ResidentCompactWeights resident_compact_weight_pass(
+    bool compact, bool bf16, ResidentCompactWeights request, bool fixed_decode,
+    ResidentAppendKind kind, unsigned rows, unsigned cohort_rows, unsigned legacy_max_rows) noexcept {
+    using Format = ResidentCompactWeights;
+    if (fixed_decode) return kind == ResidentAppendKind::prefill ? Format::incumbent : Format::all;
+    if (!compact || request == Format::incumbent) return Format::incumbent;
+    if (request == Format::sp4_dense)
+        return rows != 0U && kind != ResidentAppendKind::prefill ? request : Format::incumbent;
+    if (!bf16) return Format::all;
+    const bool narrow = rows >= 1U && rows <= legacy_max_rows;
+    const bool admitted = cohort_rows != 0U ? narrow && cohort_rows <= legacy_max_rows :
+        kind == ResidentAppendKind::verify || (kind == ResidentAppendKind::decode && narrow);
+    return admitted ? Format::all : Format::incumbent;
+}
 
 [[nodiscard]] inline bool resident_block_verify_dense_enabled() {
     static const bool enabled = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_DENSE", true, EnvFlagMatch::exact);

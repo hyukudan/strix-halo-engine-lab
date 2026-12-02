@@ -275,11 +275,13 @@ public:
 
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
 
-    void bind_request_weights(RequestWeightPolicy policy, bool live_decode = false) {
+    void bind_request_weights(RequestWeightPolicy policy, bool live_decode = false, bool by_width = false) {
         request_weight_policy_ = std::move(policy);
         live_decode_weights_ = live_decode;
+        live_decode_weight_widths_ = by_width;
     }
     [[nodiscard]] bool live_decode_weight_routes() const override { return live_decode_weights_; }
+    [[nodiscard]] bool live_decode_weight_widths() const override { return live_decode_weight_widths_; }
     [[nodiscard]] bool incumbent_decode_weight_route() const override {
         if constexpr (requires(const Decoder& decoder) { decoder.incumbent_decode_weight_route(); })
             return decoder_->incumbent_decode_weight_route();
@@ -1705,6 +1707,7 @@ private:
     PrefillPolicy prefill_policy_;
     RequestWeightPolicy request_weight_policy_;
     bool live_decode_weights_ = false;
+    bool live_decode_weight_widths_ = false;
     struct SlotGeneration {
         std::uint64_t latest = 0;
         bool live = false;

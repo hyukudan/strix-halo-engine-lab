@@ -37,6 +37,7 @@ struct MiniServeOptions {
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;
     bool served_cli_route = false;
+    serve::ResidentSp4CohortPolicy sp4_cohort;
     bool co_forward_requested = false;
     bool sliced_prefill = false;
     bool fp8_attention = false;
@@ -174,8 +175,8 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
     if (!request_route || selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance))
         return selected;
 
-    // The dual image belongs to the instance. A lone request uses the CLI's
-    // band even when the reservation is larger. A wider decode uses BF16.
+    // The dual image belongs to the instance. Probe the pack's qualified
+    // context band even when the reservation is wider than the CLI's.
     if (!selected.options.governed_sp4) {
         selected.residency = profile::may_select(kMiniProfile, kMiniLowBitHead, "sp4t-attn", profile::Phase::decode,
             device, extent.context, extent.lanes, [&](std::uint64_t context, std::uint32_t lanes) {
@@ -191,14 +192,17 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
     return selected;
 }
 
-inline bool mini_serve_request_compact(MiniWeightOptions options, std::string_view device,
-                                       const MiniPromptExecution& run, const serve::CohortPrefillScope& request,
-                                       bool hip) {
-    if (request.live_lanes != 1U) return false;
-    const auto context = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>(request.positions, std::numeric_limits<std::uint32_t>::max()));
-    mini_request_lowbit_head(options, device, run, request.prompt_rows, context, hip);
-    return options.governed_sp4;
+inline serve::ResidentCompactWeights mini_serve_request_compact(const MiniWeightOptions& options, std::string_view device,
+    const MiniPromptExecution& run, const serve::CohortPrefillScope& request, bool hip,
+    serve::ResidentSp4CohortPolicy policy) {
+    return policy.select(request.live_lanes, request.positions, request.min_decode_positions,
+        request.max_decode_positions, [&](std::uint64_t positions) {
+            const auto context = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(positions, std::numeric_limits<std::uint32_t>::max()));
+            auto selected = options;
+            mini_request_lowbit_head(selected, device, run, request.prompt_rows, context, hip);
+            return selected.governed_sp4;
+        });
 }
 
 // The served_route field of the startup and inspection lines: off, declined (requested, the backend does not run it)

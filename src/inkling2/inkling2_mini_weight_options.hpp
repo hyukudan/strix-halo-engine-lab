@@ -92,18 +92,6 @@ inline bool mini_cuda_sp4_qualification(const MiniWeightOptions& options) noexce
 }
 
 
-// A fixed decode image belongs to the whole instance. The legacy width-banded image keeps its existing policy.
-inline constexpr bool mini_compact_weight_pass(bool compact, bool bf16, bool request_enabled, bool fixed_decode,
-                                               MiniAppendKind kind, unsigned rows, unsigned cohort_rows = 0U) {
-    if (fixed_decode) return kind != MiniAppendKind::prefill;
-    if (!compact || !request_enabled) return false;
-    if (!bf16) return true;
-    if (cohort_rows != 0U)
-        return mini_lowbit_receipt_width(cohort_rows) && mini_lowbit_receipt_width(rows);
-    return kind == MiniAppendKind::verify ||
-           (kind == MiniAppendKind::decode && mini_lowbit_receipt_width(rows));
-}
-
 inline bool mini_lowbit_storage(weight::FormatId f) {
     return f == weight::kQ4G64WeightStorage || f == weight::kQ6G64WeightStorage || f == weight::kSP4TWeightStorage;
 }

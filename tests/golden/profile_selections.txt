@@ -181,6 +181,7 @@ A inkling2-mini fast inkling2-mini-w6-draft-split-k4@1=0 s4
 A inkling2-mini fast moe.experts.affine4-g16@1=0 s3
 A inkling2-mini fast inkling2-mini-block-scaled-moe-decode@1=0 s3
 A inkling2-mini fast sp4.split-k@1=0 s3
+A inkling2-mini fast sp4t-attention-cohort@1=0 s3
 A inkling2-mini turbo inkling2-mini-moe-w4a4@1=0 s4
 A inkling2-mini turbo inkling2-mini-combine-down-image@1=0 s3
 A inkling2-mini turbo inkling2-mini-prepared-round-fold@1=1 s0
@@ -225,6 +226,7 @@ A inkling2-mini turbo inkling2-mini-w6-draft-split-k4@1=0 s4
 A inkling2-mini turbo moe.experts.affine4-g16@1=0 s3
 A inkling2-mini turbo inkling2-mini-block-scaled-moe-decode@1=0 s3
 A inkling2-mini turbo sp4.split-k@1=0 s3
+A inkling2-mini turbo sp4t-attention-cohort@1=0 s3
 B qwen-hip fast ctx=0 qsa_budget=1536 s7
 B qwen-hip fast ctx=0 moe_route_bf16=1 s7
 B qwen-hip fast ctx=0 gdn_fp16_chunk=1 s7

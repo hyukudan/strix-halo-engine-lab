@@ -72,6 +72,27 @@ constexpr bool check_hip_verify_row_batches() {
 }
 static_assert(check_hip_verify_row_batches());
 
+constexpr bool check_sp4_cohort_passes() {
+    using namespace strix::serve;
+    using Kind = ResidentAppendKind;
+    using Format = ResidentCompactWeights;
+    constexpr auto pass = [](bool compact, Format route, Kind kind, unsigned rows, unsigned width) {
+        return resident_compact_weight_pass(compact, true, route, false, kind, rows, width, 16U);
+    };
+    for (unsigned width : {8U, 32U, 64U}) {
+        if (pass(true, Format::sp4_dense, Kind::prefill, width, 0U) != Format::incumbent ||
+            pass(false, Format::sp4_dense, Kind::decode, width, width) != Format::incumbent ||
+            pass(true, Format::sp4_dense, Kind::decode, width, width) != Format::sp4_dense ||
+            pass(true, Format::sp4_dense, Kind::decode, 1U, width) != Format::sp4_dense ||
+            pass(true, Format::sp4_dense, Kind::verify, 2U * width, 0U) != Format::sp4_dense)
+            return false;
+    }
+    return pass(true, Format::incumbent, Kind::decode, 8U, 8U) == Format::incumbent &&
+           pass(true, Format::all, Kind::decode, 1U, 1U) == Format::all &&
+           pass(true, Format::all, Kind::decode, 1U, 64U) == Format::incumbent;
+}
+static_assert(check_sp4_cohort_passes());
+
 bool check_projection_groups() {
     using namespace strix::core;
     std::array<Bf16RowProjection, 9> projections{};

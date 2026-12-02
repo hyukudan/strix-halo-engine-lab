@@ -360,6 +360,9 @@ inline MiniServeCohort make_mini_device_cohort(
             const auto offered_round = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             const auto round_rows = row_plan.round_rows(offered_round);
             const bool request_weights = weight_selection.per_request && calibrated;
+            const auto sp4_cohort = serve::bind_sp4_batch_dense_policy(opt.sp4_cohort, request_weights,
+                decode_only_pack, packed_decode, tensor_formats.attention(),
+                integer.dense(MiniAppendKind::decode) != MiniIntegerMode::off, lanes);
             // The governed HIP pack changes only decode. Bind its ordinary
             // BF16 prompt identity when no alternate prompt arithmetic is selected.
             if (kServeHip && (live_experts || (request_weights && decode_only_pack)) &&
@@ -372,7 +375,7 @@ inline MiniServeCohort make_mini_device_cohort(
             candidate->bind_request_weights(
                 [request_weights, live_experts, tier = opt.tier, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
                  cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,
-                 device = scope.device_class,
+                 device = scope.device_class, sp4_cohort,
                  product = scope.cost_device, chunk](MiniResidentDecoder& resident,
                                                       const serve::CohortPrefillScope& request) {
                     const bool coda = live_experts && kMiniCodaWidthBand.admits(tier, device, request.live_lanes, true);
@@ -384,12 +387,12 @@ inline MiniServeCohort make_mini_device_cohort(
                         if (governed_sp4) return "sp4t-attn";
                         return lanes == 1U ? "resident-pack" : "resident-pack-by-width";
                     }
-                    const bool compact = mini_serve_request_compact(options, device, {product, 0U, chunk},
-                                                                    request, kServeHip);
+                    const auto compact = mini_serve_request_compact(options, device, {product, 0U, chunk},
+                                                                    request, kServeHip, sp4_cohort);
                     resident.set_request_compact_weights(compact);
-                    if (coda) return compact ? "nvfp4-coda+sp4t-attn" : "nvfp4-coda";
-                    return compact ? "sp4t-attn" : "incumbent";
-                }, live_experts || (request_weights && (automatic_weights || lanes > 1U)));
+                    if (coda) return compact == serve::ResidentCompactWeights::all ? "nvfp4-coda+sp4t-attn" : "nvfp4-coda";
+                    return serve::sp4_request_weight_name(compact);
+                }, live_experts || (request_weights && (automatic_weights || lanes > 1U)), sp4_cohort.batched);
             lanes_bound = binding != nullptr;
             resident_block = lanes_bound && resident_draft;
             if (binding) lanes_name = binding->drafters_name();

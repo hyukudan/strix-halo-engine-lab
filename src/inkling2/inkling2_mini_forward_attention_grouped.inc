@@ -121,7 +121,8 @@
                 operand_image},
                  chunk_a4w4_ ? &a4w4_ : nullptr},
             gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,
-            tensor_layer, tensor_workspace, sp4_split_k};
+            tensor_layer, tensor_workspace, sp4_split_k,
+            compact_weight_format() == serve::ResidentCompactWeights::sp4_dense};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -240,7 +241,7 @@
         // projection groups as one grouped rows call before preparation consumes the images.
         // Resident Q8_0 weights use the plain adapter.
         const auto prepare_with = [&](const auto& body) {
-            if (rows_profile_ && rows == 1U && !lowbit_chunk_ && !integer_dense && !tensor_layer) {
+            if (rows_profile_ && rows == 1U && !lowbit_chunk() && !integer_dense && !tensor_layer) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     {native, rows, *rows_profile_,
                      rows_split_scratch_ ? rows_split_scratch_->span() : std::span<float>{}}, adapter.null_applications};
@@ -375,7 +376,8 @@
             if (!adapter.null_applications && ((single && can_project(*single)) || projected_group)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
                     projected{{{{{{stream_}, prepared_round_fold_}, operand_image}}, chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
-                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k};
+                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k,
+                              adapter.sp4_batched};
                 check(prepare(projected));
                 if (single) {
                     check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
@@ -478,7 +480,7 @@
         };
         if (tensor_layer) {
             enqueue(tensor_weights_->attention(weights_, visit, lag));
-        } else if (weights_.compact() && lowbit_chunk_ && !integer_dense) {
+        } else if (weights_.compact() && lowbit_chunk() && !integer_dense) {
             auto weights = weights_.compact_attention(visit.physical_layer);
             weights.key_convolution = lag;
             weights.value_convolution = lag + kKvWidth * kConvTaps;

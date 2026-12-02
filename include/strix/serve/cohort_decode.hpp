@@ -109,6 +109,9 @@ struct CohortPrefillScope {
     std::uint64_t positions = 0;
     bool final = true;  // this piece contains the prompt's final row
     std::uint32_t live_lanes = 1;  // valid for a live decode weight selection
+    // Extents of a scheduled decode batch. A lone scheduled row leaves them zero.
+    std::uint64_t min_decode_positions = 0;
+    std::uint64_t max_decode_positions = 0;
 };
 
 [[nodiscard]] bool unified_token_budget_enabled(bool enabled_by_default = true);
@@ -300,6 +303,8 @@ public:
     // boundary, using the request extent for one live lane and a common image
     // for several live lanes. The callback returns a stable receipt label.
     [[nodiscard]] virtual bool live_decode_weight_routes() const { return false; }
+    // Opt into reselecting as the active width or the decode batch's extents change.
+    [[nodiscard]] virtual bool live_decode_weight_widths() const { return false; }
     // Ordinary prompt pieces have one KV identity across requests and decode
     // weight routes, including when replayed after a slot is reassigned.
     [[nodiscard]] virtual bool supports_decode_independent_prompt_kv() const { return false; }
@@ -1023,7 +1028,14 @@ private:
     KvReplay kv_replay_ = KvReplay::none;
     std::uint64_t preemptions_ = 0U, recomputed_kv_rows_ = 0U;
 
-    std::optional<std::pair<std::uint64_t, bool>> weight_turn_;
+    struct WeightTurn {
+        std::uint64_t solo_order;
+        std::uint32_t width;
+        std::uint64_t min_positions;
+        std::uint64_t max_positions;
+        bool operator==(const WeightTurn&) const = default;
+    };
+    std::optional<WeightTurn> weight_turn_;
     const char* weight_turn_route_ = nullptr;
     StepPlanner planner_;
     std::deque<Waiting> waiting_;

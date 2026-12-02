@@ -672,11 +672,15 @@ void cuda_sp4_decode_band() {
                     for (const auto rows : {1U, 2U, 8U, 17U, 32U}) {
                         for (const auto kind : {mini::MiniAppendKind::prefill, mini::MiniAppendKind::decode,
                                                 mini::MiniAppendKind::verify}) {
-                            require(mini::mini_compact_weight_pass(compact, true, true, compact, kind, rows) ==
+                            using Format = strix::serve::ResidentCompactWeights;
+                            const auto format = [&](unsigned cohort_rows) {
+                                return strix::serve::resident_compact_weight_pass(compact, true, Format::all, compact,
+                                    kind, rows, cohort_rows, mini::kMiniLowBitStepBand);
+                            };
+                            require((format(0U) == Format::all) ==
                                     (compact && kind != mini::MiniAppendKind::prefill),
                                     "serial and verify passes share the bound CUDA decode image");
-                            require(mini::mini_compact_weight_pass(compact, true, true, compact,
-                                                                  mini::MiniAppendKind::decode, rows, 32U) == compact,
+                            require((format(32U) == Format::all) == (compact && kind != mini::MiniAppendKind::prefill),
                                     "split or padded cohort passes keep the same CUDA image");
                         }
                     }
@@ -1381,11 +1385,21 @@ void profile_parity() {
                                                                           positions, true);
                         require(served.value == request.value && served.status == request.status,
                                 "request receipts use the same resolver status in serving and CLI");
-                        require(mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
-                                    {positions - 64U, positions, true, 1U}, true) == cli.governed_sp4 &&
-                                !mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
-                                    {positions - 64U, positions, true, 2U}, true),
-                                "one live request matches CLI SP4 and multiple live requests use incumbent weights");
+                        using Format = strix::serve::ResidentCompactWeights;
+                        const auto compact = [&](unsigned width, bool batch, unsigned min_positions) {
+                            return mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
+                                {positions - 64U, positions, true, width, min_positions, positions}, true, {batch});
+                        };
+                        require(compact(1U, false, 0U) == (cli.governed_sp4 ? Format::all : Format::incumbent) &&
+                                compact(1U, true, 0U) == compact(1U, false, 0U) &&
+                                compact(8U, false, positions) == Format::incumbent,
+                                "one live request matches CLI SP4 in both arms");
+                        require(compact(8U, true, positions) ==
+                                    (cli.governed_sp4 ? Format::sp4_dense : Format::incumbent) &&
+                                compact(64U, true, positions) == compact(8U, true, positions) &&
+                                compact(64U, true, 174U) == Format::incumbent &&
+                                compact(65U, true, positions) == Format::incumbent,
+                                "wide HIP requests select the SP4 dense-only candidate within its width and context bands");
                     }
                     require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
                             "serving and CLI use the same effective image across both candidate edges");
@@ -1404,6 +1418,18 @@ void profile_parity() {
         }
     }
     set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
+    set_env("STRIX_HIP_SP4_BATCH_DENSE", "1");
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        for (const auto* backend : {"hip", "cuda"}) {
+            selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend, "--profile", tier};
+            loaded.reset();
+            require(factory->create(selection) && loaded &&
+                        loaded->sp4_cohort.batched == (std::string_view(backend) == "hip" &&
+                                                       std::string_view(tier) != "exact"),
+                    "SP4 cohort profile arms only HIP FAST/TURBO");
+        }
+    }
+    set_env("STRIX_HIP_SP4_BATCH_DENSE", nullptr);
     selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
                            "--context", "65536", "--prefill-rows", "1"};
     loaded.reset();

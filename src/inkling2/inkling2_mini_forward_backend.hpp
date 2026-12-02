@@ -523,11 +523,11 @@ public:
 #endif
     }
 
-    // The served one-slot binding selects once before each request; drop any graph captured on the other image.
-    void set_request_compact_weights(bool enabled) noexcept {
-        if (request_compact_weights_ == enabled) return;
+    // Request turns can change the weight bindings of previously captured graphs.
+    void set_request_compact_weights(serve::ResidentCompactWeights format) noexcept {
+        if (request_compact_weights_ == format) return;
         programs_.reset_step_graph();
-        request_compact_weights_ = enabled;
+        request_compact_weights_ = format;
     }
 
     // CUDA binds the SP4 image once for the instance, including verification and split cohort passes.
@@ -538,15 +538,21 @@ public:
 
     [[nodiscard]] bool lowbit_applies(MiniAppendKind kind, unsigned rows,
                                       unsigned decode_cohort_width = 0U) const noexcept {
+        return compact_weight_format(kind, rows, decode_cohort_width) != serve::ResidentCompactWeights::incumbent;
+    }
+
+    [[nodiscard]] serve::ResidentCompactWeights compact_weight_format(MiniAppendKind kind, unsigned rows,
+        unsigned decode_cohort_width = 0U) const noexcept {
         static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
-        return mini_compact_weight_pass(weights_.compact() || weights_.compact_head_bound(), weights_.bf16_bound(),
-                                        request_compact_weights_, cuda_sp4_decode_bound(), kind, rows,
-                                        decode_cohort_width);
+        return serve::resident_compact_weight_pass(weights_.compact() || weights_.compact_head_bound(),
+            weights_.bf16_bound(), request_compact_weights_, cuda_sp4_decode_bound(), kind, rows,
+            decode_cohort_width, kMiniLowBitStepBand);
     }
     // The current chunk reads the compact roles (attention projections here, the head in the decoder).
     bool select_expert_image(bool alternate) noexcept { return expert_route_.select(alternate); }
 
-    [[nodiscard]] bool lowbit_chunk() const noexcept { return lowbit_chunk_; }
+    [[nodiscard]] serve::ResidentCompactWeights compact_weight_format() const noexcept { return compact_chunk_; }
+    [[nodiscard]] bool lowbit_chunk() const noexcept { return compact_chunk_ != serve::ResidentCompactWeights::incumbent; }
     [[nodiscard]] core::LowBitArithmetic lowbit_arithmetic() const noexcept { return lowbit_arithmetic_; }
     void set_lowbit_arithmetic(core::LowBitArithmetic arithmetic) noexcept {
         if (lowbit_arithmetic_ == arithmetic) return;
@@ -1303,7 +1309,7 @@ private:
         // the full decode cohort and the active width of this pass.
         const auto weight_kind = decode_cohort_width ? MiniAppendKind::decode : kind;
         integer_kind_ = weight_kind;
-        lowbit_chunk_ = lowbit_applies(weight_kind, rows, decode_cohort_width);
+        compact_chunk_ = compact_weight_format(weight_kind, rows, decode_cohort_width);
         bool grouped_low_bit = moe_w4a4_bound();
 #if !defined(__HIPCC__)
         if (moe_w4a4_class_ == moe_core::grouped_w4a4::Activations::mxfp8 && rows <= 1U) grouped_low_bit = false;
@@ -1506,8 +1512,8 @@ private:
     bool prepared_round_fold_{};
     std::uint64_t null_applications_{};
     strix::moe::RouteTap* gate_route_tap_{};
-    bool lowbit_chunk_{};
-    bool request_compact_weights_{true};
+    serve::ResidentCompactWeights compact_chunk_{};
+    serve::ResidentCompactWeights request_compact_weights_{serve::ResidentCompactWeights::all};
     weight::calib::MomentSet* calibration_{};
     bool expert_calibration_{};
     std::optional<std::size_t> calibration_window_;

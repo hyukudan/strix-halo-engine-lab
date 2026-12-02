@@ -1657,11 +1657,21 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const auto first = plan.decode_lanes.front();
         const auto& lane = *lanes_[first];
         const bool solo = live_lanes == 1U;
-        const auto turn = std::pair{solo ? lane.order : std::uint64_t{0}, solo};
+        const bool by_width = backend_.live_decode_weight_widths();
+        CohortPrefillScope scope{lane.request.prompt.size(), lane.result.weight_extent, true, live_lanes};
+        if (by_width && plan.decode_lanes.size() > 1U) {
+            scope.min_decode_positions = scope.max_decode_positions = scope.positions;
+            for (const auto i : plan.decode_lanes) {
+                const auto positions = lanes_[i]->result.weight_extent;
+                scope.min_decode_positions = std::min(scope.min_decode_positions, positions);
+                scope.max_decode_positions = std::max(scope.max_decode_positions, positions);
+            }
+        }
+        const WeightTurn turn{solo ? lane.order : std::uint64_t{0}, solo || by_width ? live_lanes : 2U,
+                              scope.min_decode_positions, scope.max_decode_positions};
         if (weight_turn_ != turn) {
             try {
-                weight_turn_route_ = backend_.request_weight_route_scoped(first,
-                    {lane.request.prompt.size(), lane.result.weight_extent, true, live_lanes});
+                weight_turn_route_ = backend_.request_weight_route_scoped(first, scope);
             } catch (const std::exception& ex) {
                 weight_turn_.reset();
                 auto& failed = round.run;
@@ -1676,6 +1686,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 return;
             }
             weight_turn_ = turn;
+            if (by_width && weight_turn_route_ != nullptr)
+                std::fprintf(stderr, "strix-cohort-decode-weights/v1 live_lanes=%u decode_lanes=%zu route=%s\n",
+                             live_lanes, plan.decode_lanes.size(), weight_turn_route_);
         }
         for (const auto i : plan.decode_lanes) {
             auto& route = lanes_[i]->result.weight_route;
