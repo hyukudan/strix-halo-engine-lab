@@ -495,25 +495,26 @@ template<unsigned Experts, unsigned TopK>
 #else
     constexpr bool hip = false;
 #endif
-    const bool narrow_verify = verify_window && narrow_verify_enabled(grouped_verify_mode(), hip);
+    const auto verify_mode = verify_window ? grouped_verify_mode() : PackedRowsMode::automatic;
+    const bool narrow_verify = verify_window && narrow_verify_enabled(verify_mode, hip);
     const auto packed_mode = packed_rows_mode();
     const bool incumbent = admit_packed_rows(rows, packed_mode, narrow_verify);
 #if defined(__HIPCC__)
-    const bool short_batch = packed_mode != PackedRowsMode::off && (!verify_window || narrow_verify) &&
-        microscaled_r1::hip_whole_expert_capacity(short_hip_batch_selected(), rows) != 0U;
+    const bool whole_expert_verify = admit_hip_whole_expert_verify(
+        rows, packed_mode, verify_window, verify_mode, short_hip_batch_selected());
 #else
-    constexpr bool short_batch = false;
+    constexpr bool whole_expert_verify = false;
 #endif
-    if (!incumbent && !short_batch) return std::nullopt;
+    if (!incumbent && !whole_expert_verify) return std::nullopt;
     using enum weight::microscaled::MatrixFormat;
     const auto launch = [&]<weight::microscaled::MatrixFormat Format>()
         -> std::optional<microscaled_r1::VerifyUnionError> {
         if (!microscaled_r1::fits_grouped_decode<Format, TopK>(args, rows, scratch.activations))
             return std::nullopt;
 #if defined(__HIPCC__)
-        // A short packed pass can retain each expert's weight fragment while
+        // A narrow verify window can retain each expert's weight fragment while
         // all of its routed rows consume it, with no global projection scratch.
-        if (short_batch || (narrow_verify && rows <= row_mask::max_rows)) {
+        if (whole_expert_verify) {
             if (const auto status = microscaled_r1::try_launch_hip_whole_expert<Format, TopK>(args, rows, stream, true))
                 return status;
         }

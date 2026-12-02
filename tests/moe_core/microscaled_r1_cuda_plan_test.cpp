@@ -85,11 +85,36 @@ constexpr bool packed_tile_budget() {
     return true;
 }
 
+constexpr bool hip_whole_expert_verify_policy() {
+    namespace decode = strix::moe_core::grouped_decode;
+    using enum decode::PackedRowsMode;
+    using decode::admit_hip_whole_expert_verify;
+    for (const unsigned rows : std::array{0U, 1U, 8U, 9U, 16U, 32U, 64U}) {
+        if (admit_hip_whole_expert_verify(rows, on, false, on, true) ||
+            admit_hip_whole_expert_verify(rows, on, true, on, true) ||
+            admit_hip_whole_expert_verify(rows, on, true, on, false)) return false;
+    }
+    for (const unsigned rows : std::array{2U, 4U, 7U}) {
+        if (!admit_hip_whole_expert_verify(rows, automatic, true, automatic, true) ||
+            !admit_hip_whole_expert_verify(rows, automatic, true, on, false) ||
+            admit_hip_whole_expert_verify(rows, automatic, true, automatic, false) ||
+            admit_hip_whole_expert_verify(rows, automatic, false, on, true) ||
+            admit_hip_whole_expert_verify(rows, off, true, on, true) ||
+            admit_hip_whole_expert_verify(rows, on, true, off, true)) return false;
+    }
+    for (const unsigned rows : std::array{8U, 9U, 16U, 32U, 64U}) {
+        if (!decode::admit_packed_rows(rows, automatic) || !decode::admit_packed_rows(rows, on, true))
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
     static_assert(expert_tiles());
     static_assert(packed_tile_budget());
+    static_assert(hip_whole_expert_verify_policy());
     using strix::moe_core::grouped_decode::hip_nvfp4_register_rows;
     static_assert(hip_nvfp4_register_rows(8U, 8U, 128U) == 2U);
     static_assert(hip_nvfp4_register_rows(32U, 8U, 128U) == 2U);

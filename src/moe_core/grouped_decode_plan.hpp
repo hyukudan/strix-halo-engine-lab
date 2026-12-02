@@ -15,9 +15,10 @@ namespace strix::moe_core::grouped_decode {
 // Each projection can consume the shorter tail with a smaller register tile.
 inline constexpr unsigned kTileAssignments = 16U;
 enum class PackedRowsMode { automatic, off, on };
+inline constexpr unsigned kWidePackedMinRows = 8U;
 
 constexpr bool admit_packed_rows(unsigned rows, PackedRowsMode mode, bool narrow_verify = false) {
-    return mode != PackedRowsMode::off && rows >= (narrow_verify ? 2U : 8U) &&
+    return mode != PackedRowsMode::off && rows >= (narrow_verify ? 2U : kWidePackedMinRows) &&
            rows <= exec::kCohortTableMaxRows;
 }
 
@@ -27,6 +28,13 @@ constexpr bool narrow_verify_enabled(PackedRowsMode mode, bool hip) {
     // route-union cost exceeds its expert reuse at these widths (Inkling C1 served,
     // ids equal, grouped 26.2 vs incumbent 30.5 tok/s). CUDA keeps the grouped plan.
     return mode == PackedRowsMode::on || (mode == PackedRowsMode::automatic && !hip);
+}
+
+constexpr bool admit_hip_whole_expert_verify(unsigned rows, PackedRowsMode packed_mode, bool verify_window,
+                                             PackedRowsMode verify_mode, bool batch_rows) {
+    // At the grouped cohort crossover, keep the grouped launch even for verify windows.
+    return verify_window && rows < kWidePackedMinRows && admit_packed_rows(rows, packed_mode, true) &&
+           verify_mode != PackedRowsMode::off && (batch_rows || narrow_verify_enabled(verify_mode, true));
 }
 
 inline PackedRowsMode grouped_verify_mode() {

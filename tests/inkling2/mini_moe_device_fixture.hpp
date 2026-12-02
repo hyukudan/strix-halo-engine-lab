@@ -433,7 +433,17 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
             return false;
         std::ranges::fill(output.span(), -171.0F);
         std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
-        const auto staged = r1::try_launch_staged_grouped_decode<format, experts, top_k>(args, rows, scratch, stream);
+        const auto staged = [&] {
+#if defined(__HIPCC__)
+            // A nine-row cohort must build the compact plan even with the short batch option on.
+            if (rows == 9U && grouped::staged_decode_selected() &&
+                grouped::admit_packed_rows(rows, grouped::packed_rows_mode())) {
+                plan.data[0] = 0U;
+                return grouped::try_launch<experts, top_k>(format, rows, args, scratch, stream);
+            }
+#endif
+            return r1::try_launch_staged_grouped_decode<format, experts, top_k>(args, rows, scratch, stream);
+        }();
         if (!staged) return false;
         Device::require(*staged);
         Device::sync(stream);
@@ -443,6 +453,10 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
             return false;
         }
 #if defined(__HIPCC__)
+        if (rows == 9U && plan.data[0] == 0U) {
+            std::cerr << "Nine-row cohort did not launch the compact MoE plan, NVFP4 " << Nvfp4 << '\n';
+            return false;
+        }
         if (rows > grouped::kTileAssignments) {
             std::ranges::fill(output.span(), -171.0F);
             std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
@@ -463,13 +477,14 @@ bool run_r1_grouped(typename Device::Stream stream, unsigned rows) {
     }
 #if defined(__HIPCC__)
     namespace grouped_decode = strix::moe_core::grouped_decode;
-    const bool test_dispatch = rows <= r1::kMaxLaunchRows && grouped_decode::short_hip_batch_selected() &&
-        grouped_decode::packed_rows_mode() != grouped_decode::PackedRowsMode::off;
-    if (test_dispatch || rows <= strix::moe::expert_union::max_rows) {
+    if (rows <= strix::moe::expert_union::max_rows) {
+        const bool test_dispatch = grouped_decode::admit_hip_whole_expert_verify(
+            rows, grouped_decode::packed_rows_mode(), true, grouped_decode::grouped_verify_mode(),
+            grouped_decode::short_hip_batch_selected());
         std::ranges::fill(output.span(), -171.0F);
         std::ranges::fill(activation.span(), std::uint16_t{0xDEAD});
         const auto whole = test_dispatch ? grouped_decode::try_launch<experts, top_k>(
-            format, rows, args, {activation.size, {}, {}}, stream) :
+            format, rows, args, {activation.size, {}, {}}, stream, true) :
             r1::try_launch_hip_whole_expert<format, top_k>(args, rows, stream, true);
         if (!whole) return false;
         Device::require(*whole);
@@ -657,6 +672,7 @@ bool verify_r1(typename Device::Stream stream) {
            run_r1_grouped<Device, true>(stream, 8U) && run_r1_grouped<Device, false>(stream, 8U) &&
            run_r1_grouped<Device, true>(stream, 17U) && run_r1_grouped<Device, false>(stream, 17U) &&
 #if defined(__HIPCC__)
+           run_r1_grouped<Device, true>(stream, 9U) && run_r1_grouped<Device, false>(stream, 9U) &&
            run_r1_grouped<Device, true>(stream, 32U) && run_r1_grouped<Device, false>(stream, 32U) &&
            run_r1_grouped<Device, true, 6U>(stream, 32U) && run_r1_grouped<Device, false, 6U>(stream, 32U) &&
 #endif
