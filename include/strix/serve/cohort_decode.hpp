@@ -843,6 +843,11 @@ struct CohortConfig {
     // and choose the draft depth before asking a batched drafter for work.
     // STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH=0/1 overrides the engine's setting.
     bool adaptive_draft_depth = false;
+    // EXACT tier (every engine, every backend): the schedule is a function of the requests, never of measured wall
+    // time. The decoder clears the clock-priced choices (lane_speculation.select_by_live, adaptive_draft_depth,
+    // price_mixed_rows) before its A/B switches are read, so verify widths and round/lanes arms repeat run to run
+    // even where a backend's verify rows are not bitwise its decode rows at every physical row count.
+    bool exact_schedule = false;
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;

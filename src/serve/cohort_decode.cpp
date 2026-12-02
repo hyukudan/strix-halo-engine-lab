@@ -491,6 +491,13 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
                                                           std::numeric_limits<std::uint32_t>::max());
     if (config_.burst_prefix_rows != 0U && config_.burst_prefix_align == 0U) config_.burst_prefix_align = 1U;
+    // EXACT: no schedule choice from measured wall time (CohortConfig::exact_schedule). Cleared before the A/B
+    // switches below, so an explicit =1 still forces a selector for a measurement.
+    if (config_.exact_schedule) {
+        config_.lane_speculation.select_by_live = false;
+        config_.adaptive_draft_depth = false;
+        config_.price_mixed_rows = false;
+    }
     // the engine's select-by-live data, or the A/B switch (0 = off, 1 = on); scheduling only
     config_.lane_speculation.select_by_live =
         env_number<unsigned>("STRIX_SERVE_LANE_SELECT_BY_LIVE", config_.lane_speculation.select_by_live ? 1U : 0U, 0U,

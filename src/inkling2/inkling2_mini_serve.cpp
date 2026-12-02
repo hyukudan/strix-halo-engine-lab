@@ -312,6 +312,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.plain_incumbent = lane_policy.automatic_block;
+    config.exact_schedule = opt.tier == profile::Name::standard;
     if (mixed_rounds) {
         config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();

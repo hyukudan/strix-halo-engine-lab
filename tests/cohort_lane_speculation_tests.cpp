@@ -669,6 +669,33 @@ void test_select_by_live() {
     check(dec.lane_select_receipt(1).empty(), "select by live: a lone lane always speculates (no regime)");
 }
 
+// 4d. EXACT schedule: the same engine data with exact_schedule runs no clock-priced arm (round/lanes by measured ms,
+// adaptive or priced draft depth); every step takes the fixed arm, so the schedule cannot follow the wall clock.
+void test_select_by_live_exact() {
+    SpecBackend be(2, true, true);
+    auto config = spec_config();
+    config.lane_speculation.max_live = 2;
+    config.lane_speculation.select_by_live = true;
+    config.lane_speculation.selector.first_probe = 2;
+    config.lane_speculation.selector.probe_every = 4;
+    config.lane_speculation.selector.probe_loss = 1e9;
+    config.adaptive_draft_depth = true;
+    config.price_mixed_rows = true;
+    config.exact_schedule = true;
+    CohortDecoder dec(be, config);
+    const auto a = request(1, kPromptA, 160);
+    const auto b = request(2, kPromptB, 160);
+    dec.submit(a);
+    dec.submit(b);
+    dec.run();
+    const auto res = collect(dec);
+    check(res.at(1).error.empty() && res.at(2).error.empty(), "exact schedule: no error");
+    check(res.at(1).ids == solo(a) && res.at(2).ids == solo(b), "exact schedule: both lanes equal their solo targets");
+    check(dec.lane_select_steps(0) == 0 && dec.lane_select_steps(1) == 0, "exact schedule: no measured arm ran");
+    check(dec.lane_select_receipt(2).empty(), "exact schedule: no measured regime receipt");
+    check(dec.lane_speculation_steps() > 0, "exact schedule: the fixed lanes arm speculated");
+}
+
 // 5. Cancellation while speculating (the cancelled flag, and a publish refusal): ends at a step boundary.
 void test_cancel(bool by_publish) {
     const std::string name = by_publish ? "cancel by publish" : "cancel";
@@ -1089,6 +1116,7 @@ int main() {
     test_survivor_speculates();
     test_cohort_lane_arms();
     test_select_by_live();
+    test_select_by_live_exact();
     test_cancel(false);
     test_cancel(true);
     test_default_off();
