@@ -148,7 +148,8 @@ public:
     static constexpr unsigned kMixedVerifyWidePassLimit = exec::kCohortTableMaxRows;
 #endif
     // Multi-row score buffers (cohort lanes, verify rows) start every row on the shared head pitch.
-    static constexpr std::size_t kLogitPitch = ::strix::head::logit_row_pitch(Model::output_vocabulary);
+    static constexpr std::size_t kLogitPitch = resident_logit_pitch(Backend::kBackendHip, Model::hidden_width,
+                                                                    Model::output_vocabulary, Model::vocabulary);
     static_assert(kLogitPitch >= Model::output_vocabulary &&
                   kLogitPitch * sizeof(float) % ::strix::head::kLogitRowAlignmentBytes == 0U,
                   "every score row starts on the shared head alignment");
@@ -191,8 +192,8 @@ public:
     // Screened-head lever (mini_screened_head), set once after construction through configure_mini_decoder (or the
     // CUDA step program's load). CUDA: selected -> the EXACT screened head (cuda/core/head_screened.cuh) over the BF16
     // head is built now; a compact (Q8_0) head or a plane that cannot be built keeps the full head. Greedy picks that
-    // return no score row then run it; host logits, score reads (materialized on the first read), verify rows and
-    // cohort programs keep the full head. HIP keeps its own binding (built with the decoder unless
+    // return no score row then run it, including greedy verify and cohort batches that fit the screen.
+    // Scored requests can use the full head. HIP keeps its own binding (built with the decoder unless
     // STRIX_SCREENED_HEAD=0) and ignores the lever. Returns the effective head and reports it.
     HeadSelection set_screened_head(bool selected) {
 #if defined(__HIPCC__)
@@ -1189,12 +1190,14 @@ public:
         const auto ws = workspace(&state);
         pass.bind_history(state, ws.convolution_checkpoint);
         const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
-        const bool screened = served_block && spec::served_block_screened_head_enabled() && pass.greedy_head() &&
-            !screen_replaced_by_compact(ResidentAppendKind::verify, width) && screen_ &&
+        const bool can_screen = spec::served_block_screened_head_enabled() && pass.greedy_head() && screen_ &&
+            !screen_replaced_by_compact(ResidentAppendKind::verify, width);
 #if defined(__HIPCC__)
-            verify_lanes_pick_ && width <= verify_screen_lanes();
+        const bool screened = resident_screened_rows(can_screen && served_block && verify_lanes_pick_,
+                                                     false, width, verify_screen_lanes());
 #else
-            head_.reason == HeadReason::lever && width <= screen_->max_lanes();
+        const bool screened = resident_screened_rows(can_screen && head_.reason == HeadReason::lever,
+                                                     false, width, screen_ ? screen_->max_lanes() : 0U);
 #endif
         pass.use_forward_picks(screened);
         auto program = window_program(state, std::span(placeholder).first(width), width, screened, false);
@@ -1878,7 +1881,7 @@ private:
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
 
     [[nodiscard]] bool admit_packed_candidate_head() const noexcept {
-        return has_tensor_head() && packed_candidate_head_enabled() && !tensor_formats_.activation8 &&
+        return has_tensor_head() && packed_candidate_head_enabled() && !tensor_formats_.head_activation8() &&
             supports_packed_candidate_head(tensor_weights_->head->format());
     }
 
@@ -1933,6 +1936,15 @@ private:
 #endif
     }
 
+    [[nodiscard]] bool wide_bf16_head(unsigned rows) const noexcept {
+        return !Backend::kBackendHip && tensor_formats_.wide_bf16_head && rows > kResidentWideHeadRows &&
+            rows <= exec::kCohortTableMaxRows && kLogitPitch > Model::output_vocabulary &&
+            kLogitPitch == resident_cuda_mma_head_outputs(Model::hidden_width, Model::output_vocabulary,
+                                                          Model::vocabulary) &&
+            !has_tensor_head() && !(weights_.compact_head_bound() && backend_.lowbit_chunk()) &&
+            resident_batched_head_enabled();
+    }
+
     bool try_project_batched_head(const float* input, unsigned rows, std::span<float> scores) {
 #if defined(__HIPCC__)
         // The established HIP cohort paths already project pitched rows. Switch only the wide per-row callers.
@@ -1947,10 +1959,11 @@ private:
                 pitch, input, rows, scores, Model::logit_softcap, stream_.get(), backend_.lowbit_arithmetic()));
             note_resident_head(ResidentHeadPath::compact, rows, 1U);
         } else {
+            const bool wide = wide_bf16_head(rows) && rows <= scores.size() / pitch;
             backend_.check(enqueue_cuda_resident_bf16_head(input, rows,
                 {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
-                pitch, Model::unembed(weights_).data(), scores, stream_.get()));
-            note_resident_head(ResidentHeadPath::bf16, rows, 1U);
+                pitch, Model::unembed(weights_).data(), scores, stream_.get(), wide));
+            note_resident_head(wide ? ResidentHeadPath::wide_bf16 : ResidentHeadPath::bf16, rows, 1U);
         }
 #endif
         return true;

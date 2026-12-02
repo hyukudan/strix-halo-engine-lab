@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/serve/resident_head_policy.hpp"
 #include "core/screened_head_candidates.hpp"
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
@@ -70,8 +71,8 @@ inline core::screened_head_candidates::View packed_candidate_rows(const weight::
     return {};
 }
 
-enum class ResidentHeadPath { screened, bf16, compact, tensor, per_row };
-inline constexpr std::array kResidentHeadPaths{"screened", "bf16", "compact", "tensor", "per-row"};
+enum class ResidentHeadPath { screened, bf16, wide_bf16, compact, tensor, per_row };
+inline constexpr std::array kResidentHeadPaths{"screened", "bf16", "wide-bf16-mma3", "compact", "tensor", "per-row"};
 
 inline bool resident_head_receipt_enabled() {
     static const bool enabled = envcfg::flag("STRIX_RESIDENT_HEAD_RECEIPT", false, EnvFlagMatch::exact);
@@ -82,23 +83,27 @@ inline bool resident_head_receipt_enabled() {
 
 inline cudaError_t enqueue_cuda_resident_bf16_head(const float* input, unsigned rows,
     const core::Bf16HeadShape& shape, unsigned pitch, const std::uint16_t* weights, std::span<float> logits,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool wide_mma = false) {
     if (!input || !weights || rows == 0U || shape.input_width == 0U || shape.live_outputs == 0U ||
         shape.live_outputs > shape.stored_outputs || pitch < shape.live_outputs ||
         logits.size() < shape.live_outputs || rows - 1U > (logits.size() - shape.live_outputs) / pitch ||
         !(shape.softcap > 0.0F) || !std::isfinite(shape.softcap))
         return cudaErrorInvalidValue;
 
-    if (!cuda_core::detail::bf16_mma3_tile(shape.input_width, shape.live_outputs)) {
-        // The single-row head takes the FP32 chain for this shape. Its tiled form keeps that same chain.
+    const auto tiled = resident_cuda_mma_head_outputs(shape.input_width, shape.live_outputs, shape.stored_outputs);
+    const bool live_mma = tiled == shape.live_outputs;
+    const bool padded_mma = wide_mma && rows > kResidentWideHeadRows && tiled != 0U && pitch == tiled &&
+        rows <= cuda_core::kMaxDecodeRows && rows <= logits.size() / pitch;
+    if (!live_mma && !padded_mma) {
+        // Keep the FP32 chain of the single-row head for an unaligned live vocabulary.
         return cuda_core::dense_bf16_fp32_softcap_rows(weights, input, logits.data(), shape.input_width,
             shape.live_outputs, rows, pitch, shape.softcap, stream);
     }
 
-    // The aligned vocabulary already uses MMA3 at one row. The wide body preserves its K chains.
-    if (pitch != shape.live_outputs) return cudaErrorInvalidValue;
-    const cuda_core::DenseWeight weight{weights, cuda_core::WeightFormat::bf16, shape.live_outputs, shape.input_width};
-    return core::enqueue_bf16_softcap_head(rows, {weights, shape.live_outputs, logits.data()}, shape.softcap, stream,
+    // The tile reads only resident weight rows. Argmax and score readers use live_outputs.
+    if (pitch != tiled || rows > logits.size() / pitch) return cudaErrorInvalidValue;
+    const cuda_core::DenseWeight weight{weights, cuda_core::WeightFormat::bf16, tiled, shape.input_width};
+    return core::enqueue_bf16_softcap_head(rows, {weights, tiled, logits.data()}, shape.softcap, stream,
         [&](std::span<const core::Bf16RowProjection>) {
             float* output = logits.data();
             return rows > cuda_core::kMaxShortRows

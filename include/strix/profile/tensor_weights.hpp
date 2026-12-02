@@ -9,6 +9,12 @@ namespace strix::profile {
 struct TensorWeights {
     lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
     bool activation8{};
+    bool cuda_head_activation8{};
+    bool wide_bf16_head{};
+
+    [[nodiscard]] bool head_activation8() const noexcept {
+        return activation8 || (cuda_head_activation8 && head == lowprec::TensorWeight::int8_row);
+    }
 
     [[nodiscard]] bool attention() const noexcept {
         return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;
@@ -49,6 +55,7 @@ struct ResidentWeightRoles {
 
 struct TensorWeightLevers {
     std::string_view head, attention, drafter, activation8;
+    std::string_view wide_bf16_head{};
 };
 
 [[nodiscard]] constexpr Lever tensor_weight_lever(std::string_view name, std::string_view env,
@@ -71,7 +78,7 @@ struct TensorWeightLevers {
 }
 
 [[nodiscard]] inline TensorWeights resolve_tensor_weights(const Resolution& tier, TensorWeightLevers levers,
-    TensorWeights formats, bool int8_activation_only) {
+    TensorWeights formats, bool hip) {
     using enum lowprec::TensorWeight;
     const bool lossy = tier.profile == Name::fast || tier.profile == Name::turbo;
     const auto selected = [&](std::string_view name) {
@@ -89,10 +96,13 @@ struct TensorWeightLevers {
     }
     if (selected(levers.drafter)) out.drafter = formats.drafter;
     out.activation8 = selected(levers.activation8);
+    // CUDA INT8-head activation is part of the head's own versioned identity.
+    out.cuda_head_activation8 = !hip && out.head == int8_row;
+    out.wide_bf16_head = selected(levers.wide_bf16_head) && !hip;
     if (out.activation8 && !out.target())
         throw std::invalid_argument(std::string(levers.activation8) + " requires a tensor head or attention image");
     // The existing explicit W8A8 combination on a backend with only native INT8 activation uses INT8 images.
-    if (out.activation8 && int8_activation_only) {
+    if (out.activation8 && hip) {
         if (out.head != bf16) out.head = int8_row;
         if (out.qkvr != bf16) out.qkvr = int8_row;
         if (out.wo != bf16) out.wo = int8_row;
