@@ -15,7 +15,15 @@ namespace strix::lowprec {
 // accumulator are shared across the head, attention and draft projections.
 enum class TensorWeight : std::uint8_t { bf16, int8_row, e4m3_row, w6_group32, w8_group32 };
 enum class TensorEpilogue : std::uint8_t { raw, bf16, bf16_softcap };
-enum class TensorSchedule : std::uint8_t { incumbent, w6_decode, w6_attention_output, attention };
+enum class TensorSchedule : std::uint8_t {
+    incumbent, w6_decode, w6_attention_output, attention, w6_tiled_attention, w6_draft_split_k4,
+};
+inline constexpr std::string_view kW6TiledAttentionIdentity = "q6p32-hip-tiled-attention@1";
+inline constexpr std::string_view kW6DraftSplitK4Identity = "q6p32-hip-draft-split-k4@1";
+
+[[nodiscard]] constexpr bool tensor_hip_tiled_w6(TensorSchedule schedule) noexcept {
+    return schedule == TensorSchedule::w6_tiled_attention || schedule == TensorSchedule::w6_draft_split_k4;
+}
 inline constexpr unsigned kTensorW6SmallRows = 16U;
 inline constexpr unsigned kTensorW6HipTile = 64U;
 inline constexpr unsigned kTensorAttentionGroupMax = 8U;
@@ -28,8 +36,10 @@ inline constexpr std::string_view kTensorAttentionIdentity = "tensor-attention-p
 
 [[nodiscard]] constexpr unsigned tensor_projection_live_splits(TensorSchedule schedule, unsigned rows,
     unsigned inputs, unsigned incumbent, bool attention_candidate = false) noexcept {
-    if (schedule != TensorSchedule::w6_attention_output) return incumbent;
+    if (schedule == TensorSchedule::w6_tiled_attention) return 1U;
     const bool split = inputs != 0U && inputs % (4U * 32U) == 0U;
+    if (schedule == TensorSchedule::w6_draft_split_k4) return split ? 4U : 1U;
+    if (schedule != TensorSchedule::w6_attention_output) return incumbent;
     return split && (attention_candidate || (rows != 0U && rows <= kTensorW6SmallRows)) ? 4U : 1U;
 }
 

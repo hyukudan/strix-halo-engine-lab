@@ -28,6 +28,9 @@ public:
     explicit ResidentDFlashTarget(Decoder& target) : target_(&target) {}
 
     [[nodiscard]] lowprec::TensorWeight draft_tensor_format() const { return target_->tensor_formats_.drafter; }
+    [[nodiscard]] lowprec::TensorSchedule draft_tensor_schedule() const {
+        return target_->tensor_formats_.draft_schedule;
+    }
     [[nodiscard]] device::native::Stream stream() const { return target_->stream_.get(); }
     [[nodiscard]] unsigned max_rows() const { return target_->max_rows_; }
     void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections,

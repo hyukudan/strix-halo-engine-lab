@@ -9,7 +9,9 @@
 #include "inkling2/inkling2_mini_resident_cohort.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prompt_piece.hpp"
-#if !defined(__HIPCC__)
+#if defined(__HIPCC__)
+#include "mini_cohort_grouped_gate.hpp"
+#else
 #include "mini_cohort_grouped_gate_cuda.hpp"
 #endif
 
@@ -1056,7 +1058,14 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("expected MODEL.safetensors [--qualify-q8] [--served-route] [--served-prefill | --served-held-back CHUNK "
                  "[--held-back-levers] [--held-back-incumbent]] [--served-prompts LIST] [--graph-times] "
                  "[--mixed-windows | --wide-mixed-windows] [--split-slots | --wide-slots]");
-#if !defined(__HIPCC__)
+#if defined(__HIPCC__)
+        if (argc > 2 && std::string_view(argv[2]) == "--wide-w6-gate") {
+            if (argc != 8)
+                throw std::invalid_argument("expected MODEL --wide-w6-gate MANIFEST OUT ARM ROWS WIDTH");
+            return inkling2::test::run_grouped_w6_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]));
+        }
+#else
         if (argc > 2 && std::string_view(argv[2]) == "--wide-gate") {
             if (argc != 7)
                 throw std::invalid_argument("expected MODEL --wide-gate MANIFEST OUT ARM ROWS");

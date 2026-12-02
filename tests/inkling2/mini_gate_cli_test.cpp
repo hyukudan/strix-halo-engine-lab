@@ -172,6 +172,28 @@ void test_tensor_projection_profiles() {
                 attn.wo == TensorWeight::w6_group32 && attn.head == TensorWeight::bf16 &&
                 draft.drafter == TensorWeight::w6_group32 && !draft.target() && !off.target(),
                 "W6 roles and explicit OFF");
+        constexpr std::string_view tiled = "STRIX_INK_W6_TILED_ATTENTION";
+        constexpr std::string_view split_k4 = "STRIX_INK_W6_DRAFT_SPLIT_K4";
+        using strix::lowprec::TensorSchedule;
+        for (const auto flag : {tiled, split_k4}) {
+            expect_invalid([&] { (void)select_w6(Name::standard, hip, flag, "1"); });
+            for (const auto tier : {Name::fast, Name::turbo}) {
+                if (!hip) {
+                    expect_invalid([&] { (void)select_w6(tier, hip, flag, "1"); });
+                    continue;
+                }
+                const auto arm = select_w6(tier, hip, flag, "1");
+                require(arm.w6_tiled_attention == (flag == tiled) &&
+                        (arm.qkvr == TensorWeight::w6_group32) == (flag == tiled) &&
+                        (arm.wo == TensorWeight::w6_group32) == (flag == tiled) &&
+                        (arm.draft_schedule == TensorSchedule::w6_draft_split_k4) == (flag == split_k4) &&
+                        (arm.drafter == TensorWeight::w6_group32) == (flag == split_k4) &&
+                        arm.head == TensorWeight::bf16, "HIP tiled W6 role binding");
+                const auto disabled = select_w6(tier, hip, flag, "0");
+                require(!disabled.w6_tiled_attention && disabled.draft_schedule == TensorSchedule::incumbent &&
+                        !disabled.target() && disabled.drafter == TensorWeight::bf16, "HIP W6 explicit OFF");
+            }
+        }
         for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
             const auto baseline = select(tier, hip, nullptr);
             require(!baseline.target() && baseline.drafter == TensorWeight::bf16, "ungated tensor format became default");
@@ -184,6 +206,17 @@ void test_tensor_projection_profiles() {
         }
     }
 }
+
+// K is partitioned on Q6 group boundaries, with the same arithmetic for
+// each row across physical widths and short passes.
+static_assert(strix::lowprec::tensor_projection_live_splits(
+    strix::lowprec::TensorSchedule::w6_draft_split_k4, 8U, 1152U, 8U) == 4U);
+static_assert(strix::lowprec::tensor_projection_live_splits(
+    strix::lowprec::TensorSchedule::w6_draft_split_k4, 64U, 1152U, 8U) == 4U);
+static_assert(strix::lowprec::tensor_projection_live_splits(
+    strix::lowprec::TensorSchedule::w6_draft_split_k4, 64U, 1184U, 8U) == 1U);
+static_assert(strix::lowprec::tensor_projection_live_splits(
+    strix::lowprec::TensorSchedule::w6_tiled_attention, 64U, 1152U, 8U) == 1U);
 
 void test_cuda_route_options() {
     using Mode = strix::serve::CliSpeculation;

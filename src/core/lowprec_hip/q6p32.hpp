@@ -256,8 +256,9 @@ struct Group {
 
 template <class Schedule, TensorWeight Format, bool Split, class Activation>
 __device__ __forceinline__ void gemm_projection(PackedProjection projection, const Activation* activations,
-    unsigned rows, unsigned splits, unsigned split, float* partials, typename Schedule::Storage& stage) {
-    const unsigned column = blockIdx.x * Schedule::kColumns;
+    unsigned rows, unsigned splits, unsigned split, unsigned column_tile, float* partials,
+    typename Schedule::Storage& stage) {
+    const unsigned column = column_tile * Schedule::kColumns;
     if (column >= projection.outputs) return;
     unsigned first = 0U;
     tile::Args shape{};
@@ -287,7 +288,7 @@ __global__ __launch_bounds__(Schedule::kThreads) void gemm(Group group, const Ac
                                                           unsigned rows, unsigned splits, float* partials) {
     __shared__ typename Schedule::Storage stage;
     gemm_projection<Schedule, Format, Split>(group.projections[Split ? 0U : blockIdx.z], activations,
-        rows, splits, blockIdx.z, partials, stage);
+        rows, splits, blockIdx.z, blockIdx.x, partials, stage);
 }
 
 template <TensorWeight Format>
@@ -322,14 +323,30 @@ struct AttentionBatch {
 template <class Schedule, TensorWeight Format, class Activation>
 __global__ __launch_bounds__(Schedule::kThreads) void gemm_attention_batch(AttentionBatch batch,
     const Activation* input, unsigned rows, float* partials) {
-    const auto& job = batch.jobs[blockIdx.z / batch.max_splits];
-    const auto split = blockIdx.z % batch.max_splits;
+    constexpr bool tiled = Schedule::kWaveColumns == policy::kTileOutputs;
+    unsigned column_tile = blockIdx.x;
+    unsigned member = 0U;
+    unsigned split = blockIdx.z;
+    if constexpr (tiled) {
+        // Each projection contributes only its live N tiles. Q, K, V and
+        // the smaller auxiliary projections can have very different widths.
+        for (; member < batch.count; ++member) {
+            const unsigned tiles = 1U + (batch.jobs[member].projection.outputs - 1U) / Schedule::kColumns;
+            if (column_tile < tiles) break;
+            column_tile -= tiles;
+        }
+        if (member == batch.count) return;
+    } else {
+        member = blockIdx.z / batch.max_splits;
+        split = blockIdx.z % batch.max_splits;
+    }
+    const auto& job = batch.jobs[member];
     if (split >= job.splits) return;
     __shared__ typename Schedule::Storage stage;
     if (job.splits == 1U)
-        gemm_projection<Schedule, Format, false>(job.projection, input, rows, 1U, 0U, nullptr, stage);
+        gemm_projection<Schedule, Format, false>(job.projection, input, rows, 1U, 0U, column_tile, nullptr, stage);
     else
-        gemm_projection<Schedule, Format, true>(job.projection, input, rows, job.splits, split,
+        gemm_projection<Schedule, Format, true>(job.projection, input, rows, job.splits, split, column_tile,
             partials + job.offset, stage);
 }
 
@@ -434,8 +451,15 @@ hipError_t dispatch(Group group, const Activation* activations, unsigned rows, u
     }
     const auto launch = [&]<TensorWeight Format>() {
         const auto body = [&]<class Schedule, class Activation>(const Activation* prepared) {
-            const dim3 grid(1U + (columns - 1U) / Schedule::kColumns, 1U + (rows - 1U) / Schedule::kRows,
-                            batch.count * batch.max_splits);
+            constexpr bool tiled_schedule = Schedule::kWaveColumns == policy::kTileOutputs;
+            unsigned column_tiles = 1U + (columns - 1U) / Schedule::kColumns;
+            if constexpr (tiled_schedule) {
+                column_tiles = 0U;
+                for (unsigned i = 0U; i < batch.count; ++i)
+                    column_tiles += 1U + (batch.jobs[i].projection.outputs - 1U) / Schedule::kColumns;
+            }
+            const dim3 grid(column_tiles, 1U + (rows - 1U) / Schedule::kRows,
+                            tiled_schedule ? batch.max_splits : batch.count * batch.max_splits);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_attention_batch<Schedule, Format, Activation>), grid,
                 dim3(Schedule::kThreads), 0U, stream, batch, prepared, rows, partials.data());
             return hipGetLastError();

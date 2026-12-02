@@ -350,6 +350,8 @@ inline constexpr std::string_view kMiniTensorW8A8 = "inkling2-mini-tensor-w8a8@1
 inline constexpr std::string_view kMiniW6Head = "inkling2-mini-w6-head@1";
 inline constexpr std::string_view kMiniW6Attention = "inkling2-mini-w6-attention@1";
 inline constexpr std::string_view kMiniW6Draft = "inkling2-mini-w6-draft@1";
+inline constexpr std::string_view kMiniW6TiledAttention = "inkling2-mini-w6-tiled-attention@1";
+inline constexpr std::string_view kMiniW6DraftSplitK4 = "inkling2-mini-w6-draft-split-k4@1";
 
 // Each promoted band carries its own Gate v2 and complete-workload receipt.
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
@@ -366,7 +368,7 @@ inline constexpr std::array<profile::LadderRow, 2> kMiniStartupLadder{{
      .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 42> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 44> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -550,6 +552,10 @@ inline constexpr std::array<profile::Lever, 42> kMiniLevers{{
                              "tensor-q6p32-head-screened@1"),
     profile::tensor_w6_lever(kMiniW6Attention, "STRIX_INK_W6_ATTENTION", kMiniTensorFormatBands),
     profile::tensor_w6_lever(kMiniW6Draft, "STRIX_INK_W6_DRAFT", kMiniTensorFormatBands),
+    profile::tensor_weight_lever(kMiniW6TiledAttention, "STRIX_INK_W6_TILED_ATTENTION",
+                                lowprec::kW6TiledAttentionIdentity, kMiniTensorFormatBands),
+    profile::tensor_weight_lever(kMiniW6DraftSplitK4, "STRIX_INK_W6_DRAFT_SPLIT_K4",
+                                lowprec::kW6DraftSplitK4Identity, kMiniTensorFormatBands),
     {.name = kMiniExpertsAffine4, .env = "STRIX_MOE_EXPERTS_C1", .option = "",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "", .off = "0",

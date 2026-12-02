@@ -134,8 +134,11 @@ public:
             throw std::invalid_argument("unsupported W8A8 tensor projection shape or device");
 
         const bool group6 = format == TensorWeight::w6_group32;
+        const bool tiled_candidate = tensor_hip_tiled_w6(schedule);
+        if (tiled_candidate && device.caps.family != InstructionFamily::rdna_wmma)
+            throw std::invalid_argument("tiled W6 schedule requires HIP WMMA");
         if (!group6 && (schedule == TensorSchedule::w6_decode || schedule == TensorSchedule::w6_attention_output ||
-                       packed_w6))
+                        tiled_candidate || packed_w6))
             throw std::invalid_argument("Q6P32 schedule or pack requires W6 weights");
         const auto w6_bytes = group6 ? w6::storage_bytes(outputs, inputs) : 0U;
         if (group6 && w6_bytes == 0U)
@@ -146,9 +149,10 @@ public:
         if (!body::available(format)) throw std::invalid_argument("tensor projection requires the bound RDNA WMMA layout");
         const bool narrow = (group6 && schedule != TensorSchedule::incumbent) || candidate;
         const auto tile = narrow ? kTensorW6HipTile : core::f16_tile_gemm::kBN;
-        const auto tiled_bytes = group6 && outputs >= w6::kTileOutputs &&
-            envcfg::flag("STRIX_HIP_Q6P32_TILED", false, EnvFlagMatch::exact)
-            ? w6::storage_bytes(w6::tiled_outputs(outputs), inputs) : 0U;
+        const bool tiled = group6 && (tiled_candidate || (outputs >= w6::kTileOutputs &&
+            envcfg::flag("STRIX_HIP_Q6P32_TILED", false, EnvFlagMatch::exact)));
+        const auto tiled_bytes = tiled ? w6::storage_bytes(w6::tiled_outputs(outputs), inputs) : 0U;
+        if (tiled && tiled_bytes == 0U) throw std::invalid_argument("invalid tiled Q6P32 image geometry");
         const auto sizes = group6 ? (tiled_bytes != 0U ? tiled_bytes : w6_bytes) :
             format == TensorWeight::w8_group32 ? std::size_t{outputs} * core::onfly::q8_row_bytes(inputs) : layout.bytes;
         auto image = std::unique_ptr<Image>(new Image(format, outputs, inputs,
@@ -284,7 +288,7 @@ public:
         const unsigned rows = std::min(max_rows, w6::kMaxRows);
         std::size_t partials = 0U;
         for (const auto* image : images) {
-            if (!image || !image->attention_candidate_ || !image->tiled_w6_ || image->inputs_ != images.front()->inputs_)
+            if (!image || !image->grouped_tiled_w6() || image->inputs_ != images.front()->inputs_)
                 return;
             const auto plan = row_weight_plan(rows, image->outputs_, image->inputs_, image->splits(rows));
             const auto count = plan.scratch_bytes / sizeof(float);
@@ -372,7 +376,7 @@ public:
 #endif
     }
 
-    // Attention linears consuming the same input can launch together. Every
+    // Linears consuming the same input can launch together. Every
     // projection keeps its K plan, storage and destination. Fall back to the
     // individual bodies if the batch does not fit the active geometry.
     [[nodiscard]] static std::optional<gpu::Status> project_group(const float* input, unsigned first,
@@ -401,7 +405,12 @@ public:
             if (!images[i] || !projections[i].output || images[i]->inputs_ != first_image.inputs_ ||
                 images[i]->outputs_ != projections[i].outputs) return std::nullopt;
             const auto& image = *images[i];
-            if ((!mixed && !image.attention_candidate_) || image.format_ != format || image.native_fp8_attention_ != fp8 ||
+            const bool grouped = image.attention_candidate_
+#if defined(__HIPCC__)
+                || image.grouped_tiled_w6()
+#endif
+                ;
+            if ((!mixed && !grouped) || image.format_ != format || image.native_fp8_attention_ != fp8 ||
                 (!wide && !mixed && !fp8 && !image.fuse_activation(input, destination(i), image.outputs_, rows)))
                 return std::nullopt;
         }
@@ -551,6 +560,10 @@ private:
     }
 
 #if defined(__HIPCC__)
+    [[nodiscard]] bool grouped_tiled_w6() const noexcept {
+        return tiled_w6_ && (attention_candidate_ || tensor_hip_tiled_w6(schedule_));
+    }
+
     bool tiled_w6_{};
 
     void stage_group8(const weight::Slice& source, gpu::Stream stream) {

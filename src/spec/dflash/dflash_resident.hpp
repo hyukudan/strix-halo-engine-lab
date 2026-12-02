@@ -400,6 +400,15 @@ lowprec::TensorWeight draft_tensor_format(const Target& target, profile::Name ti
     return lowprec::TensorWeight::bf16;
 }
 
+template <class Target>
+lowprec::TensorSchedule draft_tensor_schedule(const Target& target, profile::Name tier) {
+    if constexpr (requires { target.draft_tensor_schedule(); }) {
+        if (tier == profile::Name::fast || tier == profile::Name::turbo)
+            return target.draft_tensor_schedule();
+    }
+    return lowprec::TensorSchedule::incumbent;
+}
+
 // The drafter's config.json + model.safetensors, with optional packed layer linears.
 class ResidentWeights {
 private:
@@ -408,15 +417,16 @@ private:
         std::vector<std::array<std::unique_ptr<Image>, kLayerLinearNames.size()>> linears;
         std::vector<std::string> replaced;
         tensor_projection::WorkspaceShape scratch;
-        std::size_t bytes{};
+        std::size_t bytes{}, split_k4{};
     };
 
     static TensorLayers pack_tensor_layers(const Config& config, const weight::TensorLookup& lookup,
-        device_ops::gpu::Stream stream, lowprec::TensorWeight format) {
+        device_ops::gpu::Stream stream, lowprec::TensorWeight format, lowprec::TensorSchedule schedule) {
         if (format == lowprec::TensorWeight::bf16) return {};
         const auto device = tensor_projection::Device::current();
         TensorLayers packed;
         const bool w6 = format == lowprec::TensorWeight::w6_group32;
+        if (w6 && schedule == lowprec::TensorSchedule::incumbent) schedule = lowprec::TensorSchedule::w6_decode;
         lowprec::w6::Pack pack(w6 ? envcfg::text("STRIX_TENSOR_W6_DRAFT_PACK") : nullptr);
         packed.linears.resize(config.layers);
         for (unsigned layer = 0U; layer < config.layers; ++layer) {
@@ -430,12 +440,24 @@ private:
                 const auto k = static_cast<unsigned>(tensor->shape.dims[1]);
                 const auto packed_rows = pack.find(name, *tensor, n, k);
                 auto image = TensorLayers::Image::load(format, device, tensor->payload, n, k, stream, false,
-                    w6 ? lowprec::TensorSchedule::w6_decode : lowprec::TensorSchedule::incumbent, packed_rows);
+                    schedule, packed_rows);
                 image->include_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows);
+                if (schedule == lowprec::TensorSchedule::w6_draft_split_k4 && image->splits() == 4U)
+                    ++packed.split_k4;
                 packed.bytes += image->bytes();
                 packed.linears[layer][i] = std::move(image);
                 packed.replaced.push_back(std::move(name));
             }
+#if defined(__HIPCC__)
+            const auto image = [&](LayerLinear role) {
+                return packed.linears[layer][static_cast<std::size_t>(role)].get();
+            };
+            const std::array<const TensorLayers::Image*, 3> qkv{image(LayerLinear::q), image(LayerLinear::k),
+                                                               image(LayerLinear::v)};
+            const std::array<const TensorLayers::Image*, 2> gate_up{image(LayerLinear::gate), image(LayerLinear::up)};
+            TensorLayers::Image::include_group_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows, qkv);
+            TensorLayers::Image::include_group_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows, gate_up);
+#endif
         }
         return packed;
     }
@@ -471,9 +493,10 @@ private:
 
 public:
     ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6,
-                    lowprec::TensorWeight format = lowprec::TensorWeight::bf16)
+                    lowprec::TensorWeight format = lowprec::TensorWeight::bf16,
+                    lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent)
         : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)),
-          tensor_(pack_tensor_layers(config_, lookup_, stream, format)),
+          tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule)),
           tensor_workspace_(tensor_.scratch),
 #if defined(__HIPCC__)
           packed_(pack_layers(config_, lookup_, stream, layer_w6 && tensor_.replaced.empty())),
@@ -491,9 +514,14 @@ public:
         core::WeightSliceLoader loader(uploader, {});
         loader.load_resident(plan_, storage_.span());
         device_ops::gpu::synchronize(stream);
-        if (tensor_bound())
+        if (tensor_bound()) {
             std::fprintf(stderr, "strix-tensor-draft/v1 format %u packed_bytes %zu replaced %zu\n",
                          static_cast<unsigned>(format), tensor_.bytes, tensor_.replaced.size());
+            if (schedule == lowprec::TensorSchedule::w6_draft_split_k4)
+                std::fprintf(stderr, "strix-tensor-draft-schedule/v1 %s split_k4 %zu/%zu workspace_bytes %zu\n",
+                             lowprec::kW6DraftSplitK4Identity.data(), tensor_.split_k4, tensor_.replaced.size(),
+                             tensor_.scratch.bytes());
+        }
     }
 
 #if defined(__HIPCC__)
@@ -599,7 +627,8 @@ private:
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
           w6_options_(device_ops::w6_options(tier)),
-          weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier)), c_(weights_.config()),
+          weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
+                   draft_tensor_schedule(target_, tier)), c_(weights_.config()),
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif

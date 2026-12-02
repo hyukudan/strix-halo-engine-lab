@@ -155,7 +155,7 @@ void w6_schedule_identity(hipStream_t stream) {
     std::cout << "W6_LAYOUT_BITWISE PASS\n";
 }
 
-void w6_projection_bench(hipStream_t stream) {
+void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedule) {
     namespace rp = lp::resident_projection;
     namespace core = strix::core;
     struct Shape { const char* name; unsigned n, k; lp::TensorSchedule schedule; };
@@ -183,6 +183,8 @@ void w6_projection_bench(hipStream_t stream) {
     for (const auto& shape : shapes) {
         const auto [name, n, k, schedule] = shape;
         const bool head = schedule == w6_decode;
+        if (head && override_schedule != incumbent) continue;
+        const auto selected = override_schedule == incumbent ? schedule : override_schedule;
         constexpr float cap = 30.0F;
         std::vector<std::uint16_t> weights(std::size_t{n} * k);
         std::uint32_t state = 0xf5962a40U;
@@ -193,7 +195,7 @@ void w6_projection_bench(hipStream_t stream) {
         const auto bytes = std::as_bytes(std::span(weights));
         const strix::weight::Slice source{strix::weight::memory_source(bytes), {0U, bytes.size()}};
         const auto image = rp::Image::load(lp::TensorWeight::w6_group32, rp::Device::current(), source, n, k, stream,
-            false, schedule, std::nullopt, !head);
+            false, selected, std::nullopt, !head && override_schedule == incumbent);
         const DeviceBuffer<std::uint16_t> bf16{weights};
         const auto input = values(max_rows, k, 17U);
         const DeviceBuffer<float> x{input}, y(std::size_t{max_rows} * n);
@@ -219,6 +221,7 @@ void w6_projection_bench(hipStream_t stream) {
             const float a = sample(plain), b = sample(packed), b2 = sample(packed), a2 = sample(plain);
             const auto layout = image->matrix().storage.name;
             std::cout << "W6_PROJECTION " << name << " rows=" << rows << " layout=" << layout
+                      << " splits=" << image->splits(rows)
                       << " bf16_ms=" << a << ',' << a2 << " w6_ms=" << b << ',' << b2
                       << " ratio=" << (b + b2) / (a + a2) << '\n';
         }
@@ -294,7 +297,13 @@ int main(int argc, char** argv) try {
             return 0;
         }
         if (mode == "--w6-projection-bench") {
-            w6_projection_bench(stream.handle);
+            using enum lp::TensorSchedule;
+            const std::string_view schedule = argc == 3 ? argv[2] : "incumbent";
+            if (argc > 3 || (schedule != "incumbent" && schedule != "tiled-attention" && schedule != "draft-split-k4"))
+                throw std::invalid_argument("expected --w6-projection-bench [tiled-attention|draft-split-k4]");
+            const auto selected = schedule == "tiled-attention" ? w6_tiled_attention :
+                schedule == "draft-split-k4" ? w6_draft_split_k4 : incumbent;
+            w6_projection_bench(stream.handle, selected);
             return 0;
         }
         if (mode != "--packed-head" && mode != "--packed-head-bench")
@@ -308,6 +317,13 @@ int main(int argc, char** argv) try {
                                            lp::TensorSchedule::w6_attention_output, 1184U, true);
     strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, stream.handle, false,
                                            lp::TensorSchedule::attention, 1152U, true);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
+                                           lp::TensorSchedule::w6_tiled_attention, 1152U);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
+                                           lp::TensorSchedule::w6_draft_split_k4, 1152U);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
+                                           lp::TensorSchedule::w6_draft_split_k4, 1184U);
+    std::cout << "TENSOR_PROJECTION W6 TILED ATTENTION AND DRAFT SPLIT-K4 HIP PASS\n";
     std::cout << "TENSOR_PROJECTION ATTENTION CANDIDATE HIP PASS\n";
     strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle);
     strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,

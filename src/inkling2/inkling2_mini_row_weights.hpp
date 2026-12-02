@@ -88,8 +88,8 @@ public:
                     const auto format = mini_projection_format(formats, role);
                     if (format == lowprec::TensorWeight::bf16) continue;
                     const auto spec = mini_attention_projection_spec(role);
-                    const auto schedule = formats.w6_attention && role == MiniAttentionProjection::output
-                        ? w6_attention_output : attention;
+                    const auto schedule = formats.w6_tiled_attention ? w6_tiled_attention :
+                        formats.w6_attention && role == MiniAttentionProjection::output ? w6_attention_output : attention;
                     bindings[i] = load(prefix + std::string(spec.tensor_suffix), format,
                                        spec.output_width, spec.input_width, max_rows, schedule, formats.activation8);
                     native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
@@ -112,8 +112,8 @@ public:
                   << " activation " << (formats.activation8 ? lowprec::kTensorW8A8Identity : "bf16")
                   << " head_activation " << (head && head->activation(lowprec::kTensorW8A16MaxRows + 1U) !=
                       lowprec::TensorActivation::bf16 ? lowprec::kTensorW8A8Identity : "bf16")
-                  << " attention_schedule " << (formats.attention_candidate
-                      ? lowprec::kTensorAttentionIdentity : "incumbent")
+                  << " attention_schedule " << (formats.w6_tiled_attention ? lowprec::kW6TiledAttentionIdentity :
+                      formats.attention_candidate ? lowprec::kTensorAttentionIdentity : "incumbent")
                   << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16")
                   << '\n';
     }
