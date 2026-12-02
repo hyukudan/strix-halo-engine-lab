@@ -183,7 +183,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 42U, "Inkling profile includes the pending padded CUDA head");
+    require(mini::kMiniProfile.table.size() == 46U, "Inkling profile includes the pending padded CUDA head and the integ34 levers");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
