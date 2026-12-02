@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace strix::serve {
@@ -23,8 +24,12 @@ struct PrepareSpeculativeTarget {
     const PreparedRoundTokens* prepared;
     Picks current_picks;
     unsigned* usable;
+    std::size_t lanes;
+    unsigned tokens;
 
-    __device__ void operator()(std::size_t lane) const {
+    __device__ void operator()(std::size_t i) const {
+        const bool padding = i >= lanes;
+        const auto lane = padding ? 0U : i;
         const auto first = batch->rows[lane];
         const auto count = batch->rows[lane + 1U] - first;
         const auto& draft = prepared[lane];
@@ -34,6 +39,13 @@ struct PrepareSpeculativeTarget {
             draft.frontier.position == current[first].position + keep &&
             draft.frontier.anchor == current_picks(first + keep - 1U);
         const auto position = active ? draft.frontier.position : current[first].position + count;
+        if (padding) {
+            const auto row = tokens + i - lanes;
+            auto next = current[row];
+            next.position = position;
+            target[row] = next;
+            return;
+        }
         unsigned available = 0U;
         if (active) {
             available = count - 1U > draft.frontier.depth ? 1U :
@@ -60,14 +72,6 @@ public:
     struct Row {
         unsigned slot, position, width, anchor;
         std::span<float> history;
-    };
-
-    struct Binding {
-        exec::CohortProgramKey program;
-        std::size_t lanes;
-        unsigned first_slot;
-        std::uintptr_t tape;
-        bool operator==(const Binding&) const = default;
     };
 
     SpeculativeTargetPreview(Stream stream, unsigned capacity)
@@ -108,11 +112,18 @@ public:
     }
 
     template <class Work>
-    bool record(const Binding& binding, const core::GreedyPrefixPass& batch, Work work) {
-        if (binding_ != binding) {
-            binding_ = binding;
+    bool record(unsigned width, const SpeculativeForwardBinding& binding, const core::GreedyPrefixPass& batch, Work work) {
+        const auto epoch = serve::launch_epoch();
+        if (epoch != launch_epoch_) {
+            graphs_.clear();
+            launch_epoch_ = epoch;
+        }
+        staged_graph_ = nullptr;
+        auto& program = graphs_.touch(width);
+        if (!program.binding) {
+            program.binding = binding;
             bool recording = false;
-            if (!graph_.record(stream_, recording, work)) {
+            if (!program.graph.record(stream_, recording, work)) {
 #if defined(__HIPCC__)
                 (void)hipGetLastError();
 #else
@@ -121,7 +132,9 @@ public:
                 return false;
             }
         }
-        if (!graph_.installed()) return false;
+        if (program.binding != binding || !program.graph.installed()) return false;
+        staged_graph_ = &program.graph;
+        staged_width_ = width;
         host_batch_.host().front() = batch;
         device::native::copy(batch_.data(), host_batch_.host().data(), sizeof(core::GreedyPrefixPass),
                              device::native::host_to_device, stream_);
@@ -157,16 +170,21 @@ public:
             SnapshotDecodePicks<core::ResidentGreedy::DevicePicks>{picks, top}, stream_), "snapshot speculative preview picks");
     }
 
+    template <class Finish>
     void submit(const exec::CohortTableRow* current, const unsigned* kept, const PreparedRoundTokens* prepared,
-                core::ResidentGreedy::DevicePicks current_picks, unsigned tokens) {
+                core::ResidentGreedy::DevicePicks current_picks, unsigned tokens, Finish&& finish) {
+        auto* graph = std::exchange(staged_graph_, nullptr);
+        if (!graph || tokens > staged_width_ || staged_width_ > table_.span().size())
+            throw std::logic_error("speculative preview has no matching target graph");
         const auto lanes = rows_.size();
         transfer_history(false);
         pending_ = true;
-        device::native::check(core::pointwise::elements(lanes,
+        device::native::check(core::pointwise::elements(lanes + (staged_width_ - tokens),
             PrepareSpeculativeTarget<core::ResidentGreedy::DevicePicks>{current, table_.data(), batch_.data(),
-                kept, prepared, current_picks, reply_.data() + 1U + tokens + lanes}, stream_),
+                kept, prepared, current_picks, reply_.data() + 1U + tokens + lanes, lanes, tokens}, stream_),
             "bind prepared speculative target");
-        graph_.launch(stream_);
+        graph->launch(stream_);
+        finish();
         ready_.record(stream_, false);
         transfer_.submit(ready_, [&](auto copy_stream) {
             device::native::copy(host_.host().data(), reply_.data(),
@@ -234,8 +252,14 @@ private:
     std::unique_ptr<device::native::Buffer<float>> backup_;
     std::vector<std::size_t> offsets_;
     std::vector<Row> rows_;
-    std::optional<Binding> binding_;
-    ForwardGraph graph_;
+    struct Program {
+        std::optional<SpeculativeForwardBinding> binding;
+        ForwardGraph graph;
+    };
+    exec::WidthGraphLru<unsigned, Program, 16U> graphs_;
+    std::uint64_t launch_epoch_ = 0U;
+    const ForwardGraph* staged_graph_ = nullptr;
+    unsigned staged_width_ = 0U;
     bool pending_ = false;
 };
 

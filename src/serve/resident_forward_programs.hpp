@@ -4,6 +4,7 @@
 #include "strix/device/profiles.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/width_graphs.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_readback.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/resident_append_kind.hpp"
@@ -445,11 +446,13 @@ public:
         const auto active = status.size();
         if (decode_overlap_) {
             const auto* auxiliary = model_.auxiliary_status();
-            const auto reply = decode_readback_.receive(stream_, *decode_overlap_, active + (auxiliary != nullptr),
+            decode_readback_.submit(stream_, active + (auxiliary != nullptr),
                 [&](auto staging, auto copy) {
                     copy(staging.first(active), status.data());
                     if (auxiliary) copy(staging.last(1U), auxiliary);
                 }, head);
+            decode_overlap_->prepare_next();
+            const auto reply = decode_readback_.receive();
             model_.validate_finish(reply.first(active), auxiliary ? reply.back() : 0U);
             return;
         }

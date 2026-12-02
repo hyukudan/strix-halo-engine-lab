@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -276,8 +277,8 @@ struct CollectRoundStatus {
     return enabled;
 }
 
-// The bucket selects the forward executable. Changes to the native route or
-// tape layout replace its binding. The live row count and slot table are data.
+// The bucket selects the forward executable. The native route and tape stride
+// must match its capture. Slot membership and live row count are table data.
 struct SpeculativeForwardBinding {
     std::uint64_t arithmetic;
     unsigned kind;
@@ -295,16 +296,17 @@ class SpeculativeRoundGraph {
     };
 
     struct ForwardBucket {
-        ForwardBucket() noexcept : binding{} {}
-
-        SpeculativeForwardBinding binding;
+        std::optional<SpeculativeForwardBinding> binding;
         device::native::StepGraph graph;
+        std::optional<exec::CohortProgramKey> continuation_binding;
+        device::native::StepGraph continuation;
     };
 
 public:
     struct Submission {
         bool launched;
         bool captured;
+        bool eager_target = false;
         bool continuation_captured = false;
     };
 
@@ -323,7 +325,7 @@ public:
     }
 
     ~SpeculativeRoundGraph() {
-        if (native_reply_) native_reply_->copy.drain();
+        discard_reply();
         try { device::native::synchronize(stream_); } catch (...) {}
     }
 
@@ -352,44 +354,53 @@ public:
         return {ran, ran && bucket.graph.instantiations() != before};
     }
 
-    template <class Before, class Forward, class Finish>
+    template <class Before, class Forward, class Finish, class Draft>
     Submission submit_bucket(std::span<const exec::CohortTableRow> rows, const SpeculativeForwardBinding& binding,
-                             const exec::CohortProgramKey& finish_key, bool resident, unsigned reply_rows,
-                             Before&& before, Forward&& forward, Finish&& finish) {
+                             unsigned reply_rows, std::optional<exec::CohortProgramKey> continuation_binding,
+                             Before&& before, Forward&& forward, Finish&& finish, Draft&& draft) {
         const auto epoch = serve::launch_epoch();
         if (epoch != launch_epoch_) {
             forwards_.clear();
-            buckets_.clear();
             launch_epoch_ = epoch;
         }
-        upload(rows, finish_key.width);
-        const auto width = finish_key.width;
+        const auto width = static_cast<unsigned>(rows.size());
+        upload(rows, width);
         if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
         if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
         auto& target = forwards_.touch(width);
-        if (target.binding != binding) {
-            target.graph.reset();
-            target.binding = binding;
-        }
+        if (!target.binding) target.binding = binding;
         before(table_.data());
         const auto captures = target.graph.instantiations();
         const auto capacity = static_cast<unsigned>(table_.span().size());
-        if (!target.graph.try_launch_resident(stream_, width, [&] { forward(table_.data()); }, capacity)) {
+        const bool compatible = target.binding == binding;
+        if (!compatible) {
+            // Keep the installed bucket when another native route uses its
+            // width. The lane directory works for the eager submission too.
+            forward(table_.data());
+        } else if (!target.graph.try_launch_resident(stream_, width, [&] { forward(table_.data()); }, capacity)) {
             device::native::synchronize(stream_);
             return {};
         }
-        // The output head and draft still pick exact launch shapes for the
-        // live rows. Capture those separately so they cannot evict the forward.
-        auto& continuation = select_bucket(width, finish_key, resident, true);
-        const auto continuation_captures = continuation.graph.instantiations();
-        if (!continuation.graph.try_launch_resident(stream_, width, [&] {
-                finish(table_.data(), continuation.graph.capturing());
-            }, capacity))
-            finish(table_.data(), false);
-        // Arm the reply copy only after its continuation has been submitted.
+        // A full bucket can retain its first compatible head and draft. A
+        // change in live geometry runs the exact continuation without evicting
+        // the program or recording another graph for this width.
+        const auto initial_continuations = target.continuation.instantiations();
+        if (compatible && continuation_binding) {
+            if (!target.continuation_binding) target.continuation_binding = continuation_binding;
+            if (target.continuation_binding == continuation_binding &&
+                target.continuation.try_launch_resident(stream_, width, [&] {
+                    finish(table_.data(), target.continuation.capturing());
+                    draft(target.continuation.capturing());
+                }, capacity)) {
+                submit_native_reply();
+                return {true, target.graph.instantiations() != captures, false,
+                    target.continuation.instantiations() != initial_continuations};
+            }
+        }
+        finish(table_.data(), false);
         submit_native_reply();
-        return {true, target.graph.instantiations() != captures,
-            continuation.graph.instantiations() != continuation_captures};
+        draft(false);
+        return {true, target.graph.instantiations() != captures, !compatible};
     }
 
     void reserve_history() { (void)histories_.device_data(); }
@@ -442,6 +453,10 @@ public:
         reply_.record(stream_, capturing);
     }
 
+    void discard_reply() noexcept {
+        if (native_reply_) native_reply_->copy.drain();
+    }
+
     [[nodiscard]] unsigned wait_reply() {
         if (native_reply_) {
             native_reply_->copy.wait();
@@ -484,20 +499,19 @@ private:
         std::size_t words = 0U;
     };
 
-    Bucket& select_bucket(unsigned rows, const exec::CohortProgramKey& key, bool resident, bool staged = false) {
-        const bool multiple = resident || staged;
+    Bucket& select_bucket(unsigned rows, const exec::CohortProgramKey& key, bool resident) {
         const auto found = std::ranges::find_if(buckets_, [&](const auto& entry) {
-            return entry->resident == resident && entry->rows == rows && (!multiple || entry->key == key);
+            return entry->resident == resident && entry->rows == rows && (!resident || entry->key == key);
         });
         if (found != buckets_.end()) {
-            if (!multiple) return **found;
+            if (!resident) return **found;
             std::rotate(found, found + 1, buckets_.end());
             return *buckets_.back();
         }
         // Bounded reuse across recurrent K and active-width changes.
         constexpr std::ptrdiff_t resident_capacity = 8;
         const auto same_mode = [resident](const auto& entry) { return entry->resident == resident; };
-        if (multiple && std::ranges::count_if(buckets_, same_mode) == resident_capacity)
+        if (resident && std::ranges::count_if(buckets_, same_mode) == resident_capacity)
             buckets_.erase(std::ranges::find_if(buckets_, same_mode));
         auto bucket = std::unique_ptr<Bucket>(new Bucket{rows, key, resident, {}});
         buckets_.push_back(std::move(bucket));

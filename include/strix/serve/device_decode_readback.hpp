@@ -1,7 +1,6 @@
 #pragma once
 
 #include "strix/device/runtime.hpp"
-#include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_side_stream.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -34,7 +33,7 @@ public:
     DeviceDecodeReadback& operator=(const DeviceDecodeReadback&) = delete;
 
     ~DeviceDecodeReadback() {
-        side_.drain_on_error();
+        drain_on_error();
         if (event_) (void)STRIX_SERVE_RT(EventDestroy)(event_);
         if (storage_) unpin(storage_);
     }
@@ -71,9 +70,11 @@ public:
     [[nodiscard]] DeviceSideStream& side_stream() noexcept { return side_; }
 
     template <class Enqueue, class MainWork>
-    [[nodiscard]] std::span<const std::uint32_t> receive(device::native::Stream stream, DecodeOverlap& overlap,
-                                                       std::size_t words, Enqueue enqueue, MainWork main_work) {
-        if (!storage_ || words > words_) throw std::logic_error("decode readback: incomplete staging storage");
+    void submit(device::native::Stream stream, std::size_t words, Enqueue enqueue, MainWork main_work) {
+        if (pending_ || !storage_ || words > words_) throw std::logic_error("decode readback: invalid submission");
+        stream_ = stream;
+        pending_ = true;
+        submitted_words_ = words;
         // Keep the element type explicit so nvcc does not emit a deduced builtin trait in host signatures.
         const std::span<std::uint32_t> reply{storage_, words};
         const auto transfer = [&](device::native::Stream lane) {
@@ -88,26 +89,37 @@ public:
                 transfer(stream);
             }
             device::native::check(STRIX_SERVE_RT(EventRecord)(event_, stream), "record decode reply");
-            overlap.prepare_next();
-            device::native::check(STRIX_SERVE_RT(EventSynchronize)(event_), "wait for decode reply");
-            side_.retire();
         } catch (...) {
-            side_.drain_on_error();
-            // A transfer may still own the address. Retain it when a failed
-            // stream cannot confirm retirement, as for other pinned replies.
-            if (STRIX_SERVE_RT(StreamSynchronize)(stream) != STRIX_SERVE_RT(Success)) storage_ = nullptr;
+            drain_on_error();
             throw;
         }
-        return reply;
     }
 
-    template <class Enqueue>
-    [[nodiscard]] std::span<const std::uint32_t> receive(device::native::Stream stream, DecodeOverlap& overlap,
-                                                       std::size_t words, Enqueue enqueue) {
-        return receive(stream, overlap, words, enqueue, NoMainWork{});
+    [[nodiscard]] std::span<const std::uint32_t> receive() {
+        if (!pending_) throw std::logic_error("decode readback: no pending reply");
+        try {
+            // Wait for this reply, including mapped picks, even when compute
+            // has already been submitted beyond the recorded event.
+            device::native::check(STRIX_SERVE_RT(EventSynchronize)(event_), "wait for decode reply");
+        } catch (...) {
+            drain_on_error();
+            throw;
+        }
+        pending_ = false;
+        side_.retire();
+        return {storage_, submitted_words_};
     }
 
 private:
+    void drain_on_error() noexcept {
+        side_.drain_on_error();
+        if (!pending_) return;
+        // Retain pinned storage if a failed producer cannot confirm that its
+        // transfer retired.
+        if (STRIX_SERVE_RT(StreamSynchronize)(stream_) != STRIX_SERVE_RT(Success)) storage_ = nullptr;
+        pending_ = false;
+    }
+
     static void unpin(void* address) noexcept {
 #if defined(__HIPCC__)
         (void)hipHostFree(address);
@@ -120,6 +132,9 @@ private:
     STRIX_SERVE_RT(Event_t) event_{};
     std::uint32_t* storage_ = nullptr;
     std::size_t words_ = 0;
+    std::size_t submitted_words_ = 0;
+    device::native::Stream stream_{};
+    bool pending_ = false;
     bool attempted_ = false;
 };
 

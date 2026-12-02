@@ -24,9 +24,12 @@ struct AdvanceDecodeRows {
     exec::CohortTableRow* table;
     session::StepDescriptor* step;
     unsigned vocabulary;
+    unsigned active_rows = 1U;
 
     __device__ void operator()(std::size_t row) const {
-        const auto token = picks(static_cast<unsigned>(row));
+        const bool padding = row >= active_rows;
+        // The table pads with token 0. Step blocks repeat the first token.
+        const auto token = padding && table ? 0U : picks(padding ? 0U : static_cast<unsigned>(row));
         const auto safe = token < vocabulary ? token : 0U;
         if (table) {
             table[row].token = safe;
@@ -108,11 +111,12 @@ public:
         return true;
     }
 
-    template <class Picks, class Validate>
+    template <class Picks, class Prepare, class Validate>
     void read_current(Stream stream, Picks picks, std::span<const unsigned> status, const unsigned* auxiliary,
-                      Validate&& validate) {
+                      Prepare&& prepare, Validate&& validate) {
         try {
             queue(*first_, stream, picks, status, auxiliary);
+            prepare();
             read_first(status.size(), auxiliary != nullptr, validate);
         } catch (...) {
             discard(stream);

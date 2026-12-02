@@ -151,6 +151,17 @@ std::vector<std::uint32_t> reference(const CohortRequest& request) {
 }  // namespace
 
 int main() {
+    using strix::profile::Name;
+    check(!resident_device_cdf_candidate(Name::standard) && !device_sampled_windows_candidate(Name::standard),
+          "the experimental device CDF stays off in EXACT");
+    if (strix::env_flag_default_off("STRIX_SERVE_DEVICE_SAMPLED_WINDOWS", strix::EnvFlagMatch::first_character)) {
+        const auto rows = strix::env_flag_default_on("STRIX_SERVE_DEVICE_SAMPLING", strix::EnvFlagMatch::first_character);
+        for (auto tier : {Name::fast, Name::turbo}) {
+            check(device_sampled_windows_candidate(tier), "the opt-in enables device windows");
+            check(resident_device_cdf_candidate(tier) == rows, "the native row CDF honors its explicit override");
+        }
+    }
+
     const std::array<float, 5U> tied{-1.0F, -0.0F, 0.0F, -1.0F, -2.0F};
     const strix::TokenSamplingPolicy single_support{0.6F, 1U, 0.9F, 0.1F, 93U};
     strix::TokenSampler single(single_support);

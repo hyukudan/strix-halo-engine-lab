@@ -820,7 +820,7 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                     [this, next, rows, run_head, output] {
                         next.launch(next.graph, stream_.get(), rows);
                         if (run_head) output();
-                    });
+                    }, physical_rows);
             } else if (run_head && can_advance) {
                 output();
                 queue_decode_reply(DecodeAdvance::current);
@@ -847,9 +847,9 @@ void ResidentDecoder<Binding>::decode_slots_served(std::span<const unsigned> slo
                 const auto padded_embeddings = embeddings_.span().first(elements);
                 forward.run_batch(padded_groups_, width, padded_embeddings, hidden_.span().first(elements),
                     [&] { embed(pass_ids, padded_embeddings, width, kind, lanes); });
-            }, [&](auto& graphs, unsigned width, bool capture_head) {
+            }, [&](auto& graphs, unsigned, bool capture_head) {
                 head_captured = capture_head;
-                if (can_advance && width == rows) replay.bind(graphs);
+                if (can_advance) replay.bind(graphs);
             }, &head);
             head_due = !head_captured;
             if (head_captured && !can_advance) greedy_.replayed(rows);
@@ -1069,8 +1069,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
         cohort_lanes_.push_back({slots[row], groups_[row].state->committed(), ids[row]});
     const auto logits = logits_.span().first(std::size_t{rows} * kLogitPitch);
     Forward forward(backend_, workspace());
-    const bool can_advance = !reads_scores && rows == width &&
-        reserve_decode_advance(slots, !backend_.lowbit_chunk());
+    const bool can_advance = !reads_scores && reserve_decode_advance(slots, !backend_.lowbit_chunk());
     const bool capture_output = cohort_policy_.capture_unpadded_output(rows, width);
     const auto epilogue = capture_output && lanes_screened ? exec::CohortEpilogue::picks
                                                          : exec::CohortEpilogue::scores;
@@ -1117,7 +1116,7 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
                         [this, replay, rows, run_head, output] {
                             replay.launch(replay.graph, stream_.get(), rows);
                             if (run_head) output();
-                        });
+                        }, width);
                 } else {
                     queue_decode_reply(DecodeAdvance::current);
                 }
@@ -1860,19 +1859,20 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     if (!graphed && !speculative.launched) ++mixed_slot_work_.eager;
     if (speculative.launched) {
         mixed_slot_work_.h2d_bytes += std::size_t{bucket} * sizeof(exec::CohortTableRow);
-        if (speculative.captured) ++mixed_slot_work_.captures;
+        if (speculative.eager_target) ++mixed_slot_work_.eager;
+        else if (speculative.captured) ++mixed_slot_work_.captures;
         else ++mixed_slot_work_.replays;
         if (speculative_round_launches_++ == 0U)
             std::fprintf(stderr, "%s %s speculative round lanes=%zu rows=%u bucket=%u resident_inputs=%u sampled=%u\n",
                          Model::short_name, Model::backend_kind.data(), lanes.size(), rows, bucket, resident ? 1U : 0U,
                          resident_sampled ? 1U : 0U);
-        if (stages_speculative_bucket() && (speculative.captured || speculative.continuation_captured)) {
+        if (stages_speculative_bucket()) {
             static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
             if (trace)
                 std::fprintf(stderr, "strix-decode-graph/v1 model=%s route=speculative-bucket width=%u "
-                    "lanes=%zu rows=%u forward_capture=%u continuation_capture=%u\n",
+                    "lanes=%zu rows=%u forward_capture=%u continuation_capture=%u eager_target=%u\n",
                     Model::short_name, bucket, lanes.size(), rows, unsigned{speculative.captured},
-                    unsigned{speculative.continuation_captured});
+                    unsigned{speculative.continuation_captured}, unsigned{speculative.eager_target});
         }
     }
     ++mixed_passes_;

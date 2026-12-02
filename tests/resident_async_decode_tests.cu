@@ -152,6 +152,98 @@ void test_recorded_reply_dependency() {
     }
 }
 
+#if defined(__HIPCC__)
+using NativePick = strix::HipGreedyRowsReply;
+#else
+using NativePick = unsigned;
+#endif
+
+struct FixtureBucketForward {
+    const strix::exec::CohortTableRow* table;
+    NativePick* picks;
+
+    __device__ void operator()(std::size_t row) const {
+        const auto& input = table[row];
+        const auto id = (input.flags & strix::exec::step_valid) != 0U ? input.token + input.slot : 0U;
+#if defined(__HIPCC__)
+        picks[row] = {id, 0U};
+#else
+        picks[row] = id;
+#endif
+    }
+};
+
+void test_padded_descriptor() {
+    using namespace strix;
+    gpu::StreamOwner stream;
+    gpu::Buffer<exec::CohortTableRow> descriptor{4U};
+    gpu::Buffer<unsigned> picks{2U};
+    std::array<exec::CohortTableRow, 4> lanes{};
+    const std::array active{exec::CohortLane{3U, 15U, 11U}, exec::CohortLane{1U, 9U, 7U}};
+    const auto input = exec::fill_cohort_decode_table(lanes, active, 4U, 32U);
+    const std::array<unsigned, 2> selected{13U, 8U};
+    gpu::copy(descriptor.data(), lanes.data(), sizeof(lanes), gpu::host_to_device, stream.get());
+    gpu::copy(picks.data(), selected.data(), sizeof(selected), gpu::host_to_device, stream.get());
+    gpu::check(core::pointwise::elements(input.header.width,
+        serve::AdvanceDecodeRows<Picks>{{picks.data()}, nullptr, descriptor.data(), nullptr, 32U, input.header.active_rows},
+        stream.get()), "advance active rows in the padded descriptor");
+    std::array<exec::CohortTableRow, 4> next{};
+    gpu::copy(next.data(), descriptor.data(), sizeof(next), gpu::device_to_host, stream.get());
+    gpu::synchronize(stream.get());
+    require(next[0].token == 13U && next[0].position == 16U && next[0].slot == 3U &&
+            next[1].token == 8U && next[1].position == 10U && next[1].slot == 1U,
+            "a padded replay advances both active slots from device picks");
+    require(next[2].flags == 0U && next[2].token == 0U && next[2].position == next[0].position &&
+            next[3].flags == 0U && next[3].token == 0U && next[3].position == next[0].position,
+            "table padding stays inactive and tracks the first slot's position");
+
+    gpu::Buffer<exec::StepBlock> block{1U};
+    auto step = exec::make_cohort_step(active, input.header.width, 4U, 32U);
+    gpu::copy(block.data(), &step, sizeof(step), gpu::host_to_device, stream.get());
+    gpu::check(core::pointwise::elements(input.header.width,
+        serve::AdvanceDecodeRows<Picks>{{picks.data()}, block.data(), nullptr, nullptr, 32U, input.header.active_rows},
+        stream.get()), "advance the padded step block");
+    gpu::copy(&step, block.data(), sizeof(step), gpu::device_to_host, stream.get());
+    gpu::synchronize(stream.get());
+    require(step.row[2].flags == 0U && step.row[2].token == step.row[0].token && step.row[2].position == step.row[0].position,
+            "step block padding stays inactive and repeats the updated first row");
+}
+
+void test_bucket_churn() {
+    using namespace strix;
+    gpu::StreamOwner stream;
+    gpu::Buffer<NativePick> picks{4U};
+    serve::SpeculativeRoundGraph graph(stream.get(), 4U);
+    require(graph.native_reply(), "reserve fixture round reply");
+    std::array<exec::CohortTableRow, 4> table{};
+    const serve::SpeculativeForwardBinding binding{0U, 1U, 0U, 2U};
+    std::size_t continuations = 0U;
+    for (const unsigned rows : {4U, 2U, 4U, 3U, 2U, 4U}) {
+        const auto slot = static_cast<unsigned>(continuations);
+        for (unsigned row = 0U; row < table.size(); ++row) {
+            table[row] = {row + rows, 0U, slot, row < rows ? exec::step_valid : 0U, 0U, 0U, 0U};
+        }
+        auto route = binding;
+        if (continuations == 3U) ++route.kind;
+        const auto work = [&](const auto* input) {
+            gpu::check(core::pointwise::elements(table.size(), FixtureBucketForward{input, picks.data()}, stream.get()),
+                       "replay fixture round table");
+        };
+        const exec::CohortProgramKey finish{.width = 4U, .layout = continuations == 5U ? 0U : continuations};
+        const auto submitted = graph.submit_bucket(table, route, rows, finish, [](auto*) {}, work,
+            [&](const auto*, bool capturing) { graph.enqueue_reply({}, capturing, {picks.data()}, rows); },
+            [](bool) {});
+        ++continuations;
+        require(submitted.launched && submitted.captured == (continuations == 1U) &&
+                submitted.continuation_captured == (continuations == 1U) &&
+                submitted.eager_target == (route != binding), "capture once per bucket under membership churn");
+        require(graph.wait_reply() == 0U, "fixture round status");
+        for (unsigned row = 0U; row < rows; ++row)
+            require(graph.pick(row) == row + rows + slot, "replay reads the current slot and token table");
+    }
+    require(continuations == 6U, "one continuation submission per round");
+}
+
 void test_draft_packing() {
     using namespace strix;
     gpu::StreamOwner stream;
@@ -178,15 +270,16 @@ void test_draft_packing() {
     require(prepared[1].usable == 0U, "terminal draft frontier stays inactive");
 
     // A stopped lane can only write beyond its entire outgoing window.
-    gpu::Buffer<exec::CohortTableRow> current{6U}, successor{6U};
+    gpu::Buffer<exec::CohortTableRow> current{8U}, successor{8U};
     gpu::Buffer<core::GreedyPrefixPass> batch{1U};
     gpu::Buffer<unsigned> kept{2U}, usable{2U}, current_picks{6U};
-    std::array<exec::CohortTableRow, 6> initial{};
+    std::array<exec::CohortTableRow, 8> initial{};
     for (unsigned row = 0U; row < 3U; ++row) {
         initial[row].position = 8U + row;
         initial[row + 3U].position = 10U + row;
         initial[row + 3U].slot = 1U;
     }
+    initial[6].position = initial[7].position = initial[0].position;
     core::GreedyPrefixPass geometry{};
     geometry.rows[1] = 3U;
     geometry.rows[2] = 6U;
@@ -196,8 +289,9 @@ void test_draft_packing() {
     gpu::copy(batch.data(), &geometry, sizeof(geometry), gpu::host_to_device, stream.get());
     gpu::copy(kept.data(), accepted.data(), sizeof(accepted), gpu::host_to_device, stream.get());
     gpu::copy(current_picks.data(), selected.data(), sizeof(selected), gpu::host_to_device, stream.get());
-    gpu::check(core::pointwise::elements(2U, serve::PrepareSpeculativeTarget<Picks>{
-        current.data(), successor.data(), batch.data(), kept.data(), output.data(), {current_picks.data()}, usable.data()},
+    gpu::check(core::pointwise::elements(4U, serve::PrepareSpeculativeTarget<Picks>{
+        current.data(), successor.data(), batch.data(), kept.data(), output.data(), {current_picks.data()}, usable.data(),
+        2U, 6U},
         stream.get()), "assemble speculative target fixture");
     std::array<unsigned, 2> count{};
     gpu::copy(initial.data(), successor.data(), sizeof(initial), gpu::device_to_host, stream.get());
@@ -207,6 +301,8 @@ void test_draft_packing() {
             initial[1].position == 10U && initial[1].token == 14U, "ready target starts at the accepted prefix");
     require(count[1] == 0U && initial[3].position == 13U && initial[3].slot == 1U,
             "discardable target cannot overwrite a committed row");
+    require(initial[6].flags == 0U && initial[7].flags == 0U && initial[6].position == initial[0].position &&
+            initial[7].position == initial[0].position, "speculative padding follows the first window without becoming live");
 }
 }  // namespace
 
@@ -215,6 +311,8 @@ int main() {
         test_forward_pipeline();
         test_recorded_reply_dependency();
         test_draft_packing();
+        test_padded_descriptor();
+        test_bucket_churn();
         std::cout << "resident async decode: PASS\n";
         return 0;
     } catch (const std::exception& error) {

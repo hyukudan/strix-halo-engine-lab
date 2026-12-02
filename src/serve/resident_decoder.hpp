@@ -920,11 +920,13 @@ public:
             throw;
         }
         decode_advance_replay_ = {};
+        decode_advance_width_ = 0U;
     }
 
     void discard_mixed_decode_advance() { discard_mixed_preview(); }
 
     void discard_decode_advance() {
+        if (speculative_round_graph_) speculative_round_graph_->discard_reply();
         discard_plain_decode_advance();
         discard_resident_preview();
         discard_mixed_preview();
@@ -1776,9 +1778,11 @@ private:
     using DecodeAdvanceInput = AdvanceDecodeRows<core::ResidentGreedy::DevicePicks>;
 
     template <class Replay>
-    void submit_decode_advance(const DecodeAdvanceInput& input, Replay replay) {
-        decode_advance_replay_ = [this, input, replay] {
-            device::native::check(core::pointwise::elements(async_decode_.rows().size(), input, stream_.get()),
+    void submit_decode_advance(DecodeAdvanceInput input, Replay replay, unsigned width = 1U) {
+        decode_advance_width_ = width;
+        input.active_rows = static_cast<unsigned>(async_decode_.rows().size());
+        decode_advance_replay_ = [this, input, replay, width] {
+            device::native::check(core::pointwise::elements(width, input, stream_.get()),
                                   "prepare device decode rows");
             replay();
             backend_.programs().prepare_overlap();
@@ -1794,8 +1798,8 @@ private:
             const auto picks = greedy_.device_picks(false);
             switch (action) {
                 case DecodeAdvance::current:
-                    backend_.programs().prepare_overlap();
-                    async_decode_.read_current(stream_.get(), picks, flags, auxiliary, validate);
+                    async_decode_.read_current(stream_.get(), picks, flags, auxiliary,
+                                               [this] { backend_.programs().prepare_overlap(); }, validate);
                     break;
                 case DecodeAdvance::submit:
                     async_decode_.submit(stream_.get(), picks, flags, auxiliary, decode_advance_replay_, validate);
@@ -1852,8 +1856,8 @@ private:
 #if !defined(__HIPCC__)
         split_score_rows_ = 0U;
 #endif
-        const auto rows = static_cast<unsigned>(top.size());
-        decode_slot_work_ = {rows, 1U, 0U, 1U, 0U, 0U, top.size_bytes(), 0U, rows};
+        decode_slot_work_ = {decode_advance_width_, 1U, 0U, 1U, 0U, 0U, top.size_bytes(), 0U, decode_advance_width_};
+        if (!async_decode_.pending()) decode_advance_width_ = 0U;
         ++plain_advance_used_;
         return true;
     }
@@ -2237,6 +2241,7 @@ private:
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
     core::ResidentGreedy greedy_;
+    unsigned decode_advance_width_ = 0U;
     unsigned long long plain_advance_submitted_ = 0U, plain_advance_used_ = 0U, plain_advance_discarded_ = 0U;
     ResidentAsyncDecode async_decode_;
     std::vector<ResidentAsyncDecode::Row> async_rows_;
@@ -2558,9 +2563,13 @@ private:
                 speculative_round_graph_->enqueue_resident_inputs(sampled ? sampled_inputs : tail.resident_inputs(),
                                                                  table, *mixed_greedy_prefix_, lanes.size());
         };
-        const auto enqueue_tail = [&](bool capturing) {
-            tail.enqueue(*mixed_greedy_prefix_, greedy_, resident);
+        const auto enqueue_reply = [&](bool capturing) {
+            if (sampled) sampled_input_reply_->enqueue(speculative_round_graph_->device_table(), rows, stream_.get());
+            else tail.enqueue(*mixed_greedy_prefix_, greedy_, resident);
             speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing, greedy_.device_picks(), rows);
+        };
+        const auto enqueue_draft = [&](bool capturing) {
+            if (sampled) return;
             tail.enqueue_draft(capturing, resident);
             if (resident) speculative_round_graph_->prepare_next_inputs(tail.resident_inputs());
         };
@@ -2575,67 +2584,61 @@ private:
             .profile = (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
             .arena_epoch = draft_key, .capture_output = true};
-        // The provisional target has its own preview key; the verify bucket binding
-        // below never selects it. It is enqueued after the proposal tail and the
-        // device preparation of the next ids.
+        const auto tape_rows = records ? groups_[taped].state->convolution_tape_rows() : 0U;
+        const serve::SpeculativeForwardBinding binding{
+            resident_draft_identity(), static_cast<unsigned>(kind), cohort_width, tape_rows};
+        // The provisional target owns its own device table. The epilogue
+        // reads the current lane geometry after that target has been queued.
         bool submit_preview = false;
-        if (resident && rows == width && repair_tapes && native_reply &&
+        if (resident && repair_tapes && native_reply &&
             tail.resident_inputs().next_lanes == lanes.size() && reserve_mixed_preview(lanes)) {
-            const SpeculativeTargetPreview::Binding preview_binding{key, lanes.size(), lanes.front().slot, tape_base};
-            submit_preview = mixed_preview_->record(preview_binding, mixed_greedy_prefix_->host_batch(), [&] {
-                enqueue_target(mixed_preview_->table());
-                output(nullptr, true, false);
-                mixed_preview_->enqueue_reply(greedy_.device_picks(), backend_.resident_verify_flags(), rows, lanes.size());
-            });
+            submit_preview = mixed_preview_->record(width, binding, mixed_greedy_prefix_->host_batch(),
+                [&] { enqueue_target(mixed_preview_->table()); });
         }
         const auto finish_preview = [&](serve::SpeculativeRoundGraph::Submission submitted) {
             if (submitted.launched && submit_preview) {
                 mixed_preview_->submit(speculative_round_graph_->device_table(), mixed_greedy_prefix_->device_keeps(),
-                                       speculative_round_graph_->prepared_tokens(), greedy_.device_picks(false), rows);
+                                       speculative_round_graph_->prepared_tokens(), greedy_.device_picks(false), rows, [&] {
+                    output(nullptr, true, false);
+                    mixed_preview_->enqueue_reply(greedy_.device_picks(), backend_.resident_verify_flags(), rows, lanes.size());
+                });
                 ++mixed_preview_submitted_;
             }
             return submitted;
         };
-        // Sampled rounds keep their own continuation (scored draft inputs, no
-        // proposal tail); they use the keyed whole-round graph below.
-        if (stages_speculative_bucket() && !sampled) {
-            const auto tape_rows = records ? groups_[taped].state->convolution_tape_rows() : 0U;
-            const auto identity = resident_draft_identity();
-            const serve::SpeculativeForwardBinding binding{identity, static_cast<unsigned>(kind), cohort_width, tape_rows};
+        if (stages_speculative_bucket()) {
             std::size_t history_work = 0U;
             if (repair_tapes) {
                 speculative_round_graph_->stage_history(speculative_round_history_views_);
                 for (const auto& history : speculative_round_history_views_)
                     history_work = std::max(history_work, history.elements());
             }
-            const exec::CohortProgramKey finish_key{.width = width, .step = exec::CohortStepClass::mixed,
-                .epilogue = epilogue, .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | cohort_width,
-                .format = (identity << 8U) | static_cast<std::uint64_t>(kind),
-                .profile = (static_cast<std::uint64_t>(ids.size()) << 32U) | history_work,
-                .arena_epoch = draft_key, .capture_output = true};
-            return finish_preview(speculative_round_graph_->submit_bucket(submission.rows, binding, finish_key, resident,
-                rows, enqueue_inputs, enqueue_target, [&](const auto* table, bool capturing) {
+            std::optional<exec::CohortProgramKey> continuation_binding;
+            if (!sampled && rows == width) {
+                continuation_binding = exec::CohortProgramKey{.width = width, .step = exec::CohortStepClass::mixed,
+                    .epilogue = epilogue, .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | cohort_width,
+                    .format = (resident_draft_identity() << 8U) | (static_cast<std::uint64_t>(resident) << 4U) |
+                              static_cast<std::uint64_t>(kind),
+                    .profile = history_work, .arena_epoch = draft_key, .capture_output = true};
+            }
+            return finish_preview(speculative_round_graph_->submit_bucket(submission.rows, binding, rows,
+                continuation_binding, enqueue_inputs, enqueue_target, [&](const auto* table, bool capturing) {
                     output(resident ? table : nullptr, native_reply);
                     if (repair_tapes)
                         speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, lanes.size(), history_work);
-                    enqueue_tail(capturing);
-                }));
+                    enqueue_reply(capturing);
+                }, enqueue_draft));
         }
         return finish_preview(speculative_round_graph_->submit(submission.rows, key, resident, rows,
             [&](auto* table, bool capturing) {
                 enqueue_inputs(table);
                 enqueue_target(table);
                 output(resident ? table : nullptr, native_reply);
-                if (sampled) {
-                    sampled_input_reply_->enqueue(table, ids.size(), stream_.get());
-                    speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing,
-                                                            greedy_.device_picks(), rows);
-                    return;
-                }
                 if (repair_tapes)
                     for (unsigned i = 0U; i < lanes.size(); ++i)
                         speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
-                enqueue_tail(capturing);
+                enqueue_reply(capturing);
+                enqueue_draft(capturing);
             }));
     }
 

@@ -15,10 +15,12 @@
 
 namespace strix::serve {
 
-// A device CDF can move a boundary relative to the host CDF.
+// A device CDF can move a boundary relative to the host CDF. The window
+// opt-in also enables the row CDF unless the row switch explicitly disables it.
 [[nodiscard]] inline bool resident_device_cdf_candidate(profile::Name tier) {
     return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
-        envcfg::flag("STRIX_SERVE_DEVICE_SAMPLING", false);
+        envcfg::flag("STRIX_SERVE_DEVICE_SAMPLING",
+                     env_flag_default_off("STRIX_SERVE_DEVICE_SAMPLED_WINDOWS", EnvFlagMatch::first_character));
 }
 
 [[nodiscard]] inline bool device_sampled_windows_candidate(profile::Name tier) {
