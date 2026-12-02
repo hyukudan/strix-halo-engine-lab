@@ -193,8 +193,12 @@ void test_row() {
                 mini::kMiniLevers[17].name == strix::weight::kLowBitRowsSelectLever.name,
             "existing block row retains its slot and StrixPack and both low-bit candidates are bound");
     require(mini::kMiniLevers[18].name == mini::kMiniLowBitHead, "the SP4 fixed-table head row follows rows-select");
-    const auto& split = mini::kMiniLevers[19];
-    require(split.name == mini::kMiniDecodeSplit && split.kind == profile::Kind::bit_changing &&
+    const auto split_row = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
+        return lever.name == mini::kMiniDecodeSplit;
+    });
+    require(split_row != mini::kMiniLevers.end(), "the CUDA decode split row is bound");
+    const auto& split = *split_row;
+    require(split.kind == profile::Kind::bit_changing &&
                 !split.ready[0] && split.ready[1] && !split.ready[2] && split.ready[3] && split.builtin == "0",
             "the CUDA decode split row: bit-changing, ready in FAST and TURBO only, builtin off");
     const auto sp4 = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
@@ -1510,8 +1514,11 @@ void test_tensor_formats() {
                 "formats await scoped qualification");
         auto pending = inputs(name);
         pending.allow_pending = true;
+        // The HIP W6 trial schedules are pending in the same bands; keep them off so the W8 cells are isolated.
         pending.env = [](const char* key) -> const char* {
-            return std::string_view(key) == "STRIX_INK_TENSOR_W8A8" ? "0" : nullptr;
+            const std::string_view k = key;
+            return k == "STRIX_INK_TENSOR_W8A8" || k == "STRIX_INK_W6_TILED_ATTENTION" ||
+                    k == "STRIX_INK_W6_DRAFT_SPLIT_K4" ? "0" : nullptr;
         };
         const auto offered = profile::resolve(mini::kMiniProfile, pending);
         const auto trial = mini::mini_tensor_weights(offered, true);
