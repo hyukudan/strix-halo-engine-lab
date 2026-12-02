@@ -133,6 +133,9 @@ inline constexpr std::string_view kMiniCudaSp4 = "inkling2-mini-cuda-sp4@1";
 inline constexpr std::string_view kMiniCudaSp4Identity = model_data::inkling2_mini::weights::sp4_decode::cuda_arithmetic;
 // A sealed CUDA gate v2 and timing band goes here after qualification. The HIP receipt prices other arithmetic.
 inline constexpr std::array<profile::LadderRow, 0> kMiniCudaSp4Bands{};
+// Device-product and physical-row bands with both a final Gate v2 pass and a
+// served AB+BA gain for the resident BF16 GEMM identity.
+inline constexpr std::array<profile::DecodeWidthBand, 0> kMiniCudaDenseBands{};
 inline constexpr weight::WeightLoadPolicy kMiniSp4HeadPolicy = weight::kHeadSP4TPolicy;
 inline constexpr weight::WeightLoadPolicy kMiniTurboWeightPolicy = weight::kAttentionHeadQ4Policy;
 // The row covers decode steps only. The low-bit copies are resident beside the BF16 image used for

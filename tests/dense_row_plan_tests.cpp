@@ -5,6 +5,7 @@
 #include "core/round_store.hpp"
 #include "core/tall_k_plan.hpp"
 #include "core/weight_certificate.hpp"
+#include "cuda/core/dense/bf16_row_abi.hpp"
 #include "cuda/core/dense/row_plan.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 
@@ -833,8 +834,27 @@ static bool check_resident_dense_rows() {
     constexpr auto fast_cuda = ResidentDensePolicy::resolve(Tier::fast, false, true, true);
     constexpr auto cuda32 = ResidentDensePolicy::resolve(Tier::fast, false, true, false, ResidentCudaDenseBand::rows32);
     constexpr auto cuda64 = ResidentDensePolicy::resolve(Tier::fast, false, true, false, ResidentCudaDenseBand::rows33_to64);
+    constexpr auto cuda_wide = ResidentDensePolicy::resolve(Tier::turbo, false, true, false, ResidentCudaDenseBand::wide);
     constexpr auto exact_hip = ResidentDensePolicy::resolve(Tier::exact, true, true, true);
     constexpr auto fast_hip = ResidentDensePolicy::resolve(Tier::turbo, true, true, true);
+    static constexpr std::array receipts{
+        strix::profile::DecodeWidthBand{ResidentDensePolicy::cuda_candidate_identity, "fixture", 64U, 128U, true},
+        strix::profile::DecodeWidthBand{ResidentDensePolicy::cuda_candidate_identity, "fixture", 256U, 512U, false},
+        strix::profile::DecodeWidthBand{"resident-wide-dense-gemm-candidate@3", "fixture", 512U, 1024U, true},
+    };
+    constexpr auto default_band = [](Tier tier, bool hip, std::string_view device) {
+        return ResidentDensePolicy::resolve(tier, hip, true, false, ResidentCudaDenseBand::automatic, receipts, device);
+    };
+    constexpr auto qualified = default_band(Tier::fast, false, "fixture");
+    static_assert(qualified.cuda_candidate() && qualified.prefers_cuda_tensor(64U) && qualified.prefers_cuda_tensor(128U));
+    static_assert(!qualified.prefers_cuda_tensor(63U) && !qualified.prefers_cuda_tensor(129U));
+    static_assert(!qualified.prefers_cuda_tensor(256U) && !qualified.prefers_cuda_tensor(1024U));
+    static_assert(qualified.graph_width(96U, 128U) == 128U && qualified.graph_width(129U, 256U) == 256U);
+    static_assert(qualified.graph_width(63U, 64U) == 63U && qualified.graph_width(128U, 192U) == 128U);
+    static_assert(default_band(Tier::turbo, false, "fixture").prefers_cuda_tensor(64U));
+    static_assert(!default_band(Tier::fast, false, "unmatched").cuda_candidate());
+    static_assert(!default_band(Tier::fast, true, "fixture").cuda_candidate());
+    static_assert(!default_band(Tier::exact, false, "fixture").cuda_candidate());
     static_assert(exact.packed_route(ResidentAppendKind::verify, true, 8U, true) == ResidentDenseRows::packed_window);
     static_assert(exact.packed_route(ResidentAppendKind::verify, true, 8U) == ResidentDenseRows::automatic);
     static_assert(exact.packed_route(ResidentAppendKind::verify, false, 8U, true) == ResidentDenseRows::automatic);
@@ -852,7 +872,10 @@ static bool check_resident_dense_rows() {
     static_assert(fast_cuda.packed_route(ResidentAppendKind::decode, true, 33U) == ResidentDenseRows::tensor);
     static_assert(fast_cuda.packed_route(ResidentAppendKind::verify, true, 64U) == ResidentDenseRows::tensor);
     static_assert(fast_cuda.packed_route(ResidentAppendKind::verify, true, 32U, true) == ResidentDenseRows::packed_window);
-    static_assert(fast_cuda.packed_route(ResidentAppendKind::verify, true, 65U) == ResidentDenseRows::packed);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::verify, true, 65U) == ResidentDenseRows::tensor);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::decode, true, 1024U) == ResidentDenseRows::tensor);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::verify, true, 1025U) == ResidentDenseRows::packed);
+    static_assert(fast_cuda.packed_route(ResidentAppendKind::verify, false, 1024U) == ResidentDenseRows::automatic);
     static_assert(fast_cuda.packed_route(ResidentAppendKind::prefill, true, 64U) == ResidentDenseRows::packed);
     static_assert(exact.graph_width(1U, 64U) == 64U && off.graph_width(32U, 64U) == 64U);
     static_assert(fast_cuda.graph_width(1U, 64U) == 1U && fast_cuda.graph_width(32U, 64U) == 64U);
@@ -866,11 +889,14 @@ static bool check_resident_dense_rows() {
     static_assert(!fast_hip.prefers_cuda_router(64U) && fast_hip.prefers_candidate(64U));
     static_assert(cuda32.prefers_cuda_tensor(32U) && !cuda32.prefers_cuda_tensor(33U));
     static_assert(!cuda64.prefers_cuda_tensor(32U) && cuda64.prefers_cuda_tensor(64U));
+    static_assert(!cuda64.prefers_cuda_tensor(65U) && !cuda_wide.prefers_cuda_tensor(32U));
+    static_assert(cuda_wide.prefers_cuda_tensor(33U) && cuda_wide.prefers_cuda_tensor(1024U));
+    static_assert(cuda_wide.graph_width(32U, 48U) == 32U && cuda_wide.graph_width(33U, 1024U) == 1024U);
     static_assert(cuda32.graph_width(32U, 64U) == 32U && cuda64.graph_width(32U, 64U) == 32U);
     static_assert(cuda64.graph_width(33U, 128U) == 33U);
 
-    alignas(16) std::array<float, 33U * 64U> input{};
-    alignas(16) std::array<float, 33U * 32U> output{};
+    alignas(16) std::array<float, ResidentDensePolicy::wide_rows * 64U> input{};
+    alignas(16) std::array<float, ResidentDensePolicy::wide_rows * 32U> output{};
     alignas(16) std::array<std::uint16_t, 64U * 32U + 8U> weights{};
     using strix::core::Bf16RowProjection;
     using strix::core::fma_rows::plan_wide_bf16_verify;
@@ -881,6 +907,11 @@ static bool check_resident_dense_rows() {
     const std::array valid{Bf16RowProjection{weights.data(), 32U, output.data()}};
     const std::array scalar{Bf16RowProjection{weights.data() + 1U, 32U, output.data()}};
     const std::array alias{Bf16RowProjection{weights.data(), 32U, input.data()}};
+    using strix::cuda_core::detail::fused_bf16_rows_admitted;
+    if (!fused_bf16_rows_admitted({input.data(), 64U, valid}, 1024U) ||
+        fused_bf16_rows_admitted({input.data(), 64U, valid}, 1025U) ||
+        fused_bf16_rows_admitted({input.data(), 64U, scalar}, 1024U) ||
+        fused_bf16_rows_admitted({input.data(), 64U, alias}, 1024U)) return false;
     return plan(valid, false) == WideBf16Verify::tight &&
         plan(valid, true) == WideBf16Verify::automatic &&
         plan(scalar, true) == WideBf16Verify::tight &&

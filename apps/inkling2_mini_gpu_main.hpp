@@ -64,7 +64,7 @@ public:
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
                      bool block_scaled_moe_decode = false, bool named_block_verify = false,
-                     bool expert_width_route = false)
+                     bool expert_width_route = false, std::string_view cost_device = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -77,7 +77,7 @@ public:
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
         decoder_.set_request_expert_weights(expert_width_route);
-        decoder_.bind_dense_profile(tier);
+        decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
                                                    dense_a4w4, fp8_attention, block_scaled_moe_decode);
@@ -423,7 +423,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             mini_expert_affine4_dir(options.tier, checkpoint), false, false, mini_expert_width_trial(options.tier));
         decoder->set_request_expert_weights(mini_expert_width_trial(options.tier));
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
-        decoder->bind_dense_profile(options.tier.profile);
+        decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product);
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
         return decoder;
@@ -923,7 +923,7 @@ int main(int argc, char** argv) {
                     mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
                     mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                     mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
-                    block_scaled_moe_decode, named_block_verify, expert_width_route);
+                    block_scaled_moe_decode, named_block_verify, expert_width_route, loaded->scope.cost_device);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

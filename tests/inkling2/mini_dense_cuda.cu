@@ -214,6 +214,9 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
 
 bool check_fused_resident_group(unsigned rows, bool rounded, bool bench = false) {
     using strix::core::Bf16Operand;
+    using strix::profile::all_on::Tier;
+    using strix::serve::ResidentAppendKind;
+    using strix::serve::ResidentDensePolicy;
     using strix::serve::ResidentDenseRows;
     // Include a half output tile and, for the unrounded group, an FP32-only sibling.
     constexpr unsigned width = mini::kHiddenWidth;
@@ -266,9 +269,13 @@ bool check_fused_resident_group(unsigned rows, bool rounded, bool bench = false)
         return executable;
     };
     std::size_t reference_nodes = 0, fused_nodes = 0;
-    const auto incumbent_route = rows > cc::kMaxShortRows ? ResidentDenseRows::packed : ResidentDenseRows::automatic;
+    const auto kind = rounded ? ResidentAppendKind::verify : ResidentAppendKind::decode;
+    constexpr auto exact = ResidentDensePolicy::resolve(Tier::exact, false, true, false);
+    constexpr auto fast = ResidentDensePolicy::resolve(Tier::fast, false, true, false);
+    const auto incumbent_route = exact.packed_route(kind, true, rows);
+    const auto candidate_route = fast.packed_route(kind, true, rows);
     const auto baseline = record(std::span(reference), incumbent_route, reference_nodes);
-    const auto candidate = record(std::span(fused), ResidentDenseRows::tensor, fused_nodes);
+    const auto candidate = record(std::span(fused), candidate_route, fused_nodes);
     if (baseline && candidate) {
         require(cudaGraphLaunch(baseline, stream.get()));
         require(cudaGraphLaunch(candidate, stream.get()));
@@ -625,7 +632,7 @@ bool check_pitched_compact_head() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--resident-dense-bench") {
-        for (const unsigned rows : {32U, 33U, 64U})
+        for (const unsigned rows : {32U, 33U, 64U, 65U, 128U, 512U, 1024U})
             if (!check_fused_resident_group(rows, false, true) || !check_fused_resident_group(rows, true, true))
                 return 1;
         return 0;
@@ -648,6 +655,8 @@ int main(int argc, char** argv) {
         {"fused resident group and SIMT sibling, 32 rows", [] { return check_fused_resident_group(32U, false); }},
         {"fused resident group and SIMT sibling, 33 rows", [] { return check_fused_resident_group(33U, false); }},
         {"fused resident group BF16 operand, 64 rows", [] { return check_fused_resident_group(64U, true); }},
+        {"fused resident group and SIMT sibling, 65 rows", [] { return check_fused_resident_group(65U, false); }},
+        {"fused resident group BF16 operand, 1024 rows", [] { return check_fused_resident_group(1024U, true); }},
         {"striped short projection bits, 65 rows", [] { return check_tall_attention_projection_bits(65U, true); }},
         {"striped short projection bits, 128 rows", [] { return check_tall_attention_projection_bits(128U, true); }},
         {"striped short projection bits, 256 rows", [] { return check_tall_attention_projection_bits(256U, true); }},

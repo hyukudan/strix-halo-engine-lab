@@ -5,22 +5,28 @@
 #include "strix/session/gate_order_null.hpp"
 #include "strix/session/head_gate_cli.hpp"
 
-#include <array>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <numeric>
+#include <optional>
+#include <vector>
 
 namespace strix::inkling2::test {
 
 // The first lane supplies the scored rows. The other lanes teacher-force held-out
 // windows as well, so route replay includes the actual wide expert assignment mix.
 inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem::path& manifest,
-    const std::filesystem::path& output, std::string_view arm, unsigned scored_rows) {
-    constexpr unsigned width = 64U;
-    if (arm != "REF" && arm != "NULL" && arm != "CAND" && arm != "NULLF" && arm != "CANDF")
-        throw std::invalid_argument("grouped decode gate expects REF, NULL, CAND, NULLF or CANDF");
+    const std::filesystem::path& output, std::string_view arm, unsigned scored_rows,
+    std::optional<unsigned> dense_width = {}) {
+    const unsigned width = dense_width.value_or(64U);
+    if (dense_width && (width <= serve::ResidentDensePolicy::short_rows || width > serve::ResidentDensePolicy::wide_rows))
+        throw std::invalid_argument("wide dense gate expects 33..1024 lanes");
+    if (arm != "REF" && arm != "REF2" && arm != "NULL" && arm != "CAND" && arm != "NULLF" && arm != "CANDF")
+        throw std::invalid_argument("grouped decode gate expects REF, REF2, NULL, CAND, NULLF or CANDF");
     const bool null = arm == "NULL" || arm == "NULLF";
     const bool replay = arm == "NULL" || arm == "CAND";
+    const bool candidate = arm == "CAND" || arm == "CANDF";
     const auto windows = session::read_head_gate_manifest(manifest, session::HeadGateMode::decode,
                                                            scored_rows, kMaxContext, kOutputVocabulary);
     unsigned context = 0;
@@ -28,7 +34,15 @@ inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem
     MiniResidentDecoder decoder(checkpoint, context, std::min(context, 512U), true, false,
                                  weight::kBf16WeightStorage, 0U, false, width);
     decoder.keep_prefill_grouped();
-    if (arm == "CAND" || arm == "CANDF") {
+    if (dense_width) {
+        const auto policy = decoder.bind_dense_profile(candidate ? profile::Name::fast : profile::Name::standard);
+        if (policy.prefers_cuda_tensor(width) != candidate)
+            throw std::invalid_argument("wide dense gate candidate needs a STRIX_SERVE_WIDE_DENSE_GEMM band covering the lane count");
+        if (policy.candidate)
+            throw std::invalid_argument("wide dense gate requires STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE=0");
+        std::cerr << "wide dense gate rows=" << width << " gemm="
+                  << (candidate ? serve::ResidentDensePolicy::cuda_candidate_identity : "off") << '\n';
+    } else if (candidate) {
         int major = 0, minor = 0;
         const auto device = mini_gpu::current_device();
         mini_gpu::check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "read CUDA SM major");
@@ -39,9 +53,9 @@ inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem
         decoder.set_wide_grouped_decode(caps);
     }
     decoder.allocate_slots(width);
-    std::array<unsigned, width> lanes{}, tokens{}, picks{};
+    std::vector<unsigned> lanes(width), tokens(width), picks(width);
     std::iota(lanes.begin(), lanes.end(), 0U);
-    std::array<std::span<const unsigned>, width> suffixes{};
+    std::vector<std::span<const unsigned>> suffixes(width);
     std::vector<float> logits(std::size_t{scored_rows} * kOutputVocabulary);
     std::filesystem::create_directories(output / "routes");
     std::filesystem::create_directories(output / "log");

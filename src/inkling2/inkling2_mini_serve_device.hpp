@@ -205,7 +205,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 opt.expert_affine4_dir, resident_draft, wide, live_experts);
             decoder->set_sampling_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
-            dense_policy = decoder->bind_dense_profile(opt.tier);
+            dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device);
             decoder->set_wide_served_rows(wide_rows);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {

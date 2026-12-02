@@ -1063,6 +1063,12 @@ int main(int argc, char** argv) {
             return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
                                                             session::head_gate_u32(argv[6]));
         }
+        if (argc > 2 && std::string_view(argv[2]) == "--wide-dense-gate") {
+            if (argc != 8)
+                throw std::invalid_argument("expected MODEL --wide-dense-gate MANIFEST OUT ARM ROWS LANES");
+            return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]));
+        }
 #endif
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)

@@ -5,6 +5,7 @@
 // core::valid_bf16_row_group; this adapter only supplies the CUDA limits. Host-compilable (no CUDA headers).
 #include "core/bf16_dense_row_plan.hpp"
 #include "strix/core/rows.hpp"
+#include "strix/exec/cohort_limits.hpp"
 
 namespace strix::cuda_core {
 
@@ -24,7 +25,7 @@ inline bool valid_bf16_dense_row_group(const Bf16DenseRowGroup& group, unsigned 
 }
 
 inline bool fused_bf16_rows_admitted(const Bf16DenseRowGroup& group, unsigned rows) {
-    return rows >= core::rows::kMaxRows && rows <= core::rows::kWideVerifyRows &&
+    return rows >= core::rows::kMaxRows && rows <= exec::kCohortTableMaxRows &&
         valid_bf16_dense_row_group(group, rows, true) &&
         std::ranges::all_of(group.projections, [&](const auto& p) {
             return !p.round_separate && bf16_mma3_tile(group.input_width, p.outputs);

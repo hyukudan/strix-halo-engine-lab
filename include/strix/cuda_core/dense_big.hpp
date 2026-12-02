@@ -91,9 +91,9 @@ cudaError_t dense_big_gemm(const DenseWeight& w, const BigAct& a, float* y, cons
 cudaError_t dense_big_bf16_compact(const DenseWeight& w, const BigAct& a, float* y,
                                   BigEpi epi, cudaStream_t stream, BigCtx* ctx);
 
-// One launch for independent projections sharing FP32 rows. Split into BF16
-// terms inside each tile and preserve the BF16 MMA3 chain and store. This path
-// needs neither a split workspace nor a preloaded K table during capture.
+// One launch for independent projections sharing 32..kCohortTableMaxRows FP32
+// rows. Split into BF16 terms inside each tile and preserve the BF16 MMA3
+// chain and store. No split workspace or preloaded K table during capture.
 cudaError_t dense_big_bf16_fused_rows(const core::Bf16DenseRowGroup& group, unsigned rows,
                                      core::Bf16Operand operand, cudaStream_t stream);
 // Grows the module's scratch (planes, expanded weights) once, outside any measured region. max_in / max_out_in as elements.
