@@ -1076,6 +1076,17 @@ int main(int argc, char** argv) {
                 session::head_gate_u32(argv[6]), format == "int8" ? kv::Form::int8_token : kv::Form::bf16);
         }
 #else
+        if (argc > 2 && std::string_view(argv[2]) == "--cuda-controller-router-gate") {
+            if (argc != 9)
+                throw std::invalid_argument("expected MODEL --cuda-controller-router-gate LEVER MANIFEST OUT ARM ROWS LANES");
+            using inkling2::test::CudaCohortGate;
+            const std::string_view lever{argv[3]};
+            if (lever != "controller" && lever != "router")
+                throw std::invalid_argument("CUDA cohort gate lever must be controller or router");
+            return inkling2::test::run_grouped_decode_gate(argv[1], argv[4], argv[5], argv[6],
+                session::head_gate_u32(argv[7]), session::head_gate_u32(argv[8]),
+                lever == "controller" ? CudaCohortGate::controller : CudaCohortGate::router);
+        }
         if (argc > 2 && std::string_view(argv[2]) == "--wide-gate") {
             if (argc != 7)
                 throw std::invalid_argument("expected MODEL --wide-gate MANIFEST OUT ARM ROWS");
@@ -1086,7 +1097,8 @@ int main(int argc, char** argv) {
             if (argc != 8)
                 throw std::invalid_argument("expected MODEL --wide-dense-gate MANIFEST OUT ARM ROWS LANES");
             return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
-                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]));
+                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]),
+                inkling2::test::CudaCohortGate::wide_dense);
         }
 #endif
         auto storage = weight::kBf16WeightStorage;

@@ -7,6 +7,7 @@
 //             structured ones (zero weights, negative-zero weights, zero rows, a huge feature).
 //   --bench N: graph replay of 96 controllers (distinct weights) per arm; prints us per controller.
 // Device execution is an operator task: never registered with CTest.
+#include "cuda/core/common.cuh"
 #include "cuda/core/dense/bf16_rows.hpp"
 #include "cuda/core/dense/controller_block_cuda.hpp"
 #include "exec/catalog_cuda_decode.hpp"
@@ -170,6 +171,101 @@ void grouped_identity(const Weights& weights, cudaStream_t stream) {
     std::puts("controller-tail grouped identity: PASS rows=2,8,16");
 }
 
+void wide_controller(const Weights& weights, cudaStream_t stream) {
+    namespace block = strix::core::controller_block;
+    namespace cuda = strix::cuda_core;
+    constexpr unsigned guard = 4U;
+    const bool saved_pdl = cuda::pdl_enabled();
+    for (const unsigned rows : {17U, 32U, 33U, 64U, 65U, 127U, 128U}) {
+        const auto count = std::size_t{rows} * kWidth;
+        const auto scratch_count = block::scratch_elements_for(rows, kWidth);
+        Device<float> raw(count + 2U * guard), message(count), reference(count), scratch(scratch_count + 2U * guard);
+        std::vector<float> raw_values(raw.count, kGuard), message_values(count);
+        std::uint32_t seed = 0x37A5U + rows;
+        for (auto& value : std::span(raw_values).subspan(guard, count)) value = sample(seed, 8.0F);
+        for (auto& value : message_values) value = sample(seed, 2.0F);
+        raw.put(raw_values);
+        message.put(message_values);
+        const block::Args wide{
+            .raw = raw.data + guard, .message = message.data, .down = weights.down.data,
+            .forget = weights.forget.data, .gain = weights.gain.data, .scale = weights.scale.data,
+            .output = raw.data + guard, .rows = rows, .width = kWidth, .rank = kRank,
+            .operand_epsilon = 1e-6F, .norm_epsilon = 1e-6F,
+            .round_operands = true, .round_latent = true,
+            .scratch = scratch.data + guard, .scratch_elements = scratch_count,
+        };
+        auto solo = wide;
+        solo.rows = 1U;
+        solo.scratch_elements = block::scratch_elements_for(1U, kWidth);
+        cuda::pdl_enabled() = false;
+        for (unsigned row = 0; row < rows; ++row) {
+            const auto offset = std::size_t{row} * kWidth;
+            solo.raw = wide.raw + offset;
+            solo.message = wide.message + offset;
+            solo.output = reference.data + offset;
+            check(cuda::enqueue_controller_block(solo, stream), "singleton reference");
+        }
+        check(cudaStreamSynchronize(stream), "reference completion");
+        const auto expected = reference.get();
+        const std::vector<float> guard_scratch(scratch.count, kGuard);
+        std::vector<float> eager;
+        for (const bool pdl : {false, true}) {
+            for (const bool graph : {false, true}) {
+                raw.put(raw_values);
+                scratch.put(guard_scratch);
+                cuda::pdl_enabled() = pdl;
+                cudaGraph_t captured = nullptr;
+                cudaGraphExec_t executable = nullptr;
+                if (graph) check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "wide capture");
+                check(cuda::enqueue_controller_block(wide, stream, true), "wide controller");
+                if (graph) {
+                    check(cudaStreamEndCapture(stream, &captured), "wide end capture");
+                    check(cudaGraphInstantiate(&executable, captured, 0), "wide instantiate");
+                    check(cudaGraphLaunch(executable, stream), "wide replay");
+                }
+                check(cudaStreamSynchronize(stream), "wide completion");
+                const auto actual = raw.get();
+                if (graph) {
+                    raw.put(raw_values);
+                    check(cudaGraphLaunch(executable, stream), "wide scratch reuse");
+                    check(cudaStreamSynchronize(stream), "wide replay completion");
+                    if (const auto replay = raw.get(); std::memcmp(replay.data(), actual.data(),
+                            actual.size() * sizeof(float)) != 0)
+                        throw std::runtime_error("wide controller changed bytes on scratch reuse");
+                    cudaGraphExecDestroy(executable);
+                    cudaGraphDestroy(captured);
+                }
+                if (eager.empty()) eager = actual;
+                else if (std::memcmp(eager.data(), actual.data(), actual.size() * sizeof(float)) != 0)
+                    throw std::runtime_error("wide controller changed bytes across launch forms");
+                const auto scratch_values = scratch.get();
+                for (unsigned i = 0; i < guard; ++i) {
+                    if (actual[i] != kGuard || actual[count + guard + i] != kGuard ||
+                        scratch_values[i] != kGuard || scratch_values[scratch_count + guard + i] != kGuard)
+                        throw std::runtime_error("wide controller wrote a guard word");
+                }
+            }
+        }
+        double squared_error = 0.0, squared_reference = 0.0;
+        float max_error = 0.0F;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float value = eager[guard + i], target = expected[i];
+            if (!std::isfinite(value) || !std::isfinite(target))
+                throw std::runtime_error("nonfinite wide controller");
+            const double error = static_cast<double>(value) - static_cast<double>(target);
+            squared_error += error * error;
+            squared_reference += static_cast<double>(target) * static_cast<double>(target);
+            max_error = std::max(max_error, std::abs(value - target));
+        }
+        const double relative_rms = std::sqrt(squared_error / squared_reference);
+        if (max_error > 0.0625F || relative_rms > 0.006)
+            throw std::runtime_error("wide controller differs from the singleton oracle at " + std::to_string(rows));
+        std::printf("controller-tail Split-K: PASS rows=%u max_abs=%g relative_rms=%g\n",
+                    rows, static_cast<double>(max_error), relative_rms);
+    }
+    cuda::pdl_enabled() = saved_pdl;
+}
+
 int identity() {
     const std::vector<Case> cases = {
         {"random-small", 0.02F, 0.1F, 1.0F, 0.5F, 1e-6F},
@@ -222,6 +318,7 @@ int identity() {
     }
     fill_weights(w, cases.front(), 17U);
     grouped_identity(w, stream);
+    wide_controller(w, stream);
     cudaStreamDestroy(stream);
     if (failures != 0U) {
         std::printf("controller-tail identity: FAIL %u of %u\n", failures, runs);
@@ -277,12 +374,76 @@ void bench(unsigned reps) {
     cudaStreamDestroy(stream);
 }
 
+void bench_wide(unsigned reps) {
+    namespace mix = strix::core::residual_mix;
+    namespace cuda = strix::cuda_core;
+    constexpr unsigned visits = 48U;
+    constexpr mix::LowRankController layout{kWidth, kRank, 2U, 1e-6F, true, true};
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreate(&stream), "wide bench stream");
+    std::vector<std::unique_ptr<Weights>> weights;
+    const Case cs{"bench", 0.02F, 0.1F, 1.0F, 0.5F, 1e-6F};
+    for (unsigned i = 0; i < visits; ++i) {
+        weights.push_back(std::make_unique<Weights>());
+        fill_weights(*weights.back(), cs, 100U + i);
+    }
+    for (const unsigned rows : {17U, 32U, 64U, 128U}) {
+        const auto count = std::size_t{rows} * kWidth;
+        Device<float> raw(count), message(count), output(count), scratch(layout.scratch_elements(rows));
+        std::vector<float> raw_values(count), message_values(count);
+        std::uint32_t seed = 7U;
+        for (auto& value : raw_values) value = sample(seed, cs.raw_scale);
+        for (auto& value : message_values) value = sample(seed, cs.message_scale);
+        raw.put(raw_values);
+        message.put(message_values);
+        const auto arm = [&](bool wide) {
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t executable = nullptr;
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "wide bench capture");
+            for (const auto& w : weights) {
+                const mix::ControllerWeights views{{}, w->down.data, w->forget.data, w->gain.data, w->scale.data};
+                const mix::ConstRows raw_rows{raw.data, count};
+                const mix::MutableRows scratch_rows{scratch.data, scratch.count};
+                if (wide) {
+                    auto args = mix::detail::fused_controller_args(layout, views, rows, raw_rows, nullptr, nullptr,
+                        message.data, output.data, scratch_rows.subspan(count));
+                    args.norm_epsilon = layout.epsilon;
+                    check(cuda::enqueue_controller_block(args, stream, true), "wide bench candidate");
+                } else {
+                    GroupedReference operations{stream};
+                    mix::enqueue_low_rank_controller_tail(layout, views, rows, raw_rows, {message.data, count},
+                        {output.data, count}, scratch_rows, operations);
+                }
+            }
+            check(cudaStreamEndCapture(stream, &graph), "wide bench end capture");
+            check(cudaGraphInstantiate(&executable, graph, 0), "wide bench instantiate");
+            for (unsigned i = 0; i < 10U; ++i) check(cudaGraphLaunch(executable, stream), "wide bench warm");
+            check(cudaStreamSynchronize(stream), "wide bench warmed");
+            const auto start = std::chrono::steady_clock::now();
+            for (unsigned i = 0; i < reps; ++i) check(cudaGraphLaunch(executable, stream), "wide bench replay");
+            check(cudaStreamSynchronize(stream), "wide bench finished");
+            const std::chrono::duration<double, std::micro> elapsed = std::chrono::steady_clock::now() - start;
+            cudaGraphExecDestroy(executable);
+            cudaGraphDestroy(graph);
+            return elapsed.count() / reps / visits;
+        };
+        for (bool wide : {false, true, true, false})
+            std::printf("controller-tail rows=%u arm=%s %.2f us/controller\n", rows,
+                        wide ? "split-k" : "grouped", arm(wide));
+    }
+    cudaStreamDestroy(stream);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc >= 2 && std::string(argv[1]) == "--bench") {
             bench(argc >= 3 ? static_cast<unsigned>(std::atoi(argv[2])) : 200U);
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--wide-bench") {
+            bench_wide(50U);
             return 0;
         }
         return identity();

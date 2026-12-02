@@ -714,9 +714,8 @@ public:
 #endif
 
     // The whole low-rank controller (readout or given message, operand norms, down, gates, controller, final norm) as the
-    // shared fused controller (two launches) for the row counts the shared plan prefers it at (controller_block::preferred:
-    // 1..16 decode, verify and cohort rows; STRIX_RESIDUAL_CONTROLLER_FUSED=0 keeps the launches); false = the caller
-    // keeps the launches. Same bits either way.
+    // shared fused controller. The profile also binds the CUDA wide candidate on eligible decode/verify rows.
+    // A false return keeps the caller's separate launches.
     bool fused_controller(core::controller_block::Args args) {
         if (!serve::controller_fusion_enabled()) return false;
 #if defined(__HIPCC__)
@@ -726,8 +725,9 @@ public:
         check(core::controller_block::enqueue(args, stream_, row_limit));
 #else
         args.norm_epsilon = kMiniController.epsilon;
-        if (!cuda_core::controller_block_admits(args)) return false;
-        check(cuda_core::enqueue_controller_block(args, stream_));
+        const bool wide = dense_policy_.prefers_cuda_controller(chunk_kind_, args.rows);
+        if (!cuda_core::controller_block_admits(args, wide)) return false;
+        check(cuda_core::enqueue_controller_block(args, stream_, wide));
 #endif
         return true;
     }

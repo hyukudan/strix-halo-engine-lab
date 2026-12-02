@@ -458,6 +458,11 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
               << " wide_dense_candidate " << (dense_policy.candidate ? serve::ResidentDensePolicy::candidate_identity : "off")
+              << " cuda_router_mma " << (dense_policy.cuda_router != serve::ResidentCudaRouterBand::off
+                    ? serve::ResidentDensePolicy::cuda_router_identity : "off")
+              << " cuda_controller_split_k " << (serve::controller_fusion_enabled() &&
+                    dense_policy.cuda_controller != serve::ResidentCudaControllerBand::off
+                    ? serve::kCudaControllerIdentity : "off")
               << " wide_moe " << (wide_grouped_moe.register_wmma ? lowprec::kHipRegisterDecodeIdentity :
                   wide_grouped_moe.min_rows != 0U && std::min(rows, lanes) >= wide_grouped_moe.min_rows
                   ? lowprec::kGroupedBf16DecodeIdentity : std::string_view("off"))

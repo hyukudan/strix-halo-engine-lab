@@ -4,6 +4,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/profile/all_on_tier.hpp"
+#include "strix/serve/controller_fusion.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@ namespace strix::serve {
 
 enum class ResidentDenseRows { automatic, packed, tensor, packed_window };
 enum class ResidentCudaDenseBand { off, all, rows32, rows33_to64, wide, automatic };
+enum class ResidentCudaRouterBand { inherit, off, all, rows32, rows33_to64 };
 
 [[nodiscard]] inline bool resident_block_verify_dense_enabled() {
     static const bool enabled = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_DENSE", true, EnvFlagMatch::exact);
@@ -29,19 +31,39 @@ struct ResidentDensePolicy {
     static constexpr auto cuda_candidate_identity = "resident-wide-dense-gemm-candidate@4";
     static constexpr auto candidate_identity = "resident-wide-dense-gemm-candidate@1";
 
+    static constexpr auto cuda_router_control = "STRIX_SERVE_CUDA_ROUTER_MMA";
+    static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@1";
+
     bool candidate = false;
     ResidentCudaDenseBand cuda_band = ResidentCudaDenseBand::off;
     bool hip = false;
     std::span<const profile::DecodeWidthBand> cuda_receipts{};
     std::string_view receipt_device{};
+    ResidentCudaRouterBand cuda_router = ResidentCudaRouterBand::off;
+    ResidentCudaControllerBand cuda_controller = ResidentCudaControllerBand::off;
 
     [[nodiscard]] static constexpr ResidentDensePolicy resolve(profile::all_on::Tier tier, bool hip,
                                                                bool cuda_requested, bool candidate_requested,
                                                                ResidentCudaDenseBand band = ResidentCudaDenseBand::all,
                                                                std::span<const profile::DecodeWidthBand> receipts = {},
                                                                std::string_view device = {}) {
+        return resolve(tier, hip, cuda_requested, candidate_requested, band, ResidentCudaRouterBand::inherit,
+                       ResidentCudaControllerBand::off, receipts, device);
+    }
+
+    // Explicit CUDA router / controller bands (rt_ctrl); the band overload above inherits the router from the
+    // candidate request and leaves the controller off.
+    [[nodiscard]] static constexpr ResidentDensePolicy resolve(profile::all_on::Tier tier, bool hip,
+                                                               bool cuda_requested, bool candidate_requested,
+                                                               ResidentCudaDenseBand band,
+                                                               ResidentCudaRouterBand router,
+                                                               ResidentCudaControllerBand controller,
+                                                               std::span<const profile::DecodeWidthBand> receipts = {},
+                                                               std::string_view device = {}) {
         const bool lossy = tier == profile::all_on::Tier::fast || tier == profile::all_on::Tier::turbo;
         const bool cuda = lossy && !hip && cuda_requested && band != ResidentCudaDenseBand::off;
+        if (router == ResidentCudaRouterBand::inherit)
+            router = candidate_requested ? ResidentCudaRouterBand::all : ResidentCudaRouterBand::off;
         ResidentDensePolicy policy{lossy && candidate_requested, cuda ? band : ResidentCudaDenseBand::off, hip};
         if (policy.cuda_band == ResidentCudaDenseBand::automatic && !device.empty()) {
             for (const auto& receipt : receipts) {
@@ -51,6 +73,8 @@ struct ResidentDensePolicy {
                 break;
             }
         }
+        policy.cuda_router = lossy && !hip ? router : ResidentCudaRouterBand::off;
+        policy.cuda_controller = lossy && !hip ? controller : ResidentCudaControllerBand::off;
         return policy;
     }
 
@@ -65,8 +89,13 @@ struct ResidentDensePolicy {
         else if (value == "32") band = ResidentCudaDenseBand::rows32;
         else if (value == "64") band = ResidentCudaDenseBand::rows33_to64;
         else if (value == "1024") band = ResidentCudaDenseBand::wide;
-        return resolve(tier, hip, band != ResidentCudaDenseBand::off,
-                       envcfg::flag(candidate_control, false, EnvFlagMatch::exact), band, receipts, device);
+        const auto candidate = envcfg::flag(candidate_control, false, EnvFlagMatch::exact);
+        if (hip || tier == profile::all_on::Tier::exact)
+            return resolve(tier, hip, band != ResidentCudaDenseBand::off, candidate, band, receipts, device);
+        const auto router = static_cast<ResidentCudaRouterBand>(
+            envcfg::choice(cuda_router_control, {"inherit", "0", "1", "32", "64"}, 0));
+        return resolve(tier, hip, band != ResidentCudaDenseBand::off, candidate, band,
+                       router, resident_cuda_controller_band(), receipts, device);
     }
 
     // The HIP tight-row dot and the CUDA FP32 router have their own reduction order.
@@ -75,7 +104,13 @@ struct ResidentDensePolicy {
     }
 
     [[nodiscard]] constexpr bool prefers_cuda_router(unsigned rows) const {
-        return candidate && !hip && rows >= short_rows && rows <= narrow_candidate_rows;
+        if (rows < short_rows || rows > 64U) return false;
+        return cuda_router == ResidentCudaRouterBand::all ||
+            cuda_router == (rows == short_rows ? ResidentCudaRouterBand::rows32 : ResidentCudaRouterBand::rows33_to64);
+    }
+
+    [[nodiscard]] constexpr bool prefers_cuda_controller(ResidentAppendKind kind, unsigned rows) const {
+        return kind != ResidentAppendKind::prefill && cuda_controller_band_admits(cuda_controller, rows);
     }
 
     [[nodiscard]] constexpr bool cuda_candidate() const {
@@ -105,6 +140,7 @@ struct ResidentDensePolicy {
         if (width == 0U) return 0U;
         if (prefers_cuda_tensor(live_rows) != prefers_cuda_tensor(width) ||
             prefers_cuda_router(live_rows) != prefers_cuda_router(width) ||
+            cuda_controller_band_admits(cuda_controller, live_rows) != cuda_controller_band_admits(cuda_controller, width) ||
             (hip && prefers_candidate(live_rows) != prefers_candidate(width)))
             return live_rows;
         return width;

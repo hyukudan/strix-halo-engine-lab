@@ -1358,7 +1358,8 @@ public:
     ResidentDensePolicy bind_dense_profile(profile::Name tier,
                                            std::span<const profile::DecodeWidthBand> cuda_bands = {},
                                            std::string_view device = {}) {
-        constexpr unsigned minimum = ResidentDensePolicy::short_rows + (Backend::kBackendHip ? 1U : 0U);
+        constexpr unsigned minimum = Backend::kBackendHip ? ResidentDensePolicy::short_rows + 1U
+                                                          : kCudaControllerMinRows;
         if (std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}) < minimum)
             return {};
         dense_policy_ = ResidentDensePolicy::from_env(Model::integer_tier(tier), Backend::kBackendHip, cuda_bands, device);

@@ -1,5 +1,7 @@
 // Host admission and row policy of the fused controller (no device access).
 #include "core/controller_block_plan.hpp"
+#include "cuda/core/dense/controller_block_cuda_plan.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,41 @@ static_assert(cb::ticket_offset(1U, 2304U) + 1U == cb::scratch_elements_for(1U, 
 static_assert(cb::ticket_offset(16U, 2304U) + 16U == cb::scratch_elements_for(16U, 2304U));
 // Supported batch heights of the fused controller.
 static_assert(cb::preferred(1U) && cb::preferred(16U) && !cb::preferred(17U));
+
+namespace serve = strix::serve;
+namespace cuda = strix::cuda_core;
+using Tier = strix::profile::all_on::Tier;
+using DenseBand = serve::ResidentCudaDenseBand;
+using ControllerBand = serve::ResidentCudaControllerBand;
+using RouterBand = serve::ResidentCudaRouterBand;
+using Kind = serve::ResidentAppendKind;
+
+static_assert(serve::kCudaControllerMinRows == cb::kMaxRows + 1U);
+static_assert(serve::kCudaControllerMaxRows == cuda::kControllerWideMaxRows);
+constexpr auto cuda_exact = serve::ResidentDensePolicy::resolve(
+    Tier::exact, false, false, true, DenseBand::off, RouterBand::all, ControllerBand::all);
+constexpr auto cuda_fast = serve::ResidentDensePolicy::resolve(
+    Tier::fast, false, false, false, DenseBand::off, RouterBand::rows32, ControllerBand::rows33_to64);
+constexpr auto cuda_turbo = serve::ResidentDensePolicy::resolve(
+    Tier::turbo, false, false, true, DenseBand::off, RouterBand::off, ControllerBand::all);
+constexpr auto hip_fast = serve::ResidentDensePolicy::resolve(
+    Tier::fast, true, false, true, DenseBand::off, RouterBand::all, ControllerBand::all);
+static_assert(!cuda_exact.prefers_cuda_router(32U) && !cuda_exact.prefers_cuda_controller(Kind::decode, 64U));
+static_assert(!hip_fast.prefers_cuda_router(32U) && !hip_fast.prefers_cuda_controller(Kind::decode, 64U));
+static_assert(hip_fast.prefers_candidate(64U));
+static_assert(!cuda_fast.candidate && cuda_fast.prefers_cuda_router(32U) && !cuda_fast.prefers_cuda_router(33U));
+static_assert(!cuda_fast.prefers_cuda_controller(Kind::decode, 32U));
+static_assert(cuda_fast.prefers_cuda_controller(Kind::verify, 33U));
+static_assert(cuda_fast.prefers_cuda_controller(Kind::decode, 64U));
+static_assert(!cuda_fast.prefers_cuda_controller(Kind::prefill, 64U));
+static_assert(!cuda_turbo.prefers_cuda_router(64U));
+static_assert(!cuda_turbo.prefers_cuda_controller(Kind::decode, 16U));
+static_assert(cuda_turbo.prefers_cuda_controller(Kind::decode, 17U));
+static_assert(cuda_turbo.prefers_cuda_controller(Kind::decode, 128U));
+static_assert(!cuda_turbo.prefers_cuda_controller(Kind::verify, 129U));
+static_assert(cuda_turbo.graph_width(16U, 17U) == 16U);
+static_assert(cuda_fast.graph_width(31U, 32U) == 31U && cuda_fast.graph_width(33U, 64U) == 64U);
+static_assert(cuda_fast.graph_width(60U, 128U) == 60U);
 
 namespace {
 
@@ -171,6 +208,21 @@ int main() {
     a = base;
     a.scratch = const_cast<float*>(base.query) - 8;
     expect("scratch over query", cb::admits(a), false);
+
+    a = base;
+    a.bank0 = a.bank1 = nullptr;
+    a.query = nullptr;
+    a.message = static_cast<const float*>(at(2U * 1048576U));
+    a.output = const_cast<float*>(a.raw);
+    for (unsigned count : {16U, 17U, 31U, 32U, 64U, 127U, 128U, 129U}) {
+        a.rows = count;
+        a.scratch_elements = cb::scratch_elements_for(count, width);
+        expect("CUDA incumbent", cuda::controller_block_admits(a, false), count <= 16U);
+        expect("CUDA Split-K geometry", cuda::controller_block_admits(a, true), count > 16U && count <= 128U);
+    }
+    a.rows = 64U;
+    a.scratch_elements = cb::scratch_elements_for(a.rows, width) - 1U;
+    expect("CUDA Split-K scratch one word short", cuda::controller_block_admits(a, true), false);
 
     if (failures == 0) std::printf("controller-block-plan: PASS\n");
     return failures == 0 ? 0 : 1;
