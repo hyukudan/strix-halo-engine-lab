@@ -182,6 +182,7 @@ public:
         }, [&] { window_.clear(); });
     }
     void propose_round(std::span<const CohortProposal> lanes) override {
+        if (measured_decoder) measured_decoder->advance_fake_clock(draft_round_ms);
         std::vector<std::uint32_t> lane_ids;
         auto& rooms = native_rooms.emplace_back();
         for (const auto& lane : lanes) {
@@ -192,7 +193,7 @@ public:
             auto& offered = offers_[lane.lane];
             offered.clear();
             for (std::uint32_t i = 0; i < lane.room; ++i) {
-                offered.push_back(next_id(context));
+                offered.push_back((next_id(context) + static_cast<unsigned>(reject_native_drafts)) % kVocab);
                 context.push_back(offered.back());
             }
         }
@@ -330,6 +331,8 @@ public:
     std::vector<std::vector<std::uint32_t>> group_rows, batch_keeps, retired_contexts;
     bool fail_next_verify = false;
     double draft_verify_premium = 0.0;
+    double draft_round_ms = 0.0;
+    bool reject_native_drafts = false;
     unsigned prefix_calls = 0U;
     CohortDecoder* measured_decoder = nullptr;
     double clock = 0.0;
@@ -992,9 +995,11 @@ void test_native_budget(unsigned width, bool packed, MixedVerifyPass pass = Mixe
         check(decoder.round_arms_receipt(width).empty(), "a batched lane probe has no inner round selector");
 }
 
-void test_resident_single_lane() {
+void test_resident_single_lane(LaneCostPolicy policy = LaneCostPolicy::legacy) {
     SpecBackend engine(1, true, false);
-    CohortDecoder decoder(engine, spec_config());
+    auto config = spec_config();
+    config.lane_speculation.cost_policy = policy;
+    CohortDecoder decoder(engine, config);
     const auto req = request(1U, {1U, 2U, 3U, 4U}, 32U, {22U});
     decoder.submit(req);
     decoder.run();
@@ -1056,6 +1061,52 @@ void test_adaptive_depth(unsigned width, unsigned physical, bool wins, bool serv
     for (const auto& result : results)
         check(result.error.empty() && result.ids == solo(request(result.id, {3U,
               static_cast<std::uint32_t>(result.id - 1U), 1U}, 128U)), "adaptive output matches plain decode");
+}
+
+void test_lane_cost_gate(unsigned width, unsigned physical, unsigned expected_depth, unsigned expected_probes,
+                         double draft_ms, bool reject = false, LaneCostPolicy policy = LaneCostPolicy::measured,
+                         bool exact_schedule = false) {
+    // Declining the batch must leave the ordinary decode width intact, even
+    // with an explicit admission override and more logical than physical rows.
+    const ScopedLaneLimit limit(width);
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = physical;
+    engine.split_rows = std::max(width * 4U, physical);
+    engine.draft_round_ms = draft_ms;
+    engine.reject_native_drafts = reject;
+    auto config = batch_config(4U);
+    config.lane_speculation.max_live = width;
+    config.lane_speculation.cost_policy = policy;
+    config.lane_speculation.select_by_live = true;
+    config.context_draft = true;
+    config.adaptive_draft_depth = true;
+    config.exact_schedule = exact_schedule;
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+
+    for (unsigned i = 0U; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 128U));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    const std::string label = "cost gate at C" + std::to_string(width);
+    check(results.size() == width && engine.group_rows.size() > 8U, label + ": all lanes finish");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(request(result.id, {3U,
+              static_cast<std::uint32_t>(result.id - 1U), 1U}, 128U)), label + ": IDs equal plain");
+    if (engine.group_rows.size() <= 8U) return;
+    const auto anchors = std::vector<std::uint32_t>(width, 1U);
+    check(engine.group_rows.front() == anchors, label + ": price plain first");
+    check(engine.group_rows[8] == std::vector<std::uint32_t>(width, expected_depth + 1U),
+          label + ": keep the profitable depth or return to plain");
+    if (expected_depth == 0U)
+        check(engine.native_rounds.size() == expected_probes, label + ": no speculative re-probe");
+    else
+        check(!engine.native_rooms.empty() && engine.native_rooms.front() == anchors,
+              label + ": start with a single draft layer");
+    for (const auto& rows : engine.group_rows)
+        check(rows.size() == width && std::accumulate(rows.begin(), rows.end(), 0U) <= std::max(width, physical),
+              label + ": target keeps all anchors and candidates fit one pass");
 }
 
 void test_ragged_tap_batches() {
@@ -1127,6 +1178,8 @@ int main() {
     test_ragged_tap_batches();
     test_native_tail();
     test_resident_single_lane();
+    test_resident_single_lane(LaneCostPolicy::exact);
+    test_resident_single_lane(LaneCostPolicy::off);
     test_native_budget(8U, false);
     test_native_budget(16U, false);
     test_native_budget(8U, true);
@@ -1142,6 +1195,13 @@ int main() {
     test_adaptive_depth(8U, 16U, true, true);
     test_adaptive_depth(32U, 32U, false, true);
     test_adaptive_depth(64U, 64U, true, true);
+    test_lane_cost_gate(2U, 8U, 3U, 0U, 1.0);
+    test_lane_cost_gate(32U, 64U, 1U, 0U, 1.0);
+    test_lane_cost_gate(64U, 16U, 0U, 0U, 1.0);
+    test_lane_cost_gate(64U, 128U, 0U, 1U, 1000.0);
+    test_lane_cost_gate(32U, 64U, 0U, 1U, 1.0, true);
+    test_lane_cost_gate(32U, 64U, 0U, 0U, 1.0, false, LaneCostPolicy::measured, true);
+    test_lane_cost_gate(32U, 64U, 0U, 0U, 1.0, false, LaneCostPolicy::off);
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

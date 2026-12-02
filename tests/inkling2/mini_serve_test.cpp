@@ -752,6 +752,7 @@ void profile_parity() {
         constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
         constexpr auto lane_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
         constexpr auto block_switch = "STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS";
+        constexpr auto cost_switch = "STRIX_SERVE_LANE_COST_GATE";
         const strix::spec::ResolvedDrafter absent{{}, strix::spec::DrafterSource::absent, {}};
         const strix::spec::ResolvedDrafter discovered{"dflash2", strix::spec::DrafterSource::beside_model, {}};
         const strix::spec::ResolvedDrafter named{"dflash2", strix::spec::DrafterSource::explicit_file, {}};
@@ -761,9 +762,15 @@ void profile_parity() {
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
         set_env(block_switch, nullptr);
+        set_env(cost_switch, nullptr);
         const auto fallback = lane_policy(absent, false, wide_pass.slots);
         require(fallback.max_live == 1U && !fallback.served_block,
                 "a missing sidecar keeps one speculative lane and the incumbent selector");
+        const auto unqualified = lane_policy(discovered, true, 64U);
+        require(unqualified.cost_policy == sv::LaneCostPolicy::unqualified && unqualified.max_live == 1U &&
+                unqualified.served_block && !unqualified.native_block_round,
+                "automatic mixed drafting stays plain before native qualification");
+        set_env(cost_switch, "1");
         for (const auto hip : {false, true}) {
             for (const auto slots : {1U, 2U, 8U, 32U, 64U, 128U}) {
                 const auto policy = lane_policy(discovered, hip, slots);
@@ -775,6 +782,18 @@ void profile_parity() {
                         "mixed rounds require matching arithmetic and extra verification rows");
             }
         }
+        const auto exact_lanes = sv::resolve_served_lane_policy(true, discovered, 64U, true, true);
+        require(exact_lanes.cost_policy == sv::LaneCostPolicy::exact && exact_lanes.max_live == 1U &&
+                exact_lanes.served_block && !exact_lanes.native_block_round,
+                "EXACT keeps the singleton drafter and declines automatic batched drafting at load");
+        set_env(cost_switch, "0");
+        const auto cost_off = lane_policy(discovered, true, 64U);
+        require(cost_off.cost_policy == sv::LaneCostPolicy::off && cost_off.max_live == 1U &&
+                cost_off.served_block && !cost_off.native_block_round,
+                "the cost gate off arm keeps the singleton and does not reserve mixed drafting");
+        require(lane_policy(named, true, 64U).cost_policy == sv::LaneCostPolicy::legacy,
+                "a named drafter preserves its explicit admission");
+        set_env(cost_switch, "1");
         set_env("STRIX_SERVE_BLOCK_VERIFY", "0");
         const auto block_off = lane_policy(discovered, false, 32U);
         require(!block_off.served_block && block_off.native_block_round,
@@ -805,6 +824,7 @@ void profile_parity() {
                 "the live-lane override caps the mixed candidate before allocation");
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
+        set_env(cost_switch, nullptr);
     }
     cuda_sp4_decode_band();
     const sv::SerialGenerationFamily family{"mini", "Mini", "MODEL", 8U, 8U, 16U, 0U, nullptr, 8U,

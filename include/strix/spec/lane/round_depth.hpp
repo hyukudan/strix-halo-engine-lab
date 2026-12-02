@@ -42,7 +42,8 @@ public:
     };
 
     [[nodiscard]] Choice choose(bool probe, double min_gain = 1.0,
-                                std::uint32_t cap = std::numeric_limits<std::uint32_t>::max()) const {
+                                std::uint32_t cap = std::numeric_limits<std::uint32_t>::max(),
+                                bool reprobe = true) const {
         const auto end = std::ranges::upper_bound(arms_, cap, {}, &Arm::depth);
         const Arm* best = &arms_.front();
         for (auto it = arms_.begin(); it != end; ++it) {
@@ -54,7 +55,7 @@ public:
             if (best->ms == 0.0 || (1.0 + arm.accepted) * best->ms > (1.0 + best->accepted) * arm.ms)
                 best = &arm;
         }
-        if (probe && observations_ != 0U && observations_ % kReprobeRounds == 0U) {
+        if (probe && reprobe && observations_ != 0U && observations_ % kReprobeRounds == 0U) {
             const auto count = static_cast<std::size_t>(end - arms_.begin());
             return {arms_[(observations_ / kReprobeRounds - 1U) % count].depth, true};
         }

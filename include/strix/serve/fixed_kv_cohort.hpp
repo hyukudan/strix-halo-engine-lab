@@ -158,6 +158,7 @@ struct ServedLanePolicy {
     bool native_block_round = false;
     bool automatic_block = false;
     bool wide_named_block = false;
+    LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
 
     [[nodiscard]] std::uint32_t limit(bool verify_matches_decode, std::uint32_t slots,
                                       std::uint32_t verify_rows = UINT32_MAX) const noexcept {
@@ -169,18 +170,28 @@ struct ServedLanePolicy {
 // The candidate starts with a plain decode receipt at each live width.
 // Allocation still uses the slot capacity, since any slot can take part.
 [[nodiscard]] inline ServedLanePolicy resolve_served_lane_policy(
-    bool hip, const spec::ResolvedDrafter& block, std::uint32_t slots, bool wide_enabled) {
+    bool hip, const spec::ResolvedDrafter& block, std::uint32_t slots, bool wide_enabled, bool exact_schedule = false) {
     const bool named = block.enabled() && block.source == spec::DrafterSource::explicit_file;
     const bool automatic = block.enabled() && spec::is_auto_drafter(block.source);
     const bool explicit_round = explicit_block_rounds_requested(named, slots);
     const bool wide_named = named && wide_cohort_admits(slots, wide_enabled);
     const bool mixed = mixed_rounds_enabled(automatic || explicit_round || wide_named);
+    auto cost_policy = LaneCostPolicy::legacy;
+    if (automatic) {
+        // Unset keeps the plain route until native measurements qualify a
+        // width. The explicit experiment may use a clock outside EXACT.
+        const auto requested = envcfg::number<unsigned>("STRIX_SERVE_LANE_COST_GATE", 2U, 0U, 1U);
+        if (requested == 0U) cost_policy = LaneCostPolicy::off;
+        else if (exact_schedule) cost_policy = LaneCostPolicy::exact;
+        else cost_policy = requested == 1U ? LaneCostPolicy::measured : LaneCostPolicy::unqualified;
+    }
     const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
-    const auto live = mixed ? std::min(slots, lane_speculation_max_live(candidate)) : 1U;
+    const bool admit_mixed = mixed && (cost_policy == LaneCostPolicy::legacy || cost_policy == LaneCostPolicy::measured);
+    const auto live = admit_mixed ? std::min(slots, lane_speculation_max_live(candidate)) : 1U;
     const bool served_block = spec::served_block_verify_enabled(block.enabled());
     return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
             .native_block_round = live > 1U && (automatic || explicit_round), .automatic_block = automatic,
-            .wide_named_block = wide_named};
+            .wide_named_block = wide_named, .cost_policy = cost_policy};
 }
 
 [[nodiscard]] inline ServedLanePolicy admit_served_lane_policy(ServedLanePolicy policy, const CohortBackend& backend,

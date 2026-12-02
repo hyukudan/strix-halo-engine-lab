@@ -64,7 +64,8 @@ inline MiniServeCohort make_mini_device_cohort(
             [](const std::filesystem::path& file) { return MiniDSparkDeviceWeights::sidecar_problem(file.string()); });
     }
     const auto lane_policy = serve::resolve_served_lane_policy(kServeHip, drafters.block, slot_cap,
-                                                              serve::wide_cohort_enabled());
+                                                              serve::wide_cohort_enabled(),
+                                                              opt.tier == profile::Name::standard);
     const bool wide_dflash = lane_policy.wide_named_block;
     const auto spec_limit = lane_policy.limit(packed_decode, slot_cap);
     const bool mixed_requested = spec_limit > 1U;

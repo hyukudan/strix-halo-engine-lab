@@ -678,6 +678,9 @@ class NativeLaneDraftPolicy;
 
 enum class MixedVerifyPass { split, single, prefer_single };
 
+// Automatic native rounds need separate admission from the per-lane drafter.
+enum class LaneCostPolicy { legacy, measured, off, exact, unqualified };
+
 struct CohortConfig {
     static MtpContextDraftConfig default_draft() {
         MtpContextDraftConfig c;
@@ -807,6 +810,8 @@ struct CohortConfig {
         bool model_only = false;
         // Probe automatic batched drafting against the plain incumbent.
         bool plain_incumbent = false;
+        // Automatic native batches price whole single-pass rounds before drafting.
+        LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
