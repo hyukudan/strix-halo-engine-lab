@@ -772,12 +772,13 @@ int main(int argc, char** argv) {
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
         const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
         const bool needs_resident = block_scaled_moe_decode || (options.gate_manifest && options.dflash) ||
-            tensor_formats.target() ||
+            tensor_formats.target() || (options.gate_manifest && tensor_formats.wide_bf16_head) ||
             ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
              std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
                  const bool w6 = options.tier.profile == strix::profile::Name::turbo &&
                      (band.lever == kMiniW6Head || band.lever == kMiniW6Attention);
-                 return (band.lever == kMiniTensorHead || band.lever == kMiniTensorAttention || w6) &&
+                 const bool wide_head_gate = options.gate_manifest && band.lever == kMiniWideBf16Head;
+                 return (band.lever == kMiniTensorHead || band.lever == kMiniTensorAttention || w6 || wide_head_gate) &&
                         band.device == early.scope.device_class;
              }));
         if (needs_resident && (program_options.requested || program_options.latency_forms_set ||

@@ -191,24 +191,6 @@ inline std::string mini_head_field(MiniHead head) {
     return std::string(head.screened ? "screened " : "full ") + std::string(mini_head_reason_name(head.reason));
 }
 
-// Whether one append's greedy pick runs the built screened head (skips the score row): a single pick without host
-// scores. The screened-head lever admits only prefill / decode picks: a verify append (a one-row verify window, the
-// partial-commit replay of a kept row) keeps the full head under the lever. HIP's own binding keeps its rule.
-constexpr bool mini_screened_pick(MiniHeadReason reason, bool built, MiniAppendKind kind, bool pick_next,
-                                  bool multi_pick, bool host_scores) {
-    if (!built || !pick_next || multi_pick || host_scores) return false;
-    return kind != MiniAppendKind::verify || reason == MiniHeadReason::hip_binding;
-}
-
-// Whether a CUDA cohort pass (one decode row per lane) picks every lane through the lanes form of the screened head:
-// the lever built the plane, no lane reads its scores (reads_scores: the cohort group contract), the lanes fit the
-// plane's lane scratch, and the head it replaces is the BF16 full head (a compact head keeps its own).
-constexpr bool mini_cohort_lanes_screened(bool reads_scores, bool built, MiniHeadReason reason, unsigned lanes,
-                                          unsigned max_lanes, bool compact_head) noexcept {
-    return !reads_scores && built && reason == MiniHeadReason::lever && lanes != 0U && lanes <= max_lanes &&
-           !compact_head;
-}
-
 // Lanes the CUDA screened head's scratch serves: a whole verify window (the lanes pick of append) and a whole cohort
 // pass (one row per decode slot).
 constexpr unsigned mini_screen_lanes(unsigned max_verify_rows, unsigned decode_rows) noexcept {

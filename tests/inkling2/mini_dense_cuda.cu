@@ -601,6 +601,75 @@ bool check_pitched_head(bool bench, bool aligned = false) {
     return equal;
 }
 
+bool check_padded_bf16_head(bool bench) {
+    constexpr unsigned width = mini::kHiddenWidth;
+    const unsigned live = bench ? mini::kOutputVocabulary : 258U;
+    const unsigned pitch = strix::serve::resident_cuda_mma_head_outputs(width, live, live + 15U);
+    constexpr unsigned max_rows = 512U;
+    constexpr float sentinel = -1234.5F;
+    Buffer<std::uint16_t> matrix(std::size_t{pitch} * width);
+    Buffer<float> input(std::size_t{max_rows} * width);
+    Buffer<float> reference(bench ? 1U : std::size_t{max_rows} * pitch, sentinel);
+    Buffer<float> actual(std::size_t{max_rows} * pitch, sentinel);
+    std::uint32_t seed = 0xDECADACEU;
+    fill_bf16_weights(matrix, seed);
+    for (std::size_t i = 0; i < input.size; ++i) {
+        seed = 1664525U * seed + 1013904223U;
+        input.data[i] = static_cast<float>(static_cast<int>(seed >> 8U) - 8388608) * 0x1p-22F;
+    }
+    const auto launch = [&](unsigned rows, unsigned outputs, unsigned stored, std::span<float> out, bool candidate) {
+        require(strix::serve::enqueue_cuda_resident_bf16_head(input.data, rows,
+            {width, stored, outputs, mini::kLogitSoftcap}, pitch, matrix.data, out, nullptr, candidate));
+    };
+    for (const unsigned rows : {64U, 65U, 128U, 256U, max_rows}) {
+        const auto elements = std::size_t{rows} * pitch;
+        const auto output = std::span(actual.data, elements);
+        if (!bench) {
+            const auto expected = std::span(reference.data, elements);
+            // Compare the candidate with the same MMA tile on a vocabulary with no tail.
+            launch(rows, rows <= 64U ? live : pitch, pitch, expected, false);
+            launch(rows, live, pitch, output, true);
+            require(cudaDeviceSynchronize());
+            if (!same_floats(expected.data(), output.data(), elements)) return false;
+            if (rows == 65U) {
+                // Both a short weight image and a short last score row keep the exact FP32 projection.
+                std::ranges::fill(expected, sentinel);
+                launch(rows, live, pitch, expected, false);
+                for (const bool short_weights : {false, true}) {
+                    std::ranges::fill(output, sentinel);
+                    launch(rows, live, short_weights ? live : pitch,
+                           short_weights ? output : output.first(elements - (pitch - live)), true);
+                    require(cudaDeviceSynchronize());
+                    if (!same_floats(expected.data(), output.data(), elements)) return false;
+                }
+            }
+        } else {
+            launch(rows, live, pitch, output, false);
+            launch(rows, live, pitch, output, true);
+            require(cudaDeviceSynchronize());
+            cudaEvent_t start{}, stop{};
+            require(cudaEventCreate(&start));
+            require(cudaEventCreate(&stop));
+            const auto time = [&](bool candidate) {
+                constexpr unsigned repeats = 4U;
+                require(cudaEventRecord(start));
+                for (unsigned repeat = 0; repeat < repeats; ++repeat) launch(rows, live, pitch, output, candidate);
+                require(cudaEventRecord(stop));
+                require(cudaEventSynchronize(stop));
+                float ms = 0.0F;
+                require(cudaEventElapsedTime(&ms, start, stop));
+                return ms / repeats;
+            };
+            const auto a1 = time(false), b1 = time(true), b2 = time(true), a2 = time(false);
+            std::cout << "TIME WIDE_BF16_HEAD R=" << rows << " A1_ms=" << a1 << " B1_ms=" << b1
+                      << " B2_ms=" << b2 << " A2_ms=" << a2 << '\n';
+            require(cudaEventDestroy(stop));
+            require(cudaEventDestroy(start));
+        }
+    }
+    return true;
+}
+
 bool check_pitched_compact_head() {
     constexpr unsigned width = 256U, live = 255U, pitch = 256U, rows = 33U;
     constexpr auto row_bytes = strix::weight::Q8Storage::row_bytes(width);
@@ -638,13 +707,16 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-bench") return check_pitched_head(true) ? 0 : 1;
+    if (argc == 2 && std::string_view(argv[1]) == "--wide-head-bench") return check_padded_bf16_head(true) ? 0 : 1;
     if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-check")
-        return check_pitched_head(false) && check_pitched_head(false, true) && check_pitched_compact_head() ? 0 : 1;
+        return check_pitched_head(false) && check_pitched_head(false, true) && check_padded_bf16_head(false) &&
+               check_pitched_compact_head() ? 0 : 1;
     if (argc != 1) return 2;
     // One flushed line per check, so a run that ends abnormally still shows the last check it entered.
     const std::pair<const char*, bool (*)()> checks[] = {
         {"pitched cohort head", [] { return check_pitched_head(false); }},
         {"aligned cohort head", [] { return check_pitched_head(false, true); }},
+        {"padded BF16 head", [] { return check_padded_bf16_head(false); }},
         {"pitched compact cohort head", check_pitched_compact_head},
         {"norm and embedding", check_norm_and_embedding},
         {"attention prepare and output", check_attention_prepare_and_output},

@@ -317,6 +317,39 @@ inline void lanes_pick_scores(const char* checkpoint, weight::FormatId storage) 
     std::cout << "PASS Inkling Mini lanes pick: deferred rows read after a verify window and a prompt on another slot\n";
 }
 
+#if !defined(__HIPCC__)
+inline void singleton_screened_verify(const char* checkpoint) {
+    using LogitRows = MiniResidentDecoder::LogitRows;
+    MiniResidentDecoder decoder(checkpoint, 128U, 64U, true, MiniForwardBackend::default_step_graphs,
+                                 weight::kBf16WeightStorage, MiniResidentDecoder::kMaxVerifyRows);
+    if (!decoder.set_screened_head(true).screened) throw std::logic_error("singleton verify screen was declined");
+    const auto prompt = lane_prompt(0U);
+    constexpr unsigned token = 1733U, continuation = 1749U;
+    std::vector<float> verify_scores(kOutputVocabulary), expected(kOutputVocabulary), actual(kOutputVocabulary);
+    unsigned reference = 0U, next = 0U;
+    for (unsigned arm = 0U; arm < 3U; ++arm) {
+        decoder.reset_gate_session();
+        (void)decoder.prefill(prompt);
+        const auto before = decoder.screened_picks();
+        const auto verify = decoder.forward_rows(&token, 1U, arm == 1U ? LogitRows::scores : LogitRows::all,
+                                                arm == 0U ? std::span(verify_scores) : std::span<float>{});
+        unsigned top = 0U;
+        decoder.read_top(verify, 1U, &top);
+        if (decoder.screened_picks() - before != (arm == 2U ? 1U : 0U))
+            throw std::logic_error("singleton verify used the wrong screened head route");
+        decoder.commit(1U);
+        if (arm == 0U) {
+            reference = top;
+            next = decoder.decode(continuation, expected);
+        } else if (top != reference || decoder.decode(continuation, actual) != next ||
+                   std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)) != 0) {
+            throw std::runtime_error("singleton verify changed a pick or the committed continuation");
+        }
+    }
+    std::cout << "PASS Inkling Mini singleton verify: scored and screened picks and continuation agree\n";
+}
+#endif
+
 }  // namespace strix::inkling2::test
 
 int main(int argc, char** argv) {
@@ -329,6 +362,9 @@ int main(int argc, char** argv) {
             if (option == "--qualify-q8") storage = weight::kQ8WeightStorage;
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
+#if !defined(__HIPCC__)
+        if (storage == weight::kBf16WeightStorage) inkling2::test::singleton_screened_verify(argv[1]);
+#endif
         const auto reference = inkling2::test::screened_scores(argv[1], storage);
         static_cast<void>(reference);
         inkling2::test::lanes_pick_scores(argv[1], storage);

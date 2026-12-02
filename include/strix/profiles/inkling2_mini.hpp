@@ -7,6 +7,7 @@
 #include "strix/profile/tensor_w6.hpp"
 #include "strix/profile/tensor_weights.hpp"
 #include "strix/session/kv_form_matrix.hpp"
+#include "strix/serve/resident_head_policy.hpp"
 #include "strix/serve/resident_kv_format.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 #include "strix/weight/levers.hpp"
@@ -260,8 +261,8 @@ inline constexpr std::string_view kMiniControllerPlanes = "inkling2-mini-control
 // Exact lever: CUDA greedy picks that return no score row run the shared EXACT screened head
 // (cuda/core/head_screened.cuh over the BF16 unembed.weight, 8-bit plane built at load): the token and status of the full
 // head by construction (rigorous bound, every possible argmax is rescored by the incumbent row body and picked by the
-// incumbent rule). Steps that return or read scores (host logits, sampled lanes, verify rows, cohort programs) keep the
-// full head; a plane that cannot be built, or (served) would cost a KV slot, keeps the full head. CUDA only: HIP keeps its
+// incumbent rule). Greedy verify fits the same screen. Host logits and announced verify score reads use the full head.
+// A plane that cannot be built or would cost a KV slot keeps the full head. CUDA only: HIP keeps its
 // own binding (screened by default, STRIX_SCREENED_HEAD=0 = full head; set_screened_head is a no-op under __HIPCC__,
 // so HIP ignores the value). The default in every tier after the RTX identity receipts (cuda_pf2-kit); an explicit 0
 // keeps the incumbent full head. Switch: STRIX_INK_SCREENED_HEAD=0/1.
@@ -340,7 +341,8 @@ inline constexpr unsigned kMiniDenseQuery = 1U, kMiniDenseRelative = 2U, kMiniDe
                           kMiniDenseValue = 16U, kMiniDenseOutput = 32U, kMiniDenseAll = 63U;
 inline constexpr std::string_view kMiniWideGroupedMoe = "inkling2-mini-wide-grouped-moe@1";
 inline constexpr std::string_view kMiniBlockScaledMoeDecode = "inkling2-mini-block-scaled-moe-decode@1";
-inline constexpr std::string_view kMiniTensorHead = "inkling2-mini-tensor-head@1";
+inline constexpr std::string_view kMiniWideBf16Head = "inkling2-mini-wide-bf16-head@1";
+inline constexpr std::string_view kMiniTensorHead = "inkling2-mini-tensor-head@2";
 inline constexpr std::string_view kMiniTensorAttention = "inkling2-mini-tensor-attention@1";
 inline constexpr std::string_view kMiniTensorAttentionSchedule = "inkling2-mini-tensor-attention-schedule@2";
 inline constexpr std::string_view kMiniTensorDraft = "inkling2-mini-tensor-draft@1";
@@ -364,7 +366,7 @@ inline constexpr std::array<profile::LadderRow, 2> kMiniStartupLadder{{
      .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 41> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 42> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -527,7 +529,9 @@ inline constexpr std::array<profile::Lever, 41> kMiniLevers{{
      .source = "explicit HIP prefill measurement; awaits versioned quality and timing evidence",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"all", "v1"}}},
      .omit_builtin_ladder = true},
-    profile::tensor_weight_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD", "tensor-head-int8-row-screened@1",
+    profile::tensor_weight_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD", serve::kResidentInt8HeadIdentity,
+                                kMiniTensorFormatBands),
+    profile::tensor_weight_lever(kMiniWideBf16Head, "STRIX_RESIDENT_CUDA_HEAD_MMA3", serve::kResidentWideBf16HeadIdentity,
                                 kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION", "tensor-attention-e4m3-row@1",
                                 kMiniTensorFormatBands),

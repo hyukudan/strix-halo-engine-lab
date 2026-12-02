@@ -46,7 +46,7 @@ inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bo
     namespace formats = model_data::inkling2_mini::weights::tensor_formats;
     using lowprec::tensor_weight;
     const auto incumbent = profile::resolve_tensor_weights(tier,
-        {kMiniTensorHead, kMiniTensorAttention, kMiniTensorDraft, kMiniTensorW8A8},
+        {kMiniTensorHead, kMiniTensorAttention, kMiniTensorDraft, kMiniTensorW8A8, kMiniWideBf16Head},
         {tensor_weight(hip ? formats::hip::head : formats::cuda::head),
          tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr),
          tensor_weight(hip ? formats::hip::wo : formats::cuda::wo),

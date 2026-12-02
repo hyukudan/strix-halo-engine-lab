@@ -164,7 +164,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 41U, "Inkling profile includes the pending tensor attention schedule");
+    require(mini::kMiniProfile.table.size() == 42U, "Inkling profile includes the pending padded CUDA head");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -1236,41 +1236,21 @@ void test_screened_head_decision() {
                 mini::mini_head_field({true, mini::MiniHeadReason::hip_binding}) == "screened hip-binding" &&
                 mini::mini_head_field({false, mini::MiniHeadReason::hip_binding}) == "full hip-binding",
             "head startup field names");
-    // The per-append pick (MiniResidentDecoder::append): under the lever a one-row decode / prefill pick without host
-    // scores runs screened; a one-row verify window (verify_top of one row) and the partial-commit replay of one kept
-    // row (commit -> append(keep == 1, no scores, verify)) keep the full head; HIP's own binding is unchanged.
-    using mini::MiniAppendKind;
-    constexpr auto lever = mini::MiniHeadReason::lever;
-    constexpr auto hip = mini::MiniHeadReason::hip_binding;
-    require(mini::mini_screened_pick(lever, true, MiniAppendKind::decode, true, false, false) &&
-                mini::mini_screened_pick(lever, true, MiniAppendKind::prefill, true, false, false),
-            "lever: decode / prefill greedy pick runs screened");
-    require(!mini::mini_screened_pick(lever, true, MiniAppendKind::verify, true, false, false),
-            "lever: one-row verify window and the keep == 1 commit replay keep the full head");
-    require(!mini::mini_screened_pick(lever, true, MiniAppendKind::verify, false, false, false) &&
-                !mini::mini_screened_pick(lever, true, MiniAppendKind::verify, true, true, false),
-            "lever: replay without a pick and multi-row verify keep the full head");
-    require(!mini::mini_screened_pick(lever, true, MiniAppendKind::decode, true, false, true) &&
-                !mini::mini_screened_pick(lever, false, MiniAppendKind::decode, true, false, false),
-            "lever: host scores or an unbuilt plane keep the full head");
-    require(mini::mini_screened_pick(hip, true, MiniAppendKind::verify, true, false, false) &&
-                !mini::mini_screened_pick(hip, false, MiniAppendKind::verify, true, false, false),
-            "HIP binding keeps its rule");
-    // The CUDA cohort pass (decode_cohort): every lane picks through the lanes form of the screened head only under the
-    // lever, with no lane reading its scores, the lanes within the plane's scratch and the BF16 head as the full head.
-    require(mini::mini_cohort_lanes_screened(false, true, lever, 8U, 8U, false) &&
-                mini::mini_cohort_lanes_screened(false, true, lever, 1U, 16U, false),
-            "cohort: unread lanes within the scratch pick screened");
-    require(!mini::mini_cohort_lanes_screened(true, true, lever, 8U, 8U, false),
-            "cohort: a lane that reads its scores keeps the full head for the pass");
-    require(!mini::mini_cohort_lanes_screened(false, true, lever, 9U, 8U, false) &&
-                !mini::mini_cohort_lanes_screened(false, true, lever, 0U, 8U, false),
-            "cohort: lanes beyond the plane's scratch (or none) keep the full head");
-    require(!mini::mini_cohort_lanes_screened(false, false, lever, 8U, 8U, false) &&
-                !mini::mini_cohort_lanes_screened(false, true, mini::MiniHeadReason::kv_slot, 8U, 8U, false) &&
-                !mini::mini_cohort_lanes_screened(false, true, hip, 8U, 8U, false) &&
-                !mini::mini_cohort_lanes_screened(false, true, lever, 8U, 8U, true),
-            "cohort: no plane, a released plane, HIP's binding or a compact head keep the full head");
+    using strix::serve::resident_screened_pick;
+    using strix::serve::resident_screened_rows;
+    require(resident_screened_pick(true, true, false, false),
+            "a built plane serves a single greedy pick, including verify and partial commit");
+    require(!resident_screened_pick(false, true, false, false) &&
+                !resident_screened_pick(true, false, false, false) &&
+                !resident_screened_pick(true, true, true, false) &&
+                !resident_screened_pick(true, true, false, true),
+            "single picks need a plane, a pick request and no score reader");
+    require(resident_screened_rows(true, false, 8U, 8U) &&
+                !resident_screened_rows(true, true, 8U, 8U) &&
+                !resident_screened_rows(false, false, 8U, 8U) &&
+                !resident_screened_rows(true, false, 9U, 8U) &&
+                !resident_screened_rows(true, false, 0U, 8U),
+            "verify and cohort windows screen within capacity only on the pick-only head");
     require(mini::mini_screen_lanes(8U, 16U) == 16U && mini::mini_screen_lanes(8U, 4U) == 8U &&
                 mini::mini_screen_lanes(0U, 0U) == 1U,
             "screen scratch serves a whole verify window and a whole cohort pass");
@@ -1454,6 +1434,43 @@ void test_startup_profile() {
             "an explicit expert image takes precedence over automatic coda");
 }
 
+void test_cuda_wide_head() {
+    using strix::serve::resident_cuda_mma_head_outputs;
+    using strix::serve::resident_logit_pitch;
+    require(resident_cuda_mma_head_outputs(2304U, 200058U, 201024U) == 200064U &&
+                resident_cuda_mma_head_outputs(2304U, 200064U, 200064U) == 200064U &&
+                resident_cuda_mma_head_outputs(2304U, 200058U, 200063U) == 0U &&
+                resident_cuda_mma_head_outputs(2308U, 200058U, 201024U) == 0U &&
+                resident_cuda_mma_head_outputs(0U, 0U, 0U) == 0U &&
+                resident_cuda_mma_head_outputs(32U, UINT32_MAX, UINT32_MAX) == 0U,
+            "CUDA tiles the physical vocabulary only when resident rows and K allow it");
+    require(resident_logit_pitch(false, 2304U, 200058U, 201024U) == 200064U &&
+                resident_logit_pitch(true, 2304U, 200058U, 201024U) == 200060U &&
+                resident_logit_pitch(false, 2304U, 200058U, 200063U) == 200060U,
+            "only CUDA uses the physical MMA pitch");
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto args = inputs(name);
+        const auto baseline = profile::resolve(mini::kMiniProfile, args);
+        require(!mini::mini_tensor_weights(baseline, false).wide_bf16_head,
+                "padded MMA3 is off before qualification");
+        args.env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_RESIDENT_CUDA_HEAD_MMA3" ? "1" : nullptr;
+        };
+        bool refused = false;
+        try {
+            const auto candidate = profile::resolve(mini::kMiniProfile, args);
+            const auto cuda = mini::mini_tensor_weights(candidate, false);
+            require(name != profile::Name::standard && cuda.wide_bf16_head &&
+                        !mini::mini_tensor_weights(candidate, true).wide_bf16_head &&
+                        candidate.fingerprint() != baseline.fingerprint(),
+                    "explicit padded MMA3 is CUDA FAST/TURBO with a distinct identity");
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused == (name == profile::Name::standard), "EXACT refuses the padded MMA3 head");
+    }
+}
+
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
@@ -1504,7 +1521,8 @@ void test_tensor_formats() {
                 hip.head == TensorWeight::int8_row && hip.drafter == TensorWeight::int8_row &&
                 hip.qkvr == TensorWeight::e4m3_row && hip.wo == TensorWeight::e4m3_row,
                 "FAST and TURBO use the backend's TOML formats");
-        require(!cuda.activation8 && !hip.activation8, "weight candidates retain A16 without a receipt");
+        require(!cuda.activation8 && !hip.activation8 && cuda.head_activation8() && !hip.head_activation8(),
+                "the explicit CUDA INT8 head uses A8 only at wide M without changing other roles");
         require(!cuda.attention_candidate && !hip.attention_candidate, "attention schedule is pending by default");
 
         auto optimized = inputs(name);
@@ -1536,6 +1554,7 @@ void test_tensor_formats() {
             for (const bool hip_backend : {false, true}) {
                 const auto formats = mini::mini_tensor_weights(one, hip_backend);
                 require((formats.head == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_HEAD") &&
+                        formats.head_activation8() == (!hip_backend && flag == "STRIX_INK_TENSOR_HEAD") &&
                         formats.attention() == (flag == "STRIX_INK_TENSOR_ATTENTION") &&
                         (formats.drafter == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_DRAFT"),
                         "one switch controls one weight role");
@@ -1561,6 +1580,7 @@ int main() {
         test_wide_grouped_decode();
         test_block_scaled_moe_decode();
         test_tensor_formats();
+        test_cuda_wide_head();
         test_startup_profile();
         test_prompt_fp8_resolution();
         test_prefill_measurement_options();
