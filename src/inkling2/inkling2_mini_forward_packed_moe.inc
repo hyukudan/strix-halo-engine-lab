@@ -101,8 +101,7 @@
         }
         if (chunk_kind_ != MiniAppendKind::prefill) {
             if (const auto status = moe_core::grouped_decode::try_launch<kExperts, TopK>(
-                    format, rows, batch, scratch, stream_, integer_kind_ == MiniAppendKind::verify,
-                    programs_.greedy_slot_window())) {
+                    format, rows, batch, scratch, stream_, integer_kind_ == MiniAppendKind::verify)) {
                 check(*status);
                 return;
             }

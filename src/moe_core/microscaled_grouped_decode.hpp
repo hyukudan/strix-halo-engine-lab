@@ -489,13 +489,13 @@ template<unsigned Experts, unsigned TopK>
 [[nodiscard]] inline std::optional<microscaled_r1::VerifyUnionError> try_launch(
     weight::microscaled::MatrixFormat format, unsigned rows, const microscaled_r1::Args& args,
     const microscaled_r1::GroupedDecodeWorkspace& scratch, microscaled_r1::VerifyUnionStream stream,
-    bool verify_window = false, bool greedy_slot_window = false) {
+    bool verify_window = false) {
 #if defined(__HIPCC__)
     constexpr bool hip = true;
 #else
     constexpr bool hip = false;
 #endif
-    const bool narrow_verify = verify_window && narrow_verify_enabled(grouped_verify_mode(), hip, greedy_slot_window);
+    const bool narrow_verify = verify_window && narrow_verify_enabled(grouped_verify_mode(), hip);
     const auto packed_mode = packed_rows_mode();
     const bool incumbent = admit_packed_rows(rows, packed_mode, narrow_verify);
 #if defined(__HIPCC__)

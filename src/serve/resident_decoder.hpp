@@ -571,9 +571,7 @@ public:
         validate_inputs(state, ids, {});
         last_logit_rows_ = 0U;  // the window's score rows are not a decode_slots window
         const auto picks = std::span(verify_top_).first(ids.size());
-        backend_.programs().with_greedy_slot_window(!reads_scores, [&] {
-            (void)append(state, ids, true, {}, ResidentAppendKind::verify, picks, nullptr, reads_scores);
-        });
+        (void)append(state, ids, true, {}, ResidentAppendKind::verify, picks, nullptr, reads_scores);
         staged_window_ = slot;
         staged_window_score_rows_ = reads_scores ? static_cast<unsigned>(ids.size()) : 0U;
         std::ranges::copy(picks, top.begin());

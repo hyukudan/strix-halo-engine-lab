@@ -99,16 +99,18 @@ int main() {
 
     namespace grouped_decode = strix::moe_core::grouped_decode;
     using enum grouped_decode::PackedRowsMode;
-    constexpr bool greedy_hip = grouped_decode::narrow_verify_enabled(automatic, true, true);
-    static_assert(!greedy_hip);
-    static_assert(!grouped_decode::admit_packed_rows(2U, automatic, greedy_hip));
-    static_assert(!grouped_decode::admit_packed_rows(7U, automatic, greedy_hip));
-    static_assert(grouped_decode::admit_packed_rows(8U, automatic, greedy_hip));
-    static_assert(grouped_decode::narrow_verify_enabled(automatic, true, false));
-    static_assert(grouped_decode::narrow_verify_enabled(automatic, false, true));
-    static_assert(grouped_decode::narrow_verify_enabled(on, true, true));
-    static_assert(!grouped_decode::narrow_verify_enabled(off, true, false));
-    static_assert(!grouped_decode::narrow_verify_enabled(off, false, true));
+    // HIP automatic keeps the incumbent row launch for narrow verify windows; CUDA admits from 2 rows.
+    constexpr bool hip_auto = grouped_decode::narrow_verify_enabled(automatic, true);
+    constexpr bool cuda_auto = grouped_decode::narrow_verify_enabled(automatic, false);
+    static_assert(!hip_auto && cuda_auto);
+    static_assert(!grouped_decode::admit_packed_rows(2U, automatic, hip_auto));
+    static_assert(!grouped_decode::admit_packed_rows(7U, automatic, hip_auto));
+    static_assert(grouped_decode::admit_packed_rows(8U, automatic, hip_auto));
+    static_assert(grouped_decode::admit_packed_rows(2U, automatic, cuda_auto));
+    static_assert(grouped_decode::narrow_verify_enabled(on, true));
+    static_assert(grouped_decode::narrow_verify_enabled(on, false));
+    static_assert(!grouped_decode::narrow_verify_enabled(off, true));
+    static_assert(!grouped_decode::narrow_verify_enabled(off, false));
     using Geometry = strix::device::LaunchGeometry;
     static_assert(r1::gate_up_launch(1152U, 8U, 8U) == Geometry{{72, 64, 1}, {256, 1, 1}, 0});
     static_assert(r1::down_combine_launch(2304U, 8U) == Geometry{{576, 8, 1}, {256, 1, 1}, 0});

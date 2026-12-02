@@ -21,11 +21,12 @@ constexpr bool admit_packed_rows(unsigned rows, PackedRowsMode mode, bool narrow
            rows <= exec::kCohortTableMaxRows;
 }
 
-constexpr bool narrow_verify_enabled(PackedRowsMode mode, bool hip, bool greedy_slot_window) {
-    // On HIP the serial greedy selector prices this window against a direct
-    // one-row append. Keep the incumbent row launch for that comparison.
-    return mode == PackedRowsMode::on ||
-           (mode == PackedRowsMode::automatic && !(hip && greedy_slot_window));
+constexpr bool narrow_verify_enabled(PackedRowsMode mode, bool hip) {
+    // HIP keeps the incumbent row launch for narrow verify windows (2..7 rows) unless
+    // STRIX_MOE_GROUPED_VERIFY=1 asks for the grouped plan: on gfx1151 the per-window
+    // route-union cost exceeds its expert reuse at these widths (Inkling C1 served,
+    // ids equal, grouped 26.2 vs incumbent 30.5 tok/s). CUDA keeps the grouped plan.
+    return mode == PackedRowsMode::on || (mode == PackedRowsMode::automatic && !hip);
 }
 
 inline PackedRowsMode grouped_verify_mode() {
