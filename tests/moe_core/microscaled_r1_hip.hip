@@ -9,8 +9,9 @@
 //           compare by diffing their digest lines;
 //   bench (--bench): ms per launch (whole launch, gate_up only, down_combine only) at 1 / 2 / 4 / 8 .. 16 rows;
 //          above kMaxRows also "chnk" (launch_rows' default chunks of kMaxRows rows, the incumbent cohort launch) and
-//          "untl" (the one launch in the incumbent (block, unit) start order). Each timed launch takes the next of 16
+//          "untl" (the old tail-ahead kernels in untiled start order). Each timed launch takes the next of 16
 //          route sets, so consecutive launches read different experts.
+//   --check-tail-rows checks just 8 and 9 rows in all three banks, including non-finites in the last live row.
 //   --bench-verify-rows times 1 / 2 / 4 / 8 uniform rows without the digest suite.
 //   --bench-grouped-decode times compact NVFP4 and MXFP8 at 8 / 32 / 64 rows.
 // Exit 0 only when every check passes.
@@ -196,8 +197,8 @@ std::vector<T> fetch(const T* device, std::size_t count) {
 }
 
 void poison(Buffers& b) {
-    CHECK_HIP(hipMemset(b.output, 0x7B, sizeof(float) * kRowsMax * kHidden));
-    CHECK_HIP(hipMemset(b.activation, 0x5A, sizeof(std::uint16_t) * kRowsMax * kTopK * kFfn));
+    CHECK_HIP(hipMemset(b.output, 0x7B, sizeof(float) * b.capacity * kHidden));
+    CHECK_HIP(hipMemset(b.activation, 0x5A, sizeof(std::uint16_t) * b.capacity * kTopK * kFfn));
 }
 
 std::uint64_t fnv(std::uint64_t h, const void* data, std::size_t bytes) {
@@ -227,14 +228,24 @@ bool run_case(const Bank& bank, Buffers& b, unsigned rows, Mode mode, unsigned v
     upload_case(b, ids, rows, rng, failed, variant == 3U);
     poison(b);
     if (r1::launch<F, kTopK>(b.args(bank.matrices), nullptr, rows) != hipSuccess) return false;
-    const auto out = fetch(b.output, std::size_t{rows} * kHidden);
-    const auto act = fetch(b.activation, std::size_t{rows} * kTopK * kFfn);
+    const unsigned guard_rows = rows < b.capacity ? 1U : 0U;
+    constexpr std::size_t activation_words = kTopK * kFfn;
+    const auto live_output = std::size_t{rows} * kHidden;
+    const auto live_activation = std::size_t{rows} * activation_words;
+    const auto out = fetch(b.output, live_output + guard_rows * kHidden);
+    const auto act = fetch(b.activation, live_activation + guard_rows * activation_words);
+    if (!untouched(out, live_output, guard_rows * kHidden, 0x7B) ||
+        !untouched(act, live_activation, guard_rows * activation_words, 0x5A)) {
+        std::fprintf(stderr, "%s FAIL rows %u mode %s variant %u: a store reached the row after the live batch\n",
+                     name, rows, mode_name(mode), variant);
+        return false;
+    }
     if (rows > r1::kMaxRows) {
         // The incumbent cohort launch: stream-ordered chunks of kMaxRows rows (default scratch). Same output words.
         poison(b);
         if (r1::launch_rows<F, kTopK>(b.args(bank.matrices), nullptr, rows) != hipSuccess) return false;
-        const auto chunked = fetch(b.output, std::size_t{rows} * kHidden);
-        if (std::memcmp(chunked.data(), out.data(), sizeof(float) * out.size()) != 0) {
+        const auto chunked = fetch(b.output, live_output);
+        if (std::memcmp(chunked.data(), out.data(), sizeof(float) * live_output) != 0) {
             std::fprintf(stderr, "%s FAIL rows %u mode %s variant %u: one launch differs from kMaxRows chunks\n", name,
                          rows, mode_name(mode), variant);
             return false;
@@ -242,15 +253,15 @@ bool run_case(const Bank& bank, Buffers& b, unsigned rows, Mode mode, unsigned v
         poison(b);
         if (r1::launch_rows<F, kTopK>(b.args(bank.matrices), nullptr, rows, r1::kMaxLaunchRows) != hipSuccess)
             return false;
-        const auto whole = fetch(b.output, std::size_t{rows} * kHidden);
-        if (std::memcmp(whole.data(), out.data(), sizeof(float) * out.size()) != 0) {
+        const auto whole = fetch(b.output, live_output);
+        if (std::memcmp(whole.data(), out.data(), sizeof(float) * live_output) != 0) {
             std::fprintf(stderr, "%s FAIL rows %u mode %s variant %u: launch_rows(scratch %u) differs\n", name, rows,
                          mode_name(mode), variant, r1::kMaxLaunchRows);
             return false;
         }
     }
-    std::uint64_t h = fnv(0xCBF29CE484222325ULL, out.data(), sizeof(float) * out.size());
-    h = fnv(h, act.data(), sizeof(std::uint16_t) * act.size());
+    std::uint64_t h = fnv(0xCBF29CE484222325ULL, out.data(), sizeof(float) * live_output);
+    h = fnv(h, act.data(), sizeof(std::uint16_t) * live_activation);
     all = fnv(all, &h, sizeof(h));
     std::printf("digest %s rows %u mode %-7s variant %u %016llx\n", name, rows, mode_name(mode), variant,
                 static_cast<unsigned long long>(h));
@@ -288,16 +299,22 @@ bool run_case(const Bank& bank, Buffers& b, unsigned rows, Mode mode, unsigned v
         poison(b);
         if (r1::launch<F, kTopK>(b.args(bank.matrices, row), nullptr, 1U) != hipSuccess) return false;
         const auto one = fetch(b.output + std::size_t{row} * kHidden, kHidden);
-        const auto one_act = fetch(b.activation, std::size_t{kTopK} * kFfn);
+        const auto one_act = fetch(b.activation, activation_words);
         const bool stored = failed != static_cast<int>(row) && !(variant == 2U && row == rows - 1U);
         const bool same_out = !stored || std::memcmp(one.data(), out.data() + std::size_t{row} * kHidden,
                                                      sizeof(float) * kHidden) == 0;
-        const bool same_act = failed == static_cast<int>(row) ||
-                              std::memcmp(one_act.data(), act.data() + std::size_t{row} * kTopK * kFfn,
-                                          sizeof(std::uint16_t) * kTopK * kFfn) == 0;
+        const auto* batch_act = act.data() + std::size_t{row} * activation_words;
+        const auto mismatch = std::mismatch(one_act.data(), one_act.data() + activation_words, batch_act);
+        const bool same_act = failed == static_cast<int>(row) || mismatch.first == one_act.data() + activation_words;
         if (!same_out || !same_act) {
             std::fprintf(stderr, "%s FAIL rows %u mode %s variant %u row %u: %s differs from the one-row launch\n",
                          name, rows, mode_name(mode), variant, row, same_out ? "activation" : "output");
+            if (!same_act) {
+                const auto offset = static_cast<std::size_t>(mismatch.first - one_act.data());
+                std::fprintf(stderr, "activation slot %zu column %zu: batch=%04x one=%04x\n",
+                             offset / kFfn, offset % kFfn, static_cast<unsigned>(*mismatch.second),
+                             static_cast<unsigned>(*mismatch.first));
+            }
             return false;
         }
     }
@@ -323,7 +340,7 @@ bool check(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, un
 }
 
 // part 0: the whole launch; 1: gate_up only; 2: down_combine only (reads the activation already in place); 3: the
-// whole launch through launch_rows' default chunks; 4: the whole launch in the incumbent start order. Returns the
+// whole launch through launch_rows' default chunks; 4: the old tail-ahead kernels in untiled start order. Returns the
 // launch status of every kernel it submitted (the first failure), so a refused or failed launch never times as a
 // fast one.
 template <MatrixFormat F>
@@ -332,7 +349,7 @@ template <MatrixFormat F>
     if (part == 0U) return r1::launch<F, kTopK>(args, nullptr, rows);
     if (part == 3U) return r1::launch_rows<F, kTopK>(args, nullptr, rows);  // default scratch: chunks of kMaxRows rows
     namespace d = r1::detail;
-    if (part == 4U) {  // the whole launch in the incumbent (block, unit) start order (no tile budget)
+    if (part == 4U) {  // Raw tail-ahead kernels for timing only.
         const auto order = r1::gate_up_rows_order<F>(kFfn, kHidden, rows, kTopK, d::kGateColumns, 0U);
         const auto down = r1::down_combine_grid(kHidden, rows, d::kDownColumns);
         d::gate_up_rows<F, kTopK><<<order.units * order.blocks, d::kThreads, r1::staged_input_bytes<F>(kHidden)>>>(
@@ -341,15 +358,8 @@ template <MatrixFormat F>
         d::down_combine_rows<F, kTopK><<<dim3(down.x, down.y), d::kThreads>>>(args);
         return hipGetLastError();
     }
-    if (part == 1U) {
-        const auto one = r1::gate_up_grid(kFfn, rows, kTopK, d::kGateColumns);
-        const auto many = r1::gate_up_rows_order<F>(kFfn, kHidden, rows, kTopK, d::kGateColumns,
-                                                    d::current_rows_cache_bytes(F, args, kTopK, rows));
-        const unsigned lds = r1::staged_input_bytes<F>(kHidden);
-        if (rows == 1U) d::gate_up<F, kTopK><<<dim3(one.x, one.y), d::kThreads, lds>>>(args);
-        else d::gate_up_rows<F, kTopK><<<many.units * many.blocks, d::kThreads, lds>>>(args, many);
-    } else return d::enqueue_down_combine<F, kTopK>(args, nullptr, rows);
-    return hipGetLastError();
+    if (part == 1U) return d::enqueue_gate_up<F, kTopK>(args, nullptr, rows);
+    return d::enqueue_down_combine<F, kTopK>(args, nullptr, rows);
 }
 
 // Read floor (bench only): every code and block-scale byte of the listed experts' gate_up (which 0) or down (which 1)
@@ -570,23 +580,26 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    const bool tail_only = argc > 1 && std::strcmp(argv[1], "--check-tail-rows") == 0;
+    const unsigned first_rows = tail_only ? r1::kMaxRows : 1U;
+    const unsigned last_rows = tail_only ? r1::kMaxRows + 1U : r1::kMaxRows;
     bool ok = true;
     {
         const Bank nv(MatrixFormat::nvfp4);
-        ok = check<MatrixFormat::nvfp4>(nv, b, rng, "nvfp4") && ok;
+        ok = check<MatrixFormat::nvfp4>(nv, b, rng, "nvfp4", first_rows, last_rows) && ok;
         if (run_bench) bench<MatrixFormat::nvfp4>(nv, b, rng, "nvfp4", one_row);
     }
     {
         const Bank mx(MatrixFormat::mxfp8);
-        ok = check<MatrixFormat::mxfp8>(mx, b, rng, "mxfp8") && ok;
+        ok = check<MatrixFormat::mxfp8>(mx, b, rng, "mxfp8", first_rows, last_rows) && ok;
         if (run_bench) bench<MatrixFormat::mxfp8>(mx, b, rng, "mxfp8", one_row);
     }
     {
         // NVFP4 scale planes at odd addresses: the same streamed arithmetic (digests equal the base build's).
         const Bank odd(MatrixFormat::nvfp4, true);
-        ok = check<MatrixFormat::nvfp4>(odd, b, rng, "nvfp4odd") && ok;
+        ok = check<MatrixFormat::nvfp4>(odd, b, rng, "nvfp4odd", first_rows, last_rows) && ok;
     }
-    {
+    if (!tail_only) {
         // One rows launch above kMaxRows (kMaxLaunchRows): its own random stream after the incumbent cases.
         std::mt19937 wide(20261124U + 16U);
         const Bank nv(MatrixFormat::nvfp4);

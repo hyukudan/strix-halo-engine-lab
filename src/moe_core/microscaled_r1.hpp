@@ -28,8 +28,10 @@
 #if defined(__HIPCC__)
 #include "core/nvfp4_bf16_table.hpp"
 #include "core/streaming_weight_load.hpp"
+#include "strix/profile/decline.hpp"
 
 #include <cstdio>
+#include <iostream>
 #include <mutex>
 #include <optional>
 #elif defined(__CUDACC__) && !defined(STRIX_MOE_R1_SCALAR_DOT)
@@ -111,12 +113,10 @@ inline bool fits(const Args& a) {
 // output bits equal a one-row launch on row r. Experts shared by two rows are read once per row (no dedup): the one-row
 // body beats the grouped tile kernel per routed expert while distinct experts / assignments stays high (verify widths).
 inline constexpr unsigned kMaxRows = 8U;
-// Rows of one plain rows launch (launch(): gate_up_rows / down_combine_rows on HIP, the two-dimensional kernels on
-// CUDA). Those kernels take the routed assignment and the row from the grid and are not instantiated per row count, so
-// a launch of up to kMaxLaunchRows rows runs the CTAs of the kMaxRows chunks it replaces (same machine code, same bits)
-// in one grid: assignments of different rows that share an expert then read it inside one launch, where the tile order
-// (RowsOrder) keeps the shared reads in the cache, instead of once per chunk. The forms whose shared arrays or
-// admissions are sized by kMaxRows (inline route, tail, step and union forms) keep kMaxRows.
+// The plain kernels take the routed assignment and row from the grid, with a single instantiation per geometry.
+// This permits up to kMaxLaunchRows rows per launch. HIP may tile the gate-up CTA order (RowsOrder) to reuse weights
+// in cache. The forms whose shared arrays or admissions are sized by kMaxRows (inline route, tail, step and union
+// forms) keep kMaxRows.
 inline constexpr unsigned kMaxLaunchRows = 16U;
 // A separate, opt-in cap for the eager rows kernels. Captures and the measured cache-budget table keep their caps.
 inline constexpr unsigned kWideLaunchRows = r1_route::kWideUnionRows;
@@ -2286,6 +2286,28 @@ void down_combine_paired(Args args, unsigned stage_stride, Tail... tail) {
     down_combine_ranked<Format, TopK, kDownColumns, false, true>(args, StableExpertRank{}, stage_stride, tail...);
 }
 
+// Pending native qualification of the alternate schedules, use the same compiled kernels for NVFP4/MXFP8 at
+// every per-row batch width. The different tail-ahead and union bodies can propagate different NaN bits.
+template <packed::MatrixFormat Format>
+inline constexpr bool kHipReferenceRows =
+    Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8;
+
+inline bool hip_whole_expert_selected() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_R1_WHOLE_EXPERT", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline void record_hip_rows_decline() {
+    static const bool recorded = [] {
+        profile::record_decline({"STRIX_MOE_R1_WHOLE_EXPERT", "0", "one-row-kernels",
+                                 profile::DeclineOrigin::backend, {},
+                                 "HIP microscaled R1 alternate multi-row schedules lack bitwise identity on non-finite rows"},
+                                std::cerr);
+        return true;
+    }();
+    (void)recorded;
+}
+
 struct HipRowsDeviceKey {
     std::array<char, sizeof(hipDeviceProp_t::gcnArchName)> arch{};
     unsigned multiprocessors = 0U;
@@ -2331,7 +2353,7 @@ inline bool paired_down_selected() {
     return arch == "gfx1151" || arch.starts_with("gfx1151:");
 }
 
-// The single-row candidate keeps each expert's K order and the stable combine, while
+// The paired candidate keeps each expert's K order and the stable combine, while
 // doubling the weight rows in flight per expert and sharing its last activation span.
 template <packed::MatrixFormat Format, unsigned TopK, class... Tail>
 inline hipError_t enqueue_down_combine(const Args& args, hipStream_t stream, unsigned rows, Tail... tail) {
@@ -2339,17 +2361,20 @@ inline hipError_t enqueue_down_combine(const Args& args, hipStream_t stream, uns
     if constexpr (TopK <= kPairedDownMaxTopK && !kTablePacked<Format>) {
         const unsigned blocks = down_blocks(args.hidden, kPairedDownColumns);
         constexpr auto threads = kPairedDownThreads<TopK>;
-        if (rows == 1U && grid_launchable(blocks, 1U, threads, kHipGridLimits) && paired_down_selected()) {
+        if ((rows == 1U || kHipReferenceRows<Format>) &&
+            grid_launchable(blocks, rows, threads, kHipGridLimits) && paired_down_selected()) {
             const auto address = reinterpret_cast<std::uintptr_t>(args.activation);
+            // A nonzero staging stride requires a chunk-aligned width. Every row then has the same alignment.
             const unsigned stride =
                 address % alignof(CodeChunk) == 0U ? paired_down_stage_stride<Format>(args.intermediate) : 0U;
             const auto bytes = std::size_t{stride} * TopK * sizeof(std::uint16_t);
-            down_combine_paired<Format, TopK, Tail...><<<blocks, threads, bytes, stream>>>(args, stride, tail...);
+            down_combine_paired<Format, TopK, Tail...><<<dim3(blocks, rows), threads, bytes, stream>>>(
+                args, stride, tail...);
             return hipGetLastError();
         }
     }
     const auto grid = dim3(down_blocks(args.hidden, kDownColumns), rows);
-    if constexpr (kTail) {
+    if constexpr (kTail || kHipReferenceRows<Format>) {
         down_combine<Format, TopK, kDownColumns, EntryComplete, Tail...><<<grid, kThreads, 0, stream>>>(args, tail...);
     } else if (rows == 1U) {
         down_combine<Format, TopK><<<grid, kThreads, 0, stream>>>(args);
@@ -2360,21 +2385,24 @@ inline hipError_t enqueue_down_combine(const Args& args, hipStream_t stream, uns
 }
 
 // The HIP gate-up launch of launch() and launch_tail(): every HIP gate_up / gate_up_rows launch passes
-// staged_input_bytes(hidden) of dynamic LDS (the CTA stages its input row there); several rows take the tail-ahead
-// kernel.
+// staged_input_bytes(hidden) of dynamic LDS (the CTA stages its input row there).
 template <packed::MatrixFormat Format, unsigned TopK>
 inline hipError_t enqueue_gate_up(const Args& args, hipStream_t stream, unsigned rows) {
     const unsigned columns = gate_blocks(args.intermediate, kGateColumns);
     const unsigned staged = staged_input_bytes<Format>(args.hidden);
-    const auto budget = rows == 1U ? std::uint64_t{0U} : current_rows_cache_bytes(Format, args, TopK, rows);
-    const auto order = rows == 1U ? RowsOrder{}
-                                  : gate_up_rows_order<Format>(args.intermediate, args.hidden, rows, TopK,
-                                                               kGateColumns, budget);
-    if (rows == 1U || !rows_order_launchable(order, kThreads, kBackendGridLimits)) {
-        gate_up<Format, TopK><<<dim3(columns, rows * TopK), kThreads, staged, stream>>>(args);
-    } else {
-        gate_up_rows<Format, TopK><<<order.units * order.blocks, kThreads, staged, stream>>>(args, order);
+    if constexpr (!kHipReferenceRows<Format>) {
+        if (rows > 1U) {
+            const auto budget = current_rows_cache_bytes(Format, args, TopK, rows);
+            const auto order = gate_up_rows_order<Format>(args.intermediate, args.hidden, rows, TopK,
+                                                         kGateColumns, budget);
+            if (rows_order_launchable(order, kThreads, kBackendGridLimits)) {
+                gate_up_rows<Format, TopK><<<order.units * order.blocks, kThreads, staged, stream>>>(args, order);
+                return hipGetLastError();
+            }
+        }
     }
+    // Each CTA reads exactly one (row, slot) or returns on its failure/invalid route.
+    gate_up<Format, TopK><<<dim3(columns, rows * TopK), kThreads, staged, stream>>>(args);
     return hipGetLastError();
 }
 #endif
@@ -2703,7 +2731,7 @@ template <packed::MatrixFormat Format, unsigned TopK>
 inline hipError_t launch(const Args& source, hipStream_t stream, unsigned rows = 1U,
                          bool expert_union = expert_union_selected(), bool wide_rows = false) {
     Args args = source;
-    constexpr auto success = hipSuccess;
+    [[maybe_unused]] constexpr auto success = hipSuccess;
     constexpr auto invalid = hipErrorInvalidValue;
 #else
 inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows = 1U,
@@ -2716,12 +2744,13 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
     if (!fits_rows<Format, TopK>(args, rows, kBackendGridLimits, Grids::both, row_limit)) return invalid;
 
 #if defined(__HIPCC__)
-    if constexpr (TopK <= 256U / kMaxLaunchRows &&
-                  (Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8)) {
-        static const bool whole_expert =
-            strix::envcfg::flag("STRIX_MOE_R1_WHOLE_EXPERT", false, strix::EnvFlagMatch::exact);
-        if (const auto status = try_launch_hip_whole_expert<Format, TopK>(args, rows, stream, whole_expert))
-            return *status;
+    if constexpr (detail::kHipReferenceRows<Format>) {
+        const bool whole_expert = detail::hip_whole_expert_selected();
+        if constexpr (TopK <= 256U / kMaxLaunchRows) {
+            if (const auto status = try_launch_hip_whole_expert<Format, TopK>(args, rows, stream, whole_expert))
+                return *status;
+        }
+        if (rows > 1U && !whole_expert) detail::record_hip_rows_decline();
     }
 #endif
 
@@ -2729,7 +2758,11 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
     bool union_gate = false;
     args.stream_weights = serve::resident_tail_overlap_enabled();
 #if defined(__HIPCC__) || defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
-    if constexpr (TopK <= 256U / kMaxLaunchRows) {
+    if constexpr (TopK <= 256U / kMaxLaunchRows
+#if defined(__HIPCC__)
+                  && !detail::kHipReferenceRows<Format>
+#endif
+    ) {
         const auto try_union = [&]<unsigned Capacity>() {
             constexpr auto grids = kUnionDown<Format> ? Grids::both : Grids::gate;
             if (!fits_union<Format, TopK, Capacity>(args, rows, kBackendGridLimits, grids)) return success;

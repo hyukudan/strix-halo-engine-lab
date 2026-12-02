@@ -18,12 +18,13 @@ class BenchStatusTest(unittest.TestCase):
         self.assertRegex(warm, r"CHECK_HIP\(\s*launch_part<F>\([^;]*,\s*0U\)\s*\);")
         self.assertRegex(timed, r"CHECK_HIP\(\s*launch_part<F>\([^;]*,\s*part\)\s*\);")
 
-    def test_raw_part_launch_status_is_returned_immediately(self):
+    def test_part_launch_status_is_returned_immediately(self):
         self.assertRegex(
             LAUNCH_PART,
-            r"if \(rows == 1U\) d::gate_up<[^;]+;\s*else d::gate_up_rows<[^;]+;\s*}"
-            r"\s*else return d::enqueue_down_combine<F, kTopK>\(args, nullptr, rows\);"
-            r"\s*return hipGetLastError\(\);",
+            r"d::gate_up_rows<[^;]+;\s*if \(const auto status = hipGetLastError\(\); status != hipSuccess\) return status;"
+            r"\s*d::down_combine_rows<[^;]+;\s*return hipGetLastError\(\);\s*}"
+            r"\s*if \(part == 1U\) return d::enqueue_gate_up<F, kTopK>\(args, nullptr, rows\);"
+            r"\s*return d::enqueue_down_combine<F, kTopK>\(args, nullptr, rows\);",
         )
 
     def test_read_floor_launch_status_is_checked_immediately(self):

@@ -7506,18 +7506,18 @@ The GLM FAST prefill band ([glm-pf-wmma-x](#glm-pf-wmma-x)) is admitted per meas
 <a id="moe-r1-union-hip-plan"></a>
 ## HIP microscaled R1 plan: one weight read per routed expert for 8+ cohort rows
 
-**Engine:** `shared`. **Control:** STRIX_MOE_R1_UNION (read once) or the expert_union parameter of microscaled_r1::launch / launch_rows. **Default:** on for HIP at 8 or more rows per launch. CUDA takes the shared plan with `STRIX_MOE_R1_UNION=1` and is pending device qualification.
+**Engine:** `shared`. **Control:** STRIX_MOE_R1_UNION (read once) or the expert_union parameter of microscaled_r1::launch / launch_rows. **Default:** The HIP per-row path batches the one-row kernels for NVFP4 and MXFP8. It declines the alternate multi-row schedules when `STRIX_MOE_R1_WHOLE_EXPERT=0`. CUDA takes the shared union plan with `STRIX_MOE_R1_UNION=1` and is pending device qualification.
 
 A served cohort pass routes R rows x 8 slots; at C8 the 64 assignments fall on about 44 distinct experts. The rows kernels read and decode an expert once per assignment and round each input per wave. The plan's gate_up union reads and decodes each chunk of an expert's weights once for all rows routed to it (up to 4 rows per pass: 8 inputs of accumulators spill on gfx1151), with the pass rows rounded once to BF16 codes in LDS (4 codes of padding per chunk: one bank pair per lane). The down projection keeps the rows kernel in nvfp4 (the union down is slower there) and runs the union in mxfp8.
 
 The CUDA body shares each packed load among up to four inputs in registers. For higher fanout it stages the packed tile in shared memory once and reuses it for subsequent groups of inputs. The CUDA bench `cuda_core_moe_r1_route_union_bench` checks both expert formats and accepts recorded router calls with `--routes FILE`.
 
 - **Shared home:** src/moe_core/microscaled_r1.hpp (decode_chunk_inputs, stream_inputs, dot_inputs_streamed, gate_up_union, launch)
-- **Tier and regime:** EXACT; multi-request decode, 8..16 rows per MoE launch
-- **Exactness evidence:** bit for bit per row (same FMA chain in ascending K, same decoded weight, same rounded input, same butterfly). No-model bench: union and plan equal rows on activations and outputs, 18/18 cases. Device fixture: an 8-row plan launch equals eight one-row launches. ISA of every existing kernel identical. Served EXACT ids equal with the switch on and off (C1 / C2 / C4 / C8).
+- **Tier and regime:** HIP union admission suspended for NVFP4 and MXFP8 pending bitwise qualification. The original regime was multi-request decode with 8..16 rows per MoE launch.
+- **Exactness evidence:** Earlier device checks matched activations, outputs and served token IDs. The non-finite tail-row fixture exposed activation differences at 8 and 9 rows. The HIP per-row fallback uses the same compiled gate-up and down-combine kernels as the one-row launch.
 - **Off switch:** STRIX_MOE_R1_UNION=0
-- **Measured gain:** no-model bench per visit at R=8 (served routes): nvfp4 1,210 -> 1,043 us (-13.8%), mxfp8 2,351 -> 1,933 us (-17.8%). Served EXACT Inkling 2 Mini, 8 slots, one binary: C8 pass 95.4 -> 88.8 ms, aggregate 52.01 -> 55.24 tok/s (x1.062).
-- **Preconditions:** HIP, microscaled expert matrix, input rows of whole chunks and 8-byte aligned for the LDS staging (otherwise global loads, same bits), 8..16 rows per launch.
+- **Measured gain:** Historical union measurements at R=8 with served routes gave 1,210 to 1,043 us for NVFP4 and 2,351 to 1,933 us for MXFP8 per no-model visit. Served Inkling 2 Mini C8 went from 95.4 to 88.8 ms per pass and from 52.01 to 55.24 tok/s aggregate. Timing for the current fallback is pending.
+- **Preconditions for the HIP union candidate:** Microscaled expert matrix, 8..16 rows per launch, and input rows of whole chunks aligned to eight bytes for LDS staging. Other rows use global loads.
 
 | Model | Binding |
 | --- | --- |
@@ -7526,7 +7526,7 @@ The CUDA body shares each packed load among up to four inputs in registers. For 
 | DeepSeek V4.1 Flash | not bound: experts are not microscaled R1 matrices on HIP |
 | GLM 5.3 Flash | not bound: experts are not microscaled R1 matrices on HIP |
 | MiniMax M3.1 Flash | not bound: experts are not microscaled R1 matrices on HIP |
-| Inkling 2 Mini | bound: served cohort passes (decode::launch_rows, nvfp4 and mxfp8 experts) |
+| Inkling 2 Mini | served cohort passes use the one-row kernels on the HIP NVFP4 and MXFP8 per-row path |
 | Hy4 Flash | not bound: experts are not microscaled R1 matrices on HIP |
 | Nemotron 3.5 Bolt E4B | not bound: experts are not microscaled R1 matrices on HIP |
 <a id="inkling-hip-served-lanes"></a>
