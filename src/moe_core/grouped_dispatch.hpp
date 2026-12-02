@@ -530,8 +530,9 @@ constexpr unsigned block_scaled_descriptor_rows(unsigned rows, unsigned top_k, u
     if (rows == 0U || top_k == 0U || experts == 0U) return incumbent;
     const auto mean = 1U + (std::uint64_t{rows} * top_k - 1U) / experts;
     unsigned panel = grouped_w4a4::decode_tile_rows(static_cast<unsigned>(std::min<std::uint64_t>(rows, mean)));
-    while (panel < incumbent && device_grouped::tile_bound(rows, top_k, experts, panel) > capacity)
-        panel *= 2U;
+    while (panel < std::min(incumbent, grouped_w4a4::kTileRows) &&
+           device_grouped::tile_bound(rows, top_k, experts, panel) > capacity)
+        panel = grouped_w4a4::decode_tile_rows(panel + 1U);
     return std::min(panel, incumbent);
 }
 

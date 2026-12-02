@@ -57,8 +57,7 @@ constexpr bool valid_tile(Tile tile) {
 // staging inactive rows, while a large tile reads its expert panel once.
 constexpr unsigned decode_tile_rows(unsigned max_tile_rows) {
     if (max_tile_rows == 0U || max_tile_rows > 64U) return kTileRows;
-    if (max_tile_rows <= 16U) return 16U;
-    return max_tile_rows <= 32U ? 32U : 64U;
+    return max_tile_rows <= 16U ? 16U : 64U;
 }
 
 constexpr unsigned decode_tile_stages(unsigned rows) {
@@ -255,6 +254,7 @@ struct Args {
     Tile tile{};
     // Optional W8A8 gate-up epilogue. The output row uses assignment order.
     Image activated{};
+    // Marks a block-scaled decode/verify launch for CUDA scheduling policies.
     bool adaptive_decode_rows = false;
     // Optional NVFP4 gate-up epilogue. Write the compact BF16 activation to
     // tiles.rebase_to in assignment order, with tiles.outputs / 2 elements per row.

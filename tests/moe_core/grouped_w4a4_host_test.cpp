@@ -164,21 +164,25 @@ void decode_binding() {
 void decode_descriptor_geometry() {
     using strix::moe_core::device_grouped::tile_bound;
     using strix::moe_core::grouped_dispatch::block_scaled_descriptor_rows;
-    static_assert(gw::select_decode_tile({}, 2U, true) == gw::Tile{16U, 128U, 2U});
-    static_assert(gw::select_decode_tile({}, 17U, true) == gw::Tile{32U, 128U, 2U});
-    static_assert(gw::select_decode_tile({}, 33U, true) == gw::Tile{64U, 128U, 3U});
+    static_assert(gw::select_decode_tile({}, 1U, true) == gw::Tile{16U, 128U, 2U});
+    static_assert(gw::select_decode_tile({}, 17U, true) == gw::Tile{64U, 128U, 3U});
+    static_assert(gw::select_decode_tile({}, 64U, true) == gw::Tile{64U, 128U, 3U});
     static_assert(gw::select_decode_tile({}, 65U, true) == gw::Tile{});
     static_assert(gw::select_decode_tile({}, 2U, false) == gw::Tile{});
+    static_assert(gw::select_decode_tile({32U, 128U, 2U}, 1U, true) == gw::Tile{32U, 128U, 2U});
     static_assert(gw::select_decode_tile({64U, 64U, 3U}, 2U, true) == gw::Tile{64U, 64U, 3U});
     constexpr unsigned top_k = 8U, experts = 128U, incumbent = 128U;
     constexpr unsigned capacity = tile_bound(4096U, top_k, experts, incumbent);
     for (const unsigned rows : {1U, 8U, 32U, 64U, 256U})
         check(block_scaled_descriptor_rows(rows, top_k, experts, capacity, incumbent) == 16U,
               "sparse decode or verify fits a short descriptor");
-    check(block_scaled_descriptor_rows(512U, top_k, experts, capacity, incumbent) == 32U,
-          "512-row verify uses one 32-row slice for each descriptor");
+    check(block_scaled_descriptor_rows(512U, top_k, experts, capacity, incumbent) == 64U,
+          "512-row verify uses one 64-row slice for each descriptor");
     check(block_scaled_descriptor_rows(1024U, top_k, experts, capacity, incumbent) == 64U,
           "denser routing uses a larger panel");
+    const unsigned medium_capacity = tile_bound(256U, top_k, experts, 32U);
+    check(block_scaled_descriptor_rows(256U, top_k, experts, medium_capacity, incumbent) == 64U,
+          "capacity fallback skips the explicit-only 32-row tile");
     for (const unsigned rows : {32U, 64U, 256U, 512U}) {
         const unsigned tight = tile_bound(rows, top_k, experts, incumbent);
         const auto panel = block_scaled_descriptor_rows(rows, top_k, experts, tight, incumbent);
@@ -744,8 +748,8 @@ int main() {
     simulate<32U>({128U, 128U, 29U, 5U, packed::RowOrder::interleaved_halves}, rng);
     simulate<64U>({128U, 128U, 64U, 5U, packed::RowOrder::interleaved_halves}, rng);
     check(gw::decode_tile_rows(0U) == 128U && gw::decode_tile_rows(1U) == 16U &&
-          gw::decode_tile_rows(16U) == 16U && gw::decode_tile_rows(17U) == 32U &&
-          gw::decode_tile_rows(32U) == 32U && gw::decode_tile_rows(33U) == 64U &&
+          gw::decode_tile_rows(16U) == 16U && gw::decode_tile_rows(17U) == 64U &&
+          gw::decode_tile_rows(32U) == 64U && gw::decode_tile_rows(33U) == 64U &&
           gw::decode_tile_rows(64U) == 64U && gw::decode_tile_rows(65U) == 128U,
           "decode tile geometry and unknown bound");
     if (failures != 0) {

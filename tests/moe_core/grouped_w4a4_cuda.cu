@@ -164,6 +164,8 @@ void check_tiles(gw::Args args, float* output, const std::vector<float>& incumbe
             for (unsigned stages : {2U, 3U, 4U}) {
                 args.tile = {rows, outputs, stages};
                 if (!gw::valid_tile(args.tile)) continue;
+                args.adaptive_decode_rows = args.terms == 1U && outputs == gw::kTileOutputs &&
+                                            stages == gw::decode_tile_stages(rows);
                 CK(cudaMemset(output, 0xff, bytes));
                 CK(strix::cuda::core::grouped_w4a4::launch(args, nullptr));
                 CK(cudaMemcpy(result.data(), output, bytes, cudaMemcpyDeviceToHost));
@@ -363,8 +365,9 @@ void correctness(std::mt19937& rng) {
             targs.tiles.up_cap = up_cap;
             targs.tiles.rebase_to = activated;
             targs.store_bf16_activation = true;
+            targs.adaptive_decode_rows = true;
             for (const unsigned block_rows : {16U, 32U, 64U, 128U}) {
-                targs.tile.rows = block_rows;
+                targs.tile = {block_rows, gw::kTileOutputs, gw::decode_tile_stages(block_rows)};
                 CK(cudaMemset(activated, 0xff, bytes));
                 CK(strix::cuda::core::grouped_w4a4::launch(targs, nullptr));
                 CK(cudaMemcpy(candidate.data(), activated, bytes, cudaMemcpyDeviceToHost));
@@ -994,10 +997,14 @@ void mxfp8_smoke(unsigned rows) {
     CK(cudaMemcpy(result.data(), results, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
     std::vector<std::uint8_t> alternate_image(bytes);
     std::vector<float> alternate_result(result.size());
-    for (unsigned block_rows : {16U, 32U, 64U}) {
+    for (unsigned block_rows : {0U, 16U, 32U, 64U, 128U}) {
         auto alternate_fused = fused;
         auto alternate_down = project_down;
-        alternate_fused.tile.rows = alternate_down.tile.rows = block_rows;
+        alternate_fused.adaptive_decode_rows = alternate_down.adaptive_decode_rows = true;
+        if (block_rows != 0U) {
+            alternate_fused.tile.rows = alternate_down.tile.rows = block_rows;
+            alternate_fused.tiles.max_tile_rows = alternate_down.tiles.max_tile_rows = std::max(rows, block_rows);
+        }
         CK(cudaMemset(images, 0xa5, bytes));
         CK(cudaMemset(results + first * hidden, 0xff, rows * hidden * sizeof(float)));
         CK(cuda_gw::quantize_mxfp8({d_input, hidden, nullptr, tokens, hidden, token_image}, nullptr));
@@ -1069,6 +1076,7 @@ int main(int argc, char** argv) {
         return failures == 0 ? 0 : 1;
     }
     if (argc > 1 && std::strcmp(argv[1], "--mxfp8") == 0) {
+        mxfp8_smoke(1U);
         mxfp8_smoke(17U);
         mxfp8_smoke(73U);
         return failures == 0 ? 0 : 1;

@@ -100,6 +100,11 @@ cudaError_t quantize_rows(const contract::QuantizeArgs<T>& args, cudaStream_t st
     return step::launch_step(kernel, (args.rows + 7U) / 8U, 256, 0, stream, args);
 }
 
+bool decode_weight_evict_first_enabled() {
+    static const bool enabled = ::strix::env_flag_default_on("STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST");
+    return enabled;
+}
+
 template <unsigned Terms, unsigned Outputs, unsigned Rows, unsigned Stages, bool MxFp8 = false, bool Activate = false>
 cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
     using Layout = sm120::TileLayout<Outputs, Rows>;
@@ -110,13 +115,16 @@ cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
         const unsigned slices = ::strix::moe_core::grouped_microscaled::tile_row_slices(
             args.tiles.max_tile_rows, contract::kMaxTileRows, Rows);
         const dim3 grid(args.tiles.outputs / Outputs, slices, args.tiles.count);
+        auto kernel = sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>;
+        if constexpr (Terms == 1U && Outputs == contract::kTileOutputs && Stages == contract::decode_tile_stages(Rows)) {
+            if (args.adaptive_decode_rows && decode_weight_evict_first_enabled())
+                kernel = sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate, true>;
+        }
         if (smem > sm120::kDefaultSharedBytes || !args.adaptive_decode_rows) {
-            const auto attr = cudaFuncSetAttribute(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
-                                                   cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+            const auto attr = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
             if (attr != cudaSuccess) return attr;
         }
-        return step::launch_step(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
-                                 grid, Layout::threads, smem, stream, args);
+        return step::launch_step(kernel, grid, Layout::threads, smem, stream, args);
     }
 }
 
