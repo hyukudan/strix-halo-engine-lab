@@ -853,8 +853,9 @@ public:
 
     // Both backends replay verify windows: the window fixture reads the programs' capture and run counters.
     [[nodiscard]] Backend& step_program_backend() noexcept { return backend_; }
-#if !defined(__HIPCC__)
+    // Both backends: the HIP wide MoE round receipt reads the bound expert formats.
     [[nodiscard]] const Weights& step_program_weights() const noexcept { return weights_; }
+#if !defined(__HIPCC__)
     [[nodiscard]] AppendState& step_program_state() noexcept { return slots_.front()->state(); }
     [[nodiscard]] ForwardWorkspace step_program_workspace() noexcept {
         return workspace();
