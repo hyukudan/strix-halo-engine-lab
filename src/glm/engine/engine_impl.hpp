@@ -34,6 +34,7 @@
 #include "strix/plan/rank_split.hpp"
 #include "strix/hip_stream_readback.hpp"
 #include "strix/exec/cohort_limits.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_readback.hpp"
 #include <iostream>
 #include "strix/session/prefill_session.hpp"

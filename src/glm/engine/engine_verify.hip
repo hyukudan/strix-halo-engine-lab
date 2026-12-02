@@ -275,13 +275,15 @@ Engine::VerifyOut Engine::Impl::verify_rows(std::span<const Row> rows, const Spe
     enqueue_head(R, row_flag, 1U);
     std::vector<Exchange::MergeRow> m(R);
     if (decode_overlap && R <= decode_rows) {
-        const auto reply = decode_readback.receive(stream, *decode_overlap, 3U * R + 1U,
+        decode_readback.submit(stream, 3U * R + 1U,
             [&](auto staging, auto copy) {
                 copy(staging.first(R), amv);
                 copy(staging.subspan(R, R), ami);
                 copy(staging.subspan(2U * R, R), row_flag);
                 copy(staging.last(1U), replay_flag);
-            });
+            }, ::strix::serve::DeviceDecodeReadback::NoMainWork{});
+        decode_overlap->prepare_next();
+        const auto reply = decode_readback.receive();
         for (unsigned j = 0; j < R; ++j)
             m[j] = Exchange::MergeRow{std::bit_cast<float>(reply[j]), reply[R + j], reply[2U * R + j]};
         ctl.replay_flag = reply.back();

@@ -542,11 +542,13 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
     std::vector<std::uint32_t> out(R);
     const char* where = defer_layer_flag ? "layers / head" : "head";
     if (decode_overlap && !profiling && R <= decode_rows) {
-        const auto reply = decode_readback.receive(stream, *decode_overlap, R + 1U,
+        decode_readback.submit(stream, R + 1U,
             [&](auto staging, auto copy) {
                 copy(staging.first(1U), flag);
                 copy(staging.subspan(1U), ami);
-            });
+            }, ::strix::serve::DeviceDecodeReadback::NoMainWork{});
+        decode_overlap->prepare_next();
+        const auto reply = decode_readback.receive();
         check_flag_value(reply.front(), where);
         std::ranges::copy(reply.subspan(1U), out.begin());
     } else {
