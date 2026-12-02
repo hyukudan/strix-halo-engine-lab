@@ -16,6 +16,7 @@
 #include "strix/spec/block_setup.hpp"
 #include "strix/spec/greedy_continuation.hpp"
 #include "strix/spec/lane/block_batch.hpp"
+#include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/resident_runtime.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 
@@ -986,14 +987,18 @@ void test_resident_single_lane() {
     }
 }
 
-void test_adaptive_depth(unsigned width, unsigned physical, bool wins) {
+void test_adaptive_depth(unsigned width, unsigned physical, bool wins, bool served_block = false) {
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
     engine.physical_rows = engine.mixed_rows = physical;
     engine.split_rows = width * 2U;
     engine.draft_verify_premium = wins ? 0.0 : 1000.0;
     auto config = batch_config(4U);
-    config.lane_speculation = {};
+    if (served_block) {
+        config.lane_speculation.max_live = width;
+        config.lane_speculation.select_by_live = true;
+        config.lane_speculation.plain_incumbent = true;
+    } else config.lane_speculation = {};
     config.adaptive_draft_depth = true;
     CohortDecoder decoder(engine, config);
     decoder.set_fake_clock(0.01);
@@ -1004,9 +1009,21 @@ void test_adaptive_depth(unsigned width, unsigned physical, bool wins) {
     check(results.size() == width && engine.group_rows.size() > 8U, "adaptive round serves every anchor");
     if (engine.group_rows.size() <= 8U) return;
     const std::vector<std::uint32_t> anchors(width, 1U), drafted(width, 2U);
-    check(engine.group_rows[0] == anchors && engine.group_rows[1] == drafted,
-          "adaptive depth measures a plain round and a full K=1 round");
-    check(engine.group_rows[8] == (wins ? drafted : anchors), "whole-round wall selects the profitable depth");
+    const bool adaptive = width >= spec::kAdaptiveDraftMinLanes;
+    check(engine.group_rows.front() == anchors &&
+          std::ranges::find(engine.group_rows, drafted) != engine.group_rows.end(),
+          "served selection prices plain and native draft rounds");
+    if (adaptive) {
+        check(engine.group_rows[1] == drafted, "adaptive selection probes a full K=1 round after measuring plain");
+        check(engine.group_rows[8] == (wins ? drafted : anchors),
+              "adaptive selection keeps the profitable depth at C" + std::to_string(width));
+    } else {
+        check(decoder.lane_select_steps(0) > 0U && decoder.lane_select_steps(1) > 0U,
+              "the small-width selector probes native drafts against its own plain incumbent");
+        const auto receipt = decoder.lane_select_receipt(width);
+        check(receipt.find(wins ? "active lanes" : "active round") != std::string::npos,
+              "the small-width selector keeps the profitable arm: " + receipt);
+    }
     check(!engine.native_rooms.empty() && engine.native_rooms.front() == anchors,
           "the first batch requests the measured K before running the drafter");
     for (const auto& result : results)
@@ -1092,6 +1109,11 @@ int main() {
     test_native_budget(64U, false, MixedVerifyPass::prefer_single, true);
     test_adaptive_depth(8U, 16U, true);
     test_adaptive_depth(64U, 16U, false);
+    test_adaptive_depth(2U, 16U, true, true);
+    test_adaptive_depth(2U, 16U, false, true);
+    test_adaptive_depth(8U, 16U, true, true);
+    test_adaptive_depth(32U, 32U, false, true);
+    test_adaptive_depth(64U, 64U, true, true);
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

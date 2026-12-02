@@ -202,7 +202,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.speculation_requested = out.speculation_policy.requested;
     out.speculation = out.speculation_policy.admitted;
     out.probe_loss = mini_probe_loss(resolved.backend == "hip");
-    out.lane_max_live = mini_served_lane_max_live(resolved.backend == "hip", UINT32_MAX);
     mini_record_verify_rows_idle(mini_verify_rows(resolution), out.speculation, std::cerr);
     out.verify_rows = mini_speculation_verify_rows(mini_verify_rows(resolution), out.speculation);
     // The W4A4 class is admitted for the resolved backend (HIP refuses a selected class instead of running BF16).
@@ -291,24 +290,22 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
     const bool windows = opt.speculation && backend.max_window(0U) > 1U;
     const bool native_drafts = backend.device_drafts();
-    const bool mixed_rounds = windows && device.cohort_verify_matches_decode &&
-                              backend.max_round_verify_rows() > backend.lanes() &&
-                              mini_serve_mixed_rounds(opt, mini_serve_slot_offer(opt), native_drafts);
-    const bool native_block_round = mixed_rounds && native_drafts &&
-                                    mini_serve_named_block_rounds(opt, backend.lanes());
-    const auto spec_lanes = mixed_rounds
-        ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;
+    const auto& lane_policy = device.lane_policy;
+    const bool mixed_rounds = windows && lane_policy.max_live > 1U;
+    const bool native_block_round = mixed_rounds && lane_policy.native_block_round;
+    const auto spec_lanes = mixed_rounds ? lane_policy.max_live : 1U;
     const bool hip = opt.weight_options.tier.backend == "hip";
     const bool full_round_depth = mixed_rounds && (!hip || native_block_round);
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), full_round_depth);
     config.lane_speculation.batch_verify = mixed_rounds;
-    config.lane_speculation.model_only = windows && spec::served_block_verify_enabled(!opt.dflash.empty());
     config.lane_speculation.verify_pass = serve::mixed_verify_pass(
         hip && !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots) && !native_block_round);
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
+    config.lane_speculation.model_only = windows && lane_policy.model_only;
+    config.lane_speculation.plain_incumbent = lane_policy.automatic_block;
     if (mixed_rounds) {
         config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();

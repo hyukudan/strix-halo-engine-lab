@@ -828,13 +828,6 @@ inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "h
 // models/inkling2-mini.toml [drafter.policy] probe_drafts (spec::ArmSelectorConfig::probe_drafts), every backend.
 inline constexpr bool kMiniProbeDrafts = model_data::inkling2_mini::drafter::policy::probe_drafts;
 
-// The backend's measured live-lane limit (models/inkling2-mini.toml [drafter.policy.lane_max_live]), capped by the cohort.
-[[nodiscard]] constexpr std::uint32_t mini_served_lane_max_live(bool hip, std::uint32_t lanes) noexcept {
-    namespace row = model_data::inkling2_mini::drafter::policy::lane_max_live;
-    const auto cap = static_cast<std::uint32_t>(hip ? row::hip : row::cuda);
-    return lanes < cap ? lanes : cap;
-}
-
 // SCL defaults (off; --scl / STRIX_SCL turn it on): the model TOML's [quality.adaptive] row, one value for the command
 // line and the server resolvers (quality::scl::resolve over it on both).
 [[nodiscard]] inline quality::scl::Params mini_scl_defaults() {

@@ -16,10 +16,9 @@ namespace strix::spec {
         device_draft_sampling_enabled(policy);
 }
 
-// An explicitly bound block drafter can bypass the lookup selector. The
-// incumbent automatic model/lookup selector remains available for A/B.
-[[nodiscard]] inline bool served_block_verify_enabled(bool named_block) {
-    return named_block && exec::resident_draft_verify_requested(true) &&
+// Both explicit and automatically discovered block drafters can use resident verify.
+[[nodiscard]] inline bool served_block_verify_enabled(bool bound_block) {
+    return bound_block && exec::resident_draft_verify_requested(true) &&
         envcfg::flag("STRIX_SERVE_BLOCK_VERIFY", true, EnvFlagMatch::exact);
 }
 

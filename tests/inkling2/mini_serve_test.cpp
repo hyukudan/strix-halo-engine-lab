@@ -748,51 +748,57 @@ void profile_parity() {
         constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
         constexpr auto lane_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
         constexpr auto block_switch = "STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS";
-        options.lane_max_live = mini::mini_served_lane_max_live(false, wide_pass.slots);
+        const strix::spec::ResolvedDrafter absent{{}, strix::spec::DrafterSource::absent, {}};
+        const strix::spec::ResolvedDrafter discovered{"dflash2", strix::spec::DrafterSource::beside_model, {}};
+        const strix::spec::ResolvedDrafter named{"dflash2", strix::spec::DrafterSource::explicit_file, {}};
+        const auto lane_policy = [](const auto& block, bool hip, unsigned lanes) {
+            return sv::resolve_served_lane_policy(hip, block, lanes, true);
+        };
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
-        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == 1U,
-                "the CUDA cohort uses one speculative lane by default");
-        options.speculation = true;
-        options.dflash = "dflash-fixture";
         set_env(block_switch, nullptr);
-        for (const auto lanes : {1U, 8U, 32U, 64U}) {
-            options.slots = lanes;
-            require(mini::mini_serve_speculation_limit(options, true, lanes) == lanes,
-                    "an explicitly selected block drafter uses the admitted lane limit");
-            require(mini::mini_serve_speculation_limit(options, false, lanes) == 1U,
-                    "a block drafter cannot enable mixed rounds with different target arithmetic");
+        const auto fallback = lane_policy(absent, false, wide_pass.slots);
+        require(fallback.max_live == 1U && !fallback.served_block,
+                "a missing sidecar keeps one speculative lane and the incumbent selector");
+        for (const auto hip : {false, true}) {
+            for (const auto slots : {1U, 2U, 8U, 32U, 64U, 128U}) {
+                const auto policy = lane_policy(discovered, hip, slots);
+                const auto expected = std::min(slots, hip ? 8U : 64U);
+                require(policy.max_live == expected && policy.served_block && !policy.model_only &&
+                        policy.automatic_block && policy.native_block_round == (expected > 1U),
+                        "auto DFlash enters served verify and uses the backend live-width limit");
+                require(policy.limit(false, slots) == 1U && policy.limit(true, slots, 2U) == 1U,
+                        "mixed rounds require matching arithmetic and extra verification rows");
+            }
         }
-        options.slots = 32U;
-        require(!mini::mini_serve_mixed_rounds(options, 32U, false),
-                "a declined native block drafter preserves the configured solo path");
+        set_env("STRIX_SERVE_BLOCK_VERIFY", "0");
+        const auto block_off = lane_policy(discovered, false, 32U);
+        require(!block_off.served_block && block_off.native_block_round,
+                "the served-block off arm preserves multi-lane availability");
+        set_env("STRIX_SERVE_BLOCK_VERIFY", nullptr);
+        set_env(mixed_switch, "0");
+        const auto mixed_off = lane_policy(discovered, false, 32U);
+        require(mixed_off.max_live == 1U && mixed_off.served_block && !mixed_off.native_block_round,
+                "the mixed off arm preserves served singleton verify");
+        set_env(mixed_switch, nullptr);
         set_env(block_switch, "0");
-        require(mini::mini_serve_speculation_limit(options, true, 32U) == 1U,
+        require(lane_policy(named, false, 32U).max_live == 1U,
                 "the explicit block round off arm preserves the incumbent live-lane limit");
+        require(lane_policy(named, false, 64U).wide_named_block,
+                "explicit DFlash retains wide-cohort admission");
+        set_env("STRIX_SERVE_C64_WIDE_ROWS", "0");
+        require(lane_policy(named, false, 64U).max_live == 1U,
+                "both off switches restore single-lane explicit DFlash admission at C64");
+        set_env("STRIX_SERVE_C64_WIDE_ROWS", nullptr);
         set_env(block_switch, nullptr);
-        options.slots = wide_pass.slots;
-        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
-                "an explicitly selected DFlash drafter is offered on the wide cohort");
-        constexpr auto c64_switch = "STRIX_SERVE_C64_WIDE_ROWS";
-        options.slots = 64U;
-        set_env(c64_switch, nullptr);
-        require(mini::mini_serve_speculation_limit(options, true, options.slots) == options.slots,
-                "C64 uses the shared wide DFlash threshold with no mixed-round override");
-        set_env(c64_switch, "0");
-        // A named block drafter still admits native rounds through STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS (fx_dfserve),
-        // so the C64 OFF arm is isolated with that switch OFF too.
-        set_env(block_switch, "0");
-        require(mini::mini_serve_speculation_limit(options, true, options.slots) == 1U,
-                "C64 wide OFF restores single-lane DFlash admission");
-        set_env(block_switch, nullptr);
-        set_env(c64_switch, nullptr);
-        options.slots = 128U;
+        require(lane_policy(named, false, 128U).max_live == 128U,
+                "an explicit wide drafter retains the admitted cohort as its upper limit");
         set_env(mixed_switch, "1");
-        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
+        require(lane_policy(absent, false, wide_pass.slots).max_live == wide_pass.slots,
                 "explicit mixed rounds can use the full admitted CUDA cohort");
         set_env(lane_switch, "4");
-        require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == 4U,
-                "the live-lane override caps the mixed candidate");
+        require(lane_policy(discovered, false, wide_pass.slots).max_live == 4U,
+                "the live-lane override caps the mixed candidate before allocation");
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
     }
@@ -989,19 +995,9 @@ void profile_parity() {
                                                                     loaded->packed_decode_flag,
                                                                     loaded->grouped_decode_flag);
                 require(packed, "the qualified HIP served route uses packed rows in both slot regimes");
-                const auto limit = mini::mini_serve_speculation_limit(*loaded, packed, offered);
-                const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, limit);
+                const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, 1U);
                 require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
-                        "the model defaults to one speculative lane");
-                set_env(mixed_switch, "0");
-                require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == 1U,
-                        "the mixed off switch restores one-lane speculation");
-                set_env(mixed_switch, "1");
-                set_env(live_switch, "2");
-                require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == std::min(offered, 2U),
-                        "an explicit mixed lane cap is applied before allocating slots");
-                set_env(live_switch, nullptr);
-                set_env(mixed_switch, nullptr);
+                        "the singleton binding keeps its own selector");
                 mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered,
                                          .draft_taps = mini::mini_serve_group_refuses_draft_taps(1U)};
                 const auto* reason = mini::mini_group_refusal(group);
@@ -1011,12 +1007,12 @@ void profile_parity() {
                 require(slots == 1U ? reason && std::string_view(reason) == "one-slot" : reason == nullptr,
                         "HIP whole prompts can group with captured taps only when the slots allow a cohort");
                 set_env(group_switch, "1");
-                require(mini::mini_serve_group_refuses_draft_taps(limit), "explicit refusal restores the old tap guard");
+                require(mini::mini_serve_group_refuses_draft_taps(1U), "explicit refusal restores the old tap guard");
                 set_env(group_switch, nullptr);
                 set_env(live_switch, "8");
-                require(mini::mini_serve_group_refuses_draft_taps(limit), "multi-lane speculation preserves its tap guard");
+                require(mini::mini_serve_group_refuses_draft_taps(1U), "multi-lane speculation preserves its tap guard");
                 set_env(group_switch, "0");
-                require(!mini::mini_serve_group_refuses_draft_taps(limit), "explicit tap guard off wins");
+                require(!mini::mini_serve_group_refuses_draft_taps(1U), "explicit tap guard off wins");
                 set_env(group_switch, nullptr);
                 set_env(live_switch, nullptr);
             }
@@ -1185,20 +1181,14 @@ void profile_parity() {
                             loaded->verify_rows ==
                                 mini::mini_speculation_verify_rows(mini::mini_verify_rows(cli.tier), loaded->speculation),
                         "CLI and server must resolve both rows independently (screened head default on, verify rows lanes pick default)");
-                // Served speculation selects the same probe-loss row as the CLI, with a window cap for cohorts.
+                // The served binding takes the CLI's probe-loss row and the admitted width.
                 const bool hip = std::string_view(backend) == "hip";
-                const auto lane = mini::mini_served_lane_speculation(
-                    loaded->speculation, loaded->probe_loss, std::min(8U, loaded->lane_max_live));
+                const auto lane = mini::mini_served_lane_speculation(loaded->speculation, loaded->probe_loss, 8U);
                 require(loaded->speculation && loaded->probe_loss == mini::mini_probe_loss(hip) && lane.enabled &&
-                            lane.max_live == mini::mini_served_lane_max_live(hip, 8U) &&
-                            lane.select_by_live == (lane.max_live > 1U) && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
+                            lane.max_live == 8U && lane.select_by_live && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
                             lane.max_draft_by_live == mini::mini_served_draft_by_live() &&
                             lane.probe_loss == loaded->probe_loss && !mini::mini_served_lane_speculation(false, 0.0, 8U).enabled,
-                        "an eight-slot HIP or CUDA server uses the model's admitted speculative width");
-                require(mini::mini_served_lane_max_live(hip, 64U) == std::min(64U, loaded->lane_max_live) &&
-                            mini::mini_served_lane_max_live(hip, 1U) == 1U &&
-                            loaded->lane_max_live == mini::mini_served_lane_max_live(hip, UINT32_MAX),
-                        "the serve factory binds the model's live-lane limit");
+                        "the serve factory forwards the admitted speculative width and the CLI's probe loss");
             }
         }
     }

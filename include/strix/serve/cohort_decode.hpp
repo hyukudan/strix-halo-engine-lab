@@ -796,6 +796,8 @@ struct CohortConfig {
         // Explicit model source. A declined resident append returns the lane
         // to ordinary decode without starting the foreground lookup selector.
         bool model_only = false;
+        // Probe automatic batched drafting against the plain incumbent.
+        bool plain_incumbent = false;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target

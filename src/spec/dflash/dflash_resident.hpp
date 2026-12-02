@@ -2244,7 +2244,7 @@ private:
 #if !defined(__HIPCC__)
     std::vector<BoundRowWeight> row_weights_;
     bool projection_binding_frozen_ = false;
-    const bool row_weight_graph_enabled_ = envcfg::flag("STRIX_DFLASH_ROW_WEIGHT_GRAPH", false, EnvFlagMatch::exact);
+    const bool row_weight_graph_enabled_ = envcfg::flag("STRIX_DFLASH_ROW_WEIGHT_GRAPH", true, EnvFlagMatch::exact);
 #endif
     Rings rings_;
     std::vector<LaneContext> lane_contexts_;

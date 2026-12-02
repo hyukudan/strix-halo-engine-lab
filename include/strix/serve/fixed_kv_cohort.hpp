@@ -7,9 +7,12 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
+#include "strix/serve/row_budget.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -135,8 +138,7 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
     return round_rows <= rows || envcfg::flag("STRIX_SERVE_SPLIT_SPEC", enabled_by_default);
 }
 
-// Drafted rounds over a shared verify pass. The model policy supplies the
-// startup default and bounds the live lanes that may use the mixed verifier.
+// Drafted rounds over a shared verify pass. A process may explicitly override admission.
 [[nodiscard]] inline bool mixed_rounds_enabled(bool enabled_by_default = false) {
     return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", enabled_by_default);
 }
@@ -149,6 +151,49 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
     if (!envcfg::flag(control, prefer_single, match)) return MixedVerifyPass::split;
     return env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
 }
+struct ServedLanePolicy {
+    std::uint32_t max_live = 1U;
+    bool served_block = false;
+    bool model_only = false;
+    bool native_block_round = false;
+    bool automatic_block = false;
+    bool wide_named_block = false;
+
+    [[nodiscard]] std::uint32_t limit(bool verify_matches_decode, std::uint32_t slots,
+                                      std::uint32_t verify_rows = UINT32_MAX) const noexcept {
+        if (!verify_matches_decode || verify_rows < 2U) return 1U;
+        return std::min({max_live, slots, verify_rows - 1U});
+    }
+};
+
+// The candidate starts with a plain decode receipt at each live width.
+// Allocation still uses the slot capacity, since any slot can take part.
+[[nodiscard]] inline ServedLanePolicy resolve_served_lane_policy(
+    bool hip, const spec::ResolvedDrafter& block, std::uint32_t slots, bool wide_enabled) {
+    const bool named = block.enabled() && block.source == spec::DrafterSource::explicit_file;
+    const bool automatic = block.enabled() && spec::is_auto_drafter(block.source);
+    const bool explicit_round = explicit_block_rounds_requested(named, slots);
+    const bool wide_named = named && wide_cohort_admits(slots, wide_enabled);
+    const bool mixed = mixed_rounds_enabled(automatic || explicit_round || wide_named);
+    const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
+    const auto live = mixed ? std::min(slots, lane_speculation_max_live(candidate)) : 1U;
+    const bool served_block = spec::served_block_verify_enabled(block.enabled());
+    return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
+            .native_block_round = live > 1U && (automatic || explicit_round), .automatic_block = automatic,
+            .wide_named_block = wide_named};
+}
+
+[[nodiscard]] inline ServedLanePolicy admit_served_lane_policy(ServedLanePolicy policy, const CohortBackend& backend,
+                                                               bool verify_matches_decode, bool resident_block) {
+    const bool native = backend.device_drafts();
+    policy.served_block = policy.served_block && resident_block;
+    policy.max_live = policy.limit(verify_matches_decode, backend.lanes(),
+                                   std::min(backend.max_round_verify_rows(), backend.rows_per_round()));
+    if (policy.automatic_block && !native) policy.max_live = 1U;
+    policy.native_block_round = policy.native_block_round && native && policy.max_live > 1U;
+    return policy;
+}
+
 // Bindings select their graph and pricing defaults. The process-wide switches
 // allow the same physical work to run eagerly and with the incumbent pricing.
 [[nodiscard]] inline bool mixed_program_enabled(bool enabled_by_default = false) {

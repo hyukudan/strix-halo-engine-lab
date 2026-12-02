@@ -95,9 +95,6 @@ struct MiniServeOptions {
     bool speculation = false;
     // The resolved backend's [drafter.policy.probe_loss] row (mini_probe_loss), the command line's value for that backend.
     double probe_loss = 0.0;
-    // The resolved backend's [drafter.policy.lane_max_live] row (mini_served_lane_max_live): live lanes up to which a lane
-    // speculates; the cohort's lanes cap it.
-    std::uint32_t lane_max_live = UINT32_MAX;
     MiniSpeculationPolicy speculation_policy{};  // the resolved rule (mini_speculation_line)
     // SCL as the command line resolves it (quality::scl::resolve over mini_scl_defaults); the served cohort declines it.
     quality::scl::Params scl{};
@@ -124,19 +121,6 @@ inline unsigned mini_serve_slot_offer(const MiniServeOptions& opt) {
     return limits.slots(mini_serve_lane_rows(opt));
 }
 
-inline bool mini_serve_wide_dflash(const MiniServeOptions& opt, unsigned slots) {
-    return opt.speculation && !opt.dflash.empty() && serve::wide_cohort_admits(slots, serve::wide_cohort_enabled());
-}
-
-inline bool mini_serve_named_block_rounds(const MiniServeOptions& opt, unsigned slots) {
-    return serve::explicit_block_rounds_requested(opt.speculation && !opt.dflash.empty(), slots);
-}
-
-inline bool mini_serve_mixed_rounds(const MiniServeOptions& opt, unsigned slots, bool native_block_available = true) {
-    return serve::mixed_rounds_enabled(opt.lane_max_live > 1U || mini_serve_wide_dflash(opt, slots) ||
-        (native_block_available && mini_serve_named_block_rounds(opt, slots)));
-}
-
 inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptions& opt, bool packed_decode) {
     const auto requested = mini_serve_slot_offer(opt);
     const bool split_reservation = packed_decode && opt.slots != 0U;
@@ -156,16 +140,6 @@ inline exec::CohortDecodeCapacity mini_hip_cohort_capacity(const MiniServeOption
     const auto offered = mini_serve_slot_offer(opt);
     const auto slots = serve::wide_cohort_enabled() ? std::min(offered, serve::kWideCohortServingSlots) : offered;
     return {slots, slots};
-}
-
-// A mixed verify is admitted only when it matches the decode target. An
-// explicit mixed-round request can use the admitted cohort width when the
-// model's default is still one. Apply the server override before allocation.
-inline std::uint32_t mini_serve_speculation_limit(const MiniServeOptions& opt, bool verify_matches_decode,
-                                                  std::uint32_t lanes) {
-    if (!verify_matches_decode || !mini_serve_mixed_rounds(opt, mini_serve_slot_offer(opt))) return 1U;
-    const auto configured = opt.lane_max_live > 1U ? opt.lane_max_live : lanes;
-    return std::min(lanes, serve::lane_speculation_max_live(configured));
 }
 
 // Under the HIP lone-lane policy, a prompt group has at least two live lanes and does not need drafter taps.
@@ -262,8 +236,7 @@ struct MiniServeCohort {
     // The served route lever as the load admitted it: the chunk ladder's first candidate runs the command line's route,
     // a smaller candidate (slot capacity) the held-back route.
     bool served_route = false;
-    // The admitted batched decode uses the same packed row arithmetic as an individual verify.
-    bool cohort_verify_matches_decode = false;
+    serve::ServedLanePolicy lane_policy{};
 };
 
 // The HIP tall prompt chunk (STRIX_INK_HIP_SERVED_TALL_CHUNK=1) of the HELD-BACK served route: the command line's chunk

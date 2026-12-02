@@ -331,7 +331,7 @@ struct CohortDecoder::RoundRegime {
 // One regime of LaneSpeculation::select_by_live: the selector of steps with the same live lane count.
 struct CohortDecoder::LaneRegime {
     explicit LaneRegime(const CohortConfig::LaneSpeculation& config) : selector(config.selector) {
-        if (config.batch_verify) {
+        if (config.batch_verify && !config.plain_incumbent) {
             lanes = selector.add("lanes");
             round = selector.add("round");
         } else {

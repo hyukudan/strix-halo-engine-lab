@@ -133,13 +133,6 @@ moe_layers = 48
 [drafter.policy.probe_loss]
 cuda = 0.015
 
-# Keep one speculative lane by default. STRIX_SERVE_MIXED_ROUNDS=1 enables
-# the shared multi-lane verifier for qualification. STRIX_SERVE_LANE_SPEC_MAX_LIVE=4
-# caps that candidate at four live lanes.
-[drafter.policy.lane_max_live]
-cuda = 1
-hip = 1
-
 # The block drafter's arm under the shared per-regime selector (include/strix/spec/selector/arm_selector.hpp), per tier, HIP.
 # by_default: the selector over both drafters is the run's default when the directory is beside the checkpoint.
 # wins_ties: the block arm takes an inconclusive probe episode; declared from the tier's own device receipts (gfx1151
