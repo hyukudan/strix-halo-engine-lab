@@ -608,7 +608,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 48U, "Inkling profile rows incl. CUDA W6 post-scale and register-B W6");
+    require(mini::kMiniProfile.table.size() == 49U, "Inkling profile rows (49, incl. the K-split router)");
     require(mini::kMiniLevers[10].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[11].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[12].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -990,10 +990,15 @@ struct FakeDecoder {
     int image_calls = 0, screen_builds = 0;
     bool image = false, runs = true, fold = false, folds = true, projected = false, builds = true;
     unsigned verify = 0U, verifies = 2U;  // selected verify rows level; highest level this backend admits (0: declines)
-    bool prune = false, block_scaled_decode = false, expert_turbo = false;
+    bool prune = false, block_scaled_decode = false, expert_turbo = false, refuses_block_scaled = false;
     void set_expert_gemm_turbo(bool turbo) { expert_turbo = turbo; }
-    void enable_block_scaled_moe_decode() { block_scaled_decode = true; }
+    void enable_block_scaled_moe_decode() {
+        if (refuses_block_scaled) throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE: no SM120 image");
+        block_scaled_decode = true;
+    }
     void set_route_prune(bool selected) { prune = selected; }
+    bool ksplit = false;
+    void set_route_ksplit(bool selected) { ksplit = selected; }
     void set_attention_projected_bias(bool enabled) { projected = enabled; }
     bool set_prepared_round_fold(bool selected) { fold = selected; return selected && folds; }
     bool fp8_attention = false;
@@ -1091,6 +1096,48 @@ void test_dense_a4w4() {
     static_cast<void>(mini::configure_mini_decoder(decoder, resolved));
     require(decoder.dense == (mini::kMiniDenseQuery | mini::kMiniDenseGate | mini::kMiniDenseOutput),
             "the explicit dense value reaches the decoder");
+}
+
+// STRIX_HIP_MOE_ROUTE_KSPLIT (kMiniRouteKsplit): EXACT and FAST keep it off (default and =0, one identity) and refuse
+// =1; the TURBO column carries it (held by the ladder until a timing band; =1 selects it on HIP, =0 is off); CUDA
+// declines it (no fused router).
+void test_route_ksplit() {
+    const auto resolve = [](profile::Name tier, const char* value) {
+        mini::MiniWeightOptions options;
+        options.tier = inputs(tier);
+        options.tier.env = [value](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_HIP_MOE_ROUTE_KSPLIT") == 0 ? value : nullptr;
+        };
+        return mini::resolve_mini_profile(options, true);
+    };
+    for (const auto tier : {profile::Name::standard, profile::Name::fast}) {
+        const auto incumbent = resolve(tier, nullptr);
+        const auto disabled = resolve(tier, "0");
+        require(!mini::mini_route_ksplit(incumbent, "hip") && !mini::mini_route_ksplit(disabled, "hip") &&
+                    incumbent.fingerprint() == disabled.fingerprint(),
+                "K-split router is off by default under EXACT / FAST and explicit off retains the identity");
+        bool refused = false;
+        try {
+            (void)mini::mini_route_ksplit(resolve(tier, "1"), "hip");
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused, "EXACT and FAST refuse the K-split router");
+    }
+    // TURBO: the column value is 1, but the ladder holds an unmeasured lossy row at its default until a decode timing
+    // band is recorded (golden status s4), so the default stays off; =1 selects it on HIP, =0 is off.
+    const auto held = resolve(profile::Name::turbo, nullptr);
+    const auto explicit_on = resolve(profile::Name::turbo, "1");
+    const auto off = resolve(profile::Name::turbo, "0");
+    require(!mini::mini_route_ksplit(held, "hip") && mini::mini_route_ksplit(explicit_on, "hip") &&
+                !mini::mini_route_ksplit(off, "hip"),
+            "TURBO holds the K-split router until its timing band; =1 selects it and =0 keeps it off");
+    require(explicit_on.fingerprint() != off.fingerprint(), "the K-split candidate has a distinct identity");
+    require(!mini::mini_route_ksplit(explicit_on, "cuda"), "CUDA declines the K-split router");
+    FakeDecoder decoder;
+    (void)mini::configure_mini_decoder(decoder, explicit_on);
+    require(decoder.ksplit == (mini::kMiniBuildBackend == "hip"), "the selected K-split router reaches the decoder only on HIP");
+    std::puts("route ksplit PASS");
 }
 
 void test_route_prune() {
@@ -1855,6 +1902,22 @@ void test_block_scaled_moe_decode() {
                     "the TURBO column binds the decoder on the CUDA build only");
             require(decoder.expert_turbo == decoder.block_scaled_decode,
                     "the shared expert GEMM table sees the TURBO tier only where the column binds the image");
+            // A CUDA device or build without the SM120 image: the column default declines (the load continues with
+            // FAST's MoE and the table's FAST tier); an explicit request still refuses.
+            FakeDecoder refusing;
+            refusing.refuses_block_scaled = true;
+            static_cast<void>(mini::configure_mini_decoder(refusing, strix::moe_core::grouped_w4a4::Activations::bf16,
+                false, false, false, false, 0U, false, 0U, false, true, true));
+            require(!refusing.block_scaled_decode && !refusing.expert_turbo,
+                    "the TURBO column default declines on a device without the block-scaled image");
+            bool refused = false;
+            try {
+                static_cast<void>(mini::configure_mini_decoder(refusing, strix::moe_core::grouped_w4a4::Activations::bf16,
+                    false, false, false, false, 0U, false, 0U, false, true, false));
+            } catch (const std::invalid_argument&) {
+                refused = true;
+            }
+            require(refused, "an explicit block-scaled request still refuses on a device without the image");
         }
         request.env = [](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_INK_MOE_BLOCK_SCALED_DECODE" ? "1" : nullptr;
@@ -2216,6 +2279,7 @@ int main() {
         test_controller_planes();
         test_configure();
         test_route_prune();
+        test_route_ksplit();
         test_round_fold_admission();
         test_projected_bias();
         test_verify_rows();

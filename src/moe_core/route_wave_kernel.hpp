@@ -210,6 +210,12 @@ __global__ __launch_bounds__(RouteWaveGrid::threads_per_block) void route_wave_g
     route_wave_body<P, Math, Traits, GridRows>(logits, bias, ids, w, status, rows);
 }
 
+// Projection policy of the fused BF16 router/top-k launch. wave_per_expert: the dense tight-row body, one expert per
+// wave (experts / 4 CTAs); the EXACT bits. cta_per_expert: one CTA per expert with K split over its 4 waves (experts
+// CTAs, every wave's loads issued together); another FP32 summation order, so a bit-changing FAST/TURBO lever that
+// the model's profile resolves (never EXACT). Selection, ordering, weights and the After hook are the same code in both.
+enum class RouteProjection : std::uint8_t { wave_per_expert, cta_per_expert };
+
 namespace detail {
 
 struct RouteAfterProjection {
@@ -220,10 +226,186 @@ struct RouteAfterProjection {
 };
 
 // After: a grouped-launch hook (e.g. device_grouped::SparsePlanAfterRoute): before() runs in every CTA ahead of the
-// projection, after() in the last-arrival CTA once the selection has stored. NoRouteAfter = the incumbent launch.
+// projection, after(select) in the last-arrival CTA: it runs select() (the selection, which stores ids / weights /
+// status) and then its epilogue, so it can overlap its own reads with the selection. NoRouteAfter = the incumbent launch.
 struct NoRouteAfter {};
 
-template <unsigned Bucket, bool Grouped, class Policy, class Math, class Traits, class After = NoRouteAfter>
+// Optional phase probe of an After hook (a test-only trait: production hooks have no stamp(), so no code is emitted).
+// stamp(1) every CTA after its projection, stamp(2) the last-arrival CTA after the acquire, stamp(3) after the
+// selection stores (5 and 6 inside it, see route_rank_body); the hook's own before()/after() bracket the launch.
+template <class After>
+concept RouteAfterStamps = requires(const After& a) { a.stamp(0U); };
+
+// Selection of the grouped fused launch (the last-arrival CTA, all 4 waves): thread t owns experts t, t + 128, ...
+// Each key goes to LDS once as (ordered key << 32) | ~id. An expert's rank is the number of larger words, i.e. of the
+// (key, id) pairs ahead of it under RouteWavePolicy::better (key desc, then id asc: a strict total order), and
+// rank < top_k is its slot. These are the picks of route_wave_topk's k passes in the same order, so ids, the weight
+// sums and the status match route_wave_body bit for bit, without the k x log2(32) cross-lane chain of one wave.
+// bias_r: the bias, loaded at kernel entry (off the post-arrival chain). mark(5) / mark(6): test-only sub-stamps.
+inline constexpr unsigned kRankSelectThreads = RouteAfterProjection::kWaves * 32U;
+
+template <const moe::RoutePolicy& P>
+inline constexpr unsigned kRankOwned = (P.experts + kRankSelectThreads - 1U) / kRankSelectThreads;
+
+template <const moe::RoutePolicy& P>
+__device__ __forceinline__ void load_rank_bias(const float* bias, float (&bias_r)[kRankOwned<P>]) {
+#pragma unroll
+    for (unsigned i = 0; i < kRankOwned<P>; ++i) {
+        const unsigned e = threadIdx.x + i * kRankSelectThreads;
+        bias_r[i] = e < P.experts ? bias[e] : 0.0F;
+    }
+}
+
+struct NoRankMark {
+    __device__ void operator()(unsigned) const {}
+};
+
+template <const moe::RoutePolicy& P, class Math, class Traits, class Mark = NoRankMark>
+__device__ __forceinline__ void route_rank_body(const float* logits, const float (&bias_r)[kRankOwned<P>],
+                                                std::uint32_t* ids, float* w, unsigned* status, unsigned rows,
+                                                const Mark& mark = {}) {
+    // HIP orders on route_ordered_key for either RouteKey (as route_wave_body; checked status: the keys are finite).
+    static_assert(P.score == moe::RouteScore::sigmoid && P.selection_bias && P.renormalize && P.experts % 4U == 0U &&
+                      (P.top_k > 1U || P.renorm_single) && Traits::checked_status,
+                  "route_rank_body: sigmoid + selection bias, renormalised weights, checked status");
+    constexpr std::uint32_t experts = P.experts, top_k = P.top_k, owned = kRankOwned<P>;
+    __shared__ __attribute__((aligned(16))) std::uint64_t keys[owned * kRankSelectThreads];
+    __shared__ float sg[experts];
+    __shared__ std::uint32_t pick_s[top_k];
+    const unsigned t = threadIdx.x;
+    for (unsigned r = 0; r < rows; ++r) {
+        const float* lg = logits + static_cast<std::size_t>(r) * experts;
+        std::uint64_t key[owned];
+        bool bad = false;
+#pragma unroll
+        for (unsigned i = 0; i < owned; ++i) {
+            const unsigned e = t + i * kRankSelectThreads;
+            key[i] = 0U;
+            if (e < experts) {
+                const float l = lg[e];
+                const float v = moe::sigmoid_score<Math>(l);
+                bad |= !isfinite(l) || !isfinite(bias_r[i]);
+                // (ordered key, ~id): one unsigned 64-bit order == RouteWavePolicy::better (key desc, then id asc)
+                key[i] = (std::uint64_t{moe::route_ordered_key(v + bias_r[i])} << 32U) | std::uint32_t(~e);
+                sg[e] = v;
+            }
+            keys[e] = key[i];  // padding slots (e >= experts) are never read
+        }
+        if (__syncthreads_or(bad)) {
+            for (unsigned k = t; k < top_k; k += kRankSelectThreads) {
+                ids[static_cast<std::size_t>(r) * top_k + k] = experts;
+                w[static_cast<std::size_t>(r) * top_k + k] = 0.0F;
+            }
+            if (t == 0U) status[r] = 1U;
+            continue;  // uniform: every thread saw the same verdict
+        }
+        mark(5U);
+#pragma unroll
+        for (unsigned i = 0; i < owned; ++i) {
+            const unsigned e = t + i * kRankSelectThreads;
+            if (e >= experts) break;
+            // rank = #keys ahead: one 64-bit compare per key, broadcast LDS reads unrolled so they are in flight
+            // together, four independent counters (no carry chain through one register).
+            unsigned rank4[4] = {0U, 0U, 0U, 0U};
+#pragma unroll 8
+            for (unsigned q = 0; q < experts; q += 4U) {
+#pragma unroll
+                for (unsigned m = 0; m < 4U; ++m) rank4[m] += keys[q + m] > key[i] ? 1U : 0U;
+            }
+            const unsigned rank = (rank4[0] + rank4[1]) + (rank4[2] + rank4[3]);
+            if (rank < top_k) pick_s[rank] = e;
+        }
+        __syncthreads();
+        mark(6U);
+        if (t == 0U) {
+            std::uint32_t pick[top_k];
+            for (unsigned k = 0; k < top_k; ++k) pick[k] = pick_s[k];
+            if constexpr (P.order == moe::RouteOrder::ascending_id) {
+                for (unsigned a = 1; a < top_k; ++a)  // ascending id
+                    for (unsigned b = a; b > 0 && pick[b - 1] > pick[b]; --b) {
+                        const std::uint32_t tmp = pick[b];
+                        pick[b] = pick[b - 1];
+                        pick[b - 1] = tmp;
+                    }
+            }
+            float den = 0.0F;
+            for (unsigned k = 0; k < top_k; ++k) {
+                if constexpr (Traits::round_nearest) den = __fadd_rn(den, sg[pick[k]]);
+                else den = den + sg[pick[k]];
+            }
+            if constexpr (Traits::round_nearest) den = __fadd_rn(den, P.renorm_eps);
+            else den = den + P.renorm_eps;
+            for (unsigned k = 0; k < top_k; ++k) {
+                ids[static_cast<std::size_t>(r) * top_k + k] = pick[k];
+                if constexpr (Traits::round_nearest) {
+                    w[static_cast<std::size_t>(r) * top_k + k] = __fmul_rn(__fdiv_rn(sg[pick[k]], den), P.scale);
+                } else {
+                    w[static_cast<std::size_t>(r) * top_k + k] = (sg[pick[k]] / den) * P.scale;
+                }
+            }
+            status[r] = 0U;
+        }
+        __syncthreads();  // the next row reuses keys / sg / pick_s
+    }
+}
+
+// K-split projection (RouteProjection::cta_per_expert): CTA e computes logit e of every row. Thread t of the 4 waves
+// takes the 16-byte weight chunks t, t + 128, ... (8 BF16 each), all of them loaded before the first FMA, and keeps one
+// FP32 FMA chain per row in ascending chunk and element order; wave_sum32 reduces the lanes, then thread r sums the four
+// wave partials as ((w0 + w1) + w2) + w3. Fixed order: the bits do not depend on the schedule, but they differ from
+// the wave-per-expert body (another summation order), so the policy is bit-changing.
+inline constexpr unsigned kKsplitThreads = RouteAfterProjection::kWaves * 32U;
+inline constexpr unsigned kKsplitChunksInFlight = 4U;  // per thread: up to K = 4 x 128 x 8 = 4096 in one load group
+
+template <unsigned Rows>
+__device__ __forceinline__ void ksplit_route_projection(const core::dense_linear::View& w, const float* x,
+                                                        float* logits, unsigned nrows) {
+    const unsigned e = blockIdx.x, tid = threadIdx.x, wave = tid / 32U;
+    const unsigned chunks = w.inputs / 8U;
+    const std::uint8_t* row = w.data + std::size_t(e) * w.row_bytes;
+    float acc[Rows];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) acc[r] = 0.0F;
+    for (unsigned base = tid; base < chunks; base += kKsplitChunksInFlight * kKsplitThreads) {
+        uint4 wv[kKsplitChunksInFlight];
+#pragma unroll
+        for (unsigned i = 0; i < kKsplitChunksInFlight; ++i) {
+            const unsigned p = base + i * kKsplitThreads;
+            wv[i] = p < chunks ? *reinterpret_cast<const uint4*>(row + std::size_t(p) * 16U) : make_uint4(0U, 0U, 0U, 0U);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < kKsplitChunksInFlight; ++i) {
+            const unsigned p = base + i * kKsplitThreads;
+            if (p >= chunks) break;
+            const std::uint32_t pair[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
+#pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+                const unsigned in_row = r < nrows ? r : 0U;  // unused bucket rows alias row 0, never stored
+                const float4* xv = reinterpret_cast<const float4*>(x + std::size_t(in_row) * w.inputs) + 2U * p;
+                const float4 a = xv[0], b = xv[1];
+                const float xs[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const std::uint32_t bits = j % 2U == 0U ? pair[j / 2U] << 16U : pair[j / 2U] & 0xffff0000U;
+                    acc[r] = __builtin_fmaf(__builtin_bit_cast(float, bits), xs[j], acc[r]);
+                }
+            }
+        }
+    }
+    __shared__ float partial[RouteAfterProjection::kWaves][Rows];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        const float s = core::dense_linear::wave_sum32(acc[r]);
+        if (tid % 32U == 0U) partial[wave][r] = s;
+    }
+    __syncthreads();
+    if (tid < Rows && tid < nrows)
+        logits[std::size_t(tid) * w.outputs + e] =
+            ((partial[0][tid] + partial[1][tid]) + partial[2][tid]) + partial[3][tid];
+}
+
+template <unsigned Bucket, bool Grouped, class Policy, class Math, class Traits, class After = NoRouteAfter,
+          RouteProjection Projection = RouteProjection::wave_per_expert>
 __global__ __launch_bounds__(128) void bf16_route_topk_hip(
     core::dense_linear::View view, const float* input, float* logits, const float* bias,
     std::uint32_t* ids, float* weights, unsigned* status, unsigned* arrivals, unsigned rows, After after = {}) {
@@ -232,10 +414,16 @@ __global__ __launch_bounds__(128) void bf16_route_topk_hip(
     constexpr bool hooked = !std::is_same_v<After, NoRouteAfter>;
     static_assert(Grouped || !hooked, "bf16_route_topk_hip: the After hook needs the grouped arrival");
     if constexpr (hooked) after.before();
-    // Give each wave one output. This keeps fewer FP32 row accumulators
-    // and weight fragments live in the fused projection/selection kernel.
-    dense::body<Bucket, 1U, format, dense::Epilogue::store_tight_rows>(
-        view, view, input, logits, rows, blockIdx.x);
+    [[maybe_unused]] float bias_r[kRankOwned<Policy::value>];
+    if constexpr (Grouped) load_rank_bias<Policy::value>(bias, bias_r);  // off the post-arrival chain
+    if constexpr (Projection == RouteProjection::cta_per_expert) {
+        ksplit_route_projection<Bucket>(view, input, logits, rows);
+    } else {
+        // Give each wave one output. This keeps fewer FP32 row accumulators
+        // and weight fragments live in the fused projection/selection kernel.
+        dense::body<Bucket, 1U, format, dense::Epilogue::store_tight_rows>(
+            view, view, input, logits, rows, blockIdx.x);
+    }
 
     if constexpr (!Grouped) {
         // Keep the packed R1 singleton's publication sequence.
@@ -250,11 +438,19 @@ __global__ __launch_bounds__(128) void bf16_route_topk_hip(
             route_wave_body<Policy::value, Math, Traits, RouteAfterProjection>(logits, bias, ids, weights, status, 1U);
         }
     } else {
+        if constexpr (RouteAfterStamps<After>) after.stamp(1U);
         if (!core::hip_last_arrival(arrivals, gridDim.x)) return;
-        for (unsigned first = 0U; first < rows; first += RouteAfterProjection::kWaves)
-            route_wave_body<Policy::value, Math, Traits, RouteAfterProjection>(
-                logits, bias, ids, weights, status, rows, {first});
-        if constexpr (hooked) after.after();
+        if constexpr (RouteAfterStamps<After>) after.stamp(2U);
+        const auto select = [&] {
+            if constexpr (RouteAfterStamps<After>)
+                route_rank_body<Policy::value, Math, Traits>(logits, bias_r, ids, weights, status, rows,
+                                                             [&](unsigned phase) { after.stamp(phase); });
+            else
+                route_rank_body<Policy::value, Math, Traits>(logits, bias_r, ids, weights, status, rows);
+            if constexpr (RouteAfterStamps<After>) after.stamp(3U);
+        };
+        if constexpr (hooked) after.after(select);
+        else select();
     }
 }
 
@@ -295,10 +491,12 @@ std::optional<hipError_t> try_enqueue_bf16_route_topk(
     return hipGetLastError();
 }
 
-// Grid of the grouped router/top-k launch (one output per wave, four waves per CTA).
+// Grid of the grouped router/top-k launch (four waves per CTA): one output per wave, or one per CTA (K-split).
 template <class Policy>
-constexpr unsigned grouped_route_topk_blocks() {
-    return (Policy::value.experts - 1U) / detail::RouteAfterProjection::kWaves + 1U;
+constexpr unsigned grouped_route_topk_blocks(RouteProjection projection = RouteProjection::wave_per_expert) {
+    return projection == RouteProjection::cta_per_expert
+               ? Policy::value.experts
+               : (Policy::value.experts - 1U) / detail::RouteAfterProjection::kWaves + 1U;
 }
 inline constexpr unsigned kGroupedRouteTopkThreads = detail::RouteAfterProjection::kWaves * 32U;
 
@@ -326,7 +524,8 @@ template <class Policy, class Math, class Traits, class After = detail::NoRouteA
 std::optional<hipError_t> try_enqueue_grouped_bf16_route_topk(
     grouped_microscaled::Schedule schedule, unsigned rows, unsigned width, const float* input,
     const std::uint16_t* router, float* logits, const float* bias, std::uint32_t* ids, float* weights,
-    unsigned* status, unsigned* arrivals, hipStream_t stream, bool tight_router, const After& after = {}) {
+    unsigned* status, unsigned* arrivals, hipStream_t stream, bool tight_router, const After& after = {},
+    RouteProjection projection = RouteProjection::wave_per_expert) {
     static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
     if (!grouped_bf16_route_topk_admits(schedule, rows, width, input, router, logits, bias, ids, weights, status,
                                         arrivals, tight_router))
@@ -336,9 +535,15 @@ std::optional<hipError_t> try_enqueue_grouped_bf16_route_topk(
     const core::dense_linear::View view{reinterpret_cast<const std::uint8_t*>(router), width, experts,
                                         std::size_t{width} * sizeof(*router)};
     const auto launch = [&]<unsigned Bucket>() {
-        hipLaunchKernelGGL((detail::bf16_route_topk_hip<Bucket, true, Policy, Math, Traits, After>),
-                           dim3(grouped_route_topk_blocks<Policy>()), dim3(waves * 32U), 0, stream,
-                           view, input, logits, bias, ids, weights, status, arrivals, rows, after);
+        if (projection == RouteProjection::cta_per_expert)
+            hipLaunchKernelGGL((detail::bf16_route_topk_hip<Bucket, true, Policy, Math, Traits, After,
+                                                            RouteProjection::cta_per_expert>),
+                               dim3(grouped_route_topk_blocks<Policy>(projection)), dim3(waves * 32U), 0, stream,
+                               view, input, logits, bias, ids, weights, status, arrivals, rows, after);
+        else
+            hipLaunchKernelGGL((detail::bf16_route_topk_hip<Bucket, true, Policy, Math, Traits, After>),
+                               dim3(grouped_route_topk_blocks<Policy>()), dim3(waves * 32U), 0, stream,
+                               view, input, logits, bias, ids, weights, status, arrivals, rows, after);
         return hipGetLastError();
     };
     if (rows == 1U) return launch.template operator()<1U>();

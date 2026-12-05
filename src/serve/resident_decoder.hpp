@@ -1035,6 +1035,14 @@ public:
     // Prompt windows (serve::CohortConfig::mixed_windows): a fresh sequence with nothing committed, as
     // prefill_slot_piece(first = true) starts one; the prompt rows then follow as kept verify windows.
     void begin_prompt_window(unsigned slot) { reset_slot(slot); }
+    // Which lanes of the next staged mixed verify hold prompt-window rows (serve::FixedKvCohort, one staging call;
+    // empty spans clear). Their append groups carry the role, so a backend keeps its prompt-row route for them.
+    void mark_prompt_windows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint8_t> roles) {
+        prompt_window_slots_.clear();
+        if (roles.size() != lanes.size()) throw std::invalid_argument("resident decoder: invalid prompt window roles");
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            if (roles[i] != 0U) prompt_window_slots_.push_back(lanes[i].slot);
+    }
 
     void set_co_forward(bool enabled) {
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
@@ -1689,6 +1697,7 @@ public:
     // runs (admitted on the qualified HIP target; declined elsewhere, CUDA included).
     bool set_prepared_round_fold(bool selected) { return backend_.set_prepared_round_fold(selected); }
     void set_route_prune(bool selected) { backend_.set_route_prune(selected); }
+    void set_route_ksplit(bool selected) { backend_.set_route_ksplit(selected); }
     // Resolved operand class of the FAST W4A4 expert lever (BF16 disables it); set once after
     // construction. No bool form: a bool would drop the class and run nearest@1 for mse / mse-gate-up.
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) { backend_.set_moe_w4a4(activations); }
@@ -3590,6 +3599,7 @@ private:
     }
 
     std::vector<exec::CohortWindow> mixed_windows_;
+    std::vector<unsigned> prompt_window_slots_;  // mark_prompt_windows: slots staging prompt-window rows
     std::vector<exec::CohortTableRow> speculative_round_table_;
     struct RoundHistoryBinding {
         const float* tape = nullptr;

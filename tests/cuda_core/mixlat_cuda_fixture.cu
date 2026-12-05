@@ -72,24 +72,25 @@ std::vector<float> samples(std::size_t count, std::uint32_t seed) {
 }
 
 struct BankCase {
-    BankCase(unsigned width, unsigned banks, unsigned queries, bool normalized, cudaStream_t stream)
-        : sources(std::size_t{width} * banks), learned(std::size_t{width} * queries) {
+    // rows > 1: every bank and output holds [rows][width] (the multi-row readout of a decode step).
+    BankCase(unsigned width, unsigned banks, unsigned queries, bool normalized, cudaStream_t stream, unsigned rows = 1)
+        : sources(std::size_t{width} * banks * rows), learned(std::size_t{width} * queries) {
         upload(sources, samples(sources.span().size(), 1U));
         upload(learned, samples(learned.span().size(), 2U));
-        args = {.queries = learned.data(), .rows = 1, .width = width, .bank_count = banks,
+        args = {.queries = learned.data(), .rows = rows, .width = width, .bank_count = banks,
                 .query_count = queries, .epsilon = 1e-6F, .normalized = normalized};
         for (unsigned b = 0; b < banks; ++b) {
-            auto* row = sources.data() + std::size_t{b} * width;
+            auto* row = sources.data() + std::size_t{b} * width * rows;
             args.banks[b] = row;
             if (normalized)
-                check(residual::launch_normalize({row, row, 1, width, args.epsilon}, stream), "normalize test bank");
+                check(residual::launch_normalize({row, row, rows, width, args.epsilon}, stream), "normalize test bank");
         }
     }
 
     void enqueue(std::string_view identity, float* output, cudaStream_t stream) const {
         auto call = args;
         for (unsigned q = 0; q < args.query_count; ++q)
-            call.output[q] = output + std::size_t{q} * (args.width + 2U * padding) + padding;
+            call.output[q] = output + std::size_t{q} * (std::size_t{args.rows} * args.width + 2U * padding) + padding;
         cudaError_t status = cudaErrorInvalidValue;
         if (identity == old_bank_id) status = mix::enqueue(call, stream);
         if (identity == resident_bank_id) status = residual::launch_mix(call, stream);
@@ -128,9 +129,10 @@ struct DenseCase {
     dense::DenseWeight weight;
 };
 
-void compare_bank(unsigned width, unsigned banks, unsigned queries, bool normalized, cudaStream_t stream) {
-    const BankCase test(width, banks, queries, normalized, stream);
-    const auto size = std::size_t{queries} * (width + 2U * padding);
+void compare_bank(unsigned width, unsigned banks, unsigned queries, bool normalized, cudaStream_t stream,
+                  unsigned rows = 1) {
+    const BankCase test(width, banks, queries, normalized, stream, rows);
+    const auto size = std::size_t{queries} * (std::size_t{rows} * width + 2U * padding);
     native::Buffer<float> old(size), resident(size), tiled(size);
     const std::vector<float> canaries(size, guard);
     upload(old, canaries);
@@ -140,8 +142,8 @@ void compare_bank(unsigned width, unsigned banks, unsigned queries, bool normali
     test.enqueue(resident_bank_id, resident.data(), stream);
     test.enqueue(new_bank_id, tiled.data(), stream);
     native::synchronize(stream);
-    compare(old, tiled, width, queries);
-    compare(resident, tiled, width, queries);
+    compare(old, tiled, rows * width, queries);
+    compare(resident, tiled, rows * width, queries);
 }
 
 // Residual bank batch: every job (set, index) against the single-query incumbent K8c readout and the single-query
@@ -282,6 +284,14 @@ int main(int argc, char** argv) {
         compare_bank(2304, 2, 1, true, stream.get());
         compare_bank(513, 8, 3, false, stream.get());
         compare_bank(4096, 8, 8, true, stream.get());
+        // Multi-row readouts (rows on grid.z) against the incumbent one-block-per-row form: 2 rows (its parallel bank
+        // schedule), 8 rows (the C8 decode step, serial banks), 16 and 128 (the admitted maximum).
+        for (const unsigned rows : {2U, 8U, 16U, 128U}) {
+            compare_bank(2304, 1, 1, false, stream.get(), rows);
+            compare_bank(2304, 8, 3, false, stream.get(), rows);
+            compare_bank(2304, 2, 1, true, stream.get(), rows);
+        }
+        compare_bank(513, 8, 3, false, stream.get(), 8U);
         std::puts("PASS MIXLAT bank tiled bitwise vs K8c and resident CUDA");
         compare_batch(2304, 2, {24, 24}, true, stream.get());
         compare_batch(2304, 2, {1}, true, stream.get());

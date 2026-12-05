@@ -50,11 +50,12 @@ inline unsigned hip_decode_wmma_chunk(unsigned capacity, unsigned remaining, Con
 
 // Query columns are (position, head-in-KV-group). Only consecutive
 // positions on the same cache can use the same K and V operands.
-template <unsigned Group>
+// Pack: query columns of one tile (BQ32 legacy windows; BQ16 row-invariant windows).
+template <unsigned Group, unsigned Pack = attn::HipDecodeWmma::query_pack>
 struct HipDecodeWmmaTile {
     static_assert(Group > 0U && Group <= attn::HipDecodeWmma::panel_queries);
     static constexpr unsigned panel_rows = attn::HipDecodeWmma::panel_queries / Group;
-    static constexpr unsigned tile_rows = attn::HipDecodeWmma::query_pack / Group;
+    static constexpr unsigned tile_rows = Pack / Group;
 
 #if defined(__HIPCC__)
     __host__ __device__

@@ -1986,6 +1986,64 @@ struct RoundHookDecoder : HookDecoder {
     }
 };
 
+// Prompt rows keep their role inside a mixed verify: FixedKvCohort hands the decoder the staged lanes that hold kept
+// prompt-window rows (CohortGroup::prompt_window) for that staging call only, so a backend can route prompt rows as in
+// a standalone prompt chunk while the generated rows of the same pass keep the verify route.
+struct PromptRoleDecoder : MixedDecoder {
+    std::vector<std::uint32_t> roles;                     // slots currently marked as prompt windows
+    std::vector<std::vector<std::uint32_t>> stage_roles;  // roles seen by each staging call
+    std::uint32_t marks = 0, clears = 0;
+    void begin_prompt_window(unsigned slot) { history.at(slot).clear(); }
+    void mark_prompt_windows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint8_t> marked) {
+        roles.clear();
+        if (lanes.empty()) {
+            ++clears;
+            return;
+        }
+        ++marks;
+        if (marked.size() != lanes.size()) throw std::logic_error("prompt roles do not match the lanes");
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            if (marked[i] != 0U) roles.push_back(lanes[i].slot);
+    }
+    void stage_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                         std::span<std::uint32_t> top) {
+        stage_roles.push_back(roles);
+        MixedDecoder::stage_slot_rows(lanes, tokens, top);
+    }
+};
+
+void test_prompt_window_roles() {
+    auto decoder = std::make_unique<PromptRoleDecoder>();
+    auto* raw = decoder.get();
+    FixedKvCohort<PromptRoleDecoder> cohort(std::move(decoder), 64U, 12U, 4U);
+    for (std::uint32_t lane = 0; lane < 3U; ++lane) {
+        const std::uint32_t prompt[] = {31U + lane, 32U, 33U};
+        cohort.prefill(lane, prompt, true);
+    }
+    check(cohort.begin_prompt_window(3U), "prompt roles: the decoder accepts a prompt window");
+    // Two drafted lanes and a greedy one-row lane, then the kept prompt window of lane 3 (staged after them).
+    CohortGroup groups[] = {{0U, 3U, false}, {1U, 1U, false}, {2U, 2U, false}, {3U, 4U, false}};
+    groups[3].prompt_window = true;
+    const std::uint32_t tokens[] = {30U, 35U, 34U, 30U, 31U, 32U, 40U, 41U, 42U, 43U};
+    std::uint32_t top[10] = {};
+    cohort.verify(groups, tokens, top);
+    check(raw->passes == 1U && raw->stage_roles.size() == 1U &&
+              raw->stage_roles.front() == std::vector<std::uint32_t>{3U},
+          "prompt roles: only the prompt-window lane is marked when the pass is staged");
+    check(raw->marks == 1U && raw->clears == 1U && raw->roles.empty(), "prompt roles: cleared after the staging call");
+    const std::uint32_t keep[] = {1U, 1U, 1U, 4U};
+    cohort.commit(keep);
+    // A verify without a prompt window never marks roles (the default route, mixed windows off).
+    const CohortGroup plain[] = {{0U, 2U, false}, {1U, 1U, false}};
+    const std::uint32_t plain_tokens[] = {30U, 35U, 34U};
+    std::uint32_t plain_top[3] = {};
+    cohort.verify(plain, plain_tokens, plain_top);
+    check(raw->passes == 2U && raw->stage_roles.back().empty() && raw->marks == 1U && raw->clears == 1U,
+          "prompt roles: a verify without a prompt window leaves the roles untouched");
+    const std::uint32_t plain_keep[] = {1U, 1U};
+    cohort.commit(plain_keep);
+}
+
 void test_round_slot_hooks() {
     // Without the round hooks: CohortBackend defaults (no round sampling; the default sample_round = sample_final).
     {
@@ -2198,6 +2256,7 @@ int main() {
     test_classic_window_and_companion_scores();
     test_lane_binding();
     test_mixed_switches_default_off();
+    test_prompt_window_roles();
     test_mixed_pass();
     test_mixed_scores();
     test_request_score_readers();

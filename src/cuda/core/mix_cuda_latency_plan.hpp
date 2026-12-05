@@ -11,15 +11,18 @@ namespace strix::cuda::mix {
 inline constexpr unsigned kLatencyTile = 512U;
 inline constexpr unsigned kLatencyBankThreads = 128U;
 inline constexpr unsigned kLatencyMaxWidth = 4096U;
+// Decode and verify rows (the controller band, controller_fusion.hpp): rows on grid.z, so an 8-row step runs
+// tiles x queries x 8 blocks instead of the incumbent's one block per row. Taller rows keep the incumbent.
+inline constexpr unsigned kLatencyMaxRows = 128U;
 
 using LatencyGrid = ::strix::core::residual_mix::LatencyGrid;
 
 inline device::LaunchGeometry latency_geometry(LatencyGrid grid) {
-    return {{grid.tiles, grid.queries, 1}, {kLatencyBankThreads, grid.banks, 1}, 0};
+    return {{grid.tiles, grid.queries, grid.rows}, {kLatencyBankThreads, grid.banks, 1}, 0};
 }
 
 [[nodiscard]] inline LatencyGrid latency_grid(const ::strix::core::residual_mix::MixArgs& args) {
-    return ::strix::core::residual_mix::latency_grid(args, kLatencyTile, kLatencyMaxWidth);
+    return ::strix::core::residual_mix::latency_grid(args, kLatencyTile, kLatencyMaxWidth, kLatencyMaxRows);
 }
 
 // grid.queries counts the jobs of every set (blockIdx.y = job).

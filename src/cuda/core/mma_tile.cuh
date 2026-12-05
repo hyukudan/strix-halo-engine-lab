@@ -1009,14 +1009,18 @@ inline tall::NarrowMode narrow_mode() {
 
 // Receipt of the real narrow bind (the policy line above prints on the first launch of any shape, prefill included): the
 // first launch the policy takes per resolved form (or the decode body) prints its row bound, routed mean, shape and form
-// once ("decode" = the form did not fit the device's shared budget and the incumbent body ran).
+// once per row regime ("decode" = the form did not fit the device's shared budget and the incumbent body ran). The
+// regimes are a bound <= kNarrowRows (one CTA row slice) and a wider bound (row slices), so a decode bind at rows<=64
+// prints even when the same form already bound at startup with rows<=1 (a served one-row bind stays the startup line);
+// per format.
 inline void narrow_bind_receipt(const view::Args& args, bool nvfp4, tall::NarrowMode narrow, const ProjectionChoice& choice) {
     if (args.schedule != view::Schedule::automatic ||
         !tall::narrow_takes(narrow, args.max_tile_rows, args.mean_tile_rows))
         return;
-    static std::atomic<unsigned> printed{0U};
-    const unsigned bit = choice.kind == ProjectionKind::tall ? 1U << (static_cast<unsigned>(choice.tall_id) % 31U) : 1U << 31U;
-    if (printed.fetch_or(bit, std::memory_order_relaxed) & bit) return;
+    static std::atomic<std::uint64_t> printed[2]{};  // per format (mxfp8, nvfp4)
+    const unsigned slot = choice.kind == ProjectionKind::tall ? static_cast<unsigned>(choice.tall_id) % 31U : 31U;
+    const std::uint64_t bit = std::uint64_t{1} << (slot + (args.max_tile_rows > tall::kNarrowRows ? 32U : 0U));
+    if (printed[nvfp4 ? 1 : 0].fetch_or(bit, std::memory_order_relaxed) & bit) return;
     std::fprintf(stderr, "strix-moe-narrow-bind/v1 rows<=%u mean=%u format=%s K=%u N=%u experts=%u form=%s smem=%u" "\n",
                  args.max_tile_rows, args.mean_tile_rows, nvfp4 ? "nvfp4" : "mxfp8", args.inputs, args.outputs, args.count,
                  choice.kind == ProjectionKind::tall ? tall::name(choice.tall_id) : "decode", choice.geometry.shared_bytes);

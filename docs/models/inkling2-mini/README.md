@@ -266,7 +266,9 @@ slot. Paged attention currently uses eager resident launches.
   is given) turns on the wide speculative TURBO configuration: block drafter
   at fixed depth 7 with W6 projections and head, split-KV window drafter
   attention, replayed round and step, decode fusions, window WMMA decode
-  attention for the verify rows (`STRIX_HIP_DECODE_WMMA=1`), FP16 MoE and
+  attention for the verify rows (`STRIX_HIP_DECODE_WMMA=1`; its BQ32 reduction
+  depends on the window, so FAST refuses it; `=window` is the row-invariant
+  BQ16 form `attn.hip.decode-wmma-bq16-window@1`, FAST-admissible, gate not run), FP16 MoE and
   TURBO prefill attention. It binds no K/V word: the shared K/V resolver
   keeps native BF16 (compact K/V is a capacity lever on HIP), and an explicit `--kv`
   selects any admitted form. One `strix-serve-preset/v1` startup line lists every

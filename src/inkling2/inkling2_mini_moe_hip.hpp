@@ -35,6 +35,8 @@ struct MiniGroupedRoute {
     unsigned* status;
     unsigned* arrivals;
     bool tight_router;
+    // STRIX_HIP_MOE_ROUTE_KSPLIT=1 (TURBO lever, bit-changing): one CTA per expert, K split over its waves.
+    moe_core::RouteProjection projection;
     static bool enabled() {
         static const bool on = envcfg::flag("STRIX_HIP_MOE_ROUTE_PLAN", true, EnvFlagMatch::exact);
         return on;
@@ -47,7 +49,7 @@ struct MiniGroupedRoute {
     std::optional<hipError_t> enqueue(hipStream_t stream, const After& after = {}) const {
         return moe_core::try_enqueue_grouped_bf16_route_topk<MiniRoutePolicy, detail::MiniMoeMath, Traits, After>(
             schedule, rows, kHiddenWidth, input, router, logits, bias, ids, weights, status, arrivals, stream,
-            tight_router, after);
+            tight_router, after, projection);
     }
 };
 
@@ -91,7 +93,7 @@ inline hipError_t enqueue_mini_hip_resident_moe_for(
                 return std::nullopt;
             using After = moe_core::device_grouped::SparsePlanAfterRoute<kExperts, kExpertsPerToken>;
             const auto after = After::bind(args, deferred->arrivals,
-                                           moe_core::grouped_route_topk_blocks<MiniRoutePolicy>(),
+                                           moe_core::grouped_route_topk_blocks<MiniRoutePolicy>(deferred->projection),
                                            moe_core::kGroupedRouteTopkThreads);
             if (!after) return std::nullopt;
             return deferred->enqueue(stream, *after);

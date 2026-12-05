@@ -742,10 +742,23 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a
                                          bool combine_image, bool prepared_round_fold, bool attn_projected_bias,
                                          bool screened_head, unsigned verify_rows, bool route_prune,
                                          unsigned dense_a4w4 = 0U, bool fp8_attention = false,
-                                         bool block_scaled_moe_decode = false, bool expert_gemm_turbo = false) {
+                                         bool block_scaled_moe_decode = false, bool expert_gemm_turbo = false,
+                                         bool route_ksplit = false) {
     decoder.set_route_prune(route_prune);
     decoder.set_expert_gemm_turbo(block_scaled_moe_decode && expert_gemm_turbo);
-    if (block_scaled_moe_decode) decoder.enable_block_scaled_moe_decode();
+    if constexpr (requires { decoder.set_route_ksplit(route_ksplit); }) decoder.set_route_ksplit(route_ksplit);
+    else if (route_ksplit) throw std::invalid_argument("STRIX_HIP_MOE_ROUTE_KSPLIT: this decoder has no fused router");
+    if (block_scaled_moe_decode && !expert_gemm_turbo) {
+        decoder.enable_block_scaled_moe_decode();  // explicit request: a refusal refuses the load
+    } else if (block_scaled_moe_decode) {
+        // The TURBO column default (expert_gemm_turbo = the image comes from the column): a device or build without
+        // the SM120 image declines it (the decoder already recorded the strix-decline/v1 line) and keeps FAST's MoE.
+        try {
+            decoder.enable_block_scaled_moe_decode();
+        } catch (const std::invalid_argument&) {
+            decoder.set_expert_gemm_turbo(false);
+        }
+    }
     decoder.set_moe_w4a4(moe_w4a4);
     decoder.set_prompt_fp8_attention(fp8_attention);
     decoder.set_attention_projected_bias(attn_projected_bias);
@@ -769,7 +782,7 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolu
                                   mini_screened_head(tier), mini_verify_rows(tier), mini_route_prune(tier),
                                   mini_dense_a4w4(tier), mini_prompt_fp8_attention(tier),
                                   mini_block_scaled_moe_decode(tier, kMiniBuildBackend),
-                                  mini_expert_gemm_turbo(tier));
+                                  mini_expert_gemm_turbo(tier), mini_route_ksplit(tier, kMiniBuildBackend));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only
@@ -935,6 +948,7 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
     static_cast<void>(mini_attn_projected_bias(tier));
     static_cast<void>(mini_screened_head(tier));
     static_cast<void>(mini_verify_rows(tier));
+    static_cast<void>(mini_route_ksplit(tier, "hip"));  // the tier refusal only; the backend decline is configure's
     if (mini_route_prune(tier) && !native_execution)
         throw std::invalid_argument("STRIX_INK_ROUTE_PRUNE=1 requires native Inkling execution");
     mini_defer_vision_recipe(tier);  // image input only: re-admitted and checked by the image opener

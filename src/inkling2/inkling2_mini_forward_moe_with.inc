@@ -134,7 +134,9 @@
             planned.tile_capacity = tiles_;
         const MiniGroupedRoute grouped_route{schedule, rows, input.data(), router.data(), logits.data(), bias.data(),
                                              buffers.ids.data(), buffers.weights.data(), buffers.status.data(),
-                                             planned.failure, dense_policy_.hip_fused_router()};
+                                             planned.failure, dense_policy_.hip_fused_router(),
+                                             route_ksplit_ ? moe_core::RouteProjection::cta_per_expert
+                                                 : moe_core::RouteProjection::wave_per_expert};
         // Deferred: the resident route hook launches it (with the sparse plan as its epilogue when admitted).
         const bool defer_route = MiniGroupedRoute::enabled() && !gate_route_tap_ && !weights_.sp3_experts() &&
             format != weight::microscaled::MatrixFormat::affine4 && grouped_route.admits();

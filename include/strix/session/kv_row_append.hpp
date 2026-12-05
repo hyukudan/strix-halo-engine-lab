@@ -432,6 +432,9 @@ public:
     struct AppendGroup {
         RowAppendState* state;
         KvAppendChunk chunk;
+        // The chunk holds prompt rows of a kept prompt window (serve::CohortGroup::prompt_window) inside a verify
+        // pass: a backend whose prompt rows take a route of their own keeps it for these rows.
+        bool prompt_window = false;
     };
 
     // Every lane of a batch is present, distinct and admits its chunk; writes nothing. A cohort that runs as several

@@ -374,8 +374,20 @@ struct SparsePlanAfterRoute {
     __device__ void before() const {
         if (blockIdx.x < image_chunks) sparse_token_image_chunk(args, blockIdx.x);
     }
-    __device__ void after() const {
-        __syncthreads();  // the selecting wave's ids / weights / status stores, block scope
+    // The plan's one read that is not this launch's own output is the expert table (cold in decode: GBs of expert
+    // weights stream between two visits). Thread t < Experts reads the first and last dword of matrices[t] before
+    // the selection and consumes them after it, so the table lines arrive while the selection runs and the plan's own
+    // loads hit. Same plan body, same stores.
+    template <class Select>
+    __device__ void after(const Select& select) const {
+        std::uint32_t warm = 0U;
+        if (threadIdx.x < Experts) {
+            const auto* words = reinterpret_cast<const std::uint32_t*>(args.matrices + threadIdx.x);
+            warm = words[0] ^ words[sizeof(ExpertWeights) / sizeof(std::uint32_t) - 1U];
+        }
+        select();
+        __syncthreads();  // the selection's ids / weights / status stores, block scope
+        asm volatile("" ::"v"(warm));
         sparse_plan_block<Experts, TopK, true>(args);  // clears sparse_panels words (none when 0)
     }
     static std::optional<SparsePlanAfterRoute> bind(const Args& a, const unsigned* arrivals, unsigned blocks,

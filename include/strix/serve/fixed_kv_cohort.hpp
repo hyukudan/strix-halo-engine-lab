@@ -1823,6 +1823,19 @@ private:
     static constexpr bool kPromptWindows = kMixed && requires(Decoder& decoder) {
         decoder.begin_prompt_window(unsigned{});
     };
+    // A decoder whose prompt rows take a route of their own learns which staged lanes hold prompt-window rows
+    // (CohortGroup::prompt_window) for one staging call; empty spans clear the roles.
+    static constexpr bool kPromptRoles = kPromptWindows && requires(Decoder& decoder, std::span<const SlotRows> lanes,
+                                                                    std::span<const std::uint8_t> roles) {
+        decoder.mark_prompt_windows(lanes, roles);
+    };
+    struct PromptRoleScope {
+        Decoder* decoder;
+        ~PromptRoleScope() {
+            if constexpr (kPromptRoles)
+                if (decoder) decoder->mark_prompt_windows({}, {});
+        }
+    };
     static constexpr bool kLegacyCoForward = kCoForward && requires(Decoder& decoder,
         std::span<const CohortForwardMember> members, std::span<std::uint32_t> top) {
         decoder.forward_slots_with_prompts(members, top, std::size_t{});
@@ -2199,6 +2212,7 @@ private:
                       std::span<std::uint32_t> resident_inputs = {}) {
         mixed_lanes_.clear();
         mixed_score_readers_.clear();
+        mixed_prompt_windows_.clear();
         window_tokens_.clear();
         bool packed_scores = !usable.empty() && resident_inputs.empty() && wide_verify_plan().rows != 0U &&
             std::ranges::any_of(groups, &CohortGroup::reads_scores);
@@ -2227,6 +2241,7 @@ private:
                 groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows, group.reads_scores});
                 mixed_lanes_.push_back({group.lane, group.rows});
+                mixed_prompt_windows_.push_back(static_cast<std::uint8_t>(group.prompt_window));
                 if (kMixedScoreReaderSet || !usable.empty()) mixed_score_readers_.push_back(group.reads_scores);
                 const auto rows = tokens.subspan(offset, group.rows);
                 window_tokens_.insert(window_tokens_.end(), rows.begin(), rows.end());
@@ -2258,6 +2273,11 @@ private:
                 packed_top = mixed_top_;
             }
             const auto lanes = std::span<const SlotRows>(mixed_lanes_);
+            // The role of each staged lane's rows (prompt window or generated) holds for this staging call only.
+            const bool prompt_roles = kPromptRoles && std::ranges::any_of(mixed_prompt_windows_, [](auto p) { return p != 0U; });
+            if constexpr (kPromptRoles)
+                if (prompt_roles) decoder_->mark_prompt_windows(lanes, mixed_prompt_windows_);
+            const PromptRoleScope roles{prompt_roles ? decoder_.get() : nullptr};
             if (!resident_inputs.empty()) {
                 if constexpr (requires { decoder_->stage_resident_sampled_slot_rows(lanes,
                         std::span<std::uint32_t>(window_tokens_), top, stops, usable); }) {
@@ -2652,6 +2672,7 @@ private:
     std::vector<std::uint32_t> co_forward_top_;
     // The one-lane verify window (kWindows): its lane (kNoLane once released), slot, first token index and rows.
     std::vector<std::uint8_t> decode_score_readers_, mixed_score_readers_;
+    std::vector<std::uint8_t> mixed_prompt_windows_;  // per mixed_lanes_ entry: CohortGroup::prompt_window
     struct Window {
         std::uint32_t lane, slot, offset, rows;
         bool reads_scores = false;

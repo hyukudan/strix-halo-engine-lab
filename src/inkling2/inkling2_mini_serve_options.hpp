@@ -58,6 +58,7 @@ struct MiniServeOptions {
     bool hip_register_moe = false;
     bool hip_moe_fp16 = false;
     bool block_scaled_moe_decode = false;
+    bool route_ksplit = false;  // kMiniRouteKsplit (HIP fused router K-split projection)
     bool block_scaled_moe_column = false;  // selected by the TURBO column (declines instead of refusing)
     bool expert_gemm_turbo = false;        // mini_expert_gemm_turbo: the TURBO tier of the shared expert body table
     serve::ResidentDecodeStepPlan decode_step;

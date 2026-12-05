@@ -232,9 +232,17 @@ void test_hip_decode_wmma_policy() {
     static_assert(ac::hip_decode_wmma_short(2046U, 0U) && !ac::hip_decode_wmma_short(2047U, 0U));
     static_assert(ac::hip_decode_wmma_short(32767U, 2047U) && !ac::hip_decode_wmma_short(32767U, 2048U));
     static_assert(!HipDecodeWmma::resolve(Name::standard, "gfx1151", true).for_window(8U, 4096U).enabled);
+    // Window mode: every row takes the row-invariant route (no short-row lane fallback), and decode keeps the mode.
+    constexpr auto window = HipDecodeWmma::resolve(Name::fast, "gfx1151", true, false, true);
+    static_assert(window.invariant_window && !turbo.invariant_window && window.short_keys() == 1U);
+    static_assert(window.for_window(1U, 1U).enabled && window.for_decode(true).invariant_window);
+    static_assert(!ac::hip_decode_wmma_short(0U, 0U, window.short_keys()));
+    static_assert(std::string_view(window.active_identity()) == HipDecodeWmma::window_identity);
+    static_assert(!HipDecodeWmma::resolve(Name::fast, "gfx1151", true, true, true).invariant_window);
 
     using Tile = ac::HipDecodeWmmaTile<3U>;
     static_assert(Tile::panel_rows == 5U && Tile::tile_rows == 10U);
+    static_assert(ac::HipDecodeWmmaTile<3U, HipDecodeWmma::panel_queries>::tile_rows == 5U);
     static_assert(!Tile::uses_two_panels(5U) && Tile::uses_two_panels(6U));
     // Adjacent independent decode rows, an unaligned 8-row verify window,
     // a 12-row window spanning tiles, and an independent padding row.

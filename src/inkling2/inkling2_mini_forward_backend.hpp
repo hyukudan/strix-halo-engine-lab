@@ -382,6 +382,9 @@ public:
         require_mini_route_prune_decode(selected, packed_decode_);
         route_prune_ = selected;
     }
+    // Resolved K-split router projection (FAST/TURBO lever kMiniRouteKsplit; HIP fused router only). Bound before any
+    // step or window program is captured.
+    void set_route_ksplit(bool selected) noexcept { route_ksplit_ = selected; }
 
     // HIP: the rotated integer class (Activations::iu4_rot, moe_core/grouped_iu4a4.hpp, grouped-iu4a4-rot-v1): every layer
     // whose experts pass admission gets a rotated image of both projections here (load time; ~13 GB at Inkling 2 Mini
@@ -2001,6 +2004,7 @@ private:
     MiniAppendKind chunk_kind_ = MiniAppendKind::prefill;
     bool packed_prompt_projections_ = false;
     bool route_prune_ = false;
+    bool route_ksplit_ = false;
     lowprec::GroupedDecodeCapability wide_grouped_decode_{};
 #if defined(__HIPCC__)
     moe_core::HipGroupedWidthReceipt wide_grouped_width_receipt_;

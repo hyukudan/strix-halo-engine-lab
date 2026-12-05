@@ -329,8 +329,11 @@ case "$action" in
         if [[ -n $pack_line ]]; then
             # The pack this process opened (full identity) and the route it admitted: the decision row keeps the BF16
             # image for the prompt prefill and runs the low-bit copies in decode steps; the arm runs one image.
+            # Route forms: the step band ("decode widths 1,8,16", or "1..N" since the band became a range) or a fixed
+            # SP4T head image read by every width ("decode+verify every width").
             route_re='$'
-            [[ $cand_route != arm ]] && route_re=' image bf16\+lowbit decode widths 1,8,16 \(prefill bf16\)$'
+            [[ $cand_route != arm ]] &&
+                route_re=' image bf16\+lowbit decode( widths (1,8,16|1\.\.[0-9]+)|\+verify every width) \(prefill bf16\)$'
             opened=$(grep -E "^strix-lowbit-pack/v2 calibrated identity [0-9a-f]{64} matrices [0-9]+/[0-9]+$route_re" \
                 "$process_log" | sort -u)
             [[ -n $opened && $(printf '%s\n' "$opened" | wc -l) == 1 ]] ||

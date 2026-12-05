@@ -41,14 +41,16 @@ inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
         const auto* raw = envcfg::text(attn::kHipDecodeWmmaLever.env.data());
         const std::string_view setting = raw ? raw : "0";
         const bool row = setting == "row";
-        const bool trial = row || arithmetic.allow_width_dependent_trial(setting == "1",
+        // Row and window modes reduce every row as a one-row tile: no width trial.
+        const bool window = setting == "window";
+        const bool trial = row || window || arithmetic.allow_width_dependent_trial(setting == "1",
             attn::kHipDecodeWmmaLever.env, std::cerr);
         if (!trial || (tier != profile::Name::fast && tier != profile::Name::turbo)) return {};
         int device = 0;
         hipDeviceProp_t properties{};
         if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess) return {};
         const std::string_view target = properties.gcnArchName;
-        return attn::HipDecodeWmma::resolve(tier, target.substr(0U, target.find(':')), trial, row);
+        return attn::HipDecodeWmma::resolve(tier, target.substr(0U, target.find(':')), trial, row, window);
     };
     auto result = wmma();
     result.split_fill_cus = resolve_hip_decode_split_fill(tier);
@@ -75,7 +77,9 @@ __device__ __forceinline__ const std::uint8_t* wmma_page_row(const Page& page, u
     return page.block ? page.template row_pointer<true>(key, value) : page.template row_pointer<false>(key, value);
 }
 
-enum class WmmaPanels { one, two, per_window };
+// row_equivalent: one BQ16 panel and four key streams, as `one`, but tiles of at most 16/G rows of one window
+// and a reduction that gives each row the bits of a one-row tile (window mode, HipDecodeWmma::window_identity).
+enum class WmmaPanels { one, two, per_window, row_equivalent };
 inline constexpr unsigned wmma_waves = 4U;
 
 struct WmmaBf16Head {
@@ -90,6 +94,22 @@ __device__ __forceinline__ tile::Frag wmma_fragment(tile::U4 lo, tile::U4 hi) {
     tile::Frag fragment;
     __builtin_memcpy(&fragment, &lo, sizeof(lo));
     __builtin_memcpy(reinterpret_cast<char*>(&fragment) + sizeof(lo), &hi, sizeof(hi));
+    return fragment;
+}
+
+// A V operand fragment (16 keys in order, two BF16 per word) with keys a and b zeroed; 16 or more = none.
+__device__ __forceinline__ tile::Frag wmma_zero_keys(tile::Frag fragment, unsigned a, unsigned b) {
+    std::uint32_t words[8];
+    static_assert(sizeof(words) == sizeof(tile::Frag));
+    __builtin_memcpy(words, &fragment, sizeof(words));
+#pragma unroll
+    for (unsigned i = 0U; i < 8U; ++i) {
+        std::uint32_t keep = 0xffffffffU;
+        if (a / 2U == i) keep &= a % 2U != 0U ? 0x0000ffffU : 0xffff0000U;
+        if (b / 2U == i) keep &= b % 2U != 0U ? 0x0000ffffU : 0xffff0000U;
+        words[i] &= keep;
+    }
+    __builtin_memcpy(&fragment, words, sizeof(words));
     return fragment;
 }
 
@@ -123,7 +143,7 @@ struct WmmaValuePlane {
 
 template <kv::Form Form, WmmaPanels Mode>
 inline void note_hip_decode_wmma(bool row_schedule) {
-    constexpr auto panels = Mode == WmmaPanels::one ? "bq16" :
+    constexpr auto panels = Mode == WmmaPanels::one ? "bq16" : Mode == WmmaPanels::row_equivalent ? "bq16-window" :
         Mode == WmmaPanels::two ? "bq32" : "window-bq16-or-bq32";
     const auto* const kv = Form == kv::Form::int8_token ? "int8" : "bf16";
     if (row_schedule) {
@@ -134,7 +154,8 @@ inline void note_hip_decode_wmma(bool row_schedule) {
     } else {
         static const int receipt = std::fprintf(stderr,
             "strix-hip-decode-wmma/v4 identity=%s kv=%s panel_policy=%s event=enqueue\n",
-            attn::HipDecodeWmma::identity, kv, panels);
+            Mode == WmmaPanels::row_equivalent ? attn::HipDecodeWmma::window_identity : attn::HipDecodeWmma::identity,
+            kv, panels);
         static_cast<void>(receipt);
     }
 }
@@ -153,13 +174,16 @@ __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
     BaseArgs base, Lanes lanes, unsigned count, float* workspace, std::size_t lane_ws,
     bool singletons, unsigned short_keys) {
     using S = typename Policy::Shape;
-    using Tile = HipDecodeWmmaTile<S::group>;
+    constexpr bool row_equivalent = Mode == WmmaPanels::row_equivalent;
+    using Tile = HipDecodeWmmaTile<S::group, row_equivalent ? attn::HipDecodeWmma::panel_queries
+                                                            : attn::HipDecodeWmma::query_pack>;
     constexpr unsigned D = S::dim, G = S::group, F = S::frags;
     constexpr unsigned pieces = D / 8U, query_pitch = D + 8U;
-    constexpr unsigned query_columns = Mode == WmmaPanels::one ? columns : 2U * columns;
+    constexpr bool one_panel = Mode == WmmaPanels::one || row_equivalent;
+    constexpr unsigned query_columns = one_panel ? columns : 2U * columns;
     constexpr auto operand = tile::Operand::bf16;
     constexpr bool int8 = wmma_kv_form<Policy> == kv::Form::int8_token;
-    constexpr bool may_share = Mode != WmmaPanels::one;
+    constexpr bool may_share = !one_panel;
     constexpr unsigned value_plane_dims = WmmaValuePlane::dimensions;
     constexpr unsigned value_plane_frags = value_plane_dims / columns;
     constexpr unsigned value_planes = D / value_plane_dims;
@@ -410,6 +434,28 @@ __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
             maximum = next_max;
         }
 
+        // Row-invariant windows: a WMMA key pair (2i, 2i + 1) whose P is zero on one side still rounds with that
+        // key's V (src/core/chunk_contract.hpp, item 4). A one-row tile reads zero padding beyond its own position
+        // and below its own window start; a window tile reads the neighbours' real V there. A row whose edge key
+        // pairs fall in this tile takes its product from a V operand with those keys zeroed, as a one-row tile.
+        unsigned edge_rows = 0U;
+        unsigned edge_hi[Tile::panel_rows], edge_lo[Tile::panel_rows];
+        if constexpr (row_equivalent) {
+            const unsigned tile_lo = mask::window_lo(begin, window);
+#pragma unroll
+            for (unsigned r = 0U; r < Tile::panel_rows; ++r) {
+                edge_hi[r] = edge_lo[r] = columns;
+                if (r >= rows) continue;
+                const unsigned at = begin + r, row_lo = mask::window_lo(at, window);
+                // Real V above: key at + 1 belongs to a later row of this tile.
+                if (at % 2U == 0U && r + 1U < rows && at + 1U - key_begin < columns) edge_hi[r] = at + 1U - key_begin;
+                // Real V below: key row_lo - 1 is at or above the first row's window start.
+                if (row_lo % 2U != 0U && row_lo > tile_lo && row_lo - 1U - key_begin < columns)
+                    edge_lo[r] = row_lo - 1U - key_begin;
+                if (edge_hi[r] != columns || edge_lo[r] != columns) edge_rows |= 1U << r;
+            }
+        }
+
         // A BQ16 wave reuses its own plane under wave32 lockstep.
         // Compiler fences keep its stores and LDS operand reads ordered.
         if (present) {
@@ -423,7 +469,23 @@ __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
 #pragma unroll
                 for (unsigned f = 0U; f < value_plane_frags; ++f) {
                     auto& acc = numerator[plane * value_plane_frags + f];
-                    acc = tile::mma<operand>(values.fragment(f * columns + column), probability, acc);
+                    const auto value = values.fragment(f * columns + column);
+                    if constexpr (row_equivalent) {
+                        if (edge_rows != 0U) {
+                            const auto prior = acc;
+                            acc = tile::mma<operand>(value, probability, prior);
+#pragma unroll
+                            for (unsigned r = 0U; r < Tile::panel_rows; ++r) {
+                                if ((edge_rows >> r & 1U) == 0U) continue;
+                                const auto edge = tile::mma<operand>(
+                                    wmma_zero_keys(value, edge_hi[r], edge_lo[r]), probability, prior);
+                                if (row == r) acc = edge;
+                            }
+                            asm volatile("" : "+v"(acc));
+                            continue;
+                        }
+                    }
+                    acc = tile::mma<operand>(value, probability, acc);
                     asm volatile("" : "+v"(acc));
                 }
                 if (!two_panels) asm volatile("" ::: "memory");
@@ -446,7 +508,39 @@ __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
     const bool owner = key_wave == 0U && write;
     const unsigned first_partial = two_panels ? panel : 0U;
     float own_weight = 0.0F, weights[wmma_waves - 1U]{};
-    if (owner) {
+    // Row-invariant windows: wave w streamed the tiles first_tile + w (mod 4), a one-row tile streams from its own
+    // first tile. Summing the streams from the one that holds this row's first tile gives the one-row order.
+    static_assert(!row_equivalent || wmma_waves == 4U);
+    const unsigned rotation = row_equivalent ? (range.begin - first_tile) % wmma_waves : 0U;
+    const auto pick = [](unsigned w, float s0, float s1, float s2, float s3) {
+        return w == 0U ? s0 : w == 1U ? s1 : w == 2U ? s2 : s3;
+    };
+    if (owner && row_equivalent) {
+        float merged_max = maximum, sums[wmma_waves], scales[wmma_waves];
+        sums[0] = denominator;
+#pragma unroll
+        for (unsigned w = 1U; w < wmma_waves; ++w) {
+            merged_max = max(merged_max, scratch.partial[w - 1U].maximum[column]);
+            sums[w] = scratch.partial[w - 1U].denominator[column];
+        }
+        scales[0] = denominator != 0.0F ? __builtin_amdgcn_exp2f(maximum - merged_max) : 0.0F;
+#pragma unroll
+        for (unsigned w = 1U; w < wmma_waves; ++w)
+            scales[w] = sums[w] != 0.0F ? __builtin_amdgcn_exp2f(scratch.partial[w - 1U].maximum[column] - merged_max)
+                                        : 0.0F;
+#pragma unroll
+        for (unsigned j = 0U; j < wmma_waves; ++j) {
+            const unsigned w = (rotation + j) % wmma_waves;
+            const float sum = pick(w, sums[0], sums[1], sums[2], sums[3]);
+            const float scale = pick(w, scales[0], scales[1], scales[2], scales[3]);
+            if (j == 0U) denominator = sum * scale;
+            else if (sum != 0.0F) denominator += sum * scale;
+        }
+        maximum = merged_max;
+        own_weight = scales[0];
+#pragma unroll
+        for (unsigned w = 1U; w < wmma_waves; ++w) weights[w - 1U] = scales[w];
+    } else if (owner) {
         float merged_max = maximum;
 #pragma unroll
         for (unsigned w = 1U; w < wmma_waves; ++w) {
@@ -474,7 +568,22 @@ __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
             }
         }
         __syncthreads();
-        if (owner) {
+        if (owner && row_equivalent) {
+#pragma unroll
+            for (unsigned i = 0U; i < merge_frags; ++i) {
+                tile::Acc value = tile::acc_zero();
+#pragma unroll
+                for (unsigned j = 0U; j < wmma_waves; ++j) {
+                    const unsigned w = (rotation + j) % wmma_waves;
+                    const float scale = pick(w, own_weight, weights[0], weights[1], weights[2]);
+                    const auto term = (w == 0U ? numerator[f + i]
+                                               : scratch.partial[w == 0U ? 0U : w - 1U].numerator[i][lane]) * scale;
+                    if (j == 0U) value = term;
+                    else value += term;
+                }
+                numerator[f + i] = value;
+            }
+        } else if (owner) {
 #pragma unroll
             for (unsigned i = 0U; i < merge_frags; ++i) {
                 auto value = numerator[f + i] * own_weight;
@@ -534,8 +643,10 @@ hipError_t launch_wmma(BaseArgs base, Lanes lanes, unsigned count, unsigned spli
                        bool filter_short = false) {
     if (count == 0U) return hipSuccess;
     using Tile = HipDecodeWmmaTile<Policy::Shape::group>;
+    using RowTile = HipDecodeWmmaTile<Policy::Shape::group, attn::HipDecodeWmma::panel_queries>;
     const bool contiguous = wmma_contiguous_window<Lanes> && !wmma.row_schedule;
-    const unsigned grid_rows = contiguous ? 1U + (count - 1U) / Tile::tile_rows : count;
+    const unsigned tile_rows = wmma.invariant_window ? RowTile::tile_rows : Tile::tile_rows;
+    const unsigned grid_rows = contiguous ? 1U + (count - 1U) / tile_rows : count;
     const dim3 grid(grid_rows, base.kv_heads, splits);
     const unsigned max_rows = wmma.row_schedule ? 1U :
         (contiguous || wmma.max_window_rows == 0U ? count : wmma.max_window_rows);
@@ -547,6 +658,7 @@ hipError_t launch_wmma(BaseArgs base, Lanes lanes, unsigned count, unsigned spli
         if (status == hipSuccess) note_hip_decode_wmma<wmma_kv_form<Policy>, Mode>(wmma.row_schedule);
         return status;
     };
+    if (wmma.invariant_window) return launch.template operator()<WmmaPanels::row_equivalent>();
     if (!Tile::uses_two_panels(max_rows)) return launch.template operator()<WmmaPanels::one>();
     if constexpr (wmma_contiguous_window<Lanes>) {
         const unsigned tail = 1U + (count - 1U) % Tile::tile_rows;

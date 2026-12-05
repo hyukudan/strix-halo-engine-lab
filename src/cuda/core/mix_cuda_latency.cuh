@@ -77,7 +77,9 @@ bank_softmax_tiled(const __grid_constant__ Args args) {
     const float score_scale = 1.0F / sqrtf(width);
     cuda_core::pdl_wait();
     cuda_core::pdl_trigger();
-    const auto* source = args.banks[bank];
+    // One-row jobs (BankBatchArgs) launch rows = 1; a MixArgs readout row r sits at r x width in every bank and output.
+    const std::size_t offset = std::size_t{blockIdx.z} * args.width;
+    const auto* source = args.banks[bank] + offset;
     const float* query;
     if constexpr (std::is_same_v<Args, MixArgs>) query = args.queries + std::size_t{q} * args.width;
     else query = Jobs::query(args, q);
@@ -123,13 +125,13 @@ bank_softmax_tiled(const __grid_constant__ Args args) {
         float values[residual::kMaxBanks];
 #pragma unroll
         for (unsigned b = 0; b < residual::kMaxBanks; ++b)
-            if (b < args.bank_count) values[b] = args.banks[b][i];
+            if (b < args.bank_count) values[b] = args.banks[b][offset + i];
         float value = 0.0F;
 #pragma unroll
         for (unsigned b = 0; b < residual::kMaxBanks; ++b)
             if (b < args.bank_count)
                 value = fmaf(probabilities[b], bank_value<Normalized>(values[b], Normalized ? 1.0F : inverse[b]), value);
-        if constexpr (std::is_same_v<Args, MixArgs>) args.output[q][i] = value;
+        if constexpr (std::is_same_v<Args, MixArgs>) args.output[q][offset + i] = value;
         else Jobs::output(args, q)[i] = value;
     }
 }
@@ -144,9 +146,10 @@ bank_softmax_tiled(const __grid_constant__ Args args) {
     return cuda_core::launch_pdl(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, args);
 }
 
-// The residual readout the shared launch_mix binds (core/residual_mix.hpp): a one-row readout whose shape the tiled
-// plan admits (latency_grid: rows 1, width <= kLatencyMaxWidth, fits) takes enqueue_tiled, every other readout the
-// incumbent enqueue. Same bits either way (tests/cuda_core/mixlat_cuda_fixture.cu: tiled vs K8c and resident CUDA).
+// The residual readout the shared launch_mix binds (core/residual_mix.hpp): a readout whose shape the tiled plan
+// admits (latency_grid: rows 1..kLatencyMaxRows on grid.z, width <= kLatencyMaxWidth, fits) takes enqueue_tiled,
+// every other readout the incumbent enqueue (one block per row). Same bits either way: rows are independent in both
+// forms (tests/cuda_core/mixlat_cuda_fixture.cu: tiled vs K8c at rows 1 and 8, and resident CUDA).
 [[nodiscard]] inline cudaError_t enqueue_selected(const ::strix::core::residual_mix::MixArgs& args,
                                                   cudaStream_t stream) {
     if (latency_grid(args).tiles != 0U) return enqueue_tiled(args, stream);

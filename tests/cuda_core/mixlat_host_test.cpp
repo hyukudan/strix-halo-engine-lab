@@ -38,7 +38,14 @@ void geometry() {
     require(plan().tiles == 0, "oversized width declined");
     mix.width = 2304;
     mix.rows = 2;
-    require(plan().tiles == 0, "multi-row declined");
+    require(plan().tiles == 0, "multi-row declined without a row limit");
+    mix.rows = 8;
+    grid = core::residual_mix::latency_grid(mix, 512U, 4096U, 128U);
+    require(grid.tiles == 5 && grid.queries == 1 && grid.rows == 8, "an 8-row readout puts its rows on the grid");
+    mix.rows = 129;
+    require(core::residual_mix::latency_grid(mix, 512U, 4096U, 128U).tiles == 0, "rows above the limit declined");
+    mix.rows = 1;
+    require(plan().rows == 1, "a one-row readout keeps one grid row");
     mix.rows = 0;
     require(plan().tiles == 0, "empty readout declined");
 

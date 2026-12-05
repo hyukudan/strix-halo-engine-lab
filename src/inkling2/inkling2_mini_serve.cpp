@@ -193,6 +193,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.kv_host_tail_rows >= out.context)
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
+    out.route_ksplit = mini_route_ksplit(resolution, resolved.backend);
     // STRIX_CUDA_FAST_GROUPED_MOE=1, or unset in a winning regime (CUDA FAST): the resolution holds `all` from here on
     // (receipts, fingerprint, the cohort binding); the command line rewrites its resolution with the same function.
     // The regime is the startup speculation decision (the same pure rule as below; the low-bit head arm, explicit

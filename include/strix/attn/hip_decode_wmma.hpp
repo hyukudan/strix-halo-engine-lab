@@ -10,6 +10,11 @@ struct HipDecodeWmma {
     static constexpr unsigned query_pack = 2U * panel_queries;
     static constexpr auto identity = "attn.hip.decode-wmma-bq32@4";
     static constexpr auto row_identity = "attn.hip.decode-wmma-bq16-row@6";
+    // Window mode (@1): verify windows pack up to 16/G rows into one BQ16 panel with the four key streams of the row
+    // tile, and every row reduces in the order of a one-row tile (streams anchored at its own first key tile, the
+    // WMMA key pairs at its own visible edges see the zero padding of a one-row tile). A row's bits do not depend on
+    // the window, the pass width or its neighbours, so the route is admissible in FAST without a width trial.
+    static constexpr auto window_identity = "attn.hip.decode-wmma-bq16-window@1";
     static constexpr unsigned min_decode_keys = 2048U;
     // Row mode (@6): one decode row admits WMMA from 512 visible keys, so a 1024-key sliding window packs its GQA
     // group into one BQ16 panel with four key streams (gfx1151 no-model bench 12-05: window 1024, 31.2 -> 23.9 us)
@@ -27,11 +32,13 @@ struct HipDecodeWmma {
     // Live requests of the step (set by the forward that owns the cohort; 0 = unknown). The sequence and paged-row
     // routes take the split planner only for one live request (split_fill::sequence_route_admits).
     unsigned live_requests = 0U;
+    bool invariant_window = false;  // Window mode: row-invariant BQ16 window tiles (window_identity).
 
     [[nodiscard]] static constexpr HipDecodeWmma resolve(profile::Name tier, std::string_view arch, bool trial,
-                                                          bool row_schedule = false) {
+                                                          bool row_schedule = false, bool invariant_window = false) {
         return {.enabled = (tier == profile::Name::fast || tier == profile::Name::turbo) && arch == "gfx1151" && trial,
-                .independent_rows = row_schedule, .row_schedule = row_schedule};
+                .independent_rows = row_schedule, .row_schedule = row_schedule,
+                .invariant_window = invariant_window && !row_schedule};
     }
 
     [[nodiscard]] constexpr bool admits(kv::Form form) const {
@@ -39,7 +46,8 @@ struct HipDecodeWmma {
     }
 
     [[nodiscard]] constexpr HipDecodeWmma for_decode(bool decoding, bool independent = false) const {
-        return {enabled && decoding, independent || row_schedule, 0U, row_schedule, split_fill_cus, live_requests};
+        return {enabled && decoding, independent || row_schedule, 0U, row_schedule, split_fill_cus, live_requests,
+                invariant_window};
     }
 
     // The step's live request count, stamped by the shared step binder of any engine that resolves this route
@@ -52,14 +60,18 @@ struct HipDecodeWmma {
 
     [[nodiscard]] constexpr const char* active_identity() const {
         // The batch split planner runs on the non-WMMA lane launches: its fill shows in the identity there.
-        return enabled ? (row_schedule ? row_identity : identity) : split_fill_cus != 0U ? "off+split-fill" : "off";
+        return enabled ? (row_schedule ? row_identity : invariant_window ? window_identity : identity) : split_fill_cus != 0U ? "off+split-fill" : "off";
     }
 
     // A verified row can reuse the same keys even in a short context.
     // For ordinary one-row decode, reserve the trial for long key spans.
     // Independent queries share no window: each one packs as a single row.
     // The one-row crossover of this route; the WMMA launch and its short-row lane launch filter rows by it.
-    [[nodiscard]] constexpr unsigned short_keys() const { return row_schedule ? row_min_decode_keys : min_decode_keys; }
+    // Window mode takes every row (1 = no row is short): a lane-flash fallback for short rows would make a row's
+    // arithmetic depend on whether its window holds one row.
+    [[nodiscard]] constexpr unsigned short_keys() const {
+        return invariant_window ? 1U : row_schedule ? row_min_decode_keys : min_decode_keys;
+    }
     [[nodiscard]] constexpr HipDecodeWmma for_window(unsigned rows, unsigned visible_keys) const {
         auto result = *this;
         result.max_window_rows = independent_rows ? 1U : rows;
@@ -72,9 +84,10 @@ inline constexpr profile::Lever kHipDecodeWmmaLever{
     .name = HipDecodeWmma::identity, .env = "STRIX_HIP_DECODE_WMMA", .option = "",
     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
     .runnable = {false, true, false, true}, .target = "row", .off = "0",
-    .source = "HIP gfx1151 prepared decode and verify, BF16 or token-scaled INT8 KV. Row mode uses an independent BQ16 tile per query. Legacy window mode is a width trial.",
+    .source = "HIP gfx1151 prepared decode and verify, BF16 or token-scaled INT8 KV. Row mode uses an independent BQ16 tile per query. Window mode packs verify windows into BQ16 panels with row-invariant reduction. Legacy mode 1 is a width trial.",
     .omit_builtin_fingerprint = true,
-    .identity = {{{"0", "v1"}, {"1", HipDecodeWmma::identity}, {"row", HipDecodeWmma::row_identity}}}, .env_flag_match = EnvFlagMatch::exact,
+    .identity = {{{"0", "v1"}, {"1", HipDecodeWmma::identity}, {"row", HipDecodeWmma::row_identity},
+                  {"window", HipDecodeWmma::window_identity}}}, .env_flag_match = EnvFlagMatch::exact,
     .omit_builtin_ladder = true,
 };
 

@@ -2736,7 +2736,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         at += lane.rows;
         const ::strix::session::KvAppendChunk chunk{first, lane.rows};
         stage_cohort_group(lane.slot, state, chunk);
-        groups_.push_back({&state, chunk});
+        groups_.push_back({&state, chunk, std::ranges::find(prompt_window_slots_, lane.slot) != prompt_window_slots_.end()});
         includes_slot0 = includes_slot0 || lane.slot == 0U;
     }
     if (includes_slot0 && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;

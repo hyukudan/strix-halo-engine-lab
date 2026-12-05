@@ -40,6 +40,8 @@ struct MiniResidentAttentionGroup {
     // For a staged paged visit, state.kv holds the slab plane bases.
     const lowprec::KvQRowSelection* kv_pages = nullptr;
     unsigned paged_first_row{};
+    // Prompt rows of a kept prompt window inside a verify pass (session AppendGroup::prompt_window).
+    bool prompt_window = false;
 };
 
 enum class MiniConvolutionStream : unsigned { key, value, attention, moe };
@@ -402,7 +404,7 @@ private:
                     unsigned row = 0U;
                     if constexpr (requires { backend_.bind_paged_attention(visit, *group.state, 0U, state.kv); })
                         row = backend_.bind_paged_attention(visit, *group.state, visit_groups_.size(), state.kv);
-                    visit_groups_.push_back({group.chunk, state, nullptr, row});
+                    visit_groups_.push_back({group.chunk, state, nullptr, row, group.prompt_window});
                 }
             } else {
                 visit_state_ = session_->visit(visit);
