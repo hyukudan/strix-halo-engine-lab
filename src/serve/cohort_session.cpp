@@ -481,6 +481,7 @@ void CohortSession::turn(SessionRuntime& owner) {
                 deadline = std::min(cap, std::chrono::steady_clock::now() + owner_.arrival_gather);
         }
     }
+    if (owner_.live_requests) owner_.live_requests(owner.live());
     const bool ran_step = !cohort_.idle();
     if (ran_step) {
         if (owner_.scheduler_admin) apply_scheduler();
@@ -571,6 +572,7 @@ void CohortSession::turn(SessionRuntime& owner) {
         }
         if (cohort_.idle()) host_timing_->flush();
     }
+    if (owner_.live_requests) owner_.live_requests(owner.live());
 }
 
 } // namespace strix::serve

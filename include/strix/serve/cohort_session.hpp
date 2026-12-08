@@ -71,6 +71,11 @@ struct CohortSessionHooks {
     // Image jobs (GenerationJob::embeds): the owner resolves the job's table itself in prepare (its request fields and
     // engine state); the session advertises Capabilities::embed_rows and admits the table. Default false: refused.
     bool embed_rows = false;
+    // The number of live requests, reported on the owner thread before each cohort step and at the end of every turn
+    // (after finished requests left). A request-lifecycle device policy binds here, e.g. the dispatch keepalive lease
+    // held while exactly one request is live (strix/device/dispatch_keepalive_lifecycle.hpp), never armed per step.
+    // Unset: nothing is reported (scheduling and bits unchanged either way).
+    std::function<void(std::size_t)> live_requests;
 };
 
 [[nodiscard]] Json cohort_timeline_json(const CohortTimelineEvent&);

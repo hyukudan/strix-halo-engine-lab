@@ -339,8 +339,9 @@ void keepalive_binding_shared() {
                "a route opens or leases the keepalive owner itself instead of the shared lifecycle");
     }
     expect(count(cli, "open_hip_dispatch_keepalive()") == 1, "plain CLI binds the shared lifecycle once");
-    expect(count(http, "open_hip_dispatch_keepalive()") == 2, "HTTP single and cohort each bind the shared lifecycle");
-    std::cout << "keepalive binding: CLI 1, HTTP 2 (single, cohort), no private owner or lease\n";
+    expect(count(http, "open_hip_dispatch_keepalive()") == 3,
+           "HTTP single, the shared cohort route (session live_requests hook) and the native-control cohort bind it");
+    std::cout << "keepalive binding: CLI 1, HTTP 3 (single, cohort route, native cohort), no private owner or lease\n";
 }
 
 // Every route resolves the same keepalive for every spelling of the switch, and 0 = off on all of them.

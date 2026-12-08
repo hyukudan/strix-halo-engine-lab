@@ -391,6 +391,37 @@ void exercise_receipt_split() {
     check(stats.prefill_ms + stats.decode_ms == done - submit, "controlled clock: split does not sum to done - submit");
 }
 
+// live_requests (the request-lifecycle device policy hook, e.g. the dispatch keepalive lease): a lone request is
+// reported live (1) before its steps and never more, and the session reports 0 once the last request finished. The
+// hook never changes the ids.
+void exercise_live_requests() {
+    for (const unsigned n : {1U, 2U}) {
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        config.prompt_slice = 1;
+        std::vector<std::size_t> reported;
+        sv::CohortSessionHooks hooks;
+        hooks.live_requests = [&](std::size_t live) { reported.push_back(live); };
+        sv::CohortSession session(queue, backend, config, std::move(hooks));
+        auto& runtime = session.runtime();
+        session.set_fake_clock(1.0);
+        std::vector<sv::GenerationJob> works;
+        std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+        for (unsigned i = 0; i < n; ++i) works.push_back(job({41U + i, 42, 43, 44}, 3));
+        for (const auto& w : works) tickets.push_back(queue.submit(w));
+        drain_owner(runtime, queue);
+        for (unsigned i = 0; i < n; ++i) check(drain(tickets[i]) == solo(works[i]), "live_requests hook changed ids");
+        check(!reported.empty() && reported.back() == 0U, "live_requests reports 0 after the last request finished");
+        check(std::find(reported.begin(), reported.end(), std::size_t{1}) != reported.end(),
+              "live_requests reports a live request while it runs");
+        if (n == 1U)
+            check(std::all_of(reported.begin(), reported.end(), [](std::size_t v) { return v <= 1U; }),
+                  "a lone request is the C1 regime throughout");
+    }
+}
 void exercise_sampling() {
     Backend backend;
     backend.sampled = true;
@@ -1174,6 +1205,7 @@ int main(int argc, char** argv) {
         exercise_wide_session();
         exercise_token_cli();
         exercise_receipt_split();
+    exercise_live_requests();
         exercise_sampling();
         exercise_hooks();
         exercise_idle_and_annotate();
