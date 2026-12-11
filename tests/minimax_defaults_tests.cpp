@@ -75,11 +75,17 @@ md::Lookup lookup(const EnvMap& m) {
 void test_decode_wire_bf16() {
     using F = strix::xport::ExchangeFormat;
     for (const char* tier : {"exact", "fast", "turbo"}) {
-        EnvMap off{{"STRIX_MM_PRODUCT_PROFILE", tier}};
-        check(md::decode_wire_format(lookup(off)) == F::f32, "decode wire builtin FP32");
-        const auto fp = md::profile_resolution(lookup(off)).fingerprint();
+        const bool lossy = std::string_view(tier) != "exact";
+        EnvMap unset{{"STRIX_MM_PRODUCT_PROFILE", tier}};
+        // Unset: FAST and TURBO select the BF16 decode wire by default; EXACT keeps the FP32 join.
+        check(md::decode_wire_format(lookup(unset)) == (lossy ? F::bf16 : F::f32), "decode wire tier default");
+        const auto fp_default = md::profile_resolution(lookup(unset)).fingerprint();
+        EnvMap off = unset;
         off["STRIX_MM_DECODE_WIRE_BF16"] = "0";
-        check(md::profile_resolution(lookup(off)).fingerprint() == fp, "decode wire OFF identity");
+        check(md::decode_wire_format(lookup(off)) == F::f32, "decode wire OFF restores FP32");
+        check(md::decode_wire(lookup(off)).identity.empty(), "decode wire OFF has no adapter identity");
+        const auto fp = md::profile_resolution(lookup(off)).fingerprint();
+        check((fp_default == fp) == !lossy, "decode wire default identity: EXACT unchanged, FAST/TURBO bf16");
         EnvMap on = off;
         on["STRIX_MM_DECODE_WIRE_BF16"] = "1";
         bool rejected = false;
@@ -88,15 +94,21 @@ void test_decode_wire_bf16() {
             const auto wire = md::decode_wire(lookup(on));  // the shared pair adapter's resolution
             check(wire.packed() && wire.identity == md::kDecodeWireIdentity && md::kDecodeWire.formats.size() == 1,
                   "decode wire binds the shared adapter's bf16 row and identity");
-            check(md::decode_wire(lookup(off)).identity.empty(), "decode wire OFF has no adapter identity");
+            const auto implicit = md::decode_wire(lookup(unset));
+            check(implicit.packed() && implicit.identity == md::kDecodeWireIdentity &&
+                      implicit.reason.find("default") != std::string::npos,
+                  "decode wire profile default binds the same identity");
             const auto pr = md::profile_resolution(lookup(on));
             check(pr.fingerprint() != fp, "decode wire numerical identity");
-            md::Cli cli; cli.app = "rank";
-            const auto config = md::effective_config(cli, lookup(on));
-            check(config.find("decode.wire_format=bf16") != std::string::npos &&
-                  config.find("decode.wire_identity=minimax-decode-xjoin-bf16-rne-v1") != std::string::npos &&
-                  config.find("decode.wire_qualification=pending-native-abab-and-quality") != std::string::npos,
-                  "decode wire config stamps format, identity and pending qualification");
+            check(pr.fingerprint() == fp_default, "decode wire explicit 1 equals the profile default");
+            for (const EnvMap* arm : {&on, &unset}) {
+                md::Cli cli; cli.app = "rank";
+                const auto config = md::effective_config(cli, lookup(*arm));
+                check(config.find("decode.wire_format=bf16") != std::string::npos &&
+                      config.find("decode.wire_identity=minimax-decode-xjoin-bf16-rne-v1") != std::string::npos &&
+                      config.find("decode.wire_qualification=gate-v2-fast-pass") != std::string::npos,
+                      "decode wire config stamps format, identity and qualification");
+            }
             md::check_peer(pr, [](const void* o, void* i, std::size_t n) { std::memcpy(i, o, n); });
             bool mismatch = false;
             try {
@@ -111,7 +123,11 @@ void test_decode_wire_bf16() {
             } catch (const std::runtime_error&) { mismatch = true; }
             check(mismatch, "decode asymmetric rank rejected");
         } catch (const std::invalid_argument&) { rejected = true; }
-        check(rejected == (std::string_view(tier) == "exact"), "decode BF16 rejects EXACT only");
+        check(rejected == !lossy, "decode BF16 rejects EXACT only");
+    }
+    {  // no profile word (the engine's standard column): FP32
+        EnvMap none;
+        check(md::decode_wire_format(lookup(none)) == F::f32, "decode wire without a profile word is FP32");
     }
     for (const char* value : {"2", "yes", "-1", "1junk"}) {
         EnvMap bad{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_DECODE_WIRE_BF16", value}};
@@ -124,6 +140,8 @@ void test_decode_wire_bf16() {
         bool rejected = false;
         try { (void)md::decode_wire_format(lookup(bad)); } catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "decode wire baseline rejects BF16");
+        EnvMap implicit{{md::kProductProfileEnv, "fast"}, {base, "1"}};
+        check(md::decode_wire_format(lookup(implicit)) == F::f32, "decode wire baseline restores the FP32 default");
     }
     for (std::size_t rows : {1U, 4U, 8U})
         check(strix::xport::exchange_payload_bytes(F::bf16, rows, 6144) * 2 ==

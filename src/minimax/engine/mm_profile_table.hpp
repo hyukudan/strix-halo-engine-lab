@@ -119,13 +119,16 @@ inline constexpr std::array<strix::profile::Lever, 13> profile_table{{
      "mm-pf-router-wmma-v1, bundle mm-fast-pf-v2 (gate PASS 8K KL 0.0020 and 32K with the bundle)", false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}}}},
     {"router_wmma_layers", "STRIX_MM_PF_ROUTER_WMMA_LAYERS", "", {"", "", "", ""}, kRouterWmmaLayers, strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, true, true, false}, "", "", "FAST router layer set (read only while router_wmma is on)", false, {}, true, {}, {{{kRouterWmmaLayers, "v1"}}}},
-    // Explicit decode half-sums through the shared pair adapter (mm_defaults.hpp kDecodeWire, resolve_pair_wire): the
-    // adapter validates 0/1 and FAST/TURBO admission (native_option: its own admission, no CLI word); no tier selects
-    // this draft automatically. OFF omits the legacy fingerprint. The identity is the adapter's (checked at resolution).
+    // Decode half-sums through the shared pair adapter (mm_defaults.hpp kDecodeWire, resolve_pair_wire): the adapter
+    // validates 0/1 and FAST/TURBO admission (native_option: its own admission, no CLI word). FAST selects 1 and TURBO
+    // nests FAST (empty cell); decode_wire() applies the cell with the switch unset. EXACT, a baseline and '0' keep the
+    // FP32 join. OFF omits the legacy fingerprint. The identity is the adapter's (checked at resolution).
     {.name = "decode_wire_bf16", .env = "STRIX_MM_DECODE_WIRE_BF16", .option = "",
-     .value = {"", "", "", ""}, .builtin = "0", .kind = strix::profile::Kind::bit_changing,
-     .ready = {true, false, true, false}, .runnable = {true, true, true, true}, .target = "", .off = "0",
-     .source = "explicit draft; decode wire BF16 RNE; native ABAB and quality pending", .native_option = true,
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = strix::profile::Kind::bit_changing,
+     .ready = {true, true, true, false}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "minimax-decode-xjoin-bf16-rne-v1: gate v2 FAST PASS (2x gfx1151 EXL3, 4 held-out windows, 1,020 replay rows: "
+               "KL 0.0042, top-1 0.9971, dNLL -0.0035, flip ratio 0.21; free arm PASS under null floor); C1 +15.0%, C8 +3.3%",
+     .native_option = true,
      .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
      .identity = {{{"0", "v1"}, {"1", "minimax-decode-xjoin-bf16-rne-v1"}}}},
     // Decode only (rows <= 8): attention q/k/v/o and the head slice read as Strix pack SP4 rows (fixed table) through the
@@ -146,16 +149,49 @@ inline constexpr std::array<strix::profile::Lever, 13> profile_table{{
      {{{"0", "v1"}, {"1", "mmx-pf-linear-s1-v2"}}}},
 }};
 
+// FAST gate v2 ledger (strix::profile::FastGate): the qualified fast cell outside the bundle and its receipt.
+inline constexpr std::string_view kFastGateDecodeWire =
+    "FAST gate v2 PASS (gate_v2.py qual), pair 2x gfx1151, EXL3 3.06 bpw, 4 held-out windows g1_1k..g4_1k, K=256 decode "
+    "dump, 1,020 scored rows, MoE layer-3 one-ulp nulls x3. Route replay (no null floor): KL 0.00420, top-1 0.9971 "
+    "(null 0.9938), dNLL -0.00351 (se 0.00380; null +0.00500), route flip ratio 0.21. Free-running: KL 0.42181 (null "
+    "0.67666), top-1 0.8324 (null 0.7863), dNLL -0.09583 (null +0.04284): PASS under the null floor; docs/optimizations.md";
+inline constexpr strix::profile::FastGate fast_gates[] = {{"decode_wire_bf16", "1", kFastGateDecodeWire}};
+
 // TURBO gate v2 ledger (strix::profile::GateRecord tier turbo, strix/profile/gate_records.hpp; tests/profile_tier_superset_tests.cpp).
 inline constexpr std::array<strix::profile::GateRecord, 0> turbo_gates{};
 
 // Ladder rows (strix::profile::LadderRow): incumbent grants for the mm-fast-pf-v2 bundle members the resolver ran before
-// the ladder rule. TURBO nests FAST (it resolves over the admitted FAST set).
+// the ladder rule (the decode wire has its own startup-scope timing row below). TURBO nests FAST (it resolves over the admitted FAST set).
 inline constexpr strix::profile::LadderRow ladder_rows[] = {
     strix::profile::incumbent_cell("msa_flash", "1", strix::profile::Name::fast,
                                    "bundle mm-fast-pf-v2: EXL3 gate PASS 8K KL 0.0012, 32K KL 0.0029", "v1"),
     strix::profile::incumbent_cell("router_wmma", "1", strix::profile::Name::fast,
                                    "bundle mm-fast-pf-v2: gate PASS 8K KL 0.0020 and 32K with the bundle", "v1")};
+// The startup scope of decode_wire_bf16: the HIP backend on the architecture of the measured pair (2 ranks).
+inline constexpr std::string_view kDecodeWireStartupBackend = "hip", kDecodeWireStartupDevice = "gfx1151";
+// Pair timing of the decode wire: HTTP serve --profile fast, 2x gfx1151 EXL3, interleaved ABAB, FP32 vs BF16 join.
+// The ratio is the C1 one (C8 +3.3 %, the batch-8 regime, also above the noise margin).
+inline constexpr std::string_view kDecodeWireReceipt =
+    "MiniMax pair decode, STRIX_MM_DECODE_WIRE_BF16 1 vs 0, 2 ranks gfx1151 EXL3 serve ABAB: C1 128 tok 17.16 -> 19.73 "
+    "tok/s (x1.15), C8 8x128 tok 46.94 -> 48.48 tok/s (x1.033); gate v2 FAST PASS replay + null-floor free "
+    "(4 windows, 1,020 rows, kFastGateDecodeWire), docs/optimizations.md";
+// Startup-scope rows (LadderRow::startup_backends), beside the grants above: the decode join format is fixed when the
+// pair exchanger is built, so its row decides on the backend and startup device, never on a request. It holds no
+// context band and no execution key. TURBO nests the FAST cell (empty TURBO column), so the FAST row is the receipt of
+// both tiers; the FAST gate bars are inside the TURBO bars.
+inline constexpr std::array<strix::profile::LadderRow, 1> kDecodeWireStartupLadder{{
+    {.lever = "decode_wire_bf16", .value = "1", .tier = strix::profile::Name::fast, .phase = strix::profile::Phase::decode,
+     .device = kDecodeWireStartupDevice, .speedup = 1.15, .noise = 0.01, .receipt = kDecodeWireReceipt,
+     .identity = "minimax-decode-xjoin-bf16-rne-v1", .startup_backends = kDecodeWireStartupBackend},
+}};
+// The engine's ladder: the incumbent grants, then the startup row.
+inline constexpr auto ladder = [] {
+    std::array<strix::profile::LadderRow, std::size(ladder_rows) + kDecodeWireStartupLadder.size()> out{};
+    std::size_t at = 0;
+    for (const auto& row : ladder_rows) out[at++] = row;
+    for (const auto& row : kDecodeWireStartupLadder) out[at++] = row;
+    return out;
+}();
 
 // The IU4 contract of the transient FAST_I4 prefill (strix/lowprec/iu4_route.hpp). Decode keeps the K3 EXL3 experts:
 // an IU4 decode image would read 1.42x their bytes, against a gate_up incumbent at about 93 % of the byte roof.

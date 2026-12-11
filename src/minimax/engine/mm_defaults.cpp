@@ -119,13 +119,18 @@ std::vector<Resolved> resolve(const Lookup& env) {
 
 strix::xport::PairWire decode_wire(const Lookup& env) {
     const char* const raw = env(kDecodeWire.env.data());
-    if (raw == nullptr || *raw == '\0') return strix::xport::resolve_pair_wire(kDecodeWire, nullptr, profile::Name::standard, false);
-    const std::string_view value(raw);
-    if (value != "0" && value != "1") throw std::invalid_argument(std::string(kDecodeWire.env) + " must be 0 or 1");
+    const bool set = raw != nullptr && *raw != '\0';
+    if (set && std::string_view(raw) != "0" && std::string_view(raw) != "1")
+        throw std::invalid_argument(std::string(kDecodeWire.env) + " must be 0 or 1");
     const char* const word = env(kProductProfileEnv);
     const auto tier = word != nullptr && *word != '\0' && profile::is_name(word) ? profile::parse(word) : profile::Name::standard;
     const bool base = baseline(env) || strix::envcfg::parse_flag(env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact);
-    auto wire = strix::xport::resolve_pair_wire(kDecodeWire, value == "1" ? "bf16" : "f32", tier, base);
+    // Unset: the profile row's default (mm_profile_table.hpp decode_wire_bf16): bf16 under --profile fast / turbo with
+    // the baseline off, the exact FP32 join otherwise. '0' restores the FP32 join in every tier.
+    const bool tier_default = !set && !base && (tier == profile::Name::fast || tier == profile::Name::turbo);
+    const char* const request = set ? (std::string_view(raw) == "1" ? "bf16" : "f32") : tier_default ? "bf16" : nullptr;
+    auto wire = strix::xport::resolve_pair_wire(kDecodeWire, request, tier, base);
+    if (tier_default) wire.reason = std::string("profile ") + profile::name(tier) + " default (bit-changing, gate v2 FAST PASS)";
     if (wire.packed() && wire.identity != kDecodeWireIdentity)
         throw std::logic_error("MiniMax decode wire identity differs from its profile row");
     return wire;
@@ -156,6 +161,10 @@ profile::Resolution resolve_startup_profile(const Lookup& env, const Lookup& set
     if (const char* name = env(kProductProfileEnv); name != nullptr && *name != 0 && (strict || profile::is_name(name)))
         in.profile = profile::parse(name);
     (void)decode_wire(env);  // the shared pair adapter admits the decode wire (throws before any resolution)
+    // Startup scope of decode_wire_bf16 (kDecodeWireStartupLadder): the pair engine runs on HIP, and the startup device
+    // is the measured pair architecture (inspection runs without a device).
+    in.backend = std::string(kDecodeWireStartupBackend);
+    in.startup_device = std::string(kDecodeWireStartupDevice);
     const char* const own = env(kPrefillWire.env.data());
     if (own == nullptr || *own == '\0') {
         in.env = settings;
@@ -364,7 +373,7 @@ strix::pair::PipelineChoice pair_pipeline_choice(std::uint64_t rows) {
 }
 
 const profile::Engine& profile_engine() {
-    static const profile::Engine engine{"minimax-pair", "", profile_table, false, "minimax-turbo-v1", {}, {}, ladder_rows};
+    static const profile::Engine engine{"minimax-pair", "", profile_table, false, "minimax-turbo-v1", {}, {}, ladder};
     return engine;
 }
 
@@ -424,6 +433,16 @@ profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned
             return p.bundle_from_profile && !strix::fast_profile::set(env(key)) ? nullptr : "1";
         }
         if (std::strcmp(key, "STRIX_MM_PF_ROUTER_WMMA_LAYERS") == 0) return p.router_wmma ? p.router_wmma_layers.c_str() : nullptr;
+        // The decode wire as decode_wire() runs it: an explicit switch as given, the profile's cell while it runs
+        // (unset keeps the word's status), else the FP32 builtin (a baseline under a FAST / TURBO word).
+        if (std::strcmp(key, kDecodeWire.env.data()) == 0) {
+            if (const char* raw = env(key); raw != nullptr && *raw != '\0') return raw;
+            if (decode_wire(env).packed()) return nullptr;
+            const char* const word = env(kProductProfileEnv);
+            const bool column = word != nullptr && *word != 0 && profile::is_name(word) &&
+                (profile::parse(word) == profile::Name::fast || profile::parse(word) == profile::Name::turbo);
+            return column ? "0" : nullptr;
+        }
         return base(key);
     };
     // Product profile: '--profile NAME' of rank and serve, exported by print_or_apply() (one value for both apps).
@@ -882,7 +901,7 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
         o << "decode.wire_format=" << dwire.name() << "\n"
           << "decode.wire_identity=" << (decode_bf16 ? dwire.identity : std::string("f32")) << "\n"
           << "decode.wire_reason=" << dwire.reason << "\n"
-          << "decode.wire_qualification=" << (decode_bf16 ? "pending-native-abab-and-quality" : "incumbent") << "\n";
+          << "decode.wire_qualification=" << (decode_bf16 ? "gate-v2-fast-pass" : "incumbent") << "\n";
         const auto id = prefill_identity(env);
         const bool bundle_requested = pf.bundle_from_profile || strix::fast_profile::switch_on(env(kFastBundle.env));
         const auto pipeline_reference = pair_pipeline_choice(8192U);

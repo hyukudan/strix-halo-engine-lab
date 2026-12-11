@@ -8296,13 +8296,16 @@ selection steps are in the [Qwen4 model guide](models/qwen4-35b-a3b.md).
 | --- | --- | --- | --- | --- |
 | <a id="gate-v2-class-rule"></a> **Gate v2 FAST class rule**. Uses class and total evidence and a per-window catastrophe guard. See the [gate methodology](methodology.md#tiers-and-gate-v2). | `gate_v2.py qual, default FAST` / `--tier turbo selects the window rule`<br>Select `--tier` turbo for TURBO qualification only. | **FAST qualification.** Class and pooled-total verdicts in the later gate revision. | later integration | pending integrated run |
 
-### MiniMax experimental decode wire BF16
+### MiniMax decode wire BF16
 
-`STRIX_MM_DECODE_WIRE_BF16=1` opts into `minimax-decode-xjoin-bf16-rne-v1`
+`STRIX_MM_DECODE_WIRE_BF16` selects `minimax-decode-xjoin-bf16-rne-v1`
 for decode half-sums, including C1, DSpark verify windows and C8 cohorts.
-Default OFF in every profile. EXACT rejects ON; FAST/TURBO permit explicit
-experiments only, pending native interleaved timing and gate-v2 quality.
-Restart both ranks with matching settings and an active decode exchanger.
+FAST class: ON by default under `--profile fast` and `--profile turbo`
+(also the implicit FAST preset when no `--profile` is given). `--profile exact`,
+`--baseline`, `STRIX_MM_BASELINE=1` and `STRIX_BASELINE=1` keep the FP32 join;
+an explicit `=1` is refused there. `STRIX_MM_DECODE_WIRE_BF16=0` restores the
+incumbent FP32 path in every tier. Restart both ranks with matching settings
+and an active decode exchanger; the rank agreement refuses a mismatched pair.
 It binds the shared pair exchange adapter (`PackedPairJoin`): the shared
 BF16 RNE packer halves payload bytes and both ranks sum both rounded operands
 in rank order. The exchange-boundary schedule keeps its in-kernel RX wait,
@@ -8310,4 +8313,25 @@ weight warming and loads-first post kernel. The pack kernel replaces the FP32
 in-place producer and split frame. The invalid-value counter is host-coherent,
 with no per-step reset or readback. Only steps without a head exchange its
 verdict. Prefill wire policy is independent.
-`=0` restores the incumbent FP32 path. No throughput or fidelity claim is made.
+
+Quality (FAST, `gate_v2.py qual`, 2x gfx1151, EXL3 3.06 bpw, four held-out
+windows, K=256 decode dump = 1,020 scored rows, MoE layer-3 one-ulp nulls x3):
+
+| Arm | KL | top-1 | dNLL | Route flip ratio | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| Replay (routes of the reference) | 0.00420 | 0.9971 (null 0.9938) | -0.00351 (se 0.00380; null +0.00500) | 0.21 | PASS FAST and TURBO |
+| Free-running | 0.42181 (null 0.67666) | 0.8324 (null 0.7863) | -0.09583 (null +0.04284) | - | PASS under the null floor |
+
+Throughput (FAST, 2x gfx1151, EXL3 3.06 bpw, HTTP serve `--profile fast`,
+interleaved ABAB, FP32 wire vs BF16 wire):
+
+| Workload | FP32 wire | BF16 wire | Change |
+| --- | --- | --- | --- |
+| C1 prose, 128 tokens end to end | 17.16 tok/s | 19.73 tok/s | +15.0 % |
+| C8 concurrent, 8 x 128 tokens | 46.94 tok/s | 48.48 tok/s | +3.3 % |
+
+The profile resolver admits the FAST cell through a startup-scope ladder row
+(`kDecodeWireStartupLadder`: backend `hip`, device `gfx1151`, decode, x1.15,
+noise 0.01): the join format is fixed when the exchanger is built, so the row
+holds no context band or execution key. TURBO nests the FAST cell. The MiniMax
+pair adapter resolves on the measured pair scope (HIP, gfx1151).

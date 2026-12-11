@@ -550,7 +550,7 @@ void Engine::Impl::route_levers() const {
     {  // requested 0 | 1 (validated at startup by defaults::decode_wire); effective: the bound join format
         const int wire_asked = strix::envcfg::choice("STRIX_MM_DECODE_WIRE_BF16", {"0", "1"}, -1);
         rr::numerical_variant("minimax.decode_wire_bf16", wire_asked < 0 ? "default" : wire_asked == 0 ? "0" : "1",
-                              decode_fmt != strix::xport::ExchangeFormat::f32 ? std::string(defaults::kDecodeWireIdentity) + "-unqualified" : std::string("f32"),
+                              decode_fmt != strix::xport::ExchangeFormat::f32 ? std::string(defaults::kDecodeWireIdentity) : std::string("f32"),
                               "f32");
     }
     {  // shared TP2 exchange format (one resolver: defaults::prefill_policy)
