@@ -2,10 +2,11 @@
 
 [Español](README.es.md)
 
-Status: **experimental.** The model runs on HIP (Strix Halo, gfx1151) on one node or as a two-node layer split, through
-the runner `strix-hy4-rank`. The tokenizer, the chat template, the serve options and the host reference (CPU oracle)
-are bound on the host. Serving (`strix-serve --model hy4_flash`) admits the pack and resolves its options, then refuses
-to create a session: the device binding is reached only through `strix-hy4-rank` so far.
+**Experimental HIP support** on Strix Halo (`gfx1151`). `strix-hy4-rank` runs on one node
+or on two nodes with a layer split or TP2. In builds with `STRIX_FAMILY_HY4=ON`, the shared
+HTTP service connects all three placements. The [serving routes](#serving-routes) list the
+launch requirements and the scope of device evidence. The manifest, native rank and
+HTTP service resolve FAST when the profile is omitted.
 
 ## Pack
 
@@ -105,7 +106,7 @@ A layer split uses the shared pipeline's copy proposer, since each rank owns onl
 
 | Tier | HIP prefill and head | Speculation |
 |---|---|---|
-| EXACT (BASE reference) | Position-by-position prompt on one node unless a window is requested. Layer-split pairs use a window | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
+| EXACT (BASE reference) | Position-by-position prompt on one node unless a window is requested. HTTP layer pairs keep the verify-row prompt and exact head. | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
 | FAST (model preset) | Qualified batched prompt, Q8 head copy and one-node MHA prefill in the measured regimes | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
 | TURBO | Admitted FAST rows | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
 
@@ -152,13 +153,26 @@ place. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#l
 
 Before the first collective the two ranks exchange their placement decision (the form and a hash of the measured
 receipt reference) and both refuse at start-up when they differ, for example when only one rank was given the
-deployment receipt. The HTTP server supports single-device, explicit layer-pair and explicit tensor-pair placement.
-`strix-serve --model hy4_flash --asset MODEL.gguf -- --ctx 4096 --slots 8` admits up to eight resident
+deployment receipt.
+
+### Serving routes
+
+| Placement | Native server options | Request capacity |
+|---|---|---|
+| One node | `--ctx N` | One slot by default. `--slots N` requests more. |
+| Layer pair | `--pair-cut L --rank R --transport usb4auto` | `--slots N` from 2 to 8. Rank 0 serves HTTP. |
+| Tensor pair | `--tp2 --rank R --transport usb4auto` | One slot. Rank 0 serves HTTP. |
+
+Pass the first shard of the declared GGUF split as `--asset PART1.gguf` and keep
+the other shard beside it.
+
+`strix-serve --model hy4_flash --asset PART1.gguf -- --ctx 4096 --slots 8` admits up to eight resident
 requests on one device. With more than one slot the FAST expanded-MHA prompt attention (`pf_mha`) is
 declined in the resolver, because its halo rows belong to one sequence: the exact prompt attention runs and
 the effective configuration states the reason; an explicit `STRIX_HY4_PF_MHA=1` is refused at startup.
-On a layer pair, pass the same `--pair-cut L --profile exact --prompt-rows 0`
-on both ranks, with `--rank 0|1 --transport usb4auto`. Rank 0 serves HTTP. An explicit
+On a layer pair, pass the same `--pair-cut L --profile exact --prompt-rows 0 --slots 2`
+on both ranks for the reference route, with `--rank 0|1 --transport usb4auto`.
+Native options go after the shell's `--` separator. An explicit
 `--prompt-u32 FILE --max-tokens N` on the leader runs one greedy request through that same route
 and prints the full generated IDs. Under `--profile fast|turbo`, an explicit `--prompt-rows R` or
 `STRIX_HY4_PROMPT_Q8_F16=1` (both ranks) runs each prompt in windows of `R` rows over each rank's layer range, the
@@ -183,8 +197,10 @@ restores the plain tensor lane alone. `--profile fast|turbo`, `--prompt-rows R` 
 one-node cells, as `--tp-rank` does: each rank runs the whole prompt in windows and every decode step is a
 tensor-parallel step. Startup prints `hy4 serve tp2 ... speculation=... [priced step_ms=... trip_ms=... gathers=...
 link=...] prompt=... head=...`. Tensor-parallel ranks
-refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head. The tensor-pair server route has host
-checks and a `gfx1151` compile only; its pair execution, its ids against `--no-mtp` and its timing are pending.
+refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head. The
+[2026-12-11 results](../../../README.md#results) report a FAST TP2 HTTP device run
+on USB4 with token IDs matching `--no-mtp`. The evidence applies to the reported greedy workload.
+Sampled-request parity on the device pair and broader serving qualification remain pending.
 
 ### Rot-lut pack (explicit draft)
 

@@ -33,29 +33,40 @@ admission and tier defaults. CLI and serving publish the resolved values through
 `strix::levers`. Use `levers::raw()` or governed `envcfg` accessors in consumers and
 inspect `--print-effective-config` to check which values the route applied.
 
+The census misses `STRIX_MTP_RESIDENT_WINDOW` because the runtime passes its name to
+`envcfg::flag` through the `mtp_resident_window_env` constant. See the
+[resident verification control](engine/speculative/decode-defaults.md#resident-verify-windows-on-by-default)
+for route admission, defaults and rollback.
+
 ## Profiles and automatic admission
 
-`--profile exact|fast|turbo` sets the requested tier. EXACT (also spelled `default` where
-supported) preserves the engine's declared reference identity. FAST enables qualified
-arithmetic in the regimes covered by its receipts. TURBO is opt-in and inherits eligible
-FAST rows. A TURBO addition needs evidence of a gain over FAST in that regime. The model's
-omitted-profile preset is separate from the explicit `default` alias. Some backends project
-TURBO onto their FAST column. The model manifests and native profile tables define the
-effective defaults. Select tiers and levers at runtime from one build. Each lever's own
-switch restores its incumbent in the selected tier. See the route notes for switches
-read at process start and the conditions under which a lower-tier choice is used.
+`--profile exact|fast|turbo` sets the requested tier. EXACT preserves the engine's declared reference
+identity (BASE where the engine names a device reference). FAST admits rows in their recorded regimes.
+TURBO is opt-in and inherits eligible FAST rows. Some backends project TURBO onto their FAST column.
+Each lever's own switch restores its incumbent in the selected tier.
 
-| Model | Omitted profile in model data | Tier and backend details |
+With an omitted profile, `strix run` and asset-based `strix-serve` normally apply the TOML preset.
+A backend listed for the selection in `[presets.native_resolution]` resolves it in the native executable.
+The top-level launcher and shell accept `exact`, `fast`, `turbo` and `quality`. On native parsers that
+accept the explicit word `default`, it aliases EXACT. Use the same entry point for inspection and execution.
+
+| Model | TOML `presets.default` | Omission and tier details |
 |---|---|---|
-| Qwen3.8-Flash-Next | FAST | [HIP and CUDA](models/qwen3.8/README.md#tier-defaults) |
+| Qwen4-35B-A3B | EXACT | Native HIP decode and asset-backed HIP launch or serve resolve FAST. Explicit EXACT goes through native HIP. See [tier defaults](models/qwen4-35b-a3b.md#tier-defaults). |
+| Qwen3.8-Flash-Next | FAST | Native HIP also resolves FAST. See [HIP and CUDA](models/qwen3.8/README.md#tier-defaults). |
 | Qwen3.8-27B | FAST | [HIP and CUDA](models/qwen3.8-27b/README.md#tier-defaults) |
 | DeepSeek V4.1 Flash | FAST | [HIP pair and CUDA](models/deepseek-v4.1/production-defaults.md#product-profiles) |
 | GLM-5.3 Flash | FAST | [HIP pair and CUDA](models/glm-5.3/README.md#tier-defaults) |
 | MiniMax M3.1 Flash | FAST | [HIP pair](models/minimax-m3.1/README.md#tier-defaults) |
-| Hy4-flash | FAST | [HIP](models/hy4-flash/README.md#tier-defaults) |
-| Inkling 2 Mini | EXACT | [HIP and CUDA](models/inkling2-mini/README.md#tier-defaults) |
-| Nemotron 3.5 Bolt E4B | FAST | [Gemma4-family HIP](models/nemotron-3.5-bolt-e4b/README.md#profiles) |
-| ERNIE 5.5 Flash Preview | EXACT | [Inventory and host binding](models/ernie-5.5-flash-preview/engine-bind.md#tier-defaults) |
+| Hy4-flash | FAST | Native HIP rank and HTTP resolve FAST. See [route admission](models/hy4-flash/README.md#serving-routes). |
+| Inkling 2 Mini | FAST | Native HIP and CUDA generation resolve FAST. See [tier defaults](models/inkling2-mini/README.md#tier-defaults). |
+| Inkling 2 Small | FAST | [Host inspection](models/inkling2-small/README.md). Generation and serving are pending. |
+| Nemotron 3.5 Bolt E4B | FAST | Preset-driven launch uses FAST. Native Gemma4 decode and serve use EXACT. See [profiles](models/nemotron-3.5-bolt-e4b/README.md#profiles). |
+| ERNIE 5.5 Flash Preview | FAST | Native HIP rank and HTTP resolve FAST. See [tier defaults](models/ernie-5.5-flash-preview/engine-bind.md#tier-defaults). |
+
+The [shared resolver](../src/profile/model_preset.cpp) also supports opt-in
+[quality presets with extra depth](engine/loop-and-quality.md) for models that declare them.
+Native family-specific quality modes, such as Nemotron's EXL3 selection, are described in the model guide.
 
 ### Inspect the effective configuration
 

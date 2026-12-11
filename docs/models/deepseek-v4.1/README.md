@@ -10,6 +10,14 @@ profiles. How the tables are read and what "exact" covers: [methodology](../../m
 [getting started](../../getting-started/README.md), [two nodes over USB4](../../pair.md)
 and [two-node memory admission](../../engine/serve/two-node.md#deepseek-v41-flash).
 
+## Implementation and research
+
+- **Model contract** · [Checkpoint](model-contract.md), [layer](layer.md), [attention](attention.md), [MoE](moe.md), [formats](formats.md) and [prefill](prefill.md).
+- **Placement and serving** · [Expert server](expert-server.md), [expert TP2 identity](expert-tp2-i1152-v1.md), [16-row batching](batch-rows16.md) and [state transfer](state-transfer-v2.md).
+- **Weight decoding** · [Trellis K5](trellis-k5-v1.md) and [Trellis library interface](trellis-library-api.md).
+- **CUDA implementation** · [Numerical identity](cuda-numeric-identity.md), [attention](cuda-attention.md), [fast attention](cuda-fast-attention.md), [decode fusions](cuda-decode-fusions.md) and [bounded-pass prefill](cuda-bounded-pass-prefill.md).
+- **Research** · [CUDA prefill MoE pilot](cuda-prefill-moe-pilot.md).
+
 <a id="deepseek-pair"></a>
 
 ## Run: the pair

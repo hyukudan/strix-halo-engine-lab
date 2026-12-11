@@ -2,22 +2,27 @@
 
 [English](README.md) · [Español](README.es.md) · [README principal](../../README.es.md)
 
-El [README principal](../../README.es.md#inicio-rápido) muestra el camino más corto: compilar en un nodo Linux Strix Halo y
-ejecutar Qwen con los valores predeterminados de producción. Esta página contiene los requisitos de cada motor, la
-compilación completa y dónde está el comando de lanzamiento de cada motor. Todas las opciones de CMake, la línea de
-comandos completa y las variables de entorno están en la [referencia del motor](engine-reference.md);
-los comandos de benchmark, la procedencia de los modelos y las interfaces de máquina, en [reproducción](../reproduce.md).
+Elige el modelo y el backend en el [catálogo](../models/README.md) y comprueba
+la ruta en la [matriz de soporte](../support-matrix.md). Instala un
+[paquete publicado](../install.es.md) para tu plataforma o compila el código fuente.
+La [referencia del lanzador](strix-cli.md) explica cómo inspeccionar el modelo,
+planificar la colocación y revisar el comando. La [referencia del motor](engine-reference.md)
+recoge los argumentos nativos y las opciones de CMake.
 
 <a id="what-you-need"></a>
 
 ## Qué se necesita
 
-| | Qwen3.8-Flash-Next | DeepSeek V4.1 Flash |
+Estas son configuraciones de ejemplo. Para Qwen4 en un nodo, consulta los
+[pesos Q4_K y el sidecar](../models/qwen4-35b-a3b.md#prepare-a-q4_k-target).
+Para los demás modelos, consulta los requisitos de su guía.
+
+| Requisito | Qwen3.8-Flash-Next | DeepSeek V4.1 Flash |
 |---|---|---|
 | **Máquinas** | un Strix Halo (`gfx1151`) con **128 GB** | dos Strix Halo con 128 GB cada uno, dos cables USB4 directos, la [serie de parches del driver USB4](https://github.com/hyukudan/strix-halo-usb4-driver); opcionalmente un PC con CUDA y una RTX PRO 6000 |
 | **SO / pila de GPU** | Linux, ROCm/HIP (probado con ROCm core 10.1 en `/opt/rocm/core-10.1`) | igual; CUDA para las partes RTX opcionales |
 | **Ficheros del modelo** | GGUF UD-Q4_K_XL (~111 GB) + sidecar MTP Q8_0 | el GGUF de expertos de 2 bits, la superposición densa de 6.5 bits, los paquetes trellis y el drafter DSpark ([docs/models/deepseek-v4.1/production-defaults.md](../models/deepseek-v4.1/production-defaults.md#production-identity-environment-of-both-ranks)) |
-| **Herramientas de compilación** | CMake >= 3.24, Ninja, un compilador C++20, opcionalmente OpenSSL para hashing rápido | igual |
+| **Herramientas de compilación** | CMake >= 3.24, Ninja, un compilador C++20, cabeceras de desarrollo de OpenSSL si se activa SHA-256 acelerado | igual |
 
 MiniMax necesita su directorio EXL3 de 3.06 bpw admitido y assets de draft locales compatibles para DSpark;
 GLM necesita su directorio EXL3 de 4.05 bpw y los assets MTP nativos. Ambos usan dos ranks Linux Strix Halo
@@ -35,23 +40,28 @@ Las herramientas de línea de comandos reciben IDs de token; los servidores HTTP
 
 ## Compilación
 
+Los comandos asumen Linux y `gfx1151`. Ajusta `ROCM_PREFIX` a tu instalación de HIP.
+La ruta del ejemplo es la utilizada con ROCm 10.1. Instala el paquete de desarrollo de
+OpenSSL para `STRIX_USE_OPENSSL_SHA256=ON` o usa `OFF` para el hash incluido.
+
 Los generadores de una sola configuración (como Ninja) usan `Release` si
 `CMAKE_BUILD_TYPE` está vacío o no se indica, también en la compilación CUDA independiente.
 Se conserva cualquier tipo explícito. Los generadores multiconfiguración mantienen
 su selección de configuración (`--config Release`).
 
 ```sh
-export PATH=/opt/rocm/core-10.1/bin:$PATH
+ROCM_PREFIX=/opt/rocm/core-10.1
+export PATH="$ROCM_PREFIX/bin:$PATH"
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
-  -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.1/bin/amdclang++ \
+  -DCMAKE_HIP_COMPILER="$ROCM_PREFIX/bin/amdclang++" \
   -DSTRIX_ENABLE_HIP_RUNTIME=ON \
   -DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON \
   -DSTRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE=ON \
   -DSTRIX_USE_OPENSSL_SHA256=ON \
   -DBUILD_TESTING=ON
-ninja -C build strix-hip-decode-token                         # Qwen
+ninja -C build strix-tokenize strix-hip-decode-token strix-serve
 ninja -C build strix-deepseek41-rank strix-deepseek41-serve   # DeepSeek (family module, STRIX_FAMILY_DEEPSEEK41=ON by default)
 ```
 
@@ -74,6 +84,22 @@ Las partes CUDA para la RTX PRO se compilan por separado con `-DSTRIX_ENABLE_CUD
 las pruebas de host y de dispositivo (muchas pruebas de dispositivo necesitan la GPU y los ficheros del modelo). Todas las opciones de CMake se enumeran en
 [docs/getting-started/engine-reference.md](engine-reference.md#build-options).
 
+<a id="prepare-token-ids"></a>
+
+## Preparar IDs de tokens
+
+Guarda el prompt en `prompt.txt` y usa el mismo GGUF que usarás para generar.
+El tokenizador emite comas y la opción `--prompt-ids` de Qwen lee IDs separados
+por espacios. Si instalaste un paquete, usa su ejecutable `strix-tokenize`.
+
+```sh
+./build/strix-tokenize MODEL.gguf plain prompt.txt | tr ',' ' ' > prompt.ids
+```
+
+Para calibrar HTTP usa el mismo comando con `calibration.txt` y guarda
+`calibration.ids`. El arranque con MTP automático requiere al menos 17 IDs
+(`wc -w < calibration.ids`). Añade texto representativo si faltan IDs.
+
 <a id="run"></a>
 
 ## Ejecución
@@ -82,7 +108,12 @@ Empiece con el comando simple del motor seleccionado: las optimizaciones de prod
 cuando se superan sus protecciones de modelo, forma, recursos y referencia, y `--print-effective-config` (RTX
 independiente: `--print-config`) muestra la configuración resuelta antes de cualquier trabajo en el dispositivo
 ([valores predeterminados e interruptores de desactivación](../methodology.es.md#defaults-and-off-switches)). El
-contrato de lanzamiento, los perfiles y las opciones de contexto largo de cada motor están en su página:
+[contrato de perfiles](../toggles.es.md#perfiles-y-admisión-automática) explica cuándo se aplica
+el valor del manifiesto y cuándo decide el ejecutable nativo. Cada guía detalla los assets y las opciones.
+
+- [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md): convierte el paquete Q4_K, ejecuta la
+  [CLI](../models/qwen4-35b-a3b.md#generate-from-the-cli) o
+  [inicia HTTP](../models/qwen4-35b-a3b.md#start-http) con el sidecar 1207.
 
 - [Qwen3.8-Flash-Next](../models/qwen3.8/README.es.md#qwen-recommended-command): un nodo; `--profile`,
   [contexto largo y YaRN](../models/qwen3.8/README.es.md#qwen-long-context), caché de prefijo, servidor HTTP.
@@ -92,4 +123,6 @@ contrato de lanzamiento, los perfiles y las opciones de contexto largo de cada m
 - [Par MiniMax M3.1 Flash](../models/minimax-m3.1/README.es.md#minimax-pair).
 - [Par GLM-5.3 Flash](../models/glm-5.3/README.es.md#glm-pair) y [GLM en una RTX PRO 6000](../../src/cuda/models/glm/README.md).
 - [Nemotron 3.5 Bolt E4B](../models/nemotron-3.5-bolt-e4b/README.es.md#compilación-y-ejecución) (compilación opcional).
+- [Inkling 2 Mini](../models/inkling2-mini/README.md) y [ERNIE 5.5 Flash Preview](../models/ernie-5.5-flash-preview/device-pair.md): guías de generación y HTTP.
+- [Hy4-flash](../models/hy4-flash/README.es.md#modos-de-servicio): HTTP experimental en un nodo, un par por capas o TP2 con HIP.
 - Exposición de los servidores, autenticación y límites: [servicio](../serving.es.md#exposición-de-los-servidores).

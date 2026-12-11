@@ -140,7 +140,7 @@ A family opts into discovery when the switch is unset by reading `pack_request_f
 while no family declares a `stage_forms` class, a discovered pack would cost a full checkpoint hash at
 startup and then be declined. A family adopts the default in the same change that turns its first
 class on. `strix-rot-lut-pack-build --auto` writes the pack under the name discovery looks for first
-([one-command build](../formats/rot-lut.md#one-command-build-auto)).
+([one-command build](../formats/rot-lut.md#one-command-build---auto)).
 
 ## Tests
 

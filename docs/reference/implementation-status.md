@@ -1,7 +1,10 @@
-# Implementation status
+<a id="implementation-status"></a>
 
-Current cross-cutting summary: [qualification ledger](qualification-ledger.md).
-The slices below are retained implementation history, not native qualification.
+# Historical implementation status
+
+These October 2026 slices describe the implementation and evidence available at the time.
+See the [October qualification ledger](qualification-ledger.md) for gates from the same period
+and the [support matrix](../support-matrix.md) and [model guides](../models/README.md) for current routes.
 
 ## DeepSeek V4.1 Flash on two nodes and with a discrete GPU (2026-10-23)
 
@@ -17,7 +20,9 @@ The slices below are retained implementation history, not native qualification.
 - **Gates of this state:** R1 and R6 windows bitwise against the stored references on both ranks, batch tokens
   equal to the campaign, prefill 8K logits FNV, server 64/64 requests equal; Qwen replicas 570/570 equal to one node.
 
-## Current state (2026-10-17, f429bd6)
+<a id="current-state-2026-10-17-f429bd6"></a>
+
+## Implementation snapshot (2026-10-17, f429bd6)
 
 Speculative MTP decode path. Details: [README.md](../../README.md) and
 [docs/decisions/decision-register.md](../decisions/decision-register.md).

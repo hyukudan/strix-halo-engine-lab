@@ -1,15 +1,101 @@
-# Qwen4-35B-A3B weight packs
+<a id="qwen4-35b-a3b-weight-packs"></a>
+
+# Qwen4-35B-A3B
 
 The Qwen4 converter takes a local BF16 release directory and writes a GGUF target.
-Use `--mtp-out FILE` to emit a separate MTP drafter. Keep the matching drafter with
-the selected target and check the effective configuration before comparing CLI and HTTP.
+Use the pinned 1207 sidecar for automatic MTP. The converter's `--mtp-out FILE`
+writes a checkpoint-derived sidecar, while automatic MTP checks the 1207 identity.
 The HIP route admits this model without a switch, and its HTTP server reports the model name `qwen4-35b-a3b`
 (`--http-model-id NAME` overrides it). CUDA builds still require `STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b`.
 See [two-node inference](../engine/serve/two-node.md#qwen4-replicas-and-paired-prefill)
 for replica admission and paired prefill.
 
+## Prepare a Q4_K target
+
+Use the official BF16 `Qwen/Qwen4-35B-A3B` text checkpoint. Revision `849378c8` is the
+text checkpoint recorded in the [BF16 fixture manifest](../../tools/qwen4/golden-bf16/manifest.json).
+Keep the config, tokenizer metadata, index and safetensors shards together in `HF_DIR`.
+The [converter](../../tools/qwen4/convert.py) needs Python 3 and NumPy.
+
+```sh
+python3 tools/qwen4/convert.py HF_DIR qwen4-35b-a3b-q4_k.gguf --pack q4_k --plan-only
+python3 tools/qwen4/convert.py HF_DIR qwen4-35b-a3b-q4_k.gguf --pack q4_k --receipt qwen4-q4_k.json
+```
+
+The plan prints the output tensor sizes. Leave disk space for the input checkpoint,
+the planned GGUF plus header and padding, and the 1207 sidecar if serving. Conversion
+reads safetensors by tensor and needs host memory for the active tensor and its
+quantization buffers. The receipt records tensor bytes and the output file SHA-256. The
+Q4_K target fits on a 128 GiB Strix Halo node in the documented regime. Context and
+HTTP slots consume additional memory.
+
+## Generate from the CLI
+
+[Build the three HIP tools](../getting-started/README.md#build) and
+[tokenize a prompt](../getting-started/README.md#prepare-token-ids) into `prompt.ids`.
+For target-only generation, run:
+
+```sh
+./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf --prompt-ids prompt.ids --generate 64 --no-mtp
+```
+
+For automatic MTP, place the pinned file in `MTP/` beside the target, then run
+with at least 17 prompt IDs and omit `--no-mtp`. If automatic MTP is selected,
+startup refuses a missing or mismatched 1207 file. The published relayout and
+its receipt are available from the [1207 sidecar release](https://huggingface.co/hyukudan/Qwen4-35B-A3B-MTP-Q8_0).
+Check the [runtime pin](../../include/strix/qwen35/mtp/mtp_draft_profiles.hpp) before launching.
+
+```sh
+hf download hyukudan/Qwen4-35B-A3B-MTP-Q8_0 qwen4-35b-a3b-mtp-1207-q8_0.gguf --local-dir MTP
+wc -c MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf
+sha256sum MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf
+```
+
+Expected size is 926,117,504 bytes. Expected SHA-256 is
+`ba542b5c2c3e7809faf292d334530c95cfff6e5ebf9cd3eecdea1302df874822`.
+
+## Start HTTP
+
+The ordinary HIP HTTP route needs the pinned sidecar and a startup calibration
+prompt with at least 17 IDs from the target tokenizer. Use representative plain
+text and the [same tokenization procedure](../getting-started/README.md#prepare-token-ids)
+to create `calibration.ids`. On the first launch, model loading and golden
+calibration run before the listener starts. Allow time for both and wait for the
+listener message. The calibration input is local to startup.
+
+In the server terminal, run:
+
+```sh
+./build/strix-serve --model qwen4-35b-a3b --asset qwen4-35b-a3b-q4_k.gguf \
+  --bind 127.0.0.1 --port 8080 -- --prompt-ids calibration.ids --generate 64
+```
+
+In a second terminal, send a request after the listener starts:
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Name two moons of Mars."}],"max_tokens":64,"temperature":0}'
+```
+
+The response contains the generated answer in `choices[0].message.content`.
+If startup refuses the drafter or calibration route, check the sidecar path and
+hash and count the whitespace-separated IDs with `wc -w < calibration.ids`.
+
+## Tier defaults
+
+The [model manifest](../../models/qwen4-35b-a3b.toml) declares EXACT and delegates
+omitted and explicit EXACT HIP selections to the native resolver. With a HIP
+asset and no profile, `strix run` and `strix-serve` therefore resolve FAST, as
+direct `strix-hip-decode-token` does. Use explicit `--profile exact` for the
+reference or `--profile fast` to request FAST. Add `--print-effective-config`
+to inspect the selected route. See [launcher and native profile rules](../toggles.md#profiles-and-automatic-admission).
+
+## Weight packs
+
 | Pack | Stored weights | Selection |
 | --- | --- | --- |
+| Q4_K | Q4_K routed gate/up, Q5_1 down and the Q8_0 pack defaults for the other roles | Build with `--pack q4_k`. |
 | Q8_0 | Existing Q8_0 pack and its declared PLE storage | Supply the model file for the incumbent EXACT route. |
 | G5 (`qwen4-udplus-g5-q5ple-v1`) | Q5_K routed gate/up, copied Q5_K or Q6_K routed down, and a Q5_1 PLE n-gram table | The HIP TURBO launcher preset selects the adjacent `qwen4fix4-g5.gguf` when present. |
 | UD+5 (`qwen4-udplus-q5ple-v1`) | Q4_K routed gate/up in blocks 0–23. Later gate/up are Q5_K. | Supply the asset explicitly. TURBO qualification remains pending. |
@@ -19,10 +105,11 @@ for replica admission and paired prefill.
 ## Run the G5 preset
 
 Place `qwen4fix4-g5.gguf` beside the supplied asset and select the HIP preset through
-the launcher.
+the launcher. These commands use target-only generation for the pack comparison.
 
 ```sh
-strix run qwen4-35b-a3b --backend hip --profile turbo --asset MODEL.gguf
+strix run qwen4-35b-a3b --backend hip --profile turbo --asset MODEL.gguf -- \
+  --prompt-ids prompt.ids --generate 64 --no-mtp
 ```
 
 The launcher projects `--turbo-profile-model` and `--turbo-profile-model-pack`. The
@@ -34,12 +121,12 @@ For an explicit TURBO pack comparison, pass the native weight selection after th
 launcher's `--` separator.
 
 ```sh
-strix run qwen4-35b-a3b --backend hip --profile turbo --asset CANDIDATE.gguf -- --turbo-weights native
+strix run qwen4-35b-a3b --backend hip --profile turbo --asset CANDIDATE.gguf -- \
+  --prompt-ids prompt.ids --generate 64 --no-mtp --turbo-weights native
 ```
 
 Explicit `--turbo-weight-bits`, `--turbo-weights-pack` and
-`--turbo-weights-profile-pack` also keep the supplied GGUF. Keep the pack and its
-matching drafter fixed when changing a runtime switch.
+`--turbo-weights-profile-pack` also keep the supplied GGUF. Keep the pack and drafter setting fixed when changing a runtime switch.
 
 ## Build G5 and the Q8HC quality candidate
 
@@ -86,9 +173,9 @@ engine never fetches the drafter. It has two arms.
 
 ```sh
 # speculation (MTP route, drafter bundle beside the model)
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --dflash DIR
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --dflash DIR
 # acceptance arm, for an A/B of the same proposals without a verify window
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --no-mtp --dflash DIR --dflash-score-only
 ```
 
 Status: implemented, compiled and host-tested. The tap row the checkpoint was trained on is
@@ -216,7 +303,7 @@ run per value on the same prompt and pack, and compare `tokens_per_round` and th
 accepted-length histogram of `strix-dflash-shadow/v1`:
 
 ```sh
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only --dflash-tap mean
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --no-mtp --dflash DIR --dflash-score-only --dflash-tap mean
 ```
 
 `block-input` reads the attention input mix of the next layer. The serial route runs a tapped

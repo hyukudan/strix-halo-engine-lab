@@ -61,6 +61,11 @@ A wider kernel, larger speculative window, second node or second physical link i
 - [15 — Optimization strategy](15-optimization-strategy.md)
 - [16 — Direct GPU transport over USB4](16-direct-gpu-transport.md)
 
+### Backend and model implementation notes
+
+- [Backend scope](backends.md), [HIP architecture assumptions](backend-amd-arch.md) and [Intel GPU reference backend](backend-intel.md).
+- [MiniMax descriptive graph](minimax-model-graph.md) · [Español](minimax-model-graph.es.md).
+
 ## Speculative decode path
 
 - [Multi-row verify window: design and status](../engine/speculative/verify-window-plan.md).

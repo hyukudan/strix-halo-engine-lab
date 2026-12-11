@@ -1,5 +1,7 @@
 # strix-router: one engine per node, one address for clients
 
+[Español](router.es.md)
+
 When a model fits in the memory of a single node, run one full engine on each node and put `strix-router` in front.
 Each node keeps its own memory bandwidth and its own prefill capacity; the link between nodes carries only HTTP.
 Models that need both memories (pair-only placements) cannot use it.

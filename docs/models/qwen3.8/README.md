@@ -37,7 +37,7 @@ Files and revisions: [reproduce](../../reproduce.md#models-and-provenance).
 Recommended run: the plain command selects the production defaults, 256 tokens.
 
 ```sh
-./build/strix-hip-decode-token Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf $(cat prompt.ids) --generate 256
+./build/strix-hip-decode-token Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf --prompt-ids prompt.ids --generate 256
 ```
 
 Add `--print-effective-config` to inspect before HIP initialization. See [Defaults and off switches](../../methodology.md#defaults-and-off-switches) for baseline scope.
@@ -120,26 +120,20 @@ checkpoint copies follow existing block boundaries.
 
 <a id="qwen-profile"></a>
 
-### `--profile default|fast|quality`
+<a id="--profile-defaultfastquality"></a>
 
-One switch selects a product profile for Qwen (CLI, `--http-serve` and the MTP runner):
+### Execution profiles
 
-- `default`: the exact default described above; it sets nothing.
-- `fast`: currently applies BF16 MoE route storage (`STRIX_QPF2K_MOE_ROUTE_BF16=1`) where the route admits it,
-  ahead of its qualification receipt, without `--allow-pending`. This is bit-changing and changes logits; qualification is
-  in progress. The receipt stamps `qualification in progress: moe_route_bf16` and marks the row `provisional`;
-  one stderr line discloses the bit change and qualification status. Elsewhere, including HTTP and MTP,
-  the row stays `pending` with the decline reason, keeps FP32 route storage and is not exported or stamped as applied.
-  The attention selection budget (1536) and the FP16 chunked recurrence (`STRIX_QPF2K_GDN_FP16_CHUNK=1`) are provisional
-  rows too and are applied the same way; the FP16 output head remains pending and keeps its builtin path, with one notice.
-- `quality`: there is no quality pack for this model, so it runs `default` and says so in the receipt.
+Native HIP decode, HTTP and the MTP runner resolve FAST when the profile is omitted.
+Use `--profile exact` for the bit-exact reference; the native parser also accepts
+`--profile default` as its alias. FAST and TURBO apply the admitted product-profile
+rows for the selected route. See [tier defaults](#tier-defaults) and
+[profile controls](../../toggles.md#profiles-and-automatic-admission).
 
-`--allow-pending` (or `STRIX_QWEN_PROFILE_ALLOW_PENDING=1`) runs genuinely pending options whose code is in
-the build, for benchmarking only, and stamps them `unqualified: <rows>`. The three pending rows currently
-have no runnable implementation, so this flag does not change fast's resolution. On YaRN, a row refused by
-rotary admission stays pending with its reason and is not stamped as applied. An explicit environment variable
-or CLI option always wins over the profile, including explicit off. `--print-effective-config` shows the selected
-profile and the state of every option.
+Use `--print-effective-config` to inspect the tier, applied settings and any
+declines. `--allow-pending` opts into runnable diagnostic rows, subject to
+route admission. A native `--profile quality` request reports that the model
+has no quality rows.
 
 <a id="qwen-long-context"></a>
 
@@ -601,6 +595,9 @@ EXACT and quality take only the levers bitwise equal to their off path; FAST tak
 PASS is recorded; TURBO adds the A8 routed set (lossy). Qwen3.8 Flash Next stays bit-identical. Off switch:
 `STRIX_QWEN_LEVER_CAPABILITY=0`, read once at startup (`exact` and `fast` force a set; `fast` under `--profile exact` or
 `quality` is refused at startup).
+
+Kernel implementation notes cover [latency-sensitive projections](latency-kernels.md)
+and [R8 shared-expert down projection](shared-down-r8.md).
 
 The changelog of every default-on Qwen lever with its measured gain, exactness evidence and off switch is in
 [measured gains](../../measured-gains.md); the full catalog with preconditions and notices is

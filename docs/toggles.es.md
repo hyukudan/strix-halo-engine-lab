@@ -30,7 +30,8 @@ la declaración que las gobierna y regenera ambos archivos. Las filas de perfil
 gobiernan la cualificación, la admisión y los valores por tier. La CLI y el servidor
 publican los valores resueltos mediante `strix::levers`. Usa `levers::raw()` o los
 accesores de `envcfg` y consulta `--print-effective-config` para ver los valores
-que aplicó la ruta.
+que aplicó la ruta. El censo omite `STRIX_MTP_RESIDENT_WINDOW` porque el código pasa
+su nombre mediante una constante. Consulta el [control de verificación residente](engine/speculative/decode-defaults.md#resident-verify-windows-on-by-default).
 
 <a id="perfiles-exacto-frente-a-fast"></a>
 
@@ -40,7 +41,11 @@ que aplicó la ruta.
 motor. FAST habilita las variantes cualificadas en sus regímenes medidos. TURBO se solicita
 de forma explícita, hereda las filas FAST admisibles y aplica las adicionales donde hay una
 ganancia medida frente a FAST. El perfil que el modelo elige si se omite la opción se
-declara por separado. Consulta la [tabla de perfiles por modelo](toggles.md#profiles-and-automatic-admission).
+declara en TOML. Qwen4 declara EXACT, y el lanzamiento HIP con un modelo delega la omisión al
+resolvedor nativo, que elige FAST. Inkling 2 Mini, ERNIE, Hy4 y Nemotron declaran FAST. Los binarios
+nativos de Gemma4 para Nemotron eligen EXACT si se omite la opción. En los binarios que admiten el
+valor explícito `default`, este es un alias de EXACT. Consulta la
+[tabla de perfiles por modelo](toggles.md#profiles-and-automatic-admission).
 
 `--print-effective-config` muestra la decisión con los datos disponibles antes de cargar el
 motor. Un prompt, una capacidad o un número de peticiones aún desconocidos pueden dejar

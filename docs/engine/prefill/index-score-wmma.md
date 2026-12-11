@@ -66,7 +66,7 @@ default keeps the `idxscore16` single-panel kernel, byte-identical machine code.
 | Control | Form | Class | Identity |
 |---|---|---|---|
 | `STRIX_QSA_INDEX_PAIRED=1` (default 0) | paired schedule: one CTA owns two 16-row panels of a 32/64-row group and reuses one 64-key strip's B fragments for both (half the pooled-key reads); the chained form also reads head h + 1's A fragments while head h issues | EXACT schedule; off under the baseline, `STRIX_QPF2K_DEFAULTS=0` and GSQ checkpoints; 16-row groups keep one panel per CTA (the startup line prints panels per CTA by group height) | unchanged (same bits as single for either accumulate form) |
-| `STRIX_PREFILL_INDEX_SCORE_WMMA=3` (`4` = with tall) | chained accumulate: each head's running sum is the C operand of the next K16 WMMA | FAST/TURBO candidate (`--profile fast|turbo`) | `idxscore16c-v1` / `idxscore16c-tall-v1` |
+| `STRIX_PREFILL_INDEX_SCORE_WMMA=3` (`4` = with tall) | chained accumulate: each head's running sum is the C operand of the next K16 WMMA | FAST/TURBO candidate (`--profile fast` or `--profile turbo`) | `idxscore16c-v1` / `idxscore16c-tall-v1` |
 | `STRIX_PREFILL_QSA_THRESHOLD=2` | mixed band: a batch whose rows span the 16K-64K threshold band runs the threshold scorer on admitted rows only; short rows report an empty state and are scored by the dense fallback pass | EXACT selection (same IDs as dense + `select_batch`) | `qsa-threshold-mixed-v1` |
 
 The paired schedule keeps per-element products, the K16 order, the per-head

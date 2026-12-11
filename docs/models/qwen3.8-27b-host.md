@@ -1,11 +1,11 @@
 # Dense (non-hybrid) Qwen-style host model declaration
 
-Scope: the checkpoint-format and dense-decoder host layer. It rejects hybrid attention
-(`layer_types` other than `full_attention`), so it does NOT admit the released
-Qwen3.8-27B, which interleaves 48 gated-delta-net and 16 gated full-attention layers;
-hybrid-family integration is planned and has not landed in this checkout.
-The shared mapped storage, safetensors/GGUF archive, NVFP4 import view and
-RoPE/geometry parser are available for that future integration.
+This implementation reference covers the dense-decoder host layer. Its parser
+requires every `layer_types` entry to be `full_attention`. The released hybrid
+Qwen3.8-27B uses its own family binding for 48 gated-delta-net and 16 gated
+full-attention layers. See the [Qwen3.8-27B model guide](qwen3.8-27b/README.md)
+for its execution routes. The shared mapped storage, safetensors/GGUF archive,
+NVFP4 import view and RoPE/geometry parser are host components.
 
 Home: shared (host shared). File ownership, GGUF decoding, safetensors indexing,
 NVFP4 views, dense config parsing and dense graph construction are shared code.

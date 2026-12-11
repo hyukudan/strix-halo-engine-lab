@@ -111,7 +111,7 @@ An eligible, fresh, whole text prompt takes the existing FAST band of 2,049 to
 8,192 rows with one actual lane, an admitted 8,192-row workspace, and the measured
 route. Slot reservation is independent of that lane count. `STRIX_GLM_PF_WMMA=0`
 turns the bundle off. Server timing and same-identity native checks are pending.
-[Band receipt](#glm-pf-wmma-x) · [Resolver](../apps/glm_rank_defaults.hpp).
+[Band receipt](#glm-pf-wmma-x) · [Resolver](../src/glm/load/glm_rank_defaults.hpp).
 <a id="minimax-pair-transport-capabilities"></a>
 ### MiniMax pair transport capability parity
 `STRIX_MM_USB4_CAPS` accepts `streams,joint,ready,deferred-crc,chunks,crc-overlap,gpu-lean`
@@ -958,6 +958,8 @@ gather itself is unchanged and finds the pages ready or joins them in flight.
 
 <a id="qwen-defaults"></a>
 
+<a id="exact-compact-indexed-key-attention-output"></a>
+
 ### Exact compact QSA attention output
 
 **Engine:** `qwen`. **Control:** `STRIX_QPF2K_COMPACT_IMAGES`. **Default:** ON for eligible full-T score-ring owners.
@@ -1684,7 +1686,7 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
 - **Exactness evidence:** Byte-identical by construction and fixture: `strix-hip-qsa-window-attn-v2-tests` (score, probabilities and value/gate output vs `attention_score_kernel` + `attention_softmax_kernel` + `attention_output_kernel`, NaN keys and queries), `strix-hip-qsa-decode-pool-bf16-tests` (scores and group maxima vs the scorer plus `row_maxima_kernel`, 1..262,144 blocks, non-finite keys, canaries), `strix-hip-q4k-a8-probe-tests` (serial prologue vs clear + route checks + quantizer for every error class) and `strix-hip-moe-r1-glue-tail-tests` (tail vs merge, finite scan, commit and publication: sticky status, +-inf, NaN payloads, BF16 overflow, invalid route, preset record). Full model: a 2,304-token prompt (576 complete blocks, above the 512-block selection) and a 32,768-token prompt (64 steps) give byte-identical full FP32 logits for every decode step ON vs OFF vs ON, tokens identical at 1K and 32K.
 - **Off switch:** STRIX_QSA_DECODE_ATTN_V2=0, STRIX_QSA_DECODE_VALUE_V2=0, STRIX_QSA_DECODE_FUSED_MAXIMA=0, STRIX_MOE_R1_GLUE_FUSE=0, STRIX_MOE_R1_TAIL_FOLD=0 (the two-launch glue)
 - **Measured gain:** plain decode, prose prompt, 256 tokens, ON vs all four switches off, interleaved ABAB on one node: 1K 43.95 -> 41.59 ms/step (-5.4 %), 32K 46.75 -> 43.92 ms/step (-6.1 %), 262K (explicit YaRN factor 2, default prefill, 128 tokens) 49.46 -> 45.91 ms/step (-7.2 %, 20.2 -> 21.8 tok/s); tokens identical in every pair
-- **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip), [pooled scorer](../src/hip_qsa_pooled_score.inc), [MoE experts launcher](../src/hip_moe_experts_launcher.hip), [A8 probe](../tools/bench/hip/hip_moe_q4k_a8_probe.hip)
+- **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip), [pooled scorer](../src/hip_qsa_pooled_score.inc), [MoE experts launcher](../src/hip_moe_experts_launcher.hip), [A8 probe](../src/hip_moe_q4k_a8_probe.hip)
 
 <a id="moe-r1-one-row-ahead"></a>
 ### Shared R1 MoE: one-row tail chunk ahead
@@ -3705,6 +3707,8 @@ per draft instead of a full-vocabulary scan and host exchange per step.
 ### v4 MoE prefill core
 
 The v4 core path is the only MiniMax MoE prefill path.
+
+<a id="mm-pf-msa-batch"></a>
 
 ### MSA prefill batching
 
@@ -6077,7 +6081,7 @@ chunk, kv head, block of 128 (row, q-head) pairs), each K/V tile read once per k
 cores (`mma m16n8k32`) with FP32 accumulation and FP32 online softmax, then a per-row combine over the chunks. The shadow
 rows of a step are written from device positions (graph-safe); the BF16 cache stays the source of truth. A trait of the
 shared per-layer entry `attention_decode_kv` (null shadow = the exact BF16 row-shared walk) in the CUDA e4m3 attention family
-(`src/cuda_core/attention/attention_flash8.cu`), no separate family. Slot batches and the MTP block keep the BF16 form.
+(`src/cuda/core/attn_flash8.cu`), no separate family. Slot batches and the MTP block keep the BF16 form.
 
 - **Preconditions:** CUDA Qwen dense 27B, main session; on the spec CLI it also covers the prefill windows.
 - **Automatic selection:** none (no `qualified` regime in `include/strix/profiles/qwen_dense_cuda.hpp`).
@@ -6087,7 +6091,7 @@ shared per-layer entry `attention_decode_kv` (null shadow = the exact BF16 row-s
   code without this trait. Quality gate (8K / 28K / 64K): not run yet.
 - **Off switch:** `--decode-attn8 off` (the default), or `--profile exact`.
 - **Measured gain:** not yet measured.
-- **Implementation / evidence:** [e4m3 attention family](../src/cuda_core/attention/attention_flash8.cu), [entry](../include/strix/cuda_core/attention.hpp), [device test](../tests/cuda_core/cuda_core_test.cu), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
+- **Implementation / evidence:** [e4m3 attention family](../src/cuda/core/attn_flash8.cu), [entry](../include/strix/cuda_core/attention.hpp), [device test](../tests/cuda_core/cuda_core_test.cu), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
 
 <a id="qwen-rtx-commit-async"></a>
 
@@ -6122,7 +6126,7 @@ A device without a row runs the EXACT targets.
 - **Exactness evidence:** FAST identity `-skf1`. Gate EXACT -> FAST, 4 windows x 512 rows (converted pack): pooled KL 0.00000 (q99 9.5e-06), top-1 0.9990, dNLL -0.00000 (bar KL <= 0.02, top-1 >= 0.93, dNLL <= 0.01). Spec ids == FAST serial x1200 on code, think, English and Japanese prose; `--split-k exact` ids == the EXACT serial x1200.
 - **Off switch:** `--split-k exact` (also under `--profile fast`), or `--profile exact`.
 - **Measured gain:** RTX PRO 6000 at 600 W, converted NVFP4 pack, greedy spec decode (sub15d), 1,200 tokens, two strict A/B pairs of 3 runs each: think 262.02 / 261.66 -> 263.83 / 263.90 tok/s (+0.7 / +0.9 %), verify 14.07 / 14.08 -> 13.99 / 13.98 ms per step (-0.5 / -0.7 %); FAST also changes the accepted drafts on think (263 -> 262 steps, E 4.56 -> 4.58), so its tok/s is not a pure per-step figure: per step 17.399 -> 17.346 ms (-0.3 %); code 334.32 / 333.94 -> 335.53 / 336.18 tok/s (+0.4 / +0.7 %, within 3x the run spread), verify 14.94 / 14.94 -> 14.85 / 14.81 ms per step. GPU clocks 2,550-2,750 MHz across the four runs.
-- **Implementation / evidence:** [policy](../include/strix/split_k_policy.hpp), [GEMV](../src/cuda_core/dense/nvfp4.cu), [policy test](../tests/split_k_policy_host_tests.cpp), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
+- **Implementation / evidence:** [policy](../include/strix/split_k_policy.hpp), [GEMV](../src/cuda/core/dense/nvfp4.cu), [policy test](../tests/split_k_policy_host_tests.cpp), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
 
 <a id="qwen-dense-cuda-verify-prelaunch"></a>
 
@@ -6158,7 +6162,7 @@ warp for their stage. The stage holds the same bytes at the same offsets and eve
 - **Exactness evidence:** Scheduling only, no identity suffix: device fixture `nvfp4_tile_device` bulk output equal to lsu bit for bit in 9 checks (store, residual, silu_mul and GLU forms, partial weight and activation tiles); host oracle `nvfp4_tile_host` checks that the bulk records write exactly the bytes of the lsu chunks; host tests pin the default and that the option never changes the engine identity.
 - **Off switch:** `--prefill-tile-feed lsu` (also the default; preserves the incumbent launch path).
 - **Measured gain:** Operator bench reported for RTX PRO 6000, 4,096 rows, no model, strict ABAB in one process: bulk / lsu = 0.934 gate/up GLU, 0.921 down, 0.929 down (residual), 0.850 o, 0.858 o (residual), 0.846 k/v, 0.977 q/k/v. The lsu form is reported as neutral versus main within noise on 7 shapes. These are operator-level results, not an end-to-end prefill qualification; retain lsu by default until that is measured.
-- **Implementation / evidence:** [tile contract](../include/strix/cuda/core/nvfp4_tile.hpp), [sm_120 kernel](../src/cuda/core/arch/sm120/nvfp4_tile.cuh), [dense_big binding](../src/cuda_core/dense/dense_big.cu), [fixture](../tests/nvfp4_tile/tile_device.cu)
+- **Implementation / evidence:** [tile contract](../include/strix/cuda/core/nvfp4_tile.hpp), [sm_120 kernel](../src/cuda/core/arch/sm120/nvfp4_tile.cuh), [dense_big binding](../src/cuda/core/dense/dense_big.cu), [fixture](../tests/nvfp4_tile/tile_device.cu)
 
 <a id="qwen-dense-cuda-pf-tf32-h16"></a>
 
@@ -6169,7 +6173,7 @@ warp for their stage. The stage holds the same bytes at the same offsets and eve
 Two traits of shared kernel families, no new family:
 
 - `chunk16tc` (`gdn-chunk16-tf32-v2`, identity `-gdnc16t2`): the K2 scan of the chunked GDN prefill
-  (`src/cuda_core/gdn/gdn_chunk.cu`) runs its products on `mma.m16n8k8.tf32` with FP32 accumulation; the FP32 state stays in
+  (`src/cuda/core/recur_chunk.cu`) runs its products on `mma.m16n8k8.tf32` with FP32 accumulation; the FP32 state stays in
   accumulator fragments for the whole launch (a key permutation inside each 8-key block makes the C fragment of one product
   the A fragment of the next). Every product runs in split TF32 (each operand = TF32 hi + TF32 lo, three mma per product,
   lo * lo dropped); sums, decays and the state stay FP32, so the error is FP32-class (the host emulation of the kernel loop
@@ -6193,7 +6197,7 @@ Two traits of shared kernel families, no new family:
 - **Measured gain:** RTX PRO 6000 at 600 W, 8K, one smoke run (not an ABAB series): `fast4` + `chunk16tc` 14,382 tok/s
   warm, against 13,437-13,714 for `fast4` + `chunk16` in earlier receipts; no-model GDN K1+K2 per 4,096-row launch f32
   1.399 ms -> split TF32 1.171 ms. `bf16`: not yet measured end to end.
-- **Implementation / evidence:** [GDN chunk family](../src/cuda_core/gdn/gdn_chunk.cu), [tile family](../src/cuda/core/arch/sm120/nvfp4_tile.cuh), [GDN host test](../tests/gdn_chunk/gdn_chunk_host.cpp), [tile host test](../tests/nvfp4_tile/tile_host.cpp), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
+- **Implementation / evidence:** [GDN chunk family](../src/cuda/core/recur_chunk.cu), [tile family](../src/cuda/core/arch/sm120/nvfp4_tile.cuh), [GDN host test](../tests/gdn_chunk/gdn_chunk_host.cpp), [tile host test](../tests/nvfp4_tile/tile_host.cpp), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
 
 ## Platform (kernel)
 
@@ -6671,7 +6675,7 @@ another with the single-row instruction sequence.
 - **Measured gain:** One node, verify window, 10-rep alternated medians: R2 73.7 -> 68.7 ms, R4 111.1 -> 91.6 ms, R8
   187.3 -> 137.5 ms. Speculative decode with the shared copy proposer, 300 ids, code prompt: plain 16.65 -> 20.16 tok/s
   (E 1.37 tokens per pass); prose: no proposals, 17.06 -> 17.06 tok/s.
-- **Implementation / evidence:** [union form](../tools/bench/hip/hip_moe_q4k_a8_probe.hip), [plan](../include/strix/moe/expert_union.hpp), [binding](../src/hy4/hip/hy4_hip_rows.inc)
+- **Implementation / evidence:** [union form](../src/hip_moe_q4k_a8_probe.hip), [plan](../include/strix/moe/expert_union.hpp), [binding](../src/hy4/hip/hy4_hip_rows.inc)
 
 <a id="hy4-pf-store-epilogue"></a>
 

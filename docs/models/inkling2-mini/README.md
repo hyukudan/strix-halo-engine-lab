@@ -152,7 +152,7 @@ accepts the same file or directory as its first argument.
 
 ## Tier defaults
 
-The model preset is FAST. FAST and TURBO enable automatic speculation on
+The manifest and native HIP/CUDA generation default to FAST. FAST and TURBO enable automatic speculation on
 both backends. At one live request, CUDA uses resident DFlash verification
 and HIP uses the shared chain selector with DFlash, the DSpark sidecar when
 available, and context lookup. Eligible sampled requests use resident
@@ -701,8 +701,9 @@ arithmetic. Image requests use target-only decode and do not retain virtual IDs 
 or prefix caches. While an image lane is live, grouped and mixed prompt passes are declined;
 text-only execution keeps its existing path. The image placeholder `<|unused_200054|>` is reserved:
 a prompt that still holds it after media expansion (literal text of a text-only request) is refused
-with HTTP 400 and is never rendered as an image frame without rows. The host fixtures exercise this wiring; their execution
-and native CLI/HTTP image token and state checks await the unified build. Device qualification is pending.
+with HTTP 400 and is never rendered as an image frame without rows. Host fixtures cover the wiring.
+The [2026-12-11 results](../../../README.md#results) include one end-to-end HTTP image timing.
+Native CLI/HTTP token and state parity and broader image qualification remain pending.
 
 HIP resolves `STRIX_INK_VERIFY_ROWS=2` under EXACT, FAST and TURBO using the existing exact
 screened-head schedule and its recorded gfx1151 identity evidence. Explicit `0` restores the

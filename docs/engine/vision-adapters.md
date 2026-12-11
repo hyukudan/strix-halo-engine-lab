@@ -473,7 +473,7 @@ part of a prefill run. The mechanism is shared; a family only states its per-row
 |---|---|---|
 | `vision::span_embed_rows` | `include/strix/vision/embed_span.hpp` | `layout()` + the rows of `encode_cached` become one `session::EmbedRows` (roles, positions, the token id the rows stand for) |
 | `session::resolve_embed_run` | `include/strix/session/embed_splice.hpp` | the ids of one run become vocabulary ids plus an `EmbedSplice`: segments of consecutive run rows that read consecutive provided rows, checked against the family's rules (width, row order, positions, deep rows) |
-| `session::enqueue_embed_splice` | `include/strix/session/embed_splice_device.hpp`; bodies `src/session/embed_splice.hip` (HIP), `src/cuda/core/embed_splice.cu` (CUDA) | device copy of one segment into the layer-0 input, BF16 or binary16 to FP32, into every residual stream copy of a row; no index arrays |
+| `session::enqueue_embed_splice` | `include/strix/session/embed_splice_device.hpp`; bodies `src/core/embed_splice.hip` (HIP), `src/cuda/core/embed_splice.cu` (CUDA) | device copy of one segment into the layer-0 input, BF16 or binary16 to FP32, into every residual stream copy of a row; no index arrays |
 | `EmbedSplice::slice` | `include/strix/session/embed_splice.hpp` | the part of a run's splice inside one prefill chunk, re-based to the chunk |
 
 A run without a virtual id resolves to the same ids and an empty splice, and the embed stage then launches and
