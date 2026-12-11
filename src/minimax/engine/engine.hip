@@ -251,6 +251,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     pf_group = strix::pair::prefill_group::width_from_env(::strix::levers::raw("STRIX_MM_PF_GROUP"), "STRIX_MM_PF_GROUP");
     pf_moe_group = strix::pair::prefill_group::moe_width_from_env(::strix::levers::raw("STRIX_MM_PF_MOE_GROUP"), "STRIX_MM_PF_MOE_GROUP");
     const char* pid = ::strix::levers::raw("STRIX_MM_PREFILL_IDENTITY");
+    bind_decode_join(defaults::decode_wire(strix::envcfg::text).format);
     fp32_prefill = route::fp32_profile(pid);
     if (fp32_prefill && (!linears_loaded || !moe_opt)) throw std::invalid_argument("STRIX_MM_PREFILL_IDENTITY=fp32 needs STRIX_MM_LINEARS and STRIX_MM_MOE on");
     // FAST_I4 is opt-in and lossy: EXL3 stays resident, with per-layer conversion into two
@@ -546,6 +547,12 @@ void Engine::Impl::route_levers() const {
               index_wmma ? "1:layers=" + mask(pf_idx_wmma_layers, 0) : std::string("0"),
               index_wmma ? rr::Reason::selected : rr::Reason::disabled);
     rr::lever("minimax.prefill_identity", fp32_prefill ? "fp32" : "default", fp32_prefill ? "fp32" : "default");
+    {  // requested 0 | 1 (validated at startup by defaults::decode_wire); effective: the bound join format
+        const int wire_asked = strix::envcfg::choice("STRIX_MM_DECODE_WIRE_BF16", {"0", "1"}, -1);
+        rr::numerical_variant("minimax.decode_wire_bf16", wire_asked < 0 ? "default" : wire_asked == 0 ? "0" : "1",
+                              decode_fmt != strix::xport::ExchangeFormat::f32 ? std::string(defaults::kDecodeWireIdentity) + "-unqualified" : std::string("f32"),
+                              "f32");
+    }
     {  // shared TP2 exchange format (one resolver: defaults::prefill_policy)
         const char* xfmt = defaults::prefill_wire_request(strix::envcfg::text);  // either switch, as resolved
         rr::lever("minimax.tp2_exchange_fmt", xfmt != nullptr && *xfmt != 0 ? xfmt : "default", strix::xport::exchange_format_name(pf_fmt),
@@ -1140,6 +1147,7 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             decode_wire = (std::uint64_t{wire.fold_capacity} << 2U) |
                 (wire.crc ? 1U : 0U) | (wire.crc && wire.crc_deferred ? 2U : 0U);
         }
+        decode_wire |= static_cast<std::uint64_t>(m.decode_fmt) << 56U;
         if (m.pf_on) {
             const auto& wire = m.pf->options();
             prefill_wire = (wire.joined ? 1U : 0U) | (wire.crc ? 2U : 0U);
@@ -1152,7 +1160,7 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             static_cast<std::uint64_t>(m.pf_fmt), m.opt.unit_chunks, decode_wire, prefill_wire, prefill_chunk};
         if (serving) strix::serve::bind_pair_step_rows(hello, m.opt.step_rows);
         constexpr std::array<std::string_view, 10> fields{"group or deployment", "DSpark protocol", "split frame policy",
-            "decode or prefill exchange route", "prefill wire format", "prefill unit size", "decode CRC or row fold",
+            "decode or prefill exchange route", "prefill wire format", "prefill unit size", "decode CRC, row fold or wire format",
             "prefill framing or CRC", "prefill message chunk", strix::serve::kPairStepRowsField};
         const strix::dist::Tag tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4d4d484cU, 0U};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { m.comm.exchange_host(out, in, tag); }, fields);
@@ -1160,6 +1168,8 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             (!m.pf_on || m.pf_force_comm))
             throw std::invalid_argument(std::string("STRIX_TP2_EXCHANGE_FMT=") + strix::xport::exchange_format_name(m.pf_fmt) +
                                         " requires active PFX prefill on both ranks");
+        if (m.decode_fmt != strix::xport::ExchangeFormat::f32 && !m.xfer_on)
+            throw std::invalid_argument("STRIX_MM_DECODE_WIRE_BF16=1 requires active decode exchanger on both ranks");
         std::printf("rank %u: route fingerprint %016llx agreed with the peer\n", m.opt.rank, static_cast<unsigned long long>(hello.route));
     } catch (...) {
         m.comm.cancel_pending("MiniMax pair hello failed");

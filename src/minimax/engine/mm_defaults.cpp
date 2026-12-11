@@ -117,6 +117,22 @@ std::vector<Resolved> resolve(const Lookup& env) {
     return out;
 }
 
+strix::xport::PairWire decode_wire(const Lookup& env) {
+    const char* const raw = env(kDecodeWire.env.data());
+    if (raw == nullptr || *raw == '\0') return strix::xport::resolve_pair_wire(kDecodeWire, nullptr, profile::Name::standard, false);
+    const std::string_view value(raw);
+    if (value != "0" && value != "1") throw std::invalid_argument(std::string(kDecodeWire.env) + " must be 0 or 1");
+    const char* const word = env(kProductProfileEnv);
+    const auto tier = word != nullptr && *word != '\0' && profile::is_name(word) ? profile::parse(word) : profile::Name::standard;
+    const bool base = baseline(env) || strix::envcfg::parse_flag(env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact);
+    auto wire = strix::xport::resolve_pair_wire(kDecodeWire, value == "1" ? "bf16" : "f32", tier, base);
+    if (wire.packed() && wire.identity != kDecodeWireIdentity)
+        throw std::logic_error("MiniMax decode wire identity differs from its profile row");
+    return wire;
+}
+
+xport::ExchangeFormat decode_wire_format(const Lookup& env) { return decode_wire(env).format; }
+
 const char* prefill_wire_request(const Lookup& env) {
     const char* const shared = env(strix::xport::kExchangeFormatEnv);
     const char* const own = env(kPrefillWire.env.data());
@@ -139,6 +155,7 @@ profile::Resolution resolve_startup_profile(const Lookup& env, const Lookup& set
     profile::Inputs in;
     if (const char* name = env(kProductProfileEnv); name != nullptr && *name != 0 && (strict || profile::is_name(name)))
         in.profile = profile::parse(name);
+    (void)decode_wire(env);  // the shared pair adapter admits the decode wire (throws before any resolution)
     const char* const own = env(kPrefillWire.env.data());
     if (own == nullptr || *own == '\0') {
         in.env = settings;
@@ -860,6 +877,12 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
                   << "profile.weights_reason=" << (pr.weights.reason.empty() ? "-" : pr.weights.reason) << "\n"
                   << "profile.cache_namespace=" << pr.cache_namespace() << "\n";
         }
+        const auto dwire = decode_wire(env);
+        const bool decode_bf16 = dwire.packed();
+        o << "decode.wire_format=" << dwire.name() << "\n"
+          << "decode.wire_identity=" << (decode_bf16 ? dwire.identity : std::string("f32")) << "\n"
+          << "decode.wire_reason=" << dwire.reason << "\n"
+          << "decode.wire_qualification=" << (decode_bf16 ? "pending-native-abab-and-quality" : "incumbent") << "\n";
         const auto id = prefill_identity(env);
         const bool bundle_requested = pf.bundle_from_profile || strix::fast_profile::switch_on(env(kFastBundle.env));
         const auto pipeline_reference = pair_pipeline_choice(8192U);

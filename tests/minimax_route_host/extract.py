@@ -53,7 +53,7 @@ out.joinpath("planner.inc").write_text("\n".join(parts), encoding="utf-8")
 # Native CTest runs the same checks through both full executables.
 rank = (root / "apps/minimax_rank_main.cpp").read_text(encoding="utf-8")
 out.joinpath("rank.inc").write_text(
-    between(rank, "    if (strix::minimax::defaults::print_or_apply(\"rank\"", "    if (argc < 5)"), encoding="utf-8")
+    between(rank, "    (void)strix::minimax::defaults::apply_implicit_profile(\"rank\"", "    if (argc < 5)"), encoding="utf-8")
 serve = (root / "src/minimax/serve/session_service.cpp").read_text(encoding="utf-8")
 out.joinpath("serve.inc").write_text(
-    between(serve, "    ServePreparation p;", "    if (arguments.empty()"), encoding="utf-8")
+    between(serve, "    ServePreparation p;", "    if (argc == 1"), encoding="utf-8")

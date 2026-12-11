@@ -185,3 +185,5 @@
 {"prefill-pfx-block-partials", 'b', "STRIX_TP2_EXCHANGE_FMT=i8b64|i6b64|i4b64 under an explicit TURBO profile; per-rank block scales, full frames, fixed rank-order sum", "pair_block_partials_tests host bytes and bounds; minimax_defaults_tests tier and identity; UNCOVERED native PFX parity, gate v2 and timing", ""},
 // src/minimax/engine/engine.hip; src/moe_core/route_tap_hip.hpp (integ16 port of sp/calib)
 {"route-tap", 'b', "STRIX_MOE_ROUTES_OUT / _IN / STRIX_MOE_ROUTE_NULL / _STATS default off; strix-route-file/v1; decode replay = scratch router pass + controlled routes", "moe_route_file_tests / moe_route_tap_exchange_tests host gates; diagnostic only (replayed routes are not the model's), graph capture refused", ""},
+
+{"decode-wire-bf16", 'c', "STRIX_MM_DECODE_WIRE_BF16; minimax-decode-xjoin-bf16-rne-v1; fixed rank order", "UNCOVERED: host options/format/rank agreement only; native ABAB and quality pending", "first rounded decode attention partial at exchange_post"},

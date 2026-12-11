@@ -72,6 +72,64 @@ md::Lookup lookup(const EnvMap& m) {
     };
 }
 
+void test_decode_wire_bf16() {
+    using F = strix::xport::ExchangeFormat;
+    for (const char* tier : {"exact", "fast", "turbo"}) {
+        EnvMap off{{"STRIX_MM_PRODUCT_PROFILE", tier}};
+        check(md::decode_wire_format(lookup(off)) == F::f32, "decode wire builtin FP32");
+        const auto fp = md::profile_resolution(lookup(off)).fingerprint();
+        off["STRIX_MM_DECODE_WIRE_BF16"] = "0";
+        check(md::profile_resolution(lookup(off)).fingerprint() == fp, "decode wire OFF identity");
+        EnvMap on = off;
+        on["STRIX_MM_DECODE_WIRE_BF16"] = "1";
+        bool rejected = false;
+        try {
+            check(md::decode_wire_format(lookup(on)) == F::bf16, "decode wire BF16 admitted");
+            const auto wire = md::decode_wire(lookup(on));  // the shared pair adapter's resolution
+            check(wire.packed() && wire.identity == md::kDecodeWireIdentity && md::kDecodeWire.formats.size() == 1,
+                  "decode wire binds the shared adapter's bf16 row and identity");
+            check(md::decode_wire(lookup(off)).identity.empty(), "decode wire OFF has no adapter identity");
+            const auto pr = md::profile_resolution(lookup(on));
+            check(pr.fingerprint() != fp, "decode wire numerical identity");
+            md::Cli cli; cli.app = "rank";
+            const auto config = md::effective_config(cli, lookup(on));
+            check(config.find("decode.wire_format=bf16") != std::string::npos &&
+                  config.find("decode.wire_identity=minimax-decode-xjoin-bf16-rne-v1") != std::string::npos &&
+                  config.find("decode.wire_qualification=pending-native-abab-and-quality") != std::string::npos,
+                  "decode wire config stamps format, identity and pending qualification");
+            md::check_peer(pr, [](const void* o, void* i, std::size_t n) { std::memcpy(i, o, n); });
+            bool mismatch = false;
+            try {
+                md::check_peer(pr, [&](const void*, void* i, std::size_t n) {
+                    const auto peer = md::profile_resolution(lookup(off));
+                    md::check_peer(peer, [&](const void* o, void* j, std::size_t count) {
+                        std::memcpy(j, o, count);
+                        check(count == n, "decode agreement packet shape");
+                        std::memcpy(i, o, count);
+                    });
+                });
+            } catch (const std::runtime_error&) { mismatch = true; }
+            check(mismatch, "decode asymmetric rank rejected");
+        } catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected == (std::string_view(tier) == "exact"), "decode BF16 rejects EXACT only");
+    }
+    for (const char* value : {"2", "yes", "-1", "1junk"}) {
+        EnvMap bad{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_DECODE_WIRE_BF16", value}};
+        bool rejected = false;
+        try { (void)md::decode_wire_format(lookup(bad)); } catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "decode wire invalid option rejected");
+    }
+    for (const char* base : {"STRIX_MM_BASELINE", "STRIX_BASELINE"}) {
+        EnvMap bad{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_DECODE_WIRE_BF16", "1"}, {base, "1"}};
+        bool rejected = false;
+        try { (void)md::decode_wire_format(lookup(bad)); } catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "decode wire baseline rejects BF16");
+    }
+    for (std::size_t rows : {1U, 4U, 8U})
+        check(strix::xport::exchange_payload_bytes(F::bf16, rows, 6144) * 2 ==
+              strix::xport::exchange_payload_bytes(F::f32, rows, 6144), "C1 verify C8 half wire bytes");
+}
+
 std::vector<std::string> words(const std::string& s) {
     std::istringstream in(s);
     std::vector<std::string> out;
@@ -1509,6 +1567,7 @@ int main(int argc, char** argv) {
     try {
         test_table();
         test_draft_discovery();
+        test_decode_wire_bf16();
         test_receipts(argv[1]);
         test_off_switches();
         test_pair_pipeline_declaration();

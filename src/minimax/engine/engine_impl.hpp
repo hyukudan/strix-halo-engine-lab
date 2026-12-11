@@ -91,6 +91,8 @@ namespace strix::minimax::moe::opt {
 const ::strix::moe_core::GroupedSplitContract& prefill_moe_order();
 }
 
+namespace strix::xport::hip { class PackedPairJoin; }
+
 namespace strix::minimax::engine {
 
 namespace engine_detail {
@@ -680,6 +682,18 @@ struct Engine::Impl {
     static constexpr strix::sparse_select::Geometry kMsaSelect{msa::kBlock, msa::kTopK, true};
     // decode fused exchange boundary (decode, module path; qualification notes), same bits:
     bool xb_wait = false;     // STRIX_MM_XB_WAIT=1: post_exchange waits for the peer's partial in-kernel (recv_view) instead of a stream wait packet
+    // STRIX_MM_DECODE_WIRE_BF16 (defaults::decode_wire): the decode joins through the shared pair adapter
+    // (xport/pair_exchange_adapter_hip.hpp PackedPairJoin: send packs into the TX slot, receive gives the rank-ordered
+    // wire operands and the in-kernel wait, settle reads its host-coherent invalid counter). f32: no join object; the
+    // module path below stays as it is. The adapter is included by engine_decode.hip only (its sole user), so the other
+    // engine TUs keep their machine code.
+    strix::xport::ExchangeFormat decode_fmt = strix::xport::ExchangeFormat::f32;
+    struct DecodeJoinDelete {
+        void operator()(strix::xport::hip::PackedPairJoin* join) const noexcept;
+    };
+    std::unique_ptr<strix::xport::hip::PackedPairJoin, DecodeJoinDelete> decode_join;
+    void bind_decode_join(strix::xport::ExchangeFormat format);
+    void settle_decode_join(bool agree);
     bool xb_inplace = false;  // STRIX_MM_XB_INPLACE=1: o_proj / FFN producers write the module's TX slot, a publish kernel replaces the copy
     float* xb_tx = nullptr;   // the TX slot send_buffer() handed to the producers of the next exchange (XB_INPLACE), else null
     std::uint64_t xb_count[6] = {0, 0, 0, 0, 0, 0};  // in-kernel wait / in-place producer / prepare fold / self-publish / warms / ilp posts
@@ -1135,7 +1149,7 @@ struct Engine::Impl {
     // dense down, enqueue_moe); no decode reader of the partial exists after its exchange (taps read h, tracing records
     // events and routes), so taps / tracing keep the in-place path.
     bool xb_inplace_now() const {
-        return xb_inplace && use_xfer() && !pf_active && linears_opt && moe_opt && decode_tiles.empty();
+        return decode_fmt == strix::xport::ExchangeFormat::f32 && xb_inplace && use_xfer() && !pf_active && linears_opt && moe_opt && decode_tiles.empty();
     }
 
     void xb_warm(unsigned layer, unsigned which, const std::uint64_t* flag, std::uint64_t seq);

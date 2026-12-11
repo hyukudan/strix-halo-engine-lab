@@ -1,8 +1,43 @@
 #include "engine_impl.hpp"
+#include "xport/pair_exchange_adapter_hip.hpp"
 #include "strix/pair/tp_binding.hpp"
 #include "strix/serve/cohort_passes.hpp"
 
 namespace strix::minimax::engine {
+
+void Engine::Impl::DecodeJoinDelete::operator()(strix::xport::hip::PackedPairJoin* join) const noexcept { delete join; }
+
+// f32 binds nothing: the incumbent module path runs and no counter is allocated.
+void Engine::Impl::bind_decode_join(strix::xport::ExchangeFormat format) {
+    decode_fmt = format;
+    decode_join.reset(format == strix::xport::ExchangeFormat::f32 ? nullptr
+                                                                   : new strix::xport::hip::PackedPairJoin("minimax decode", format));
+}
+
+// The verdict of the decode join's invalid counter (shared PackedPairJoin::settle, host-coherent: no readback). Call
+// once the step's exchanges are complete. `agree`: the step has no head (a grouped TP stage that returns its seam), so
+// no argmax of non-finite logits would stop the peer; both ranks then exchange their verdicts and discard together. A
+// head step needs no round trip: a finite value the format cannot carry travels as an infinity, both ranks sum the same
+// operands and both stop at the shared argmax ("non-finite logits") before this backstop.
+void Engine::Impl::settle_decode_join(bool agree) {
+    if (!decode_join) return;
+    if (!agree) {
+        decode_join->settle(calls);
+        return;
+    }
+    std::string failure;
+    try {
+        decode_join->settle(calls);
+    } catch (const std::runtime_error& e) {
+        failure = e.what();
+    }
+    const std::byte local{static_cast<unsigned char>(!failure.empty())};
+    std::byte peer{};
+    const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x44424631U, controls++};
+    comm.exchange_host({&local, 1U}, {&peer, 1U}, tag);
+    if (!failure.empty()) throw std::runtime_error(failure);
+    if (peer != std::byte{}) throw std::runtime_error("minimax decode exchange bf16: the peer discarded the step");
+}
 
 // Every post-exchange launch of the engine (STRIX_MM_XB_POSTILP selects the loads-first form, same bits).
 // full_rows: the rows of the whole message when `view` is one consumer slab of it (the router form is chosen by the
@@ -94,6 +129,31 @@ void Engine::Impl::exchange_post(std::size_t n, std::uint32_t layer, std::uint32
         post_view(n, x, norm_w, router_w, bias);
         pf_route.release(pf_post_ticket);
         if (tl) tl->mark(which == 0 ? "attn-post" : "ffn-post", false);
+        lap(prof.post);
+        return;
+    }
+    if (gemv && decode_join) {  // the decode join in the wire format (shared pair adapter); prefill returned above
+        if (!use_xfer()) throw std::invalid_argument("decode BF16 requires active decode exchanger");
+        // The pack kernel reads the FP32 partial and publishes the message (no in-place producer: xb_inplace_now() is
+        // off on a packed wire). Both operands are the wire images, our own one the packed TX slot, in rank order.
+        // Kept from the default exchange-boundary set (same bits): XB_WARM, XB_WAIT (in-kernel RX wait) and POSTILP.
+        const mx::Tag tag{which == 0 ? mx::Kind::attn_sum : mx::Kind::ffn_sum, layer, calls};
+        const auto plan = decode_join->plan(*xf, n, kHidden);
+        const auto warm_pt = xf->producer_target();  // this message's TX flag and sequence (STRIX_MM_XB_WARM gate)
+        decode_join->send(*xf, plan, local, tag, xb_fold);
+        if (xb_warm_mb != 0) xb_warm(layer, which, warm_pt.flag, warm_pt.sequence);
+        const auto o = decode_join->receive(*xf, plan, xb_wait);
+        if (xb_wait) ++xb_count[0];
+        lap(prof.exchange);
+        wts4_d = reinterpret_cast<float*>(route_d + n * kTopE);
+        moe::hip::PostExchangeView pv{static_cast<std::uint32_t>(n), h, static_cast<const float*>(o.rank0),
+                                      static_cast<const float*>(o.rank1), norm_w, hn, router_w, bias, ids_d, wts4_d};
+        pv.rx_flag = o.view.flag;  // nullptr when the stream waited (XB_WAIT off)
+        pv.rx_seq = o.view.sequence;
+        pv.half_parts = o.format == strix::xport::ExchangeFormat::bf16;  // f32: a folded sum or an f32 fallback plan
+        pv.bf16_parts = pv.half_parts;
+        xb_prepped = false;
+        enqueue_post(pv, nullptr);
         lap(prof.post);
         return;
     }
@@ -1015,6 +1075,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
             hip_ok(hipMemcpy(residual.data(), h, residual.size_bytes(), hipMemcpyDeviceToHost), "grouped residual out");
             hip_ok(hipMemcpy(normalized.data(), hn, normalized.size_bytes(), hipMemcpyDeviceToHost), "grouped norm out");
             if (use_xfer()) xf->drain();
+            settle_decode_join(true);  // no head on this stage: agree the verdict explicitly
             ++calls;
             ++prof.calls;
             return {};
@@ -1045,6 +1106,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
         tmark(tmark_at(kLayers, 0));
     }
     hip_ok(hipDeviceSynchronize(), "step");
+    settle_decode_join(false);  // the shared argmax already stopped both ranks on a non-finite join
     if (tracing()) read_trace(n);
     ++calls;
     ++prof.calls;

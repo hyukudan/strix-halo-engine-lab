@@ -1100,6 +1100,7 @@
 {"STRIX_MM_ATTN_PREFILL", "text", "site", "unclassified", ""},
 {"STRIX_MM_BASELINE", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_MM_COPY_VERIFY_ROWS", "choice", "site", "unclassified", "docs/optimizations.md"},
+{"STRIX_MM_DECODE_WIRE_BF16", "choice", "site", "profile", "docs/optimizations.md"},
 {"STRIX_MM_DRAFT_AB", "text", "site", "unclassified", ""},
 {"STRIX_MM_DRAFT_HEAD", "text", "site", "unclassified", ""},
 {"STRIX_MM_DRAFT_HEAD_AB", "text", "site", "unclassified", ""},

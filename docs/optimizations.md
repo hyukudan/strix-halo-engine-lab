@@ -8295,3 +8295,19 @@ selection steps are in the [Qwen4 model guide](models/qwen4-35b-a3b.md).
 | Lever | Control and comparison arm | Tier and default | Availability | Evidence |
 | --- | --- | --- | --- | --- |
 | <a id="gate-v2-class-rule"></a> **Gate v2 FAST class rule**. Uses class and total evidence and a per-window catastrophe guard. See the [gate methodology](methodology.md#tiers-and-gate-v2). | `gate_v2.py qual, default FAST` / `--tier turbo selects the window rule`<br>Select `--tier` turbo for TURBO qualification only. | **FAST qualification.** Class and pooled-total verdicts in the later gate revision. | later integration | pending integrated run |
+
+### MiniMax experimental decode wire BF16
+
+`STRIX_MM_DECODE_WIRE_BF16=1` opts into `minimax-decode-xjoin-bf16-rne-v1`
+for decode half-sums, including C1, DSpark verify windows and C8 cohorts.
+Default OFF in every profile. EXACT rejects ON; FAST/TURBO permit explicit
+experiments only, pending native interleaved timing and gate-v2 quality.
+Restart both ranks with matching settings and an active decode exchanger.
+It binds the shared pair exchange adapter (`PackedPairJoin`): the shared
+BF16 RNE packer halves payload bytes and both ranks sum both rounded operands
+in rank order. The exchange-boundary schedule keeps its in-kernel RX wait,
+weight warming and loads-first post kernel. The pack kernel replaces the FP32
+in-place producer and split frame. The invalid-value counter is host-coherent,
+with no per-step reset or readback. Only steps without a head exchange its
+verdict. Prefill wire policy is independent.
+`=0` restores the incumbent FP32 path. No throughput or fidelity claim is made.

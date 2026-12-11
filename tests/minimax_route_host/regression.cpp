@@ -65,6 +65,7 @@ struct Engine {
     float *big1 = &buffer, *big2 = &buffer;
     struct Layer { mmoe::Exl3 rq, rk, rv, ro; mmoe::ExpertSlices rdense; bool moe = false; };
     std::vector<Layer> layers{3};
+    struct { unsigned layer_begin = 0, layer_end = 3; } resident;
     Engine() {
         for (auto& y : layers) {
             y.rq.output = 4096;

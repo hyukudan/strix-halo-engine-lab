@@ -81,7 +81,7 @@ inline constexpr xport::BlockExchangeCapability kBlockPrefillFormats[] = {
     {xport::ExchangeFormat::i4b64, profile::Name::turbo},
 };
 
-inline constexpr std::array<strix::profile::Lever, 12> profile_table{{
+inline constexpr std::array<strix::profile::Lever, 13> profile_table{{
     // Prefill only: MSA attention of windows > 8 rows; selection, block lists and K/V caches unchanged.
     // fast: member of the qualified bundle mm-fast-pf-v2 ('--profile fast' expands the bundle, mm_defaults.cpp
     // prefill_policy: same admission as STRIX_MM_FAST_PREFILL=1). The fast cells of the two members are the bundle's
@@ -119,6 +119,15 @@ inline constexpr std::array<strix::profile::Lever, 12> profile_table{{
      "mm-pf-router-wmma-v1, bundle mm-fast-pf-v2 (gate PASS 8K KL 0.0020 and 32K with the bundle)", false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}}}},
     {"router_wmma_layers", "STRIX_MM_PF_ROUTER_WMMA_LAYERS", "", {"", "", "", ""}, kRouterWmmaLayers, strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, true, true, false}, "", "", "FAST router layer set (read only while router_wmma is on)", false, {}, true, {}, {{{kRouterWmmaLayers, "v1"}}}},
+    // Explicit decode half-sums through the shared pair adapter (mm_defaults.hpp kDecodeWire, resolve_pair_wire): the
+    // adapter validates 0/1 and FAST/TURBO admission (native_option: its own admission, no CLI word); no tier selects
+    // this draft automatically. OFF omits the legacy fingerprint. The identity is the adapter's (checked at resolution).
+    {.name = "decode_wire_bf16", .env = "STRIX_MM_DECODE_WIRE_BF16", .option = "",
+     .value = {"", "", "", ""}, .builtin = "0", .kind = strix::profile::Kind::bit_changing,
+     .ready = {true, false, true, false}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "explicit draft; decode wire BF16 RNE; native ABAB and quality pending", .native_option = true,
+     .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "minimax-decode-xjoin-bf16-rne-v1"}}}},
     // Decode only (rows <= 8): attention q/k/v/o and the head slice read as Strix pack SP4 rows (fixed table) through the
     // shared small-M SP4 launch, transcoded from the EXL3 tensors by strix-lowbit-calib-pack (a pack file next to the
     // model, pinned identity, absent or different = declines to the trellis incumbent with a receipt line). Prefill and
