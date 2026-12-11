@@ -294,7 +294,8 @@ __device__ inline float element(const void* weights, std::uint32_t row_width, st
 
 // Elements e0 .. e0 + 7 of one block (e0 % 8 == 0): v[j] == block_element<Type>(x, e0 + j) bit for bit (same per-value
 // float operations). The K-quant forms decode the run's shared scale / min and d once: the 8 values of a run are one
-// 32-group of Q4_K / Q5_K and one 16-group of Q6_K. Every other type takes the per-element decoder.
+// 32-group of Q4_K / Q5_K / Q2_K, one 16-group of Q6_K and one grid entry of IQ2_XXS. Every other type takes the
+// per-element decoder.
 template <std::uint32_t Type>
 __device__ inline void block_run8(const std::uint8_t* x, std::uint32_t e0, float (&v)[8]) {
 #pragma unroll
@@ -331,6 +332,66 @@ __device__ inline void block_run8<type_q6_k>(const std::uint8_t* x, std::uint32_
         const auto low = (ql[j] >> (4U * (quarter >> 1U))) & 0x0FU;
         const auto high = (qh[j] >> (2U * quarter)) & 3U;
         v[j] = __fmul_rn(dl, static_cast<float>(static_cast<int>(low | (high << 4U)) - 32));
+    }
+}
+// A field of a block at its alignment in the block (the block's own alignment: Q2_K blocks of 84 bytes from a 4-byte aligned
+// row, IQ2_XXS blocks of 66 bytes from a 2-byte aligned row): one load, not one per byte.
+template <std::uint32_t Align, class T>
+__device__ __forceinline__ T load_field(const std::uint8_t* p) {
+    T v;
+    __builtin_memcpy(&v, __builtin_assume_aligned(p, Align), sizeof(T));
+    return v;
+}
+__device__ __forceinline__ float half_of(std::uint32_t bits16) {  // == half_bits of the two bytes
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(bits16)));
+}
+// block_q2_K (x 4-byte aligned): the run's scale byte, d and dmin (one u32), its 8 code bytes (8-byte aligned in the block).
+template <>
+__device__ inline void block_run8<type_q2_k>(const std::uint8_t* x, std::uint32_t e0, float (&v)[8]) {
+    const std::uint32_t g = e0 / 32U, half = g / 4U, shift = 2U * (g % 4U), l0 = e0 % 32U;
+    const std::uint32_t sc = x[8U * half + 2U * (g % 4U) + l0 / 16U];
+    const auto dm = load_field<4U, std::uint32_t>(x + 80U);
+    const float dl = __fmul_rn(half_of(dm & 0xFFFFU), static_cast<float>(sc & 15U));
+    const float ml = __fmul_rn(half_of(dm >> 16U), static_cast<float>(sc >> 4U));
+    const std::uint8_t* qs = x + 16U + 32U * half + l0;
+    const std::uint32_t q[2] = {load_field<4U, std::uint32_t>(qs), load_field<4U, std::uint32_t>(qs + 4U)};
+#pragma unroll
+    for (std::uint32_t j = 0; j < 8U; ++j)
+        v[j] = __fsub_rn(__fmul_rn(dl, static_cast<float>((q[j / 4U] >> (8U * (j % 4U) + shift)) & 3U)), ml);
+}
+// block_iq2_xxs (x 2-byte aligned): d (one u16), the group's scales_and_signs (one u32), one grid index and entry; the sign
+// by an xor of the float sign bit (== the product by -1 of signed_mag: the magnitude is finite or a NaN of d's, and a sign
+// flip of a non-NaN is exact).
+template <>
+__device__ inline void block_run8<type_iq2_xxs>(const std::uint8_t* x, std::uint32_t e0, float (&v)[8]) {
+    const std::uint32_t g = e0 / 32U, l = (e0 % 32U) / 8U;
+    const auto aux1 = load_field<2U, std::uint32_t>(x + 6U + 8U * g);
+    const float d = half_of(load_field<2U, std::uint16_t>(x));
+    const float scale = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5F, static_cast<float>(aux1 >> 28U))), 0.25F);
+    const std::uint32_t s7 = (aux1 >> (7U * l)) & 127U;
+    const std::uint32_t signs = s7 | ((__popc(s7) & 1U) << 7U);
+    const std::uint64_t entry = iq2xxs_grid[x[2U + 8U * g + l]];
+#pragma unroll
+    for (std::uint32_t j = 0; j < 8U; ++j) {
+        const float m = __fmul_rn(scale, static_cast<float>(grid_byte(entry, j)));
+        v[j] = __uint_as_float(__float_as_uint(m) ^ (((signs >> j) & 1U) << 31U));
+    }
+}
+// Feature f of one stored row (`row` = its first block; 32-bit in-row offsets): == element<Type>(row, width, 0, f).
+template <std::uint32_t Type>
+__device__ __forceinline__ float row_element(const std::uint8_t* row, std::uint32_t f) {
+    constexpr Geometry g = geometry(Type);
+    return block_element<Type>(row + (f / g.elements) * g.bytes, f % g.elements);
+}
+// Features f0 .. f0 + 7 of one stored row (f0 % 8 == 0): v[j] == row_element<Type>(row, f0 + j) bit for bit.
+template <std::uint32_t Type>
+__device__ __forceinline__ void row_run8(const std::uint8_t* row, std::uint32_t f0, float (&v)[8]) {
+    constexpr Geometry g = geometry(Type);
+    if constexpr (g.elements % 8U != 0U) {
+#pragma unroll
+        for (std::uint32_t j = 0; j < 8U; ++j) v[j] = row_element<Type>(row, f0 + j);
+    } else {
+        block_run8<Type>(row + (f0 / g.elements) * g.bytes, f0 % g.elements, v);
     }
 }
 // Features f0 .. f0 + 7 of a row (f0 % 8 == 0): v[j] == element<Type>(weights, row_width, row, f0 + j) bit for bit.

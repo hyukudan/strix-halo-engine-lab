@@ -5697,6 +5697,21 @@ if(STRIX_ENABLE_HIP_RUNTIME)
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RotLutPackSynthetic.cmake)
         set_tests_properties(strix-hip-rot-lut-pack-bench-synthetic PROPERTIES LABELS "hip;core" SKIP_REGULAR_EXPRESSION "SKIP no HIP device")
     endif()
+    # No-model bench of the streamed W4A4 encoder (production-sized banks, distinct data per expert, interleaved
+    # configurations, FNV-1a digests of codes and steps for A/B identity); the smoke test is a tiny bank.
+    add_executable(strix-hip-w4a4-stream-codes-bench tools/bench/hip_w4a4_stream_codes_bench.hip)
+    set_target_properties(strix-hip-w4a4-stream-codes-bench PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    target_include_directories(strix-hip-w4a4-stream-codes-bench PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+    target_compile_options(strix-hip-w4a4-stream-codes-bench PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
+        -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+    target_link_libraries(strix-hip-w4a4-stream-codes-bench PRIVATE strix_tiled_core)
+    strix_target_warnings(strix-hip-w4a4-stream-codes-bench)
+    if(BUILD_TESTING)
+        add_test(NAME strix-hip-w4a4-stream-codes-bench-smoke
+                 COMMAND strix-hip-w4a4-stream-codes-bench --experts 2 --hidden 512 --inter 256 --repeats 2)
+        set_tests_properties(strix-hip-w4a4-stream-codes-bench-smoke PROPERTIES SKIP_RETURN_CODE 77 LABELS "hip;moe")
+    endif()
 
     add_executable(strix-inkling2-mini-hip apps/inkling2_mini_hip.hip)
     target_link_libraries(strix-inkling2-mini-hip PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core strix_serve strix_device_hip
@@ -6120,6 +6135,18 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         add_test(NAME strix-hip-grouped-iu4-g64-test COMMAND strix-hip-grouped-iu4-g64-test)
         set_tests_properties(strix-hip-grouped-iu4-g64-test PROPERTIES SKIP_RETURN_CODE 77 LABELS "hip;moe")
+        # Streamed W4A4 encoder (grouped_iu4a4_csr enqueue_stream_gguf) on crafted steps: value / step on and +-1..4 ULP
+        # around k + 0.5, subnormal / huge / Inf / NaN steps, NaN / Inf values; every code vs the host rule. Skip = 77.
+        add_executable(strix-hip-w4a4-stream-codes-edge-test tests/moe_core/w4a4_stream_codes_edge_hip.hip)
+        target_link_libraries(strix-hip-w4a4-stream-codes-edge-test PRIVATE strix_tiled_core strix_core)
+        target_include_directories(strix-hip-w4a4-stream-codes-edge-test PRIVATE include src)
+        strix_target_warnings(strix-hip-w4a4-stream-codes-edge-test)
+        target_compile_options(strix-hip-w4a4-stream-codes-edge-test PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
+            -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        set_target_properties(strix-hip-w4a4-stream-codes-edge-test PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_test(NAME strix-hip-w4a4-stream-codes-edge-test COMMAND strix-hip-w4a4-stream-codes-edge-test)
+        set_tests_properties(strix-hip-w4a4-stream-codes-edge-test PROPERTIES SKIP_RETURN_CODE 77 LABELS "hip;moe")
         # EXL3 source of the rotated W4A4 class (moe_core/exl3_rot_source.hpp): trellis decode and the plain-basis weight
         # block against the independent identity, host side (no device launch).
         set_source_files_properties(tests/moe_core/exl3_rot_source_host_test.cpp PROPERTIES LANGUAGE HIP)

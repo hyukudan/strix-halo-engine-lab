@@ -170,6 +170,28 @@ struct StreamLayout {
         default: return false;
     }
 }
+#if defined(__HIPCC__)
+#define STRIX_CSR_HD __host__ __device__
+#else
+#define STRIX_CSR_HD
+#endif
+// The A4 code of a rounded quotient q = rint(value / step), the clamp of core::integer_math::a4_code_f by max / min: q in
+// [-7, 7] as is, beyond it +-7, a NaN quotient 0. a4_code_f(value, step) == a4_code_of_rint(rint(value / step)) for every
+// value and step, bit for bit (host test). The scalar statement of the min / max clamp that integer_math::a4_codes_f (the
+// stream encoder's filtered division) applies to its non-NaN quotients.
+STRIX_CSR_HD inline int a4_code_of_rint(float q) {
+    const float c = __builtin_fminf(__builtin_fmaxf(q, -7.0F), 7.0F);
+    return q == q ? static_cast<int>(c) : 0;
+}
+// Codes c[0 .. 7] in [-8, 7] as the nibbles of one word (code j at bits 4 j .. 4 j + 3, two's complement): the codes summed
+// in base 16 by Horner, then every digit moved from [-8, 7] to [0, 15] by one biased add (no carry crosses a biased digit)
+// and back by an xor of the bias. Equals the OR of (c[j] & 15) << 4 j for every such c (host test).
+STRIX_CSR_HD constexpr std::uint32_t pack_codes8(const int (&c)[8]) {
+    std::uint32_t w = 0;
+    for (unsigned j = 8U; j-- > 0U;) w = (w << 4U) + static_cast<std::uint32_t>(c[j]);
+    return (w + 0x88888888U) ^ 0x88888888U;
+}
+#undef STRIX_CSR_HD
 [[nodiscard]] constexpr unsigned max_tiles(unsigned assignments, unsigned experts) noexcept {
     const unsigned whole = experts + (assignments + kTileRows - 1U) / kTileRows;
     return assignments < whole ? assignments : whole;
@@ -400,43 +422,37 @@ __device__ __forceinline__ void column_run8(const Column& c, unsigned i0, float 
 #pragma unroll
     for (unsigned j = 0; j < 8U; ++j) v[j] = c(i0 + j);
 }
+// One CTA = 16 rotated columns of one block of one expert (grid n / 16 x in / 128 x experts, n % 16 == 0 by dense_shape): col,
+// b and e come from the grid (the traversal order of a flat item = b * n + col), every half-wave is live. In-expert code and
+// step offsets are 32-bit (enqueue_stream_matrix checks the expert's code bytes and step count).
 template <class Src>
-__global__ __launch_bounds__(256) void stream_codes_kernel(Src src, unsigned in, unsigned n, std::uint8_t* __restrict__ codes,
+__global__ __launch_bounds__(256) void stream_codes_kernel(Src src, unsigned n, std::uint8_t* __restrict__ codes,
                                                            const float* __restrict__ steps, std::size_t code_stride,
                                                            std::size_t step_stride) {
 #pragma clang fp contract(off)
-    // 32-bit item index: the launch holds n * (in / 128) items in a 32-bit grid (enqueue_stream_matrix).
-    const unsigned item = blockIdx.x * 16U + threadIdx.x / 16U;
-    const unsigned sub = threadIdx.x % 16U, blocks = in / rot::kBlock, e = blockIdx.y;
-    const bool live = item < n * blocks;  // every lane runs the shuffles; a dead half stores nothing
-    const unsigned col = live ? item % n : 0U, b = live ? item / n : 0U;
+    const unsigned col = blockIdx.x * 16U + threadIdx.x / 16U, sub = threadIdx.x % 16U, b = blockIdx.y, e = blockIdx.z;
     float v[8];
-    if (live) {
-        column_run8(src.column(e, col, b), sub * 8U, v, 0);
-    } else {
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) v[j] = 0.0F;
-    }
+    column_run8(src.column(e, col, b), sub * 8U, v, 0);
     core::a4_tiles::Emu<32U, true>::fwht(v);
-    if (!live) return;
-    const float step = steps[std::size_t{e} * step_stride + step_index(b, col, n)];
-    std::uint32_t word = 0;
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j)
-        word |= (static_cast<std::uint32_t>(core::integer_math::a4_code_f(v[j], step)) & 15U) << (4U * j);
+    const float step = steps[std::size_t{e} * step_stride + static_cast<std::uint32_t>(step_index(b, col, n))];
+    int c[8];
+    core::integer_math::a4_codes_f(v, step, c);  // a4_code_f of each value, one division per lane
     // Inputs k .. k + 7 (k = b * 128 + 8 sub, k % 16 = 0 or 8) are bytes pack_byte(k) .. + 3 of the column: nibble k & 1.
-    *reinterpret_cast<std::uint32_t*>(codes + std::size_t{e} * code_stride + rot::pack_byte(b * rot::kBlock + sub * 8U, col, n)) = word;
+    *reinterpret_cast<std::uint32_t*>(codes + std::size_t{e} * code_stride +
+                                      static_cast<std::uint32_t>(rot::pack_byte(b * rot::kBlock + sub * 8U, col, n))) = pack_codes8(c);
+}
+// The kernels' grid and 32-bit in-expert offsets: one expert's codes and steps below 2^32.
+[[nodiscard]] inline bool stream_grid_fits(unsigned experts, unsigned in, unsigned n) {
+    return experts != 0U && experts <= 65535U && rot::dense_shape(in, n) && grouped_iu4_g64::code_bytes(in, n) <= 0xFFFFFFFFULL &&
+           grouped_iu4_g64::rot_step_count(in, n) <= 0xFFFFFFFFULL;
 }
 template <class Src>
 inline hipError_t enqueue_stream_matrix(const Src& src, unsigned experts, unsigned in, unsigned n, std::uint8_t* codes,
                                         const float* steps, hipStream_t s) {
-    if (experts == 0U || experts > 65535U || !codes || !steps || !rot::dense_shape(in, n) ||
-        reinterpret_cast<std::uintptr_t>(codes) % 4U != 0U)
+    if (!stream_grid_fits(experts, in, n) || !codes || !steps || reinterpret_cast<std::uintptr_t>(codes) % 4U != 0U)
         return hipErrorInvalidValue;
-    const std::size_t items = std::size_t(n) * (in / rot::kBlock);
-    if (items > 0xFFFFFFFFULL - 15U) return hipErrorInvalidValue;  // the kernel's 32-bit item index
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (stream_codes_kernel<Src>), dim3(static_cast<unsigned>((items + 15U) / 16U), experts), dim3(256), 0, s,
-                         src, in, n, codes, steps, grouped_iu4_g64::code_bytes(in, n), grouped_iu4_g64::rot_step_count(in, n));
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (stream_codes_kernel<Src>), dim3(n / 16U, in / rot::kBlock, experts), dim3(256), 0, s, src, n,
+                         codes, steps, grouped_iu4_g64::code_bytes(in, n), grouped_iu4_g64::rot_step_count(in, n));
     return hipGetLastError();
 }
 
@@ -459,10 +475,12 @@ __device__ __forceinline__ float lane_weight_step(const float (&v)[8], rot::Weig
     float best = 0.0F;
     for (unsigned c = 0; c < core::integer_math::kA4ClipSteps; ++c) {
         const float s = core::integer_math::a4_step_f(amax * core::integer_math::a4_clip_ratio(c));
+        int code[8];
+        core::integer_math::a4_codes_f(v, s, code);  // a4_code_f of each value, one division per lane and candidate
         float dd[8];
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
-            const float d = v[j] - s * static_cast<float>(core::integer_math::a4_code_f(v[j], s));
+            const float d = v[j] - s * static_cast<float>(code[j]);
             dd[j] = d * d;
         }
         float acc = 0.0F;
@@ -483,36 +501,44 @@ __device__ __forceinline__ float lane_weight_step(const float (&v)[8], rot::Weig
 // rotation), the step of each block searched under `rule` (lane_weight_step) instead of read. Bitwise build_matrix's steps
 // on the same source values, so the codes the pass encodes at them are the resident build's codes.
 template <class Src>
-__global__ __launch_bounds__(256) void stream_steps_kernel(Src src, unsigned in, unsigned n, float* __restrict__ steps,
-                                                           std::size_t step_stride, rot::WeightRule rule) {
+__global__ __launch_bounds__(256) void stream_steps_kernel(Src src, unsigned n, float* __restrict__ steps, std::size_t step_stride,
+                                                           rot::WeightRule rule) {
 #pragma clang fp contract(off)
-    const unsigned item = blockIdx.x * 16U + threadIdx.x / 16U;
-    const unsigned sub = threadIdx.x % 16U, blocks = in / rot::kBlock, e = blockIdx.y;
-    if (item >= n * blocks) return;  // a whole half-wave: the shuffles below stay inside live halves
-    const unsigned col = item % n, b = item / n;
+    // stream_codes_kernel's grid: every half-wave is live, so the shuffles below stay inside live halves.
+    const unsigned col = blockIdx.x * 16U + threadIdx.x / 16U, sub = threadIdx.x % 16U, b = blockIdx.y, e = blockIdx.z;
     float v[8];
     column_run8(src.column(e, col, b), sub * 8U, v, 0);
     core::a4_tiles::Emu<32U, true>::fwht(v);
     const float step = lane_weight_step(v, rule);
-    if (sub == 0U) steps[std::size_t{e} * step_stride + step_index(b, col, n)] = step;
+    if (sub == 0U) steps[std::size_t{e} * step_stride + static_cast<std::uint32_t>(step_index(b, col, n))] = step;
 }
 template <class Src>
 inline hipError_t enqueue_stream_steps_matrix(const Src& src, unsigned experts, unsigned in, unsigned n, float* steps,
                                               rot::WeightRule rule, hipStream_t s) {
-    if (experts == 0U || experts > 65535U || !steps || !rot::dense_shape(in, n)) return hipErrorInvalidValue;
-    const std::size_t items = std::size_t(n) * (in / rot::kBlock);
-    if (items > 0xFFFFFFFFULL - 15U) return hipErrorInvalidValue;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (stream_steps_kernel<Src>), dim3(static_cast<unsigned>((items + 15U) / 16U), experts), dim3(256), 0,
-                         s, src, in, n, steps, grouped_iu4_g64::rot_step_count(in, n), rule);
+    if (!stream_grid_fits(experts, in, n) || !steps) return hipErrorInvalidValue;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (stream_steps_kernel<Src>), dim3(n / 16U, in / rot::kBlock, experts), dim3(256), 0, s, src, n,
+                         steps, grouped_iu4_g64::rot_step_count(in, n), rule);
     return hipGetLastError();
 }
 
-// Stored GGUF expert banks: expert e, row r of a matrix at base + e * expert_bytes + r * row_bytes (row = one output).
+// The alignment hip_ggml::block_run8 assumes of a stored block of `type` (__builtin_assume_aligned): 4 bytes for Q2_K
+// (84-byte blocks), 2 for IQ2_XXS (66-byte blocks), 1 (byte loads) for every other streamable type.
+[[nodiscard]] constexpr std::size_t gguf_block_align(std::uint32_t type) noexcept {
+    return type == strix::hip_ggml::type_q2_k ? 4U : (type == strix::hip_ggml::type_iq2_xxs ? 2U : 1U);
+}
+// Stored GGUF expert banks: expert e, row r of a matrix at base + e * expert_bytes + r * row_bytes (row = one output). The
+// in-expert offset is 32-bit (enqueue_stream_gguf checks rows * row_bytes < 2^32).
 struct StoredMatrix {
     const std::uint8_t* base{};
     std::size_t expert_bytes{}, row_bytes{};
     __device__ __forceinline__ const std::uint8_t* row(unsigned e, unsigned r) const {
-        return base + std::size_t{e} * expert_bytes + std::size_t{r} * row_bytes;
+        return base + std::size_t{e} * expert_bytes + r * static_cast<std::uint32_t>(row_bytes);
+    }
+    [[nodiscard]] bool rows_fit32(unsigned rows) const { return rows == 0U || row_bytes <= 0xFFFFFFFFULL / rows; }
+    // Every row address on the block alignment block_run8 assumes (gguf_block_align): base, expert and row strides.
+    [[nodiscard]] bool aligned_for(std::uint32_t type) const {
+        const std::size_t a = gguf_block_align(type);
+        return reinterpret_cast<std::uintptr_t>(base) % a == 0U && expert_bytes % a == 0U && row_bytes % a == 0U;
     }
 };
 // The smoothing folds of the image, in the host build's order (lowprec::a4 fold_gate_up_smoothing, then
@@ -531,21 +557,25 @@ struct GgufPairedSource {  // rotated column c of the paired image reads source 
     struct Column {
         const std::uint8_t* p;
         const float* gs;  // gate / up input fold, or null
-        float inv;        // the up row's down fold (1 / s), 1 without one
-        unsigned hidden, k0;
+        float inv;        // the up row's down fold (1 / s), applied when `fold`
+        bool fold;        // an up row with a down fold: a gate row or no fold skips the product (times 1 is the identity)
+        unsigned k0;
         __device__ __forceinline__ float operator()(unsigned i) const {
             const unsigned k = k0 + i;
-            float v = strix::hip_ggml::element<Type>(p, hidden, 0U, k);
+            float v = strix::hip_ggml::row_element<Type>(p, k);
             if (gs) v *= gs[k];
-            return v * inv;  // times 1 is exact: the host fold order (gate / up fold, then the down fold)
+            return fold ? v * inv : v;  // the host fold order (gate / up fold, then the down fold)
         }
         __device__ __forceinline__ void run8(unsigned i0, float (&v)[8]) const {  // == operator()(i0 + j), bit for bit
             const unsigned k = k0 + i0;
-            strix::hip_ggml::run8<Type>(p, hidden, 0U, k, v);
+            strix::hip_ggml::row_run8<Type>(p, k, v);
+            if (gs) {
 #pragma unroll
-            for (unsigned j = 0; j < 8U; ++j) {
-                if (gs) v[j] *= gs[k + j];
-                v[j] = v[j] * inv;
+                for (unsigned j = 0; j < 8U; ++j) v[j] *= gs[k + j];
+            }
+            if (fold) {
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) v[j] = v[j] * inv;
             }
         }
     };
@@ -553,8 +583,12 @@ struct GgufPairedSource {  // rotated column c of the paired image reads source 
         const unsigned r = rot::paired_column(col, inter);
         const bool is_up = r >= inter;
         const unsigned row = is_up ? r - inter : r;
-        const float inv = is_up && folds.down_inv ? folds.down_inv[std::size_t{e} * inter + row] : 1.0F;
-        return {is_up ? up.row(e, row) : gate.row(e, row), folds.gate_s, inv, hidden, b * rot::kBlock};
+        // The matrix is selected before the row address is formed (one product, not one per matrix).
+        const StoredMatrix m{is_up ? up.base : gate.base, is_up ? up.expert_bytes : gate.expert_bytes,
+                             is_up ? up.row_bytes : gate.row_bytes};
+        const bool fold = is_up && folds.down_inv != nullptr;
+        const float inv = fold ? folds.down_inv[std::size_t{e} * inter + row] : 1.0F;
+        return {m.row(e, row), folds.gate_s, inv, fold, b * rot::kBlock};
     }
 };
 template <std::uint32_t Type>
@@ -565,15 +599,15 @@ struct GgufDownSource {
     struct Column {
         const std::uint8_t* p;
         const float* s;  // this expert's down fold, or null
-        unsigned inter, k0;
+        unsigned k0;
         __device__ __forceinline__ float operator()(unsigned i) const {
             const unsigned k = k0 + i;
-            const float v = strix::hip_ggml::element<Type>(p, inter, 0U, k);
+            const float v = strix::hip_ggml::row_element<Type>(p, k);
             return s ? v * s[k] : v;
         }
         __device__ __forceinline__ void run8(unsigned i0, float (&v)[8]) const {  // == operator()(i0 + j), bit for bit
             const unsigned k = k0 + i0;
-            strix::hip_ggml::run8<Type>(p, inter, 0U, k, v);
+            strix::hip_ggml::row_run8<Type>(p, k, v);
             if (s) {
 #pragma unroll
                 for (unsigned j = 0; j < 8U; ++j) v[j] = v[j] * s[k + j];
@@ -581,7 +615,7 @@ struct GgufDownSource {
         }
     };
     __device__ __forceinline__ Column column(unsigned e, unsigned col, unsigned b) const {
-        return {down.row(e, col), folds.down_s ? folds.down_s + std::size_t{e} * inter : nullptr, inter, b * rot::kBlock};
+        return {down.row(e, col), folds.down_s ? folds.down_s + std::size_t{e} * inter : nullptr, b * rot::kBlock};
     }
 };
 // The stored routed experts of one layer and their types (gate and up share one type).
@@ -595,7 +629,9 @@ struct StoredExperts {
 inline hipError_t enqueue_stream_gguf(const StoredExperts& w, unsigned experts, unsigned hidden, unsigned inter, bool down,
                                       const float* steps, std::uint8_t* scratch, hipStream_t s) {
     if (!scratch || !steps || reinterpret_cast<std::uintptr_t>(scratch) % 256U != 0U || !supported(hidden, inter) || !w.gate.base ||
-        !w.up.base || (down && !w.down.base) || !gguf_streamable(w.gate_up_type) || (down && !gguf_streamable(w.down_type)))
+        !w.up.base || (down && !w.down.base) || !gguf_streamable(w.gate_up_type) || (down && !gguf_streamable(w.down_type)) ||
+        !w.gate.rows_fit32(inter) || !w.up.rows_fit32(inter) || (down && !w.down.rows_fit32(hidden)) ||
+        !w.gate.aligned_for(w.gate_up_type) || !w.up.aligned_for(w.gate_up_type) || (down && !w.down.aligned_for(w.down_type)))
         return hipErrorInvalidValue;
     const StreamLayout l = stream_layout(experts, hidden, inter, down);
     const float* down_steps = steps + std::size_t{experts} * grouped_iu4_g64::rot_step_count(hidden, 2U * inter);
@@ -630,7 +666,9 @@ template <class = void>
 inline hipError_t enqueue_stream_gguf_steps(const StoredExperts& w, unsigned experts, unsigned hidden, unsigned inter, bool down,
                                             rot::WeightRule gate_up_rule, rot::WeightRule down_rule, float* steps, hipStream_t s) {
     if (!steps || !supported(hidden, inter) || !w.gate.base || !w.up.base || (down && !w.down.base) || !gguf_streamable(w.gate_up_type) ||
-        (down && !gguf_streamable(w.down_type)))
+        (down && !gguf_streamable(w.down_type)) || !w.gate.rows_fit32(inter) || !w.up.rows_fit32(inter) ||
+        (down && !w.down.rows_fit32(hidden)) || !w.gate.aligned_for(w.gate_up_type) || !w.up.aligned_for(w.gate_up_type) ||
+        (down && !w.down.aligned_for(w.down_type)))
         return hipErrorInvalidValue;
     float* down_steps = steps + std::size_t{experts} * grouped_iu4_g64::rot_step_count(hidden, 2U * inter);
     hipError_t status = hipErrorInvalidValue;

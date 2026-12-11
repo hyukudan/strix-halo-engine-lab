@@ -7,6 +7,8 @@
 // The rot form of the same body (src/moe_core/grouped_iu4a4_csr.hpp, the grouped trait of core/iu4a4_dense.hpp) runs the
 // same checks against iu4a4_rot (quantise_row / dot): the full pass with scattered destination rows and a gate / up
 // smoothing prologue, and the gate / up only pass (h rows and slot maxima). --timing reports it first.
+// The streamed image (enqueue_stream_gguf) is checked at the host build's steps and at crafted steps (half-integer
+// quotients, zero / subnormal / out-of-range / Inf / NaN steps, Inf / NaN values) against a4_code_f.
 // Exit 77 without a device that has integer 4-bit WMMA.
 #include "moe_core/hip_grouped_iu4_g64.hpp"
 #include "moe_core/grouped_iu4a4_csr.hpp"
@@ -16,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -584,6 +587,101 @@ int stream_oracle(std::mt19937& rng) {
     return !same || step_differing != 0U || differing != 0U || flag != 0U || owned_differing != 0U || oflag != 0U || (bad_flag & ri::kPlanFailed) == 0U ? 1
                                                                                                                                  : 0;
 }
+// Streamed codes at crafted steps (the filtered division of stream_codes_kernel, integer_math::a4_codes_f, against
+// a4_code_f on the host, byte for byte). Steps put one rotated value of a block exactly on, or 1..2 ulp beside, a
+// half-integer quotient k + 1/2, or are zero, subnormal, at / past the reciprocal range, infinite, NaN or negative;
+// some Q8_0 scales of the bank are Inf or NaN, so values are infinite or NaN. Random steps almost never reach the
+// filter's fallback; this case must (the unfiltered reciprocal form is wrong on some of its values).
+int stream_crafted(std::mt19937& rng) {
+    constexpr unsigned experts = 2U;
+    const std::size_t gate_row = (H / 32U) * 34U, down_row = (I / 32U) * 34U;
+    auto gate = q8_bank(std::size_t{experts} * I, H, rng), up = q8_bank(std::size_t{experts} * I, H, rng),
+         down = q8_bank(std::size_t{experts} * H, I, rng);
+    const _Float16 special[2] = {static_cast<_Float16>(INFINITY), static_cast<_Float16>(NAN)};
+    for (std::size_t blk = 5; blk < gate.size() / 34U; blk += 997U) std::memcpy(gate.data() + blk * 34U, &special[blk % 2U], 2U);
+    for (std::size_t blk = 3; blk < down.size() / 34U; blk += 1009U) std::memcpy(down.data() + blk * 34U, &special[blk % 2U], 2U);
+    std::vector<float> gate_s(H), down_s(std::size_t{experts} * I), down_inv(down_s.size());
+    for (unsigned k = 0; k < H; ++k) gate_s[k] = 0.75F + static_cast<float>(k % 5U) * 0.125F;
+    for (std::size_t i = 0; i < down_s.size(); ++i) {
+        down_s[i] = 0.5F + static_cast<float>(i % 9U) * 0.1875F;
+        down_inv[i] = 1.0F / down_s[i];
+    }
+    const std::size_t gcb = i4::code_bytes(H, 2U * I), gsc = i4::rot_step_count(H, 2U * I), dcb = i4::code_bytes(I, H), dsc = i4::rot_step_count(I, H);
+    std::vector<std::uint8_t> gc(experts * gcb, 0), dc(experts * dcb, 0);
+    std::vector<float> gs(experts * gsc), ds(experts * dsc);
+    const float kSpecial[] = {1e-40F, 0.0F, INFINITY, NAN, 0x1p-127F, 0x1p-126F, 0x1p127F, -0.25F};
+    std::size_t unfiltered_wrong = 0, crafted = 0;
+    // Rotated block (host fwht128, bitwise the device lane form), its crafted step, codes = a4_code_f at that step.
+    const auto matrix = [&](const auto& row, unsigned in, unsigned n, unsigned pair_rows, std::uint8_t* codes, float* steps) {
+        std::vector<float> w(in);
+        float v[r4::rot::kBlock];
+        for (unsigned c = 0; c < n; ++c) {
+            row(pair_rows != 0U ? r4::rot::paired_column(c, pair_rows) : c, w.data());
+            for (unsigned b = 0; b < in / r4::rot::kBlock; ++b) {
+                for (unsigned i = 0; i < r4::rot::kBlock; ++i) v[i] = w[std::size_t{b} * r4::rot::kBlock + i];
+                strix::core::a4_tiles::fwht128(v);
+                float step = r4::rot::weight_step(v, r4::rot::WeightRule::amax);
+                const unsigned pick = (c * 31U + b * 7U) % 16U;
+                if (pick < 8U) {
+                    step = kSpecial[pick];
+                } else if (pick < 14U) {  // one value on (or beside) quotient k + 1/2, k = 0 .. 6
+                    const float x = std::fabs(v[(c + b) % r4::rot::kBlock]);
+                    if (x > 0.0F && std::isfinite(x)) {
+                        step = x / (static_cast<float>((c + 3U * b) % 7U) + 0.5F);
+                        for (int u = static_cast<int>(pick) - 11; u != 0; u += u > 0 ? -1 : 1)
+                            step = std::nextafter(step, u > 0 ? INFINITY : 0.0F);
+                        ++crafted;
+                    }
+                }
+                steps[r4::step_index(b, c, n)] = step;
+                for (unsigned i = 0; i < r4::rot::kBlock; ++i) {
+                    const int code = strix::core::integer_math::a4_code_f(v[i], step);
+                    r4::rot::put_code(codes, b * r4::rot::kBlock + i, c, n, code);
+                    if (std::isfinite(v[i]) && strix::core::integer_math::a4_reciprocal_safe(step)) {
+                        const float q = std::rint(v[i] * (1.0F / step));
+                        unfiltered_wrong += (q < -7.0F ? -7 : (q > 7.0F ? 7 : static_cast<int>(q))) != code ? 1U : 0U;
+                    }
+                }
+            }
+        }
+    };
+    for (unsigned e = 0; e < experts; ++e) {
+        matrix([&](unsigned r, float* out) {
+            const bool is_up = r >= I;
+            const std::size_t row = std::size_t{e} * I + (is_up ? r - I : r);
+            for (unsigned k = 0; k < H; ++k) {
+                float v = q8_value(is_up ? up : gate, gate_row, row, k) * gate_s[k];
+                if (is_up) v *= down_inv[std::size_t{e} * I + (r - I)];
+                out[k] = v;
+            }
+        }, H, 2U * I, I, gc.data() + e * gcb, gs.data() + e * gsc);
+        matrix([&](unsigned r, float* out) {
+            for (unsigned k = 0; k < I; ++k) out[k] = q8_value(down, down_row, std::size_t{e} * H + r, k) * down_s[std::size_t{e} * I + k];
+        }, I, H, 0U, dc.data() + e * dcb, ds.data() + e * dsc);
+    }
+    namespace h4 = r4::hip;
+    const auto layout = r4::stream_layout(experts, H, I, true);
+    auto* scratch = device<std::uint8_t>(layout.bytes);
+    h4::StoredExperts w{};
+    w.gate = {upload(gate), std::size_t{I} * gate_row, gate_row};
+    w.up = {upload(up), std::size_t{I} * gate_row, gate_row};
+    w.down = {upload(down), std::size_t{H} * down_row, down_row};
+    w.gate_up_type = w.down_type = 8U;
+    w.folds = {upload(gate_s), upload(down_inv), upload(down_s)};
+    std::vector<float> table(gs);
+    table.insert(table.end(), ds.begin(), ds.end());
+    ok(h4::enqueue_stream_gguf(w, experts, H, I, true, upload(table), scratch, nullptr), "crafted stream codes");
+    ok(hipDeviceSynchronize(), "sync");
+    std::vector<std::uint8_t> got(layout.bytes);
+    ok(hipMemcpy(got.data(), scratch, got.size(), hipMemcpyDeviceToHost), "read crafted image");
+    std::size_t differing = 0;
+    for (std::size_t i = 0; i < gc.size(); ++i) differing += got[layout.gate_up_codes + i] != gc[i] ? 1U : 0U;
+    for (std::size_t i = 0; i < dc.size(); ++i) differing += got[layout.down_codes + i] != dc[i] ? 1U : 0U;
+    std::printf("streamed codes at crafted steps (%zu half-integer blocks, special steps and values): %zu of %zu bytes differ "
+                "from a4_code_f; the unfiltered reciprocal form is wrong on %zu values\n",
+                crafted, differing, gc.size() + dc.size(), unfiltered_wrong);
+    return differing != 0U || unfiltered_wrong == 0U ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -607,6 +705,7 @@ int main(int argc, char** argv) {
     failures += rot_oracle(true, rng);
     failures += rot_oracle(false, rng);
     failures += stream_oracle(rng);
+    failures += stream_crafted(rng);
     if (failures != 0) return 1;
     std::puts("grouped iu4 g64 device test: ok");
     return 0;

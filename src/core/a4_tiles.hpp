@@ -13,6 +13,8 @@
 #include "integer_math.hpp"
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+
+#include "strix/hip_wave32_dpp.hpp"
 #endif
 
 #if defined(__HIPCC__)
@@ -56,6 +58,22 @@ STRIX_A4_HD inline void reference(float* row, unsigned in, unsigned group, bool 
 // starts on a 16-lane boundary (in % 128 == 0). All lanes of a group / block must be active.
 template <unsigned G, bool Rotate> struct Emu {
     static_assert(G == 32U || G == 64U);
+    // One cross-lane butterfly stage at distance D: lanes l and l ^ D, the lower one (l & D == 0) holding a, the upper b.
+    // The lower lane gets a + b as v + p, the upper a - b as p + (-v): IEEE a - b is a + (-b) and the sum commutes, so
+    // the bits are those of the select form `upper ? p - v : v + p` (a NaN result may carry another payload; it codes 0
+    // either way, and the one place a payload is observable is the non-finite row base iu4a4_dense stores in base[row]).
+    // The exchange names DppExchange, so targets built with STRIX_DPP_REDUCE=0 (strix_hip_runtime) still take the
+    // row_xmask DPP on gfx1151 wave32; xor32 keeps the HIP shuffle on wave64 and off gfx1151. Same bits either way. The
+    // sign is one xor instead of both results and a select.
+    template <unsigned D, class V8> __device__ static void cross(V8& v, unsigned lane) {
+        const unsigned sign = (lane & D) != 0U ? 0x80000000U : 0U;
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const float x = v[j];
+            const float p = hip_wave32_dpp::xor32<D, hip_wave32_dpp::DppExchange>(x);
+            v[j] = p + __uint_as_float(__float_as_uint(x) ^ sign);
+        }
+    }
     template <class V8> __device__ static void fwht(V8& v) {
 #pragma unroll
         for (unsigned h = 1; h < 8U; h *= 2U)
@@ -67,15 +85,10 @@ template <unsigned G, bool Rotate> struct Emu {
                     v[i + h] = a - b;
                 }
         const unsigned lane = threadIdx.x % 32U;
-#pragma unroll
-        for (unsigned d = 1; d < 16U; d *= 2U) {
-            const bool upper = (lane & d) != 0U;
-#pragma unroll
-            for (unsigned j = 0; j < 8U; ++j) {
-                const float p = __shfl_xor(v[j], static_cast<int>(d), 32);
-                v[j] = upper ? p - v[j] : v[j] + p;  // upper element: a - b with a = the lower (partner) value
-            }
-        }
+        cross<1U>(v, lane);
+        cross<2U>(v, lane);
+        cross<4U>(v, lane);
+        cross<8U>(v, lane);
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             float t = v[j] * kH128;
@@ -94,9 +107,11 @@ template <unsigned G, bool Rotate> struct Emu {
             amax = o > amax ? o : amax;
         }
         const float step = integer_math::a4_step_f(amax);
+        int code[8];
+        integer_math::a4_codes_f(v, step, code);  // a4_code_f of each value, one division per lane
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
-            float t = static_cast<float>(integer_math::a4_code_f(v[j], step)) * step;
+            float t = static_cast<float>(code[j]) * step;
             asm volatile("" : "+v"(t));  // FP32 product rounded once, as the reference
             v[j] = t;
         }
