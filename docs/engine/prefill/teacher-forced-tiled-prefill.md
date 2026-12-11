@@ -254,7 +254,7 @@ device comparison of the complete logits before a receipt may say so.
 `N` caches at most N layers and `auto` every W4A4 layer, in both cases
 only as many as fit: a new buffer must fit the free device memory after
 the step tables, the scratch, the plan and workspace, the MoE scratch of
-the widest window and a reserve of the larger of 16 GiB and one eighth
+the widest window and a reserve of the larger of 6 GiB and one sixteenth
 of the device total. A count that does not fit is lowered; it never
 declines W4A4 and never narrows a MoE window. Two ranks send their
 counts with the W4A4 vote and both cache the smaller one, so they hold

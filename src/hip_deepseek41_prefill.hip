@@ -981,14 +981,14 @@ struct DevicePrefill::Impl {
     // How many of the first layers of `mask` this rank can give resident codes (after check_w4a4 admitted; nothing is
     // allocated): new buffers must fit the free device memory less what check_w4a4 counted, the MoE scratch of the widest
     // window when it is not that wide yet (its growth is decided from free memory inside the run), and a reserve of
-    // max(16 GiB, total / 8) for the run's other allocations. Buffers a layer already holds cost nothing.
+    // max(6 GiB, total / 16) for the run's other allocations. Buffers a layer already holds cost nothing.
     [[nodiscard]] unsigned w4a4_cache_fit(const std::vector<std::uint8_t>& mask) {
         const unsigned want = w4a4_cache_limit();
         if (want == 0U || !w4a4_routed) return 0U;
         std::size_t budget = 0, free_bytes = 0, total_bytes = 0;
         if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
             const unsigned capacity = w4a4_capacity();
-            std::size_t held_back = w4a4_routed->missing_bytes(mask, capacity) + std::max(std::size_t{16} << 30U, total_bytes / 8U);
+            std::size_t held_back = w4a4_routed->missing_bytes(mask, capacity) + std::max(std::size_t{6} << 30U, total_bytes / 16U);
             if (!moe || moe->chunk_rows() < capacity)
                 held_back += static_cast<std::size_t>(
                     ds41::prefill_moe_layout(capacity, w4a4::kTopK, expert_end - expert_first, w4a4::kHidden, w4a4::kInter, 0U).bytes);
