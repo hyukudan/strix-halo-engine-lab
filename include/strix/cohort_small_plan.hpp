@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,61 @@ inline bool cohort_default_small_group(std::uint32_t rows, bool enabled) { retur
 // 8 x 25 ms) while the same padded shape in one shared pass is one R8 / R16 verify.
 [[nodiscard]] constexpr bool cohort_plain_lane_shares_pass(std::size_t lanes, bool prefix_owner_fits, bool excluded) noexcept {
     return lanes >= 2U && prefix_owner_fits && !excluded;
+}
+// Draft rows of one MTP verify window on an owner of `owner_rows` rows (HipMtpWindowVerifier::Impl::fits): a prefix
+// window under a minimum draft probability pads its inputs, so any non-empty draft fits; otherwise the drafts fill
+// the owner. A cohort window (fits_cohort, cohort_fits) is a prefix window whatever min_probability is: the cohort
+// pass pads its inputs past the candidates and the prefix commit rewinds every unkept row, so the max_window probe
+// (owner - 1 candidates) and the round's own candidates agree under --mtp-spec-min-p 0 too.
+[[nodiscard]] constexpr bool mtp_window_candidates_fit(bool prefix, float min_probability, std::size_t candidates,
+                                                       std::uint32_t owner_rows) noexcept {
+    return prefix && min_probability > 0.0F ? candidates != 0U : candidates + 1U >= owner_rows;
+}
+[[nodiscard]] constexpr bool mtp_cohort_candidates_fit(bool prefix, std::size_t candidates) noexcept {
+    return prefix && candidates != 0U;
+}
+// The active-row prefix of one cohort request (HipMtpWindowVerifier::forward_cohort): rows past it are padding outside
+// the expert union. `policy` = a sampled or policy-selected lane: those trim only to two or more rows of a serial-
+// equivalent owner (cohort_prefix_fits), whose active rows keep their serial logits; a plain greedy row may keep one.
+[[nodiscard]] constexpr bool mtp_cohort_active_rows_admitted(std::uint32_t active, std::uint32_t rows, bool policy,
+                                                             bool serial_equivalent) noexcept {
+    return active <= rows && (active == 0U || !policy || (active >= 2U && serial_equivalent));
+}
+// One lane of a decode round against a speculative / batched / wide regime candidate (HipMtpCohortBackend::
+// select_regime): true = the round stays incumbent. A sampled lane, an image lane below its boundary or a lane whose
+// pending row fits no serial-equivalent prefix owner declines every regime; a constrained (policy-selected) lane
+// joins the speculative and batched regimes, whose windows keep only the decoder's rows, but not the wide one.
+[[nodiscard]] constexpr bool cohort_regime_lane_declines(bool sampler, bool selection, bool image_bound,
+                                                         bool pending_fits, bool wide_candidate) noexcept {
+    return sampler || image_bound || !pending_fits || (selection && wide_candidate);
+}
+// One lane of a budget-tail round (HipMtpCohortBackend::forward_round, serve::cohort_budget_tail_fits): a plain lane
+// of any width, or a sampled / constrained window of two or more rows, on a prefix owner that fits (serial equivalent,
+// cohort_prefix_fits). A sampled or constrained lone pending row verifies alone (cohort_policy_row_verifies_alone).
+template<class PrefixFits>
+[[nodiscard]] constexpr bool cohort_budget_tail_lane_admitted(std::uint32_t rows, bool policy, bool image_bound,
+                                                              PrefixFits prefix_fits) {
+    return !image_bound && (rows >= 2U || !policy) && prefix_fits();
+}
+[[nodiscard]] constexpr bool cohort_policy_row_verifies_alone(std::uint32_t rows, bool policy) noexcept {
+    return rows == 1U && policy;
+}
+// The active rows a wide pass gives one lane's request (HipMtpCohortBackend::plan_pass): the decoder's rows, for a
+// sampled or constrained window only when they are two or more on a serial-equivalent owner; 0 = every owner row.
+template<class PrefixFits>
+[[nodiscard]] constexpr std::uint32_t cohort_request_active_rows(bool wide, std::uint32_t rows, bool policy,
+                                                                 PrefixFits prefix_fits) {
+    return wide && (!policy || (rows >= 2U && prefix_fits())) ? rows : 0U;
+}
+// A backend that decides a sampled lane's rows inside its own verify window (positional sampling over the window's
+// logits) and serves no final scores: the lane's group enters the budget tail as a greedy row reader.
+template<class Group, class InWindow>
+void cohort_window_sampled_as_greedy(std::span<Group> groups, InWindow in_window) {
+    for (auto& g : groups)
+        if (g.output == decltype(g.output)::sampled && in_window(g.lane)) {
+            g.output = decltype(g.output)::greedy;
+            g.reads_scores = false;
+        }
 }
 // Shared by the default route and every budget group of at most eight rows.
 // Fits preserves the live verifier admission check, including padding repair.

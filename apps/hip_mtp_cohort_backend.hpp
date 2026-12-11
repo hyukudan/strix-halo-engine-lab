@@ -547,9 +547,14 @@ private:
     [[nodiscard]] serve::CohortRegime select_regime(std::span<const std::uint32_t> lanes) const {
         const auto candidate = regimes_.select(static_cast<unsigned>(lanes.size()));
         if (candidate == serve::CohortRegime::incumbent || packed_) return serve::CohortRegime::incumbent;
+        // A constrained lane joins the speculative and batched regimes: fits_pending already proves its prefix
+        // owner serial equivalent (cohort_prefix_fits), and its window keeps only the decoder's rows (forward_round).
         if (std::ranges::any_of(lanes, [&](std::uint32_t lane) {
                 const auto& st = state_[lane];
-                return st.sampler || st.selection || runner_.lane_image_bound(lane) || !fits_pending(lane);
+                const bool image_bound = runner_.lane_image_bound(lane);
+                return strix::cohort_regime_lane_declines(!!st.sampler, !!st.selection, image_bound,
+                                                          !image_bound && fits_pending(lane),
+                                                          candidate == serve::CohortRegime::wide);
             })) return serve::CohortRegime::incumbent;
         return candidate;
     }
@@ -594,11 +599,13 @@ private:
         const bool budget_tail = !packed && pass_regime_ == serve::CohortRegime::incumbent &&
             groups_.size() <= serve::CohortRegimes::max_speculative && cohort_auto() &&
             !known_window_cohort_feature_off("budget_tail") &&
-            serve::cohort_budget_tail_fits(groups_, kOwnerRows, kWideRows,
+            serve::cohort_budget_tail_fits(budget_tail_groups(), kOwnerRows, kWideRows,
                 [&](const serve::CohortGroup& group, std::uint32_t owner) {
+                    // A sampled or constrained window of two or more rows on a serial-equivalent owner
+                    // (fits_prefix) joins the wide pass; its lone pending row verifies alone (forward_round).
                     const auto& state = state_.at(group.lane);
-                    return !state.sampler && !state.selection && !runner_.lane_image_bound(group.lane) &&
-                        fits_prefix(group.lane, owner, group.rows);
+                    return strix::cohort_budget_tail_lane_admitted(group.rows, state.sampler || state.selection,
+                        runner_.lane_image_bound(group.lane), [&] { return fits_prefix(group.lane, owner, group.rows); });
                 });
         // Use the batched target plan without changing the round's draft offer or price samples.
         const auto regime = budget_tail ? serve::CohortRegime::batched : pass_regime_;
@@ -638,7 +645,7 @@ private:
                 // the private route's cohort window does. A sampled window's decoder keeps a prefix of the decided
                 // rows; a constrained window keeps every row its selection decides (the sealed receipt covers
                 // them), so its selection decides at most the decoder's rows (selection_rows, plan_pass).
-                const auto width = packed || regime != serve::CohortRegime::incumbent
+                const auto width = packed || regime != serve::CohortRegime::incumbent || st.selection
                     ? static_cast<std::size_t>(g.rows - 1U) : st.drafts.size();
                 st.candidates.assign(st.drafts.begin(), st.drafts.begin() + static_cast<std::ptrdiff_t>(width));
                 // An image lane below its override boundary: no shared window; its pending row verifies alone below.
@@ -656,8 +663,10 @@ private:
                 // Its second input is padding and the scheduler can only keep row zero.
                 std::uint32_t owner = 0;
                 if (regime != serve::CohortRegime::incumbent) {
-                    // The explicit trial lends a plain row an R2 prefix owner when another lane can share the pass.
+                    // The explicit trial lends a plain row an R2 prefix owner when another lane can share the pass;
+                    // a sampled or constrained lone pending row verifies alone.
                     if (g.rows == 1U) {
+                        if (strix::cohort_policy_row_verifies_alone(g.rows, st.sampler || st.selection)) continue;
                         if (plain_shared) {
                             if (!strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane), false)) continue;
                         } else if (regime == serve::CohortRegime::wide || groups_.size() == 1U) continue;
@@ -869,12 +878,15 @@ private:
             const auto distributions = st.sampler ? std::span<const TokenDraft>(st.distributions).first(st.candidates.size())
                                                   : std::span<const TokenDraft>{};
             // a constrained window decides (and keeps) at most the decoder's rows (selection_rows), through its first
-            // stop id (bind_selection): the last decided row is the published pending row
+            // stop id (bind_selection): the last decided row is the published pending row; a wide pass trims the
+            // expert union and the sampled rows to the decoder's rows, for a sampled or constrained window only on
+            // a serial-equivalent owner of two or more of them (fits_prefix)
             const auto eos = st.selection ? std::span<const std::uint32_t>(st.stop) : std::span<const std::uint32_t>{};
+            const auto active = strix::cohort_request_active_rows(wide, groups_[i].rows, st.sampler || st.selection,
+                [&] { return fits_prefix(lane, rows, groups_[i].rows); });
             requests_.push_back({r.window_verifier(), &r.target_session(), &slot.pending, st.candidates,
                                  st.candidate_p, max_positions_, eos, rows, distributions, st.selection.get(),
-                                 st.selection ? groups_[i].rows : 0U,
-                                 wide && !st.sampler && !st.selection ? groups_[i].rows : 0U, packed ? groups_[i].rows : 0U});
+                                 st.selection ? groups_[i].rows : 0U, active, packed ? groups_[i].rows : 0U});
             request_group_.push_back(i);
         };
         const auto alone = [&](std::size_t k, std::uint32_t rows) {
@@ -971,6 +983,15 @@ private:
         const auto& session = slot.greedy->target_session();
         return packed ? verifier->cohort_slot_fits(session, rows, max_positions_)
                       : verifier->cohort_fits(session, rows, state_[lane].candidates.size(), max_positions_);
+    }
+    // The round's groups as the budget tail admits them. This backend decides a sampled lane's rows inside its
+    // window verifier (sampled_selection, positional) and serves no final scores (supports_final_logits), so a
+    // sampled group's output and score flags do not change its pass; the owner predicate admits the lane.
+    [[nodiscard]] std::span<const serve::CohortGroup> budget_tail_groups() {
+        tail_groups_.assign(groups_.begin(), groups_.end());
+        strix::cohort_window_sampled_as_greedy(std::span(tail_groups_),
+                                               [&](std::uint32_t lane) { return !!state_.at(lane).sampler; });
+        return tail_groups_;
     }
     [[nodiscard]] bool fits_pending(std::uint32_t lane) const {
         return fits_prefix(lane, 2U, 1U);
@@ -1121,6 +1142,7 @@ private:
     std::vector<std::uint32_t> regime_lanes_;
     std::vector<Lane> state_;
     std::vector<serve::CohortGroup> groups_;
+    std::vector<serve::CohortGroup> tail_groups_;  // groups_ as the budget tail admits them (budget_tail_groups)
     std::vector<std::uint32_t> first_row_;
     std::vector<HipMtpGreedyCohortMember> members_;
     std::vector<HipMtpCohortVerifyRequest> requests_;

@@ -2,6 +2,7 @@
 #include "strix/known_window_cohort.hpp"
 #include "strix/serve/cohort_regimes.hpp"
 #include "strix/serve/cohort_budget_tail.hpp"
+#include "strix/cohort_small_plan.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <vector>
 #include <iostream>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include "strix/levers.hpp"
 
@@ -645,6 +647,67 @@ static void check_budget_tail() {
     require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
 }
 
+// A C4 thinking-budget / temperature > 0 budget tail (HipMtpCohortBackend::forward_round): uneven windows of plain,
+// constrained (selection) and sampled lanes on serial-equivalent owners run as one wide pass. A sampled group arrives
+// as a score-reading sampled output; the HIP MTP backend decides its rows in its own window and serves no final
+// scores, so its view of the group is a greedy row reader (cohort_window_sampled_as_greedy).
+static void check_budget_tail_policy_lanes() {
+    using strix::serve::CohortGroup;
+    using strix::serve::CohortOutput;
+    using strix::serve::cohort_budget_tail_fits;
+    enum class Kind { plain, selection, sampler };
+    struct Lane { std::uint32_t rows; Kind kind; bool serial_equivalent; bool image_bound; };
+    const auto tail_round = [](const std::vector<Lane>& lanes, std::uint32_t physical) {
+        std::vector<CohortGroup> groups(lanes.size());
+        for (std::size_t k = 0; k < lanes.size(); ++k) {
+            groups[k].lane = static_cast<std::uint32_t>(k);
+            groups[k].rows = lanes[k].rows;
+            groups[k].reads_scores = lanes[k].kind == Kind::sampler;
+            groups[k].output = lanes[k].kind == Kind::sampler ? CohortOutput::sampled : CohortOutput::greedy;
+        }
+        const auto policy = [&](std::uint32_t lane) { return lanes[lane].kind != Kind::plain; };
+        const auto admit = [&](const CohortGroup& group, std::uint32_t) {
+            const auto& lane = lanes[group.lane];
+            return strix::cohort_budget_tail_lane_admitted(group.rows, policy(group.lane), lane.image_bound,
+                                                           [&] { return lane.serial_equivalent; });
+        };
+        const bool raw = cohort_budget_tail_fits(std::span<const CohortGroup>(groups), 8U, physical, admit);
+        strix::cohort_window_sampled_as_greedy(std::span(groups),
+                                               [&](std::uint32_t lane) { return lanes[lane].kind == Kind::sampler; });
+        for (const auto& group : groups) require(group.output == CohortOutput::greedy && !group.reads_scores);
+        return std::pair{raw, cohort_budget_tail_fits(std::span<const CohortGroup>(groups), 8U, physical, admit)};
+    };
+    // 4 lanes of 5/3/8/2 rows: owners 8 + 4 + 8 + 2 = 22 rows <= 48, one pass.
+    const std::vector<Lane> mixed{{5U, Kind::selection, true, false}, {3U, Kind::sampler, true, false},
+                                  {8U, Kind::plain, true, false}, {2U, Kind::sampler, true, false}};
+    auto [raw, view] = tail_round(mixed, 48U);
+    require(!raw && view);  // the sampled groups alone decline the generic tail
+    require(!tail_round(mixed, 21U).second);  // physical budget still binds
+    // Constrained-only round: no sampled group, admitted as is.
+    std::tie(raw, view) = tail_round({{3U, Kind::selection, true, false}, {5U, Kind::selection, true, false},
+                                 {2U, Kind::plain, true, false}}, 48U);
+    require(raw && view);
+    // A lone sampled / constrained pending row is never lent a padded owner: the round stays incumbent.
+    for (const auto kind : {Kind::selection, Kind::sampler})
+        require(!tail_round({{1U, kind, true, false}, {4U, Kind::plain, true, false}}, 48U).second);
+    require(tail_round({{1U, Kind::plain, true, false}, {4U, Kind::sampler, true, false}}, 48U).second);
+    // A non-serial-equivalent owner or an image lane below its boundary declines the tail.
+    require(!tail_round({{3U, Kind::sampler, false, false}, {5U, Kind::plain, true, false}}, 48U).second);
+    require(!tail_round({{3U, Kind::selection, true, true}, {5U, Kind::plain, true, false}}, 48U).second);
+    // A group outside the window's sampling (a sampled output of a lane the backend does not sample) stays declined.
+    std::vector<CohortGroup> foreign(2U);
+    foreign[0].rows = 3U;
+    foreign[0].output = CohortOutput::sampled;
+    foreign[1].lane = 1U;
+    foreign[1].rows = 5U;
+    foreign[1].reads_scores = false;
+    foreign[1].output = CohortOutput::greedy;
+    strix::cohort_window_sampled_as_greedy(std::span(foreign), [](std::uint32_t) { return false; });
+    require(foreign[0].output == CohortOutput::sampled && foreign[0].reads_scores);
+    require(!cohort_budget_tail_fits(std::span<const CohortGroup>(foreign), 8U, 48U,
+                                     [](const CohortGroup&, std::uint32_t) { return true; }));
+}
+
 // k-agyserve3 finding 1: the padding rows of a padded cohort launch (34 rows -> one 64-row launch: 30 padding rows)
 // each own a workspace and an output slice; no two padding rows share an address (the norm dispatch writes one row
 // per CTA), for every padded plan of 1..128 rows at both tiles and the narrow split.
@@ -741,6 +804,7 @@ static void check_member_selection_forms() {
 int main(int argc, char* argv[]) {
     check_member_selection_forms();
     check_budget_tail();
+    check_budget_tail_policy_lanes();
     check_pad_layout();
     check_ab_rounds();
     check_priced_budget();

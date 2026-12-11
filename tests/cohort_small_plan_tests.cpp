@@ -211,4 +211,81 @@ int main() {
     require(strix::cohort_owner_rows(3, not4) == 8U);
     require(strix::cohort_max_window(8, not4) == 8U);
     std::cout << "PASS incumbent max window fits a prefix owner: " << window_cases << " cases\n";
+
+    // T7: --mtp-spec-min-p 0 and a non-power-of-two cohort window. max_window probes each owner with owner - 1
+    // candidates (cohort_prefix_fits -> mtp_window_candidates_fit), then the round admits the lane's real candidates
+    // on the smallest owner (cohort_fits). Under min_probability == 0 the single-window rule wants candidates + 1 >=
+    // owner rows, so a 3-row window (2 drafts) on R4 and a 5/6/7-row window on R8 fit the probe but not the round:
+    // the cohort rule (any non-empty draft of a prefix window) admits every one of them.
+    for (const float min_p : {0.0F, 0.25F}) {
+        for (std::uint32_t rows = 2U; rows <= 8U; ++rows) {
+            const auto candidates = static_cast<std::size_t>(rows - 1U);
+            const auto owner = strix::cohort_owner_rows(rows, [](std::uint32_t) { return true; });
+            require(owner == std::bit_ceil(rows));
+            require(strix::mtp_window_candidates_fit(true, min_p, owner - 1U, owner));  // the max_window probe
+            const auto admitted = strix::cohort_owner_rows(rows, [&](std::uint32_t) {
+                return strix::mtp_cohort_candidates_fit(true, candidates);
+            });
+            require(admitted == owner);
+            const bool single = strix::mtp_window_candidates_fit(true, min_p, candidates, owner);
+            require(single == (min_p > 0.0F || std::has_single_bit(rows)));
+        }
+    }
+    require(!strix::mtp_window_candidates_fit(true, 0.0F, 2U, 4U));  // 3-row window on R4: the pre-fix mismatch
+    require(!strix::mtp_window_candidates_fit(true, 0.0F, 4U, 8U));  // 5-row window on R8
+    require(strix::mtp_cohort_candidates_fit(true, 2U) && strix::mtp_cohort_candidates_fit(true, 4U));
+    require(strix::mtp_window_candidates_fit(true, 0.0F, 3U, 4U) && strix::mtp_window_candidates_fit(true, 0.0F, 7U, 8U));
+    require(strix::mtp_window_candidates_fit(false, 0.5F, 1U, 2U) && !strix::mtp_window_candidates_fit(false, 0.5F, 1U, 4U));
+    // An empty draft never fits a cohort window by itself (forward_cohort probes it with one candidate), nor does a
+    // window of a verifier without prefix owners.
+    static_assert(!strix::mtp_cohort_candidates_fit(true, 0U));
+    static_assert(!strix::mtp_cohort_candidates_fit(false, 3U));
+    std::cout << "PASS min_probability 0 cohort window admission\n";
+
+    // Active-row prefix of one cohort request: greedy rows trim freely; a sampled or policy-selected lane trims only
+    // to two or more rows of a serial-equivalent owner; 0 (every row) is always admitted; never past the owner.
+    for (const std::uint32_t rows : {2U, 4U, 8U})
+        for (std::uint32_t active = 0U; active <= rows + 1U; ++active)
+            for (const bool policy : {false, true})
+                for (const bool serial : {false, true}) {
+                    const bool want = active <= rows && (active == 0U || !policy || (active >= 2U && serial));
+                    require(strix::mtp_cohort_active_rows_admitted(active, rows, policy, serial) == want);
+                }
+    static_assert(strix::mtp_cohort_active_rows_admitted(1U, 2U, false, false));
+    static_assert(!strix::mtp_cohort_active_rows_admitted(1U, 2U, true, true));
+    static_assert(strix::mtp_cohort_active_rows_admitted(5U, 8U, true, true));
+    static_assert(!strix::mtp_cohort_active_rows_admitted(5U, 8U, true, false));
+    static_assert(!strix::mtp_cohort_active_rows_admitted(9U, 8U, false, true));
+
+    // Regimes: a sampled lane, an image lane below its boundary or a lane without a fitting pending owner keeps the
+    // round incumbent; a constrained lane joins speculative / batched but not wide.
+    static_assert(!strix::cohort_regime_lane_declines(false, false, false, true, true));
+    static_assert(!strix::cohort_regime_lane_declines(false, true, false, true, false));
+    static_assert(strix::cohort_regime_lane_declines(false, true, false, true, true));
+    static_assert(strix::cohort_regime_lane_declines(true, false, false, true, false));
+    static_assert(strix::cohort_regime_lane_declines(false, false, true, true, false));
+    static_assert(strix::cohort_regime_lane_declines(false, true, false, false, false));
+
+    // Budget-tail lanes and active rows: sampled / constrained windows of two or more rows on a fitting (serial-
+    // equivalent) owner join the wide pass and trim to their rows; their lone pending row verifies alone.
+    std::size_t probes = 0;
+    const auto fits = [&probes](bool v) { return [&probes, v] { ++probes; return v; }; };
+    for (std::uint32_t rows = 1U; rows <= 8U; ++rows)
+        for (const bool policy : {false, true})
+            for (const bool image : {false, true})
+                for (const bool owner : {false, true}) {
+                    require(strix::cohort_budget_tail_lane_admitted(rows, policy, image, fits(owner)) ==
+                            (!image && owner && (rows >= 2U || !policy)));
+                    require(strix::cohort_policy_row_verifies_alone(rows, policy) == (rows == 1U && policy));
+                    for (const bool wide : {false, true})
+                        require(strix::cohort_request_active_rows(wide, rows, policy, fits(owner)) ==
+                                (wide && (!policy || (rows >= 2U && owner)) ? rows : 0U));
+                }
+    // A plain lane's wide active rows never consult the prefix owner (the established greedy trim is unchanged).
+    probes = 0;
+    require(strix::cohort_request_active_rows(true, 5U, false, fits(false)) == 5U && probes == 0U);
+    require(strix::cohort_request_active_rows(false, 5U, true, fits(true)) == 0U && probes == 0U);
+    require(strix::cohort_request_active_rows(true, 1U, true, fits(true)) == 0U && probes == 0U);
+    require(strix::cohort_request_active_rows(true, 5U, true, fits(true)) == 5U && probes == 1U);
+    std::cout << "PASS selection / sampled cohort admission\n";
 }
