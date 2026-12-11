@@ -222,6 +222,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: host-build-log
+          overwrite: true
           path: |
             host-build.log
             host-ctest-registered.json
@@ -403,6 +404,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: host-aux-log
+          overwrite: true
           path: |
             host-aux.log
             host-aux-ctest-registered.json

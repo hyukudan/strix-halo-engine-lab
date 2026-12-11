@@ -683,12 +683,10 @@ void deployment(const fs::path& fixture, const Probes& probes, const ExecutableE
         result.find("route")->find("route_id")->as_string(), "CLI route equals provider resolution with the same budgets");
 }
 
-// Every `strix run` / `strix-serve` command the README shows (inline code spans and fenced blocks) must resolve
-// through the launcher without an option error: the arguments are parsed, the preset and placement are resolved and
-// the engine command is printed (--dry-run); no model is loaded.
-std::vector<std::vector<std::string>> readme_quick_starts(const fs::path& readme) {
+// Collect launcher examples from inline code spans and fenced blocks in each quick-start guide.
+void readme_quick_starts(const fs::path& readme, std::vector<std::vector<std::string>>& commands) {
     std::ifstream in(readme);
-    require(static_cast<bool>(in), "README is readable");
+    if (!in) throw std::runtime_error("cannot read quick-start guide: " + readme.string());
     std::vector<std::string> units;
     std::string line, fenced;
     bool fence = false;
@@ -709,34 +707,47 @@ std::vector<std::vector<std::string>> readme_quick_starts(const fs::path& readme
             open = line.find('`', close + 1);
         }
     }
-    std::vector<std::vector<std::string>> commands;
     for (const auto& unit : units) {
         std::istringstream words(unit);
         std::vector<std::string> tokens;
         for (std::string word; words >> word;) tokens.push_back(word);
         if (tokens.size() < 3) continue;
-        if (tokens[0] == "strix" && (tokens[1] == "run" || tokens[1] == "serve")) tokens.erase(tokens.begin());
-        else if (tokens[0] == "strix-serve") tokens[0] = "serve";
+        const auto executable = fs::path(tokens[0]).filename();
+        if (executable == "strix" && (tokens[1] == "run" || tokens[1] == "serve")) tokens.erase(tokens.begin());
+        else if (executable == "strix-serve") tokens[0] = "serve";
         else continue;
-        // Templates (NAME) and prose mentions without an asset cannot resolve; the rank placeholder is a value.
-        const auto has = [&](std::string_view word) { return std::find(tokens.begin(), tokens.end(), word) != tokens.end(); };
-        if (!(tokens[0] == "run" || tokens[0] == "serve") || has("NAME") || !has("--asset")) continue;
+        // The launcher accepts --asset PATH or a positional asset immediately after --.
+        // Standalone server examples with only engine flags after -- use a different parser.
+        const auto split = std::find(tokens.begin(), tokens.end(), "--");
+        if (std::find(tokens.begin(), split, "NAME") != split) continue;
+        const bool named_asset = std::find(tokens.begin(), split, "--asset") != split;
+        const bool positional_asset = split != tokens.end() && split + 1 != tokens.end() && !split[1].starts_with('-');
+        if (!named_asset && !positional_asset) continue;
         for (auto& token : tokens) if (token == "R") token = "0";
         commands.push_back(std::move(tokens));
     }
-    return commands;
 }
 
 void readme_commands_resolve(const fs::path& readme, const fs::path& data) {
-    const auto commands = readme_quick_starts(readme);
+    std::vector<std::vector<std::string>> commands;
+    readme_quick_starts(readme, commands);
+    require(!commands.empty(), "the root README contains a launcher quick start");
+    const auto docs = readme.parent_path() / "docs";
+    readme_quick_starts(docs / "getting-started/README.md", commands);
+    readme_quick_starts(docs / "getting-started/strix-cli.md", commands);
+    readme_quick_starts(docs / "serving.md", commands);
+    readme_quick_starts(docs / "models/qwen4-35b-a3b.md", commands);
+    for (const auto& model : fs::directory_iterator(docs / "models")) {
+        const auto guide = model.path() / "README.md";
+        if (model.is_directory() && fs::is_regular_file(guide)) readme_quick_starts(guide, commands);
+    }
     require(commands.size() >= 10, "README quick starts were found");
     std::string failures;
     std::size_t resolved = 0;
     for (auto command : commands) {
-        if (command[1] != "--model") command.insert(command.begin() + 1, "--model");
-        // Keep each quick start's own placement; only add the no-launch switch before the engine arguments.
+        // Preserve the documented arguments and ensure the launcher never starts an engine.
         const auto split = std::find(command.begin(), command.end(), "--");
-        command.insert(split, "--dry-run");
+        if (std::find(command.begin(), split, "--dry-run") == split) command.insert(split, "--dry-run");
         std::string joined;
         for (const auto& word : command) joined += word + " ";
         Probes probes;
