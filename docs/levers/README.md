@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2073. Undocumented: 935. Unreferenced candidates: 196.
+Switches: 2077. Undocumented: 934. Unreferenced candidates: 195.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -162,7 +162,6 @@ Removal candidates, not proven dead.
 - `STRIX_QRTX_QSA_SCORE_SCREEN`
 - `STRIX_QSA_D256_WALK`
 - `STRIX_QSA_PREFILL_SCATTER`
-- `STRIX_QUALITY_TRACE`
 - `STRIX_QWEN35_MTP_KV_CATCHUP`
 - `STRIX_QWEN35_PREFILL_LIVENESS`
 - `STRIX_QWEN_FLASH_SPEC_OFF`
@@ -641,6 +640,8 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_TRELLIS_QAKV_PAIR` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_SITES` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_VRAM_TOTAL_GIB` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
+| `STRIX_DS41_W4A4_CACHE_LAYERS` | number | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_DS41_W4A4_MIN_ROWS` | number | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_DS41_WB_STREAM` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_WEIGHT_HASHES` | text | site | unclassified | `docs/models/deepseek-v4.1/prepared-load.md` |
 | `STRIX_DSRTX_STEP0_STATE` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1969,7 +1970,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_WINDOW_SELECT` | flag | off | exact | `docs/engine/qsa-committed-pool.md` |
 | `STRIX_QSA_WINDOW_SLOTS` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_QUALITY_DUMP` | text | site | diagnostic | **UNDOCUMENTED** |
-| `STRIX_QUALITY_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_QUALITY_TRACE` | text | site | diagnostic | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN35_MTP_KV_CATCHUP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN35_PREFILL_LIVENESS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN35_SERVE` | text | site | unclassified | **UNDOCUMENTED** |

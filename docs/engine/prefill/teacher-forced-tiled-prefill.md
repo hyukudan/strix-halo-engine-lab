@@ -242,15 +242,18 @@ steps_ms=.. min_rows=.. mc=.. rows=.. cached_layers=.. cache_hits=..`,
 with the device time of the encodes and step searches and the widest
 pass window.
 
-`STRIX_DS41_W4A4_CACHE_LAYERS` (default `0`; `N` or `auto`) keeps the
-codes of the first W4A4 layers of a run resident between prompts. Each
+`STRIX_DS41_W4A4_CACHE_LAYERS` (default `auto`; `N`, or `0` to encode
+every prompt) keeps the codes of the first W4A4 layers of a run resident
+between prompts. It acts only while W4A4 is active
+(`STRIX_MOE_EXPERT_GEMM=w4a4`, still opt-in); otherwise it allocates
+nothing. Each
 such layer gets a code buffer of its own, the size of the layer scratch;
 the remaining layers share the scratch as before. The first prompt
 encodes a cached layer into its buffer with the same encoder, and later
 prompts skip that encode while the layer's key (layer and expert tensor
 pointers) and its step table stand. Only the buffer the passes read
-changes, so outputs are bitwise those of `0`; this still needs the
-device comparison of the complete logits before a receipt may say so.
+changes, so outputs are bitwise those of `0`: on gfx1151 the complete
+logits digest of `auto` (2 cached layers, 2 hits) equals that of `0`.
 `N` caches at most N layers and `auto` every W4A4 layer, in both cases
 only as many as fit: a new buffer must fit the free device memory,
 clamped to the host's MemAvailable, after the step tables, the scratch,

@@ -21,7 +21,7 @@
 // peer and own pieces, the joint chunks, or the world-1 chunks): the encoder is a pure function of the stored experts and
 // the resident steps, so the bits are those of an encode before each pass. The status words (one per layer) are read once,
 // after the prompt (settle).
-// Resident codes (STRIX_DS41_W4A4_CACHE_LAYERS, default 0): the first layers of a run's W4A4 set each get a code buffer of
+// Resident codes (STRIX_DS41_W4A4_CACHE_LAYERS, default `auto`; 0 off): the first layers of a run's W4A4 set each get a code buffer of
 // their own instead of the shared scratch. The first prompt encodes into it with the same encoder; while the layer's key
 // (layer and expert tensor pointers, the key of the scratch) and its step table stand, later prompts skip that encode and
 // read the same bytes. Only the buffer the passes read changes, so the bits are those of the scratch route. A key encoded

@@ -358,15 +358,16 @@ bool prefill_flash_q16() {
 std::uint32_t w4a4_min_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_W4A4_MIN_ROWS", 8192U, 0U, 1048576U); }
 // STRIX_MOE_EXPERT_GEMM=w4a4: how many of a run's W4A4 layers (the first ones) keep their codes resident between prompts
 // (w4a4::Routed, one buffer of the layer scratch's size each; bitwise: the same encoder writes them once and later
-// prompts skip that encode). Default 0: every layer encodes into the one scratch, each prompt. N: at most N layers;
-// `auto`: every W4A4 layer. Either way only as many as fit the free memory (device, clamped to the host MemAvailable)
-// after the step tables, the scratch, the widest MoE window and a reserve (Impl::w4a4_cache_fit), so the cache never
-// narrows a window; an admission short of memory frees the buffers before it would decline W4A4 (check_w4a4). Two ranks
-// take the smaller count of the pair. kW4a4CacheAuto: `auto`.
+// prompts skip that encode). Default `auto` (unset or empty): every W4A4 layer. 0: every layer encodes into the one
+// scratch, each prompt (the earlier route, same bits). N: at most N layers. Either way only as many as fit the free
+// memory (device, clamped to the host MemAvailable) after the step tables, the scratch, the widest MoE window and a
+// reserve (Impl::w4a4_cache_fit), so the cache never narrows a window; an admission short of memory frees the buffers
+// before it would decline W4A4 (check_w4a4). Two ranks take the smaller count of the pair. Read only while W4A4 is
+// active. kW4a4CacheAuto: `auto`.
 inline constexpr std::uint32_t kW4a4CacheAuto = 0xFFFFFFFFU;
 std::uint32_t w4a4_cache_layers() {
     const char* raw = strix::envcfg::text("STRIX_DS41_W4A4_CACHE_LAYERS");
-    if (raw != nullptr && std::string_view(raw) == "auto") return kW4a4CacheAuto;
+    if (raw == nullptr || raw[0] == '\0' || std::string_view(raw) == "auto") return kW4a4CacheAuto;
     return strix::envcfg::number<std::uint32_t>("STRIX_DS41_W4A4_CACHE_LAYERS", 0U, 0U, 64U);
 }
 std::uint32_t prefill_moe_window_cap() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_MOE_WINDOW_CAP", 16384U, 1U, 65536U); }
