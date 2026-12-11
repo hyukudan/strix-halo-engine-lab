@@ -12,7 +12,13 @@ on the final logit margin.
 
 Use `--scl off|on|on:key=value,...` or `STRIX_SCL`. The CLI takes precedence.
 Recognized keys are `tau`, `tau_branch`, `alpha`, `plausible`, `tap`, `b` (2–4),
-`d` (1–8) and `beta`. The model specification declares defaults. A beta of zero
-leaves the final residual alone in a looped model. The READY binding is the
+`d` (1–8) and `beta`. The model specification declares defaults. Only `beta=0`
+is supported. The CLI and Q-gate reject nonzero values until a decoder binds
+LoopCD to the last two passes.
+
+The CLI and Q-gate candidate apply the same rule to the prefill logits for the
+first generated token, including one-token requests. They repeat it on each
+decode row and limit lookahead to the remaining request budget. The raw logits
+stay unchanged. The READY binding is the
 Inkling 2 Mini HIP and CUDA CLI for greedy serial decode. Its server declines
 active SCL. [Adaptive depth and device evidence](../quality/adaptive-depth.md).

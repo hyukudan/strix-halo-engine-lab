@@ -69,6 +69,12 @@ The speculative CLI resolves the same preset. Its verify-window quality check is
 Set `--kv bf16` for BF16 split-K or `--decode-attn exact` without a conflicting KV request for
 the exact walk. [BF16 sink and recent tile controls](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
+For `strix-hip-qwen35-decode --loop-spec models/qwen3.8-27b.toml`, a change from native
+depth selects the exact attention walk with per-pass BF16 KV and recurrent state.
+`--print-effective-config` reports the loop plan and KV decision before adapter loading.
+Split-K, shadow KV, `--kv-bf16-tail` and `STRIX_QWEN35_DECODE_ATTN_CORE=1` conflict with
+this route. `--loop off` preserves the usual tier defaults.
+
 The incoming HIP Int4G16 identity (`kv-shadow-i4g16-v1`) passed TURBO on that 8K window
 set (pooled KL 0.00927, top-1 0.9887, dNLL +0.00176). Two windows exceeded the FAST
 KL limit. Qualification at 32K and 131K remains open. In TURBO, `--kv int8` restores the

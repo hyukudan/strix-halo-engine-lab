@@ -70,6 +70,10 @@ struct Prompt {
     std::vector<std::uint32_t> labels;  // window labels
     std::uint32_t generate = 0;
     std::string input_sha256;
+
+    [[nodiscard]] std::uint64_t positions() const {
+        return ids.size() + (window ? labels.size() : generate);
+    }
 };
 
 std::vector<Prompt> read_prompts(const std::string& path, const SerialGenerationOptions& options,
@@ -138,8 +142,8 @@ std::vector<Prompt> read_prompts(const std::string& path, const SerialGeneration
         } else {
             throw std::invalid_argument(where + ": kind must be task or window");
         }
-        const std::uint64_t positions = prompt.ids.size() + (prompt.window ? prompt.labels.size() : prompt.generate);
-        if (positions > family.max_context) throw std::invalid_argument(where + ": prompt and generation must fit the context");
+        if (prompt.positions() > family.max_context)
+            throw std::invalid_argument(where + ": prompt and generation must fit the context");
         prompts.push_back(std::move(prompt));
     }
     if (prompts.empty()) throw std::invalid_argument("the Q-gate prompts file names no case");
@@ -173,14 +177,7 @@ public:
                                      0U, max_prompt_};
         // A family that binds SCL loads as the SCL command line does (serial, the drafter for the lookahead branches,
         // depth - 1 scored window rows, the tap row): one load serves every arm; Ref stays the plain step.
-        if (family_.scl_bound) {
-            auto params = options_.scl.on ? options_.scl : family_.scl_defaults;
-            params.on = true;
-            quality::scl::validate(params);
-            request.scl = true;
-            request.verify_rows = params.depth - 1U;
-            request.scl_params = params;
-        }
+        if (family_.scl_bound) request.enable_scl(options_.scl.on ? options_.scl : family_.scl_defaults);
         decoder_ = family_.load(request);
         if (!decoder_) throw std::runtime_error("the family returned no decoder");
         lever_ = family_.quality_lever(*decoder_, request);
@@ -272,7 +269,7 @@ private:
     std::uint32_t choose(const Prompt& prompt, QualityArm arm, std::uint32_t index, const std::set<std::uint32_t>& forced,
                          std::span<float> row, std::uint32_t pick, ArmResult& result) {
         if (arm == QualityArm::ref) return pick;
-        QualityStep step{arm, prompt.id, index, prompt.ids.size() + index, std::nullopt};
+        QualityStep step{arm, prompt.id, index, prompt.ids.size() + index, std::nullopt, prompt.positions()};
         if (arm == QualityArm::null_rand) step.forced = forced.contains(index);
         const auto outcome = lever_->step(*decoder_, step, row, pick);
         const std::string where = prompt.id + "." + std::string(quality_arm_name(arm)) + " row " + std::to_string(index);
@@ -399,8 +396,7 @@ void run_qgate(const std::string& checkpoint, const SerialGenerationOptions& opt
     std::uint32_t positions = 0, max_prompt = 0;
     for (const auto& prompt : prompts) {
         max_prompt = std::max(max_prompt, static_cast<std::uint32_t>(prompt.ids.size()));
-        positions = std::max(positions, static_cast<std::uint32_t>(
-            prompt.ids.size() + (prompt.window ? prompt.labels.size() : prompt.generate)));
+        positions = std::max(positions, static_cast<std::uint32_t>(prompt.positions()));
     }
     const fs::path dir(options.qgate.out_dir);
     fs::create_directories(dir);

@@ -72,6 +72,55 @@ std::uint32_t dumped_prompt_rows(const q::PrefillPlan& plan) {
     return rows;
 }
 
+void loop_adapter_attention() {
+    const auto profile = run(hp::App::decode, {"--profile", "quality"}).receipt;
+    const auto route = hp::resolve_decode_kv(profile.profile, {}, true, no_env);
+    const auto config = hp::effective_config(hp::App::decode, profile, &route.kv, R"({"passes":4})");
+    require(config.find(R"("loop":{"passes":4})") != std::string::npos &&
+                config.find("\"decode_kv\":" + route.kv.json()) != std::string::npos,
+            "inspection reports the loop and the attention decision together");
+    for (const auto tier : {sp::Name::standard, sp::Name::quality, sp::Name::fast, sp::Name::turbo}) {
+        for (const auto value : {"", "native", "bf16"}) {
+            hp::KvFlags flags;
+            if (*value) hp::kvp::set(flags.kv, value);
+            for (const auto walk : {hp::DecodeWalk::tier, hp::DecodeWalk::exact}) {
+                flags.walk = walk;
+                const auto r = hp::resolve_decode_kv(tier, flags, true, no_env);
+                require(!r.split && !r.shadow() && !r.bf16_tail && r.kv.precision == hp::kvp::Precision::bf16 &&
+                            r.kv.note.find("exact") != std::string::npos, "adapter uses per-pass exact BF16");
+            }
+        }
+        const auto refuse = [tier](std::string_view key, const std::string& value) {
+            hp::KvFlags flags;
+            hp::take_kv_flag(key, [&] { return value; }, flags);
+            try {
+                (void)hp::resolve_decode_kv(tier, flags, true, no_env);
+                require(false, "loop accepted incompatible attention");
+            } catch (const hp::kvp::RequestError& e) {
+                const std::string_view reason = e.what();
+                require(reason.find("--loop") != reason.npos && reason.find(key) != reason.npos,
+                        "decline names depth and conflicting override");
+            }
+        };
+        refuse("--decode-attn", "split");
+        refuse("--kv-bf16-tail", "0");
+        for (const auto value : {"int8", "int4", "nvfp4", "nvfp4-rne", "k8v4"}) refuse("--kv", value);
+        try {
+            (void)hp::resolve_decode_kv(tier, {}, true, [](const char* key) {
+                return std::string_view(key) == q::decode_attn_core::kEnv ? "1" : nullptr;
+            });
+            require(false, "loop accepted prepared attention override");
+        } catch (const hp::kvp::RequestError& e) {
+            require(std::string_view(e.what()).find(q::decode_attn_core::kEnv) != std::string_view::npos,
+                    "loop refusal names prepared attention override");
+        }
+    }
+    require(hp::resolve_decode_kv(sp::Name::quality, {}, false).split &&
+                hp::resolve_decode_kv(sp::Name::fast, {}, false).kv8 &&
+                hp::resolve_decode_kv(sp::Name::turbo, {}, false).kv4,
+            "native schedule keeps tier defaults");
+}
+
 void pending_composite_and_exact_identity() {
     const sp::Regime regimes[] = {
         {}, {sp::Phase::prefill, 2048, 1, "gfx1151", "solo-iu4-plain"},
@@ -374,6 +423,7 @@ void tensor_parallel_rank_route() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    loop_adapter_attention();
     pending_composite_and_exact_identity();
     promotion_key();
     scoped_fast_route();

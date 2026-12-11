@@ -103,7 +103,8 @@ public:
 
     // One row's choice over `scores` (the row the plain step returned with its pick `plain`); the candidate token
     // sits at stream position `candidate_position`. The committed state is unchanged (lookahead windows discarded).
-    Choice choose(std::span<const float> scores, std::uint32_t plain, std::uint64_t candidate_position, Mode mode) {
+    Choice choose(std::span<const float> scores, std::uint32_t plain, std::uint64_t candidate_position, Mode mode,
+                  std::uint64_t request_capacity = UINT64_MAX) {
         if (scores.size() != vocab_) throw std::invalid_argument("scl decoder: scores row width");
         ++stats_.tokens;
         if (mode == Mode::never) return {plain, false};
@@ -118,7 +119,8 @@ public:
         }
         const bool structural = mode == Mode::structural;
         const auto made = level == Level::contrast ? contrast(scores, plain, structural)
-                                                   : lookahead(scores, plain, candidate_position, structural);
+                                                   : lookahead(scores, plain, candidate_position, structural,
+                                                               std::min(capacity_, request_capacity));
         if (!made.acted || structural) return {plain, false};
         return made;
     }
@@ -145,7 +147,8 @@ private:
         return {pick, true};
     }
 
-    Choice lookahead(std::span<const float> scores, std::uint32_t plain, std::uint64_t next_position, bool structural) {
+    Choice lookahead(std::span<const float> scores, std::uint32_t plain, std::uint64_t next_position, bool structural,
+                     std::uint64_t capacity) {
         // Structural: one branch (the plain pick), drafted, verified and discarded as a real branch is.
         const std::uint32_t want = structural ? 1U : p_.branches;
         const auto start = Clock::now();
@@ -164,7 +167,7 @@ private:
         }
         const std::uint32_t tail = p_.depth - 1U;
         // Window rows fit the context after the candidate's own position.
-        const auto room = next_position + 1U < capacity_ ? capacity_ - next_position - 1U : 0U;
+        const auto room = next_position + 1U < capacity ? capacity - next_position - 1U : 0U;
         const auto k = static_cast<std::uint32_t>(std::min<std::uint64_t>(tail, room));
         const double lse = log_sum_exp(scores);
         std::vector<double> root(p_.branches, -std::numeric_limits<double>::infinity());

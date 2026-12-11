@@ -122,8 +122,17 @@ struct SerialGenerationLoad {
     // SCL drives the decode (options.scl on, the family binds it, greedy): the decoder loads its drafter for the
     // lookahead branches, records its tap row and admits verify_rows scored window rows. False: nothing changes.
     bool scl = false;
-    // The SCL parameters of a Q-gate load (scl on): the quality lever's arms (strix/serve/scl_quality_lever.hpp).
+    // Both the production load and the Q-gate arms use the resolved parameters.
     quality::scl::Params scl_params{};
+
+    void enable_scl(quality::scl::Params params) {
+        params.on = true;
+        quality::scl::validate(params);
+        scl = true;
+        scl_params = params;
+        speculation = CliSpeculation::off;
+        verify_rows = params.depth - 1U;
+    }
 };
 
 // Image input of --messages: owns the family's media adapter (e.g. vision::ApiMediaBridge over its VisionAdapter,

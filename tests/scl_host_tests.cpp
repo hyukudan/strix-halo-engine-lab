@@ -35,10 +35,16 @@ int main() {
     check(!scl::parse("off", model).on, "off");
     check(!scl::parse("", model).on, "empty is off");
     check(scl::parse("on", model).on, "on");
-    const auto p = scl::parse("on:tau=2,tau_branch=0.5,alpha=0.3,tap=32,b=3,d=5,beta=0.25", model);
+    const auto p = scl::parse("on:tau=2,tau_branch=0.5,alpha=0.3,tap=32,b=3,d=5,beta=0", model);
     check(p.on && p.tau == 2.0f && p.tau_branch == 0.5f && p.alpha == 0.3f && p.tap_layer == 32 && p.branches == 3 &&
-              p.depth == 5 && p.loopcd_beta == 0.25f && p.lookahead_rows() == 15,
+              p.depth == 5 && p.loopcd_beta == 0.0f && p.lookahead_rows() == 15,
           "parse keys");
+    for (const auto text : {"on:beta=0.25", "on:beta=-1", "on:beta=nan", "on:beta=1e-50", "on:beta=1e-500"})
+        check(throws([&] { (void)scl::resolve(text, model); }), "unbound LoopCD refused");
+    auto unsupported = p;
+    unsupported.loopcd_beta = 0.25f;
+    check(throws([&] { scl::validate(unsupported); }), "nonzero model beta refused");
+    check(throws([&] { (void)scl::resolve("on", unsupported); }), "inherited beta refused");
     check(throws([&] { (void)scl::parse("on:b=1", model); }), "b < 2 refused");
     check(throws([&] { (void)scl::parse("on:d=9", model); }), "d > 8 refused");
     check(throws([&] { (void)scl::parse("on:tau=0.1,tau_branch=0.5", model); }), "tau_branch > tau refused");

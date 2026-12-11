@@ -2,7 +2,7 @@
 #include "strix/spec/draft/speculation_default.hpp"
 
 #include "strix/profile/decline.hpp"
-#include "strix/quality/scl_decode.hpp"
+#include "strix/serve/scl_quality_lever.hpp"
 
 #include "core/dense_linear.hpp"
 #include "strix/exec/route_capabilities.hpp"
@@ -484,6 +484,8 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
                                     " requires greedy decoding");
     options.scl = quality::scl::resolve(scl_text, family.scl_defaults);
     options.qgate = resolve_qgate_options(qgate);
+    // A gate with an SCL candidate needs the same drafter assets even when it uses model defaults.
+    if (options.qgate.on() && family.scl_bound) options.scl.on = true;
     if (options.qgate.on() && (inputs != 0U || options.logits || options.sampling_requested || options.generate_requested))
         throw std::invalid_argument("--qgate reads its prompts from the file (no prompt, --generate, --logits or sampling)");
     return options;
@@ -553,7 +555,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     // SCL drives a greedy text decode (strix/quality/scl_decode.hpp): the serial path with its probes; the drafter only
     // drafts the lookahead branches (block speculation does not run beside it).
     const bool scl = options.scl.on && family.scl_bound && !token_sampling_enabled(options.sampling) && !embeds &&
-        options.generate > 1U;
+        options.generate != 0U;
     if (options.scl.on && family.scl_bound && embeds)
         std::cerr << "strix-scl/v1 requested on effective off (a prompt with provided rows decodes serially)\n";
     if (scl) options.speculation = CliSpeculation::off;
@@ -575,10 +577,11 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     const auto load = [&] {
         decoder = load_with_chunk_fallback(chunk, options.prefill_chunk_explicit, fallback, std::cerr,
                                            [&](std::uint32_t rows) {
-            return family.load({checkpoint, positions, rows, options.packed_decode,
-                                scl ? options.scl.depth - 1U : verify_rows,
-                                verify_rows ? options.speculation : CliSpeculation::off,
-                                prefill_tail_rows(prompt_size, rows, family.prefill_tail_divisor), prompt_size, scl});
+            SerialGenerationLoad request{checkpoint, positions, rows, options.packed_decode, verify_rows,
+                                         verify_rows ? options.speculation : CliSpeculation::off,
+                                         prefill_tail_rows(prompt_size, rows, family.prefill_tail_divisor), prompt_size};
+            if (scl) request.enable_scl(options.scl);
+            return family.load(request);
         }, intermediate);
     };
     if (media) media->load_checkpoint(checkpoint, load);  // the model reads the file the image rows came from
@@ -589,10 +592,21 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     std::optional<TokenSampler> sampler;
     const auto& sampler_options = options.sampler_options;
     if (!greedy) sampler.emplace(options.sampling, sampler_options);
-    std::vector<float> logits((options.logits || sampler) ? family.output_vocabulary : 0U);
+    std::optional<quality::scl::Decoder> scl_decoder;
+    if (scl) {
+        scl_decoder.emplace(make_scl_decoder(*decoder, options.scl, family.output_vocabulary, positions, family.eos));
+        const auto& p = options.scl;
+        std::cerr << "strix-scl/v1 on tau " << p.tau << " tau_branch " << p.tau_branch << " alpha " << p.alpha
+                  << " plausible " << p.plausible << " tap " << p.tap_layer << " branches " << p.branches << " depth "
+                  << p.depth << " beta " << p.loopcd_beta << " lookahead " << (scl_decoder->lookahead_ready() ? "ready" : "off")
+                  << " speculation serial\n";
+    }
+    std::vector<float> logits((options.logits || sampler || scl) ? family.output_vocabulary : 0U);
     const auto prefill_start = Clock::now();
     auto next = embeds ? decoder->prefill_embedded(options.prompt, embeds, logits) : decoder->prefill(options.prompt, logits);
     if (sampler) next = sampler->decide(logits, prompt_size, nullptr).token;
+    if (scl_decoder)
+        next = scl_decoder->choose(logits, next, prompt_size, quality::scl::Decoder::Mode::natural).token;
     const auto prefill_ms = session::cli_milliseconds(Clock::now() - prefill_start);
     if (output) output->write(logits);
     if (!sampler) logits.clear();
@@ -647,32 +661,6 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     const auto decode_start = Clock::now();
     std::deque<std::optional<spec::BlockDrafter>> arm_drafters;  // several drafters under the shared selector
     std::string selector_receipt;
-    std::optional<quality::scl::Decoder> scl_decoder;
-    if (scl) {
-        quality::scl::Hooks hooks;
-        hooks.decode = [&](std::uint32_t input, std::span<float> scores) { return decoder->decode(input, scores); };
-        if (options.scl.tap_layer != 0U)
-            hooks.tap_scores = [&](std::span<float> scores) {
-                return decoder->scl_tap_scores(options.scl.tap_layer, scores);
-            };
-        auto* target = decoder->verify_target();
-        const bool windows = target && target->supports_scored_windows() &&
-            decoder->max_verify_rows(CliSpeculation::verify) + 1U >= options.scl.depth;
-        if (windows) {
-            hooks.target = target;
-            hooks.draft = [&](std::uint32_t anchor, std::uint64_t position, std::uint32_t k,
-                              std::vector<std::uint32_t>& drafts) {
-                if (auto* chain = decoder->chain_drafter(anchor, static_cast<std::uint32_t>(position)))
-                    chain->draft({}, k, drafts);
-            };
-        }
-        scl_decoder.emplace(options.scl, family.output_vocabulary, positions, family.eos, std::move(hooks));
-        const auto& p = options.scl;
-        std::cerr << "strix-scl/v1 on tau " << p.tau << " tau_branch " << p.tau_branch << " alpha " << p.alpha
-                  << " plausible " << p.plausible << " tap " << p.tap_layer << " branches " << p.branches << " depth "
-                  << p.depth << " lookahead " << (scl_decoder->lookahead_ready() ? "ready" : "off")
-                  << " speculation serial\n";
-    }
     if (scl_decoder) {
         generated = execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
             return scl_decoder->step(input, position);

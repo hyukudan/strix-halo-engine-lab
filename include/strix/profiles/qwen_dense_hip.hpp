@@ -4,6 +4,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/profile/promotion_scope.hpp"
+#include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/session/kv_precision.hpp"
 
@@ -337,25 +338,29 @@ struct Command {
     }
 };
 
-[[nodiscard]] inline std::string effective_config(App app, const sp::Resolution& resolution) {
+[[nodiscard]] inline std::string effective_config(App app, const sp::Resolution& resolution,
+                                                  const ::strix::session::kv_precision::Resolution* decode_kv = nullptr,
+                                                  std::string_view loop_json = {}) {
     auto json = resolution.json();
     json.pop_back();
     json += ",\"device_probe\":\"skipped for inspection\"";
     const auto* window = resolution.find(window_lever(app));
     if (window && !window->reason.empty()) json += ",\"prefill_route\":" + sp::json_string(window->reason);
+    if (decode_kv) json += ",\"decode_kv\":" + decode_kv->json();
+    if (!loop_json.empty()) {
+        json += ",\"loop\":";
+        json += loop_json;
+    }
     json += '}';
     return json;
 }
 
 // Complete resolution before loading weights or reading cached arithmetic switches.
 inline bool finish(App app, const sp::Resolution& resolution, bool inspect,
-                   const ::strix::session::kv_precision::Resolution* decode_kv = nullptr) {
+                   const ::strix::session::kv_precision::Resolution* decode_kv = nullptr,
+                   std::string_view loop_json = {}) {
     if (inspect) {
-        auto config = effective_config(app, resolution);
-        if (decode_kv != nullptr) {
-            config.pop_back();
-            config += ",\"decode_kv\":" + decode_kv->json() + "}";
-        }
+        const auto config = effective_config(app, resolution, decode_kv, loop_json);
         std::puts(config.c_str());
         return true;
     }
@@ -437,8 +442,26 @@ struct DecodeKvResolution {
     kvp::Resolution kv;  // receipt (kvp::emit_receipt)
     std::optional<unsigned> bf16_tail{};
 };
-inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags) {
+inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags, bool looped = false,
+                                             const sp::Lookup& env = {}) {
     DecodeKvResolution r;
+    // The adapter owns per-pass KV. Split-K and its shadows address physical layers only.
+    // Bind the effective schedule, including explicit depth on FAST/TURBO and native depth on quality.
+    if (looped) {
+        if (flags.walk == DecodeWalk::split)
+            throw kvp::RequestError("qwen35-hip: --loop requires --decode-attn exact, incompatible with --decode-attn split");
+        if (flags.kv.value && *flags.kv.value != kKvCaps.native)
+            throw kvp::RequestError("qwen35-hip: --loop requires native BF16 KV, incompatible with --kv " +
+                                    std::string(kvp::word(*flags.kv.value)));
+        if (flags.bf16_tail)
+            throw kvp::RequestError("qwen35-hip: --loop requires exact BF16 attention, incompatible with --kv-bf16-tail");
+        if (decode_attn_core::resolve_entry(tier, env).admission.requested)
+            throw kvp::RequestError(std::string("qwen35-hip: --loop requires exact attention, incompatible with ") +
+                                    decode_attn_core::kEnv + "=1");
+        r.kv = kvp::resolve(tier, flags.kv, kKvCaps, kvp::TierDefault::resolved_by_levers);
+        r.kv.note = "loop adapter: exact decode walk over per-pass BF16 KV";
+        return r;
+    }
     const bool exact_walk = flags.walk == DecodeWalk::exact;
     // An explicit exact walk keeps the native KV unless --kv asks otherwise (then it is a contradiction, refused below).
     r.kv = kvp::resolve(tier, flags.kv, kKvCaps, exact_walk ? kvp::TierDefault::fp8_if_supported : kTurboKv);

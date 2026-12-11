@@ -203,11 +203,6 @@ int main(int argc, char** argv) try {
                                                       {true, iu4_pack});
     if (tp_rank >= 0 && (kv_flags.bf16_tail || kv_flags.kv.value == strix::session::kv_precision::Precision::k8v4))
         throw std::invalid_argument("--kv-bf16-tail and --kv k8v4 require single-device split-K decode");
-    const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags);
-    const bool inspect_kv = kv_flags.kv.given() || kv_flags.bf16_tail || kv_flags.walk != hip_profile::DecodeWalk::tier;
-    if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr)) return 0;
-    hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
-    strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
     // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
     // only with the adapter loaded (HipEngine::load_loop_adapter below), one rank, no MTP, no state image.
     std::optional<strix::profile::loop::Decision> loop;
@@ -224,8 +219,18 @@ int main(int argc, char** argv) try {
         if (tp_rank >= 0 || !state_in.empty() || !state_out.empty())
             throw std::invalid_argument("--loop: one rank, no --state-in / --state-out (the state image holds the stock layers)");
         if (loop_spec.adapter.empty()) throw std::invalid_argument("--loop: the [loop] section declares no adapter");
+        if (loop->plan.kv != strix::core::LoopKv::per_pass || loop->plan.state != strix::core::LoopState::per_pass ||
+            loop->plan.exit != strix::core::LoopExit::fixed || loop->plan.selective())
+            throw std::invalid_argument("--loop: Qwen 27B HIP requires per-pass KV and recurrent state with fixed exit");
         spec_args.mtp = "off";  // the drafter is calibrated per depth; the spec line below reports it
     }
+    const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags, looped);
+    const bool inspect_kv = looped || kv_flags.kv.given() || kv_flags.bf16_tail ||
+                            kv_flags.walk != hip_profile::DecodeWalk::tier;
+    if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr,
+                            inspect && loop ? loop->json().dump() : std::string{})) return 0;
+    hip_profile::apply_window(hip_profile::App::decode, profile, pf);
+    strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
     if (tp_rank > 1) throw std::invalid_argument("--tp-rank 0|1");
     // Tensor-parallel decode: every rank must pick the same verify windows, so the speculation costs are the compiled
     // table (identical bits on every rank; calibrated or learned walls are per rank and could differ). An explicit
@@ -276,7 +281,7 @@ int main(int argc, char** argv) try {
 
     HipEngineOptions opt;
     opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.profile);
-    opt.decode_attn_core = strix::qwen35::decode_attn_core::resolve(profile.profile);
+    opt.decode_attn_core = !looped && strix::qwen35::decode_attn_core::resolve(profile.profile);
     opt.max_positions = maxpos;
     opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.k8v4 ? strix::qwen35::DecodeKv::k8v4
