@@ -1822,7 +1822,12 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
             why = "flash mirrors unavailable";
         }
     }
-    const std::array<std::uint64_t, 2> mine{tokens.size(), local ? resolution->fingerprint() : 0U};
+    // STRIX_MOE_EXPERT_GEMM=w4a4 on top of D1 (which sets the FAST MoE and no iu4 lever): a composition of its own, D1 + W4A4
+    // (the routed experts of the policy's A4 layers on the shared W4A4 body, held experts per rank). Both ranks vote it with
+    // D1's fingerprint: a rank pair that disagrees declines D1 on both ranks, never mixes the two arithmetics in one pass.
+    const bool d1_w4a4 = w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
+    constexpr std::uint64_t kD1W4a4Vote = 0x5734413444315734ULL;
+    const std::array<std::uint64_t, 2> mine{tokens.size(), local ? resolution->fingerprint() ^ (d1_w4a4 ? kD1W4a4Vote : 0U) : 0U};
     std::array<std::uint64_t, 2> peer{};
     o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
         strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
@@ -1845,7 +1850,8 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         ~RestoreOptions() { active = std::move(previous); }
     } restore{m.options, m.options};
     apply_d1_prefill(m.options);
-    std::string route = "d1";
+    std::string route = d1_w4a4 ? "d1+w4a4" : "d1";
+    if (d1_w4a4) std::fprintf(stderr, "deepseek41 D1: STRIX_MOE_EXPERT_GEMM=w4a4 (explicit, ungated): D1 + W4A4 routed experts on the A4 layers\n");
     if (const auto bound = pair_defaults::resolved_replay_rows(*resolution); replay && bound != 0U) {
         std::fprintf(stderr, "%s\n", replay->ladder.c_str());
         m.options.decoder_replay_rows = bound;
@@ -1959,6 +1965,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     };
     std::int32_t cut_layer = -1;
     const auto t_run = std::chrono::steady_clock::now();
+    if (m.w4a4_routed) m.w4a4_routed->begin_prompt();
 
     // Rows each layer computes. Without the cone every layer runs every row. With it (the full 40 layers): encoder
     // layers every row; decoder layer L its attention input from x0 (layer 20: every row, for the compressor and the
@@ -3873,9 +3880,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 // so the bits are those of the MC chunks. Without a task (or TMC = MC) the chunks of MC rows as before.
                 const std::uint32_t TMC = m.task != nullptr && m.task->opt.moe_chunk_rows != 0U ? std::min(m.task->opt.moe_chunk_rows, MC) : MC;
                 const auto pieces = [&](std::uint32_t n) { return TMC == MC ? moe.chunks(n) : (n + TMC - 1U) / TMC; };
-                const auto view = [&](const ds41::PrefillMoeInputs& a, std::uint32_t r0) {
+                const auto view = [&](const ds41::PrefillMoeInputs& a, std::uint32_t r0, std::uint32_t cap = 0U) {
                     ds41::PrefillMoeInputs v = a;
-                    v.rows = std::min(TMC, a.rows - r0);
+                    v.rows = std::min(cap != 0U ? cap : TMC, a.rows - r0);
                     v.ids = a.ids + std::size_t{r0} * K;
                     v.weights = a.weights + std::size_t{r0} * K;
                     v.codes = a.codes + std::size_t{r0} * H;
@@ -3883,8 +3890,34 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (a.shared != nullptr) v.shared = a.shared + std::size_t{r0} * H;
                     return v;
                 };
+                // shared W4A4 body (STRIX_MOE_EXPERT_GEMM=w4a4: opt-in, FAST MoE, an A4 layer of the policy; world 1 or two
+                // expert-parallel ranks, resident or slot-streamed experts): the layer's codes are encoded once here and
+                // serve every pass of the layer; the status is read after the prompt (settle)
+                const bool w4a4_asked = ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4;
+                const char* w4a4_decline = !w4a4_asked ? "" : w4a4::decline_reason(m.options.fast_moe, m.options.fast_i4 > 0 || (m.options.fast_i4 < 0 && ds41::fast_profile::moe_i4_on()),
+                                                                                    m.expert_tp);
+                if (w4a4_decline == nullptr) w4a4_decline = w4a4::layer_reason(layer, K, c.n_routed_experts, H, I);
+                w4a4::decline_once(w4a4_decline);
+                const bool use_w4a4 = w4a4_decline == nullptr;
+                const auto* w4a4_gate = static_cast<const std::uint8_t*>(w.gate);
+                const auto* w4a4_up = static_cast<const std::uint8_t*>(w.up);
+                const auto* w4a4_down = static_cast<const std::uint8_t*>(w.down);
+                if (use_w4a4) {
+                    if (!m.w4a4_routed) m.w4a4_routed = std::make_unique<w4a4::Routed>(m.expert_first, m.expert_end, c.num_hidden_layers);
+                    m.w4a4_routed->ensure_layer(layer, w4a4_gate, w4a4_up, w4a4_down, st);
+                    m.w4a4_routed->prepare(layer, w4a4_gate, w4a4_up, w4a4_down, st);
+                }
+                // the slot rows of `piece` (rows <= MC) into the MoE's raw slots: this rank's held experts only
+                const ds41::PrefillMoe::SlotPass w4a4_pass = [&](const ds41::PrefillMoeInputs& piece, void*) {
+                    m.w4a4_routed->run(layer, w4a4_gate, w4a4_up, w4a4_down, piece.ids, piece.rows, MC, piece.codes, piece.deltas, w.limit,
+                                       moe.raw_slots(), st);
+                };
                 const auto half_piece = [&](const ds41::PrefillMoeInputs& a, std::uint32_t k, float* out) {
-                    if (TMC == MC) moe.enqueue_half(a, k, moe_half, out, st);  // expert TP: every slot in half 0
+                    if (use_w4a4) {  // the same pieces (TMC = MC: chunk k of MC rows), the half sum of the W4A4 slots
+                        const auto piece = view(a, k * TMC);
+                        w4a4_pass(piece, st);
+                        moe.half_from_slots(piece, moe_half, out + std::size_t{k} * TMC * H, st);
+                    } else if (TMC == MC) moe.enqueue_half(a, k, moe_half, out, st);  // expert TP: every slot in half 0
                     else moe.enqueue_half(view(a, k * TMC), 0U, moe_half, out + std::size_t{k} * TMC * H, st);
                 };
                 ds41::PrefillMoeInputs in;
@@ -3972,7 +4005,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (!staged) peer_half = m.half_other.p;
                     if (joint) {  // one expert pass over [peer rows; own rows], the peer rows' half sums first
                         cut(PrefillUnitLevel::finest, s.layer, "moe.joint");
-                        moe.enqueue_half_joint(pin, in, moe_half, peer_half, m.half_own.p, st, m.half_ready[0]);
+                        moe.enqueue_half_joint(pin, in, moe_half, peer_half, m.half_own.p, st, m.half_ready[0], use_w4a4 ? &w4a4_pass : nullptr);
                         if (staged) prefill_half_exchange.emplace(prefill_wire, st, peer_half, half_bytes, half_tag);
                     } else {  // task units: one per chunk pass (chunks(np) + chunks(no): the same count on both ranks)
                         for (std::uint32_t ch = 0; ch < pieces(np); ++ch) {
@@ -4021,34 +4054,25 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     return;
                 }
                 if (!m.distributed()) {  // world 1: the combine chunk by chunk (task: pieces of TMC rows)
-                    // shared W4A4 body (opt-in, FAST MoE, resident or slot-streamed experts of an A4 layer of the policy)
-                    const char* w4a4_decline = w4a4::decline_reason(m.options.fast_moe, m.options.fast_i4 > 0 || (m.options.fast_i4 < 0 && ds41::fast_profile::moe_i4_on()),
-                                                                     m.distributed(), m.expert_tp, false);
-                    if (w4a4_decline == nullptr) w4a4_decline = w4a4::layer_reason(layer, K, c.n_routed_experts, H, I);
-                    w4a4::decline_once(w4a4_decline);
-                    const bool use_w4a4 = w4a4_decline == nullptr;
-                    if (use_w4a4) {
-                        if (!m.w4a4_routed) m.w4a4_routed = std::make_unique<w4a4::Routed>();
-                        m.w4a4_routed->ensure_layer(layer, static_cast<const std::uint8_t*>(w.gate), static_cast<const std::uint8_t*>(w.up), static_cast<const std::uint8_t*>(w.down), st);
-                        m.w4a4_routed->clear_status(st);
-                    }
                     for (std::uint32_t ch = 0; ch < pieces(no); ++ch) {
                         cut(PrefillUnitLevel::finest, s.layer, "moe.chunk");
                         if (use_w4a4) {
                             const auto piece = view(in, ch * TMC);
-                            m.w4a4_routed->run(layer, static_cast<const std::uint8_t*>(w.gate), static_cast<const std::uint8_t*>(w.up), static_cast<const std::uint8_t*>(w.down), piece.ids, piece.rows, MC, piece.codes, piece.deltas, w.limit,
-                                               moe.raw_slots(), st);
+                            w4a4_pass(piece, st);
                             moe.enqueue_combine_slots(piece, y + std::size_t{ch} * TMC * H, st);
                         } else if (TMC == MC) moe.enqueue_combine(in, ch, y, st);
                         else moe.enqueue_combine(view(in, ch * TMC), 0U, y + std::size_t{ch} * TMC * H, st);
                     }
-                    if (use_w4a4) m.w4a4_routed->finish(layer, st);
                     if (!m.moe_persist || m.options.stream_experts) check(hipStreamSynchronize(st), "moe");
                     return;
                 }
                 const std::uint32_t chunks = moe.chunks(no);
                 for (std::uint32_t ch = 0; ch < chunks; ++ch) {
-                    moe.enqueue_half(in, ch, moe_half, own, st);
+                    if (use_w4a4) {  // chunk ch of MC rows (enqueue_half's chunk), the half sum of the W4A4 slots
+                        const auto piece = view(in, ch * MC, MC);
+                        w4a4_pass(piece, st);
+                        moe.half_from_slots(piece, moe_half, own + std::size_t{ch} * MC * H, st);
+                    } else moe.enqueue_half(in, ch, moe_half, own, st);
                     check(hipEventRecord(m.half_ready[ch % 2U], st), "half ready");
                     if (ch > 0U) exchange_chunk(ch - 1U);
                 }
@@ -4233,6 +4257,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     m.seed_rows = defer ? 0U : seed_n;
     m.seed_first = P0 + seed_begin;
     check(hipStreamSynchronize(st), "prefill");
+    if (m.w4a4_routed) m.w4a4_routed->settle(st);  // the W4A4 status of every layer of this run, read once
     if (m.options.stream_experts) {
         join_prefetch();
         start_prefetch(0U);  // the next run starts at layer 0 (slot 0 is free: layer 0 + 2k finished)

@@ -24,6 +24,7 @@
 #include "strix/hip_ds41_formats.hpp"
 
 #include <cstdint>
+#include <functional>
 
 namespace strix::ds41 {
 
@@ -196,13 +197,21 @@ public:
     void enqueue_combine_slots(const PrefillMoeInputs& in, float* y, void* stream);
     // ... or the half sum of its rows (requires the owned range to be exactly that half).
     void enqueue_half(const PrefillMoeInputs& in, std::uint32_t chunk, std::uint32_t half, float* out, void* stream);
+    // Two-rank form of enqueue_combine_slots: the slot rows of this rank's experts (that half) were written to raw_slots() by
+    // a routed pass that is not this class's own (the shared W4A4 body over the owned range); this builds the routes' order
+    // and half counts of `in` (rows <= chunk_rows, a view of one chunk) and runs enqueue_half's sum on them, in its order
+    // (the canonical y = (shared + low) + high is formed after the exchange, unchanged). Only the products differ.
+    void half_from_slots(const PrefillMoeInputs& in, std::uint32_t half, float* out, void* stream);
+    // A routed pass that writes the slot rows of `in` (rows <= chunk_rows) to raw_slots() on `stream` (enqueue_half_joint).
+    using SlotPass = std::function<void(const PrefillMoeInputs& in, void* stream)>;
     // Joint form for the two-rank row split: the rows of `peer` (the other rank's output rows) and of `own` as one row
     // set [peer; own], in chunks of chunk_rows rows: one route build and one expert pass per chunk, then the half sums of
     // the chunk's peer rows (into out_peer[row]) BEFORE those of its own rows (into out_own[row]); peer_done (optional)
     // is recorded on the stream right after the last peer row's half sum, so their send can start there. Every row
     // gets the same bits as enqueue_half on its own set. Inputs are copied into scratch kept by this object.
+    // slot_pass (optional): the expert pass of each joint chunk is that routed pass instead of this class's (half_from_slots).
     void enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillMoeInputs& own, std::uint32_t half, float* out_peer,
-                            float* out_own, void* stream, void* peer_done = nullptr);
+                            float* out_own, void* stream, void* peer_done = nullptr, const SlotPass* slot_pass = nullptr);
     // Selector between the decode window kernels (batches of 8 entries) and the WMMA kernels (batches of 16), the same
     // declared products, so the same bits. Default (STRIX_DS41_PREFILL_SELECT=hist): per owned expert, from its real
     // entry count in the chunk: at most window_mean entries -> window kernels, else WMMA; both run in the chunk. "mean":
@@ -222,6 +231,10 @@ private:
     [[nodiscard]] unsigned selected_batch_rows(unsigned rows) const;
     void experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, std::uint32_t rows, void* stream);
     void half_rows(const float* weights, std::uint32_t first_row, std::uint32_t rows, std::uint32_t half, float* out, void* stream);
+    void route_order(const std::uint32_t* ids, std::uint32_t rows, void* stream);  // routes_.order / low_counts only
+    [[nodiscard]] bool covers_half(std::uint32_t half) const noexcept {
+        return half == 0U ? first_ == 0U && end_ == split_ : half == 1U && first_ == split_ && end_ == experts_;
+    }
     void pad_activations(std::uint32_t rows, void* stream);  // down_width > inter only
     [[nodiscard]] const std::int8_t* down_codes() const noexcept { return pad_codes_ ? pad_codes_ : act_codes_; }
     [[nodiscard]] const float* down_deltas() const noexcept { return pad_deltas_ ? pad_deltas_ : act_deltas_; }

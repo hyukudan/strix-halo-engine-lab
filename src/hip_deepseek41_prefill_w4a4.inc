@@ -5,6 +5,12 @@
 // resident step table of a layer on the host (strix::ds41::decode_* + grouped_iu4a4_csr::build_matrix, the policy's weight
 // rule). The routed pass writes the raw slot rows into PrefillMoe's own raw buffer (same layout as its down products); the
 // existing combine (shared expert + low / high halves, route weights, order) then runs unchanged.
+// Two ranks (expert parallel, not expert TP): each rank holds experts [first, end) of the bank (192 of 384); its step table,
+// codes and passes cover those experts only (routed_iu4a4::enqueue_owned), and its slot rows feed PrefillMoe::half_from_slots,
+// the half sum of that rank's half in the half-sum order, so y = (shared + low) + high keeps its canonical form.
+// The codes of a layer are encoded once per layer (prepare) and serve every pass of that layer (the peer and own pieces, the
+// joint chunks, or the world-1 chunks): the encoder is a pure function of the stored experts and the resident steps, so the
+// bits are those of an encode before each pass. The status words (one per layer) are read once, after the prompt (settle).
 
 namespace w4a4 {
 
@@ -24,13 +30,14 @@ inline constexpr auto kPolicy = STRIX_A4_POLICY(::strix::model_data::deepseek_v4
 }
 static_assert(csr::supported(kHidden, kInter), "DS41 routed geometry is a W4A4 shape");
 
-// FAST / TURBO class and the explicit opt-in. nullptr: selected; else the decline reason (printed once per reason).
-[[nodiscard]] inline const char* decline_reason(bool fast_moe, bool fast_i4_on, bool distributed, bool expert_tp, bool row_split) {
+// FAST / TURBO class and the explicit opt-in. nullptr: selected; else the decline reason (printed once per reason). Two
+// expert-parallel ranks are admitted (each runs its held experts into the half-sum combine); expert TP is not (each rank
+// holds half of every expert's intermediate rows, not the W4A4 shape).
+[[nodiscard]] inline const char* decline_reason(bool fast_moe, bool fast_i4_on, bool expert_tp) {
     if (::strix::moe_core::expert_gemm::override_from_env() != ::strix::moe_core::expert_gemm::Override::w4a4) return "";
     if (!fast_moe) return "needs the FAST MoE profile (ds41-moe-relaxed-v1)";
     if (fast_i4_on) return "the DS41 iu4 routed lever is on";
     if (expert_tp) return "expert tensor parallel runs a half expert set";
-    if (distributed || row_split) return "two-rank runs keep the half-sum combine";
     return nullptr;
 }
 // Per layer: nullptr = this layer runs on the shared body; "" = the policy keeps it at A8 (not a decline); else the reason.
@@ -80,15 +87,27 @@ void run_parallel(unsigned items, const Work& work) {
 
 class Routed {
 public:
-    // The resident step table of one layer (host build, then kept on the device); the expert tensors are device pointers
-    // (resident, or this layer's streamed slot) of the GGUF bytes. Built on the first pass of the layer.
+    // The experts this rank holds, [first, end) of the bank of kExperts (world 1: the whole bank), and the layer count
+    // (one status word per layer). The layer scratch of the codes is sized for the held experts.
+    Routed(std::uint32_t first, std::uint32_t end, std::uint32_t layers) : owned_{first, end} {
+        if (!::strix::moe_core::expert_rows::admits(owned_, kExperts) || layers == 0U)
+            throw std::invalid_argument("deepseek41 prefill: W4A4 owned expert range");
+        scratch_ = Dev<std::uint8_t>(csr::stream_layout(owned_.count(), kHidden, kInter, true).bytes + 256U);
+        status_ = Dev<unsigned>(layers);
+        check(hipMemset(status_.p, 0, std::size_t{layers} * 4U), "w4a4 status init");
+        used_.assign(layers, std::uint8_t{0});
+    }
+    // The resident step table of one layer (host build, then kept on the device) for the held experts; the expert tensors
+    // are device pointers (resident, or this layer's streamed slot) of the GGUF bytes of the held experts (local expert 0
+    // first). Built on the first pass of the layer.
     void ensure_layer(std::uint32_t layer, const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down, hipStream_t st) {
         if (layer >= layers_.size()) layers_.resize(layer + 1U);
         if (layers_[layer].n != 0U) return;
         const auto t0 = std::chrono::steady_clock::now();
+        const unsigned local = owned_.count();
         const std::size_t gate_row = ds41::block_bytes(ds41::WeightFormat::iq2_xxs) * (kHidden / ds41::super_block_elements);
         const std::size_t down_row = ds41::block_bytes(ds41::WeightFormat::q2_k) * (kInter / ds41::super_block_elements);
-        const std::size_t gate_bytes = std::size_t{kExperts} * kInter * gate_row, down_bytes = std::size_t{kExperts} * kHidden * down_row;
+        const std::size_t gate_bytes = std::size_t{local} * kInter * gate_row, down_bytes = std::size_t{local} * kHidden * down_row;
         std::vector<std::uint8_t> host_gate(gate_bytes), host_up(gate_bytes), host_down(down_bytes);
         check(hipStreamSynchronize(st), "w4a4 layer wait");
         check(hipMemcpyAsync(host_gate.data(), gate, gate_bytes, hipMemcpyDeviceToHost, st), "w4a4 gate copy");
@@ -97,9 +116,9 @@ public:
         check(hipStreamSynchronize(st), "w4a4 layer copy");
         const std::size_t gate_steps = ::strix::moe_core::grouped_iu4_g64::rot_step_count(kHidden, 2U * kInter),
                           down_steps = ::strix::moe_core::grouped_iu4_g64::rot_step_count(kInter, kHidden);
-        std::vector<float> steps(csr::step_table_floats(kExperts, kHidden, kInter, true));
+        std::vector<float> steps(csr::step_table_floats(local, kHidden, kInter, true));
         const auto gate_rule = csr::weight_rule(kPolicy.gate_up.weight), down_rule = csr::weight_rule(kPolicy.down.weight);
-        run_parallel(kExperts, [&](unsigned e) {
+        run_parallel(local, [&](unsigned e) {
             std::vector<std::uint8_t> codes(::strix::moe_core::grouped_iu4_g64::code_bytes(kHidden, 2U * kInter));
             const auto matrix_row = [&](const std::uint8_t* base, std::size_t row_bytes, std::size_t width, unsigned row, float* out,
                                         bool iq2) {
@@ -128,38 +147,76 @@ public:
             std::fill(codes.begin(), codes.end(), std::uint8_t{0});
             const std::uint8_t* d = host_down.data() + std::size_t{e} * kHidden * down_row;
             csr::build_matrix([&](unsigned r, float* out) { matrix_row(d, down_row, kInter, r, out, false); }, kInter, kHidden, 0U,
-                              down_rule, codes.data(), steps.data() + std::size_t{kExperts} * gate_steps + std::size_t{e} * down_steps);
+                              down_rule, codes.data(), steps.data() + std::size_t{local} * gate_steps + std::size_t{e} * down_steps);
         });
         layers_[layer] = Dev<float>(steps.size());
         layers_[layer].upload(steps, st);
         check(hipStreamSynchronize(st), "w4a4 steps upload");
-        std::fprintf(stderr, "ds41 prefill: W4A4 step table of layer %u built (%.1f s, %.0f MiB resident)\n", layer, seconds_since(t0),
-                     static_cast<double>(steps.size() * 4U) / 1048576.0);
+        std::fprintf(stderr, "ds41 prefill: W4A4 step table of layer %u built (experts [%u, %u), %.1f s, %.0f MiB resident)\n", layer,
+                     owned_.first, owned_.end, seconds_since(t0), static_cast<double>(steps.size() * 4U) / 1048576.0);
     }
 
-    // One routed pass over `rows` <= capacity rows of this layer into `slots` (raw slot rows [row * K + slot][hidden]).
+    // The layer's codes into the layer scratch, once per layer (ensure_layer first, then before the layer's first pass);
+    // clears the layer's status word. Every pass of the layer reads these codes.
+    void prepare(std::uint32_t layer, const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down, hipStream_t st) {
+        if (layer >= used_.size() || layer >= layers_.size() || layers_[layer].n == 0U)
+            throw std::logic_error("deepseek41 prefill: W4A4 prepare before the layer's step table");
+        check(hipMemsetAsync(status_.p + layer, 0, 4U, st), "w4a4 status clear");
+        const csr::hip::StoredExperts w = stored(gate, up, down);
+        check(csr::hip::enqueue_stream_gguf(w, owned_.count(), kHidden, kInter, true, layers_[layer].p, scratch_.p, st),
+              "w4a4 stream codes");
+        prepared_ = {layer, gate, up, down};
+        used_[layer] = 1U;
+    }
+
+    // One routed pass over `rows` <= capacity rows of this layer into `slots` (raw slot rows [row * K + slot][hidden]; two
+    // ranks: the slots of held experts only), on the codes prepare left. If another layer (or other expert tensors) was
+    // prepared since, this layer's codes are encoded again first (the same bytes).
     void run(std::uint32_t layer, const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down, const std::uint32_t* ids,
              unsigned rows, unsigned capacity, const std::int8_t* codes, const float* deltas, float limit, float* slots, hipStream_t st) {
         reserve(capacity);
-        const csr::hip::StoredExperts w = stored(gate, up, down);
-        check(csr::hip::enqueue_stream_gguf(w, kExperts, kHidden, kInter, true, layers_[layer].p, scratch_.p, st), "w4a4 stream codes");
-        const csr::Image image = csr::stream_image(scratch_.p, layers_[layer].p, kExperts, kHidden, kInter, true);
-        const routed::Buffers b{plan_.p, workspace_.p, slots, status_.p};
-        check(routed::enqueue<kExperts, kTopK>(ids, rows, capacity, routed::A8Rows{codes, deltas, kHidden}, Act{limit}, image, b, st),
-              "w4a4 routed pass");
+        if (!(prepared_ == Prepared{layer, gate, up, down})) prepare(layer, gate, up, down, st);
+        const csr::Image image = csr::stream_image(scratch_.p, layers_[layer].p, owned_.count(), kHidden, kInter, true);
+        const routed::Buffers b{plan_.p, workspace_.p, slots, status_.p + layer};
+        const routed::A8Rows input{codes, deltas, kHidden};
+        if (owned_.whole(kExperts))
+            check(routed::enqueue<kExperts, kTopK>(ids, rows, capacity, input, Act{limit}, image, b, st), "w4a4 routed pass");
+        else
+            check(routed::enqueue_owned<kExperts, kTopK>(ids, rows, capacity, owned_, input, Act{limit}, image, b, st),
+                  "w4a4 owned routed pass");
     }
-    void clear_status(hipStream_t st) { check(hipMemsetAsync(status_.p, 0, 4U, st), "w4a4 status clear"); }
-    // After the layer's passes: a failed plan leaves the slot rows unwritten (refuse), a non-finite row is reported.
-    void finish(std::uint32_t layer, hipStream_t st) {
-        unsigned word = 0;
-        check(hipMemcpyAsync(&word, status_.p, 4U, hipMemcpyDeviceToHost, st), "w4a4 status read");
+    // A new prompt: settle reads the status words of the layers this prompt prepares.
+    void begin_prompt() noexcept {
+        std::fill(used_.begin(), used_.end(), std::uint8_t{0});
+        prepared_ = {};
+    }
+    // After the prompt's work: a failed plan left slot rows unwritten (refuse), a non-finite row is reported. One read of the
+    // status words for the whole prompt (no wait per layer).
+    void settle(hipStream_t st) {
+        if (std::find(used_.begin(), used_.end(), std::uint8_t{1}) == used_.end()) return;
+        std::vector<unsigned> words(used_.size(), 0U);
+        check(hipMemcpyAsync(words.data(), status_.p, words.size() * 4U, hipMemcpyDeviceToHost, st), "w4a4 status read");
         check(hipStreamSynchronize(st), "w4a4 status wait");
-        if ((word & routed::kPlanFailed) != 0U) throw std::runtime_error("deepseek41 prefill: W4A4 routed plan failed (expert id out of range) at layer " + std::to_string(layer));
-        if ((word & routed::kNonFinite) != 0U)
-            std::fprintf(stderr, "ds41 prefill: W4A4 routed pass saw a non-finite value at layer %u\n", layer);
+        std::string failed;
+        for (std::size_t layer = 0; layer < used_.size(); ++layer) {
+            if (used_[layer] == 0U) continue;
+            if ((words[layer] & routed::kPlanFailed) != 0U) failed += (failed.empty() ? "" : ", ") + std::to_string(layer);
+            if ((words[layer] & routed::kNonFinite) != 0U)
+                std::fprintf(stderr, "ds41 prefill: W4A4 routed pass saw a non-finite value at layer %zu\n", layer);
+        }
+        std::fill(used_.begin(), used_.end(), std::uint8_t{0});
+        if (!failed.empty())
+            throw std::runtime_error("deepseek41 prefill: W4A4 routed plan failed (expert id out of range) at layer(s) " + failed);
     }
 
 private:
+    struct Prepared {
+        std::uint32_t layer = 0xFFFFFFFFU;
+        const std::uint8_t* gate = nullptr;
+        const std::uint8_t* up = nullptr;
+        const std::uint8_t* down = nullptr;
+        bool operator==(const Prepared&) const = default;
+    };
     static csr::hip::StoredExperts stored(const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down) {
         const std::size_t gate_row = ds41::block_bytes(ds41::WeightFormat::iq2_xxs) * (kHidden / ds41::super_block_elements);
         const std::size_t down_row = ds41::block_bytes(ds41::WeightFormat::q2_k) * (kInter / ds41::super_block_elements);
@@ -171,18 +228,20 @@ private:
         w.down_type = ::strix::hip_ggml::type_q2_k;
         return w;
     }
+    // The plan and workspace of passes of up to `capacity` rows (the plan table is the bank's in both forms).
     void reserve(unsigned capacity) {
         if (capacity <= capacity_) return;
         using S = routed::Sizes<kExperts, kTopK>;
-        scratch_ = Dev<std::uint8_t>(csr::stream_layout(kExperts, kHidden, kInter, true).bytes + 256U);
         plan_ = Dev<unsigned>(S::plan(capacity) / 4U);
         workspace_ = Dev<std::uint8_t>(S::workspace(capacity, kHidden, kInter));
-        if (status_.p == nullptr) status_ = Dev<unsigned>(1U);
         capacity_ = capacity;
     }
+    routed::Owned owned_;
     std::vector<Dev<float>> layers_;
     Dev<std::uint8_t> scratch_, workspace_;
     Dev<unsigned> plan_, status_;
+    std::vector<std::uint8_t> used_;
+    Prepared prepared_{};
     unsigned capacity_ = 0;
 };
 

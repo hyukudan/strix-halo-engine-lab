@@ -1078,8 +1078,20 @@ void PrefillMoe::half_rows(const float* weights, std::uint32_t first_row, std::u
     v.low_counts = routes_.low_counts + first_row; v.rows = rows; v.top_k = top_k_; v.hidden = w_.hidden; v.half = half; v.out = out;
     enqueue_half_sum(v, stream);
 }
+// The per-row slot order (ascending expert id) and low counts of `rows` rows: the route build's last kernel, alone.
+void PrefillMoe::route_order(const std::uint32_t* ids, std::uint32_t rows, void* stream) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, route_order_kernel, dim3((rows + 255U) / 256U), dim3(256), 0, static_cast<hipStream_t>(stream), ids, rows,
+                         top_k_, split_, routes_);
+    check(hipGetLastError(), "route order launch");
+}
+void PrefillMoe::half_from_slots(const PrefillMoeInputs& in, std::uint32_t half, float* out, void* stream) {
+    if (!covers_half(half) || !in.ids || !in.weights || !out || in.rows == 0U || in.rows > chunk_rows_)
+        throw std::invalid_argument("ds41 prefill MoE slot half: the owned experts must be that half, one chunk of rows");
+    route_order(in.ids, in.rows, stream);
+    half_rows(in.weights, 0U, in.rows, half, out, stream);
+}
 void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillMoeInputs& own, std::uint32_t half, float* out_peer,
-                                    float* out_own, void* stream, void* peer_done) {
+                                    float* out_own, void* stream, void* peer_done, const SlotPass* slot_pass) {
     const bool covers = half == 0U ? first_ == 0U && end_ == split_ : first_ == split_ && end_ == experts_;
     if (half > 1U || !covers || (peer.rows && (!peer.ids || !peer.weights || !peer.codes || !peer.deltas || !out_peer)) ||
         (own.rows && (!own.ids || !own.weights || !own.codes || !own.deltas || !out_own)))
@@ -1110,7 +1122,12 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
         copy(peer, r0, kp, 0U);
         copy(own, r0 + kp - np, n - kp, kp);
         j.rows = n;
-        experts_rows(j, 0U, n, stream);
+        if (slot_pass != nullptr) {
+            (*slot_pass)(j, stream);
+            route_order(j.ids, n, stream);
+        } else {
+            experts_rows(j, 0U, n, stream);
+        }
         half_rows(j.weights, 0U, kp, half, out_peer + static_cast<std::uint64_t>(r0) * H, stream);
         if (peer_done && kp > 0U && r0 + kp == np) check(hipEventRecord(static_cast<hipEvent_t>(peer_done), queue), "peer done");
         half_rows(j.weights, kp, n - kp, half, out_own + static_cast<std::uint64_t>(r0 + kp - np) * H, stream);

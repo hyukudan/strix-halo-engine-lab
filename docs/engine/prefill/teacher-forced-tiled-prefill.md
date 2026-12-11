@@ -205,7 +205,23 @@ Hy4 (known-rows plan, top-16), DS41 (IQ2_XXS / Q2_K, A8 input rows),
 ERNIE (MXFP4, every A4 layer of the policy), GLM and MiniMax (EXL3:
 `moe_core/exl3_rot_source.hpp` rebuilds the plain-basis weight block from
 the trellis, the input and output scales and the 128-point transforms).
-All of them stream the codes per pass at resident steps.
+All of them stream the codes at resident steps.
+
+A rank that holds part of the expert bank (expert parallel) calls
+`routed_iu4a4::enqueue_owned` with its `expert_rows::OwnerRange`: the
+image holds only that rank's experts, routes to the other rank's experts
+are left out of the plan (their slot rows are not written), and an id
+past the bank still fails the plan. DS41 on two ranks (expert parallel,
+not expert TP) binds it: each rank's step table and code scratch cover
+its 192 experts, and `PrefillMoe::half_from_slots` sums the rank's slot
+rows in the half-sum order, so `y = (shared + low) + high` keeps its
+canonical form and only the products change. DS41 encodes a layer's codes
+once per layer (the encoder is a pure function of the stored experts and
+the steps, so the bits equal an encode per pass) and reads the W4A4
+status of every layer once, after the prompt. Under the D1 prefill
+composition both ranks vote the switch together with the D1 fingerprint;
+the route is reported as `d1+w4a4`, and a pair that disagrees declines
+D1 on both ranks.
 
 The moments come from a capture run: `STRIX_IU4_TAP_DIR=DIR` on the
 grouped WMMA prompt MoE records every prompt row as the gate/up input and
