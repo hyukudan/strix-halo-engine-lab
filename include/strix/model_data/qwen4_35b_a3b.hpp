@@ -67,7 +67,7 @@ inline constexpr std::string_view block_drafter_tap = "block-input";
 namespace block_shortlist {
 inline constexpr std::int64_t control_begin = 248044;
 inline constexpr std::int64_t control_end = 248320;
-inline constexpr bool default_on = true;
+inline constexpr bool default_on = false;
 inline constexpr std::int64_t dynamic_rows = 4096;
 inline constexpr std::int64_t miss_trigger = 4;
 inline constexpr std::int64_t miss_window = 64;

@@ -162,9 +162,14 @@ the ids equal those of the same command without `--dflash`.
 - The shortlist head scores the static ids, the control ids and the hot-rare slots of
   `[drafter.policy.block_shortlist]` instead of every id, through the same head; a miss
   window returns a pass to the full head. A candidate's logit is the full head's logit of
-  that id. The model file turns it on under the fast and turbo profiles
-  (`default_on`); `STRIX_DFLASH_SHORTLIST_HEAD=0` restores the full head on every pass. The
-  policy values have no device receipt of the gain yet.
+  that id. It is opt-in: `STRIX_DFLASH_SHORTLIST_HEAD=1` under the fast and turbo profiles
+  (the model file declares `default_on = false`); unset or `0`, every pass scores the full
+  head. The lever has no device receipt of a throughput gain yet, it lowered acceptance on
+  the device run of the speculation arm, and a shortlist pass is never replayed from the
+  draft graph.
+- The drafter runs on its own device stream. `STRIX_DFLASH_GRAPH=1` (opt-in) records and
+  replays its draft pass; a refused recording names its cause on stderr
+  ([block drafter levers](../engine/speculative/block-drafter-levers.md)).
 - The speculation arm binds the width planner of `[drafter.policy.burst]`: each round's
   verify width is planned from the pass's own selector probabilities and recorded; the plan
   shortens the proposal automatically with adaptive width after observing a verify cost.

@@ -37,7 +37,9 @@ policy. The adapter supplies them through `shortlist_geometry()`, `shortlist_pre
 nothing is compiled in. The serve layer must also report each lane's prompt and committed ids
 (`observe_prompt_tokens`, `observe_committed_tokens`). Otherwise the lane's pass holds the full head (`unfed`).
 
-A model may declare the lever on by default (`default_on` of its `[drafter.policy.block_shortlist]`). The binding
+A model may declare the lever on by default (`default_on` of its `[drafter.policy.block_shortlist]`), once it has a
+measured throughput gain against the full head; Qwen4-35B-A3B declares `default_on = false` and takes the lever only
+on an explicit `STRIX_DFLASH_SHORTLIST_HEAD=1`. The binding
 then answers the unset switch with `1` under FAST and TURBO when its rows are available
 (`profile::drafter::with_shortlist_default`); `STRIX_DFLASH_SHORTLIST_HEAD=0` restores the full head, and EXACT and
 the other tiers never take the default. The resident decoder's drafter (`spec::dflash::Resident`, the Inkling 2

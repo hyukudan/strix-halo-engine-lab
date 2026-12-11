@@ -209,13 +209,19 @@ shortlist_control = [248044, 248320]
 
 # Shortlist head of the block drafter (STRIX_DFLASH_SHORTLIST_HEAD): the ids below static_rows, the control range and
 # dynamic_rows hot-rare slots are scored instead of the 248,320-row head; a lane that misses miss_trigger times in
-# miss_window committed ids returns to the full head. default_on: the --dflash binding of this model runs it under
-# the fast and turbo profiles when the switch is unset (STRIX_DFLASH_SHORTLIST_HEAD=0 restores the full head on every
-# pass). Drafts only: the target verifies every emitted id, so the generated ids do not depend on it. Values without
-# a device receipt of the gain: the control range is declared from the end-of-sequence id up and has not been checked
-# against the tokenizer.
+# miss_window committed ids returns to the full head. Drafts only: the target verifies every emitted id, so the
+# generated ids do not depend on it.
+# default_on = false: the --dflash binding of this model runs the full head on every pass unless
+# STRIX_DFLASH_SHORTLIST_HEAD=1 asks for the shortlist head (FAST and TURBO admit it). The lever has no device receipt
+# of a throughput gain, which a default needs. On the gfx1151 device run of the speculation arm the full head
+# (STRIX_DFLASH_SHORTLIST_HEAD=0) accepted 2.89 tokens per round against 2.40 with the shortlist head (+20.4 %): an
+# acceptance observation, not a throughput receipt. A shortlist pass is also always eager, so with the lever on the
+# drafter's draft-pass graph (STRIX_DFLASH_GRAPH=1) replays almost no pass. It returns to a default only with an
+# interleaved tokens-per-second comparison against the full head on prose, code and non-English text. The geometry
+# values have no device receipt either: the control range is declared from the end-of-sequence id up and has not
+# been checked against the tokenizer.
 [drafter.policy.block_shortlist]
-default_on = true
+default_on = false
 static_rows = 98304
 dynamic_rows = 4096
 control_begin = 248044
