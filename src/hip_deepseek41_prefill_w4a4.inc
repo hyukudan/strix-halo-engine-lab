@@ -230,11 +230,9 @@ public:
         const csr::Image image = csr::stream_image(codes_image, layers_[layer].p, owned_.count(), kHidden, kInter, true);
         const routed::Buffers b{plan_.p, workspace_.p, slots, status_.p + layer};
         const routed::A8Rows input{codes, deltas, kHidden};
-        if (owned_.whole(kExperts))
-            check(routed::enqueue<kExperts, kTopK>(ids, rows, capacity, input, Act{limit}, image, b, st), "w4a4 routed pass");
-        else
-            check(routed::enqueue_owned<kExperts, kTopK>(ids, rows, capacity, owned_, input, Act{limit}, image, b, st),
-                  "w4a4 owned routed pass");
+        // OwnedView handles both whole-bank [0, kExperts) and rank-local [first, end) identically, avoiding a duplicate View instantiation.
+        check(routed::enqueue_owned<kExperts, kTopK>(ids, rows, capacity, owned_, input, Act{limit}, image, b, st),
+              "w4a4 owned routed pass");
     }
     // A new prompt: settle reads the status words of the layers this prompt prepares. Resident codes an earlier prompt
     // encoded but never settled (a failed or aborted run) lose their key: this prompt encodes them again.
