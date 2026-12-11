@@ -252,11 +252,17 @@ pointers) and its step table stand. Only the buffer the passes read
 changes, so outputs are bitwise those of `0`; this still needs the
 device comparison of the complete logits before a receipt may say so.
 `N` caches at most N layers and `auto` every W4A4 layer, in both cases
-only as many as fit: a new buffer must fit the free device memory after
-the step tables, the scratch, the plan and workspace, the MoE scratch of
-the widest window and a reserve of the larger of 6 GiB and one sixteenth
-of the device total. A count that does not fit is lowered; it never
-declines W4A4 and never narrows a MoE window. Two ranks send their
+only as many as fit: a new buffer must fit the free device memory,
+clamped to the host's MemAvailable, after the step tables, the scratch,
+the plan and workspace, the MoE scratch of the widest window and a
+reserve of the largest of 6 GiB, one sixteenth of the device total and
+the shared host memory floor. A count that does not fit is lowered; it
+never narrows a MoE window. A later prompt whose W4A4 admission is short
+of memory frees every code buffer first (after a stream wait; the step
+tables stay) and checks again, so the cache never declines W4A4. A
+buffer's key counts for later prompts only after its prompt settled; a
+failed or aborted prompt leaves no key, and the next prompt encodes that
+layer again. Two ranks send their
 counts with the W4A4 vote and both cache the smaller one, so they hold
 the same layers. A declined vote releases the buffers with the rest of
 the W4A4 memory. In the summary, `cached_layers` counts the run's layers

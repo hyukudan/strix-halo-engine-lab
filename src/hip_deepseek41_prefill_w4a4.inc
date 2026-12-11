@@ -24,7 +24,10 @@
 // Resident codes (STRIX_DS41_W4A4_CACHE_LAYERS, default 0): the first layers of a run's W4A4 set each get a code buffer of
 // their own instead of the shared scratch. The first prompt encodes into it with the same encoder; while the layer's key
 // (layer and expert tensor pointers, the key of the scratch) and its step table stand, later prompts skip that encode and
-// read the same bytes. Only the buffer the passes read changes, so the bits are those of the scratch route.
+// read the same bytes. Only the buffer the passes read changes, so the bits are those of the scratch route. A key encoded
+// by a prompt counts for later prompts only after that prompt's settle waited for the stream; a prompt that never settled
+// (a failed or aborted run) leaves no key (begin_prompt drops it). The buffers never decline W4A4: an admission short of
+// memory evicts them first (evict_cache).
 
 namespace w4a4 {
 
@@ -106,6 +109,7 @@ public:
         cache_.resize(layers);
         cache_key_.assign(layers, Prepared{});
         cache_on_.assign(layers, std::uint8_t{0});
+        unsettled_.assign(layers, std::uint8_t{0});
     }
     ~Routed() {
         for (auto& e : events_)
@@ -134,17 +138,23 @@ public:
     // How many of the first `want` layers of `mask` can hold resident codes when `budget` bytes may still be allocated
     // for them (layers that already hold a buffer cost nothing). Nothing is allocated.
     [[nodiscard]] unsigned cache_fit(const std::vector<std::uint8_t>& mask, unsigned want, std::size_t budget) const {
-        unsigned fit = 0;
-        std::size_t need = 0;
-        for (std::size_t l = 0; l < std::min(mask.size(), layers_.size()) && fit < want; ++l) {
-            if (mask[l] == 0U) continue;
-            if (cache_[l].n == 0U) {
-                if (need + cache_bytes() > budget) break;
-                need += cache_bytes();
-            }
-            ++fit;
-        }
-        return fit;
+        std::vector<std::uint8_t> held(cache_.size(), std::uint8_t{0});
+        for (std::size_t l = 0; l < cache_.size(); ++l) held[l] = cache_[l].n != 0U ? 1U : 0U;
+        return ::strix::ds41::w4a4_cache::fit(mask, held, want, cache_bytes(), budget);
+    }
+    // Frees every resident code buffer (an admission short of memory: the cache never declines W4A4). Waits for the
+    // stream first (passes already enqueued may still read them); the step tables, the scratch and the plan / workspace
+    // stay. Returns how many buffers were freed (0: none held, no wait).
+    unsigned evict_cache(hipStream_t st) {
+        unsigned freed = 0;
+        for (const auto& codes : cache_) freed += codes.n != 0U ? 1U : 0U;
+        if (freed == 0U) return 0U;
+        check(hipStreamSynchronize(st), "w4a4 resident codes evict");
+        for (auto& codes : cache_) codes = Dev<std::uint8_t>();
+        std::fill(cache_key_.begin(), cache_key_.end(), Prepared{});
+        std::fill(cache_on_.begin(), cache_on_.end(), std::uint8_t{0});
+        std::fill(unsettled_.begin(), unsettled_.end(), std::uint8_t{0});
+        return freed;
     }
     // The layers of `mask` whose passes read resident codes (after allocate).
     [[nodiscard]] unsigned cached_layers(const std::vector<std::uint8_t>& mask) const {
@@ -177,6 +187,7 @@ public:
         for (auto& codes : cache_) codes = Dev<std::uint8_t>();
         std::fill(cache_key_.begin(), cache_key_.end(), Prepared{});
         std::fill(cache_on_.begin(), cache_on_.end(), std::uint8_t{0});
+        std::fill(unsettled_.begin(), unsettled_.end(), std::uint8_t{0});
         scratch_ = Dev<std::uint8_t>();
         workspace_ = Dev<std::uint8_t>();
         plan_ = Dev<unsigned>();
@@ -225,8 +236,12 @@ public:
             check(routed::enqueue_owned<kExperts, kTopK>(ids, rows, capacity, owned_, input, Act{limit}, image, b, st),
                   "w4a4 owned routed pass");
     }
-    // A new prompt: settle reads the status words of the layers this prompt prepares.
+    // A new prompt: settle reads the status words of the layers this prompt prepares. Resident codes an earlier prompt
+    // encoded but never settled (a failed or aborted run) lose their key: this prompt encodes them again.
     void begin_prompt() noexcept {
+        for (std::size_t l = 0; l < unsettled_.size(); ++l)
+            if (unsettled_[l] != 0U) cache_key_[l] = {};
+        std::fill(unsettled_.begin(), unsettled_.end(), std::uint8_t{0});
         std::fill(used_.begin(), used_.end(), std::uint8_t{0});
         prepared_ = {};
         built_now_ = 0;
@@ -249,6 +264,7 @@ public:
         std::vector<unsigned> words(used_.size(), 0U);
         check(hipMemcpyAsync(words.data(), status_.p, words.size() * 4U, hipMemcpyDeviceToHost, st), "w4a4 status read");
         check(hipStreamSynchronize(st), "w4a4 status wait");
+        std::fill(unsettled_.begin(), unsettled_.end(), std::uint8_t{0});  // the prompt's encodes are complete: keys stand
         timing.encodes = timed_;
         for (unsigned i = 0; i < timed_; ++i) {
             float steps = 0.0F, encode = 0.0F;
@@ -319,7 +335,10 @@ private:
         check(csr::hip::enqueue_stream_gguf(w, owned_.count(), kHidden, kInter, true, layers_[layer].p, codes, st), "w4a4 stream codes");
         check(hipEventRecord(ev[2], st), "w4a4 timing");
         if (codes == scratch_.p) prepared_ = key;
-        else cache_key_[layer] = key;
+        else {
+            cache_key_[layer] = key;  // serves this prompt's later passes; later prompts only after settle
+            unsettled_[layer] = 1U;
+        }
         used_[layer] = 1U;
     }
     // The resident code buffers of the first `count` layers of `mask`, at most `limit` buffers held (allocate).
@@ -342,6 +361,7 @@ private:
                 waited = true;
                 cache_[l] = Dev<std::uint8_t>();
                 cache_key_[l] = {};
+                unsettled_[l] = 0U;
                 --held;
                 return true;
             }
@@ -380,11 +400,11 @@ private:
     Dev<unsigned> plan_, status_;
     std::vector<std::uint8_t> built_, used_;
     Prepared prepared_{};
-    // Resident codes: per layer its buffer (empty: none), the key its bytes were encoded from (default: not encoded) and
-    // whether this admission's passes read it.
+    // Resident codes: per layer its buffer (empty: none), the key its bytes were encoded from (default: not encoded),
+    // whether this admission's passes read it and whether that key was encoded by a prompt that has not settled yet.
     std::vector<Dev<std::uint8_t>> cache_;
     std::vector<Prepared> cache_key_;
-    std::vector<std::uint8_t> cache_on_;
+    std::vector<std::uint8_t> cache_on_, unsettled_;
     unsigned hits_ = 0;
     std::vector<std::array<hipEvent_t, 3>> events_;  // per encode of a prompt: before the search, before the encode, after
     unsigned capacity_ = 0, built_now_ = 0, timed_ = 0, mc_ = 0;

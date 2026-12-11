@@ -40,6 +40,7 @@
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_formats.hpp"
 #include "strix/ds41_fast_profile.hpp"
+#include "strix/ds41_w4a4_cache.hpp"
 #include "strix/hip_ds41_layer.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 #include "strix/hip_ds41_rn_table.hpp"
@@ -358,9 +359,10 @@ std::uint32_t w4a4_min_rows() { return strix::envcfg::number<std::uint32_t>("STR
 // STRIX_MOE_EXPERT_GEMM=w4a4: how many of a run's W4A4 layers (the first ones) keep their codes resident between prompts
 // (w4a4::Routed, one buffer of the layer scratch's size each; bitwise: the same encoder writes them once and later
 // prompts skip that encode). Default 0: every layer encodes into the one scratch, each prompt. N: at most N layers;
-// `auto`: every W4A4 layer. Either way only as many as fit the device's free memory after the step tables, the scratch,
-// the widest MoE window and a reserve (Impl::w4a4_cache_fit), so the cache never declines W4A4 or narrows a window; two
-// ranks take the smaller count of the pair. kW4a4CacheAuto: `auto`.
+// `auto`: every W4A4 layer. Either way only as many as fit the free memory (device, clamped to the host MemAvailable)
+// after the step tables, the scratch, the widest MoE window and a reserve (Impl::w4a4_cache_fit), so the cache never
+// narrows a window; an admission short of memory frees the buffers before it would decline W4A4 (check_w4a4). Two ranks
+// take the smaller count of the pair. kW4a4CacheAuto: `auto`.
 inline constexpr std::uint32_t kW4a4CacheAuto = 0xFFFFFFFFU;
 std::uint32_t w4a4_cache_layers() {
     const char* raw = strix::envcfg::text("STRIX_DS41_W4A4_CACHE_LAYERS");
@@ -955,7 +957,9 @@ struct DevicePrefill::Impl {
     }
     // W4A4 memory check on this rank (nothing is allocated): the step tables of the layers in `mask` (w4a4::layer_mask),
     // the layer scratch and the plan / workspace of the widest MoE window, against the device's free memory less 1/32 of
-    // its total (the allocations of the run made after admission). Returns "" or the decline reason.
+    // its total (the allocations of the run made after admission). Resident codes never decline W4A4: when the check
+    // fails while the cache holds code buffers, they are freed (after a stream wait; the step tables stay) and the device
+    // is queried again. Returns "" or the decline reason.
     [[nodiscard]] std::string check_w4a4(const std::vector<std::uint8_t>& mask) {
         const auto& c = model.config;
         if (!w4a4_routed) w4a4_routed = std::make_unique<w4a4::Routed>(expert_first, expert_end, c.num_hidden_layers);
@@ -963,8 +967,11 @@ struct DevicePrefill::Impl {
         if (need == 0U) return {};
         std::size_t free_bytes = 0, total_bytes = 0;
         if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) return "device memory query failed";
+        if (!ds41::w4a4_cache::fits(need, total_bytes / 32U, free_bytes) && w4a4_routed->evict_cache(stream) != 0U &&
+            hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess)
+            return "device memory query failed";
         const std::size_t headroom = total_bytes / 32U;
-        if (need + headroom > free_bytes) {
+        if (!ds41::w4a4_cache::fits(need, headroom, free_bytes)) {
             char why[160];
             constexpr double gib = 1073741824.0;
             std::snprintf(why, sizeof why, "device memory: needs %.2f GiB + %.2f GiB headroom, %.2f GiB free", static_cast<double>(need) / gib,
@@ -981,18 +988,18 @@ struct DevicePrefill::Impl {
     // How many of the first layers of `mask` this rank can give resident codes (after check_w4a4 admitted; nothing is
     // allocated): new buffers must fit the free device memory less what check_w4a4 counted, the MoE scratch of the widest
     // window when it is not that wide yet (its growth is decided from free memory inside the run), and a reserve of
-    // max(6 GiB, total / 16) for the run's other allocations. Buffers a layer already holds cost nothing.
+    // max(6 GiB, total / 16, the host floor) for the run's other allocations; the free memory is clamped to the host's
+    // MemAvailable (ds41::w4a4_cache::budget). Buffers a layer already holds cost nothing.
     [[nodiscard]] unsigned w4a4_cache_fit(const std::vector<std::uint8_t>& mask) {
         const unsigned want = w4a4_cache_limit();
         if (want == 0U || !w4a4_routed) return 0U;
         std::size_t budget = 0, free_bytes = 0, total_bytes = 0;
         if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
             const unsigned capacity = w4a4_capacity();
-            std::size_t held_back = w4a4_routed->missing_bytes(mask, capacity) + std::max(std::size_t{6} << 30U, total_bytes / 16U);
+            std::uint64_t held_back = w4a4_routed->missing_bytes(mask, capacity);
             if (!moe || moe->chunk_rows() < capacity)
-                held_back += static_cast<std::size_t>(
-                    ds41::prefill_moe_layout(capacity, w4a4::kTopK, expert_end - expert_first, w4a4::kHidden, w4a4::kInter, 0U).bytes);
-            if (free_bytes > held_back) budget = free_bytes - held_back;
+                held_back += ds41::prefill_moe_layout(capacity, w4a4::kTopK, expert_end - expert_first, w4a4::kHidden, w4a4::kInter, 0U).bytes;
+            budget = static_cast<std::size_t>(ds41::w4a4_cache::budget(free_bytes, total_bytes, held_back, ::strix::host_memory::read_meminfo()));
         }
         return w4a4_routed->cache_fit(mask, want, budget);
     }
