@@ -21,6 +21,23 @@ using strix::ArithmeticLineage;
 using strix::ArithmeticProducer;
 using strix::ArithmeticRowInterval;
 
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(__SANITIZE_UNDEFINED__)
+#define STRIX_LINEAGE_SLOW_BUILD 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+#define STRIX_LINEAGE_SLOW_BUILD 1
+#endif
+#endif
+#if !defined(STRIX_LINEAGE_SLOW_BUILD) && !defined(NDEBUG)
+#define STRIX_LINEAGE_SLOW_BUILD 1
+#endif
+#if defined(STRIX_LINEAGE_SLOW_BUILD)
+constexpr double kLatencyBoundMs = 10000.0;
+#else
+constexpr double kLatencyBoundMs = 250.0;
+#endif
+
 int failures = 0;
 void expect(bool ok, const char* message) {
     if (!ok) {
@@ -151,7 +168,10 @@ void long_horizon_scale_and_latency() {
     const auto& history = std::as_const(session.intervals); // read-only access keeps the certificate
     expect(history[0].begin == 0U && history[windows - 1U].end == 2U * windows, "first and last cuts are exact");
     expect(session.intervals.certified() && lease_base.intervals.certified(), "steady state stays certified");
-    expect(elapsed < 250.0, "131072-window lineage latency gate (< 250 ms)");
+    // O(1) per window is proven above by the certificates and shared chunks; the wall-clock bound
+    // only catches gross regressions (an O(n) window would take minutes). Sanitizer and unoptimized
+    // builds get a generous bound so loaded or instrumented runners never flake.
+    expect(elapsed < kLatencyBoundMs, "131072-window lineage latency gate");
     // One full slow walk agrees with the O(1) digest.
     const auto flat = session.intervals.to_vector();
     expect(session.history_identity == reference_identity(flat), "rolling identity at 131072 equals the flat walk");
@@ -273,6 +293,38 @@ void history_bound_and_memory_charge() {
     std::cout << "slot lineage charge: 8K=" << slot_lineage(8192U) << " B, 256K=" << slot_lineage(262144U)
               << " B (legacy 256K=" << legacy(262144U) << " B)\n";
 }
+// Moves leave the source empty, so later queries on it are defined (like std::vector).
+void moved_from_log_is_empty() {
+    const auto reference = windows_lineage(200); // sealed chunks plus a tail
+    const auto empty_digest = ArithmeticIntervalLog{}.digest();
+    auto check_empty = [&](const ArithmeticIntervalLog& log, const char* what) {
+        const auto d = log.digest();
+        expect(log.empty() && log.size() == 0U && log.capacity() == 0U && !log.certified() &&
+                   log.begin() == log.end() && log.to_vector().empty() && log == ArithmeticIntervalLog{} &&
+                   d.prefix_hash == empty_digest.prefix_hash && !d.well_formed,
+               what);
+    };
+    {
+        auto source = reference;
+        ArithmeticLineage target{std::move(source)};
+        check_empty(source.intervals, "move construction leaves the source empty");
+        expect(target.intervals == reference.intervals && target.intervals.certified(),
+               "move construction transfers the history");
+        source.intervals.push_back(reference.intervals[0]);
+        expect(source.intervals.size() == 1U, "a moved-from log is reusable");
+    }
+    {
+        auto source = reference;
+        ArithmeticLineage target = windows_lineage(3);
+        target = std::move(source);
+        check_empty(source.intervals, "move assignment leaves the source empty");
+        expect(target.intervals == reference.intervals && strix::arithmetic_lineage_valid(target, 400),
+               "move assignment transfers the history");
+        auto& alias = target.intervals;
+        target.intervals = std::move(alias);
+        expect(target.intervals == reference.intervals, "self move assignment keeps the history");
+    }
+}
 } // namespace
 
 int main() {
@@ -281,6 +333,7 @@ int main() {
         long_horizon_scale_and_latency();
         cow_isolation_and_tamper_detection();
         history_bound_and_memory_charge();
+        moved_from_log_is_empty();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         return EXIT_FAILURE;

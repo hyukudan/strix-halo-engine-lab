@@ -8,6 +8,7 @@
 #include <iterator>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace strix {
@@ -121,9 +122,27 @@ public:
     template <std::input_iterator It>
     ArithmeticIntervalLog(It first, It last) { for (; first != last; ++first) push_back(*first); }
     ArithmeticIntervalLog(const ArithmeticIntervalLog&) noexcept = default;
-    ArithmeticIntervalLog(ArithmeticIntervalLog&&) noexcept = default;
+    // Moves leave the source empty (size 0, no chunks), like a moved-from std::vector,
+    // so any later query or destruction of it is well defined.
+    ArithmeticIntervalLog(ArithmeticIntervalLog&& other) noexcept
+        : sealed_(std::move(other.sealed_)),
+          tail_(std::move(other.tail_)),
+          size_(std::exchange(other.size_, std::size_t{0})),
+          sealed_count_(std::exchange(other.sealed_count_, std::size_t{0})),
+          sealed_serial_exec_id_(std::exchange(other.sealed_serial_exec_id_, std::uint64_t{0})),
+          sealed_certified_(std::exchange(other.sealed_certified_, true)) {}
     ArithmeticIntervalLog& operator=(const ArithmeticIntervalLog&) noexcept = default;
-    ArithmeticIntervalLog& operator=(ArithmeticIntervalLog&&) noexcept = default;
+    ArithmeticIntervalLog& operator=(ArithmeticIntervalLog&& other) noexcept {
+        if (this != &other) {
+            sealed_ = std::move(other.sealed_);
+            tail_ = std::move(other.tail_);
+            size_ = std::exchange(other.size_, std::size_t{0});
+            sealed_count_ = std::exchange(other.sealed_count_, std::size_t{0});
+            sealed_serial_exec_id_ = std::exchange(other.sealed_serial_exec_id_, std::uint64_t{0});
+            sealed_certified_ = std::exchange(other.sealed_certified_, true);
+        }
+        return *this;
+    }
     ArithmeticIntervalLog& operator=(std::initializer_list<ArithmeticRowInterval> items);
     ~ArithmeticIntervalLog() = default;
 
