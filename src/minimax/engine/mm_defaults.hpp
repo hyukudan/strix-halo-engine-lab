@@ -156,6 +156,9 @@ bool product_option(const std::string& a, const std::function<std::string()>& ne
 // Cache / receipt identity of the active prefill policies; empty with every governed row at its builtin and the EXL3
 // MoE format. This field's omission alone does not establish complete cache compatibility.
 std::string prefill_identity(const Lookup& env);
+// Numerical fields of the session-cache compatibility record: "prefill-policies" (prefill_identity, when non-empty) and
+// "decode-wire" (decode_wire identity, when packed). Empty on the EXACT / FP32 path, so its records are unchanged.
+std::map<std::string, std::string> session_cache_identity_fields(const Lookup& env);
 inline constexpr char kInvariantOrderId[] = "mmx-pf-linear-s1-v1";
 // STRIX_MM_PF_DENSE_TAIL_FIXED=1 (opt-in row of profile_table, read the same way by rank and serve; unset or 0 =
 // library tails, other values throw): with the invariant order the dense MLP tails also take the fixed order. Throws

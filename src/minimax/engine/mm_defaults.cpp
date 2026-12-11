@@ -559,6 +559,14 @@ std::string prefill_identity(const Lookup& env) {
     return out;
 }
 
+std::map<std::string, std::string> session_cache_identity_fields(const Lookup& env) {
+    std::map<std::string, std::string> fields;
+    if (auto policy = prefill_identity(env); !policy.empty()) fields["prefill-policies"] = std::move(policy);
+    // The profile word is not part of the hashed environment, so the decode wire it selects must be named here.
+    if (const auto wire = decode_wire(env); wire.packed()) fields["decode-wire"] = wire.identity;
+    return fields;
+}
+
 profile::ExecutionReceipt host_receipt(const Lookup& env) {
     profile::ExecutionReceipt receipt;
     receipt.engine = "minimax-m3.1";

@@ -60,10 +60,10 @@ Runtime::Runtime(engine::Engine &e, dspark::DeviceDrafter *d,
   // Active FAST prefill policies (and the FAST_I4 MoE format) change the parked state: a cache written under them
   // must not restore into another identity. Absent with every governed row at its builtin; executable and raw
   // environment hashing still govern complete cache compatibility, including bundle versus explicit selection.
-  if (const auto policy = strix::minimax::defaults::prefill_identity(
-          [](const char* key) -> const char* { return std::getenv(key); });
-      !policy.empty())
-    fields["prefill-policies"] = policy;
+  // A packed decode wire adds "decode-wire": the profile word that selects it is not in the hashed environment.
+  for (auto &[key, value] : strix::minimax::defaults::session_cache_identity_fields(
+           [](const char* name) -> const char* { return std::getenv(name); }))
+    fields[key] = std::move(value);
   // Capture architecture + loaded runtime version through the drafter's
   // HIP-free query.
   fields["gpu-runtime"] = dspark::DeviceDrafter::runtime_identity();

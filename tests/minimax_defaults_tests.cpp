@@ -125,6 +125,19 @@ void test_decode_wire_bf16() {
         } catch (const std::invalid_argument&) { rejected = true; }
         check(rejected == !lossy, "decode BF16 rejects EXACT only");
     }
+    {  // session-cache compatibility: with the bundle off, prefill identities collide; the decode wire separates them
+        EnvMap exact{{md::kProductProfileEnv, "exact"}, {"STRIX_MM_FAST_PREFILL", "0"}};
+        EnvMap fast{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_FAST_PREFILL", "0"}};
+        EnvMap fast_off = fast;
+        fast_off["STRIX_MM_DECODE_WIRE_BF16"] = "0";
+        check(md::prefill_identity(lookup(exact)) == md::prefill_identity(lookup(fast)), "bundle-off prefill identities agree");
+        const auto e = md::session_cache_identity_fields(lookup(exact));
+        const auto f = md::session_cache_identity_fields(lookup(fast));
+        check(e.count("decode-wire") == 0 && f.count("decode-wire") == 1 &&
+                  f.at("decode-wire") == md::kDecodeWireIdentity && e != f,
+              "session cache keys separate the BF16 decode wire from FP32");
+        check(md::session_cache_identity_fields(lookup(fast_off)) == e, "decode wire OFF keeps the FP32 session key");
+    }
     {  // no profile word (the engine's standard column): FP32
         EnvMap none;
         check(md::decode_wire_format(lookup(none)) == F::f32, "decode wire without a profile word is FP32");
