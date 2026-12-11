@@ -119,7 +119,11 @@ jobs:
           python3 -B tools/strix-gate/test_gate_v2.py
           python3 -B tools/strix-gate/test_promote.py
 
-  host-build:
+  # The required check `host-build` is the gate job at the end of this section: it passes only when host-core and
+  # host-aux passed (or were both skipped for a documentation-only change) and their two CTest parts are exactly the
+  # registered host tests, each with a complete passing receipt. host-core holds the long compile; host-aux runs the
+  # build-independent Python ctest shards (HOST_AUX_CTEST_REGEX) and the standalone host trees beside it.
+  host-core:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -127,9 +131,11 @@ jobs:
       CCACHE_DIR: /home/runner/.ccache-host
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPRESS: 'true'
-      CCACHE_MAXSIZE: 1G
+      # One RelWithDebInfo tree needs more than 1G; the cache is trimmed to this run's working set before saving.
+      CCACHE_MAXSIZE: 3G
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      HOST_AUX_CTEST_REGEX: '^strix-option-qual-end-to-end-tests-[0-9]+$'
     steps:
       - uses: actions/checkout@v4
 
@@ -142,7 +148,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends ccache python3-numpy
           python3 -c 'import numpy; print("numpy", numpy.__version__)'
           ccache --version | head -1
-          ccache --zero-stats
 
       # A pull request reads its own newest cache, else main's newest; its saves stay in its own scope.
       - name: Restore compiler cache
@@ -151,6 +156,13 @@ jobs:
           path: ~/.ccache-host
           key: ccache-v1-host-${{ runner.os }}-gcc-relwithdebinfo-${{ github.sha }}
           restore-keys: ccache-v1-host-${{ runner.os }}-gcc-relwithdebinfo-
+
+      # After the restore, so the statistics describe this run only.
+      - name: Start compiler cache statistics
+        shell: bash
+        run: |
+          ccache --zero-stats
+          echo "CCACHE_RUN_START=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Configure, build and test core
         shell: bash
@@ -161,10 +173,14 @@ jobs:
               -DPython3_EXECUTABLE="$(command -v python3)"
             cmake --build build --parallel "$(nproc)"
             # Declare all registered names before execution; this inventory is
-            # host coverage only, not native/model qualification.
+            # host coverage only, not native/model qualification. The names HOST_AUX_CTEST_REGEX matches
+            # run in host-aux; the host-build gate proves the two parts are exactly this inventory.
             ctest --test-dir build --show-only=json-v1 > host-ctest-registered.json
-            python3 -c 'import json; from pathlib import Path; data=json.loads(Path("host-ctest-registered.json").read_text()); Path("host-ctest-expected.json").write_text(json.dumps([row["name"] for row in data["tests"]])+"\n")'
-            ctest --test-dir build --parallel "$(nproc)" --output-on-failure --output-junit "$PWD/host-ctest-junit.xml"
+            python3 -B tools/ci/ctest_partition.py split --registered host-ctest-registered.json \
+              --moved-regex "$HOST_AUX_CTEST_REGEX" \
+              --kept-out host-ctest-expected.json --moved-out host-ctest-moved-to-aux.json
+            ctest --test-dir build --parallel "$(nproc)" --output-on-failure -E "$HOST_AUX_CTEST_REGEX" \
+              --output-junit "$PWD/host-ctest-junit.xml"
           } 2>&1 | tee host-build.log
 
       - name: Preserve individual host test outcomes
@@ -179,6 +195,111 @@ jobs:
             --expected-names host-ctest-expected.json \
             --junit host-ctest-junit.xml --stage host \
             --output host-ctest-evidence.json
+
+      - name: Compiler cache statistics
+        if: always()
+        shell: bash
+        run: ccache --show-stats || true
+
+      # Keep only the entries this run used (a hit refreshes an entry's time), so the saved cache is this tree's
+      # working set and not an accumulation of older commits. A failed run keeps everything.
+      - name: Trim compiler cache to this run
+        if: success()
+        shell: bash
+        run: |
+          ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+          ccache --show-stats | grep -E 'Cache size' || true
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache-host
+          key: ccache-v1-host-${{ runner.os }}-gcc-relwithdebinfo-${{ github.sha }}-${{ github.run_id }}
+
+      - name: Upload host build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-build-log
+          path: |
+            host-build.log
+            host-ctest-registered.json
+            host-ctest-expected.json
+            host-ctest-moved-to-aux.json
+            host-ctest-junit.xml
+            host-ctest-evidence.json
+            build/Testing/Temporary/LastTest.log
+            build/Testing/Temporary/LastTestsFailed.log
+          if-no-files-found: warn
+
+  host-aux:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: /home/runner/.ccache-host-aux
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: 'true'
+      CCACHE_MAXSIZE: 1G
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      HOST_AUX_CTEST_REGEX: '^strix-option-qual-end-to-end-tests-[0-9]+$'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ccache and Python test dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache python3-numpy
+          python3 -c 'import numpy; print("numpy", numpy.__version__)'
+          ccache --version | head -1
+
+      # Release trees only (the Gemma parity tree, the standalone projects and labs): a cache of their own, so these
+      # objects never evict host-core's RelWithDebInfo entries.
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache-host-aux
+          key: ccache-v1-host-aux-${{ runner.os }}-gcc-release-${{ github.sha }}
+          restore-keys: ccache-v1-host-aux-${{ runner.os }}-gcc-release-
+
+      - name: Start compiler cache statistics
+        shell: bash
+        run: |
+          ccache --zero-stats
+          echo "CCACHE_RUN_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      # The same configure as host-core (the same registered names). These tests need no compiled target, so the
+      # tree is configured only. Their receipt covers exactly the registered names HOST_AUX_CTEST_REGEX matches.
+      - name: Build-independent host tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSTRIX_BACKEND_CPU=ON \
+              -DPython3_EXECUTABLE="$(command -v python3)"
+            ctest --test-dir build --show-only=json-v1 > host-aux-ctest-registered.json
+            python3 -B tools/ci/ctest_partition.py split --registered host-aux-ctest-registered.json \
+              --moved-regex "$HOST_AUX_CTEST_REGEX" \
+              --kept-out host-aux-ctest-not-run.json --moved-out host-aux-ctest-expected.json
+            ctest --test-dir build --parallel "$(nproc)" --output-on-failure --no-tests=error \
+              -R "$HOST_AUX_CTEST_REGEX" --output-junit "$PWD/host-aux-ctest-junit.xml"
+          } 2>&1 | tee host-aux.log
+
+      - name: Preserve individual host test outcomes
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f host-aux-ctest-expected.json
+          test -f host-aux-ctest-junit.xml
+          python3 tools/qualification/ctest_evidence.py \
+            --expected-names host-aux-ctest-expected.json \
+            --junit host-aux-ctest-junit.xml --stage host \
+            --output host-aux-ctest-evidence.json
 
       # Host profile checks of tests/engine_profile_host: the generated optimization table, the other profile tests
       # and the MiniMax route-identity census. STRIX_FAMILY_MINIMAX is ON by default, so the host build above also
@@ -263,27 +384,89 @@ jobs:
         shell: bash
         run: ccache --show-stats || true
 
+      - name: Trim compiler cache to this run
+        if: success()
+        shell: bash
+        run: |
+          ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+          ccache --show-stats | grep -E 'Cache size' || true
+
       - name: Save compiler cache
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: ~/.ccache-host
-          key: ccache-v1-host-${{ runner.os }}-gcc-relwithdebinfo-${{ github.sha }}-${{ github.run_id }}
+          path: ~/.ccache-host-aux
+          key: ccache-v1-host-aux-${{ runner.os }}-gcc-release-${{ github.sha }}-${{ github.run_id }}
 
-      - name: Upload host build log
+      - name: Upload host aux log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: host-build-log
+          name: host-aux-log
           path: |
-            host-build.log
-            host-ctest-registered.json
-            host-ctest-expected.json
-            host-ctest-junit.xml
-            host-ctest-evidence.json
+            host-aux.log
+            host-aux-ctest-registered.json
+            host-aux-ctest-expected.json
+            host-aux-ctest-junit.xml
+            host-aux-ctest-evidence.json
             build/Testing/Temporary/LastTest.log
             build/Testing/Temporary/LastTestsFailed.log
           if-no-files-found: warn
+
+  # Required status check: branch protection requires a check named `host-build`, so keep this job's name.
+  host-build:
+    needs: [changes, host-core, host-aux]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Host jobs passed, or were skipped for a documentation-only change
+        shell: bash
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          CORE: ${{ needs.host-core.result }}
+          AUX: ${{ needs.host-aux.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=$CHANGES code=$CODE host-core=$CORE host-aux=$AUX"
+          test "$CHANGES" = success
+          if [ "$CODE" = true ]; then
+            test "$CORE" = success
+            test "$AUX" = success
+          else
+            test "$CORE" = skipped
+            test "$AUX" = skipped
+          fi
+
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          sparse-checkout: tools/ci
+
+      - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          name: host-build-log
+          path: core
+
+      - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          name: host-aux-log
+          path: aux
+
+      - name: The two CTest parts are exactly the registered host tests, each complete and passed
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/ci/ctest_partition.py union --registered core/host-ctest-registered.json \
+            --part core/host-ctest-expected.json --part aux/host-aux-ctest-expected.json \
+            --evidence core/host-ctest-evidence.json --evidence aux/host-aux-ctest-evidence.json
+          # Both jobs configured the same tree, so their registered inventories must agree.
+          python3 -B tools/ci/ctest_partition.py union --registered aux/host-aux-ctest-registered.json \
+            --part core/host-ctest-expected.json --part aux/host-aux-ctest-expected.json
+
   windows-host-smoke:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -337,6 +520,8 @@ jobs:
 
       # The CMAKE_<LANG>_COMPILER_LAUNCHER environment variables put ccache in front of every C, C++ and HIP
       # compile of every tree below; the second root tree (Q4K-A8) shares nearly all objects with the first.
+      # The cache holds both root trees (500M evicted the most expensive objects between runs) and is trimmed to
+      # this run's working set at the end, so the saved entry does not grow with older commits.
       - name: Build gfx1151 HIP labs offline
         shell: bash
         run: |
@@ -345,18 +530,12 @@ jobs:
           {
             image='rocm/dev-ubuntu-24.04@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054'
             docker pull "$image"
-            docker run --rm \
-              -v "$PWD:/work" \
-              -v "$HOME/.ccache-hip:/ccache" \
-              -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/work -e CCACHE_COMPRESS=true -e CCACHE_MAXSIZE=500M \
-              -e CMAKE_C_COMPILER_LAUNCHER=ccache -e CMAKE_CXX_COMPILER_LAUNCHER=ccache -e CMAKE_HIP_COMPILER_LAUNCHER=ccache \
-              -w /work \
-              "$image" \
-              bash -lc '
+            docker run --rm               -v "$PWD:/work"               -v "$HOME/.ccache-hip:/ccache"               -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/work -e CCACHE_COMPRESS=true -e CCACHE_MAXSIZE=2G               -e CMAKE_C_COMPILER_LAUNCHER=ccache -e CMAKE_CXX_COMPILER_LAUNCHER=ccache -e CMAKE_HIP_COMPILER_LAUNCHER=ccache               -w /work               "$image"               bash -lc '
                 set -euo pipefail
                 apt-get update
                 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build hip-dev ccache
                 ccache --zero-stats
+                run_start=$(date +%s)
                 cmake -S lab/basic_kernels -B build/basic-kernels-offline -G Ninja -DCMAKE_BUILD_TYPE=Release
                 cmake --build build/basic-kernels-offline
                 cmake -S lab/packed_projection -B build/packed-projection-offline -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -364,23 +543,18 @@ jobs:
                 cmake -S lab/uma_residency -B build/uma-residency-hip-offline -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRIX_UMA_ENABLE_HIP=ON
                 cmake --build build/uma-residency-hip-offline --target strix-uma-hip
 
-                cmake -S . -B build/root-hip-runtime-offline -G Ninja \
-                  -DCMAKE_BUILD_TYPE=Release -DSTRIX_ENABLE_HIP_RUNTIME=ON -DBUILD_TESTING=ON \
-                  -DSTRIX_FAMILY_QWEN35_HIP=ON -DSTRIX_FAMILY_GLM5=ON -DSTRIX_FAMILY_MINIMAX=ON \
-                  -DSTRIX_FAMILY_GEMMA4=ON -DSTRIX_GEMMA4_DEVICE_BACKEND=ON \
-                  -DSTRIX_FAMILY_HY4=ON -DSTRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE=ON
-                cmake --build build/root-hip-runtime-offline                   --target strix_hip_runtime strix-hip-decode-token strix-hip-model-residency strix-hip-runtime-launchers-tests strix-hip-moe-route-launcher-tests strix-hip-embedding-launcher-tests strix-hip-hyper-mix-launcher-tests strix-hip-launcher-catalog-tests strix-hip-lm-head-launcher-tests strix-hip-shared-expert-launcher-tests strix-hip-moe-experts-launcher-tests strix-hip-gdn-launcher-tests strix-hip-ple-launcher-tests strix-hip-indexed-attention-launcher-tests strix-hip-model-residency-tests strix-hip-runtime-memory-init-tests
-                cmake --build build/root-hip-runtime-offline --target strix-hip-dense-iu4-cols-probe
-                cmake --build build/root-hip-runtime-offline --target \
-                  strix-hip-qwen35-decode strix-hip-qwen35-spec \
-                  strix-deepseek41-rank strix-deepseek41-serve strix-deepseek41-prefill \
-                  strix_glm5_kernels strix_minimax_msa_hip strix_minimax_moe_opt_hip \
-                  strix-gemma4-decode strix-gemma4-serve strix-hy4-rank strix-serve \
-                  strix-hip-token-sampling-device-tests
-                cmake --build build/root-hip-runtime-offline --target strix-inkling2-mini-hip strix-hip-inkling2-mini-attention-prepare-test strix-hip-inkling2-mini-dense-test strix-hip-inkling2-mini-residual-test strix-hip-inkling2-mini-attention-test strix-hip-inkling2-mini-short-conv-test strix-hip-inkling2-mini-grouped-test strix-hip-inkling2-mini-grouped-rows-test strix-hip-inkling2-mini-expert-activation-test strix-hip-inkling2-mini-moe-test
+                cmake -S . -B build/root-hip-runtime-offline -G Ninja                   -DCMAKE_BUILD_TYPE=Release -DSTRIX_ENABLE_HIP_RUNTIME=ON -DBUILD_TESTING=ON                   -DSTRIX_FAMILY_QWEN35_HIP=ON -DSTRIX_FAMILY_GLM5=ON -DSTRIX_FAMILY_MINIMAX=ON                   -DSTRIX_FAMILY_GEMMA4=ON -DSTRIX_GEMMA4_DEVICE_BACKEND=ON                   -DSTRIX_FAMILY_HY4=ON -DSTRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE=ON
+                # One ninja invocation for every root target, so the longest translation units overlap with the
+                # rest instead of each running alone at the tail of its own invocation. Ninja starts edges roughly
+                # in target order, so the Inkling targets (the single longest TU) come first. -j nproc keeps no
+                # more compiles in flight than the default (nproc + 2) did.
+                cmake --build build/root-hip-runtime-offline --parallel "$(nproc)" --target                   strix-inkling2-mini-hip strix-hip-inkling2-mini-attention-prepare-test strix-hip-inkling2-mini-dense-test                   strix-hip-inkling2-mini-residual-test strix-hip-inkling2-mini-attention-test strix-hip-inkling2-mini-short-conv-test                   strix-hip-inkling2-mini-grouped-test strix-hip-inkling2-mini-grouped-rows-test                   strix-hip-inkling2-mini-expert-activation-test strix-hip-inkling2-mini-moe-test                   strix_hip_runtime strix-hip-decode-token strix-hip-model-residency strix-hip-runtime-launchers-tests                   strix-hip-moe-route-launcher-tests strix-hip-embedding-launcher-tests strix-hip-hyper-mix-launcher-tests                   strix-hip-launcher-catalog-tests strix-hip-lm-head-launcher-tests strix-hip-shared-expert-launcher-tests                   strix-hip-moe-experts-launcher-tests strix-hip-gdn-launcher-tests strix-hip-ple-launcher-tests                   strix-hip-indexed-attention-launcher-tests strix-hip-model-residency-tests strix-hip-runtime-memory-init-tests                   strix-hip-dense-iu4-cols-probe                   strix-hip-qwen35-decode strix-hip-qwen35-spec                   strix-deepseek41-rank strix-deepseek41-serve strix-deepseek41-prefill                   strix_glm5_kernels strix_minimax_msa_hip strix_minimax_moe_opt_hip                   strix-gemma4-decode strix-gemma4-serve strix-hy4-rank strix-serve                   strix-hip-token-sampling-device-tests
                 cmake -S . -B build/q4k-a8-offline -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRIX_ENABLE_HIP_RUNTIME=ON -DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON
-                cmake --build build/q4k-a8-offline --target strix_q4k_a8_hip_probe strix-hip-decode-token
+                cmake --build build/q4k-a8-offline --parallel "$(nproc)" --target strix_q4k_a8_hip_probe strix-hip-decode-token
                 ccache --show-stats
+                # Keep only the entries this run used (a hit refreshes an entry), then report the saved size.
+                ccache --evict-older-than "$(( $(date +%s) - run_start + 60 ))s"
+                ccache --show-stats | grep -E "Cache size" || true
               '
           } 2>&1 | tee hip-offline-build.log
 
