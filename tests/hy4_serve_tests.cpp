@@ -819,6 +819,7 @@ public:
     std::uint32_t max_positions() const override { return kLaneContext; }
     bool prefill_emits_first() const override { return true; }
     bool supports_final_logits() const override { return true; }
+    bool samples_on_device() const override { return true; }
     std::uint32_t prefill_top(std::uint32_t) override { return anchor_; }
     std::uint32_t max_window(std::uint32_t) const override {
         return h::speculative_window(ctx_.size(), kLaneRows, kLaneContext);
@@ -831,8 +832,12 @@ public:
         if (!first) throw std::logic_error("whole prompts only");
         if (on_prefill) on_prefill();
         pending_ = false;
+        verified_ = false;
         ctx_.assign(tokens.begin(), tokens.end());
         scores_ = lane_logits(ctx_);
+        // As the HIP Lane: the prompt's logits stay readable only for a bound (sampled) request.
+        if (sampler) prompt_logits_ = scores_;
+        else prompt_logits_.clear();
         anchor_ = h::prompt_anchor(scores_, sampler.get(), tokens.size());
         anchors.push_back(anchor_);
         log.push_back("P:" + join_ids(tokens));
@@ -842,6 +847,7 @@ public:
         if (groups.size() != 1U) throw std::logic_error("one verify group");
         if (pending_) throw std::logic_error("forward_rows before commit_rows of the previous pass");
         pending_ = true;
+        verified_ = true;
         window_.assign(tokens.begin(), tokens.end());
         auto c = ctx_;
         for (std::size_t r = 0; r < tokens.size(); ++r) {
@@ -851,7 +857,12 @@ public:
         scores_ = lane_logits(c);
         log.push_back("V:" + join_ids(tokens));
     }
-    std::span<const float> read_final_logits(std::uint32_t) override { return scores_; }
+    std::span<const float> read_final_logits(std::uint32_t) override {
+        return verified_ ? std::span<const float>(scores_) : std::span<const float>(prompt_logits_);
+    }
+    std::uint32_t sample_final(std::uint32_t lane, strix::TokenSampler& sampler, std::uint64_t position) override {
+        return sampler.decide(read_final_logits(lane), position, nullptr).token;
+    }
     void commit(std::span<const std::uint32_t> keep) override {
         if (!pending_) throw std::logic_error("commit without a pass");
         ctx_.insert(ctx_.end(), window_.begin(), window_.begin() + keep.front());
@@ -875,9 +886,9 @@ public:
 private:
     h::LaneRequest request_;
     std::vector<std::uint32_t> ctx_, window_;
-    std::vector<float> scores_;
+    std::vector<float> scores_, prompt_logits_;
     std::uint32_t anchor_ = 0;
-    bool pending_ = false;
+    bool pending_ = false, verified_ = false;
 };
 
 sv::CohortRequest lane_request(std::uint64_t id, std::vector<std::uint32_t> prompt, std::uint32_t n, bool sampled) {
@@ -931,9 +942,10 @@ void lane_request_tests() {
     check(h::speculative_window(63U, 8U, 64U) == 1U, "speculative window: one row at the last position");
 }
 
-// Sampled request, then a greedy one, on the same long-lived TP lane pair: the greedy request's first id is the first
-// maximum on both ranks (no stale sampler on the lead), its ids are plain greedy decode, and the lead and the follower
-// run the same forward / commit sequence.
+// Sampled request, then a greedy one, on the same long-lived TP lane pair: the sampled request's sampler reaches the
+// lead's lane through ReplicatedCohort::bind_sampler (its first id is the sampler's draw over the prompt's logits, which
+// the lane keeps only when bound), the greedy request's first id is the first maximum on both ranks (no stale sampler
+// on the lead), its ids are plain greedy decode, and the lead and the follower run the same forward / commit sequence.
 void lane_lockstep_tests() {
     auto wire = std::make_shared<Wire>();
     QueueTransport t0(wire, 0), t1(wire, 1);
@@ -948,7 +960,8 @@ void lane_lockstep_tests() {
     });
     const std::vector<std::uint32_t> sampled_prompt{3U, 9U, 1U, 7U}, greedy_prompt{5U, 2U, 8U};
     std::vector<sv::CohortResult> results;
-    {
+    std::string lead_error;
+    try {
         sv::ReplicatedCohort replica(lead, t0);
         sv::CohortConfig config;
         config.sampled_drafts = false;
@@ -961,11 +974,25 @@ void lane_lockstep_tests() {
         decoder.run();
         for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
         replica.close();
+    } catch (const std::exception& e) {  // e.g. a sampled first id read from an empty prompt row
+        lead_error = e.what();
+        t0.abort(lead_error);  // the follower leaves follow_cohort
     }
     follower.join();
+    check(lead_error.empty(), "tp lane lockstep: the lead served both requests (" + lead_error + ")");
     check(follower_error.empty(), "tp lane lockstep: the follower ends at close (" + follower_error + ")");
     check(results.size() == 2U && results[0].error.empty() && results[1].error.empty(), "tp lane lockstep: both served");
     if (results.size() == 2U) {
+        const auto sampled = lane_request(1U, sampled_prompt, 6U, true);
+        const strix::TokenSampler expected(sampled.sampling, sampled.sampler_options);
+        const auto draw =
+            expected.decide_uncounted(lane_logits(sampled_prompt), sampled_prompt.size(), nullptr).token;
+        check(!results[0].ids.empty() && results[0].ids.front() == draw,
+              "tp lane lockstep: the sampled request's first id is the sampler's draw over the prompt's logits");
+        check(!lead.anchors.empty() && lead.anchors.front() == draw,
+              "tp lane lockstep: the sampler reaches the lead's lane (its anchor is the same draw)");
+        check(!follow.anchors.empty() && follow.anchors.front() == lane_argmax(sampled_prompt),
+              "tp lane lockstep: the follower is never bound (first maximum)");
         check(results[1].ids == greedy_ids(greedy_prompt, 12U), "tp lane lockstep: greedy after sampled = plain greedy ids");
         check(!results[1].ids.empty() && results[1].ids.front() == lane_argmax(greedy_prompt),
               "tp lane lockstep: the greedy request's first id is the first maximum");

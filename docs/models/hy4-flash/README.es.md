@@ -150,8 +150,9 @@ y `--head-q8 0|1` resuelven las celdas de un nodo, igual que `--tp-rank`. El ran
 next-token en su forma de un nodo (la del CLI con el borrador solo en el rango 0), DFly2 si encuentra su fragmento y lookup;
 ambos rangos ejecutan cada pasada de verificación, así que los ids son los del decode greedy plano. `--no-mtp` o
 `STRIX_MTP=0` apagan la especulación en todas las rutas; `STRIX_HY4_TP_SERVE_SPEC=0` (en ambos rangos) solo vuelve al
-carril tensorial plano. Las peticiones muestreadas decodifican una fila por pasada, y el muestreador de una petición
-termina con su prompt o su liberación: una petición greedy tras una muestreada empieza por el primer máximo. Las
+carril tensorial plano. Las peticiones muestreadas decodifican una fila por pasada: el muestreador de una petición se
+enlaza solo al carril del rango 0 (el rango 0 decide cada id muestreado, que llega al rango 1 como fila de verificación)
+y termina con su prompt o su liberación, así que una petición greedy tras una muestreada empieza por el primer máximo. Las
 semillas de verificación se tarifican una vez al arrancar en ambos rangos (un paso tensorial plano y la medida del
 enlace acordada, como en `--tp-rank`); ningún prompt ejecuta pasos de tarificación. A menos de dos ventanas de
 verificación del final del contexto el carril verifica una fila por pasada (mismos ids). Un fallo del prefill en el

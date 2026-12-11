@@ -109,10 +109,10 @@ public:
     void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
         const auto sampler = request_.take_prompt_sampler();  // this prompt's binding only (rank 1 is never bound)
         if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
+        forward_.sync();  // the old drafters' device buffers may still have queued work (a cancelled window)
         if (role_ != Role::solo && prompts_++ != 0U) make_drafters();  // a fresh drafter per request, as the solo Lane
         prompt_tokens_ = tokens.size();
         verified_ = false;
-        forward_.sync();
         forward_.discard_rows();
         forward_.reset();
         auto* feed = feed_ ? static_cast<rows::PromptFeed*>(&*feed_)
@@ -123,6 +123,7 @@ public:
         if (options_.prompt_rows != 0U) logits = &forward_.prefill({tokens.begin(), tokens.end()});
         else exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr);
         if (sampler) prompt_logits_.assign(logits->begin(), logits->end());
+        else prompt_logits_.clear();  // no stale prompt logits from an earlier sampled request on the TP lane
         anchor_ = prompt_anchor(*logits, sampler.get(), tokens.size());
         if (feed) feed->finish_prompt(anchor_);
     }
