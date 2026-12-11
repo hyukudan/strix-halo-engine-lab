@@ -143,10 +143,14 @@ Antes de la primera colectiva los dos rangos intercambian su decisión de coloca
 referencia del recibo medido) y ambos se niegan a arrancar si difieren, por ejemplo cuando solo un rango recibió el
 recibo de despliegue. El servidor HTTP (`strix-serve --model hy4_flash`) sirve en un nodo, en un par por capas
 explícito (`--pair-cut L --rank 0|1`, de 2 a 8 slots, cabeza exacta) o en un par tensorial explícito
-(`--tp2 --rank 0|1`, un slot, decodificación plana); nunca elige la colocación por sí mismo. En el par por capas,
+(`--tp2 --rank 0|1`, un slot, decodificación especulativa exacta con los borradores en el rango 0); nunca elige la colocación por sí mismo. En el par por capas,
 `--profile fast|turbo` con `--prompt-rows R` (o la proyección Q8 FP16 explícita del prompt) ejecuta el prompt en ventanas; EXACT y el
 FAST por defecto conservan las filas de verificación. En el par tensorial, `--profile fast|turbo`, `--prompt-rows R`
-y `--head-q8 0|1` resuelven las celdas de un nodo, igual que `--tp-rank`; MTP y DFly2 siguen en `strix-hy4-rank`.
+y `--head-q8 0|1` resuelven las celdas de un nodo, igual que `--tp-rank`. El rango 0 propone con el bloque
+next-token en su forma de un nodo (la del CLI con el borrador solo en el rango 0), DFly2 si encuentra su fragmento y lookup;
+ambos rangos ejecutan cada pasada de verificación, así que los ids son los del decode greedy plano. `--no-mtp` o
+`STRIX_MTP=0` apagan la especulación en todas las rutas; `STRIX_HY4_TP_SERVE_SPEC=0` (en ambos rangos) solo vuelve al
+carril tensorial plano. Las peticiones muestreadas decodifican una fila por pasada.
 La ruta FAST / TURBO del servidor en par tensorial solo tiene comprobaciones de host y compilación `gfx1151`: su
 ejecución en par y sus tiempos están pendientes. Con más de un slot en un nodo, el resolvedor declina `pf_mha`
 (sus filas de halo son de una sola secuencia) y su activación explícita se rechaza al arrancar.

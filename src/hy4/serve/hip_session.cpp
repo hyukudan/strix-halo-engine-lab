@@ -42,14 +42,20 @@ double elapsed(Clock::time_point since) {
 
 // One whole-model forward owns one KV lane. The shared cohort decoder
 // owns admission, stop handling, and the request's LaneSpeculator.
+//
+// Roles. solo: one node, one Lane per request (Engine). tensor_lead / tensor_follow: the --tp2 ranks, one Lane for the
+// service's life behind ReplicatedCohort. Rank 0 owns the drafters: the next-token block runs its one-node form there
+// (Forward::nextn_rows outside set_nextn_tp: no gather), DFly2 and lookup likewise, and the drafts reach rank 1 only as
+// verify rows (strix-hy4-rank --tp-rank with STRIX_HY4_TP_DRAFT=0). Both ranks hold the same speculative flag (pair
+// hello), so every verify / commit is the same collective forward_rows / commit_rows on both. The plain step that prices
+// the verify seeds is collective under TP: both ranks run it inside the replicated prefill (the one-node lane prices
+// at its speculation start). Drafters are rebuilt at every later prompt (the solo Lane's per-request lifetime).
 class Lane final : public sv::CohortBackend {
 public:
-    Lane(hb::Forward& forward, const hb::ForwardOptions& options, bool speculative)
-        : forward_(forward), options_(options), speculative_(speculative) {
-        if (speculative_ && options_.nextn) mtp_.emplace(forward_);
-        if (speculative_ && forward_.has_dfly()) dfly_.emplace(forward_, 0U);
-        if (mtp_ && dfly_) feed_.emplace(forward_, *mtp_, *dfly_);
-        target_.emplace(forward_, mtp_ ? &mtp_->chain() : nullptr);
+    enum class Role { solo, tensor_lead, tensor_follow };
+    Lane(hb::Forward& forward, const hb::ForwardOptions& options, bool speculative, Role role = Role::solo)
+        : forward_(forward), options_(options), speculative_(speculative), role_(role) {
+        make_drafters();
     }
 
     std::uint32_t lanes() const override { return 1U; }
@@ -87,6 +93,7 @@ public:
 
     void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
         if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
+        if (role_ != Role::solo && prompts_++ != 0U) make_drafters();  // a fresh drafter per request, as the solo Lane
         prompt_tokens_ = tokens.size();
         forward_.sync();
         forward_.reset();
@@ -103,6 +110,7 @@ public:
             anchor_ = sample_token_row(prompt_logits_, {}, sampler_->policy(), sampler_->uniforms(tokens.size(), false).plain);
         } else anchor_ = static_cast<std::uint32_t>(std::ranges::max_element(*logits) - logits->begin());
         if (feed) feed->finish_prompt(anchor_);
+        if (role_ != Role::solo && speculative_) price_step(anchor_);  // collective: both ranks, same call sequence
     }
 
     void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> tokens,
@@ -129,14 +137,7 @@ public:
         return mtp_ ? &mtp_->chain() : nullptr;
     }
     std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t, std::uint32_t anchor, std::uint64_t) override {
-        double best = std::numeric_limits<double>::infinity();
-        for (unsigned trial = 0; trial < 2U; ++trial) {
-            const auto begin = Clock::now();
-            (void)forward_.step_greedy(anchor);
-            best = std::min(best, elapsed(begin));
-            forward_.rewind();
-        }
-        rows::seed_spec_options(prices_, best);
+        if (role_ == Role::solo) price_step(anchor);  // TP: priced in the prefill (a rank 0 query runs no collective)
         if (!dfly_) return {};
         const auto block_prices = rows::block_options(prices_);
         dfly_->price_confidence(block_prices.verify_ms, block_prices.chain_flush_ms);
@@ -156,10 +157,43 @@ public:
         rows::seed_drafter(drafter, prices_, mtp_ ? std::span<const double>(prices_.chain_survival) : std::span<const double>{});
     }
 
+    [[nodiscard]] const char* drafters() const {
+        if (!speculative_) return "none";
+        if (role_ == Role::tensor_follow) return "rank0";
+        return options_.nextn ? (forward_.has_dfly() ? "mtp+dfly+lookup" : "mtp+lookup")
+                              : (forward_.has_dfly() ? "dfly+lookup" : "lookup");
+    }
+
 private:
+    void make_drafters() {
+        feed_.reset();
+        target_.reset();
+        dfly_.reset();
+        mtp_.reset();
+        const bool drafts = speculative_ && role_ != Role::tensor_follow;
+        if (drafts && options_.nextn) mtp_.emplace(forward_);
+        if (drafts && forward_.has_dfly()) dfly_.emplace(forward_, 0U);
+        if (mtp_ && dfly_) feed_.emplace(forward_, *mtp_, *dfly_);
+        target_.emplace(forward_, mtp_ ? &mtp_->chain() : nullptr);
+    }
+    // The Arbiter's verify seeds from this lane's plain step (best of two, each rewound: the rows bench's pattern). A
+    // TP step reads half of every weight on each rank; its gathers are part of the measured wall (the per-pass term).
+    void price_step(std::uint32_t anchor) {
+        double best = std::numeric_limits<double>::infinity();
+        for (unsigned trial = 0; trial < 2U; ++trial) {
+            const auto begin = Clock::now();
+            (void)forward_.step_greedy(anchor);
+            best = std::min(best, elapsed(begin));
+            forward_.rewind();
+        }
+        rows::seed_spec_options(prices_, best, role_ == Role::solo ? 1U : 2U);
+    }
+
     hb::Forward& forward_;
     const hb::ForwardOptions& options_;
     bool speculative_;
+    Role role_;
+    std::uint64_t prompts_ = 0;
     std::optional<rows::MtpSource<hb::Forward>> mtp_;
     std::optional<rows::DflySource<hb::Forward>> dfly_;
     std::optional<rows::ArmsFeed<hb::Forward>> feed_;
@@ -232,10 +266,7 @@ public:
         if (!result.sampling_receipt.empty())
             stats.engine_extra.emplace_back("sampling_receipt", result.sampling_receipt);
         stats.engine_extra.emplace_back("hy4_speculation", speculative ? "true" : "false");
-        const char* arms = "none";
-        if (speculative) arms = options_.nextn ? (forward_.has_dfly() ? "mtp+dfly+lookup" : "mtp+lookup")
-                                               : (forward_.has_dfly() ? "dfly+lookup" : "lookup");
-        stats.engine_extra.emplace_back("hy4_drafters", sv::Json(std::string(arms)).dump());
+        stats.engine_extra.emplace_back("hy4_drafters", sv::Json(std::string(lane.drafters())).dump());
         stats.engine_extra.emplace_back("hy4_block_source", sv::Json(block_source_).dump());
         if (!result.lane_speculation.empty())
             stats.engine_extra.emplace_back("lane_speculation", result.lane_speculation);
@@ -427,18 +458,19 @@ struct TensorAssets {
     std::optional<core::StagedTpGatherHip> gather;
     Lane lane;
 
-    explicit TensorAssets(hb::ForwardOptions native)
-        : options(std::move(native)), forward(options), lane(forward, options, false) {}
+    TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t rank)
+        : options(std::move(native)), forward(options),
+          lane(forward, options, speculative, rank == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow) {}
 };
 
 SessionAssets load_tensor_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
-                                  std::uint64_t profile) {
+                                  std::uint64_t profile, bool speculative) {
     const auto rank = options.pair_rank.value();
     std::vector<ModelContentFile> files;
     for (std::size_t i = 0; i < native.parts.size(); ++i)
         files.push_back({std::to_string(i), native.parts[i]});
     const auto model = build_model_content_identity(files);
-    auto local = std::make_shared<TensorAssets>(std::move(native));
+    auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank);
     if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
     if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
     auto link = pair::open_link(rank, "HY4_SERVE", options.pair_port);
@@ -456,14 +488,17 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         hello.contract = {local->options.prompt_rows, local->options.verify_rows,
                           envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true), hb::rows::expert_union_enabled(),
                           envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", false),
-                          envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false)};
+                          envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false),
+                          // the decode route: lane speculation (both ranks verify the same rows) and the block loaded
+                          std::uint64_t{speculative ? 1U : 0U} | std::uint64_t{local->options.nextn ? 2U : 0U}};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange(out, in); });
     }
     local->gather.emplace(rank, std::move(link), std::size_t{2} << 20U);
     auto& transport = local->gather->transport();
     const dist::PairAbortOnUnwind abort(&transport, rank);
     local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
-    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation=off prompt="
+    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation="
+              << (speculative ? "on drafters=" + std::string(local->lane.drafters()) : std::string("off")) << " prompt="
               << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)
                                                    : std::string("verify-rows"))
               << " head=" << (local->options.head_q8 ? "q8" : "exact") << '\n';
@@ -475,8 +510,12 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     }
     sv::CohortConfig schedule;
     schedule.prompt_slice = local->options.context;
-    schedule.context_draft = false;
+    schedule.context_draft = false;  // the LaneSpeculator owns lookup alongside the model arms (as the solo Engine)
     schedule.max_draft = 0;
+    schedule.lane_speculation.enabled = speculative;
+    // Greedy lanes draft. A sampled request keeps one row per pass: its coupled acceptance is a per-request option the
+    // replicated session does not carry yet.
+    schedule.sampled_drafts = false;
     sv::CohortSessionHooks hooks;
     hooks.validate = [vocab = local->forward.config().vocab](const sv::GenerationJob& job) {
         if (job.copy_rows || job.window_rows || job.prompt.empty() ||
@@ -493,10 +532,12 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     }
     api.request_timings = true;
     api.strict_context_limit = true;
-    api.capabilities_extra = [common = std::move(api.capabilities_extra)](sv::Json& out) {
+    api.capabilities_extra = [common = std::move(api.capabilities_extra), drafters = std::string(local->lane.drafters())](
+                                  sv::Json& out) {
         common(out);
         out.set("placement", sv::Json("tensor"));
         out.set("gather_route", sv::Json("staged"));
+        out.set("hy4_drafters", sv::Json(drafters));
     };
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
     auto service = std::make_unique<sv::PairCohortService>(local->lane, transport, schedule, std::move(hooks), replica,
@@ -560,6 +601,19 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
                   << (native.prompt_q8_f16 ? " q8-f16" : "") << '\n';
         return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint(), pair_rows);
     }
+    // The decode route (served_speculation: --no-mtp / STRIX_MTP=0, and on --tp2 STRIX_HY4_TP_SERVE_SPEC=0). Every
+    // rank that verifies loads the block (the native rank's rule); the DFly2 shard is loaded where it drafts: one node
+    // or TP rank 0.
+    const bool enabled = served_speculation(options, pack).enabled;
+    native.nextn = enabled && draft_data::mtp && pack.next_token_block;
+    const bool drafts_here = !options.tensor_pair || options.pair_rank.value_or(0U) == 0U;
+    const auto drafter = resolve_block_drafter(
+        options.slots > 1U || !drafts_here ? "off" : options.dfly, native.parts.front(), enabled);
+    if (drafts_here && options.dfly == "beside" && !drafter.enabled())
+        throw std::invalid_argument("--dfly beside needs speculation and a DFly2 shard beside the pack");
+    if (!enabled && !options.dfly.empty() && options.dfly != "off")
+        throw std::invalid_argument("--dfly needs speculative decode");
+    native.dfly = drafter.path;
     if (options.tensor_pair) {
         sv::report_serial_prefill_group(sv::PrefillGroupPolicy::from_process_env(), options.slots,
                                        "hy4-tensor-pair-one-slot");
@@ -567,21 +621,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         (void)sv::bind_served_mixed_rounds(pair_schedule, options.mixed_rounds, options.slots, exact,
                                           "hy4-tensor-pair-one-slot");
         ::strix::profile::apply(resolved->resolution);
-        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint());
+        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint(), enabled);
     }
-    SpeculationRun run;
-    run.block_in_pack = pack.next_token_block;
-    run.no_mtp = options.no_mtp;
-    run.environment = envcfg::text(::strix::session::speculation_environment);
-    const bool enabled = speculation(run).enabled;
-    native.nextn = enabled && draft_data::mtp && pack.next_token_block;
-    const auto drafter = resolve_block_drafter(
-        options.slots > 1U ? "off" : options.dfly, native.parts.front(), enabled);
-    if (options.dfly == "beside" && !drafter.enabled())
-        throw std::invalid_argument("--dfly beside needs speculation and a DFly2 shard beside the pack");
-    if (!enabled && !options.dfly.empty() && options.dfly != "off")
-        throw std::invalid_argument("--dfly needs speculative decode");
-    native.dfly = drafter.path;
     ::strix::profile::apply(resolved->resolution);
     std::string execution_identity;
     {

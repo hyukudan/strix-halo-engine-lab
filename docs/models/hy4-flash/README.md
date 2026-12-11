@@ -169,12 +169,16 @@ The served layer pair reads the exact head in every tier; `--head-q8 1` is refus
 them by name.
 
 On a tensor pair, pass `--tp2 --rank 0|1 --transport usb4auto` on both ranks with the same tier word.
-It serves one slot with plain decode: the served tensor lane has no replicated drafter, so MTP and DFly2 stay
-in `strix-hy4-rank`. `--profile fast|turbo`, `--prompt-rows R` and `--head-q8 0|1` resolve the one-node cells, as
-`--tp-rank` does: each rank runs the whole prompt in windows and every decode step is a tensor-parallel step.
-Startup prints `hy4 serve tp2 ... prompt=... head=...`. Tensor-parallel ranks refuse `STRIX_HY4_PROMPT_Q8_F16`
-and a rot-lut pack that covers the head. The FAST and TURBO tensor-pair server route has host checks and a
-`gfx1151` compile only; its pair execution and timing are pending.
+It serves one slot with the exact speculative default of `strix-hy4-rank --tp-rank`: rank 0 drafts with the
+one-node next-token block (the `STRIX_HY4_TP_DRAFT=0` form of the CLI), DFly2 when its shard is found beside
+rank 0's pack, and lookup; both ranks run every verify pass and commit the same rows, so the emitted ids are the ids
+of plain greedy decode. The two ranks agree the decode route in the pair hello. Sampled requests decode one row per
+pass. `--no-mtp` or `STRIX_MTP=0` turn speculation off on every route; `STRIX_HY4_TP_SERVE_SPEC=0` (both ranks)
+restores the plain tensor lane alone. `--profile fast|turbo`, `--prompt-rows R` and `--head-q8 0|1` resolve the
+one-node cells, as `--tp-rank` does: each rank runs the whole prompt in windows and every decode step is a
+tensor-parallel step. Startup prints `hy4 serve tp2 ... speculation=... prompt=... head=...`. Tensor-parallel ranks
+refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head. The tensor-pair server route has host
+checks and a `gfx1151` compile only; its pair execution, its ids against `--no-mtp` and its timing are pending.
 
 ### Rot-lut pack (explicit draft)
 

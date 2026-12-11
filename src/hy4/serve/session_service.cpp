@@ -188,14 +188,15 @@ Options parse_options(std::span<const std::string> arguments) {
     const bool lossy_tier = tier == ::strix::profile::Name::fast || tier == ::strix::profile::Name::turbo;
     if (o.tensor_pair) {
         // One whole-model lane per rank: each rank runs the whole prompt (Forward::prefill is the one-node prefill on a
-        // TP rank), then every decode step is a TP step. The tier, the prompt window and the head copy are the one-node
-        // cells the native rank's --tp-rank reads; the lane has no replicated drafter, so decode stays plain.
+        // TP rank), then every decode step or verify pass is collective. The tier, the prompt window and the head copy
+        // are the one-node cells the native rank's --tp-rank reads. Speculation is the native rank's exact default with
+        // the drafters on rank 0 (the one-node next-token block, DFly2 when found, lookup) and every verify pass on both
+        // ranks: the ids of plain greedy decode. STRIX_HY4_TP_SERVE_SPEC=0 restores the plain tensor lane.
         if (!o.pair_rank || o.pair_cut != 0U || o.slots != 1U || o.prefix_cache_mb != 0U || o.sessions)
             throw std::invalid_argument("--tp2 requires --rank 0|1 and one slot, without layer-cut or session retention");
         if (!exact_tier && !lossy_tier)
             throw std::invalid_argument("--tp2 requires --profile exact, fast or turbo");
-        if (!o.dfly.empty() && o.dfly != "off")
-            throw std::invalid_argument("--tp2 requires DFly2 off (the served tensor lane decodes plain)");
+        o.tp_speculation = envcfg::flag("STRIX_HY4_TP_SERVE_SPEC", true);
     }
     if (o.pair_cut != 0U) {
         if (!o.pair_rank || o.slots < 2U || o.slots > hipbind::rows::kMaxVerifyRows)
@@ -257,6 +258,20 @@ PackFacts read_pack_facts(const Options& options) {
     if (options.ctx_given && facts.context_length && options.ctx > facts.context_length)
         throw std::invalid_argument("--ctx " + std::to_string(options.ctx) + " exceeds the pack's context_length " + std::to_string(facts.context_length));
     return facts;
+}
+
+::strix::session::SpeculationDecision served_speculation(const Options& options, const PackFacts& pack) {
+    ::strix::hy4::SpeculationRun run;
+    run.block_in_pack = pack.next_token_block;
+    run.no_mtp = options.no_mtp || options.pair_cut != 0U;
+    run.environment = ::strix::envcfg::text(::strix::session::speculation_environment);
+    auto decision = ::strix::hy4::speculation(run);
+    if (decision.enabled && options.tensor_pair && !options.tp_speculation) {
+        decision.enabled = false;
+        decision.source = "tp-serve-opt-out";
+        decision.report_fallback = false;
+    }
+    return decision;
 }
 
 sv::Json effective_config(const Options& options, const PackFacts& pack) {
@@ -334,12 +349,8 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
         out.set("profile_declines", std::move(declines));
     }
     out.set("kv", sv::parse_json(options.kv.json()));
-    // The decode route the native rank resolves for a whole-model request (one node): the same shared decision.
-    ::strix::hy4::SpeculationRun run;
-    run.block_in_pack = pack.next_token_block;
-    run.no_mtp = options.no_mtp || options.pair_cut != 0U || options.tensor_pair;
-    run.environment = ::strix::envcfg::text(::strix::session::speculation_environment);
-    const auto decision = ::strix::hy4::speculation(run);
+    // The decode route the native rank resolves for a whole-model request (one node or a TP rank): the same decision.
+    const auto decision = served_speculation(options, pack);
     auto speculation = sv::Json::object();
     speculation.set("enabled", sv::Json(decision.enabled));
     speculation.set("source", sv::Json(std::string(decision.source)));
@@ -356,6 +367,14 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     speculation.set("mtp", sv::Json(decision.enabled && pack.next_token_block && draft_data::mtp));
     speculation.set("lookup", sv::Json(decision.enabled && draft_data::lookup));
     speculation.set("block_source", sv::Json(std::string(::strix::spec::drafter_source_name(block.source))));
+    if (options.tensor_pair) {
+        // Rank 0 drafts (one-node next-token block, DFly2, lookup); both ranks run every verify pass. Greedy lanes only:
+        // a sampled request decodes one row per pass, as before.
+        speculation.set("drafter_rank", sv::Json(std::uint64_t{0}));
+        speculation.set("sampled_drafts", sv::Json(false));
+        speculation.set("tp_switch", entry(sv::Json(options.tp_speculation),
+                                           options.tp_speculation ? "builtin" : "env STRIX_HY4_TP_SERVE_SPEC"));
+    }
     out.set("speculation", std::move(speculation));
 #ifdef STRIX_HY4_SERVE_HIP
     out.set("device", sv::Json("hip (host inspection)"));
@@ -413,8 +432,9 @@ const char* usage() {
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --pair-cut L --rank 0|1   layer pair with 2..8 slots and the exact head: verify-row prefill, or prompt\n"
            "                            windows under --profile fast|turbo with --prompt-rows N\n"
-           "  --tp2 --rank 0|1          tensor pair with one slot and plain decode (--profile, --prompt-rows and\n"
-           "                            --head-q8 as on one node)\n"
+           "  --tp2 --rank 0|1          tensor pair with one slot: exact speculative decode, drafters on rank 0\n"
+           "                            (--profile, --prompt-rows, --head-q8 and --dfly as on one node;\n"
+           "                            STRIX_HY4_TP_SERVE_SPEC=0 decodes plain)\n"
            "  --transport usb4auto|tcp --peer HOST --pair-port N\n"
            "  --prefix-cache-mb N [--sessions]  lane retention budget (layer pair only)\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";

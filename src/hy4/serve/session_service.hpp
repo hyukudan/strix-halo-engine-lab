@@ -12,6 +12,7 @@
 #include "strix/serve/json.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/session/kv_precision.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include <cstdint>
 #include <optional>
 #include <ostream>
@@ -52,6 +53,9 @@ struct Options {
     std::string peer, transport;
     bool sessions = false;
     bool tensor_pair = false;               // --tp2: one whole-model lane, collectively decoded
+    // --tp2 only: STRIX_HY4_TP_SERVE_SPEC (default on). 0 = the served tensor lane decodes plain while one node keeps
+    // its speculative default (the tensor pair's own rollback; --no-mtp / STRIX_MTP=0 still turn every route off).
+    bool tp_speculation = true;
 };
 
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
@@ -71,6 +75,11 @@ struct PackFacts {
     bool card_from_pack = false;
 };
 [[nodiscard]] PackFacts read_pack_facts(const Options& options);
+
+// The served decode route of a whole-model lane (one node, or a --tp2 rank): the native rank's shared speculation
+// decision (--no-mtp / STRIX_MTP=0 opt out), plus the tensor pair's own switch (source "tp-serve-opt-out"). The layer
+// pair holds no whole model and reports the CLI opt-out source. The effective configuration and the loader read this.
+[[nodiscard]] ::strix::session::SpeculationDecision served_speculation(const Options& options, const PackFacts& pack);
 
 // The effective values, each with its origin, plus every lever where serving differs from the CLI and why.
 [[nodiscard]] sv::Json effective_config(const Options& options, const PackFacts& pack);

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <cstdlib>
 #include <string>
@@ -205,8 +206,8 @@ void option_tests() {
               refused({"--slots", "8", "--pair-cut", "21", "--profile", "fast"}) &&
               refused({"--slots", "8", "--pair-cut", "21", "--rank", "0", "--profile", "quality"}),
           "the layer pair keeps its slot, rank and tier requirements");
-    // Tensor pair: one slot and plain decode in every tier; the tier, the prompt window and the head copy are the
-    // one-node cells (as the native rank's --tp-rank).
+    // Tensor pair: one slot in every tier; the tier, the prompt window and the head copy are the one-node cells (as the
+    // native rank's --tp-rank); decode is the exact speculative default with the drafters on rank 0.
     const auto tp_exact = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--profile", "exact"});
     check(tp_exact.tensor_pair && tp_exact.profile.profile == strix::profile::Name::standard && !tp_exact.prompt_rows &&
               !tp_exact.head_q8,
@@ -222,18 +223,78 @@ void option_tests() {
               strix::profile::Name::turbo, "the tensor pair admits TURBO");
     check(refused({"--tp2", "--rank", "0", "--profile", "fast", "--slots", "2"}) &&
               refused({"--tp2", "--profile", "fast"}) &&
-              refused({"--tp2", "--rank", "0", "--profile", "fast", "--dfly", "beside"}) &&
               refused({"--tp2", "--rank", "0", "--profile", "fast", "--prefix-cache-mb", "64"}) &&
               refused({"--tp2", "--rank", "0", "--pair-cut", "21"}) &&
               refused({"--tp2", "--rank", "0", "--profile", "quality"}),
-          "the tensor pair keeps one slot, its rank, DFly2 off and no retention");
+          "the tensor pair keeps one slot, its rank and no retention");
+    check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--dfly", "beside"}).dfly == "beside" &&
+              h::parse_options(std::vector<std::string>{"--tp2", "--rank", "1", "--dfly", "beside"}).tensor_pair,
+          "the tensor pair admits DFly2 (it drafts on rank 0; rank 1 replays the verify rows)");
     {
+        namespace env = strix::env_arms;
+        const auto saved_mtp = [] {
+            const char* v = std::getenv(strix::session::speculation_environment);
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        const auto saved_tp = [] {
+            const char* v = std::getenv("STRIX_HY4_TP_SERVE_SPEC");
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        env::set_env(strix::session::speculation_environment, std::nullopt);
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", std::nullopt);
         const h::PackFacts facts{.context_length = 8192U, .next_token_block = true};
+        const auto spec_of = [&facts](const h::Options& tp) { return *h::effective_config(tp, facts).find("speculation"); };
+        const auto enabled = [&](const h::Options& tp) { return spec_of(tp).find("enabled")->as_bool(); };
+        const auto source = [&](const h::Options& tp) { return spec_of(tp).find("source")->dump(); };
         const auto exact = h::effective_config(tp_exact, facts);
         const auto fast = h::effective_config(tp_fast, facts);
-        check(!fast.find("speculation")->find("enabled")->as_bool() && !exact.find("speculation")->find("enabled")->as_bool(),
-              "the served tensor pair decodes plain in every tier");
         check(exact.find("profile")->dump() != fast.find("profile")->dump(), "the tensor pair's FAST resolution is its own");
+        // MTP on: both tiers, both ranks, the native rank's default decision (MTP block, lookup, drafter rank 0).
+        for (const auto* rank : {"0", "1"})
+            for (const auto* tier : {"exact", "fast", "turbo"}) {
+                const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", rank, "--profile", tier});
+                const auto spec = spec_of(tp);
+                check(tp.tp_speculation && enabled(tp) && source(tp) == "\"default\"" &&
+                          spec.find("mtp")->as_bool() && spec.find("lookup")->as_bool() &&
+                          spec.find("drafter_rank")->dump() == "0" && !spec.find("sampled_drafts")->as_bool() &&
+                          spec.find("tp_switch")->find("value")->as_bool() &&
+                          h::served_speculation(tp, facts).enabled,
+                      std::string("the served tensor pair speculates with MTP by default (rank ") + rank + ", " + tier + ")");
+            }
+        // --no-mtp: plain tensor lane, the shared CLI opt-out source (the ids of plain greedy decode).
+        for (const auto* rank : {"0", "1"}) {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", rank, "--no-mtp"});
+            check(!enabled(tp) && source(tp) == "\"cli-opt-out\"" && !spec_of(tp).find("mtp")->as_bool() &&
+                      !h::served_speculation(tp, facts).enabled,
+                  std::string("--tp2 --no-mtp decodes plain (rank ") + rank + ")");
+        }
+        check(!h::effective_config(h::parse_options(std::vector<std::string>{"--slots", "1"}), facts)
+                   .find("speculation")->find("drafter_rank"),
+              "the one-node effective configuration keeps its incumbent speculation keys");
+        // STRIX_MTP=0: every whole-model route off, the tensor pair included.
+        env::set_env(strix::session::speculation_environment, std::string("0"));
+        {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+            check(!enabled(tp) && source(tp) == "\"env-opt-out\"", "STRIX_MTP=0 turns the tensor pair's speculation off");
+        }
+        env::set_env(strix::session::speculation_environment, std::nullopt);
+        // STRIX_HY4_TP_SERVE_SPEC=0: the tensor pair's own rollback; one node keeps its default.
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", std::string("0"));
+        {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+            const auto spec = spec_of(tp);
+            check(!tp.tp_speculation && !enabled(tp) && source(tp) == "\"tp-serve-opt-out\"" &&
+                      !spec.find("tp_switch")->find("value")->as_bool() &&
+                      spec.find("tp_switch")->find("origin")->dump() == "\"env STRIX_HY4_TP_SERVE_SPEC\"",
+                  "STRIX_HY4_TP_SERVE_SPEC=0 restores the plain tensor lane and names its origin");
+            const auto one = h::parse_options(std::vector<std::string>{});
+            check(one.tp_speculation && enabled(one) && source(one) == "\"default\"",
+                  "STRIX_HY4_TP_SERVE_SPEC leaves the one-node route on its default");
+            const auto layer = h::parse_options(std::vector<std::string>{"--slots", "8", "--pair-cut", "21", "--rank", "0"});
+            check(!enabled(layer), "the layer pair holds no whole model and stays without a model drafter");
+        }
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", saved_tp);
+        env::set_env(strix::session::speculation_environment, saved_mtp);
     }
     // One node: no lane retention binding; the refusal names the flag.
     const auto refusal = [](std::vector<std::string> a) -> std::string {
