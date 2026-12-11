@@ -73,6 +73,10 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
     charge("selector_fixed",add(selector,4U*(11U*640U+1U)+2U*4U*10240U*4U));
     if (o.mtp.window_rows) {
         const auto sizes=o.mtp.window_rows_set.empty()?std::vector<std::uint32_t>{o.mtp.window_rows}:o.mtp.window_rows_set;
+        // One shared copy-on-write lineage history per slot at its (context-scaled) bound.
+        const auto history=mtp_payload::history_intervals(model,o.context_tokens,o.mtp.window_history_intervals,
+            o.mtp.history_automatic);
+        charge("session_lineage_spine",mtp_payload::session_lineage_spine_bytes(history));
         for (const auto n : sizes) {
             const auto plan=compile_known_prefix_window(model,compiled,manifest,access,
                 {true,true,true,n,o.mtp.window_expert_union,KnownWindowOutputPolicy::all_rows,
@@ -84,10 +88,10 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
             charge(named("arena"),add(plan.arena.physical.total_bytes,8U));
             if (o.mtp.window_expert_union) charge(named("union"),q51_known_rows::required_scratch_bytes(n,
                 static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token)));
-            // Four capture pools: hidden rows, selectors, two lineage histories,
+            // Four capture pools: hidden rows, selectors, two lineage lease tails,
             // binding snapshots and bounded per-row/lease metadata (rounded up).
             auto payload=add(add(mul(n,width),255U),mul(n,selector));
-            payload=add(payload,mul(o.mtp.window_history_intervals,2U*sizeof(ArithmeticRowInterval)));
+            payload=add(payload,mtp_payload::window_capture_lineage_lease_bytes);
             payload=add(payload,add(mul(n,256U),add(4096U,mul(manifest.tensors.size(),sizeof(RuntimeTensorBinding)))));
             if (payload>o.mtp.window_capture_bytes) throw std::runtime_error("one-slot:window capture exceeds budget");
             charge(named("capture_pools"),mul(4U,payload));

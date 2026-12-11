@@ -202,6 +202,9 @@ struct MtpCliOptions {
     spec::MtpConfidenceDepth confidence_depth;
     spec::MtpDecodePolicy decode_policy, shared_decode_policy;
     std::uint64_t window_arena_bytes=0,window_capture_bytes=0,window_checkpoint_bytes=0,window_total_bytes=0,window_history_intervals=0;
+    // The bundle's history bound grows with context (mtp_payload::history_intervals) unless the
+    // command line names --mtp-window-history-intervals, which stays a hard ceiling.
+    bool history_automatic=false;
     double max_hidden_error=0.0,max_logit_error=0.0;
     bool window_expert_union=false;
     std::uint64_t window_expert_union_bytes=0;

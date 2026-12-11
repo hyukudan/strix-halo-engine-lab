@@ -64,6 +64,8 @@ int main(int argc,char** argv) try {
     const auto bundled=parse(base);
     require(bundled.mtp.enabled && bundled.mtp_bundle_path==bundle.string(),"automatic discovery");
     require(bundled.mtp.runtime_automatic,"discovered bundle runtime budget grows with context");
+    require(bundled.mtp.history_automatic && bundled.mtp.window_history_intervals==8192,
+        "discovered bundle keeps its declared history and scales it with context");
     require(bundled.yarn_decode_source==bundle.string(),"bundle source");
     auto import_args=base;
     import_args.insert(import_args.end(),{"--rtx-state-import-file","prefix.json"});
@@ -103,6 +105,7 @@ int main(int argc,char** argv) try {
     explicit_bundle_args.insert(explicit_bundle_args.end(),{"--mtp-golden","reference.golden","--mtp-golden-sha256",sha});
     const auto explicit_options=parse(explicit_bundle_args);
     require(!explicit_options.mtp.runtime_automatic,"explicit CLI runtime budget is a ceiling");
+    require(!explicit_options.mtp.history_automatic,"explicit CLI --mtp-window-history-intervals is a ceiling");
     inspected.options=explicit_options;
     receipt=serve::parse_json_unique(effective_config_json(inspected));
     require(receipt.find("yarn_decode_route")->find("source")->as_string()=="explicit","effective explicit source");
@@ -153,6 +156,7 @@ int main(int argc,char** argv) try {
     auto explicit_bundle=base;explicit_bundle.insert(explicit_bundle.end(),{"--mtp-bundle",bundle.string()});
     require(parse(explicit_bundle).mtp.enabled && !parse(explicit_bundle).mtp.runtime_automatic,
         "explicit bundle retains its runtime ceiling");
+    require(parse(explicit_bundle).mtp.history_automatic,"explicit bundle history still scales with context");
     explicit_bundle.push_back("--mtp");refuses([&]{parse(explicit_bundle);});
     explicit_bundle.pop_back();explicit_bundle.insert(explicit_bundle.end(),{"--mtp-policy-id","1"});
     refuses([&]{parse(explicit_bundle);});

@@ -117,13 +117,14 @@ inline YarnMtpOwners yarn_mtp_owners(const Options& o,const ModelContract& m,con
     b["mtp_draft_head"]=chain?head:0U;
     for(const auto* name:{"mtp_q4_shared_weights","mtp_fast_workspace_hc","mtp_draft_head"}) plan.phases[name]=mtp_prompt|mtp_decode|mtp_drain;
     std::uint64_t windows=0,arenas=0,unions=0,captures=0;
+    const auto history=mtp_payload::history_intervals(m,o.context_tokens,mtp.window_history_intervals,mtp.history_automatic);
     const auto expected=mtp.window_rows_set.empty()?std::vector<std::uint32_t>{mtp.window_rows}:mtp.window_rows_set;
     if(!dump && mtp.window_rows && geometry.window_arenas.size()!=expected.size()) throw std::invalid_argument("MTP window geometry missing actual compiled owners");
     if(!dump) for(const auto& [r,arena]:geometry.window_arenas) {
         if(std::find(expected.begin(),expected.end(),r)==expected.end()) throw std::invalid_argument("MTP window geometry differs from row set");
         const auto ub=mtp.window_expert_union?q51_known_rows::required_scratch_bytes(r,static_cast<std::uint32_t>(m.num_experts),static_cast<std::uint32_t>(m.num_experts_per_token)):0U;
         arenas=add(arenas,add(arena,8U));unions=add(unions,ub);
-        const auto capture=mtp_payload::window_capture(m,r,mtp.window_history_intervals,geometry.target_tensor_count);
+        const auto capture=mtp_payload::window_capture(m,r,history,geometry.target_tensor_count);
         bounded("mtp_window_capture_r"+std::to_string(r),capture,mtp.window_capture_bytes,common);
         b.erase("mtp_window_capture_r"+std::to_string(r));
         captures=add(captures,mul(4U,capture));
@@ -136,7 +137,9 @@ inline YarnMtpOwners yarn_mtp_owners(const Options& o,const ModelContract& m,con
     bounded("mtp_window_union",unions,mtp.window_expert_union_bytes,common);
     bounded("mtp_window_checkpoint",checkpoint,mtp.window_checkpoint_bytes,common);
     for(const auto* name:{"mtp_window_arena","mtp_window_union","mtp_window_checkpoint"}) b.erase(name);
-    windows=add(windows,add(add(arenas,unions),add(captures,checkpoint)));
+    // The session's shared copy-on-write interval history, once per session at its bound.
+    const auto spine=!dump && mtp.window_rows?mtp_payload::session_lineage_spine_bytes(history):0U;
+    windows=add(windows,add(add(arenas,unions),add(add(captures,spine),checkpoint)));
     const auto m1=qsa_mtp_pool_bytes(o,m);
     bounded("mtp_window_arenas_captures_checkpoints",add(windows,m1),mtp.window_total_bytes,common);
     b["mtp_window_arenas_captures_checkpoints"]=windows; // M1 already belongs to target state owners.

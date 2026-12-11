@@ -40,6 +40,7 @@
 #include <string_view>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 namespace strix {
 namespace {
 void require(bool value,const char* message){if(!value)throw std::invalid_argument(message);}
@@ -305,7 +306,7 @@ struct HipMtpWindowVerifier::Impl {
         } else if(committed<rows) {
             const auto dropped=rows-committed;
             session.next_position-=dropped;session.committed_tokens-=dropped;
-            const auto& tail=session.arithmetic_lineage.intervals.back();
+            const auto& tail=std::as_const(session.arithmetic_lineage.intervals).back(); // read-only: keeps the COW certificate
             session.arithmetic_lineage=prepare_known_window_chunk_lineage(previous.arithmetic_lineage,tail.begin,
                 tail.begin+committed,tail.numerical_plan_identity,tail.reduction_plan_identity,tail.state_update_identity);
             write_position_word(resources,session.next_position-1U);

@@ -276,6 +276,13 @@ if(WIN32)
     target_link_libraries(strix_dist_stream PUBLIC ws2_32)
 endif()
 
+# Arithmetic lineage (chunked copy-on-write interval history): its own small library so header-light
+# consumers link it without the full core.
+add_library(strix_arithmetic_lineage STATIC src/arithmetic_lineage.cpp)
+target_include_directories(strix_arithmetic_lineage PUBLIC include)
+target_compile_features(strix_arithmetic_lineage PUBLIC cxx_std_20)
+strix_target_warnings(strix_arithmetic_lineage)
+
 if(STRIX_CUDA_DS41_ONLY)
 # Only what the deepseek41 family and the ds41 libraries link: GGUF reader, manifest, binding, content
 # hash and the family registry.
@@ -320,7 +327,6 @@ add_library(strix_core STATIC
     src/q51_slot_parallel_contract.cpp
     src/moe_q4k_a8_runtime.cpp
     src/gdn_output_admission.cpp
-    src/arithmetic_lineage.cpp
     src/session_executor_handoff.cpp
     src/graph_eligibility.cpp
     src/graph_inputs.cpp
@@ -476,6 +482,7 @@ target_link_libraries(strix_core PRIVATE strix_session)
 endif()
 target_sources(strix_core PRIVATE src/exec/run_ahead.cpp)
 target_include_directories(strix_core PUBLIC include src)
+target_link_libraries(strix_core PUBLIC strix_arithmetic_lineage)
 target_compile_features(strix_core PUBLIC cxx_std_20)
 target_link_libraries(strix_core PUBLIC Threads::Threads strix_state_cache strix_token_sampling)
 # strix::levers::registry() / find(): the generated switch table, compiled once (src/levers_registry.cpp).
@@ -5489,6 +5496,11 @@ if(BUILD_TESTING)
     target_link_libraries(strix-speculative-verify-binding-tests PRIVATE strix_core)
     strix_target_warnings(strix-speculative-verify-binding-tests)
     add_test(NAME strix-speculative-verify-binding-tests COMMAND strix-speculative-verify-binding-tests)
+
+    add_executable(strix-arithmetic-lineage-scale-tests tests/arithmetic_lineage_scale_tests.cpp)
+    target_link_libraries(strix-arithmetic-lineage-scale-tests PRIVATE strix_core)
+    strix_target_warnings(strix-arithmetic-lineage-scale-tests)
+    add_test(NAME strix-arithmetic-lineage-scale-tests COMMAND strix-arithmetic-lineage-scale-tests)
 
     add_executable(strix-compiled-speculative-verify-tests tests/compiled_speculative_verify_tests.cpp)
     target_link_libraries(strix-compiled-speculative-verify-tests PRIVATE strix_core)
@@ -10775,7 +10787,7 @@ if(BUILD_TESTING)
     add_executable(strix-qwen-prefill-pair-tests tests/qwen_prefill_pair_tests.cpp)
     target_include_directories(strix-qwen-prefill-pair-tests PRIVATE include src)
     target_compile_features(strix-qwen-prefill-pair-tests PRIVATE cxx_std_20)
-    target_link_libraries(strix-qwen-prefill-pair-tests PRIVATE Threads::Threads strix_serve_json)
+    target_link_libraries(strix-qwen-prefill-pair-tests PRIVATE Threads::Threads strix_serve_json strix_arithmetic_lineage)
     if(MSVC)
         target_compile_options(strix-qwen-prefill-pair-tests PRIVATE /W4 /WX /EHsc /wd4996)
     else()

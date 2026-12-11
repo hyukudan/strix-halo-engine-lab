@@ -110,7 +110,7 @@ class RawFixture:
         if restored:
             interval = {"begin":0,"end":2,"producer":"serial_row","numerical_plan_identity":61,
                         "reduction_plan_identity":71,"state_update_identity":61}
-            history_id = direct_fnv([0x53545249584c494e,1,0,2,0,61,71,61])
+            history_id = direct_fnv([0x53545249584c4932,0,2,0,61,71,61,1])
             lineage = {"history_identity":history_id,"tainted":False,"intervals":[interval]}
             event = {"schema":"strix-raw-prefix-restore-v1","prefix_identity":direct_fnv([61,81,91,52,2,2,history_id,2,0,1]),
                      "snapshot_plan_identity":52,"prefix_token_count":2,"prefix_tokens_sha256":hashlib.sha256(struct.pack("<2I",0,1)).hexdigest(),
@@ -320,7 +320,7 @@ class Tests(unittest.TestCase):
         root = self.f.root/"restore-tamper"; root.mkdir(); fixture = RawFixture(root,restored=True)
         original = (fixture.gr/"receipt.json").read_bytes(); event = (fixture.gr/"restore.json").read_bytes()
         def fully_rehashed_foreign_reduction(value):
-            identity = direct_fnv([0x53545249584c494e,1,0,2,0,61,72,61])
+            identity = direct_fnv([0x53545249584c4932,0,2,0,61,72,61,1])
             for name in ("source_lineage","restored_lineage"):
                 value[name]["intervals"][0]["reduction_plan_identity"] = 72
                 value[name]["history_identity"] = identity
@@ -337,6 +337,21 @@ class Tests(unittest.TestCase):
             fixture.mutate_restore(change)
             with self.assertRaises(c.Invalid): fixture.run()
             (fixture.gr/"receipt.json").write_bytes(original); (fixture.gr/"restore.json").write_bytes(event)
+
+    def test_lineage_identity_rolling_schema_and_legacy_archives(self):
+        # Shared golden with tests/arithmetic_lineage_scale_tests.cpp (native STRIXLI2 identity).
+        words = [0,2,0,61,71,61]
+        current, legacy = r.lineage_identities(words,1)
+        self.assertEqual(current,0x2ff7ddec21db7b1e)
+        self.assertEqual(legacy,0x08b50ef2c80b0b8a)
+        interval = {"begin":0,"end":2,"producer":"serial_row","numerical_plan_identity":61,
+                    "reduction_plan_identity":71,"state_update_identity":61}
+        for identity in (current,legacy):
+            lineage = {"history_identity":identity,"tainted":False,"intervals":[dict(interval)]}
+            self.assertIs(r.validate_lineage(lineage,2,61,71),lineage)
+        for identity in (current+1,direct_fnv([0x53545249584c4932,1,*words]),direct_fnv([0x53545249584c494e,*words,1])):
+            with self.assertRaises(c.Invalid):
+                r.validate_lineage({"history_identity":identity,"tainted":False,"intervals":[dict(interval)]},2,61,71)
 
     def test_all_component_restore_bytes_and_generations_required(self):
         root = self.f.root/"restore-components"; root.mkdir(); fixture = RawFixture(root,restored=True)

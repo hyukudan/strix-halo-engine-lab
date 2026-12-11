@@ -52,7 +52,7 @@ Options parse_options(
     if (argc>=2 && bundle_path.empty()) {
         std::string bundle;
         const char* inherited_yarn=::strix::levers::raw("STRIX_QWEN_ROPE_YARN");
-        bool explicit_mtp=false, yarn=inherited_yarn && std::string_view(inherited_yarn)!="off";
+        bool explicit_mtp=false, explicit_history=false, yarn=inherited_yarn && std::string_view(inherited_yarn)!="off";
         const char* inherited_baseline=::strix::levers::raw("STRIX_BASELINE");
         bool baseline=inherited_baseline && std::string_view(inherited_baseline)=="1";
         std::vector<std::string> expanded;
@@ -111,6 +111,7 @@ Options parse_options(
                 continue;
             }
             explicit_mtp |= !sample_flag && !draft_policy_flag && (arg=="--mtp" || arg.starts_with("--mtp-"));
+            explicit_history |= arg=="--mtp-window-history-intervals" || arg.starts_with("--mtp-window-history-intervals=");
             if (arg=="--baseline") baseline=true;
             if (arg=="--rope-yarn" && i+1<argc) yarn=std::string_view(argv[i+1])!="off";
             if (arg.starts_with("--rope-yarn=")) yarn=arg.substr(12)!="off";
@@ -254,6 +255,8 @@ Options parse_options(
                         result.mtp.spec_min_p=*fast_min_p;synthesized_text+=std::string("--mtp-spec-min-p-fast\n")+text+"\n";
                     }
                 result.mtp.runtime_automatic = !off && decision.source=="default";
+                // Bundle history is context scaled; a command-line --mtp-window-history-intervals is a ceiling.
+                result.mtp.history_automatic = !off && !explicit_history;
                 if (!off) result.mtp_bundle_synthesized=synthesized_text;
                 if (off) {result.mtp_bundle_path.clear();result.yarn_decode_source="env";}
                 else if (assets == DecodeAssets::verify && result.mtp.sidecar_sha256 != mtp_qwen4_draft_profile.sidecar_sha256)

@@ -55,11 +55,21 @@ def fnv_words(words):
     return value
 
 
+LINEAGE_SCHEMA_V2 = 0x53545249584c4932  # "STRIXLI2": domain, interval words, then the count
+LINEAGE_SCHEMA_V1 = 0x53545249584c494e  # "STRIXLIN": domain, count, then interval words (legacy archives)
+
+
+def lineage_identities(interval_words, count):
+    """Accepted history identities: the current rolling schema and the legacy schema."""
+    return (fnv_words([LINEAGE_SCHEMA_V2, *interval_words, count]),
+            fnv_words([LINEAGE_SCHEMA_V1, count, *interval_words]))
+
+
 def validate_lineage(lineage, position, execution, kernel_plan):
     c.keys(lineage,("history_identity","tainted","intervals"))
     c.require(lineage["tainted"] is False and isinstance(lineage["intervals"],list)
               and len(lineage["intervals"]) == 1, "restore requires the complete canonical fixed-plan serial lineage")
-    words = [0x53545249584c494e,len(lineage["intervals"])]; end = 0
+    words = []; end = 0
     for interval in lineage["intervals"]:
         c.keys(interval,("begin","end","producer","numerical_plan_identity","reduction_plan_identity","state_update_identity"))
         c.require(c.integer(interval["begin"],0,position-1) == end and interval["producer"] == "serial_row"
@@ -69,7 +79,7 @@ def validate_lineage(lineage, position, execution, kernel_plan):
         end = c.integer(interval["end"],end+1,position)
         c.require(c.integer(interval["reduction_plan_identity"],1) == kernel_plan, "restore reduction differs from actual compiled kernel plan")
         words.extend([interval["begin"],end,0,execution,kernel_plan,execution])
-    c.require(end == position and c.integer(lineage["history_identity"],1) == fnv_words(words),
+    c.require(end == position and c.integer(lineage["history_identity"],1) in lineage_identities(words,len(lineage["intervals"])),
               "complete canonical restore lineage identity mismatch")
     return lineage
 

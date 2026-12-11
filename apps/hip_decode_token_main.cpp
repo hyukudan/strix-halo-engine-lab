@@ -1875,6 +1875,11 @@ static int run_decode_entry(
         std::cerr << "MTP runtime budget: requested=" << mtp.runtime_bytes
             << " effective=" << strix::mtp_payload::runtime_budget(model,options.context_tokens,mtp.runtime_bytes,mtp.runtime_automatic)
             << " source=" << (mtp.runtime_automatic ? "automatic-bundle" : "explicit") << '\n';
+        if (mtp.window_rows)
+            std::cerr << "MTP window history: declared=" << mtp.window_history_intervals
+                << " effective=" << strix::mtp_payload::history_intervals(model,options.context_tokens,
+                       mtp.window_history_intervals,mtp.history_automatic)
+                << " source=" << (mtp.history_automatic ? "context-scaled" : "explicit") << '\n';
     }
     std::optional<strix::qwen_pp::PairPolicy> pair_policy;
     if (strix::qwen_pp::pipe_enabled()) {
@@ -5052,7 +5057,8 @@ static int run_decode_entry(
                   }
                   std::uint64_t captures=0;
                   for(const auto wr:row_set) captures=strix::mtp_native::sum(captures,strix::mtp_native::product(4U,
-                      strix::mtp_payload::window_capture(model,wr,options.mtp.window_history_intervals,manifest.tensors.size())));
+                      strix::mtp_payload::window_capture(model,wr,strix::mtp_payload::history_intervals(model,options.context_tokens,
+                          options.mtp.window_history_intervals,options.mtp.history_automatic),manifest.tensors.size())));
                   const auto checkpoint=options.mtp.window_prefix?0U:strix::plan_hip_mtp_target_window_rollback(model,*request_parents->resources.session_state_layout,
                       0,options.mtp.window_rows,true).reservation.retained_bytes;
                   const bool fits=strix::mtp_qsa_pool_fits(pool_plan,options.mtp.window_total_bytes,window_bytes,captures,checkpoint);
@@ -5146,7 +5152,9 @@ static int run_decode_entry(
               }
                 strix::HipMtpWindowVerificationPolicy policy;
                 policy.bounded_window_rollback = true;
-                policy.capture = {options.mtp.window_capture_bytes, options.mtp.window_history_intervals};
+                // Context-scaled history bound: an automatic bundle never exhausts history before context.
+                policy.capture = {options.mtp.window_capture_bytes, strix::mtp_payload::history_intervals(model,
+                    options.context_tokens, options.mtp.window_history_intervals, options.mtp.history_automatic)};
                 policy.checkpoint_retained_byte_budget = options.mtp.window_checkpoint_bytes;
                 policy.total_retained_byte_budget = options.mtp.window_total_bytes - retained_total;
                 policy.min_probability = strix::decode_cli::mtp_draft_min_probability(options.mtp);
