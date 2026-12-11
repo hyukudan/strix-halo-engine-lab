@@ -131,6 +131,8 @@ SITE_TIERS = {
     "STRIX_HC_COHORT_WMMA": "fast",
     # docs/engine/prefill/teacher-forced-tiled-prefill.md: step scope of the FAST A8 envelope union.
     "STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS": "fast",
+    # docs/engine/prefill/teacher-forced-tiled-prefill.md: which DS41 layers take the explicit W4A4 body (FAST MoE only).
+    "STRIX_DS41_W4A4_MIN_ROWS": "fast",
     # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).
     # The mode is listed at the lowest tier that admits a bound value (exact_bf16, a permutation of the canonical
     # BF16 rows); kv_tier_refusal() refuses fast_f16v / fast_hybrid_int8 below FAST and turbo_int8 below TURBO.

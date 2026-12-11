@@ -6,9 +6,14 @@
 // under the policy's weight rule per projection: bitwise the host build_matrix steps of the same decoded values; no host
 // copy of the experts, no wait). The routed pass writes the raw slot rows into PrefillMoe's own raw buffer (same layout as
 // its down products); the existing combine (shared expert + low / high halves, route weights, order) then runs unchanged.
-// Memory: the tables of the A4 layers, the layer scratch and the passes' plan / workspace are allocated at admission
-// (allocate), after missing_bytes is checked against the device's free memory. A layer with no rows on this rank builds
-// and encodes nothing.
+// Rows: a layer runs W4A4 only when its total prompt rows (the run's row plan, the same number on both ranks) reach
+// STRIX_DS41_W4A4_MIN_ROWS (default 8192); below that it keeps the A8 route and gets no step table and no encode (the
+// cone's decoder layers run a few hundred to a few thousand rows: an encode of the whole held bank costs more there than
+// the W4A4 GEMM saves). The layer set therefore depends on the prompt length.
+// Memory: the tables of the admitted layers, the layer scratch and the passes' plan / workspace are counted first
+// (missing_bytes, against the device's free memory; two ranks: before the vote) and allocated only once admitted
+// (allocate; two ranks: after both ranks voted W4A4). A declined pair releases everything (release). A layer with no rows
+// on this rank builds and encodes nothing.
 // Two ranks (expert parallel, not expert TP): each rank holds experts [first, end) of the bank (192 of 384); its step table,
 // codes and passes cover those experts only (routed_iu4a4::enqueue_owned), and its slot rows feed PrefillMoe::half_from_slots,
 // the half sum of that rank's half in the half-sum order, so y = (shared + low) + high keeps its canonical form.
@@ -45,6 +50,14 @@ static_assert(csr::supported(kHidden, kInter), "DS41 routed geometry is a W4A4 s
     if (expert_tp) return "expert tensor parallel runs a half expert set";
     return nullptr;
 }
+// The layers of a run that take W4A4: the policy's A4 layers whose total prompt rows (`rows`, per layer; the same on both
+// ranks) reach `min_rows` (and are non-zero). The others keep the A8 route.
+[[nodiscard]] inline std::vector<std::uint8_t> layer_mask(const std::vector<std::uint32_t>& rows, std::uint32_t min_rows) {
+    std::vector<std::uint8_t> mask(rows.size(), std::uint8_t{0});
+    for (std::size_t l = 0; l < rows.size(); ++l)
+        mask[l] = policy_layer(static_cast<std::uint32_t>(l)) && rows[l] != 0U && rows[l] >= min_rows ? 1U : 0U;
+    return mask;
+}
 // Per layer: nullptr = this layer runs on the shared body; "" = the policy keeps it at A8 (not a decline); else the reason.
 [[nodiscard]] inline const char* layer_reason(std::uint32_t layer, std::uint32_t top_k, std::uint32_t experts, std::uint32_t hidden,
                                               std::uint32_t inter) {
@@ -70,6 +83,13 @@ struct Act {
 
 class Routed {
 public:
+    // What one prompt's W4A4 work cost on this rank (settle; the device time between events on the stream).
+    struct Timing {
+        unsigned encodes = 0;     // code encodes (prepare) of the prompt
+        double encode_ms = 0.0;   // their device time
+        double steps_ms = 0.0;    // step table searches of the prompt (first use of a layer only)
+        unsigned capacity = 0;    // the widest pass window (MC) of the prompt
+    };
     // The experts this rank holds, [first, end) of the bank of kExperts (world 1: the whole bank), and the layer count
     // (one status word per layer). Nothing is allocated here (allocate).
     Routed(std::uint32_t first, std::uint32_t end, std::uint32_t layers) : owned_{first, end} {
@@ -79,14 +99,20 @@ public:
         built_.assign(layers, std::uint8_t{0});
         used_.assign(layers, std::uint8_t{0});
     }
-    // Device bytes allocate(run_layers, capacity) still needs: the step tables of the policy's A4 layers among the first
-    // `run_layers`, the layer scratch of the codes, the status words, and the plan / workspace of passes of up to
-    // `capacity` rows.
-    [[nodiscard]] std::size_t missing_bytes(std::uint32_t run_layers, unsigned capacity) const {
+    ~Routed() {
+        for (auto& e : events_)
+            for (auto* x : e) (void)hipEventDestroy(x);
+    }
+    Routed(const Routed&) = delete;
+    Routed& operator=(const Routed&) = delete;
+    // Device bytes allocate(mask, capacity) still needs: the step tables of the layers in `mask` (layer_mask), the layer
+    // scratch of the codes, the status words, and the plan / workspace of passes of up to `capacity` rows. Nothing is
+    // allocated (two ranks: this is the check each rank votes with).
+    [[nodiscard]] std::size_t missing_bytes(const std::vector<std::uint8_t>& mask, unsigned capacity) const {
         constexpr std::size_t slack = 256U;  // Dev's tail slack per allocation
         std::size_t bytes = 0;
-        for (std::size_t l = 0; l < std::min<std::size_t>(run_layers, layers_.size()); ++l)
-            if (policy_layer(static_cast<std::uint32_t>(l)) && layers_[l].n == 0U) bytes += table_floats() * 4U + slack;
+        for (std::size_t l = 0; l < std::min(mask.size(), layers_.size()); ++l)
+            if (mask[l] != 0U && layers_[l].n == 0U) bytes += table_floats() * 4U + slack;
         if (scratch_.n == 0U) bytes += scratch_bytes() + 256U + slack;
         if (status_.n == 0U) bytes += layers_.size() * 4U + slack;
         if (capacity > capacity_) {
@@ -95,17 +121,34 @@ public:
         }
         return bytes;
     }
-    // Allocates what missing_bytes counts (throws on a failed allocation; what was allocated stays allocated).
-    void allocate(std::uint32_t run_layers, unsigned capacity, hipStream_t st) {
+    // Allocates what missing_bytes counts (throws on a failed allocation; the caller releases on a decline).
+    void allocate(const std::vector<std::uint8_t>& mask, unsigned capacity, hipStream_t st) {
         if (scratch_.n == 0U) scratch_ = Dev<std::uint8_t>(scratch_bytes() + 256U);
         if (status_.n == 0U) {
             status_ = Dev<unsigned>(layers_.size());
             check(hipMemset(status_.p, 0, layers_.size() * 4U), "w4a4 status init");
         }
-        for (std::size_t l = 0; l < std::min<std::size_t>(run_layers, layers_.size()); ++l)
-            if (policy_layer(static_cast<std::uint32_t>(l)) && layers_[l].n == 0U) layers_[l] = Dev<float>(table_floats());
+        for (std::size_t l = 0; l < std::min(mask.size(), layers_.size()); ++l)
+            if (mask[l] != 0U && layers_[l].n == 0U) layers_[l] = Dev<float>(table_floats());
         reserve(capacity, st);
     }
+    // Frees every allocation (a declined pair or a failed allocation): the next admission starts from nothing and searches
+    // the step tables again (the same bits). Waits for the stream first.
+    void release(hipStream_t st) {
+        check(hipStreamSynchronize(st), "w4a4 release");
+        for (auto& t : layers_) t = Dev<float>();
+        scratch_ = Dev<std::uint8_t>();
+        workspace_ = Dev<std::uint8_t>();
+        plan_ = Dev<unsigned>();
+        status_ = Dev<unsigned>();
+        std::fill(built_.begin(), built_.end(), std::uint8_t{0});
+        std::fill(used_.begin(), used_.end(), std::uint8_t{0});
+        prepared_ = {};
+        capacity_ = 0;
+    }
+    // The layer's step table is allocated (admitted): a run takes W4A4 at a layer only then, so nothing is allocated
+    // mid-prompt and, on two ranks, both ranks hold the same layers (the same voted admissions).
+    [[nodiscard]] bool holds(std::uint32_t layer) const noexcept { return layer < layers_.size() && layers_[layer].n != 0U; }
 
     // One routed pass over `rows` <= capacity rows of this layer into `slots` (raw slot rows [row * K + slot][hidden]; two
     // ranks: the slots of held experts only). The layer's step table is searched on its first pass (once per process) and
@@ -116,6 +159,7 @@ public:
              unsigned rows, unsigned capacity, const std::int8_t* codes, const float* deltas, float limit, float* slots, hipStream_t st) {
         if (rows == 0U) return;
         reserve(capacity, st);
+        mc_ = std::max(mc_, capacity);
         if (!(prepared_ == Prepared{layer, gate, up, down})) prepare(layer, gate, up, down, st);
         const csr::Image image = csr::stream_image(scratch_.p, layers_[layer].p, owned_.count(), kHidden, kInter, true);
         const routed::Buffers b{plan_.p, workspace_.p, slots, status_.p + layer};
@@ -131,18 +175,30 @@ public:
         std::fill(used_.begin(), used_.end(), std::uint8_t{0});
         prepared_ = {};
         built_now_ = 0;
+        timed_ = 0;
+        mc_ = 0;
     }
     // After the prompt's work, before the run's state is published: a failed plan left slot rows unwritten (refuse), a
-    // non-finite row is reported. One read of the status words for the whole prompt (no wait per layer).
-    void settle(hipStream_t st) {
+    // non-finite row is reported. One read of the status words for the whole prompt (no wait per layer). Returns the
+    // prompt's encode / search time (read after that wait).
+    Timing settle(hipStream_t st) {
+        Timing timing;
+        timing.capacity = mc_;
         if (built_now_ != 0U)
             std::fprintf(stderr, "ds41 prefill: W4A4 step tables of %u layer(s) searched on the device (experts [%u, %u), %.0f MiB each)\n",
                          built_now_, owned_.first, owned_.end, static_cast<double>(table_floats() * 4U) / 1048576.0);
         built_now_ = 0;
-        if (std::find(used_.begin(), used_.end(), std::uint8_t{1}) == used_.end()) return;
+        if (std::find(used_.begin(), used_.end(), std::uint8_t{1}) == used_.end()) return timing;
         std::vector<unsigned> words(used_.size(), 0U);
         check(hipMemcpyAsync(words.data(), status_.p, words.size() * 4U, hipMemcpyDeviceToHost, st), "w4a4 status read");
         check(hipStreamSynchronize(st), "w4a4 status wait");
+        timing.encodes = timed_;
+        for (unsigned i = 0; i < timed_; ++i) {
+            float steps = 0.0F, encode = 0.0F;
+            if (hipEventElapsedTime(&steps, events_[i][0], events_[i][1]) == hipSuccess) timing.steps_ms += static_cast<double>(steps);
+            if (hipEventElapsedTime(&encode, events_[i][1], events_[i][2]) == hipSuccess) timing.encode_ms += static_cast<double>(encode);
+        }
+        timed_ = 0;
         std::string failed;
         for (std::size_t layer = 0; layer < used_.size(); ++layer) {
             if (used_[layer] == 0U) continue;
@@ -153,6 +209,7 @@ public:
         std::fill(used_.begin(), used_.end(), std::uint8_t{0});
         if (!failed.empty())
             throw std::runtime_error("deepseek41 prefill: W4A4 routed plan failed (expert id out of range) at layer(s) " + failed);
+        return timing;
     }
 
 private:
@@ -182,17 +239,26 @@ private:
     void prepare(std::uint32_t layer, const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down, hipStream_t st) {
         if (layer >= layers_.size() || scratch_.n == 0U || status_.n == 0U)
             throw std::logic_error("deepseek41 prefill: W4A4 pass before allocate");
+        if (layers_[layer].n == 0U) throw std::logic_error("deepseek41 prefill: W4A4 pass at a layer the admission did not allocate");
         const csr::hip::StoredExperts w = stored(gate, up, down);
+        if (timed_ == events_.size()) {
+            std::array<hipEvent_t, 3> e{};
+            for (auto& x : e) check(hipEventCreate(&x), "w4a4 timing event");
+            events_.push_back(e);
+        }
+        const auto& ev = events_[timed_++];
+        check(hipEventRecord(ev[0], st), "w4a4 timing");
         if (built_[layer] == 0U) {
-            if (layers_[layer].n == 0U) layers_[layer] = Dev<float>(table_floats());  // a layer allocate did not count
             check(csr::hip::enqueue_stream_gguf_steps(w, owned_.count(), kHidden, kInter, true, csr::weight_rule(kPolicy.gate_up.weight),
                                                       csr::weight_rule(kPolicy.down.weight), layers_[layer].p, st),
                   "w4a4 step table");
             built_[layer] = 1U;
             ++built_now_;
         }
+        check(hipEventRecord(ev[1], st), "w4a4 timing");
         check(hipMemsetAsync(status_.p + layer, 0, 4U, st), "w4a4 status clear");
         check(csr::hip::enqueue_stream_gguf(w, owned_.count(), kHidden, kInter, true, layers_[layer].p, scratch_.p, st), "w4a4 stream codes");
+        check(hipEventRecord(ev[2], st), "w4a4 timing");
         prepared_ = {layer, gate, up, down};
         used_[layer] = 1U;
     }
@@ -212,7 +278,8 @@ private:
     Dev<unsigned> plan_, status_;
     std::vector<std::uint8_t> built_, used_;
     Prepared prepared_{};
-    unsigned capacity_ = 0, built_now_ = 0;
+    std::vector<std::array<hipEvent_t, 3>> events_;  // per encode of a prompt: before the search, before the encode, after
+    unsigned capacity_ = 0, built_now_ = 0, timed_ = 0, mc_ = 0;
 };
 
 }  // namespace w4a4

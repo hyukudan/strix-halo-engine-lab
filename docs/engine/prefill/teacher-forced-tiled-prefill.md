@@ -227,14 +227,33 @@ per pass); a layer with no rows on a rank builds and encodes nothing. It reads t
 status of every layer once, after the prompt and before the run's
 sequence state is published (a failed plan leaves the sequence abandoned).
 
-Memory is admitted before the first layer: the step tables of the A4
-layers, the code scratch and the plan / workspace of the widest MoE
-window must fit the device's free memory less 1/32 of its total, and are
-then allocated at once. Under the D1 prefill composition both ranks vote
-the switch together with the D1 fingerprint (a pair that disagrees
-declines D1 on both ranks) and exchange their memory admission (a rank
-without the memory declines W4A4, not D1, on both ranks); the route is
-reported as `d1+w4a4`. On two ranks a run outside a D1 vote that admitted
+A layer takes W4A4 only when its total prompt rows reach
+`STRIX_DS41_W4A4_MIN_ROWS` (default 8192; `0` admits every layer with
+rows). The count is the layer's rows in the run's row plan, so both ranks
+see the same number. Below the threshold the layer keeps the A8 route and
+gets no step table and no encode: an encode of the held bank costs the
+same at any row count, while the GEMM saving grows with the rows. With
+the cone, the decoder layers run only a short tail of the prompt, so a
+long prompt runs W4A4 on the encoder layers and A8 on the decoder layers.
+The layer set therefore depends on the prompt length, and a quality gate
+of this route is scored per prompt-length band. Each run prints one line,
+`ds41 w4a4 summary: layers_w4a4=.. layers_a8=.. encodes=.. encode_ms=..
+steps_ms=.. min_rows=.. mc=.. rows=..`, with the device time of the
+encodes and step searches and the widest pass window.
+
+Memory is admitted before the first layer: the step tables of the layers
+above the row threshold, the code scratch and the plan / workspace of the
+widest MoE window must fit the device's free memory less 1/32 of its
+total, and are then allocated at once. Under the D1 prefill composition
+both ranks vote the switch together with the D1 fingerprint (a pair that
+disagrees declines D1 on both ranks). Each rank checks its memory for the
+layers of the planned row counts before the vote, without allocating, and
+sends the result together with its row threshold. If a rank lacks the
+memory, or the two thresholds differ, W4A4 is declined on both ranks and
+D1 still runs. Each rank allocates only after both ranks admitted W4A4. A
+second exchange confirms that both allocations succeeded. Otherwise both
+ranks release W4A4 memory. A declined request leaves no W4A4 memory
+allocated on either rank. The route is reported as `d1+w4a4`. On two ranks a run outside a D1 vote that admitted
 W4A4 on both ranks declines it, so the two halves never run different
 arithmetics. One rank admits its memory at the start of each run.
 

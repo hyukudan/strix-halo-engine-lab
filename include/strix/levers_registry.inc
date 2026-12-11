@@ -417,6 +417,7 @@
 {"STRIX_DS41_TRELLIS_QAKV_PAIR", "flag", "on", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},
 {"STRIX_DS41_TRELLIS_SITES", "text", "site", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},
 {"STRIX_DS41_VRAM_TOTAL_GIB", "text", "site", "unclassified", "docs/models/deepseek-v4.1/rtx-standalone.md"},
+{"STRIX_DS41_W4A4_MIN_ROWS", "number", "site", "fast", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_DS41_WB_STREAM", "text", "site", "profile", "docs/models/deepseek-v4.1/rtx-standalone.md"},
 {"STRIX_DS41_WEIGHT_HASHES", "text", "site", "unclassified", "docs/models/deepseek-v4.1/prepared-load.md"},
 {"STRIX_DSRTX_STEP0_STATE", "text", "site", "unclassified", ""},
