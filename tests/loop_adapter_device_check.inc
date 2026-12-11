@@ -1,5 +1,5 @@
 // Loop adapter device bodies (src/core/loop_adapter_device.hpp) against the FP32 host reference of
-// strix/core/loop_adapter.hpp: entry combine, mixer combine and extrapolation over rows 1 and 5 of width 5120 (and one
+// strix/core/loop_adapter.hpp: entry combine, mixer combine and extrapolation over rows 1, 5, 63 and 64 of width 5120 (and one
 // odd width). The low-rank terms and norms come from the host reference helpers, so each device body is compared with
 // the reference function it implements. Prints the max error per body, normalised by the largest reference value.
 // Manual GPU check (no ctest label): one HIP binary (.hip) and one CUDA binary (.cu) include this body.
@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -99,8 +100,8 @@ int run(unsigned rows, unsigned width, std::mt19937& g, double limit) {
         std::vector<float> u(width);
         sc::rms_norm_reference(crow(state), mnorm, u);
         sc::low_rank_row(u, mix_a, mix_b, ones, row(delta_m), tmp, false);
-        // extrapolation of m = state from ref; row 0 is not a thinking row when rows > 1
-        thinking[r] = rows > 1U && r == 0U ? 0U : 1U;
+        // extrapolation of m = state from ref; rows 1, 4, 7, ... are not thinking rows (row 0 and row 63 are)
+        thinking[r] = r % 3U == 1U ? 0U : 1U;
         sc::loopcd_row_reference(crow(state), crow(ref), 0.15F, thinking[r] != 0U, row(want_c));
     }
     float *d_anchor = up(anchor), *d_ns = up(ns), *d_delta = up(delta_e), *d_gs = up(gate_state), *d_gm = up(gate_mix);
@@ -120,12 +121,28 @@ int run(unsigned rows, unsigned width, std::mt19937& g, double limit) {
     lad::loopcd_rows<<<rows, lad::kThreads>>>(lad::LoopCdArgs{d_m, d_ref, d_think, 0.15F, width});
     ok(LAD_API(GetLastError)(), "loopcd launch");
     Err ec;
-    accumulate(ec, down(d_m, n), want_c);
+    const auto got_c = down(d_m, n);
+    accumulate(ec, got_c, want_c);
+    // Inline-mask mode (thinking == nullptr): the same rows from a by-value uint64 mask must match the byte flags bitwise.
+    bool mask_same = true;
+    if (rows <= 64U) {
+        std::uint64_t mask = 0;
+        for (unsigned r = 0; r < rows; ++r)
+            if (thinking[r] != 0U) mask |= std::uint64_t{1} << r;
+        float* d_mm = up(state);
+        lad::LoopCdArgs ma{d_mm, d_ref, nullptr, 0.15F, width};
+        ma.think_mask = mask;
+        lad::loopcd_rows<<<rows, lad::kThreads>>>(ma);
+        ok(LAD_API(GetLastError)(), "loopcd mask launch");
+        mask_same = std::memcmp(down(d_mm, n).data(), got_c.data(), n * sizeof(float)) == 0;
+        (void)LAD_API(Free)(d_mm);
+    }
     for (float* p : {d_anchor, d_ns, d_delta, d_gs, d_gm, d_x, d_mx, d_dm, d_g, d_k, d_m, d_ref}) (void)LAD_API(Free)(p);
     (void)LAD_API(Free)(d_think);
-    std::printf("rows %u width %u: entry max_abs %.3e max_rel %.3e | mixer max_abs %.3e max_rel %.3e | loopcd max_abs %.3e max_rel %.3e\n",
-                rows, width, ee.abs, ee.norm(), em.abs, em.norm(), ec.abs, ec.norm());
-    return ee.norm() <= limit && em.norm() <= limit && ec.norm() <= limit ? 0 : 1;
+    std::printf("rows %u width %u: entry max_abs %.3e max_rel %.3e | mixer max_abs %.3e max_rel %.3e | loopcd max_abs %.3e max_rel %.3e | mask %s\n",
+                rows, width, ee.abs, ee.norm(), em.abs, em.norm(), ec.abs, ec.norm(),
+                rows > 64U ? "n/a" : mask_same ? "bitwise" : "DIFFERS");
+    return ee.norm() <= limit && em.norm() <= limit && ec.norm() <= limit && mask_same ? 0 : 1;
 }
 }  // namespace
 
@@ -136,6 +153,8 @@ int main() {
     fail += run(1, 5120, g, limit);
     fail += run(5, 5120, g, limit);
     fail += run(3, 1000, g, limit);  // a width that is not a multiple of the block
+    fail += run(63, 5120, g, limit);  // inline mask: one short of the mask width
+    fail += run(64, 5120, g, limit);  // inline mask: full width, bit 63 set
     std::puts(fail == 0 ? "loop adapter device check PASS (limit 1e-5)" : "loop adapter device check FAIL");
     return fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -852,7 +852,9 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
         lp.think_dev = loop_alloc<std::uint8_t>(RS, false);
         HK(hipHostMalloc(reinterpret_cast<void**>(&lp.think_host), RS, hipHostMallocDefault));
     }
-    HK(hipStreamSynchronize(stream));
+    // Start every pass from the same zero state: a prior import_state(..., pass 0, ...) on a fresh engine leaves
+    // committed == 0 but pass 0 seeded, which would pair it with zero passes 1..T-1.
+    reset_state();
     lp.on = true;
     char line[512];
     const auto mib = [](std::size_t bytes) { return double(bytes) / double(1U << 20); };
