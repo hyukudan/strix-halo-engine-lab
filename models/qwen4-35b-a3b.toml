@@ -216,7 +216,7 @@ shortlist_control = [248044, 248320]
 # of a throughput gain, which a default needs. On the gfx1151 device run of the speculation arm the full head
 # (STRIX_DFLASH_SHORTLIST_HEAD=0) accepted 2.89 tokens per round against 2.40 with the shortlist head (+20.4 %): an
 # acceptance observation, not a throughput receipt. A shortlist pass is also always eager, so with the lever on the
-# drafter's draft-pass graph (STRIX_DFLASH_GRAPH=1) replays almost no pass. It returns to a default only with an
+# drafter's draft-pass graph (STRIX_DFLASH_GRAPH, default on) replays almost no pass. It returns to a default only with an
 # interleaved tokens-per-second comparison against the full head on prose, code and non-English text. The geometry
 # values have no device receipt either: the control range is declared from the end-of-sequence id up and has not
 # been checked against the tokenizer.

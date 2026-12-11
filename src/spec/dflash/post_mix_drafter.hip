@@ -5,6 +5,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/spec/dflash/post_mix_drafter.hpp"
 
 #include "spec/dflash/post_mix_target.hpp"
@@ -69,12 +70,11 @@ static_assert(requires(const PostMixTarget& target) {
 }
 
 // Draft-pass graph replay over this target (PostMixTarget::graph_context_rows / graph_identity, GraphRoute::draft) is
-// opt-in until its same-build device identity check: an explicit STRIX_DFLASH_GRAPH=1 admits it; unset or 0 keeps
-// every pass eager (the incumbent). --no-graph publishes 0, and STRIX_DFLASH_GRAPH=0 also turns off the drafter's
-// own graph path for every other target.
+// on by default, through the rule the drafter's own graph path resolves for every other target: unset or
+// STRIX_DFLASH_GRAPH=1 admits it while forward graphs are enabled (STRIX_SERVE_FORWARD_GRAPHS); STRIX_DFLASH_GRAPH=0
+// keeps every pass eager (the incumbent), and --no-graph publishes that 0.
 [[nodiscard]] bool draft_graph_requested() {
-    const char* const value = levers::raw("STRIX_DFLASH_GRAPH");
-    return value != nullptr && std::string_view(value) == "1";
+    return serve::resolve_forward_graph_opt_in("STRIX_DFLASH_GRAPH");
 }
 
 // STRIX_DFLASH_TAP_DEVICE_SYNC=1 restores the incumbent tap order for A/B: a device-wide completion before every commit

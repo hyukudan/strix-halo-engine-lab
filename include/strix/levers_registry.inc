@@ -1902,7 +1902,7 @@
 {"STRIX_SERVE_EXACT_SAMPLING", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_FIXED_COHORT_PLAN", "flag", "site", "unclassified", "docs/engine/serving/serving.md"},
-{"STRIX_SERVE_FORWARD_GRAPHS", "flag", "on", "unclassified", ""},
+{"STRIX_SERVE_FORWARD_GRAPHS", "flag", "on", "unclassified", "docs/engine/speculative/block-drafter-levers.md"},
 {"STRIX_SERVE_FUSED_HISTORY_REPAIR", "text", "site", "unclassified", ""},
 {"STRIX_SERVE_HEALTH_RECORD", "flag", "on", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_HOST_PIPELINE", "flag", "off", "unclassified", ""},

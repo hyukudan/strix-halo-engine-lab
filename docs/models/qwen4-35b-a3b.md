@@ -167,8 +167,9 @@ the ids equal those of the same command without `--dflash`.
   head. The lever has no device receipt of a throughput gain yet, it lowered acceptance on
   the device run of the speculation arm, and a shortlist pass is never replayed from the
   draft graph.
-- The drafter runs on its own device stream. `STRIX_DFLASH_GRAPH=1` (opt-in) records and
-  replays its draft pass; a refused recording names its cause on stderr
+- The drafter runs on its own device stream and records and replays its draft pass by
+  default; `STRIX_DFLASH_GRAPH=0` or `--no-graph` keeps every pass eager, as do `--baseline`
+  and a YaRN run while the switch is unset. A refused recording names its cause on stderr
   ([block drafter levers](../engine/speculative/block-drafter-levers.md)).
 - The speculation arm binds the width planner of `[drafter.policy.burst]`: each round's
   verify width is planned from the pass's own selector probabilities and recorded; the plan

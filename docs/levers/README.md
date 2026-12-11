@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2077. Undocumented: 934. Unreferenced candidates: 195.
+Switches: 2077. Undocumented: 933. Unreferenced candidates: 195.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -2125,7 +2125,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_EXACT_SAMPLING` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_FIXED_COHORT_PLAN` | flag | site | unclassified | `docs/engine/serving/serving.md` |
-| `STRIX_SERVE_FORWARD_GRAPHS` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_FORWARD_GRAPHS` | flag | on | unclassified | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_SERVE_FUSED_HISTORY_REPAIR` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_HEALTH_RECORD` | flag | on | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_HOST_PIPELINE` | flag | off | unclassified | **UNDOCUMENTED** |

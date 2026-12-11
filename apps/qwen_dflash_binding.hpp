@@ -33,7 +33,8 @@
 //
 // The drafter runs on a device stream of this binding's own (detail::Held::stream), never on the default stream: the
 // target's taps reach it in event order (PostMixState::order_producers) and its draft pass can be recorded and
-// replayed (STRIX_DFLASH_GRAPH=1; the runtime records no graph on the default stream).
+// replayed (default on, STRIX_DFLASH_GRAPH=0 or --no-graph keeps every pass eager; the runtime records no graph on the
+// default stream). --baseline and a YaRN run keep the eager incumbent unless the switch is set (resolve()).
 //
 // Model-specific content of this file: which serial step carries each tap row (the expanded-hidden write of
 // mlp_inject; the hidden write of the next layer's attn_hyper_mix for block-input), the two tensor names, and the
@@ -104,7 +105,17 @@ enum class Arm : std::uint8_t { none, acceptance, speculation };
 // Option settlement before the MTP route is validated and its owners are built: the speculation arm withdraws the
 // default wide copy cycle (its wide forward runs on prompt-block owners outside the verify window, so its rows would
 // reach the target without their drafter taps). An explicit --mtp-copy-wide-rows is refused by validate().
+//
+// The draft graph of the block drafter is on by default (STRIX_DFLASH_GRAPH). --baseline keeps the eager incumbent, and
+// the graph was not audited for YaRN (apps/qwen_yarn_admission.inc admits only its 0): with the switch unset, both
+// publish 0 before the drafter reads it. An explicit value is left as given.
 inline void resolve(decode_cli::Options& o) {
+    if (arm(o) == Arm::none) return;
+    if (o.baseline || o.rotary.mode() == RotaryMode::yarn) {
+        const char* const graph = levers::raw("STRIX_DFLASH_GRAPH");
+        if ((graph == nullptr || graph[0] == 0) && !levers::publish_and_export("STRIX_DFLASH_GRAPH", "0"))
+            throw std::runtime_error("--dflash: cannot publish the draft graph off control");
+    }
     if (arm(o) != Arm::speculation) return;
     if (o.mtp.copy_wide_default || o.mtp.copy_wide_auto)
         decode_cli::withdraw_mtp_copy_wide(o, "--dflash speculation: the block drafter supplies the verify windows");
