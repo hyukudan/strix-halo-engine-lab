@@ -62,6 +62,8 @@ enum class HipMtpLmHeadRecipe : std::uint32_t {
 [[nodiscard]] std::uint64_t hip_mtp_lm_head_profile_identity(const ModelContract&,const MtpTensorView&);
 void preflight_hip_mtp_lm_head(const MtpNativeContext&);
 void launch_hip_mtp_lm_head(const MtpNativeContext&,void* stream);
+// Full-bank check before slicing: an offset pointer cannot identify a registered replacement.
+[[nodiscard]] bool plain_q8_head_rows(const void* weights, std::uint32_t hidden, std::uint32_t vocab);
 // Raw MTP draft head over Q8_0 rows [rows][hidden]: the prefetch8 wave8 recipe
 // above, so each row's logit is bit-identical to the same row of the full head.
 // halt: stage gate word of an armed draft chain (every launched grid returns at entry once it is

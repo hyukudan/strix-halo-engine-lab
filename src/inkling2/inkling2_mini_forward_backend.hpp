@@ -57,6 +57,7 @@
 #include "inkling2_mini_attention_hip.hpp"
 #include "inkling2_mini_attention_prepare_hip.hpp"
 #include "inkling2_mini_moe_hip.hpp"
+#include "strix/dist/cooperative_decode.hpp"
 #include "moe_core/hip_grouped_round_receipt.hpp"
 #else
 #include "attn_core/prepared_gqa_residual.hpp"
@@ -88,6 +89,10 @@ public:
 #if defined(__HIPCC__)
     using Projection = MiniHipDenseProjection;
     using Moe = MiniHipMoeBackend;
+    void set_cooperative_slots(dist::coop::SlotHook* hook) {
+        if (hook && programs_.step_graphs()) throw std::logic_error("cooperative slots require eager execution");
+        cooperative_slots_ = hook;
+    }
 #else
     using Projection = MiniCudaDenseProjection;
     using Moe = MiniCudaMoeBackend;
@@ -2506,6 +2511,7 @@ private:
     bool route_ksplit_ = false;
     lowprec::ExpertBatchDecodeCapability wide_expert_batch_decode_{};
 #if defined(__HIPCC__)
+    dist::coop::SlotHook* cooperative_slots_ = nullptr;
     moe_core::HipGroupedWidthReceipt wide_grouped_width_receipt_;
 #endif
     bool gate_order_null_{};

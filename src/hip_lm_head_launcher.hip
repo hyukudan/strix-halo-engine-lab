@@ -2388,6 +2388,11 @@ void launch_hip_mtp_lm_head(const MtpNativeContext& c,void* stream) {
     }
     check_hip(hipGetLastError(),"MTP native LM head launch");
 }
+bool plain_q8_head_rows(const void* weights, std::uint32_t hidden, std::uint32_t vocab) {
+    return weights && !q6p::iu4::find_q4_g64(weights, vocab, hidden) &&
+        !q6p::iu4::find_q4_g64_h256(weights, vocab, hidden) && !q6_head(weights, hidden, vocab) &&
+        !rot_lut_head_bound(weights, hidden, vocab);
+}
 void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std::uint32_t hidden_size,
     std::uint32_t rows,float* logits,void* stream,const std::uint32_t* halt) {
     if(!hidden || !q8_rows || !logits || !stream || !rows || !hidden_size || hidden_size%32U || hidden_size>10240U ||
@@ -2429,9 +2434,7 @@ bool launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const> hidden
     const auto s=reinterpret_cast<hipStream_t>(stream);
     // The one-row form runs a registered compact copy (IU4 / Q6P32) of these rows when one exists; then each
     // member keeps that form (the caller runs launch_hip_q8_head_rows per member).
-    if(q6p::iu4::find_q4_g64(q8_rows,rows,hidden_size) ||
-       q6p::iu4::find_q4_g64_h256(q8_rows,rows,hidden_size) || q6_head(q8_rows,hidden_size,rows) ||
-       rot_lut_head_bound(q8_rows,hidden_size,rows)) return false;
+    if (!plain_q8_head_rows(q8_rows, hidden_size, rows)) return false;
     LmHeadRowsViews views{};
     for(std::size_t r=0;r<hidden.size();++r) {
         // The staged rows forms read each input as 16-byte words.

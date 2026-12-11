@@ -96,6 +96,10 @@ void enqueue_hip_indexed_greedy(const float* scores, const std::uint32_t* device
 // any order of combining gives the same reply. The finish launch then completes the replies.
 struct HipGreedyRowsPartial { float value; std::uint32_t token, bad, valid; };
 inline constexpr std::uint32_t hip_greedy_rows_partial_logits = 256;
+// Same reduction as enqueue_hip_greedy_rows_device. Retain the winning
+// logit and sticky status in one device-visible record per input row.
+void enqueue_hip_greedy_candidates(std::span<const ExecutionBufferAddress> logits, std::uint32_t vocabulary,
+    ExecutionBufferAddress partials, HipGreedyRowsPartial* device_replies, void* stream);
 void enqueue_hip_greedy_rows_finish(ExecutionBufferAddress partials, std::uint32_t rows, std::uint32_t vocabulary,
     HipGreedyRowsReply* replies, void* stream);
 } // namespace strix

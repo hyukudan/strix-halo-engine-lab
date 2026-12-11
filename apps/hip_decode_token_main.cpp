@@ -2,6 +2,9 @@
 #include "strix/profile/decline.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/core/mtp_launchers.hpp"
+#include "strix/dist/cooperative_head_hip.hpp"
+#include "strix/pair/executable_identity.hpp"
 #include "qwen_dflash_binding.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/qwen_fused_rows.hpp"
@@ -1304,6 +1307,7 @@ static int run_decode_entry(
             "  --qsa-gqa-heads-per-block 1|2|4 (experimental eager grouped attention; default1)\n"
             "  --qsa-hierarchical-selection (experimental exact top512, eager D1, context<=131072)\n"
             "  --gdn-recurrent-layout baseline|stride32|stride33|transposed (experimental eager LDS organization)\n"
+            "  --coop-head-rank 0|1|local (experimental eager Qwen4 greedy, --no-mtp, usb4auto)\n"
             "  --gdn-recurrent-storage key-value|value-key (experimental physical state layout, default key-value)\n"
             "  --known-prefix-window [--known-prefix-rows 2|4|8] [--known-prefix-output-policy all-rows|terminal-row|state-only] (experimental known prompt)\n"
             "  --prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] (experimental greedy target verification, default off)\n"
@@ -1352,6 +1356,20 @@ static int run_decode_entry(
             "All paths remain experimental; RAW recording is not performance evidence.\n";
         return 0;
     }
+    // Separate from the prefill/handoff ranks. No pair placement or drafter defaults change.
+    std::optional<unsigned> coop_rank;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) != "--coop-head-rank") continue;
+        if (coop_rank || i + 1 == argc) throw std::invalid_argument("expected one --coop-head-rank 0|1|local");
+        const std::string_view role(argv[i + 1]);
+        if (role != "0" && role != "1" && role != "local")
+            throw std::invalid_argument("--coop-head-rank expects 0|1|local");
+        coop_rank = role == "local" ? 2U : role == "1" ? 1U : 0U;
+        std::move(argv + i + 2, argv + argc, argv + i);
+        argc -= 2;
+        argv[argc] = nullptr;
+        --i;
+    }
     // Pair flags belong only to the explicit pair prefill entry.
     if (strix::qwen_pp::decode_enabled() && !strix::qwen_pp::pipe_enabled())
         throw std::invalid_argument("pair handoff decode requires STRIX_QWEN_PF_PIPE=1");
@@ -1382,14 +1400,19 @@ static int run_decode_entry(
     options.qwen_pair_native_tail = strix::qwen_pp::native_tail_requested();
     if (resident_requested && (strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
         throw std::invalid_argument("--pair-form selects its own executor; clear the legacy pair prefill/handoff switches");
-    if (strix::decode_cli::resident_layer_pair(options) &&
+    if (coop_rank && (scoped || deploy_requested || strix::qwen_pp::pipe_enabled() || options.http_serve ||
+        options.tokens.empty() || !options.generate_tokens || options.print_cache_family ||
+        strix::qwen_dflash::arm(options) != strix::qwen_dflash::Arm::none))
+        throw std::invalid_argument("--coop-head-rank needs standalone target-only CLI generation");
+    if ((coop_rank || strix::decode_cli::resident_layer_pair(options)) &&
         (options.mtp.enabled || strix::decode_cli::mtp_sampling(options.mtp) || options.session_options_requested ||
          options.rtx_state_import || options.prompt_lookup || options.prefix_cache_host_bytes || options.prefix_cache_roundtrip ||
          !options.reference_path.empty() || !options.raw_recording_path.empty() || !options.validation_final_state_path.empty() ||
          !options.serving_prefix_files.empty() || options.teacher_forced_score || !options.logprob_token_ids.empty() ||
          options.rotary.mode() != strix::RotaryMode::native || options.execution.mode != strix::DecodeExecutionMode::eager ||
          options.execution.integer_head != strix::DecodeIntegerHead::none))
-        throw std::invalid_argument("layer-pair-serve needs a fresh greedy eager target session");
+        throw std::invalid_argument(coop_rank ? "--coop-head-rank needs fresh eager greedy generation with --no-mtp" :
+                                            "layer-pair-serve needs a fresh greedy eager target session");
     if (resident_requested && options.deployment_spec && !options.print_effective_config)
         throw std::invalid_argument("resident pair exchanges live device facts; --deploy is supported for inspection only");
     if (!resident_requested && options.deployment_spec && strix::deploy::staged_topology(options.deployment_spec->topology)) {
@@ -2051,6 +2074,11 @@ static int run_decode_entry(
     strix::decode_cli::validate_http_serving_memory(options,prompt_memory);
     if (options.print_effective_config) {
         auto config = strix::device::with_topology_field(strix::decode_cli::effective_config_json(effective));
+        if (coop_rank) {
+            auto json = strix::serve::parse_json(config);
+            json.set("coop_head_requested", std::to_string(*coop_rank));
+            config = json.dump() + "\n";
+        }
         if (mixpack) {
             auto json = strix::serve::parse_json(config);
             json.set("weight_pack", strix::weight_pack::to_json(weight_pack));
@@ -4079,7 +4107,7 @@ static int run_decode_entry(
         ? static_cast<strix::EagerExecutionDispatcher&>(*moe_overlap)
         : static_cast<strix::EagerExecutionDispatcher&>(direct_dispatcher);
     std::unique_ptr<strix::GenerationOutputDispatcher> output_dispatcher;
-    if (strix::decode_cli::needs_generation_output_dispatcher(options))
+    if (coop_rank || strix::decode_cli::needs_generation_output_dispatcher(options))
         output_dispatcher = std::make_unique<strix::GenerationOutputDispatcher>(native_dispatcher, compiled);
     strix::EagerExecutionDispatcher& target_dispatcher = output_dispatcher
         ? static_cast<strix::EagerExecutionDispatcher&>(*output_dispatcher)
@@ -6213,6 +6241,9 @@ static int run_decode_entry(
     };
 
     setup_phase.reset();
+    if (coop_rank) {
+#include "hip_qwen_cooperative_run.inc"
+    }
     if (resident_pair.link) {
 #include "hip_qwen_resident_run.inc"
     }

@@ -40,6 +40,9 @@
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "strix/device/topology.hpp"
 #include "strix/dist/communicator.hpp"
+#include "strix/dist/cooperative_head_hip.hpp"
+#include "strix/pair/executable_identity.hpp"
+#include "dist/cooperative_slots_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/balance.hpp"
@@ -123,6 +126,7 @@ struct Args {
     std::string checkpoint, ids, placement = "auto", transport = "usb4auto", peer, self_cut;
     unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, repeat = 1, port = 29670, cut = 0;
     bool tail_set = false, pipe_profile = false;
+    bool coop_head = false, coop_slots = false;
     int legacy_rank = -1;
 };
 
@@ -203,7 +207,8 @@ void print_run(const char* what, const Run& r, std::size_t prompt) {
 std::unique_ptr<MiniResidentDecoder> load(const Args& a) {
     const auto t = Clock::now();
     auto d = std::make_unique<MiniResidentDecoder>(a.checkpoint, a.positions, a.width, false,
-                                                   MiniForwardBackend::default_step_graphs, strix::weight::RoleStorage{},
+                                                   !(a.coop_head || a.coop_slots) && MiniForwardBackend::default_step_graphs,
+                                                   strix::weight::RoleStorage{},
                                                    0U, false, 1U, a.tail);
     std::printf("load time %.1f s; chunk %u tail capacity %u (levers: decoder defaults)\n", ms_since(t) / 1000.0, a.width,
                 d->prefill_tail_rows());
@@ -245,6 +250,77 @@ std::string gpu_arch() {
     std::string arch = p.gcnArchName;
     return arch.substr(0, arch.find(':'));
 }
+// No prefill seam or state relay on the stateless routes. The two arms
+// are independent experiments against the uncut greedy pair reference.
+int cooperative_run(MiniResidentDecoder& d, const strix::device::Topology& topo, const Args& a,
+                    const std::vector<unsigned>& prompt) {
+    namespace coop = strix::dist::coop;
+    const auto rank = topo.local_rank;
+    const auto& weights = d.step_program_weights();
+    const auto stream = d.stream();
+    strix::pair::PairHello hello;
+    hello.protocol = 0x49434831U;
+    hello.rank = rank;
+    hello.executable_sha256 = strix::pair::executable_identity().bytes;
+    hello.model_sha256 = strix::pack_content_identity(a.checkpoint).bytes;
+    strix::pair::set_gpu_arch(hello, gpu_arch());
+    hello.context = a.positions;
+    hello.max_rows = 1U;
+    hello.contract = {kHiddenWidth, kOutputVocabulary, kExperts, kExpertsPerToken, a.gen, a.width,
+                      a.coop_head ? 1U : 2U, fnv_bytes(prompt.data(), prompt.size() * sizeof(unsigned))};
+    auto link = coop::open_helper_link(rank);
+    strix::dist::PairAbortOnUnwind guard(link.get(), rank);
+    if (link) (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange(out, in); });
+    std::unique_ptr<coop::HipHead> head;
+    using Slots = coop::CooperativeSlots<MiniMoeConfig>;
+    std::unique_ptr<Slots> slots;
+    if (a.coop_head) {
+        if (weights.compact_head_bound()) throw std::invalid_argument("cooperative head requires BF16 weights");
+        const auto matrix = MiniResidentModel::unembed(weights);
+        if (matrix.size() != std::size_t{kVocabulary} * kHiddenWidth)
+            throw std::invalid_argument("unexpected unembedding geometry");
+        head = std::make_unique<coop::HipHead>(link.get(), kOutputVocabulary, 1U, sizeof(float) * kHiddenWidth,
+            [matrix](coop::Slice slice, const void* input, unsigned rows, float* scores, void* queue) {
+                const auto s = static_cast<hipStream_t>(queue);
+                const strix::core::Bf16RowProjection projection{
+                    matrix.data() + std::size_t{slice.first} * kHiddenWidth, slice.count, scores};
+                strix::hip_check(strix::core::enqueue_bf16_softcap_head(rows, projection, kLogitSoftcap, s,
+                    [&](std::span<const MiniHipDenseProjection> projections) {
+                        return enqueue_mini_hip_dense_rows(static_cast<const float*>(input), kHiddenWidth, rows, projections, s);
+                    }), "cooperative BF16 head");
+            });
+        if (rank == 1U) { head->serve(stream); return 0; }
+    } else if (link) {
+        slots = std::make_unique<Slots>(*link, [&](unsigned layer) { return weights.experts(layer); });
+        if (rank == 1U) { slots->serve(stream); return 0; }
+    }
+    auto run = run_cut(d, prompt, a.width, 1U, 0U);
+    if (slots) d.step_program_backend().set_cooperative_slots(slots.get());
+    unsigned paired = 0;
+    const auto start = Clock::now();
+    for (unsigned i = 1; i < a.gen; ++i) {
+        if (head) {
+            const auto hidden = d.decode_hidden(run.ids.back());
+            std::array<coop::Candidate, 1> pick{};
+            if (head->select(hidden.data(), stream, pick) == coop::Route::split) ++paired;
+            run.ids.push_back(pick.front().id);
+        } else {
+            run.ids.push_back(d.decode(run.ids.back()));
+        }
+    }
+    d.synchronize();
+    run.decode_ms = ms_since(start);
+    if (head) head->stop();
+    if (slots) {
+        d.step_program_backend().set_cooperative_slots(nullptr);
+        slots->stop();
+    }
+    std::printf("inkling-coop-v1 owner=0 prefill_ms=%.3f decode_ms=%.3f split_heads=%u split_visits=%llu ids",
+                run.prefill_ms, run.decode_ms, paired, static_cast<unsigned long long>(slots ? slots->visits : 0U));
+    for (auto id : run.ids) std::printf(" %u", id);
+    std::puts("");
+    return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -269,6 +345,8 @@ int main(int argc, char** argv) try {
         else if (s == "--peer") a.peer = next();
         else if (s == "--port") a.port = parse_u32(next());
         else if (s == "--rank") a.legacy_rank = int(parse_u32(next()));
+        else if (s == "--coop-head") a.coop_head = true;
+        else if (s == "--coop-ep2-slots") a.coop_slots = true;
         else if (s == "--self-cut") a.self_cut = next();
         else if (s == "--pipe-profile") a.pipe_profile = true;   // per-window seam transfer ms (stderr)
         else throw std::invalid_argument("unknown flag " + s);
@@ -276,7 +354,10 @@ int main(int argc, char** argv) try {
     if (a.checkpoint.empty() || a.ids.empty() || a.width == 0U)
         throw std::invalid_argument("usage: --checkpoint DIR --prompt-ids @FILE [--generate 32] [--prefill-chunk N] [--tail N] "
                                     "[--positions N] [--repeat 2] [--placement auto|pair|single] [--cut K] "
-                                    "[--topology FILE --node ID | --rank R] [--transport usb4auto|tcp] [--peer HOST] | --self-cut K1[,K2..]");
+                                    "[--topology FILE --node ID | --rank R] [--transport usb4auto|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots] | --self-cut K1[,K2..]");
+    if ((a.coop_head || a.coop_slots) && (a.coop_head == a.coop_slots || !a.self_cut.empty() ||
+        a.transport != "usb4auto" || a.repeat != 1U || a.cut || a.pipe_profile || a.placement == "single"))
+        throw std::invalid_argument("choose --coop-head or --coop-ep2-slots, usb4auto, one fresh pair run");
     const auto prompt = read_ids(a.ids);
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     // The one-node command line's sizing (serial_generation_cli.cpp run): the chunk clamped to the prompt, the tail = the
@@ -317,8 +398,11 @@ int main(int argc, char** argv) try {
     std::printf("%s\n", strix::device::topology_line(topo).c_str());
     const bool pair = a.placement != "single" && topo.size() >= 2U;
     if (a.placement == "pair" && !pair) throw std::invalid_argument("--placement pair needs a two-rank topology");
+    if ((a.coop_head || a.coop_slots) && topo.size() != 2U)
+        throw std::invalid_argument("cooperative decode requires two ranks");
     size_prefill();
     auto d = load(a);
+    if (a.coop_head || a.coop_slots) return cooperative_run(*d, topo, a, prompt);
     if (!pair) {   // the one-rank reference: the same decoder, the same windows
         Run r;
         for (unsigned pass = 0; pass < a.repeat; ++pass) {

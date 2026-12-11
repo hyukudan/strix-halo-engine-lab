@@ -398,6 +398,18 @@ public:
                                                const session::EmbedSplice& splice);
     [[nodiscard]] static constexpr unsigned embed_width() noexcept { return Model::hidden_width; }
 
+    // External stateless head on a dedicated eager session. The returned device
+    // row remains valid until the next append. Never replay a graph with a bound head.
+    [[nodiscard]] std::span<const float> decode_hidden(unsigned token) {
+        if (backend_.programs().step_graphs() || visit_first_ != 0U || visit_last_ != Model::visits)
+            throw std::logic_error("external head requires full eager decode");
+        auto& state = slots_.front()->state();
+        const std::span<const unsigned> ids{&token, 1U};
+        validate_inputs(state, ids, {});
+        (void)append(state, ids, false, {}, ResidentAppendKind::decode);
+        return last_hidden_rows(1U);
+    }
+
     [[nodiscard]] unsigned decode(unsigned token, std::span<float> logits = {}) try {
         auto& state = slots_.front()->state();
         const std::span<const unsigned> ids{&token, 1U};

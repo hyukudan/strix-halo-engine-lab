@@ -53,6 +53,43 @@ struct MiniGroupedRoute {
     }
 };
 
+struct MiniGroupedSelect {
+    unsigned physical;
+    moe::RouteTap* tap;
+    bool route_ready;
+    const MiniGroupedRoute* deferred;
+    hipError_t operator()(std::span<const float> logits, std::span<const float> selection_bias,
+                          MiniMoeResidentRouteBuffers route, unsigned count, hipStream_t route_stream) const {
+        using Traits = moe::RouteWaveTraits<true, true>;
+        static const bool grid = strix::envcfg::flag("STRIX_MOE_ROUTE_WAVE_GRID", false, strix::EnvFlagMatch::exact);
+        const auto enqueue = grid ? moe_core::enqueue_route_wave_grid<MiniRoutePolicy, detail::MiniMoeMath, Traits>
+                                  : moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, Traits>;
+        const auto status = deferred ? deferred->enqueue(route_stream).value_or(hipErrorInvalidValue)
+            : route_ready ? hipSuccess : enqueue(
+            logits.data(), selection_bias.data(), route.ids.data(), route.weights.data(),
+            route.status.data(), count, route_stream);
+        if (status == hipSuccess)
+            moe_core::route_tap(physical, count, kExpertsPerToken, kExperts, route.ids.data(),
+                                route.weights.data(), route_stream, tap);
+        return status;
+    }
+    // The deferred router/top-k carrying the sparse plan (nullopt: the dispatch runs select + materialize).
+    // A route tap (the gate's or the process one) needs the select hook: the fused plan would skip its call.
+    std::optional<hipError_t> sparse_plan(const moe_core::device_grouped::Args& args, hipStream_t stream) const {
+        if (!deferred || tap || moe_core::route_tap_active() || args.ids != deferred->ids ||
+            args.weights != deferred->weights ||
+            (args.route_status && args.route_status != deferred->status) || args.rows != deferred->rows ||
+            (args.sparse_token_input && args.sparse_token_input != deferred->input))
+            return std::nullopt;
+        using After = moe_core::device_grouped::SparsePlanAfterRoute<kExperts, kExpertsPerToken>;
+        const auto after = After::bind(args, deferred->arrivals,
+                                       moe_core::grouped_route_topk_blocks<MiniRoutePolicy>(deferred->projection),
+                                       moe_core::kGroupedRouteTopkThreads);
+        if (!after) return std::nullopt;
+        return deferred->enqueue(stream, *after);
+    }
+};
+
 // Config = MiniMoeNarrowConfig dispatches a narrow expert image (every layer NVFP4); the checkpoint entry below is unchanged.
 template <class Config>
 inline hipError_t enqueue_mini_hip_resident_moe_for(
@@ -65,43 +102,7 @@ inline hipError_t enqueue_mini_hip_resident_moe_for(
     moe_core::grouped_integer_projection::Override<Config> integer = {},
     moe_core::grouped_microscaled::Schedule schedule = moe_core::grouped_microscaled::Schedule::automatic,
     bool route_ready = false, const MiniGroupedRoute* deferred = nullptr) {
-    struct Select {
-        unsigned physical;
-        moe::RouteTap* tap;
-        bool route_ready;
-        const MiniGroupedRoute* deferred;
-        hipError_t operator()(std::span<const float> logits, std::span<const float> selection_bias,
-                              MiniMoeResidentRouteBuffers route, unsigned count, hipStream_t route_stream) const {
-            using Traits = moe::RouteWaveTraits<true, true>;
-            static const bool grid = strix::envcfg::flag("STRIX_MOE_ROUTE_WAVE_GRID", false, strix::EnvFlagMatch::exact);
-            const auto enqueue = grid ? moe_core::enqueue_route_wave_grid<MiniRoutePolicy, detail::MiniMoeMath, Traits>
-                                      : moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, Traits>;
-            const auto status = deferred ? deferred->enqueue(route_stream).value_or(hipErrorInvalidValue)
-                : route_ready ? hipSuccess : enqueue(
-                logits.data(), selection_bias.data(), route.ids.data(), route.weights.data(),
-                route.status.data(), count, route_stream);
-            if (status == hipSuccess)
-                moe_core::route_tap(physical, count, kExpertsPerToken, kExperts, route.ids.data(),
-                                    route.weights.data(), route_stream, tap);
-            return status;
-        }
-        // The deferred router/top-k carrying the sparse plan (nullopt: the dispatch runs select + materialize).
-        // A route tap (the gate's or the process one) needs the select hook: the fused plan would skip its call.
-        std::optional<hipError_t> sparse_plan(const moe_core::device_grouped::Args& args, hipStream_t stream) const {
-            if (!deferred || tap || moe_core::route_tap_active() || args.ids != deferred->ids ||
-                args.weights != deferred->weights ||
-                (args.route_status && args.route_status != deferred->status) || args.rows != deferred->rows ||
-                (args.sparse_token_input && args.sparse_token_input != deferred->input))
-                return std::nullopt;
-            using After = moe_core::device_grouped::SparsePlanAfterRoute<kExperts, kExpertsPerToken>;
-            const auto after = After::bind(args, deferred->arrivals,
-                                           moe_core::grouped_route_topk_blocks<MiniRoutePolicy>(deferred->projection),
-                                           moe_core::kGroupedRouteTopkThreads);
-            if (!after) return std::nullopt;
-            return deferred->enqueue(stream, *after);
-        }
-    };
-    const Select select{physical, tap, route_ready, deferred};
+    const MiniGroupedSelect select{physical, tap, route_ready, deferred};
     return mini_grouped::enqueue_resident<Config, MiniHipMoeBackend>(
         physical, rows, input, router_logits, bias, output, buffers, matrices, csr, out, workspace, stream,
         mini_grouped::LogitExtent::exact, select, moe_core::grouped_microscaled::Decode::reference,
