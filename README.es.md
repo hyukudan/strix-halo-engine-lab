@@ -401,46 +401,82 @@ Dos límites de estos recibos. Las filas de rot-lut miden un paso del kernel, no
 todavía mostraba entre 7,9 y 11,2 s de expulsiones de memoria del dispositivo en ese árbol, y su corrección
 está sin medir.
 
-### Campaña final en `main` (2026-12-11)
+### Campaña final (2026-12-11)
 
-Medido sobre el catálogo completo de 8 modelos en Strix Halo (`gfx1151`, 128 GB UMA por nodo, kernel `7.4.0-070400rc1-generic`,
-`0 ms` de expulsiones KFD en corridas verificadas; Wave 5F `PR #1455` y el fix UMA 0-flag de ERNIE `PR #1456` indicados en cada celda).
+Nodos Strix Halo (`gfx1151`, 128 GiB UMA cada uno; los pares usan dos cables USB4 Gen3), kernel
+`7.4.0-070400rc1-generic`, límites de potencia de fábrica y `0 ms` de expulsiones KFD en las ejecuciones
+verificadas. El árbol base es `83c6d0859b` (Wave 5E en `main`); las filas posteriores nombran el pull request que
+lleva el cambio medido. Todos los pull requests nombrados abajo
+están fusionados en `main`.
 
-Medido en `83c6d0859b` (Wave 5E en `main`; Wave 5F `PR #1455` y fix UMA ERNIE `PR #1456` indicados donde aplica), 2026-12-11.
+#### Qwen4-35B-A3B
 
-Qwen4-35B-A3B, un nodo salvo indicación.
+Un nodo salvo indicación. Decodificación C1 greedy con el borrador por defecto.
 
 | Medición | Código | JSON | Prosa |
 | --- | ---: | ---: | ---: |
-| Decodificación C1, MTP (tok/s) | 154.2 | 160.9 | 72.6 |
-| Decodificación C1, DFlash2 con B16 (tok/s) | 154.4 *(B8; `rot_lut4+6`)* | 161.6 *(B8; `rot_lut4+6`)* | 71.2 *(90.4 con W5F `rot_lut`)* |
-| Decodificación C1, grafo capturado (tok/s) | 154.2 *(MTP 0 flags)* | 160.9 *(MTP 0 flags)* | 72.6 *(MTP 0 flags)* |
-| C8 en servicio, `Q4_K_A8` (tok/s) | 237.2 *(260.4 C1 Edit)* | 238.5 | 189.1 |
-| C8 en servicio, `rot_lut4+6` en TURBO (tok/s) | 233.4 *(273.2 C1 Edit)* | 227.0 | 190.4 |
+| Decodificación C1, MTP sin flags, `Q4_K` (tok/s) | 154,2 | 160,9 | 72,6 |
+| Decodificación C1, DFlash2 con el pack objetivo `rot_lut4+6` (16,2 GiB), TURBO (tok/s) | 154,4 *(B8)* | 161,6 *(B8)* | 90,4 *(con #1455)* |
+| C8 en servicio, `Q4_K_A8` (tok/s) | 237,2 *(C1 Edit 260,4)* | 238,5 | 189,1 |
+| C8 en servicio, `rot_lut4+6` en TURBO (tok/s) | 233,4 *(C1 Edit 273,2)* | 227,0 | 190,4 |
 
 | Medición | Valor |
 | --- | ---: |
-| C8 en servicio con `rot_lut4+6`, tiempo de expulsiones de memoria del dispositivo (s) | 0.00 *(17.35 GiB de page cache liberados)* |
-| Veredicto de la validación v2 de `rot_lut4+6` en TURBO | pendiente *(paridad greedy 256/256 y sonda 0 bytes PASS)* |
-| Paso MoE enrutado, 8 / 16 / 32 filas, `rot_lut4+6` (ms) | — / 56.12 / 103.58 *(microbench; 0 bytes distintos)* |
-| Paso MoE enrutado, 8 / 16 / 32 filas, `Q4_K_A8` (ms) | — / 60.95 / 117.33 *(microbench)* |
-| Prefill, un nodo, 32K / 64K / 128K (tok/s) | 3,324 / 3,034 / 2,824 *(TURBO; W5F MTP: 3,315 / 3,134 / 2,917; FAST: 2,539 / 2,408 en 32K/64K)* |
-| Prefill, par USB4, 32K / 64K / 128K (tok/s) | 5,150 / 5,279 / 5,137 *(TURBO, par USB4)* |
-| Prefill, relación entre el par y un nodo, 32K / 64K / 128K | 1.60× / 1.74× / 1.82× |
-| Router, dos réplicas, C16 agregado (tok/s) y TTFT p50 (s) | 62.5 chunks/s / 0.006 s *(p90 7.46 ms, −14.8% vs incumbent; 32/32 ok)* |
-| Torre de visión en la GPU, codificación de una imagen (ms) | 0.54–1.51 ms *(torre HIP compartida, cos=1.000000; Inkling HTTP imagen e2e 1,027 ms)* |
+| Prefill, un nodo, 32K / 64K / 128K (tok/s) | 3.324 / 3.034 / 2.824 *(TURBO en `83c6d0859b`; con el prefill MTP de Wave 5F, #1455: 3.315 / 3.134 / 2.917; FAST 2.539 / 2.408 en 32K / 64K)* |
+| Prefill, par USB4, 32K / 64K / 128K (tok/s) | 5.150 / 5.279 / 5.137 *(TURBO en `83c6d0859b`; mejores recibos de Wave 5E: 5.169 en 32K y 5.165 en 128K)* |
+| Prefill, relación entre el par y un nodo en `83c6d0859b`, 32K / 64K / 128K | 1,55× / 1,74× / 1,82× |
+| C8 en servicio con `rot_lut4+6`, tiempo de expulsiones de memoria del dispositivo (s) | 0,00 *(17,35 GiB de page cache liberados)* |
+| Veredicto de la validación v2 de `rot_lut4+6` en TURBO | pendiente *(paridad greedy 256/256; sonda de filas con 0 bytes PASS)* |
+| Paso MoE enrutado, 16 / 32 filas, `rot_lut4+6` frente a `Q4_K_A8` (ms) | 56,12 / 103,58 frente a 60,95 / 117,33 *(microbench; 0 bytes distintos)* |
+| Router, dos réplicas, C16: agregado / TTFT p50 / TTFT p90 | 62,5 chunks/s / 0,006 s / 7,46 ms *(p90 −14,8 % frente a `incumbent`; 32/32 ok)* |
+| Torre de visión en la GPU, codificación de una imagen (ms) | 0,54–1,51 *(torre HIP compartida, cos = 1,000000; imagen HTTP de Inkling de extremo a extremo 1.027 ms)* |
 
-Los demás modelos principales, FAST con sus ajustes por defecto.
+#### Palancas activadas por defecto desde Wave 5F
+
+Cada palanca tiene su propio interruptor de apagado (`=0`) y queda apagada con `--baseline`. Las filas EXACT
+conservan todos los bits (mismos ids de token y logits que con el interruptor apagado); las filas FAST superaron
+`gate_v2.py` frente a la ruta exacta del mismo motor.
+
+| Modelo | Hardware | Palanca | Perfiles | Cambio medido | Evidencia | Estado |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen4-35B-A3B | 1 nodo | Grafo HIP del borrador DFlash2 (`STRIX_DFLASH_GRAPH`) | todos | 79,25 → 80,41 tok/s (+1,47 %) | Bit a bit; `captures=1`, 51/51 lanzamientos reproducidos | Grafo #1466 fusionado; enlace de Qwen4 #1468 fusionado |
+| Qwen4-35B-A3B | 1 nodo | Ventana de verificación MTP residente (`STRIX_MTP_RESIDENT_WINDOW`) | todos | 90,30–90,45 → 91,58–91,59 tok/s (+1,34 %) | Bit a bit | #1471 fusionado |
+| DeepSeek V4.1 Flash | Par USB4 | Tope de ventana MoE del prefill en 16.384 filas (`STRIX_DS41_PREFILL_MOE_WINDOW_CAP`, `8192` = el anterior) | todos | +1,09 % de prefill en 32,5K | Bit a bit | #1462 fusionado |
+| DeepSeek V4.1 Flash | Par USB4 | Descubrimiento del pack trellis mix-B junto al checkpoint | todos | — | Procedencia del pack informada al arrancar | #1463 fusionado |
+| GLM-5.3 Flash | Par USB4 | Recorte MTP del prompt (`STRIX_GLM_PF_MTP_TRIM`) | EXACT, FAST, TURBO | +3,23 % de prefill | Bit a bit | #1461 fusionado |
+| GLM-5.3 Flash | Par USB4 | División del índice en el prefill (`STRIX_GLM_PF_IDX_SPLIT`) | EXACT, FAST, TURBO | +1,09 % de prefill | Bit a bit | #1472 fusionado |
+| GLM-5.3 Flash | Par USB4 | Cable BF16 en el prefill (`STRIX_GLM_PF_WIRE_BF16`) | FAST, TURBO | ver la tabla de prefill | validación v2 PASS, 2.295 filas: replay KL 0,00002, top-1 99,87 %; libre KL 0,00421, top-1 97,95 % | #1470 fusionado |
+| MiniMax M3.1 Flash | Par USB4 | Cable BF16 en la decodificación (`STRIX_MM_DECODE_WIRE_BF16`) | FAST, TURBO | HTTP C1 17,16 → 19,73 tok/s (+15,0 %); C8 46,94 → 48,48 tok/s (+3,3 %) | validación v2, 1.020 filas: replay KL 0,00420, top-1 99,71 %; el brazo libre pasa con el suelo nulo (KL 0,422 frente a un nulo de un ulp de 0,677, top-1 83,2 % frente a 78,6 %) | #1474 fusionado |
+| Hy4-flash | Par USB4, TP2 | MTP exacto en HTTP `--tp2` (`STRIX_HY4_TP_SERVE_SPEC`) | todos | 21,18 → 31,26 tok/s (+47,6 %), medianas | Mismos tokens que `--no-mtp` | #1473 fusionado |
+| DeepSeek V4.1 Flash | Par USB4 | Codificador de flujo W4A4 bit a bit en `moe_core` / `core` compartidos: malla 3D, `block_run8` para Q2_K / IQ2_XXS, división A4 filtrada, FWHT con DPP Wave32 | EXACT, FAST, TURBO | Microbench de 192 expertos 66,36 → 46,48 ms (1,428×, 83,2 → 118,8 GB/s); prefill W4A4 32,5K estable 1.972,7 → 2.053,5 tok/s (+4,1 %), búsqueda de paso en frío 43,37 → 37,38 s (−5,99 s, +16,0 %) | Bit a bit: 0 / 4.718.592 discrepancias en el oráculo de bordes construido; `logits_fnv be9dbf8f6c17828c` idéntico | #1475 fusionado |
+| Inkling 2 Mini | 1 y 2 nodos | El preset `turbo-wide` conserva la profundidad adaptativa C1 y la atención rápida del prefill | TURBO | +14,6 % en C16 con dos nodos; +41,2 % de prefill en 35K | Preset TURBO | #1460 fusionado |
+
+#### Los demás modelos principales
+
+| Modelo | Hardware | Pesos | Medición | Valor |
+| --- | --- | --- | --- | ---: |
+| DeepSeek V4.1 Flash | Par USB4 | expertos `Q2.gguf` + denso trellis mix-B | Prefill 32,5K, EXACT | ~1.257 tok/s |
+| DeepSeek V4.1 Flash | Par USB4 | igual | Prefill 32,5K, FAST (expertos A8, tope de ventana 16.384) | 1.881–1.887 tok/s |
+| DeepSeek V4.1 Flash | Par USB4 | igual | Prefill 32,5K, expertos W4A4 opcionales (`STRIX_MOE_EXPERT_GEMM=w4a4`) con la caché residente de códigos, `--repeat 3` | 2.038,7–2.053,5 tok/s estables *(15,83–15,94 s; búsqueda de paso en frío 37,38 s; `logits_fnv be9dbf8f6c17828c` idéntico con el cambio de codificador de #1475; antes 1.945–1.973 tok/s)*; opcional, cambia bits frente a A8, validación pendiente; #1469 + #1475 fusionados |
+| GLM-5.3 Flash | Par USB4 | EXL3 4,05 bpw | Prefill 32,5K, FAST | 935,9 tok/s *(árbol con las palancas GLM de arriba; recibo FAST anterior 580,6)* |
+| GLM-5.3 Flash | Par USB4 | `fast_i4` | Prefill 32,5K, FAST | 952,5 tok/s *(mismo árbol; +64,1 % sobre 580,6)* |
+| MiniMax M3.1 Flash | Par USB4 | EXL3 3,06 bpw | Decodificación HTTP, prosa de 128 tokens, sin borrador, `--profile fast`, C1 / C8 | 19,73 / 48,48 tok/s *(con #1474)* |
+| Hy4-flash | Par USB4, TP2 | `Q4_K_M` | Decodificación HTTP, `strix-serve --profile fast -- --tp2`, MTP | 31,26 tok/s *(con #1473)* |
+| Hy4-flash | Par USB4, TP2 | `Q4_K_M` | CLI, prompt de 4.096 tokens, MTP: decodificación / prefill | 67,2–69,5 / 740–754 tok/s |
+| Nemotron 3.5 Bolt E4B (motor Gemma 4) | Par USB4 | `Q4_K_M` | Prefill 2K / 8K / 32,5K, FAST, par opcional (`STRIX_G4_PAIR=1`), CLI en frío, corte de 12 capas | 6.735 / 7.988 / 7.420 tok/s *(1,33× / 1,64× / 1,70× sobre un nodo; mismos IDs de token; `32002058e6`)* |
+| ERNIE 5.5 Flash Preview | Par USB4, corte por capas | — | Decodificación C1, `--draft auto` (DSpark, 5,08 tokens por pase en código), código / prosa | 22,40 / 21,05 tok/s *(mismos tokens que sin borrador)* |
+
+Filas anteriores de la misma campaña, FAST con sus ajustes por defecto.
 
 | Modelo | Hardware | Decodificación C1 (tok/s) | C8 en servicio (tok/s) | Prefill 32K (tok/s) |
 | --- | --- | ---: | ---: | ---: |
-| DeepSeek V4.1 Flash | Par USB4 | 77.7 *(Edit)* / 36.9 *(Prosa)* | 139.8 *(Edit)* / 146.1 *(Prosa)* | 1,269.1 *(caliente, 32.5K)* |
-| MiniMax M3.1 Flash | Par USB4 | 26.2 *(Edit)* / 20.1 *(Prosa)* | 98.8 *(Prosa)* / 71.8 *(Edit)* | 680.5 *(32.5K)* |
-| GLM-5.3 Flash | Par USB4 | 36.2 *(Prosa)* | 72.9 *(Prosa e2e)* | 580.6 *(32.5K; 8K: 616)* |
-| ERNIE 5.5 Flash Preview | Par USB4 | 17.98 *(0 flags con PR #1456)* | 16.46 *(0 flags e2e, 8 slots)* | 120.1 *(rank 0 exact, 32.5K)* |
-| Hy4-flash | 1 nodo | 23.2 | 46.6 *(e2e, +20% vs exact)* | 688.7 *(32.5K)* |
-| Nemotron 3.5 Bolt E4B (motor Gemma 4) | 1 nodo | 205.6 *(2K MTP)* / 73.9 *(8K)* | 250.1 *(`--streams 8`)* | 4,345.1 *(32.5K; 2K: 4,906.9)* |
-| Inkling 2 Mini | 1 nodo | 51.7 | 240.1 *(FAST)* / 316.5 *(TURBO)* | 1,889.2 *(35K)* |
+| DeepSeek V4.1 Flash | Par USB4 | 77,7 *(Edit)* / 36,9 *(Prosa)* | 139,8 *(Edit)* / 146,1 *(Prosa)* | 1.269,1 *(caliente, 32,5K, antes de #1462)* |
+| MiniMax M3.1 Flash | Par USB4 | 26,2 *(Edit)* / 20,1 *(Prosa)* | 98,8 *(Prosa)* / 71,8 *(Edit)* | 680,5 *(32,5K)* |
+| GLM-5.3 Flash | Par USB4 | 36,2 *(Prosa)* | 72,9 *(Prosa e2e)* | 580,6 *(32,5K; 8K: 616)* |
+| ERNIE 5.5 Flash Preview | Par USB4 | 17,98 *(sin flags, con #1456)* | 16,46 *(sin flags e2e, 8 slots)* | 120,1 *(rank 0 exacto, 32,5K)* |
+| Hy4-flash | 1 nodo | 23,2 | 46,6 *(e2e, +20 % frente a exact)* | 688,7 *(32,5K)* |
+| Nemotron 3.5 Bolt E4B (motor Gemma 4) | 1 nodo | 205,6 *(2K MTP)* / 73,9 *(8K)* | 250,1 *(`--streams 8`)* | 4.345,1 *(32,5K; 2K: 4.906,9)* |
+| Inkling 2 Mini | 1 nodo | 51,7 | 240,1 *(FAST)* / 316,5 *(TURBO)* | 1.889,2 *(35K)* |
 
 ### Resultados en main fusionado, 2026-11-30
 
@@ -546,7 +582,7 @@ Mediciones del 2026-11-30 con HIP en los nodos Strix Halo y con los límites de 
 
 | Modelo o ruta | Resultado | Revisión |
 | --- | --- | --- |
-| Nemotron 3.5 Bolt E4B (motor Gemma 4), prefill FAST | 1,33× / 1,64× / 1,70× en par frente a un nodo con 2.048 / 8.192 / 32.500 tokens. Coincidieron todos los IDs de salida. | `32002058e6` |
+| Nemotron 3.5 Bolt E4B (motor Gemma 4), prefill FAST | 6.735 / 7.988 / 7.420 tok/s en par (`STRIX_G4_PAIR=1`), 1,33× / 1,64× / 1,70× frente a un nodo con 2.048 / 8.192 / 32.500 tokens (CLI en frío, corte de 12 capas). Coincidieron todos los IDs de salida. | `32002058e6` |
 | Inkling 2 Mini, prefill EXACT | 1,53× / 1,54× en par frente a un nodo con 9.116 / 35.170 tokens y el mismo tamaño de bloque. Coincidieron los IDs y los logits. | `50bac8809f` |
 | GLM-5.3 Flash, verificación KDA en par | +3,3 % de rendimiento de decode MTP, de 40,24 a 41,59 tok/s con 2.048 tokens de entrada en FAST. KDA conserva el orden de reducción EXACT. | `a069b7a8ec` |
 | ERNIE 5.5 Flash Preview, decode EXACT en par | De 72,1 a 65,4 ms/token a 2K con `--tp` explícito y sin borrador. El prefill a 2K tardó 29,8 s con reparto por capas y 46,3 s con `--tp`. | `d05c49dba7` |
