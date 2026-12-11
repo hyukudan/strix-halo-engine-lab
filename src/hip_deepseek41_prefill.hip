@@ -355,6 +355,18 @@ bool prefill_flash_q16() {
 // that layer takes W4A4 (default 8192; 0: every layer with rows). Below it the layer keeps the A8 route and makes no step
 // table and no encode: an encode of the held bank costs the same at any row count, the GEMM saving grows with the rows.
 std::uint32_t w4a4_min_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_W4A4_MIN_ROWS", 8192U, 0U, 1048576U); }
+// STRIX_MOE_EXPERT_GEMM=w4a4: how many of a run's W4A4 layers (the first ones) keep their codes resident between prompts
+// (w4a4::Routed, one buffer of the layer scratch's size each; bitwise: the same encoder writes them once and later
+// prompts skip that encode). Default 0: every layer encodes into the one scratch, each prompt. N: at most N layers;
+// `auto`: every W4A4 layer. Either way only as many as fit the device's free memory after the step tables, the scratch,
+// the widest MoE window and a reserve (Impl::w4a4_cache_fit), so the cache never declines W4A4 or narrows a window; two
+// ranks take the smaller count of the pair. kW4a4CacheAuto: `auto`.
+inline constexpr std::uint32_t kW4a4CacheAuto = 0xFFFFFFFFU;
+std::uint32_t w4a4_cache_layers() {
+    const char* raw = strix::envcfg::text("STRIX_DS41_W4A4_CACHE_LAYERS");
+    if (raw != nullptr && std::string_view(raw) == "auto") return kW4a4CacheAuto;
+    return strix::envcfg::number<std::uint32_t>("STRIX_DS41_W4A4_CACHE_LAYERS", 0U, 0U, 64U);
+}
 std::uint32_t prefill_moe_window_cap() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_MOE_WINDOW_CAP", 16384U, 1U, 65536U); }
 bool prefill_joint_layer() { return strix::envcfg::flag("STRIX_DS41_PREFILL_JOINT_LAYER", true, strix::EnvFlagMatch::exact); }
 std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", 1024U, 0U, 65536U); }
@@ -961,11 +973,35 @@ struct DevicePrefill::Impl {
         }
         return {};
     }
-    // Allocates what check_w4a4 counted (after the check; two ranks: after both ranks voted W4A4). A failed allocation
-    // releases everything W4A4 holds and returns the reason, else "".
-    [[nodiscard]] std::string allocate_w4a4(const std::vector<std::uint8_t>& mask) {
+    // The most layers that may hold resident W4A4 codes (STRIX_DS41_W4A4_CACHE_LAYERS; `auto`: every layer).
+    [[nodiscard]] unsigned w4a4_cache_limit() const {
+        const std::uint32_t asked = w4a4_cache_layers();
+        return asked == kW4a4CacheAuto ? static_cast<unsigned>(model.config.num_hidden_layers) : asked;
+    }
+    // How many of the first layers of `mask` this rank can give resident codes (after check_w4a4 admitted; nothing is
+    // allocated): new buffers must fit the free device memory less what check_w4a4 counted, the MoE scratch of the widest
+    // window when it is not that wide yet (its growth is decided from free memory inside the run), and a reserve of
+    // max(16 GiB, total / 8) for the run's other allocations. Buffers a layer already holds cost nothing.
+    [[nodiscard]] unsigned w4a4_cache_fit(const std::vector<std::uint8_t>& mask) {
+        const unsigned want = w4a4_cache_limit();
+        if (want == 0U || !w4a4_routed) return 0U;
+        std::size_t budget = 0, free_bytes = 0, total_bytes = 0;
+        if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+            const unsigned capacity = w4a4_capacity();
+            std::size_t held_back = w4a4_routed->missing_bytes(mask, capacity) + std::max(std::size_t{16} << 30U, total_bytes / 8U);
+            if (!moe || moe->chunk_rows() < capacity)
+                held_back += static_cast<std::size_t>(
+                    ds41::prefill_moe_layout(capacity, w4a4::kTopK, expert_end - expert_first, w4a4::kHidden, w4a4::kInter, 0U).bytes);
+            if (free_bytes > held_back) budget = free_bytes - held_back;
+        }
+        return w4a4_routed->cache_fit(mask, want, budget);
+    }
+    // Allocates what check_w4a4 counted (after the check; two ranks: after both ranks voted W4A4) and the resident codes
+    // of the first `cache_layers` layers of `mask` (w4a4_cache_fit; two ranks: the pair's smaller count). A failed
+    // allocation releases everything W4A4 holds and returns the reason, else "".
+    [[nodiscard]] std::string allocate_w4a4(const std::vector<std::uint8_t>& mask, unsigned cache_layers) {
         try {
-            w4a4_routed->allocate(mask, w4a4_capacity(), stream);
+            w4a4_routed->allocate(mask, w4a4_capacity(), cache_layers, w4a4_cache_limit(), stream);
         } catch (const std::runtime_error& e) {
             w4a4_routed->release(stream);
             return std::string("allocation failed: ") + e.what();
@@ -975,7 +1011,7 @@ struct DevicePrefill::Impl {
     // One rank: check, then allocate. Returns "" or the decline reason.
     [[nodiscard]] std::string admit_w4a4(const std::vector<std::uint8_t>& mask) {
         std::string why = check_w4a4(mask);
-        return why.empty() ? allocate_w4a4(mask) : why;
+        return why.empty() ? allocate_w4a4(mask, w4a4_cache_fit(mask)) : why;
     }
     std::unique_ptr<ds41::WeightOverlay> overlay;  // weights_overlay (Q8_0 form)
     [[nodiscard]] const std::uint8_t* dev(const std::string& name) const { return weights.at(name).p; }
@@ -1898,6 +1934,8 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     // row threshold; a rank without the memory, or a pair with different thresholds, declines W4A4 (not D1) on both ranks.
     // Only after both ranks agreed does each allocate, and a fourth word agrees that both allocations succeeded (else both
     // release). Either way no pass mixes the two arithmetics and a declined pair holds no W4A4 memory.
+    // The third word also carries how many layers this rank can give resident codes (w4a4_cache_fit, bits 40..47; not
+    // part of the agreement, the bits do not depend on it): both ranks cache the smaller count, the same first layers.
     const bool d1_w4a4 = w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
     const std::uint32_t w4a4_min = w4a4_min_rows();
     std::vector<std::uint8_t> w4a4_mask;
@@ -1908,8 +1946,12 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     }
     constexpr std::uint64_t kD1W4a4Vote = 0x5734413444315734ULL;
     constexpr std::uint64_t kW4a4Admitted = std::uint64_t{1} << 32U;
+    constexpr unsigned kW4a4CacheShift = 40U;
+    constexpr std::uint64_t kW4a4CacheBits = std::uint64_t{0xFF} << kW4a4CacheShift;
+    const bool w4a4_mine = local && d1_w4a4 && w4a4_memory.empty();
+    const std::uint64_t w4a4_cache_mine = w4a4_mine ? std::min(m.w4a4_cache_fit(w4a4_mask), 0xFFU) : 0U;
     const std::array<std::uint64_t, 3> mine{tokens.size(), local ? resolution->fingerprint() ^ (d1_w4a4 ? kD1W4a4Vote : 0U) : 0U,
-                                            local && d1_w4a4 && w4a4_memory.empty() ? kW4a4Admitted | w4a4_min : 0U};
+                                            w4a4_mine ? kW4a4Admitted | w4a4_min | (w4a4_cache_mine << kW4a4CacheShift) : 0U};
     std::array<std::uint64_t, 3> peer{};
     o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
         strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
@@ -1929,7 +1971,8 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     }
     std::fprintf(stderr, "%s\n", d1->ladder.c_str());
     // the same words on both ranks: the same decision
-    bool w4a4_pair = d1_w4a4 && mine[2] != 0U && peer[2] != 0U && mine[2] == peer[2];
+    bool w4a4_pair = d1_w4a4 && mine[2] != 0U && peer[2] != 0U && (mine[2] & ~kW4a4CacheBits) == (peer[2] & ~kW4a4CacheBits);
+    const auto w4a4_cache_pair = static_cast<unsigned>(std::min(w4a4_cache_mine, (peer[2] & kW4a4CacheBits) >> kW4a4CacheShift));
     if (d1_w4a4 && !w4a4_pair) {
         if (mine[2] != 0U && peer[2] != 0U)
             w4a4::decline_once(("the ranks disagree on STRIX_DS41_W4A4_MIN_ROWS (this rank: " + std::to_string(mine[2] & 0xFFFFFFFFU) +
@@ -1939,7 +1982,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
                                 "; peer: " + (peer[2] != 0U ? "admitted" : "declined") + ")").c_str());
     }
     if (w4a4_pair) {  // both ranks admitted: allocate now, then agree that both allocations succeeded
-        const std::string allocated = m.allocate_w4a4(w4a4_mask);
+        const std::string allocated = m.allocate_w4a4(w4a4_mask, w4a4_cache_pair);
         const std::array<std::uint64_t, 1> ok{allocated.empty() ? 1U : 0U};
         std::array<std::uint64_t, 1> peer_ok{};
         o.communicator->exchange_host(std::as_bytes(std::span(ok)), std::as_writable_bytes(std::span(peer_ok)),
@@ -4404,8 +4447,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         if (w4a4_run == nullptr) {  // one line per run: the encode cost E, the layers on each route and the pass window MC
             const auto on = static_cast<unsigned>(std::count(w4a4_layer.begin(), w4a4_layer.end(), std::uint8_t{1}));
-            std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u\n",
-                         on, m.options.layers - on, timing.encodes, timing.encode_ms, timing.steps_ms, w4a4_min, timing.capacity, T);
+            // cached_layers: this run's layers with resident codes; cache_hits: those that needed no encode this run
+            std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u "
+                                 "cached_layers=%u cache_hits=%u\n",
+                         on, m.options.layers - on, timing.encodes, timing.encode_ms, timing.steps_ms, w4a4_min, timing.capacity, T,
+                         m.w4a4_routed->cached_layers(w4a4_layer), timing.cache_hits);
         }
     }
     m.seed_rows = defer ? 0U : seed_n;

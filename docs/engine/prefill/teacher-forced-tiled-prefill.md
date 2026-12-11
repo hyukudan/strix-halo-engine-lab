@@ -238,8 +238,30 @@ long prompt runs W4A4 on the encoder layers and A8 on the decoder layers.
 The layer set therefore depends on the prompt length, and a quality gate
 of this route is scored per prompt-length band. Each run prints one line,
 `ds41 w4a4 summary: layers_w4a4=.. layers_a8=.. encodes=.. encode_ms=..
-steps_ms=.. min_rows=.. mc=.. rows=..`, with the device time of the
-encodes and step searches and the widest pass window.
+steps_ms=.. min_rows=.. mc=.. rows=.. cached_layers=.. cache_hits=..`,
+with the device time of the encodes and step searches and the widest
+pass window.
+
+`STRIX_DS41_W4A4_CACHE_LAYERS` (default `0`; `N` or `auto`) keeps the
+codes of the first W4A4 layers of a run resident between prompts. Each
+such layer gets a code buffer of its own, the size of the layer scratch;
+the remaining layers share the scratch as before. The first prompt
+encodes a cached layer into its buffer with the same encoder, and later
+prompts skip that encode while the layer's key (layer and expert tensor
+pointers) and its step table stand. Only the buffer the passes read
+changes, so outputs are bitwise those of `0`; this still needs the
+device comparison of the complete logits before a receipt may say so.
+`N` caches at most N layers and `auto` every W4A4 layer, in both cases
+only as many as fit: a new buffer must fit the free device memory after
+the step tables, the scratch, the plan and workspace, the MoE scratch of
+the widest window and a reserve of the larger of 16 GiB and one eighth
+of the device total. A count that does not fit is lowered; it never
+declines W4A4 and never narrows a MoE window. Two ranks send their
+counts with the W4A4 vote and both cache the smaller one, so they hold
+the same layers. A declined vote releases the buffers with the rest of
+the W4A4 memory. In the summary, `cached_layers` counts the run's layers
+with resident codes and `cache_hits` those that needed no encode in
+this run, so a warm run shows `encodes = layers_w4a4 - cache_hits`.
 
 Memory is admitted before the first layer: the step tables of the layers
 above the row threshold, the code scratch and the plan / workspace of the

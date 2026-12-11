@@ -253,6 +253,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_TRELLIS_QAKV_PAIR", PrefillLeverClass::cached},
     {"STRIX_DS41_TRELLIS_ROW_VIEWS", PrefillLeverClass::cached},
     {"STRIX_DS41_TRELLIS_SITES", PrefillLeverClass::reload},
+    {"STRIX_DS41_W4A4_CACHE_LAYERS", PrefillLeverClass::runtime},  // read per admission (two ranks: per D1 vote)
     {"STRIX_DS41_W4A4_MIN_ROWS", PrefillLeverClass::runtime},  // read per run (two ranks: voted per D1 request)
     {"STRIX_LOAD_HASH_OUT", PrefillLeverClass::reload},
     {"STRIX_SESSION_CACHE", PrefillLeverClass::reload},
