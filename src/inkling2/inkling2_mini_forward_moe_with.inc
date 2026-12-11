@@ -133,7 +133,9 @@
         }
 #if defined(__HIPCC__)
         const bool slot_step = cooperative_slots_ && chunk_kind_ == MiniAppendKind::decode && rows == 1U;
-        if (slot_step && (alternate || iu4 || format != mini_expert_format(layer) || program.fp16() ||
+        if (slot_step && (alternate || iu4 || block_scaled_decode || format != mini_expert_format(layer) ||
+            format == weight::microscaled::MatrixFormat::affine4 || weights_.sp3_experts() ||
+            weights_.narrow_experts() || weights_.affine_experts() || program.fp16() ||
             (route_.packed_moe && !expert_batch_decode) || gate_route_tap_ || process_route_tap_ ||
             (integer_ && integer_->moe_active(integer_kind_))))
             throw std::invalid_argument("cooperative slots require the native grouped BF16 bank and router");

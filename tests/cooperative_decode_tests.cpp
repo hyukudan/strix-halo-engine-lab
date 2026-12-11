@@ -4,8 +4,11 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <limits>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -64,7 +67,7 @@ struct Bank {
     }
 };
 
-void window(unsigned n, unsigned v) {
+void window(unsigned n, unsigned v, bool stale_tail) {
     std::vector<float> logits(std::size_t{n} * v, -9.0F);
     const auto mid = v / 2U;
     for (unsigned r = 0; r < n; ++r) {
@@ -126,11 +129,17 @@ void window(unsigned n, unsigned v) {
         refuses();
         value = saved;
     }
-    owner.corrupt = true;
-    refuses();
-    owner.corrupt = false;
-    owner.lost = true;
-    run(Peer::idle, Route::lost);
+    if (stale_tail) {
+        // A stale ticket means the link is out of step: the owner drops it.
+        owner.corrupt = true;
+        refuses();
+        owner.corrupt = false;
+        require(!a.connected());
+    } else {
+        owner.lost = true;
+        run(Peer::idle, Route::lost);
+        require(!a.connected());
+    }
     run(Peer::idle, Route::local);
 }
 
@@ -188,7 +197,8 @@ void slots() {
 
 int main() try {
     for (unsigned n : {1U, 2U, 4U, 8U})
-        for (unsigned v : {9U, 200058U, 248320U}) window(n, v);
+        for (unsigned v : {9U, 200058U, 248320U})
+            for (bool stale_tail : {false, true}) window(n, v, stale_tail);
     stop_and_shape();
     slots();
     return 0;

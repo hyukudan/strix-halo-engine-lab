@@ -6,6 +6,8 @@
 #include "strix/hip_generation_output.hpp"
 
 #include <hip/hip_runtime.h>
+#include <array>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 

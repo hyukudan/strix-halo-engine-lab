@@ -4,6 +4,7 @@
 #include "strix/pair/argmax_status.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <span>

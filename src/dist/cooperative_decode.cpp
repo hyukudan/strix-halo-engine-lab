@@ -37,9 +37,10 @@ Route Head::select(Peer availability, const Projection& local, std::span<Candida
     auto b = std::span(other).first(rows_);
     Route route = Route::local;
     if (link_ && availability == Peer::idle) {
-        const Request job{++sequence_, rows_, vocabulary_};
+        const Request job{sequence_ + 1U, rows_, vocabulary_};
         std::memcpy(frame_.data(), &job, prefix);
         local.enqueue(left);
+        ++sequence_; // advance only once the local leg is in flight
         try {
             // GPU runs the local half while the calling thread drives both legs.
             link_->send(frame_);
@@ -55,8 +56,13 @@ Route Head::select(Peer availability, const Projection& local, std::span<Candida
         local.finish(a);
         if (route == Route::split) {
             for (unsigned r = 0; r < rows_; ++r)
-                if (b[r].ticket != sequence_ * max_rows + r)
+                if (b[r].ticket != sequence_ * max_rows + r) {
+                    // The link is out of step; never reuse it.
+                    auto* lost = link_;
+                    link_ = nullptr;
+                    try { lost->abort("stale cooperative head reply"); } catch (...) {}
                     throw std::runtime_error("stale cooperative head reply");
+                }
             if (std::all_of(b.begin(), b.end(), [](Candidate c) { return c.id == busy_id; }))
                 route = Route::declined;
         }
