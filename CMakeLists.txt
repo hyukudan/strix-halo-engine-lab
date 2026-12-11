@@ -8644,7 +8644,18 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_link_libraries(strix-hip-a8-producer-tests PRIVATE strix_ds41_hip strix_dist strix_core)
         add_test(NAME strix-hip-a8-producer-tests COMMAND strix-hip-a8-producer-tests)
         set_tests_properties(strix-hip-a8-producer-tests PROPERTIES SKIP_RETURN_CODE 77)
-        set(strix_ds41_hip_targets strix_ds41_hip strix-hip-ds41-formats-tests strix-hip-a8-producer-tests)
+        # DS41 W4A4 streamed image: the step table searched on the device (moe_core/grouped_iu4a4_csr.hpp
+        # enqueue_stream_gguf_steps) and the codes at it == the host build of DS41's decoders + build_matrix (bitwise).
+        add_executable(strix-hip-ds41-w4a4-steps-tests tests/hip_ds41_w4a4_steps_tests.hip)
+        target_include_directories(strix-hip-ds41-w4a4-steps-tests PRIVATE src include)
+        target_link_libraries(strix-hip-ds41-w4a4-steps-tests PRIVATE strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
+        strix_target_warnings(strix-hip-ds41-w4a4-steps-tests)
+        target_compile_options(strix-hip-ds41-w4a4-steps-tests PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
+            -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        add_test(NAME strix-hip-ds41-w4a4-steps-tests COMMAND strix-hip-ds41-w4a4-steps-tests)
+        set_tests_properties(strix-hip-ds41-w4a4-steps-tests PROPERTIES SKIP_RETURN_CODE 77)
+        set(strix_ds41_hip_targets strix_ds41_hip strix-hip-ds41-formats-tests strix-hip-a8-producer-tests
+            strix-hip-ds41-w4a4-steps-tests)
     else()
         set(strix_ds41_hip_targets strix_ds41_hip)
     endif()

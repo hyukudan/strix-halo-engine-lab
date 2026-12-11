@@ -211,17 +211,32 @@ A rank that holds part of the expert bank (expert parallel) calls
 `routed_iu4a4::enqueue_owned` with its `expert_rows::OwnerRange`: the
 image holds only that rank's experts, routes to the other rank's experts
 are left out of the plan (their slot rows are not written), and an id
-past the bank still fails the plan. DS41 on two ranks (expert parallel,
-not expert TP) binds it: each rank's step table and code scratch cover
-its 192 experts, and `PrefillMoe::half_from_slots` sums the rank's slot
-rows in the half-sum order, so `y = (shared + low) + high` keeps its
-canonical form and only the products change. DS41 encodes a layer's codes
-once per layer (the encoder is a pure function of the stored experts and
-the steps, so the bits equal an encode per pass) and reads the W4A4
-status of every layer once, after the prompt. Under the D1 prefill
-composition both ranks vote the switch together with the D1 fingerprint;
-the route is reported as `d1+w4a4`, and a pair that disagrees declines
-D1 on both ranks.
+past the bank fails the plan (the planner's bank policy,
+`expert_rows::BankOwnedPolicy`, on the padded plan table). DS41 on two
+ranks (expert parallel, not expert TP) binds it: each rank's step table
+and code scratch cover its 192 experts, and `PrefillMoe::half_from_slots`
+sums the rank's slot rows in the half-sum order, so
+`y = (shared + low) + high` keeps its canonical form and only the
+products change.
+
+DS41 searches a layer's resident step table on the device
+(`enqueue_stream_gguf_steps`) on the layer's first pass, and encodes the
+layer's codes once per prompt on its first pass (the encoder is a pure
+function of the stored experts and the steps, so the bits equal an encode
+per pass); a layer with no rows on a rank builds and encodes nothing. It reads the W4A4
+status of every layer once, after the prompt and before the run's
+sequence state is published (a failed plan leaves the sequence abandoned).
+
+Memory is admitted before the first layer: the step tables of the A4
+layers, the code scratch and the plan / workspace of the widest MoE
+window must fit the device's free memory less 1/32 of its total, and are
+then allocated at once. Under the D1 prefill composition both ranks vote
+the switch together with the D1 fingerprint (a pair that disagrees
+declines D1 on both ranks) and exchange their memory admission (a rank
+without the memory declines W4A4, not D1, on both ranks); the route is
+reported as `d1+w4a4`. On two ranks a run outside a D1 vote that admitted
+W4A4 on both ranks declines it, so the two halves never run different
+arithmetics. One rank admits its memory at the start of each run.
 
 The moments come from a capture run: `STRIX_IU4_TAP_DIR=DIR` on the
 grouped WMMA prompt MoE records every prompt row as the gate/up input and
