@@ -131,6 +131,7 @@ if(NOT MINIMAX_SESSION_BASELINE)
         "${REPO_ROOT}/src/spec/lane/lane_speculation.cpp"
         "${REPO_ROOT}/src/spec/cost/cost_table_cache.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
+        "${REPO_ROOT}/src/serve/repetition_guard.cpp"
         "${REPO_ROOT}/src/serve/token_memo.cpp"
         "${REPO_ROOT}/src/serve/ollama.cpp"
         "${REPO_ROOT}/src/serve/media.cpp"

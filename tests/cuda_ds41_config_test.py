@@ -280,7 +280,14 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                     'engram_cache'}
     base_raw = call(raw=True).stdout
     for name in ('default', 'quality'):  # byte for byte; the receipt names the profile asked for
-        same = lambda out: out.replace('"profile":{"profile":"' + name + '"', '"profile":{"profile":"default"', 1)
+        # Only the requested profile and the explicit fallback metadata may differ.
+        def same(out):
+            prefix = '"profile":{"profile":"' + name + '"'
+            if name == 'quality':
+                prefix += (',"profile_requested":"quality","arithmetic_base":"exact",'
+                           '"quality":{"intervention":"none","effective":false,"reason":"no-quality-rows"}')
+            assert prefix in out
+            return out.replace(prefix, '"profile":{"profile":"default"', 1)
         assert same(call(['--profile', name], raw=True).stdout) == base_raw, name
         assert same(call(extra={'STRIX_DS41_PROFILE': name}, raw=True).stdout) == base_raw, name
     r = call(profile=True)['profile']

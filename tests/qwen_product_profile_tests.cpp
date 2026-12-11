@@ -180,6 +180,10 @@ void product() {
             check(provisional_notices == (provisional ? 1U : 0U), "exactly one provisional notice");
         }
     }
+    const auto fallback_json = pr::resolve(pr::Name::quality, inputs).json();
+    check(fallback_json.find("\"profile_requested\":\"quality\"") != std::string::npos &&
+          fallback_json.find("\"arithmetic_base\":\"exact\"") != std::string::npos &&
+          fallback_json.find("\"effective\":false") != std::string::npos, "Qwen quality names the exact fallback");
     check(pr::resolve(pr::Name::quality, inputs).notices()[0] == "quality: no quality rows for this model, using default", "quality notice");
     check(pr::resolve(pr::Name::quality, inputs).json().find("\"note\":\"quality: no quality rows for this model, using default\"") != std::string::npos &&
         pr::resolve(pr::Name::standard, inputs).json().find("\"note\"") == std::string::npos, "quality receipt names the default it runs");

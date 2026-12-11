@@ -307,7 +307,7 @@ inline Resolution resolve(profile::Name tier, const Request& request, const Caps
             if (!caps.unavailable.empty()) message += "; " + std::string(caps.unavailable);
             throw RequestError(message + "; strix-kv: " + r.json());
         }
-        if (tier == profile::Name::standard && want != caps.native)
+        if (profile::arithmetic_base(tier) == profile::Name::standard && want != caps.native)
             throw RequestError(r.engine + ": " + request.spelling + " " +
                                         std::string(kv_precision::word(want)) +
                                         " refused: exact requires native KV; strix-kv: " + r.json());

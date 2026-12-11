@@ -191,6 +191,25 @@ class Statistics(unittest.TestCase):
             with self.subTest(cand=cand, null=null), self.assertRaises(v2.GateError):
                 v2.window_stats("bad", [0.01, 0.01], [True, True], [1.0, 1.0], cand, [null])
 
+    def test_single_row_null_mean_without_estimable_se(self):
+        for limits in (v2.LIMITS, v2.TURBO_LIMITS):
+            for n in (1, 2, 799, 800):
+                with self.subTest(n=n, rule=limits.get("rule")):
+                    ref = np.ones(n)
+                    w = v2.window_stats("short", np.zeros(n), ref, ref, ref, [0.001, 0.002],
+                                        null_nlls=[ref, ref + 0.5], limits=limits)
+                    self.assertEqual(w["null_dnll_mean"], 0.25)
+                    self.assertEqual(w["null_dnll_se"], None if n == 1 else 0.0)
+                    if n == 1:
+                        self.assertIsNone(w["dnll_se"])
+                        self.assertIn("null dNLL +0.25000 se n/a", v2.window_line(w, limits=limits))
+                        json.dumps({k: v for k, v in w.items() if not k.startswith("_")}, allow_nan=False)
+                    self.assertFalse(w["reference_suspect"])
+        with self.assertRaises(v2.GateError):
+            v2.window_stats("empty", [], [], [], [], [0.001], null_nlls=[[]])
+        with self.assertRaises(v2.GateError):
+            v2.window_stats("bad", [0.0], [True], [1.0], [1.0], [0.001], null_nlls=[[np.nan]])
+
     def test_noisy_null_disagreement_is_bounded_by_one(self):
         w = window("noisy", 16, 0.001, 0.0, 0.0, 0.004, self.rng, null_top1=0.0)
         self.assertEqual(w["top1_pass"], 0.0)

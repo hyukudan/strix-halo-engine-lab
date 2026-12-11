@@ -632,6 +632,8 @@ void product_table() {
     r = pr::resolve(pr::Name::quality, pr::App::engine, in({{"exl3_route", "/m4"}}));
     check(status(r, "exl3_route") == pr::Status::explicit_cli && r.find("exl3_identity"), "quality arm + EXL3 identity");
     check(!r.find("decode_identity"), "quality leaves the Q4 decode identity alone");
+    check(r.json().find("\"intervention\":\"native-pack\"") != std::string::npos,
+          "the native quality pack is distinct from a depth intervention");
     r = pr::resolve(pr::Name::quality, pr::App::engine, in({{"exl3_route", "/m4"}}, {}, lookup({{"STRIX_G4_EXL3_IDENTITY", "v1"}})));
     check(status(r, "exl3_identity") == pr::Status::explicit_env && value(r, "exl3_identity") == "v1", "EXL3 v1 explicit");
     r = pr::resolve(pr::Name::quality, pr::App::engine, in({{"exl3_route", "/m4"}}));

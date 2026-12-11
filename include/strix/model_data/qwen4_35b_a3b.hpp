@@ -247,7 +247,7 @@ inline constexpr std::string_view levers = "fast";
 } // namespace fast
 inline constexpr std::string_view native_kv = "bf16";
 namespace native_resolution {
-inline constexpr std::string_view hip[] = {"implicit", "exact"};
+inline constexpr std::string_view hip[] = {"exact"};
 } // namespace native_resolution
 namespace turbo {
 namespace hip {

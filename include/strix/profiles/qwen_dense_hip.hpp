@@ -365,6 +365,8 @@ inline bool finish(App app, const sp::Resolution& resolution, bool inspect,
         return true;
     }
     sp::apply(resolution);
+    if (resolution.contract().reports_quality())
+        std::fprintf(stderr, "%s\n", resolution.contract().receipt_line().c_str());
     for (const auto& entry : resolution.entries) {
         if (entry.status == sp::Status::pending)
             std::fprintf(stderr, "profile %s: %s pending (%s); %s runs\n", resolution.word(),
@@ -377,7 +379,7 @@ inline bool finish(App app, const sp::Resolution& resolution, bool inspect,
 // read by the shared split-K decode (attn_core/split_decode.hpp). `--decode-attn split|exact` = the split-K walk over
 // the BF16 cache (FP32, order-only change) or the exact walk. Tier defaults (data below; receipts: docs/optimizations.json
 // rows "Qwen3.8 27B HIP FAST: decode windows ..." and "... TURBO: ... Int8G16 KV shadow ..."):
-//   exact   the exact walk over BF16; --decode-attn split and --kv int8 are refused.
+//   exact / quality fallback   the exact walk over BF16; --decode-attn split and --kv int8 are refused.
 //   others  the split-K walk over BF16 (off switch --decode-attn exact).
 //   fast    also the Int8G16 shadow with BF16 sink / recent tiles (kFastKv8; gate v2 PASS 2,032 rows, pooled KL 0.00004;
 //           8K -1.1 %, 32K -5.1 % ms/token vs BF16 split); off switch --kv bf16 or --decode-attn split|exact.
@@ -442,8 +444,9 @@ struct DecodeKvResolution {
     kvp::Resolution kv;  // receipt (kvp::emit_receipt)
     std::optional<unsigned> bf16_tail{};
 };
-inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags, bool looped = false,
+inline DecodeKvResolution resolve_decode_kv(sp::Name requested, const KvFlags& flags, bool looped = false,
                                              const sp::Lookup& env = {}) {
+    const auto tier = sp::arithmetic_base(requested);
     DecodeKvResolution r;
     // The adapter owns per-pass KV. Split-K and its shadows address physical layers only.
     // Bind the effective schedule, including explicit depth on FAST/TURBO and native depth on quality.

@@ -18,6 +18,7 @@
 #include "strix/serve/media.hpp"
 #include "strix/serve/ollama.hpp"
 #include "strix/serve/request_fields.hpp"
+#include "strix/serve/repetition_guard.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/token_memo.hpp"
 #include "strix/token_sampling.hpp"
@@ -386,6 +387,8 @@ struct ApiRequestScope {
     ApiRequestScope* previous;
     ApiRequestObservation observation;
     bool attempted = false, terminal_taken = false;
+    RepetitionMode loop_guard = RepetitionMode::off;
+    bool structured_output = false;
     const ApiConfig& config;
     ::strix::route::Totals route_start = ::strix::route::enabled() ? ::strix::route::snapshot() : ::strix::route::Totals{};  // shared route receipt: request window
     void terminal() {
@@ -736,6 +739,8 @@ struct ApiService::Impl {
                 "prefill_progress", "response_storage", "required_tool_choice", "named_tool_choice",
                 "grammar", "background", "conversation", "encrypted_reasoning", "image_input", "file_input"}) out.set(name, Json(false));
         out.set("prefill_progress", Json(config.engine_progress));
+        out.set("loop_guard", Json::Object{{"policy", "repetition-guard-v1"}, {"default", "off"},
+                                           {"modes", Json::Array{"off", "observe"}}, {"changes_tokens", false}});
         out.set("thinking_budget", Json(config.engine_thinking_budget));
         out.set("thinking_budget_policy", config.engine_thinking_budget ? Json("thinking-budget-v1") : Json());
         out.set("prompt_logprobs", Json(config.engine_prompt_logprobs));
@@ -1469,6 +1474,7 @@ struct ApiService::Impl {
     // Drives one ticket: decodes tokens to text, applies stop strings, hands text to `on_text`.
     struct Outcome { std::string text; GenerationStats stats; std::string finish; std::string matched; std::string error; std::uint64_t output_tokens = 0;
         std::vector<std::uint32_t> token_ids; bool observed = false;
+        std::optional<RepetitionReport> repetition;
         Json scores = Json::array(), answer_scores = Json::array();
         std::shared_ptr<const ConstraintSpec> constraint; std::string reasoning; std::shared_ptr<GenerationOutput> family; bool streamed_tools = false;
         std::string power; };  // shared power receipt, built once in drive() from the execution span; empty: none
@@ -1604,6 +1610,10 @@ struct ApiService::Impl {
         // A stream gets the receipt the ring holds now: its terminal chunk never waits for a closing sample.
         out.power = power_receipt(out, power::Sampler::now_ns(), !on_text && !on_delta);
         out.finish = out.family && out.matched.empty() ? out.stats.finish : !out.matched.empty() ? "stop" : out.stats.finish == "stop" ? "stop" : out.stats.finish == "cancelled" ? "cancelled" : "length";
+        // The ticket has been drained. Draft proposals and rolled-back rows
+        // never enter this stream, even on cancellation or a partial accept.
+        if (api_request_scope && api_request_scope->loop_guard == RepetitionMode::observe)
+            out.repetition = observe_repetition(out.token_ids, out.text, api_request_scope->structured_output);
         return out;
     }
 
@@ -1618,6 +1628,16 @@ struct ApiService::Impl {
         const bool trace_emissions = bool_or(body, "return_token_emissions", false);
         if (api_request_scope) {
             auto& scope = *api_request_scope;
+            if (const auto* options = body.find("strix"); options && options->is_object()) {
+                if (const auto* guard = options->find("loop_guard")) {
+                    try {
+                        scope.loop_guard = repetition_mode(guard->is_string() ? guard->as_string() : "");
+                    } catch (const std::invalid_argument& error) {
+                        throw ApiError(400, "invalid_request_error", error.what(), "strix.loop_guard");
+                    }
+                    scope.structured_output = (spec && spec->program) || body.find("tools") || body.find("response_format");
+                }
+            }
             scope.observation.request_id = current_request_id;
             scope.observation.route = scope.request.path == "/v1/chat/completions" ? "chat.completions" :
                 scope.request.path == "/v1/completions" ? "completions" : scope.request.path == "/v1/messages" ? "messages" : "responses";
@@ -1765,6 +1785,12 @@ struct ApiService::Impl {
             data.set("route", parse_json(::strix::route::json(::strix::route::delta(::strix::route::snapshot(), api_request_scope->route_start), "request", false)));
         return data;
     }
+    static void add_guard_receipt(Json& envelope, const RepetitionReport& report) {
+        const auto* existing = envelope.find("strix");
+        Json extension = existing && existing->is_object() ? Json(existing->as_object()) : Json::object();
+        extension.set("loop_guard", report.json());
+        envelope.set("strix", std::move(extension));
+    }
     void completion_data(Json& out, const Outcome& o, const Json& body, const std::string& note, bool timings = true) const {
         if (timings) out.set("timings", timing_data(note, &o));
         if (bool_or(body, "return_token_ids", false)) {
@@ -1772,6 +1798,7 @@ struct ApiService::Impl {
             for (auto id : o.token_ids) ids.push(Json(static_cast<std::uint64_t>(id)));
             Json extension = Json::object(); extension.set("token_ids", std::move(ids)); out.set("strix", std::move(extension));
         }
+        if (o.repetition) add_guard_receipt(out, *o.repetition);
     }
     std::string completion_id(std::string_view prefix) {
         if (config.timed_completion_envelope && api_request_scope) return api_request_scope->observation.completion_id;
@@ -1843,6 +1870,7 @@ struct ApiService::Impl {
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
         for (const auto& [name, value] : o.stats.engine_extra) e.set(name, parse_json(value));
+        if (o.repetition) e.set("loop_guard", o.repetition->json());
         set_declined_levers(e, o.stats.declined);
         if (o.constraint && o.stats.constraint) selection_json(e, *o.constraint, *o.stats.constraint, o.stats.sampling == "sampling-v1");
         return e;
@@ -1856,6 +1884,7 @@ struct ApiService::Impl {
             Json out = Json::object();
             selection_json(out, *spec, o && o->stats.constraint ? *o->stats.constraint : initial_verdict(*spec), resolved.temperature > 0.0);
             if (o) request_declines_json(out, o->stats);
+            if (o && o->repetition) out.set("loop_guard", o->repetition->json());
             if (!note.empty()) out.set("note", Json(note));
             return out;
         }
@@ -1865,7 +1894,7 @@ struct ApiService::Impl {
             if (!o->family->receipt.is_object()) return o->family->receipt;
             Json out(o->family->receipt.as_object());  // a copy: Json containers share storage
             const auto shared = engine_json_text(*o, note, body);
-            for (const char* key : {"token_ids", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second", "declined"})
+            for (const char* key : {"token_ids", "loop_guard", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second", "declined"})
                 if (const auto* value = shared.find(key); value && !out.find(key)) out.set(key, *value);
             return out;
         }
@@ -2077,6 +2106,9 @@ struct ApiService::Impl {
             }
             if ((config.stream_receipts || spec) && ((!config.compact_chat_envelope && first_chunk) || !finish.is_null()))
                 out.set("strix", first_chunk && !config.compact_chat_envelope ? initial_receipt : final_receipt);
+            if (!finish.is_null() && !config.stream_receipts && !spec && !config.timed_completion_envelope &&
+                final_receipt.is_object() && final_receipt.find("loop_guard"))
+                out.set("strix", final_receipt);
             first_chunk = false;
             return writer.write("data: " + out.dump() + "\n\n");
         };
@@ -2145,6 +2177,7 @@ struct ApiService::Impl {
             }
         }
         if (config.stream_receipts || spec) final_receipt = receipt(&outcome, note, body, limit, sampling_params, spec);
+        else if (outcome.repetition) final_receipt = Json::Object{{"loop_guard", outcome.repetition->json()}};
         if (config.timed_completion_envelope) { final_receipt = Json::object(); completion_data(final_receipt, outcome, body, note); }
         chunk(Json::object(), Json(finish));
         if (include_usage) {
@@ -2872,6 +2905,8 @@ struct ApiService::Impl {
         if (config.stream_receipts || spec) stop.set("strix", receipt(&outcome, note, body, limit, sampling_params, spec));
         else if (!note.empty()) { Json s = Json::object(); s.set("note", Json(note)); stop.set("strix", std::move(s)); }  // a note is never dropped
         if (config.timed_completion_envelope) completion_data(stop,outcome,body,note);
+        else if (outcome.repetition && !config.stream_receipts && !spec)
+            add_guard_receipt(stop, *outcome.repetition);
         event("message_stop", stop);
         response.end_stream();
         finish_entry(entry, outcome);

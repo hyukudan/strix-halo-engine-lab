@@ -695,6 +695,15 @@ int main(int argc, char** argv) try {
     const auto sampled = run({"8", "4", "--generate", "4", "--top-k", "2", "--seed", std::to_string(seed)});
     check(sampled.code == 0 && sampled.out.starts_with("next_token 3\ngenerated 3 2\n") && inputs.back() == 3,
           "top-k uses shared sampling-v1 and feeds its selected token back");
+    for (const auto* mode : {"off", "observe"}) {
+        const auto guarded = run({"8", "4", "--generate", "4", "--top-k", "2", "--seed", std::to_string(seed),
+                                  "--loop-guard", mode});
+        check(guarded.code == 0 && guarded.out.starts_with("next_token 3\ngenerated 3 2\n") &&
+              inputs == std::vector<std::uint32_t>{8, 4, 3}, "observer preserves seeded IDs and decoder inputs");
+        check((guarded.out.find("loop_guard {") != std::string::npos) == (std::string_view(mode) == "observe"),
+              "only observe publishes a guard receipt");
+    }
+    check(run({"8", "4", "--loop-guard", "stop"}).code != 0, "no intervention mode");
     // A decoder that samples on the device decides the decode rows there: same ids, the row is never read.
     device_sampling = true;
     const auto on_device = run({"8", "4", "--generate", "4", "--top-k", "2", "--seed", std::to_string(seed)});

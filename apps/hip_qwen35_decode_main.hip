@@ -185,6 +185,29 @@ int main(int argc, char** argv) try {
     const bool samples = strix::token_sampling_enabled(sampling_policy);
     const strix::spec::RowRule row_rule(sampling_policy, strix::next_token_sampling_request_identity());
     const auto prompt = parse_ids(ids_arg);
+    // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
+    // only with the adapter loaded (HipEngine::load_loop_adapter below), one rank, no MTP, no state image.
+    std::optional<strix::profile::loop::Decision> loop;
+    strix::core::LoopSpec loop_spec;
+    if (!loop_spec_path.empty()) {
+        const auto description = strix::model_description::load(loop_spec_path);
+        loop_spec = strix::core::loop_spec(description);
+        loop = strix::profile::loop::launch(&description, command.inputs.profile.value_or(strix::profile::Name::standard),
+                                            loop_text);
+        if (loop->plan.selective()) throw std::invalid_argument("--loop: the depth adapter requires fixed exit");
+    } else if (!loop_text.empty() && loop_text != "off" && loop_text != "1") {
+        throw std::invalid_argument("--loop " + loop_text + " needs --loop-spec MODEL.toml (its [loop] section)");
+    }
+    const bool looped = loop && loop->changes_schedule();
+    if (looped) {
+        if (tp_rank >= 0 || !state_in.empty() || !state_out.empty())
+            throw std::invalid_argument("--loop: one rank, no --state-in / --state-out (the state image holds the stock layers)");
+        if (loop_spec.adapter.empty()) throw std::invalid_argument("--loop: the [loop] section declares no adapter");
+        if (!loop->plan.looped() || loop->plan.first == 0U || loop->plan.kv != strix::core::LoopKv::per_pass ||
+            loop->plan.state != strix::core::LoopState::per_pass || loop->plan.exit != strix::core::LoopExit::fixed)
+            throw std::invalid_argument("--loop: the depth adapter requires a range after layer 0, per-pass KV/state and fixed exit");
+        spec_args.mtp = "off";  // the drafter is calibrated per depth; the spec line below reports it
+    }
     // The prefill regime (shared with the speculative app, hip_profile::run_regime): device product, prompt, capacity and
     // settings; unreadable GGUF header: no IU4 pack, no FAST cell (the load below reports it).
     const std::string device_product = inspect ? std::string{} : strix::device::hip_cost_device_identity();
@@ -199,37 +222,26 @@ int main(int argc, char** argv) try {
     auto profile_inputs = command.inputs;
     profile_inputs.regime = prefill_run.regime(prompt.size());
     // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
-    const auto profile = hip_profile::resolve_prefill(hip_profile::App::decode, profile_inputs, pf, HipEngine::max_rows(),
+    auto profile = hip_profile::resolve_prefill(hip_profile::App::decode, profile_inputs, pf, HipEngine::max_rows(),
                                                       {true, iu4_pack});
     if (tp_rank >= 0 && (kv_flags.bf16_tail || kv_flags.kv.value == strix::session::kv_precision::Precision::k8v4))
         throw std::invalid_argument("--kv-bf16-tail and --kv k8v4 require single-device split-K decode");
-    // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
-    // only with the adapter loaded (HipEngine::load_loop_adapter below), one rank, no MTP, no state image.
-    std::optional<strix::profile::loop::Decision> loop;
-    strix::core::LoopSpec loop_spec;
-    if (!loop_spec_path.empty()) {
-        loop_spec = strix::core::loop_spec(strix::model_description::load(loop_spec_path));
-        loop = loop_text.empty() ? strix::profile::loop::from_environment(loop_spec, profile.profile)
-                                 : strix::profile::loop::resolve(loop_spec, profile.profile, loop_text.c_str(), nullptr);
-    } else if (!loop_text.empty() && loop_text != "off" && loop_text != "1") {
-        throw std::invalid_argument("--loop " + loop_text + " needs --loop-spec MODEL.toml (its [loop] section)");
+    const auto decode_kv = hip_profile::resolve_decode_kv(profile.base_profile(), kv_flags, looped);
+    std::string loop_json;
+    if (loop) {
+        using Depth = strix::profile::ProfileContract::Depth;
+        profile.depth = looped ? Depth::adapter : Depth::native;
+        auto receipt = loop->json();
+        receipt.set("decode_walk", decode_kv.split ? "split" : "exact");
+        if (looped) receipt.set("speculation", "off: depth adapter");
+        loop_json = receipt.dump();
     }
-    const bool looped = loop && loop->changes_schedule();
-    if (looped) {
-        if (tp_rank >= 0 || !state_in.empty() || !state_out.empty())
-            throw std::invalid_argument("--loop: one rank, no --state-in / --state-out (the state image holds the stock layers)");
-        if (loop_spec.adapter.empty()) throw std::invalid_argument("--loop: the [loop] section declares no adapter");
-        if (loop->plan.kv != strix::core::LoopKv::per_pass || loop->plan.state != strix::core::LoopState::per_pass ||
-            loop->plan.exit != strix::core::LoopExit::fixed || loop->plan.selective())
-            throw std::invalid_argument("--loop: Qwen 27B HIP requires per-pass KV and recurrent state with fixed exit");
-        spec_args.mtp = "off";  // the drafter is calibrated per depth; the spec line below reports it
-    }
-    const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags, looped);
-    const bool inspect_kv = looped || kv_flags.kv.given() || kv_flags.bf16_tail ||
+    const bool inspect_kv = loop || profile.quality_fallback() || kv_flags.kv.given() || kv_flags.bf16_tail ||
                             kv_flags.walk != hip_profile::DecodeWalk::tier;
-    if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr,
-                            inspect && loop ? loop->json().dump() : std::string{})) return 0;
-    hip_profile::apply_window(hip_profile::App::decode, profile, pf);
+    if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr, loop_json))
+        return 0;
+    if (loop) std::printf("loop-plan %s\n", loop_json.c_str());
+    hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
     strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
     if (tp_rank > 1) throw std::invalid_argument("--tp-rank 0|1");
     // Tensor-parallel decode: every rank must pick the same verify windows, so the speculation costs are the compiled
@@ -280,8 +292,8 @@ int main(int argc, char** argv) try {
     }
 
     HipEngineOptions opt;
-    opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.profile);
-    opt.decode_attn_core = !looped && strix::qwen35::decode_attn_core::resolve(profile.profile);
+    opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.base_profile());
+    opt.decode_attn_core = !looped && strix::qwen35::decode_attn_core::resolve(profile.base_profile());
     opt.max_positions = maxpos;
     opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.k8v4 ? strix::qwen35::DecodeKv::k8v4

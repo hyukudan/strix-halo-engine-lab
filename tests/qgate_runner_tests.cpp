@@ -229,7 +229,7 @@ void test_run(bool rewind) {
                         "--qgate-seed", "7"}, family(), &output);
     if (rc != 0) std::cerr << output;
     check(rc == 0, "the Q-gate run succeeds");
-    check(output.find("strix-qgate/v1 tasks 2 windows 1 warmup 1") != std::string::npos, "receipt line");
+    check(output.find("strix-qgate/v2 tasks 2 windows 1 warmup 1") != std::string::npos, "receipt line");
     // 4 warm-up + 12 measured arm runs: one load and 15 rewinds, or 16 loads.
     check(rewind ? (loads == 1U && rewinds == 15U) : (loads == 16U && rewinds == 0U), "load once, rewind between runs");
     check(lever_calls_ref == 0U, "Ref never calls the lever");
@@ -265,7 +265,12 @@ void test_run(bool rewind) {
 
     const auto& window = tokens[0];
     check(window.find("warm") == nullptr && window.find("input_sha256")->as_string() ==
-          qgate_ids_sha256(std::vector<std::uint32_t>{1, 2, 3, 4, 5, 6, 0, 1, 2, 3}), "window input = labels digest");
+          "1761ab833d5e798bbc36179a47b41bf2d163cdddcb6854322462ca1fd26f316f" &&
+          window.find("window_input_sha256")->as_string() == window.find("input_sha256")->as_string() &&
+          window.find("context_length")->as_int() == 1 && window.find("labels_length")->as_int() == 10 &&
+          window.find("context_ids_sha256")->as_string() == qgate_ids_sha256(std::vector<std::uint32_t>{4}) &&
+          window.find("labels_sha256")->as_string() == qgate_ids_sha256(std::vector<std::uint32_t>{1, 2, 3, 4, 5, 6, 0, 1, 2, 3}),
+          "window binds context and labels using the evaluator's v2 vector");
     const auto& arms = *window.find("arms");
     const auto field = [&](const char* arm, const char* key) { return arms.find(arm)->find(key); };
     const std::vector<std::uint32_t> cand_triggers = ids(*field("Cand", "triggered"));

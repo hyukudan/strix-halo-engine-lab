@@ -267,7 +267,8 @@ default = "exact"
 native_kv = "bf16"
 
 [presets.native_resolution]
-hip = ["implicit", "exact"]
+# The native HIP fallback is FAST for unidentified assets. Project this model's EXACT default.
+hip = ["exact"]
 
 [presets.exact]
 levers = "exact"

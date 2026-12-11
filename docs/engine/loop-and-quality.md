@@ -53,7 +53,7 @@ Precedence: `--loop` > `STRIX_LOOP` > `presets.quality.loop` (quality profile on
 value, `--print-effective-config` adds a `loop` member (value, origin, passes, native depth, reason and plan).
 Default configurations print as before.
 
-No engine runs a non-native depth in this build yet. A launch that would change the schedule is refused with the
+The generic launchers refuse a schedule change without an executable depth binding and give the
 reason; inspection (`--print-effective-config`, `--dry-run`) still reports the plan. `off` and the native depth
 run the same program as before, bit for bit.
 
@@ -73,6 +73,39 @@ loop = "auto"     # optional; auto (default) | off | N
 - Placement and `--all-on` use the base tier.
 - The speed ladder (TURBO >= FAST >= EXACT) doesn't apply. Quality trades speed for accuracy and is judged by a
   quality gate in its declared regime.
+
+### Inspection and receipts
+
+The launcher and shared profile receipts distinguish `profile_requested` from
+`arithmetic_base`. A projected quality preset carries its exact or fast base through
+native resolution. The legacy `profile` word remains local to each resolver.
+The `quality` object records `intervention`, `effective` and `reason`. A native
+resolver without quality rows uses exact arithmetic and reports `no-quality-rows`.
+A distinct native pack keeps its own column and reports `native-pack`.
+A native-depth preset reports `native-depth`. A plan the launcher cannot execute
+reports `depth-binding-unavailable` during inspection. These fields describe
+selection and do not establish a quality gain.
+
+The standalone Qwen 27B HIP decoder can select a fixed depth with `--loop-spec MODEL.toml`
+and `--loop N`. A changed schedule requires the declared adapter, a range after layer
+zero, separate KV and recurrent state for each pass, one rank and no state image.
+The binding selects the exact BF16 attention walk, refuses split attention and
+shadow KV overrides and disables MTP. Inspection reports the plan before device
+execution. Adapter qualification remains pending.
+
+## Observing generated repetition
+
+The shared serial generation CLI accepts `--loop-guard off|observe`. HTTP generation
+accepts `{"strix":{"loop_guard":"observe"}}`. The default `off` performs no detector
+work per token and emits no guard record. `observe` reads committed IDs once generation
+ends. It never changes sampling, termination, speculative acceptance or model state.
+
+The `loop_guard` receipt reports the longest exactly periodic run with period 1 to
+128, at least four copies and at least 48 tokens. Ties prefer the smaller period.
+`coverage` counts IDs and `end` is exclusive. `interventions` is always zero.
+Explicit structured requests and recognizable code, JSON or markup are excluded
+from detection. Syntax checks are conservative heuristics. With IDs alone, the
+observer cannot distinguish intentional repetition from a loop.
 
 ## Selective exit: `[loop.exit]` and `--loop-exit off|on`
 

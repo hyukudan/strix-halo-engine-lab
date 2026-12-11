@@ -2045,6 +2045,21 @@ Options parse_options(
     if (!options.dense_trellis_pack_path.empty())
         throw std::invalid_argument("dense trellis runtime is disabled in this build");
 #endif
+    // Direct HIP invocations have no launcher preset. Match the GGUF target even
+    // with --no-mtp. An unknown target keeps the existing implicit policy.
+    std::optional<strix::session::MtpTargetShape> model_shape;
+    const auto target_shape = [&]() -> const strix::session::MtpTargetShape& {
+        if (!model_shape) model_shape = strix::session::mtp_target_shape(options.model_path);
+        return *model_shape;
+    };
+    if (!options.product_profile_requested) {
+        const auto& shape = target_shape();
+        const auto tier = strix::qwen::profile::implicit_tier(shape.architecture, shape.hidden, shape.layers);
+        if (tier != strix::qwen::profile::kImplicit) {
+            options.product_profile_requested = tier;
+            options.product_profile_inputs.preset = true;
+        }
+    }
     validate_numerical_profile_cli(options);
     if (!options.prefill_profile_deferred || options.route_owned || options.numerical_profile_explicit)
         validate_prefill_numerical_profile_cli(options);
@@ -2069,7 +2084,7 @@ Options parse_options(
     }
     apply_mtp_draft_profile(options.mtp);
     if (options.mtp.enabled && (options.mtp.sidecar_sha256 == mtp_qwen4_draft_profile.sidecar_sha256 ||
-        strix::session::mtp_draft_matches_shape(mtp_qwen4_draft_profile, strix::session::mtp_target_shape(options.model_path)))) {
+        strix::session::mtp_draft_matches_shape(mtp_qwen4_draft_profile, target_shape()))) {
         auto& m=options.mtp;
         auto sha=m.sidecar_sha256;
         for (auto& c:sha) if (c>='A' && c<='F') c=static_cast<char>(c-'A'+'a');

@@ -2188,6 +2188,9 @@ int main(int argc, char** argv) try {
         check(as.body.find("forced_ids") != std::string::npos && as.body.find("not enforced") == std::string::npos, "Anthropic stream final policy");
         for (const auto& headers : {auth, mode}) {
             const auto caps = parse_json(http(port, "GET", "/v1/capabilities", "", headers).body);
+            const auto& guard = at(caps, "loop_guard");
+            check(at(guard, "default").as_string() == "off" && !at(guard, "changes_tokens").as_bool() &&
+                  at(guard, "modes").dump() == R"(["off","observe"])", "guard capability is telemetry only");
             check(at(caps, "thinking_budget").as_bool() == (headers == mode), "thinking capability matches execution");
             check(headers == mode ? at(caps, "thinking_budget_policy").as_string() == "thinking-budget-v1" : at(caps, "thinking_budget_policy").is_null(), "capability policy name gated");
         }
@@ -3187,6 +3190,21 @@ int main(int argc, char** argv) try {
         const auto ids = parse_json(http(port, "POST", "/v1/completions", R"({"prompt":[72,101],"max_tokens":5,"return_token_ids":true})", auth).body);
         check(at(at(ids, "usage"), "prompt_tokens").as_int() == 2, "completions with token IDs " + ids.dump());
         check(at(at(ids, "strix"), "token_ids").size() == 5U, "returned token IDs " + ids.dump());
+        check(!at(ids, "strix").find("loop_guard"), "default has no guard receipt");
+        const auto observed = parse_json(http(port, "POST", "/v1/completions",
+            R"({"prompt":[72,101],"max_tokens":5,"return_token_ids":true,"strix":{"loop_guard":"observe"}})", auth).body);
+        const auto& extension = at(observed, "strix");
+        check(at(extension, "token_ids").dump() == at(at(ids, "strix"), "token_ids").dump() &&
+              at(at(extension, "loop_guard"), "tokens").as_int() == 5 &&
+              at(at(extension, "loop_guard"), "interventions").as_int() == 0, "observation preserves committed IDs");
+        check(http(port, "POST", "/v1/completions",
+                   R"({"prompt":"Hello","max_tokens":5,"strix":{"loop_guard":"stop"}})", auth).status == 400,
+              "unsupported loop intervention refused");
+        const auto guard_stream = http(port, "POST", "/v1/completions",
+            R"({"prompt":[72,101],"max_tokens":5,"stream":true,"strix":{"loop_guard":"observe"}})", auth);
+        check(guard_stream.status == 200 &&
+              guard_stream.body.find(at(extension, "loop_guard").dump()) != std::string::npos,
+              "stream terminal receipt matches the same committed IDs");
     }
     {
         const std::string body = R"({"model":"x","max_tokens":100,"system":"Be brief.","thinking":{"type":"enabled","budget_tokens":100},

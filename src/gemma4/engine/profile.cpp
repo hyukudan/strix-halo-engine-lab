@@ -300,6 +300,7 @@ std::string Resolution::qualification() const {
 std::string Resolution::json() const {
     std::string out = "{\"profile\":";
     escape(out, profile::name(name));
+    if (name == Name::quality) out += strix::profile::ProfileContract{name, name}.fields();
     out += ",\"app\":";
     escape(out, app_name(app));
     out += ",\"qualification\":";

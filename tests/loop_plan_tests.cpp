@@ -198,6 +198,12 @@ void tiers() {
     std::vector<std::string> args;
     preset.append_options(args);
     check(args.size() >= 2 && args[0] == "--profile" && args[1] == "fast", "engines receive the base tier");
+    auto inspection = preset.config;
+    loop::launch(&description, Name::quality, "2").report(inspection);
+    check(inspection.find("profile_requested")->as_string() == "quality" &&
+          inspection.find("arithmetic_base")->as_string() == "fast" &&
+          inspection.find("quality")->find("reason")->as_string() == "depth-binding-unavailable" &&
+          !inspection.find("quality")->find("effective")->as_bool(), "inspection discloses an unbound plan");
     check(loop::launch(&description, Name::quality, "").passes == 2, "launcher reads presets.quality.loop");
     check(loop::launch(&description, std::nullopt, "").passes == 1, "default tier keeps native depth");
     check(loop::launch(nullptr, std::nullopt, "1").passes == 1, "no description: depth 1");

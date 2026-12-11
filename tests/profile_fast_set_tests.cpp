@@ -195,6 +195,21 @@ void decode_kv_resolution() {
         }
         return f;
     };
+    const auto quality = hp::resolve_decode_kv(p::Name::quality, {});
+    require(!quality.split && !quality.shadow() && quality.kv.tier == p::Name::standard,
+            "quality has the exact walk and native KV");
+    for (const auto tier : {p::Name::standard, p::Name::fast, p::Name::quality, p::Name::turbo}) {
+        const auto depth = hp::resolve_decode_kv(tier, {}, true);
+        require(!depth.split && !depth.shadow() && depth.kv.precision == hp::kvp::Precision::bf16,
+                "depth requires the exact walk even on a split-default tier");
+        for (const auto& conflict : {with({"--decode-attn", "split"}), with({"--kv", "int8"}),
+                                     with({"--kv-bf16-tail", "16"})}) {
+            bool refused = false;
+            try { (void)hp::resolve_decode_kv(tier, conflict, true); }
+            catch (const hp::kvp::RequestError&) { refused = true; }
+            require(refused, "depth rejects contradictory attention and KV controls");
+        }
+    }
     const auto ex = hp::resolve_decode_kv(p::Name::standard, {});
     require(!ex.kv8 && !ex.split && ex.kv.precision == hp::kvp::Precision::bf16, "decode kv: exact = exact walk, BF16");
     const auto fast = hp::resolve_decode_kv(p::Name::fast, {});

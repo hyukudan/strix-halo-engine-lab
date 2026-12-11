@@ -745,18 +745,28 @@ The plan is a JSON object with these fields.
 
 | Field | Contents |
 | --- | --- |
-| schema | strix-q-gate-plan/v1 |
+| schema | strix-q-gate-plan/v2 |
 | moe | Boolean. Use --routes DIR for MoE. |
 | seed | Unsigned 32-bit seed for the random control and bootstrap. |
 | setup_sha256 | Digest of the shared evaluation setup, including model, tokenizer, template, decoding policy and seed policy, scorer and warm timing protocol. |
 | config_sha256 | Object mapping Ref, Cand, Null-Rand and Null-Pass0 to digests of the resolved arm configurations. |
 | dev_sha256 | Nonempty array of development input digests, using the same encoding as the corresponding held-out inputs. |
 | items | Object mapping held-out task IDs to objects with prompt_sha256. Math items also carry a predeclared Boolean hard. |
-| windows | Object mapping held-out token window names to token-ID digests. Window names use ASCII letters, digits, underscores or hyphens. |
+| windows | Object mapping held-out token window names to the five frozen fields below. Window names use ASCII letters, digits, underscores or hyphens. |
 | classes_sha256 | SHA-256 of the bytes of classes.json. |
 
 All digests use lowercase hex SHA-256. Use one unique held-out input per item or
 window. A token-ID digest hashes the consecutive little-endian unsigned 32-bit IDs.
+For each window copy `context_length`, `context_ids_sha256`, `labels_length`,
+`labels_sha256` and `window_input_sha256` from the dry runner into the plan.
+The two lengths count IDs. The two ID digests use the encoding above.
+`window_input_sha256` hashes the ASCII string
+`strix-qgate-window/v2\n<context_length>:<context_ids_sha256>\n<labels_length>:<labels_sha256>`
+with decimal lengths, LF separators and no final newline. The capture repeats
+these fields and uses the composite digest as `input_sha256`. The manifest still
+contains scored labels only. Preserve v1 label-only captures as historical evidence.
+They cannot qualify under v2. Freeze the development digests before capture.
+
 The classes file uses the gate_v2 mapping from case ID to class. Assign every task
 one of factual, math, code_edit or long_reason before seeing its outcomes.
 
@@ -818,8 +828,9 @@ seed:case:position, with ascending position as the tie break. Exact activation
 fractions are checked on these fixed-length paired windows. Free-running task
 outputs can have different lengths.
 
-A Cand or Null-Rand bypass must match Ref's raw logit digest, top-1 ID and NLL for
-the same prefix. The receipt includes triggered-token dNLL and the existing
+Every Null-Pass0 row and every Cand or Null-Rand bypass must match Ref's raw logit digest, top-1 ID and NLL for
+the same prefix. If either Ref or Null-Pass0 records generated task `ids`, both
+must record the same complete sequence. The receipt includes triggered-token dNLL and the existing
 held-out label and R4 reference checks. For MoE, capture free-running expert routes
 on the same Cand-triggered prefixes in the v1 route format, with matched calls for
 Ref, Cand and Null-Rand. Write CASE.ARM.routes in the routes directory. Each

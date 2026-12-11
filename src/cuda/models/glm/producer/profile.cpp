@@ -217,6 +217,8 @@ std::vector<std::string> Resolution::notices() const {
 std::string Resolution::json(const std::function<std::string(std::string_view)>& effective) const {
     std::string out = "{\"profile\":";
     escape(out, profile::name(name));
+    if (name == Name::quality)
+        out += strix::profile::ProfileContract{strix::profile::Name::quality, strix::profile::Name::standard}.fields();
     out += ",\"app\":";
     escape(out, app_name(app));
     out += ",\"qualification\":";

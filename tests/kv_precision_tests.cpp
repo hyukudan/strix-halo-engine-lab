@@ -107,6 +107,8 @@ void tiers() {
             check(r.precision == caps->native && r.source == kvp::Source::native && !r.changes_output() && r.note.empty(),
                   "exact / fast / quality: the native KV");
         }
+    check(refusal([] { (void)kvp::resolve(Name::quality, request("int8"), kHip); }).find("exact requires native KV")
+              != std::string::npos, "quality on the exact base rejects a shadow");
     auto t = kvp::resolve(Name::turbo, none, kCuda);
     check(t.precision == Precision::fp8 && t.source == kvp::Source::tier && t.changes_output() &&
               t.form == "kv-e4m3-tok-v1 (e4m3 shadow, attn8)",

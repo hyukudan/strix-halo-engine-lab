@@ -5,6 +5,7 @@
 #include "strix/onfly_i4.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/q8_weight_projection_organization.hpp"
+#include "strix/qwen/model_geometry.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/session/kv_precision.hpp"
 #include <deque>
@@ -46,6 +47,16 @@ using ::strix::profile::parse;  // shared tier words: exact|fast|quality|turbo
 // model preset's admission, the cells `strix run` resolves without --profile: qualified cells apply, provisional cells
 // wait for --allow-pending. `--profile exact` names the bit-exact reference.
 inline constexpr Name kImplicit = Name::fast;
+static_assert(model_data::qwen3_8_flash_next::presets::default_ == "fast");
+
+// Direct HIP invocation has no launcher descriptor. Reuse the GGUF geometry
+// selector and the same generated preset as the launcher, including MTP packs.
+inline Name implicit_tier(std::string_view architecture, std::uint64_t hidden, std::uint64_t blocks) {
+    const auto* target = select_geometry(architecture, hidden, blocks);
+    if (target && target->name == kQwen4_35b.name)
+        return parse(model_data::qwen4_35b_a3b::presets::default_);
+    return kImplicit;
+}
 inline constexpr std::string_view kTurboVersion = "qwen-turbo-v1";
 // Served cohort speculation floor (serve::CohortConfig::speculation_floor, strix/serve/speculation_grant.hpp): bound
 // when the model data declares [drafter.policy] served_speculation_floor, in FAST and TURBO, never on the baseline
@@ -92,6 +103,7 @@ struct Resolution {
     std::string decode_iu4_pack_identity{};
     // Content identity of a bound rot-lut pack (STRIX_ROT_LUT_PACK; empty = none).
     std::string rot_lut_pack_identity{};
+    bool projected_quality = false;
     bool is_turbo() const { return profile == Name::turbo; }
     std::string versioned() const { return is_turbo() ? std::string(kTurboVersion) : std::string(name(profile)); }
     // Effective lever values (not how they were set), as in the shared strix::profile::Resolution::fingerprint().
@@ -144,6 +156,12 @@ struct Resolution {
         auto out = serve::Json::object(), rows = serve::Json::object();
         auto pending = serve::Json::array(), provisional = serve::Json::array(), unqualified = serve::Json::array();
         out.set("profile", serve::Json(name(profile)));
+        using Contract = ::strix::profile::ProfileContract;
+        const Contract contract{projected_quality ? Name::quality : profile, ::strix::profile::arithmetic_base(profile),
+                                projected_quality ? Contract::Depth::native : Contract::Depth::none};
+        out.set("profile_requested", contract.requested_word());
+        out.set("arithmetic_base", contract.base_word());
+        if (contract.requested == Name::quality) out.set("quality", serve::parse_json(contract.quality_json()));
         out.set("qualification", serve::Json(qualification()));
         if (profile == Name::quality) out.set("note", serve::Json("quality: no quality rows for this model, using default"));
         for (const auto& entry : entries) {
@@ -269,6 +287,7 @@ inline void require_explicit_admission(Name tier, std::string_view row_name, std
 inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<const Lever> rows = levers(),
                           std::span<const ::strix::profile::LadderRow> registered = ladder_rows) {
     Resolution out{profile, {}, {}, {}};
+    out.projected_quality = ::strix::profile::projected_quality_preset();
     const char* allow = environment(inputs.env, "STRIX_QWEN_PROFILE_ALLOW_PENDING");
     const bool allow_pending = inputs.allow_pending || (allow && std::string_view(allow) == "1");
     const bool preset = inputs.preset || ::strix::profile::model_preset();
@@ -296,7 +315,7 @@ inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<con
     const auto decode_q4 = inputs.decode_q4_regime ? shared::measured_receipt_regime(*inputs.decode_q4_regime, inputs.env)
                                                   : shared::Regime{};
     const shared::Regime* const decode_q4_ptr = &decode_q4;
-    out.entries = shared::resolve_switches(rows, profile, regime, allow_pending, inputs.ladder, registered,
+    out.entries = shared::resolve_switches(rows, shared::arithmetic_base(profile), regime, allow_pending, inputs.ladder, registered,
         admit_of, [&](const Lever& lever) -> std::optional<shared::SwitchSetting> {
             if (const auto* cli = shared::last_setting(inputs.cli, lever.name))
                 return shared::SwitchSetting{*cli, *cli, true};

@@ -873,6 +873,13 @@ void qwen4_hip_route_parity(const fs::path& data) {
                                     "--asset", "MODEL.gguf", "--", "--context", "4096", "--kv", "bf16"});
         return resolve(request, registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
     };
+    for (const auto* verb : {"run", "serve"}) {
+        const auto implicit = resolve(parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--asset", "MODEL.gguf"}),
+                                      registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+        require(implicit.preset && implicit.preset->levers == strix::profile::Name::standard &&
+                    strix::profile::native_profile_option(implicit.args) == "exact",
+                "Qwen4 projects its EXACT default to HIP even though the unidentified target defaults to FAST");
+    }
     const auto run = launch("run");
     auto serve = launch("serve");
     require(run.executable == serve.executable && run.native_resolution && serve.native_resolution,

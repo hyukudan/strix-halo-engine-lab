@@ -526,8 +526,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         if (req.kv.given()) invalid("--kv inspection requires an engine asset");
         auto config = profile::resolve_model_preset(*description, req.profile, req.backend.empty() ? "hip" : req.backend,
                                                     query).config;
-        if (const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit); loop.reported())
-            config.set("loop", loop.json());
+        profile::loop::launch(description, req.profile, req.loop, req.loop_exit).report(config);
         out << config.dump() << '\n';
         return 0;
     }
@@ -535,7 +534,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit);
     if (!req.print_effective_config && !req.dry_run) profile::loop::admit(loop);
     auto command = resolve(req, entries, support::load(data / "support/matrix.toml"), probes, bin, exists, description);
-    if (command.preset && loop.reported()) command.preset->config.set("loop", loop.json());
+    if (command.preset) loop.report(command.preset->config);
     // A pair mode the launcher resolved leaves its receipt on every path, as strix-serve does: a member of the
     // effective configuration this launcher prints, else a `pair-mode {...}` line in front of what follows.
     const bool pair_member = command.pair_mode && command.preset && req.print_effective_config;
@@ -573,7 +572,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (command.placement && !req.print_effective_config)
         profile::multi_device::admit(*command.placement, profile::multi_device::Executor::engine);
     std::optional<profile::PresetScope> scope;
-    if (command.native_resolution || command.preset) scope.emplace(!command.native_resolution);
+    if (command.native_resolution || command.preset) scope.emplace(!command.native_resolution, req.profile == profile::Name::quality);
     const serve::PrefixIntermediateScope prefix_scope(req.prefix_intermediate_limit);
     return execute(command);
 }

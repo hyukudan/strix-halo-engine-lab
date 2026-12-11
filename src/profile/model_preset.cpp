@@ -138,6 +138,8 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     }
     if (requested == Name::quality && column != Name::standard && column != Name::fast)
         throw std::invalid_argument(path + ".levers must be exact or fast");
+    if (requested != Name::quality && column == Name::quality)
+        throw std::invalid_argument(path + ".levers cannot select quality");
     if ((requested == Name::standard && column != Name::standard) ||
         (requested != Name::turbo && column == Name::turbo) ||
         (requested != Name::turbo && kv == "fp8"))
@@ -167,6 +169,10 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     Json config = Json::Object{{"profile", tier_word(requested)}, {"backend", backend},
         {"levers", Json::Object{{"column", tier_word(column)}, {"admission", "qualified-by-engine"}}},
         {"kv", std::move(storage_policy)}};
+    const ProfileContract contract{requested, column, ProfileContract::Depth::native};
+    config.set("profile_requested", contract.requested_word());
+    config.set("arithmetic_base", contract.base_word());
+    if (requested == Name::quality) config.set("quality", serve::parse_json(contract.quality_json()));
     if (const auto* name = description.find("name")) config.set("model", description_json(*name));
     if (const auto* reference = description.find("presets.reference"))
         config.set("reference", setting(*reference, "presets.reference"));
@@ -294,9 +300,9 @@ void append_native_profile(std::vector<std::string>& args, std::optional<Name> r
     args.emplace_back(tier_word(*requested));
 }
 
-PresetScope::PresetScope(bool enabled) {
+PresetScope::PresetScope(bool enabled, bool quality) {
     if (const char* value = environment({}, kPresetEnv)) previous_ = value;
-    if (!export_environment(kPresetEnv, enabled ? "1" : "0"))
+    if (!export_environment(kPresetEnv, enabled ? (quality ? "quality" : "1") : "0"))
         throw std::runtime_error("cannot set model preset admission");
 }
 

@@ -52,7 +52,7 @@ accept the explicit word `default`, it aliases EXACT. Use the same entry point f
 
 | Model | TOML `presets.default` | Omission and tier details |
 |---|---|---|
-| Qwen4-35B-A3B | EXACT | Native HIP decode and asset-backed HIP launch or serve resolve FAST. Explicit EXACT goes through native HIP. See [tier defaults](models/qwen4-35b-a3b.md#tier-defaults). |
+| Qwen4-35B-A3B | EXACT | HIP launch, serve and direct decode with a recognized Qwen4 target resolve EXACT. Explicit EXACT goes through native HIP. See [tier defaults](models/qwen4-35b-a3b.md#tier-defaults). |
 | Qwen3.8-Flash-Next | FAST | Native HIP also resolves FAST. See [HIP and CUDA](models/qwen3.8/README.md#tier-defaults). |
 | Qwen3.8-27B | FAST | [HIP and CUDA](models/qwen3.8-27b/README.md#tier-defaults) |
 | DeepSeek V4.1 Flash | FAST | [HIP pair and CUDA](models/deepseek-v4.1/production-defaults.md#product-profiles) |

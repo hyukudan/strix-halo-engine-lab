@@ -4,6 +4,7 @@
 #include "strix/spec/selector/chain_arm.hpp"
 #include "strix/quality/scl.hpp"
 #include "strix/serve/qgate_runner.hpp"
+#include "strix/serve/repetition_guard.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <functional>
@@ -235,6 +236,7 @@ struct SerialGenerationOptions {
     TokenSamplerOptions sampler_options;
     CliSpeculation speculation = CliSpeculation::off;
     quality::scl::Params scl{};  // resolved --scl / STRIX_SCL (off by default)
+    RepetitionMode loop_guard = RepetitionMode::off;
     QgateOptions qgate{};        // resolved --qgate* / STRIX_QGATE* (off unless a prompts file is named)
 };
 

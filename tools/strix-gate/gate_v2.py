@@ -147,12 +147,15 @@ def _judge(kl, agree, d, null_kl, null_dis, null_d, limits, arms=None, short="re
     j = {"kl": float(kl.mean()), "top1": 1.0 - dis, "dnll": dnll, "null_kl": null_kl, "kl_limit": kl_limit,
          "top1_pass": 1.0 - dis_pass, "top1_limit": 1.0 - dis_fail}
     se_used = se
-    if null_d is not None and null_d.size > 1:
-        j["null_dnll"], j["null_dnll_se"] = mean_se(null_d)
-        cap = limits.get("se_null_cap", LIMITS["se_null_cap"]) * j["null_dnll_se"]
+    if null_d is not None:
+        # A single observation has a mean but no sample standard error.
+        # Keep the infinity sentinel internal so the public receipt is valid JSON.
+        j["null_dnll"], null_se = mean_se(null_d)
+        j["null_dnll_se"] = null_se if math.isfinite(null_se) else None
+        cap = limits.get("se_null_cap", LIMITS["se_null_cap"]) * null_se
         if limits.get("rule") != "class" and math.isfinite(cap) and cap < se:
             se_used, j["dnll_se_rows"] = cap, se
-    j["dnll_se"] = se_used
+    j["dnll_se"] = se_used if math.isfinite(se_used) else None
     j["dnll_pass"] = dnll_pass
     j["dnll_limit"] = dnll_pass + (z * se_used if math.isfinite(se_used) else 0.0)
     j["states"] = {"kl": "pass" if j["kl"] <= kl_limit else "fail",
@@ -1435,6 +1438,10 @@ def tier_line(tier, limits):
             f"top-1 >= {limits['catastrophic_window_top1']:.2f}")
 
 
+def _se_text(value):
+    return "n/a" if value is None else f"{value:.5f}"
+
+
 def window_line(w, flips=None, limits=LIMITS):
     fl = ""
     if flips:
@@ -1445,7 +1452,7 @@ def window_line(w, flips=None, limits=LIMITS):
                    f"null {flips['null']['max_abs_weight_delta']:.3e}; RMS cand {flips['cand']['rms_weight_delta']:.3e} "
                    f"null {flips['null']['rms_weight_delta']:.3e}")
     nt = f", null {w['null_top1']:.4f}" if "null_top1" in w else ""
-    nd = (f"; null dNLL {w['null_dnll']:+.5f} se {w['null_dnll_se']:.5f}" if "null_dnll" in w else "; null dNLL n/a")
+    nd = (f"; null dNLL {w['null_dnll']:+.5f} se {_se_text(w['null_dnll_se'])}" if "null_dnll" in w else "; null dNLL n/a")
     cap = f" (rows se {w['dnll_se_rows']:.5f}, capped 1.5 x null)" if "dnll_se_rows" in w else ""
     flags = "".join(f" [{f}]" for f in ("reference_suspect", "off_distribution") if w.get(f))
     if w.get("catastrophic"):
@@ -1455,7 +1462,7 @@ def window_line(w, flips=None, limits=LIMITS):
     return (f"window {w['name']} [{w['class']}]: rows {w['rows']} ref NLL {w['ref_nll']:.3f} KL {w['kl']:.5f} (limit "
             f"{w['kl_limit']:.5f} = max({limits['max_kl']:g}, 1.5 x null {w['null_kl']:.5f})) top-1 {w['top1']:.4f} "
             f"(limit "
-            f"{w['top1_limit']:.4f}{nt}; pass >= {w['top1_pass']:.4f}) dNLL {w['dnll']:+.5f} se {w['dnll_se']:.5f}{cap} "
+            f"{w['top1_limit']:.4f}{nt}; pass >= {w['top1_pass']:.4f}) dNLL {w['dnll']:+.5f} se {_se_text(w['dnll_se'])}{cap} "
             f"(pass <= {limits['max_dnll']:+g}, fail > {w['dnll_limit']:+.5f}){nd}{fl}"
             + (f" [advisory {_state_text(w['advisory'])}] guard KL <= {w['guard_kl']:.5f}, top-1 >= "
                f"{limits['catastrophic_window_top1']:.2f}" if "advisory" in w else "")
@@ -1482,7 +1489,7 @@ def class_line(c, partition="class"):
     flag = " [reference_suspect]" if c["reference_suspect"] else ""
     return (f"{partition} {c['name']}: windows {len(c['windows'])} rows {c['rows']} ({'final' if c['final'] else 'provisional'}, "
             f">= {LIMITS['min_rows']}) KL {c['kl']:.5f} (<= {c['kl_limit']:.5f}) top-1 {c['top1']:.4f} (pass >= "
-            f"{c['top1_pass']:.4f}, fail < {c['top1_limit']:.4f}) dNLL {c['dnll']:+.5f} se {c['dnll_se']:.5f} (pass <= "
+            f"{c['top1_pass']:.4f}, fail < {c['top1_limit']:.4f}) dNLL {c['dnll']:+.5f} se {_se_text(c['dnll_se'])} (pass <= "
             f"{c['dnll_pass']:+.5f}, fail > {c['dnll_limit']:+.5f}){spread_text(c)} -> {_state_text(c)}{flag}")
 
 

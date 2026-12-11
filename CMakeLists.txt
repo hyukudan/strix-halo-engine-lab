@@ -2550,6 +2550,7 @@ add_library(strix_serve STATIC
     src/serve/ernie_chat.cpp
     src/serve/serial_generation_cli.cpp
     src/serve/qgate_runner.cpp
+    src/serve/repetition_guard.cpp
     src/core/sha256.cpp
     src/serve/file_key.cpp
     src/serve/http_server.cpp
@@ -3567,6 +3568,10 @@ if(BUILD_TESTING)
     target_link_libraries(strix-serve-tool-choice-none-tests PRIVATE strix_serve)
     strix_target_warnings(strix-serve-tool-choice-none-tests)
     add_test(NAME strix-serve-tool-choice-none-tests COMMAND strix-serve-tool-choice-none-tests)
+    add_executable(strix-repetition-guard-tests tests/repetition_guard_tests.cpp)
+    target_link_libraries(strix-repetition-guard-tests PRIVATE strix_serve)
+    strix_target_warnings(strix-repetition-guard-tests)
+    add_test(NAME strix-repetition-guard-tests COMMAND strix-repetition-guard-tests)
     add_executable(strix-serve-api-tests tests/serve_api_tests.cpp)
     target_link_libraries(strix-serve-api-tests PRIVATE strix_serve strix_core)
     strix_target_warnings(strix-serve-api-tests)

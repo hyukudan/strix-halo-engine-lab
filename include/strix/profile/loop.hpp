@@ -57,6 +57,8 @@ struct Decision {
                changes_schedule();
     }
     [[nodiscard]] serve::Json json() const;
+    // Launcher inspection cannot claim an unbound schedule was executed.
+    void report(serve::Json& config) const;
 };
 
 // `option` is the --loop text (nullptr or empty: unset), `env` the STRIX_LOOP text, `profile_cell` the preset's

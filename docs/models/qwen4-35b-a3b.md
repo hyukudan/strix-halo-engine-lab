@@ -84,11 +84,11 @@ hash and count the whitespace-separated IDs with `wc -w < calibration.ids`.
 
 ## Tier defaults
 
-The [model manifest](../../models/qwen4-35b-a3b.toml) declares EXACT and delegates
-omitted and explicit EXACT HIP selections to the native resolver. With a HIP
-asset and no profile, `strix run` and `strix-serve` therefore resolve FAST, as
-direct `strix-hip-decode-token` does. Use explicit `--profile exact` for the
-reference or `--profile fast` to request FAST. Add `--print-effective-config`
+The [model manifest](../../models/qwen4-35b-a3b.toml) selects EXACT for an
+omitted profile on both launchers. Direct HIP decode selects EXACT when the
+GGUF metadata identifies this target, including target-only generation.
+Unidentified assets retain the native FAST fallback. Use `--profile fast`
+to request FAST explicitly. Add `--print-effective-config`
 to inspect the selected route. See [launcher and native profile rules](../toggles.md#profiles-and-automatic-admission).
 
 ## Weight packs
@@ -168,7 +168,7 @@ engine never fetches the drafter. It has two arms.
 
 | Arm | Selected by | Route | Effect |
 |---|---|---|---|
-| speculation | `--dflash-speculate`, or `--dflash` under `--profile fast` / `turbo` (and no `--profile`) on the MTP route | MTP verify window, CLI and HTTP | each target pass commits `1 + accepted` tokens |
+| speculation | `--dflash-speculate`, or `--dflash` under `--profile fast` / `turbo` on the MTP route | MTP verify window, CLI and HTTP | each target pass commits `1 + accepted` tokens |
 | acceptance | `--dflash-score-only`, or `--dflash` under `--profile exact` / `quality` | serial (`--no-mtp`), CLI only | proposals scored, never verified |
 
 ```sh

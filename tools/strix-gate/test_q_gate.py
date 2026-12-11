@@ -25,7 +25,7 @@ class TestQGate(unittest.TestCase):
         self.tasks = {}
         self.tokens = {}
         self.plan = {
-            "schema": "strix-q-gate-plan/v1",
+            "schema": "strix-q-gate-plan/v2",
             "moe": False,
             "seed": 42,
             "setup_sha256": sha("setup"),
@@ -55,8 +55,12 @@ class TestQGate(unittest.TestCase):
     def window(self, case, token):
         labels = np.full(40, token)
         (self.root / f"{case}.ids").write_text(" ".join(map(str, labels)), encoding="utf-8")
-        self.plan["windows"][case] = gate.ids_digest(labels)
-        row = self.record(case, self.plan["windows"][case])
+        win = dict(context_length=1, context_ids_sha256=gate.ids_digest(np.array([4])),
+                   labels_length=len(labels), labels_sha256=gate.ids_digest(labels))
+        win["window_input_sha256"] = gate.window_digest(**win)
+        self.plan["windows"][case] = win
+        row = self.record(case, win["window_input_sha256"])
+        row.update(win)
         self.tokens[case] = row
         for record in row["arms"].values():
             record.update(triggered=[], logits_sha256=[sha("logits")] * 40, top1=[0] * 40, nll=[2.] * 40)
@@ -145,6 +149,43 @@ class TestQGate(unittest.TestCase):
     def test_reject_zero_contrast_control_with_triggers(self):
         self.tokens["w"]["arms"]["Null-Pass0"]["triggered"] = [0]
         self.assertIn("must bypass", self.run_gate("ERROR"))
+
+    def test_reject_altered_task_control_ids(self):
+        arms = self.tasks["math-0"]["arms"]
+        for arm in (gate.REF, gate.PASS0):
+            arms[arm]["ids"] = [5] * arms[arm]["tokens"]
+        arms[gate.PASS0]["ids"][-1] = 4
+        self.assertIn("Null-Pass0 changed generated IDs", self.run_gate("ERROR"))
+
+    def test_reject_altered_structural_control(self):
+        control = self.tokens["w"]["arms"][gate.PASS0]
+        for key, value in (("logits_sha256", sha("altered")), ("top1", 1), ("nll", 99.)):
+            with self.subTest(key=key):
+                original = control[key][0]
+                control[key][0] = value
+                self.assertIn("Null-Pass0: bit-exact parity failed", self.run_gate("ERROR"))
+                control[key][0] = original
+        control["nll"].pop()
+        self.assertIn("invalid or unpaired", self.run_gate("ERROR"))
+
+    def test_reject_changed_context_same_labels(self):
+        row = self.tokens["w"]
+        row["context_ids_sha256"] = gate.ids_digest(np.array([5]))
+        self.assertIn("context or labels", self.run_gate("ERROR"))
+        row["input_sha256"] = row["window_input_sha256"] = gate.window_digest(
+            1, row["context_ids_sha256"], 40, row["labels_sha256"])
+        self.assertIn("context or labels", self.run_gate("ERROR"))
+
+    def test_window_cross_language_vector_and_legacy_refusal(self):
+        self.assertEqual(gate.window_digest(1, gate.ids_digest(np.array([4])), 10,
+                                            gate.ids_digest(np.array([1, 2, 3, 4, 5, 6, 0, 1, 2, 3]))),
+                         "1761ab833d5e798bbc36179a47b41bf2d163cdddcb6854322462ca1fd26f316f")
+        self.plan["schema"] = "strix-q-gate-plan/v1"
+        self.assertIn("schema", self.run_gate("ERROR"))
+
+    def test_reject_swapped_manifest_labels(self):
+        (self.root / "w.ids").write_text("11 " * 40, encoding="utf-8")
+        self.assertIn("token labels", self.run_gate("ERROR"))
 
     def test_detect_nontriggered_bit_change_with_equal_nll_and_top1(self):
         self.tokens["w"]["arms"]["Cand"]["logits_sha256"][2] = sha("different logits")

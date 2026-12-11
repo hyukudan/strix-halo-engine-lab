@@ -63,7 +63,7 @@ void append_native_profile(std::vector<std::string>& args, std::optional<Name> r
 
 class PresetScope {
 public:
-    explicit PresetScope(bool enabled = true);
+    explicit PresetScope(bool enabled = true, bool quality = false);
     ~PresetScope();
     PresetScope(const PresetScope&) = delete;
     PresetScope& operator=(const PresetScope&) = delete;

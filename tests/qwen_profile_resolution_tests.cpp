@@ -498,11 +498,27 @@ void qsa_prefill_candidates() {
 }
 
 void implicit_preset_is_the_model_preset() {
+    const Env env;
+    for (const auto& model : strix::qwen::kGeometries) {
+        const auto expected = model.name == strix::qwen::kQwen4_35b.name ? pr::Name::standard : pr::Name::fast;
+        for (const auto blocks : {model.layers, model.layers + 1U}) {
+            const auto tier = pr::implicit_tier(model.architecture, model.hidden, blocks);
+            check(tier == expected, "native HIP implicit tier follows the target with or without a draft block");
+            pr::Inputs target;
+            target.env = lookup(env);
+            target.preset = true;
+            const auto native = pr::resolve_requested(tier, target);
+            check(native.fingerprint() == pr::resolve(expected, target).fingerprint() &&
+                  native.json().find(expected == pr::Name::standard ? "\"arithmetic_base\":\"exact\""
+                                                                   : "\"arithmetic_base\":\"fast\"") != std::string::npos,
+                  "native fingerprint and receipt agree with the launcher base");
+        }
+    }
+    check(pr::implicit_tier("", 0, 0) == pr::kImplicit, "unidentified target retains its native fallback");
     const auto description = strix::model_description::load(std::string(STRIX_SOURCE_DIR) + "/models/qwen3.8-flash-next.toml");
     const auto* declared = description.find("presets.default");
     const auto* word = declared ? std::get_if<std::string>(&declared->data) : nullptr;
     check(word && *word == pr::name(pr::kImplicit), "kImplicit is the tier models/qwen3.8-flash-next.toml presets.default names");
-    const Env env;
     for (const std::uint64_t context : {0U, 2048U, 8192U, 8193U, 32768U, 262144U}) {
         for (const bool allow : {false, true}) {
             pr::Inputs input{{}, lookup(env), allow};

@@ -18,6 +18,7 @@ function(strix_add_standalone_serve serve_target handoff_target)
     add_library(${serve_target} STATIC
         ${_root}/src/serve/json_constraint.cpp ${_root}/src/serve/constraint_selection.cpp ${_root}/src/serve/bpe_tokenizer.cpp
         ${_root}/src/serve/chat_template.cpp ${_root}/src/serve/deepseek_chat.cpp ${_root}/src/serve/engine.cpp
+        ${_root}/src/serve/repetition_guard.cpp
         ${_root}/src/serve/api.cpp ${_root}/src/serve/ollama.cpp ${_root}/src/serve/media.cpp ${_root}/src/serve/request_fields.cpp ${_root}/src/serve/health.cpp
         ${_root}/src/serve/http_server.cpp ${_root}/src/serve/token_memo.cpp
         # select_greedy_window: thinking-budget selection over the device-greedy windows of the RTX engine.

@@ -346,7 +346,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         if (request.print && (n_rank_inspection || (request.asset.empty() && selection.arguments.empty()))) {
             if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");
             auto effective = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config;
-            if (loop.reported()) effective.set("loop", loop.json());
+            loop.report(effective);
             if (pair_receipt) effective.set("pair_mode", *pair_receipt);
             out << effective.dump() << '\n';
             return 0;
@@ -408,11 +408,12 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 preset.append_options(selection.arguments);
                 if (request.print) {
                     auto effective = preset.config;
+                    loop.report(effective);
                     if (pair_receipt) effective.set("pair_mode", *pair_receipt);
                     out << effective.dump() << '\n' << std::flush;
                     selection.arguments.emplace_back("--print-effective-config");
                 }
-                scope.emplace();
+                scope.emplace(true, preset.requested == profile::Name::quality);
             }
         }
         selection.sampler_options = validate_sampling_startup_environment(factory->sampling_default);

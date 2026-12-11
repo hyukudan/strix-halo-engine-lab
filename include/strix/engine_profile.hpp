@@ -4,6 +4,7 @@
 #include "strix/fnv.hpp"
 #include "strix/levers.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/profile/quality.hpp"
 #include "strix/turbo.hpp"
 
 #include <algorithm>
@@ -44,7 +45,6 @@
 // Header-only and host-only (no HIP/CUDA, no JSON library): shared by the two-node engines' apps.
 namespace strix::profile {
 
-enum class Name : unsigned { standard = 0, fast = 1, quality = 2, turbo = 3 };  // `standard` prints as "default"
 inline constexpr std::size_t kProfileColumns = 4;  // default, fast, quality, turbo
 enum class Kind { exact, bit_changing, pack };
 
@@ -798,16 +798,6 @@ inline Name parse(std::string_view value) {
 inline bool is_name(std::string_view value) {
     return value == "default" || value == "exact" || value == "fast" || value == "quality" || value == "turbo";
 }
-inline const char* name(Name value) {
-    switch (value) {
-    case Name::standard: return "default";
-    case Name::fast: return "fast";
-    case Name::quality: return "quality";
-    case Name::turbo: return "turbo";
-    }
-    return "unknown";
-}
-
 enum class Status { set, explicit_env, explicit_cli, builtin, pending, unqualified, off, provisional };
 // Shared column admission; adapters retain asset, route and baseline policies.
 inline Status admit_column(bool ready, bool runnable, bool allow_pending, bool provisional = false) {
@@ -957,6 +947,8 @@ struct Resolution {
     // resolver (load, memory, conflict, backend: decline()). Neither enters the fingerprint.
     std::string decision_regime{};
     std::vector<Decline> adapter_declines{};
+    bool projected_quality = false;  // receipt provenance only, outside the numerical fingerprint
+    ProfileContract::Depth depth = ProfileContract::Depth::none;
     // Every lever this run asked for and does not run, in table order then adapter order (strix/profile/decline.hpp):
     // a ladder row that lowered the column in this regime, a pending column, and each decline() the adapter recorded.
     // The receipt (json "declined", describe, receipt_lines) states exactly these.
@@ -1042,6 +1034,11 @@ struct Resolution {
         for (const auto& entry : entries) if (entry.lever->name == key) return &entry;
         return nullptr;
     }
+    [[nodiscard]] Name base_profile() const { return quality_fallback() ? Name::standard : profile; }
+    [[nodiscard]] ProfileContract contract() const {
+        return {projected_quality ? Name::quality : profile, base_profile(),
+                projected_quality && depth == ProfileContract::Depth::none ? ProfileContract::Depth::native : depth};
+    }
     [[nodiscard]] bool quality_fallback() const { return profile == Name::quality && !engine->quality_rows; }
     // True when the profile column changed at least one lever (set, provisional or unqualified); false when every lever
     // is builtin, pending, off or explicit. Display only: not part of the fingerprint.
@@ -1068,7 +1065,7 @@ struct Resolution {
     [[nodiscard]] std::vector<std::string> notices() const {
         std::vector<std::string> out;
         const std::string head = std::string(engine->tag) + " profile " + name(profile) + ": ";
-        if (quality_fallback()) out.push_back(head + "no quality rows for this model, using default");
+        if (quality_fallback() && depth == ProfileContract::Depth::none) out.push_back(head + "no quality rows for this model, using default");
         if (!weights.honoured()) out.push_back(head + weights.describe().substr(0, weights.describe().size() - 1U));
         for (const auto& entry : entries) if (entry.ladder_lowered) out.push_back(entry.ladder);
         for (const auto& entry : entries) if (entry.status == Status::provisional)
@@ -1118,7 +1115,8 @@ struct Resolution {
                 ",\"weights\":" + json_string(weights.identity()) + ",\"weights_origin\":" + json_string(weights.origin) +
                 ",\"weights_reason\":" + json_string(weights.reason) +
                 ",\"cache_namespace\":" + json_string(cache_namespace()) + "}";
-        if (quality_fallback()) out += ",\"note\":\"quality: no quality rows for this model, using default\"";
+        if (contract().reports_quality()) out += contract().fields();
+        if (quality_fallback() && depth == ProfileContract::Depth::none) out += ",\"note\":\"quality: no quality rows for this model, using default\"";
         if (!variants.empty()) {  // absent for the incumbent identity: legacy JSON unchanged
             out += ",\"identity\":[";
             for (std::size_t i = 0; i < variants.size(); ++i) {
@@ -1195,6 +1193,7 @@ struct Resolution {
     // Receipt lines in print order: summary, then the tier notice when there is one.
     [[nodiscard]] std::vector<std::string> receipt_lines() const {
         std::vector<std::string> out{summary()};
+        if (contract().reports_quality()) out.push_back(contract().receipt_line());
         if (auto notice = tier_notice(); !notice.empty()) out.push_back(std::move(notice));
         if (!incumbent_identity()) out.push_back(identity());  // the incumbent's receipt lines are unchanged
         for (auto& line : decline_lines()) out.push_back(std::move(line));
@@ -1204,7 +1203,8 @@ struct Resolution {
     [[nodiscard]] std::string describe() const {
         const auto& variants = identity_variants();
         std::string out = std::string("profile ") + name(profile) + "\nprofile qualification " + qualification() + "\n";
-        if (quality_fallback()) out += "profile note quality: no quality rows for this model, using default\n";
+        if (contract().reports_quality()) out += contract().receipt_line() + "\n";
+        if (quality_fallback() && depth == ProfileContract::Depth::none) out += "profile note quality: no quality rows for this model, using default\n";
         if (is_turbo())
             out += "profile version " + versioned() + "\n" + weights.describe() + "turbo cache namespace " + cache_namespace() + "\n";
         for (const auto& entry : entries) {
@@ -1404,9 +1404,14 @@ inline Status admit_profile_column(bool ready, bool runnable, bool allow_pending
     return admit_column(ready, runnable, allow_pending, provisional);
 }
 
+inline bool projected_quality_preset() {
+    const char* value = environment({}, kPresetEnv);
+    return value && std::string_view(value) == "quality";
+}
+
 inline bool model_preset() {
     const char* value = environment({}, kPresetEnv);
-    return value && std::string_view(value) == "1";
+    return value && (std::string_view(value) == "1" || std::string_view(value) == "quality");
 }
 
 // The statuses the profile itself applies (an explicit setting is the app's own).
@@ -2083,8 +2088,8 @@ inline std::vector<const IdentityVariant*> Resolution::resolve_variants(const En
         if (!bit_class_member(variant.backends, inputs.backend))
             throw std::invalid_argument(label + " is not declared for backend " + inputs.backend + " (declared: " +
                                         std::string(variant.backends) + ")");
-        const auto column = static_cast<std::size_t>(out.profile);
-        if (!variant.tiers[column] || (out.profile == Name::standard && !variant.exact_identity)) {
+        const auto column = static_cast<std::size_t>(out.base_profile());
+        if (!variant.tiers[column] || (out.base_profile() == Name::standard && !variant.exact_identity)) {
             std::string admits;
             for (std::size_t c = 0; c < kProfileColumns; ++c)
                 if (variant.tiers[c])
@@ -2123,7 +2128,8 @@ inline Resolution resolve(const Engine& engine, const Inputs& inputs) {
     out.weights = turbo::resolve_weights(out.is_turbo(), inputs.weights,
         [&inputs](const char* key) { return environment(inputs.env, key); }, engine.weight_caps);
     // 'quality' without quality rows is the default column; an empty turbo cell is the fast cell.
-    const auto profile_column = out.quality_fallback() ? Name::standard : out.profile;
+    const auto profile_column = out.base_profile();
+    out.projected_quality = projected_quality_preset();
     const bool preset = model_preset();
     const auto effective_env_value = [](const Lever& lever, const char* raw) -> std::string_view {
         if (!lever.env_flag_match) return raw;

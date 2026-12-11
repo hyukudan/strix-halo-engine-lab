@@ -25,6 +25,15 @@ serve::Json Decision::json() const {
     return out;
 }
 
+void Decision::report(serve::Json& config) const {
+    if (!reported()) return;
+    config.set("loop", json());
+    if (changes_schedule() || plan.selective()) {
+        const ProfileContract contract{Name::quality, Name::standard, ProfileContract::Depth::unbound};
+        config.set("quality", serve::parse_json(contract.quality_json()));
+    }
+}
+
 Decision resolve(const core::LoopSpec& spec, Name tier, const char* option, const char* env,
                  std::string_view profile_cell) {
     // The preset cell belongs to the quality profile only; another tier never reads it.

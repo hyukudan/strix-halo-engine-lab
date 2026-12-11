@@ -424,6 +424,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
             options.generate_requested = true;
         }
         else if (argument == "--logits") options.logits = value();
+        else if (argument == "--loop-guard") options.loop_guard = repetition_mode(value());
         else if (argument == "--scl") scl_text = value();
         else if (argument == "--qgate") qgate.prompts = value();
         else if (argument == "--qgate-out") qgate.out_dir = value();
@@ -486,6 +487,8 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     options.qgate = resolve_qgate_options(qgate);
     // A gate with an SCL candidate needs the same drafter assets even when it uses model defaults.
     if (options.qgate.on() && family.scl_bound) options.scl.on = true;
+    if (options.loop_guard == RepetitionMode::observe && (options.tokenize_file || options.qgate.on()))
+        throw std::invalid_argument("--loop-guard observe requires generation");
     if (options.qgate.on() && (inputs != 0U || options.logits || options.sampling_requested || options.generate_requested))
         throw std::invalid_argument("--qgate reads its prompts from the file (no prompt, --generate, --logits or sampling)");
     return options;
@@ -821,8 +824,14 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
                 << (cost_prior ? " prior-bucket " + std::to_string(cost_prior->key().context_bucket) : std::string{})
                 << '\n';
     }
-    if (tokenizer && !generated.generated_tokens.empty())
-        out << "text " << tokenizer->decode(generated.generated_tokens, true) << '\n';
+    if (tokenizer && !generated.generated_tokens.empty()) {
+        const auto text = tokenizer->decode(generated.generated_tokens, true);
+        out << "text " << text << '\n';
+        if (options.loop_guard == RepetitionMode::observe)
+            out << "loop_guard " << observe_repetition(generated.generated_tokens, text).json().dump() << '\n';
+    } else if (options.loop_guard == RepetitionMode::observe) {
+        out << "loop_guard " << observe_repetition(generated.generated_tokens).json().dump() << '\n';
+    }
     if (output) output->publish();  // the run succeeded: the logits dump becomes visible under its name
 }
 
@@ -846,7 +855,7 @@ int run_serial_generation_cli(int argc, char** argv, const SerialGenerationFamil
         if (family.default_prefill_chunk) error << " [--prefill-chunk N]";
         if (family.supports_packed_decode) error << " [--packed-decode]";
         if (family.supports_speculation) error << " [--speculation " << speculation_modes << "]";
-        error << " [--generate N] [--logits FILE] [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]"
+        error << " [--generate N] [--loop-guard off|observe] [--logits FILE] [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]"
                  " [--qgate PROMPTS.jsonl --qgate-out DIR --qgate-setup SHA256 [--qgate-seed N] [--qgate-warmup N]"
                  " [--qgate-think-end ID] [--qgate-routes DIR] [--qgate-dry]]\n";
         return 2;

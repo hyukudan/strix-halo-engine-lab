@@ -69,10 +69,26 @@ struct Prompt {
     std::vector<std::uint32_t> ids;     // task prompt or window context
     std::vector<std::uint32_t> labels;  // window labels
     std::uint32_t generate = 0;
-    std::string input_sha256;
-
     [[nodiscard]] std::uint64_t positions() const {
         return ids.size() + (window ? labels.size() : generate);
+    }
+
+    void write_input(Json& row) const {
+        const auto context = qgate_ids_sha256(ids);
+        if (!window) {
+            row.set("input_sha256", Json(context));
+            return;
+        }
+        const auto target = qgate_ids_sha256(labels);
+        const auto key = "strix-qgate-window/v2\n" + std::to_string(ids.size()) + ":" + context +
+                         "\n" + std::to_string(labels.size()) + ":" + target;
+        const auto digest = core::sha256_hex(key.data(), key.size());
+        row.set("context_length", Json(static_cast<std::uint64_t>(ids.size())));
+        row.set("context_ids_sha256", Json(context));
+        row.set("labels_length", Json(static_cast<std::uint64_t>(labels.size())));
+        row.set("labels_sha256", Json(target));
+        row.set("window_input_sha256", Json(digest));
+        row.set("input_sha256", Json(digest));
     }
 };
 
@@ -115,7 +131,6 @@ std::vector<Prompt> read_prompts(const std::string& path, const SerialGeneration
                 if (label >= family.input_vocabulary) throw std::invalid_argument(where + ": label is no input id");
             if (prompt.ids.empty() || prompt.labels.empty())
                 throw std::invalid_argument(where + ": a window needs a context and labels");
-            prompt.input_sha256 = qgate_ids_sha256(prompt.labels);
         } else if (kind_name == "task") {
             const auto* text = row.find("text");
             const auto* messages = row.find("messages");
@@ -138,7 +153,6 @@ std::vector<Prompt> read_prompts(const std::string& path, const SerialGeneration
                 throw std::invalid_argument(where + ": a task needs generate >= 1");
             prompt.generate = static_cast<std::uint32_t>(generate->as_int());
             if (prompt.ids.empty()) throw std::invalid_argument(where + ": empty prompt");
-            prompt.input_sha256 = qgate_ids_sha256(prompt.ids);
         } else {
             throw std::invalid_argument(where + ": kind must be task or window");
         }
@@ -407,12 +421,12 @@ void run_qgate(const std::string& checkpoint, const SerialGenerationOptions& opt
             Json row = Json::object();
             row.set("case", Json(prompt.id));
             row.set("kind", Json(std::string(prompt.window ? "window" : "task")));
-            row.set("input_sha256", Json(prompt.input_sha256));
+            prompt.write_input(row);
             row.set("prompt_tokens", Json(static_cast<std::uint64_t>(prompt.ids.size())));
             inputs << row.dump() << '\n';
         }
         if (!inputs) throw std::runtime_error("cannot write the Q-gate inputs in " + dir.string());
-        out << "strix-qgate/v1 dry cases " << prompts.size() << " out " << dir.string() << '\n';
+        out << "strix-qgate/v2 dry cases " << prompts.size() << " out " << dir.string() << '\n';
         return;
     }
     std::ofstream tasks(dir / "tasks.jsonl", std::ios::binary | std::ios::trunc);
@@ -447,7 +461,7 @@ void run_qgate(const std::string& checkpoint, const SerialGenerationOptions& opt
         }
         Json row = Json::object();
         row.set("case", Json(prompt.id));
-        row.set("input_sha256", Json(prompt.input_sha256));
+        prompt.write_input(row);
         row.set("setup_sha256", Json(options.qgate.setup_sha256));
         if (!prompt.window) {
             row.set("warm", Json(options.qgate.warmup > 0U));
@@ -490,7 +504,7 @@ void run_qgate(const std::string& checkpoint, const SerialGenerationOptions& opt
     tasks.close();
     tokens.close();
     if (!tasks || !tokens) throw std::runtime_error("cannot finish the Q-gate outputs in " + dir.string());
-    out << "strix-qgate/v1 tasks " << task_rows << " windows " << window_rows << " warmup " << options.qgate.warmup
+    out << "strix-qgate/v2 tasks " << task_rows << " windows " << window_rows << " warmup " << options.qgate.warmup
         << " route_probes " << probes << " rewinds " << runner.rewinds() << " reloads " << runner.reloads() << " wall_ms "
         << session::cli_milliseconds(Clock::now() - start) << " out " << dir.string() << '\n';
 }

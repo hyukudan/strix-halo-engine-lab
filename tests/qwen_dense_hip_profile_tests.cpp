@@ -115,7 +115,8 @@ void loop_adapter_attention() {
                     "loop refusal names prepared attention override");
         }
     }
-    require(hp::resolve_decode_kv(sp::Name::quality, {}, false).split &&
+    // Quality falls back to its EXACT arithmetic base (strix/profile/quality.hpp): the exact walk, no shadow.
+    require(!hp::resolve_decode_kv(sp::Name::quality, {}, false).split &&
                 hp::resolve_decode_kv(sp::Name::fast, {}, false).kv8 &&
                 hp::resolve_decode_kv(sp::Name::turbo, {}, false).kv4,
             "native schedule keeps tier defaults");
