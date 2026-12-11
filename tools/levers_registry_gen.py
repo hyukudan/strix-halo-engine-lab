@@ -14,7 +14,9 @@ envcfg / env_* governed reads and `.env = "..."` table rows): name, type, defaul
 The reference also lists unreferenced candidates: switches whose name occurs in the tracked tree only at their own
 read sites (nothing sets, documents, tests or scripts them). That is a removal candidate, not proof of dead code.
 
---check fails when either generated file differs from what the tree would generate now.
+--check fails when either generated file differs from what the tree would generate now. --stats prints the totals
+(switches, undocumented, unreferenced candidates). The reference does not carry them, so parallel changes that each
+add a switch do not conflict on one summary line.
 """
 from __future__ import annotations
 
@@ -293,7 +295,7 @@ def collect(root: Path):
     return rows, sites
 
 
-def generate(root: Path) -> tuple[str, str]:
+def generate(root: Path) -> tuple[str, str, dict[str, int]]:
     rows, sites = collect(root)
     where = documented_where(root)
     corpus = tracked_text(root)
@@ -310,7 +312,8 @@ def generate(root: Path) -> tuple[str, str]:
           "Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` helpers). The resolved\n",
           "set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an\n",
           "input layer and, until every site is converted, a compatibility export.\n\n",
-          f"Switches: {len(rows)}. Undocumented: {len(undocumented)}. Unreferenced candidates: {len(unreferenced)}.\n\n",
+          "Totals (switches, undocumented, unreferenced candidates): `tools/levers_registry_gen.py --stats`. They\n",
+          "are not written here, so changes that each add a switch do not all edit one line of this file.\n\n",
           "Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =\n",
           "decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).\n\n",
           "Tier labels come from the profile tables and the optimization catalog. `profile` uses that table's\n",
@@ -326,16 +329,22 @@ def generate(root: Path) -> tuple[str, str]:
     for name, typ, default, tier in rows:
         doc = where.get(name)
         md.append(f"| `{name}` | {typ} | {default} | {tier} | {('`' + doc + '`') if doc else '**UNDOCUMENTED**'} |\n")
-    return "".join(inc), "".join(md)
+    totals = {"switches": len(rows), "undocumented": len(undocumented), "unreferenced": len(unreferenced)}
+    return "".join(inc), "".join(md), totals
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=HERE.parent)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--stats", action="store_true", help="print the totals; write and check nothing")
     args = parser.parse_args()
     root = args.root.resolve()
-    inc, md = generate(root)
+    inc, md, totals = generate(root)
+    if args.stats:
+        print(f"Switches: {totals['switches']}. Undocumented: {totals['undocumented']}. "
+              f"Unreferenced candidates: {totals['unreferenced']}.")
+        return 0
     targets = {root / "include/strix/levers_registry.inc": inc, root / "docs/levers/README.md": md}
     if args.check:
         stale = [str(p.relative_to(root)) for p, text in targets.items()

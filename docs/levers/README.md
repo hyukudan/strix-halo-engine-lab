@@ -7,7 +7,8 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2077. Undocumented: 933. Unreferenced candidates: 195.
+Totals (switches, undocumented, unreferenced candidates): `tools/levers_registry_gen.py --stats`. They
+are not written here, so changes that each add a switch do not all edit one line of this file.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -585,7 +586,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_PREFILL_MOE_V2_PIPE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_MOE_V2_Q8` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_PREFILL_MOE_V2_SIGNS` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_PREFILL_MOE_WINDOW_CAP` | number | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_PREFILL_MOE_WINDOW_CAP` | number | site | unclassified | `README.md` |
 | `STRIX_DS41_PREFILL_OVERLAP` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_O_A8_FUSED` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_O_B_ONE` | text | site | unclassified | `docs/measured-gains.es.md` |
