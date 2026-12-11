@@ -26,6 +26,7 @@ environment variable, the shipped value, the value that restores the previous pa
 | glm-pair | hp-chunk-bytes | `STRIX_DIST_HOST_CHUNK_BYTES` | 1048576 | 0 | Measurement: hp host path, exact TTFT 1K -8.5 %, 8K -3.1 %, logits fnv matches reference 16/16 |
 | glm-pair | pf-pipeline-2 | `STRIX_GLM_PF_PIPELINE` | 2 | 1 | Measurement: N=2 whole-layer prefill pipeline + async start, prefill gate bitwise, 8K -4.0 % (needs dist-async-start) |
 | glm-pair | pf-joint-moe | `STRIX_GLM_PF_JOINT_MOE` | 0 | 0 | Candidate: joint grouped MoE across both sequence-parallel tiles on the two-stream pipeline |
+| glm-pair | pf-idx-split | `STRIX_GLM_PF_IDX_SPLIT` | 1 | 0 | Measurement: exact TP2 index row split and ordered list gather, OFF/ON bitwise on 2x gfx1151; prefill +0.76 % EXL3, +1.09 % fast_i4 |
 | glm-pair | pf-short-index-query | `STRIX_GLM_PF_SHORT_INDEX_QUERY` | 0 | 0 | Candidate: skip prefill index query projections when every visible pool is retained |
 | glm-pair | pf-seqpar | `STRIX_GLM_PF_SEQPAR` | auto | 0 | Guard: ordinary TP2 ownership, pipeline-capable prefill and at least two rows; auto declines to legacy |
 | glm-pair | pf-aux-combine | `STRIX_GLM_PF_AUX_COMBINE` | 1 | 0 | Guard: exact MoE epilogue; off restores the separate auxiliary combine |

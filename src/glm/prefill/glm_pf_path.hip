@@ -1,3 +1,5 @@
+#include "glm_pf_idx_split.hpp"
+#include "strix/pair/selected_row_split.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "glm/prefill/glm_pf_aux.hpp"
@@ -362,11 +364,33 @@ public:
                 {lat_, key_, gate_, qI_, q_, wh_, qt_, e_, ob_, o_, keys_, tok_, ntok_, path_bytes_, attention_window_}, margin_);
         } else {
             dsa_append(w, sl, c, t0, R, fused_latent);
-            indexer_select_rows_bounded(sl, t0, qI_, wh_, keys_, tok_, ntok_, R, c.stream);
-            // Window 0 = one window of R rows (attention_scratch_rows), the same launches as the unwindowed entry.
-            // Rows t0 .. t0 + R - 1 select distinct causal keys, at most kMaxTokens: the flash core's Pf bound.
+            constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
+            const bool split_on = strix::pair::selected_row_split_admitted(index_split_requested(),
+                strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U),
+                c.index_gather != nullptr && c.index_finish != nullptr ? 1U : 0U) &&
+                index_split_same_selector_schedule(t0, R);
             const unsigned max_keys = strix::attn_core::sparse::causal_list_bound(std::uint64_t{t0} + R, kMaxTokens);
-            mla_attention_rows(sl, tok_, ntok_, q_, w.kv_b, H, qt_, e_, ob_, o_, R, c.stream, attention_window_, max_keys);
+            if (split_on) {
+                const auto split = strix::pair::selected_row_split(R, c.index_rank, kMaxTokens);
+                const auto first = std::size_t{split.first};
+                indexer_select_rows_bounded(sl, t0 + split.first, qI_ + first * kIdxHeads * kIdxDim,
+                    wh_ + first * kIdxHeads, keys_ + first * kIndexerKeyStride,
+                    tok_ + split.list_offset(), ntok_ + first, split.count, c.stream);
+                c.index_gather(c.index_context, c.index_lane, tok_, ntok_, R, kMaxTokens, t0, sl.cap, c.stream);
+                // qt/e/ob are window scratch; only persistent q/o and list origins move.
+                // Queue local attention before the RX wait: transport progresses independently.
+                const auto attention = [&](unsigned begin, unsigned count) {
+                    const auto offset = std::size_t{begin} * H * kMlaDim;
+                    mla_attention_rows(sl, tok_ + std::size_t{begin} * kMaxTokens, ntok_ + begin,
+                        q_ + offset, w.kv_b, H, qt_, e_, ob_, o_ + offset, count, c.stream, attention_window_, max_keys);
+                };
+                attention(split.first, split.count);
+                c.index_finish(c.index_context, c.index_lane, c.stream);
+                attention(split.peer_first, split.peer_count);
+            } else {
+                indexer_select_rows_bounded(sl, t0, qI_, wh_, keys_, tok_, ntok_, R, c.stream);
+                mla_attention_rows(sl, tok_, ntok_, q_, w.kv_b, H, qt_, e_, ob_, o_, R, c.stream, attention_window_, max_keys);
+            }
         }
         linear(c, w.o, o_, y, R, H * kMlaDim, kHidden);
     }

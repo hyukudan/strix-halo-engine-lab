@@ -6,9 +6,11 @@
 #include "glm/engine/glm_kvshard_exchange.hpp"
 #include "glm/engine/glm_mem.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -32,9 +34,18 @@ void test_common_default_rows() {
     static_assert(std::is_same_v<rd::EnvItem, profile::DefaultItem>);
     const Env absent;
     const auto empty = lookup(absent);
-    CHECK(rd::env_items().size() == 47);  // one item per environment selector (+ STRIX_SPEC_ARBITER)
+    CHECK(rd::env_items().size() == 48);  // one item per environment selector (+ STRIX_SPEC_ARBITER)
     const auto normal = rd::resolve(rd::scan({}), empty);
     const auto baseline_config = rd::resolve(rd::scan({"--baseline"}), empty);
+    {
+        // Bitwise index row split: default ON in every tier, built in (not app-set), restored by the baseline.
+        const auto row = std::find_if(rd::env_items().begin(), rd::env_items().end(),
+                                      [](const rd::EnvItem& it) { return std::string_view(it.env) == "STRIX_GLM_PF_IDX_SPLIT"; });
+        CHECK(row != rd::env_items().end());
+        CHECK(std::string_view(row->on) == "1" && std::string_view(row->off) == "0" && !row->app_sets && row->in_baseline);
+        CHECK(normal.env.at("STRIX_GLM_PF_IDX_SPLIT").value == "1");
+        CHECK(baseline_config.env.at("STRIX_GLM_PF_IDX_SPLIT").value == "0");
+    }
     CHECK(rd::print(normal).find("effective pf-seqpar=on") != std::string::npos);
     CHECK(rd::print(baseline_config).find("effective pf-seqpar=off") != std::string::npos);
     CHECK(rd::print(baseline_config).find("capacity-layout=replicated/full/qwin=0") != std::string::npos);

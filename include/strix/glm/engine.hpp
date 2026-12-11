@@ -215,6 +215,11 @@ struct CallCtx {
     void* split_mid_ctx = nullptr;
     unsigned flag_stride = 0;  // drafter: per-row flags when several slots share DSA
     unsigned graph_stage = ~0U;  // native decode layer, or eager
+    // Prefill-only borrowed index-list collective; absent routes stay replicated.
+    unsigned index_rank = 0, index_lane = 0;
+    void* index_context = nullptr;
+    void (*index_finish)(void*, unsigned, hipStream_t) = nullptr;
+    void (*index_gather)(void*, unsigned, std::uint32_t*, std::uint32_t*, unsigned, unsigned, unsigned, unsigned, hipStream_t) = nullptr;
 };
 
 // ---------------------------------------------------------------- seams

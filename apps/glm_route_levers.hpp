@@ -16,6 +16,7 @@
 #include "strix/serve/prefill_interleave.hpp"
 #include "glm/engine/glm_mtp_trim.hpp"
 #include "glm/prefill/glm_pf_dense_policy.hpp"
+#include "glm/prefill/glm_pf_idx_split.hpp"
 #include "glm/prefill/glm_pf_attn_wmma.hpp"
 #include "glm/prefill/glm_pf_exact.hpp"
 #include "glm/prefill/glm_pf_wmma.hpp"
@@ -86,6 +87,7 @@ inline std::uint64_t record_route_levers(std::string_view entry, unsigned rank, 
     rr::lever("glm.pf_exact_x", x + ":min_rows=" + asked("STRIX_GLM_PF_EXACT_X_MIN_ROWS"), x_effective, rr::Reason::selected, true,
               "auto takes the X3 route (and the WMMA identity when on) only for calls of at least min_rows rows");
     record_mtp_trim_lever(prefill_effective, trim_route);
+    rr::lever("glm.pf_idx_split", asked("STRIX_GLM_PF_IDX_SPLIT"), pf::index_split_requested() ? "1:v2" : "0");
     rr::lever("glm.max_rows", std::to_string(max_rows), std::to_string(max_rows), rr::Reason::selected, false);
     return rr::fingerprint();
 }

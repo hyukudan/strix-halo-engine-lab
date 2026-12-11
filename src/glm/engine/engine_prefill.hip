@@ -98,7 +98,17 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
                 // Attention per slot run (a grouped prompt pass): each run is its member's own call (rows, origin,
                 // R) as in its solo prefill; one run (every solo piece) is the unchanged single call.
                 for_slot_runs(c.rows, [&](unsigned r0, unsigned n) {
-                    const CallCtx cs = n == count ? c : CallCtx{&lib, c.rows.subspan(r0, n), c.slot_d + r0, c.pos_d + r0, flag, half_stream, false, nullptr};
+                    CallCtx cs = n == count ? c : CallCtx{&lib, c.rows.subspan(r0, n), c.slot_d + r0, c.pos_d + r0, flag, half_stream, false, nullptr};
+                    cs.index_rank = opt.rank;
+                    cs.index_lane = i;
+                    cs.index_context = seqpar_xch.get();
+                    cs.index_finish = [](void* context, unsigned lane, hipStream_t consumer) {
+                        static_cast<xfer::SeqparExchange*>(context)->finish(lane, consumer);
+                    };
+                    cs.index_gather = n != count ? nullptr : +[](void* context, unsigned lane, std::uint32_t* tokens, std::uint32_t* counts,
+                                         unsigned nr, unsigned width, unsigned origin, unsigned capacity, hipStream_t producer) {
+                        static_cast<xfer::SeqparExchange*>(context)->gather_index_rows(lane, tokens, counts, nr, width, origin, capacity, producer);
+                    };
                     const auto o = off + std::size_t{r0} * kHidden;
                     if (w.kda) pf->kda(w.kdaw, w.kst, cs, x + std::size_t{r0} * kHidden, part + o);
                     else pf->dsa(w.dsaw, w.dst, cs, x + std::size_t{r0} * kHidden, part + o);

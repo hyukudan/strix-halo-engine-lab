@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2072. Undocumented: 935. Unreferenced candidates: 196.
+Switches: 2073. Undocumented: 935. Unreferenced candidates: 196.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -864,7 +864,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_ATTN` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_ATTN_SCHED` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_ATTN_SCORES` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_GLM_BASELINE` | text | site | unclassified | `docs/methodology.es.md` |
+| `STRIX_GLM_BASELINE` | text | site | unclassified | `docs/engine/prefill/glm-index-row-split.md` |
 | `STRIX_GLM_BITCALC_CASES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_BOUNDARY` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_BUF_ZERO` | text | site | unclassified | **UNDOCUMENTED** |
@@ -924,6 +924,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_PF_HC_HOIST` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_PF_HC_TILE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_PF_IDXPROJ_WMMA` | text | site | unclassified | `docs/engine/shared-cores.es.md` |
+| `STRIX_GLM_PF_IDX_SPLIT` | flag | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_PF_IU4` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_PF_IU4_FUSEQ` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_PF_IU4_PLAN` | text | site | unclassified | **UNDOCUMENTED** |

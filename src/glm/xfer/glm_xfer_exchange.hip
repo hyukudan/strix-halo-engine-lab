@@ -1,3 +1,6 @@
+#include "xport/selected_row_split_hip.hpp"
+#include "glm/prefill/glm_pf_idx_split.hpp"
+#include "strix/pair/selected_row_split.hpp"
 #include "xport/transport_backend.hpp"
 #include "strix/pinned_host.hpp"
 // The GLM exchange module behind the engine's Exchange seam (see glm_xfer_exchange.hpp).
@@ -75,6 +78,7 @@ strix::xport::ChannelOptions<GlmSeqparTraits> seqpar_options(unsigned rank, unsi
     o.capacity = std::max(GlmSchedule::row_bytes((rows + 1U) / 2U), std::size_t{4} * kRowF32);
     o.stream = stream;
     o.from_env();
+    if (pf::index_split_requested()) o.plan ^= 0x49445853504C0002ULL;
     return o;
 }
 }
@@ -277,6 +281,33 @@ void SeqparExchange::start_gather(float* normalized, SeqparRows tile, unsigned l
     }
     produced(lane);
     ++site_;
+}
+
+void SeqparExchange::gather_index_rows(unsigned lane, std::uint32_t* tokens, std::uint32_t* counts,
+                                      unsigned rows, unsigned width, unsigned origin, unsigned capacity, hipStream_t producer) {
+    if (rows > max_rows_) throw std::invalid_argument("glm index split: capacity");
+    const auto columns = static_cast<unsigned>(strix::pair::selected_row_wire_width(width, std::uint64_t{origin} + rows));
+    const auto plan = strix::pair::selected_row_split(rows, rank_, columns);
+    const auto exchange = [&]<class Wire>() {
+        const auto bytes = plan.wire_elements() * sizeof(Wire);
+        if (bytes > channel_.options().capacity) throw std::invalid_argument("glm index split: wire capacity");
+        produce(lane, producer);
+        auto* tx = static_cast<Wire*>(channel_.tx());
+        strix::pair::selected_rows_pack_kernel<Wire><<<static_cast<unsigned>((plan.wire_elements() + 255U) / 256U), 256, 0, side_.stream>>>(
+            tx, tokens, counts, plan.first, plan.count, plan.wire_rows, columns, width);
+        ok(hipGetLastError(), "index split pack");
+        channel_.send(bytes, Tag{Kind::gather, 0xFFFFFFFEU, site_++}, Publish::kernel);
+        const auto* peer = static_cast<const Wire*>(channel_.recv());
+        if (plan.peer_count != 0) {
+            strix::pair::selected_rows_unpack_kernel<Wire><<<static_cast<unsigned>((std::size_t{plan.peer_count} * columns + 255U) / 256U), 256, 0, side_.stream>>>(
+                peer, tokens, counts, plan.peer_first, plan.peer_count, plan.wire_rows, columns, width, origin, capacity);
+            ok(hipGetLastError(), "index split unpack");
+        }
+        produced(lane);
+        // Caller queues independent local attention before finish() inserts the RX dependency.
+    };
+    if (strix::pair::selected_row_wire_u16(capacity)) exchange.template operator()<std::uint16_t>();
+    else exchange.template operator()<std::uint32_t>();
 }
 
 void SeqparExchange::materialize_last(float* residual, unsigned rows) {

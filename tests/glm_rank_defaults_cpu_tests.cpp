@@ -4,6 +4,7 @@
 //   measured decode configuration: decode 64 + R8 batch, qualification passed
 //   measured prefill configuration: hp host path, exact TTFT 1K/8K
 #include "glm/load/glm_rank_defaults.hpp"
+#include "glm/prefill/glm_pf_idx_split.hpp"
 #include "glm_rank_startup.hpp"
 #include "glm/spec/glm_spec_merge.hpp"
 #include "glm/engine/glm_mem.hpp"
@@ -117,7 +118,7 @@ void test_plain_equals_receipt() {
 }
 
 void test_apply_env_default() {
-    CHECK(rd::env_items().size() == 47);  // one item per environment selector
+    CHECK(rd::env_items().size() == 48);  // one item per environment selector
     const auto normal = resolve({}, {});
     const auto baseline = resolve({"--baseline"}, {});
     for (const auto* key : {"STRIX_GLM_PF_JOINT_MOE", "STRIX_GLM_PF_SHORT_INDEX_QUERY"}) {
@@ -125,8 +126,16 @@ void test_apply_env_default() {
         CHECK(baseline.env.at(key).value == "0");
         CHECK(resolve({}, {{key, "1"}}).env.at(key).value == "1");
     }
+    // Index row split: bitwise default ON (built-in, reported only); explicit =0 and the baseline restore replicated selection.
+    CHECK(normal.env.at("STRIX_GLM_PF_IDX_SPLIT").value == "1");
+    CHECK(resolve({}, {{"STRIX_GLM_PF_IDX_SPLIT", "0"}}).env.at("STRIX_GLM_PF_IDX_SPLIT").value == "0");
+    CHECK(resolve({}, {{"STRIX_GLM_BASELINE", "1"}}).env.at("STRIX_GLM_PF_IDX_SPLIT").value == "0");
+    CHECK(strix::glm::pf::index_split_default(nullptr, nullptr));
+    CHECK(strix::glm::pf::index_split_default("0", "0"));
+    CHECK(!strix::glm::pf::index_split_default("1", nullptr));
+    CHECK(!strix::glm::pf::index_split_default(nullptr, "1"));
     for (const auto& [key, off] : Env{{"STRIX_GLM_PF_SEQPAR", "0"}, {"STRIX_GLM_PF_AUX_COMBINE", "0"},
-                                     {"STRIX_GLM_PF_IN_TOKEN", "0"},
+                                     {"STRIX_GLM_PF_IN_TOKEN", "0"}, {"STRIX_GLM_PF_IDX_SPLIT", "0"},
                                      {"STRIX_GLM_PF_SCRATCH", "full"}, {"STRIX_GLM_PF_ATTN_QWIN", "0"}}) {
         CHECK(baseline.env.at(key).value == off);
         CHECK(baseline.env.at(key).source == "baseline");

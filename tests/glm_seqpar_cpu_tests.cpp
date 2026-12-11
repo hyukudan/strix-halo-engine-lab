@@ -1,3 +1,8 @@
+#include "strix/pair/selected_row_split.hpp"
+#include "strix/sparse_select_policy.hpp"
+#include "glm/prefill/glm_pf_idx_split.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include "glm/xfer/glm_seqpar.hpp"
 #include "xport/wire.hpp"
 #include "xport/exchange_format.hpp"
@@ -361,8 +366,67 @@ void bf16_wire_roundtrip() {
     }
 }
 
+// Exercise the exact planar wire layout used by the device adapter, with
+// distinctive ordered lists, variable causal counts and poisoned peer rows.
+void selected_lists(unsigned rows) {
+    constexpr unsigned width = 2051;
+    const auto a = strix::pair::selected_row_split(rows, 0, width);
+    const auto b = strix::pair::selected_row_split(rows, 1, width);
+    require(a.first == 0 && a.count == rows / 2 && b.first == rows / 2);
+    require(a.count + b.count == rows && a.peer_first == b.first && a.peer_count == b.count);
+    require(a.wire_elements() == b.wire_elements());
+    require(a.count_offset() == std::size_t{rows - rows / 2} * width);
+    require(b.list_offset() == std::size_t{rows / 2} * width);
+    std::vector<std::uint32_t> reference(std::size_t{rows} * width), counts(rows);
+    for (unsigned r = 0; r < rows; ++r) {
+        counts[r] = 1U + r % width;
+        for (unsigned j = 0; j < width; ++j) reference[std::size_t{r} * width + j] = r * width + width - j;
+    }
+    std::array<std::vector<std::uint32_t>, 2> lists, sizes, wire;
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        const auto plan = strix::pair::selected_row_split(rows, rank, width);
+        lists[rank].assign(reference.size(), ~0U);
+        sizes[rank].assign(rows, ~0U);
+        wire[rank].assign(plan.wire_elements(), 0);
+        std::copy_n(reference.begin() + plan.list_offset(), std::size_t{plan.count} * width,
+                    lists[rank].begin() + plan.list_offset());
+        std::copy_n(counts.begin() + plan.first, plan.count, sizes[rank].begin() + plan.first);
+        std::copy_n(lists[rank].begin() + plan.list_offset(), std::size_t{plan.count} * width, wire[rank].begin());
+        std::copy_n(sizes[rank].begin() + plan.first, plan.count, wire[rank].begin() + plan.count_offset());
+        if (plan.count < plan.wire_rows) require(wire[rank].back() == 0);
+    }
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        const auto plan = strix::pair::selected_row_split(rows, rank, width);
+        const auto& peer = wire[1U-rank];
+        std::copy_n(peer.begin(), std::size_t{plan.peer_count} * width, lists[rank].begin() + plan.peer_list_offset());
+        std::copy_n(peer.begin() + plan.count_offset(), plan.peer_count, sizes[rank].begin() + plan.peer_first);
+        require(lists[rank] == reference && sizes[rank] == counts);
+        // Negative control: row/list order is part of the identity.
+        lists[rank][0] ^= 1U;
+        require(lists[rank] != reference);
+    }
+}
+
 int main() {
     bf16_wire_roundtrip();
+    constexpr strix::sparse_select::Geometry geometry{4, 512, false};
+    for (unsigned end : {1U, 1024U, 2048U, 2049U, 2051U})
+        require(!strix::pair::selected_row_split_admitted(true, strix::sparse_select::selection_is_identity(geometry, end - 1U), 1));
+    require(strix::pair::selected_row_split_admitted(true, strix::sparse_select::selection_is_identity(geometry, 2051U), 1));
+    static_assert(!strix::glm::pf::index_split_same_selector_schedule(13000, 4096));
+    static_assert(!strix::glm::pf::index_split_same_selector_schedule(29384, 4096));
+    static_assert(strix::glm::pf::index_split_same_selector_schedule(12288, 4096));
+    static_assert(strix::glm::pf::index_split_same_selector_schedule(16384, 4096));
+    // Default ON in every tier; either master baseline switch restores replicated selection when the switch is unset.
+    require(strix::glm::pf::index_split_default(nullptr, nullptr) && strix::glm::pf::index_split_default("0", ""));
+    require(!strix::glm::pf::index_split_default("1", nullptr) && !strix::glm::pf::index_split_default(nullptr, "1"));
+    require(strix::glm::pf::index_split_requested() ==
+            strix::envcfg::parse_flag(std::getenv("STRIX_GLM_PF_IDX_SPLIT"),
+                                      strix::glm::pf::index_split_default(std::getenv("STRIX_GLM_BASELINE"),
+                                                                          std::getenv("STRIX_BASELINE"))));
+    for (unsigned rows : {1U, 2U, 7U, 8U, 4096U}) selected_lists(rows);
+    rejects([] { (void)strix::pair::selected_row_split(7, 2, 2051); });
+    rejects([] { (void)strix::pair::selected_row_split(7, 0, 0); });
     even_pieces();
     group_pieces_match_solo();
     static_assert(seqpar_compute_streams() == 2);

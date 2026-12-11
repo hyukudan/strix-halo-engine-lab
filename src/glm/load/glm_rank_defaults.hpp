@@ -75,6 +75,8 @@ inline const std::vector<EnvItem>& env_items() {
          "Measurement: N=2 whole-layer prefill pipeline + async start, prefill gate bitwise, 8K -4.0 % (needs dist-async-start)", true, true},
         {"pf-joint-moe", "STRIX_GLM_PF_JOINT_MOE", "0", "0",
          "Candidate: joint grouped MoE across both sequence-parallel tiles on the two-stream pipeline", false, false},
+        {"pf-idx-split", "STRIX_GLM_PF_IDX_SPLIT", "1", "0",
+         "Measurement: exact TP2 index row split and ordered list gather, OFF/ON bitwise on 2x gfx1151; prefill +0.76 % EXL3, +1.09 % fast_i4", false, true},
         {"pf-short-index-query", "STRIX_GLM_PF_SHORT_INDEX_QUERY", "0", "0",
          "Candidate: skip prefill index query projections when every visible pool is retained", false, false},
         kOwnerNorm,

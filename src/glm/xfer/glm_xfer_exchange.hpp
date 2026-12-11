@@ -31,6 +31,8 @@ public:
     ~SeqparExchange();
     static std::size_t workspace_bytes(unsigned max_rows);
     void materialize_last(float* residual, unsigned rows);
+    void gather_index_rows(unsigned lane, std::uint32_t* tokens, std::uint32_t* counts,
+                           unsigned rows, unsigned width, unsigned origin, unsigned capacity, hipStream_t producer);
     hipStream_t compute(unsigned lane) const { return side_.compute.at(lane == 1 && side_.streams == 1 ? 0 : lane); }
     float* normalized() const { return side_.normalized_dev; }
     // Column scratch and attention recurrence remain ordered A then B with
