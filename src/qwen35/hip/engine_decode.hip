@@ -286,6 +286,7 @@ void HipEngine::Impl::null_flip(float* at) {
 }
 
 void HipEngine::Impl::configure_slots(unsigned count) {
+    core::require_single_pass_state(lp.on, "configure_slots");
     const bool split = own_begin != 0U || own_end != cfg.layers;
     if (count == 0 || count > opt.packed_rows || count > HipEngine::max_packed_slots() ||
         !slots.empty() || tp.on || !opt.wide_exact
@@ -627,9 +628,17 @@ HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std:
     vt_valid = win_vt_from;
     win_kv8_from = std::min(kv8_valid, pos);
     kv8_valid = win_kv8_from;
-    HK(hipStreamSynchronize(stream));  // the pinned think rows of the previous window were consumed
-    const bool inside_after = lp.think.mark(tokens, n, lp.think_host);
-    HK(hipMemcpyAsync(lp.think_dev, lp.think_host, n, hipMemcpyHostToDevice, stream));
+    std::uint64_t think_mask = 0;
+    const std::uint8_t* think_rows = nullptr;
+    bool inside_after;
+    if (n <= core::ThinkingRows::mask_rows) {
+        inside_after = lp.think.mark_mask(tokens, n, think_mask);
+    } else {
+        HK(hipStreamSynchronize(stream));  // finish the previous wide upload before reusing its pinned source
+        inside_after = lp.think.mark(tokens, n, lp.think_host);
+        HK(hipMemcpyAsync(lp.think_dev, lp.think_host, n, hipMemcpyHostToDevice, stream));
+        think_rows = lp.think_dev;
+    }
     HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
     STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
     namespace lad = core::loop_adapter_device;
@@ -668,7 +677,7 @@ HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std:
         }
         if (l + 1U == P.end && pass + 1U == P.passes)  // extrapolation from m of the previous pass (m_prev)
             STRIX_HIP_LAUNCH(Rdna3Layout, lad::loopcd_rows<<<n, lad::kThreads, 0, stream>>>(
-                                              lad::LoopCdArgs{x, lp.m_prev, lp.think_dev, lp.omega, H}));
+                                              lad::LoopCdArgs{x, lp.m_prev, think_rows, lp.omega, H, think_mask}));
     }
     HipRowsOut out;
     if (want != LogitRows::none) {  // the head of run_range (same final norm, 16-row slices, argmax of the last row)

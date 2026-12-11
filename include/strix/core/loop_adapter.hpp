@@ -641,19 +641,114 @@ struct LoopAdapterDepth {
     return p;
 }
 
+// Logical bytes of a complete per-pass walk. Count committed state separately from
+// matrix read/write traffic and from the weights read on each visit.
+namespace loop_bytes {
+[[nodiscard]] inline std::size_t add(std::size_t a, std::size_t b) {
+    if (b > std::numeric_limits<std::size_t>::max() - a) throw std::overflow_error("loop byte sum overflow");
+    return a + b;
+}
+[[nodiscard]] inline std::size_t mul(std::size_t a, std::size_t b) {
+    if (a && b > std::numeric_limits<std::size_t>::max() / a) throw std::overflow_error("loop byte product overflow");
+    return a * b;
+}
+
+struct Layer {
+    std::size_t weights = 0;
+    bool recurrent = false;
+};
+
+struct Footprint {
+    std::size_t kv_plane = 0;          // one layer's K or V at capacity
+    std::uint32_t kv_per_position = 0;
+    std::size_t kv_capacity = 0;
+    std::size_t recurrent = 0;         // matrix + convolution, no rollback scratch
+    std::size_t extra_per_pass = 0;    // KV + recurrent for the repeated range only
+    std::size_t extra_state = 0;
+    std::size_t matrix_rw = 0;
+    std::size_t visited_weights = 0;
+    std::size_t adapter_resident = 0;
+
+    void adapter_weight(std::size_t bytes, unsigned visits) {
+        adapter_resident = add(adapter_resident, bytes);
+        visited_weights = add(visited_weights, mul(bytes, visits));
+    }
+};
+
+[[nodiscard]] inline Footprint measure(const LoopPlan& plan, std::span<const Layer> layers,
+                                       std::size_t head, std::size_t positions, std::size_t plane_row,
+                                       std::size_t matrix, std::size_t conv) {
+    if (!plan.valid() || layers.size() != plan.layers || plan.kv != LoopKv::per_pass || plan.state != LoopState::per_pass)
+        throw std::invalid_argument("loop footprint requires one layer record per physical layer and per-pass state");
+    Footprint out;
+    out.visited_weights = head;  // final norm and head, once
+    std::size_t recurrent = 0, core_recurrent = 0;
+    for (unsigned l = 0; l < plan.layers; ++l) {
+        const unsigned visits = plan.is_core(l) ? plan.passes : 1U;
+        out.visited_weights = add(out.visited_weights, mul(layers[l].weights, visits));
+        if (layers[l].recurrent) {
+            recurrent += visits;  // bounded by plan.valid()
+            if (plan.is_core(l)) ++core_recurrent;
+        }
+    }
+    const auto kv_row = mul(2U, plane_row);
+    const auto per_position = mul(plan.visits() - recurrent, kv_row);
+    if (per_position > std::numeric_limits<std::uint32_t>::max())
+        throw std::overflow_error("loop KV bytes per position overflow");
+    out.kv_per_position = static_cast<std::uint32_t>(per_position);
+    out.kv_plane = mul(positions, plane_row);
+    out.kv_capacity = mul(positions, per_position);
+    const auto state = add(matrix, conv);
+    out.recurrent = mul(recurrent, state);
+    out.matrix_rw = mul(2U, mul(recurrent, matrix));
+    (void)add(out.kv_capacity, out.recurrent);  // the complete committed state must fit as well
+    const auto core_kv = mul(plan.core_width() - core_recurrent, kv_row);
+    out.extra_per_pass = add(mul(core_recurrent, state), mul(positions, core_kv));
+    out.extra_state = mul(plan.passes - 1U, out.extra_per_pass);
+    return out;
+}
+}  // namespace loop_bytes
+
+// A physical-layer image or slot has neither the later passes nor the thinking cursor.
+inline void require_single_pass_state(bool looped, const char* operation) {
+    if (looped)
+        throw std::logic_error(std::string(operation) + ": single-pass state omits loop passes and thinking state");
+}
+
+inline void require_loop_start(bool slots_configured, unsigned committed, unsigned pending) {
+    if (slots_configured) throw std::logic_error("load_loop_adapter: single-pass slots already configured");
+    if (committed || pending) throw std::logic_error("load_loop_adapter: reset the single-pass sequence first");
+}
+
 // Rows inside a thinking block (the extrapolation's row gate): the row of the opening token and every row after it
 // up to, not including, the closing token. The state carries across windows of one sequence (advance after commit).
 struct ThinkingRows {
     std::uint32_t open = ~0U, close = ~0U;
     bool inside = false;
     [[nodiscard]] bool enabled() const { return open != ~0U && close != ~0U; }
+    static constexpr std::size_t mask_rows = std::numeric_limits<std::uint64_t>::digits;
+
+    // Both representations preview the window. Only the caller committing it advances inside.
+    [[nodiscard]] bool mark_mask(const std::uint32_t* tokens, std::size_t n, std::uint64_t& mask) const {
+        if (n > mask_rows) throw std::invalid_argument("thinking mask requires at most 64 rows");
+        mask = 0;
+        return scan(tokens, n, [&](std::size_t r, bool active) {
+            if (active) mask |= std::uint64_t{1} << r;
+        });
+    }
     // flags[r] = 1 for thinking rows of the window `tokens` (n rows) from the current state; returns the state after it.
     bool mark(const std::uint32_t* tokens, std::size_t n, std::uint8_t* flags) const {
+        return scan(tokens, n, [&](std::size_t r, bool active) { flags[r] = active ? 1U : 0U; });
+    }
+
+private:
+    template <class Emit>
+    bool scan(const std::uint32_t* tokens, std::size_t n, Emit emit) const {
         bool in = inside;
         for (std::size_t r = 0; r < n; ++r) {
             if (tokens[r] == open) in = true;
             else if (tokens[r] == close) in = false;
-            flags[r] = enabled() && in ? 1U : 0U;
+            emit(r, enabled() && in);
         }
         return in;
     }

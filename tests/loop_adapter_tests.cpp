@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 
 namespace {
 using strix::core::AdapterTensorInfo;
@@ -63,14 +64,118 @@ strix::core::LoopPlan plan(unsigned passes) {
     s.declared = true; s.layers = 64; s.first = 24; s.last = 39; s.passes_native = 1; s.passes_max = 8;
     return s.plan(passes);
 }
+template <class Error = std::invalid_argument>
 bool refuses(const std::function<void()>& f) {
-    try { f(); } catch (const std::invalid_argument&) { return true; }
+    try { f(); } catch (const Error&) { return true; }
     return false;
+}
+
+void thinking_masks() {
+    using strix::core::ThinkingRows;
+    ThinkingRows cursor{7U, 8U};
+    for (unsigned n : {1U, 16U, 63U, 64U, 65U}) {
+        std::vector<std::uint32_t> ids(n, 2U);
+        std::vector<std::uint8_t> flags(n);
+        ids[0] = cursor.open;
+        if (n > 1U) {
+            ids[1] = cursor.close;
+            ids[n - 1U] = cursor.open;
+        }
+        const bool after = cursor.mark(ids.data(), n, flags.data());
+        check(after && !cursor.inside && flags.front() && flags.back(), "thinking preview includes opening and final rows");
+        std::uint64_t mask = ~std::uint64_t{0};
+        if (n <= ThinkingRows::mask_rows) {
+            check(cursor.mark_mask(ids.data(), n, mask) == after && !cursor.inside, "mask previews without committing");
+            check(mask == (1ULL | (1ULL << (n - 1U))), "mask first and last bits, high bits clear");
+            for (unsigned r = 0; r < n; ++r)
+                check(((mask >> r) & 1U) == flags[r], "mask matches byte flags");
+        } else {
+            check(refuses([&] { (void)cursor.mark_mask(ids.data(), n, mask); }), "65 rows cannot truncate to a mask");
+            check(flags[1] == 0U && flags[63] == 0U && flags[64] == 1U, "wide flags keep row 64");
+        }
+        cursor.inside = after;
+        const std::uint32_t close[] = {2, 8, 3};
+        cursor.inside = cursor.mark_mask(close, 3, mask);
+        check(!cursor.inside && mask == 1U, "next window continues thinking until the closing row");
+    }
+    std::uint64_t mask = 0;
+    cursor.inside = cursor.mark_mask(&cursor.open, 1, mask);
+    std::uint32_t wide[65]{};
+    wide[64] = cursor.close;
+    std::uint8_t flags[65]{};
+    check(cursor.mark_mask(wide, 64, mask) && mask == ~std::uint64_t{0}, "all 64 rows active");
+    cursor.inside = cursor.mark(wide, 65, flags);
+    check(flags[0] && flags[63] && !flags[64] && !cursor.inside, "wide window closes inline thinking");
+    check(!ThinkingRows{}.mark_mask(wide, 64, mask) && mask == 0U, "disabled mask clears stale bits");
+}
+
+void state_admission() {
+    using namespace strix::core;
+    require_loop_start(false, 0, 0);
+    check(refuses<std::logic_error>([] { require_loop_start(true, 0, 0); }), "slots before adapter refused");
+    check(refuses<std::logic_error>([] { require_loop_start(false, 1, 0); }), "single-pass prefix before adapter refused");
+    check(refuses<std::logic_error>([] { require_loop_start(false, 0, 1); }), "pending window before adapter refused");
+    for (const auto* op : {"configure_slots", "prefill_slot", "packed_slot_state_bytes", "state_bytes", "export_state", "import_state"}) {
+        require_single_pass_state(false, op);
+        check(refuses<std::logic_error>([&] { require_single_pass_state(true, op); }), op);
+    }
+}
+
+void loop_accounting() {
+    namespace bytes = strix::core::loop_bytes;
+    constexpr std::size_t KiB = 1024, MiB = KiB * KiB, GiB = MiB * KiB;
+    constexpr std::size_t matrix = 48U * 128U * 128U * sizeof(float), conv = 10240U * 4U * sizeof(std::uint16_t);
+    constexpr std::size_t plane_row = 4U * 256U * sizeof(std::uint16_t);
+    std::vector<bytes::Layer> layers;
+    for (unsigned l = 0; l < 64; ++l)
+        layers.push_back({(l + 1U) * MiB, l % 4U != 3U});  // unequal sizes expose repeating the wrong range
+    constexpr std::size_t head = 513U * MiB;
+    for (unsigned passes : {1U, 4U, 8U}) {
+        const auto schedule = plan(passes);
+        const std::size_t gdn = passes == 1U ? 48U : passes == 4U ? 84U : 132U;
+        const std::size_t kv32 = passes == 1U ? 2 * GiB : passes == 4U ? 7 * GiB / 2 : 11 * GiB / 2;
+        std::size_t weights = head;
+        for (const auto v : schedule.schedule()) weights += layers[v.physical_layer].weights;
+        for (unsigned context : {32768U, 131072U, 262144U}) {
+            auto b = bytes::measure(schedule, layers, head, context, plane_row, matrix, conv);
+            check(b.kv_plane == context * 2 * KiB && b.kv_per_position == kv32 / 32768U &&
+                  b.kv_capacity == kv32 * (context / 32768U), "BF16 KV planes, row and capacity");
+            check(b.recurrent == gdn * (3 * MiB + 80 * KiB) && b.matrix_rw == gdn * 6 * MiB,
+                  "GDN committed matrix + conv and matrix R+W traffic");
+            const auto extra = 12 * (3 * MiB + 80 * KiB) + context * 16 * KiB;
+            check(b.extra_per_pass == (passes == 1U ? 0U : extra) && b.extra_state == (passes - 1U) * extra,
+                  "extra allocation per pass and total");
+            check(b.visited_weights == weights, "trunk visits plus one head");
+            if (passes > 1U) {
+                b.adapter_weight(100, 1U);
+                b.adapter_weight(200, passes - 1U);
+                check(b.adapter_resident == 300 && b.visited_weights == weights + 100 + 200 * (passes - 1U),
+                      "resident adapter vs once-only and repeated adapter weights");
+            }
+        }
+    }
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    const auto overflow = [&](std::size_t capacity, std::size_t row, std::size_t state) {
+        return refuses<std::overflow_error>([&] { (void)bytes::measure(plan(8), layers, head, capacity, row, state, conv); });
+    };
+    check(overflow(max / 2, plane_row, matrix), "KV plane overflow");
+    check(overflow(max / (4 * plane_row), plane_row, matrix), "aggregate KV overflow");
+    check(overflow(max / (44 * 2 * plane_row), plane_row, matrix), "combined KV and GDN overflow");
+    check(overflow(1, 1U << 30, matrix), "KV row exceeds public counter");
+    check(overflow(1, plane_row, max), "recurrent size overflow");
+    check(overflow(1, plane_row, max / 160), "matrix read and write overflow");
+    layers[24].weights = max / 4;
+    check(overflow(1, plane_row, matrix), "visited weight product overflow");
+    layers[24].weights = max / 8;
+    check(overflow(1, plane_row, matrix), "visited weight sum overflow");
 }
 }  // namespace
 
 int main() {
     using namespace strix::core;
+    thinking_masks();
+    state_admission();
+    loop_accounting();
     const auto layout = qwen27_layout();
     check(layout.size() == 682, "layout has 682 tensors");
     const auto m = map_loop_adapter(layout, plan(4), 5120);

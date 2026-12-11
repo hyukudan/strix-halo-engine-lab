@@ -135,15 +135,16 @@ public:
     }
     [[nodiscard]] std::uint32_t prefill_rows() const;  // widest forward_commit window (options)
     [[nodiscard]] std::uint32_t committed() const;
-    [[nodiscard]] std::uint64_t weight_bytes() const;          // bytes read per pass (all weights but the embedding table)
+    // Logical traffic per full walk includes repeated visits and the adapter when looped.
+    [[nodiscard]] std::uint64_t weight_bytes() const;          // visited weights including the head, excluding embeddings
     [[nodiscard]] std::uint64_t head_weight_bytes() const;     // output head bytes (read by every full-head row pass)
     [[nodiscard]] std::uint64_t mtp_weight_bytes() const;      // MTP layer bytes (0 before load_mtp)
-    [[nodiscard]] std::uint64_t state_bytes_per_pass() const;  // GDN state read + write per pass
+    [[nodiscard]] std::uint64_t state_bytes_per_pass() const;  // GDN matrices read + written, excluding conv
     [[nodiscard]] std::uint32_t kv_bytes_per_position() const;
     void reset();  // committed length 0, recurrent state zero, window discarded
 
     // Looped depth (strix/core/loop_plan.hpp, adapter strix/core/loop_adapter.hpp): after from_gguf, on a one-rank
-    // whole-model engine with exact decode KV, before load_mtp / enable_tp. Passes 1..T-1 of [plan.first, plan.end) get
+    // whole-model engine with exact decode KV, empty sequence, no slots, MTP or TP. Passes 1..T-1 of [plan.first, plan.end) get
     // their own KV and GDN state; every forward_commit then runs the plan (pass 0 stock, entry + mixer + conditioned LoRA
     // on later passes, extrapolation after the last pass on thinking rows, coda LoRA). forward_rows (speculation),
     // slots, layer ranges and tensor parallel refuse while it is on. Returns one receipt line. Without this call the
@@ -192,7 +193,7 @@ public:
     // attention = K then V rows [0, committed) (position-major). export synchronizes; import requires no pending window
     // and the same committed count, overwrites those layers' state and drops the V^T copy (rebuilt from the cache by the
     // next wide window: same bytes). Bytes cross unchanged, so a decoder that imports every other stage's layers holds
-    // exactly the single-rank state.
+    // exactly the single-rank state. All three calls reject looped depth. This layout has no later passes or thinking flag.
     [[nodiscard]] std::size_t state_bytes(std::uint32_t first, std::uint32_t last) const;
     void export_state(std::uint32_t first, std::uint32_t last, void* host) const;
     void import_state(std::uint32_t first, std::uint32_t last, std::uint32_t positions, const void* host);

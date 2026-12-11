@@ -131,6 +131,7 @@ struct HipEngine::Impl {
     unsigned n_gdn = 0;               // owned GDN layers: state, backup, conv and raw slices are sized by it
     std::size_t sb = 0, cb = 0;       // GDN matrix bytes / conv bytes per layer
     std::size_t pass_weight_bytes = 0, kv_pos_bytes = 0, mtp_bytes = 0;
+    std::vector<core::loop_bytes::Layer> layer_bytes;  // physical tensor sizes from the loader
     core::RecurrentSlotStoreHip lone_state;
     float *gdn_all = nullptr, *bak_state = nullptr;  // views; committed and target roles live in gdn_buf
     core::WindowStateBuffers<float> gdn_buf;
@@ -316,9 +317,9 @@ struct HipEngine::Impl {
         std::uint8_t* think_host = nullptr;  // pinned, rows of the window
         std::vector<std::pair<void*, std::size_t>> state;  // per-pass KV / GDN allocations (zeroed by reset)
         std::vector<void*> owned;                          // every other allocation of the loop
-        std::uint64_t adapter_bytes = 0, state_bytes = 0;
+        core::loop_bytes::Footprint bytes;
         ~LoopData() {
-            for (auto& [p, bytes] : state) { (void)bytes; (void)hipFree(p); }
+            for (const auto& allocation : state) (void)hipFree(allocation.first);
             for (auto* p : owned) (void)hipFree(p);
             if (think_host) (void)hipHostFree(think_host);
         }
@@ -577,6 +578,7 @@ struct HipEngine::Impl {
     void commit_deferred_slot(Slot& slot, const SlotGroup& item, unsigned kept);
 
     std::size_t packed_slot_state_bytes(unsigned rows) const {
+        core::require_single_pass_state(lp.on, "packed_slot_state_bytes");
         if (!opt.packed_paged_kv || opt.decode_kv != DecodeKv::exact || mtp.ok || rows > opt.max_positions)
             throw std::invalid_argument("packed Qwen state requires exact paged KV without MTP");
         return n_gdn * (sb + cb) + std::size_t(rows) * kv_pos_bytes;
@@ -656,31 +658,33 @@ struct HipEngine::Impl {
         T* p = nullptr;
         alloc0(&p, bytes);
         HK(hipMemsetAsync(p, 0, bytes, stream));
-        if (state) { lp.state.emplace_back(p, bytes); lp.state_bytes += bytes; }
+        if (state) lp.state.emplace_back(p, bytes);
         else lp.owned.push_back(p);
         return p;
     }
-    float* loop_f32(const std::vector<float>& v) {
-        auto* p = loop_alloc<float>(v.size() * 4U, false);
-        HK(hipMemcpy(p, v.data(), v.size() * 4U, hipMemcpyHostToDevice));
-        lp.adapter_bytes += v.size() * 4U;
+    float* loop_f32(const std::vector<float>& v, unsigned visits = 1U) {
+        const auto bytes = core::loop_bytes::mul(v.size(), sizeof(float));
+        lp.bytes.adapter_weight(bytes, visits);
+        auto* p = loop_alloc<float>(bytes, false);
+        HK(hipMemcpy(p, v.data(), bytes, hipMemcpyHostToDevice));
         return p;
     }
-    Tensor loop_gain(const std::vector<float>& v) {  // FP32 gain of the shared rmsnorm (plain stored weight)
+    Tensor loop_gain(const std::vector<float>& v, unsigned visits = 1U) {  // FP32 gain of the shared rmsnorm
         Tensor t;
-        t.data = reinterpret_cast<std::uint8_t*>(loop_f32(v));
+        t.data = reinterpret_cast<std::uint8_t*>(loop_f32(v, visits));
         t.inputs = unsigned(v.size()); t.outputs = 1U; t.fmt = 0U; t.bytes = t.row_bytes = v.size() * 4U;
         return t;
     }
-    Tensor loop_rows(const core::AdapterMatrix& m) {  // BF16 rows of the shared dense family (inputs % 16)
+    Tensor loop_rows(const core::AdapterMatrix& m, unsigned visits = 1U) {  // BF16 rows of the shared dense family
         if (m.cols % 16U != 0U) throw std::invalid_argument("loop adapter: projection inputs must be a multiple of 16");
         std::vector<std::uint16_t> h(m.w.size());
         for (std::size_t i = 0; i < h.size(); ++i) h[i] = numeric::bf16_bits::float_to_bf16(m.w[i]);
         Tensor t;
-        t.data = loop_alloc<std::uint8_t>(h.size() * 2U, false);
-        HK(hipMemcpy(t.data, h.data(), h.size() * 2U, hipMemcpyHostToDevice));
-        t.inputs = m.cols; t.outputs = m.rows; t.fmt = 30U; t.row_bytes = std::size_t(m.cols) * 2U; t.bytes = h.size() * 2U;
-        lp.adapter_bytes += t.bytes;
+        t.bytes = core::loop_bytes::mul(h.size(), sizeof(std::uint16_t));
+        lp.bytes.adapter_weight(t.bytes, visits);
+        t.data = loop_alloc<std::uint8_t>(t.bytes, false);
+        HK(hipMemcpy(t.data, h.data(), t.bytes, hipMemcpyHostToDevice));
+        t.inputs = m.cols; t.outputs = m.rows; t.fmt = 30U; t.row_bytes = std::size_t(m.cols) * 2U;
         return t;
     }
 

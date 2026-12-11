@@ -94,7 +94,7 @@ public:
         r.row_bytes = std::size_t(r.inputs / g->block_elements) * g->block_bytes;
         HK(hipMalloc(&r.data, r.bytes));
         file_.load(t->absolute_offset, r.bytes, reinterpret_cast<std::uint8_t*>(r.data));
-        total_ += r.bytes;
+        total_ = core::loop_bytes::add(total_, r.bytes);
         return r;
     }
     // Every tensor queued so far is in device memory (rethrows the first read or upload failure); one receipt line.
@@ -543,14 +543,16 @@ void HipEngine::Impl::load(const std::string& path) {
     if (own_begin == 0U) embd = loader.load("token_embd");
     if (own_end == cfg.layers) { onorm = loader.load("output_norm"); head = loader.load("output"); }
     L.assign(cfg.layers, Layer{});
+    layer_bytes.resize(cfg.layers);
     {  // GDN state only for this rank's layers (strix/owned_layer_ordinals.hpp)
         auto gdn = owned_layer_ordinals(cfg.layers, own_begin, own_end,
                                         [&](std::uint32_t l) { return cfg.kind(l) == LayerKind::gated_delta_net; });
         gdn_index = std::move(gdn.ordinal);
         n_gdn = gdn.count;
     }
-    sb = std::size_t(GH) * cfg.gdn_key_dim * cfg.gdn_value_dim * 4U;
-    cb = std::size_t(GC) * cfg.gdn_conv_kernel * 2U;
+    using core::loop_bytes::mul;
+    sb = mul(mul(GH, cfg.gdn_key_dim), mul(cfg.gdn_value_dim, sizeof(float)));
+    cb = mul(mul(GC, cfg.gdn_conv_kernel), sizeof(std::uint16_t));
     const session::RecurrentStateShape gdn_shape{n_gdn, std::uint64_t{GH} * cfg.gdn_key_dim * cfg.gdn_value_dim,
                                                  GC, cfg.gdn_conv_kernel, GH};
     const session::RecurrentStateFormat gdn_format{.matrix_spare = true, .conv_bytes = sizeof(std::uint16_t),
@@ -578,6 +580,7 @@ void HipEngine::Impl::load(const std::string& path) {
         const std::string b = "blk." + std::to_string(l) + ".";
         auto& y = L[l];
         if (l < own_begin || l >= own_end) continue;  // another rank's layer: no weights, KV or state used here
+        const auto before = loader.total();
         y.attn_norm = loader.load(b + "attn_norm");
         y.post_norm = loader.load(b + "post_attention_norm");
         y.gate = loader.load(b + "ffn_gate");
@@ -604,10 +607,10 @@ void HipEngine::Impl::load(const std::string& path) {
             y.o = loader.load(b + "attn_output");
             y.qnorm = loader.load(b + "attn_q_norm");
             y.knorm = loader.load(b + "attn_k_norm");
-            const std::size_t kb = std::size_t(opt.max_positions) * KW * 2U;
+            const auto kb = mul(opt.max_positions, mul(KW, sizeof(std::uint16_t)));
             alloc0(&y.k_cache, kb);
             alloc0(&y.v_cache, kb);
-            kv_pos_bytes += 2U * KW * 2U;
+            kv_pos_bytes = core::loop_bytes::add(kv_pos_bytes, mul(KW, 2U * sizeof(std::uint16_t)));
             if (decode_kv_shadow(opt.decode_kv)) {
                 namespace cs = strix::attn::cache_shadow;
                 const auto form = attn_core::split_decode::shadow_form(decode_read(opt.decode_kv));
@@ -616,10 +619,13 @@ void HipEngine::Impl::load(const std::string& path) {
                 alloc0(&y.v8, rows * cs::code_bytes(cs::plane_form(form, true), KW));
                 alloc0(&y.k8_scale, scales);
                 alloc0(&y.v8_scale, scales);
-                kv_pos_bytes += cs::shadow_bytes(form, 1U, KW);
+                kv_pos_bytes = core::loop_bytes::add(kv_pos_bytes, cs::shadow_bytes(form, 1U, KW));
             }
         }
+        layer_bytes[l] = {loader.total() - before, gdn_index[l] != ~0U};
     }
+    if (kv_pos_bytes > std::numeric_limits<std::uint32_t>::max())
+        throw std::overflow_error("KV bytes per position overflow");
     loader.ready(opt.quiet);
     pass_weight_bytes = loader.total() - embd.bytes;
     if (opt.decode_kv != DecodeKv::exact) {  // the split-K walk is instantiated for Dim 256, GQA group 6
@@ -730,6 +736,7 @@ void HipEngine::Impl::load(const std::string& path) {
 
 std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack, const core::ThinkingRows& think) {
     if (lp.on) throw std::logic_error("load_loop_adapter: already loaded");
+    core::require_loop_start(!slots.empty(), committed, pending);
     if (tp.slots || mtp.ok) throw std::logic_error("load_loop_adapter: before load_mtp / enable_tp (the looped depth runs one rank, no MTP)");
     if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_loop_adapter: needs the whole model on this rank");
     if (opt.decode_kv != DecodeKv::exact)
@@ -741,14 +748,19 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
     if (pack.hidden != H || pack.passes != plan.passes || pack.entry.size() + 1U != plan.passes)
         throw std::invalid_argument("looped depth: the adapter pack was folded for another depth or width");
     const unsigned T = plan.passes, RS = std::max(kMaxRows, opt.prefill_rows);
+    using core::loop_bytes::mul;
+    lp.bytes = core::loop_bytes::measure(plan, layer_bytes, core::loop_bytes::add(onorm.bytes, head.bytes),
+                                         opt.max_positions, mul(KW, sizeof(std::uint16_t)), sb, cb);
     lp.plan = plan;
     lp.omega = pack.omega;
     lp.think = think;
+    // The anchor is projected once. State, shared mixers and core LoRA A are read on every later pass.
+    // Each folded gate pair and LoRA B is specific to one pass.
     lp.norm_a = loop_gain(pack.norm_a);
-    lp.norm_s = loop_gain(pack.norm_s);
-    lp.entry_as = loop_rows(pack.entry_a_state);
+    lp.norm_s = loop_gain(pack.norm_s, T - 1U);
+    lp.entry_as = loop_rows(pack.entry_a_state, T - 1U);
     lp.entry_aa = loop_rows(pack.entry_a_anchor);
-    lp.entry_b = loop_rows(pack.entry_b);
+    lp.entry_b = loop_rows(pack.entry_b, T - 1U);
     for (const auto& e : pack.entry) {
         lp.gate_state.push_back(loop_f32(e.gate_state));
         lp.gate_mix.push_back(loop_f32(e.gate_mix));
@@ -788,7 +800,7 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
                                             std::string(core::adapter_site_name(lo.site)) + " does not fit this trunk");
             LoopLora l;
             l.site = lo.site;
-            l.a = loop_rows(lo.a);
+            l.a = loop_rows(lo.a, core_layer ? T - 1U : 1U);
             for (const auto& b : lo.b) l.b.push_back(loop_rows(b));
             rank_max = std::max(rank_max, lo.a.rows);
             dst.lora.push_back(std::move(l));
@@ -796,9 +808,9 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
         if (core_layer) {
             if (lpk.mixer.size() + 1U != T || lpk.mixer_norm.size() != H)
                 throw std::invalid_argument("loop adapter: core layer " + std::to_string(lpk.layer) + " lacks its mixer");
-            dst.norm = loop_gain(lpk.mixer_norm);
-            dst.mix_a = loop_rows(lpk.mix_a);
-            dst.mix_b = loop_rows(lpk.mix_b);
+            dst.norm = loop_gain(lpk.mixer_norm, T - 1U);
+            dst.mix_a = loop_rows(lpk.mix_a, T - 1U);
+            dst.mix_b = loop_rows(lpk.mix_b, T - 1U);
             rank_max = std::max(rank_max, lpk.mix_a.rows);
             for (const auto& m : lpk.mixer) {
                 dst.gamma.push_back(loop_f32(m.gamma));
@@ -820,13 +832,12 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
                 y.gdn_state = loop_alloc<float>(sb, true);
                 y.conv_state = loop_alloc<std::uint16_t>(cb, true);
             } else {
-                const std::size_t kb = std::size_t(opt.max_positions) * KW * 2U;
-                y.k_cache = loop_alloc<std::uint16_t>(kb, true);
-                y.v_cache = loop_alloc<std::uint16_t>(kb, true);
+                y.k_cache = loop_alloc<std::uint16_t>(lp.bytes.kv_plane, true);
+                y.v_cache = loop_alloc<std::uint16_t>(lp.bytes.kv_plane, true);
             }
             lp.pass_layers[p - 1U].push_back(y);
         }
-    const auto rows = [&](std::size_t width) { return loop_alloc<float>(width * RS * 4U, false); };
+    const auto rows = [&](std::size_t width) { return loop_alloc<float>(mul(mul(width, RS), sizeof(float)), false); };
     lp.anchor = rows(H);
     lp.m_prev = rows(H);
     lp.ns = rows(H);
@@ -834,19 +845,24 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
     lp.delta = rows(H);
     lp.ta = rows(rank_max);
     lp.t = rows(rank_max);
-    lp.site = rows(std::max<std::size_t>({H, GC, 2U * QW, I}));
+    lp.site = rows(std::max<std::size_t>({H, GC, mul(2U, QW), I}));
     lp.g = rows(I);
     lp.u = rows(I);
-    lp.think_dev = loop_alloc<std::uint8_t>(RS, false);
-    HK(hipHostMalloc(reinterpret_cast<void**>(&lp.think_host), RS, hipHostMallocDefault));
+    if (RS > core::ThinkingRows::mask_rows) {
+        lp.think_dev = loop_alloc<std::uint8_t>(RS, false);
+        HK(hipHostMalloc(reinterpret_cast<void**>(&lp.think_host), RS, hipHostMallocDefault));
+    }
     HK(hipStreamSynchronize(stream));
     lp.on = true;
-    char line[320];
+    char line[512];
+    const auto mib = [](std::size_t bytes) { return double(bytes) / double(1U << 20); };
     std::snprintf(line, sizeof line,
-                  "loop: %u passes over layers %u..%u (pass 0 stock, per-pass KV/GDN state %.1f MiB), adapter %.1f MiB "
-                  "(BF16 rows), extrapolation omega %.2f on %s",
-                  T, plan.first, plan.end - 1U, double(lp.state_bytes) / double(1U << 20),
-                  double(lp.adapter_bytes) / double(1U << 20), double(lp.omega),
+                  "loop: %u passes over layers %u..%u (pass 0 stock, %.1f MiB per additional pass, %.1f MiB extra), "
+                  "KV %.1f MiB at %u positions, committed GDN %.1f MiB, adapter %.1f MiB, "
+                  "GDN matrix R+W %.1f MiB and visited weights %.1f MiB per walk, extrapolation omega %.2f on %s",
+                  T, plan.first, plan.end - 1U, mib(lp.bytes.extra_per_pass), mib(lp.bytes.extra_state),
+                  mib(lp.bytes.kv_capacity), opt.max_positions, mib(lp.bytes.recurrent), mib(lp.bytes.adapter_resident),
+                  mib(lp.bytes.matrix_rw), mib(lp.bytes.visited_weights), double(lp.omega),
                   lp.omega == 0.0F ? "no rows" : think.enabled() ? "thinking rows" : "no rows (no think token ids)");
     return line;
 }
@@ -1044,11 +1060,15 @@ const Config& HipEngine::config() const { return p_->cfg; }
 std::uint32_t HipEngine::vocab() const { return p_->V; }
 std::uint32_t HipEngine::prefill_rows() const { return std::max(kMaxRows, p_->opt.prefill_rows); }
 std::uint32_t HipEngine::committed() const { return p_->committed; }
-std::uint64_t HipEngine::weight_bytes() const { return p_->pass_weight_bytes; }
+std::uint64_t HipEngine::weight_bytes() const { return p_->lp.on ? p_->lp.bytes.visited_weights : p_->pass_weight_bytes; }
 std::uint64_t HipEngine::head_weight_bytes() const { return p_->head.bytes; }
 std::uint64_t HipEngine::mtp_weight_bytes() const { return p_->mtp_bytes; }
-std::uint64_t HipEngine::state_bytes_per_pass() const { return 2ULL * p_->sb * p_->n_gdn; }
-std::uint32_t HipEngine::kv_bytes_per_position() const { return std::uint32_t(p_->kv_pos_bytes); }
+std::uint64_t HipEngine::state_bytes_per_pass() const {
+    return p_->lp.on ? p_->lp.bytes.matrix_rw : 2ULL * p_->sb * p_->n_gdn;
+}
+std::uint32_t HipEngine::kv_bytes_per_position() const {
+    return p_->lp.on ? p_->lp.bytes.kv_per_position : std::uint32_t(p_->kv_pos_bytes);
+}
 void HipEngine::reset() {
     p_->reset_state();
     p_->decode_failed = false;
@@ -1248,6 +1268,7 @@ void HipEngine::set_stage(std::uint32_t first, std::uint32_t last) {
 }
 std::size_t HipEngine::state_bytes(std::uint32_t first, std::uint32_t last) const {
     const auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "state_bytes");
     if (p.tp.on) throw std::logic_error("state_bytes: tensor-parallel decode is on (the caches hold this rank's heads only)");
     if (first >= last || first < p.own_begin || last > p.own_end) throw std::invalid_argument("state_bytes: range outside the owned layers");
     std::size_t total = 0;
@@ -1257,6 +1278,7 @@ std::size_t HipEngine::state_bytes(std::uint32_t first, std::uint32_t last) cons
 }
 void HipEngine::export_state(std::uint32_t first, std::uint32_t last, void* host) const {
     auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "export_state");
     if (p.tp.on) throw std::logic_error("export_state: tensor-parallel decode is on (the caches hold this rank's heads only)");
     if (p.pending) throw std::logic_error("export_state: a deferred window is pending");
     auto* out = static_cast<std::byte*>(host);
@@ -1272,6 +1294,7 @@ void HipEngine::export_state(std::uint32_t first, std::uint32_t last, void* host
 }
 void HipEngine::import_state(std::uint32_t first, std::uint32_t last, std::uint32_t positions, const void* host) {
     auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "import_state");
     if (p.tp.on) throw std::logic_error("import_state: tensor-parallel decode is on (the caches hold this rank's heads only)");
     if (p.pending) throw std::logic_error("import_state: a deferred window is pending");
     if (positions != p.committed) throw std::invalid_argument("import_state: positions differ from this rank's committed count");

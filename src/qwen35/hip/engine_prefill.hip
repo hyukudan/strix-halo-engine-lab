@@ -21,6 +21,7 @@ HipRowsOut HipEngine::Impl::prefill(const std::uint32_t* tokens, unsigned n, Log
 // linear K/V take the session's place for the call (pointers only, the session's own kernels), then go back. Only
 // the last row is scored (its logits and pick).
 void HipEngine::Impl::prefill_slot(const SlotGroup& group, std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+    core::require_single_pass_state(lp.on, "prefill_slot");
     auto& slot = slots[group.slot];
     const std::size_t kv_stride = std::size_t(opt.max_positions) * KW;
     struct Saved {
