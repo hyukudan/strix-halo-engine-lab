@@ -2004,6 +2004,15 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         m.w4a4_pair_min_rows = w4a4_pair ? w4a4_min : 0U;
         if (!w4a4_pair && m.w4a4_routed) m.w4a4_routed->release(m.stream);
     }
+    // The vote admits this request only: a later run / extend outside this route (an explicit arm of the quality runner,
+    // a group pass) declines W4A4 again instead of inheriting the agreement. The memory stays (resident codes).
+    struct ForgetVote {
+        Impl& m;
+        ~ForgetVote() {
+            m.w4a4_pair_agreed = false;
+            m.w4a4_pair_min_rows = 0U;
+        }
+    } forget_vote{m};
 
     // The change is sequence-local. Explicit arms, group passes, continuations and later requests keep their own options.
     struct RestoreOptions {
@@ -4454,6 +4463,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         if (w4a4_run == nullptr) {  // one line per run: the encode cost E, the layers on each route and the pass window MC
             const auto on = static_cast<unsigned>(std::count(w4a4_layer.begin(), w4a4_layer.end(), std::uint8_t{1}));
+            result.w4a4_layers = on;
             // cached_layers: this run's layers with resident codes; cache_hits: those that needed no encode this run
             std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u "
                                  "cached_layers=%u cache_hits=%u\n",

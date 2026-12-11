@@ -250,6 +250,15 @@ const strix::profile::Resolution& profile_resolution() {
     return *r;
 }
 
+const strix::profile::Resolution& use_profile(strix::profile::Name tier) {
+    strix::profile::Inputs inputs;
+    inputs.profile = tier;
+    auto& r = profile_storage();
+    r = strix::profile::resolve(profile_engine(), inputs);
+    profile_json_storage() = r->json();
+    return *r;
+}
+
 namespace {
 // A startup entry switched off or set explicitly leaves the band rows (their receipts measured the resolved tier alone).
 bool startup_explicit(const strix::profile::Resolution& startup) {
@@ -304,7 +313,9 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
     // Both measured executions bind the band receipts: the pair CLI / serve request (row split, exact cone, head1) and
     // the quality arms (no row split, no cone, head64). The execution key spells which one ran. The capacity geometry
     // (max_positions >= prompt, max_rows, the drafter seed) is not a term: the band rows bind the prompt, the lanes
-    // and the device, and the seed is decided against the resolved replay bound below.
+    // and the device, and the seed is decided against the resolved replay bound below. options.trace is not a term
+    // either: it only downloads router ids, index sets, row hashes and tail rows after each layer's arithmetic (the
+    // same bits), so the quality runner's traced voted arm keeps the route it scores.
     const std::pair<bool, const char*> terms[] = {
         {!measured_reference, "outside the measured execution route"},
         {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
@@ -321,7 +332,7 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
         {o.fast_shared, "explicit fast shared"}, {o.fast_moe_f16, "explicit fast moe f16"}, {o.fast_i4 > 0, "explicit fast i4"},
         {o.null_ulp_layer >= 0, "null-ulp diagnostic"},
         {o.approx_layer_first != 0U || o.approx_layer_end != PrefillOptions{}.approx_layer_end, "approx layer range"},
-        {o.decoder_replay_rows != 0U, "explicit decoder replay"}, {o.trace, "trace"},
+        {o.decoder_replay_rows != 0U, "explicit decoder replay"},
         {startup_explicit(startup), "explicit or switched-off startup profile entry"}};
     for (const auto& [fail, name] : terms)
         if (fail) return name;

@@ -2,6 +2,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/deepseek41_model.hpp"
+#include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/model_content_hash.hpp"
 #include "deepseek41_quality_arms.hpp"
@@ -27,6 +28,7 @@ namespace {
 using strix::deepseek41::PrefillOptions;
 using strix::deepseek41::PrefillResult;
 using strix::deepseek41::quality::arm_precision;
+using strix::deepseek41::quality::arm_voted_route;
 
 std::vector<double> log_softmax(const float* z, std::size_t n) {
     double mx = -INFINITY;
@@ -187,6 +189,7 @@ int main(int argc,char** argv) try {
     } flags;
     unsigned budget_round=0;
     bool control_done=false;
+    bool voted_profile=false;  // the FAST startup profile of the voted arm, resolved at its first use
     // Gate mode (GATE_DIR): per prompt of n tokens every arm prefills P = (n - 64) / 128 * 128 rows from position 0 (run:
     // the arm's policy, fast3b<R> with the bound), then the 64 rows [P, P + 64) teacher-forced from that state (extend,
     // the exact plan), and rank 0 dumps 65 rows for tools/strix-gate/fast_logit_gate.py: the run's last row (position
@@ -230,6 +233,13 @@ int main(int argc,char** argv) try {
         for(const auto& label:arms){
             if(label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=std::string::npos)throw std::runtime_error("arm label "+label);
             auto precision=arm_precision(label);precision.trace=trace;
+            const bool voted=arm_voted_route(label);
+            if(voted && !gate_dir.empty())throw std::runtime_error("gate mode: arm "+label+" runs only the head-dump form");
+            if(voted && !voted_profile){
+                // run_full_prompt resolves the band rows of the process's startup tier; nothing else reads it here
+                strix::deepseek41::pair_defaults::use_profile(strix::profile::Name::fast);
+                voted_profile=true;
+            }
             // null arms: the measured nudge record of the run lines (empty for every other arm)
             const auto null_field=[&](std::uint64_t nudged)->std::string{
                 return precision.null_ulp_layer<0?std::string():",\"null\":"+strix::deepseek41::quality::null_record_json(precision.null_ulp_layer,precision.null_seed,nudged);};
@@ -319,7 +329,12 @@ int main(int argc,char** argv) try {
                 std::fflush(stdout);
                 continue;
             }
-            auto r=prefill.run(ids);
+            auto r=voted?prefill.run_full_prompt(ids):prefill.run(ids);
+            // the voted arm scores D1 + W4A4 only: any other route (a declined vote, A8 on every layer) is no candidate
+            if(voted && (r.profile_route.rfind("d1+w4a4",0)!=0 || r.w4a4_layers==0U))
+                throw std::runtime_error("arm "+label+" case "+name+": route '"+r.profile_route+"' with "+std::to_string(r.w4a4_layers)+
+                                         " W4A4 layers, not D1 + W4A4 (STRIX_MOE_EXPERT_GEMM=w4a4, prompts of at least STRIX_DS41_W4A4_MIN_ROWS rows)");
+            const std::string route_field=voted?",\"route\":\""+r.profile_route+"\",\"w4a4_layers\":"+std::to_string(r.w4a4_layers):std::string();
             if(label=="exact" && !control_done){
                 auto repeat=prefill.run(ids);
                 if(repeat.teacher_logits.size()!=r.teacher_logits.size() || repeat.logits.size()!=r.logits.size() ||
@@ -334,7 +349,7 @@ int main(int argc,char** argv) try {
             unsigned nonfinite=0;for(float v:r.teacher_logits)nonfinite+=!std::isfinite(v);
             if(nonfinite)throw std::runtime_error("nonfinite teacher logits");
             if(rank==0 && (dump_all || label=="exact" || (dump_candidates && label.rfind("n_",0)!=0))){std::ofstream out(std::string(argv[3])+"/"+name+"-"+label+".f32",std::ios::binary);out.write(reinterpret_cast<const char*>(r.teacher_logits.data()),static_cast<std::streamsize>(r.teacher_logits.size()*4));if(!out)throw std::runtime_error("write logits");}
-            std::printf("{\"case\":\"%s\",\"arm\":\"%s\",\"rank\":%u,\"tokens\":%u,\"rows\":64,\"seconds\":%.6f,\"next\":%u,\"nonfinite\":%u,\"hash\":\"%016llx\"%s}\n",name.c_str(),label.c_str(),rank,n,r.seconds,r.next_token,nonfinite,static_cast<unsigned long long>(hash),null_field(r.null_nudged).c_str());std::fflush(stdout);
+            std::printf("{\"case\":\"%s\",\"arm\":\"%s\",\"rank\":%u,\"tokens\":%u,\"rows\":64,\"seconds\":%.6f,\"next\":%u,\"nonfinite\":%u,\"hash\":\"%016llx\"%s%s}\n",name.c_str(),label.c_str(),rank,n,r.seconds,r.next_token,nonfinite,static_cast<unsigned long long>(hash),null_field(r.null_nudged).c_str(),route_field.c_str());std::fflush(stdout);
             if(label=="exact"){ref=std::move(r);have_ref=true;continue;}
             if(!have_ref || rank!=0)continue;
             // In-process KL(exact || arm) and top-1 per position (the strict gate re-computes it from the dumps).

@@ -1747,7 +1747,7 @@
 {"STRIX_QSA_WINDOW_SELECT", "flag", "off", "exact", "docs/engine/qsa-committed-pool.md"},
 {"STRIX_QSA_WINDOW_SLOTS", "text", "site", "unclassified", "docs/getting-started/engine-reference.md"},
 {"STRIX_QUALITY_DUMP", "text", "site", "diagnostic", ""},
-{"STRIX_QUALITY_TRACE", "text", "site", "diagnostic", ""},
+{"STRIX_QUALITY_TRACE", "text", "site", "diagnostic", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN35_MTP_KV_CATCHUP", "flag", "on", "unclassified", ""},
 {"STRIX_QWEN35_PREFILL_LIVENESS", "flag", "on", "unclassified", ""},
 {"STRIX_QWEN35_SERVE", "text", "site", "unclassified", ""},

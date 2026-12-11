@@ -715,6 +715,15 @@ void test_d1_request_profile() {
                 change(other);
                 check(resolve(8128, other).find("d1_prefill")->value == "0", "D1 requires measured shape and full composition");
             }
+            {
+                // trace only downloads after each layer's arithmetic: the quality runner's traced voted arm keeps D1
+                auto traced = measured;
+                traced.trace = true;
+                check(resolve(8128, traced).find("d1_prefill")->value == (expect_d1 ? "1" : "0") &&
+                          pd::prefill_profile_decline(*startup.profile, traced, 8128, device, true) ==
+                              pd::prefill_profile_decline(*startup.profile, measured, 8128, device, true),
+                      "trace is no term of the measured composition");
+            }
             // ds_pfprof: the served geometry (slot_prefill_options: positions = --context, rows = the auto capacity,
             // DSpark's 128-row seed) resolves the same 8K cells as the CLI; every decline names its term.
             {
@@ -1331,6 +1340,18 @@ void test_unbound_levers() {
     }
 }
 
+// use_profile (the prefill quality runner's voted arm): records the tier as the process profile without Effective.
+// Last: it replaces this process's profile.
+void test_use_profile() {
+    namespace pr = strix::profile;
+    const char* before = std::getenv("STRIX_DS41_BASELINE");
+    const auto& fast = pd::use_profile(pr::Name::fast);
+    check(fast.profile == pr::Name::fast && &pd::profile_resolution() == &fast && pd::profile_json() == fast.json(),
+          "use_profile records the FAST tier as the process profile");
+    check(pd::whole_prompt_band(pd::profile_resolution()).max == 32768U, "the recorded FAST tier binds the D1 band to 32,768");
+    check(std::getenv("STRIX_DS41_BASELINE") == before, "use_profile changes no environment");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--print-effective-config") {
         pd::Effective effective(pd::App::serve, argc, argv, {});
@@ -1349,6 +1370,7 @@ int main(int argc, char** argv) {
     test_d1_request_profile();
     test_common_adapter();
     test_prompt_q8_layer_window();
+    test_use_profile();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

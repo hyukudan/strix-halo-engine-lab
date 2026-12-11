@@ -283,7 +283,23 @@ second exchange confirms that both allocations succeeded. Otherwise both
 ranks release W4A4 memory. A declined request leaves no W4A4 memory
 allocated on either rank. The route is reported as `d1+w4a4`. On two ranks a run outside a D1 vote that admitted
 W4A4 on both ranks declines it, so the two halves never run different
-arithmetics. One rank admits its memory at the start of each run.
+arithmetics. The vote admits only its own request: a later run or
+continuation outside the voted route declines W4A4 again (the memory and
+resident codes stay). One rank admits its memory at the start of each run.
+
+The two-rank quality runner (`strix-deepseek41-prefill-quality`) scores
+this route with the arm `m16_sh_eng_fast3_w4a4`. That arm requests the
+incumbent options and goes through the voted whole-prompt route with the
+FAST startup profile, with no row split, no cone and 64 head rows, so
+D1 then runs `m16_sh_eng_fast3`'s arithmetic. Set
+`STRIX_MOE_EXPERT_GEMM=w4a4` on both ranks. The runner refuses the arm
+unless the route is `d1+w4a4` with at least one W4A4 layer, so prompts
+need at least `STRIX_DS41_W4A4_MIN_ROWS` rows (the 32,768-token band).
+Its run line adds `route` and `w4a4_layers`. The per-layer trace
+(`STRIX_QUALITY_TRACE=1`) only reads data after each layer, so it is not
+a term of the D1 admission and the arm writes the same diagnostic lines
+as the other arms. Gate mode refuses the arm. The other arms keep their
+direct runs: under the switch they decline W4A4 and run A8.
 
 The moments come from a capture run: `STRIX_IU4_TAP_DIR=DIR` on the
 grouped WMMA prompt MoE records every prompt row as the gate/up input and

@@ -133,6 +133,10 @@ const std::string& profile_json();
 // This process's resolved profile (Effective ran first): two-rank apps check it against the peer
 // (strix::profile::check_peer) on their control channel right after the communicator exists.
 const strix::profile::Resolution& profile_resolution();
+// Resolves this process's profile at `tier` from the process environment and records it, like Effective but without
+// the rest of it: no environment, argument, session or notice changes. For a measurement app that keeps its own
+// configuration and asks DevicePrefill::run_full_prompt for the tier's voted band route (the prefill quality runner).
+const strix::profile::Resolution& use_profile(strix::profile::Name tier);
 // The ordinary execution (ladder_execution) and the promotion key (PrefillOptions::promotion known: pack / route /
 // ranks first in its settings; else empty) of one pair prefill request, over the same device product.
 struct PrefillExecutions {
