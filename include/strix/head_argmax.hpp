@@ -91,6 +91,36 @@ struct PickOrder {
         return better(v, i, bv, bi);
     }
 };
+// Integer order key of a finite logit, the same map as strix::argmax::key
+// (hip_argmax_core.hpp): both zeros share one key, and subnormals keep their
+// order whatever the device denormal mode. Host-visible so the host tests
+// check the exact comparator the HIP top-2 kernels use.
+STRIX_HEAD_ARGMAX_HD constexpr std::uint32_t order_key(std::uint32_t bits) {
+    if ((bits & 0x7fffffffU) == 0U) bits = 0U;
+    return (bits & 0x80000000U) ? ~bits : (bits ^ 0x80000000U);
+}
+STRIX_HEAD_ARGMAX_HD inline std::uint32_t float_bits(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_bit_cast(std::uint32_t, v);  // needs no HIP header before this one
+#elif defined(__CUDA_ARCH__)
+    return __float_as_uint(v);
+#else
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+#endif
+}
+// HIP top-2 order: (v, i) beats (bv, bi) when its key is larger, or keys are
+// equal and its index is lower. An empty slot (bi == kNone) always loses.
+// Callers pass finite candidates only (merge2 / push2 never rank kNone).
+struct KeyOrder {
+    STRIX_HEAD_ARGMAX_HD bool operator()(float v, std::uint32_t i, float bv, std::uint32_t bi) const {
+        if (bi == kNone) return true;
+        const std::uint32_t k = order_key(float_bits(v));
+        const std::uint32_t bk = order_key(float_bits(bv));
+        return k > bk || (k == bk && i < bi);
+    }
+};
 // Fold one finite candidate (v, i) into a top-2 pick.
 template <class Order = PickOrder>
 STRIX_HEAD_ARGMAX_HD inline void push2(Pick2& p, float v, std::uint32_t i, Order order = {}) {

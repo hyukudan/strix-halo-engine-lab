@@ -60,9 +60,9 @@ __device__ __forceinline__ T choose(T a, const T& b) {
 // Runner-up trait of the same block and partial reductions. Keep both
 // candidates and the full error count until the final lane emits its reply.
 __device__ __forceinline__ head_argmax::Pick2 choose(head_argmax::Pick2 a, const head_argmax::Pick2& b) {
-    return head_argmax::merge2(a, b, [](float v, std::uint32_t i, float bv, std::uint32_t bi) {
-        return bi == head_argmax::kNone || better(v, i, bv, bi);
-    });
+    // KeyOrder is key()/better() above in host-visible form; the host tests
+    // (tests/head_argmax_tests.cpp) exercise this exact comparator.
+    return head_argmax::merge2(a, b, head_argmax::KeyOrder{});
 }
 
 // 0 = ok, bit0 = a non-finite logit was seen, bit1 = no valid candidate.

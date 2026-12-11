@@ -399,7 +399,11 @@ void enqueue_hip_greedy_top2(std::span<const float> logits, std::span<head_argma
     const auto count = (vocabulary - 1U) / threads + 1U;
     require(device_reply && partials.data() && partials.size() >= count &&
             !overlaps(reinterpret_cast<std::uintptr_t>(logits.data()), logits.size_bytes(),
-                      partials.data(), count * sizeof(head_argmax::Pick2)),
+                      partials.data(), count * sizeof(head_argmax::Pick2)) &&
+            !overlaps(reinterpret_cast<std::uintptr_t>(logits.data()), logits.size_bytes(),
+                      device_reply, sizeof(head_argmax::CompactPick2)) &&
+            !overlaps(reinterpret_cast<std::uintptr_t>(partials.data()), count * sizeof(head_argmax::Pick2),
+                      device_reply, sizeof(head_argmax::CompactPick2)),
             "GPU greedy top2 scratch/reply views are invalid");
     const auto queue = reinterpret_cast<hipStream_t>(stream);
     hip_check(hipPeekAtLastError(), "GPU greedy top2 preexisting HIP error");

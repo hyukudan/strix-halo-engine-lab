@@ -2711,6 +2711,9 @@ quality::scl::Top2 ResidentDecoder<Binding>::append_top2(std::span<const unsigne
     if (!policy.on || ids.empty() || scores.size() != Model::output_vocabulary)
         throw std::invalid_argument("resident decoder: top2 requires active SCL, inputs and one score row");
     quality::scl::validate(policy);
+    // As decode_slots: a pending async advance (or preview) owns the stream and
+    // the step graph. Drop it before a top2 step changes either.
+    discard_decode_advance();
     auto& state = slots_.front()->state();
     Top2Read read{policy, scores};
     if (!greedy_top2_) greedy_top2_.emplace(Model::output_vocabulary);

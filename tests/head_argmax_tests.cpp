@@ -6,6 +6,7 @@
 #include "strix/head_argmax.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/quality/scl.hpp"
+#include "head_argmax_planted_rows.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace ha = strix::head_argmax;
@@ -175,6 +177,85 @@ void check_scl_top2(std::mt19937& rng) {
     rejected(wide);
     check(ha::compact_pick2({}).first == ha::kNone, "no candidate cannot produce a compact token");
 }
+// HIP top-2 order (head_argmax::KeyOrder, the comparator hip_argmax_core.hpp passes to merge2). The integer key must
+// order every finite float exactly like the host float compare (+0 == -0, subnormals kept), and the device-shaped fold
+// (one logit per lane, 256-lane tree per partial, strided fold of partials, tree) must reproduce reference2 bitwise.
+ha::Pick2 hip_choose(const ha::Pick2& a, const ha::Pick2& b) { return ha::merge2(a, b, ha::KeyOrder{}); }
+ha::Pick2 hip_tree(std::vector<ha::Pick2> lanes) {
+    for (std::size_t stride = lanes.size() / 2U; stride; stride /= 2U)
+        for (std::size_t lane = 0; lane < stride; ++lane) lanes[lane] = hip_choose(lanes[lane], lanes[lane + stride]);
+    return lanes[0];
+}
+ha::Pick2 hip_shaped2(const std::vector<float>& x) {
+    constexpr std::uint32_t threads = 256U;
+    const auto vocabulary = static_cast<std::uint32_t>(x.size());
+    const std::uint32_t count = (vocabulary - 1U) / threads + 1U;
+    std::vector<ha::Pick2> partials(count);
+    for (std::uint32_t block = 0; block < count; ++block) {
+        std::vector<ha::Pick2> lanes(threads);
+        for (std::uint32_t lane = 0; lane < threads; ++lane) {
+            const std::uint32_t index = block * threads + lane;
+            if (index >= vocabulary) continue;
+            if (!std::isfinite(x[index])) lanes[lane].first.nonfinite = 1U;
+            else lanes[lane].first = {x[index], index, 0U};
+        }
+        partials[block] = hip_tree(std::move(lanes));
+    }
+    std::vector<ha::Pick2> lanes(threads);
+    for (std::uint32_t lane = 0; lane < threads; ++lane)
+        for (std::uint32_t i = lane; i < count; i += threads) lanes[lane] = hip_choose(lanes[lane], partials[i]);
+    return hip_tree(std::move(lanes));
+}
+bool same_reply(const ha::CompactPick2& a, const ha::CompactPick2& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; }
+void check_hip_key_order() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float tiny = std::numeric_limits<float>::denorm_min();
+    const float low = std::numeric_limits<float>::min();
+    const float high = std::numeric_limits<float>::max();
+    const float sorted[] = {-inf, -high, -1.0F, -low, -low / 2.0F, -tiny, 0.0F, tiny, 2.0F * tiny,
+                            low / 2.0F, low, 1.0F, high, inf};
+    bool increasing = true;
+    for (std::size_t i = 1; i < std::size(sorted); ++i)
+        increasing &= ha::order_key(ha::float_bits(sorted[i - 1U])) < ha::order_key(ha::float_bits(sorted[i]));
+    check(increasing, "HIP key: strictly increasing over finite, subnormal and infinite values");
+    check(ha::order_key(ha::float_bits(-0.0F)) == ha::order_key(ha::float_bits(0.0F)), "HIP key: +0 == -0");
+    check(ha::float_bits(-0.0F) == 0x80000000U && ha::float_bits(tiny) == 1U, "HIP key: float_bits is the raw word");
+    const ha::KeyOrder key;
+    const ha::PickOrder plain;
+    bool agree = true;
+    for (const float v : sorted)
+        for (const float bv : sorted) {
+            if (!std::isfinite(v) || !std::isfinite(bv)) continue;
+            for (const auto& [i, bi] : {std::pair{3U, 5U}, std::pair{5U, 3U}, std::pair{4U, 4U}})
+                agree &= key(v, i, bv, bi) == plain(v, i, bv, bi);
+            agree &= key(v, 7U, bv, ha::kNone) && plain(v, 7U, bv, ha::kNone);
+        }
+    for (const auto& [v, bv] : {std::pair{-0.0F, 0.0F}, std::pair{0.0F, -0.0F}})
+        agree &= key(v, 1U, bv, 2U) && !key(v, 2U, bv, 1U) && plain(v, 1U, bv, 2U) && !plain(v, 2U, bv, 1U);
+    check(agree, "HIP key order == float order on finite pairs (ties by index, +0 == -0, kNone loses)");
+    for (const auto& row : strix::head_argmax_test::planted_top2_rows()) {
+        const auto reference = ha::reference2(row);
+        const auto device = hip_shaped2(row);
+        check(same2(device, reference), "HIP-shaped top-2 == reference2 (ids, value bits, non-finite count)");
+        check(same_reply(ha::compact_pick2(device), ha::compact_pick2(reference)), "HIP-shaped 16-byte reply bitwise");
+        const bool rejected = reference.first.nonfinite != 0U;
+        const auto reply = ha::compact_pick2(reference);
+        check(rejected ? reply.first == ha::kNone && reply.second == reference.first.nonfinite
+                       : reply.first == reference.first.index,
+              "planted row: rejected rows carry kNone and the count, finite rows the top-1 id");
+        if (row.size() == 1U && !rejected)
+            check(reply.first == 0U && reply.second == 0U && std::isinf(reply.z2) && reply.z2 < 0.0F,
+                  "single token: no runner-up, -inf score");
+    }
+    {  // explicit subnormal row on a partial boundary: denorm_min (256) runner-up to min/2 (512)
+        std::vector<float> row(513U, -tiny);
+        row[256] = tiny;
+        row[512] = low / 2.0F;
+        const auto reply = ha::compact_pick2(hip_shaped2(row));
+        check(reply.first == 512U && reply.second == 256U && ha::float_bits(reply.z2) == 1U,
+              "HIP-shaped subnormal top-2 across partials");
+    }
+}
 }  // namespace
 
 int main() {
@@ -316,6 +397,7 @@ int main() {
         check(w.index == 41U && v == 7.25F, "pair word carries value bits + global index");
     }
     check_scl_top2(rng);
+    check_hip_key_order();
     std::printf("%s head_argmax: %d failures\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }
