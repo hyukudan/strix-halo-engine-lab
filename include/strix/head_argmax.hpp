@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -68,22 +69,46 @@ struct Pick2 {
     std::uint32_t index2 = kNone;  // runner-up global index; kNone: fewer than two finite logits
 };
 static_assert(sizeof(Pick2) == 20, "Pick2 is five 32-bit words");
+// Only the final reply is compact. A rejected row carries kNone and the
+// non-finite count in place of its two ids. Never rank a partial reply.
+struct CompactPick2 {
+    std::uint32_t first, second;
+    float z1, z2;
+};
+static_assert(sizeof(CompactPick2) == 16);
+inline constexpr float kMissingScore = -std::numeric_limits<float>::infinity();
+STRIX_HEAD_ARGMAX_HD inline CompactPick2 compact_pick2(const Pick2& p) {
+    if (p.first.nonfinite || p.first.index == kNone) return {kNone, p.first.nonfinite, 0.0F, 0.0F};
+    // A one-token vocabulary has the same empty second slot as the host scan.
+    if (p.index2 == kNone) return {p.first.index, 0U, p.first.value, kMissingScore};
+    return {p.first.index, p.index2, p.first.value, p.value2};
+}
+
+// HIP supplies its integer key comparison to preserve subnormals even in
+// denormal-flushing mode. The selection and merge stay common to both bodies.
+struct PickOrder {
+    STRIX_HEAD_ARGMAX_HD bool operator()(float v, std::uint32_t i, float bv, std::uint32_t bi) const {
+        return better(v, i, bv, bi);
+    }
+};
 // Fold one finite candidate (v, i) into a top-2 pick.
-STRIX_HEAD_ARGMAX_HD inline void push2(Pick2& p, float v, std::uint32_t i) {
-    if (better(v, i, p.first.value, p.first.index)) {
+template <class Order = PickOrder>
+STRIX_HEAD_ARGMAX_HD inline void push2(Pick2& p, float v, std::uint32_t i, Order order = {}) {
+    if (order(v, i, p.first.value, p.first.index)) {
         p.value2 = p.first.value;
         p.index2 = p.first.index;
         p.first.value = v;
         p.first.index = i;
-    } else if (better(v, i, p.value2, p.index2)) {
+    } else if (order(v, i, p.value2, p.index2)) {
         p.value2 = v;
         p.index2 = i;
     }
 }
-STRIX_HEAD_ARGMAX_HD inline Pick2 merge2(Pick2 a, const Pick2& b) {
+template <class Order = PickOrder>
+STRIX_HEAD_ARGMAX_HD inline Pick2 merge2(Pick2 a, const Pick2& b, Order order = {}) {
     const std::uint32_t skipped = a.first.nonfinite + b.first.nonfinite;
-    if (b.first.index != kNone) push2(a, b.first.value, b.first.index);
-    if (b.index2 != kNone) push2(a, b.value2, b.index2);
+    if (b.first.index != kNone) push2(a, b.first.value, b.first.index, order);
+    if (b.index2 != kNone) push2(a, b.value2, b.index2, order);
     a.first.nonfinite = skipped;
     return a;
 }

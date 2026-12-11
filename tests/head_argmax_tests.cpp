@@ -5,8 +5,10 @@
 // nonfinite / logit bits).
 #include "strix/head_argmax.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
+#include "strix/quality/scl.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +18,7 @@
 #include <vector>
 
 namespace ha = strix::head_argmax;
+namespace scl = strix::quality::scl;
 
 namespace {
 int failures = 0;
@@ -106,6 +109,71 @@ std::uint32_t naive_second(const std::vector<float>& x, std::uint32_t first, std
         if (best == ha::kNone || x[j] > bv) { best = i; bv = x[j]; }
     }
     return best;
+}
+void check_scl_top2(std::mt19937& rng) {
+    static_assert(sizeof(ha::CompactPick2) == sizeof(scl::Top2));
+    scl::Params policy;
+    policy.on = true;
+    policy.tap_layer = 1U;
+    const auto finite = [&](const std::vector<float>& logits, scl::Level expected) {
+        const auto plain = ha::reference(logits);
+        const auto full = scl::top2(logits);
+        for (const unsigned chunks : {1U, 3U, 128U}) {
+            const auto reduced = chunked2(logits, 0U, chunks, 256U, rng);
+            const auto reply = ha::compact_pick2(reduced);
+            check(same(reduced.first, plain) && reply.first == plain.index, "compact top-1 identity");
+            const scl::Top2 top{reply.first, reply.second, reply.z1, reply.z2};
+            check(top.first == full.first && top.second == full.second &&
+                  std::bit_cast<unsigned>(top.z1) == std::bit_cast<unsigned>(full.z1) &&
+                  std::bit_cast<unsigned>(top.z2) == std::bit_cast<unsigned>(full.z2),
+                  "compact ids and score bits == scl::top2");
+            check(scl::decide(top, policy) == scl::decide(full, policy) &&
+                  scl::decide(top, policy) == expected, "compact SCL decision and readback boundary");
+        }
+    };
+    using enum scl::Level;
+    finite({4.0F}, keep);
+    finite({-3.0F, 2.0F, 7.0F, -1.0F}, keep);
+    finite({-3.0F, -1.0F, -1.5F, -1.5F}, contrast);
+    finite({-1.0F, 5.0F, 5.0F, 5.0F}, lookahead);
+    finite({-0.0F, 0.0F, -2.0F}, lookahead);
+    finite({0.0F, -0.0F, -2.0F}, lookahead);
+    finite({0.0F, std::numeric_limits<float>::denorm_min(), -0.0F}, lookahead);
+    std::vector<float> wide(200058U, -1.0F);
+    wide[255] = wide[256] = wide.back() = 0.5F;
+    finite(wide, lookahead);
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto boundary = [&](float threshold, scl::Level below, scl::Level at) {
+        finite({0.0F, std::nextafter(threshold, -inf)}, below);
+        finite({0.0F, threshold}, at);
+        finite({0.0F, std::nextafter(threshold, inf)}, at);
+    };
+    boundary(policy.tau, contrast, keep);
+    boundary(policy.tau_branch, lookahead, contrast);
+    policy.tap_layer = 0U;
+    finite({0.0F, policy.tau_branch}, keep);
+    policy.on = false;
+    finite({0.0F, 0.0F}, keep);
+
+    // The full scored path rejects before SCL sees the row. A finite winner
+    // cannot mask an invalid logit, even outside the winning partial.
+    const auto rejected = [&](const std::vector<float>& logits) {
+        const auto plain = ha::reference(logits);
+        const auto reduced = chunked2(logits, 0U, 7U, 256U, rng);
+        const auto reply = ha::compact_pick2(reduced);
+        check(same(reduced.first, plain) && plain.nonfinite != 0U, "invalid row preserves top-1 status");
+        check(reply.first == ha::kNone && reply.second == plain.nonfinite,
+              "compact error carries invalid token and non-finite count");
+    };
+    rejected({nan, 1.0F, 2.0F});
+    rejected({1.0F, inf, 2.0F});
+    rejected({1.0F, 2.0F, -inf});
+    rejected({nan, 1.0F, -inf});
+    rejected({nan, inf, -inf});
+    wide.back() = nan;
+    rejected(wide);
+    check(ha::compact_pick2({}).first == ha::kNone, "no candidate cannot produce a compact token");
 }
 }  // namespace
 
@@ -247,6 +315,7 @@ int main() {
         std::memcpy(&v, &w.value_bits, 4);
         check(w.index == 41U && v == 7.25F, "pair word carries value bits + global index");
     }
+    check_scl_top2(rng);
     std::printf("%s head_argmax: %d failures\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

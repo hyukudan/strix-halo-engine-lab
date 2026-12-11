@@ -11,6 +11,7 @@
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#include "strix/head_argmax.hpp"
 
 namespace strix::argmax {
 
@@ -54,6 +55,14 @@ __device__ __forceinline__ T choose(T a, const T& b) {
     if (b.valid && (!a.valid || better(b.value, b.token, a.value, a.token))) a = b;
     a.bad = bad;
     return a;
+}
+
+// Runner-up trait of the same block and partial reductions. Keep both
+// candidates and the full error count until the final lane emits its reply.
+__device__ __forceinline__ head_argmax::Pick2 choose(head_argmax::Pick2 a, const head_argmax::Pick2& b) {
+    return head_argmax::merge2(a, b, [](float v, std::uint32_t i, float bv, std::uint32_t bi) {
+        return bi == head_argmax::kNone || better(v, i, bv, bi);
+    });
 }
 
 // 0 = ok, bit0 = a non-finite logit was seen, bit1 = no valid candidate.

@@ -204,6 +204,10 @@ cudaError_t pick2_rows(View v, ha::Pick2* partial2, Emit emit, cudaStream_t stre
     v.partial = reinterpret_cast<ha::Pick*>(partial2);  // carried in the partial word pointer, read back as Pick2
     return pick_rows<L, ha::Pick2>(v, emit, stream);
 }
+struct EmitCompactPick2 {
+    ha::CompactPick2* out;
+    __device__ void operator()(std::uint32_t row, const ha::Pick2& p) const { out[row] = ha::compact_pick2(p); }
+};
 // out[row] = top-1 index (== EmitIndex), out2[row] = runner-up index (kNone if none); gap (optional): top-1 value -
 // runner-up value (log p1 / p2 for logits; NaN when there is no runner-up).
 struct EmitIndex2 {

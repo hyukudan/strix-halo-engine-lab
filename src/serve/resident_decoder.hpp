@@ -48,6 +48,7 @@
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/head_argmax.hpp"
 #include "strix/logit_rows.hpp"
+#include "strix/quality/scl.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/cycle_receipt.hpp"
@@ -138,6 +139,12 @@ class ResidentDecoder {
     using LowBitTiming = typename Model::LowBitTiming;
     using ConstRows = std::span<const float>;
     using MutableRows = std::span<float>;
+
+    struct Top2Read {
+        const quality::scl::Params& policy;
+        std::span<float> scores;
+        quality::scl::Top2 top{};
+    };
 
 public:
     using ModelBinding = Binding;  // the model the shared binders of this decoder read constants from
@@ -325,6 +332,18 @@ public:
     [[nodiscard]] unsigned prefill(std::span<const unsigned> prompt, std::span<float> logits = {}) {
         backend_.programs().abandon_step_capture();  // the verify window programs stay (prewarm_window_programs)
         return append_prefill(slots_.front()->state(), prompt, true, logits);
+    }
+
+    // Natural SCL decisions only. Supply one vocabulary row of scratch.
+    // decide(result, policy) == keep leaves it untouched. Otherwise it holds
+    // the same scores as a full read, before any tap or verifier can reuse them.
+    [[nodiscard]] quality::scl::Top2 prefill_top2(std::span<const unsigned> prompt,
+            const quality::scl::Params& policy, std::span<float> scores) {
+        return append_top2(prompt, ResidentAppendKind::prefill, policy, scores);
+    }
+    [[nodiscard]] quality::scl::Top2 decode_top2(unsigned token,
+            const quality::scl::Params& policy, std::span<float> scores) {
+        return append_top2({&token, 1U}, ResidentAppendKind::decode, policy, scores);
     }
 
     // Pair prefill stage on a visit cut (via strix/pair/first_token.hpp
@@ -2938,10 +2957,13 @@ private:
         staged_logits_size_ = elements;
     }
 
+    [[nodiscard]] quality::scl::Top2 append_top2(std::span<const unsigned> ids, ResidentAppendKind kind,
+            const quality::scl::Params& policy, std::span<float> scores);
     [[nodiscard]] unsigned append(AppendState& state, std::span<const unsigned> ids, bool pick_next,
                                   std::span<float> host_logits, ResidentAppendKind kind = ResidentAppendKind::prefill,
                                   std::span<unsigned> verify_top = {}, const session::EmbedSplice* splice = nullptr,
-                                  bool scores_read = false, std::span<float> gate_head_scores = {});
+                                  bool scores_read = false, std::span<float> gate_head_scores = {},
+                                  Top2Read* top2 = nullptr);
 
     // Counts a greedy pick that ran screened; the lever's first one is reported once (the route ran, not only built).
     void note_screened_pick() {
@@ -3100,11 +3122,12 @@ private:
     void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save, bool live_ring_only);
 
     unsigned append_prefill(AppendState& state, std::span<const unsigned> prompt, bool project_final,
-                            std::span<float> logits = {}) {
+                            std::span<float> logits = {}, Top2Read* top2 = nullptr) {
         validate_inputs(state, prompt, logits);
         return state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool last) {
             const bool project = last && project_final;
-            return append(state, chunk, project, project ? logits : std::span<float>{});
+            return append(state, chunk, project, project ? logits : std::span<float>{},
+                          ResidentAppendKind::prefill, {}, nullptr, false, {}, project ? top2 : nullptr);
         }, prefill_rows_, served_cli_route_ ? call_tail_rows(prompt.size()) : tail_rows_);
     }
 
@@ -3227,6 +3250,7 @@ private:
     bool decode_only_weight_routes_ = false;
     bool fixed_decode_weight_image_ = false;
     core::ResidentGreedy greedy_;
+    std::optional<core::ResidentGreedyTop2> greedy_top2_;
     CohortVerifyWork decode_advance_work_{};
     unsigned long long plain_advance_submitted_ = 0U, plain_advance_used_ = 0U, plain_advance_discarded_ = 0U;
     ResidentAsyncDecode async_decode_;
@@ -4060,6 +4084,7 @@ private:
     bool wide_served_rows_ = false;
     bool screened_graph_{false};
     bool device_picks_graph_ = false;
+    bool top2_graph_ = false;
     bool resident_preview_ = false;
     unsigned long long solo_preview_submitted_ = 0U, solo_preview_used_ = 0U;
     HeadSelection head_{};                  // the effective greedy head (set_screened_head / release_screen)

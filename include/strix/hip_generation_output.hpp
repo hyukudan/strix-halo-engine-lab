@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/execution_memory.hpp"
+#include "strix/head_argmax.hpp"
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -100,6 +101,10 @@ inline constexpr std::uint32_t hip_greedy_rows_partial_logits = 256;
 // logit and sticky status in one device-visible record per input row.
 void enqueue_hip_greedy_candidates(std::span<const ExecutionBufferAddress> logits, std::uint32_t vocabulary,
     ExecutionBufferAddress partials, HipGreedyRowsPartial* device_replies, void* stream);
+// One scored row. Supply one Pick2 per partial block and a device-visible
+// compact reply. The caller retains all three views until stream completion.
+void enqueue_hip_greedy_top2(std::span<const float> logits, std::span<head_argmax::Pick2> partials,
+                             head_argmax::CompactPick2* device_reply, void* stream);
 void enqueue_hip_greedy_rows_finish(ExecutionBufferAddress partials, std::uint32_t rows, std::uint32_t vocabulary,
     HipGreedyRowsReply* replies, void* stream);
 } // namespace strix

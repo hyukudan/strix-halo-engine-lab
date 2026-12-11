@@ -2706,10 +2706,33 @@ void ResidentDecoder<Binding>::project_head(const float* input, std::span<float>
 }
 
 template <class Binding>
+quality::scl::Top2 ResidentDecoder<Binding>::append_top2(std::span<const unsigned> ids, ResidentAppendKind kind,
+        const quality::scl::Params& policy, std::span<float> scores) try {
+    if (!policy.on || ids.empty() || scores.size() != Model::output_vocabulary)
+        throw std::invalid_argument("resident decoder: top2 requires active SCL, inputs and one score row");
+    quality::scl::validate(policy);
+    auto& state = slots_.front()->state();
+    Top2Read read{policy, scores};
+    if (!greedy_top2_) greedy_top2_.emplace(Model::output_vocabulary);
+    greedy_top2_->begin_read();
+    if (kind == ResidentAppendKind::prefill) {
+        backend_.programs().abandon_step_capture();
+        (void)append_prefill(state, ids, true, {}, &read);
+    } else {
+        validate_inputs(state, ids, {});
+        (void)append(state, ids, true, {}, kind, {}, nullptr, true, {}, &read);
+    }
+    return read.top;
+} catch (...) {
+    backend_.programs().abandon_capture();
+    throw;
+}
+
+template <class Binding>
 unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const unsigned> ids, bool pick_next,
                               std::span<float> host_logits, ResidentAppendKind kind,
                               std::span<unsigned> verify_top, const session::EmbedSplice* splice,
-                              bool scores_read, std::span<float> gate_head_scores) {
+                              bool scores_read, std::span<float> gate_head_scores, Top2Read* top2) {
     static_assert(std::is_same_v<unsigned, std::uint32_t>);
     const auto rows = static_cast<unsigned>(ids.size());
     const bool prefill = kind == ResidentAppendKind::prefill;
@@ -2740,7 +2763,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool matching_screen = screen_matches(kind, rows);
     // A captured step graph replays its bound head. A change of head drops the graph for recapture.
 #if defined(__HIPCC__)
-    bool need_scores = !host_logits.empty() || (tensor_head_preferred(head_rows) && scores_read);
+    bool need_scores = top2 || !host_logits.empty() || (tensor_head_preferred(head_rows) && scores_read);
     // Level 2 keeps the full single-row head for announced score reads and screens unread verify windows in lanes.
     need_scores = need_scores || (verify_lanes_pick_ && scores_read);
     const bool lanes_screened = resident_screened_rows(
@@ -2751,7 +2774,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     // lanes form of the EXACT screened head (cuda/core/head_screened.cuh: lane l is the R=1 head of its row, the
     // incumbent full-head token and status): the plane is read once for the window instead of the full BF16 head
     // once per row. Under the screened-head lever only, like the one-row pick.
-    const bool need_scores = !host_logits.empty() ||
+    const bool need_scores = top2 || !host_logits.empty() ||
         (scores_read && (tensor_head_preferred(head_rows) || kind == ResidentAppendKind::verify));
     const bool lanes_screened = resident_screened_rows(
         matching_screen && pick_next && multi_pick && screen_ && head_.reason == HeadReason::lever &&
@@ -2761,12 +2784,14 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
     const bool screened = resident_screened_pick(matching_screen && screen_ && head_policy().screen_matches(head_rows),
                                                  pick_next, multi_pick, need_scores);
     const unsigned slot0 = 0U;
-    const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read &&
+    const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read && !top2 &&
         backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U), !lowbit);
-    if (decode_step && (screened != screened_graph_ || device_only != device_picks_graph_)) {
+    if (decode_step && (screened != screened_graph_ || device_only != device_picks_graph_ ||
+                        (top2 != nullptr) != top2_graph_)) {
         backend_.programs().abandon_step_capture();
         screened_graph_ = screened;
         device_picks_graph_ = device_only;
+        top2_graph_ = top2 != nullptr;
     }
     // The verify program binds its head form. A HIP window can export raw
     // scores after replay, so the graph never binds the resizable host buffer.
@@ -2868,7 +2893,8 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                     const auto row_scores = scores.subspan(
                         ::strix::head::logit_row_offset(multi_pick ? static_cast<unsigned>(row) : 0U, kLogitPitch), Model::output_vocabulary);
                     if (!rows_head) project_head(input, row_scores, true, 1U, head_rows);
-                    if (pick_next && !multi_pick) greedy.enqueue(row_scores, stream_.get(), !device_only);
+                    if (top2) greedy_top2_->enqueue(row_scores, stream_.get());
+                    else if (pick_next && !multi_pick) greedy.enqueue(row_scores, stream_.get(), !device_only);
                     if (!decode_step && !window && !host_logits.empty())
                         device::native::copy(staged_logits_.get() + row * Model::output_vocabulary, row_scores.data(),
                                        row_scores.size_bytes(), device::native::device_to_host, stream_.get());
@@ -2881,6 +2907,16 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
             },
             [&] {
                 if (!pick_next) return;
+                if (top2) {
+                    // This validation runs after the stream fence, before the
+                    // append commits. Replay writes the same mapped reply.
+                    const auto pick = greedy_top2_->read();
+                    token = checked_pick(pick.first);
+                    top2->top = {token, pick.second, pick.z1, pick.z2};
+                    if (quality::scl::decide(top2->top, top2->policy) != quality::scl::Level::keep)
+                        read_score_row(logits_.data(), top2->scores);
+                    return;
+                }
                 // A replayed window program re-ran the captured picks and their pinned reply copy.
                 if (backend_.programs().window_replayed()) greedy.replayed(static_cast<unsigned>(verify_top.size()));
                 if (decode_step && backend_.programs().step_replayed()) greedy.replayed(1U);

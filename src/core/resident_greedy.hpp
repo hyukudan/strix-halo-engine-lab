@@ -20,6 +20,77 @@
 
 namespace strix::core {
 
+// Optional single-row read for a scored head. Reserve before graph capture,
+// retain the same addresses for replay, and read only after the forward fence.
+// Ordinary ResidentGreedy instances need no runner-up storage or extra launch.
+class ResidentGreedyTop2 {
+    using Reply = head_argmax::CompactPick2;
+    struct FreePinned {
+        void operator()(Reply* p) const noexcept {
+#if defined(__HIPCC__)
+            (void)hipHostFree(p);
+#else
+            (void)cudaFreeHost(p);
+#endif
+        }
+    };
+
+public:
+    explicit ResidentGreedyTop2(unsigned vocabulary)
+        : vocabulary_(vocabulary), partials_(partial_count(vocabulary)) {
+        void* host{};
+        void* mapped{};
+#if defined(__HIPCC__)
+        device::native::check(hipHostMalloc(&host, sizeof(Reply), hipHostMallocMapped | hipHostMallocCoherent),
+                              "allocate resident HIP top2 reply");
+        reply_.reset(static_cast<Reply*>(host));
+        device::native::check(hipHostGetDevicePointer(&mapped, host, 0U), "map resident HIP top2 reply");
+#else
+        device::native::check(cudaHostAlloc(&host, sizeof(Reply), cudaHostAllocMapped),
+                              "allocate resident CUDA top2 reply");
+        reply_.reset(static_cast<Reply*>(host));
+        device::native::check(cudaHostGetDevicePointer(&mapped, host, 0U), "map resident CUDA top2 reply");
+#endif
+        device_reply_ = static_cast<Reply*>(mapped);
+    }
+
+    // Called outside capture on every step, including replays. A missing
+    // producer must never leave the previous step's winner admissible.
+    void begin_read() { *reply_ = head_argmax::compact_pick2({}); }
+
+    void enqueue(std::span<const float> logits, device::native::Stream stream) {
+        if (logits.size() != vocabulary_) throw std::invalid_argument("invalid resident top2 logits shape");
+#if defined(__HIPCC__)
+        enqueue_hip_greedy_top2(logits, partials_.span(), device_reply_, stream);
+#else
+        namespace argmax = cuda::core::head_argmax;
+        const argmax::View view{logits.data(), vocabulary_, vocabulary_, 1U, 0U, partial_count(vocabulary_)};
+        const argmax::EmitCompactPick2 emit{device_reply_};
+        const auto status = serve::resident_tail_overlap_enabled()
+            ? argmax::pick2_rows<argmax::Launch::resident>(view, partials_.data(), emit, stream)
+            : argmax::pick2_rows(view, partials_.data(), emit, stream);
+        device::native::check(status, "enqueue resident CUDA top2 pick");
+#endif
+    }
+
+    [[nodiscard]] Reply read() const { return *reply_; }
+
+private:
+    static unsigned partial_count(unsigned vocabulary) {
+        if (!vocabulary) throw std::invalid_argument("invalid resident top2 vocabulary");
+#if defined(__HIPCC__)
+        return (vocabulary - 1U) / hip_greedy_rows_partial_logits + 1U;
+#else
+        return head_argmax::default_chunks(vocabulary);
+#endif
+    }
+
+    unsigned vocabulary_;
+    device::native::Buffer<head_argmax::Pick2> partials_;
+    std::unique_ptr<Reply, FreePinned> reply_;
+    Reply* device_reply_ = nullptr;
+};
+
 #if defined(__HIPCC__)
 
 __host__ __device__ inline std::uint32_t greedy_reply_token(const HipGreedyRowsReply& reply) {

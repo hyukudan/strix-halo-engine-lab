@@ -100,6 +100,31 @@ __global__ __launch_bounds__(threads) void greedy_rows_finish(
             replies[blockIdx.x] = HipGreedyRowsReply{best.token, argmax::status(best)};
     }
 }
+// The optional one-row runner-up uses the same block folds as greedy_rows.
+// Pick2 has default initializers, so only reserve raw storage in LDS.
+template <bool Finish>
+__global__ __launch_bounds__(threads) void greedy_rows_top2(
+    const float* logits, std::uint32_t count, head_argmax::Pick2* partials, head_argmax::CompactPick2* reply) {
+    using head_argmax::Pick2;
+    __shared__ __align__(alignof(Pick2)) unsigned char storage[threads * sizeof(Pick2)];
+    auto* values = reinterpret_cast<Pick2*>(storage);
+    const auto lane = static_cast<unsigned>(threadIdx.x);
+    if constexpr (Finish) {
+        const auto best = argmax::block_argmax_partials<threads>(values, lane, partials, count, Pick2{});
+        if (!lane) *reply = head_argmax::compact_pick2(best);
+    } else {
+        const auto index = static_cast<std::uint32_t>(blockIdx.x) * threads + lane;
+        Pick2 value;
+        if (index < count) {
+            const auto v = logits[index];
+            if (argmax::nonfinite(v)) value.first.nonfinite = 1U;
+            else value.first = {v, index, 0U};
+        }
+        const auto best = argmax::block_argmax<threads>(values, lane, value);
+        if (!lane) partials[blockIdx.x] = best;
+    }
+}
+
 __global__ __launch_bounds__(threads) void indexed_greedy(
     const float* scores, const std::uint32_t* ids, std::uint32_t count, HipGreedyRowsReply* reply) {
     __shared__ Partial values[threads];
@@ -365,6 +390,25 @@ void enqueue_hip_greedy_rows_device(std::span<const ExecutionBufferAddress> logi
 void enqueue_hip_greedy_candidates(std::span<const ExecutionBufferAddress> logits, std::uint32_t vocabulary,
     ExecutionBufferAddress partials, HipGreedyRowsPartial* device_replies, void* stream) {
     greedy_rows_device(logits, vocabulary, partials, device_replies, stream);
+}
+void enqueue_hip_greedy_top2(std::span<const float> logits, std::span<head_argmax::Pick2> partials,
+                             head_argmax::CompactPick2* device_reply, void* stream) {
+    require(logits.data() && !logits.empty() && logits.size() <= head_argmax::kNone,
+            "GPU greedy top2 needs one vocabulary row");
+    const auto vocabulary = static_cast<std::uint32_t>(logits.size());
+    const auto count = (vocabulary - 1U) / threads + 1U;
+    require(device_reply && partials.data() && partials.size() >= count &&
+            !overlaps(reinterpret_cast<std::uintptr_t>(logits.data()), logits.size_bytes(),
+                      partials.data(), count * sizeof(head_argmax::Pick2)),
+            "GPU greedy top2 scratch/reply views are invalid");
+    const auto queue = reinterpret_cast<hipStream_t>(stream);
+    hip_check(hipPeekAtLastError(), "GPU greedy top2 preexisting HIP error");
+    hipLaunchKernelGGL(greedy_rows_top2<false>, dim3(count), dim3(threads), 0, queue,
+                       logits.data(), vocabulary, partials.data(), device_reply);
+    hip_check(hipGetLastError(), "submit greedy top2 partials");
+    hipLaunchKernelGGL(greedy_rows_top2<true>, dim3(1), dim3(threads), 0, queue,
+                       logits.data(), count, partials.data(), device_reply);
+    hip_check(hipGetLastError(), "submit greedy top2 finish");
 }
 void enqueue_hip_indexed_greedy(const float* scores, const std::uint32_t* device_ids, std::uint32_t count,
                                 HipGreedyRowsReply* device_reply, void* stream) {
