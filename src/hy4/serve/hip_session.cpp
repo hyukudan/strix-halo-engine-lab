@@ -6,11 +6,13 @@
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_rot_lut.hpp"
 #include "hy4/hy4_speculation.hpp"
+#include "hy4/serve/lane_request.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/pair/link.hpp"
+#include "strix/pair/tp_inputs.hpp"
 #include "strix/serve/packed_layer_stage.hpp"
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -48,8 +50,10 @@ double elapsed(Clock::time_point since) {
 // (Forward::nextn_rows outside set_nextn_tp: no gather), DFly2 and lookup likewise, and the drafts reach rank 1 only as
 // verify rows (strix-hy4-rank --tp-rank with STRIX_HY4_TP_DRAFT=0). Both ranks hold the same speculative flag (pair
 // hello), so every verify / commit is the same collective forward_rows / commit_rows on both. The plain step that prices
-// the verify seeds is collective under TP: both ranks run it inside the replicated prefill (the one-node lane prices
-// at its speculation start). Drafters are rebuilt at every later prompt (the solo Lane's per-request lifetime).
+// the verify seeds is collective under TP: both ranks run it once at start-up with the measured link (price_collective;
+// no prompt runs a pricing collective), and the one-node lane prices at its speculation start. Drafters are rebuilt at
+// every later prompt (the solo Lane's per-request lifetime); the request's sampler binding ends with its prompt or its
+// release (LaneRequest), so a greedy request after a sampled one starts from the first maximum on both ranks.
 class Lane final : public sv::CohortBackend {
 public:
     enum class Role { solo, tensor_lead, tensor_follow };
@@ -66,7 +70,15 @@ public:
     bool reads_window_rows() const override { return true; }
     bool samples_on_device() const override { return true; }
     std::uint32_t prefill_top(std::uint32_t) override { return anchor_; }
-    void bind_sampler(std::uint32_t, const std::shared_ptr<TokenSampler>& sampler) override { sampler_ = sampler; }
+    void bind_sampler(std::uint32_t, const std::shared_ptr<TokenSampler>& sampler) override {
+        request_.bind_sampler(sampler);
+    }
+    // TP: the lane's speculative route is fixed for its life, so the end-of-context guard of the one-node Engine
+    // (available - length >= kMaxVerifyRows) becomes a per-position window cap (lane_request.hpp speculative_window).
+    std::uint32_t max_window(std::uint32_t lane) const override {
+        if (role_ == Role::solo || !speculative_) return CohortBackend::max_window(lane);
+        return speculative_window(forward_.position(), rows::kMaxVerifyRows, options_.context);
+    }
     std::span<const float> read_final_logits(std::uint32_t) override {
         return verified_ ? target_->logits(last_row_) : std::span<const float>(prompt_logits_);
     }
@@ -91,11 +103,17 @@ public:
         return forward_.sample_verify_rows(0U, sampler, first, ids);
     }
 
+    // TP: the prompt's forward is the only collective here. Everything rank-local that can fail (the request's
+    // sampler, the drafters' allocations, the prompt feed) runs before it; a failure after ReplicatedCohort published
+    // the call aborts the link (rank 1 leaves its gathers), and what follows the forward is rank-local.
     void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
+        const auto sampler = request_.take_prompt_sampler();  // this prompt's binding only (rank 1 is never bound)
         if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
         if (role_ != Role::solo && prompts_++ != 0U) make_drafters();  // a fresh drafter per request, as the solo Lane
         prompt_tokens_ = tokens.size();
+        verified_ = false;
         forward_.sync();
+        forward_.discard_rows();
         forward_.reset();
         auto* feed = feed_ ? static_cast<rows::PromptFeed*>(&*feed_)
                    : mtp_ ? static_cast<rows::PromptFeed*>(&*mtp_) : static_cast<rows::PromptFeed*>(dfly_ ? &*dfly_ : nullptr);
@@ -104,13 +122,9 @@ public:
         const auto* logits = &exact;
         if (options_.prompt_rows != 0U) logits = &forward_.prefill({tokens.begin(), tokens.end()});
         else exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr);
-        verified_ = false;
-        if (sampler_) {
-            prompt_logits_.assign(logits->begin(), logits->end());
-            anchor_ = sample_token_row(prompt_logits_, {}, sampler_->policy(), sampler_->uniforms(tokens.size(), false).plain);
-        } else anchor_ = static_cast<std::uint32_t>(std::ranges::max_element(*logits) - logits->begin());
+        if (sampler) prompt_logits_.assign(logits->begin(), logits->end());
+        anchor_ = prompt_anchor(*logits, sampler.get(), tokens.size());
         if (feed) feed->finish_prompt(anchor_);
-        if (role_ != Role::solo && speculative_) price_step(anchor_);  // collective: both ranks, same call sequence
     }
 
     void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> tokens,
@@ -131,13 +145,23 @@ public:
         if (verified_) target_->commit(keep.front());
         verified_ = false;
     }
-    void release(std::uint32_t) override {}
+    // A failed decision after a verify (or a lane released mid-window) leaves no pending rows for the next pass. Rank 1
+    // replays both (ReplicatedCohort records), so the ranks stay at the same position.
+    void discard_verify() override {
+        forward_.discard_rows();
+        verified_ = false;
+    }
+    void release(std::uint32_t) override {
+        request_.release();
+        forward_.discard_rows();
+        verified_ = false;
+    }
 
     spec::ChainDrafter* lane_chain_drafter(std::uint32_t, std::uint32_t, std::uint64_t) override {
         return mtp_ ? &mtp_->chain() : nullptr;
     }
     std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t, std::uint32_t anchor, std::uint64_t) override {
-        if (role_ == Role::solo) price_step(anchor);  // TP: priced in the prefill (a rank 0 query runs no collective)
+        if (role_ == Role::solo) price_step(anchor);  // TP: priced once at start-up (a rank 0 query runs no collective)
         if (!dfly_) return {};
         const auto block_prices = rows::block_options(prices_);
         dfly_->price_confidence(block_prices.verify_ms, block_prices.chain_flush_ms);
@@ -155,6 +179,18 @@ public:
     }
     void seed_lane_speculation(spec::BlockDrafter& drafter) const override {
         rows::seed_drafter(drafter, prices_, mtp_ ? std::span<const double>(prices_.chain_survival) : std::span<const double>{});
+    }
+
+    // TP (both ranks, the same point, before the service starts): the Arbiter's verify seeds from the plain step and
+    // the measured link, as the native rank seeds them (apps/hy4_rank_main.cpp: every rank reads half of every weight,
+    // plus the step's gathers at the agreed trip). Priced once per service; the online fit refines it per pass.
+    double price_collective(double trip_ms, std::uint32_t gathers) {
+        forward_.sync();
+        forward_.reset();
+        const double best = plain_step_ms(0U);
+        forward_.reset();
+        rows::seed_spec_options(prices_, best, 2U, trip_ms, gathers);
+        return best;
     }
 
     [[nodiscard]] const char* drafters() const {
@@ -176,9 +212,8 @@ private:
         if (mtp_ && dfly_) feed_.emplace(forward_, *mtp_, *dfly_);
         target_.emplace(forward_, mtp_ ? &mtp_->chain() : nullptr);
     }
-    // The Arbiter's verify seeds from this lane's plain step (best of two, each rewound: the rows bench's pattern). A
-    // TP step reads half of every weight on each rank; its gathers are part of the measured wall (the per-pass term).
-    void price_step(std::uint32_t anchor) {
+    // This lane's plain step (best of two, each rewound: the rows bench's pattern).
+    double plain_step_ms(std::uint32_t anchor) {
         double best = std::numeric_limits<double>::infinity();
         for (unsigned trial = 0; trial < 2U; ++trial) {
             const auto begin = Clock::now();
@@ -186,8 +221,10 @@ private:
             best = std::min(best, elapsed(begin));
             forward_.rewind();
         }
-        rows::seed_spec_options(prices_, best, role_ == Role::solo ? 1U : 2U);
+        return best;
     }
+    // One node: the Arbiter's verify seeds from the plain step at the lane's speculation start.
+    void price_step(std::uint32_t anchor) { rows::seed_spec_options(prices_, plain_step_ms(anchor), 1U); }
 
     hb::Forward& forward_;
     const hb::ForwardOptions& options_;
@@ -200,7 +237,7 @@ private:
     std::optional<rows::RowsTarget<hb::Forward>> target_;
     rows::SpecOptions prices_;
     std::vector<std::uint32_t> greedy_;
-    std::shared_ptr<TokenSampler> sampler_;
+    LaneRequest request_;
     std::vector<float> prompt_logits_;
     bool verified_ = false;
     std::uint32_t last_row_ = 0;
@@ -496,9 +533,21 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     local->gather.emplace(rank, std::move(link), std::size_t{2} << 20U);
     auto& transport = local->gather->transport();
     const dist::PairAbortOnUnwind abort(&transport, rank);
-    local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
+    std::string priced;
+    if (speculative) {  // both ranks, the same collectives at the same point: link probe and agreement, then the step
+        const auto cost = local->gather->measure_link(static_cast<hipStream_t>(local->forward.stream_handle()));
+        local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
+        const auto trip_ms = pair::tp::trip_cost(cost).latency_ms;
+        const auto gathers = local->forward.tp_gathers_per_step();
+        const double step_ms = local->lane.price_collective(trip_ms, gathers);
+        priced = " priced step_ms=" + std::to_string(step_ms) + " trip_ms=" + std::to_string(trip_ms) +
+                 " gathers=" + std::to_string(gathers) + " link=" + cost.describe();
+    } else {
+        local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
+    }
     std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation="
-              << (speculative ? "on drafters=" + std::string(local->lane.drafters()) : std::string("off")) << " prompt="
+              << (speculative ? "on drafters=" + std::string(local->lane.drafters()) : std::string("off")) << priced
+              << " prompt="
               << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)
                                                    : std::string("verify-rows"))
               << " head=" << (local->options.head_q8 ? "q8" : "exact") << '\n';

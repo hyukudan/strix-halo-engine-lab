@@ -181,6 +181,9 @@ public:
     bool sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
                             std::span<std::uint32_t> ids);
     void commit_rows(std::uint32_t k);
+    // Drops an uncommitted verify pass (commit_rows(0)); no-op when none is pending. A failed decision or a released lane
+    // calls it so the next pass or prompt does not meet the previous window.
+    void discard_rows();
     void set_rows_expert_union(bool on) noexcept;  // routed experts of a window read once (bitwise); A/B aid of the bench
     // Device [R][hidden] rows of output_norm(hidden) (the head's input) of the last forward_rows pass; valid until the next
     // pass or the next nextn_rows call (its rows form uses the verify workspace). The MTP teacher input of the committed rows.

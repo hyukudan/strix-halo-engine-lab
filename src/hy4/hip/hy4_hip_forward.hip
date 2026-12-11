@@ -3199,6 +3199,9 @@ const std::vector<float>& Forward::slot_prompt_logits() const noexcept { return 
 std::span<const std::uint32_t> Forward::rows_greedy() const noexcept { return impl_->vr.greedy; }
 const std::vector<float>& Forward::rows_logits() const noexcept { return impl_->vr.logits_host; }
 void Forward::commit_rows(std::uint32_t k) { impl_->commit_rows(k); }
+void Forward::discard_rows() {
+    if (impl_->vr.rows != 0U) impl_->commit_rows(0U);
+}
 void Forward::set_rows_expert_union(bool on) noexcept { impl_->vr.expert_union = on; }
 std::uint64_t Forward::tensor_bytes(const std::string& name) const noexcept {
     const auto it = impl_->w.find(name);
