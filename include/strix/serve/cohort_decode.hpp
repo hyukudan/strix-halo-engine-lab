@@ -739,9 +739,12 @@ public:
     // publish once the rows are committed). The decoder then neither resets, selects nor seals that selection: the
     // first id is prefill_top, a window's kept rows are the first pass_selection(lane).rows ids of the group's top, and
     // a window that decided no row ends the request with pass_selection(lane).refusal. Default false: the decoder
-    // selects (select_greedy_window over the rows' greedy ids).
+    // selects (select_greedy_window over the rows' greedy ids). `stop` is the request's stop ids (CohortRequest::stop;
+    // a backend copies what it keeps): a backend's window selection stops at the first selected stop id, as the engine's
+    // single-request route does, so a selection never decides a row after its terminal id.
     virtual bool bind_selection(std::uint32_t lane, std::uint64_t request_id,
-                                const std::shared_ptr<MtpSelectionTransaction>& selection);
+                                const std::shared_ptr<MtpSelectionTransaction>& selection,
+                                std::span<const std::uint32_t> stop);
     // Between verify and commit, for a lane whose selection the backend runs (bind_selection true): the rows its
     // selection decided (a prefix of the group; rows after a corrected draft are not decided) and, when it stopped on
     // a policy refusal, the refusal's text.

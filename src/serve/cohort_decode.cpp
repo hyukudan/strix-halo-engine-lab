@@ -323,7 +323,8 @@ void CohortBackend::bind_lane(std::uint32_t, std::uint64_t, std::span<const std:
 
 void CohortBackend::bind_sampler(std::uint32_t, const std::shared_ptr<TokenSampler>&) {}
 
-bool CohortBackend::bind_selection(std::uint32_t, std::uint64_t, const std::shared_ptr<MtpSelectionTransaction>&) {
+bool CohortBackend::bind_selection(std::uint32_t, std::uint64_t, const std::shared_ptr<MtpSelectionTransaction>&,
+                                   std::span<const std::uint32_t>) {
     return false;
 }
 
@@ -2490,7 +2491,7 @@ void CohortDecoder::admit() {
                 backend_, index, config_.lane_speculation, lane_spec_rows_, l.sampler.get());
         }
         if (l.request.selection && !l.request.selection_reads_logits)
-            l.pass_selects = backend_.bind_selection(index, l.request.id, l.request.selection);
+            l.pass_selects = backend_.bind_selection(index, l.request.id, l.request.selection, l.request.stop);
         l.result.weight_extent = l.request.prompt.size() + token_limit(l.request);
         if (!backend_.live_decode_weight_routes())
             l.result.weight_route =

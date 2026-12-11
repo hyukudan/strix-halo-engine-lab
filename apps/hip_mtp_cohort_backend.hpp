@@ -344,11 +344,16 @@ public:
     // selects through the request's MtpConstraintRow (committed with the prompt) and every verify window runs the
     // decoder's transaction inside the pass (HipMtpCohortVerifyRequest::transaction: reset, expect, row selection on
     // the device's logits, decided prefix); commit seals it and the receipt is published once the rows are committed.
+    // The window's selection stops at the request's stop ids, as the batched route's (its stop_tokens): a row after a
+    // selected EOS is never decided, so a drafted EOS cannot walk the selection into its terminal-state refusal.
     bool bind_selection(std::uint32_t lane, std::uint64_t request_id,
-                        const std::shared_ptr<MtpSelectionTransaction>& selection) override {
+                        const std::shared_ptr<MtpSelectionTransaction>& selection,
+                        std::span<const std::uint32_t> stop) override {
         auto& st = state_.at(lane);
         st.constraint = constraint_of_ ? constraint_of_(request_id) : nullptr;
         st.selection = st.constraint ? selection : nullptr;
+        if (st.selection) st.stop.assign(stop.begin(), stop.end());
+        else st.stop.clear();
         return st.constraint != nullptr;
     }
     [[nodiscard]] PassSelection pass_selection(std::uint32_t lane) override {
@@ -804,6 +809,7 @@ public:
         st.distributions.clear();
         st.constraint.reset();
         st.selection.reset();
+        st.stop.clear();
         st.selected = 0;
         st.refusal.clear();
         st.image.reset();
@@ -831,6 +837,7 @@ private:
         std::shared_ptr<TokenSampler> sampler;      // the decoder's sampler of a sampled request (bind_sampler)
         std::vector<std::uint32_t> decided;         // ids the last verify sampled on the device (sampled lanes)
         std::shared_ptr<MtpConstraintRow> constraint;         // the request's prompt-row selection (bind_selection)
+        std::vector<std::uint32_t> stop;                      // a selected request's stop ids (its windows' terminal ids)
         std::shared_ptr<MtpSelectionTransaction> selection;  // the decoder's window selection, run in the pass
         std::uint32_t selected = 0;                 // rows the last verify's selection decided
         std::string refusal;                        // its refusal (no row decided)
@@ -852,9 +859,11 @@ private:
             auto& r = *slot.greedy;
             const auto distributions = st.sampler ? std::span<const TokenDraft>(st.distributions).first(st.candidates.size())
                                                   : std::span<const TokenDraft>{};
-            // a constrained window decides (and keeps) at most the decoder's rows (selection_rows)
+            // a constrained window decides (and keeps) at most the decoder's rows (selection_rows), through its first
+            // stop id (bind_selection): the last decided row is the published pending row
+            const auto eos = st.selection ? std::span<const std::uint32_t>(st.stop) : std::span<const std::uint32_t>{};
             requests_.push_back({r.window_verifier(), &r.target_session(), &slot.pending, st.candidates,
-                                 st.candidate_p, max_positions_, {}, rows, distributions, st.selection.get(),
+                                 st.candidate_p, max_positions_, eos, rows, distributions, st.selection.get(),
                                  st.selection ? groups_[i].rows : 0U,
                                  wide && !st.sampler && !st.selection ? groups_[i].rows : 0U, packed ? groups_[i].rows : 0U});
             request_group_.push_back(i);
