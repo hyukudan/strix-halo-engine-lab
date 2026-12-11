@@ -61,6 +61,17 @@ std::uint32_t cohort_owner_rows(std::uint32_t rows, Fits fits) {
         if (owner >= rows && fits(owner)) return owner;
     return 0U;
 }
+// The widest verify window, at most `rows`, that every narrower multi-row window can also verify: each r in [2, w]
+// has a cohort_owner_rows owner. An owner of o rows holds every window of 2..o rows, so this is min(rows, widest
+// owner fits admits) -- non-monotonic admission (e.g. 2 and 8 fit, 4 does not) still gives the 3-row window owner 8.
+// 1 = no multi-row owner fits: the lane verifies its pending row alone.
+template<class Fits>
+std::uint32_t cohort_max_window(std::uint32_t rows, Fits fits) {
+    if (rows < 2U) return rows;
+    for (const std::uint32_t owner : {8U, 4U, 2U})
+        if (fits(owner)) return std::min(rows, owner);
+    return 1U;
+}
 // One multi-request verify pass planned by the default small rule above: lane i verifies with owner_rows[i] rows
 // (cohort_owner_rows). requests: the lanes in chunk order, each with the owner rows it runs (the padding repair may
 // raise them); chunks[c]: the consecutive requests of chunk c. A chunk of two or more shares one window of 4 or 8 rows,

@@ -180,7 +180,16 @@ public:
         // An image lane below its override boundary verifies its pending row alone (forward_round), eager, under its scope.
         if (runner_.lane_image_bound(lane)) return 1U;
         const auto rows = slot.window ? std::min<std::uint32_t>(kOwnerRows, slot.window->logical_rows()) : 1U;
-        if (regime_ == serve::CohortRegime::incumbent || !slot.greedy) return rows;
+        if (!slot.greedy) return rows;
+        if (regime_ == serve::CohortRegime::incumbent) {
+            // Only windows forward_round can give a prefix owner (its cohort_owner_rows): past the lineage history cap
+            // or the context room no owner fits and the lane steps its pending row alone. Every owner fits: `rows`.
+            const auto* verifier = slot.greedy->window_verifier();
+            const auto& session = slot.greedy->target_session();
+            return cohort_max_window(rows, [&](std::uint32_t owner) {
+                return verifier && verifier->cohort_fits(session, owner, owner - 1U, max_positions_);
+            });
+        }
         auto admitted = 1U;
         for (auto owner = 2U; owner <= rows && fits_prefix(lane, owner, owner); owner *= 2U) admitted = owner;
         return admitted;

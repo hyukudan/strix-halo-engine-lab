@@ -176,4 +176,39 @@ int main() {
         require(tail.chunks == std::vector<std::size_t>(lanes / 4U, 4U));
     }
     std::cout << "PASS plain lanes share the pass\n";
+
+    // The incumbent max_window clamp: a decoder window the verify pass can always give a prefix owner. For every set
+    // of admitted owners {2, 4, 8} and rows 0..9: w <= rows, every r in [2, w] has a cohort_owner_rows owner (the
+    // invariant behind forward_round's "fits no prefix owner" throw) and w is the widest such window.
+    std::size_t window_cases = 0;
+    for (std::uint32_t mask = 0; mask < 8U; ++mask) {
+        const auto fits = [mask](std::uint32_t owner) {
+            return (owner == 2U && (mask & 1U)) || (owner == 4U && (mask & 2U)) || (owner == 8U && (mask & 4U));
+        };
+        for (std::uint32_t rows = 0; rows <= 9; ++rows) {
+            const auto w = strix::cohort_max_window(rows, fits);
+            require(w <= rows && (rows == 0U || w >= 1U));
+            for (std::uint32_t r = 2; r <= w; ++r) require(strix::cohort_owner_rows(r, fits) != 0U);
+            if (w < rows && rows >= 2U) require(strix::cohort_owner_rows(w + 1U, fits) == 0U);
+            if (rows <= 1U) require(w == rows);
+            if (mask == 0U && rows >= 1U) require(w == 1U);
+            if (mask == 7U && rows <= 8U) require(w == rows);  // every owner fits: the window is unchanged
+            ++window_cases;
+        }
+    }
+    const auto all = [](std::uint32_t) { return true; };
+    const auto none = [](std::uint32_t) { return false; };
+    const auto only2 = [](std::uint32_t r) { return r == 2U; };
+    const auto not4 = [](std::uint32_t r) { return r != 4U; };
+    require(strix::cohort_max_window(8, all) == 8U);    // normal operation
+    require(strix::cohort_max_window(6, all) == 6U);
+    for (std::uint32_t rows = 1; rows <= 8; ++rows)     // lineage history cap: every owner refused
+        require(strix::cohort_max_window(rows, none) == 1U);
+    require(strix::cohort_max_window(8, only2) == 2U);  // context room for two rows only
+    require(strix::cohort_max_window(3, only2) == 2U);  // the crash: lane 3 window of 3 rows fits no prefix owner
+    require(strix::cohort_owner_rows(strix::cohort_max_window(3, only2), only2) == 2U);
+    require(strix::cohort_max_window(3, not4) == 3U);   // 2 and 8 fit, 4 does not: the 3-row window takes owner 8
+    require(strix::cohort_owner_rows(3, not4) == 8U);
+    require(strix::cohort_max_window(8, not4) == 8U);
+    std::cout << "PASS incumbent max window fits a prefix owner: " << window_cases << " cases\n";
 }
