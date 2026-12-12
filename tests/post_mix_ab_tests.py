@@ -136,13 +136,31 @@ class Checks(unittest.TestCase):
         self.assertRaises(ValueError, ab.signature, result, [2, 3, 5], 2, "", False)
 
     def test_execution_receipts(self):
+        trial = dict(depth=1, reached=3, accepted=2, adjusted=2, prior_sum=1.5, forecast_sum=1.875,
+                     prior_squared_error=0.75, squared_error=0.60)
+        feedback = dict(enabled=True, reached=3, accepted=2, passes=3, prior_squared_error=0.75,
+                        squared_error=0.60, by_depth=[trial])
         h = dict(taps=dict(rows=400, launches=10, ring=4096, positions=16384, batch=True, tail=False),
-                 survival_feedback=dict(enabled=True, reached=3, passes=2), width_planner=dict(planned=2))
+                 survival_feedback=feedback, width_planner=dict(planned=2))
         switches, _ = ab.settings("feedback", True, True, ["ring", "batch"])
         log = ('strix-dflash-speculation/v1 {"failed":false,"verified":7}\n'
                f'strix-dflash-head/v1 {json.dumps(h)} block_rows_tapped=400\n'
                'dflash graph captures=1 launches=10 lane_captures=0\n')
         self.assertEqual(ab.check_head(log, switches, True)["head"], h)
+        row, = ab.check_head(log, switches, True)["survival"]
+        self.assertEqual(row["observed"], 2 / 3)
+        self.assertEqual(row["forecast"], 0.625)
+        self.assertEqual(row["prior_brier"], 0.25)
+        self.assertAlmostEqual(row["brier"], 0.2)
+        for change in (dict(adjusted=0), dict(accepted=4), dict(reached=0), dict(depth=0), dict(depth=16),
+                       dict(prior_sum=float("nan")), dict(forecast_sum=4), dict(squared_error=0.2)):
+            self.assertRaises(ValueError, ab.survival_curve, dict(feedback, by_depth=[dict(trial, **change)]))
+        self.assertRaises(ValueError, ab.survival_curve, dict(feedback, by_depth=[trial, trial]))
+        self.assertRaises(ValueError, ab.survival_curve, dict(feedback, accepted=1))
+        carried = dict(trial, depth=9, reached=1, accepted=0, adjusted=0, prior_sum=.5, forecast_sum=.5,
+                       prior_squared_error=.25, squared_error=.25)
+        both = dict(feedback, reached=4, prior_squared_error=1, squared_error=.85, by_depth=[trial, carried])
+        self.assertEqual([r["depth"] for r in ab.survival_curve(both)], [1, 9])
         for bad in (log.replace("launches=10", "launches=1"), log + "taps_stopped=",
                     log.replace('"verified":7', '"verified":0'), log.replace('"reached": 3', '"reached": 0'),
                     log.replace('"batch": true', '"batch": false'), log.replace('"failed":false', '"failed":true')):

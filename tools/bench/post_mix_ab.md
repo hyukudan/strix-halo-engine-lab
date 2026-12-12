@@ -54,7 +54,7 @@ python3 -B tools/bench/post_mix_ab.py --binary build/strix-hip-decode-token \
 | `ring` | Fewer allocated tap bytes and a prompt crossing a wrap. |
 | `batch` | Fewer copy launches. Inspect `pitched` for padded input. |
 | `tail` | Fewer tapped rows in the server. A short prompt after the long one checks that the floor resets. |
-| `feedback` | Observed forecast trials, planning and a live cut. Inspect squared error per reached row, accepted histogram, width choices and fallback counts. |
+| `feedback` | Observed forecast adjustments, planning and a live cut. Inspect `diagnostic_survival` by draft depth, the accepted histogram, width choices and fallback counts. |
 | `replay` | Omit `--draft`. A separate cache-off run and an exact edited-suffix restore at the expected frontier are required. |
 | `tile` | Omit `--draft`. Compare the native automatic owner against the stated smaller ceiling. Both sides must serve the same full request and agree on every identity check. |
 
@@ -77,6 +77,11 @@ python3 -B tools/bench/post_mix_ab.py --binary build/strix-hip-decode-token \
   --model "$MODEL" --prompt "$IDS" --power "$POWER" --profile exact \
   --arm tile --rows 32768 --context 33280 --tile-max 8192 --out "$OUT/tile"
 ```
+
+The feedback diagnostic compares both forecasts on the same reached rows of the enabled arm.
+`observed` is conditional acceptance. `prior` and `forecast` are mean predicted probabilities.
+The Brier scores average the squared prediction errors on those rows. Never count the untested
+suffix of a shortened window as rejections. Compare the complete A/B timing separately.
 
 The replay case caps automatic admission at T2048 on both arms and the uncached reference.
 It uses a fixed byte budget and one optional checkpoint. It edits token

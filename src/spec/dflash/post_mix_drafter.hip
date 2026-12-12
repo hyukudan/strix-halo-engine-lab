@@ -426,7 +426,8 @@ std::string PostMixDrafter::head_json() const {
                                   "requires-adaptive-speculation-and-width-cut") + "\"" +
         ",\"passes\":" + n(stats.passes) + ",\"reached\":" + n(stats.reached) + ",\"accepted\":" +
         n(stats.accepted) + ",\"prior_squared_error\":" + std::to_string(stats.prior_squared_error) +
-        ",\"squared_error\":" + std::to_string(stats.squared_error) + "}}";
+        ",\"squared_error\":" + std::to_string(stats.squared_error) +
+        ",\"by_depth\":" + survival_depth_json(stats) + "}}";
     return out;
 }
 

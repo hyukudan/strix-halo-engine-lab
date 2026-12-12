@@ -408,9 +408,16 @@ public:
         if (!(keep > 0.0 && keep <= 1.0)) throw std::invalid_argument("invalid survival retention");
     }
 
+    // Lifetime evidence uses raw counts. The decayed bins below govern only the next prediction.
+    // A round that verifies a short prefix provides no denominator for depths it never reaches.
+    struct Depth {
+        std::uint64_t reached = 0U, accepted = 0U, adjusted = 0U;
+        double prior_sum = 0.0, forecast_sum = 0.0, prior_squared_error = 0.0, squared_error = 0.0;
+    };
     struct Stats {
         std::uint64_t passes = 0U, reached = 0U, accepted = 0U;
         double prior_squared_error = 0.0, squared_error = 0.0;
+        std::array<Depth, kVerifyOptMaxDepth> by_depth{};
     };
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     // Lifetime counters remain available for the receipt. No predictive state survives the request.
@@ -463,8 +470,18 @@ public:
             bin.expected += prior_[j];
             ++stats_.reached;
             stats_.accepted += k < accepted ? 1U : 0U;
-            stats_.prior_squared_error += (prior_[j] - hit) * (prior_[j] - hit);
-            stats_.squared_error += (forecast_[j] - hit) * (forecast_[j] - hit);
+            const auto prior_error = (prior_[j] - hit) * (prior_[j] - hit);
+            const auto error = (forecast_[j] - hit) * (forecast_[j] - hit);
+            stats_.prior_squared_error += prior_error;
+            stats_.squared_error += error;
+            auto& depth = stats_.by_depth[j];
+            ++depth.reached;
+            depth.accepted += k < accepted ? 1U : 0U;
+            depth.adjusted += forecast_[j] != prior_[j] ? 1U : 0U;
+            depth.prior_sum += prior_[j];
+            depth.forecast_sum += forecast_[j];
+            depth.prior_squared_error += prior_error;
+            depth.squared_error += error;
         }
         // A carried pass skips its newly committed anchor. It was never tested as a draft row.
         if (accepted == verified && verified < count_ - next_ && emitted == std::size_t{verified} + 1U)

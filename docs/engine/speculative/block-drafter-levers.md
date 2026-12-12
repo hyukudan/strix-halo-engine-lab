@@ -52,6 +52,10 @@ The schedules remain experimental pending same-build device checks. None changes
   foreign proposals and the new anchor of a carried pass supply no evidence. The `survival_feedback`
   receipt reports `reached` trials, `accepted` matches, and sums of squared errors before and after the
   correction. Divide each sum by `reached` only when positive. A lower error alone establishes no speed gain.
+  `by_depth` contains the same evidence at each observed one-based draft depth. The `prior_sum` and
+  `forecast_sum` fields sum the conditional predictions on those rows. `adjusted` counts predictions
+  changed by feedback. A carried window keeps the original pass's depth. Missing depths have no trials.
+  The counters cover the lifetime of the owner, while every new request starts with fresh calibration.
 
 ## `STRIX_DFLASH_SPLIT_HALF`
 

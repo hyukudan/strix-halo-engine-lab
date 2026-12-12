@@ -205,6 +205,31 @@ def signature(result, prompt, count, log, diagnostic):
     return sig
 
 
+def survival_curve(feedback):
+    """Conditional rates on observed rows only. A shorter window censors the remaining depths."""
+    data = feedback["by_depth"]
+    curve = []
+    previous = 0
+    for row in data:
+        depth, n, accepted, adjusted = (row[k] for k in ("depth", "reached", "accepted", "adjusted"))
+        require(all(type(x) is int for x in (depth, n, accepted, adjusted)) and
+                previous < depth <= 15 and 0 < n <= feedback["passes"] and
+                0 <= accepted <= n and 0 <= adjusted <= n, "invalid survival counts")
+        previous = depth
+        require(all(0 <= row[k] <= n for k in ("prior_sum", "forecast_sum", "prior_squared_error", "squared_error")),
+                "invalid survival probabilities or errors")
+        curve.append(dict(depth=depth, reached=n, adjusted=adjusted, accepted=accepted,
+                          observed=accepted / n, prior=row["prior_sum"] / n, forecast=row["forecast_sum"] / n,
+                          prior_brier=row["prior_squared_error"] / n, brier=row["squared_error"] / n))
+    for key in ("reached", "accepted"):
+        require(sum(row[key] for row in data) == feedback[key], "incomplete survival trial counts")
+    for key in ("prior_squared_error", "squared_error"):
+        require(math.isclose(sum(row[key] for row in data), feedback[key], abs_tol=1e-5, rel_tol=1e-10),
+                "inconsistent survival error totals")
+    require(any(row["adjusted"] for row in curve), "no reached row used a corrected forecast")
+    return curve
+
+
 def check_head(log, switches, diagnostic):
     def record(label):
         lines = [s.split(label, 1)[1] for s in log.splitlines() if label in s]
@@ -231,7 +256,10 @@ def check_head(log, switches, diagnostic):
         graphs = re.findall(r"dflash graph captures=(\d+) launches=(\d+)", log)
         require(len(graphs) == 1 and int(graphs[0][0]) > 0 and int(graphs[0][1]) > int(graphs[0][0]) and
                 "capture=refused" not in log, "no draft graph replay or a refused capture")
-    return {"stats": stats, "head": h}
+    out = {"stats": stats, "head": h}
+    if switches["feedback"]:
+        out["survival"] = survival_curve(feedback)
+    return out
 
 
 def check_same_outputs(left, right, *, compare_tiles=False):
@@ -569,6 +597,8 @@ def main():
                   route=diagnostic[True]["route"], control_route=diagnostic[False]["route"],
                   rows=args.rows, generated=args.generate,
                   identity="EXACT within selected profile", pairs=args.pairs, timing=metrics)
+    if args.arm == "feedback":
+        result["diagnostic_survival"] = diagnostic[True]["survival"]
     write(args.out / "comparison.json", result)
     print(json.dumps(result, indent=2, allow_nan=False))
 

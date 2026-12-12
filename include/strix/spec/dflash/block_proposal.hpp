@@ -75,6 +75,23 @@
 
 namespace strix::spec::dflash {
 
+// Report conditional evidence at the pass's one-based depth, including any verified carry.
+// Leave unobserved depths out. They cannot be treated as failures in a survival curve.
+[[nodiscard]] inline std::string survival_depth_json(const DraftSurvivalCalibration::Stats& stats) {
+    std::string out = "[";
+    for (std::size_t j = 0; j < stats.by_depth.size(); ++j) {
+        const auto& d = stats.by_depth[j];
+        if (!d.reached) continue;
+        if (out.size() > 1U) out += ',';
+        out += "{\"depth\":" + std::to_string(j + 1U) + ",\"reached\":" + std::to_string(d.reached) +
+            ",\"accepted\":" + std::to_string(d.accepted) + ",\"adjusted\":" + std::to_string(d.adjusted) +
+            ",\"prior_sum\":" + std::to_string(d.prior_sum) + ",\"forecast_sum\":" + std::to_string(d.forecast_sum) +
+            ",\"prior_squared_error\":" + std::to_string(d.prior_squared_error) +
+            ",\"squared_error\":" + std::to_string(d.squared_error) + "}";
+    }
+    return out + ']';
+}
+
 struct BlockProposalStats {
     std::uint64_t rounds = 0U;        // cycles this source drafted and the target committed
     std::uint64_t proposed = 0U;      // ids proposed in those cycles

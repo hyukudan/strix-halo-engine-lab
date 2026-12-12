@@ -117,6 +117,18 @@ void feedback_cases() {
     }
     feedback.observe(13U, 7U, 1U, 1U);
     expect(feedback.stats().reached == 3U, "a stop token does not imply a subsequent rejection");
+    const auto& evidence = feedback.stats();
+    const auto& first = evidence.by_depth[0];
+    const auto& second = evidence.by_depth[1];
+    expect(first.reached == 2U && first.accepted == 2U && first.adjusted == 1U &&
+           first.prior_sum == predicted * 2.0 && first.forecast_sum == predicted + owner[0] &&
+           second.reached == 1U && second.accepted == 0U && second.adjusted == 0U &&
+           second.prior_sum == second.forecast_sum && !evidence.by_depth[2].reached,
+           "conditional counts cover only the observed prefix and its actual forecasts");
+    expect(std::abs(evidence.squared_error - (first.squared_error + second.squared_error)) < 1e-14 &&
+           std::abs(evidence.prior_squared_error - (first.prior_squared_error + second.prior_squared_error)) < 1e-14 &&
+           first.squared_error < first.prior_squared_error && second.squared_error == second.prior_squared_error,
+           "calibration and prior errors use the same reached rows");
     feedback.observe(13U, 7U, 1U, 2U);
     expect(feedback.stats().reached == 3U, "a second commit cannot reuse the same forecast");
     (void)planner.plan_solo(0U, p1, {}, 15U, &feedback);

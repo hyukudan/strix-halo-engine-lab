@@ -799,6 +799,7 @@ struct ForecastOps : CarryOps {
 };
 
 void pass_feedback() {
+    using strix::spec::dflash::survival_depth_json;
     auto adaptation = carry_adaptation(true);
     adaptation.survival_feedback = true;
     BlockProposalController<ForecastOps> c(ForecastOps{}, adaptation);
@@ -807,6 +808,7 @@ void pass_feedback() {
     c.propose(1U, 10U, 7U, out);
     const auto cold = out.acceptance;
     check(c.feedback() && cold == c.ops().predictions, "fresh proposal uses the pass confidence");
+    check(survival_depth_json(c.feedback()->stats()) == "[]", "no forecast evidence before verification");
     const auto first = run_of(100U, 8U);
     c.committed(BlockCycle{1U, 10U, first, 7U, 7U, true});
     c.ops().position = 18U;
@@ -823,12 +825,19 @@ void pass_feedback() {
     c.committed(BlockCycle{207U, 26U, third, 7U, 1U, true});
     check(c.feedback()->stats().reached == 16U && c.feedback()->stats().accepted == 15U,
           "the verified carry teaches its observed prefix only");
+    const auto receipt = survival_depth_json(c.feedback()->stats());
+    check(receipt.find(R"("depth":1,"reached":2,"accepted":2,"adjusted":1)") != std::string::npos &&
+          receipt.find(R"("depth":8,)") == std::string::npos &&
+          receipt.find(R"("depth":9,"reached":1,"accepted":1)") != std::string::npos &&
+          receipt.find(R"("depth":10,"reached":1,"accepted":0)") != std::string::npos &&
+          receipt.find(R"("depth":11,)") == std::string::npos, "receipt skips the pending anchor and untested tail");
     c.begin_sequence();
     c.ops().position = 28U;
     c.propose(209U, 28U, 7U, out);
     check(out.acceptance == cold, "reused lane starts with fresh confidence at the same frontier");
     c.committed(BlockCycle{209U, 28U, third, 2U, 2U, false});
     check(c.feedback()->stats().reached == 16U, "owner cycles do not teach block forecasts");
+    check(receipt == survival_depth_json(c.feedback()->stats()), "reuse keeps counts and discards learned state");
     adaptation.survival_feedback = false;
     BlockProposalController<ForecastOps> off(ForecastOps{}, adaptation);
     off.propose(0U, 0U, 7U, out);
