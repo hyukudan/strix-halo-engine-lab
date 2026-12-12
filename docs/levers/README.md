@@ -2070,7 +2070,7 @@ Removal candidates, not proven dead.
 | `STRIX_SAMPLE_TIMING` | flag | off | diagnostic | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_SAMPLING_REQUEST_IDENTITY` | text | site | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_SCL` | text | site | unclassified | `docs/optimizations/scl.md` |
-| `STRIX_SCREENED_HEAD` | flag | on | unclassified | `docs/models/inkling2-mini/README.md` |
+| `STRIX_SCREENED_HEAD` | flag | on | unclassified | `docs/engine/tiered-head.md` |
 | `STRIX_SCREENED_HEAD_BITS` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SCREENED_HEAD_PICK_FOLD` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_SELECT_SHORT_SKIP` | text | site | unclassified | **UNDOCUMENTED** |
@@ -2257,6 +2257,7 @@ Removal candidates, not proven dead.
 | `STRIX_STEP_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_TENSOR_W6_DRAFT_PACK` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_TENSOR_W6_TARGET_PACK` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_TIERED_HEAD` | flag | off | unclassified | `docs/engine/tiered-head.md` |
 | `STRIX_TIER_ASYNC_PROMOTION_MIB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_TIER_COLD_STORAGE_MIB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_TIER_CPU_THREADS` | integer | site | unclassified | `docs/engine/memory/expert-residency.md` |
