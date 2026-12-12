@@ -143,7 +143,8 @@ bool is_route_field(std::string_view path, std::string_view key) noexcept {
         return false;
     };
     if (any({"model", "messages", "tools", "tool_choice", "stream", "stream_options", "max_tokens", "max_completion_tokens",
-             "temperature", "top_p", "top_k", "min_p", "seed", "n", "stop", "state_cache"}))
+             "temperature", "top_p", "top_k", "min_p", "seed", "n", "stop", "state_cache",
+             "presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias", "logprobs", "top_logprobs"}))
         return true;
     if (path == "/v1/completions") return any({"prompt", "echo", "best_of", "suffix"});
     if (path == "/v1/messages") return any({"system", "thinking", "stop_sequences", "output_config"});

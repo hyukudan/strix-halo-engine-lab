@@ -82,10 +82,24 @@ void DeviceStream::Impl::Txn::commit(std::size_t count) {
     if (published || failed || !evaluated || count > rows || stream->poisoned || stream->frontier != start)
         throw std::runtime_error("invalid/stale device KV commit");
     try {
+        // A producer with an omitted prefix uses the existing offset-capable
+        // ordered writer. Fully populated producers keep their selected schedule.
+        const auto publish_one = [&](std::size_t l, attn::PartialKvCommit::Range range) {
+            auto& c = stream->cache[l];
+            if (!c.width || !range.rows) return;
+            const auto offset = std::size_t(range.first) * c.width;
+            hipLaunchKernelGGL(attn_core::kv_publication::publish_ordered_kernel, dim3(1), dim3(128), 0,
+                               static_cast<hipStream_t>(stream->queue), c.k.as<float>(), c.v.as<float>(),
+                               c.tags.as<std::uint64_t>(), overlay[l].k.as<float>() + offset,
+                               overlay[l].v.as<float>() + offset, start + range.first, range.rows, c.slots, c.width, c.global);
+            launch_checked();
+        };
         if (count && stream->publish_batch) {
             std::vector<detail::Publication> descriptors(stream->cache.size());
             for (std::size_t l = 0; l < stream->cache.size(); ++l) {
                 auto& c = stream->cache[l];
+                const auto range = coverage.range(l, unsigned(count));
+                if (range.first) { publish_one(l, range); continue; }
                 descriptors[l] = {c.k.as<float>(), c.v.as<float>(), c.tags.as<std::uint64_t>(),
                                   overlay[l].k.as<float>(), overlay[l].v.as<float>(), c.slots, c.width, c.global};
             }
@@ -100,16 +114,8 @@ void DeviceStream::Impl::Txn::commit(std::size_t count) {
             detail::launch_publication(stream->publication.as<detail::Publication>(), unsigned(descriptors.size()),
                                        start, unsigned(count), detail::publish_order(), stream->queue);
         } else if (count)
-            for (std::size_t l = 0; l < stream->cache.size(); ++l) {
-                auto& c = stream->cache[l];
-                if (!c.width)
-                    continue;
-                hipLaunchKernelGGL(attn_core::kv_publication::publish_ordered_kernel, dim3(1), dim3(128), 0, static_cast<hipStream_t>(stream->queue),
-                                   c.k.as<float>(), c.v.as<float>(),
-                                   c.tags.as<std::uint64_t>(), overlay[l].k.as<float>(), overlay[l].v.as<float>(),
-                                   start, unsigned(count), c.slots, c.width, c.global);
-                launch_checked();
-            }
+            for (std::size_t l = 0; l < stream->cache.size(); ++l)
+                publish_one(l, coverage.range(l, unsigned(count)));
         synchronize(stream->queue);
     } catch (...) {
         // Hardware failure can leave partial writes; never offer that stream for continued execution.
@@ -121,6 +127,8 @@ void DeviceStream::Impl::Txn::commit(std::size_t count) {
         throw;
     }
     stream->frontier += count;
+    if (count) stream->complete_at = std::max(stream->complete_at, coverage.complete_at());
+    for (auto& update : flash_updates) update.publish(stream->frontier);
     published = true;
     stream->busy = false;
 }
@@ -190,7 +198,7 @@ void DeviceStream::bind_decode_attention(std::int32_t form) {
 std::int32_t DeviceStream::decode_attention() const { return impl_->decode_attention; }
 std::optional<memory::Payload> DeviceStream::memory_payload() const {
     const auto& s=*impl_;
-    if(impl_.use_count()!=1 || s.busy || s.poisoned || s.fp16_mirror || s.flash_pack ||
+    if(impl_.use_count()!=1 || s.busy || s.poisoned || s.frontier < s.complete_at || s.fp16_mirror || s.flash_pack ||
        s.cache.size()!=s.config.layers || s.frontier>s.admitted) return {};
     try {
         auto n=memory::stream_payload(sizeof(DeviceStream)+sizeof(Impl),s.config.layer.capacity(),sizeof(LayerConfig),
@@ -222,7 +230,7 @@ std::uint64_t DeviceStream::frontier() const {
 }
 KvView DeviceStream::kv_view(std::uint32_t layer, const KvTxn* transaction) const {
     const auto& c = impl_->cache.at(layer);
-    if (!c.width || impl_->poisoned)
+    if (!c.width || impl_->poisoned || impl_->frontier < impl_->complete_at)
         throw std::runtime_error("layer has no device KV");
     KvView v{c.k.as<float>(), c.v.as<float>(), c.tags.as<std::uint64_t>(), c.width, c.slots, c.global};
     v.frontier = impl_->frontier;
@@ -242,6 +250,7 @@ bool compact_checkpoint_enabled() {
 std::unique_ptr<DeviceStream> DeviceStream::fork(std::uint32_t admitted) const {
     if (impl_->busy || impl_->poisoned || admitted < impl_->frontier)
         throw std::runtime_error("device stream cannot be forked");
+    if (impl_->frontier < impl_->complete_at) return nullptr;
     auto out = std::make_unique<DeviceStream>(impl_->config, admitted);
     // A quiescent commit completed on its producer queue. Order all copies on
     // that queue, including null-stream publication when KV_QUEUE is off.
@@ -284,6 +293,7 @@ std::unique_ptr<DeviceStream> DeviceStream::fork(std::uint32_t admitted) const {
 std::string DeviceStream::digest() const {
     if (impl_->busy || impl_->poisoned)
         throw std::runtime_error("busy/failed device stream has no canonical state");
+    if (impl_->frontier < impl_->complete_at) return {}; // no canonical digest before handoff
     // STRIX_G4_DIGEST_BATCH (default on, read per call): one copy per cache array; =0 restores the reads of three
     // values per position. Both hash the same bytes in the same order.
     const auto* batch_switch = ::strix::levers::raw("STRIX_G4_DIGEST_BATCH");

@@ -39,7 +39,7 @@ struct Options {
     bool inspect = false, help = false;
 };
 void bind_main_device(int& argc, char** argv);
-Options parse_options(int argc, char** argv);
+Options parse_options(int argc, char** argv, bool cohort = false);
 // The decode regime of one decode run on this device (prompt length and the ladder execution word): the single place
 // the one-prompt CLI and the server spell it. No regime off gfx1151 or without a device backend.
 // promotion_execution: the promotion key of the same run (empty unless the run spells it: promotion_key_wanted()).
@@ -87,7 +87,7 @@ struct ServePreparation {
     std::vector<std::string> notices;
     bool bind_given = false, port_given = false;
 };
-ServePreparation prepare_serve(int argc, char** argv);
+ServePreparation prepare_serve(int argc, char** argv, bool cohort = false);
 // Library-only activation. Runtime/service/legacy callers deliberately use OFF.
 // This permits execution for operator qualification, not a native fidelity claim.
 enum class NativeInputContinuation { off, exact_g4_v1 };

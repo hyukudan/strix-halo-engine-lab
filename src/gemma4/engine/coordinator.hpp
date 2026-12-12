@@ -35,11 +35,14 @@ namespace strix::gemma4::engine {
 // Backends own cache allocation and transaction type. Scheduling knows only the frozen
 // Target/RowPlan/KvTxn contract. All assets and the backend outlive the coordinator.
 // Rows of the next prompt chunk the coordinator gives prefill_rows for one stream alone (no decode budget):
-// chunks end on multiples of `chunk`; the last 9 prompt rows (the decode tail and its anchor) never go to
+// chunks end on multiples of `chunk` or at the anchor. Up to eight tail rows and the anchor do not go to
 // prefill_rows. 0 = none left. The two-node route (pair.hpp) schedules its stage A with the same rule.
 [[nodiscard]] inline std::size_t prompt_chunk_rows(std::size_t prompt, std::size_t processed, std::uint64_t position,
                                                   std::size_t chunk) {
     return session::prompt_windows::next_aligned_chunk(prompt, processed, position, chunk, 8, 1);
+}
+[[nodiscard]] inline auto prompt_prefix(std::size_t prompt, std::size_t chunk) {
+    return session::prompt_windows::grouped_prefix(prompt, chunk, prompt_chunk_rows);
 }
 class StreamState {
 public:
@@ -158,6 +161,18 @@ public:
     }
     [[nodiscard]] virtual const ModelConfig& config() const = 0;
     [[nodiscard]] virtual strix::serve::Json identity() const = 0;
+    // A row-only backend uses decode for every prompt position. A many-row
+    // implementation must also name and confirm its actual prompt arithmetic.
+    [[nodiscard]] bool exact_prompt_state(const strix::serve::Json& resolved) const {
+        const auto matches = [&](const char* name, std::string_view expected) {
+            const auto* value = resolved.find(name);
+            return value && value->is_string() && value->as_string() == expected;
+        };
+        return matches("identity",arithmetic_id) && matches("cache_dtype","F32") && !resolved.find("rot_lut") &&
+            (!resolved.find("decode_attention") || matches("decode_attention","exact")) &&
+            (!resolved.find("prefill_identity") || matches("prefill_identity","prefill-exact")) &&
+            (!prefill_chunk_rows() || (resolved.find("prefill_identity") && prefill_matches_decode()));
+    }
     // Returns a resident read-only alias only for this exact host matrix.
     // An empty result requests the explicit copy fallback.
     [[nodiscard]] virtual LinearView resident_embedding(LinearView source) const {

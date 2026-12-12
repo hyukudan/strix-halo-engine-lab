@@ -109,8 +109,11 @@ Json Result::json(bool data) const {
 }
 Exporter::Exporter(engine::Backend& backend, Identity identity, std::size_t limit)
     : backend_(backend), identity_(std::move(identity)), limit_(limit) {
-    const auto b = backend.identity();
-    if (identity_.decode != arithmetic_id || identity_.prefill != "prefill-exact" || identity_.cache != "F32" ||
+    validate_backend();
+}
+void Exporter::validate_backend() const {
+    const auto b = backend_.identity();
+    if (!backend_.exact_prompt_state(b) || identity_.decode != arithmetic_id || identity_.prefill != "prefill-exact" || identity_.cache != "F32" ||
         identity_.weights.empty() || identity_.route.empty() || identity_.rope.empty() || identity_.chat_template.empty() ||
         required(b,"identity").as_string() != identity_.decode || required(b,"model_hash").as_string() != identity_.weights ||
         required(b,"rope_hash").as_string() != identity_.rope || required(b,"cache_dtype").as_string() != identity_.cache)
@@ -120,6 +123,7 @@ void Exporter::release(const std::string& handle) {
     if (!prefixes_.erase(handle)) throw std::invalid_argument("unknown feature stream handle");
 }
 Result Exporter::export_features(const Request& r) {
+    validate_backend();
     const auto& c = backend_.config();
     if (r.identity != identity_) throw std::invalid_argument("feature identity mismatch");
     if (r.prefix.has_value() == !r.stream_handle.empty()) throw std::invalid_argument("choose prefix_ids/messages or stream_handle");
@@ -180,6 +184,7 @@ Result Exporter::export_features(const Request& r) {
     return result;
 }
 Result Exporter::export_features(const Request& r, engine::StreamState& prefix) {
+    validate_backend();
     const auto& c = backend_.config();
     if (r.identity != identity_) throw std::invalid_argument("feature identity mismatch");
     if (!r.chunk_rows || r.chunk_rows > 8 || r.branches.empty()) throw std::invalid_argument("branches and chunk_rows in 1..8 required");

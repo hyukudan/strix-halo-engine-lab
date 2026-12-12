@@ -795,7 +795,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
         if (row.active) {
             auto* tx = dynamic_cast<DeviceStream::Impl::Txn*>(row.transaction);
             if (!tx || tx->published || tx->failed || (tx->rows && (!tx->reserved || !tx->evaluated)) || tx->stream->poisoned ||
-                !same_config(tx->stream->config, c))
+                tx->start < tx->stream->complete_at || !same_config(tx->stream->config, c))
                 throw std::runtime_error("invalid device row transaction");
             if (row.token >= c.vocab || row.position >= tx->stream->admitted || row.position >= b.table_positions ||
                 row.output_row >= plans.size() || !outputs.insert(row.output_row).second)
@@ -1155,7 +1155,8 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     });
                     b.normalize("pre_ffn_norm", b.residual, y.pre_ffn_norm, b.x, n, c.hidden, true);
                 }
-                if (b.options.fusion && !b.rotated(y.gate) && !b.rotated(y.up) &&
+                if (b.options.fusion && a8::gate_fusion_compatible(b.stats.a8,y.gate.format,y.up.format) &&
+                    !b.rotated(y.gate) && !b.rotated(y.up) &&
                     y.gate.format != WeightFormat::exl3_mul1 && y.up.format != WeightFormat::exl3_mul1) {
                     b.stats.pass_weight_bytes +=
                         std::size_t(y.gate.outputs) * y.gate.row_bytes * (b.options.shared_weights ? 1 : n);
@@ -1174,7 +1175,8 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                         for (auto& source : b.a8_source)
                             if (source == b.gate.data())
                                 source = nullptr;
-                        if (quantized && product)
+                        if (!quantized) throw std::runtime_error("g4-a8-v1 fused gate/up was not launched");
+                        if (product)
                             b.a8_source[1 - slot] = b.gate.data();
                     }
                     if (!quantized)

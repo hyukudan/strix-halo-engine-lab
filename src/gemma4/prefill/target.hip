@@ -26,8 +26,7 @@ namespace strix::gemma4::gpu {
 struct FlashPrefillPack {
     struct Layer {
         Buffer buffer;              // FP16 K [capacity][width] then V^T [width][capacity] (prefill::attention_flash)
-        std::uint64_t packed = 0;   // rows [0, packed) valid
-        std::uint64_t pending = 0;  // rows written by the current pass, valid once it completes
+        attn::DerivedPrefix prefix; // only committed rows are reusable by later transactions
         std::uint32_t capacity = 0; // the stream's admitted context rounded up to 16
     };
     std::vector<Layer> layer; // by producer layer (global producers only are used)
@@ -630,6 +629,8 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         const auto rows = unsigned(s.tokens.size());
         if (!tx || tx->published || tx->failed || tx->evaluated || tx->rows || tx->stream->poisoned || !gpu::same_config(tx->stream->config, c))
             throw std::invalid_argument("invalid prefill transaction");
+        if (tx->start < tx->stream->complete_at && !pair_stage.pipe)
+            throw std::invalid_argument("incomplete pipeline KV cannot serve a local prefill");
         if (!rows || s.tokens.size() > b.rows_capacity || tx->start > tx->stream->admitted || s.tokens.size() > tx->stream->admitted - tx->start ||
             tx->start > b.table_positions || s.tokens.size() > b.table_positions - tx->start)
             throw std::invalid_argument("prefill row or position bounds");
@@ -658,6 +659,9 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     const bool stage_a = ps.pipe && ps.rank == 0, stage_b = ps.pipe && ps.rank == 1;
     if ((stage_a || stage_b) && (parts.size() != 1 || all_logits || (stage_a && logits) || ps.cut == 0 || ps.cut >= c.layers))
         throw std::invalid_argument("pair prefill runs one stream per pass, stage A without logits, 0 < cut < layers");
+    if (!stage_a && !stage_b)
+        for (const auto& p : parts)
+            if (p.tx->start < p.tx->stream->complete_at) throw std::invalid_argument("incomplete pipeline KV");
     const unsigned first_layer = stage_b ? ps.cut : 0, end_layer = stage_a ? ps.cut : c.layers;
     static const bool pair_breakdown = [] { const auto* v = ::strix::levers::raw("STRIX_G4_PAIR_BREAKDOWN"); return v && std::string_view(v) == "1"; }();
     if ((stage_a || stage_b) && pair_breakdown && !impl_->profile) set_profile(true);
@@ -821,7 +825,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         // cut from pair_kv_first_row on (prefill/pair.hpp).
         const bool seam_taps = ps.taps;
         if (stage_b && taps && !seam_taps) throw std::logic_error("pair prefill: stage B reads taps the seam does not carry");
-        const auto seam_bytes = [&] { return pair_seam_bytes(c, ps.cut, n, parts.front().tx->start, ps.prompt_rows, seam_taps); };
+        const auto seam_bytes = [&] { return pair_seam_bytes(c, ps.cut, n, parts.front().tx->start, ps.pipeline_rows, seam_taps); };
         const auto seam = [&](strix::pair::PipeFrame& frame, bool save) {
             std::size_t offset = 0;
             const auto piece = [&](void* device, std::size_t bytes, bool wanted = true) {
@@ -834,7 +838,8 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             auto* tx = parts.front().tx;
             for (unsigned l = 0; l < ps.cut; ++l) if (c.layer[l].producer == l) {
                 const auto row_bytes = std::size_t(tx->stream->cache[l].width) * sizeof(float);
-                const auto first = pair_kv_first_row(c, ps.cut, l, tx->start, n, ps.prompt_rows);
+                const auto first = pair_kv_first_row(c, ps.cut, l, tx->start, n, ps.pipeline_rows);
+                if (!save) tx->coverage.omit(l, first, ps.pipeline_rows);
                 const auto at = [&](auto& buffer) { return static_cast<void*>(static_cast<char*>(static_cast<void*>(buffer.data())) + first * row_bytes); };
                 piece(at(tx->overlay[l].k), (n - first) * row_bytes); piece(at(tx->overlay[l].v), (n - first) * row_bytes);
             }
@@ -851,7 +856,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             auto& frame = ps.pipe->acquire(ps.sequence);
             ps.wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - waited).count();
             const auto& h = frame.header;
-            if (h[PairWord::start] != parts.front().tx->start || h[PairWord::rows] != n || h[PairWord::tokens] != chunk_hash() ||
+            if (h[PairWord::frontier] != ps.pipeline_rows || h[PairWord::start] != parts.front().tx->start || h[PairWord::rows] != n || h[PairWord::tokens] != chunk_hash() ||
                 h[PairWord::bytes] != seam_bytes())
                 throw std::runtime_error("pair prefill seam chunk does not match this stage's chunk (position, rows, tokens)");
             (void)seam(frame, false);
@@ -923,29 +928,31 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             std::size_t calls = 0;
             for (const auto& seg : live_parts) calls += narrowed ? 1U : attention_piece_count(seg.tx->start, seg.rows);
             const bool many = parts.size() > 1 || calls > live_parts.size();
-            const auto attend = [&](const Part& p, std::uint64_t start, bool continued) {
+            const auto attend = [&](const Part& p, std::uint64_t start) {
             const auto rows = p.rows;
             auto* q = b.q.as<float>() + std::size_t(p.first) * c.heads * d;
             auto* att = b.att.as<float>() + std::size_t(p.first) * c.heads * d;
             const auto* reads = layer_reads + read_base + p.first;
             if (b.stats.attention == AttentionMode::flash && global) {
-                // Stream-owned pack of the producer: rows [0, packed) are converted committed rows; this pass adds
-                // [min(packed, start), start + rows) once, at the producer layer (sharing layers read it as is).
+                // The first reader converts any gap from authoritative KV plus the
+                // overlay. On a pipeline cut this can be an alias of a remote producer.
                 auto& stream = *p.tx->stream;
                 if (!stream.flash_pack) {
-                    stream.flash_pack = std::make_shared<gpu::FlashPrefillPack>();
-                    stream.flash_pack->layer.resize(c.layers);
+                    auto created = std::make_shared<gpu::FlashPrefillPack>();
+                    created->layer.resize(c.layers);
+                    stream.flash_pack = std::move(created);
                 }
                 auto& fp = stream.flash_pack->layer[a.producer];
                 const auto width = c.kv_heads * d, capacity = (stream.admitted + 15U) / 16U * 16U;
                 if (fp.capacity != capacity) {
+                    fp.prefix.invalidate();
                     fp.buffer.resize(flash_packed_bytes(capacity, width));
-                    fp.capacity = capacity; fp.packed = fp.pending = 0;
+                    fp.capacity = capacity;
                 }
-                const bool pack = a.producer == l;
-                // A continued piece packs from its own start: the previous piece of the pass packed the rows before it.
-                const auto from = continued ? start : std::min<std::uint64_t>(fp.packed, start);
-                if (pack) fp.pending = start + rows;
+                auto& updates = p.tx->flash_updates;
+                if (updates.empty()) updates.resize(c.layers);
+                const auto from = updates[a.producer].extend(fp.prefix, p.tx->start, start + rows);
+                const bool pack = from < start + rows;
                 b.grow(b.flash_workspace, flash_workspace_bytes(chunk_rows, c.heads, 512));
                 prefill::attention_flash(q, reads, rows, c.heads, d, att, b.failure.as<unsigned>(), b.queue, fp.buffer.data(),
                                          capacity, unsigned(start + rows - from / 16U * 16U), pack, from,
@@ -981,10 +988,10 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             for (const auto& seg : live_parts) {
                 // The narrowed tail is the pass's last row: its own position (the flash route packs and attends up to it;
                 // the canonical / row-loop routes read positions from the descriptors and ignore `start`).
-                if (narrowed) { attend(seg, seg.tx->start + seg.tx->rows - 1U, false); continue; }
+                if (narrowed) { attend(seg, seg.tx->start + seg.tx->rows - 1U); continue; }
                 for_each_attention_piece(seg.tx->start, seg.rows, [&](const AttentionPiece& piece) {
                     attend(Part{seg.tx, seg.first + piece.offset, piece.rows, unsigned((piece.start + piece.rows + 63U) / 64U * 64U)},
-                           piece.start, piece.offset != 0);
+                           piece.start);
                 });
             }
             });
@@ -1044,6 +1051,10 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         if (want_taps && device_finite && !taps_checked && !stage_a) { b.finite(b.taps, std::size_t(n) * result.tap_width); taps_checked = true; }
         if (pinned && want_taps && !taps_issued && !stage_a) { b.drain_taps(n, result.tap_width); taps_issued = true; }
         if (stage_a) {
+            // This stage never computes the later owners. Its private stream
+            // cannot be used as a full-state checkpoint.
+            for (unsigned l = ps.cut; l < c.layers; ++l)
+                if (c.layer[l].producer == l) parts.front().tx->coverage.omit(l, n, UINT64_MAX);
             // Snapshot the seam on this queue (the next chunk may reuse every buffer after seal), then hand
             // the frame to the pipe's wire thread; this stage's next chunk overlaps stage B's work on this one.
             ps.queue = b.queue;
@@ -1055,7 +1066,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             h[PairWord::magic] = pair_seam_magic; h[1] = ps.sequence; h[PairWord::start] = parts.front().tx->start;
             h[PairWord::rows] = n; h[PairWord::cut] = ps.cut; h[PairWord::identity] = ps.identity;
             h[PairWord::tokens] = chunk_hash(); h[PairWord::x_ready] = x_ready ? 1U : 0U;
-            h[PairWord::bytes] = seam_bytes(); h[41] = ps.pipe->count();
+            h[PairWord::frontier] = ps.pipeline_rows; h[PairWord::bytes] = seam_bytes(); h[41] = ps.pipe->count();
             frame.resize(std::size_t(h[PairWord::bytes]));
             if (seam(frame, true) != h[PairWord::bytes]) throw std::logic_error("pair prefill seam layout");
             frame.staging->seal(std::size_t(h[PairWord::bytes]));
@@ -1125,10 +1136,6 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
                 b.get(result.hidden.data() + s * c.hidden, b.x, std::size_t(c.hidden) * sizeof(float), hidden_row(s) * c.hidden * sizeof(float));
         }
         for (const auto& p : parts) p.tx->evaluated = true;
-        // The pass completed with a zero failure word: its flash pack rows are valid (as fp16_mirror_confirm).
-        for (const auto& p : parts)
-            if (p.tx->stream->flash_pack)
-                for (auto& fp : p.tx->stream->flash_pack->layer) fp.packed = std::max(fp.packed, fp.pending);
         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
         result.host_ms = ms(launched_at - entered) + ms(Clock::now() - synced_at);
     } catch (...) {

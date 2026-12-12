@@ -316,6 +316,15 @@ void equivalent(e::SessionEngine& engine,s::KvHandle h,const Reference& ref) {
     backend.enabled=true;unsigned drafts=0;
     e::SessionEngine drafted(backend,[&]()->std::unique_ptr<e::DraftSession>{++drafts;return nullptr;},{},mutex,1,0,0);
     auto d=drafted.store().acquire();refuses([&]{drafted.prefill(ids,d);});CHECK(drafts==0);CHECK(!drafted.caps().external_append);
+    // A matching arithmetic string alone cannot authorize a different cache
+    // representation or a model carrying changed-order weight views.
+    model.cache_dtype="F16";CHECK(!backend.host.input_continuation_supported());
+    model.cache_dtype="F32";
+    const auto format=model.tensors.back().view.format;
+    model.tensors.back().view.format=g::WeightFormat::exl3_mul1;
+    CHECK(!backend.host.input_continuation_supported());
+    model.tensors.back().view.format=format;
+    CHECK(backend.host.input_continuation_supported());
     model.identity="unqualified-test-identity";CHECK(!backend.host.input_continuation_supported());
     e::SessionEngine identity(backend,{}, {},mutex,1,0,0);auto bad_identity=identity.store().acquire();
     refuses([&]{identity.prefill(ids,bad_identity);});CHECK(!identity.caps().external_append && !identity.caps().lane_resume);

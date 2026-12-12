@@ -19,6 +19,10 @@ AttentionMode attention_mode() {
     static const auto mode = [] { const auto* p = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_ATTN"); return resolve_attention(p ? p : ""); }();
     return mode;
 }
+bool absolute_segments_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_G4_PREFILL_FLASH_ABSSEG", false, EnvFlagMatch::exact);
+    return enabled;
+}
 bool attention_pack_enabled() {
     static const bool enabled = [] { const auto* p = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_ATTN_PACK"); return !p || std::string_view(p) != "0"; }();
     return enabled;

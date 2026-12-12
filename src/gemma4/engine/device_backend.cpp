@@ -31,13 +31,16 @@ public:
                 std::shared_ptr<const DecodeAttentionBands> bands = {})
         : owned_(std::move(stream)), state_(*owned_), accounted_(accounted), admitted_(admitted), bands_(std::move(bands)) {}
     std::unique_ptr<StreamState> fork(std::uint32_t admitted) const override {
-        return std::make_unique<DeviceState>(state_.fork(admitted),accounted_,admitted,bands_);
+        auto copy = state_.fork(admitted);
+        if (!copy) return nullptr;
+        return std::make_unique<DeviceState>(std::move(copy),accounted_,admitted,bands_);
     }
     void bind_request(std::uint32_t prompt_tokens, std::uint32_t lanes) override {
         if (bands_ && *bands_) state_.bind_decode_attention((*bands_)(prompt_tokens,admitted_,lanes));
     }
     std::string decode_attention() const override {
-        if (!bands_ || !*bands_ || state_.decode_attention() < 0) return {};
+        if (!bands_ || !*bands_) return gpu::fast_decode_attention_name(gpu::fast_decode_attention_format());
+        if (state_.decode_attention() < 0) return {};
         const auto form = state_.decode_attention();
         return gpu::fast_decode_attention_name(form == 2 ? gpu::MirrorFormat::kv8 : form == 1 ? gpu::MirrorFormat::f16
                                                                                               : gpu::MirrorFormat::none);
@@ -156,9 +159,11 @@ public:
         if (wmma_route) metadata_.set("prefill_attention",prefill::attention_name(attention));
         metadata_.set("prefill_route",exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
                                        : a8_route ? "a8-many-row" : many_row ? "many-row" : "rows8");
-        metadata_.set("prefill_identity",packed_ple ? profile::packed_ple_identity :
+        metadata_.set("decode_attention",decode_attention);
+        metadata_.set("prefill_identity",prefill::split_identity(packed_ple ? profile::packed_ple_identity :
                                           exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
-                                          : a8_route ? "prefill-a8" : "prefill-exact");
+                                          : a8_route ? "prefill-a8" : "prefill-exact", attention,
+                                           attention == prefill::AttentionMode::flash && prefill::absolute_segments_enabled()));
         if (packed_ple && inspect) metadata_.set("prefill_packed_ple_admission","pending-device");
         if (a8_route) std::cerr << "gemma4 prefill route a8-many-row (g4-a8-v1 linears, 512-row chunks)\n";
         // Exact and a8 linears match their decode identity; WMMA routes never do.

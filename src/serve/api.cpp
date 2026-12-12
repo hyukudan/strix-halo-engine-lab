@@ -38,6 +38,23 @@
 #include <set>
 
 namespace strix::serve {
+std::optional<double> serial_temperature_override(const TokenSamplingPolicy& policy, bool explicit_temperature) {
+    if (explicit_temperature || (policy.temperature != 0.0F &&
+        policy.temperature != omitted_token_sampling_temperature(policy.top_k, policy.top_p, policy.min_p)))
+        return policy.temperature;
+    return {};
+}
+void configure_serial_sampling(ApiConfig& config, const TokenSamplingPolicy& policy, bool explicit_temperature) {
+    config.infer_filter_temperature = true;
+    config.float_sampling_parameters = true;
+    config.maximum_temperature = kMaxSamplingTemperature;
+    config.maximum_seed = UINT64_MAX;
+    config.default_temperature = serial_temperature_override(policy, explicit_temperature);
+    config.default_top_p = policy.top_p;
+    config.default_top_k = policy.top_k;
+    config.default_min_p = policy.min_p;
+    config.default_seed = policy.seed;
+}
 namespace {
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
@@ -699,6 +716,7 @@ struct ApiService::Impl {
         Json out = Json::object();
         out.set("object", Json("strix.capabilities")); out.set("version", Json(1));
         out.set("model", Json(config.model_id)); out.set("context_tokens", Json(context_tokens));
+        if (config.minimum_prompt_tokens) out.set("minimum_prompt_tokens", Json(std::uint64_t(config.minimum_prompt_tokens)));
         Json endpoints = Json::object();
         for (const char* name : {"chat", "completions", "messages"}) endpoints.set(name, Json(true));
         endpoints.set("responses", Json(config.responses)); out.set("endpoints", std::move(endpoints));
@@ -720,7 +738,7 @@ struct ApiService::Impl {
         filter("top_p", parse_json("{\"min\":0,\"min_exclusive\":true,\"max\":1}"), support.top_p);
         filter("min_p", parse_json("{\"min\":0,\"max\":1,\"max_exclusive\":true}"), support.min_p);
         filter("top_k", parse_json("{\"min\":0,\"max\":4294967295}"), support.top_k);
-        filter("seed", Json(Json::Object{{"min", 0}, {"max", Json(static_cast<std::uint64_t>(INT64_MAX))}}), support.seed);
+        filter("seed", Json(Json::Object{{"min", 0}, {"max", Json(config.maximum_seed)}}), support.seed);
         sampling.set("filters", std::move(filters));
         sampling.set("defaults", resolve_filters(Json::object()).filters);
         sampling.set("seed_echo", Json(engine_samples && config.stream_receipts));
@@ -912,31 +930,38 @@ struct ApiService::Impl {
     }
     ResolvedSampling resolve_filters(const Json& body) const {
         ResolvedSampling s;
-        const auto resolve = [&](const char* key, const auto& server, auto builtin) {
+        const auto resolve = [&](const char* key, const auto& server, auto builtin, const auto& convert) {
             const auto* request = body.find(key);
             const bool supplied = request && !request->is_null();
             Json entry = Json::object();
-            entry.set("value", supplied ? *request : server ? Json(static_cast<decltype(builtin)>(*server)) : Json(builtin));
+            const auto value = supplied ? *request : server ? Json(static_cast<decltype(builtin)>(*server)) : Json(builtin);
+            const auto operand = convert(value);
+            entry.set("value", config.float_sampling_parameters ? Json(operand) : value);
             entry.set("source", Json(supplied ? "request" : server ? "server" : "builtin"));
             s.filters.set(key, entry);
-            return *entry.find("value");
+            return operand;
         };
-        const auto real = [](const Json& value, const char* field, double low, double high, bool open_low, bool open_high) {
-            try { return finite_number(value, field, low, high, open_low, open_high); }
-            catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+        const auto real = [&](const char* field, const auto& server, double builtin, double high,
+                              bool open_low = false, bool open_high = false) {
+            return resolve(field, server, builtin, [&](const Json& value) {
+                try {
+                    const auto number = finite_number(value, field, 0, high, open_low, open_high);
+                    if (!config.float_sampling_parameters) return number;
+                    if (!sampling_parameter_valid(number, 0, high, open_low, open_high))
+                        throw RequestFieldError(field, std::string(field) + " is outside the sampler's float range");
+                    return static_cast<double>(static_cast<float>(number));
+                } catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+            });
         };
-        s.top_k = static_cast<std::uint32_t>(unsigned_integer(resolve("top_k", config.default_top_k, std::uint64_t{0}), "top_k", UINT32_MAX));
-        s.top_p = real(resolve("top_p", config.default_top_p, 1.0), "top_p", 0, 1, true, false);
-        s.min_p = real(resolve("min_p", config.default_min_p, 0.0), "min_p", 0, 1, false, true);
+        s.top_k = static_cast<std::uint32_t>(resolve("top_k", config.default_top_k, std::uint64_t{0},
+            [](const Json& value) { return unsigned_integer(value, "top_k", UINT32_MAX); }));
+        s.top_p = real("top_p", config.default_top_p, 1.0, 1, true);
+        s.min_p = real("min_p", config.default_min_p, 0.0, 1, false, true);
         const double builtin_temperature = config.infer_filter_temperature
             ? omitted_token_sampling_temperature(s.top_k, static_cast<float>(s.top_p), static_cast<float>(s.min_p))
             : 0.0;
-        s.temperature = real(resolve("temperature", config.default_temperature, builtin_temperature),
-                             "temperature", 0, config.maximum_temperature, false, false);
+        s.temperature = real("temperature", config.default_temperature, builtin_temperature, config.maximum_temperature);
         s.requested_sample = s.temperature > 0.0;
-        if (config.float_sampling_parameters) {
-            s.temperature=static_cast<float>(s.temperature);s.top_p=static_cast<float>(s.top_p);s.min_p=static_cast<float>(s.min_p);
-        }
         return s;
     }
     ResolvedSampling sampling(const Json& body, std::string& note, bool allow_constraints = false) const {
@@ -944,7 +969,7 @@ struct ApiService::Impl {
         auto s = resolve_filters(body);
         if (config.default_seed) { s.seed = *config.default_seed; s.seeded = true; s.seed_source = "server"; }
         if (const auto* seed = body.find("seed"); seed && !seed->is_null()) {
-            s.seed = unsigned_integer(*seed, "seed", INT64_MAX); s.seeded = true; s.seed_source = "request";
+            s.seed = unsigned_integer(*seed, "seed", config.maximum_seed); s.seeded = true; s.seed_source = "request";
         }
         if (s.requested_sample && !engine_samples) {
             note = "temperature ignored: this engine decodes greedy (exact)";
@@ -1636,6 +1661,9 @@ struct ApiService::Impl {
         std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {},
         std::uint32_t session_anchor = 0) {
         const levers::RequestScope lever_scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
+        if (prompt.size() < config.minimum_prompt_tokens)
+            throw ApiError(400, "invalid_request_error", "prompt requires at least " +
+                std::to_string(config.minimum_prompt_tokens) + " tokens", "prompt");
         if (sampling.requested_sample && !engine_samples && config.sampling_policy == "reject")
             throw ApiError(400, "invalid_request_error", "sampling is refused on this server (sampling policy reject): send temperature 0 and no top_k, top_p or min_p", "temperature");
         (void)bool_or(body, "return_token_ids", false); // reject malformed presentation before admission

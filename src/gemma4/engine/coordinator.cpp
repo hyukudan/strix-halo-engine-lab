@@ -64,12 +64,10 @@ std::optional<TokenSampler> Sampling::make_sampler() const {
 }
 Sampling sampling_from_request(const strix::serve::SamplingParameters& parameters, std::uint64_t draws) {
     // Validate the request precision before rounding to the shared sampler's policy.
-    require(parameters.temperature >= 0 && parameters.temperature <= 100, "invalid sampling temperature");
-    require(parameters.top_p > 0 && parameters.top_p <= 1, "invalid sampling top_p");
-    require(parameters.min_p >= 0 && parameters.min_p < 1, "invalid sampling min_p");
-    const auto temperature = float(parameters.temperature);
-    require(parameters.temperature == 0 || temperature > 0, "sampling temperature is too small");
-    return {temperature,float(parameters.top_p),parameters.top_k,parameters.seed,draws,float(parameters.min_p)};
+    require(sampling_parameter_valid(parameters.temperature, 0, kMaxSamplingTemperature), "invalid sampling temperature");
+    require(sampling_parameter_valid(parameters.top_p, 0, 1, true), "invalid sampling top_p");
+    require(sampling_parameter_valid(parameters.min_p, 0, 1, false, true), "invalid sampling min_p");
+    return {float(parameters.temperature),float(parameters.top_p),parameters.top_k,parameters.seed,draws,float(parameters.min_p)};
 }
 bool logits_digest_enabled() {
     static const bool enabled = [] {
@@ -598,6 +596,7 @@ std::optional<std::uint64_t> Coordinator::turn_work_bound() const {
     // HostTarget's worker geometry stays host-only. Native implementations
     // supply their own resolved allocation/capacity bound below.
     const auto identity=backend_.identity();
+    if(!backend_.exact_prompt_state(identity)) return {};
     const auto* kind=identity.find("backend");
     if(kind && kind->as_string()!="host-reference") {
         const auto n=backend_.native_turn_work_bound();return n && *n ? n : std::nullopt;

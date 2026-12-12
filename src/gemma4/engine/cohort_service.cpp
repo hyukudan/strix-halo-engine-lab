@@ -242,9 +242,9 @@ class PlainService final : public sv::SessionService {
 public:
     PlainService(const ServePreparation& p, SessionAssets assets, const std::string& input)
         : assets_(std::move(assets)), settings_(p),
-          stops_{assets_.tokenizer->find("<eos>"), assets_.tokenizer->find("<turn|>")},
+          stops_(gemma4::serve::Adapter(assets_.tokenizer).stop_ids()),
           backend_(std::make_unique<Slots>(*assets_.backend), assets_.backend->config().max_positions, kFrame,
-                   static_cast<std::uint32_t>(cohort_serve_slots(p.deployment_slots)),
+                   p.deployment_slots,
                    [](Slots& slots, const sv::CohortPrefillScope& scope, bool) { slots.prefill_scope(scope); }, kRows),
           session_(queue_, backend_, schedule(backend_.max_positions()), request_hooks(assets_.backend->config().vocab)),
           api_(configure(), sv::ApiTokenizerBinding(gemma4::serve::api_tokenizer(assets_.tokenizer)), queue_,
@@ -278,12 +278,8 @@ private:
         const auto& request = settings_.options.request;
         config.deployment = router_deployment(settings_.deployment, *assets_.backend, request, bool(assets_.drafts),
                                               strix::profile::name(settings_.options.profile.name));
-        config.default_temperature = request.sampling.temperature;
-        config.default_top_p = request.sampling.top_p;
-        config.default_top_k = request.sampling.top_k;
-        config.default_min_p = request.sampling.min_p;
-        config.default_seed = request.sampling.seed;
-        config.float_sampling_parameters = true;
+        sv::configure_serial_sampling(config,request.sampling.policy(),request.sampling.explicit_temperature);
+        config.minimum_prompt_tokens = 1U;
         config.default_max_tokens = static_cast<std::uint32_t>(request.max_tokens);
         config.strict_context_limit = true;
         config.request_timings = true;
@@ -301,7 +297,7 @@ private:
 
     SessionAssets assets_;
     ServePreparation settings_;
-    std::array<std::uint32_t, 2> stops_;
+    std::vector<std::uint32_t> stops_;
     sv::FixedKvCohort<Slots> backend_;
     sv::GenerationQueue queue_;
     sv::CohortSession session_;

@@ -39,6 +39,27 @@ queued submission and bounded window. `dflash` accepts `on`, `auto` and `off`.
 keeps it off. Burst and paged lookup retain their shared explicit controls,
 `STRIX_BLOCK_DRAFT_BURST` and `STRIX_PAGED_TRIGRAM_LOOKUP`.
 
+CLI and HTTP infer temperature 1 when an active top-k, top-p or min-p filter
+is the only sampling control. The default without filters is greedy. An
+explicit zero remains greedy. The sampler uses FP32 operands, accepts
+temperatures through 100 and validates positive underflow before conversion.
+The coordinator accepts a single prompt ID. The packed and opt-in chat cohorts
+require at least two. The capabilities response states the minimum.
+
+The coordinator and packed routes refuse active penalties and logit bias.
+The opt-in chat cohort applies these transforms to one target row at a time
+and disables drafting for the request. Neutral values remain admissible.
+Chat and completion stop IDs include the tool-response boundary. The streaming
+parser retains incomplete channel delimiters across tokens.
+
+The CLI route choice takes precedence over the environment. Both select the
+cohort before backend loading, including when a packed backend has a drafter.
+Cohort requests and restored lanes use fixed startup decode attention. The
+coordinator resolves its eligible bands at admission using the live lane count
+and keeps that choice for the request. Receipts identify the selected form.
+Cohort width accepts 1 through 32 slots, subject to deployment admission.
+An explicit width overrides the environment. Disabling batching selects one.
+
 `STRIX_G4_SERVE_PREFIX` defaults on for batched serving. Retention uses at most
 16 entries and `STRIX_G4_SERVE_PREFIX_MB` MiB (default 4096). The adapter retains
 only states whose backend prefill matches decode and whose complete payload is

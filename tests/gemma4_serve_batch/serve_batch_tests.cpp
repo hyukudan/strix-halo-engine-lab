@@ -277,7 +277,6 @@ void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Token
     CHECK(capability.find("scheduler") && capability.find("scheduler")->as_string() == "cohort");
     const auto* group = capability.find("prefill_group");
     CHECK(group && group->find("effective") && group->find("effective")->as_bool());
-    std::thread owner([&] { service->runtime().run(); });
     std::vector<std::thread> clients;
     for (unsigned i = 0; i < requests; ++i)
         clients.emplace_back([&, i] {
@@ -287,6 +286,21 @@ void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Token
             req.body = bodies[i].dump();
             service->handle(req, writers[i]);
         });
+    // The test requires grouped work. Start the owner after a full wave
+    // has actually entered the queue, independent of OS thread scheduling.
+    inspect.path = "/api/status";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+        Writer status;
+        service->handle(inspect, status);
+        if (status.status != 200) break;
+        const auto report = sv::parse_json(status.body);
+        const auto* queue = report.find("queue");
+        if (queue && queue->find("queued") && queue->find("queued")->as_int() >=
+                static_cast<std::int64_t>(settings.deployment_slots)) break;
+        std::this_thread::yield();
+    }
+    std::thread owner([&] { service->runtime().run(); });
     for (auto& client : clients) client.join();
     service->runtime().shutdown();
     owner.join();

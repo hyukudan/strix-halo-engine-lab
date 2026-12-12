@@ -48,12 +48,15 @@ inline session::paged_kv::ModePolicy require_paged_kv(profile::Name tier,
     return paged_levers::require_family_kv(policy, tier, false, kPagedKvRoute);
 }
 
-// STRIX_ROT_LUT_PACK has no binding on this engine (strix/family_unbound_levers.hpp): a set pack is refused by name.
+// The single-device loader owns a pack it checked, including auto discovery.
+// Routes without that binding must still refuse an explicit pack by name.
 // The paged KV switch and the draft multipliers are this file's own bindings.
 inline constexpr family_unbound::Route kUnboundLevers{kFamily, "gemma4 forward", true, false, true, true, nullptr};
 inline void require_unbound_levers(profile::Name tier, std::ostream& log,
-    const family_unbound::Lookup& env = family_unbound::process_env()) {
-    family_unbound::require(kUnboundLevers, env, tier, false, log);
+    const family_unbound::Lookup& env = family_unbound::process_env(), bool checked_pack = false) {
+    auto route = kUnboundLevers;
+    route.rot_lut_pack = checked_pack;
+    family_unbound::require(route, env, tier, false, log);
 }
 
 // What a run admitted, resolved once at startup (the declines are recorded there).

@@ -39,6 +39,15 @@ struct TokenSamplingPolicy {
 
 inline constexpr float kMaxSamplingTemperature = 100.0F;
 
+// Validate both the spelling's value and the operand the sampler will use.
+// In particular a positive underflow must never silently select greedy.
+[[nodiscard]] constexpr bool sampling_parameter_valid(double value, double lower, double upper,
+                                                       bool open_lower = false, bool open_upper = false) noexcept {
+    if (!(value >= lower && value <= upper)) return false;
+    const auto narrowed = static_cast<float>(value);
+    return !(value > 0.0 && narrowed == 0.0F) && (!open_lower || narrowed > lower) && (!open_upper || narrowed < upper);
+}
+
 [[nodiscard]] bool token_sampling_enabled(const TokenSamplingPolicy&) noexcept;
 // Throws unless temperature is finite in [0, 100], top_p in (0, 1], min_p in [0, 1).
 void validate_token_sampling_policy(const TokenSamplingPolicy&);

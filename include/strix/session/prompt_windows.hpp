@@ -46,6 +46,22 @@ void append_chunks(std::span<const Token> prompt, std::size_t max_rows, Append&&
     return std::min<std::size_t>(available, chunk - position % chunk);
 }
 
+// Extent actually run by a fresh pipeline. The scalar tail and anchor can
+// still be pending. Both ranks must use the same chunk callback as execution.
+struct GroupedPrefix {
+    std::size_t chunks = 0, rows = 0;
+};
+template<class Next>
+[[nodiscard]] constexpr GroupedPrefix grouped_prefix(std::size_t prompt, std::size_t chunk, Next next) {
+    GroupedPrefix result;
+    while (const auto n = next(prompt, result.rows, result.rows, chunk)) {
+        if (n > prompt - result.rows || n > chunk) throw std::invalid_argument("invalid grouped prompt extent");
+        result.rows += n;
+        ++result.chunks;
+    }
+    return result;
+}
+
 struct Rule {
     std::uint32_t align = 8;      // window start and rows are multiples of align
     std::uint32_t min_rows = 16;  // smallest window (a multiple of align)

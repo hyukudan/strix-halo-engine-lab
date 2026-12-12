@@ -16,7 +16,8 @@ namespace strix {
 //        logit = logit > 0 ? logit / repetition : logit * repetition      (a negative logit moves further down)
 //   2. every reply token id with count c >= 1:  logit -= presence;  logit -= frequency * c
 // The neutral values (0, 0, 1) apply nothing: a caller that tests active() first keeps its unpenalized route and its
-// bits. The arithmetic is FP64 per operation, rounded to FP32 after each step.
+// bits. Repetition uses FP64 then rounds to FP32. Presence and the FP64
+// frequency-count product each round to FP32 before their FP32 subtraction.
 struct TokenPenalties {
     double presence = 0.0, frequency = 0.0, repetition = 1.0;
     [[nodiscard]] constexpr bool active() const noexcept {
