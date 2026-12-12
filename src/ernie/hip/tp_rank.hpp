@@ -100,7 +100,8 @@ public:
     // environment; the default is the checkpoint-order rows. Both ranks agree them (pair::pair_arithmetic).
     TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
            bool speculate, bool wide_prefill, bool split_head, bool prompt_e4m3_f16 = false,
-           unsigned prefill_rows = kPrefillRows, bool decoded_tile = false, bool index_bf16 = false)
+           unsigned prefill_rows = kPrefillRows, bool decoded_tile = false, bool index_bf16 = false,
+           pair::ExactSchedule schedule = {})
         : rank_(rank), stream_(stream), wide_prefill_(wide_prefill), head_split_(split_head),
           prefill_rows_(pair::tp_prefill_rows(prefill_rows)),
           w_(model, tp_checkpoint_read_policy(rank, speculate), {}, decoded_tile, true, prompt_e4m3_f16,
@@ -125,8 +126,11 @@ public:
         const std::size_t standin = std::size_t{kFfnLatent} * wd::row_bytes(wd::Format::mxfp4_b32, kFfnExpertWidth);
         ffn_.standin = device_alloc<float>(standin / sizeof(float) + 1U);
         check(hipMemset(ffn_.standin, 0, standin), "stand-in");
-        forward_ = std::make_unique<RankForward>(w_, 0U, kLayers, positions, 1U, rows_cap, &ffn_, &join_);
+        forward_ = std::make_unique<RankForward>(w_, 0U, kLayers, positions, 1U, rows_cap, &ffn_, &join_,
+                                                 PrefillIu4{}, schedule.hca_group_sweep);
         head_ = std::make_unique<Head>(w_, kRows, !head_split_);  // replicated head: the screened head
+        if (!head_split_ && schedule.compact_head)
+            readback_ = std::make_unique<core::HeadReadback>(kRows, head_->vocab(), true);
         check(hipDeviceSynchronize(), "load sync");
         host_rows_.resize(std::size_t{rows_cap} * kFlat);
     }
@@ -255,6 +259,10 @@ private:
     void pick(const float* first, unsigned rows, std::span<std::uint32_t> top) {
         if (!head_split_ && !score_rows_ && head_->tokens(first, rows, top, stream_)) return;
         check(head_->rows(first, rows, stream_), "head");
+        if (readback_ && !score_rows_) {
+            readback_->read(head_->logits(), top, stream_);
+            return;
+        }
         const unsigned share = head_->vocab();  // the whole vocabulary, or this rank's half
         logits_.resize(std::size_t{rows} * share);
         check(hipMemcpyAsync(logits_.data(), head_->logits(), logits_.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
@@ -310,6 +318,7 @@ private:
     FfnTp ffn_{};
     std::unique_ptr<RankForward> forward_;
     std::unique_ptr<Head> head_;
+    std::unique_ptr<core::HeadReadback> readback_;
     std::vector<float> host_rows_, logits_;
     std::vector<float> pick_;   // this rank's (maximum, id) per row
     std::vector<float> picks_;  // rank 0's rows then rank 1's (maximum, id)

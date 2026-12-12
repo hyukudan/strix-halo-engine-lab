@@ -22,6 +22,9 @@ inline constexpr std::uint64_t kStateBytesPerRow = kLayers * (576U * sizeof(std:
 
 struct ServeSnapshot {
     std::uint32_t rows;
+    // A view can include generated sparse rows. Only its leading
+    // prompt-equivalent rows may be installed by restore_lane.
+    std::uint32_t reusable_rows;
     std::vector<std::byte> image;
 };
 
@@ -301,6 +304,7 @@ public:
             throw std::logic_error("ernie serve: prompt image includes sparse decode rows");
         auto snapshot = std::make_shared<ServeSnapshot>();
         snapshot->rows = rows;
+        snapshot->reusable_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, lane_reuse_limit(lane)));
         snapshot->image = device_.capture_image(lane, rows);
         const auto bytes = sizeof(ServeSnapshot) + snapshot->image.size();
         return {std::move(snapshot), bytes};
@@ -310,7 +314,7 @@ public:
             requested > settings_.context || requested % kPoolRows != 0U) return false;
         const auto& snapshot = *std::static_pointer_cast<const ServeSnapshot>(state.owner);
         const auto rows = static_cast<std::uint32_t>(requested);
-        if (rows > snapshot.rows) return false;
+        if (rows > snapshot.rows || rows > snapshot.reusable_rows) return false;
         invalidate(lane);
         device_.restore_image(lane, snapshot.rows, rows, snapshot.image);
         state_.restored(lane, rows);
@@ -331,6 +335,8 @@ public:
     }
     std::vector<std::uint8_t> encode_slot_state(const session::RankState& state) const {
         const auto& snapshot = *std::static_pointer_cast<const ServeSnapshot>(state.owner);
+        if (snapshot.rows > snapshot.reusable_rows)
+            throw std::logic_error("ernie serve: sparse decode rows cannot be exported as a prompt");
         session::state_image::Image image;
         image.layout = slot_state_layout();
         image.position = snapshot.rows;
@@ -349,7 +355,7 @@ public:
         if (image.regions[0].name != "lead" || image.regions[0].bytes.size() != device_.image_bytes(rows))
             throw std::runtime_error("ernie serve: invalid cache region shape");
         auto snapshot = std::make_shared<ServeSnapshot>();
-        snapshot->rows = rows;
+        snapshot->rows = snapshot->reusable_rows = rows;
         snapshot->image = std::move(image.regions[0].bytes);
         const auto size = sizeof(ServeSnapshot) + snapshot->image.size();
         return {std::move(snapshot), size};
@@ -368,6 +374,7 @@ private:
         const bool model = settings_.draft_depth != 0U && (settings_.draft == "auto" || settings_.draft == dspark_declaration.id);
         auto& slot = lanes_.at(lane);
         slot.retained.clear();
+        slot.prompt_rows = 0U;
         slot.noise = true;
         state_.reset(lane, model ? rows : 0U);
     }

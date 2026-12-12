@@ -6,6 +6,7 @@
 // requires the bits of the per-slot evaluation for every cap, for a full batch and for one-row batches; it also checks the
 // planner's tile capacity bound on uniform, same-experts and rotating routes.
 #include "ernie/ffn_witness.hpp"
+#include "ernie/hip/ffn_geometry.hpp"
 #include "attn_core/declared_order_reference.hpp"
 
 #include <array>
@@ -94,6 +95,34 @@ void check_verify_union(const std::vector<std::uint32_t>& ids, unsigned rows) {
     }
 }
 
+void check_sweep_capacity() {
+    namespace dev = strix::ernie::device;
+    static_assert(dev::kFfnExperts == kExperts && dev::kFfnTopK == kTopK);
+    constexpr auto held = dev::ffn_chunk_rows(8192U, false, false);
+    static_assert(held == 128U);
+    static_assert(dev::ffn_moe_bytes(held) == 103444ULL * 4U * held);
+    static_assert(dev::ffn_moe_bytes(8192U) - dev::ffn_moe_bytes(held) == 103444ULL * 4U * (8192U - 128U));
+    for (unsigned capacity : {1U, 8U, 16U, 17U, 63U, 64U, 127U, 128U, 129U, 204U, 205U, 2048U, 8192U}) {
+        for (unsigned flags = 0U; flags < 8U; ++flags) {
+            const bool tp = (flags & 1U) != 0U, grouped = (flags & 2U) != 0U, iu4 = (flags & 4U) != 0U;
+            const auto reserved = dev::ffn_chunk_rows(capacity, tp, grouped, iu4);
+            ER_CHECK(reserved == (flags ? capacity : std::min(capacity, 128U)), "scratch route %u", flags);
+            for (const bool active : {false, grouped || iu4}) {
+                const auto step = dev::ffn_chunk_rows(reserved, tp, active);
+                const auto old_step = tp || active ? capacity : std::min(capacity, 128U);
+                ER_CHECK(step == old_step && step <= reserved, "changed FFN pass boundaries");
+                for (unsigned first = 0; first < capacity; first += step) {
+                    const unsigned n = std::min(step, capacity - first);
+                    const auto tables = er::table_words<kExperts, kTopK>(reserved, dev::kFfnTileMin);
+                    const auto tiles = er::tile_capacity(n, kTopK, kExperts, dev::kFfnTileMin);
+                    const auto required = 2ULL * kExperts + 2ULL * tiles + 2ULL * n * kTopK + 4ULL;
+                    ER_CHECK(required <= tables, "planner capacity for %u of %u", n, reserved);
+                }
+            }
+        }
+    }
+}
+
 void check_ffn_witness() {
     using namespace ernie_fixture;
     Routes whole, tail;
@@ -128,12 +157,13 @@ float bf16(float v) {
 }  // namespace
 
 int main() {
+    check_sweep_capacity();
     check_ffn_witness();
     std::mt19937 rng(11U);
     std::normal_distribution<float> dist(0.0F, 1.0F);
     std::vector<float> weights(std::size_t{kExperts} * kOut * kIn);
     for (auto& w : weights) w = dist(rng);
-    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 16U, 37U, 300U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 16U, 37U, 127U, 128U, 129U, 300U}) {
         for (int mode = 0; mode < 3; ++mode) {
             const auto ids = route(rng, rows, mode);
             if (rows >= 2U && rows <= 8U) check_verify_union(ids, rows);

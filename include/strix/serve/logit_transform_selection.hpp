@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -18,18 +19,23 @@
 
 namespace strix::serve {
 
-// Apply logit-transform-v1 to a final logits row in place before selection: the shared token penalties
-// (strix/token_penalties.hpp: repetition over prompt and reply ids, presence and frequency over the reply), then
-// logit_bias. Throws ConstraintError when the transformed row is not finite.
-inline void apply_logit_transform(std::span<float> row, const LogitTransform& t,
-                                  std::span<const std::uint32_t> prompt_ids, const TokenCounts& reply_counts) {
-    apply_token_penalties(row, t.penalties(), prompt_ids, reply_counts);
-    for (const auto& [token, bias] : t.bias) {
+// Apply logit-transform-v1 before selection. Repetition and the two
+// additive penalties precede the ordered bias entries. Reject nonfinite rows.
+inline void apply_indexed_logit_transform(std::span<float> row, const TokenPenaltyPlan& plan,
+                                          std::span<const std::pair<std::uint32_t, double>> bias,
+                                          const TokenCounts& reply_counts) {
+    plan.apply(row, reply_counts);
+    for (const auto& [token, delta] : bias) {
         if (token >= row.size()) throw std::out_of_range("logit transform token outside vocabulary");
-        row[token] += static_cast<float>(bias);
+        row[token] += static_cast<float>(delta);
     }
     for (const auto value : row)
         if (!std::isfinite(value)) throw ConstraintError("nonfinite transformed logits");
+}
+
+inline void apply_logit_transform(std::span<float> row, const LogitTransform& t,
+                                  std::span<const std::uint32_t> prompt_ids, const TokenCounts& reply_counts) {
+    apply_indexed_logit_transform(row, TokenPenaltyPlan(t.penalties(), prompt_ids), t.bias, reply_counts);
 }
 
 // The selection of a request whose only policy is its logit transform (penalties, logit_bias), for an owner that
@@ -41,29 +47,25 @@ inline void apply_logit_transform(std::span<float> row, const LogitTransform& t,
 // runs after the backend commit and never allocates (seal() stages it), so it cannot fail or publish part of a window.
 class LogitTransformSelection final : public MtpSelectionTransaction {
 public:
-    LogitTransformSelection(LogitTransform transform, std::vector<std::uint32_t> prompt,
+    LogitTransformSelection(LogitTransform transform, const std::vector<std::uint32_t>& prompt,
                             std::shared_ptr<TokenSampler> sampler = {})
-        : transform_(std::move(transform)), prompt_(std::move(prompt)), sampler_(std::move(sampler)),
-          state_(std::make_shared<State>()) {
-        validate_token_penalties(transform_.penalties());
-    }
+        : plan_(transform.penalties(), prompt), bias_(std::move(transform.bias)), sampler_(std::move(sampler)),
+          state_(std::make_shared<State>()) {}
 
     void reset() override { staged_.clear(); }
     void discard() noexcept override { staged_.clear(); }
 
     std::uint32_t select(std::span<const float> row) override try {
         row_.assign(row.begin(), row.end());
-        const TokenCounts* counts = &state_->reply;
-        TokenCounts branch;
+        std::optional<TokenCounts> branch;
         if (!staged_.empty()) {
-            branch = state_->reply;
-            for (const auto& decision : staged_) ++branch[decision.token];
-            counts = &branch;
+            branch.emplace(state_->reply);
+            for (const auto& decision : staged_) ++(*branch)[decision.token];
         }
-        apply_logit_transform(row_, transform_, prompt_, *counts);
+        apply_indexed_logit_transform(row_, plan_, bias_, branch ? *branch : state_->reply);
         TokenDecision decision;
         if (sampler_) {
-            const auto position = prompt_.size() + state_->selected + staged_.size();
+            const auto position = plan_.prompt_size() + state_->selected + staged_.size();
             decision = sampler_->decide_uncounted(row_, position, nullptr);
         } else {
             decision.token = select_greedy_row(static_cast<std::uint32_t>(row_.size()), row_);
@@ -156,8 +158,8 @@ private:
     };
     static_assert(noexcept(std::declval<Receipt&>().publish()));
 
-    LogitTransform transform_;
-    std::vector<std::uint32_t> prompt_;
+    TokenPenaltyPlan plan_;
+    std::vector<std::pair<std::uint32_t, double>> bias_;
     std::shared_ptr<TokenSampler> sampler_;
     std::shared_ptr<State> state_;
     std::vector<TokenDecision> staged_;

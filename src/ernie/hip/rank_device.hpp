@@ -9,6 +9,7 @@
 // from the step start (one shared AttentionScratch for every layer; each row's arithmetic does not depend on the piece:
 // projections, norms and the attend are per row, the compressor pools any closing group, an MLA launch splits at the
 // dense-list bound), the FFN site over every row of the step at once.
+#include "core/head_readback.hpp"
 #include "ernie/hip/attention_device.hpp"
 #include "ernie/hip/block_device.hpp"
 #include "ernie/hip/device_weights.hpp"
@@ -20,6 +21,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -56,8 +58,9 @@ public:
     // prefill_iu4: the layers of the opt-in W4A4 routed prefill (one-rank layers only).
     RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U, unsigned rows_cap = kMaxRows,
                 const FfnTp* ffn_tp = nullptr, xport::tp_rows_join::RowsJoin* attn_tp = nullptr,
-                PrefillIu4 prefill_iu4 = {})
-        : first_(first), last_(last), rows_cap_(rows_cap), site_scratch_(w, rows_cap), ffn_scratch_(rows_cap),
+                PrefillIu4 prefill_iu4 = {}, bool hca_group_sweep = false)
+        : first_(first), last_(last), rows_cap_(rows_cap), site_scratch_(w, rows_cap),
+          ffn_scratch_(ffn_chunk_rows(rows_cap, ffn_tp != nullptr, w.grouped_experts(), prefill_iu4.any())),
           attn_scratch_(std::min(kAttentionRows, (rows_cap + 127U) / 128U * 128U), positions) {  // scratch rows: whole 128-row pieces
         for (unsigned l = first; l < last; ++l) {
             const auto p = "model.layers." + std::to_string(l) + ".";
@@ -69,7 +72,7 @@ public:
                                                       FfnLayer::Iu4{prefill_iu4.gate_up_on(l), prefill_iu4.down_on(l)}));
         }
         for (unsigned l = first; l < last; ++l) attention_.push_back(std::make_unique<AttentionLayer>(w, l, positions, std::string{}, 0.0, &attn_scratch_,
-            AttentionLayer::History::pooled, slots));
+            AttentionLayer::History::pooled, slots, hca_group_sweep));
         for (auto& a : attention_) a->set_tp(attn_tp);
         streams_ = device_alloc<float>(std::size_t{rows_cap} * kFlat);
         next_ = device_alloc<float>(std::size_t{rows_cap} * kFlat);
@@ -233,10 +236,16 @@ public:
                                    settings.index_bf16),
           first_(rank_ == 0U ? 0U : kCut), last_(rank_ == 0U && !local ? kCut : kLayers),
           separate_ffn_(settings.prompt_e4m3_f16 || (settings.expert_grouping && settings.decoded_tile)),
-          forward_(w_, first_, last_, settings.context, slots, kMaxRows, nullptr, nullptr, settings.prefill_iu4), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
+          forward_(w_, first_, last_, settings.context, slots, kMaxRows, nullptr, nullptr, settings.prefill_iu4,
+                   settings.schedule.hca_group_sweep),
+          probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
         // The head runs on the last row of a step (plain decode) or on a DSpark verify window (<= 128 rows), never on a
         // whole prompt step: its rows (logits rows x vocab FP32) are sized by those, not by kMaxRows.
-        if (rank_ == 1U || local) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
+        if (rank_ == 1U || local) {
+            head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
+            readback_ = std::make_unique<core::HeadReadback>(AttentionLayer::kMaxRows, head_->vocab(),
+                                                             settings.schedule.compact_head);
+        }
         check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "stream");
         check(hipDeviceSynchronize(), "load sync");
     }
@@ -303,6 +312,8 @@ public:
     }
 
     void reset() {  // a new request: fresh attention caches from position 0
+        prompt_logits_.clear();
+        prompt_id_.reset();
         forward_.reset();
         check(hipDeviceSynchronize(), "reset sync");
     }
@@ -318,13 +329,13 @@ public:
     }
     // The prompt windows on this rank as shared layer-pipeline stage operations (strix/pair/layer_pipeline.hpp).
     //   forward: rank 0 embeds the window's ids and runs its layers; rank 1 runs its layers on the rows the seam load put
-    //   in streams(), and on the last window the head on the window's last row (logits to the host, read by head_logits()).
+    //   in streams(), and on the last window the head on the window's last row (a greedy id or the requested logits).
     //   seam: the window's residual rows (streams(), rows x 65,536 B) <-> the frame's staging, on this rank's stream.
     // The probe's seam rows are those of the first window (the seam digest of the prompt).
-    layers::StageOps stage_ops(unsigned chat) {
+    layers::StageOps stage_ops(unsigned chat, bool need_scores) {
         layers::StageOps ops;
         ops.row_bytes = seam_bytes(1U);
-        ops.forward = [this, chat](std::span<const std::uint32_t> ids, const layers::Window& w, bool head) {
+        ops.forward = [this, chat, need_scores](std::span<const std::uint32_t> ids, const layers::Window& w, bool head) {
             const pair::StepInfo info{chat, w.start, w.rows, exec::Phase::prefill};
             const bool probed = probe_.seam && info.first();
             if (rank_ == 0U) embed_upload(ids);
@@ -333,7 +344,16 @@ public:
             if (rank_ == 0U && probed) probe_.seam(info, download_rows(w.rows));
             if (head) {
                 if (!head_) throw std::logic_error("ernie rank: only rank 1 has the head");
-                check(head_->rows(forward_.streams() + std::size_t{w.rows - 1U} * kFlat, 1U, stream_), "head");
+                prompt_logits_.clear();
+                prompt_id_.reset();
+                const auto* last = forward_.streams() + std::size_t{w.rows - 1U} * kFlat;
+                if (!need_scores && readback_->compact()) {
+                    std::uint32_t token = 0;
+                    greedy_rows(last, std::span(&token, 1));
+                    prompt_id_ = token;
+                    return;
+                }
+                check(head_->rows(last, 1U, stream_), "head");
                 prompt_logits_.resize(head_->vocab());
                 check(hipMemcpyAsync(prompt_logits_.data(), head_->logits(), prompt_logits_.size() * sizeof(float),
                                      hipMemcpyDeviceToHost, stream_), "logits download");
@@ -352,6 +372,12 @@ public:
     std::shared_ptr<::strix::pair::PipeStaging> make_staging(std::size_t bytes) {
         return ::strix::pair::make_hip_pipe_staging(bytes, [s = stream_] { return s; });
     }
+    [[nodiscard]] std::uint32_t prompt_token() {
+        if (prompt_id_) return *prompt_id_;
+        const auto scores = head_logits();
+        if (scores.empty()) throw std::logic_error("ernie rank: missing prompt pick");
+        return core::first_argmax(scores);
+    }
     // Logits of the last prompt row (rank 1, after the prompt pipeline); waits for the device.
     std::span<const float> head_logits() {
         check(hipStreamSynchronize(stream_), "prompt head sync");
@@ -366,26 +392,34 @@ public:
               "logits download");
         check(hipStreamSynchronize(stream_), "head sync");
     }
-    // Rank 1, greedy steps: follow_rows, then only the ids of the rows (ids.size() == info.rows). Up to the head's
-    // screen lanes the shared EXACT screened head picks them on the device (Head::tokens); otherwise (more rows, no
-    // screen, a non-finite status) the full head and first_argmax. The ids are the same either way.
+    // All raw picks, only the last score row for a final-only policy.
+    void follow_final(const pair::StepInfo& info, std::span<const float> seam, std::span<std::uint32_t> ids,
+                      std::vector<float>& logits) {
+        if (!info.rows || ids.size() != info.rows) throw std::invalid_argument("ernie rank: final id count");
+        follow_head(info, seam);
+        logits.resize(head_->vocab());
+        const core::ScoreReadback last{info.rows - 1U, logits};
+        readback_->read(head_->logits(), ids, stream_, std::span(&last, 1));
+    }
+    // Rank 1 greedy: the exact screen, then the resident full-head pick
+    // when the screen declines. A rejected pick replays the host rule.
     void follow_ids(const pair::StepInfo& info, std::span<const float> seam, std::span<std::uint32_t> ids) {
         if (probe_.seam) probe_.seam(info, seam);
         check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(info.rows), hipMemcpyHostToDevice, stream_),
               "seam upload");
         run_layers(info, info.rows);
-        if (head_->tokens(forward_.streams(), info.rows, ids, stream_)) return;
-        check(head_->rows(forward_.streams(), info.rows, stream_), "head");
-        const std::size_t vocab = head_->vocab();
-        id_logits_.resize(std::size_t{info.rows} * vocab);
-        check(hipMemcpyAsync(id_logits_.data(), head_->logits(), id_logits_.size() * sizeof(float), hipMemcpyDeviceToHost,
-                             stream_), "logits download");
-        check(hipStreamSynchronize(stream_), "head sync");
-        for (unsigned r = 0; r < info.rows; ++r)
-            ids[r] = pair::first_argmax(std::span<const float>(id_logits_).subspan(std::size_t{r} * vocab, vocab));
+        if (ids.size() != info.rows) throw std::invalid_argument("ernie rank: greedy id count");
+        greedy_rows(forward_.streams(), ids);
     }
 
 private:
+    void greedy_rows(const float* first, std::span<std::uint32_t> ids) {
+        const auto rows = static_cast<unsigned>(ids.size());
+        if (head_->tokens(first, rows, ids, stream_)) return;
+        check(head_->rows(first, rows, stream_), "head");
+        readback_->read(head_->logits(), ids, stream_);
+    }
+
     void serve_head(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
                     bool prompt, bool final, pair::ServeReply& reply) {
         reply.reset(groups.size());
@@ -395,7 +429,9 @@ private:
         }
         const auto rows = prompt ? static_cast<unsigned>(plan.size()) : plan.back().row0 + plan.back().rows;
         float* head_rows = forward_.streams();
-        if (prompt) {
+        if (prompt && plan.size() == 1U && readback_->compact()) {
+            head_rows += std::size_t{plan.front().row0 + plan.front().rows - 1U} * kFlat;
+        } else if (prompt) {
             if (!head_input_) head_input_ = device_alloc<float>(std::size_t{pair::kServeSlots} * kFlat);
             head_rows = head_input_;
             for (std::size_t i = 0; i < plan.size(); ++i) {
@@ -405,24 +441,19 @@ private:
             }
         }
         reply.ids.resize(rows);
-        const bool scores = std::ranges::any_of(groups, [](const auto& group) { return group.scores != 0U; });
-        if (!scores && head_->tokens(head_rows, rows, reply.ids, stream_)) return;
-
-        check(head_->rows(head_rows, rows, stream_), "group head");
-        const std::size_t vocab = head_->vocab();
-        id_logits_.resize(std::size_t{rows} * vocab);
-        check(hipMemcpyAsync(id_logits_.data(), head_->logits(), id_logits_.size() * sizeof(float),
-                             hipMemcpyDeviceToHost, stream_), "group logits download");
-        check(hipStreamSynchronize(stream_), "group head sync");
-        for (unsigned row = 0; row < rows; ++row)
-            reply.ids[row] = pair::first_argmax(std::span<const float>(id_logits_).subspan(std::size_t{row} * vocab, vocab));
+        std::array<core::ScoreReadback, pair::kServeSlots> copies{};
+        std::size_t count = 0;
         for (std::size_t i = 0; i < groups.size(); ++i) {
             if (groups[i].scores == 0U) continue;
             const auto score_rows = !prompt && groups[i].scores == 2U ? plan[i].rows : 1U;
-            const auto row = prompt ? i : plan[i].row0 + plan[i].rows - score_rows;
-            const auto logits = std::span<const float>(id_logits_).subspan(row * vocab, score_rows * vocab);
-            reply.scores[i].assign(logits.begin(), logits.end());
+            const auto first = prompt ? i : plan[i].row0 + plan[i].rows - score_rows;
+            reply.scores[i].resize(std::size_t{score_rows} * head_->vocab());
+            copies.at(count++) = {first, reply.scores[i]};
         }
+        if (!count) return greedy_rows(head_rows, reply.ids);
+
+        check(head_->rows(head_rows, rows, stream_), "group head");
+        readback_->read(head_->logits(), reply.ids, stream_, std::span(copies).first(count));
     }
     static std::size_t seam_bytes(unsigned rows) { return std::size_t{rows} * kFlat * sizeof(float); }
     // Host decode of the embedding rows (BF16 -> FP32, copied to the four streams) and upload to streams().
@@ -476,7 +507,9 @@ private:
     std::unique_ptr<Head> head_;
     hipStream_t stream_ = nullptr;
     float* head_input_ = nullptr;
-    std::vector<float> host_rows_, prompt_logits_, id_logits_;
+    std::unique_ptr<core::HeadReadback> readback_;
+    std::vector<float> host_rows_, prompt_logits_;
+    std::optional<std::uint32_t> prompt_id_;
 };
 
 }  // namespace strix::ernie::device

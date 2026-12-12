@@ -181,6 +181,7 @@ struct FollowDevice {
     explicit FollowDevice(std::uint32_t repeat = 0U) : period(repeat) {}
     std::uint32_t period;
     unsigned resets = 0, heads = 0, id_steps = 0;  // id_steps: greedy verify windows (follow_ids)
+    unsigned final_windows = 0U;
     std::uint32_t grouped_calls = 0U;
     std::vector<unsigned> positions;   // window starts of the prompt, then the position of each decode row
     std::vector<unsigned> rewinds;
@@ -223,7 +224,10 @@ struct FollowDevice {
         logits[best] = 10.0F;
         logits[(best + 1U) % kVocab] = 9.0F;  // the runner-up the sampled test picks
     }
-    Layers stage_ops(unsigned) {
+    unsigned prompt_ids = 0U, prompt_scores = 0U;
+    bool expect_scores = false;
+    Layers stage_ops(unsigned, bool scores) {
+        expect_scores = scores;
         Layers ops;
         ops.row_bytes = kFakeRowBytes;
         ops.forward = [this](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
@@ -252,7 +256,16 @@ struct FollowDevice {
         ops.fence = [] {};
         return ops;
     }
-    std::span<const float> head_logits() { return last_logits; }
+    std::span<const float> head_logits() {
+        check(expect_scores, "ID-only prompt requested host logits");
+        ++prompt_scores;
+        return last_logits;
+    }
+    std::uint32_t prompt_token() {
+        check(!expect_scores, "scored prompt skipped host logits");
+        ++prompt_ids;
+        return pr::first_argmax(last_logits);
+    }
     // Like the HIP rank: the head on every row of the step, logits [rows][vocab].
     void follow_rows(const pr::StepInfo& h, std::span<const float> seam, std::vector<float>& logits) {
         step = h;
@@ -272,6 +285,15 @@ struct FollowDevice {
             }
             logits.insert(logits.end(), row.begin(), row.end());
         }
+    }
+    void follow_final(const pr::StepInfo& h, std::span<const float> seam, std::span<std::uint32_t> ids,
+                      std::vector<float>& last) {
+        ++final_windows;
+        std::vector<float> logits;
+        follow_rows(h, seam, logits);
+        for (std::size_t r = 0; r < ids.size(); ++r)
+            ids[r] = pr::first_argmax(std::span<const float>(logits).subspan(r * kVocab, kVocab));
+        last.assign(logits.end() - kVocab, logits.end());
     }
     // Greedy verify: the same rows, only the ids (the device argmax of the HIP rank).
     void follow_ids(const pr::StepInfo& h, std::span<const float> seam, std::span<std::uint32_t> ids) {
@@ -1027,7 +1049,35 @@ void verify_scores_and_live() {
     p.finish();
     check(lives == std::vector<bool>{false}, "the follower retired its model arm once");
     check(committed == std::vector<unsigned>({3U, 5U}), "a retired arm sees no further commits");
-    check(p.follow_device.id_steps == 0U, "sampled verify keeps every row's scores (follow_rows)");
+    check(p.follow_device.id_steps == 0U && p.follow_device.final_windows == 1U, "final-only verify returns one row");
+}
+
+void replay_final_window() {
+    Pair p({}, 7U);
+    pr::LeadRequest request;
+    request.max_tokens = 8U;
+    request.final_logits = true;
+    pr::PairSlot slot(p.lead_device, p.lead, request, false);
+    const std::uint32_t prompt[]{1U, 2U};
+    const std::uint32_t window[]{slot.prefill_slot_first(0U, prompt, true), 4U, 5U};
+    std::array<std::uint32_t, 3> compact{}, complete{};
+    std::vector<float> last(kVocab), replay(kVocab);
+    slot.stage_slot_window(0U, window, compact);
+    slot.read_slot_logits(0U, last);
+    check(rejects([&] { slot.read_slot_window_logits(0U, 1U, replay); }), "final-only reply has exactly one row");
+    slot.commit_slot_window(0U, window, 0U);
+    check(rejects([&] { slot.read_slot_logits(0U, replay); }), "discarded final row cannot be read");
+    slot.stage_slot_window(0U, window, complete, true);
+    for (std::uint32_t r = 0; r < complete.size(); ++r) {
+        slot.read_slot_window_logits(0U, r, replay);
+        check(pr::first_argmax(replay) == compact[r], "all raw verify ids agree with complete replay");
+    }
+    check(complete == compact && std::memcmp(last.data(), replay.data(), last.size() * sizeof(float)) == 0,
+          "compact final row and complete verify window are byte-identical after rollback");
+    slot.commit_slot_window(0U, window, 3U);
+    slot.release_slot(0U);
+    p.finish();
+    check(p.follow_device.final_windows == 1U, "all-row command bypasses final-only readback");
 }
 
 void recycled_pair_scores() {
@@ -1090,6 +1140,8 @@ void greedy_verify_wire_identity() {
         slot.release_slot(0U);
         p.finish();
         check(p.follow_device.id_steps == (scores ? 0U : request.max_tokens - 1U), "wire selects score or id head");
+        check(p.follow_device.prompt_scores == (scores ? 1U : 0U) &&
+              p.follow_device.prompt_ids == (scores ? 0U : 1U), "prompt reads exactly one id or one score row");
         return std::tuple{ids, p.follow_device.last_state, p.follow_device.last_hashes};
     };
     check(run(false) == run(true), "ID-only and full-score verify preserve every id, state row and logit hash");
@@ -1330,10 +1382,10 @@ void sparse_prompt_frontier() {
     pr::Settings settings;
     settings.context = 4096U;
     settings.draft = "off";
-    CohortDevice device(1U);
-    auto slots = std::make_unique<Slots>(device, settings, 1U);
+    CohortDevice device(2U);
+    auto slots = std::make_unique<Slots>(device, settings, 2U);
     auto* const local = slots.get();
-    sv::FixedKvCohort<Slots> batch(std::move(slots), settings.context, pr::kServeRows, 1U);
+    sv::FixedKvCohort<Slots> batch(std::move(slots), settings.context, pr::kServeRows, 2U);
     batch.bind_lane(0U, 1U, std::array{0U});
     std::vector<unsigned> prompt(pr::kDenseIndexRows, 4U);
     batch.prefill(0U, prompt, true);
@@ -1347,6 +1399,17 @@ void sparse_prompt_frontier() {
     check(batch.lane_reuse_limit(0U) == pr::kDenseIndexRows &&
               rejects([&] { (void)local->capture_slot_state(0U, prompt.size(), sv::CohortBackend::LaneStatePurpose::prompt); }),
           "a sparse decode window cannot become part of a prompt image");
+    for (const auto purpose : {sv::CohortBackend::LaneStatePurpose::resume, sv::CohortBackend::LaneStatePurpose::view}) {
+        const auto snapshot = batch.capture_lane(0U, prompt.size(), purpose);
+        const auto before = device.history.at(1U);
+        check(!batch.restore_lane(1U, snapshot, prompt.size()) && device.history.at(1U) == before &&
+                  rejects([&] { (void)local->encode_slot_state(snapshot); }),
+              "non-prompt snapshots cannot relabel sparse decode rows on restore or export");
+        check(batch.restore_lane(1U, snapshot, pr::kDenseIndexRows) &&
+                  device.history.at(1U).size() == pr::kDenseIndexRows,
+              "an aligned prompt-equivalent prefix of a view remains restorable");
+        batch.release(1U);
+    }
     batch.capture(0U, prompt);
     prompt.push_back(1U);
     check(batch.restore(0U, prompt) == pr::kDenseIndexRows && device.history.front().size() == pr::kDenseIndexRows,
@@ -1792,6 +1855,26 @@ void options() {
     check(d.window == pr::kDefaultWindow, "default prompt window");
     check(d.product.profile == strix::profile::Name::fast && !d.decoded_tile && d.greedy_id_only &&
           d.draft_depth == pr::kVerifyRows - 1U, "FAST defaults");
+    for (const char* tier : {"exact", "fast", "turbo"}) {
+        const auto baseline = parse({"--profile", tier});
+        const auto group = parse({"--profile", tier, "--hca-group-sweep", "1"});
+        const auto compact = parse({"--profile", tier, "--compact-head", "1"});
+        const auto off = parse({"--profile", tier, "--hca-group-sweep", "0", "--compact-head", "0"});
+        check(!baseline.schedule.hca_group_sweep && !baseline.schedule.compact_head &&
+              !off.schedule.hca_group_sweep && !off.schedule.compact_head, "device schedules need explicit opt-in");
+        check(group.schedule.hca_group_sweep && !group.schedule.compact_head &&
+              compact.schedule.compact_head && !compact.schedule.hca_group_sweep,
+              "independent HCA and compact head schedule controls");
+        const auto identity = [](const pr::Settings& settings, std::string_view key) {
+            const auto& entry = *settings.product.find(key);
+            return strix::profile::declared_identity(entry.lever->identity, entry.value);
+        };
+        check(pr::profile_json(group).find(R"("hca_group_sweep":{"value":"1")") != std::string::npos &&
+              pr::profile_json(compact).find(R"("compact_head":{"value":"1")") != std::string::npos &&
+              identity(group, "hca_group_sweep") == "ernie-hca-group-sweep-v1" &&
+              identity(compact, "compact_head") == "ernie-compact-head-v1",
+              "resolved device schedules report explicit values with versioned identities");
+    }
     // The ID wire is an exact schedule (the follower picks the first maximum of the same score row): on in every tier,
     // with the option and the environment as its off switches.
     check(pr::Settings{}.greedy_id_only && parse({"--profile", "exact"}).greedy_id_only &&
@@ -1988,7 +2071,8 @@ void options() {
     }
     for (const auto& bad : std::vector<std::vector<std::string>>{
              {"--profile", "exact", "--decoded-tile", "1"}, {"--expert-pack", "x.pack"}, {"--draft-depth", "8"},
-             {"--greedy-id-only", "yes"}, {"--profile", "fast", "--profile", "exact"}}) {
+             {"--greedy-id-only", "yes"}, {"--hca-group-sweep", "-1"}, {"--compact-head", "2"},
+             {"--profile", "fast", "--profile", "exact"}}) {
         bool bad_profile = false;
         try { (void)parse(bad); } catch (const std::invalid_argument&) { bad_profile = true; }
         check(bad_profile, "refused: " + bad[0]);
@@ -2020,6 +2104,7 @@ int main() {
         sampled();
         verify_rollback();
         verify_scores_and_live();
+        replay_final_window();
         recycled_pair_scores();
         greedy_verify_wire_identity();
         missing_model_arm();

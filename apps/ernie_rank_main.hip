@@ -74,7 +74,7 @@ std::vector<std::uint32_t> read_ids(const std::string& path) {
 struct Digest {
     double sum = 0, squares = 0;
     std::size_t count = 0;
-    void add(const std::vector<float>& v) {
+    void add(std::span<const float> v) {
         for (const float x : v) sum += x, squares += double(x) * x, ++count;
     }
 };
@@ -490,7 +490,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     const unsigned prefill_rows = dev::TpRank::prefill_rows_from_env();
     dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
                        speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16, prefill_rows,
-                       settings.decoded_tile, settings.index_bf16);
+                       settings.decoded_tile, settings.index_bf16, settings.schedule);
     dev::StepClock prefill_clock;
     const bool profile_prefill = strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");
     if (profile_prefill) device.profile_prefill(&prefill_clock);
@@ -647,6 +647,7 @@ int run(int argc, char** argv) {
     bool print_effective_config = false;
     std::string replay_dir;
     unsigned replay_rows = 0;
+    bool seam_witness = false;
     std::vector<unsigned> step_lengths;    // --step-timing LEN[,LEN...]
     std::vector<unsigned> decode_lengths;  // --decode-timing LEN[,LEN...]
     std::vector<Chat> chats;
@@ -659,6 +660,7 @@ int run(int argc, char** argv) {
             return args[++i];
         };
         if (kvp::take(a, value, kv_request)) continue;
+        if (a == "--seam-witness") { seam_witness = true; continue; }
         if (a == "--tp" || a == "--layer-cut") {
             const auto requested = a == "--tp" ? pr::RankLayout::tensor : pr::RankLayout::layer_cut;
             if (layout != pr::RankLayout::automatic && layout != requested)
@@ -697,6 +699,8 @@ int run(int argc, char** argv) {
             chats.push_back(std::move(c));
         } else throw std::invalid_argument("unknown argument " + a);
     }
+    const bool trace = std::ranges::any_of(chats, [](const Chat& chat) { return !chat.hidden.empty(); });
+    seam_witness = seam_witness || trace;
     const auto kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, settings.product.profile, kv_request);
     pr::resolve_prefill_iu4(settings);
     kvp::emit_receipt(kv);
@@ -704,6 +708,7 @@ int run(int argc, char** argv) {
         auto config = pr::profile_json(settings);
         config.pop_back();
         config += ",\"prefill_program\":\"" + std::to_string(pr::prompt_program(settings)) + "\"";
+        config += ",\"seam_witness\":" + std::string(seam_witness ? "true" : "false");
         config += ",\"rank_layout_requested\":\"" + std::string(pr::rank_layout_name(layout)) + "\",\"kv\":" + kv.json() + "}";
         std::printf("%s\n", config.c_str());
         return 0;
@@ -712,7 +717,8 @@ int run(int argc, char** argv) {
     const unsigned rank = settings.rank;
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
-                                    " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
+                                    " [--tp|--layer-cut] [--seam-witness] [--hca-group-sweep 0|1] [--compact-head 0|1]"
+                                    " [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
 
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint. The head
     // stage binds on the rank that owns the whole head (ernie/hip/rot_lut_device.hpp); the other stage classes, and
@@ -729,13 +735,12 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("--tp requires a paired chat run");
     std::unique_ptr<strix::dist::Transport> link;
     if (!offline) {
-        const bool trace = std::ranges::any_of(chats, [](const Chat& chat) { return !chat.hidden.empty(); });
         // A provisional FAST default has no TP qualification. Keep explicit numerical requests on the layer cut.
         const bool use_decoded_tile = settings.decoded_tile &&
             (settings.product.allow_pending || settings.product.find("decoded_tile")->status != strix::profile::Status::provisional);
         const pr::RankOptions options{
             .layout = layout,
-            .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4.any() && !use_decoded_tile &&
+            .tensor_supported = !seam_witness && settings.expert_pack.empty() && !settings.prefill_iu4.any() && !use_decoded_tile &&
                                 !settings.window_given && settings.window_costs.empty(),
             .wide_prefill = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
             .channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true),
@@ -778,21 +783,27 @@ int run(int argc, char** argv) {
     std::unique_ptr<Tracer> tracer;
     Digest digest;
     dev::Probe probe;
-    probe.begin = [&](const pr::StepInfo& info) {
-        if (info.first()) tracer = std::make_unique<Tracer>(info.chat < chats.size() ? chats[info.chat].hidden : std::string(), info.chat);
-        if (tracer) tracer->step(info.position, info.phase == Phase::prefill);
-    };
-    probe.observer = [&](unsigned l, const float* a, const float* b, unsigned n) {
-        if (tracer && tracer->active()) tracer->layer(l, a, b, n);
-    };
-    probe.end = [&] { if (tracer && tracer->active()) tracer->end_step(); };
-    probe.seam = [&](const pr::StepInfo& info, std::span<const float> rows) {
-        if (!info.first()) return;
-        digest = Digest{};
-        digest.add(std::vector<float>(rows.begin(), rows.end()));
-        if (rank == 1U)
-            std::printf("rank1 chat %u seam_digest sum=%.9g sumsq=%.9g n=%zu\n", info.chat, digest.sum, digest.squares, digest.count);
-    };
+    if (trace) {
+        probe.begin = [&](const pr::StepInfo& info) {
+            if (info.first()) tracer = std::make_unique<Tracer>(
+                info.chat < chats.size() ? chats[info.chat].hidden : std::string(), info.chat);
+            if (tracer) tracer->step(info.position, info.phase == Phase::prefill);
+        };
+        probe.observer = [&](unsigned l, const float* a, const float* b, unsigned n) {
+            if (tracer && tracer->active()) tracer->layer(l, a, b, n);
+        };
+        probe.end = [&] { if (tracer && tracer->active()) tracer->end_step(); };
+    }
+    if (seam_witness) {
+        probe.seam = [&](const pr::StepInfo& info, std::span<const float> rows) {
+            if (!info.first()) return;
+            digest = Digest{};
+            digest.add(rows);
+            if (rank == 1U)
+                std::printf("rank1 chat %u seam_digest sum=%.9g sumsq=%.9g n=%zu\n",
+                            info.chat, digest.sum, digest.squares, digest.count);
+        };
+    }
     // Flow-shop timeline of each prompt (host clock, per window): wait = idle on the input frame, sync = seam load + fence
     // (consumer) or seal (producer), enqueue = the forward call.
     probe.prefill = [&](const strix::pair::layers::PrefillStats& s) {
@@ -839,11 +850,13 @@ int run(int argc, char** argv) {
             const auto check = strix::receipt::compare_tokens(ids, chat.expect);
             with_expect += !chat.expect.empty();
             all_equal += check.equal();
-            std::printf("chat %zu prompt=%zu ttft_ms=%.1f decode_tok_s=%.3f ids_equal=%zu/%zu expected=%zu %s seam_digest sum=%.9g "
-                        "sumsq=%.9g n=%zu\nids", c, chat.prompt.size(), result.ttft_ms,
+            std::printf("chat %zu prompt=%zu ttft_ms=%.1f decode_tok_s=%.3f ids_equal=%zu/%zu expected=%zu %s",
+                        c, chat.prompt.size(), result.ttft_ms,
                         generate > 1U ? double(generate - 1U) / ((result.total_ms - result.ttft_ms) / 1000.0) : 0.0,
-                        check.common, check.actual, check.expected, check.verdict(), digest.sum, digest.squares,
-                        digest.count);
+                        check.common, check.actual, check.expected, check.verdict());
+            if (seam_witness)
+                std::printf(" seam_digest sum=%.9g sumsq=%.9g n=%zu", digest.sum, digest.squares, digest.count);
+            std::printf("\nids");
             for (const auto id : ids) std::printf(" %u", id);
             std::printf("\n");
             if (!result.speculation.empty()) std::printf("chat %zu speculation %s\n", c, result.speculation.c_str());

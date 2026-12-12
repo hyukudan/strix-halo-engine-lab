@@ -140,9 +140,9 @@ public:
     enum class History { pooled, window_only };
     AttentionLayer(Weights& w, unsigned layer, unsigned max_positions, const std::string& tensor_prefix = {},
                    double rope_base = 0.0, const AttentionScratch* shared = nullptr, History history = History::pooled,
-                   unsigned slots = 1U)
+                   unsigned slots = 1U, bool hca_group_sweep = false)
         : w_(w), layer_(layer), mla_(layer_is_mla(layer)), shared_(shared), rows_cap_(shared != nullptr ? shared->rows() : kMaxRows),
-          fast_attend_(w.decoded_tile()), index_bf16_(w.index_bf16()),
+          fast_attend_(w.decoded_tile()), index_bf16_(w.index_bf16()), hca_group_sweep_(hca_group_sweep),
           ratio_(history == History::pooled ? kRatio : kNoPool) {
         if (slots == 0U) throw std::invalid_argument("ERNIE AttentionLayer: zero slots");
         if (history == History::window_only && layer_is_mla(layer))
@@ -556,6 +556,26 @@ private:
         return hipSuccess;
     }
 
+    // Each group owns disjoint rows. Group full and tail sweeps only for
+    // the same E4M3 row-sweep arithmetic as linear<true>.
+    template <unsigned Groups>
+    hipError_t project_output_groups(unsigned rows, unsigned inputs, unsigned outputs, hipStream_t stream) {
+        const dl::TightGroupSweep plan{Groups, rows, inputs, outputs};
+        if (hca_group_sweep_ && o_group_->format == wd::Format::e4m3_b128 &&
+            !core::decoded_f16::use_decoded_tile(o_group_->tile, rows) &&
+            plan.eligible(dl::kLongDecode<wd::Format::e4m3_b128>, reinterpret_cast<std::uintptr_t>(hg_),
+                          reinterpret_cast<std::uintptr_t>(og_)))
+            return dl::enqueue_tight_group_sweep<wd::Format::e4m3_b128, true>(o_group_->view, hg_, og_, plan, stream);
+
+        std::array<Matrix, Groups> groups;
+        std::array<Projection, Groups> projections;
+        for (unsigned g = 0; g < Groups; ++g) {
+            groups[g] = slice(*o_group_, g * outputs, outputs);
+            projections[g] = {&groups[g], hg_ + plan.offset(g, 0U) * inputs, og_ + plan.offset(g, 0U) * outputs};
+        }
+        return project(projections, rows, stream);
+    }
+
     static hipError_t project_heads(const std::vector<Matrix>& weights, const float* input, float* output,
                                     unsigned in_width, unsigned out_width, unsigned rows, const unsigned* padding,
                                     hipStream_t stream) {
@@ -666,13 +686,7 @@ private:
             STRIX_ERNIE_ATT(copy(mix_ + std::size_t{r} * kGroupsH * kGroupIn, hg_, kGroupIn, kGroupsH, n, kQ,
                                  kGroupIn, kGroupIn, std::size_t{n} * kGroupIn, stream));
         }
-        std::array<Matrix, kGroupsH> groups;
-        std::array<Projection, kGroupsH> projections;
-        for (unsigned g = 0; g < kGroupsH; ++g) {
-            groups[g] = slice(*o_group_, g * kGroupOut, kGroupOut);
-            projections[g] = {&groups[g], hg_ + std::size_t{g} * n * kGroupIn, og_ + std::size_t{g} * n * kGroupOut};
-        }
-        STRIX_ERNIE_ATT(project(projections, n, stream));
+        STRIX_ERNIE_ATT(project_output_groups<kGroupsH>(n, kGroupIn, kGroupOut, stream));
         float* grouped = ctx_;  // [n][4096] this rank's groups, ctx_ is free again
         STRIX_ERNIE_ATT(copy(og_, grouped, kGroupOut, kGroupsH, n, kGroupOut, std::size_t{n} * kGroupOut, kGroupsH * kGroupOut,
                              kGroupOut, stream));
@@ -730,13 +744,7 @@ private:
         STRIX_ERNIE_ATT(snap("in:o_group", mix_, std::size_t{n} * kQ, stream));
         // grouped O: 8 groups of 8 heads (4096 columns each) -> 1024 each
         STRIX_ERNIE_ATT(copy(mix_, hg_, kGroupIn, kGroups, n, kQ, kGroupIn, kGroupIn, std::size_t{n} * kGroupIn, stream));
-        std::array<Matrix, kGroups> groups;
-        std::array<Projection, kGroups> projections;
-        for (unsigned g = 0; g < kGroups; ++g) {
-            groups[g] = slice(*o_group_, g * kGroupOut, kGroupOut);
-            projections[g] = {&groups[g], hg_ + std::size_t{g} * n * kGroupIn, og_ + std::size_t{g} * n * kGroupOut};
-        }
-        STRIX_ERNIE_ATT(project(projections, n, stream));
+        STRIX_ERNIE_ATT(project_output_groups<kGroups>(n, kGroupIn, kGroupOut, stream));
         float* grouped = ctx_;  // [n][8192], ctx_ is free again
         STRIX_ERNIE_ATT(copy(og_, grouped, kGroupOut, kGroups, n, kGroupOut, std::size_t{n} * kGroupOut, kGroups * kGroupOut,
                              kGroupOut, stream));
@@ -879,6 +887,7 @@ private:
     std::size_t carve_ = 0;  // bump offset into shared_ (this layer's carve)
     bool fast_attend_ = false;  // FAST profile: the flash attend of >= kFlashRows rows (see flash())
     bool index_bf16_ = false;   // FAST profile: BF16 tensor index scores on flash prefill launches (Weights::index_bf16)
+    bool hca_group_sweep_ = false;
     unsigned ratio_ = kRatio;   // pooled history: rows per compressed row; window_only: kNoPool
     const Matrix *q_down_ = nullptr, *q_up_ = nullptr, *kv_ = nullptr, *gate_proj_ = nullptr, *o_proj_ = nullptr,
                  *o_group_ = nullptr;

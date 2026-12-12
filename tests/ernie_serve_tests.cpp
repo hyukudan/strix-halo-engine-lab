@@ -336,6 +336,8 @@ void shell_tests(const std::filesystem::path& root) {
     for (const auto& args : std::vector<std::vector<std::string>>{
              {}, {"--rank", "1", "--model", "/m", "--port", "5000", "--ctx", "100", "--max-tokens", "8"},
              {"--max-tokens", "8", "--ctx", "100", "--port", "5000", "--model", "/m", "--rank", "1", "--draft", "off"},
+             {"--profile", "exact", "--hca-group-sweep", "1", "--compact-head", "1"},
+             {"--compact-head", "1", "--hca-group-sweep", "0"},
              {"--draft", "auto"}, {"--profile=fast", "--prefill-window", "1024", "--draft-depth", "2",
                                   "--greedy-id-only", "1"}, {"--profile", "turbo", "--expert-pack", "x.pack"}}) {
         const auto o = e::parse_options(args);
@@ -348,6 +350,8 @@ void shell_tests(const std::filesystem::path& root) {
         check(native.rank == o.pair.rank && native.model == o.pair.model && native.port == o.pair.port &&
                   native.context == o.pair.context && native.draft == o.pair.draft &&
                   native.draft_given == o.pair.draft_given && native.expert_pack == o.pair.expert_pack &&
+                  native.schedule.hca_group_sweep == o.pair.schedule.hca_group_sweep &&
+                  native.schedule.compact_head == o.pair.schedule.compact_head &&
                   native.product.json() == o.pair.product.json(), "native rank parser = service parser (Settings)");
         const auto cli = e::effective_config(o).dump() + "\n";
         std::vector<std::string> argv{"serve", "--registry-root", r, "--model", model, "--"};

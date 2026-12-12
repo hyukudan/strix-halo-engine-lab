@@ -537,7 +537,7 @@ function = "pair/multi-node"
 state = "connected"
 sources = ["apps/ernie_rank_main.hip","src/ernie/hip/rank_device.hpp","include/strix/ernie/pair_session.hpp"]
 entrypoint = "strix-ernie-rank --rank R --model RANK_COPY_DIR --generate N --chat PROMPT.u32:EXPECT.u32"
-note = "Device pair, layers [0,22) and [22,43) over the pair link. EXACT. Attention limits until the compressor and indexer land: 127 positions (high-compression cache), 2,176 (MLA cache). See the model page."
+note = "Layer pair with 128-row compression and phase-aware sparse indexing from position 2,176. Native identity checks for the revised decode policy are pending."
 
 [[support]]
 family = "ernie"
@@ -549,7 +549,7 @@ function = "serve"
 state = "connected"
 sources = ["src/ernie/serve/session_service.cpp","src/ernie/serve/hip_session.hip","src/serve/run.cpp"]
 entrypoint = "strix-serve --model ernie-5.5-flash-preview -- --rank R --model RANK_COPY_DIR"
-note = "Common-shell adapter on the Strix pair: rank 0 serves HTTP, rank 1 follows. Same attention limits as the pair row. Served receipt pending."
+note = "The common shell runs HTTP on rank 0. Rank 1 follows. Host transforms require current final scores. Served device qualification is pending."
 
 [[consumer]]
 component = "FP16 tall dense core"
