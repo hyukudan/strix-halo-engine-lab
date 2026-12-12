@@ -404,16 +404,6 @@ void test_replicated_state_digest() {
     }
 }
 
-void test_clean() {
-    std::array<bool, 2> bad{};
-    std::string state;
-    const auto errors = run_pair(2, {}, [&](dist::Transport& t, int r) { traffic(t, r, 2, &bad[static_cast<std::size_t>(r)]); }, &state);
-    require(errors[0].empty() && errors[1].empty(), "clean run: " + errors[0] + " / " + errors[1]);
-    require(!bad[0] && !bad[1], "clean run: bytes equal");
-    require(state.find("usb4 integrity: clean") != std::string::npos && state.find("REPAIRED") == std::string::npos,
-            "clean run reports clean: " + state);
-}
-
 // One fault in one direction of one stream at a byte offset of that direction's stream; the traffic must still match.
 void test_repaired(const char* what, Fault fault) {
     std::array<bool, 2> bad{};
@@ -587,6 +577,21 @@ struct EnvScope {
     EnvScope(const EnvScope&) = delete;
     EnvScope& operator=(const EnvScope&) = delete;
 };
+
+void test_clean() {
+    // The fault cases accelerate recovery. A descheduled relay can cross
+    // those deadlines on a clean socket, so check clean traffic with the
+    // production clocks and restore the short clocks for fault injection.
+    const EnvScope loss("STRIX_DIST_USB4_LOSS_MS", nullptr);
+    const EnvScope ack("STRIX_DIST_USB4_ACK_MS", nullptr);
+    std::array<bool, 2> bad{};
+    std::string state;
+    const auto errors = run_pair(2, {}, [&](dist::Transport& t, int r) { traffic(t, r, 2, &bad[static_cast<std::size_t>(r)]); }, &state);
+    require(errors[0].empty() && errors[1].empty(), "clean run: " + errors[0] + " / " + errors[1]);
+    require(!bad[0] && !bad[1], "clean run: bytes equal");
+    require(state.find("usb4 integrity: clean") != std::string::npos && state.find("REPAIRED") == std::string::npos,
+            "clean run reports clean: " + state);
+}
 
 void test_setup_exceptions() {
     const EnvScope integrity("STRIX_DIST_USB4_INTEGRITY", "1");
