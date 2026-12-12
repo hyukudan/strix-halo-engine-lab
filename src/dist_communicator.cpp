@@ -2646,11 +2646,17 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     }
 }
 Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct, std::size_t max_bytes)
+    : Communicator(group, std::move(transport), std::move(direct), max_bytes, DeviceRouting::configured) {}
+Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct,
+                           std::size_t max_bytes, DeviceRouting routing)
     : Communicator(group, std::move(transport), max_bytes) {
     direct_ = std::move(direct);
     if (direct_) direct_chunk_overlap_ = strix::envcfg::flag("STRIX_DIST_GPU_CHUNK_OVERLAP", true);
     if (direct_ && trace_) direct_->set_trace(trace_);
-    if (direct_) configure_routes();
+    if (direct_) {
+        if (routing == DeviceRouting::lockstep) enable_lockstep_gpu_routes();
+        else configure_routes();
+    }
 }
 
 void Communicator::resize_bytes(std::size_t bytes, bool grow_pipeline) {
@@ -2740,7 +2746,7 @@ void Communicator::configure_routes() {
         else if (host_allowed && max_bytes_ >= 65536U)
             routes_ = parse_routes("65536:host,1048576:gpu:2,inf:mix:" + all + ":35");
         else
-            routes_ = parse_routes("32768:gpu:1,262144:gpu:2,inf:gpu:" + all);
+            enable_lockstep_gpu_routes();
         return;
     }
     if (mode == "gpu") { routes_ = {Route{SIZE_MAX, true, 0}}; return; }
@@ -2894,6 +2900,13 @@ void Communicator::configure_routes() {
         if (!r.direct && r.up_to > max_bytes_) throw std::runtime_error("route table sends " + std::to_string(r.up_to) + " B over the host path (max " +
                                                                          std::to_string(max_bytes_) + ")");
     stats_ = CommunicatorStats{};
+}
+void Communicator::enable_lockstep_gpu_routes() {
+    routes_ = parse_routes("32768:gpu:1,262144:gpu:2,inf:gpu:" + std::to_string(direct_->rings()));
+}
+void Communicator::set_next_direct_hint(std::size_t next_bytes) noexcept {
+    hinted_ = true;
+    next_hint_ = next_bytes;
 }
 void Communicator::set_routes(const std::string& table) {
     if (!direct_) throw std::logic_error("dist routes: no device exchange");
@@ -3153,7 +3166,11 @@ void Communicator::start_direct_chunk(hipStream_t stream, std::size_t offset, st
     const auto n = std::min(chunk, direct_bytes_ - offset);
     // After the final chunk, predict the first chunk of another message of this size.
     const auto remaining = direct_bytes_ - offset - n;
-    const auto after = remaining ? std::min(chunk, remaining) : chunk;
+    // A single short message may fit the full capacity, including the
+    // bytes above the 64-byte-rounded limit used for non-final chunks.
+    const auto predicted = hinted_ && next_hint_ <= direct_->capacity() ? next_hint_ : chunk;
+    const auto after = remaining ? std::min(chunk, remaining) : predicted;
+    if (!remaining) hinted_ = false;
     direct_->use_rings(direct_offset_ ? mix_rings_ : route(n).rings);
     direct_hint(after, direct_offset_ ? mix_rings_ : route(after).rings);
     direct_->start(stream, direct_local_ ? static_cast<const std::byte*>(direct_local_) + offset : nullptr, n,
@@ -3189,6 +3206,7 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
     if (trace_pending_) flush_trace();
+    if (hinted_ && (!direct_ || !bytes || !route(bytes).direct)) hinted_ = false;
     if (direct_ && bytes > 0U && route(bytes).direct) {
         // Device to device. The kernel checks each operation's framing (epoch, sequence, size, slot); the identity
         // of the collective (plan, request, tag, layer) and a checksum of the payload travel in-band and are checked
@@ -3209,7 +3227,13 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
         if (host) start_host(stream, local, host);
         if (direct_bytes_ <= capacity) {
             direct_->use_rings(r.rings);
-            direct_hint(direct_bytes_, r.rings); // the next message on the rings is likely this size again
+            if (hinted_) {
+                const auto next = next_hint_ > capacity ? chunk : next_hint_;
+                direct_hint(next, next ? route(next).rings : r.rings);
+                hinted_ = false;
+            } else {
+                direct_hint(direct_bytes_, r.rings);
+            }
             direct_->start(stream, direct_local_, direct_bytes_, ExchangeIdentity{group_.plan, tag.request, tag.kind, tag.layer});
         } else if (direct_chunk_overlap_) {
             start_direct_chunk(stream, 0, chunk);

@@ -19,6 +19,8 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/host_copy.hpp"
+#include "strix/dist/lockstep_schedule.hpp"
+#include "strix/dist/transport_spec.hpp"
 #include "strix/dist/peer_set.hpp"
 #include "strix/pair/gather_link.hpp"
 #include "strix/pair/segmented_merge.hpp"
@@ -128,7 +130,13 @@ public:
         next_ = d;
         return true;
     }
-    void expect_next(std::size_t bytes, unsigned) override { if (bytes) ++hints; }
+    std::vector<std::pair<std::size_t, unsigned>> predictions;
+    unsigned drains = 0;
+    void quiesce(hipStream_t) override { ++drains; }
+    void expect_next(std::size_t bytes, unsigned rings) override {
+        if (bytes) ++hints;
+        predictions.emplace_back(bytes, rings);
+    }
     void start(hipStream_t, const void* local, std::size_t bytes, const ExchangeIdentity&) override {
         if (!bytes || bytes > capacity_) throw std::invalid_argument("fake direct: invalid chunk size");
         current_ = next_;
@@ -173,6 +181,7 @@ struct PairOptions {
     bool raw_host = false;  // the host transport does not verify delivery (a raw USB4 stream)
     std::size_t max_bytes = std::size_t{1} << 20U;
     std::size_t direct_capacity = std::size_t{32} << 20U;
+    Communicator::DeviceRouting routing = Communicator::DeviceRouting::configured;
 };
 std::array<Rank, 2> make_pair(const PairOptions& o) {
     auto p = memory_pair();
@@ -186,7 +195,7 @@ std::array<Rank, 2> make_pair(const PairOptions& o) {
         if (o.direct) {
             auto direct = std::make_unique<FakeDirect>(wire, r, o.one_way_form, o.direct_capacity);
             ranks[r].direct = direct.get();
-            ranks[r].comm = std::make_unique<Communicator>(group, std::move(host), std::move(direct), o.max_bytes);
+            ranks[r].comm = std::make_unique<Communicator>(group, std::move(host), std::move(direct), o.max_bytes, o.routing);
         } else {
             ranks[r].comm = std::make_unique<Communicator>(group, std::move(host), o.max_bytes);
         }
@@ -437,6 +446,96 @@ void direct_chunk_overlap() {
         }
     }
     unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
+}
+
+// Channel borrows the exact host wire owned by Communicator. Any hidden
+// host/mixed traffic breaks this pairing. The Direct fixture counts every
+// predicted RX, including an explicit stop and all internal chunk boundaries.
+void lockstep_schedule() {
+    using lockstep::Schedule;
+    struct Channel {
+        Transport& wire;
+        void exchange(hipStream_t, const void* tx, void* rx, std::size_t n, Tag) {
+            wire.exchange({static_cast<const std::byte*>(tx), n}, {static_cast<std::byte*>(rx), n});
+        }
+    };
+    constexpr unsigned limit = 65536U, slot = limit + 4U, large = 2U * limit + 76U;
+    constexpr Schedule hybrid{large, slot, limit}, gpu{large, slot, 0}, host{large, 0, 0};
+    constexpr std::array pass{limit, slot, 128U, large, limit, slot, 128U};
+    expect(hybrid.has_channel() && !hybrid.direct(limit) && hybrid.direct(limit + 1U),
+           "lockstep threshold includes the payload boundary");
+    expect(!gpu.has_channel() && gpu.direct(1U) && !gpu.direct(0) && host.has_channel() && !host.direct(large),
+           "zero threshold preserves Direct-only and Channel-only links");
+    expect(hybrid.next_direct(pass, 1, false) == large && hybrid.next_direct(pass, 5, true) == slot &&
+           !hybrid.next_direct(pass, 5, false) && gpu.next_direct(pass, 5, true) == 128U &&
+           !host.next_direct(pass, 1, true), "lockstep next Direct across Channel tail and repeated passes");
+    const auto pair = PairOptions{.direct = true, .max_bytes = large, .direct_capacity = slot,
+                                  .routing = Communicator::DeviceRouting::lockstep};
+    for (const bool overlap : {true, false}) {
+        if (!overlap) setenv("STRIX_DIST_GPU_CHUNK_OVERLAP", "0", 1);
+        auto ranks = make_pair(pair);
+        const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
+            auto& comm = *rank.comm;
+            Channel channel{comm.transport()};
+            Schedule::Policy policy{.rings = 2U, .routes = device_route_identity(comm.route_text()), .crc = 1U};
+            hybrid.agree(channel.wire, r, policy);
+            const auto startup = rank.host->sent.load();
+            std::vector<std::byte> out(large), in(large + 1U);
+            unsigned salt = 0;
+            for (unsigned iter = 0; iter < 2; ++iter) {
+                for (std::size_t j = 0; j < pass.size(); ++j) {
+                    const auto n = pass[j];
+                    ++salt;
+                    for (std::size_t k = 0; k < n; ++k) out[k] = pattern(r, k, salt);
+                    in[n] = std::byte{0xab};
+                    hybrid.exchange(comm, &channel, nullptr, out.data(), in.data(), n,
+                                    hybrid.next_direct(pass, j, iter == 0U), Tag{2U, salt, iter});
+                    for (std::size_t k = 0; k < n; ++k)
+                        if (in[k] != pattern(1U - r, k, salt)) throw std::runtime_error("hybrid payload mismatch");
+                    if (in[n] != std::byte{0xab}) throw std::runtime_error("hybrid changed tail");
+                }
+            }
+            const auto* direct = rank.direct;
+            const std::vector<std::pair<std::size_t, unsigned>> expected{
+                {limit, 2}, {limit, 2}, {76, 1}, {slot, 2}, {slot, 2},
+                {limit, 2}, {limit, 2}, {76, 1}, {slot, 2}, {0, 2}};
+            if (rank.host->sent != startup + 4U * (limit + 128U) ||
+                direct->stats().bytes_tx != 2U * (large + 2U * slot) ||
+                direct->stats().exchanges != expected.size() || direct->predictions != expected || direct->drains)
+                throw std::runtime_error("wrong hybrid route, hint or unexpected drain");
+            // A caller which knows only the next Channel size must suppress
+            // preposting. No stale zero hint may leak into the next call.
+            hybrid.exchange(comm, &channel, nullptr, out.data(), in.data(), slot, 128U, Tag{2U, 0U, 17U});
+            if (direct->predictions.back().first) throw std::runtime_error("preposted a Channel payload");
+            comm.exchange(nullptr, out.data(), in.data(), slot, Tag{2U, 1U, 17U});
+            if (direct->predictions.back().first != slot) throw std::runtime_error("stale one-shot hint");
+            comm.quiesce(nullptr);
+            if (direct->drains != 1U) throw std::runtime_error("final quiescence skipped");
+        });
+        expect(errors[0].empty() && errors[1].empty(), "lockstep schedule: " + errors[0] + " | " + errors[1]);
+        unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
+    }
+
+    auto ranks = make_pair(pair);
+    for (unsigned fault = 0; fault < 9U; ++fault) {
+        const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
+            auto plan = hybrid;
+            Schedule::Policy policy{.rings = 2U, .routes = 11U, .crc = 1U};
+            if (fault == 8U) plan.direct_capacity = 0;
+            if (r) {
+                if (fault == 0U) plan.channel_bytes = 0;
+                if (fault == 1U) --plan.capacity;
+                if (fault == 2U) --plan.direct_capacity;
+                if (fault == 3U) ++policy.routes;
+                if (fault == 4U) ++policy.rings;
+                if (fault == 5U) policy.deferred = 1;
+                if (fault == 6U) policy.crc = 0;
+                if (fault == 7U) r = 0;
+            }
+            plan.agree(*rank.host, r, policy);
+        });
+        expect(!errors[0].empty() && !errors[1].empty(), "both peers must refuse an invalid lockstep schedule");
+    }
 }
 
 void one_way_carry() {
@@ -879,6 +978,7 @@ int main() {
     one_way_carry();
     host_control_routing();
     direct_chunk_overlap();
+    lockstep_schedule();
     const auto legacy_wire = gather_loopback(2U, true);
     expect(legacy_wire == gather_loopback(2U, false), "two-rank mesh and legacy gather have identical wire bytes except timestamps");
     (void)gather_loopback(3U, false);

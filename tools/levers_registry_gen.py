@@ -127,6 +127,7 @@ SITE_TIERS = {
     # docs/engine/transport/communicator.md. Scheduling only. The scatter's
     # system-release event remains mandatory under both prepost schedules.
     "STRIX_DIST_GPU_GAP_PREPOST": "exact",
+    "STRIX_DIST_LOCKSTEP_CHANNEL_BYTES": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
     "STRIX_MOE_WINDOW_SINGLETON": "exact",

@@ -156,6 +156,7 @@ need separate two-rank device qualification before making a latency or model-ide
 | `STRIX_DIST_GPU_WEIGHTED` | 1 | GPU-direct parts follow the cable weights. `0`: equal parts. |
 | `STRIX_DIST_GPU_SCATTER_FENCE` | `release` | Wave-level release fences in the scatter kernel. `seq_cst`: the block-level fence. |
 | `STRIX_DIST_GPU_EVENT_WITNESS` | 1 | Required for cached TX under both scatter forms. Explicit `0` is refused. |
+| `STRIX_DIST_LOCKSTEP_CHANNEL_BYTES` | 0 | Lockstep only. Positive values route payloads up to and including the byte limit through Channel. Both peers must have host streams and Direct rings. |
 | `STRIX_DIST_GPU_GAP_PREPOST` | 0 | With preposting enabled, `1` prepares the next RX while the current producer runs. Both ranks agree before use. |
 | `STRIX_DIST_GPU_SPIN_US` | 300 | Idle spin budget in microseconds for the Direct progress worker. |
 | `STRIX_DIST_GPU_RX_LEAD_US` | 0 | Diagnostic delay between posting RX and waiting for the producer. |
@@ -287,6 +288,24 @@ than the GPU-direct capacity).
   - `Communicator::quiesce()` consumes a receive posted ahead and drains outstanding TX. Call it on both ranks at the same point
     before staying idle for long (e.g. at the end of a request in a server): a posted receive counts against the
     driver's DMA deadline (30 s).
+- **Lockstep on a single HIP stream.** `LockstepLink` leaves `usb4auto` on Channel
+  and uses Direct for all `usb4gpu` data by default when rings are available. With a
+  positive threshold on `usb4gpu`, Channel owns the host streams throughout the pass.
+  The communicator uses an all-GPU ring table, even when a large message needs several
+  chunks. Before starting Channel, both ranks verify their peer rank, capacities,
+  inclusive payload threshold, ring table, effective CRC mode and Channel configuration.
+  Only the payload counts towards this threshold. Eager host progress separately
+  considers the frame including its trailer.
+  Pass the next **Direct** payload size to `exchange`, skipping any intervening
+  Channel messages. Pass zero to end the chain. Slot reuse follows stream order,
+  and the next Channel message carries its deferred CRC. Switching routes needs
+  no host drain or dummy exchange. Call `quiesce` at the final boundary on both ranks
+  to seal any remaining CRC and retire Direct work. This opt-in EXACT schedule
+  leaves model defaults unchanged.
+  The no-model `strix-dist-spaced-bench --mode lockstep-ep2` checks each of 48
+  data messages and a short tail per pass, then reports route counts, prepost
+  misses and latency by payload size. Run both arms with identical host streams,
+  ring layout and capacities. Compare with threshold zero on both peers.
 - **Blocking wait.** After worker completion the next caller also waits for the previous gather
   for messages up to 64 KiB (`STRIX_DIST_GPU_BLOCK_WAIT=N`, 0 off, 1 every size). This keeps
   the caller out of the HIP runtime while the worker needs the producer event.

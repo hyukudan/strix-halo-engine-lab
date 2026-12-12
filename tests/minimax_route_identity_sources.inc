@@ -165,7 +165,7 @@
 {"src/cuda/models/minimax/mm_rtx_weights.cpp", 0x6b3d0433e41315e9ULL},
 {"src/cuda/models/minimax/mm_rtx_weights.hpp", 0x443da877ca24bdecULL},
 {"src/cuda/models/minimax/ptxas.bat", 0x1bed18cc1bcf4a37ULL},
-{"src/dist_communicator.cpp", 0xccd9f51f49d13820ULL},
+{"src/dist_communicator.cpp", 0x191dfeddb4ee2ebdULL},
 {"src/ernie/hip/dspark/ernie_dspark_binding.hpp", 0x961ba34fef657cabULL},
 {"src/ernie/hip/dspark/ernie_dspark_device.hpp", 0x6e0167ea766624d7ULL},
 {"src/hip/weight/trellis_sources.hpp", 0x5b03c79c2e318fb3ULL},
