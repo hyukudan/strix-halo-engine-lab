@@ -324,6 +324,12 @@ public:
     void set_clock(StepClock* clock) { clock_ = clock; }  // nullptr = no step marks
 
     hipError_t rows(const float* x, unsigned rows, float* out, hipStream_t stream) {
+        return rows_observed(x, rows, out, stream, [](unsigned) { return hipSuccess; });
+    }
+
+    // The observer can consume the complete route before scratch is reused.
+    template<class Observer>
+    hipError_t rows_observed(const float* x, unsigned rows, float* out, hipStream_t stream, Observer observe) {
         try {
             // Chunk rows: the grouped expert tile takes the whole step (its rows per expert set its speed); the row sweep
             // keeps the 128-row chunks it is measured fastest at (8K EXACT: 2.6 ms per row over the rank's MoE layers at
@@ -336,6 +342,7 @@ public:
                 const unsigned n = std::min(step, rows - first);
                 const auto status = chunk(x + std::size_t{first} * kHidden, n, out + std::size_t{first} * kHidden, stream);
                 if (status != hipSuccess) return status;
+                if (const auto seen = observe(n); seen != hipSuccess) return seen;
             }
         } catch (const std::exception&) {
             return hipErrorUnknown;

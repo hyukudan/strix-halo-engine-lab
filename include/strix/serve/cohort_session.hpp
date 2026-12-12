@@ -95,6 +95,9 @@ struct CohortSessionHooks {
     // committed decisions and before the next admission, including at idle.
     std::function<bool()> ownership_pending{};
     std::function<void(std::uint32_t)> service_ownership{};
+    // Translate the resolved consumer into engine words after owner and shared
+    // selections are built, before activation, prefix lookup or lane binding.
+    std::function<void(CohortOutput, std::vector<std::uint32_t>& traits)> finalize_scores{};
 };
 
 // The quiet window of a one-pass burst gather after `admitted` requests (the reference V1 scheduler takes every

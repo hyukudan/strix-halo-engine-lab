@@ -34,6 +34,7 @@
 namespace strix::ernie::device {
 
 static_assert(kFlat == pair::kFlatFloats);
+static_assert(idx::kDenseRows == pair::kDenseIndexRows);
 static_assert(AttentionLayer::kMaxRows == pair::kAttentionPiece, "prompt windows are multiples of the attention piece");
 using pair::kLayers, pair::kCut, pair::kMaxRows;
 // Rows per attention launch: fills the grids of the attention projections (a 128-row launch of a 1024-wide projection is 8
@@ -130,23 +131,23 @@ public:
     using SlotObserver = std::function<void(unsigned slot, unsigned layer, const float* attention, const float* block,
                                             unsigned rows)>;
     // Runs the rank's layers on rows [rows][4][4096] at `position`, in place in streams().
-    void layers(unsigned rows, unsigned position, hipStream_t s, const Observer& observe = {}) {
+    void layers(unsigned rows, unsigned position, exec::Phase phase, hipStream_t s, const Observer& observe = {}) {
         for (unsigned i = 0; i < last_ - first_; ++i) {
-            layer(i, rows, position, s);
+            layer(i, rows, position, phase, s);
             if (observe) observe(first_ + i, next_, streams_, rows);
         }
     }
     // One local layer (index i from the rank's first layer) in place in streams().
-    void layer(unsigned i, unsigned rows, unsigned position, hipStream_t s) {
-        attention_site(i, rows, position, s);
+    void layer(unsigned i, unsigned rows, unsigned position, exec::Phase phase, hipStream_t s) {
+        attention_site(i, rows, position, phase, s);
         ffn_site(i, rows, s);
     }
     // The step's rows run through the attention in pieces of AttentionLayer::kMaxRows rows from the step start, ascending
     // (collapse -> attention -> expand per piece): the attention sees the pieces it always saw, in the same order.
-    void attention_site(unsigned i, unsigned rows, unsigned position, hipStream_t s) {
-        attention_slice(i, 0U, rows, position, s);
+    void attention_site(unsigned i, unsigned rows, unsigned position, exec::Phase phase, hipStream_t s) {
+        attention_slice(i, 0U, rows, position, phase, s);
     }
-    void attention_slice(unsigned i, unsigned first_row, unsigned rows, unsigned position, hipStream_t s) {
+    void attention_slice(unsigned i, unsigned first_row, unsigned rows, unsigned position, exec::Phase phase, hipStream_t s) {
         const auto& att = *sites_[2U * i];
         const unsigned piece = attention_[i]->piece_rows();
         for (unsigned at = 0; at < rows; at += piece) {
@@ -155,7 +156,7 @@ public:
             step_begin(clock_, Step::attn_collapse, s);
             check(att.collapse(streams_ + flat, n, x_ + hidden, s), "attention collapse");
             step_end(clock_, s);
-            check(attention_[i]->rows(x_ + hidden, n, position + at, branch_ + hidden, s), "attention");  // own sub-steps
+            check(attention_[i]->rows(x_ + hidden, n, position + at, phase, branch_ + hidden, s), "attention");  // own sub-steps
             step_begin(clock_, Step::attn_expand, s);
             check(att.expand(branch_ + hidden, streams_ + flat, n, next_ + flat, s), "attention expand");
             step_end(clock_, s);
@@ -176,12 +177,12 @@ public:
         check(mlp.expand(branch_ + hidden, next_ + flat, rows, streams_ + flat, s), "ffn expand");
         step_end(clock_, s);
     }
-    void grouped_layers(std::span<const session::SlotBook::Group> groups, unsigned rows, bool separate_ffn,
+    void grouped_layers(std::span<const session::SlotBook::Group> groups, unsigned rows, exec::Phase phase, bool separate_ffn,
                         hipStream_t stream, const SlotObserver& draft) {
         for (unsigned i = 0; i < last_ - first_; ++i) {
             for (const auto& group : groups) {
                 attention_[i]->select_slot(group.slot);
-                attention_slice(i, group.row0, group.rows, group.pos0, stream);
+                attention_slice(i, group.row0, group.rows, group.pos0, phase, stream);
             }
             if (separate_ffn) {
                 for (const auto& group : groups) ffn_slice(i, group.row0, group.rows, stream);
@@ -249,14 +250,15 @@ public:
     void local_groups(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
                       std::span<const std::uint32_t> ids, bool prompt, bool final, pair::ServeReply& reply) {
         embed_upload(ids);
-        forward_.grouped_layers(plan, static_cast<unsigned>(ids.size()), separate_ffn_, stream_, slot_draft_observer_);
+        forward_.grouped_layers(plan, static_cast<unsigned>(ids.size()), prompt ? exec::Phase::prefill : exec::Phase::verify,
+                                separate_ffn_, stream_, slot_draft_observer_);
         serve_head(plan, groups, prompt, final, reply);
     }
     std::span<const float> lead_group(std::span<const session::SlotBook::Group> plan,
                                       std::span<const std::uint32_t> ids) {
         const auto rows = static_cast<unsigned>(ids.size());
         embed_upload(ids);
-        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, {});
+        forward_.grouped_layers(plan, rows, exec::Phase::verify, separate_ffn_, stream_, {});
         return download_rows(rows);
     }
     void follow_group(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
@@ -265,7 +267,7 @@ public:
         if (seam.size() != std::size_t{rows} * kFlat) throw std::invalid_argument("ernie rank: grouped seam extent");
         check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(rows), hipMemcpyHostToDevice, stream_),
               "decode round seam upload");
-        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, slot_draft_observer_);
+        forward_.grouped_layers(plan, rows, exec::Phase::verify, separate_ffn_, stream_, slot_draft_observer_);
         serve_head(plan, groups, false, true, reply);
     }
     std::size_t image_bytes(unsigned rows) const { return forward_.image_bytes(rows); }
@@ -323,8 +325,8 @@ public:
         layers::StageOps ops;
         ops.row_bytes = seam_bytes(1U);
         ops.forward = [this, chat](std::span<const std::uint32_t> ids, const layers::Window& w, bool head) {
-            const pair::StepInfo info{chat, w.start, w.rows, w.start == 0U};
-            const bool probed = probe_.seam && info.first;
+            const pair::StepInfo info{chat, w.start, w.rows, exec::Phase::prefill};
+            const bool probed = probe_.seam && info.first();
             if (rank_ == 0U) embed_upload(ids);
             else if (probed) probe_.seam(info, download_rows(w.rows));
             run_layers(info, w.rows);
@@ -386,8 +388,7 @@ public:
 private:
     void serve_head(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
                     bool prompt, bool final, pair::ServeReply& reply) {
-        reply.scores.resize(groups.size());
-        reply.ids.clear();
+        reply.reset(groups.size());
         if (prompt && !final) {
             check(hipStreamSynchronize(stream_), "prompt piece sync");
             return;
@@ -454,13 +455,13 @@ private:
     void run_layers(const pair::StepInfo& info, unsigned rows) {
         if (probe_.begin) probe_.begin(info);
         if (slot_draft_observer_) {
-            forward_.layers(rows, info.position, stream_, [&](unsigned layer, const float* attention, const float* block,
+            forward_.layers(rows, info.position, info.phase, stream_, [&](unsigned layer, const float* attention, const float* block,
                                                              unsigned count) {
                 if (probe_.observer) probe_.observer(layer, attention, block, count);
                 slot_draft_observer_(active_slot_, layer, attention, block, count);
             });
         } else {
-            forward_.layers(rows, info.position, stream_, probe_.observer);
+            forward_.layers(rows, info.position, info.phase, stream_, probe_.observer);
         }
         if (probe_.end) probe_.end();
     }

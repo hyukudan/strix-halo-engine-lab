@@ -67,7 +67,13 @@ public:
             },
             [this, lane](std::uint32_t position, std::uint32_t keep) {
                 auto& state = lanes_[lane];
-                if (!state.live || keep == 0U) return;
+                if (!state.live) return;
+                // Tap writes are tentative until keep. A discarded window must
+                // overwrite the very same rows on the next verify.
+                if (keep == 0U) {
+                    state.write = position;
+                    return;
+                }
                 if (!state.binding.can_draft(std::uint64_t{position} + keep)) {
                     detach(lane);
                     return;

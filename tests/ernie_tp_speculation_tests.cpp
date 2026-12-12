@@ -8,7 +8,9 @@
 #include "strix/ernie/tp_serve.hpp"
 #include "strix/ernie/tp_speculation.hpp"
 #include "strix/spec/dspark/dspark_block_forward.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <deque>
@@ -31,6 +33,16 @@ void check(bool ok, const std::string& what) {
         ++failures;
         std::cerr << "FAIL: " << what << '\n';
     }
+}
+
+template <class Step>
+bool refuses(Step&& step) {
+    try {
+        step();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
 }
 
 void checkpoint_consumer_coverage() {
@@ -67,19 +79,33 @@ std::uint32_t next_of(std::uint32_t id) { return (id + 1U) % kPeriod; }  // the 
 struct FakeTp {
     std::vector<std::uint32_t> rows;
     std::uint64_t passes = 0, rewinds = 0, resets = 0;
+    // Deliberately retain a previous row on the ID path, as a device with reusable storage might.
+    std::vector<std::uint32_t> scores;
+    bool scored = false, corrupt_prompt = false, corrupt_verify = false;
+    void request_scores(bool on) { scored = on; }
+    void read_scores(std::uint32_t row, std::span<float> out) const {
+        std::ranges::fill(out, -1.0F);
+        out[scores.at(row)] = 1.0F;
+        out[next_of(scores.at(row))] = 0.0F;
+    }
     void reset() {
         rows.clear();
         ++resets;
     }
-    std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position) {
+    std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position, strix::exec::Phase phase) {
+        check(phase == strix::exec::Phase::prefill, "TP prompt must use prefill phase");
         if (position != rows.size() || ids.empty()) throw std::logic_error("fake tp: prompt at the wrong position");
         rows.insert(rows.end(), ids.begin(), ids.end());
         ++passes;
-        return next_of(ids.back());
+        const auto pick = next_of(ids.back());
+        if (scored) scores.assign(1U, pick);
+        return corrupt_prompt ? next_of(pick) : pick;
     }
     void step_rows(std::span<const std::uint32_t> ids, unsigned position, std::span<std::uint32_t> top) {
         if (position != rows.size()) throw std::logic_error("fake tp: window at the wrong position");
         for (std::size_t i = 0; i < ids.size(); ++i) top[i] = next_of(ids[i]);
+        if (corrupt_verify) top.back() = next_of(top.back());
+        if (scored) scores.assign(top.begin(), top.end());
         rows.insert(rows.end(), ids.begin(), ids.end());
         ++passes;
     }
@@ -139,12 +165,20 @@ struct Swap {
     std::mutex m;
     std::condition_variable cv;
     std::deque<std::vector<std::uint8_t>> box[2];
+    bool closed = false;
+    void close() {
+        std::lock_guard lock(m);
+        closed = true;
+        cv.notify_all();
+    }
     pround::Exchange side(unsigned rank) {
         return [this, rank](const std::uint8_t* mine, std::uint8_t* peer) {
             std::unique_lock lock(m);
+            if (closed) throw std::runtime_error("swap closed");
             box[1U - rank].emplace_back(mine, mine + pround::kMessageBytes);
             cv.notify_all();
-            cv.wait(lock, [&] { return !box[rank].empty(); });
+            cv.wait(lock, [&] { return closed || !box[rank].empty(); });
+            if (box[rank].empty()) throw std::runtime_error("swap closed");
             std::copy(box[rank].front().begin(), box[rank].front().end(), peer);
             box[rank].pop_front();
         };
@@ -155,18 +189,21 @@ struct Run {
     std::vector<std::uint32_t> ids;
     pr::LeadResult lead;
     pround::FollowResult follow;
+    bool agree = false;
 };
 
 Run run(FakeTp& r0, FakeTp& r1, std::span<const std::uint32_t> prompt, std::uint32_t tokens, pr::FollowerDraft draft,
         std::string_view mode) {
     Swap swap;
     Run out;
+    strix::receipt::TargetWitness lead, peer;
     std::exception_ptr failed;
     std::thread follower([&] {
         try {
-            out.follow = pr::tp_follow(r1, swap.side(1U), prompt);
+            out.follow = pr::tp_follow(r1, swap.side(1U), prompt, &peer);
         } catch (...) {
             failed = std::current_exception();
+            swap.close();
         }
     });
     pr::LeadRequest request;
@@ -178,13 +215,15 @@ Run run(FakeTp& r0, FakeTp& r1, std::span<const std::uint32_t> prompt, std::uint
         return true;
     };
     try {
-        out.lead = pr::tp_generate(r0, swap.side(0U), std::move(draft), request, mode, pr::kVerifyRows - 1U);
+        out.lead = pr::tp_generate(r0, swap.side(0U), std::move(draft), request, mode, pr::kVerifyRows - 1U, &lead);
     } catch (...) {
+        swap.close();
         follower.join();
         throw;
     }
     follower.join();
     if (failed) std::rethrow_exception(failed);
+    out.agree = lead.digest(out.ids.size(), out.lead.finish) == peer.digest(out.follow.committed + 1U, "length");
     return out;
 }
 
@@ -197,7 +236,7 @@ void drafted_equals_plain() {
 
     FakeTp a0, a1;
     const auto plain = run(a0, a1, prompt, tokens, {}, "off");
-    check(plain.ids == want, "plain TP rounds emit the greedy ids");
+    check(plain.agree && plain.ids == want, "plain TP rounds emit the greedy ids");
     check(a0.rows == a1.rows && a0.passes == a1.passes, "plain: both ranks hold the same rows after the same passes");
 
     std::uint32_t proposals = 0, kept = 0;
@@ -211,7 +250,7 @@ void drafted_equals_plain() {
     };
     FakeTp b0, b1;
     const auto drafted = run(b0, b1, prompt, tokens, std::move(hooks), strix::ernie::dspark_declaration.id);
-    check(drafted.ids == want, "drafted TP decode emits the plain greedy ids");
+    check(drafted.agree && drafted.ids == want, "drafted TP decode emits the plain greedy ids");
     check(proposals > 0U && kept == b0.rows.size(), "the drafter kept the prompt and all accepted verify rows");
     check(b0.rows == b1.rows, "drafted: both ranks hold the same rows");
     check(b0.passes == b1.passes && b0.rewinds == b1.rewinds && b0.rewinds > 0U,
@@ -221,8 +260,65 @@ void drafted_equals_plain() {
 
     // A second request on the same devices: both reset, same result.
     const auto again = run(b0, b1, prompt, 20U, {}, "off");
-    check(again.ids == std::vector<std::uint32_t>(want.begin(), want.begin() + 20), "second request after a reset");
+    check(again.agree && again.ids == std::vector<std::uint32_t>(want.begin(), want.begin() + 20), "second request after a reset");
     check(b0.resets == 2U && b1.resets == 2U && b0.rows == b1.rows, "second request: both ranks reset once more");
+}
+
+void agreement_requires_outputs() {
+    using strix::receipt::compare_tokens;
+    const std::array ids{1U, 2U, 3U};
+    const auto short_ids = std::span(ids).first(2U);
+    check(compare_tokens(ids, ids).equal() && !compare_tokens(ids, short_ids).equal() &&
+              !compare_tokens(short_ids, ids).equal() && !compare_tokens(ids, std::array{1U, 2U, 0U}).equal(),
+          "a complete identical reference is required in both length directions");
+    check(!compare_tokens({}, {}).equal() && std::string_view(compare_tokens(ids, {}).verdict()) == "NO-REFERENCE",
+          "a smoke run has no equality claim");
+    FakeTp a, b;
+    check(run(a, b, ids, 1U, {}, "off").agree, "a prompt alone supplies independent picks");
+    b.corrupt_prompt = true;
+    check(!run(a, b, ids, 1U, {}, "off").agree && a.rows == b.rows, "a wrong prompt pick breaks rank agreement");
+    b.corrupt_prompt = false;
+    b.corrupt_verify = true;
+    check(!run(a, b, ids, 8U, {}, "off").agree && a.rows == b.rows,
+          "identical positions and inputs cannot hide wrong target picks");
+    strix::receipt::TargetWitness trace;
+    check(refuses([&] { (void)trace.digest(0U, "length"); }), "uninitialized witnesses cannot agree");
+    trace.prefill(ids, 4U);
+    trace.verify(ids, ids);
+    check(refuses([&] { (void)trace.digest(1U, "length"); }), "an unresolved verify cannot certify a rank");
+    auto peer = trace;
+    trace.commit(0U);
+    peer.commit(1U);
+    check(trace.digest(1U, "length") != peer.digest(1U, "length"), "different keep counts break agreement");
+    check(trace.digest(1U, "length") != trace.digest(2U, "length") &&
+              trace.digest(1U, "length") != trace.digest(1U, "stop"),
+          "the final length and finish reason participate in agreement");
+}
+
+void rollback_boundaries() {
+    for (const auto position : {120U, 127U, 128U, 2175U, 2176U, 2177U}) {
+        for (auto rows = 1U; rows <= pr::verify_room(position); ++rows) {
+            for (auto keep = 0U; keep <= rows; ++keep) {
+                FakeTp device;
+                device.rows.assign(position, 3U);
+                pr::TpTarget target(device, position);
+                std::vector<std::uint32_t> top, ids(rows, 5U);
+                check(refuses([&] { target.commit(0U); }), "discard requires a live stage");
+                target.verify(ids, top);
+                check(refuses([&] { target.verify(ids, top); }) && refuses([&] { target.commit(rows + 1U); }),
+                      "refuse nested verify and excessive keep without losing the live stage");
+                target.commit(keep);
+                check(target.position() == position + keep && target.staged() == 0U &&
+                          device.rows.size() == position + keep && device.rewinds == (keep < rows ? 1U : 0U),
+                      "every legal keep restores the logical frontier");
+                target.verify(std::array{2U}, top);
+                target.commit(1U);
+                check(device.rows.back() == 2U && top == std::vector{3U} &&
+                          std::ranges::count(device.rows, 5U) == keep,
+                      "the next row overwrites the rejected suffix");
+            }
+        }
+    }
 }
 
 // The pair's host channel between two in-process ranks (the prompt frames of the served TP pair).
@@ -275,6 +371,7 @@ void served_pair(std::string_view mode, bool drafted) {
             followed = pr::tp_serve_follow(r1, follow_host, swap.side(1U), context);
         } catch (...) {
             failed = std::current_exception();
+            swap.close();
         }
     });
     std::vector<std::vector<std::uint32_t>> got(prompts.size());
@@ -318,6 +415,7 @@ void served_pair(std::string_view mode, bool drafted) {
             if (!result.error.empty()) errors.push_back(result.error);
         check(resident->requests() == prompts.size(), "every request was framed to rank 1 once");
     } catch (...) {
+        swap.close();
         lead_host.abort("test");
         follower.join();
         throw;
@@ -335,6 +433,115 @@ void served_pair(std::string_view mode, bool drafted) {
           "served TP: both ranks hold the same rows after the same passes and rewinds");
     check(r0.resets == prompts.size() && r1.resets == prompts.size(), "each request starts from a reset pair");
     check(!drafted || (proposals > 0U && r0.rewinds > 0U), "the drafted served request verified and rejected proposals");
+}
+
+// Run the actual served adapter over both channels. A discarded window can be
+// followed by another verify, or by the end message if its lane was released.
+void served_discard(bool break_link) {
+    constexpr std::uint32_t context = 4096U;
+    Swap swap;
+    Pipe pipe;
+    FakeTp r0, r1;
+    auto host = pipe.end(0U), peer = pipe.end(1U);
+    std::uint64_t followed = 0;
+    std::exception_ptr failed;
+    std::thread follower([&] {
+        try {
+            followed = pr::tp_serve_follow(r1, peer, swap.side(1U), context);
+        } catch (...) {
+            failed = std::current_exception();
+            swap.close();
+            peer.abort("failed");
+        }
+    });
+    try {
+        std::vector<std::pair<unsigned, unsigned>> taps;
+        pr::FollowerDraft draft;
+        draft.start = [](unsigned) { return true; };
+        draft.keep = [&](unsigned pos, unsigned keep) { taps.emplace_back(pos, keep); };
+        auto slots = std::make_unique<ServedSlots>(r0, host, swap.side(0U), std::move(draft), "auto", context, true);
+        auto* const resident = slots.get();
+        strix::serve::FixedKvCohort<ServedSlots> batch(std::move(slots), context, pr::kVerifyRows, 1U);
+        std::vector<float> logits(resident->logit_width());
+        std::array<unsigned, 3> top{};
+        const std::array group{strix::serve::CohortGroup{0U, 3U, true}};
+        const std::vector<unsigned> prompt(128U, 1U);
+        batch.bind_lane(0U, 1U, std::array{2U});
+        batch.prefill(0U, prompt, true);
+        check(batch.read_final_logits(0U)[2] == 1.0F, "scored TP prompt reads the current head");
+        batch.verify(group, std::array{2U, 5U, 6U}, top);
+        check(batch.read_row_logits(0U, 2U)[7] == 1.0F, "scored TP verify reads the chosen row");
+        if (break_link) {
+            swap.close();  // no acknowledgement of the pending commit
+            batch.discard_verify();
+            check(refuses([&] { batch.release(0U); }) && !resident->healthy() &&
+                      refuses([&] { (void)resident->prefill_slot_first(0U, prompt, true); }),
+                  "a lost end message still poisons the pair");
+        } else {
+            batch.discard_verify();
+            check(resident->healthy() && r0.rows == prompt && taps.back() == std::pair{128U, 0U} &&
+                      refuses([&] { resident->read_slot_logits(0U, logits); }),
+                  "discard restores the target, taps and score availability");
+            batch.verify(group, std::array{2U, 3U, 4U}, top);
+            check(top == std::array{3U, 4U, 5U}, "continue after a discarded window");
+            batch.commit(std::array{2U});
+            batch.verify(group, std::array{4U, 7U, 1U}, top);
+            batch.release(0U);
+            batch.commit(std::array{3U});  // release overrides the intended keep
+            check(resident->healthy() && r0.rows.size() == 130U && taps.back() == std::pair{130U, 0U} &&
+                      refuses([&] { resident->read_slot_logits(0U, logits); }),
+                  "release carries the pending discard to the follower with end");
+            const auto biased = [&](std::uint64_t request) {
+                batch.bind_lane(0U, request, std::array{1U});
+                batch.prefill(0U, std::array{3U, 4U}, true);
+                strix::serve::LogitTransformSelection select({0, 0, 1, {{6U, 1.5}}}, {3U, 4U});
+                const auto initial = batch.read_final_logits(0U);
+                std::vector<unsigned> selected{select.select(initial)};
+                check(pr::first_argmax(initial) == 5U && selected.front() == 6U,
+                      "the biased TP prompt flips the current raw winner");
+                select.seal()->publish();
+                const std::array serial{strix::serve::CohortGroup{0U, 1U, true}};
+                for (unsigned i = 0; i < 2; ++i) {
+                    batch.verify(serial, std::span(selected).last(1U), std::span(top).first(1U));
+                    selected.push_back(select.select(batch.read_row_logits(0U, 0U)));
+                    auto receipt = select.seal();
+                    batch.commit(std::array{1U});
+                    receipt->publish();
+                }
+                check(select.selected() == 3U && selected == std::vector{6U, 7U, 0U} &&
+                          r0.rows == std::vector{3U, 4U, 6U, 7U},
+                      "TP transformed decisions and committed inputs match the full-row oracle");
+                batch.release(0U);
+            };
+            biased(2U);
+            batch.bind_lane(0U, 3U, std::array{0U});
+            batch.prefill(0U, std::array{6U}, true);
+            check(batch.prefill_top(0U) == 7U && refuses([&] { (void)batch.read_final_logits(0U); }) &&
+                      refuses([&] { resident->read_slot_window_logits(0U, 0U, logits); }),
+                  "a recycled ID lane cannot read the last scored request");
+            batch.release(0U);
+            biased(4U);
+            batch.bind_lane(0U, 5U, std::array{2U});
+            batch.prefill(0U, std::array{6U}, true);
+            check(batch.read_final_logits(0U)[7] == 1.0F, "scored after bias gets fresh TP logits");
+            batch.release(0U);
+            check(resident->healthy() && resident->requests() == 5U, "valid discard preserves serving readiness");
+        }
+    } catch (...) {
+        swap.close();
+        host.abort("test");
+        follower.join();
+        throw;
+    }
+    follower.join();
+    if (break_link) {
+        check(failed != nullptr, "the follower also fails closed on uncertain transport");
+        return;
+    }
+    if (failed) std::rethrow_exception(failed);
+    check(followed == 5U && r0.rows == r1.rows && r1.rows == std::vector{6U} &&
+              r0.rewinds == 3U && r1.rewinds == r0.rewinds && r1.passes == r0.passes,
+          "both ranks follow exactly the same rollback, continuation and reset sequence");
 }
 
 // The wide prefill piece plan: the row bound, its off value, and the attention pieces every plan keeps.
@@ -394,14 +601,6 @@ void served_pair_contract() {
     Pipe pipe;
     FakeTp device;
     auto host = pipe.end(0U);
-    const auto refuses = [](auto&& step) {
-        try {
-            step();
-        } catch (const std::exception&) {
-            return true;
-        }
-        return false;
-    };
     {
         ServedSlots slots(device, host, swap.side(0U), {}, "off", 16U, false);
         const std::vector<std::uint32_t> prompt{1U, 2U};
@@ -422,7 +621,7 @@ void served_pair_contract() {
     check(pipe.box[1].size() == sizeof(pr::RequestHeader), "shutdown sends exactly the done header");
     {
         struct BrokenTp : FakeTp {
-            std::uint32_t step(std::span<const std::uint32_t>, unsigned) {
+            std::uint32_t step(std::span<const std::uint32_t>, unsigned, strix::exec::Phase) {
                 throw std::runtime_error("injected TP device failure");
             }
         } broken_device;
@@ -465,9 +664,13 @@ int main() {
         draft_after_prefill(56U);
         draft_after_prefill(2048U);
         drafted_equals_plain();
+        agreement_requires_outputs();
+        rollback_boundaries();
         served_pair("off", false);
         served_pair(strix::ernie::dspark_declaration.id, true);
         served_pair_contract();
+        served_discard(false);
+        served_discard(true);
         prefill_piece_plan();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

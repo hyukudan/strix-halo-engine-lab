@@ -99,10 +99,12 @@ public:
                     job.session_id = id;
                     return assets_.turn ? assets_.turn(job) : nullptr;
                 });
-            const bool equal = options.session_cli->control_output.empty() || result.control_ids == result.suffix_ids;
-            std::printf("ernie session restored %llu rows, identity %s\n",
-                        static_cast<unsigned long long>(result.restored), equal ? "pass" : "fail");
-            startup_ = equal ? 0 : 1;
+            const bool control = !options.session_cli->control_output.empty();
+            const bool equal = result.suffix_matches_after_restore(pair::kPoolRows);
+            const char* verdict = !control ? "NO-REFERENCE" : !result.restored ? "MISS" : equal ? "EQUAL" : "DIFFER";
+            std::printf("ernie session restored %llu rows, suffix ids %s\n",
+                        static_cast<unsigned long long>(result.restored), verdict);
+            startup_ = !control || equal ? 0 : 1;
         }
     }
     std::optional<int> startup() override { return startup_; }
@@ -142,9 +144,12 @@ sv::CohortSessionHooks CohortOwner::hooks(LeaderAssets& assets) {
         if (job.copy_rows) throw std::invalid_argument("ERNIE serving does not support copy_rows");
         if (job.window_rows) throw std::invalid_argument("ERNIE serving does not support window_rows");
     };
-    h.prepare = [ids_only = assets.greedy_id_only](const sv::GenerationJob&, sv::CohortRequest& request) {
-        request.traits = {token_sampling_enabled(request.sampling) ? 2U : ids_only ? 0U : 1U};
+    h.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) {
         request.sampler_options.acceptance = SampledAcceptance::coupled;
+    };
+    h.finalize_scores = [ids_only = assets.greedy_id_only](sv::CohortOutput output, auto& traits) {
+        traits = {output == sv::CohortOutput::sampled ? 2U :
+                  output == sv::CohortOutput::greedy && ids_only ? 0U : 1U};
     };
     if (assets.abort)
         h.finished = [abort = assets.abort](const sv::GenerationJob&, const sv::CohortResult& result) {
@@ -304,6 +309,24 @@ const char* tensor_pair_refusal(const Options& o) {
 std::string tokenizer_path(const Options& options) {
     if (!options.tokenizer.empty()) return options.tokenizer;
     return options.pair.model + "/tokenizer.json";
+}
+
+session::Identity local_state_identity(const Options& options, std::string_view rot_lut_tag) {
+    const auto& settings = options.pair;
+    // Process-local residency never crosses a reload. Persisted turns must
+    // distinguish changed content even when the asset paths are unchanged.
+    auto model = settings.model;
+    if (options.session_cache_mb != 0U) {
+        model = model_content_identity_hex(pack_content_identity(settings.model));
+        if (!settings.expert_pack.empty())
+            model += "|experts=" + model_content_identity_hex(pack_content_identity(settings.expert_pack));
+        if (!options.tokenizer.empty())
+            model += "|tokenizer=" + model_content_identity_hex(sha256_file_content(options.tokenizer));
+    }
+    const auto arithmetic = std::string(profile::name(settings.product.profile)) + "|" + pair::kIndexPolicy + "|" +
+                            std::to_string(pair::pair_arithmetic(settings, rot_lut_tag));
+    return {std::move(model), arithmetic,
+            "ernie-kv-v2-local|" + std::to_string(settings.context) + "|" + options.kv.json(), 1U};
 }
 
 PrefixCacheStatus prefix_cache_status(const Options& options) {

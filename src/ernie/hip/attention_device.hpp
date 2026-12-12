@@ -307,8 +307,6 @@ public:
         if (mla_ || n == 0U || n > rows_cap_ || position + n > max_positions_) return hipErrorNotSupported;
         return hca(x, n, position, out, stream, true);
     }
-    // MLA indexer head-weight form: true = prefill (the 8 heads of largest gate), false = decode (all 64 heads).
-    void set_index_prefill(bool prefill) { index_prefill_ = prefill; }
     // Fixture diagnostics (MLA): the dequantised index key rows [position][128], the last call's selected lists and counts.
     [[nodiscard]] const float* debug_index_keys() const { return idx_keys_; }
     [[nodiscard]] const std::uint32_t* debug_index_ids() const { return idx_ids_; }  // [row][idx::kListMax]
@@ -335,7 +333,7 @@ public:
 
     // x: FP32 rows [rows][4096]; out: FP32 rows [rows][4096]; positions [position, position + rows) consecutive and
     // position == the next unwritten cache row (the object appends the rows to its own cache).
-    hipError_t rows(const float* x, unsigned rows, unsigned position, float* out, hipStream_t stream) {
+    hipError_t rows(const float* x, unsigned rows, unsigned position, exec::Phase phase, float* out, hipStream_t stream) {
         if (rows == 0U || position != position_) return hipErrorInvalidValue;
         if (rows > rows_cap_ || position + rows > max_positions_) return hipErrorNotSupported;
         step_begin(clock_, mla_ ? Step::mla_qkv : Step::hca_qkv, stream);
@@ -343,11 +341,12 @@ public:
         if (mla_ && position < idx::kDenseRows && position + rows > idx::kDenseRows) {
             // a launch never straddles the dense-list bound: the rows below it keep the causal prefix walk
             const unsigned head = idx::kDenseRows - position;
-            status = mla(x, head, position, out, stream);
+            status = mla(x, head, position, phase, out, stream);
             if (status == hipSuccess)
-                status = mla(x + std::size_t{head} * kRowWidth, rows - head, idx::kDenseRows, out + std::size_t{head} * kRowWidth, stream);
+                status = mla(x + std::size_t{head} * kRowWidth, rows - head, idx::kDenseRows, phase,
+                             out + std::size_t{head} * kRowWidth, stream);
         } else {
-            status = mla_ ? mla(x, rows, position, out, stream) : hca(x, rows, position, out, stream);
+            status = mla_ ? mla(x, rows, position, phase, out, stream) : hca(x, rows, position, out, stream);
         }
         step_end(clock_, stream);
         if (status == hipSuccess) position_ += rows;
@@ -777,26 +776,28 @@ private:
 
     // Index keys of the rows (always: later rows select among them), and, once a row can see more than the dense list,
     // the queries, the head weights, the scan and the selected lists of the rows.
-    hipError_t index_rows(const float* x, unsigned n, unsigned pos, hipStream_t stream) {
+    hipError_t index_rows(const float* x, unsigned n, unsigned pos, exec::Phase phase, hipStream_t stream) {
         namespace i = idx;
         STRIX_ERNIE_ATT(linear<true>(*idx_wk_, x, idx_raw_k_, n, stream));
         i::key_kernel<i::Shape><<<n, 32, 0, stream>>>(idx_raw_k_, idx_gain_, idx_bias_, eps_, cos_, sin_, pos, idx_keys_);
         STRIX_ERNIE_ATT(hipGetLastError());
-        if (pos + n <= i::kDenseRows) return hipSuccess;
+        const auto heads = i::scoring_heads(pos, phase);  // rows() splits at kDenseRows
+        if (!heads) return hipSuccess;
+        const bool prefill = heads == i::kPrefillHeads;
         STRIX_ERNIE_ATT(linear<true>(*idx_wq_, qlora_, idx_raw_q_, n, stream));
         i::query_kernel<i::Shape><<<dim3(n, i::kHeads), 32, 0, stream>>>(idx_raw_q_, cos_, sin_, pos, idx_q_);
         STRIX_ERNIE_ATT(hipGetLastError());
         STRIX_ERNIE_ATT(linear<true>(*idx_wp_, x, idx_wraw_, n, stream));
         const float scale = 1.0F / std::sqrt(static_cast<float>(i::kDim * i::kHeads));
-        i::weights_kernel<i::Shape><<<n, i::kHeads, 0, stream>>>(x, idx_wraw_, idx_gate_t_, idx_gate_bias_, scale, index_prefill_, idx_w_);
+        i::weights_kernel<i::Shape><<<n, i::kHeads, 0, stream>>>(x, idx_wraw_, idx_gate_t_, idx_gate_bias_, scale, prefill, idx_w_);
         STRIX_ERNIE_ATT(hipGetLastError());
         // index_bf16 (FAST / TURBO, strix/profiles/ernie.hpp; EXACT never sets it): BF16 tensor scores on the prefill
         // launches that take the flash attend. Decode rows and every exact launch keep the FP32 scan.
         return i::select_rows(idx_keys_, idx_q_, idx_w_, pos, n, max_positions_, idx_scores_, idx_hist_, idx_ids_, idx_counts_,
-                              stream, index_bf16_ && index_prefill_ && flash(n));
+                              stream, index_bf16_ && prefill && flash(n));
     }
 
-    hipError_t mla(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream) {
+    hipError_t mla(const float* x, unsigned n, unsigned pos, exec::Phase phase, float* out, hipStream_t stream) {
         constexpr unsigned kQk = 256U, kQAll = 64U * 256U, kLatent = 512U, kRotary = 64U, kComb = kMlaCacheWidth;
         namespace dd = attn_core::dense_decode;
         STRIX_ERNIE_ATT(project(std::array{Projection{q_down_, x, qlora_}, Projection{kv_, x, kv_buf_}}, n, stream));
@@ -809,7 +810,7 @@ private:
                                 {kv_buf_, 1U, kComb, kLatent, kv_norm_, kLatent, false},
                                 "kv_a_proj_with_mqa.weight", stream));
         step_next(clock_, Step::mla_index, stream);
-        STRIX_ERNIE_ATT(index_rows(x, n, pos, stream));
+        STRIX_ERNIE_ATT(index_rows(x, n, pos, phase, stream));
         step_next(clock_, Step::mla_qkv, stream);
         // absorbed query: head-major gather, one sweep per head on the shifted input window, then the shared layout
         STRIX_ERNIE_ATT(copy(q_, qt_, kQk, 64U, n, kQAll, kQk, kQk, std::size_t{n} * kQk, stream));
@@ -905,7 +906,6 @@ private:
     std::vector<Matrix> absorb_, value_;
     std::vector<unsigned> absorb_pad_;
     // MLA indexer (index_device.hpp)
-    bool index_prefill_ = true;
     const Matrix *idx_wk_ = nullptr, *idx_wq_ = nullptr, *idx_wp_ = nullptr;
     const float *idx_gain_ = nullptr, *idx_bias_ = nullptr, *idx_gate_bias_ = nullptr, *idx_gate_t_ = nullptr;
     float *idx_keys_ = nullptr, *idx_raw_k_ = nullptr, *idx_raw_q_ = nullptr, *idx_q_ = nullptr, *idx_wraw_ = nullptr,

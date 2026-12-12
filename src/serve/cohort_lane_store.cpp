@@ -248,6 +248,8 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
     forget_resident(lane);
     try {
         if (complete && request.retain && retention_.policy.store && !committed.empty()) {
+            const auto limit = backend_.lane_reuse_limit(lane);
+            if (limit < committed.size()) committed = committed.first(static_cast<std::size_t>(limit));
             if (resident_mode(request)) {
                 const auto prompt_rows = std::min(request.prompt.size(), committed.size());
                 const bool keep_reply = retention_.resident == CohortRetention::Resident::conversation &&

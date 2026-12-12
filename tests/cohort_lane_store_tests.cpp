@@ -102,9 +102,11 @@ public:
     bool lane_state_supported() const override { return true; }
     session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
         check(window_.empty(), "lane capture with an open window");
-        check(rows == ctx_.at(lane).size(), "lane capture rows == the lane's committed rows");
+        const auto limit = purpose == LaneStatePurpose::prompt ? reuse_limit : UINT64_MAX;
+        check(rows == std::min<std::uint64_t>(ctx_.at(lane).size(), limit), "capture the compatible prefix");
         ++captures[static_cast<std::uint32_t>(purpose)];
-        auto copy = std::make_shared<const Rows>(ctx_[lane]);
+        auto copy = std::make_shared<const Rows>(ctx_[lane].begin(),
+                                                  ctx_[lane].begin() + static_cast<std::ptrdiff_t>(rows));
         return {copy, copy->size() * sizeof(std::uint32_t)};
     }
     bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
@@ -118,6 +120,8 @@ public:
         return true;
     }
     bool decode_rows_reusable() const override { return reusable; }
+    std::uint64_t lane_reuse_limit(std::uint32_t) const override { return reuse_limit; }
+    std::uint64_t reuse_limit = UINT64_MAX;
     // lane state files: the rows as little-endian words in the shared file body
     bool lane_state_files() const override { return true; }
     void save_lane_state(const session::RankState& state, const std::string& file) override {
@@ -227,6 +231,23 @@ void test_prompt_checkpoint(bool reusable) {
     auto cr = run_one(dec, c);
     check(cr.restored == 0 && cr.ids == solo(next, 7), name + ": reuse off is cold, ids == solo");
     check(home.stats().entries == entries && home.stats().checkpoints == checkpoints, name + ": retain off keeps nothing");
+}
+
+void test_phase_bound() {
+    LaneBackend backend(1);
+    backend.reusable = true;
+    backend.reuse_limit = 22U;
+    CohortLaneStore home(backend, retention(false));
+    CohortDecoder decoder(backend, config(&home));
+    auto prompt = prompt_of(20, 2);
+    const auto first = run_one(decoder, request(1U, prompt, 7U));
+    check(first.error.empty() && first.ids == solo(prompt, 7), "cold run before phase-limited capture");
+    prompt.insert(prompt.end(), first.ids.begin(), first.ids.end());
+    prompt.push_back(4U);
+    backend.reuse_limit = UINT64_MAX;
+    const auto next = run_one(decoder, request(2U, prompt, 5U));
+    check(next.error.empty() && next.restored == 22U && next.ids == solo(prompt, 5),
+          "the token index and lane image end at the same phase-compatible row");
 }
 
 void test_prefixes_with_named_turns() {
@@ -605,6 +626,7 @@ int main() {
         test_no_home_is_round_one();
         test_prompt_checkpoint(false);
         test_prompt_checkpoint(true);
+        test_phase_bound();
         test_named_turns();
     test_prefixes_with_named_turns();
         test_restore_declined_and_failed();

@@ -44,6 +44,41 @@ void geometry() {
     }
 }
 
+// At 2176 one historical row is dropped for the first time. Only head
+// 63 likes the newest historical key. The prefill gate excludes that head,
+// so an accidentally gated decode changes the actual selected list.
+void phase_boundary() {
+    using strix::exec::Phase;
+    static_assert(idx::kDenseRows == 2176U);
+    for (const auto phase : {Phase::prefill, Phase::decode, Phase::verify})
+        CHECK(idx::scoring_heads(2175U, phase) == 0U);
+    constexpr unsigned dim = 128U;
+    std::vector<float> q(idx::kHeads * dim), weights(idx::kHeads, 1.0F);
+    q[63U * dim] = 1.0F;
+    std::vector<float> gate(idx::kHeads, 1.0F), bias(idx::kHeads);
+    const auto gated = ac::index_head_weights_reference(weights, gate, bias, 8U);
+    std::vector<float> key(dim);
+    const auto zero = ac::pack_index_fp4_reference(key);
+    key[0] = 1.0F;
+    const auto winner = ac::pack_index_fp4_reference(key);
+    for (unsigned p : {2176U, 2177U}) {
+        const auto history = idx::history(p);
+        const auto select = [&](Phase phase) {
+            const auto heads = idx::scoring_heads(p, phase);
+            CHECK(heads == (phase == Phase::prefill ? 8U : 64U));
+            auto rows = ac::weighted_index_top_k_reference(q, heads == 8U ? gated : weights, dim, history,
+                idx::kTopK, [&](std::size_t row) -> const auto& { return row == history - 1U ? winner : zero; });
+            ac::SparseWindowReference(p, idx::kWindow, idx::kTopK).append_window(rows);
+            return rows;
+        };
+        const auto prompt = select(Phase::prefill), decode = select(Phase::decode);
+        CHECK(prompt[idx::kTopK - 1U] == idx::kTopK - 1U);
+        CHECK(decode[idx::kTopK - 1U] == history - 1U);
+        CHECK(prompt != decode && decode == select(Phase::verify));
+        CHECK(decode.back() == p && prompt.back() == p);
+    }
+}
+
 void selection() {
     std::mt19937 rng(7);
     for (const unsigned p : {2176U, 2177U, 2300U, 4095U, 8191U}) {
@@ -105,6 +140,7 @@ void key_form() {
 
 int main() {
     geometry();
+    phase_boundary();
     selection();
     key_form();
     if (g_failures != 0) {

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "strix/ernie/draft.hpp"
+#include "strix/exec/program.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/rank_layout.hpp"
 #include "strix/pair/cohort_layers.hpp"
@@ -98,11 +99,20 @@ static_assert(sizeof(ServeGroup) == 12U);
 struct ServeReply {
     std::vector<std::uint32_t> ids;
     std::vector<std::vector<float>> scores;
+
+    // A group index is local to one pass. Keep capacity, never the contents
+    // of a scored lane that previously occupied an ID-only group's index.
+    void reset(std::size_t groups) {
+        ids.clear();
+        scores.resize(groups);
+        for (auto& row : scores) row.clear();
+    }
 };
 
 struct StepInfo {
     unsigned chat = 0, position = 0, rows = 0;
-    bool first = false;      // first step of the request (the first prompt window)
+    exec::Phase phase = exec::Phase::decode;
+    [[nodiscard]] bool first() const { return phase == exec::Phase::prefill && position == 0U; }
 };
 
 // The host rule of score_next_token: the first maximum.
@@ -112,6 +122,12 @@ struct StepInfo {
         if (logits[i] > logits[best]) best = i;
     return static_cast<std::uint32_t>(best);
 }
+
+// Decode and verify use every index head. Older ranks gated all sparse rows,
+// so even an otherwise default pair must negotiate a different arithmetic word.
+inline constexpr char kIndexPolicy[] = "mla-index-phase-v2";
+inline constexpr std::uint32_t kDenseIndexRows =
+    draft_data::attention::indexer::index_topk + draft_data::attention::sliding_window;
 
 // ---- one option parser and one resolver (native rank and service) ----------------------------------------------------
 struct Settings {
@@ -229,6 +245,7 @@ inline void resolve_prefill_iu4(Settings& settings) {
 [[nodiscard]] inline std::string profile_json(const Settings& settings) {
     auto json = settings.product.json();
     json.pop_back();
+    json += std::string(R"(,"index_policy":")") + kIndexPolicy + "\"";
     if (settings.prefill_iu4.any()) {
         json += ",\"prefill_iu4_layers\":" + std::to_string(settings.prefill_iu4.gate_up);
         json += ",\"prefill_iu4_down_layers\":" + std::to_string(settings.prefill_iu4.down);
@@ -334,14 +351,12 @@ using ::strix::pair::resolve_rank_layout;
 
 // The arithmetic word both ranks agree before either loads a prompt: the prompt program above, the resolved
 // decoded_tile and index_bf16 cells (index_bf16 only acts under decoded_tile) and the tag of a bound rot-lut pack
-// (rot_lut_family::Binding::summary.tag: identity '@' content digest; empty: no pack). A pair with none of the three
-// sends prompt_program unchanged, so the incumbent hello keeps its bytes. Ranks that resolved different cells, or bound
-// different packs (or only one of them bound a pack), are refused by agree_rank_layout / agree_cohort.
+// (rot_lut_family::Binding::summary.tag: identity '@' content digest; empty: no pack). A mismatched index policy,
+// resolved cell or pack is refused by agree_rank_layout / agree_cohort.
 [[nodiscard]] inline std::uint64_t pair_arithmetic(const Settings& settings, std::string_view rot_lut_tag = {}) {
     const auto program = prompt_program(settings);
     const bool index_bf16 = settings.decoded_tile && settings.index_bf16;
-    if (!settings.decoded_tile && !index_bf16 && rot_lut_tag.empty()) return program;
-    std::string identity = "ernie-pair-arithmetic-v1|program=" + std::to_string(program);
+    std::string identity = std::string(kIndexPolicy) + "|program=" + std::to_string(program);
     if (settings.decoded_tile) identity += "|decoded_tile";
     if (index_bf16) identity += "|index_bf16";
     if (!rot_lut_tag.empty()) identity += "|rot-lut=" + std::string(rot_lut_tag);
@@ -498,7 +513,7 @@ LeadResult lead_generate(Device& device, Link& link, const LeadRequest& request)
     ops.row_bytes = kFlatFloats * sizeof(float);
     ops.allow_early_stop = true;
     ops.forward = [&](std::uint32_t token, bool) {
-        const StepInfo info{request.chat, prompt_rows + result.generated - 1U, 1U, false};
+        const StepInfo info{request.chat, prompt_rows + result.generated - 1U, 1U, exec::Phase::decode};
         seam = device.lead_rows(std::span(&token, 1), info);
         if (seam.size() != kFlatFloats) throw std::logic_error("ernie pair: wrong seam size");
     };
@@ -602,7 +617,7 @@ bool follow_window(Device& device, Link& link, FollowerWindowState& state, const
         // device (follow_ids), a sampled request can read the entire verify window.
         const auto window = seam.first(std::size_t{rows} * kFlatFloats);
         link.receive(std::as_writable_bytes(window));
-        const StepInfo info{request.chat, position, rows, false};
+        const StepInfo info{request.chat, position, rows, exec::Phase::verify};
         if (scores) {
             device.follow_rows(info, window, logits);
             const auto vocab = logits.size() / rows;
@@ -867,7 +882,7 @@ std::uint64_t follow(Device& device, Link& link, const FollowerDraft& draft = {}
         const bool sampled = (h.flags & kSample) != 0U;
         std::array<std::uint32_t, 1> greedy{first_argmax(scores)};
         ops.forward = [&](std::uint32_t, bool) {
-            const StepInfo info{h.chat, position++, 1U, false};
+            const StepInfo info{h.chat, position++, 1U, exec::Phase::decode};
             if constexpr (GreedyIdsDevice<Device>) {
                 if (!sampled) {
                     device.follow_ids(info, seam, greedy);

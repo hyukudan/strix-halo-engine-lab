@@ -1281,7 +1281,7 @@ public:
         if constexpr (kReadsLogits) {
             if constexpr (kPackedPromptPieces || kGenericPhases)
                 if (const auto* reply = phase_prompt_reply(lane); reply && !reply->logits.empty()) return reply->logits;
-            return read_row(final_row(lane));
+            return read_row(lane, final_row(lane));
         } else {
             return CohortBackend::read_final_logits(lane);
         }
@@ -1745,6 +1745,11 @@ public:
             return decoder_->restore_alignment();
         else return CohortBackend::lane_restore_alignment();
     }
+    [[nodiscard]] std::uint64_t lane_reuse_limit(std::uint32_t lane) const override {
+        if constexpr (requires(const Decoder& d) { d.lane_reuse_limit(lane); })
+            return decoder_->lane_reuse_limit(lane);
+        return CohortBackend::lane_reuse_limit(lane);
+    }
     [[nodiscard]] bool decode_rows_reusable() const override {
         if constexpr (kLaneState) return decoder_->decode_rows_reusable();
         else return false;
@@ -1783,7 +1788,7 @@ public:
             if (window == windows_.end() || row >= window->rows || !window->reads_scores)
                 throw std::logic_error("fixed KV cohort: no scored verify row for the lane");
             if constexpr (kReadsLogits) {
-                if (co_forward_scores_) return read_row(*co_forward_scores_ + window->offset + row);
+                if (co_forward_scores_) return read_row(lane, *co_forward_scores_ + window->offset + row);
             }
             if constexpr (kSelectiveWindowLogits) {
                 return decoder_->slot_window_logits(window->slot, row);
@@ -2271,7 +2276,7 @@ private:
             replies.push_back({member.lane, pick, {}});
             if constexpr (kReadsLogits) {
                 if (member.reads_scores) {
-                    const auto scores = read_row(score_row);
+                    const auto scores = read_row(member.lane, score_row);
                     replies.back().logits.assign(scores.begin(), scores.end());
                 }
             }
@@ -2958,10 +2963,15 @@ private:
         return at == group_lanes_.end() ? kNoLane : static_cast<std::uint32_t>(at - group_lanes_.begin());
     }
 
-    std::span<const float> read_row(std::uint32_t row) {
+    std::span<const float> read_row(std::uint32_t lane, std::uint32_t row) {
         require_prefill_idle();
         logits_.resize(decoder_->logit_width());
-        decoder_->read_slot_logits(row, logits_);
+        // Retained score buffers can verify their producer against the logical
+        // lane as well as the packed row. Legacy decoders own only a row span.
+        if constexpr (requires { decoder_->read_slot_logits(lane, row, std::span<float>(logits_)); })
+            decoder_->read_slot_logits(lane, row, logits_);
+        else
+            decoder_->read_slot_logits(row, logits_);
         return logits_;
     }
 

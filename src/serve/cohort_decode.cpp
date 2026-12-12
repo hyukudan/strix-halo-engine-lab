@@ -5709,9 +5709,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             groups[k] = prepared->group;
             groups[k].position = l.position;
         } else {
-            const bool reads_scores = l.request.selection ? l.request.selection_reads_logits : l.sampler != nullptr;
-            groups[k] = {demands[k].lane, 1U, reads_scores, l.order + 1U, l.position, 0U,
-                         l.sampler ? CohortOutput::sampled : reads_scores ? CohortOutput::scores : CohortOutput::greedy};
+            const auto output = l.request.resolved_output();
+            groups[k] = {demands[k].lane, 1U, output != CohortOutput::greedy, l.order + 1U, l.position, 0U, output};
         }
         groups[k].rows = rows;
         if (timing && groups[k].reads_scores) ++timing->score_lanes;

@@ -28,6 +28,11 @@ struct CohortCliResult {
     std::vector<std::uint32_t> history;   // prompt + first turn ids (as saved / loaded)
     std::vector<std::uint32_t> suffix_ids, control_ids;
     std::uint64_t restored = 0;           // rows the suffix turn restored from the home
+
+    [[nodiscard]] bool suffix_matches_after_restore(std::uint64_t alignment) const {
+        return alignment && restored && restored % alignment == 0U &&
+               !control_ids.empty() && control_ids == suffix_ids;
+    }
 };
 
 // Runs the command line on `session` (whose queue is `queue`); throws std::runtime_error on a refused job, a session

@@ -5,7 +5,11 @@
 // + slot, input row = flat / divisor, unused tile rows alias live row 0 and are not stored) with the declared row_sweep_dot, and
 // requires the bits of the per-slot evaluation for every cap, for a full batch and for one-row batches; it also checks the
 // planner's tile capacity bound on uniform, same-experts and rotating routes.
+#include "ernie/ffn_witness.hpp"
 #include "attn_core/declared_order_reference.hpp"
+
+#include <array>
+#include <limits>
 #include "moe_core/expert_rows_plan.hpp"
 #include "strix/moe/expert_union.hpp"
 
@@ -90,6 +94,30 @@ void check_verify_union(const std::vector<std::uint32_t>& ids, unsigned rows) {
     }
 }
 
+void check_ffn_witness() {
+    using namespace ernie_fixture;
+    Routes whole, tail;
+    const std::array ids{2U, 5U};
+    const std::array weights{0.25F, 0.75F};
+    ER_CHECK(!whole.append(ids, weights, 3U) && whole.ids.empty(), "incomplete chunk");
+    ER_CHECK(whole.append(ids, weights, 2U) && whole.append(ids, weights, 2U) &&
+             tail.append(ids, weights, 2U) && whole.matches(tail, 2U), "complete multi-chunk route");
+    tail.ids[0] = 3U;
+    ER_CHECK(!whole.matches(tail, 2U), "bad expert must fail");
+    tail.ids[0] = 2U;
+    tail.weights[0] = 0.5F;
+    ER_CHECK(!whole.matches(tail, 2U), "bad weight must fail");
+    FfnWitness evidence{};
+    ER_CHECK(evidence.pass(), "unchanged FFN must pass");
+    for (auto* field : {&evidence.ids, &evidence.weights, &evidence.routes, &evidence.image, &evidence.output, &evidence.batch}) {
+        *field = 1U;
+        ER_CHECK(!evidence.pass(), "FFN CHECK must fail the fixture");
+        *field = 0U;
+    }
+    evidence.rms = std::numeric_limits<double>::quiet_NaN();
+    ER_CHECK(!evidence.pass(), "non-finite host comparison");
+}
+
 float bf16(float v) {
     std::uint32_t b;
     std::memcpy(&b, &v, 4);
@@ -100,6 +128,7 @@ float bf16(float v) {
 }  // namespace
 
 int main() {
+    check_ffn_witness();
     std::mt19937 rng(11U);
     std::normal_distribution<float> dist(0.0F, 1.0F);
     std::vector<float> weights(std::size_t{kExperts} * kOut * kIn);

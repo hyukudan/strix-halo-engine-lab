@@ -152,6 +152,7 @@ public:
     [[nodiscard]] std::uint32_t kept_end() const { return ffn_.end; }
     void request_scores(bool sampled) {
         if (sampled && head_split_) throw std::invalid_argument("ERNIE TP sampling requires a complete vocabulary");
+        logits_.clear();
         score_rows_ = sampled;
     }
     void read_scores(std::uint32_t row, std::span<float> output) const {
@@ -162,11 +163,15 @@ public:
         std::ranges::copy(std::span(logits_).subspan(first, width), output.begin());
     }
     void reset() {
+        logits_.clear();
         forward_->reset();
         check(hipDeviceSynchronize(), "reset sync");
     }
     // Speculative verify: drop the rows at and after `position` in every attention cache (both ranks, same position).
-    void rewind(unsigned position) { forward_->rewind(position); }
+    void rewind(unsigned position) {
+        logits_.clear();
+        forward_->rewind(position);
+    }
     // The drafter's taps: called after every layer with the joined residual rows (both ranks hold the one-rank streams).
     void observe_draft(RankForward::Observer observer) { observer_ = std::move(observer); }
     // The whole head (the drafter's lm_head): nullptr when the head is split by vocabulary.
@@ -181,14 +186,14 @@ public:
             throw std::logic_error("ERNIE TP: a verify window is 1.." + std::to_string(kRows) + " rows with one id per row");
         const auto rows = static_cast<unsigned>(ids.size());
         embed_upload(ids);
-        forward_->layers(rows, position, stream_, observer_);
+        forward_->layers(rows, position, exec::Phase::verify, stream_, observer_);
         pick(forward_->streams(), rows, top);
     }
     // Prefill and decode use the same resident layers and append to the same caches. Only the prompt pieces can use
     // the wide path. The last row's head runs after restoring the full-width wire used by ordinary decode.
-    std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position) {
+    std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position, exec::Phase phase) {
         if (ids.empty()) throw std::invalid_argument("ERNIE TP: empty step");
-        const bool prefill = position == 0U;
+        const bool prefill = phase == exec::Phase::prefill;
         const bool wide = prefill && pair::tp_prefill_wide(ids.size(), wide_prefill_);
         const unsigned piece = wide ? prefill_rows_ : kRows;
         const auto joins_before = join_.calls();
@@ -204,7 +209,7 @@ public:
             rows = pair::tp_prefill_piece(ids.size() - at, piece, wide);
             join_.use_bf16(wide && rows > kRows);
             embed_upload(ids.subspan(at, rows));
-            forward_->layers(rows, position + static_cast<unsigned>(at), stream_, observer_);
+            forward_->layers(rows, position + static_cast<unsigned>(at), phase, stream_, observer_);
             if (clock) clock->drain(stream_);
         }
         if (clock) forward_->set_clock(nullptr);
