@@ -99,7 +99,7 @@ __device__ __forceinline__ void block_body(const std::uint8_t* w, unsigned input
     }
     // UX: wave index made wave-uniform (SGPR) so the activation reads of w4a16::wave_rows<..., UniformX> are scalar loads.
     const unsigned lane = threadIdx.x & 31U;
-    const unsigned wave = UX ? __builtin_amdgcn_readfirstlane(threadIdx.x / 32U) : threadIdx.x / 32U;
+    const unsigned wave = UX ? static_cast<unsigned>(__builtin_amdgcn_readfirstlane(threadIdx.x / 32U)) : threadIdx.x / 32U;
     const auto* ws = reinterpret_cast<const std::uint16_t*>(w + packed_bytes(outputs, inputs));
     const unsigned k0 = wave * KT;
     float res[R][2];

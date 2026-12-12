@@ -17,6 +17,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import serve_bench as sb  # noqa: E402
 import serve_host_health as health  # noqa: E402
+from bench import adaptive_cluster as adaptive  # noqa: E402
 
 # A recorded-form server log: the older cycle line exactly as the greedy runtime prints it (with the optional
 # witness suffix), between unrelated lines. Four lanes at 4 rows each, then the tail of the burst.
@@ -432,8 +433,10 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        emissions = []
         for index in range(count):
             time.sleep(0.002)
+            emissions.append([time.monotonic_ns(), 1])
             with StreamHandler.lock:
                 with open(StreamHandler.log_path, "a", encoding="utf-8") as log:
                     log.write(f"serve cycle seq={StreamHandler.sequence} lanes={min(StreamHandler.active, 2)} rows=8 "
@@ -446,9 +449,175 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
         final = dict(choices=[dict(text="", finish_reason="length")],
                      usage=dict(prompt_tokens=5, completion_tokens=count),
                      strix=dict(token_ids=list(range(count)), prefix=dict(restored_tokens=3)))
+        if request.get("return_token_emissions"):
+            final["strix"]["token_emissions"] = dict(clock="steady_ns", includes_stop_tokens=True, events=emissions)
         with StreamHandler.lock:
             StreamHandler.active -= 1
         self.wfile.write(b"data: " + json.dumps(final).encode() + b"\n\ndata: [DONE]\n\n")
+
+
+class AdaptiveCluster(unittest.TestCase):
+    def test_interrupted_stream_is_distinct_from_wrong_input_length(self):
+        args = adaptive.arguments(["--dry-run"])
+        for event in (dict(error="private cause"), dict(prompt_tokens=5)):
+            with mock.patch.object(adaptive, "status", return_value={}), \
+                    mock.patch.object(sb, "run_burst", return_value=[event]):
+                with self.assertRaisesRegex(ValueError, "solo burst C1 request 1 failed") as problem:
+                    adaptive.sample("solo", "unused", ("burst", 1, None), [[1, 2]], [], args, True)
+                self.assertNotIn("private cause", str(problem.exception))
+
+    def test_interleaved_arms_wait_for_fresh_idle_sweep(self):
+        def sweep(i, busy=0):
+            return dict(status_sweep=i, replicas=[dict(inflight=0, capacity=dict(slots_busy=busy, queue_depth=0))])
+        series = [sweep(1), sweep(2), sweep(3, 1), sweep(4)]
+        with mock.patch.object(adaptive, "status", side_effect=series), mock.patch.object(adaptive.time, "sleep"):
+            self.assertEqual(adaptive.fresh_status("unused", 1), series[-1])
+
+    def test_static_prices_require_full_width(self):
+        a = dict(committed_ns=[0, 1000000, 2000000], committed_counts=[7, 2, 1])
+        b = dict(committed_ns=[1000000, 2000000, 3000000], committed_counts=[6, 3, 5])
+        sample = adaptive.static_window([a, b])
+        self.assertEqual(sample["active_ms"], 1)
+        self.assertEqual(sample["user_ms_per_token"], 0.5)
+        self.assertEqual(sample["slowest_ms_per_token"], 1.0)
+        b["committed_ns"] = [2000000, 3000000, 4000000]
+        self.assertEqual(adaptive.static_window([a, b]), {})
+
+    def test_require_physical_evidence(self):
+        requests = [dict(placement="0", mode="lockstep_pair"), dict(placement="1", mode="replicated_dp")]
+
+        def snapshot(epoch, /, **kwargs):
+            status = dict(epoch=epoch, splits=epoch, joins=0, declined=0, ownership="local" if epoch else "joint",
+                          state_tx_bytes=0, control_tx_bytes=epoch * 224)
+            return dict(replicas=[dict(index=i, cluster_status=dict(status, **(kwargs if i else {})))
+                                  for i in range(2)])
+
+        adaptive.verify_split(snapshot(0), snapshot(1), requests)
+        for fault in (dict(splits=0), dict(ownership="joint"), dict(state_tx_bytes=1), dict(epoch=2),
+                      dict(control_tx_bytes=112), dict(declined=1), dict(joins=1)):
+            with self.assertRaises(ValueError):
+                adaptive.verify_split(snapshot(0), snapshot(1, **fault), requests)
+        idle = snapshot(1)
+        end = snapshot(3)
+        for replica in end["replicas"]:
+            replica["cluster_status"].update(joins=1, splits=2, declined=1, control_tx_bytes=896)
+        adaptive.verify_split(idle, end, requests)
+        for replica in end["replicas"]:
+            replica["cluster_status"].update(ownership="joint")
+        with self.assertRaises(ValueError):
+            adaptive.verify_split(idle, end, requests)
+        with self.assertRaises(ValueError):
+            adaptive.verify_split(snapshot(0), snapshot(1), [requests[0], requests[0]])
+        with mock.patch.object(sb, "get_status", return_value=dict(
+                execution_identity="a", replicas=[dict(healthy=True, execution_identity="b")])):
+            with self.assertRaisesRegex(ValueError, "identities"):
+                adaptive.status("unused", True)
+
+    def test_pretokenized_inputs_require_exact_lengths(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            adaptive.arguments(["--dry-run", "--chat", "--prompt-ids-file", "unused"])
+        args = adaptive.arguments(["--dry-run"])
+        with mock.patch.object(adaptive, "status", return_value={}), \
+                mock.patch.object(sb, "run_burst", return_value=[dict(finished=2, prompt_tokens=5)]):
+            with self.assertRaisesRegex(ValueError, "length mismatch"):
+                adaptive.sample("solo", "unused", ("burst", 1, None), [[1, 2]], "unused", args, False)
+
+    def test_refuse_incomplete_overlap_or_ids(self):
+        args = adaptive.arguments(["--dry-run"])
+        event = dict(arrival=1, finished=5, error=None, token_times=[2, 3, 4], tokens=3,
+                     prompt_tokens=8, ids_count=3, ids_sha256="hash")
+        for field in ("tokens", "finished", "ids_count", "ids_sha256"):
+            with self.assertRaises(ValueError):
+                adaptive.summarize([{**event, field: None}], ("burst", 1, None), args, True)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            adaptive.summarize([event, dict(event, arrival=6)], ("split", 1, "short"), args, True)
+        with self.assertRaisesRegex(ValueError, "return to C1"):
+            adaptive.summarize([event, dict(event, arrival=3.1)], ("split", 1, "short"), args, True)
+        args.require_emissions = True
+        with self.assertRaisesRegex(ValueError, "timestamps"):
+            adaptive.summarize([event], ("burst", 1, None), args, False)
+        with mock.patch.object(sb, "get_status", side_effect=AssertionError("dry run contacted endpoint")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(adaptive.main(["--dry-run"]), 0)
+
+    def test_price_identity(self):
+        with mock.patch.object(sb, "get_status", return_value={"execution_identity": "strix-worker-v1|m|w|fast|x"}):
+            self.assertEqual(adaptive.status("unused", False)["profile"], "fast")
+        with tempfile.TemporaryDirectory() as folder:
+            prompt = Path(folder) / "p"
+            prompt.write_text("test")
+            for routers in ([], ["--baseline", "http://baseline", "--url", "http://router"]):
+                args = adaptive.arguments(["--dry-run", "--solo", "http://solo", "--joint", "http://joint",
+                                           "--prompt-file", str(prompt), "--long-prompt-file", str(prompt),
+                                           *(routers or ["--collect-prices"])])
+                for identity, profile, error in [("different", "exact", "identities"), ("same", "fast", "profile"),
+                                                  ("same", None, "profile")]:
+                    def sample(arm, *unused):
+                        return dict(before=dict(identity_sha256=identity if arm == "joint" else "same",
+                                                profile=profile if arm == "joint" else "exact"))
+                    with mock.patch.object(adaptive, "run_info", return_value=dict(profile="exact")), \
+                            mock.patch.object(adaptive, "sample", side_effect=sample), self.assertRaisesRegex(ValueError, error):
+                        adaptive.run(args, lambda row: None)
+
+    def test_loopback_campaign(self):
+        class Fixture(StreamHandler):
+            grants = 0
+            sweep = 0
+
+            def do_GET(self):
+                Fixture.sweep += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(status_sweep=Fixture.sweep, execution_identity="private-identity", adaptive_cluster=dict(
+                    policy=dict(profile="exact"), acknowledged=dict(local_single=Fixture.grants)))).encode())
+
+            def do_POST(self):
+                with StreamHandler.lock:
+                    Fixture.grants += 1
+                super().do_POST()
+
+            def end_headers(self):
+                self.send_header("X-Strix-Cluster-Mode", "local_single")
+                self.send_header("X-Strix-Replica", "0")
+                super().end_headers()
+
+        with tempfile.TemporaryDirectory() as folder:
+            out, info, prompt = (Path(folder) / k for k in ("out", "meta", "prompt"))
+            node = dict(hardware="host", kernel="test", amdgpu_iommu_perfopt=0, power="test")
+            info.write_text(json.dumps(dict(build="test", profile="exact", nodes=[node, node])))
+            prompt.write_text("private fixture text")
+            StreamHandler.log_path = str(Path(folder) / "cycles")
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_address[1]}"
+                argv = ["--url", url, "--baseline", url, "--prompt-file", prompt, "--long-prompt-file", prompt,
+                        "--run-info", info, "--out", out, "--long-tokens", "5", "--concurrency", "1",
+                        "--max-tokens", "32", "--short-tokens", "2"]
+                result = adaptive.main([str(v) for v in argv])
+                rows = [json.loads(line) for line in out.read_text().splitlines()]
+                self.assertEqual(result, 0, rows[-1])
+                self.assertEqual(rows[-1]["kind"], "complete")
+                self.assertEqual(len([r for r in rows if r["kind"] == "summary"]), 5)
+                self.assertNotIn(url, out.read_text())
+                self.assertNotIn("private fixture text", out.read_text())
+                self.assertNotIn("private-identity", out.read_text())
+                prices = Path(folder) / "prices"
+                prompt.write_text("[1,2,3,4,5]")
+                code = adaptive.main(["--collect-prices", "--solo", url, "--concurrency", "1",
+                                      "--out", str(prices), "--prompt-ids-file", str(prompt), "--long-prompt-ids-file",
+                                      str(prompt), "--max-tokens", "16", "--run-info", str(info)])
+                costs = [json.loads(line) for line in prices.read_text().splitlines()]
+                self.assertEqual(code, 0, costs[-1])
+                observed = [r["medians"]["solo"] for r in costs if r["kind"] == "observed_prices"]
+                self.assertGreater(observed[0]["user_ms_per_token"], 0)
+                self.assertGreater(observed[1]["observed_ttft_ms_per_ktok"], 0)
+                self.assertNotIn("[1,2,3,4,5]", prices.read_text())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
 
 
 class TokenIdPrompts(unittest.TestCase):

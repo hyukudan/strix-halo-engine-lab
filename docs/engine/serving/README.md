@@ -3,7 +3,8 @@
 ## Active
 
 - [Launch and expose a server](../../serving.md), [configure it](serve-config.md) and [check health](../../operations/service-health.md).
-- [HTTP endpoints and request contract](serving.md#endpoints), [two-node routes](../serve/two-node.md) and [replica router](../../router.md).
+- [HTTP endpoints and request contract](serving.md#endpoints), [two-node routes](../serve/two-node.md),
+  [replica router](../../router.md) and [adaptive cluster serving](adaptive-cluster.md).
 
 ## Implementation
 

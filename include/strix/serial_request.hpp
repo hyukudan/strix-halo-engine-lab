@@ -62,6 +62,18 @@ struct SerialTokenContinuationRequest {
     std::uint64_t start_position, vocab_size, context_capacity, max_new_tokens;
     std::uint32_t eos_token_id;
     bool stop_on_eos = true;
+    // Further ids that end the request exactly like eos_token_id (read only with stop_on_eos): a model whose turn
+    // ends on more than one marker. Empty (the default) keeps the single-stop behavior. A resident queue selects on
+    // the device against eos_token_id alone and refuses a request that names more.
+    std::span<const std::uint32_t> extra_stop_tokens{};
+
+    [[nodiscard]] bool stops_at(std::uint32_t token) const noexcept {
+        if (!stop_on_eos) return false;
+        if (token == eos_token_id) return true;
+        for (const auto stop : extra_stop_tokens)
+            if (token == stop) return true;
+        return false;
+    }
 };
 
 [[nodiscard]] SerialGreedyRequestResult execute_serial_token_continuation(

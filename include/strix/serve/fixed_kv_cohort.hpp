@@ -1688,6 +1688,7 @@ public:
             return CohortBackend::restore(lane, prompt);
         }
     }
+    [[nodiscard]] bool may_restore_prefix() const override { return kRetains; }
     void capture(std::uint32_t lane, std::span<const std::uint32_t> committed) override {
         if constexpr (kRetains) {
             before_work();

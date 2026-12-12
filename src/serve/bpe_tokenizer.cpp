@@ -1,5 +1,6 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/stop_tokens.hpp"
 #include "strix/serve/tokenizer_limits.hpp"
 #include "o200k_pretokenizer.hpp"
 #include "tokenizer_utf8.hpp"
@@ -415,7 +416,7 @@ struct GgufTokenizer {
 };
 constexpr std::uint64_t kMaxGgufTokenizerEntries = 1'000'000;  // as gguf::Limits::max_metadata_entries
 constexpr std::uint64_t kMaxGgufTokenizerMerges = std::uint64_t{1} << 24U;
-GgufTokenizer read_gguf_tokenizer(const std::string& path) {
+GgufTokenizer read_gguf_tokenizer(const std::string& path, bool stops_only = false) {
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("tokenizer: cannot open " + path);
     std::error_code size_error;
@@ -466,7 +467,7 @@ GgufTokenizer read_gguf_tokenizer(const std::string& path) {
                 throw std::runtime_error("tokenizer: GGUF array count exceeds the file");
             if (item == 8U) {
                 std::vector<std::string>* target = key == "tokenizer.ggml.tokens" ? &out.tokens :
-                    key == "tokenizer.ggml.merges" ? &out.merges : nullptr;
+                    !stops_only && key == "tokenizer.ggml.merges" ? &out.merges : nullptr;
                 if (target) {
                     const auto limit = key == "tokenizer.ggml.tokens" ? static_cast<std::uint64_t>(kMaxTokenizerVocabId) + 1U
                                                                       : kMaxGgufTokenizerMerges;
@@ -480,7 +481,7 @@ GgufTokenizer read_gguf_tokenizer(const std::string& path) {
                 continue;
             }
             if (item >= sizes.size() || !sizes[item]) throw std::runtime_error("tokenizer: unsupported GGUF array element type");
-            if (key == "tokenizer.ggml.token_type" && (item == 5U || item == 4U)) {
+            if (!stops_only && key == "tokenizer.ggml.token_type" && (item == 5U || item == 4U)) {
                 if (count > static_cast<std::uint64_t>(kMaxTokenizerVocabId) + 1U)
                     throw std::runtime_error("tokenizer: GGUF array count is out of range");
                 out.types.resize(static_cast<std::size_t>(count));
@@ -495,12 +496,35 @@ GgufTokenizer read_gguf_tokenizer(const std::string& path) {
         if (type >= sizes.size() || !sizes[type]) throw std::runtime_error("tokenizer: unsupported GGUF metadata type");
         std::uint64_t value = 0;
         read(&value, sizes[type]);
-        if (key == "tokenizer.ggml.eos_token_id") out.eos = static_cast<std::uint32_t>(value);
+        if (key == "tokenizer.ggml.eos_token_id") {
+            // GGUF scalar types: 0..5 and 10, 11 are the integers (odd = signed); a float or bool is not an id.
+            if (type > 5U && type != 10U && type != 11U)
+                throw std::runtime_error("tokenizer: GGUF tokenizer.ggml.eos_token_id is not an integer");
+            try {
+                out.eos = metadata_token_id(value, static_cast<unsigned>(sizes[type]), (type & 1U) != 0U);
+            } catch (const std::out_of_range&) {
+                throw std::runtime_error("tokenizer: GGUF tokenizer.ggml.eos_token_id is out of range");
+            }
+        }
     }
     return out;
 }
 
 }  // namespace
+
+std::vector<std::uint32_t> gguf_chatml_stop_tokens(const std::string& path, std::uint32_t vocab) {
+    const auto metadata = read_gguf_tokenizer(path, true);
+    if (metadata.eos >= vocab)
+        throw std::invalid_argument("--stop-on-eos requires a valid GGUF tokenizer.ggml.eos_token_id");
+    std::vector<std::uint32_t> stops{metadata.eos};
+    for (const auto marker : kChatmlTurnEndMarkers) {
+        const auto found = std::ranges::find(metadata.tokens, marker);
+        if (found == metadata.tokens.end()) continue;
+        const auto id = static_cast<std::uint32_t>(found - metadata.tokens.begin());
+        if (id < vocab) add_stop_token(stops, id);
+    }
+    return stops;
+}
 
 struct BpeTokenizer::Impl {
     std::vector<std::string> tokens;

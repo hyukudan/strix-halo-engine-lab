@@ -3,10 +3,12 @@
 [Español](router.es.md)
 
 When a model fits in the memory of a single node, run one full engine on each node and put `strix-router` in front.
-Each node keeps its own memory bandwidth and its own prefill capacity; the link between nodes carries only HTTP.
-Models that need both memories (pair-only placements) cannot use it.
+Each independent worker keeps its own memory bandwidth and prefill capacity. Only HTTP crosses the link.
+Models that need both memories expose one leader. Never register the two ranks as independent replicas.
 
-The router is a separate binary. The engines are not changed and answer exactly as they do when addressed directly.
+The router is a separate binary. [Adaptive cluster serving](engine/serving/adaptive-cluster.md) adds an
+opt-in, calibrated policy for two whole workers or a single sharded leader. Joint execution also requires
+an explicit two-rank ownership binding. Ordinary workers keep their existing execution.
 
 ## Start
 

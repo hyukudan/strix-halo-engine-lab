@@ -1,6 +1,7 @@
 // deepseek41 routed experts on CUDA, prefill FAST arm (cuda_ds41_moe_fast.hpp): FP16 tensor-core grouped GEMMs on
 // expert weight tiles decoded in shared memory, FP32 accumulation, FP16 activations. Not the reference's bits.
 
+#include "../../core/reduce.cuh"
 #include "ds41_moe_device.cuh"
 #include "strix/cuda/ds41_moe_fast.hpp"
 #include "strix/ds41_formats.hpp"
@@ -21,14 +22,13 @@ namespace {
 
 constexpr std::size_t align256(std::size_t v) { return (v + 255U) & ~std::size_t{255U}; }
 
-// A block computes one batch of up to kMaxE entries of one expert against kTileRows weight rows: for gate/up the
+// A block computes batches of up to kMaxE entries of one expert against kTileRows weight rows: for gate/up the
 // gate and up rows of 64 outputs (tile rows 16 b .. 16 b + 7 gate outputs 8 b .., 16 b + 8 .. up outputs 8 b ..: an
 // m16 tile pairs 8 gate rows with their up rows, so a thread holds both products of its outputs), for down 128 output
 // rows. Weights are the MMA's A operand (m16), the entries its B operand (n8), so batches of 32 / 64 / 128 entries
 // keep the 8 warps busy (4 x 2 warps, 32 weight rows x E/2 entries each). Every stage holds 64 bytes per tile row
 // (INT8: two 32-weight groups, one m16n8k32 each; FP16: one group, two m16n8k16), two buffers: the entries' operands
 // by cp.async one stage ahead, the weights decoded from registers loaded two stages ahead.
-constexpr int kThreads = 256;
 constexpr std::uint32_t kTileRows = 128;
 constexpr std::uint32_t kMaxE = 128;
 constexpr std::uint32_t kRowBytes = 64;
@@ -77,7 +77,7 @@ struct FastBatches {
     std::uint32_t* expert;
     std::uint32_t* begin;
     std::uint32_t* count;
-    std::uint32_t* total;
+    std::uint32_t* offsets;  // [experts + 1], including empty experts
 };
 std::uint32_t max_batches(std::uint32_t rows, const MoeShape& s) {
     const std::uint32_t slots = rows * s.top_k;
@@ -86,7 +86,6 @@ std::uint32_t max_batches(std::uint32_t rows, const MoeShape& s) {
 
 struct FastSpace {
     MoeRoutes routes;
-    std::uint32_t* scratch = nullptr;
     FastBatches batches{};
     __half* x16 = nullptr;
     __half* act16 = nullptr;
@@ -112,11 +111,11 @@ FastSpace carve(void* base, std::uint32_t capacity, const MoeShape& s) {
     w.routes.order = static_cast<std::uint32_t*>(take(4U * slots));
     w.routes.low_counts = static_cast<std::uint32_t*>(take(4U * capacity));
     w.routes.counts = static_cast<std::uint32_t*>(take(8U));
-    w.scratch = static_cast<std::uint32_t*>(take(4U * s.experts));
+    // The per-expert route scratch is dead by the time we build the batch offsets.
+    w.batches.offsets = static_cast<std::uint32_t*>(take(4U * (s.experts + 1U)));
     w.batches.expert = static_cast<std::uint32_t*>(take(4U * mb));
     w.batches.begin = static_cast<std::uint32_t*>(take(4U * mb));
     w.batches.count = static_cast<std::uint32_t*>(take(4U * mb));
-    w.batches.total = static_cast<std::uint32_t*>(take(4U));
     w.x16 = static_cast<__half*>(take(2U * std::size_t{capacity} * s.hidden));
     w.act16 = static_cast<__half*>(take(2U * slots * s.inter));
     w.act_codes = static_cast<std::int8_t*>(take(slots * s.inter));
@@ -126,44 +125,46 @@ FastSpace carve(void* base, std::uint32_t capacity, const MoeShape& s) {
     return w;
 }
 
-// Batches of at most kMaxE consecutive entries of each union expert, in union order (one block of 1024 threads).
+// Plan all ranges together, once per layer. Scatter the compact union back to
+// expert IDs so even a range with no entries has a well-defined pair of offsets.
 template <std::uint32_t entries = kMaxE>
-__global__ __launch_bounds__(1024) void fast_batches_kernel(const std::uint32_t* begins, const std::uint32_t* counts, FastBatches b) {
+__global__ __launch_bounds__(1024) void fast_batches_kernel(MoeRoutes routes, std::uint32_t experts, FastBatches b) {
+    __shared__ std::uint32_t index[1024];
     __shared__ std::uint32_t warp_sums[33];
-    const std::uint32_t unions = counts[0], lane = threadIdx.x & 31U, warp = threadIdx.x / 32U;
-    std::uint32_t base = 0;
-    for (std::uint32_t j0 = 0; j0 < unions; j0 += 1024U) {
-        const std::uint32_t j = j0 + threadIdx.x;
-        const std::uint32_t n = j < unions ? (begins[j + 1U] - begins[j] + entries - 1U) / entries : 0U;
-        std::uint32_t inc = n;
-        for (int d = 1; d < 32; d *= 2) {
-            const std::uint32_t o = __shfl_up_sync(kFull, inc, d);
-            if (lane >= static_cast<std::uint32_t>(d)) inc += o;
-        }
-        if (lane == 31U) warp_sums[warp] = inc;
-        __syncthreads();
-        if (warp == 0U) {
-            const std::uint32_t v = warp_sums[lane];
-            std::uint32_t w = v;
-            for (int d = 1; d < 32; d *= 2) {
-                const std::uint32_t o = __shfl_up_sync(kFull, w, d);
-                if (lane >= static_cast<std::uint32_t>(d)) w += o;
-            }
-            warp_sums[lane] = w - v;
-            if (lane == 31U) warp_sums[32] = w;
-        }
-        __syncthreads();
-        const std::uint32_t first = base + warp_sums[warp] + inc - n;
-        for (std::uint32_t k = 0; k < n; ++k) {
-            const std::uint32_t e0 = begins[j] + k * entries;
-            b.expert[first + k] = j;
-            b.begin[first + k] = e0;
-            b.count[first + k] = min(entries, begins[j + 1U] - e0);
-        }
-        base += warp_sums[32];
-        __syncthreads();
+    const std::uint32_t id = threadIdx.x, unions = routes.counts[0];
+    index[id] = unions;
+    __syncthreads();
+    if (id < unions) index[routes.experts[id]] = id;
+    __syncthreads();
+    const std::uint32_t j = index[id];
+    const std::uint32_t begin = routes.begins[j], end = j < unions ? routes.begins[j + 1U] : begin;
+    const std::uint32_t n = (end - begin + entries - 1U) / entries;
+    std::uint32_t first = n;
+    const auto total = ::strix::cuda::core::block_exclusive_scan(first, warp_sums);
+    if (id < experts) b.offsets[id] = first;
+    if (id == 0U) b.offsets[experts] = total;
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const std::uint32_t e0 = begin + k * entries;
+        b.expert[first + k] = id;
+        b.begin[first + k] = e0;
+        b.count[first + k] = min(entries, end - e0);
     }
-    if (threadIdx.x == 0U) *b.total = base;
+}
+
+// Give each range its share of a full grid. This is a scheduling choice,
+// never a bound on the number of batches: strided CTAs cover arbitrary skew.
+std::uint32_t range_grid(const MoeFastLayerView& l, std::uint32_t width, bool strided) {
+    const std::uint32_t slots = l.rows * l.shape.top_k;
+    const std::uint32_t tile = l.wide_tiles ? 256U : kMaxE;
+    // FP16 producer warps use named barriers and retire after one batch.
+    // Bound a range by all slots concentrated on its experts, at most
+    // one slot per row per expert.
+    const std::uint32_t active = std::min(slots, strided ? l.shape.experts : width);
+    // Each occupied expert needs one slot, then a full tile per extra batch.
+    const std::uint32_t full = active + (slots - active) / tile;
+    if (!strided) return std::min(full, width * ((l.rows + tile - 1U) / tile));
+    const std::uint64_t share = (std::uint64_t{full} * width + l.shape.experts - 1U) / l.shape.experts;
+    return std::min(full, std::max(width, static_cast<std::uint32_t>(share)));
 }
 
 // y[row] = shared[row] + sum_k w[row][k] * raw[row * top_k + k] (FP16 slot vectors, FP32 sums in slot order), 8
@@ -205,7 +206,8 @@ struct FastParams {
     const std::uint8_t* w1;  // up (IQ2_XXS)
     std::uint64_t expert_stride, row_bytes;
     std::uint32_t hidden, inter;
-    const std::uint32_t *experts, *rows, *slots;
+    std::uint32_t first, end, base;
+    const std::uint32_t *rows, *slots;
     FastBatches batches;
     const void* a;           // kGateI8: x codes [row][hidden]; kGateF16: x16 [row][hidden]; kDownF16: act16 [slot][inter];
                              // kDownI8: act codes [slot][inter]
@@ -622,8 +624,9 @@ __device__ __forceinline__ void fast_body(const FastParams& p, unsigned char* sm
 template <int kKind, bool kSignedLut = false, std::uint32_t kThr = 256U, bool kNarrowOnly = false>
 __global__ __launch_bounds__(kThr, kThr == 512U ? 1 : 2) void fast_kernel(FastParams p) {
     constexpr bool kGate = kKind == kGateI8 || kKind == kGateF16;
-    const std::uint32_t batch = blockIdx.y;
-    if (batch >= *p.batches.total) return;
+    const std::uint32_t first = p.batches.offsets[p.first] + blockIdx.y;
+    const std::uint32_t end = p.batches.offsets[p.end];
+    if (first >= end) return;
     extern __shared__ __align__(128) unsigned char smem[];
     __shared__ std::uint32_t s_arow[kThr == 512U ? 256U : kMaxE], s_slot[kThr == 512U ? 256U : kMaxE];
     __shared__ std::uint64_t grid[256];
@@ -632,31 +635,34 @@ __global__ __launch_bounds__(kThr, kThr == 512U ? 1 : 2) void fast_kernel(FastPa
     if (kGate && (kThr == 256U || tid < 256U)) grid[tid] = g_fast_grid[tid];
     if (kSignedLut && tid < 128U) sign_masks[tid] = g_sign_masks[tid];
 
-    const std::uint32_t j = p.batches.expert[batch], e0 = p.batches.begin[batch], n = p.batches.count[batch];
-    if constexpr (kThr == 512U) { if (n <= 128U) return; }
-    if constexpr (kNarrowOnly) { if (n > 128U) return; }
-    if (tid < n) {
-        s_slot[tid] = p.slots[e0 + tid];
-        s_arow[tid] = kGate ? p.rows[e0 + tid] : s_slot[tid];
-    }
-    const std::uint64_t expert = p.experts[j];
-    const std::uint8_t* wrow = nullptr;
-    if (kThr == 256U || tid < 256U) {
-        const std::uint32_t r = tid >> 1U;
-        if (kGate) {
-            const std::uint32_t o = blockIdx.x * 64U + 8U * (r >> 4U) + (r & 7U);
-            wrow = ((r & 8U) ? p.w1 : p.w0) + expert * p.expert_stride + std::uint64_t{o} * p.row_bytes;
-        } else {
-            wrow = p.w0 + expert * p.expert_stride + std::uint64_t{blockIdx.x * kTileRows + r} * p.row_bytes;
+    for (std::uint32_t batch = first; batch < end; batch += gridDim.y) {
+        const std::uint32_t e0 = p.batches.begin[batch], n = p.batches.count[batch];
+        if constexpr (kThr == 512U) { if (n <= 128U) continue; }
+        if constexpr (kNarrowOnly) { if (n > 128U) continue; }
+        if (tid < n) {
+            s_slot[tid] = p.slots[e0 + tid];
+            s_arow[tid] = kGate ? p.rows[e0 + tid] : s_slot[tid];
         }
-    }
-    __syncthreads();
-    if constexpr (kThr == 512U) {
-        fast_body<kKind, 256U, kSignedLut, 512U>(p, smem, grid, s_arow, s_slot, n, wrow, sign_masks);
-    } else {
-        if (n > 64U) fast_body<kKind, 128U, kSignedLut>(p, smem, grid, s_arow, s_slot, n, wrow, sign_masks);
-        else if (n > 32U) fast_body<kKind, 64U, kSignedLut>(p, smem, grid, s_arow, s_slot, n, wrow, sign_masks);
-        else fast_body<kKind, 32U, kSignedLut>(p, smem, grid, s_arow, s_slot, n, wrow, sign_masks);
+        const std::uint64_t expert = p.batches.expert[batch] - p.base;
+        const std::uint8_t* wrow = nullptr;
+        if (kThr == 256U || tid < 256U) {
+            const std::uint32_t r = tid >> 1U;
+            if (kGate) {
+                const std::uint32_t o = blockIdx.x * 64U + 8U * (r >> 4U) + (r & 7U);
+                wrow = ((r & 8U) ? p.w1 : p.w0) + expert * p.expert_stride + std::uint64_t{o} * p.row_bytes;
+            } else {
+                wrow = p.w0 + expert * p.expert_stride + std::uint64_t{blockIdx.x * kTileRows + r} * p.row_bytes;
+            }
+        }
+        __syncthreads();
+        if constexpr (kThr == 512U) {
+            fast_body<kKind, 256U, kSignedLut, 512U>(p, smem, grid, s_arow, s_slot, n, wrow, sign_masks);
+        } else {
+            if (n > 64U) fast_body<kKind, 128U, kSignedLut>(p, smem, grid, s_arow, s_slot, n, wrow, sign_masks);
+            else if (n > 32U) fast_body<kKind, 64U, kSignedLut>(p, smem, grid, s_arow, s_slot, n, wrow, sign_masks);
+            else fast_body<kKind, 32U, kSignedLut>(p, smem, grid, s_arow, s_slot, n, wrow, sign_masks);
+        }
+        __syncthreads();  // all warps finished the tile before shared storage is reused
     }
 }
 
@@ -875,19 +881,20 @@ __device__ __forceinline__ void f16_body(const FastParams& p, unsigned char* sme
 template <int kKind, int kThr>
 __global__ __launch_bounds__(kThr, 1) void f16_kernel(FastParams p) {
     constexpr bool kGate = kKind == kGateF16;
-    const std::uint32_t batch = blockIdx.y;
-    if (batch >= *p.batches.total) return;
+    const std::uint32_t batch = p.batches.offsets[p.first] + blockIdx.y;
+    const std::uint32_t end = p.batches.offsets[p.end];
+    if (batch >= end) return;
     extern __shared__ __align__(128) unsigned char smem[];
     __shared__ std::uint32_t s_arow[kMaxE], s_slot[kMaxE];
     __shared__ std::uint64_t grid[256];
     const std::uint32_t tid = threadIdx.x;
     if (kGate && (kThr == 256U || tid < 256U)) grid[tid] = g_fast_grid[tid];
-    const std::uint32_t j = p.batches.expert[batch], e0 = p.batches.begin[batch], n = p.batches.count[batch];
+    const std::uint32_t e0 = p.batches.begin[batch], n = p.batches.count[batch];
     if (tid < n) {
         s_slot[tid] = p.slots[e0 + tid];
         s_arow[tid] = kGate ? p.rows[e0 + tid] : s_slot[tid];
     }
-    const std::uint64_t expert = p.experts[j];
+    const std::uint64_t expert = p.batches.expert[batch] - p.base;
     const std::uint32_t r = tid & 127U;  // producers' tile row
     const std::uint8_t* wrow =
         kGate ? ((r & 8U) ? p.w1 : p.w0) + expert * p.expert_stride + std::uint64_t{blockIdx.x * 64U + 8U * (r >> 4U) + (r & 7U)} * p.row_bytes
@@ -939,6 +946,56 @@ void launch_grouped(dim3 grid, const FastParams& p, cudaStream_t stream, bool wi
     }
 }
 
+template <class Step>
+void plan_batches(const MoeFastLayerView& l, const std::uint32_t* ids, const FastSpace& w, cudaStream_t stream, Step& step) {
+    const MoeShape& s = l.shape;
+    MoeRoutesView b;
+    b.ids = ids;
+    b.rows = l.rows;
+    b.top_k = s.top_k;
+    b.experts = s.experts;
+    b.split = l.split;
+    b.scratch = w.batches.offsets;
+    b.out = w.routes;
+    enqueue_moe_routes(b, stream);
+    step("routes");
+    if (l.wide_tiles) fast_batches_kernel<256U><<<1, 1024, 0, stream>>>(w.routes, s.experts, w.batches);
+    else fast_batches_kernel<kMaxE><<<1, 1024, 0, stream>>>(w.routes, s.experts, w.batches);
+    STRIX_CUDA_CHECK(cudaGetLastError());
+}
+
+template <class Step>
+void project_range(const MoeFastLayerView& l, const FastSpace& w, const ExpertWeights& weights, std::uint32_t first,
+                   std::uint32_t end, std::uint32_t base, cudaStream_t stream, Step& step) {
+    const MoeShape& s = l.shape;
+    if (reinterpret_cast<std::uintptr_t>(weights.down) % 4U) throw std::invalid_argument("ds41 cuda moe fast: down weights not 4-byte aligned");
+    const std::uint32_t mb = range_grid(l, end - first, true);
+    const std::uint32_t mb16 = range_grid(l, end - first, false);
+    // The router selects distinct experts within each row.
+    const bool wide = l.wide_tiles && l.rows > kMaxE;
+    const bool i8 = l.xa.codes != nullptr;
+    FastParams p{weights.gate, weights.up, s.gate_expert_bytes(), s.gate_row_bytes(), s.hidden, s.inter, first, end, base,
+                 w.routes.rows, w.routes.slots, w.batches, i8 ? static_cast<const void*>(l.xa.codes) : w.x16, l.xa.deltas, nullptr,
+                 s.limit, w.act16, l.down_i8 ? w.act_codes : nullptr, w.act_deltas, w.act_bmin, nullptr};
+    if (i8 && l.signed_lut) launch_grouped<kGateI8, true>(dim3(s.inter / 64U, mb), p, stream, wide);
+    else if (i8) launch_grouped<kGateI8>(dim3(s.inter / 64U, mb), p, stream, wide);
+    else launch_f16<kGateF16>(dim3(s.inter / 64U, mb16), p, stream);
+    step("gate_up");
+    p.w0 = weights.down;
+    p.w1 = nullptr;
+    p.expert_stride = s.down_expert_bytes();
+    p.row_bytes = s.down_row_bytes();
+    p.a = l.down_i8 ? static_cast<const void*>(w.act_codes) : w.act16;
+    p.a_deltas = l.down_i8 ? w.act_deltas : nullptr;
+    p.a_bmin = w.act_bmin;
+    p.act = nullptr;
+    p.act_codes = nullptr;
+    p.raw = reinterpret_cast<__half*>(l.raw);  // the caller's raw buffer holds the FP16 slot vectors
+    if (l.down_i8) launch_grouped<kDownI8>(dim3(s.hidden / kTileRows, mb), p, stream, wide);
+    else launch_f16<kDownF16>(dim3(s.hidden / kTileRows, mb16), p, stream);
+    step("down");
+}
+
 void check_fast(const MoeShape& s) {
     if (s.hidden % 256U || s.inter % 256U || s.hidden % kTileRows || s.inter % 64U || s.top_k == 0U || s.experts == 0U ||
         s.experts > 1024U)
@@ -972,44 +1029,11 @@ void enqueue_moe_fast_layer(const MoeFastLayerView& l, cudaStream_t stream) {
         STRIX_CUDA_CHECK(cudaEventRecord(ev[nev++], stream));
     };
     step("start");
-    MoeRoutesView b;
-    b.ids = l.ids;
-    b.rows = l.rows;
-    b.top_k = s.top_k;
-    b.experts = s.experts;
-    b.split = l.split;
-    b.scratch = w.scratch;
-    b.out = w.routes;
-    enqueue_moe_routes(b, stream);
-    step("routes");
-    if (l.wide_tiles) fast_batches_kernel<256U><<<1, 1024, 0, stream>>>(w.routes.begins, w.routes.counts, w.batches);
-    else fast_batches_kernel<kMaxE><<<1, 1024, 0, stream>>>(w.routes.begins, w.routes.counts, w.batches);
+    plan_batches(l, l.ids, w, stream, step);
     const std::size_t n2 = std::size_t{l.rows} * s.hidden / 2U;
     if (!l.xa.codes) to_half_kernel<<<static_cast<unsigned>((n2 + 255U) / 256U), 256, 0, stream>>>(l.x, n2, reinterpret_cast<__half2*>(w.x16));
     step("batches+half");
-    const std::uint32_t mb = max_batches(l.rows, s);
-    const bool i8 = l.xa.codes != nullptr;
-    FastParams p{l.weights.gate, l.weights.up, s.gate_expert_bytes(), s.gate_row_bytes(), s.hidden, s.inter, w.routes.experts,
-                 w.routes.rows, w.routes.slots, w.batches, i8 ? static_cast<const void*>(l.xa.codes) : w.x16, l.xa.deltas, nullptr,
-                 s.limit, w.act16, l.down_i8 ? w.act_codes : nullptr, w.act_deltas, w.act_bmin, nullptr};
-    if (i8 && l.signed_lut) launch_grouped<kGateI8, true>(dim3(s.inter / 64U, mb), p, stream, l.wide_tiles);
-    else if (i8) launch_grouped<kGateI8>(dim3(s.inter / 64U, mb), p, stream, l.wide_tiles);
-    else launch_f16<kGateF16>(dim3(s.inter / 64U, mb), p, stream);
-    step("gate_up");
-    p.w0 = l.weights.down;
-    p.w1 = nullptr;
-    p.expert_stride = s.down_expert_bytes();
-    p.row_bytes = s.down_row_bytes();
-    p.a = l.down_i8 ? static_cast<const void*>(w.act_codes) : w.act16;
-    p.a_deltas = l.down_i8 ? w.act_deltas : nullptr;
-    p.a_bmin = w.act_bmin;
-    p.act = nullptr;
-    p.act_codes = nullptr;
-    p.raw = reinterpret_cast<__half*>(l.raw);  // the caller's raw buffer holds the FP16 slot vectors
-    if (reinterpret_cast<std::uintptr_t>(l.weights.down) % 4U) throw std::invalid_argument("ds41 cuda moe fast: down weights not 4-byte aligned");
-    if (l.down_i8) launch_grouped<kDownI8>(dim3(s.hidden / kTileRows, mb), p, stream, l.wide_tiles);
-    else launch_f16<kDownF16>(dim3(s.hidden / kTileRows, mb), p, stream);
-    step("down");
+    project_range(l, w, l.weights, 0U, s.experts, 0U, stream, step);
     const std::size_t groups = std::size_t{l.rows} * (s.hidden / 8U);
     fast_combine_kernel<<<static_cast<unsigned>((groups + 255U) / 256U), 256, 0, stream>>>(
         reinterpret_cast<const __half*>(l.raw), l.shared, l.route_weights, l.rows, s.top_k, s.hidden, l.y);
@@ -1056,49 +1080,18 @@ void enqueue_moe_fast_layer_ranges(const MoeFastLayerView& l, const std::uint32_
     }
     const std::size_t n2 = std::size_t{l.rows} * s.hidden / 2U;
     if (!l.xa.codes) to_half_kernel<<<static_cast<unsigned>((n2 + 255U) / 256U), 256, 0, stream>>>(l.x, n2, reinterpret_cast<__half2*>(w.x16));
-    const std::uint32_t mb = max_batches(l.rows, s);
-    const bool i8 = l.xa.codes != nullptr;
+    const auto step = [](const char*) {};
+    plan_batches(l, ids, w, stream, step);
     for (std::uint32_t k = 0; k < range_count; ++k) {
         const MoeRange& g = ranges[k];
         if (g.first >= g.end) continue;
+        if (g.end > s.experts || g.base > g.first) throw std::invalid_argument("ds41 cuda moe routes: inconsistent arguments");
         if (g.ready) {
             if (g.wait_begin) STRIX_CUDA_CHECK(cudaEventRecord(g.wait_begin, stream));
             STRIX_CUDA_CHECK(cudaStreamWaitEvent(stream, g.ready, 0));
             if (g.wait_end) STRIX_CUDA_CHECK(cudaEventRecord(g.wait_end, stream));
         }
-        if (reinterpret_cast<std::uintptr_t>(g.weights.down) % 4U) throw std::invalid_argument("ds41 cuda moe fast: down weights not 4-byte aligned");
-        MoeRoutesView b;
-        b.ids = ids;
-        b.rows = l.rows;
-        b.top_k = s.top_k;
-        b.experts = s.experts;
-        b.split = l.split;
-        b.first = g.first;
-        b.end = g.end;
-        b.base = g.base;
-        b.scratch = w.scratch;
-        b.out = w.routes;
-        enqueue_moe_routes(b, stream);
-        if (l.wide_tiles) fast_batches_kernel<256U><<<1, 1024, 0, stream>>>(w.routes.begins, w.routes.counts, w.batches);
-        else fast_batches_kernel<kMaxE><<<1, 1024, 0, stream>>>(w.routes.begins, w.routes.counts, w.batches);
-        FastParams p{g.weights.gate, g.weights.up, s.gate_expert_bytes(), s.gate_row_bytes(), s.hidden, s.inter, w.routes.experts,
-                     w.routes.rows, w.routes.slots, w.batches, i8 ? static_cast<const void*>(l.xa.codes) : w.x16, l.xa.deltas, nullptr,
-                     s.limit, w.act16, l.down_i8 ? w.act_codes : nullptr, w.act_deltas, w.act_bmin, nullptr};
-        if (i8 && l.signed_lut) launch_grouped<kGateI8, true>(dim3(s.inter / 64U, mb), p, stream, l.wide_tiles);
-        else if (i8) launch_grouped<kGateI8>(dim3(s.inter / 64U, mb), p, stream, l.wide_tiles);
-        else launch_f16<kGateF16>(dim3(s.inter / 64U, mb), p, stream);
-        p.w0 = g.weights.down;
-        p.w1 = nullptr;
-        p.expert_stride = s.down_expert_bytes();
-        p.row_bytes = s.down_row_bytes();
-        p.a = l.down_i8 ? static_cast<const void*>(w.act_codes) : w.act16;
-        p.a_deltas = l.down_i8 ? w.act_deltas : nullptr;
-        p.a_bmin = w.act_bmin;
-        p.act = nullptr;
-        p.act_codes = nullptr;
-        p.raw = reinterpret_cast<__half*>(l.raw);
-        if (l.down_i8) launch_grouped<kDownI8>(dim3(s.hidden / kTileRows, mb), p, stream, l.wide_tiles);
-        else launch_f16<kDownF16>(dim3(s.hidden / kTileRows, mb), p, stream);
+        project_range(l, w, g.weights, g.first, g.end, g.base, stream, step);
     }
     const std::size_t groups = std::size_t{l.rows} * (s.hidden / 8U);
     fast_combine_kernel<<<static_cast<unsigned>((groups + 255U) / 256U), 256, 0, stream>>>(

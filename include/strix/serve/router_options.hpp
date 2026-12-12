@@ -44,6 +44,7 @@ inline constexpr Option kOptions[] = {
     {"--profile", true, false},
     // Policy preset and placement admission form.
     {"--preset", true, true},
+    {"--adaptive-cluster", true, true},
     {"--placement", true, true},
     // Placement policies (each has an on and an off switch).
     {"--work-aware", false, true},

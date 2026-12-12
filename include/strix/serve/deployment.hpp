@@ -1,11 +1,13 @@
 #pragma once
 
+#include "strix/serve/adaptive_cluster.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,6 +24,9 @@ struct ServeCapacity {
     // 0 = not published. The status carries them only beside a kv_bytes_free: a credit per token without a free
     // amount to spend it against would make every placement look too large.
     std::uint64_t kv_bytes_per_token = 0, kv_bytes_total = 0;
+    // Included in slots_busy and already deducted from kv_bytes_free.
+    // These counts and the epoch must come from the same capacity snapshot.
+    std::uint64_t shadow_slots = 0, shadow_kv_bytes = 0, shadow_epoch = 0;
 };
 
 // Reports only the KV allocations of usable, materialized slots. Lazy growth is not a KV credit.
@@ -47,6 +52,16 @@ struct ServeCapacity {
     return capacity;
 }
 
+// Only a service that coordinates both physical owners binds this contract.
+// Acquire verifies the live peer incarnation, reserves capacity on all needed
+// ranks and waits for publication of the requested ownership. Empty = decline
+// before dispatch. The returned guard lives through cancellation and cleanup.
+struct ClusterBinding {
+    ClusterWorker worker;
+    std::function<ClusterLease(bool joint, std::string_view peer, const HttpRequest&)> acquire;
+    std::function<Json()> status{};
+};
+
 // Bind Plan::to_json() and Plan::hash() without depending on deployment resolver types.
 // Install before serving; callbacks must be safe on concurrent HTTP threads.
 struct DeploymentCallbacks {
@@ -56,6 +71,8 @@ struct DeploymentCallbacks {
     // Identity of what a request executes (pack, tier, numerical profile, levers). A replica router admits only
     // workers with equal values, so a request returns the same tokens whichever replica serves it.
     std::function<std::string()> execution_identity;
+    std::optional<ClusterBinding> cluster{};
+    std::uint32_t phase_prompt_rows = 0; // bound co-forward limit, zero when unavailable
 };
 
 // The execution identity of a worker for families that do not compose their own (DeploymentCallbacks above):
@@ -91,10 +108,19 @@ inline constexpr std::string_view kExpectWorkerHeader = "x-strix-expect-worker";
 inline constexpr std::string_view kExpectExecutionHeader = "x-strix-expect-execution";
 inline constexpr std::string_view kRefusalHeader = "x-strix-refusal";
 inline constexpr std::string_view kRefusalWorkerIdentity = "worker-identity";
+inline constexpr std::string_view kRefusalClusterOwnership = "cluster-ownership";
 // A worker that checked the expectations above and accepted the placement names its instance on the response head, so
 // the router relays only work an admitted worker verified (a legacy worker at the same socket ignores the expectation
 // headers and never sends this one).
 inline constexpr std::string_view kAdmittedWorkerHeader = "x-strix-admitted-worker";
+inline constexpr std::string_view kClusterOwnershipHeader = "x-strix-cluster-ownership";
+inline constexpr std::string_view kClusterPeerHeader = "x-strix-cluster-peer";
+inline constexpr std::string_view kClusterGroupHeader = "x-strix-cluster-group";
+inline constexpr std::string_view kAdmittedEpochHeader = "x-strix-admitted-epoch";
+inline constexpr std::string_view kAdmittedOwnershipHeader = "x-strix-admitted-ownership";
+[[nodiscard]] bool generation_route(const HttpRequest& request);
+bool refuse_unavailable_ownership(const HttpRequest& request, HttpResponseWriter& response,
+    const DeploymentCallbacks& callbacks, ClusterLease& lease);
 // This process's worker instance (random per process, published as worker_instance_id on the status).
 [[nodiscard]] const std::string& worker_instance_id();
 // Empty when the request may run on the worker `instance` executing `execution`; otherwise the reason for the 409.

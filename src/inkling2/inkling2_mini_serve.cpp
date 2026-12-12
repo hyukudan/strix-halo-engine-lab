@@ -610,19 +610,18 @@ private:
                 if ((role && role->is_string() && role->as_string() == "tool") || (calls && calls->size()))
                     throw serve::ChatTemplateError("Inkling serving supports text messages");
             }
-            // The command line's resolver (request field, else the model's chat default); served: "none" only.
+            // The command line's resolver (request field, else the model's chat default); served: level 0 only
+            // ("none", 0, 0.0: the template's own alias table and numeric rule; an invalid effort throws its error).
             const auto effort = serve::inkling2_reasoning_effort(body.find("reasoning_effort"));
-            if (!effort.is_string() || effort.as_string() != "none")
+            if (!serve::inkling2_effort_is_none(effort))
                 throw serve::ChatTemplateError("Inkling serving supports reasoning_effort none");
             serve::ApiChatPrompt prompt;
             prompt.tokens = tokenizer->encode(render(*messages, {}, effort), true);
             return prompt;
         };
-        config.output_parser = [](const std::string& text, bool, const serve::Json&) {
-            serve::AssistantOutput out;
-            out.content = text;
-            return out;
-        };
+        // The model frames its own reply (thinking frame, text frame, stop): split it on token ids for streaming and
+        // non-streaming chat; /v1/completions keeps raw token decoding.
+        serve::bind_inkling2_chat(config, tokenizer_, {kMiniEosToken});
         return config;
     }
 

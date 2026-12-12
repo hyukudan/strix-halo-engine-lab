@@ -584,6 +584,7 @@ public:
     // When prefill_emits_first() is true it may return prompt.size(): the whole prompt is restored, no prefill runs, and
     // prefill_top / read_final_logits then serve the prompt's last row as if prefill had just read it.
     [[nodiscard]] virtual std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt);
+    [[nodiscard]] virtual bool may_restore_prefix() const { return false; }
     // A finished request's committed tokens (its prompt, then its emitted ids but the last), before release(lane); the
     // backend may retain them for a later restore. Not called for refused or cancelled requests.
     virtual void capture(std::uint32_t lane, std::span<const std::uint32_t> committed);
@@ -1439,6 +1440,12 @@ public:
     // Drops the last drained batch (its ids and receipts); the reserved capacity stays.
     void release_drained() noexcept { drained_.clear(); }
     [[nodiscard]] bool has_finished() const noexcept { return !finished_.empty(); }
+    // Device owner only. A change of physical ownership cannot carry an
+    // unread verify across the boundary, even with stable lane membership.
+    void fence_ownership();
+    // Static upper bound for a prompt beside active decode, after schedule
+    // admission. The individual lane still has to pass the runtime checks.
+    [[nodiscard]] std::uint32_t phase_prompt_limit() const;
 
     [[nodiscard]] CycleCost cost() const;      // the cost the next plan uses (fit or prior)
     // The cost of a step of `lanes` decoding lanes from a set of observed steps. At a steady cohort size the lane count

@@ -47,13 +47,17 @@ std::string dispatch_identity_refusal(const HttpRequest& request, std::string_vi
     return {};
 }
 
-void send_dispatch_refusal(HttpResponseWriter& response, std::string_view why) {
+static void dispatch_refusal(HttpResponseWriter& response, std::string_view why, std::string_view kind) {
     Json error = Json::object();
     error.set("type", Json("conflict_error"));
     error.set("message", Json(why));
     Json out = Json::object();
     out.set("error", std::move(error));
-    response.send(409, "application/json", out.dump(), {{std::string(kRefusalHeader), std::string(kRefusalWorkerIdentity)}});
+    response.send(409, "application/json", out.dump(), {{std::string(kRefusalHeader), std::string(kind)}});
+}
+
+void send_dispatch_refusal(HttpResponseWriter& response, std::string_view why) {
+    dispatch_refusal(response, why, kRefusalWorkerIdentity);
 }
 
 bool refuse_unexpected_worker(const HttpRequest& request, HttpResponseWriter& response,
@@ -66,6 +70,42 @@ bool refuse_unexpected_worker(const HttpRequest& request, HttpResponseWriter& re
         return false;
     }
     send_dispatch_refusal(response, why);
+    return true;
+}
+
+// The proxy's slot ledger and the worker's ownership gate must cover the same routes.
+bool generation_route(const HttpRequest& request) {
+    if (request.method != "POST") return false;
+    const std::string_view path = request.path;
+    return path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/responses" ||
+           path == "/v1/messages" || path == "/api/chat" || path == "/api/generate" ||
+           (path.starts_with("/v1/sessions/") && path.ends_with("/generate"));
+}
+
+bool refuse_unavailable_ownership(const HttpRequest& request, HttpResponseWriter& response,
+    const DeploymentCallbacks& callbacks, ClusterLease& lease) {
+    const auto intent = request.header(kClusterOwnershipHeader);
+    const auto peer = request.header(kClusterPeerHeader);
+    const auto group = request.header(kClusterGroupHeader);
+    if (intent.empty() && peer.empty() && group.empty() && (!callbacks.cluster || !generation_route(request)))
+        return false;
+    const bool joint = intent == "joint";
+    if (callbacks.cluster && callbacks.cluster->acquire && generation_route(request) &&
+        !request.header(kExpectWorkerHeader).empty() && !request.header(kExpectExecutionHeader).empty() &&
+        !peer.empty() && peer != worker_instance_id() && !group.empty() && group == callbacks.cluster->worker.group &&
+        (intent == "local" || (joint && callbacks.cluster->worker.rank == 0 &&
+            callbacks.cluster->worker.lockstep_slots && callbacks.cluster->worker.can_split &&
+            (callbacks.cluster->worker.tier != profile::Name::standard || callbacks.cluster->worker.exact)))) {
+        lease = callbacks.cluster->acquire(joint, peer, request);
+        if (lease) {
+            response.add_response_header(std::string(kAdmittedEpochHeader), std::to_string(lease.epoch));
+            response.add_response_header(std::string(kAdmittedOwnershipHeader), std::string(intent));
+            return false;
+        }
+        dispatch_refusal(response, "rank reservation declined before execution", kRefusalClusterOwnership);
+        return true;
+    }
+    send_dispatch_refusal(response, "cluster ownership unavailable for this worker and peer");
     return true;
 }
 
@@ -90,6 +130,19 @@ void deployment_status(Json& status, const DeploymentCallbacks& callbacks,
     status.set("capacity", std::move(capacity));
     status.set("worker_instance_id", Json(worker_instance_id()));
     if (callbacks.execution_identity) status.set("execution_identity", Json(callbacks.execution_identity()));
+    if (callbacks.phase_prompt_rows) status.set("phase_prompt_rows", std::uint64_t{callbacks.phase_prompt_rows});
+    if (callbacks.cluster && callbacks.cluster->acquire && callbacks.execution_identity) {
+        status.set("cluster", cluster_worker_json(callbacks.cluster->worker));
+        if (callbacks.cluster->status) {
+            auto physical = callbacks.cluster->status();
+            if (c.shadow_slots || c.shadow_kv_bytes) {
+                physical.set("shadow_slots", c.shadow_slots);
+                physical.set("shadow_kv_bytes", c.shadow_kv_bytes);
+                physical.set("shadow_epoch", c.shadow_epoch);
+            }
+            status.set("cluster_status", std::move(physical));
+        }
+    }
     if (queue.draining()) {
         const auto* state = status.find("state");
         if (!state || !state->is_string() || state->as_string() != "failed") status.set("state", Json("draining"));

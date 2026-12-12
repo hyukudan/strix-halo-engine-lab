@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace strix::session {
@@ -194,6 +195,23 @@ public:
 private:
     std::vector<EmbedLease> leases_; // sorted by handle, unique
 };
+
+// The vocabulary history of ids: every virtual id replaced by the real token of its span (EmbedRows::real_token_id),
+// every other id kept. Same length and order, so an index is still the absolute prompt position. For readers that
+// index a vocabulary row by prompt id (token penalties, usage listings). Throws std::invalid_argument for a virtual
+// id that table does not hold: an unknown handle, or a row past the rows of its handle.
+[[nodiscard]] inline std::vector<std::uint32_t> real_token_ids(std::span<const std::uint32_t> ids,
+                                                               const EmbedTable* table) {
+    std::vector<std::uint32_t> out(ids.begin(), ids.end());
+    for (auto& id : out) {
+        if (!is_embed_id(id)) continue;
+        const EmbedRows* rows = table ? table->find(embed_handle(id)) : nullptr;
+        if (rows == nullptr || embed_row(id) >= rows->rows)
+            throw std::invalid_argument("embed rows: a virtual id outside the bound table");
+        id = rows->real_token_id;
+    }
+    return out;
+}
 
 // Rewrites virtual ids made in another process (described by its manifest) to the
 // handles of local, which must hold the same digests with the same shape.

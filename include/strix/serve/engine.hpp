@@ -4,6 +4,7 @@
 #include "strix/serve/chat_template.hpp"
 
 #include "strix/serve/short_first.hpp"
+#include "strix/token_penalties.hpp"
 
 #include <array>
 #include <atomic>
@@ -40,7 +41,9 @@ struct ThinkingPolicy {
 struct LogitTransform {
     double presence = 0, frequency = 0, repetition = 1;
     std::vector<std::pair<std::uint32_t, double>> bias;
-    bool active() const { return presence != 0 || frequency != 0 || repetition != 1 || !bias.empty(); }
+    // The penalty part: the shared definition every entry point applies (strix/token_penalties.hpp).
+    [[nodiscard]] TokenPenalties penalties() const noexcept { return {presence, frequency, repetition}; }
+    bool active() const { return penalties().active() || !bias.empty(); }
 };
 struct TokenScore {
     std::uint32_t id = 0;
@@ -176,6 +179,15 @@ public:
     virtual bool take(std::vector<std::uint32_t>& prompt, bool wait) = 0;
 };
 
+// A reservation is usable only under the committed ownership epoch. The
+// erasure keeps the queue independent of the transport and handoff binding.
+struct ClusterLease {
+    std::shared_ptr<void> guard;
+    std::uint64_t epoch = 0;
+    bool (*valid)(const void*, std::uint64_t) noexcept = nullptr;
+    explicit operator bool() const noexcept { return guard && (!valid || valid(guard.get(), epoch)); }
+};
+
 struct GenerationJob {
     std::function<void()> on_admitted; // optional: session preflight passed, before execution
     std::function<void(GenerationProgress)> on_progress; // optional, host-only completed prefill units
@@ -241,6 +253,9 @@ struct GenerationJob {
     // Installed by the owner queue at admission. All lanes on this loaded engine
     // share its resolved startup values. Prompt-specific decisions are scoped at submission.
     std::shared_ptr<const levers::LeverSet> levers = {};
+    // Keep rank ownership through queued, running and cancelled work, even
+    // when the HTTP client disconnects before the backend releases the lane.
+    ClusterLease cluster_lease{};
 };
 
 struct TokenEmission {
