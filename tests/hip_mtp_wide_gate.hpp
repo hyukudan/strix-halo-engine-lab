@@ -2,6 +2,7 @@
 #include "hip_mtp_model_qualification.hpp"
 #include "strix/model_content_hash.hpp"
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -17,7 +18,8 @@
 // committed state hashes and sessions at every frontier). Then, with real greedy cycles over the same frontier:
 //  A. a wide cycle whose proposal is the oracle (full acceptance: every row's logits, all rows committed, the last
 //     row adopted as the pending ticket);
-//  B. a wide cycle with a wrong input at row 10: abandoned (nullopt) with the committed state, session, pending
+//  With prefix commit enabled B/E/I instead check the committed prefix, pending correction and next cycle.
+//  B. a wrong input at row 10 by default abandons the cycle with the committed state, session, pending
 //     ticket and predictor frontier exactly the pre-cycle ones; an immediate retry is refused by the cooldown;
 //  C. ordinary cycles until the frontier passes the rejected row (they continue from the restored frontier);
 //  D. a fully accepted wide cycle again; E. abandoned at row 1, then ordinary cycles past it; G. full again;
@@ -142,12 +144,25 @@ inline void run(decode_cli::MtpDecodeQualificationContext& c, const std::filesys
         require(offset + w <= oracle_rows && wrong + 1U < w, "wide gate abandon case exceeds the oracle");
         const auto n = wrong + 1U;
         observed.clear();
-        require(!wide->cycle(c.greedy, frontier, oracle_rows - offset, {}, forced_at(w, wrong)).has_value(),
-            "wide gate rejected cycle was not abandoned");
-        require(observed.size() == n, "wide gate abandoned cycle did not stop at the rejected row");
+        const auto result = wide->cycle(c.greedy, frontier, oracle_rows - offset, {}, forced_at(w, wrong));
+        require(result.has_value() == wide->prefix_commit(), "wide gate partial policy mismatch");
+        require(observed.size() == n, "wide gate did not stop at the rejected row");
         for (std::uint32_t r = 0; r < n; ++r) {
-            require(observed[r] == logits[offset + r], "wide gate abandoned full logits differ from serial");
+            require(observed[r] == logits[offset + r], "wide gate rejected-window logits differ from serial");
             ++logit_rows;
+        }
+        if (result) {
+            require(result->accepted_candidates == wrong && result->consumed_target_rows == n &&
+                result->target_checkpoint_restored && !result->accepted_target_window &&
+                result->emitted_tokens.size() == n &&
+                std::equal(result->emitted_tokens.begin(), result->emitted_tokens.end(), tokens.begin() + offset + 1U),
+                "wide gate partial commit differs from serial");
+            committed(n, result->final_target);
+            frontier = result->final_target;
+            out << (cases++ ? "," : "") << "{\"case\":\"partial\",\"wide_rows\":" << w
+                << ",\"offset\":" << offset << ",\"emitted\":" << n << '}';
+            offset += n;
+            return offset;
         }
         unchanged();
         // Cooldown (every size): even the oracle proposal is refused until the frontier passes the rejected row.
@@ -187,11 +202,16 @@ inline void run(decode_cli::MtpDecodeQualificationContext& c, const std::filesys
     ordinary("F-ordinary");
     // Forced proposals bypass the context drafter, so only the executor counts these cycles.
     const auto& large = wide->sizes().front().stats;
-    require(large.cycles == 3U && large.rows_accepted == 3U * (rows - 1U) && large.abandoned == 2U && large.abandoned_rows_wasted == 2U * rows,
+    const unsigned partial = wide->prefix_commit() ? 1U : 0U;
+    require(large.cycles == 3U + 2U * partial && large.rows_accepted == 3U * (rows - 1U) + 9U * partial &&
+            large.partial == 2U * partial && large.replayed_rows == 11U * partial &&
+            large.abandoned == 2U * (1U - partial) && large.abandoned_rows_wasted == large.abandoned * rows,
         "wide gate counters of the largest size differ");
     if (second) {
         const auto& small = wide->sizes()[1].stats;
-        require(small.cycles == 1U && small.rows_accepted == sizes[1] - 1U && small.abandoned == 1U && small.abandoned_rows_wasted == sizes[1],
+        require(small.cycles == 1U + partial && small.rows_accepted == sizes[1] - 1U + 4U * partial &&
+                small.partial == partial && small.replayed_rows == 5U * partial &&
+                small.abandoned == 1U - partial && small.abandoned_rows_wasted == small.abandoned * sizes[1],
             "wide gate counters of the smaller size differ");
     }
     const auto st = wide->stats();

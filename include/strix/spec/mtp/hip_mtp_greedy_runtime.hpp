@@ -177,13 +177,16 @@ public:
     // Wide copy verify (opt-in, --mtp-copy-wide-rows; apps/hip_mtp_wide_copy.hpp): the caller verifies rows-1
     // context tokens after initial's pending token with one external rows-row known forward. propose_wide returns
     // them (the context drafter's gated wide span, or `forced` when given: diagnostics only) or empty, and then
-    // nothing changed. A non-empty proposal opens the cycle: only finish_wide_cycle, abandon_wide_cycle (or
+    // nothing changed. A non-empty proposal opens the cycle: only replay_wide_row, finish_wide_cycle, abandon_wide_cycle (or
     // fail_cycle) may follow. It needs an idle healthy owner with the window verifier, greedy selection, a non-EOS
     // pending token, at least `rows` output budget and `rows` free target and predictor positions, and is empty
     // during the cooldown after an abandoned wide cycle (until the committed frontier passes its rejected row).
     [[nodiscard]] std::vector<std::uint32_t> propose_wide(const HipMtpTargetHiddenTicket& initial,std::uint32_t rows,
         std::uint32_t token_budget,std::span<const std::uint32_t> eos_tokens,std::span<const std::uint32_t> forced={});
-    // Publishes the externally verified, fully accepted wide cycle: the target session already committed rows 0..k
+    // After restoring the pre-window checkpoint, advance the target alone.
+    // Predictor state is published exactly once by finish_wide_cycle.
+    [[nodiscard]] HipMtpTargetHiddenTicket replay_wide_row(std::uint32_t token);
+    // Publishes the externally verified wide prefix: the target session already committed rows 0..k
     // (inputs[0] is initial's pending token, inputs[r] the accepted proposal row r) and final_target is row k's
     // actual ticket (its prediction is emitted.back()). hidden[0] is initial.view() and hidden[r] row r-1's wide
     // tap: the predictor primes the k+1 teacher rows (hidden[r], inputs[r]) as the tiled prompt does; the context
