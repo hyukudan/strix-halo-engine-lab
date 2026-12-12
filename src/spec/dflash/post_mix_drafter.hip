@@ -112,9 +112,8 @@ static_assert(requires(const PostMixTarget& target) {
     facts.max_positions = b.max_positions;
     // A draft reads the plane rows of the drafter's sliding context (window 0: every committed row).
     facts.window = config.window;
-    facts.tap_ring_requested = b.tap_ring;
-    facts.tap_batch = b.tap_batch;
-    if (b.tap_ring) facts.tap_ring = post_mix_tap_ring(b.max_positions, config.window, config.block);
+    facts.tap_batch = b.schedule.use_batch();
+    if (b.schedule.use_ring()) facts.tap_ring = post_mix_tap_ring(b.max_positions, config.window, config.block);
     facts.shortlist = b.shortlist;
     facts.shortlist.vocab = b.vocab;
     facts.pressure = b.pressure;
@@ -174,7 +173,7 @@ struct PostMixDrafter::Impl {
         out.enabled = b.width_adapt;
         if (b.width_adapt && b.width_planner) {
             out.burst = b.width_planner->burst;
-            out.survival_feedback = b.survival_feedback && b.width_cut;
+            out.survival_feedback = b.schedule.use_feedback() && b.width_cut;
             out.max_block = b.width_planner->block;
             out.carry = b.pass_carry;
             if (out.carry)
@@ -185,7 +184,7 @@ struct PostMixDrafter::Impl {
     explicit Impl(const PostMixDrafterBinding& b)
         : config(admitted_config(b)), state(make_state(b, config)),
           drafter(PostMixTarget{state}, b.directory, b.tier, {}, 1U, 0U, 0U, lever_lookup(b)),
-          shadow(config.block - 1U), width_cut(b.width_cut), adaptation(adaptation_of(b, config)),
+          shadow(config.block - 1U), width_cut(b.width_cut), adaptation(adaptation_of(b, config)), schedule(b.schedule),
           head_name(b.head != nullptr ? std::string(b.head->identity())
                                       : std::string(post_mix_table_name(b.head_ggml_type)) + "-in-place") {}
 
@@ -212,6 +211,7 @@ struct PostMixDrafter::Impl {
     bool fed = false;
     bool width_cut = false;
     BlockAdaptation adaptation;      // block_proposer(): the controller's adaptive width
+    profile::drafter::PostMixSchedule schedule;
     double draft_ms = 0.0;           // wall of the last draft (enqueue + id read), for the planner's cost model
     WidthStats width;
     std::string head_name;
@@ -392,10 +392,18 @@ std::string PostMixDrafter::head_json() const {
     const auto& facts = self.state->facts();
     const auto* feedback = self.speculation ? self.speculation->feedback() : nullptr;
     const auto stats = feedback ? feedback->stats() : DraftSurvivalCalibration::Stats{};
+    const auto& schedule = self.schedule;
+    const auto reason = [&](bool requested, bool enabled, const char* decline) {
+        return !requested ? "off" : schedule.baseline ? "baseline" : enabled ? "enabled" : decline;
+    };
     std::string out = "{\"head\":\"" + self.head_name + "\",\"taps\":{\"ring_requested\":" +
-        (facts.tap_ring_requested ? "true" : "false") + ",\"ring\":" + n(facts.tap_ring) +
+        (schedule.ring_requested ? "true" : "false") + ",\"ring\":" + n(facts.tap_ring) +
+        ",\"ring_reason\":\"" + reason(schedule.ring_requested, facts.tap_ring != 0U,
+                                      facts.window ? "no-capacity-saving" : "full-context") + "\"" +
         ",\"positions\":" + n(facts.max_positions) + ",\"bytes\":" +
         n(self.state->contract().bytes_per_token() * facts.tap_slots()) +
+        ",\"batch_requested\":" + (schedule.batch_requested ? "true" : "false") +
+        ",\"batch_reason\":\"" + reason(schedule.batch_requested, facts.tap_batch, "unavailable") + "\"" +
         ",\"batch\":" + (facts.tap_batch ? "true" : "false") + ",\"launches\":" +
         n(self.state->tap_launches()) + ",\"pitched\":" + n(self.state->pitched_launches()) +
         ",\"rows\":" + n(self.state->tap_rows()) + "},\"shortlist\":{\"bound\":" +
@@ -409,6 +417,9 @@ std::string PostMixDrafter::head_json() const {
         ",\"planned\":" + n(self.width.planned) + ",\"uncalibrated\":" + n(self.width.uncalibrated) +
         ",\"would_cut\":" + n(self.width.would_cut) + ",\"rows_cut\":" + n(self.width.rows_cut) + ",\"applied\":" +
         n(self.width.applied) + "},\"survival_feedback\":{\"enabled\":" + (feedback ? "true" : "false") +
+        ",\"requested\":" + (schedule.feedback_requested ? "true" : "false") +
+        ",\"reason\":\"" + reason(schedule.feedback_requested, feedback != nullptr,
+                                  "requires-adaptive-speculation-and-width-cut") + "\"" +
         ",\"passes\":" + n(stats.passes) + ",\"reached\":" + n(stats.reached) + ",\"accepted\":" +
         n(stats.accepted) + ",\"prior_squared_error\":" + std::to_string(stats.prior_squared_error) +
         ",\"squared_error\":" + std::to_string(stats.squared_error) + "}}";

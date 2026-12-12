@@ -1,7 +1,5 @@
-// Block drafter levers of strix/profile/drafter.hpp: STRIX_DFLASH_SPLIT_HALF, STRIX_DFLASH_SHORTLIST_HEAD and
-// STRIX_DFLASH_RAGGED_HEAD resolve through the one profile resolver (the entry point's lookup, never the process
-// environment), default off on every tier, with a declared identity per value and a refusal for every explicit 1 the
-// tier, the backend or the sibling lever does not admit.
+// Exercise the shared drafter profile through the entry point's lookup. Cover default-off schedules,
+// per-value identities and refusals for incompatible tiers, backends or sibling levers.
 #include "strix/profile/drafter.hpp"
 
 #include <cstdio>
@@ -67,9 +65,42 @@ void table_rows() {
             expect(strix::profile::declared_identity(lever.identity, "1") ==
                        strix::profile::declared_identity(lever.identity, "0"),
                    "ragged head: the incumbent identity");
+        } else if (lever.name == pd::kTapRing || lever.name == pd::kTapBatch || lever.name == pd::kSurvivalFeedback) {
+            ++found;
+            const auto key = lever.name == pd::kTapRing ? pd::kTapRingEnv :
+                             lever.name == pd::kTapBatch ? pd::kTapBatchEnv : pd::kSurvivalFeedbackEnv;
+            expect(lever.env == key && lever.kind == strix::profile::Kind::exact &&
+                   strix::profile::declared_identity(lever.identity, "1").ends_with("@1"),
+                   std::string(key) + ": a versioned schedule of the target");
         }
     }
-    expect(found == 3U, "the three block drafter levers are rows of the shared table");
+    expect(found == 6U, "the schedules and head levers are rows of the shared table");
+}
+
+void post_mix() {
+    for (const Name tier : kTiers) {
+        for (const char* off : {static_cast<const char*>(nullptr), "", "0", "11", "1x", "true"}) {
+            const auto s = pd::post_mix_schedule(tier, false, [off](const char*) { return off; });
+            expect(!s.use_ring() && !s.use_batch() && !s.use_feedback(), "only a whole 1 enables a schedule");
+        }
+        for (unsigned mask = 0U; mask != 8U; ++mask) {
+            const Lookup env = [mask](const char* name) {
+                const std::string_view key(name);
+                const unsigned bit = key == pd::kTapRingEnv ? 1U : key == pd::kTapBatchEnv ? 2U :
+                                     key == pd::kSurvivalFeedbackEnv ? 4U : 0U;
+                if (!bit) throw std::logic_error("other drafter controls leaked into post-mix lookup");
+                return (mask & bit) ? "1" : "0";
+            };
+            for (const bool baseline : {true, false}) {
+                const auto s = pd::post_mix_schedule(tier, baseline, env);
+                expect(s.ring_requested == bool(mask & 1U) && s.batch_requested == bool(mask & 2U) &&
+                       s.feedback_requested == bool(mask & 4U), "independent schedule requests");
+                expect(s.use_ring() == (!baseline && s.ring_requested) &&
+                       s.use_batch() == (!baseline && s.batch_requested) &&
+                       s.use_feedback() == (!baseline && s.feedback_requested), "baseline suppresses all schedules");
+            }
+        }
+    }
 }
 
 void split_half() {
@@ -166,6 +197,7 @@ void split_kv_window_unchanged() {
 
 int main() {
     table_rows();
+    post_mix();
     split_half();
     shortlist_head();
     shortlist_default();

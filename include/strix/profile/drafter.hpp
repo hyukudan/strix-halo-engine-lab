@@ -38,7 +38,16 @@ inline constexpr std::string_view kShortlistHeadEnv = "STRIX_DFLASH_SHORTLIST_HE
 inline constexpr std::string_view kRaggedHead = "draft.ragged-head";
 inline constexpr std::string_view kRaggedHeadEnv = "STRIX_DFLASH_RAGGED_HEAD";
 
-inline constexpr std::array<Lever, 4> kLevers{{
+// These switches change the physical tap schedule or the number of proposed ids. Only the target commits ids.
+// The switches stay off until the corresponding device checks. Their identities describe the implementation.
+inline constexpr std::string_view kTapRing = "draft.tap-ring";
+inline constexpr std::string_view kTapRingEnv = "STRIX_DFLASH_TAP_RING";
+inline constexpr std::string_view kTapBatch = "draft.tap-batch";
+inline constexpr std::string_view kTapBatchEnv = "STRIX_DFLASH_TAP_BATCH";
+inline constexpr std::string_view kSurvivalFeedback = "draft.survival-feedback";
+inline constexpr std::string_view kSurvivalFeedbackEnv = "STRIX_DFLASH_SURVIVAL_FEEDBACK";
+
+inline constexpr std::array<Lever, 7> kLevers{{
     {.name = kSplitKvWindow, .env = kSplitKvWindowEnv, .option = "",
      .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::bit_changing,
      .ready = {}, .runnable = {false, false, false, true}, .target = "1", .off = "0",
@@ -65,6 +74,24 @@ inline constexpr std::array<Lever, 4> kLevers{{
      .ready = {}, .runnable = {true, true, true, true}, .target = "1", .off = "0",
      .source = "EXACT schedule (host oracle: ragged pass == uniform pass on every live row); pending a timing receipt",
      .omit_builtin_fingerprint = true, .same_bits = "0,1", .identity = {{{"0", "v1"}, {"1", "v1"}}},
+     .env_flag_match = EnvFlagMatch::exact},
+    {.name = kTapRing, .env = "STRIX_DFLASH_TAP_RING", .option = "",
+     .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
+     .ready = {}, .runnable = {true, true, true, true}, .target = "1", .off = "0",
+     .source = "opt-in sliding tap storage, pending wrap, proposal and target identity checks",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "post-mix-tap-ring@1"}}},
+     .env_flag_match = EnvFlagMatch::exact},
+    {.name = kTapBatch, .env = "STRIX_DFLASH_TAP_BATCH", .option = "",
+     .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
+     .ready = {}, .runnable = {true, true, true, true}, .target = "1", .off = "0",
+     .source = "opt-in step-local tap copies, pending padded and compact row identity checks",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "post-mix-tap-batch@1"}}},
+     .env_flag_match = EnvFlagMatch::exact},
+    {.name = kSurvivalFeedback, .env = "STRIX_DFLASH_SURVIVAL_FEEDBACK", .option = "",
+     .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
+     .ready = {}, .runnable = {true, true, true, true}, .target = "1", .off = "0",
+     .source = "opt-in reached-row feedback for adaptive greedy verification, pending target identity checks",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "draft-survival-feedback@1"}}},
      .env_flag_match = EnvFlagMatch::exact},
 }};
 inline constexpr Engine kProfile{"block-drafter", "", kLevers, false, "block-drafter-turbo-v1"};
@@ -111,6 +138,36 @@ namespace detail {
     return entry && entry->value == "1";
 }
 }  // namespace detail
+
+struct PostMixSchedule {
+    bool ring_requested = false;
+    bool batch_requested = false;
+    bool feedback_requested = false;
+    bool baseline = false;
+
+    [[nodiscard]] bool use_ring() const noexcept { return !baseline && ring_requested; }
+    [[nodiscard]] bool use_batch() const noexcept { return !baseline && batch_requested; }
+    [[nodiscard]] bool use_feedback() const noexcept { return !baseline && feedback_requested; }
+};
+
+// Read the three requests together through the entry point's lookup. Keep baseline suppression visible in
+// receipts. The tap owner admits the physical size and the adaptive controller admits feedback at binding.
+[[nodiscard]] inline PostMixSchedule post_mix_schedule(Name tier, bool baseline, const Lookup& env = {}) {
+    Inputs inputs;
+    inputs.profile = tier;
+    inputs.allow_pending = true;
+    inputs.env = [&env](const char* name) -> const char* {
+        const std::string_view key(name);
+        return key == kTapRingEnv || key == kTapBatchEnv || key == kSurvivalFeedbackEnv
+            ? environment(env, key) : nullptr;
+    };
+    const auto resolved = resolve(kProfile, inputs);
+    const auto on = [&](std::string_view lever) {
+        const auto* entry = resolved.find(lever);
+        return entry && entry->value == "1";
+    };
+    return {on(kTapRing), on(kTapBatch), on(kSurvivalFeedback), baseline};
+}
 
 inline constexpr std::string_view kSplitHalfBackendRefusal =
     "STRIX_DFLASH_SPLIT_HALF=1 requires the HIP (gfx1151) drafter";

@@ -79,7 +79,6 @@ struct PostMixFacts {
     // graph_identity). False: every pass is eager (the drafter's graph path declines this target by width).
     // It needs a drafter stream of the binding's own: a state on the default (null) stream declines it by name.
     bool draft_graph = false;
-    bool tap_ring_requested = false;
     bool tap_batch = false;
     unsigned tap_ring = 0U;                    // 0: flat, else a power of two covering the live window + write
     [[nodiscard]] unsigned tap_slots() const noexcept { return tap_ring ? tap_ring : max_positions; }

@@ -37,6 +37,7 @@
 // next proposal reads. A drafter serves one of the two arms: observe() or block_proposer(), never both.
 // Home: shared (strix::spec::dflash).
 #include "strix/engine_profile.hpp"
+#include "strix/profile/drafter.hpp"
 #include "strix/spec/dflash/block_proposal.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/dflash/draft_head.hpp"
@@ -116,10 +117,8 @@ struct PostMixDrafterBinding {
     // Optional images of the drafter's projection matrices (packed_projector.hpp), owned by the caller and alive for
     // the drafter's lifetime. nullptr: the drafter uploads and runs its BF16 matrices.
     PackedProjector* projector = nullptr;
-    // Bound physical tap storage by the drafter's sliding window plus a speculative write. Off keeps a flat plane.
-    bool tap_ring = false;
-    bool tap_batch = false;  // coalesce resolved rows of one target step, including padded arena layouts
-    bool survival_feedback = false;  // conditional on width_adapt, a bound width planner and width_cut
+    // Optional ring storage, step-local tap copies and feedback on adaptive verification.
+    profile::drafter::PostMixSchedule schedule{};
 };
 
 // Accepted length per round of the fixed-depth loop: tokens per round = accepted + 1.
