@@ -39,6 +39,7 @@
 #include "serve/resident_dense_rows.hpp"
 #include "strix/spec/dflash/draft_head.hpp"
 #include "strix/spec/dflash/packed_projector.hpp"
+#include "strix/spec/dflash/post_mix_capture.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
 
@@ -79,6 +80,7 @@ struct PostMixFacts {
     // It needs a drafter stream of the binding's own: a state on the default (null) stream declines it by name.
     bool draft_graph = false;
     bool tap_ring_requested = false;
+    bool tap_batch = false;
     unsigned tap_ring = 0U;                    // 0: flat, else a power of two covering the live window + write
     [[nodiscard]] unsigned tap_slots() const noexcept { return tap_ring ? tap_ring : max_positions; }
 };
@@ -91,7 +93,8 @@ public:
         : facts_(std::move(facts)),
           contract_(TargetTapContract::at(facts_.point, facts_.hidden, facts_.streams, facts_.tap_layers)),
           stream_(stream), plane_(plane_elements(facts_, contract_)), failure_(1U), failure_host_(1U),
-          fence_(stream), ledger_(contract_.tap_count(), facts_.max_positions, facts_.tap_ring) {
+          fence_(stream), ledger_(contract_.tap_count(), facts_.max_positions, facts_.tap_ring),
+          batch_(facts_.tap_batch ? facts_.tap_slots() : 1U) {
         if (facts_.tap_layers.size() > 32U) throw std::invalid_argument("post-mix taps: more than 32 tapped layers");
         // block_input reads the layer after the tapped one: that layer must exist.
         if (facts_.point == TargetTapPoint::block_input)
@@ -138,12 +141,44 @@ public:
     // block input row [hidden] for block_input. element_bytes: 2 = BF16 rows (bit copy; the mean widens, sums and
     // encodes), 4 = FP32 rows (RNE).
     void capture(std::uint32_t layer, const void* mixed, unsigned element_bytes, std::uint64_t position, Stream producer) {
+        const auto bytes = std::uint64_t{contract_.hidden} * contract_.source_streams() * element_bytes;
+        capture_run({{layer, position, reinterpret_cast<std::uintptr_t>(mixed), bytes, element_bytes, 0U, producer},
+                     static_cast<std::size_t>(bytes), 1U});
+    }
+    void capture_step_row(const PostMixTapRow& row) {
+        batch_.push(row, [&](const PostMixTapRun& run) { capture_run(run); });
+    }
+    void finish_step() {
+        batch_.flush([&](const PostMixTapRun& run) { capture_run(run); });
+    }
+    [[nodiscard]] std::uint64_t tap_launches() const noexcept { return launches_; }
+    [[nodiscard]] std::uint64_t tap_rows() const noexcept { return stored_; }
+    [[nodiscard]] std::uint64_t pitched_launches() const noexcept { return pitched_; }
+
+private:
+    void capture_run(const PostMixTapRun& run) {
+        try {
+            enqueue_run(run);
+        } catch (...) {
+            // A failed stream dependency or launch must not publish the pending layer masks.
+            ledger_.close("a tap launch failed");
+            throw;
+        }
+    }
+
+    void enqueue_run(const PostMixTapRun& run) {
+        const auto& [layer, first, address, bytes, element_bytes, generation, stream] = run.first;
+        const auto producer = static_cast<Stream>(stream);
         const auto index = contract_.tap_index(layer);
         if (!index) throw std::invalid_argument("post-mix taps: the layer is not tapped");
-        if (element_bytes != sizeof(std::uint16_t) && element_bytes != sizeof(float))
-            throw std::invalid_argument("post-mix taps: rows are neither BF16 nor FP32");
-        const auto verdict = ledger_.capture(*index, position);
-        if (verdict == PostMixTapLedger::Capture::ignore) return;
+        if (!address || (element_bytes != sizeof(std::uint16_t) && element_bytes != sizeof(float)) ||
+            bytes / element_bytes != std::uint64_t{contract_.hidden} * contract_.source_streams())
+            throw std::invalid_argument("post-mix taps: wrong source row geometry");
+        const auto span = ledger_.capture_rows(*index, first, run.count);
+        if (span.skip == run.count) return;
+        const auto position = first + span.skip;
+        const auto count = run.count - span.skip;
+        const auto mixed = address + span.skip * run.pitch;
         // Two logical rows can reuse a slot before a read. Order the writes as well as the final reader if
         // the producing stream changes (e.g. at the transition from prompt to verification).
         if (facts_.tap_ring) fence_.order_writer(producer, [&](Stream prior) {
@@ -154,19 +189,31 @@ public:
         fence_.note(producer);
         // A new sequence: a failure of the previous one does not close this one. The clear precedes the copy on the
         // producer stream.
-        if (verdict == PostMixTapLedger::Capture::restart) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), producer);
-        const bool mean = contract_.point == TargetTapPoint::post_mix_stream_mean;
-        if (element_bytes == sizeof(std::uint16_t)) {
-            const auto* rows = static_cast<const std::uint16_t*>(mixed);
-            if (mean) launch(tap_mean(layer, rows, position), producer);
-            else launch(tap_copy(layer, rows, position), producer);
-        } else {
-            const auto* rows = static_cast<const float*>(mixed);
-            if (mean) launch(tap_mean(layer, rows, position), producer);
-            else launch(tap_copy(layer, rows, position), producer);
-        }
+        if (span.restart) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), producer);
+        const auto launch = [&](const auto& op) {
+            if (run.pitch == bytes || count == 1U) {
+                device_ops::transform(op.elements, op.copy, producer, "post-mix target tap");
+            } else {
+                device_ops::transform(op.elements, target_tap::PitchedTapCopy{op.copy, run.pitch / element_bytes},
+                                      producer, "post-mix pitched target tap");
+                ++pitched_;
+            }
+            ++launches_;
+            stored_ += count;
+        };
+        const auto copy = [&](const auto* rows) {
+            if (contract_.point == TargetTapPoint::post_mix_stream_mean)
+                launch(target_tap::copy_post_mix_stream_mean(contract_, facts_.target_layers, layer, rows, count,
+                    plane_.data(), position, facts_.tap_ring, failure_.data()));
+            else
+                launch(target_tap::copy_post_mix_stream0(contract_, facts_.target_layers, layer, rows, count,
+                    plane_.data(), position, facts_.tap_ring, failure_.data()));
+        };
+        if (element_bytes == sizeof(std::uint16_t)) copy(reinterpret_cast<const std::uint16_t*>(mixed));
+        else copy(reinterpret_cast<const float*>(mixed));
     }
 
+public:
     // `position` is committed by the target (the serial route's per-row commit).
     void commit(std::uint64_t position) { (void)commit_through(position + 1U); }
     // Every position below `end` is committed; positions after it are dropped. False: the plane is closed.
@@ -374,22 +421,6 @@ private:
             throw std::invalid_argument("post-mix target: tap allocation overflows");
         return std::size_t{facts.tap_slots()} * contract.tap_width();
     }
-    template <class Source>
-    [[nodiscard]] target_tap::PostMixStream0Launch<Source> tap_copy(std::uint32_t layer, const Source* mixed,
-                                                                    std::uint64_t position) {
-        return target_tap::copy_post_mix_stream0(contract_, facts_.target_layers, layer, mixed, 1U, plane_.data(),
-                                                 position, facts_.tap_ring, failure_.data());
-    }
-    template <class Source>
-    [[nodiscard]] target_tap::PostMixStreamMeanLaunch<Source> tap_mean(std::uint32_t layer, const Source* mixed,
-                                                                       std::uint64_t position) {
-        return target_tap::copy_post_mix_stream_mean(contract_, facts_.target_layers, layer, mixed, 1U, plane_.data(),
-                                                     position, facts_.tap_ring, failure_.data());
-    }
-    template <class Launch>
-    void launch(const Launch& copy, Stream producer) {
-        device_ops::transform(copy.elements, copy.copy, producer, "post-mix target tap");
-    }
     // Compact score buffers of a head image's shortlist pass. Growth waits for the stream: a queued launch may
     // still read the old buffers.
     void reserve_shortlist_scores(unsigned rows, const row_ops::ShortlistIds& ids) {
@@ -415,6 +446,8 @@ private:
     bool bound_ = false;
     serve::DeviceSideStream side_;
     PostMixTapLedger ledger_;
+    PostMixTapBatch batch_;
+    std::uint64_t launches_ = 0U, stored_ = 0U, pitched_ = 0U;
 };
 
 // The handle the resident drafter owns (the Target adapter concept of dflash_resident.hpp).

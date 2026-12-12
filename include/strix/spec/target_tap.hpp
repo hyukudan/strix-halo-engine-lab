@@ -160,9 +160,12 @@ struct PostMixStreamMeanLaunch;
 template <class Source>
 struct CopyPostMixStream0 {
     STRIX_TARGET_TAP_HD void operator()(std::size_t i) const {
+        store(i, std::size_t{streams} * hidden);
+    }
+    STRIX_TARGET_TAP_HD void store(std::size_t i, std::size_t pitch) const {
         const auto row = i / hidden, column = i % hidden;
         const attn::cache_rows::Rows layout{tap_count * hidden, ring};
-        const Source value = mixed[row * streams * hidden + column];
+        const Source value = mixed[row * pitch + column];
         if (!stores_finite(value)) raise(failure);
         plane[attn::cache_rows::row_offset(layout, first_position + row) + std::size_t{tap_index} * hidden + column] =
             bits(value);
@@ -224,9 +227,12 @@ template <class Source>
 template <class Source>
 struct CopyPostMixStreamMean {
     STRIX_TARGET_TAP_HD void operator()(std::size_t i) const {
+        store(i, std::size_t{streams} * hidden);
+    }
+    STRIX_TARGET_TAP_HD void store(std::size_t i, std::size_t pitch) const {
         const auto row = i / hidden, column = i % hidden;
         const attn::cache_rows::Rows layout{tap_count * hidden, ring};
-        const Source* at = mixed + row * streams * hidden + column;
+        const Source* at = mixed + row * pitch + column;
         float sum = 0.0F;
         bool finite = true;
         for (unsigned s = 0U; s < streams; ++s) {
@@ -287,6 +293,14 @@ template <class Source>
                                           first_position, ring, failure),
             rows * contract.hidden};
 }
+
+// Padded rows of the same copy. Only a run of individually validated source addresses supplies this stride.
+template <class Copy>
+struct PitchedTapCopy {
+    Copy copy;
+    std::size_t pitch;  // source elements per physical row
+    STRIX_TARGET_TAP_HD void operator()(std::size_t i) const { copy.store(i, pitch); }
+};
 
 }  // namespace target_tap
 

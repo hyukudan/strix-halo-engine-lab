@@ -3287,7 +3287,7 @@ if(BUILD_TESTING)
     # (split-half, shortlist head, ragged head). Host oracles, bitwise.
     # dflash_rot_lut_pack_option: --dflash-rot-lut PACK | off and the discovery of a pack beside the drafter.
     foreach(block_drafter_test IN ITEMS dflash_split_half_attention dflash_shortlist_head dflash_width_planner spec_target_tap
-                                         dflash_drafter_levers dflash_rot_lut_pack_option dflash_tap_ring)
+                                         dflash_drafter_levers dflash_rot_lut_pack_option dflash_tap_ring dflash_tap_batch)
         string(REPLACE "_" "-" block_drafter_target "strix-${block_drafter_test}-tests")
         add_executable(${block_drafter_target} tests/${block_drafter_test}_tests.cpp)
         target_include_directories(${block_drafter_target} PRIVATE include src)

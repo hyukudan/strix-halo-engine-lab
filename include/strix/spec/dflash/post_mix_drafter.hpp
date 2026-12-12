@@ -41,6 +41,7 @@
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/dflash/draft_head.hpp"
 #include "strix/spec/dflash/packed_projector.hpp"
+#include "strix/spec/dflash/post_mix_capture.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
 #include "strix/spec/dflash/width_planner.hpp"
@@ -117,6 +118,7 @@ struct PostMixDrafterBinding {
     PackedProjector* projector = nullptr;
     // Bound physical tap storage by the drafter's sliding window plus a speculative write. Off keeps a flat plane.
     bool tap_ring = false;
+    bool tap_batch = false;  // coalesce resolved rows of one target step, including padded arena layouts
 };
 
 // Accepted length per round of the fixed-depth loop: tokens per round = accepted + 1.
@@ -222,6 +224,9 @@ public:
     // row; nullptr: the default stream): the post-mix row [streams][hidden] of `layer` for the post-mix points, the
     // block input row [hidden] of layer + 1 for block_input. element_bytes: 2 = BF16, 4 = FP32.
     void capture(std::uint32_t layer, const void* mixed, unsigned element_bytes, std::uint64_t position, void* producer);
+    // A window or prompt observer submits the rows of one step and flushes before the target reuses its arena.
+    void capture_step_row(const PostMixTapRow& row);
+    void finish_step();
     void commit(std::uint64_t position);
     // The target committed every position below `end` (rows a block or a window computed ahead of the frontier and
     // their taps): waits for the device, then publishes the plane. A no-op when the plane is already at or past

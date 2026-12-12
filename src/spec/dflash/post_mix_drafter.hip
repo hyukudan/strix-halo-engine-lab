@@ -113,6 +113,7 @@ static_assert(requires(const PostMixTarget& target) {
     // A draft reads the plane rows of the drafter's sliding context (window 0: every committed row).
     facts.window = config.window;
     facts.tap_ring_requested = b.tap_ring;
+    facts.tap_batch = b.tap_batch;
     if (b.tap_ring) facts.tap_ring = post_mix_tap_ring(b.max_positions, config.window, config.block);
     facts.shortlist = b.shortlist;
     facts.shortlist.vocab = b.vocab;
@@ -305,6 +306,9 @@ void PostMixDrafter::capture(std::uint32_t layer, const void* mixed, unsigned el
 
 void PostMixDrafter::commit(std::uint64_t position) { impl_->state->commit(position); }
 
+void PostMixDrafter::capture_step_row(const PostMixTapRow& row) { impl_->state->capture_step_row(row); }
+void PostMixDrafter::finish_step() { impl_->state->finish_step(); }
+
 bool PostMixDrafter::commit_through(std::uint64_t end) {
     auto& state = *impl_->state;
     // Forward only: a target that resumed below the frontier taps the resumed row, which rewinds the plane.
@@ -384,7 +388,10 @@ std::string PostMixDrafter::head_json() const {
     std::string out = "{\"head\":\"" + self.head_name + "\",\"taps\":{\"ring_requested\":" +
         (facts.tap_ring_requested ? "true" : "false") + ",\"ring\":" + n(facts.tap_ring) +
         ",\"positions\":" + n(facts.max_positions) + ",\"bytes\":" +
-        n(self.state->contract().bytes_per_token() * facts.tap_slots()) + "},\"shortlist\":{\"bound\":" +
+        n(self.state->contract().bytes_per_token() * facts.tap_slots()) +
+        ",\"batch\":" + (facts.tap_batch ? "true" : "false") + ",\"launches\":" +
+        n(self.state->tap_launches()) + ",\"pitched\":" + n(self.state->pitched_launches()) +
+        ",\"rows\":" + n(self.state->tap_rows()) + "},\"shortlist\":{\"bound\":" +
         (self.drafter.shortlist_head_bound() ? "true" : "false") + ",\"shortlist_passes\":" +
         n(shortlist.shortlist_steps) + ",\"full_passes\":" + n(shortlist.full_steps) + ",\"fallback_anchor\":" +
         n(shortlist.fallback_anchor) + ",\"fallback_window\":" + n(shortlist.fallback_window) +

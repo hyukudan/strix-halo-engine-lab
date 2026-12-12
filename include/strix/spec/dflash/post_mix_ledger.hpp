@@ -107,6 +107,25 @@ public:
         return Capture::restart;
     }
 
+    struct Stores {
+        std::uint32_t skip = 0U;  // already retired leading rows
+        bool restart = false;
+    };
+
+    // Consecutive rows of one layer. The only possible hole is a retired prefix: writes advance by one and the
+    // full run fits in distinct slots. Reject invalid launch bounds before changing the pending masks.
+    [[nodiscard]] Stores capture_rows(unsigned index, std::uint64_t first, std::uint32_t count) {
+        if (!count || (ring_ && count > ring_) || first >= capacity_ || count > capacity_ - first)
+            throw std::invalid_argument("post-mix tap ledger: invalid capture run");
+        Stores result;
+        for (std::uint32_t i = 0U; i < count; ++i) {
+            const auto action = capture(index, first + i);
+            if (action == Capture::ignore) ++result.skip;
+            if (action == Capture::restart) result.restart = true;
+        }
+        return result;
+    }
+
     // The target committed every position below `end`. False when the ledger is (or becomes) closed.
     bool commit_through(std::uint64_t end) {
         if (!closed_.empty()) return false;
