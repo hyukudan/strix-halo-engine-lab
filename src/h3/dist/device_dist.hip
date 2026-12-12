@@ -163,8 +163,16 @@ __device__ __forceinline__ void commit_scan(T v, T* out) {
     if (t < 32U) {
         v = scan_wave(t < 8U ? waves[t] : T{0});
         if (!t) {
-            if constexpr (std::is_same_v<T, unsigned>) atomicMax(out, v);
-            else atomicAdd(out, v);
+            if constexpr (std::is_same_v<T, unsigned>) {
+#if STRIX_HIP_ARCH_RDNA35
+                // This flag is a hipMalloc word read only after the scan.
+                // Some HIP compilers expand atomicMax to a compare/exchange
+                // retry loop. Issue the non-returning device update once.
+                asm volatile("global_atomic_max_u32 %0, %1, off" : : "v"(out), "v"(v) : "memory");
+#else
+                atomicMax(out, v);
+#endif
+            } else atomicAdd(out, v);
         }
     }
 }
