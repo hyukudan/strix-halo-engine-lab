@@ -53,7 +53,8 @@ void iq_cases() {
                 std::memcpy(block + 6 + (g % 8) * 8, &a1, 4);
                 using I = strix::core::IntegerOperand<Traits, Format::iq2_xxs>;
                 const auto w = I::decode(row, g, grid);
-                const unsigned parity = std::popcount(sign) & 1U, signs = sign | (parity << 7);
+                const unsigned parity = static_cast<unsigned>(std::popcount(sign)) & 1U;
+                const unsigned signs = sign | (parity << 7);
                 for (unsigned j = 0; j < 32; ++j) {
                     const int mag = int((grid[gi] >> (8 * (j % 8))) & 255U);
                     const int want = (signs & (1U << (j % 8))) ? -mag : mag;
