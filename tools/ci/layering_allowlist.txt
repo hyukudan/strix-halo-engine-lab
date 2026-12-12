@@ -212,7 +212,6 @@ raw-getenv src/device/gate.cpp 1
 raw-getenv src/device/hip_gate.cpp 1
 raw-getenv src/device/process_topology.cpp 1
 raw-getenv src/device/topology.cpp 1
-raw-getenv src/dist_communicator.cpp 1
 raw-getenv src/ds41_prepared_load.cpp 1
 raw-getenv src/gemma4/kernels/a8.hip 1
 raw-getenv src/gemma4/kernels/target.hip 1

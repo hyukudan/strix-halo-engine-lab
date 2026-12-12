@@ -20,6 +20,33 @@
 
 namespace strix::dist::rules {
 
+// Preserve the preferred order within each cable. First take one stream
+// per cable, then a second from each and so on. For Direct, choose the
+// first cable of each controller before siblings on the same controller.
+// The controller is the domain number preceding '-' in a Linux XDomain.
+[[nodiscard]] inline std::vector<std::size_t> spread_cables(std::span<const std::string> cables, bool controllers_first) {
+    std::map<std::string, std::size_t> cable_index;
+    std::map<std::string, std::size_t> per_controller;
+    std::vector<std::vector<std::size_t>> members;
+    std::vector<std::size_t> order, controller_round;
+    for (std::size_t j = 0; j < cables.size(); ++j) {
+        const auto& cable = cables[j];
+        const auto [it, first] = cable_index.emplace(cable, members.size());
+        if (first) {
+            order.push_back(members.size());
+            members.emplace_back();
+            controller_round.push_back(per_controller[cable.substr(0, cable.find('-'))]++);
+        }
+        members[it->second].push_back(j);
+    }
+    if (controllers_first)
+        std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return controller_round[a] < controller_round[b]; });
+    std::vector<std::size_t> out;
+    for (std::size_t n = 0; out.size() < cables.size(); ++n)
+        for (auto k : order) if (n < members[k].size()) out.push_back(members[k][n]);
+    return out;
+}
+
 // Fastest cable first: the positions 0..n-1 of the streams, reordered so that the streams of the cable with the higher
 // link rate come first. Stable: streams of one cable, cables of equal rate and cables of unknown rate (0) keep their
 // order. A cable's rate is the highest its streams report.

@@ -3911,6 +3911,33 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-dispatch-keepalive-tests)
     add_test(NAME strix-dispatch-keepalive-tests COMMAND strix-dispatch-keepalive-tests)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(strix-dist-gpu-direct-setup-tests tests/dist_gpu_direct_setup_tests.cpp src/dist_gpu_direct_setup.cpp)
+        target_include_directories(strix-dist-gpu-direct-setup-tests PRIVATE tests/stubs/dist_communicator include src)
+        target_compile_features(strix-dist-gpu-direct-setup-tests PRIVATE cxx_std_20)
+        target_link_libraries(strix-dist-gpu-direct-setup-tests PRIVATE Threads::Threads)
+        strix_target_warnings(strix-dist-gpu-direct-setup-tests)
+        add_test(NAME strix-dist-gpu-direct-setup-tests COMMAND strix-dist-gpu-direct-setup-tests)
+        set_tests_properties(strix-dist-gpu-direct-setup-tests PROPERTIES TIMEOUT 30)
+
+        add_executable(strix-dist-gpu-direct-order-tests tests/dist_gpu_direct_order_tests.cpp src/dist_gpu_direct.cpp src/linux_gpu_queue.cpp)
+        target_include_directories(strix-dist-gpu-direct-order-tests PRIVATE tests/stubs/dist_communicator include src)
+        target_compile_features(strix-dist-gpu-direct-order-tests PRIVATE cxx_std_20)
+        target_link_libraries(strix-dist-gpu-direct-order-tests PRIVATE Threads::Threads)
+        strix_target_warnings(strix-dist-gpu-direct-order-tests)
+        add_test(NAME strix-dist-gpu-direct-order-tests COMMAND strix-dist-gpu-direct-order-tests)
+        set_tests_properties(strix-dist-gpu-direct-order-tests PROPERTIES TIMEOUT 30)
+
+        add_executable(strix-dist-copy-safety-tests tests/dist_copy_safety_tests.cpp)
+        target_include_directories(strix-dist-copy-safety-tests PRIVATE tests/stubs/dist_communicator include src)
+        target_compile_features(strix-dist-copy-safety-tests PRIVATE cxx_std_20)
+        strix_target_warnings(strix-dist-copy-safety-tests)
+        add_test(NAME strix-dist-copy-safety-tests COMMAND strix-dist-copy-safety-tests)
+
+        add_executable(strix-linux-gpu-queue-safety-tests tests/linux_gpu_queue_safety_tests.cpp src/linux_gpu_queue.cpp)
+        target_include_directories(strix-linux-gpu-queue-safety-tests PRIVATE include)
+        target_compile_features(strix-linux-gpu-queue-safety-tests PRIVATE cxx_std_20)
+        strix_target_warnings(strix-linux-gpu-queue-safety-tests)
+        add_test(NAME strix-linux-gpu-queue-safety-tests COMMAND strix-linux-gpu-queue-safety-tests)
         # dist::Communicator exchange contract on the host (CPU HIP stub, in-process pair): exchange_host/exchange
         # interchangeable with deferred CRCs, one-way transfer() on every route.
         add_executable(strix-dist-exchange-contract-tests tests/dist_exchange_contract_tests.cpp src/dist_communicator.cpp
