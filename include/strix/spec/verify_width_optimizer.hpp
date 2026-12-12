@@ -404,6 +404,8 @@ struct LaneDraftCandidates {
 // This retains the current pass's confidence instead of replacing it by a rate independent of the input.
 class DraftSurvivalCalibration {
 public:
+    static constexpr double default_keep = 0.75;
+
     explicit DraftSurvivalCalibration(double keep) : keep_(keep) {
         if (!(keep > 0.0 && keep <= 1.0)) throw std::invalid_argument("invalid survival retention");
     }

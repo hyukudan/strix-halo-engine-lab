@@ -106,6 +106,8 @@ public:
     // worth their verify rows. Needs the window verifier, the draft head, greedy selection and an adaptive depth
     // policy; false (nothing bound) otherwise. Set before the first cycle. Drafts only.
     [[nodiscard]] bool enable_burst_depth(const spec::dflash::BurstDepthPolicy& policy);
+    // Score reached predictor rows on the solo route. A lookup or other external suffix supplies no labels.
+    [[nodiscard]] bool enable_burst_depth(const spec::dflash::BurstDepthPolicy& policy, bool survival_feedback);
     [[nodiscard]] const spec::dflash::BurstDepthSelector* burst_depth() const noexcept;
     // Prime source positions in order with actual next prompt tokens. The last
     // prompt row is reserved for begin/cycle with its actual target prediction.

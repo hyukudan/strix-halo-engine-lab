@@ -21,6 +21,7 @@
 // route admits (its verify launch widths). The cost shape is relative: the first measured launch scales it.
 
 #include "strix/model_description.hpp"
+#include "strix/spec/dflash/survival_receipt.hpp"
 #include "strix/spec/dflash/width_planner.hpp"
 
 #include <algorithm>
@@ -30,11 +31,13 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strix::spec::dflash {
 
 inline constexpr std::string_view burst_depth_identity = "burst-depth-b4-b8-b16-dinkelbach-v1";
+inline constexpr std::string_view burst_feedback_identity = "mtp-burst-survival-feedback@1";
 
 // Admission of the selector on a decode route. It is a draft schedule, so it follows the rule of the opt-in draft
 // sources: FAST and TURBO admit it; EXACT and baseline runs decline it; a route without the greedy verify window, a
@@ -81,6 +84,14 @@ struct BurstDepthRoute {
     std::uint32_t lanes = 1U;
     std::vector<std::uint32_t> verify_widths;  // rows of the verify launches a lane can take, ascending (1 = serial)
     std::uint32_t max_total_rows = 0U;         // verify rows of one cohort round (0: lanes x the widest launch)
+    bool survival_feedback = false;            // opt-in, solo cost-model cycles only
+};
+
+// The verifier can evaluate a different tail than the one the chain proposed. Only the leading predictor
+// rows that still belong to this pass can label its forecasts. An absent observation conveys no evidence.
+struct BurstObservation {
+    std::uint32_t verified = 0U, accepted = 0U;
+    std::size_t predictor_rows = 0U;
 };
 
 namespace detail {
@@ -250,10 +261,14 @@ struct BurstDepthStats {
 class BurstDepthSelector {
 public:
     BurstDepthSelector(const BurstDepthPolicy& policy, const BurstDepthRoute& route)
-        : planner_(burst_planner_config(policy, route)), model_block_(policy.max_block) {}
+        : planner_(burst_planner_config(policy, route)), model_block_(policy.max_block),
+          feedback_(route.survival_feedback ? route.lanes : 0U) {}
 
     [[nodiscard]] const ResidentWidthPlanner& planner() const noexcept { return planner_; }
     [[nodiscard]] const BurstDepthStats& stats() const noexcept { return stats_; }
+    [[nodiscard]] const DraftSurvivalCalibration* feedback(std::uint32_t slot) const {
+        return feedback_.empty() ? nullptr : &feedback_.at(slot).model;
+    }
     // Rows of the widest block this route runs; below the model's block when the route's verify launch is narrower.
     [[nodiscard]] std::uint32_t route_block() const noexcept { return planner_.config().block; }
     [[nodiscard]] std::uint32_t model_block() const noexcept { return model_block_; }
@@ -263,6 +278,7 @@ public:
     // Proposals the lane drafts this round.
     [[nodiscard]] std::uint32_t draft_limit(std::uint32_t slot, std::uint32_t limit) {
         const std::uint32_t depth = planner_.draft_depth(slot);
+        if (!feedback_.empty()) feedback_[slot].kept = 0U;  // a previous uncommitted cycle is abandoned
         ++stats_.gear_rounds[gear_index(planner_.gear(slot).gear())];
         if (depth < limit) ++stats_.limited;
         return std::min(limit, depth);
@@ -274,14 +290,22 @@ public:
         std::uint32_t position) {
         const auto drafted = static_cast<std::uint32_t>(p1.size());
         stats_.drafted += drafted;
+        auto* lane = feedback_.empty() ? nullptr : &feedback_.at(slot);
+        if (lane) lane->kept = 0U;
         if (drafted == 0U) return 0U;
+        if (p2.size() != p1.size()) p2 = {};
         if (!calibrated()) {
+            if (lane) {
+                (void)planner_.plan_solo(slot, p1, p2, position, &lane->model);
+                lane->kept = drafted;  // collect evidence, never apply a cut before measuring a verify launch
+            }
             ++stats_.uncalibrated;
             stats_.kept += drafted;
             return drafted;
         }
-        last_ = planner_.plan_solo(slot, p1, p2.size() == p1.size() ? p2 : std::span<const float>{}, position);
+        last_ = planner_.plan_solo(slot, p1, p2, position, lane ? &lane->model : nullptr);
         const std::uint32_t kept = std::min(last_.width.draft_count, drafted);
+        if (lane) lane->kept = kept;
         if (kept < drafted) {
             ++stats_.cuts;
             stats_.drafts_cut += drafted - kept;
@@ -301,8 +325,17 @@ public:
     // The lane's completed round. emitted: tokens the round emitted (the target's own token and every accepted draft);
     // verify_rows: rows of the verify launch (0: not measured); the times are host wall ms (negative: not measured).
     void observe_round(std::uint32_t slot, std::uint32_t emitted, std::uint32_t verify_rows, std::uint32_t position,
-        double verify_ms, double draft_ms) {
+        double verify_ms, double draft_ms, BurstObservation observation = {}) {
         const std::uint32_t before = planner_.gear(slot).block_size();
+        if (!feedback_.empty()) {
+            auto& lane = feedback_[slot];
+            const auto kept = std::exchange(lane.kept, 0U);
+            if (kept && observation.accepted <= observation.verified) {
+                const auto n = static_cast<std::uint32_t>(std::min<std::size_t>(
+                    std::min(kept, observation.verified), observation.predictor_rows));
+                lane.model.observe(position, n, std::min(n, observation.accepted), emitted);
+            }
+        }
         const std::uint32_t after = planner_gear_after(slot, emitted);
         if (after > before) ++stats_.promotions;
         else if (after < before) ++stats_.demotions;
@@ -311,7 +344,13 @@ public:
         if (verify_rows != 0U && verify_ms > 0.0) planner_.observe_verify_ms(verify_rows, position, verify_ms);
         if (draft_ms >= 0.0) planner_.observe_draft_ms(draft_ms);
     }
-    void reset_lane(std::uint32_t slot) { planner_.reset_lane(slot); }
+    void reset_lane(std::uint32_t slot) {
+        planner_.reset_lane(slot);
+        if (!feedback_.empty()) {
+            feedback_[slot].model.reset();
+            feedback_[slot].kept = 0U;
+        }
+    }
 
     // One line for the startup witness and receipts.
     [[nodiscard]] std::string describe() const {
@@ -324,13 +363,22 @@ public:
     [[nodiscard]] std::string receipt() const {
         const auto n = [](std::uint64_t value) { return std::to_string(value); };
         const auto& s = stats_;
-        return "{\"identity\":\"" + std::string(burst_depth_identity) + "\",\"model_block\":" + n(model_block_) +
+        auto out = "{\"identity\":\"" + std::string(burst_depth_identity) + "\",\"model_block\":" + n(model_block_) +
                ",\"route_block\":" + n(route_block()) + ",\"rounds\":" + n(s.rounds) + ",\"b4_rounds\":" +
                n(s.gear_rounds[0]) + ",\"b8_rounds\":" + n(s.gear_rounds[1]) + ",\"b16_rounds\":" + n(s.gear_rounds[2]) +
                ",\"promotions\":" + n(s.promotions) + ",\"demotions\":" + n(s.demotions) + ",\"limited\":" + n(s.limited) +
                ",\"cuts\":" + n(s.cuts) + ",\"drafts_cut\":" + n(s.drafts_cut) + ",\"uncalibrated\":" +
                n(s.uncalibrated) + ",\"drafted\":" + n(s.drafted) + ",\"kept\":" + n(s.kept) + ",\"emitted\":" +
-               n(s.emitted) + ",\"calibrated\":" + (calibrated() ? "true" : "false") + "}";
+               n(s.emitted) + ",\"calibrated\":" + (calibrated() ? "true" : "false");
+        if (!feedback_.empty()) {
+            out += ",\"survival_feedback\":{\"identity\":\"" + std::string(burst_feedback_identity) + "\",\"lanes\":[";
+            for (std::size_t j = 0U; j < feedback_.size(); ++j) {
+                if (j) out += ',';
+                out += "{" + survival_evidence_fields(feedback_[j].model.stats()) + "}";
+            }
+            out += "]}";
+        }
+        return out + "}";
     }
 
 private:
@@ -347,6 +395,11 @@ private:
     std::uint32_t model_block_ = 0U;
     SoloWidthPlan last_{};
     BurstDepthStats stats_;
+    struct LaneFeedback {
+        DraftSurvivalCalibration model{DraftSurvivalCalibration::default_keep};
+        std::uint32_t kept = 0U;
+    };
+    std::vector<LaneFeedback> feedback_;
 };
 
 }  // namespace strix::spec::dflash

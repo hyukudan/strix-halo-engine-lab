@@ -424,10 +424,7 @@ std::string PostMixDrafter::head_json() const {
         ",\"requested\":" + (schedule.feedback_requested ? "true" : "false") +
         ",\"reason\":\"" + reason(schedule.feedback_requested, feedback != nullptr,
                                   "requires-adaptive-speculation-and-width-cut") + "\"" +
-        ",\"passes\":" + n(stats.passes) + ",\"reached\":" + n(stats.reached) + ",\"accepted\":" +
-        n(stats.accepted) + ",\"prior_squared_error\":" + std::to_string(stats.prior_squared_error) +
-        ",\"squared_error\":" + std::to_string(stats.squared_error) +
-        ",\"by_depth\":" + survival_depth_json(stats) + "}}";
+        "," + survival_evidence_fields(stats) + "}}";
     return out;
 }
 
