@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <span>
@@ -21,17 +22,19 @@ void require(bool ok) {
 // makes the enqueue / transport / finish order deterministic even under CI.
 struct Endpoint final : strix::dist::Transport {
     std::vector<std::byte> sent;
+    std::deque<std::vector<std::byte>> frames;
     Endpoint* peer = nullptr;
     std::function<void()> pump;
     bool lost = false, corrupt = false;
     bool verifies_delivery() const noexcept override { return true; }
     std::string name() const override { return "fixture"; }
-    void send(std::span<const std::byte> bytes) override { sent.assign(bytes.begin(), bytes.end()); }
+    void send(std::span<const std::byte> bytes) override { sent.assign(bytes.begin(), bytes.end()); frames.push_back(sent); }
     void receive(std::span<std::byte> bytes) override {
         if (lost) throw std::runtime_error("unavailable");
         if (pump) pump();
-        require(peer->sent.size() == bytes.size());
-        std::copy(peer->sent.begin(), peer->sent.end(), bytes.begin());
+        require(!peer->frames.empty() && peer->frames.front().size() == bytes.size());
+        std::ranges::copy(peer->frames.front(), bytes.begin());
+        peer->frames.pop_front();
         if (corrupt) bytes.back() ^= std::byte{1};
     }
     void exchange(std::span<const std::byte>, std::span<std::byte>) override {
@@ -67,8 +70,9 @@ struct Bank {
     }
 };
 
-void window(unsigned n, unsigned v, bool stale_tail) {
-    std::vector<float> logits(std::size_t{n} * v, -9.0F);
+void window(unsigned capacity, unsigned v, bool stale_tail) {
+    std::vector<float> logits(std::size_t{capacity} * v, -9.0F);
+    unsigned n = capacity;
     const auto mid = v / 2U;
     for (unsigned r = 0; r < n; ++r) {
         auto row = std::span(logits).subspan(std::size_t{r} * v, v);
@@ -89,6 +93,7 @@ void window(unsigned n, unsigned v, bool stale_tail) {
         require(local.pending && local.slice.first == 0 && local.slice.count == mid);
         ++calls;
         require(b.assist([&](auto hidden) {
+            require(hidden.size() == n * 4U);
             require(std::equal(hidden.begin(), hidden.end(), a.hidden().begin()));
             return !busy;
         }, remote.bind()));
@@ -115,6 +120,21 @@ void window(unsigned n, unsigned v, bool stale_tail) {
     busy = false;
     run(Peer::idle, Route::split);
     require(calls == 3);
+    for (unsigned active : {1U, 2U, 3U, 4U, 7U, 8U, 16U, 1U}) {
+        if (active > capacity) continue;
+        n = active;
+        run(Peer::idle, Route::split);
+        require(std::signbit(picks.front().value));
+        require(picks[n - 1U].ticket == calls * max_rows + n - 1U);
+    }
+    n = capacity;
+    for (auto size : {0U, capacity + 1U}) {
+        bool rejected = false;
+        std::array<Candidate, max_rows + 1U> invalid{};
+        try { (void)a.select(Peer::idle, local.bind(), std::span(invalid).first(size)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected);
+    }
     const auto refuses = [&] {
         picks.front().id = 777U;
         bool rejected = false;
@@ -175,6 +195,10 @@ void slots() {
     try { (void)grouped_slots(12, selected, weights); }
     catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
+    rejected = false;
+    try { (void)slot_plan(12, 8, selected, Peer::idle); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected);
     const auto first = slot_plan(12, 8, std::span(ids).first(8), Peer::idle);
     require(first[0].compute.size() == 4 && first[1].compute.size() == 4);
     const auto both = slot_plan(12, 8, ids, Peer::idle);
@@ -193,14 +217,53 @@ void slots() {
     for (unsigned i = 0; i < ids.size(); ++i) require(seen[i] == 1 && both[0].combine[i] == i);
     require(slot_plan(12, 8, ids, Peer::busy)[1].compute.empty());
 }
+void admission() {
+    WidthAdmission policy;
+    policy.link = {40, 0.0001, 4};
+    for (unsigned r = 1; r <= max_rows; ++r) {
+        policy.compute[r] = {0.06 * r, 0.03 * r, 0.001};
+        require(policy.admits_rows(r, 4096U * r, 16384U * r) == (r > 1));
+    }
+    require(!policy.admits_rows(0, 1, 1) && !policy.admits_rows(17, 1, 1));
+    policy.predict(8, 32, {1000000, 2000000}, 100, 100);
+    require(policy.compute[1].single_ms == 0.1 && policy.compute[1].multi_ms == 0.05);
+    require(policy.admits_rows(1, 4096, 16384));
+    policy.predict(8, 32, {1000000, 0}, 100, 0);
+    require(!policy.admits_rows(16, 1, 1));
+    require(strix::pair::split::exact(join(WireMode{})));
+    require(!strix::pair::split::exact(join(WireMode::fast_bf16_reduce)));
+    constexpr std::array rates{1.0, 1.0};
+    for (unsigned rows : {8U, 16U}) {
+        std::vector<unsigned> ids(rows * 8U);
+        for (unsigned i = 0; i < ids.size(); ++i) ids[i] = (i * 7U) % 19U;
+        for (unsigned extra : {0U, 99U, 100U, 200U, 320U, 2100U}) {
+            const auto plan = slot_plan(32, 8, ids, Peer::idle, {100, extra});
+            const auto expected = strix::pair::split::assign_slots(19, 100, extra, rates);
+            std::array<unsigned, 19> seen{};
+            for (unsigned rank = 0; rank < 2; ++rank) {
+                unsigned unique = 0;
+                for (auto job : plan[rank].compute) {
+                    require(job.expert == ids.at(job.index) && job.row == job.index / 8U);
+                    auto& owner = seen.at(job.expert);
+                    if (!owner) ++unique;
+                    else require(owner == rank + 1U);
+                    owner = rank + 1U;
+                }
+                require(unique == expected[rank]);
+            }
+        }
+        require(slot_plan(32, 8, ids, Peer::absent)[1].compute.empty());
+    }
+}
 } // namespace
 
 int main() try {
-    for (unsigned n : {1U, 2U, 4U, 8U})
+    for (unsigned n : {1U, 2U, 3U, 4U, 7U, 8U, 16U})
         for (unsigned v : {9U, 200058U, 248320U})
             for (bool stale_tail : {false, true}) window(n, v, stale_tail);
     stop_and_shape();
     slots();
+    admission();
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

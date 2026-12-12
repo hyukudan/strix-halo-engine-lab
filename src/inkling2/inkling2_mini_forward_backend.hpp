@@ -89,6 +89,9 @@ public:
 #if defined(__HIPCC__)
     using Projection = MiniHipDenseProjection;
     using Moe = MiniHipMoeBackend;
+    [[nodiscard]] mini_grouped::SparsePretile cooperative_pretile(unsigned layer) const {
+        return sparse_pretile_ ? sparse_pretile_->view(layer) : mini_grouped::SparsePretile{};
+    }
     void set_cooperative_slots(dist::coop::SlotHook* hook) {
         if (hook && programs_.step_graphs()) throw std::logic_error("cooperative slots require eager execution");
         cooperative_slots_ = hook;

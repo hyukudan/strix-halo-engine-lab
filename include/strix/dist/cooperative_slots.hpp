@@ -2,6 +2,8 @@
 
 #include "strix/dist/cooperative_decode.hpp"
 #include "strix/pair/expert_dispatch.hpp"
+#include "strix/pair/device_gain.hpp"
+#include "strix/pair/split_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,21 +12,77 @@
 
 namespace strix::dist::coop {
 
+enum class WireMode : unsigned { exact_slots, fast_bf16_reduce };
+[[nodiscard]] constexpr pair::split::Join join(WireMode mode) {
+    return mode == WireMode::exact_slots ? pair::split::Join::slots : pair::split::Join::reduce;
+}
+
+// Equal-rate specialization of split::assign_slots. Ties give rank zero
+// fewer experts. A fractional extra slot cannot change that integer cut.
+struct SlotBalance {
+    std::uint64_t slot_bytes = 1, extra_slot_bytes = 0;
+    [[nodiscard]] unsigned extra() const {
+        if (!slot_bytes) throw std::invalid_argument("zero expert bytes");
+        return static_cast<unsigned>(std::min<std::uint64_t>(extra_slot_bytes / slot_bytes, UINT32_MAX));
+    }
+};
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr unsigned local_experts(unsigned unique, unsigned extra) {
+    return unique > extra ? (unique - extra) / 2U : 0U;
+}
+
+// Both device timings exclude communication. Charge a measured round trip
+// and its tail before consulting the shared gain gate.
+struct WidthAdmission {
+    LinkCost link{};
+    std::array<pair::planner::DeviceGain, max_rows + 1U> compute{};
+    void predict(unsigned top_k, unsigned experts, SlotBalance balance, double owner_gbps, double peer_gbps) {
+        compute = {};
+        if (!(owner_gbps > 0 && peer_gbps > 0) || !std::isfinite(owner_gbps) || !std::isfinite(peer_gbps)) return;
+        pair::split::Stage stage{};
+        stage.units = top_k;
+        stage.pool = experts;
+        const double mb = static_cast<double>(balance.slot_bytes) / 1e6;
+        const double extra_mb = static_cast<double>(balance.extra_slot_bytes) / 1e6;
+        for (unsigned r = 1; r <= max_rows; ++r) {
+            const unsigned total = pair::split::touched_slots(stage, r);
+            const unsigned own = local_experts(total, balance.extra());
+            compute[r] = {(total * mb + extra_mb) / owner_gbps,
+                std::max((own * mb + extra_mb) / owner_gbps, (total - own) * mb / peer_gbps), 0};
+        }
+    }
+    [[nodiscard]] bool admits_rows(unsigned rows, std::uint64_t tx, std::uint64_t rx) const {
+        if (!rows || rows > max_rows || !link.valid()) return false;
+        auto gain = compute[rows];
+        if (!gain.clears()) return false;
+        gain.multi_ms += link.exchange_us(tx + rx) / 1000.0;
+        gain.multi_uncertainty_ms += link.tail_us / 1000.0;
+        return gain.clears();
+    }
+};
+
 // Replicated banks: keep repeated experts on one rank for the whole window.
 // Each Job retains the original flat slot, even when the compute order changes.
 // Use run_expert_step with this plan for sharded input and native slot return.
-inline auto slot_plan(unsigned experts, unsigned top_k, std::span<const unsigned> ids, Peer peer) {
+inline auto slot_plan(unsigned experts, unsigned top_k, std::span<const unsigned> ids, Peer peer, SlotBalance balance = {}) {
     namespace ep = pair::experts;
     if (!top_k || ids.empty() || ids.size() % top_k || ids.size() / top_k > max_rows || top_k > experts)
         throw std::invalid_argument("invalid cooperative route window");
+    for (std::size_t base = 0; base < ids.size(); base += top_k)
+        for (unsigned i = 0; i < top_k; ++i)
+            for (unsigned j = 0; j < i; ++j)
+                if (ids[base + i] == ids[base + j]) throw std::invalid_argument("duplicate expert in row");
     ep::ExpertPartition partition;
     partition.owner.resize(experts);
+    std::vector<unsigned> touched(ids.begin(), ids.end());
+    std::sort(touched.begin(), touched.end());
+    if (touched.back() >= experts) throw std::invalid_argument("expert id outside bank");
+    touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
     if (peer == Peer::idle) {
-        const auto bank = ep::Residency::from_bounds({0U, experts / 2U, experts});
-        std::vector<unsigned> all(experts);
-        std::iota(all.begin(), all.end(), 0U);
-        const auto owners = ep::assign_slots_dual(bank, ep::Replicas::of(experts, all), ids, top_k);
-        for (std::size_t i = 0; i < ids.size(); ++i) partition.owner[ids[i]] = owners[i];
+        const auto cut = local_experts(static_cast<unsigned>(touched.size()), balance.extra());
+        for (std::size_t i = cut; i < touched.size(); ++i) partition.owner[touched[i]] = 1U;
     }
     const std::vector<unsigned> owner(ids.size() / top_k, 0U);
     return ep::dispatch_experts(partition, ids, top_k, owner);
@@ -52,13 +110,9 @@ template<std::size_t K>
         const auto slot = slots[i];
         if (ids[slot] >= experts || (i && ids[slot] == ids[slots[i - 1]]) || !std::isfinite(weights[slot]))
             throw std::invalid_argument("invalid grouped expert slot");
-        // Interleave to distribute the expert-id range across both banks.
-        const auto rank = i % 2U;
-        const auto row = i / 2U;
-        const auto index = rank * (K / 2U) + row;
-        layout.banks[rank][row] = ids[slot];
-        layout.order[i] = static_cast<unsigned>(index);
-        layout.scales[index] = weights[slot];
+        layout.banks[i / (K / 2U)][i % (K / 2U)] = ids[slot];
+        layout.order[i] = static_cast<unsigned>(i);
+        layout.scales[i] = weights[slot];
     }
     return layout;
 }

@@ -132,7 +132,7 @@
             workspace.calibration = &*calibration;
         }
 #if defined(__HIPCC__)
-        const bool slot_step = cooperative_slots_ && chunk_kind_ == MiniAppendKind::decode && rows == 1U;
+        const bool slot_step = cooperative_slots_ && !prefill_phase && cooperative_slots_->admits_rows(rows);
         if (slot_step && (alternate || iu4 || block_scaled_decode || format != mini_expert_format(layer) ||
             format == weight::microscaled::MatrixFormat::affine4 || weights_.sp3_experts() ||
             weights_.narrow_experts() || weights_.affine_experts() || program.fp16() ||
@@ -195,10 +195,8 @@
         if (slot_step) {
             const MiniGroupedSelect select{layer, nullptr, fused_route.has_value(), nullptr};
             check(select(logits, bias, buffers, rows, stream_));
-            if (cooperative_slots_->dispatch(layer, input.data(), buffers.ids.data(), buffers.weights.data(),
-                                              buffers.status.data(), output.data(), stream_)) {
-                // A fused router may have used the planner failure word as its arrival counter.
-                check(hipMemsetAsync(planned.failure, 0, sizeof(unsigned), stream_));
+            if (cooperative_slots_->dispatch(layer, rows, input.data(), buffers.ids.data(), buffers.weights.data(),
+                                              buffers.status.data(), planned.failure, output.data(), stream_)) {
                 return;
             }
         }

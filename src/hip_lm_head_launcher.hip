@@ -659,15 +659,20 @@ using LeanGreedy = strix::argmax::Partial;
 // each wave also folds its logits into one greedy-rows partial record per window row, so the
 // separate partials launch (a second read of every logit) is not needed. The records hold the
 // same logits and the reduce is a total order, so the finish reply is unchanged.
+constexpr std::uint64_t lm_head_rows_lds_limit = 48U * 1024U;
 struct LmHeadRowsRecords { LeanGreedy* row[16]; };
 template <unsigned Waves, unsigned Rows, unsigned Groups, bool Q6, bool Greedy, bool Q4 = false,
-          bool BlockLogits = false, bool A8 = false>
+          bool BlockLogits = false, bool A8 = false, bool PartialOnly = false>
 __device__ __forceinline__ void lm_head_rows_body(uint4* staged, const LmHeadRowsViews& views, const void* weights,
     std::uint32_t input_width, std::uint32_t output_width, const LmHeadRowsRecords* records, float* block_logits = nullptr) {
     static_assert(!BlockLogits || Rows == 1);
     static_assert(!A8 || (Q4 && !Greedy && !BlockLogits));
     const auto* lds = reinterpret_cast<const std::uint16_t*>(staged);
-    [[maybe_unused]] auto* best = reinterpret_cast<LeanGreedy*>(staged + Rows * (input_width / 8U));
+    // A wide slice may exceed LDS. Retain the same per-lane accumulators
+    // and reuse every weight across rows, reading activations in place.
+    const bool stage_inputs = !PartialOnly ||
+        Rows * input_width * 2U + Waves * Rows * sizeof(LeanGreedy) <= lm_head_rows_lds_limit;
+    [[maybe_unused]] auto* best = reinterpret_cast<LeanGreedy*>(staged + (stage_inputs ? Rows * (input_width / 8U) : 0U));
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
     [[maybe_unused]] const unsigned blocks_h256 = input_width / 256U;
     [[maybe_unused]] auto* a8_codes = reinterpret_cast<core::iu4r_a8::ActivationWords*>(staged);
@@ -682,7 +687,7 @@ __device__ __forceinline__ void lm_head_rows_body(uint4* staged, const LmHeadRow
         __syncthreads();
     } else if constexpr (Groups > 1) {
         const auto words = input_width / 8U;
-        for (auto i = static_cast<std::uint32_t>(threadIdx.x); i < Rows * words; i += 32U * Waves)
+        for (auto i = static_cast<std::uint32_t>(threadIdx.x); stage_inputs && i < Rows * words; i += 32U * Waves)
             staged[i] = reinterpret_cast<const uint4*>(views.input[i / words])[i % words];
         if constexpr (Greedy) {
             if (threadIdx.x < Waves * Rows) best[threadIdx.x] = LeanGreedy{0.0F, 0U, 0U, 0U};
@@ -748,7 +753,7 @@ __device__ __forceinline__ void lm_head_rows_body(uint4* staged, const LmHeadRow
             weight[local] = scale * static_cast<float>(static_cast<std::int8_t>(packed >> (8U * local)));
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
-            const auto* input = Groups > 1 ? lds + static_cast<std::uint64_t>(r) * input_width : views.input[r];
+            const auto* input = Groups > 1 && stage_inputs ? lds + static_cast<std::uint64_t>(r) * input_width : views.input[r];
             std::uint16_t bits[8];
 #pragma unroll
             for (unsigned local = 0; local < 8; ++local) bits[local] = input[feature + local];
@@ -778,7 +783,7 @@ __device__ __forceinline__ void lm_head_rows_body(uint4* staged, const LmHeadRow
                 p[0] += p[2]; p[1] += p[3];
                 p[0] += p[1];
             }
-            views.output[r][row] = p[0];
+            if constexpr (!PartialOnly) views.output[r][row] = p[0];
             if constexpr (BlockLogits) block_logits[group * Waves + threadIdx.x / 32U] = p[0];
             if constexpr (Greedy) {
                 auto& slot = best[(static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows + r];
@@ -827,12 +832,12 @@ void q4_g64_draft_head_selector(LmHeadRowsViews views,const void* weights,std::u
     mtp_draft_selector::reduce<Second>(row<rows?logits[threadIdx.x]:0.0F,select.ids,rows,select.partials,select.done,
         select.step,select.slots,select.reply,select.halt,select.cut,select.schedule);
 }
-template <unsigned Waves, unsigned Rows, unsigned Groups>
+template <unsigned Waves, unsigned Rows, unsigned Groups, bool PartialOnly = false>
 __global__ __launch_bounds__(32U * Waves)
 void prefetch8_wave_q8_lm_head_rows_greedy_kernel(LmHeadRowsViews views, LmHeadRowsRecords records, const void* weights,
     std::uint32_t input_width, std::uint32_t output_width) {
     extern __shared__ uint4 staged[];
-    lm_head_rows_body<Waves, Rows, Groups, false, true>(staged, views, weights, input_width, output_width, &records);
+    lm_head_rows_body<Waves, Rows, Groups, false, true, false, false, false, PartialOnly>(staged, views, weights, input_width, output_width, &records);
 }
 template <unsigned Waves, unsigned Rows, unsigned Groups>
 __global__ __launch_bounds__(32U * Waves)
@@ -855,7 +860,6 @@ constexpr auto lm_head_rows_greedy_kernel() {
 // Wide windows are VALU-heavy; staging their inputs in LDS also keeps the
 // direct per-wave input loads from overflowing the vector cache.
 constexpr unsigned lm_head_rows_groups = 16;
-constexpr std::uint64_t lm_head_rows_lds_limit = 48U * 1024U;
 // Lean rows head: every logit keeps the leaf, lane-tree and local-tree DAG of
 // prefetch8_wave_q8_lm_head_rows_kernel (and so of the R1 head) with fewer instructions around
 // it. Inputs are staged in LDS and read as 16-byte words (one shift or mask per BF16 value); a
@@ -2393,6 +2397,52 @@ bool plain_q8_head_rows(const void* weights, std::uint32_t hidden, std::uint32_t
         !q6p::iu4::find_q4_g64_h256(weights, vocab, hidden) && !q6_head(weights, hidden, vocab) &&
         !rot_lut_head_bound(weights, hidden, vocab);
 }
+void launch_hip_q8_head_rows_greedy_slice(const std::uint16_t* hidden, const void* bank, unsigned width,
+    unsigned vocabulary, unsigned first, unsigned count, unsigned rows, ExecutionBufferAddress partials, void* stream) {
+    if (!hidden || !bank || !width || width > 10240U || width % 32U || !rows || rows > 16U ||
+        !count || first >= vocabulary || count > vocabulary - first || reinterpret_cast<std::uintptr_t>(hidden) % 16U ||
+        reinterpret_cast<std::uintptr_t>(bank) % 2U || !plain_q8_head_rows(bank, width, vocabulary) ||
+        !partials.address || partials.address % alignof(LeanGreedy) ||
+        partials.bytes < rows * hip_greedy_rows_scratch_bytes(1U, count))
+        throw std::invalid_argument("invalid Q8_0 greedy slice");
+    constexpr unsigned waves = 8U, tile = hip_greedy_rows_partial_logits;
+    const unsigned blocks = 1U + (count - 1U) / tile;
+    LmHeadRowsViews views{};
+    LmHeadRowsRecords records{};
+    for (unsigned r = 0; r < rows; ++r) {
+        views.input[r] = hidden + r * width;
+        records.row[r] = reinterpret_cast<LeanGreedy*>(partials.address) + std::size_t{r} * blocks;
+    }
+    const auto* weights = static_cast<const Q8Block*>(bank) + std::size_t{first} * (width / 32U);
+    const auto run = [&]<unsigned N>() {
+        constexpr auto kernel = prefetch8_wave_q8_lm_head_rows_greedy_kernel<waves, N, tile / waves, true>;
+        constexpr unsigned best = waves * N * sizeof(LeanGreedy);
+        const unsigned inputs = N * width * 2U;
+        const unsigned lds = best + (inputs + best <= lm_head_rows_lds_limit ? inputs : 0U);
+        STRIX_HIP_LAUNCH_GGL(Wave32, kernel, dim3(blocks), dim3(32U * waves), lds,
+            reinterpret_cast<hipStream_t>(stream), views, records, weights, width, count);
+    };
+    switch (rows) {
+    case 1: run.template operator()<1>(); break;
+    case 2: run.template operator()<2>(); break;
+    case 3: run.template operator()<3>(); break;
+    case 4: run.template operator()<4>(); break;
+    case 5: run.template operator()<5>(); break;
+    case 6: run.template operator()<6>(); break;
+    case 7: run.template operator()<7>(); break;
+    case 8: run.template operator()<8>(); break;
+    case 9: run.template operator()<9>(); break;
+    case 10: run.template operator()<10>(); break;
+    case 11: run.template operator()<11>(); break;
+    case 12: run.template operator()<12>(); break;
+    case 13: run.template operator()<13>(); break;
+    case 14: run.template operator()<14>(); break;
+    case 15: run.template operator()<15>(); break;
+    case 16: run.template operator()<16>(); break;
+    }
+    check_hip(hipGetLastError(), "Q8_0 greedy slice launch");
+}
+
 void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std::uint32_t hidden_size,
     std::uint32_t rows,float* logits,void* stream,const std::uint32_t* halt) {
     if(!hidden || !q8_rows || !logits || !stream || !rows || !hidden_size || hidden_size%32U || hidden_size>10240U ||

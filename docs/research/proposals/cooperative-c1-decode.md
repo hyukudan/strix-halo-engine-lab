@@ -45,6 +45,27 @@ payload against a rank- and iteration-dependent pattern. Keep per-rank
 p50/p90/p99 receipts with device, power, kernel, IOMMU PerfOpt, topology
 and binary identity outside Git.
 
+### Asymmetric overlap
+
+Run each command with complementary ranks. Set `--idle-spin-us N` to
+control how long the owner progress thread polls for another submission.
+
+```sh
+build/strix-dist-spaced-bench --rank "$R" --transport usb4auto --mode asymmetric-overlap --warmup 20 --samples 500
+build/strix-dist-spaced-bench --rank "$R" --transport usb4gpu --mode asymmetric-overlap --warmup 20 --samples 500
+```
+
+The owner reports p50/p90/p99 for each dispatch and reply size. Both GPUs
+run a synthetic delay of 50, 100, 200, 400 or 800 microseconds. The owner
+starts its delay after packing. The helper starts after receipt.
+`uncovered_link_us` spans the end of owner compute through reply acquire,
+including outstanding helper work. `gpu_total_us` starts before packing.
+`gpu_exposed_us` gives the same total with both delays disabled. Compare
+the directional payload paths and layout in each record. The control
+header uses checked host delivery. Data uses negotiated one-way device
+exchange within its capacity and checked host streams otherwise. Cable
+selection follows the transport. No measured size crossover is assumed.
+
 ## Opt-in pair runs
 
 Run matching inputs and the same binary on both ranks. Use an admitted
@@ -57,6 +78,7 @@ build/strix-inkling2-mini-pair --checkpoint MODEL_DIR --prompt-ids @prompt.ids -
 build/strix-inkling2-mini-pair --checkpoint MODEL_DIR --prompt-ids @prompt.ids --generate 64 --rank "$R" --transport usb4auto --coop-ep2-slots
 ```
 
+Both pair bindings accept `--transport usb4auto|usb4gpu`.
 Qwen4 also accepts `--coop-head-rank local` for the same serial loop with
 the complete head. Compare against ordinary greedy generation with the
 same arithmetic too. The Qwen timer starts at the prompt's terminal head.
@@ -77,19 +99,21 @@ Inkling excludes padded vocabulary rows and applies its BF16 rounding and
 softcap on both halves. Qwen checks the full bank for replacement formats
 before offsetting its native rows.
 
-1. Publish the final hidden rows to pinned storage on the producer
-   stream. The request carries a 16-byte sequence, row-count and vocabulary
-   header followed by the unmodified model input bytes.
-2. Enqueue the local projection and shared greedy reduction asynchronously.
-   The host drives the request and reply while the GPU runs. The helper
-   installs the rows on its stream, launches the other half, then publishes
-   one contiguous response. Each row is exactly 16 payload bytes, FP32
-   value, uint32 global ID and uint64 window/row ticket. Transport framing
-   is additional. Neither logits nor the owner's candidate cross the link.
-3. Fence the owner stream, check every ticket, range and status, then publish
-   all winners together. Equal values select the lower global ID, including
-   opposite signed zeros. A non-finite sentinel or malformed result fails
-   the window. Zero request rows closes the helper loop.
+1. Reserve one of four 64-byte-aligned coherent slots. The HIP producer
+   publishes a 32-byte header and active hidden rows with a system release.
+   The header identifies the ticket, vocabulary, active rows and payload
+   lengths. The host fixture uses its own 16-byte request header.
+2. An event after the hidden rows become available lets the packing
+   stream and owner projection proceed independently. A progress thread
+   drives the transfer. The helper reads the mapped input directly.
+   Native Q8_0 and softcapped BF16 greedy projections emit block partials
+   without materializing full scores. Each response row carries an FP32
+   value, uint32 global ID and uint64 window/row ticket.
+3. The owner stream waits on the reply ticket. At terminal token readout,
+   check the whole window before publishing any winner. Equal values
+   select the lower global ID and preserve its bits, including opposite
+   signed zeros. A non-finite sentinel or malformed result fails the
+   window. A zero-row request closes the helper loop.
 
 A busy or absent lease bypasses the link. A helper may decline a complete
 window before launching. The owner reruns the full head on a decline or
@@ -99,32 +123,40 @@ rank 0 local. A connected pair with incompatible identities refuses the run.
 Transport timeouts still bound failure recovery. Count split rows and
 visits before attributing any result to a pair.
 
-The host and HIP operators admit fixed windows of one through eight rows.
-The CLI binds R1. Speculative verification, captured graphs, sampling,
-score export and automatic HTTP admission are outside this binding.
+The host and HIP operators accept one through sixteen active rows per
+window within the capacity allocated at startup. The CLI binds R1.
+Speculative verification, captured graphs, sampling, score export and
+automatic HTTP admission are outside this binding.
 
-## Expert slots and further overlap
+## Expert slots
 
-Inkling R1 retains the native router and its original weights. The
-[distributed adapter](../../../src/dist/cooperative_slots_hip.hpp) sorts
-by the grouped combine's expert order, distributes alternating experts
-4+4 and launches the shared grouped BF16 projections with deferred combine.
-While the owner computes, the peer receives the layer, four expert IDs
-and native input row. It returns four complete FP32 down rows. The
-owner applies the inverse mapping to the original weights and executes
-one native ordered combine. The residual, convolution and visit controller
-remain local. A lost exchange falls back to the resident grouped dispatch.
-The host planner also groups repeated expert IDs across R2/R4/R8 windows.
-Native multi-row expert dispatch still needs a binding.
+The [distributed adapter](../../../src/dist/cooperative_slots_hip.hpp)
+retains the native router and grouped BF16 projections. A single GPU
+block groups assignments in expert order across all active rows. Repeated
+experts stay on one rank. The planner accounts for extra owner work in
+units of expert bytes. It builds local descriptors and publishes the
+peer's assignments and BF16 token image before local projection. The
+owner stream acquires the reply before combining. If the link drops,
+outstanding peer work can replay locally from the staged request.
+Later visits bypass the failed channel.
 
-For a future pipelined implementation, double-buffer the staging views and
-use stream events for producer readiness and consumer release. Publish the
-first ready expert group while projecting the next. Run the independent
-shared expert or residual preparation before the join. Keep each slot
-until its ordered consumer completes. Reuse head weights across all ready
-verify rows and send each window's candidates in one frame. Avoid per-row
-round trips. The prototype still pays host staging, descriptor preparation
-and stream waits. Measure these costs before widening admission.
+* `--coop-wire exact_slots` is the default with `--coop-ep2-slots`. The
+  helper sends every assigned FP32 down row. The owner runs the native
+  ordered combine with the original routing weights.
+* `--coop-wire fast_bf16_reduce` explicitly requests a draft FAST wire.
+  The helper rounds its weighted partial sum to BF16 per token. This
+  changes association and requires its own fidelity and speed gates.
+  No profile enables it automatically. Both ranks must agree on the wire.
+
+Startup measures round-trip link cost. The width gate compares a single
+device with both ranks including the link tail. Its initial compute
+estimate uses declared or device-profile memory rates and predicted
+unique experts. Missing rates or insufficient predicted savings leave
+the visit local. The host fixtures exercise variable windows, signed
+zero, busy and lost peers, stale replies, ownership and admission.
+Native qualification still requires generated-code inspection, link
+measurements and same-build token, logit and state comparisons. Measure
+each width before claiming a crossover or enabling a default.
 
 Full TP2 would assign whole GDN heads and QSA/GQA groups to their owners,
 gather the outputs in the original order and run the reference reductions.

@@ -338,6 +338,17 @@ std::uint64_t hip_greedy_rows_scratch_bytes(std::uint32_t rows, std::uint32_t vo
     return static_cast<std::uint64_t>(rows) * ((static_cast<std::uint64_t>(vocabulary) - 1U) / threads + 1U) * sizeof(Partial);
 }
 static_assert(sizeof(HipGreedyRowsPartial) == sizeof(Partial) && threads == hip_greedy_rows_partial_logits);
+void enqueue_hip_greedy_candidates_finish(ExecutionBufferAddress partials, std::uint32_t rows,
+    std::uint32_t vocabulary, HipGreedyRowsPartial* device_replies, void* stream) {
+    require(rows && rows <= 16U && vocabulary && device_replies && partials.address &&
+            partials.address % alignof(Partial) == 0 &&
+            partials.bytes >= rows * hip_greedy_rows_scratch_bytes(1U, vocabulary),
+            "invalid fused candidate views");
+    const auto count = 1U + (vocabulary - 1U) / threads;
+    hipLaunchKernelGGL(greedy_rows_finish<HipGreedyRowsPartial>, dim3(rows), dim3(threads), 0,
+        reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const Partial*>(partials.address), count, device_replies);
+    hip_check(hipGetLastError(), "submit fused candidates finish");
+}
 void enqueue_hip_greedy_rows_finish(ExecutionBufferAddress partials, std::uint32_t rows, std::uint32_t vocabulary,
     HipGreedyRowsReply* replies, void* stream) {
     const auto bytes = hip_greedy_rows_scratch_bytes(rows, vocabulary);

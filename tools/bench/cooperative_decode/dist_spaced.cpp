@@ -1,5 +1,7 @@
 // Device producer -> checked link -> device consumer, without model weights.
 #include "strix/device/hip_gate.hpp"
+#include "strix/device/process_topology.hpp"
+#include "strix/dist/cooperative_channel_hip.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/link_layout.hpp"
 #include "strix/dist/open_transport.hpp"
@@ -25,18 +27,19 @@ constexpr std::size_t capacity = sizes.back() * 1024U;
 
 struct Buffers {
     hipStream_t stream{};
-    hipEvent_t begin{}, end{};
+    hipEvent_t begin{}, computed{}, end{};
     void* send{};
     void* recv{};
     void init() {
         hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         hip_check(hipEventCreate(&begin));
         hip_check(hipEventCreate(&end));
+        hip_check(hipEventCreate(&computed));
         hip_check(hipMalloc(&send, capacity));
         hip_check(hipMalloc(&recv, capacity));
     }
     ~Buffers() {
-        if (stream) (void)hipStreamSynchronize(stream);
+        if (computed) (void)hipEventDestroy(computed);
         if (send) (void)hipFree(send);
         if (recv) (void)hipFree(recv);
         if (begin) (void)hipEventDestroy(begin);
@@ -63,24 +66,130 @@ unsigned number(std::string_view value) {
         throw std::invalid_argument("invalid benchmark count or rank");
     return n;
 }
+
+namespace coop = strix::dist::coop;
+__global__ void send_pattern(coop::Transaction job, coop::Frame frame) {
+    if (!threadIdx.x) *job.header = frame;
+    for (unsigned j = threadIdx.x; j < frame.bytes / 4U; j += blockDim.x)
+        static_cast<unsigned*>(job.tx.data)[j] = static_cast<unsigned>(frame.ticket) + j;
+    coop::publish_frame(job.tx);
+}
+
+__global__ void compute_delay(std::uint64_t ticks) {
+    const auto start = static_cast<std::uint64_t>(wall_clock64());
+    while (static_cast<std::uint64_t>(wall_clock64()) - start < ticks) {}
+}
+
+__global__ void echo_pattern(coop::Frame frame, const unsigned* input, strix::dist::ProducerStage tx) {
+    for (unsigned j = threadIdx.x; j < frame.reply_bytes / 4U; j += blockDim.x)
+        static_cast<unsigned*>(tx.data)[j] = input[j % (frame.bytes / 4U)];
+    coop::publish_frame(tx);
+}
+
+int asymmetric(unsigned rank, const std::string& transport, unsigned count, unsigned warmup, unsigned spin) {
+    const auto& topo = strix::device::process_topology(static_cast<int>(rank), transport);
+    auto opened = coop::open_cooperative_channel(&topo, rank, transport, false);
+    strix::dist::PairAbortOnUnwind guard(opened.host.get(), rank);
+    const auto layout = strix::dist::classify_link(opened.usb4_topology.streams, bool(opened.direct)).key();
+    const auto direct = opened.direct ? opened.direct->capacity() : 0U;
+    const std::array<std::uint64_t, 5> config{count, warmup, spin, direct, transport == "usb4gpu" ? 1U : 0U};
+    auto peer = config;
+    opened.host->exchange(std::as_bytes(std::span(config)), std::as_writable_bytes(std::span(peer)));
+    if (peer != config) throw std::runtime_error("asymmetric benchmark configuration mismatch");
+    Buffers b;
+    b.init();
+    int device{}, khz{};
+    hip_check(hipGetDevice(&device));
+    hip_check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device));
+    if (khz <= 0) throw std::runtime_error("missing GPU wall clock rate");
+    const auto delay = [&](unsigned us, hipStream_t stream) {
+        if (!us) return;
+        compute_delay<<<1, 64, 0, stream>>>(static_cast<std::uint64_t>(khz) * us / 1000U);
+        hip_check(hipGetLastError());
+    };
+    coop::HipAsyncChannel channel(opened, rank, capacity, spin);
+    if (rank) {
+        channel.serve(b.stream, [&](coop::Frame frame, const void* input, strix::dist::ProducerStage tx, hipStream_t queue) {
+            if (frame.tag > 800U || frame.bytes % 4U || frame.reply_bytes % 4U)
+                throw std::runtime_error("invalid overlap frame");
+            delay(frame.tag, queue);
+            echo_pattern<<<1, 256, 0, queue>>>(frame, static_cast<const unsigned*>(input), tx);
+            hip_check(hipGetLastError());
+        });
+        return 0;
+    }
+    channel.start();
+    struct Shape { unsigned tx, rx; };
+    for (auto shape : {Shape{4096, 16}, Shape{8192, 32}, Shape{32768, 128}, Shape{73728, 256},
+                       Shape{4096, 36864}, Shape{32768, 65536}, Shape{73728, 184320}, Shape{73728, 294912}}) {
+        std::vector<double> empty;
+        for (unsigned us : {0U, 50U, 100U, 200U, 400U, 800U}) {
+            std::vector<double> residual, total;
+            for (unsigned i = 0; i < warmup + count; ++i) {
+                auto job = channel.reserve();
+                const coop::Frame frame{job.tx.token, us, 1, shape.tx, shape.rx, 0, 0};
+                hip_check(hipEventRecord(b.begin, b.stream));
+                send_pattern<<<1, 256, 0, b.stream>>>(job, frame);
+                hip_check(hipGetLastError());
+                delay(us, b.stream);
+                hip_check(hipEventRecord(b.computed, b.stream));
+                channel.acquire(job, b.stream);
+                hip_check(hipEventRecord(b.end, b.stream));
+                hip_check(hipEventSynchronize(b.end));
+                channel.check();
+                if (i >= warmup) {
+                    float ms{};
+                    hip_check(hipEventElapsedTime(&ms, b.begin, b.end));
+                    total.push_back(double(ms) * 1000.0);
+                    hip_check(hipEventElapsedTime(&ms, b.computed, b.end));
+                    residual.push_back(double(ms) * 1000.0);
+                }
+                if (i + 1U == warmup + count) {
+                    const auto* words = static_cast<const unsigned*>(job.host_reply);
+                    for (unsigned j = 0; j < shape.rx / 4U; ++j)
+                        if (words[j] != static_cast<unsigned>(frame.ticket) + j % (shape.tx / 4U))
+                            throw std::runtime_error("cooperative echo mismatch");
+                }
+            }
+            if (!us) { empty = std::move(total); continue; }
+            std::printf("{\"rank\":0,\"layout\":\"%s\",\"transport\":\"%s\",\"operation\":\"asymmetric-overlap\","
+                        "\"tx_path\":\"%s\",\"rx_path\":\"%s\",\"tx_bytes\":%u,\"rx_bytes\":%u,\"compute_us\":%u,"
+                        "\"idle_spin_us\":%u,\"samples\":%u,\"warmup\":%u", layout.c_str(), transport.c_str(),
+                        shape.tx <= direct ? "direct" : "host", shape.rx <= direct ? "direct" : "host",
+                        shape.tx, shape.rx, us, spin, count, warmup);
+            Samples::report("gpu_exposed", empty);
+            Samples::report("uncovered_link", residual);
+            Samples::report("gpu_total", total);
+            std::puts("}");
+            std::fflush(stdout);
+        }
+    }
+    channel.stop();
+    return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) try {
     using namespace strix::dist;
     strix::device::bind_hip_main(argc, argv);
     unsigned rank = 2, count = 500, warmup = 20;
-    std::string transport = "usb4auto";
+    std::string transport = "usb4auto", mode = "spaced";
+    unsigned spin = 2000;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (++i == argc) throw std::invalid_argument("missing value");
         if (arg == "--rank") rank = number(argv[i]);
         else if (arg == "--samples") count = number(argv[i]);
         else if (arg == "--warmup") warmup = number(argv[i]);
+        else if (arg == "--mode") mode = argv[i];
+        else if (arg == "--idle-spin-us") spin = number(argv[i]);
         else if (arg == "--transport") transport = argv[i];
         else throw std::invalid_argument("unknown benchmark option");
     }
     if (rank > 1 || !count || (transport != "usb4auto" && transport != "usb4gpu"))
         throw std::invalid_argument("--rank 0|1 [--transport usb4auto|usb4gpu] [--samples N] [--warmup N]");
+    if (mode == "asymmetric-overlap") return asymmetric(rank, transport, count, warmup, spin);
+    if (mode != "spaced") throw std::invalid_argument("--mode spaced|asymmetric-overlap");
     OpenTransportOptions opts;
     opts.usb.rank = rank;
     auto opened = open_transport(transport, opts);

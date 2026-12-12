@@ -11,9 +11,19 @@ if(BUILD_TESTING)
 endif()
 
 if(STRIX_ENABLE_HIP_RUNTIME)
-    target_sources(strix_dist PRIVATE "${coop_host}")
+    target_sources(strix_dist PRIVATE "${coop_host}" "${coop_root}/src/dist/cooperative_channel_hip.cpp")
+    target_link_libraries(strix_dist PRIVATE strix_device)
+    set_target_properties(strix_dist PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+        HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    set_source_files_properties("${coop_root}/src/dist/cooperative_channel_hip.cpp"
+        TARGET_DIRECTORY strix_dist PROPERTIES LANGUAGE HIP)
+    set_source_files_properties("${coop_root}/src/dist/cooperative_head_hip.cpp"
+        TARGET_DIRECTORY strix_hip_runtime PROPERTIES LANGUAGE HIP)
+    set_source_files_properties(dist_spaced.cpp PROPERTIES LANGUAGE HIP)
     target_sources(strix_hip_runtime PRIVATE "${coop_root}/src/dist/cooperative_head_hip.cpp")
     add_executable(strix-dist-spaced-bench dist_spaced.cpp)
+    set_target_properties(strix-dist-spaced-bench PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+        HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix-dist-spaced-bench PRIVATE strix_dist strix_device_hip)
     strix_target_warnings(strix-dist-spaced-bench)
 endif()

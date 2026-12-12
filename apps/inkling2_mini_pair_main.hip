@@ -43,6 +43,7 @@
 #include "strix/dist/cooperative_head_hip.hpp"
 #include "strix/pair/executable_identity.hpp"
 #include "dist/cooperative_slots_hip.hpp"
+#include "core/bf16_lm_head_greedy_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/balance.hpp"
@@ -127,6 +128,7 @@ struct Args {
     unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, repeat = 1, port = 29670, cut = 0;
     bool tail_set = false, pipe_profile = false;
     bool coop_head = false, coop_slots = false;
+    strix::dist::coop::WireMode wire = strix::dist::coop::WireMode::exact_slots;
     int legacy_rank = -1;
 };
 
@@ -265,10 +267,12 @@ int cooperative_run(MiniResidentDecoder& d, const strix::device::Topology& topo,
     hello.model_sha256 = strix::pack_content_identity(a.checkpoint).bytes;
     strix::pair::set_gpu_arch(hello, gpu_arch());
     hello.context = a.positions;
-    hello.max_rows = 1U;
+    hello.max_rows = a.coop_slots ? coop::max_rows : 1U;
     hello.contract = {kHiddenWidth, kOutputVocabulary, kExperts, kExpertsPerToken, a.gen, a.width,
-                      a.coop_head ? 1U : 2U, fnv_bytes(prompt.data(), prompt.size() * sizeof(unsigned))};
-    auto link = coop::open_helper_link(rank);
+                      a.coop_head ? 1U : 2U, fnv_bytes(prompt.data(), prompt.size() * sizeof(unsigned)),
+                      static_cast<unsigned>(a.wire)};
+    auto opened = coop::open_cooperative_channel(&topo, rank, a.transport);
+    auto& link = opened.host;
     strix::dist::PairAbortOnUnwind guard(link.get(), rank);
     if (link) (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange(out, in); });
     std::unique_ptr<coop::HipHead> head;
@@ -279,19 +283,22 @@ int cooperative_run(MiniResidentDecoder& d, const strix::device::Topology& topo,
         const auto matrix = MiniResidentModel::unembed(weights);
         if (matrix.size() != std::size_t{kVocabulary} * kHiddenWidth)
             throw std::invalid_argument("unexpected unembedding geometry");
-        head = std::make_unique<coop::HipHead>(link.get(), kOutputVocabulary, 1U, sizeof(float) * kHiddenWidth,
-            [matrix](coop::Slice slice, const void* input, unsigned rows, float* scores, void* queue) {
-                const auto s = static_cast<hipStream_t>(queue);
-                const strix::core::Bf16RowProjection projection{
-                    matrix.data() + std::size_t{slice.first} * kHiddenWidth, slice.count, scores};
-                strix::hip_check(strix::core::enqueue_bf16_softcap_head(rows, projection, kLogitSoftcap, s,
-                    [&](std::span<const MiniHipDenseProjection> projections) {
-                        return enqueue_mini_hip_dense_rows(static_cast<const float*>(input), kHiddenWidth, rows, projections, s);
-                    }), "cooperative BF16 head");
+        head = std::make_unique<coop::HipHead>(opened, rank, kOutputVocabulary, 1U, sizeof(float) * kHiddenWidth,
+            coop::HipHead::Project{},
+            [matrix](coop::Slice slice, const void* input, unsigned rows, strix::ExecutionBufferAddress work, void* queue) {
+                strix::core::enqueue_bf16_softcap_greedy(static_cast<const float*>(input),
+                    matrix.data() + std::size_t{slice.first} * kHiddenWidth, kHiddenWidth, slice.count,
+                    rows, kLogitSoftcap, work, static_cast<hipStream_t>(queue));
             });
         if (rank == 1U) { head->serve(stream); return 0; }
     } else if (link) {
-        slots = std::make_unique<Slots>(*link, [&](unsigned layer) { return weights.experts(layer); });
+        const auto policy = Slots::calibrate(opened, topo, stream);
+        slots = std::make_unique<Slots>(opened, rank, [&](unsigned layer) { return weights.experts(layer); },
+            policy, a.wire, coop::SlotBalance{},
+            [&](unsigned layer) { return d.step_program_backend().cooperative_pretile(layer); });
+        std::fprintf(stderr, "cooperative EP2 prediction %s wire=%s admits_r1=%u\n", policy.link.describe().c_str(),
+                     a.wire == coop::WireMode::exact_slots ? "exact_slots" : "fast_bf16_reduce",
+                     slots->admits_rows(1) ? 1U : 0U);
         if (rank == 1U) { slots->serve(stream); return 0; }
     }
     auto run = run_cut(d, prompt, a.width, 1U, 0U);
@@ -347,6 +354,12 @@ int main(int argc, char** argv) try {
         else if (s == "--rank") a.legacy_rank = int(parse_u32(next()));
         else if (s == "--coop-head") a.coop_head = true;
         else if (s == "--coop-ep2-slots") a.coop_slots = true;
+        else if (s == "--coop-wire") {
+            const auto value = next();
+            if (value == "exact_slots") a.wire = strix::dist::coop::WireMode::exact_slots;
+            else if (value == "fast_bf16_reduce") a.wire = strix::dist::coop::WireMode::fast_bf16_reduce;
+            else throw std::invalid_argument("--coop-wire expects exact_slots or fast_bf16_reduce");
+        }
         else if (s == "--self-cut") a.self_cut = next();
         else if (s == "--pipe-profile") a.pipe_profile = true;   // per-window seam transfer ms (stderr)
         else throw std::invalid_argument("unknown flag " + s);
@@ -354,10 +367,12 @@ int main(int argc, char** argv) try {
     if (a.checkpoint.empty() || a.ids.empty() || a.width == 0U)
         throw std::invalid_argument("usage: --checkpoint DIR --prompt-ids @FILE [--generate 32] [--prefill-chunk N] [--tail N] "
                                     "[--positions N] [--repeat 2] [--placement auto|pair|single] [--cut K] "
-                                    "[--topology FILE --node ID | --rank R] [--transport usb4auto|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots] | --self-cut K1[,K2..]");
+                                    "[--topology FILE --node ID | --rank R] [--transport usb4auto|usb4gpu|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots [--coop-wire exact_slots|fast_bf16_reduce]] | --self-cut K1[,K2..]");
+    if (!a.coop_slots && a.wire != strix::dist::coop::WireMode::exact_slots)
+        throw std::invalid_argument("reduced wire needs --coop-ep2-slots");
     if ((a.coop_head || a.coop_slots) && (a.coop_head == a.coop_slots || !a.self_cut.empty() ||
-        a.transport != "usb4auto" || a.repeat != 1U || a.cut || a.pipe_profile || a.placement == "single"))
-        throw std::invalid_argument("choose --coop-head or --coop-ep2-slots, usb4auto, one fresh pair run");
+        (a.transport != "usb4auto" && a.transport != "usb4gpu") || a.repeat != 1U || a.cut || a.pipe_profile || a.placement == "single"))
+        throw std::invalid_argument("choose --coop-head or --coop-ep2-slots, usb4auto or usb4gpu, one fresh pair run");
     const auto prompt = read_ids(a.ids);
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     // The one-node command line's sizing (serial_generation_cli.cpp run): the chunk clamped to the prompt, the tail = the

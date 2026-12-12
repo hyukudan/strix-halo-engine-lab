@@ -1,130 +1,196 @@
 #pragma once
 
+#include "moe_core/cooperative_ep_plan_hip.hpp"
 #include "moe_core/grouped_dispatch.hpp"
 #include "strix/device/runtime.hpp"
-#include "strix/dist/cooperative_slots.hpp"
+#include "strix/device/profiles.hpp"
+#include "strix/device/topology.hpp"
 #include "strix/hip_check.hpp"
 
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <functional>
-#include <numeric>
-
 namespace strix::dist::coop {
-namespace grouped_dispatch = moe_core::grouped_dispatch;
-namespace grouped_rows = moe_core::grouped_rows;
+namespace ep = moe_core::cooperative_ep;
+namespace gd = moe_core::grouped_dispatch;
+namespace dg = moe_core::device_grouped;
 
-// R1, native grouped BF16. Keep the FP32 down rows in the group's workspace
-// until both halves are present. Only the owner runs the weighted combine.
 template<class Config>
 class CooperativeSlots final : public SlotHook {
-    static constexpr unsigned k = Config::top_k, part_slots = k / 2U, width = Config::hidden;
-    static_assert(k > 0 && k % 2U == 0 && width >= 2U * Config::intermediate);
-    static_assert(std::is_same_v<typename Config::Combine, grouped_dispatch::Bf16Combine>);
+    static constexpr unsigned k = Config::top_k, width = Config::hidden, experts = Config::experts;
+    static constexpr unsigned assignments = max_rows * k;
+    static constexpr unsigned token_bytes = width * 2U;
+    static constexpr unsigned record_bytes = sizeof(ep::Assignment);
+    static_assert(width % 2U == 0 && max_rows <= gd::HipBackend::rows_per_tile);
+    static_assert(std::is_same_v<typename Config::Combine, gd::Bf16Combine>);
     struct Part : Config {
-        static constexpr unsigned top_k = part_slots;
         struct Combine {
-            static hipError_t launch(const grouped_rows::CombineArgs&, hipStream_t) { return hipSuccess; }
+            static hipError_t launch(const moe_core::grouped_rows::CombineArgs&, hipStream_t) { return hipSuccess; }
         };
     };
-    using Tile = grouped_dispatch::TileRows;
-    using Bank = std::function<std::span<const grouped_dispatch::ExpertWeights>(unsigned)>;
-    using Backend = grouped_dispatch::HipBackend;
+    using Bank = std::function<std::span<const gd::ExpertWeights>(unsigned)>;
+    using Pretile = std::function<gd::SparsePretile(unsigned)>;
     template<class T> using Buffer = device::native::Buffer<T>;
-    struct Job {
-        unsigned layer{};
-        std::array<unsigned, part_slots> experts{};
-        std::array<float, width> hidden{};
-    };
-    Transport* link_;
-    Bank bank_;
-    Job job_{};
-    std::array<float, part_slots * width> returned_{};
-    Buffer<float> input_{width}, unused_output_{width}, down_{k * width}, scales_{k};
-    Buffer<std::uint16_t> bf16_{part_slots * width};
-    Buffer<unsigned> rows_{part_slots}, order_{k};
-    Buffer<Tile> gate_tiles_{part_slots}, down_tiles_{part_slots};
+    static constexpr auto need = gd::workspace_requirement<Part>(max_rows);
 
-    void project(unsigned layer, const std::array<unsigned, part_slots>& experts, const float* input, hipStream_t stream) {
-        namespace gd = grouped_dispatch;
-        if (layer >= Config::layers || !std::is_sorted(experts.begin(), experts.end()) ||
-            experts.back() >= Config::experts || std::adjacent_find(experts.begin(), experts.end()) != experts.end())
-            throw std::invalid_argument("invalid cooperative expert bank or slots");
-        gd::Workspace work{bf16_.span(), down_.span().first(part_slots * width)};
-        const std::array<float, part_slots> unused{};
-        const auto plan = gd::prepare<Part, Backend>(layer, 1U, experts, unused, bank_(layer), work);
-        // R1 has one row per selected expert. Every assignment reads token row zero.
-        if (plan.gate_up.size() != part_slots || plan.down.size() != part_slots)
-            throw std::logic_error("cooperative expert tile count");
-        hip_check(hipMemsetAsync(rows_.data(), 0, rows_.span().size_bytes(), stream));
-        hip_check(hipMemcpyAsync(gate_tiles_.data(), plan.gate_up.data(), part_slots * sizeof(Tile), hipMemcpyHostToDevice, stream));
-        hip_check(hipMemcpyAsync(down_tiles_.data(), plan.down.data(), part_slots * sizeof(Tile), hipMemcpyHostToDevice, stream));
-        const gd::DevicePlan device_plan{layer, 1U, rows_.span(), rows_.span(), scales_.span().first(part_slots),
-                                         gate_tiles_.span(), down_tiles_.span()};
-        // The plan's host descriptors must outlive the stream copies.
-        hip_check(hipStreamSynchronize(stream), "publish expert tiles");
-        hip_check(gd::enqueue<Part, Backend>(device_plan, {input, width}, unused_output_.span(), work, stream),
-                  "cooperative grouped projections");
+    struct Work {
+        Buffer<std::uint16_t> image{need.bf16}, activation{need.activation};
+        Buffer<float> down{need.fp32}, scales{assignments};
+        Buffer<unsigned> rows{assignments}, order{assignments},
+            ids{assignments}, begins{assignments}, count{1}, local{1}, failure{1};
+        Buffer<gd::TileRows> gate_tiles{assignments}, down_tiles{assignments};
+
+        dg::Args args(unsigned n, const gd::ExpertWeights* bank, unsigned* error) {
+            return {nullptr, nullptr, nullptr, n, k, experts, max_rows, bank,
+                    {nullptr, nullptr, ids.data(), begins.data(), rows.data(), nullptr},
+                    {scales.data(), order.data(), gate_tiles.data(), down_tiles.data(), count.data(), error, n * k},
+                    {image.data(), down.data(), width, Config::intermediate}};
+        }
+        void project(unsigned layer, const dg::Args& a, gd::SparsePretile pretile, hipStream_t stream) {
+            const unsigned n = a.rows * k;
+            gd::Workspace workspace{image.span(), down.span(), activation.span()};
+            workspace.sparse_pretile = pretile;
+            gd::DevicePlan plan{layer, a.rows, rows.span().first(n), order.span().first(n), scales.span().first(n),
+                gate_tiles.span().first(n), down_tiles.span().first(n), count.data(), a.out.failure};
+            namespace gm = moe_core::grouped_microscaled;
+            const auto format = Config::format(layer);
+            const bool wide = format == weight::microscaled::MatrixFormat::nvfp4 && pretile.format == format &&
+                pretile.wide && pretile.gate_up && pretile.down && gm::register_wmma::sparse_device() &&
+                !gd::wide_wmma_refusal<Part, gd::HipBackend>(a.rows, format, workspace);
+            if (wide) plan.schedule = gm::Schedule::pretile_m32;
+            gd::detail::Visit visit{};
+            // Inputs have already been encoded by the planner. The deferred
+            // combine never reads the ordinary input/output spans.
+            if (!gd::detail::preflight_visit<Part, gd::HipBackend>(plan, down.span(), down.span(), workspace, visit))
+                throw std::invalid_argument("invalid cooperative grouped plan");
+            visit.token_image_ready = true;
+            if (wide) {
+                visit.gate_up.descriptor_experts = visit.down.descriptor_experts = ids.data();
+                visit.gate_up.nvfp4_pretile = pretile.gate_up;
+                visit.down.nvfp4_pretile = pretile.down;
+            }
+            hip_check(gd::detail::enqueue_visit<Part, gd::HipBackend>(plan, down.span(), down.span(),
+                                                                       workspace, visit, stream));
+        }
+    };
+    Buffer<gd::ExpertWeights> matrices_{Config::layers * experts};
+    std::array<gd::SparsePretile, Config::layers> images_{};
+    Work local_, helper_;
+    WireMode mode_;
+    unsigned extra_;
+    WidthAdmission policy_;
+    HipAsyncChannel channel_; // join progress before destroying replay storage
+
+    void respond(Frame frame, const void* input, ProducerStage tx, hipStream_t stream) {
+        const auto n = frame.rows, slots = frame.slots;
+        const unsigned reply = slots == 0U ? 4U : mode_ == WireMode::exact_slots ? slots * width * 4U : n * token_bytes;
+        if (frame.tag >= Config::layers || n > max_rows || slots > n * k || frame.mode != static_cast<unsigned>(mode_) ||
+            frame.bytes != n * token_bytes + slots * record_bytes || frame.reply_bytes != reply)
+            throw std::runtime_error("invalid cooperative expert frame");
+        auto a = helper_.args(n, matrices_.data() + frame.tag * experts, helper_.failure.data());
+        ep::install_window<<<1, 256, 0, stream>>>(a, static_cast<const std::uint16_t*>(input), slots, tx);
+        hip_check(hipGetLastError());
+        if (slots) helper_.project(frame.tag, a, images_[frame.tag], stream);
+        const unsigned elements = mode_ == WireMode::exact_slots ? slots * width : n * width;
+        ep::return_window<<<std::max(1U, (elements + 255U) / 256U), 256, 0, stream>>>(a, slots, mode_, tx);
+        hip_check(hipGetLastError());
+    }
+    HipAsyncChannel::Responder responder() {
+        return [this](Frame frame, const void* input, ProducerStage tx, hipStream_t stream) {
+            respond(frame, input, tx, stream);
+        };
     }
 
 public:
-    CooperativeSlots(Transport& link, Bank bank) : link_(&link), bank_(std::move(bank)) {
-        if (!link.verifies_delivery()) throw std::invalid_argument("unchecked expert link");
+    // A conservative read-time prediction using the smallest native bank.
+    // Measured per-width compute receipts can replace these estimates.
+    static WidthAdmission calibrate(OpenedTransport& link, const device::Topology& topology, hipStream_t stream,
+                                    std::uint64_t extra_slot_bytes = 0) {
+        WidthAdmission result;
+        result.link = measure_roundtrip(link, topology.local_rank, stream);
+        double rate = topology.local().memory_gbytes_ps;
+        if (!(rate > 0)) {
+            int ordinal{};
+            hipDeviceProp_t properties{};
+            hip_check(hipGetDevice(&ordinal));
+            hip_check(hipGetDeviceProperties(&properties, ordinal));
+            const std::string_view arch(properties.gcnArchName);
+            rate = device::describe_hip_profile(arch.substr(0, arch.find(':')),
+                static_cast<unsigned>(properties.multiProcessorCount), properties.integrated != 0).memory_gbytes_ps;
+        }
+        double peer_rate{};
+        link.host->exchange(std::as_bytes(std::span(&rate, 1)), std::as_writable_bytes(std::span(&peer_rate, 1)));
+        if (topology.local_rank) std::swap(rate, peer_rate);
+        if (!(rate > 0 && peer_rate > 0)) return result;
+        namespace ms = weight::microscaled;
+        constexpr auto bytes = []<ms::MatrixFormat Format>() {
+            using Operand = ms::PackedOperand<Format>;
+            return 2U * Config::intermediate * Operand::row_bytes(width) +
+                   width * Operand::row_bytes(Config::intermediate);
+        };
+        std::uint64_t smallest = UINT64_MAX;
+        for (unsigned layer = 0; layer < Config::layers; ++layer)
+            smallest = std::min(smallest, Config::format(layer) == ms::MatrixFormat::nvfp4
+                ? bytes.template operator()<ms::MatrixFormat::nvfp4>()
+                : bytes.template operator()<ms::MatrixFormat::mxfp8>());
+        result.predict(k, experts, {smallest, extra_slot_bytes}, rate, peer_rate);
+        return result;
+    }
+
+    CooperativeSlots(OpenedTransport& link, unsigned rank, Bank bank, WidthAdmission policy,
+                     WireMode mode = WireMode::exact_slots, SlotBalance balance = {}, Pretile pretile = {})
+        : mode_(mode), extra_(balance.extra()), policy_(policy),
+          channel_(link, rank, std::max(max_rows * token_bytes + assignments * record_bytes, assignments * width * 4U)) {
+        if (mode != WireMode::exact_slots && mode != WireMode::fast_bf16_reduce)
+            throw std::invalid_argument("unknown cooperative wire mode");
+        using Projection = typename Config::Projection;
+        for (unsigned layer = 0; layer < Config::layers; ++layer) {
+            auto weights = bank(layer);
+            if (weights.size() != experts) throw std::invalid_argument("invalid cooperative bank size");
+            for (const auto& w : weights) {
+                constexpr unsigned inner = Config::intermediate;
+                if (!gd::fits_tile<Config, gd::HipBackend>(layer, Projection::gate_up,
+                        {w.gate_up, local_.image.data(), local_.down.data(), width, 2U * inner, 1U}) ||
+                    !gd::fits_tile<Config, gd::HipBackend>(layer, Projection::down,
+                        {w.down, local_.image.data(), local_.down.data(), inner, width, 1U}))
+                    throw std::invalid_argument("incompatible cooperative bank");
+            }
+            if (pretile) images_[layer] = pretile(layer);
+            hip_check(hipMemcpy(matrices_.data() + layer * experts, weights.data(), weights.size_bytes(),
+                                hipMemcpyHostToDevice), "bind cooperative resident bank");
+        }
+        if (!rank) channel_.start(responder());
     }
     std::uint64_t visits = 0;
-    bool dispatch(unsigned layer, const float* input, const unsigned* ids, const float* weights,
-                  const unsigned* status, float* output, void* queue) override {
-        if (!link_) return false;
-        auto stream = static_cast<hipStream_t>(queue);
-        std::array<unsigned, k> selected{};
-        std::array<float, k> factors{};
-        unsigned bad{};
-        hip_check(hipMemcpyAsync(&bad, status, sizeof(bad), hipMemcpyDeviceToHost, stream));
-        hip_check(hipMemcpyAsync(selected.data(), ids, sizeof(selected), hipMemcpyDeviceToHost, stream));
-        hip_check(hipMemcpyAsync(factors.data(), weights, sizeof(factors), hipMemcpyDeviceToHost, stream));
-        hip_check(hipMemcpyAsync(job_.hidden.data(), input, sizeof(job_.hidden), hipMemcpyDeviceToHost, stream));
-        hip_check(hipStreamSynchronize(stream), "publish expert route");
-        if (bad)
-            throw std::runtime_error("invalid cooperative expert route");
-        const auto layout = grouped_slots(Config::experts, selected, factors);
-        job_.layer = layer;
-        job_.experts = layout.banks[1];
-        hip_check(hipMemcpyAsync(order_.data(), layout.order.data(), sizeof(layout.order), hipMemcpyHostToDevice, stream));
-        hip_check(hipMemcpyAsync(scales_.data(), layout.scales.data(), sizeof(layout.scales), hipMemcpyHostToDevice, stream));
-        project(layer, layout.banks[0], input, stream);
-        try {
-            link_->send(std::as_bytes(std::span(&job_, 1)));
-            link_->receive(std::as_writable_bytes(std::span(returned_)));
-        } catch (const std::exception&) {
-            auto* lost = link_;
-            link_ = nullptr;
-            try { lost->abort("expert link lost"); } catch (...) {}
-            return false; // original input, ids and route weights remain live
-        }
-        hip_check(hipMemcpyAsync(down_.data() + part_slots * width, returned_.data(), sizeof(returned_),
-                                 hipMemcpyHostToDevice, stream));
-        hip_check(grouped_rows::combine({down_.data(), width, order_.data(), scales_.data(), 1U, k, width,
-                                         output, width}, stream), "cooperative ordered combine");
+    [[nodiscard]] bool admits_rows(unsigned rows) const override {
+        if (!rows || rows > max_rows || !channel_.connected()) return false;
+        const unsigned peer = rows * (k - local_experts(k, extra_));
+        return policy_.admits_rows(rows, rows * token_bytes + peer * record_bytes,
+                                   mode_ == WireMode::exact_slots ? peer * width * 4U : rows * token_bytes);
+    }
+    bool dispatch(unsigned layer, unsigned rows, const float* input, const unsigned* ids, const float* weights,
+                  const unsigned* status, unsigned* failure, float* output, void* queue) override {
+        if (!admits_rows(rows)) return false;
+        if (layer >= Config::layers || !input || !ids || !weights || !status || !failure || !output)
+            throw std::invalid_argument("invalid cooperative expert visit");
+        const auto stream = static_cast<hipStream_t>(queue);
+        auto a = local_.args(rows, matrices_.data() + layer * experts, failure);
+        a.ids = ids;
+        a.weights = weights;
+        a.route_status = status;
+        const auto job = channel_.reserve();
+        ep::partition_window_experts_kernel<max_rows, k, experts><<<1, 256, 0, stream>>>(
+            a, input, layer, extra_, mode_, local_.local.data(), job);
+        hip_check(hipGetLastError());
+        local_.project(layer, a, images_[layer], stream);
+        channel_.acquire(job, stream);
+        const moe_core::grouped_rows::CombineArgs combine{local_.down.data(), width, local_.order.data(),
+            local_.scales.data(), rows, k, width, output, width, failure};
+        ep::join_window<<<dim3((width + 255U) / 256U, rows), 256, 0, stream>>>(
+            combine, local_.local.data(), failure, job.rx, mode_);
+        hip_check(hipGetLastError());
         ++visits;
         return true;
     }
-
-    void serve(hipStream_t stream) {
-        for (;;) {
-            link_->receive(std::as_writable_bytes(std::span(&job_, 1)));
-            if (job_.layer == Config::layers) return;
-            hip_check(hipMemcpyAsync(input_.data(), job_.hidden.data(), sizeof(job_.hidden), hipMemcpyHostToDevice, stream));
-            project(job_.layer, job_.experts, input_.data(), stream);
-            hip_check(hipMemcpyAsync(returned_.data(), down_.data(), sizeof(returned_), hipMemcpyDeviceToHost, stream));
-            hip_check(hipStreamSynchronize(stream), "publish expert slots");
-            link_->send(std::as_bytes(std::span(returned_)));
-        }
-    }
-    void stop() {
-        job_.layer = Config::layers;
-        if (link_) link_->send(std::as_bytes(std::span(&job_, 1)));
-    }
+    void serve(hipStream_t stream) { channel_.serve(stream, responder()); }
+    void stop() { channel_.stop(); channel_.check(); }
 };
 
 } // namespace strix::dist::coop

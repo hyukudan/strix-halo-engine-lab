@@ -105,6 +105,9 @@ void enqueue_hip_greedy_candidates(std::span<const ExecutionBufferAddress> logit
 // compact reply. The caller retains all three views until stream completion.
 void enqueue_hip_greedy_top2(std::span<const float> logits, std::span<head_argmax::Pick2> partials,
                              head_argmax::CompactPick2* device_reply, void* stream);
+// Candidate-only finish of a fused producer, up to 16 contiguous rows.
+void enqueue_hip_greedy_candidates_finish(ExecutionBufferAddress partials, std::uint32_t rows,
+    std::uint32_t vocabulary, HipGreedyRowsPartial* device_replies, void* stream);
 void enqueue_hip_greedy_rows_finish(ExecutionBufferAddress partials, std::uint32_t rows, std::uint32_t vocabulary,
     HipGreedyRowsReply* replies, void* stream);
 } // namespace strix

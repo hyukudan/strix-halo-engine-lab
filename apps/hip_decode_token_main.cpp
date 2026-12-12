@@ -1307,7 +1307,7 @@ static int run_decode_entry(
             "  --qsa-gqa-heads-per-block 1|2|4 (experimental eager grouped attention; default1)\n"
             "  --qsa-hierarchical-selection (experimental exact top512, eager D1, context<=131072)\n"
             "  --gdn-recurrent-layout baseline|stride32|stride33|transposed (experimental eager LDS organization)\n"
-            "  --coop-head-rank 0|1|local (experimental eager Qwen4 greedy, --no-mtp, usb4auto)\n"
+            "  --coop-head-rank 0|1|local (experimental eager Qwen4 greedy, --no-mtp, --transport usb4auto|usb4gpu)\n"
             "  --gdn-recurrent-storage key-value|value-key (experimental physical state layout, default key-value)\n"
             "  --known-prefix-window [--known-prefix-rows 2|4|8] [--known-prefix-output-policy all-rows|terminal-row|state-only] (experimental known prompt)\n"
             "  --prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] (experimental greedy target verification, default off)\n"
@@ -1369,6 +1369,20 @@ static int run_decode_entry(
         argc -= 2;
         argv[argc] = nullptr;
         --i;
+    }
+    std::string_view coop_transport = "usb4auto";
+    if (coop_rank) {
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view(argv[i]) != "--transport") continue;
+            if (i + 1 == argc || *coop_rank == 2U) throw std::invalid_argument("expected cooperative pair transport");
+            coop_transport = argv[i + 1];
+            if (coop_transport != "usb4auto" && coop_transport != "usb4gpu")
+                throw std::invalid_argument("cooperative transport expects usb4auto or usb4gpu");
+            std::move(argv + i + 2, argv + argc, argv + i);
+            argc -= 2;
+            argv[argc] = nullptr;
+            break;
+        }
     }
     // Pair flags belong only to the explicit pair prefill entry.
     if (strix::qwen_pp::decode_enabled() && !strix::qwen_pp::pipe_enabled())

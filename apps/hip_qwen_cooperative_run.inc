@@ -29,8 +29,12 @@
         if (!hidden_row.address || hidden_row.bytes < width * sizeof(std::uint16_t))
             throw std::logic_error("cooperative Qwen4 hidden row shape");
         const unsigned rank = *coop_rank;
-        std::unique_ptr<strix::dist::Transport> link;
-        if (rank < 2U) link = coop::open_helper_link(rank);
+        strix::dist::OpenedTransport opened;
+        if (rank < 2U) {
+            const auto& topo = strix::device::process_topology(static_cast<int>(rank), coop_transport);
+            opened = coop::open_cooperative_channel(&topo, rank, std::string(coop_transport));
+        }
+        auto& link = opened.host;
         strix::dist::PairAbortOnUnwind abort_coop(link.get(), rank);
         if (link) {
             strix::pair::PairHello hello;
@@ -46,11 +50,10 @@
             hello.contract = {width, vocab, stride, options.generate_tokens, generation_eos};
             (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange(out, in); });
         }
-        coop::HipHead split(link.get(), vocab, 1U, width * sizeof(std::uint16_t),
-            [weights](coop::Slice slice, const void* input, unsigned rows, float* scores, void* stream) {
-                for (unsigned r = 0; r < rows; ++r)
-                    strix::launch_hip_q8_head_rows(static_cast<const std::uint16_t*>(input) + std::size_t{r} * width,
-                        weights + slice.first * stride, width, slice.count, scores + std::size_t{r} * slice.count, stream);
+        coop::HipHead split(opened, rank == 1U ? 1U : 0U, vocab, 1U, width * sizeof(std::uint16_t), {},
+            [weights](coop::Slice slice, const void* input, unsigned rows, strix::ExecutionBufferAddress work, void* stream) {
+                strix::launch_hip_q8_head_rows_greedy_slice(static_cast<const std::uint16_t*>(input), weights,
+                    width, vocab, slice.first, slice.count, rows, work, stream);
             });
         const auto queue = deferred_moe ? deferred_moe->scope().stream : hipStreamLegacy;
         if (rank == 1U) {
