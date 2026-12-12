@@ -362,6 +362,57 @@ PrefillMemory ample_memory() {
         return PrefillRequirements{70U*gib_bytes,8U*gib_bytes,gib_bytes,2U*gib_bytes,512U*1024U*1024U,128U*1024U*1024U,0U,9U*gib_bytes};
     },[](const Options&) { return HttpServingMemory{}; }};
 }
+// Capacity and ISA are independent axes. Use an existing qualified ISA for the simulated
+// larger aperture, never as an assertion about a future board.
+void bind_synthetic_uma(PrefillMemory& memory, PrefillCapabilities& caps, bool large) {
+    device::Visible gpu;
+    gpu.ordinal = 0;
+    gpu.arch = "gfx1151";
+    gpu.wave_size = 32;
+    gpu.integrated = true;
+    gpu.pci = device::normalise_pci("03:00.0");
+    gpu.memory_bytes = (large ? 176U : 128U) * gib_bytes;
+    const auto declaration = device::parse_declaration(
+        "schema = \"strix-devices-v1\"\n[devices.main]\npci = \"03:00.0\"\nroles = [\"decode\"]\n" +
+        std::string(large ? "profile = \"gorgon-halo-192\"\nmemory_gib = 160\n" : "profile = \"strix-halo-128\"\n"));
+    const auto bound = device::resolve(&declaration, {gpu}, {});
+    deploy::DeviceFacts facts;
+    facts.unified = true;
+    facts.gfx_target = gpu.arch;
+    facts.source = "kfd+drm";
+    facts.gtt_total_bytes = gpu.memory_bytes;
+    facts.gtt_used_bytes = (large ? 20U : 0U) * gib_bytes;
+    memory.total = (large ? 192U : 128U) * gib_bytes;
+    memory.available = large ? 150U * gib_bytes + 12345U : 128U * gib_bytes;
+    bind_prefill_observation(memory, caps, facts, &bound);
+    expect(caps.target_qualified && caps.fp16_operands && memory.gtt_used == facts.gtt_used_bytes &&
+        memory.gtt_limit == (large ? bound.budget.device_bytes : gpu.memory_bytes),
+        "prefill preserves live reference GTT and enforces an operator quota");
+    auto probe = memory;
+    auto negative = caps;
+    facts.gfx_target = "gfx1152";
+    bind_prefill_observation(probe, negative, facts, &bound);
+    expect(!negative.target_qualified && !negative.fp16_operands, "conflicting observation cannot qualify prefill");
+    facts.gfx_target = gpu.arch;
+    facts.source = "test-memory-override+budget";
+    bind_prefill_observation(probe, negative, facts, &bound);
+    expect(!negative.target_qualified, "a synthetic deploy override cannot qualify prefill");
+    facts.source = "kfd+drm";
+    bind_prefill_observation(probe, negative, facts, nullptr);
+    expect(!negative.target_qualified, "no qualification without an observed binding");
+    auto invalid = bound;
+    invalid.visible.wave_size = 64;
+    expect(!device::qualified_hip_uma(&invalid, gpu.arch, 0) && !device::qualified_hip_uma(&bound, gpu.arch, 1),
+           "native admission checks the observed wave and runtime ordinal");
+    invalid = bound;
+    invalid.budget.host_bytes = 112U * gib_bytes;
+    probe = memory;
+    bind_prefill_observation(probe, negative, facts, &invalid);
+    expect(probe.total == invalid.budget.host_bytes &&
+        probe.available == invalid.budget.host_bytes - (*memory.total - *memory.available),
+        "host caps subtract already occupied backing once");
+}
+
 // CPU regression: production organizations/window ceilings with synthetic tokens,
 // asset pins and backing requirements. No model, golden, HIP or external files.
 // Exercise the runtime environment/CLI override path independently of inspection.
@@ -2390,6 +2441,16 @@ void yarn_lever_admission_tests(const gguf::FileInfo& info, const ModelManifest&
         const auto off = resolve(request);
         expect(off.admitted && off.options.known_prefix_prefill_rows == 8192U && tried.front() == 8192U,
             "YaRN keeps T8192 first by default");
+        {
+            auto larger = memory;
+            PrefillCapabilities observed_caps{true, false, false};
+            bind_synthetic_uma(larger, observed_caps, true);
+            const auto admitted = resolve_effective_config(request, model, info, manifest,
+                validated_model_content_identity, observed_caps, larger);
+            expect(admitted.admitted && admitted.options.known_prefill_uma_budget == 160U * gib_bytes &&
+                   off.options.known_prefill_uma_budget == 120U * gib_bytes,
+                   "YaRN uses the bound total envelope and keeps the incumbent policy");
+        }
         auto on = request; on.environment["STRIX_QPF2K_T16K"] = "1";
         const auto got = resolve(on);
         expect(got.admitted && got.options.known_prefix_prefill_rows == 16384U && tried.front() == 16384U,
@@ -3631,6 +3692,23 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
         expect(uma_fallback.admitted && uma_fallback.options.known_prefix_prefill_rows == 8192U &&
             uma_fallback.tile_fallback == "T16384:insufficient-memory",
             "T16K native pools participate in UMA admission exactly once; no reference credit is assumed");
+        if (count == 32768U) {
+            auto trial = uma_tight;
+            PrefillCapabilities observed_caps{true, false, false};
+            bind_synthetic_uma(trial, observed_caps, false);
+            const auto incumbent = resolve_effective_config(request, model, info, manifest,
+                validated_model_content_identity, observed_caps, trial);
+            expect(effective_config_json(incumbent) == effective_config_json(uma_fallback),
+                   "observed incumbent keeps the one-byte T8192 fallback receipt");
+            bind_synthetic_uma(trial, observed_caps, true);
+            const auto larger = resolve_effective_config(request, model, info, manifest,
+                validated_model_content_identity, observed_caps, trial);
+            expect(larger.admitted && larger.options.known_prefix_prefill_rows == 16384U &&
+                   larger.options.known_prefill_uma_budget == 150U * gib_bytes,
+                   "a larger verified envelope uses MiB-rounded host availability within the bound cap");
+            trial.gtt_used = 159U * gib_bytes;
+            expect(!resolve(request, trial).admitted, "host headroom never pays for a full GTT quota");
+        }
         if (wide) {
             request.environment.erase("STRIX_QPF2K_T16K");
             auto expected = uma_fallback;

@@ -82,9 +82,10 @@ One resolver (`include/strix/device/budget.hpp`) serves every route, the CLI and
 3. the profile's memory;
 4. nothing: the route uses what the card has free, as without a profile.
 
-A declared budget larger than the card is refused at start. A budget smaller than the card is an emulation: the route
-behaves as on the smaller device (free memory = the budget minus what is already on the card). The device receipt
-line and `/api/status` show `profile=` and the budget only when one is declared.
+Selecting a profile with `--device-profile` or `STRIX_DEVICE_PROFILE` preserves an explicit `memory_gib`.
+An explicit budget above the visible total is refused at start. A smaller budget leaves only the bytes
+remaining after current usage. A missing free-memory observation stays unknown. The device receipt line and
+`/api/status` show `profile=` and the budget only when one is declared.
 
 | Route | What the budget sizes |
 |---|---|
@@ -130,6 +131,14 @@ If you also set `memory_source`, use `"measured"` for that observation.
 
 `gorgon-halo-192` defaults to 192 GiB of total unified memory for planning. Bandwidth and CU count are unmeasured
 and remain zero. The runtime architecture ID is unconfirmed, so `arch` is empty and the profile is selected by name.
+A profile-only declaration supplies planning facts, including the memory domain and any known architecture.
+It cannot bind a GPU. With an identity and role, a 176 GiB observed aperture limits that profile to 176 GiB.
+A 160 GiB operator cap with 20 GiB already in use leaves 140 GiB before reserves. Host and GPU availability
+constrain the same backing independently.
+
+The automatic UMA prefill policy keeps the Strix Halo host envelope of 120 GiB and checks GTT separately.
+A larger declared envelope needs corroborating host, runtime and aperture readings. Native execution still
+requires a qualified target and matching wave layout. A capacity declaration grants no kernel qualification.
 
 To tune a rank at runtime, select its profile and set `memory_gib`, `bandwidth_gbytes_ps` or `units` in its device
 declaration or topology entry. An explicit `memory_gib` takes precedence over the profile. Use it to declare the

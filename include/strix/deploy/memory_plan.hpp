@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/deploy/device.hpp"
 #include "strix/device/budget.hpp"
 #include "strix/device/declaration.hpp"
 
@@ -56,6 +57,15 @@ struct MemoryPlan {
 };
 
 [[nodiscard]] MemoryPlan plan_memory(const device::MemoryBudget& budget, const RouteNeeds& needs);
+
+// Both the CLI deployment planner and the shape predictor consume this offline projection.
+// The free value is a planning upper bound, never a live availability observation.
+struct PlannedDevice {
+    device::MemoryBudget budget;
+    DeviceFacts facts;
+    std::string host_link;
+};
+[[nodiscard]] PlannedDevice plan_device(const device::Descriptor& gpu, const device::Descriptor* host);
 
 // N identical devices of one planned entry (`profile`, `count`, `interconnect`): layers split evenly, one plan per
 // device, and the predicted C1 decode from the bandwidth model (each stage reads its share at the profile's

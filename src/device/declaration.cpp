@@ -1,5 +1,6 @@
 #include "strix/device/declaration.hpp"
 
+#include "strix/device/budget.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/model_description.hpp"
 
@@ -197,7 +198,7 @@ Descriptor parse_device(const std::string& id, const Value& v) {
     if (const auto* x = find(t, "memory_gib")) {
         const double gib = rate(*x, key + ".memory_gib");
         if (gib <= 0.0) bad(key + ".memory_gib", "must be positive (omit the key for no declared budget)");
-        d.budget_bytes = static_cast<std::uint64_t>(std::llround(gib * 1073741824.0));
+        d.budget_bytes = gib_bytes(gib, key + ".memory_gib");
     }
     if (profile && profile->name == "custom" && d.budget_bytes == 0) bad(key + ".memory_gib", "required with profile custom");
     if (const auto* x = find(t, "bandwidth_gbytes_ps")) d.bandwidth_gbytes_ps = rate(*x, key + ".bandwidth_gbytes_ps");
@@ -247,6 +248,11 @@ Descriptor parse_device(const std::string& id, const Value& v) {
         d.attach = parse_attach(*x, key + ".attach");
         // Remote devices of one machine share its network port unless stated; a PCIe slot is its own resource.
         if (d.attach.port.empty()) d.attach.port = d.attach.kind == "remote" ? "attach-remote" : "attach-" + id;
+    }
+    if (d.planned) {
+        const auto view = planning_view(d);
+        d.arch = view.arch;
+        d.attach = view.attach;
     }
     if (const auto* x = find(t, "roles")) {
         const auto* list = std::get_if<Value::Array>(&x->data);
@@ -298,6 +304,29 @@ Policy parse_policy(const std::string& name, const Value& v) {
     return p;
 }
 } // namespace
+
+PlanningView planning_view(const Descriptor& gpu) {
+    PlanningView view{gpu.arch, gpu.attach, false, {}};
+    const auto* profile = find_profile(gpu.profile);
+    if (profile) {
+        if (view.arch.empty()) view.arch = profile->arch;
+        if (view.attach.kind.empty()) {
+            if (profile->unified) view.attach.kind = "integrated";
+            else if (profile->pcie_gen) {
+                view.attach.kind = "pcie";
+                view.attach.pcie_gen = profile->pcie_gen;
+                view.attach.pcie_width = profile->pcie_width;
+                if (known_link_class(profile->host_link)) view.attach.link = profile->host_link;
+                view.attach.port = "attach-" + gpu.id;
+            }
+        }
+        view.host_link = profile->host_link;
+    }
+    view.unified = view.attach.kind == "integrated" ||
+                   (view.attach.kind == "remote" && profile && profile->unified);
+    if (view.attach.kind != "remote" && !view.attach.link.empty()) view.host_link = view.attach.link;
+    return view;
+}
 
 std::string_view vendor_name(Vendor vendor) noexcept {
     switch (vendor) {

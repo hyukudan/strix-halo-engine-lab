@@ -113,8 +113,7 @@ MemoryPlan plan_memory(const device::MemoryBudget& budget, const RouteNeeds& n) 
     const bool tiered = n.host_tier || n.file_tier;
     // Without a host or file tier every tiered unit must sit on the device.
     const std::uint64_t min_units = tiered ? std::min(n.min_device_units, n.tier_units) : n.tier_units;
-    const std::uint64_t device = budget.device_capped() ? budget.device_bytes
-                                 : budget.physical_device_bytes ? budget.physical_device_bytes : kNoCap;
+    const std::uint64_t device = budget.device_limit() ? budget.device_limit() : kNoCap;
     const auto mandatory = [&](Shape s) {
         return sat_add(sat_add(sat_add(n.device_fixed, n.weights_resident), sat_add(sessions(n, s), n.margin_bytes)),
                        sat_mul(min_units, n.tier_unit_bytes));
@@ -207,6 +206,23 @@ std::string MemoryPlan::json() const {
     return os.str();
 }
 
+PlannedDevice plan_device(const device::Descriptor& gpu, const device::Descriptor* host) {
+    const auto view = device::planning_view(gpu);
+    PlannedDevice plan;
+    plan.budget = device::resolve_budget(gpu, host, 0);
+    if (!plan.budget.device_capped() && gpu.memory_bytes) {
+        plan.budget.device_bytes = gpu.memory_bytes;
+        plan.budget.device_source = "devices." + gpu.id + ".memory_bytes";
+    }
+    plan.facts.gfx_target = view.arch;
+    plan.facts.mem_total_bytes = plan.facts.mem_free_bytes = plan.budget.device_bytes;
+    plan.facts.unified = view.unified;
+    if (gpu.vendor == device::Vendor::amd) plan.facts.cu_count = plan.budget.units;
+    plan.facts.source = "declared planning ceiling";
+    plan.host_link = view.host_link;
+    return plan;
+}
+
 ShapePlan plan_shape(const device::Descriptor& shape, const device::Descriptor* host, const RouteNeeds& needs) {
     ShapePlan s;
     s.count = std::max<std::uint32_t>(1, shape.count);
@@ -219,7 +235,8 @@ ShapePlan plan_shape(const device::Descriptor& shape, const device::Descriptor* 
     per.min_device_units = ceil_div(needs.min_device_units, n);
     per.session_fixed = ceil_div(needs.session_fixed, n);
     per.session_per_position = ceil_div(needs.session_per_position, n);
-    auto budget = device::resolve_budget(shape, host, 0);
+    auto planned = plan_device(shape, host);
+    auto& budget = planned.budget;
     if (budget.host_capped()) budget.host_bytes /= n; // one host feeds every card of the shape
     s.per_device = plan_memory(budget, per);
     s.per_device.route = needs.route + " (per device of " + s.shape + ")";
@@ -227,9 +244,8 @@ ShapePlan plan_shape(const device::Descriptor& shape, const device::Descriptor* 
     if (s.per_device.refused || bw <= 0 || needs.bytes_per_token == 0) return s;
     const double t_mem = static_cast<double>(needs.bytes_per_token) / bw;
     double t_spill = 0;
-    const auto* profile = device::find_profile(shape.profile);
-    if (per.tier_units && profile && !profile->unified) {
-        const auto* link = device::find_interconnect(profile->host_link);
+    if (per.tier_units && !planned.facts.unified) {
+        const auto* link = device::find_interconnect(planned.host_link);
         const double frac = static_cast<double>(s.per_device.units_host + s.per_device.units_file) / static_cast<double>(per.tier_units);
         if (link) t_spill = static_cast<double>(needs.tiered_bytes_per_token) * frac / (link->gbytes_ps * 1e9);
     }

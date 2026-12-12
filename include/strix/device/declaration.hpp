@@ -156,6 +156,16 @@ struct Descriptor {
     std::string corun_qualification;
 };
 
+// Project a declaration for offline inspection only. Inferred properties never become identity
+// requirements on a bindable entry. A remote attachment is independent of the remote GPU's backing.
+struct PlanningView {
+    std::string arch;
+    Attach attach;
+    bool unified = false;
+    std::string host_link;
+};
+[[nodiscard]] PlanningView planning_view(const Descriptor& gpu);
+
 struct Policy {
     std::string name;
     std::string name_contains; // case-insensitive substring of the enumerated device name

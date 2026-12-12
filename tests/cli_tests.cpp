@@ -125,6 +125,9 @@ void inspection(const fs::path& data, const Probes& probes, const ExecutableExis
     require(planned.find("kind")->as_string() == "plan" && !planned.find("measurement")->as_bool() &&
             planned.find("status")->as_string() == "refused" && planned.find("device_budgets")->size() == 1,
             "plan reports budgets and preserves unknown admission");
+    const auto& ceiling = planned.find("device_budgets")->as_array().front();
+    require(ceiling.find("planned")->as_bool() && ceiling.find("arch")->as_string() == "gfx1151" &&
+            ceiling.find("unified")->as_bool(), "profile-only CLI shape retains planning status and UMA facts");
     require(invoke({"update"}, 2) == "not available in this release\n", "update stub");
     require(invoke({"rollback"}, 2) == "not available in this release\n", "rollback stub");
 

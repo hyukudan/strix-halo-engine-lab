@@ -152,6 +152,15 @@ std::string pci_from_parts(unsigned domain, unsigned bus, unsigned device, unsig
     return buffer;
 }
 
+bool qualified_hip_uma(const Bound* bound, std::string_view observed_arch, int ordinal) noexcept {
+    if (!bound || bound->device.planned || ordinal < 0) return false;
+    const auto& gpu = bound->visible;
+    const auto& caps = hip::arch::caps(hip::arch::target_from_name(observed_arch));
+    return gpu.vendor == Vendor::amd && gpu.integrated && gpu.ordinal == ordinal &&
+           hip::arch::base_name(gpu.arch) == hip::arch::base_name(observed_arch) &&
+           caps.qualified && caps.rdna3_wmma_wave32() && caps.wave_size == gpu.wave_size;
+}
+
 Verdict classify(const Declaration& declaration, const Visible& visible) {
     Verdict out;
     std::size_t hits = 0;
@@ -199,14 +208,16 @@ Bound finish(Bound bound, const Request& request) {
     if (!request.profile.empty()) {
         if (!find_profile(request.profile))
             refuse("unknown device profile " + request.profile + "; known: " + profile_names());
-        if (request.profile == "custom") refuse("device profile custom needs memory_gib in the declaration entry");
+        if (request.profile == "custom" && !bound.device.budget_bytes)
+            refuse("device profile custom needs memory_gib in the declaration entry");
         bound.device.profile = request.profile;
-        bound.device.budget_bytes = 0;
     }
     if (bound.device.lowbit_rows.small_rows == 0U && !bound.device.profile.empty()) {
         const auto* profile = find_profile(bound.device.profile);
         // Memory emulation may name another architecture. Schedule data belongs to the physical device.
-        if (profile && profile->lowbit_rows.small_rows != 0U && profile->arch == bound.visible.arch) {
+        if (profile && profile->lowbit_rows.small_rows != 0U && profile->arch == bound.visible.arch &&
+            profile->unified == bound.visible.integrated &&
+            (!bound.visible.compute_units || !profile->units || profile->units == bound.visible.compute_units)) {
             bound.device.lowbit_rows = profile->lowbit_rows;
             bound.device.lowbit_rows.from_profile = true;
         }
@@ -347,11 +358,25 @@ Bound start_gate(Enumerator& enumerator, Request request, const std::string& dev
         }
     }
     auto bound = resolve(path.empty() ? nullptr : &declaration, enumerator.enumerate(), request);
-    process_device_budget_bytes().store(bound.budget.device_bytes);
-    // Measured plan data stays on the binding (empty without a declaration); the backend binder publishes it once it
+    // The budget and measured plan data stay on the binding (empty without a declaration); the backend binder publishes it once it
     // owns the device, so a refused bind publishes nothing.
     bound.r1_rows_tiles = std::move(declaration.r1_rows_tiles);
     return bound;
+}
+
+void confirm_runtime_device(Bound& bound, const Visible& runtime) {
+    if (runtime.vendor != bound.visible.vendor || runtime.ordinal != 0 ||
+        (!bound.visible.uuid.empty() && runtime.uuid != bound.visible.uuid) ||
+        (!bound.device.pci.empty() && runtime.pci != bound.device.pci) ||
+        (bound.visible.uuid.empty() && (runtime.pci.empty() || runtime.pci != bound.visible.pci)))
+        refuse("runtime identity or ordinal disagrees with selected device " + bound.device.id);
+    if (!bound.device.arch.empty() && bound.device.arch != runtime.arch)
+        refuse("device " + bound.device.id + " is declared with arch " + bound.device.arch +
+               ", the device reports " + runtime.arch);
+    Bound confirmed = bound;
+    confirmed.visible = runtime;
+    if (confirmed.device.lowbit_rows.from_profile) confirmed.device.lowbit_rows = {};
+    bound = finish(std::move(confirmed), {});
 }
 
 void publish_bound_plans(const Bound& bound, r1_rows_tiles::Runtime runtime, int runtime_ordinal) {
@@ -360,6 +385,7 @@ void publish_bound_plans(const Bound& bound, r1_rows_tiles::Runtime runtime, int
     if (!r1_rows_tiles::publish({runtime, runtime_ordinal}, bound.r1_rows_tiles))
         refuse("device index " + std::to_string(runtime_ordinal) + " has no R1 plan slot (0 .. " +
                std::to_string(r1_rows_tiles::ordinals - 1) + ")");
+    process_device_budget_bytes().store(bound.budget.device_bytes);
 }
 
 std::string units_text(const std::vector<Descriptor>& units) {

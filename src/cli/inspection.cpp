@@ -1,5 +1,6 @@
 #include "detail.hpp"
 
+#include "strix/deploy/memory_plan.hpp"
 #include "strix/deploy/route.hpp"
 #include "strix/device/intel_enumerator.hpp"
 
@@ -71,17 +72,17 @@ Json plan(const model_registry::Entry& entry, const Request& request) {
     for (const auto& descriptor : declaration.devices) {
         if (descriptor.kind != device::Kind::gpu || descriptor.excluded) continue;
         active.push_back(&descriptor);
-        const auto budget = device::resolve_budget(descriptor, host, 0);
-        budgets.push(serve::parse_json(budget.json()));
-        deploy::DeviceFacts fact;
-        fact.gfx_target = descriptor.arch;
-        fact.mem_total_bytes = budget.device_bytes ? budget.device_bytes : descriptor.memory_bytes;
-        fact.mem_free_bytes = fact.mem_total_bytes;
-        fact.unified = descriptor.attach.kind == "integrated";
-        fact.source = "declared planning ceiling";
+        const auto planned = deploy::plan_device(descriptor, host);
+        auto budget = serve::parse_json(planned.budget.json());
+        budget.set("planned", descriptor.planned);
+        budget.set("arch", planned.facts.gfx_target);
+        budget.set("unified", planned.facts.unified);
+        budget.set("installed_bytes", planned.budget.installed_bytes);
+        budget.set("operator_device_bytes", planned.budget.operator_device_bytes);
+        budgets.push(std::move(budget));
         if (descriptor.count > 256U - facts.size())
             throw std::invalid_argument("declared inventory exceeds 256 devices");
-        facts.insert(facts.end(), descriptor.count, fact);
+        facts.insert(facts.end(), descriptor.count, planned.facts);
     }
     Json output = Json::Object{{"schema", "strix-cli-plan-v1"}, {"kind", "plan"}, {"measurement", false},
         {"model", entry.name}, {"context", static_cast<std::uint64_t>(request.context)},

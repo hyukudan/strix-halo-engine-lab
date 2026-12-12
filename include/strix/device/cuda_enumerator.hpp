@@ -76,6 +76,8 @@ inline const Bound& bind_cuda(Request request = {}, const std::string& devices_p
         request.vendor = Vendor::nvidia;
         Bound chosen;
         if (auto listed = query_nvidia_smi()) {
+            // The management listing selects identity only. Runtime visibility after masking owns the limit.
+            for (auto& card : *listed) card.memory_bytes = 0;
             FakeEnumerator cards(Vendor::nvidia, std::move(*listed));
             chosen = start_gate(cards, request, devices_path);
             set_process_environment("CUDA_VISIBLE_DEVICES", "GPU-" + chosen.visible.uuid);
@@ -94,9 +96,7 @@ inline const Bound& bind_cuda(Request request = {}, const std::string& devices_p
         if (match->ordinal != 0)
             fail("declared device " + chosen.device.id + " is CUDA index " + std::to_string(match->ordinal) +
                  " and threads start on index 0: set CUDA_VISIBLE_DEVICES=" + uuid + " before starting");
-        if (!chosen.device.arch.empty() && chosen.device.arch != match->arch)
-            fail("device " + chosen.device.id + " is declared with arch " + chosen.device.arch + ", the device reports " + match->arch);
-        chosen.visible = *match;
+        confirm_runtime_device(chosen, *match);
         if (const auto status = cudaSetDevice(0); status != cudaSuccess) fail(std::string("cudaSetDevice failed: ") + cudaGetErrorString(status));
         publish_bound_plans(chosen, r1_rows_tiles::Runtime::cuda, 0);  // the device is ours: its launches read its plans
         if (receipt) {

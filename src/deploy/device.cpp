@@ -1,6 +1,7 @@
 #include "strix/deploy/device.hpp"
 #include "strix/levers.hpp"
 
+#include "strix/device/budget.hpp"
 #include "strix/device/process_budget.hpp"
 
 #include <algorithm>
@@ -134,9 +135,9 @@ std::vector<DeviceFacts> probe_devices(const std::string& root, const std::strin
 
 void apply_budget(DeviceFacts& facts, std::uint64_t device_bytes) {
     if (!device_bytes || !facts.mem_total_bytes || device_bytes >= facts.mem_total_bytes) return;
-    const std::uint64_t used = facts.mem_total_bytes - std::min(facts.mem_free_bytes, facts.mem_total_bytes);
-    facts.mem_free_bytes = used < device_bytes ? device_bytes - used : 0;
-    facts.mem_total_bytes = device_bytes;
+    const auto pool = device::capped_pool(facts.mem_total_bytes, facts.mem_free_bytes, device_bytes);
+    facts.mem_total_bytes = pool ? pool->total_bytes : 0;
+    facts.mem_free_bytes = pool ? pool->free_bytes : 0;
     facts.source += "+budget";
 }
 

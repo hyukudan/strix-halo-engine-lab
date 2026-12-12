@@ -7,6 +7,8 @@
 #include "strix/ple_paged.hpp"
 #include "strix/recurrent_state_policy.hpp"
 #include "strix/deploy/device.hpp"
+#include "strix/device/hip_gate.hpp"
+#include "strix/hip/arch.hpp"
 #include "strix/deploy/footprint.hpp"
 #include "qwen_yarn_memory.hpp"
 
@@ -123,6 +125,7 @@ struct PrefillMemory {
     std::optional<std::uint64_t> yarn_registered_storage_step{};
     // Runtime supplies a fresh physical/GTT sample before each registered trial.
     std::function<void(PrefillMemory&)> refresh_registered{};
+    device::UmaPrefillPolicy uma_policy = device::resolve_uma().prefill;
 };
 // Both inspection and execution validate explicit-T assets before the inspection exit.
 inline void validate_http_serving_memory(const Options& o,const PrefillMemory& memory) {
@@ -1543,8 +1546,10 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
             candidate.unqualified_context = candidate.context_tokens != 8192U;
         }
         constexpr std::uint64_t mib = 1024U * 1024U, gib = 1024U * mib;
-        const auto uma = std::min(120U * gib, *memory.available) / mib * mib;
-        const auto scale = [&](std::uint64_t ceiling) { return (uma / mib * ceiling / 120U) * mib; };
+        const auto uma = std::min(memory.uma_policy.ceiling_bytes, *memory.available) / mib * mib;
+        const auto scale = [&](std::uint64_t ceiling) {
+            return (uma / mib * ceiling * (gib / mib) / (memory.uma_policy.reference_bytes / mib)) * mib;
+        };
         candidate.known_prefill_workspace_budget = candidate.teacher_prompt_route ? uma : scale(8U);
         candidate.known_prefill_metadata_budget = scale(1U);
         candidate.known_prefill_uma_budget = uma;
@@ -2783,19 +2788,19 @@ inline bool moe_gsq_route_writer_supported(const ModelContract& model, const Mod
         }
     return down && formats && model.num_experts_per_token > 0U && model.num_experts_per_token <= 10U;
 }
-inline void resolve_moe_decode_dot2(Options& o, bool gfx1151, bool paired, std::string& error) {
+inline void resolve_moe_decode_dot2(Options& o, bool qualified_target, bool paired, std::string& error) {
     o.moe_decode_dot2 = false;
     const auto* dot2 = o.product_profile.find("moe_decode_dot2");
     if (!dot2 || dot2->value != "1" || !(profile::applied(dot2->status) ||
         dot2->status == profile::Status::explicit_env || dot2->status == profile::Status::explicit_cli)) return;
     const auto tier = o.product_profile.profile;
     o.moe_decode_dot2 = (tier == profile::Name::fast || tier == profile::Name::turbo) && !o.baseline &&
-        gfx1151 && o.moe_wave_rows && !o.mtp.enabled && (!o.http_serve || pinned_http_single_route(o)) &&
+        qualified_target && o.moe_wave_rows && !o.mtp.enabled && (!o.http_serve || pinned_http_single_route(o)) &&
         !o.http_batch && o.serving_tensor_cohort_rows == 1U && o.serving_concurrency == 1U && !paired;
     if (!o.moe_decode_dot2)
-        error = "STRIX_MOE_DECODE_DOT2=1 requires FAST/TURBO serial wave-row decode on gfx1151 without MTP";
+        error = "STRIX_MOE_DECODE_DOT2=1 requires FAST/TURBO serial wave-row decode on a qualified target without MTP";
 }
-inline void resolve_qsa_decode_split_k(Options& o, bool gfx1151, bool paired, std::string& error) {
+inline void resolve_qsa_decode_split_k(Options& o, bool qualified_target, bool paired, std::string& error) {
     o.qsa_decode_split_k = false;
     const auto* entry = o.product_profile.find("qsa_decode_split_k");
     if (!entry || entry->value == "0") return;
@@ -2805,13 +2810,13 @@ inline void resolve_qsa_decode_split_k(Options& o, bool gfx1151, bool paired, st
     }
     const auto tier = o.product_profile.profile;
     o.qsa_decode_split_k = (tier == profile::Name::fast || tier == profile::Name::turbo) && !o.baseline &&
-        gfx1151 && !paired && o.execution.mode == DecodeExecutionMode::eager &&
+        qualified_target && !paired && o.execution.mode == DecodeExecutionMode::eager &&
         (!o.http_serve || pinned_http_single_route(o)) && !o.http_batch &&
         o.serving_tensor_cohort_rows == 1U && o.serving_concurrency == 1U &&
         !o.qsa_hierarchical_selection && o.qsa_gqa_heads_per_block == 1U;
     // MTP: one-row decode and the 2/4/8-row verify windows take the head-grouped split-K (qsa-decode-split-k-v2).
     if (!o.qsa_decode_split_k)
-        error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on gfx1151 without grouped QSA";
+        error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on a qualified target without grouped QSA";
 }
 
 inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
@@ -3116,11 +3121,30 @@ inline void intersect_cache_cgroup_limits(PrefillMemory& result, const std::stri
     }
     result.cache_limits_known=true;
 }
+// Bind the independent host and GTT readings to the same runtime selection. Inspection can
+// query an existing binding, but never initializes HIP or infers qualification from a profile.
+inline void bind_prefill_observation(PrefillMemory& result, PrefillCapabilities& capabilities,
+                                     const deploy::DeviceFacts& facts, const device::Bound* bound) {
+    const auto view = device::resolve_uma(bound ? bound->budget : device::MemoryBudget{},
+                                          result.total, result.available, facts.gtt_total_bytes);
+    result.total = view.host_total;
+    result.available = view.host_available;
+    if (result.usable_ceiling) result.usable_ceiling = std::min(result.usable_ceiling, result.total);
+    if (result.cache_available) result.cache_available = std::min(result.cache_available, result.available);
+    result.uma_policy = view.prefill;
+    result.gtt_limit = view.aperture;
+    result.gtt_used = facts.gtt_used_bytes;
+    result.gfx_target = facts.gfx_target_version;
+    capabilities.target_qualified = facts.unified && !facts.source.starts_with("test-memory-override") &&
+        device::qualified_hip_uma(bound, facts.gfx_target, 0);
+    capabilities.fp16_operands = capabilities.target_qualified;
+}
+
 // Read sysfs only when one unambiguously selected KFD GPU is visible. Ambiguous
 // visibility is unknown capacity and declines; HIP is never initialized here.
 inline PrefillMemory observe_prefill_memory(PrefillCapabilities& capabilities, bool cache_limits=false) {
     PrefillMemory result;
-    (void)capabilities; // used only by the Linux sysfs observation below
+    capabilities.target_qualified = capabilities.fp16_operands = false;
     (void)cache_limits;
     const auto observed = observe_linux_uma_memory();
     if (observed.memory.observation_identity) {
@@ -3146,13 +3170,11 @@ inline PrefillMemory observe_prefill_memory(PrefillCapabilities& capabilities, b
     const auto page = ::sysconf(_SC_PAGESIZE);
     if (page > 0) result.ple_reclaim_page = static_cast<std::uint64_t>(page);
     for (const char* name : {"HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"})
-        if (const char* value = std::getenv(name); value && *value) return result;
-    const auto device = strix::deploy::probe_device();
-    result.gtt_limit = device.gtt_total_bytes;
-    result.gtt_used = device.gtt_used_bytes;
-    result.gfx_target = device.gfx_target_version;
-    capabilities.target_qualified = device.gfx_target_version == 110501U;
-    capabilities.fp16_operands = capabilities.target_qualified;
+        if (const char* value = std::getenv(name); value && *value) {
+            bind_prefill_observation(result, capabilities, {}, device::hip_bound());
+            return result;
+        }
+    bind_prefill_observation(result, capabilities, deploy::probe_device(), device::hip_bound());
 #endif
     return result;
 }
@@ -3602,7 +3624,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << "\",\"effective\":\"" << core::iu4_rows::single_decode_policy_name(o.turbo.row_decode.effective)
         << "\",\"enabled\":" << (o.turbo.row_decode.effective == core::iu4_rows::SingleDecodePolicy::split ? "false" : "true")
         << ",\"reason\":\"" << o.turbo.row_decode.reason
-        << "\",\"automatic_scope\":\"rows7-8-k6144-n2560\",\"device_requirement\":\"gfx1151-wave32\""
+        << "\",\"automatic_scope\":\"rows7-8-k6144-n2560\",\"device_requirement\":\"" << hip::arch::Tuning::value.name
+        << "-wave" << hip::arch::Tuning::value.wave_size << "\""
         << ",\"phase\":\"" << (o.turbo.row_decode.effective == core::iu4_rows::SingleDecodePolicy::automatic ?
             "pending-device-and-shape" : "resolved") << "\"}"
         << ",\"row_reduction\":{\"requested\":\"" << core::iu4_rows::row_reduction_name(o.turbo.row_reduction.requested)

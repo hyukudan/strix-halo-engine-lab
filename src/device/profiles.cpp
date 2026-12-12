@@ -76,6 +76,20 @@ Profile parse_profile(const Table& row) {
         if ((profile.memory_source == "measured") != memory_measured)
             throw std::invalid_argument("device profiles: memory_source disagrees with measured fields");
     }
+    if (profile.unified && profile.memory_source == "specified")
+        profile.installed_bytes = profile.memory_bytes;
+    if (row.contains("installed_bytes")) {
+        const auto installed = unsigned_field<std::uint64_t>(row, "installed_bytes");
+        if (!profile.unified || !installed || installed < profile.memory_bytes ||
+            (profile.installed_bytes && profile.installed_bytes != installed))
+            throw std::invalid_argument("device profiles: inconsistent installed UMA capacity");
+        profile.installed_bytes = installed;
+    }
+    if (row.contains("prefill_uma_bytes")) {
+        profile.prefill_uma_bytes = unsigned_field<std::uint64_t>(row, "prefill_uma_bytes");
+        if (profile.unmeasured || !profile.prefill_uma_bytes || profile.prefill_uma_bytes > profile.installed_bytes)
+            throw std::invalid_argument("device profiles: invalid UMA prefill policy");
+    }
     if (profile.unmeasured && profile.memory_bytes != 0 && profile.memory_source != "specified")
         throw std::invalid_argument("device profiles: an unmeasured profile requires memory_source = specified for a capacity");
     const auto given = [](double value) { return value != 0.0; };
