@@ -36,7 +36,7 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
     if constexpr (!Scatter) {
         // One load of the (fine-grained, uncached) flag per block, not per thread.
         __shared__ bool failed;
-        if (threadIdx.x == 0) failed = *reinterpret_cast<const volatile unsigned long long*>(flag) == ~0ULL;
+        if (threadIdx.x == 0) failed = __hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == ~0ULL;
         __syncthreads();
         if (failed) {
             if (threadIdx.x == 0 && blockIdx.x == 0 && j == 0) {
@@ -49,6 +49,9 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
             }
             __builtin_trap();
         }
+        // The controller wrote the cached RX slot before the host published
+        // this sequence. Acquire at system scope before loading the arena.
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     }
     if (j < parts.count) {
         auto* slot = static_cast<unsigned*>(parts.slot[j]);
@@ -113,30 +116,22 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
     const unsigned long long checksum = atomicAdd(&scratch->sum, 0ULL);
     scratch->sum = 0;
     scratch->blocks_done = 0;
-    auto* header = reinterpret_cast<GpuDirectHeader*>(static_cast<unsigned char*>(parts.slot[parts.count - 1U]) +
-                                                      (parts.bytes[parts.count - 1U] + 3U) / 4U * 4U);
+    const unsigned last = parts.count - 1U;
+    auto* header = gpu_direct_header_words(parts.slot[last], parts.bytes[last]);
     if constexpr (Scatter) {
-        header->magic = gpu_direct_header_magic;
-        header->sequence = id.sequence;
-        header->plan = id.plan;
-        header->request = id.request;
-        header->bytes = id.bytes;
-        header->checksum = checksum;
-        header->tag = id.tag;
-        header->layer = id.layer;
-        header->reserved = 0;
+        gpu_direct_store_header(header, {gpu_direct_header_magic, id.sequence, id.plan, id.request,
+                                         id.bytes, checksum, id.tag, id.layer, 0});
         // The header's stores are complete before `produced` says so.
         if constexpr (WaveRelease) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
         else __threadfence_system();
         // The CPU polls this (host-mapped) instead of querying the producer event in a loop: no HIP call while the
-        // caller's thread launches work. The event is still checked once before SUBMIT (the caller may drop that
-        // check only with the wave-release form: see GpuDirectScatterFence).
-        if (produced) *reinterpret_cast<volatile unsigned long long*>(produced) = id.sequence;
+        // caller's thread launches work. The system-release event is still checked before SUBMIT.
+        if (produced) __hip_atomic_store(produced, id.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     } else {
-        const GpuDirectHeader h = *header;
+        const auto h = gpu_direct_load_header(header);
         const unsigned code = h.magic != gpu_direct_header_magic ? 2U : h.sequence != id.sequence ? 3U : h.plan != id.plan ? 4U
             : h.request != id.request ? 5U : h.tag != id.tag ? 6U : h.layer != id.layer ? 7U : h.bytes != id.bytes ? 8U
-            : h.checksum != checksum ? 9U : 0U;
+            : h.checksum != checksum ? 9U : h.reserved ? 10U : 0U;
         if (code) {
             error->sequence = id.sequence;
             error->tag = id.tag;
@@ -161,14 +156,15 @@ void launch_kernel(const GpuDirectParts& parts, void* message, const GpuDirectId
 template <bool Scatter>
 void launch(const GpuDirectParts& parts, void* message, const GpuDirectIdentity& id, GpuDirectScratch* scratch, const std::uint64_t* flag,
             GpuDirectError* error, std::uint64_t* produced, hipStream_t stream, [[maybe_unused]] bool wave_release = false) {
-    if (!parts.count || parts.count > 8U || reinterpret_cast<std::uintptr_t>(message) % 4U) throw std::invalid_argument("gpu-direct copy: parts");
+    if (!parts.count || parts.count > 8U || !message || reinterpret_cast<std::uintptr_t>(message) % 4U)
+        throw std::invalid_argument("gpu-direct copy: parts");
     std::size_t largest = 0;
     for (unsigned j = 0; j < parts.count; ++j) {
-        if (parts.offset[j] % 4U || (j + 1U < parts.count && parts.bytes[j] % 4U) || reinterpret_cast<std::uintptr_t>(parts.slot[j]) % 4U)
+        if (!parts.slot[j] || parts.offset[j] % 4U || (j + 1U < parts.count && parts.bytes[j] % 4U) || reinterpret_cast<std::uintptr_t>(parts.slot[j]) % 4U)
             throw std::invalid_argument("gpu-direct copy: every part but the last must be whole 4-byte words");
         largest = parts.bytes[j] > largest ? parts.bytes[j] : largest;
     }
-    const bool vector = reinterpret_cast<std::uintptr_t>(message) % 16U == 0U;
+    const bool vector = gpu_direct_vector_copy(parts, message);
     const std::size_t units = vector ? (largest + 15U) / 16U : (largest + 3U) / 4U; // accesses per part
     const std::size_t want = (units + threads - 1U) / threads;
     const unsigned blocks = static_cast<unsigned>(want < 1U ? 1U : want > max_blocks ? max_blocks : want);
@@ -215,6 +211,8 @@ __global__ __launch_bounds__(threads) void read_test_kernel(const uint4* __restr
 } // namespace
 
 void enqueue_read_test(const void* src, void* dst, std::size_t bytes, int mode, unsigned blocks, void* sink, hipStream_t stream) {
+    if ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) % 16U)
+        throw std::invalid_argument("gpu-direct read test: unaligned vector");
     hipLaunchKernelGGL(read_test_kernel, dim3(blocks), dim3(threads), 0, stream, static_cast<const uint4*>(src), static_cast<uint4*>(dst),
                        static_cast<unsigned long long>(bytes / 16U), mode, static_cast<unsigned long long*>(sink));
     const auto status = hipGetLastError();
@@ -232,6 +230,7 @@ const char* gpu_direct_error_text(std::uint32_t code) noexcept {
     case 7: return "the peer sent a different layer";
     case 8: return "the peer sent a different size";
     case 9: return "the payload checksum differs (data corrupted in transit or not visible to the GPU)";
+    case 10: return "the reserved header word is nonzero";
     default: return "unknown";
     }
 }

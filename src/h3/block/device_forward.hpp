@@ -145,6 +145,9 @@ public:
     ~FlashDeviceAttention() override;
     void run(const std::uint16_t* d_q, const std::uint16_t* d_k, const std::uint16_t* d_vt, std::uint64_t vt_pitch, std::uint32_t rows,
         std::uint32_t keys, bool split, std::uint16_t* d_out, void* stream) override;
+    // The sparse adapter shares this counter across dense-window and
+    // routed calls. Read and reset once at the same forward boundaries.
+    unsigned* bound_counter(void* stream);
     std::uint64_t bound_rows(void* stream) override;
     void reset_bound_rows(void* stream) override;
     struct Impl;

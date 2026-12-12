@@ -47,6 +47,9 @@ struct MatrixView {
     const std::uint16_t* fp16_lut = nullptr;
     std::array<std::uint32_t, 8> table{};
 
+    [[nodiscard]] bool admitted() const noexcept {
+        return (bits == 4U || bits == 6U) && rows != 0U && weight::rot_lut::admits(columns) && tiles && row_scale;
+    }
     [[nodiscard]] std::uint64_t row_bytes() const noexcept {
         return bits == 4U ? weight::rot_lut::Lut4Storage::row_bytes(columns) : weight::rot_lut::Lut6Storage::row_bytes(columns);
     }
@@ -111,6 +114,36 @@ private:
 // the tensor schedules, up to kMaxRowsValu rows take rows_valu whatever lane_rows is.
 [[nodiscard]] hipError_t integer(const MatrixView& matrix, const std::uint32_t* codes, const float* scales,
                                  unsigned inputs, float* out, hipStream_t stream, unsigned lane_rows = kLaneScheduleRows);
+
+// A group reads one FP32 input, with disjoint row-major output planes. Scratch holds at least
+// min(rows, capacity) rows of this width. The caller supplies stable views and destinations,
+// so that slices of a resident head need no temporary allocation or lifetime beyond this call.
+struct IntegerTarget {
+    const MatrixView* view;
+    float* out;
+};
+template <class TargetAt>
+[[nodiscard]] inline hipError_t project_integer_group(const float* input, unsigned rows, unsigned width,
+    std::uint32_t* codes, float* scales, unsigned capacity, std::size_t count, const TargetAt& target_at, hipStream_t stream) {
+    if (!input || !codes || !scales || !rows || !count || !capacity || capacity > kMaxRowsInteger) return hipErrorInvalidValue;
+    // Refuse the whole group before its first pack on a missing target or a mismatched input basis.
+    for (std::size_t i = 0; i < count; ++i) {
+        const IntegerTarget t = target_at(i);
+        if (!t.view || !t.out || !t.view->admitted() || t.view->columns != width) return hipErrorInvalidValue;
+    }
+    for (unsigned first = 0; first < rows;) {
+        const unsigned n = rows - first < capacity ? rows - first : capacity;
+        if (const auto status = pack_a8(input + std::size_t{first} * width, n, width, codes, scales, stream);
+            status != hipSuccess) return status;
+        for (std::size_t i = 0; i < count; ++i) {
+            const IntegerTarget t = target_at(i);
+            if (const auto status = integer(*t.view, codes, scales, n, t.out + std::size_t{first} * t.view->rows, stream);
+                status != hipSuccess) return status;
+        }
+        first += n;  // all consumers precede reuse of scratch on this stream
+    }
+    return hipSuccess;
+}
 
 // FP16 evaluation of `inputs` FP16 rows (pack_f16). waves = 0 picks the workgroup size from the row count; the
 // result does not depend on it.

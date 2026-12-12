@@ -1277,6 +1277,17 @@ public:
         else return false;
     }
 
+    [[nodiscard]] PromptLeafPlan prompt_leaf_plan() const override {
+        if constexpr (kReadsLogits) {
+            // The slot and paged capture contracts own the complete prompt
+            // state. An external draft binding may own additional live taps.
+            if (emits_first_ && !lanes_binding_ && !device_drafts() && supports_final_logits() &&
+                (lane_state_supported() || paged_prefix_budget() != 0U))
+                return {1U, static_cast<std::uint32_t>(decoder_->logit_width())};
+        }
+        return {};
+    }
+
     std::span<const float> read_final_logits(std::uint32_t lane) override {
         if constexpr (kReadsLogits) {
             if constexpr (kPackedPromptPieces || kGenericPhases)

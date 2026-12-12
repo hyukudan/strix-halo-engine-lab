@@ -3,6 +3,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -137,6 +138,18 @@ struct LinuxGpuQueue::Impl {
             for (const auto& candidate : direction) if (candidate && candidate->submitted && !candidate->complete) return true;
         return false;
     }
+    // IMPORT can fail after installation (including a lost copy_to_user).
+    // Only the original, still-owned OPEN endpoint with no import is proof
+    // that these arenas were rejected. Never replay the mutating ioctl.
+    bool still_open() noexcept {
+        try {
+            sgu_query query{};
+            query.fence.abi_major = SGU_ABI_MAJOR;
+            query.fence.abi_minor = SGU_ABI_MINOR;
+            checked(SGU_IOC_QUERY, &query);
+            return std::memcmp(&query, &observed, sizeof(query)) == 0;
+        } catch (...) { return false; }
+    }
     void checked(unsigned long command, void* argument, bool hot_path = false) {
         const auto result = hot_path ? hot_raw(command, argument) : raw(command, argument);
         if (result.result != 0 || result.error != 0)
@@ -198,7 +211,11 @@ LinuxGpuQueue::LinuxGpuQueue(GpuQueueIo io, GpuQueueExpected expected)
 }
 LinuxGpuQueue::~LinuxGpuQueue() {
     if (!impl_) return;
-    if (!release()) static_cast<void>(impl_.release()); // Retain exact FD/pool/GPU owners on unknown DMA completion.
+    if (!release()) {
+        std::fprintf(stderr, "GPU queue: retaining descriptor and pool (ambiguous import=%d, stopped=%d, ambiguous release=%d)\n",
+                     int(impl_->import_ambiguous), int(impl_->stopped), int(impl_->cleanup_ambiguous));
+        static_cast<void>(impl_.release()); // Retain exact FD/pool/GPU owners on unknown DMA completion.
+    }
 }
 const sgu_query& LinuxGpuQueue::observation() const noexcept { return impl_->observed; }
 const sgu_fence& LinuxGpuQueue::binding() const noexcept { return impl_->fence; }
@@ -227,15 +244,27 @@ void LinuxGpuQueue::import_pool(GpuQueuePool pool, std::uint64_t epoch, std::uin
     pool.require_current();
     sgu_import value{}; value.fence = i.fence; value.fence.connection_epoch = epoch; value.fence.pool_binding_identity = pool_id;
     value.tx = pool.tx; value.rx = pool.rx;
-    i.pool = std::move(pool); i.import_ambiguous = true;
+    i.pool = std::move(pool);
     try {
-        i.checked(SGU_IOC_IMPORT, &value);
+        i.current();
+        i.import_ambiguous = true;
+        const auto result = i.io.ioctl_call(SGU_IOC_IMPORT, &value);
+        i.current();
+        if (result.result || result.error)
+            throw std::system_error(result.error ? result.error : EIO, std::generic_category(), "GPU queue IMPORT");
         if (!endpoint_equal(value.fence, i.fence) || value.fence.connection_epoch != epoch || value.fence.pool_binding_identity != pool_id ||
             !value.fence.import_generation || std::memcmp(&value.tx, &i.pool.tx, sizeof(value.tx)) || std::memcmp(&value.rx, &i.pool.rx, sizeof(value.rx)) || value.reserved[0] || value.reserved[1])
             malformed("GPU queue IMPORT returned changed identity or extents");
         i.fence = value.fence; i.imported = true; i.import_ambiguous = false; i.stopped = false; i.last_epoch = epoch;
         i.prepared_sequence = {}; i.submitted_sequence = {};
-    } catch (...) { i.failed = true; throw; }
+    } catch (...) {
+        i.failed = true;
+        if (!i.import_ambiguous || i.still_open()) {
+            i.import_ambiguous = false;
+            i.pool = {};
+        }
+        throw;
+    }
 }
 void LinuxGpuQueue::arm() {
     auto& i = *impl_; i.current();
@@ -304,14 +333,8 @@ std::optional<GpuQueueCompletion> LinuxGpuQueue::poll() {
         const auto result = i.hot_raw(SGU_IOC_EVENT, &event);
         if (result.result < 0 && (result.error == EAGAIN || result.error == EINTR)) return std::nullopt;
         if (result.result != 0 || result.error) throw std::system_error(result.error ? result.error : EIO, std::generic_category(), "GPU queue EVENT");
-        if (equal_fence(event.fence, i.fence) && event.status == SGU_EVENT_FAILED && event.count <= SGU_EVENT_BATCH) {
-            std::uint32_t flags = 0;
-            for (std::uint32_t n = 0; n < event.count; ++n) flags |= event.frames[n].error_flags;
-            if ((flags & SGU_FRAME_ERROR_TERMINAL) && i.expected.terminal == GpuQueueTerminal::kernel_header)
-                throw GpuQueueTerminalMismatch("GPU queue peer terminal header rejected by the kernel (SGU_FRAME_ERROR_TERMINAL): "
-                    "epoch, sequence, payload size or slot differ between peers; RECOVER with a fresh epoch");
-        }
-        if (!equal_fence(event.fence, i.fence) || event.direction > 1 || event.reserved || event.status != SGU_EVENT_COMPLETE ||
+        if (!equal_fence(event.fence, i.fence) || event.direction > 1 || event.reserved ||
+            (event.status != SGU_EVENT_COMPLETE && event.status != SGU_EVENT_FAILED) ||
             !event.count || event.count > SGU_EVENT_BATCH || !event.monotonic_ns)
             malformed("GPU queue EVENT is failed, canceled or foreign");
         Impl::Entry* entry = nullptr;
@@ -320,6 +343,34 @@ std::optional<GpuQueueCompletion> LinuxGpuQueue::poll() {
             event.total_frames != entry->frames || event.first_frame != entry->completed_frames || event.count > entry->frames - entry->completed_frames ||
             (entry->completion_time && event.monotonic_ns != entry->completion_time))
             malformed("GPU queue EVENT cursor or operation identity is invalid");
+        if (event.status == SGU_EVENT_FAILED) {
+            // FAILED is aggregate, frame flags are per batch. Only inspect
+            // contiguous batches of this failed operation, never wait for
+            // progress or turn a diagnostic into completion/credit.
+            i.failed = true;
+            const auto time = event.monotonic_ns;
+            const auto& op = entry->operation;
+            while (i.expected.terminal == GpuQueueTerminal::kernel_header && op.direction == SGU_DIRECTION_RX) {
+                const auto next = event.first_frame + event.count;
+                if (next == entry->frames) {
+                    if (event.frames[event.count - 1U].error_flags & SGU_FRAME_ERROR_TERMINAL)
+                        throw GpuQueueTerminalMismatch("GPU queue peer terminal header rejected by the kernel (SGU_FRAME_ERROR_TERMINAL): "
+                            "epoch, sequence, payload size or slot differ between peers; RECOVER with a fresh epoch");
+                    break;
+                }
+                // A short batch can still have a successor. Each accepted
+                // batch advances the cursor by at least one frame.
+                event = {};
+                event.fence = i.fence;
+                const auto more = i.hot_raw(SGU_IOC_EVENT, &event);
+                if (more.result || more.error || !equal_fence(event.fence, i.fence) || event.reserved ||
+                    event.status != SGU_EVENT_FAILED || event.direction != op.direction || event.handle != op.handle ||
+                    event.sequence != op.sequence || event.payload_bytes != op.payload_bytes || event.monotonic_ns != time ||
+                    event.total_frames != entry->frames || event.first_frame != next || !event.count ||
+                    event.count > SGU_EVENT_BATCH || event.count > entry->frames - next) break;
+            }
+            malformed("GPU queue EVENT failed");
+        }
         for (std::uint32_t n = 0; n < SGU_EVENT_BATCH; ++n) {
             const auto& frame = event.frames[n];
             if (n >= event.count) {
@@ -343,11 +394,12 @@ void LinuxGpuQueue::gpu_consumed(const GpuQueueOperation& operation) {
     if (operation.direction != SGU_DIRECTION_RX || !entry.complete || entry.consumed) throw std::logic_error("GPU queue RX credit lacks one completed GPU consumer");
     entry.consumed = true;
 }
-void LinuxGpuQueue::peer_consumed(const GpuQueueOperation& operation) {
+void LinuxGpuQueue::tx_dma_complete(const GpuQueueOperation& operation) {
     auto& entry = impl_->entry(operation);
-    if (operation.direction != SGU_DIRECTION_TX || !entry.complete || entry.consumed) throw std::logic_error("GPU queue TX credit lacks one authenticated peer consumer");
+    if (operation.direction != SGU_DIRECTION_TX || !entry.complete || entry.consumed) throw std::logic_error("GPU queue TX slot lacks one local DMA completion");
     entry.consumed = true;
 }
+void LinuxGpuQueue::peer_consumed(const GpuQueueOperation& operation) { tx_dma_complete(operation); }
 void LinuxGpuQueue::retire(const GpuQueueOperation& operation) {
     auto& i = *impl_; const auto& entry = i.entry(operation);
     if (!entry.complete || !entry.consumed) throw std::logic_error("GPU queue RETIRE requires controller and consumer ownership completion");
