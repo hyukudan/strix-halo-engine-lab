@@ -159,7 +159,7 @@
 {"src/cuda/models/minimax/mm_rtx_layercut.inc", 0x31025a00b914c5e2ULL},
 {"src/cuda/models/minimax/mm_rtx_pack.cpp", 0x59b595ac985cf661ULL},
 {"src/cuda/models/minimax/mm_rtx_pack.hpp", 0x59615297c683dc0cULL},
-{"src/cuda/models/minimax/mm_rtx_prefill_main.cu", 0xd7c5d79f40c3be6aULL},
+{"src/cuda/models/minimax/mm_rtx_prefill_main.cu", 0x35ecfadff2659ee1ULL},
 {"src/cuda/models/minimax/mm_rtx_prep.hpp", 0xa845922f9eb5533eULL},
 {"src/cuda/models/minimax/mm_rtx_select.hpp", 0xcbdec2e0e071371bULL},
 {"src/cuda/models/minimax/mm_rtx_weights.cpp", 0x6b3d0433e41315e9ULL},
