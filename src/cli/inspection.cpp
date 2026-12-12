@@ -14,6 +14,16 @@ Json strings_json(const std::vector<std::string>& values) {
     for (const auto& value : values) result.push(value);
     return result;
 }
+
+Json planning_budget(const device::Descriptor& descriptor, const deploy::PlannedDevice& plan) {
+    auto budget = serve::parse_json(plan.budget.json());
+    budget.set("planned", descriptor.planned);
+    budget.set("arch", plan.facts.gfx_target);
+    budget.set("unified", plan.facts.unified);
+    budget.set("installed_bytes", plan.budget.installed_bytes);
+    budget.set("operator_device_bytes", plan.budget.operator_device_bytes);
+    return budget;
+}
 } // namespace
 
 Json describe(const model_registry::Entry& entry, const std::filesystem::path& path) {
@@ -40,7 +50,7 @@ Json devices() {
                 {"excluded", entry.excluded}, {"reason", entry.reason}, {"planned", entry.planned},
                 {"count", static_cast<std::uint64_t>(entry.count)}};
             if (entry.kind == device::Kind::gpu && !entry.excluded)
-                row.set("budget", serve::parse_json(device::resolve_budget(entry, host, 0).json()));
+                row.set("budget", planning_budget(entry, deploy::plan_device(entry, host)));
             declared.push(std::move(row));
         }
     }
@@ -73,13 +83,7 @@ Json plan(const model_registry::Entry& entry, const Request& request) {
         if (descriptor.kind != device::Kind::gpu || descriptor.excluded) continue;
         active.push_back(&descriptor);
         const auto planned = deploy::plan_device(descriptor, host);
-        auto budget = serve::parse_json(planned.budget.json());
-        budget.set("planned", descriptor.planned);
-        budget.set("arch", planned.facts.gfx_target);
-        budget.set("unified", planned.facts.unified);
-        budget.set("installed_bytes", planned.budget.installed_bytes);
-        budget.set("operator_device_bytes", planned.budget.operator_device_bytes);
-        budgets.push(std::move(budget));
+        budgets.push(planning_budget(descriptor, planned));
         if (descriptor.count > 256U - facts.size())
             throw std::invalid_argument("declared inventory exceeds 256 devices");
         facts.insert(facts.end(), descriptor.count, planned.facts);
@@ -110,24 +114,17 @@ Json plan(const model_registry::Entry& entry, const Request& request) {
         output.set("reason", "supply a --devices declaration with device memory budgets");
     } else {
         const auto provider = binding->footprints(request.model);
+        std::vector<device::Link> pair_links;
         if (binding->route || specification_only) {
             if (active.size() == 1 && active[0]->count == 2 && !active[0]->interconnect.empty()) {
                 spec.link = active[0]->interconnect;
             } else if (active.size() == 2 && facts.size() == 2) {
-                for (const auto& link : declaration.links) {
-                    if ((link.a == active[0]->id && link.b == active[1]->id) ||
-                        (link.b == active[0]->id && link.a == active[1]->id)) {
-                        spec.link = link.link;
-                        spec.link_gbps_measured = link.gbps_measured;
-                        spec.link_rtt_us_measured = link.rtt_us_measured;
-                        break;
-                    }
-                }
+                pair_links = deploy::planning_links(spec, declaration, active[0]->id, active[1]->id);
             }
         }
         if (binding->route) {
             const auto route_provider = binding->route(*provider);
-            const auto native = deploy::resolve_native_route(spec, facts, *route_provider);
+            const auto native = deploy::resolve_native_route(spec, facts, *route_provider, pair_links);
             output.set("route", serve::parse_json(native.route_json));
             record(native);
         } else {

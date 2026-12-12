@@ -113,7 +113,8 @@ MemoryPlan plan_memory(const device::MemoryBudget& budget, const RouteNeeds& n) 
     const bool tiered = n.host_tier || n.file_tier;
     // Without a host or file tier every tiered unit must sit on the device.
     const std::uint64_t min_units = tiered ? std::min(n.min_device_units, n.tier_units) : n.tier_units;
-    const std::uint64_t device = budget.device_limit() ? budget.device_limit() : kNoCap;
+    const auto limit = budget.device_limit();
+    const auto device = budget.available_device_bytes.value_or(limit ? limit : kNoCap);
     const auto mandatory = [&](Shape s) {
         return sat_add(sat_add(sat_add(n.device_fixed, n.weights_resident), sat_add(sessions(n, s), n.margin_bytes)),
                        sat_mul(min_units, n.tier_unit_bytes));
@@ -136,10 +137,16 @@ MemoryPlan plan_memory(const device::MemoryBudget& budget, const RouteNeeds& n) 
     }
     if (!fit) {
         p.refused = true;
+        std::string capacity;
+        if (budget.available_device_bytes) {
+            const auto shortfall = p.min_device_bytes - device;
+            capacity = std::to_string(device) + " bytes available after current use, short by " +
+                       std::to_string(shortfall) + (shortfall == 1 ? " byte" : " bytes");
+        } else {
+            capacity = budget.device_capped() ? budget.device_source + " gives " + gib(budget.device_bytes) + " GiB" : "the card";
+        }
         p.refusal = n.route + ": needs at least " + gib(p.min_device_bytes) + " GiB of device memory at " +
-                    std::to_string(min_positions) + " positions x " + std::to_string(min_slots) + " slot(s) (" +
-                    (budget.device_capped() ? budget.device_source + " gives " + gib(budget.device_bytes) + " GiB" : "the card") +
-                    ")";
+                    std::to_string(min_positions) + " positions x " + std::to_string(min_slots) + " slot(s) (" + capacity + ")";
         return p;
     }
     p.positions = chosen.positions;
@@ -215,10 +222,12 @@ PlannedDevice plan_device(const device::Descriptor& gpu, const device::Descripto
         plan.budget.device_source = "devices." + gpu.id + ".memory_bytes";
     }
     plan.facts.gfx_target = view.arch;
-    plan.facts.mem_total_bytes = plan.facts.mem_free_bytes = plan.budget.device_bytes;
+    plan.facts.mem_total_bytes = plan.budget.device_limit();
+    plan.facts.mem_free_bytes = plan.budget.available_device_bytes.value_or(plan.facts.mem_total_bytes);
     plan.facts.unified = view.unified;
     if (gpu.vendor == device::Vendor::amd) plan.facts.cu_count = plan.budget.units;
-    plan.facts.source = "declared planning ceiling";
+    plan.facts.source = plan.budget.available_device_bytes ? "observed rank memory" :
+                        gpu.observation.visible_bytes ? "observed planning ceiling" : "declared planning ceiling";
     plan.host_link = view.host_link;
     return plan;
 }

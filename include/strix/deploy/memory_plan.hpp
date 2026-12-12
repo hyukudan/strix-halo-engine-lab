@@ -58,8 +58,8 @@ struct MemoryPlan {
 
 [[nodiscard]] MemoryPlan plan_memory(const device::MemoryBudget& budget, const RouteNeeds& needs);
 
-// Both the CLI deployment planner and the shape predictor consume this offline projection.
-// The free value is a planning upper bound, never a live availability observation.
+// The CLI deployment planner and the shape predictor share this projection.
+// Without a rank snapshot, mem_free_bytes is only a planning ceiling.
 struct PlannedDevice {
     device::MemoryBudget budget;
     DeviceFacts facts;

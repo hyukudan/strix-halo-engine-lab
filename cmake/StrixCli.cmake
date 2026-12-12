@@ -25,11 +25,7 @@ function(strix_add_cli)
         target_compile_features(strix_serve_json PUBLIC cxx_std_20)
     endif()
     include("${root}/cmake/StrixModelPreset.cmake")
-    if(NOT TARGET strix_deploy)
-        add_library(strix_deploy STATIC "${root}/src/deploy/device.cpp" "${root}/src/deploy/spec.cpp"
-            "${root}/src/deploy/plan.cpp" "${root}/src/deploy/link.cpp" "${root}/src/deploy/route.cpp")
-        target_link_libraries(strix_deploy PUBLIC strix_device)
-    endif()
+    include("${root}/cmake/StrixDeploy.cmake")
     if(NOT TARGET strix_engine_deploy)
         add_library(strix_engine_deploy STATIC "${root}/src/minimax/engine/deployment.cpp"
             "${root}/src/gemma4/engine/deployment.cpp" "${root}/src/gguf_reader.cpp")

@@ -55,6 +55,9 @@ MemoryBudget resolve_budget(const Descriptor& gpu, const Descriptor* host, std::
     MemoryBudget b;
     b.device_id = gpu.id;
     b.profile = gpu.profile;
+    const auto& snapshot = gpu.observation;
+    const bool projected = gpu.planned && snapshot.visible_bytes && !physical;
+    if (projected) physical = snapshot.visible_bytes;
     b.physical_device_bytes = physical;
     const Profile* p = gpu.profile.empty() ? nullptr : find_profile(gpu.profile);
     if (p) {
@@ -71,6 +74,9 @@ MemoryBudget resolve_budget(const Descriptor& gpu, const Descriptor* host, std::
     } else if (gpu.budget_bytes) {
         b.device_bytes = gpu.budget_bytes;
         b.device_source = "devices." + gpu.id + ".memory_gib";
+    } else if (projected) {
+        b.device_bytes = gpu.memory_bytes;
+        b.device_source = "observed device";
     } else if (p && p->memory_bytes) {
         b.device_bytes = p->memory_bytes;
         b.device_source = "profile " + gpu.profile;
@@ -85,6 +91,11 @@ MemoryBudget resolve_budget(const Descriptor& gpu, const Descriptor* host, std::
                                     " GiB but the card reports " + gib_text(physical) +
                                     " GiB; a declared budget cannot exceed the card");
 
+    if (projected && snapshot.free_bytes) {
+        const auto pool = b.device_pool(snapshot.free_bytes);
+        if (!pool) throw std::invalid_argument("device " + gpu.id + ": inconsistent free memory");
+        b.available_device_bytes = pool->free_bytes;
+    }
     if (overrides.ram_total_gib) {
         b.host_bytes = *overrides.ram_total_gib > 0 ? gib_bytes(*overrides.ram_total_gib, overrides.ram_from) : 0;
         b.host_source = *overrides.ram_total_gib > 0 ? overrides.ram_from : overrides.ram_from + " none";
@@ -129,7 +140,9 @@ std::string MemoryBudget::json() const {
        << ",\"device_bytes\":" << device_bytes << ",\"device_source\":" << json_text(device_source)
        << ",\"host_bytes\":" << host_bytes << ",\"host_source\":" << json_text(host_source)
        << ",\"physical_device_bytes\":" << physical_device_bytes << ",\"emulated\":" << (emulated() ? "true" : "false")
-       << ",\"bandwidth_gbytes_ps\":" << bandwidth_gbytes_ps << ",\"units\":" << units << "}";
+       << ",\"bandwidth_gbytes_ps\":" << bandwidth_gbytes_ps << ",\"units\":" << units;
+    if (available_device_bytes) os << ",\"available_device_bytes\":" << *available_device_bytes;
+    os << "}";
     return os.str();
 }
 

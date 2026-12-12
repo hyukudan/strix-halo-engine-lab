@@ -143,6 +143,26 @@ class = "usb4"
                 ",\"memory_source\":\"declared\"") != std::string::npos,
             "effective-config topology JSON carries the override and its source");
 
+    auto live = override_topology;
+    strix::device::observe(live, 0, {"amd", "gfx1151", 120 * gib, 40, 116 * gib});
+    strix::device::observe(live, 1, {"amd", "gfx1152", 176 * gib, 0, 156 * gib});
+    auto available = plan::rank_devices(&live);
+    require(available[0].memory_bytes == 116 * gib && available[1].memory_bytes == 140 * gib,
+            "rank splitting preserves independent usage under the large rank's 160 GiB cap");
+    const auto observed_fits = [&](std::uint32_t cut) { return plan::layer_cut_fits(available, fixed, larger_layers, cut); };
+    require(plan::rank_cut(64U, 32U, available, observed_fits) == 29U, "only the 29 + 35 layer split still fits");
+    strix::device::observe(live, 1, {"amd", "gfx1152", 176 * gib, 0, 156 * gib - 1});
+    available = plan::rank_devices(&live);
+    bool refused = false;
+    try { (void)plan::rank_cut(64U, 32U, available, observed_fits); }
+    catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "one byte below the last feasible split cannot be recovered from installed memory");
+    strix::device::observe(live, 1, {"amd", "gfx1152", 176 * gib, 0, 16 * gib});
+    refused = false;
+    try { (void)plan::rank_devices(&live); }
+    catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "a known exhausted rank cannot become an unchecked rank");
+
     ranks[1].memory_gbytes_ps = ranks[0].memory_gbytes_ps;
     require(plan::rank_cut(64U, 32U, ranks, fits) == 32U, "equal bandwidth keeps the layer cut");
     ranks[1].memory_gbytes_ps = 486.0;

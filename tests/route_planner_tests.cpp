@@ -501,6 +501,42 @@ void shared_port_tests() {
             "one GB uses shared port twice plus 100 two-ms acknowledgements");
     require(std::abs(o.predicted_ms - 2222) < 1e-9 && std::abs(o.rows_per_s - 5) < 1e-9,
             "handoff total and throughput include repeated shared-port demand");
+
+    Tiny striped;
+    // The local producer retains its rated prefill attachment. Its remote
+    // consumer is reachable only over the declared peer ports.
+    for (auto& d : striped.inv.declaration.devices) if (d.id != "rtx") d.attach = {};
+    striped.inv.declaration.links = {{"slow", "rtx", "halo-a", "usb4", 16, 20, "port-a"},
+                                     {"fast", "halo-a", "rtx", "usb4", 24, 60, "port-b"}};
+    striped.model = t.model;
+    const auto combined = striped.plan();
+    const auto& handoff = option(combined, "handoff:");
+    require(handoff.selectable && handoff.transfers.size() == 1, "striped handoff refused: " + handoff.reason);
+    require(handoff.transfers[0].rate == "predicted" &&
+            handoff.transfers[0].edges == std::vector<std::string>{"link:slow", "link:fast"} &&
+            std::abs(handoff.transfers[0].ms - 206.0) < 1e-9,
+            "one GB striped over 5 GB/s plus 100 acknowledgements at 60 us, naming both ports");
+    striped.inv.declaration.links[1].port = "port-a";
+    bool refused = false;
+    try { (void)link_graph(striped.inv.declaration); }
+    catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "aliased ports cannot inflate the deployment price");
+
+    // A separate hop can contend with the second port of a striped hop.
+    striped.inv.declaration.links = {{"slow", "rtx", "halo-b", "usb4", 16, 20, "port-a"},
+                                     {"fast", "rtx", "halo-b", "usb4", 24, 60, "port-b"},
+                                     {"last", "halo-b", "halo-a", "usb4", 40, 10, "port-b"}};
+    const auto contended = striped.plan();
+    const auto& shared = option(contended, "handoff:");
+    require(shared.selectable && shared.transfers.size() == 1 && shared.transfers.front().edges.size() == 3 &&
+            std::abs(shared.transfers.front().ms - 407.0) < 1e-9,
+            "the same secondary port is busy for both 200 ms hops plus 7 ms of round trips");
+    striped.inv.declaration.links.back().port = "port-c";
+    const auto independent = striped.plan();
+    const auto& separate = option(independent, "handoff:");
+    require(separate.selectable && separate.transfers.size() == 1 &&
+            std::abs(separate.transfers.front().ms - 207.0) < 1e-9,
+            "independent hops keep the same RTT and overlap their serialization");
 }
 
 void chunk_calibration_tests() {

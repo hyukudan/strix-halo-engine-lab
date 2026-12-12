@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -8,6 +11,29 @@
 // connects two units; it carries NOMINAL useful rates, used only until a measured rate is declared, and a wider
 // uncertainty than a measurement. Rates are useful payload GB/s (decimal), not the signalling rate.
 namespace strix::device {
+
+// Host prediction for one striped hop between two ranks on distinct ports.
+// Every rail participates. One unknown rate or RTT leaves that dimension unpriced.
+struct DirectLinkCost {
+    std::size_t rails = 0;
+    double gbytes_ps = 0, rtt_us = 0, uncertainty = 0;
+
+    // A communication planner needs both the serialization rate and the
+    // round trip. Zero bandwidth keeps an incomplete hop out of its search.
+    [[nodiscard]] double bytes_per_ms() const noexcept {
+        const auto rate = gbytes_ps * 1e6;
+        return rtt_us > 0 && std::isfinite(rate) ? rate : 0;
+    }
+    [[nodiscard]] double latency_ms() const noexcept { return rtt_us / 1000.0; }
+
+    void add(double rate, double rtt, double relative_uncertainty) noexcept {
+        const auto sum = gbytes_ps + rate;
+        gbytes_ps = (!rails || gbytes_ps > 0) && rate > 0 && std::isfinite(sum) ? sum : 0;
+        rtt_us = (!rails || rtt_us > 0) && rtt > 0 && std::isfinite(rtt) ? std::max(rtt_us, rtt) : 0;
+        uncertainty = std::max(uncertainty, relative_uncertainty);
+        ++rails;
+    }
+};
 
 struct LinkClass {
     std::string_view name;

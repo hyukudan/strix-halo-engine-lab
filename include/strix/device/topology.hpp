@@ -1,6 +1,8 @@
 #pragma once
 
+#include "strix/device/budget.hpp"
 #include "strix/device/declaration.hpp"
+#include "strix/device/link_class.hpp"
 
 #include <cstdint>
 #include <string>
@@ -65,6 +67,13 @@ struct TopologyNode {
     FactSource memory_source = FactSource::unknown;
     FactSource rate_source = FactSource::unknown;   // memory_gbytes_ps
     FactSource compute_source = FactSource::unknown; // fp16_tflops / units
+    MemoryObservation observation{};
+    // Known free bytes after the rank cap. Without a snapshot this is a planning ceiling.
+    [[nodiscard]] std::uint64_t placement_bytes() const noexcept {
+        if (!observation.free_bytes) return memory_bytes;
+        const auto pool = capped_pool(observation.visible_bytes, observation.free_bytes, memory_bytes);
+        return pool ? pool->free_bytes : 0;
+    }
 };
 
 struct TopologyLink {
@@ -91,6 +100,8 @@ struct Topology {
     [[nodiscard]] const TopologyNode& local() const { return nodes.at(local_rank); }
     // Links joining two ranks (both directions), in declaration order; empty = no direct link.
     [[nodiscard]] std::vector<const TopologyLink*> links_between(std::uint32_t a, std::uint32_t b) const;
+    // One predicted striped hop, with the slowest round trip of the participating ports.
+    [[nodiscard]] DirectLinkCost direct_cost(std::uint32_t a, std::uint32_t b) const;
     // Sum of the direct links' rates (parallel links on distinct ports add); 0 = no direct link or unknown rate.
     [[nodiscard]] double direct_gbytes_ps(std::uint32_t a, std::uint32_t b) const;
     // True when every node states the same memory, memory rate and compute (the shape every pair route assumes).
@@ -128,6 +139,7 @@ struct ObservedNode {
     std::string vendor, arch;
     std::uint64_t memory_total_bytes = 0; // device-usable bytes; 0 = not observed
     std::uint32_t units = 0;
+    std::optional<std::uint64_t> memory_free_bytes{};
 };
 void observe(Topology& topology, std::uint32_t rank, const ObservedNode& observed); // throws std::invalid_argument
 

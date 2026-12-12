@@ -55,8 +55,11 @@ if(NOT GEMMA4_SESSION_BASELINE)
     target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/exl3/pack.cpp"
         "${REPO_ROOT}/src/spec/eagle/host.cpp" "${REPO_ROOT}/src/spec/mtp/assistant/host.cpp")
     target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/spec/lookup/index.cpp"
-        "${REPO_ROOT}/src/spec/selector/drafting.cpp" "${REPO_ROOT}/src/spec/lookup/context_proposer.cpp" "${REPO_ROOT}/src/gemma4/engine/deployment.cpp"
-        "${REPO_ROOT}/src/deploy/device.cpp" "${REPO_ROOT}/src/deploy/spec.cpp" "${REPO_ROOT}/src/deploy/plan.cpp")
+        "${REPO_ROOT}/src/spec/selector/drafting.cpp" "${REPO_ROOT}/src/spec/lookup/context_proposer.cpp"
+        "${REPO_ROOT}/src/gemma4/engine/deployment.cpp")
+    include("${REPO_ROOT}/cmake/StrixDeploy.cmake")
+    strix_add_deploy_tests()
+    target_link_libraries(gemma4_session_family PRIVATE strix_deploy)
     add_library(strix_gemma4_session_service STATIC "${REPO_ROOT}/src/gemma4/engine/session_service.cpp")
     target_link_libraries(strix_gemma4_session_service PUBLIC gemma4_session_family)
     # CXX-only translation checks: unresolved device symbols are never linked,

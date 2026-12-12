@@ -1,12 +1,15 @@
 // Host tests of the node topology declaration (strix/device/topology.hpp): 1, 2 equal, 2 unequal, 3 and 4 nodes,
 // invalid declarations, the legacy --rank shape, local identity, discovery and the bridge to the shared link graph.
+#include "fixtures/halo_topology.hpp"
 #include "strix/deploy/link.hpp"
+#include "strix/deploy/memory_plan.hpp"
 #include "strix/device/topology.hpp"
 
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -29,7 +32,7 @@ template <class F> void rejects(F f, const char* needle, const char* message) {
     }
     throw std::runtime_error(std::string(message) + ": accepted");
 }
-bool has(const std::string& text, const char* needle) { return text.find(needle) != std::string::npos; }
+bool has(std::string_view text, std::string_view needle) { return text.find(needle) != std::string_view::npos; }
 
 const char* kTwoEqual = R"(schema = "strix-topology-v1"
 name = "two-node-usb4"
@@ -247,6 +250,73 @@ void discovery() {
     rejects([&] { observe(d, 5, {}); }, "rank 5 is not declared", "observe rank");
 }
 
+void observed_pair() {
+    constexpr std::uint64_t gib = 1ULL << 30;
+    auto t = parse_topology(halo_fixture::pair);
+    const auto cost = t.direct_cost(1, 0);
+    require(cost.rails == 2 && cost.gbytes_ps == 5 && cost.rtt_us == 60 &&
+            cost.uncertainty == 0.10 && t.direct_gbytes_ps(0, 1) == 5, "distinct ports sum with worst RTT");
+    std::swap(t.links.front(), t.links.back());
+    require(t.direct_cost(0, 1).rtt_us == 60 && t.direct_gbytes_ps(1, 0) == 5, "port order is immaterial");
+    auto missing = t;
+    missing.links.front().gbytes_ps = 0;
+    const auto peer_path = [](const Topology& topology) {
+        return strix::deploy::best_path(strix::deploy::link_graph(to_declaration(topology)), "gorgon", "strix");
+    };
+    require(missing.direct_gbytes_ps(0, 1) == 0 && !peer_path(missing).path, "missing port rate stays unknown");
+    missing = t;
+    missing.links.front().rtt_us = 0;
+    require(missing.direct_cost(1, 0).rtt_us == 0 && !peer_path(missing).path, "missing round trip stays unknown");
+    auto fractional = t;
+    fractional.links.front().rtt_us = 60.25;
+    const auto precise = peer_path(fractional);
+    require(precise.path && precise.path->rtt_us == fractional.direct_cost(1, 0).rtt_us &&
+            precise.path->rtt_us == 60.25, "projected RTT retains fractional microseconds");
+
+    const auto before = topology_id(t);
+    rejects([&] { observe(t, 1, {"amd", "gfx1152", 150 * gib, 0, 120 * gib}); },
+            "declares 160GiB", "overlarge rank quota");
+    rejects([&] { observe(t, 1, {"amd", "gfx1152", 176 * gib, 0, 177 * gib}); },
+            "inconsistent free", "malformed usage");
+    rejects([&] { observe(t, 1, {"nvidia", "", 176 * gib, 0}); }, "declared vendor", "wrong vendor");
+    require(topology_id(t) == before && t.nodes[1].arch.empty(), "failed observation is atomic");
+
+    observe(t, 0, {"amd", "gfx1151", 120 * gib, 40, 116 * gib});
+    observe(t, 1, {"amd", "gfx1152", 176 * gib, 0, 156 * gib});
+    const auto projected = to_declaration(t);
+    const auto small = strix::deploy::plan_device(projected.devices[0], nullptr);
+    const auto large = strix::deploy::plan_device(projected.devices[1], nullptr);
+    require(small.facts.mem_total_bytes == 120 * gib && small.facts.mem_free_bytes == 116 * gib &&
+            small.budget.device_source == "observed device", "an observation supersedes a planning size");
+    require(large.facts.unified && large.budget.installed_bytes == 192 * gib &&
+            large.budget.physical_device_bytes == 176 * gib && large.facts.mem_total_bytes == 160 * gib &&
+            large.facts.mem_free_bytes == 140 * gib && large.budget.operator_device_bytes == 160 * gib,
+            "a rank projection retains installed, visible, capped and available bytes");
+    strix::deploy::RouteNeeds need;
+    need.weights_resident = 140 * gib;
+    require(!strix::deploy::plan_shape(projected.devices[1], nullptr, need).per_device.refused,
+            "free capacity fits exactly");
+    ++need.weights_resident;
+    const auto refused = strix::deploy::plan_shape(projected.devices[1], nullptr, need).per_device;
+    require(refused.refused && has(refused.refusal, std::to_string(140 * gib) + " bytes available") &&
+            has(refused.refusal, "short by 1 byte)") &&
+            has(refused.json(), "\"available_device_bytes\":" + std::to_string(140 * gib)),
+            "shape refusal reports available memory and the exact shortfall");
+    const auto graph = strix::deploy::link_graph(projected);
+    const auto path = strix::deploy::best_path(graph, "gorgon", "strix");
+    require(path.path && path.path->gbytes_ps == cost.gbytes_ps && path.path->rtt_us == cost.rtt_us &&
+            path.path->uncertainty == cost.uncertainty && graph.edges.size() == 1 &&
+            graph.edges[0].parallel.size() == 1 && graph.edges[0].source == strix::deploy::RateSource::predicted,
+            "deployment retains the same two-port hop and labels its aggregate as a prediction");
+    const auto id = topology_id(t);
+    observe(t, 1, {"amd", "gfx1152", 176 * gib, 0, 16 * gib});
+    require(t.nodes[1].placement_bytes() == 0 && topology_id(t) != id, "zero effective free is observable");
+    need.weights_resident = 1;
+    const auto empty = strix::deploy::plan_shape(to_declaration(t).devices[1], nullptr, need).per_device;
+    require(empty.refused && has(empty.json(), "\"available_device_bytes\":0") && has(empty.refusal, "0 bytes available"),
+            "exhaustion stays distinct from a missing snapshot");
+}
+
 void command_line() {
     std::vector<std::string> words{"bin", "--rank", "1", "--topology", "c.toml", "--transport", "usb4-auto", "--node", "b"};
     std::vector<char*> argv;
@@ -278,6 +348,7 @@ int main() {
         invalid();
         legacy();
         discovery();
+        observed_pair();
         command_line();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

@@ -53,6 +53,8 @@ struct MemoryBudget {
     // A profile may describe installed capacity or measured visibility. Neither is an operator quota.
     std::uint64_t installed_bytes = 0;
     std::uint64_t operator_device_bytes = 0;
+    // Only set for a plan with a supplied snapshot. Zero is an exhausted device.
+    std::optional<std::uint64_t> available_device_bytes{};
     [[nodiscard]] std::uint64_t device_limit() const noexcept {
         if (!physical_device_bytes) return device_bytes;
         return device_bytes ? std::min(device_bytes, physical_device_bytes) : physical_device_bytes;
@@ -89,7 +91,8 @@ struct UmaBudget {
                                     std::optional<std::uint64_t> aperture = {});
 
 // gpu: the bound (or planned) GPU entry; host: the declared cpu unit or nullptr; physical: the card's reported memory
-// (0 = unknown, e.g. planning). Throws std::invalid_argument when a declared budget exceeds `physical`.
+// (0 = unknown, e.g. planning). An observed topology can supply the visible total and free bytes.
+// An explicit memory_gib above visibility is refused. Specified unified capacity is bounded by visibility.
 [[nodiscard]] MemoryBudget resolve_budget(const Descriptor& gpu, const Descriptor* host, std::uint64_t physical,
                                           const BudgetOverrides& overrides = {});
 

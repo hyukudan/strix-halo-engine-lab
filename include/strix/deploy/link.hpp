@@ -19,7 +19,7 @@
 // declaration carries a per-direction probe.
 namespace strix::deploy {
 
-enum class RateSource { measured, nominal, unknown, integrated };
+enum class RateSource { measured, nominal, unknown, integrated, predicted };
 [[nodiscard]] std::string_view rate_source_name(RateSource source) noexcept;
 
 struct LinkEdge {
@@ -31,6 +31,9 @@ struct LinkEdge {
     double rtt_us = 0;
     double uncertainty = 0; // relative half-width of gbytes_ps
     RateSource source = RateSource::unknown;
+    // Additional ports striped with resource. Rate and RTT above cover the whole hop.
+    struct Rail { std::string name, resource; };
+    std::vector<Rail> parallel{};
 };
 
 struct LinkGraph {

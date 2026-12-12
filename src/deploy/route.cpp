@@ -220,6 +220,7 @@ std::string rate_of(const Ctx& c, const LinkPath& p) {
     RateSource worst = RateSource::integrated;
     for (const auto i : p.edges) {
         const auto s = c.graph.edges[i].source;
+        if (s == RateSource::predicted) return std::string(rate_source_name(s));
         if (s == RateSource::nominal || (s == RateSource::measured && worst == RateSource::integrated)) worst = s;
     }
     return std::string(rate_source_name(worst));
@@ -227,7 +228,11 @@ std::string rate_of(const Ctx& c, const LinkPath& p) {
 RouteTransfer transfer(const Ctx& c, std::string what, const std::vector<std::string>& from, const std::vector<std::string>& to,
                        const LinkPath& p, std::uint64_t bytes, double ms) {
     RouteTransfer t{std::move(what), join(from), join(to), {}, bytes, ms, rate_of(c, p)};
-    for (const auto i : p.edges) t.edges.push_back(c.graph.edges[i].name);
+    for (const auto i : p.edges) {
+        const auto& hop = c.graph.edges[i];
+        t.edges.push_back(hop.name);
+        for (const auto& rail : hop.parallel) t.edges.push_back(rail.name);
+    }
     return t;
 }
 std::uint64_t messages(const Protocol& p, std::uint64_t bytes) {
@@ -244,7 +249,10 @@ double shared_ms(const Ctx& c, const Protocol& protocol,
         for (const auto i : p.edges) {
             const auto& e = c.graph.edges[i];
             if (e.source == RateSource::integrated) continue;
-            busy[e.resource] += static_cast<double>(bytes) / (e.gbytes_ps * 1e6);
+            // Proportional striping occupies every participating port for the same duration.
+            const auto time = static_cast<double>(bytes) / (e.gbytes_ps * 1e6);
+            busy[e.resource] += time;
+            for (const auto& rail : e.parallel) busy[rail.resource] += time;
         }
     }
     double worst = 0;
@@ -414,7 +422,30 @@ RoutePlan native_route(const Ctx& c, const NativePairPrefill& prefill) {
 
 } // namespace
 
-Plan resolve_native_route(const Spec& spec, const std::vector<DeviceFacts>& facts, const RouteProvider& provider) {
+std::vector<device::Link> planning_links(Spec& spec, const device::Declaration& declaration,
+                                         std::string_view from, std::string_view to) {
+    std::vector<device::Link> selected;
+    for (const auto& link : declaration.links) {
+        if ((link.a == from && link.b == to) || (link.a == to && link.b == from))
+            selected.push_back(link);
+    }
+    if (selected.empty()) return selected;
+    spec.link = selected.front().link;
+    if (selected.size() == 1) {
+        spec.link_gbps_measured = selected.front().gbps_measured;
+        spec.link_rtt_us_measured = selected.front().rtt_us_measured;
+    } else {
+        // Individual measurements cannot attest to concurrent goodput.
+        spec.link_gbps_measured = 0;
+        spec.link_rtt_us_measured = 0;
+        for (const auto& link : selected)
+            if (link.link != spec.link) spec.link = "parallel";
+    }
+    return selected;
+}
+
+Plan resolve_native_route(const Spec& spec, const std::vector<DeviceFacts>& facts, const RouteProvider& provider,
+                          std::span<const device::Link> pair_links) {
     Inventory inventory;
     for (std::size_t i = 0; i < facts.size(); ++i) {
         device::Descriptor descriptor;
@@ -422,10 +453,33 @@ Plan resolve_native_route(const Spec& spec, const std::vector<DeviceFacts>& fact
         inventory.facts.emplace(descriptor.id, facts[i]);
         inventory.declaration.devices.push_back(std::move(descriptor));
     }
-    if (facts.size() == 2) {
-        const auto link = spec.link == "usb4auto" || spec.link == "usb4-auto" ||
-            spec.link == "usb4gpu" || spec.link == "usb4-gpu" ? "usb4" : spec.link;
-        inventory.declaration.links.push_back({"pair", "rank-0", "rank-1", link,
+    const auto transport = spec.link == "usb4auto" || spec.link == "usb4-auto" ||
+        spec.link == "usb4gpu" || spec.link == "usb4-gpu" ? "usb4" : spec.link;
+    // The rank exchange and the transfer envelope must describe the same
+    // declared pair. Explicit inventory links or transport measurements win.
+    std::vector<device::Link> projected;
+    if (facts.size() == 2 && pair_links.empty() && spec.link_gbps_measured == 0 && !spec.link_rtt_us_measured) {
+        const auto* topology = device::resolved_process_topology();
+        if (topology && topology->size() == 2 && device::topology_declared()) {
+            auto declaration = device::to_declaration(*topology);
+            for (auto& link : declaration.links)
+                if (link.link == transport) projected.push_back(std::move(link));
+            pair_links = projected;
+        }
+    }
+    if (!pair_links.empty()) {
+        if (facts.size() != 2) throw std::invalid_argument("deployment: peer links require a rank pair");
+        const auto& first = pair_links.front();
+        for (auto link : pair_links) {
+            if (!((link.a == first.a && link.b == first.b) || (link.b == first.a && link.a == first.b)))
+                throw std::invalid_argument("deployment: parallel links have different endpoints");
+            if (pair_links.size() == 1) link.name = "pair"; // v1 transfer receipt
+            link.a = "rank-0";
+            link.b = "rank-1";
+            inventory.declaration.links.push_back(std::move(link));
+        }
+    } else if (facts.size() == 2) {
+        inventory.declaration.links.push_back({"pair", "rank-0", "rank-1", transport,
             spec.link_gbps_measured, spec.link_rtt_us_measured, {}});
     }
     RouteRequest request;
