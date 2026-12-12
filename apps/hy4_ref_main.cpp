@@ -6,6 +6,7 @@
 #include "hy4/ref/hy4_host_ref.hpp"
 #if defined(STRIX_HY4_INTEL)
 #include "intel/core/reference.hpp"
+#include "strix/device/gate.hpp"
 #else
 #include "strix/core/dense_reference.hpp"
 #endif
@@ -57,6 +58,9 @@ std::uint64_t fnv(const std::vector<float>& v) {
 }
 
 int run(int argc, char** argv) {
+#if defined(STRIX_HY4_INTEL)
+    const auto selection = strix::device::take_command_line(argc, argv);
+#endif
     std::vector<std::filesystem::path> parts;
     std::vector<std::uint32_t> prompt;
     std::string backend = "cpu";
@@ -91,11 +95,17 @@ int run(int argc, char** argv) {
     }
     if (parts.empty() || prompt.empty())
         throw std::invalid_argument("usage: strix-hy4-ref PART1.gguf [PART2.gguf] --ids 1,2,3 | --ids-file F [--gen N] "
-                                    "[--threads T] [--top K] [--layers N] [--backend cpu|intel]");
+                                    "[--threads T] [--top K] [--layers N] [--backend cpu|intel] "
+                                    "[--devices FILE] [--device-id ID] [--device-profile NAME]");
     std::unique_ptr<strix::core::RoutedReference> operators;
+#if defined(STRIX_HY4_INTEL)
+    if (backend != "intel" && (!selection.devices_path.empty() || !selection.select.empty() || !selection.profile.empty()))
+        throw std::invalid_argument("device selection requires --backend intel");
+#endif
     if (backend == "intel") {
 #if defined(STRIX_HY4_INTEL)
-        operators = strix::intel::open_routed_reference();
+        operators = strix::intel::open_routed_reference(strix::intel::LinearPolicy::reference,
+                                                       strix::intel::reference_options(selection));
 #else
         throw std::runtime_error("Intel backend is absent from this build");
 #endif

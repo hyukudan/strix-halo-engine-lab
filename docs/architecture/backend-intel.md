@@ -17,6 +17,27 @@ No model names appear under `src/intel`. A model binds a shared core by filling 
 `dense::Q8A8View`, corresponding data fields to `f16_dense_tall::q8a8::View`, without its launch-only `tile0`).
 The portable view and oracle still need extraction into `src/core` and adoption by both launches.
 
+## Device selection
+
+The Gemma and Hy4 Intel references require a declared discrete Xe2 Arc GPU
+with device USM. Pass `--devices FILE` and, when needed, `--device-id ID`
+or use `STRIX_DEVICES` and `STRIX_DEVICE`. The usual `--device-profile NAME`
+or `STRIX_DEVICE_PROFILE` override applies to the shared memory budget.
+The Gemma inspection path leaves the queue unopened.
+
+The shared start gate uses the Intel Level Zero GPUs visible to the process.
+It preserves the caller's visibility restrictions. UUID or PCI address must
+match the declaration. Exclusions, ambiguous matches and disagreements
+between the two identities prevent queue creation. The queue uses the same
+device object that was enumerated. The startup receipt identifies the actual
+device. A runtime ordinal is valid only for that enumeration.
+
+Host inventory uses `xpu-smi discovery --dump 1,2,4,11,16,24`. It locates
+columns by name, checks the entire 16-bit hexadecimal PCI device ID and
+rejects duplicate ordinals or physical identities. Unitless physical memory
+is in MiB. Explicit KiB, MiB and GiB units are binary, and kB, MB and GB
+are decimal. Reference admission works independently of this utility.
+
 ## Synchronous scalar references
 
 `open_reference` and `open_routed_reference` accept shared
@@ -30,8 +51,10 @@ Both schedules stage borrowed spans in owned host memory. They publish results
 only after successful completion, including both route outputs and in-place
 normalization and rotation. An execution error poisons the queue. A successful
 drain permits retirement even after an asynchronous error. If completion stays
-unknown, the reference quarantines potentially active device and host storage
-for the rest of the process. Discard the failed reference.
+unknown, the reference quarantines the native queue and potentially active
+device and host storage for the rest of the process. Completion errors distinguish a throwing wait
+from an asynchronous error and include the first available exception message.
+Discard the failed reference.
 
 Supply a fresh `ReferenceStats` through `options.stats` to count accepted
 commands, payload bytes, waits, device allocations and live bytes. Wait time
@@ -55,8 +78,8 @@ projection still needs the entire image and a later gather reuses it. Decoded
 FP32 coefficients and mutable activation, routing and state spans are borrowed
 per call. Reuse never skips their uploads. The `selected_expert_bytes` counter
 is the subset of `fp32_weight_bytes` used for selected expert projections.
-The live allocation limit includes
-cached images and scratch. A rejected allocation before submission leaves the
+The live allocation limit includes cached images and scratch. A rejected
+allocation before submission leaves the
 queue usable. Hardware allocation limits provide a ceiling, with no guarantee
 that free memory will suffice.
 
@@ -76,7 +99,7 @@ that free memory will suffice.
 | `v_wmma_f32_16x16x16_f16_w32` (`Half16`, `Float8`) | `joint_matrix<sub_group, half, use::a, 8, 16>` x `<half, use::b, 16, 16>` -> `<float, accumulator, 8, 16>`; or ESIMD `xmx::dpas<8, 8>` |
 | `_Float16`, ext_vector_type | `sycl::half`, `sycl::vec` / `marray`; the reference kernels use the bit-exact `intel::fp16` |
 | `__builtin_amdgcn_exp2f` | `sycl::native::exp2` (FAST class only; precise policies keep `sycl::exp2`) |
-| device gate `bind_hip` / `bind_cuda` | `xpu-smi` listing (`query_xpu_smi`), then `ONEAPI_DEVICE_SELECTOR=level_zero:<n>`, confirmed by `SyclEnumerator` |
+| device gate `bind_hip` / `bind_cuda` | `start_gate` with `SyclEnumerator` and a queue bound to its selected device |
 
 Shared cores and their Intel form:
 
@@ -100,7 +123,7 @@ Memory budgeting stays in the shared layer: the backend reports `global_bytes` a
 |---|---|---|
 | Compiler | oneAPI DPC++ `icpx -fsycl` (Base Toolkit 2025.x), or the open-source intel/llvm `clang++ -fsycl` | `icx` / `icx-cl -fsycl` from the Base Toolkit, inside a VS 2022 developer prompt after `setvars.bat` |
 | Runtime | Level Zero loader + `intel-compute-runtime` (xe or i915 kernel driver; Arc B needs a 6.12+ kernel with `xe`) | Arc / Core Ultra graphics driver (ships Level Zero) |
-| Tools | `sycl-ls`, `xpu-smi`, `unitrace`, VTune | `sycl-ls`, VTune; `xpu-smi` is Linux first: the gate falls back to `SyclEnumerator` |
+| Tools | `sycl-ls`, `xpu-smi`, `unitrace`, VTune | `sycl-ls`, VTune |
 | AOT targets | `-fsycl-targets=intel_gpu_bmg_g21,intel_gpu_lnl_m,intel_gpu_ptl_h` | same |
 
 Configure:
@@ -118,9 +141,12 @@ cmake -B build-sycl -G Ninja -DCMAKE_CXX_COMPILER=icpx -DSTRIX_BACKEND_INTEL=ON
 compiles; otherwise it prints one status line and builds the host part. `STRIX_BACKEND_INTEL` is OFF by default and
 nothing in the HIP or CUDA configuration changes.
 
-Host regressions include independent FP32 bit patterns and injected SYCL boundary failures using a test double.
-These do not compile against oneAPI or execute on a device. Qualification still requires a real SYCL build,
-device/reference execution gates with an explicit arithmetic identity, and device-gate integration.
+Host regressions include independent FP32 bit patterns, simulated device
+reordering and injected submission and completion failures. The CPU queue
+double runs the scalar bodies and compares full outputs and state between
+schedules. The Intel workflow also builds the oneAPI targets with and without
+matrix support. Hardware qualification still requires native device selection,
+execution, arithmetic identity and complete workload receipts.
 
 ## 3. What ports first
 
@@ -170,8 +196,8 @@ which models fit without the host-tier path. Lunar Lake has 32 GB at most, so it
 
 1. (done here) `STRIX_BACKEND_INTEL`, device listing (`src/device/xpu_smi.cpp`, `include/strix/device/intel_enumerator.hpp`),
    backend interface with no-SYCL stubs, reference dense kernel, host tests.
-2. Build the SYCL branch with icpx; a `bind_intel` gate entry next to `bind_hip` / `bind_cuda` (pin
-   `ONEAPI_DEVICE_SELECTOR`, confirm by UUID, print the receipt line).
+2. Verify the SYCL build and physical device receipt on a machine with multiple
+   GPUs, including reordered and restricted visibility.
 3. Device test: reference q8a8 kernel on device vs host reference (bit-exact: same code, scalar order).
 4. `arch/xe2` XMX dense tile behind `enqueue_dense_q8a8`; measure against the bytes and FLOPS peaks above with a
    predicted figure written before the change.

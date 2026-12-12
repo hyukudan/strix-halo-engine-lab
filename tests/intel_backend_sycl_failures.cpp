@@ -1,13 +1,17 @@
 // Exercises the actual backend.cpp SYCL branch with a host fault-injection double.
 #include "intel/core/backend.hpp"
 #include "intel/core/reference.hpp"
+#include "strix/device/gate.hpp"
 #include <sycl/sycl.hpp>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <vector>
 #ifdef _MSC_VER
 #include <crtdbg.h>
 #endif
@@ -96,12 +100,72 @@ void missing_reference_device() {
         bool declined = false;
         try { open(); }
         catch (const std::runtime_error& error) {
-            declined = std::string_view(error.what()) == "no Level Zero GPU at ordinal 0";
+            declined = std::string_view(error.what()).find("no intel device is visible") != std::string_view::npos;
         }
         require(declined && inject::live == 0, "missing Level Zero device must refuse without owning a queue");
     };
     check([] { (void)open_reference(); });
     check([] { (void)open_routed_reference(LinearPolicy::xmx_fp16_f32_v1); });
+}
+
+void selected_reference_device() {
+    using Facts = inject::DeviceInfo;
+    const Facts main;
+    const Facts second{"0000:04:00.0", 2};
+    const Facts integrated{"0000:00:02.0", 3, 0x8086U, 0x64a0U};
+    const Facts foreign{"0000:03:00.0", 1, 0x1234U};
+    const Facts other_backend{"0000:03:00.0", 1, 0x8086U, 0xe200U, false};
+    const auto select = [](std::vector<Facts> list, unsigned char uuid) {
+        inject::devices = std::move(list);
+        const auto count = inject::enumerations;
+        const auto queues = inject::queues.size();
+        const auto reference = open_reference();
+        require(reference && inject::enumerations == count + 1 && inject::queues.size() == queues + 1,
+                "selected device must come from one snapshot");
+        require(inject::queues.back()->selected.uuid == uuid, "wrong physical device");
+    };
+    select({other_backend, foreign, integrated, second, main}, 1);
+    select({main, second}, 1);
+    select({Facts{"", 1}}, 1); // UUID only
+    select({Facts{"0000:03:00.0", 0}}, 0); // PCI only
+
+    inject::devices = {main, second};
+    {
+        auto options = reference_options({{}, "alternate", {}});
+        options.gather_image_limit = 0;
+        auto dense = open_reference(options);
+        require(inject::queues.back()->selected.uuid == 2, "explicit selection overrides environment");
+        std::array<std::uint8_t, 128 * 34> table{};
+        std::array<float, 32> output{};
+        bool refused = false;
+        try { dense->gather({table.data(), 128, 32, 34}, 0, output); }
+        catch (const std::length_error&) { refused = true; }
+        require(refused && !inject::queues.back()->allocations, "declared budget must bound the reference");
+        auto routed = open_routed_reference(LinearPolicy::reference, options);
+        require(routed && inject::queues.back()->selected.uuid == 2, "routed reference uses the same device gate");
+    }
+
+    const auto deny = [](std::vector<Facts> list, std::string_view expected, ReferenceOptions options = {}) {
+        inject::devices = std::move(list);
+        const auto queues = inject::queues.size();
+        bool refused = false;
+        try { (void)open_reference(options); }
+        catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find(expected) != std::string_view::npos;
+        }
+        require(refused && !inject::live && inject::queues.size() == queues, "invalid binding must fail before queue creation");
+    };
+    deny({second}, "not visible");
+    deny({main, main}, "ambiguous identity");
+    deny({Facts{"0000:07:00.0", 1}}, "ambiguous identity");
+    deny({Facts{"0000:03:00.0", 7}}, "ambiguous identity");
+    deny({Facts{"", 0}}, "not visible");
+    deny({Facts{"0000:03:00.0", 1, 0x8086U, 0x64a0U}}, "arch");
+    deny({Facts{"0000:03:00.0", 1, 0x8086U, 0xe200U, true, false}}, "device USM");
+    deny({Facts{"0000:05:00.0", 5}}, "excluded", reference_options({{}, "blocked", {}}));
+    deny({other_backend, foreign}, "no intel device is visible");
+    Queue raw;
+    require(open_queue(0, &raw, nullptr) == Status::unsupported && !raw.impl, "foreign vendor in raw queue");
 }
 
 void failed_completion() {
@@ -118,7 +182,10 @@ void failed_completion() {
         bool failed = false;
         try { reference->gather({packed.data(), 1, 32, 34}, 0, output); }
         catch (const std::runtime_error& error) {
-            failed = std::string_view(error.what()).starts_with("Intel reference completion: device_error");
+            const std::string_view message(error.what());
+            failed = message.starts_with("Intel reference completion: device_error") &&
+                     message.find(unknown ? "wait threw" : "asynchronous error") != std::string_view::npos &&
+                     message.find("injected SYCL failure") != std::string_view::npos;
         }
         reference.reset();
         inject::fault = inject::Fault::none;
@@ -150,11 +217,16 @@ int main(int argc, char** argv) {
     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
     try {
+        const auto fixture = std::filesystem::path(__FILE__).parent_path() / "intel_sycl_stub" / "devices.toml";
+        strix::device::set_process_environment("STRIX_DEVICES", fixture.string());
+        strix::device::set_process_environment("STRIX_DEVICE", "main");
+        strix::device::set_process_environment("STRIX_DEVICE_PROFILE", "");
         const std::string_view name = argc == 2 ? argv[1] : "";
         if (name == "async") async_failures();
         else if (name == "sync") sync_failures();
         else if (name == "open") open_failures();
         else if (name == "reference") missing_reference_device();
+        else if (name == "selection") selected_reference_device();
         else if (name == "completion") failed_completion();
         else if (name == "submission") intel_reference_submission_test();
         else if (name == "drain") intel_reference_drain_test();

@@ -33,10 +33,11 @@ struct Results {
     std::array<float, 3> weights{};
 };
 
-Results exercise(bool batched) {
+Results exercise(bool batched, bool reuse) {
     auto stats = std::make_shared<intel::ReferenceStats>();
     intel::ReferenceOptions options;
     options.batch_submissions = batched;
+    options.reuse_scratch = reuse;
     options.stats = stats;
     auto ref = intel::open_reference(options);
     const auto queue = fake::queues.back();
@@ -85,6 +86,7 @@ Results exercise(bool batched) {
             queue->pending.empty(), "synchronous reference counters");
     require(stats->gather.calls == 2 && stats->q8_linear.calls == 1 && stats->rms_norm.calls == 1 &&
             stats->rope.calls == 1 && stats->attention.calls == 1, "empty rotation must not create a stage");
+    require((stats->scratch_hits != 0) == reuse, "scratch and batching must be independent");
     ref.reset();
     require(stats->live_bytes == 0 && stats->allocations == stats->releases, "retire all dense operands");
 
@@ -122,16 +124,38 @@ Results exercise(bool batched) {
 
 void intel_reference_submission_test() {
     fake::execute = true;
-    const auto control = exercise(false);
-    const auto batch = exercise(true);
-    require(same(control.embedding, batch.embedding) && same(control.linear, batch.linear) &&
-            same(control.norm, batch.norm) && same(control.rotary, batch.rotary) &&
-            same(control.attention, batch.attention) && same(control.routed, batch.routed) &&
-            same(control.ids, batch.ids) && same(control.weights, batch.weights), "operator output bits changed");
+    const auto control = exercise(false, false);
+    for (const auto& candidate : {exercise(true, false), exercise(false, true), exercise(true, true)}) {
+        require(same(control.embedding, candidate.embedding) && same(control.linear, candidate.linear) &&
+                same(control.norm, candidate.norm) && same(control.rotary, candidate.rotary) &&
+                same(control.attention, candidate.attention) && same(control.routed, candidate.routed) &&
+                same(control.ids, candidate.ids) && same(control.weights, candidate.weights), "operator output bits changed");
+    }
 }
 
 void intel_reference_drain_test() {
     fake::execute = true;
+    {
+        intel::ReferenceOptions options;
+        options.stats = std::make_shared<intel::ReferenceStats>();
+        auto ref = intel::open_reference(options);
+        const auto queue = fake::queues.back();
+        const auto live = fake::live;
+        queue->fail_from_wait = 3; // cold upload and kernel complete, download and drain throw
+        std::array<std::uint8_t, 34> packed{};
+        std::array<float, 32> output{};
+        output.fill(-7.0F);
+        const auto original = output;
+        bool failed = false;
+        try { ref->gather({packed.data(), 1, 32, 34}, 0, output); }
+        catch (const std::runtime_error&) { failed = true; }
+        ref.reset();
+        require(failed && queue->completed == 2 && queue->pending.size() == 1 && fake::live == live &&
+                queue->releases == 1 && options.stats->quarantined_bytes == sizeof(output),
+                "late failure must retain the queue and readback, retiring the completed image");
+        fake::drain(queue, queue->submitted);
+        require(same(output, original), "late readback published to a borrowed destination");
+    }
     enum class Failure { second_kernel, download, async, first_wait, both_waits };
     for (const auto failure : {Failure::second_kernel, Failure::download, Failure::async,
                                Failure::first_wait, Failure::both_waits}) {

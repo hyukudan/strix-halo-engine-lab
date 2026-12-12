@@ -19,6 +19,8 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string_view>
+#include <vector>
 #include "strix/env_flags.hpp"
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
 #include "device/hip_cost_identity.hpp"
@@ -31,25 +33,37 @@ LinearRecipe cuda_projection();
 void bind_cuda_cli(int&, char**);
 #endif
 
-// Both executable shells share the backend selection at the device gate.
-void bind_main_device(int& argc, char** argv) {
-    bool cuda = false, inspect = false;
+namespace {
+struct MainSelection {
+    std::string_view backend;
+    bool inspect = false;
+};
+MainSelection main_selection(int argc, char** argv) {
+    MainSelection selection;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--backend" && i + 1 < argc) cuda = std::string_view(argv[++i]) == "cuda";
-        inspect |= arg == "--help" || arg == "--print-effective-config" || arg == "--deploy-check";
+        if (arg == "--backend" && i + 1 < argc) selection.backend = argv[++i];
+        selection.inspect |= arg == "--help" || arg == "--print-effective-config" || arg == "--deploy-check";
     }
-    if (!cuda) {
+    return selection;
+}
+} // namespace
+
+// Both executable shells share the backend selection at the device gate.
+void bind_main_device(int& argc, char** argv) {
+    const auto selection = main_selection(argc, argv);
+    // The Intel reference binds the selected physical device when opened.
+    // Leave its flags for parse_options, including on inspection-only paths.
+    if (selection.backend == "intel") return;
+    if (selection.backend != "cuda") {
         device::bind_hip_main(argc, argv);
         return;
     }
 #ifdef STRIX_GEMMA4_CUDA_BACKEND
-    if (!inspect) {
+    if (!selection.inspect) {
         bind_cuda_cli(argc, argv);
         return;
     }
-#else
-    (void)inspect;
 #endif
     (void)device::take_command_line(argc, argv);
 }
@@ -208,6 +222,13 @@ DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider 
 }
 Options parse_options(int argc, char** argv) {
     Options o;
+    std::vector<char*> arguments;
+    if (main_selection(argc, argv).backend == "intel") {
+        // prepare_serve still inspects the original argument list after parsing.
+        arguments.assign(argv, argv + argc);
+        o.device_selection = device::take_command_line(argc, arguments.data());
+        argv = arguments.data();
+    }
     strix::serve::SamplingCli sampling;
     auto selected = profile::Name::standard;
     session::kv_precision::Request kv_request;
@@ -378,7 +399,7 @@ Runtime::Runtime(const Options& o) {
             throw std::invalid_argument("Intel reference requires the Gemma E4B Q8_0 GGUF contract");
         if (!o.draft.empty() || !o.draft_eagle.empty() || !o.draft_mtp.empty() || o.request.dflash == DraftMode::on)
             throw std::invalid_argument("Intel reference runs without a drafter");
-        if (!o.inspect) reference = intel::open_reference();
+        if (!o.inspect) reference = intel::open_reference(intel::reference_options(o.device_selection));
 #else
         throw std::invalid_argument("Intel reference backend is not built");
 #endif

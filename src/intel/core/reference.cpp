@@ -4,11 +4,13 @@
 
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace strix::intel {
 
-ReferenceOptions reference_options() {
+ReferenceOptions reference_options(device::CommandLine selection) {
     ReferenceOptions options;
+    options.selection = std::move(selection);
     options.batch_submissions = envcfg::flag("STRIX_INTEL_REFERENCE_BATCH", false, EnvFlagMatch::exact);
     options.reuse_scratch = envcfg::flag("STRIX_INTEL_REFERENCE_REUSE", false, EnvFlagMatch::exact);
     options.gather_image_limit = envcfg::number<std::uint64_t>("STRIX_INTEL_GATHER_IMAGE_BYTES", 0);
@@ -19,7 +21,7 @@ ReferenceOptions reference_options() {
 std::string_view reference_refusal(Status status, const Capabilities& caps) noexcept {
     switch (status) {
         case Status::not_built: return "Intel reference requires a SYCL build";
-        case Status::unsupported: return "no Level Zero GPU at ordinal 0";
+        case Status::unsupported: return "no eligible Intel Level Zero GPU";
         case Status::ok: break;
         default: return "failed to open the Level Zero GPU queue";
     }

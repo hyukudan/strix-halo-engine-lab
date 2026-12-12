@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/device/gate.hpp"
+
 #include <cstdint>
 #include <memory>
 
@@ -35,9 +37,11 @@ struct ReferenceOptions {
     std::uint64_t device_bytes = 0;
     std::shared_ptr<ReferenceStats> stats;
     bool print_stats = false;
+    // Applied by the shared start gate to the runtime's visible devices.
+    device::CommandLine selection;
 };
 
 // Both model adapters resolve the same defaults when opening a reference.
-[[nodiscard]] ReferenceOptions reference_options();
+[[nodiscard]] ReferenceOptions reference_options(device::CommandLine selection = {});
 
 } // namespace strix::intel

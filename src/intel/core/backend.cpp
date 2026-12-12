@@ -9,6 +9,7 @@
 #include "xmx_sycl.hpp"
 #endif
 #include <atomic>
+#include <exception>
 #include <memory>
 #include <utility>
 #endif
@@ -27,13 +28,26 @@ const char* status_name(Status status) noexcept {
 
 #if defined(STRIX_HAVE_SYCL) && STRIX_HAVE_SYCL
 namespace {
+struct AsyncFailure {
+    std::atomic_bool failed{false}, recorded{false};
+    std::exception_ptr first;
+
+    void remember(sycl::exception_list& errors) noexcept {
+        if (errors.size() == 0 || failed.exchange(true, std::memory_order_relaxed)) return;
+        // Only the first handler writes the exception. A racing wait can see
+        // failure immediately and only reads the payload after publication.
+        first = *errors.begin();
+        recorded.store(true, std::memory_order_release);
+    }
+};
+
 struct QueueState {
     // The handler owns its state too, including while the SYCL queue is destroyed.
-    std::shared_ptr<std::atomic_bool> failed = std::make_shared<std::atomic_bool>(false);
+    std::shared_ptr<AsyncFailure> failure = std::make_shared<AsyncFailure>();
     sycl::queue queue;
     explicit QueueState(const sycl::device& d)
-        : queue(d, [error = failed](sycl::exception_list errors) noexcept {
-              if (errors.size() != 0) error->store(true, std::memory_order_relaxed);
+        : queue(d, [error = failure](sycl::exception_list errors) noexcept {
+              error->remember(errors);
           }, sycl::property::queue::in_order{}) {}
 };
 QueueState* q(Queue queue) { return static_cast<QueueState*>(queue.impl); }
@@ -50,6 +64,27 @@ template <class F> Status status_boundary(F&& action) noexcept {
 
 sycl::queue& detail::native_queue(Queue queue) { return q(queue)->queue; }
 
+Capabilities detail::capabilities(const sycl::device& d) {
+    Capabilities caps;
+    if (d.has(sycl::aspect::ext_intel_device_id))
+        caps.arch = device::intel_arch_from_device_id(d.get_info<sycl::ext::intel::info::device::device_id>());
+    caps.compute_units = d.get_info<sycl::info::device::max_compute_units>();
+    caps.global_bytes = d.get_info<sycl::info::device::global_mem_size>();
+    caps.max_allocation_bytes = d.get_info<sycl::info::device::max_mem_alloc_size>();
+    caps.local_bytes = d.get_info<sycl::info::device::local_mem_size>();
+    caps.integrated = device::intel_arch_integrated(caps.arch);
+#if defined(STRIX_HAVE_SYCL_MATRIX)
+    caps.xmx = query_xmx(d);
+    if (caps.xmx) caps.subgroup = arch::xe2::kSubgroup;
+#endif
+    caps.device_usm = d.has(sycl::aspect::usm_device_allocations);
+    return caps;
+}
+
+void detail::create_native_queue(Queue& queue, const sycl::device& d) {
+    queue.impl = new QueueState(d);
+}
+
 bool sycl_built() noexcept { return true; }
 
 Status open_queue(int ordinal, Queue* queue, Capabilities* caps) {
@@ -58,24 +93,10 @@ Status open_queue(int ordinal, Queue* queue, Capabilities* caps) {
         int seen = 0;
         for (const auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
             if (d.get_backend() != sycl::backend::ext_oneapi_level_zero || seen++ != ordinal) continue;
-            auto pending = std::make_unique<QueueState>(d);
-            Capabilities fresh;
-            if (caps) {
-                if (d.has(sycl::aspect::ext_intel_device_id))
-                    fresh.arch = device::intel_arch_from_device_id(d.get_info<sycl::ext::intel::info::device::device_id>());
-                fresh.compute_units = d.get_info<sycl::info::device::max_compute_units>();
-                fresh.global_bytes = d.get_info<sycl::info::device::global_mem_size>();
-                fresh.max_allocation_bytes = d.get_info<sycl::info::device::max_mem_alloc_size>();
-                fresh.local_bytes = d.get_info<sycl::info::device::local_mem_size>();
-                fresh.integrated = device::intel_arch_integrated(fresh.arch);
-#if defined(STRIX_HAVE_SYCL_MATRIX)
-                fresh.xmx = detail::query_xmx(d);
-                if (fresh.xmx) fresh.subgroup = arch::xe2::kSubgroup;
-#endif
-                fresh.device_usm = d.has(sycl::aspect::usm_device_allocations);
-                *caps = std::move(fresh);
-            }
-            queue->impl = pending.release();
+            if (!device::intel_level_zero(d)) return Status::unsupported;
+            auto fresh = caps ? detail::capabilities(d) : Capabilities{};
+            detail::create_native_queue(*queue, d);
+            if (caps) *caps = std::move(fresh);
             return Status::ok;
         }
         return Status::unsupported;
@@ -118,12 +139,15 @@ Status copy(Queue queue, void* dst, const void* src, std::size_t bytes) {
 }
 
 detail::Completion detail::wait_queue(Queue queue) noexcept {
-    if (!q(queue)) return {Status::invalid, false};
+    if (!q(queue)) return {Status::invalid, false, {}};
     try {
         q(queue)->queue.wait_and_throw();
-        return {q(queue)->failed->load(std::memory_order_relaxed) ? Status::device_error : Status::ok, true};
+        const auto& failure = *q(queue)->failure;
+        if (!failure.failed.load(std::memory_order_relaxed)) return {Status::ok, true, {}};
+        return {Status::device_error, true, failure.recorded.load(std::memory_order_acquire)
+            ? failure.first : std::exception_ptr{}};
     } catch (...) {
-        return {Status::device_error, false};
+        return {Status::device_error, false, std::current_exception()};
     }
 }
 

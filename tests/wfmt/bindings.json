@@ -1256,6 +1256,7 @@
       "status": "incumbent",
       "capture": "legacy-public-entrypoint",
       "operations": [
+        "q8_scale",
         "row_bytes",
         "run_reference",
         "supported"

@@ -1,4 +1,4 @@
-if(NOT TARGET strix_intel_core)
+if(NOT STRIX_BACKEND_INTEL OR NOT TARGET strix_intel_core)
     return()
 endif()
 

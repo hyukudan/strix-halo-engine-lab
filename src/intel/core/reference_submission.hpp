@@ -2,6 +2,7 @@
 
 #include "backend_sycl.hpp"
 #include "reference.hpp"
+#include "strix/device/intel_enumerator.hpp"
 #include "strix/session/backend.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <span>
@@ -32,7 +34,9 @@ class ReferenceTransfers final : private session::Backend {
     };
     struct QueueOwner {
         Queue handle;
-        ~QueueOwner() { close_queue(handle); }
+        bool quarantined = false;
+        // Retain the native context with its USM if the drain also failed.
+        ~QueueOwner() { if (!quarantined) close_queue(handle); }
     };
     struct Storage final : session::detail::BufferState {
         ReferenceTransfers* transfers = nullptr;
@@ -41,13 +45,17 @@ class ReferenceTransfers final : private session::Backend {
         ReferenceStats* stats = nullptr;
         bool resident = false, scratch = false, quarantined = false;
 
+        void quarantine() noexcept {
+            if (!quarantined && stats) stats->quarantined_bytes += bytes;
+            quarantined = true;
+        }
+
         ~Storage() override {
             if (!data) return;
             if (quarantined) {
                 // Both waits threw. Neither side of a pending copy can be
                 // reclaimed safely, including after the reference is closed.
                 (void)host.release();
-                if (stats) stats->quarantined_bytes += bytes;
                 return;
             }
             if (release(transfers->owner_.handle, data) == Status::ok) {
@@ -65,12 +73,25 @@ class ReferenceTransfers final : private session::Backend {
 public:
     explicit ReferenceTransfers(ReferenceOptions options) : options_(std::move(options)) {
         if (options_.print_stats && !options_.stats) options_.stats = std::make_shared<ReferenceStats>();
-        const auto status = open_queue(0, &owner_.handle, &caps_);
-        const auto refusal = reference_refusal(status, caps_);
+        device::SyclEnumerator visible;
+        device::Request request;
+        request.select = options_.selection.select;
+        request.profile = options_.selection.profile;
+        const auto bound = device::start_gate(visible, request, options_.selection.devices_path);
+        const auto& selected = visible.selected(bound.visible.ordinal);
+        caps_ = capabilities(selected);
+        const auto refusal = reference_refusal(Status::ok, caps_);
         if (!refusal.empty()) throw std::runtime_error(std::string(refusal));
         if (caps_.global_bytes) limit_ = std::min(limit_, caps_.global_bytes);
+        if (bound.budget.device_bytes) limit_ = std::min(limit_, bound.budget.device_bytes);
         if (options_.device_bytes) limit_ = std::min(limit_, options_.device_bytes);
+        create_native_queue(owner_.handle, selected);
         queue_ = create_queue();
+        std::fprintf(stderr, "%s\n", device::receipt_line(bound).c_str());
+        if (options_.print_stats)
+            std::fprintf(stderr, "intel-reference global_bytes=%" PRIu64 " max_allocation_bytes=%" PRIu64
+                         " limit_bytes=%" PRIu64 " compute_units=%u\n", caps_.global_bytes,
+                         caps_.max_allocation_bytes, limit_, static_cast<unsigned>(caps_.compute_units));
     }
     ~ReferenceTransfers() override {
         if (options_.print_stats) print_stats(*stats());
@@ -149,9 +170,11 @@ public:
                 if (transfers_.options_.batch_submissions) transfers_.run(queue_, submit);
                 else submit();
             } catch (...) {
-                if (!transfers_.completed_)
+                if (!transfers_.completed_) {
+                    transfers_.owner_.quarantined = true;
                     for (auto& r : regions_)
-                        if (r.touched) r.storage->quarantined = true;
+                        if (r.touched) r.storage->quarantine();
+                }
                 throw;
             }
             // Publish all readbacks together, after the last successful wait.
@@ -222,8 +245,14 @@ public:
                 transfers_.completed_ = false;
                 issue();
             };
-            if (transfers_.options_.batch_submissions) submit();
-            else transfers_.run(queue_, submit);
+            if (transfers_.options_.batch_submissions) {
+                submit();
+            } else {
+                transfers_.run(queue_, submit);
+                // This control command completed. A later unknown wait can
+                // only affect the bindings used by that later command.
+                for (auto& r : regions_) r.touched = false;
+            }
         }
 
         void copy_region(Region& r, bool upload) {
@@ -339,9 +368,15 @@ private:
     }
     void finish(session::detail::QueueState&) override {
         const auto result = complete();
-        if (result.status != Status::ok)
-            throw std::runtime_error(result.completed ? "Intel reference completion: device_error (asynchronous error)"
-                                                     : "Intel reference completion: device_error (wait threw)");
+        if (result.status == Status::ok) return;
+        const auto* message = result.completed ? "Intel reference completion: device_error (asynchronous error)"
+                                               : "Intel reference completion: device_error (wait threw)";
+        if (result.error) {
+            try { std::rethrow_exception(result.error); }
+            catch (const std::exception& cause) { throw std::runtime_error(std::string(message) + ": " + cause.what()); }
+            catch (...) {} // Still report which boundary failed.
+        }
+        throw std::runtime_error(message);
     }
     void drain(session::detail::QueueState&) noexcept override { (void)complete(); }
     void print_stats(const ReferenceStats& s) const noexcept {
@@ -352,11 +387,12 @@ private:
             " allocations=%" PRIu64 " refused=%" PRIu64 " peak_bytes=%" PRIu64 " peak_image_bytes=%" PRIu64
             " image_hits=%" PRIu64 " staged_row_bytes=%" PRIu64 " fp32_weight_bytes=%" PRIu64
             " selected_expert_bytes=%" PRIu64 " scratch_bytes=%" PRIu64 " scratch_hits=%" PRIu64
-            " failed_waits=%" PRIu64 " async_errors=%" PRIu64 "\n",
+            " failed_waits=%" PRIu64 " async_errors=%" PRIu64 " quarantined_bytes=%" PRIu64 "\n",
             static_cast<int>(options_.batch_submissions), static_cast<int>(options_.reuse_scratch), options_.gather_image_limit,
             s.operators, s.uploads, s.upload_bytes, s.downloads, s.download_bytes, s.kernels, s.waits, s.wait_ns,
             s.allocations, s.allocation_failures, s.peak_bytes, s.peak_image_bytes, s.image_hits, s.staged_row_bytes,
-            s.fp32_weight_bytes, s.selected_expert_bytes, s.scratch_bytes, s.scratch_hits, s.failed_waits, s.async_errors);
+            s.fp32_weight_bytes, s.selected_expert_bytes, s.scratch_bytes, s.scratch_hits, s.failed_waits, s.async_errors,
+            s.quarantined_bytes);
         const auto stage = [](const char* name, ReferenceTiming timing) {
             if (timing.calls)
                 std::fprintf(stderr, "intel-reference stage=%s calls=%" PRIu64 " host_ns=%" PRIu64 "\n",
