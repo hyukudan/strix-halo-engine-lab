@@ -349,17 +349,20 @@ std::optional<GpuQueueCompletion> LinuxGpuQueue::poll() {
             // progress or turn a diagnostic into completion/credit.
             i.failed = true;
             const auto time = event.monotonic_ns;
-            while (i.expected.terminal == GpuQueueTerminal::kernel_header) {
-                for (std::uint32_t n = 0; n < event.count; ++n)
-                    if (event.frames[n].error_flags & SGU_FRAME_ERROR_TERMINAL)
+            const auto& op = entry->operation;
+            while (i.expected.terminal == GpuQueueTerminal::kernel_header && op.direction == SGU_DIRECTION_RX) {
+                const auto next = event.first_frame + event.count;
+                if (next == entry->frames) {
+                    if (event.frames[event.count - 1U].error_flags & SGU_FRAME_ERROR_TERMINAL)
                         throw GpuQueueTerminalMismatch("GPU queue peer terminal header rejected by the kernel (SGU_FRAME_ERROR_TERMINAL): "
                             "epoch, sequence, payload size or slot differ between peers; RECOVER with a fresh epoch");
-                const auto next = event.first_frame + event.count;
-                if (next == entry->frames || event.count != SGU_EVENT_BATCH) break;
+                    break;
+                }
+                // A short batch can still have a successor. Each accepted
+                // batch advances the cursor by at least one frame.
                 event = {};
                 event.fence = i.fence;
                 const auto more = i.hot_raw(SGU_IOC_EVENT, &event);
-                const auto& op = entry->operation;
                 if (more.result || more.error || !equal_fence(event.fence, i.fence) || event.reserved ||
                     event.status != SGU_EVENT_FAILED || event.direction != op.direction || event.handle != op.handle ||
                     event.sequence != op.sequence || event.payload_bytes != op.payload_bytes || event.monotonic_ns != time ||

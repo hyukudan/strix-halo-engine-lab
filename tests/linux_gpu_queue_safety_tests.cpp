@@ -61,20 +61,41 @@ void check_quarantine() {
             "ambiguous import was released");
 }
 
-enum class Error { terminal, cursor, foreign, incomplete, changed_status, wrong_handle, empty };
+enum class Error { terminal, short_batches, payload, tx, cursor, foreign, incomplete, changed_status, wrong_handle, empty };
 void check_terminal(bool lean, Error fault) {
     Endpoint fake;
     fake.expected.lean = lean;
     LinuxGpuQueue q(fake.io, fake.expected);
     q.import_pool(fake.pool(), 1, 5);
     q.arm();
-    const auto op = q.prepare(SGU_DIRECTION_RX, 0, 1, 331840, SGU_TERMINAL_HEADER_BYTES);
-    require(q.submit(op), "RX stalled");
+    const auto direction = fault == Error::tx ? SGU_DIRECTION_TX : SGU_DIRECTION_RX;
+    const auto op = q.prepare(direction, 0, 1, 331840, SGU_TERMINAL_HEADER_BYTES);
+    if (direction == SGU_DIRECTION_TX) q.gpu_produced(op);
+    require(q.submit(op), "submit stalled");
     fake.side.complete(fake.side.ops.at(op.handle), true);
     auto& events = fake.side.events;
     require(events.size() == 2 && events.front().total_frames == 83 && events.back().first_frame == 64,
             "expected 83 frames in two batches");
     switch (fault) {
+    case Error::short_batches: {
+        auto first = events.front();
+        first.count = 7;
+        auto& second = events.front();
+        second.first_frame = first.count;
+        second.count -= first.count;
+        for (std::uint32_t n = 0; n < SGU_EVENT_BATCH; ++n) {
+            if (n >= first.count) first.frames[n] = {};
+            second.frames[n] = n < second.count ? second.frames[n + first.count] : sgu_frame_result{};
+        }
+        events.push_front(first);
+        break;
+    }
+    case Error::payload:
+        events.front().frames[0].error_flags = SGU_FRAME_ERROR_TERMINAL;
+        events.back().frames[events.back().count - 1U].error_flags = 0;
+        events.back().frames[events.back().count - 2U].error_flags = SGU_FRAME_ERROR_TERMINAL;
+        break;
+    case Error::tx: break;
     case Error::cursor: ++events.back().first_frame; break;
     case Error::foreign: ++events.back().fence.import_generation; break;
     case Error::wrong_handle: ++events.back().handle; break;
@@ -83,11 +104,13 @@ void check_terminal(bool lean, Error fault) {
     case Error::empty: events.back().count = 0; break;
     case Error::terminal: break;
     }
-    bool named = false;
+    bool named = false, failed = false;
     try { (void)q.poll(); }
     catch (const GpuQueueTerminalMismatch&) { named = true; }
-    catch (const std::runtime_error&) {}
-    require(q.failed() && named == (fault == Error::terminal), "misclassified second-batch terminal");
+    catch (const std::runtime_error&) { failed = true; }
+    const bool mismatch = fault == Error::terminal || fault == Error::short_batches;
+    require(q.failed() && (mismatch ? named : failed), "misclassified failed EVENT");
+    if (fault == Error::tx) require(events.size() == 1, "scanned a TX failure for RX diagnostics");
     require(q.release(), "failed EVENT cleanup");
 }
 } // namespace
@@ -97,7 +120,8 @@ int main() try {
     check_import(Import::preflight);
     check_quarantine();
     for (bool lean : {false, true})
-        for (auto fault : {Error::terminal, Error::foreign, Error::cursor, Error::incomplete, Error::changed_status,
+        for (auto fault : {Error::terminal, Error::short_batches, Error::payload, Error::tx,
+                           Error::foreign, Error::cursor, Error::incomplete, Error::changed_status,
                            Error::wrong_handle, Error::empty})
             check_terminal(lean, fault);
     return 0;
