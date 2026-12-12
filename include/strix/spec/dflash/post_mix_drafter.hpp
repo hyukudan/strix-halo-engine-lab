@@ -239,6 +239,8 @@ public:
     // Plane rows before an anchor a draft reads (the drafter's sliding context; 0: every row): what a target passes
     // to prefill_tap_rows as `keep`.
     [[nodiscard]] std::uint32_t context_rows() const noexcept;
+    // Install a per-request tap floor before any target row is consumed.
+    [[nodiscard]] bool tap_tail() const noexcept;
     // Before the target computes `token` at `position` (generated = the id was chosen by the target, not supplied).
     void observe(std::uint32_t token, std::uint64_t position, bool generated);
     [[nodiscard]] const PostMixShadowStats& stats() const noexcept;

@@ -325,6 +325,7 @@ bool PostMixDrafter::commit_through(std::uint64_t end) {
 }
 
 std::uint32_t PostMixDrafter::context_rows() const noexcept { return impl_->state->facts().window; }
+bool PostMixDrafter::tap_tail() const noexcept { return impl_->schedule.use_tail() && context_rows() != 0U; }
 
 void PostMixDrafter::context_tokens(std::span<const std::uint32_t> ids) {
     if (!ids.empty()) impl_->drafter.observe_prompt_tokens(0U, ids);
@@ -402,6 +403,9 @@ std::string PostMixDrafter::head_json() const {
                                       facts.window ? "no-capacity-saving" : "full-context") + "\"" +
         ",\"positions\":" + n(facts.max_positions) + ",\"bytes\":" +
         n(self.state->contract().bytes_per_token() * facts.tap_slots()) +
+        ",\"tail_requested\":" + (schedule.tail_requested ? "true" : "false") +
+        ",\"tail\":" + (tap_tail() ? "true" : "false") +
+        ",\"tail_reason\":\"" + reason(schedule.tail_requested, tap_tail(), "full-context") + "\"" +
         ",\"batch_requested\":" + (schedule.batch_requested ? "true" : "false") +
         ",\"batch_reason\":\"" + reason(schedule.batch_requested, facts.tap_batch, "unavailable") + "\"" +
         ",\"batch\":" + (facts.tap_batch ? "true" : "false") + ",\"launches\":" +

@@ -14,12 +14,13 @@ requested and effective schedules.
 | `STRIX_DFLASH_RAGGED_HEAD` | `draft.ragged-head` | EXACT schedule | every tier and backend | `v1` (incumbent) | timing receipt |
 | `STRIX_DFLASH_TAP_RING` | `draft.tap-ring` | EXACT candidate | post-mix, finite window | `post-mix-tap-ring@1` | tap, proposal and target identity across wrap |
 | `STRIX_DFLASH_TAP_BATCH` | `draft.tap-batch` | EXACT candidate | post-mix, multiple rows in a step | `post-mix-tap-batch@1` | padded and compact copies, end-to-end timing |
+| `STRIX_DFLASH_TAP_TAIL` | `draft.tap-tail` | EXACT candidate | post-mix, known prompt with a finite window | `post-mix-tap-tail@1` | long, short and restored requests on one lane |
 | `STRIX_DFLASH_SURVIVAL_FEEDBACK` | `draft.survival-feedback` | EXACT schedule candidate | adaptive greedy block verification with width cuts | `draft-survival-feedback@1` | target identity and timing by acceptance regime |
 
 ## Post-mix storage, copies and draft width
 
 Set one switch to `1` before startup. Unset it or set it to `0` to restore that schedule.
-`--baseline` suppresses all three. The model's existing draft route and profile restrictions still apply.
+`--baseline` suppresses all four. The model's existing draft route and profile restrictions still apply.
 The schedules remain experimental pending same-build device checks. None changes the target's arithmetic.
 
 * **Tap ring.** Allocate the next power of two covering the preceding context window and a full draft
@@ -32,6 +33,11 @@ The schedules remain experimental pending same-build device checks. None changes
   generation, layer and element type. Flush before the target reuses its step storage. Discontinuities
   split runs. Compare `taps.rows` with `taps.launches` and check `taps.pitched` for padded allocations.
   A serial producer can have equal row and launch counts with this switch enabled.
+* **Prompt tail.** The server receives a new prompt length at admission. Keep position zero as a sequence
+  marker and skip rows before the first draft's window. On a long prompt, even the row-context lookups
+  of an early tile can be skipped after inspecting its first row. CLI already limits copies to that suffix.
+  Prefix restoration does not supply missing tap data. Check `taps.tail` and `taps.rows` over a cold request,
+  a warm request and a shorter unrelated request.
 * **Survival feedback.** Start each request with the existing logistic forecast. At each draft depth compare
   the decayed odds of observed matches with the odds predicted on those same trials, adding one hit and
   one miss to both. Multiply the next forecast's odds by the ratio. The proposal cut and the launch planner

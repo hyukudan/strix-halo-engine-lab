@@ -65,38 +65,42 @@ void table_rows() {
             expect(strix::profile::declared_identity(lever.identity, "1") ==
                        strix::profile::declared_identity(lever.identity, "0"),
                    "ragged head: the incumbent identity");
-        } else if (lever.name == pd::kTapRing || lever.name == pd::kTapBatch || lever.name == pd::kSurvivalFeedback) {
+        } else if (lever.name == pd::kTapRing || lever.name == pd::kTapBatch || lever.name == pd::kTapTail ||
+                   lever.name == pd::kSurvivalFeedback) {
             ++found;
             const auto key = lever.name == pd::kTapRing ? pd::kTapRingEnv :
-                             lever.name == pd::kTapBatch ? pd::kTapBatchEnv : pd::kSurvivalFeedbackEnv;
+                             lever.name == pd::kTapBatch ? pd::kTapBatchEnv :
+                             lever.name == pd::kTapTail ? pd::kTapTailEnv : pd::kSurvivalFeedbackEnv;
             expect(lever.env == key && lever.kind == strix::profile::Kind::exact &&
                    strix::profile::declared_identity(lever.identity, "1").ends_with("@1"),
                    std::string(key) + ": a versioned schedule of the target");
         }
     }
-    expect(found == 6U, "the schedules and head levers are rows of the shared table");
+    expect(found == 7U, "the schedules and head levers are rows of the shared table");
 }
 
 void post_mix() {
     for (const Name tier : kTiers) {
         for (const char* off : {static_cast<const char*>(nullptr), "", "0", "11", "1x", "true"}) {
             const auto s = pd::post_mix_schedule(tier, false, [off](const char*) { return off; });
-            expect(!s.use_ring() && !s.use_batch() && !s.use_feedback(), "only a whole 1 enables a schedule");
+            expect(!s.use_ring() && !s.use_batch() && !s.use_tail() && !s.use_feedback(), "only a whole 1 enables a schedule");
         }
-        for (unsigned mask = 0U; mask != 8U; ++mask) {
+        for (unsigned mask = 0U; mask != 16U; ++mask) {
             const Lookup env = [mask](const char* name) {
                 const std::string_view key(name);
                 const unsigned bit = key == pd::kTapRingEnv ? 1U : key == pd::kTapBatchEnv ? 2U :
-                                     key == pd::kSurvivalFeedbackEnv ? 4U : 0U;
+                                     key == pd::kSurvivalFeedbackEnv ? 4U : key == pd::kTapTailEnv ? 8U : 0U;
                 if (!bit) throw std::logic_error("other drafter controls leaked into post-mix lookup");
                 return (mask & bit) ? "1" : "0";
             };
             for (const bool baseline : {true, false}) {
                 const auto s = pd::post_mix_schedule(tier, baseline, env);
                 expect(s.ring_requested == bool(mask & 1U) && s.batch_requested == bool(mask & 2U) &&
-                       s.feedback_requested == bool(mask & 4U), "independent schedule requests");
+                       s.feedback_requested == bool(mask & 4U) && s.tail_requested == bool(mask & 8U),
+                       "independent schedule requests");
                 expect(s.use_ring() == (!baseline && s.ring_requested) &&
                        s.use_batch() == (!baseline && s.batch_requested) &&
+                       s.use_tail() == (!baseline && s.tail_requested) &&
                        s.use_feedback() == (!baseline && s.feedback_requested), "baseline suppresses all schedules");
             }
         }

@@ -44,10 +44,12 @@ inline constexpr std::string_view kTapRing = "draft.tap-ring";
 inline constexpr std::string_view kTapRingEnv = "STRIX_DFLASH_TAP_RING";
 inline constexpr std::string_view kTapBatch = "draft.tap-batch";
 inline constexpr std::string_view kTapBatchEnv = "STRIX_DFLASH_TAP_BATCH";
+inline constexpr std::string_view kTapTail = "draft.tap-tail";
+inline constexpr std::string_view kTapTailEnv = "STRIX_DFLASH_TAP_TAIL";
 inline constexpr std::string_view kSurvivalFeedback = "draft.survival-feedback";
 inline constexpr std::string_view kSurvivalFeedbackEnv = "STRIX_DFLASH_SURVIVAL_FEEDBACK";
 
-inline constexpr std::array<Lever, 7> kLevers{{
+inline constexpr std::array<Lever, 8> kLevers{{
     {.name = kSplitKvWindow, .env = kSplitKvWindowEnv, .option = "",
      .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::bit_changing,
      .ready = {}, .runnable = {false, false, false, true}, .target = "1", .off = "0",
@@ -86,6 +88,12 @@ inline constexpr std::array<Lever, 7> kLevers{{
      .ready = {}, .runnable = {true, true, true, true}, .target = "1", .off = "0",
      .source = "opt-in step-local tap copies, pending padded and compact row identity checks",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "post-mix-tap-batch@1"}}},
+     .env_flag_match = EnvFlagMatch::exact},
+    {.name = kTapTail, .env = "STRIX_DFLASH_TAP_TAIL", .option = "",
+     .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
+     .ready = {}, .runnable = {true, true, true, true}, .target = "1", .off = "0",
+     .source = "opt-in prompt suffix selection, pending long prompt and restored request checks",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "post-mix-tap-tail@1"}}},
      .env_flag_match = EnvFlagMatch::exact},
     {.name = kSurvivalFeedback, .env = "STRIX_DFLASH_SURVIVAL_FEEDBACK", .option = "",
      .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
@@ -142,15 +150,17 @@ namespace detail {
 struct PostMixSchedule {
     bool ring_requested = false;
     bool batch_requested = false;
+    bool tail_requested = false;
     bool feedback_requested = false;
     bool baseline = false;
 
     [[nodiscard]] bool use_ring() const noexcept { return !baseline && ring_requested; }
     [[nodiscard]] bool use_batch() const noexcept { return !baseline && batch_requested; }
+    [[nodiscard]] bool use_tail() const noexcept { return !baseline && tail_requested; }
     [[nodiscard]] bool use_feedback() const noexcept { return !baseline && feedback_requested; }
 };
 
-// Read the three requests together through the entry point's lookup. Keep baseline suppression visible in
+// Read the requests together through the entry point's lookup. Keep baseline suppression visible in
 // receipts. The tap owner admits the physical size and the adaptive controller admits feedback at binding.
 [[nodiscard]] inline PostMixSchedule post_mix_schedule(Name tier, bool baseline, const Lookup& env = {}) {
     Inputs inputs;
@@ -158,7 +168,7 @@ struct PostMixSchedule {
     inputs.allow_pending = true;
     inputs.env = [&env](const char* name) -> const char* {
         const std::string_view key(name);
-        return key == kTapRingEnv || key == kTapBatchEnv || key == kSurvivalFeedbackEnv
+        return key == kTapRingEnv || key == kTapBatchEnv || key == kTapTailEnv || key == kSurvivalFeedbackEnv
             ? environment(env, key) : nullptr;
     };
     const auto resolved = resolve(kProfile, inputs);
@@ -166,7 +176,7 @@ struct PostMixSchedule {
         const auto* entry = resolved.find(lever);
         return entry && entry->value == "1";
     };
-    return {on(kTapRing), on(kTapBatch), on(kSurvivalFeedback), baseline};
+    return {on(kTapRing), on(kTapBatch), on(kTapTail), on(kSurvivalFeedback), baseline};
 }
 
 inline constexpr std::string_view kSplitHalfBackendRefusal =

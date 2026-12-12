@@ -249,15 +249,18 @@ private:
 // taps its rows from the returned index on (its last `keep` rows; every row when it has no more), and row 0 as well
 // when the block starts the sequence (position 0, PostMixTapLedger's restart). `keep` 0: every row.
 // The union over consecutive blocks holds the last `keep` rows before any block end, so a prompt of any length leaves
-// the plane serving the anchors after it.
+// the plane serving the anchors after it. When the request supplies a known floor, skip even the row-context
+// lookups below it. A tiled prompt has contiguous logical positions, independent of the physical pitch.
 struct PrefillTapRows {
     std::uint32_t first = 0U;   // rows [first, rows) are tapped
     bool sequence_start = false;  // row 0 is tapped too (first != 0 and the block starts at position 0)
 };
 [[nodiscard]] constexpr PrefillTapRows prefill_tap_rows(std::uint64_t first_position, std::uint32_t rows,
-                                                        std::uint64_t keep) noexcept {
+                                                        std::uint64_t keep, std::uint64_t floor = 0U) noexcept {
     PrefillTapRows out;
     out.first = keep != 0U && rows > keep ? static_cast<std::uint32_t>(rows - keep) : 0U;
+    if (keep && floor > first_position)
+        out.first = std::max(out.first, static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, floor - first_position)));
     out.sequence_start = out.first != 0U && first_position == 0U;
     return out;
 }

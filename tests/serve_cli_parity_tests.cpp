@@ -222,11 +222,12 @@ void drafter() {
     namespace pd = strix::profile::drafter;
     using strix::profile::Name;
     for (const Name tier : {Name::standard, Name::fast, Name::quality, Name::turbo})
-        for (const auto key : {pd::kTapRingEnv, pd::kTapBatchEnv, pd::kSurvivalFeedbackEnv}) {
+        for (const auto key : {pd::kTapRingEnv, pd::kTapBatchEnv, pd::kTapTailEnv, pd::kSurvivalFeedbackEnv}) {
             const auto settings = [tier](const strix::profile::Lookup& env) {
                 const auto schedule = pd::post_mix_schedule(tier, false, env);
                 return sp::Config{{std::string(pd::kTapRingEnv), schedule.use_ring() ? "1" : "0"},
                                   {std::string(pd::kTapBatchEnv), schedule.use_batch() ? "1" : "0"},
+                                  {std::string(pd::kTapTailEnv), schedule.use_tail() ? "1" : "0"},
                                   {std::string(pd::kSurvivalFeedbackEnv), schedule.use_feedback() ? "1" : "0"}};
             };
             const auto cli = settings([key](const char* name) { return name == key ? "1" : nullptr; });

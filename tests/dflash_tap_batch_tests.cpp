@@ -2,11 +2,13 @@
 // functors on the host against one validated launch per row. No per-model geometry or device SDK required.
 #include "strix/spec/dflash/post_mix_capture.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
+#include "strix/spec/dflash/post_mix_steps.hpp"
 #include "strix/spec/target_tap.hpp"
 
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -21,6 +23,95 @@ namespace tap = strix::spec::target_tap;
 
 void check(bool condition, const char* text) {
     if (!condition) throw std::runtime_error(text);
+}
+
+struct Site {
+    std::optional<unsigned> capture_layer(const PostMixTapRow& row) const { return row.layer; }
+    bool writes_tap_row(const PostMixTapRow& row) const { return row.bytes == 64U; }
+};
+
+struct Recorder {
+    PostMixTapBatch batch{4096U};
+    std::vector<PostMixTapRun> launches;
+    unsigned finishes = 0U;
+    bool fail = false;
+    void emit(const PostMixTapRun& run) { launches.push_back(run); }
+};
+
+struct Store {
+    Recorder& recorder;
+    const char* operator()(unsigned, const PostMixTapRow& row) const {
+        recorder.batch.push(row, [&](const auto& run) { recorder.emit(run); });
+        return nullptr;
+    }
+    const char* finish_step() const {
+        ++recorder.finishes;
+        recorder.batch.flush([&](const auto& run) { recorder.emit(run); });
+        return recorder.fail ? "launch" : nullptr;
+    }
+};
+
+void steps() {
+    using Steps = strix::spec::dflash::PostMixStepTaps<Site, PostMixTapRow, Store>;
+    const Site site;
+    Recorder record;
+    constexpr unsigned prompt = 1U << 20U, tile = 16384U, keep = 2048U;
+    Steps taps(site, Store{record}, prompt + 64U, keep);
+    std::uint64_t first = 0U;
+    unsigned lookups = 0U;
+    const auto row = [&](unsigned r) {
+        ++lookups;
+        return PostMixTapRow{3U, first + r, 1024U + r * 80U, 64U, 2U, 7U, nullptr};
+    };
+    taps.begin_prompt(prompt);
+    for (; first < prompt; first += tile) taps.block(row, tile);
+    check(taps.stopped().empty() && taps.rows() == keep + 1U && record.launches.size() == 2U &&
+          record.launches[0].first.position == 0U && record.launches[0].count == 1U &&
+          record.launches[1].first.position == prompt - keep && record.launches[1].count == keep &&
+          record.launches[1].pitch == 80U, "long prompt should keep only the marker and the last window");
+    check(lookups == prompt / tile + keep && record.finishes == 2U, "resolved rows below the floor");
+    first = 0U;
+    taps.begin_prompt(9U);
+    taps.block(row, 9U);
+    check(record.launches.back().count == 9U, "a shorter request inherited an old floor");
+    first = 9U;
+    taps.tap(row(0U));
+    check(record.launches.back().count == 1U && record.finishes == 4U, "serial row outlived its producer");
+    first = 10U;
+    taps.window([&](unsigned r) {
+        if (r >= 3U) throw std::invalid_argument("end of this lane");
+        return row(r);
+    }, 8U);
+    check(taps.stopped().empty() && record.launches.back().count == 3U && record.finishes == 5U,
+          "short lane lost its last run");
+    first = 13U;
+    taps.block([&](unsigned r) {
+        auto value = row(r);
+        if (r == 2U) value.bytes = 0U;
+        return value;
+    }, tile / 16U);
+    check(!taps.stopped().empty() && record.launches.back().count == 2U && record.finishes == 6U,
+          "invalid context left a borrowed row pending");
+    record.fail = true;
+    Steps failed(site, Store{record}, prompt, keep);
+    failed.window(row, 8U);
+    check(failed.stopped() == "launch" && record.finishes == 7U, "ignored the flush failure");
+    // Compare every retained logical row with a direct scan for unknown, finite and full contexts.
+    for (unsigned n = 1U; n <= 80U; ++n)
+        for (const auto width : {0U, 1U, 5U, 23U, 80U})
+            for (const auto chunk : {1U, 3U, 7U, 32U, 128U}) {
+                Recorder fixture;
+                Steps lane(site, Store{fixture}, n, width);
+                lane.begin_prompt(n);
+                for (first = 0U; first < n; first += chunk)
+                    lane.block(row, std::min(chunk, n - static_cast<unsigned>(first)));
+                std::vector<std::uint64_t> have, want;
+                for (const auto& run : fixture.launches)
+                    for (unsigned i = 0U; i < run.count; ++i) have.push_back(run.first.position + i);
+                for (auto i = 0U; i < n; ++i)
+                    if (!i || !width || n - i <= width) want.push_back(i);
+                check(lane.stopped().empty() && have == want, "prompt suffix differs from the direct reference");
+            }
 }
 
 void runs() {
@@ -145,6 +236,7 @@ void equivalent(TargetTapPoint point, unsigned padding, unsigned slots, bool non
 }  // namespace
 
 int main() {
+    steps();
     runs();
     masks();
     for (const auto point : {TargetTapPoint::block_input, TargetTapPoint::post_mix_stream0,

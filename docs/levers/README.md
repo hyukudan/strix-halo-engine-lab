@@ -378,6 +378,7 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_TAP_BATCH` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_TAP_DEVICE_SYNC` | flag | off | exact | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_TAP_RING` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
+| `STRIX_DFLASH_TAP_TAIL` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_TOPK_ONEPASS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_WIDTH_ADAPT` | flag | on | exact | `docs/engine/speculative/burst-depth-and-block-drafter-contract.md` |
 | `STRIX_DISPATCH_FUSE` | flag | off | unclassified | `docs/engine/optimization-table.md` |
