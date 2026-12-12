@@ -260,6 +260,94 @@ void message_rewind() {
     check(store.restore(moved) == 0, "rotating the leading bytes does not rebase a cached snapshot");
 }
 
+void guarded_replay() {
+    using strix::session::plan_marks;
+    constexpr std::uint64_t block = 2048U, last = 6U * block;
+    auto r = request(last + 64U, 0U, block, 2U * block, 0U);
+    r.tail = 1U;
+    r.max_intermediate = 1U;
+    const auto incumbent = plan_marks(r);
+    check(incumbent == Marks{4U * block, last}, "incumbent ladder changed");
+    const std::array<std::uint32_t, 6U> seams{10003U, 12289U, 10004U, 10003U, 0U, UINT32_MAX};
+    r.message_starts = seams;
+    r.replay_tail = 64U;
+    const auto guarded = plan_marks(r);
+    check(guarded == Marks{5U * block, last}, "lookahead on the first rewritten token is unsafe");
+    std::vector<std::uint32_t> prompt(r.tokens, 1U);
+    Store old, current;
+    for (const auto p : incumbent) old.capture(prompt, p);
+    for (const auto p : guarded) current.capture(prompt, p);
+    check(old.restore(prompt) == last && current.restore(prompt) == last, "guard displaced the deepest endpoint");
+    prompt[last] = 2U;
+    check(old.restore(prompt) == 4U * block && current.restore(prompt) == 5U * block,
+          "guard must recover more of a rewritten prompt at the same mark count");
+    prompt[5U * block] = 2U;
+    check(current.restore(prompt) == 0U, "guard relaxed the exact boundary-token comparison");
+
+    r.stride = 0U;
+    r.max_intermediate = 2U;
+    check(plan_marks(r) == Marks{4U * block, 5U * block, last}, "verified seams snap back and deduplicate");
+    r.restored = 4U * block;
+    check(plan_marks(r) == guarded, "no replay below the restored frontier");
+    r.restored = 0U;
+    r.replay_grid = 2U * block;
+    check(plan_marks(r) == Marks{4U * block, last}, "narrower capture schedule admitted a new chunk boundary");
+    r.replay_grid = 0U;
+    r.max_intermediate = 0U;
+    check(plan_marks(r) == Marks{last}, "zero budget must keep only required marks");
+    r.max_intermediate.reset();
+    check(plan_marks(r) == Marks{last}, "unbounded policy changed");
+    r.max_intermediate = 1U;
+    r.replay_tail = UINT64_MAX;
+    check(plan_marks(r) == Marks{last}, "a short prompt underflowed");
+    r.replay_grid = block + 1U;
+    bool threw = false;
+    try { (void)plan_marks(r); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "invalid replay grid admitted");
+    r = request(UINT64_MAX, 0U, 1U, 0U, 0U);
+    r.max_intermediate = 1U;
+    r.replay_tail = 64U;
+    check(plan_marks(r) == Marks{UINT64_MAX - 65U, UINT64_MAX - 2U}, "overflow at the last frontier");
+
+    // Compare the guard with a direct search for the deepest legal block whose lookahead precedes the suffix.
+    for (unsigned n = 0U; n <= 63U; ++n)
+        for (unsigned tail = 1U; tail <= 68U; ++tail)
+            for (const unsigned step : {4U, 8U, 12U})
+                for (const unsigned restored : {0U, 4U, 20U}) {
+                    r = request(n, restored, 4U, 0U, 0U);
+                    r.max_intermediate = 1U;
+                    r.replay_tail = tail;
+                    r.replay_grid = step;
+                    Marks want;
+                    const auto end = n > 2U ? (n - 2U) / 4U * 4U : 0U;
+                    unsigned best = 0U;
+                    for (auto p = step; p < n; p += step)
+                        if (p > restored && p < end && p + tail < n) best = p;
+                    // A coincident guard and endpoint require just the endpoint.
+                    if (best && !(end % step == 0U && end + tail < n)) want.push_back(best);
+                    if (end > restored) want.push_back(end);
+                    check(plan_marks(r) == want, "guard differs from exhaustive search");
+                }
+}
+
+void rendering_budget() {
+    using strix::serve::verified_message_starts;
+    using Cuts = std::vector<std::uint32_t>;
+    const std::array<std::optional<std::uint32_t>, 6U> cuts{{{}, 19U, 16U, 16U, 8U, 4U}};
+    std::size_t next = 0U;
+    const auto render = [&] { return cuts.at(next++); };
+    check(verified_message_starts(7U, 2U, 4U, false, render) == Cuts{8U, 16U} && next == 5U,
+          "off must retain the old aligned search");
+    next = 0U;
+    check(verified_message_starts(7U, 2U, 4U, true, render) == Cuts{19U} && next == 2U,
+          "guarded search did not cap template work or dropped a verified seam");
+    next = 0U;
+    check(verified_message_starts(7U, 0U, 4U, true, render).empty() &&
+          verified_message_starts(7U, 1U, 0U, true, render).empty() &&
+          verified_message_starts(1U, 1U, 4U, true, render).empty() && !next,
+          "inactive plans need no partial renderings");
+}
+
 void option_parsing() {
     using strix::serve::parse_prefix_intermediate_limit;
     check(parse_prefix_intermediate_limit("0") == 0 && parse_prefix_intermediate_limit("2") == 2, "zero is an explicit limit");
@@ -280,6 +368,8 @@ int main() {
         sibling_replay();
         bounded_marks();
         message_rewind();
+        guarded_replay();
+        rendering_budget();
         option_parsing();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "session mark plan tests FAILED: %s\n", e.what());

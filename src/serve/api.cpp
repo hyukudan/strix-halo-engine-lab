@@ -871,6 +871,7 @@ struct ApiService::Impl {
           engine_samples(samples && config.engine_sampling_filters.temperature && config.engine_sampling_filters.seed),
           expiry_seconds(expiry_from(config.observe_expiry_seconds)) {
         if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
+        if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0)) (void)prefix_replay_tail();
         build_media();
         if (config.capabilities) build_capabilities();
     }
@@ -1152,18 +1153,16 @@ struct ApiService::Impl {
             head.add_generation_prompt = false;
             const MessageStartIdentity identity{config.model_id, config.prefix_mark_salt};
             auto& history = head.messages.as_array();
-            while (history.size() > 1U && out.message_starts.size() < *config.prefix_intermediate_limit) {
+            const auto previous = [&]() -> std::optional<std::uint32_t> {
                 history.pop_back();
                 try {
                     const auto prefix = config.chat_renderer ? config.chat_renderer(head) : render_chat_template(head);
-                    const auto cut = message_start(text, out.tokens, prefix, identity, identity,
+                    return message_start(text, out.tokens, prefix, identity, identity,
                         [&](std::string_view part) { return tokenizer->encode(part, true); });
-                    if (cut && *cut % config.prefix_mark_block == 0 &&
-                        (out.message_starts.empty() || *cut < out.message_starts.back()))
-                        out.message_starts.push_back(*cut);
-                } catch (const ChatTemplateError&) {} // some templates cannot render a partial history
-            }
-            std::reverse(out.message_starts.begin(), out.message_starts.end());
+                } catch (const ChatTemplateError&) { return {}; } // not all partial histories are renderable
+            };
+            out.message_starts = verified_message_starts(history.size(), *config.prefix_intermediate_limit,
+                                                          config.prefix_mark_block, prefix_replay_tail() != 0U, previous);
         }
         // the session anchor: the same messages rendered without the generation header, when both sides of that
         // seam tokenize as they do in the prompt (a text prompt of a request that names a session)
