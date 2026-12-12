@@ -29,9 +29,13 @@ inline constexpr profile::Engine kCoForwardProfile{
     "serve-co-forward", "", kCoForwardLevers, false, "serve-co-forward-v1",
 };
 
+[[nodiscard]] constexpr bool co_forward_tier(profile::Name tier) noexcept {
+    return tier == profile::Name::fast || tier == profile::Name::turbo;
+}
+
 // True when the tier is FAST or TURBO and STRIX_SERVE_CO_FORWARD=1 resolves through the profile resolver.
 [[nodiscard]] inline bool co_forward_requested(profile::Name tier, const profile::Lookup& source = {}) {
-    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
+    if (!co_forward_tier(tier)) return false;
     if (!envcfg::parse_flag(profile::environment(source, kCoForwardControl), false, EnvFlagMatch::exact)) return false;
     profile::Inputs inputs;
     inputs.profile = tier;

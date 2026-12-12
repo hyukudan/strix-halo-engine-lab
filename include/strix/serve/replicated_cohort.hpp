@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/dist/transport.hpp"
+#include "strix/serve/cluster_handoff.hpp"
 #include "strix/serve/cohort_decode.hpp"
 
 #include <cstdint>
@@ -38,6 +39,9 @@
 // Pure host code: no device types. Engines bind CohortBackend on each rank; the replication lives here.
 namespace strix::serve {
 
+struct CohortSessionHooks;
+class GenerationQueue;
+
 inline constexpr std::uint32_t kReplicaBlockWords = 64;  // 256-byte control block
 
 // Independent slot owners can draft on rank 0 while rank 1 waits for the verify.
@@ -66,6 +70,9 @@ struct ReplicaOptions {
     // ranks and the two cannot be started with different budgets. 0 = rank 1 keeps every share rank 0's home holds
     // (bounded only by the home's entry count). Rank 1 ignores its own copy of this field.
     std::uint64_t lane_state_budget_bytes = 0;
+    // Both sides must explicitly bind complete local replicas. A conventional
+    // sharded pair never accepts ownership changes.
+    std::shared_ptr<ClusterHandoff> handoff{};
 };
 
 // Rank 0's view of the pair's lane states (ReplicatedCohort::lane_state_stats): the announced budget, what rank 1
@@ -181,6 +188,7 @@ public:
     [[nodiscard]] bool proposes_in_round() const override;
     [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override;
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override;
+    [[nodiscard]] bool may_restore_prefix() const override { return !options_.handoff && local_.may_restore_prefix(); }
     // Rank 0 scores free lanes. The selected lane and the actual restore still follow the replicated protocol.
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
                                                     std::span<const std::uint32_t> traits) const noexcept override {
@@ -239,6 +247,12 @@ public:
 
     // Delivers the queued commits / releases with no forward (an idle heartbeat for transports with a timeout).
     void keepalive();
+    // Owner thread only, at a completed decoder boundary. The control call
+    // serializes the final deferred commit ahead of the checkpoint vote.
+    [[nodiscard]] bool handoff(ClusterOwnership target, std::uint32_t live);
+    // Install once before constructing the session. Its queue must outlive
+    // admission. Wake an idle owner immediately via its existing control path.
+    void bind_handoff(CohortSessionHooks& hooks, GenerationQueue& queue);
     // Delivers the queued operations and ends follow_cohort() on rank 1. Further calls throw std::logic_error.
     // After a failure aborted the link (a transport error, or a rank 0 verify failure) the peer is gone: release() frees
     // only rank 0's lane, close() does nothing, and every other call throws std::runtime_error without touching the
@@ -248,10 +262,11 @@ public:
     [[nodiscard]] ReplicaLaneStats lane_state_stats() const noexcept;
 
 private:
+    [[nodiscard]] bool local_only() const noexcept;
     void abort_replica(const char* reason) noexcept;
     // Runs rank 0's half of a call already published to rank 1. Rank 1 may be inside the backend's collective (a tensor
     // pair's prefill gathers), so a local failure aborts the link before it propagates, as verify does.
-    void run_published(const std::function<void()>& local, const char* reason);
+    template<class Call> void run_published(Call&& local, const char* reason);
     void check_open() const;  // runtime_error after an abort, logic_error after close()
     void send(std::uint32_t op, std::uint32_t arg, std::uint32_t flag, std::span<const std::uint32_t> body);
     void defer(std::uint32_t kind, std::span<const std::uint32_t> head, std::span<const std::uint32_t> body);
@@ -269,6 +284,8 @@ private:
     std::uint64_t next_lane_handle_ = 0;
     dist::Transport& link_;
     ReplicaOptions options_;
+    struct DetachedControl;
+    std::unique_ptr<DetachedControl> detached_;
     std::vector<std::uint32_t> deferred_;  // encoded commit / release records not yet on the wire
     std::uint32_t deferred_records_ = 0;
     std::vector<std::uint32_t> body_;

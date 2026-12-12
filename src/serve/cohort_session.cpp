@@ -1,4 +1,5 @@
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
 #include "strix/serve/step_budget.hpp"
 #include "strix/serve/step_family_timer.hpp"
@@ -151,6 +152,8 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
           };
           return hooks;
       }()), requested_gap_ms_(cohort_.prompt_gap_ms()), applied_gap_ms_(requested_gap_ms_) {
+    if (static_cast<bool>(owner_.ownership_pending) != static_cast<bool>(owner_.service_ownership))
+        throw std::invalid_argument("cohort session: incomplete ownership hooks");
     // the shared arrival gather (CohortSessionHooks::kArrivalGather or the engine's value), or the A/B switch in ms
     if (const long ms = env_number<long>("STRIX_SERVE_ARRIVAL_GATHER_MS", -1L, 0L, 1000L); ms >= 0L)
         owner_.arrival_gather = std::chrono::milliseconds(ms);
@@ -200,6 +203,9 @@ void CohortSession::configure_api(ApiConfig& config) const {
     // The shared transform selection samples from the transformed row itself (LogitTransformSelection).
     if (shared_logit_transforms()) config.engine_sampled_transforms = true;
     config.http_slots = slots_;
+    config.deployment.phase_prompt_rows =
+        !config.deployment.cluster || co_forward_tier(config.deployment.cluster->worker.tier)
+            ? cohort_.phase_prompt_limit() : 0;
     const auto sampling = config.capabilities_extra;
     const auto capacity = backend_.prompt_group_capacity();
     const auto members = std::min<std::uint64_t>({slots_, prompt_group_.max_members, capacity.members});
@@ -424,6 +430,10 @@ void CohortSession::turn(SessionRuntime& owner) {
     const bool count_routes = exec::route_counters_enabled();
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
+    if (owner_.ownership_pending && owner_.ownership_pending()) {
+        cohort_.fence_ownership();
+        owner_.service_ownership(cohort_.live());
+    }
     const bool from_idle = cohort_.idle();
     // Lazy lanes held idle: never block past the next idle-release instant (the wait below is bounded by it).
     bool wait = from_idle && !owner_.idle && !cohort_.idle_release_due() && !cohort_.has_finished();
@@ -457,6 +467,8 @@ void CohortSession::turn(SessionRuntime& owner) {
                     staged.try_emplace(id);
                     entry = staged.extract(staged.begin());
                 }
+                if (job.cluster_lease.guard && !job.cluster_lease)
+                    throw std::runtime_error("cluster ownership expired before admission");
                 request.id = id;
                 request.prompt = job.prompt;
                 request.max_tokens = job.max_tokens;

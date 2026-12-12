@@ -2799,6 +2799,29 @@ CohortDecoder::Lane* CohortDecoder::lagged_lane(const CohortGroup& group) const 
     return std::ranges::find(lag_ended_, lane) == lag_ended_.end() ? lane : nullptr;
 }
 
+void CohortDecoder::fence_ownership() {
+    while (lag_queued_ != 0U) finish_lagged_round();
+}
+
+static ForwardPromptRows scheduled_prompt_rows(const CohortConfig& config, const CohortBackend& backend) {
+    return config.forward_prompts && !config.uniform_verify_windows ? backend.forward_prompt_rows() : ForwardPromptRows{};
+}
+
+static bool uses_phase_programs(const ForwardPromptRows& rows, const CohortConfig& config, const CohortBackend& backend) {
+    return rows.phase_programs && rows.enabled() && config.lane_home == nullptr && !backend.live_decode_weight_routes();
+}
+
+std::uint32_t CohortDecoder::phase_prompt_limit() const {
+    const auto rows = scheduled_prompt_rows(config_, backend_);
+    // Advertise a bound only if there is at least one row for an arrival
+    // even beside a full complement of incumbent lanes.
+    if (lanes_.size() < 2 || !uses_phase_programs(rows, config_, backend_) ||
+        paged_prefix_home_ != nullptr || backend_.may_restore_prefix() ||
+        rows.co_forward_rows < lanes_.size() || (rows.members && rows.members < lanes_.size()) ||
+        (config_.max_num_batched_tokens && config_.max_num_batched_tokens < lanes_.size())) return 0;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(rows.prompt_rows, backend_.max_positions()));
+}
+
 void CohortDecoder::flush_lagged_round(std::uint64_t external_queued) {
     if (lag_queued_ == 0U) return;
     const auto& r = lag_rounds_[lag_queue_[0]];
@@ -2835,7 +2858,7 @@ void CohortDecoder::flush_lagged_round(std::uint64_t external_queued) {
     if (++lag_blocks_[static_cast<unsigned>(block)] == 1U)
         std::fprintf(stderr, "strix-spec-lagged-commit/v1 block=%s lanes=%zu read=flush\n", lag_block_name(block),
                      r.groups.size());
-    while (lag_queued_ != 0U) finish_lagged_round();
+    fence_ownership();
 }
 
 void CohortDecoder::finish_lagged_round() {
@@ -3186,16 +3209,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         });
     const bool cold_burst = group_before_ride && capacity.burst_requires_admission;
     if (!cold_burst || rolling) round.grouped_burst_through.reset();
-    const ForwardPromptRows fwd = config_.forward_prompts && !config_.uniform_verify_windows
-        ? backend_.forward_prompt_rows() : ForwardPromptRows{};
+    const ForwardPromptRows fwd = scheduled_prompt_rows(config_, backend_);
     const auto step_token_cap = config_.max_num_batched_tokens == 0U
         ? std::numeric_limits<std::uint32_t>::max() : config_.max_num_batched_tokens;
     const bool token_limited = config_.max_num_batched_tokens != 0U;
     const auto held_rows = std::exchange(round.held_prefill_rows, 0U);
     const auto iteration_room = step_token_cap - std::min(step_token_cap, held_rows);
     const auto mixed_budget = std::min(fwd.co_forward_rows, iteration_room);
-    const bool phase_programs = fwd.phase_programs && fwd.enabled() && config_.lane_home == nullptr &&
-        !backend_.live_decode_weight_routes();
+    const bool phase_programs = uses_phase_programs(fwd, config_, backend_);
     const bool chunked_capable = fwd.enabled() && mixed_budget != 0U;
     const auto active_lanes = chunked_capable ? live() : 0U;
     const auto mixed_prompt_eligible = [&](const Lane& lane) {

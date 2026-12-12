@@ -384,6 +384,7 @@ struct ApiRequestScope {
     const HttpRequest& request;
     std::shared_ptr<ApiConnection> connection;
     std::shared_ptr<GenerationTicket> ticket; // one external generation per request
+    ClusterLease cluster_lease;
     ApiRequestScope* previous;
     ApiRequestObservation observation;
     bool attempted = false, terminal_taken = false;
@@ -1744,6 +1745,7 @@ struct ApiService::Impl {
         if (api_request_scope) {
             job.client_gone = [connection = api_request_scope->connection] { return connection->gone(); };
             if (config.prepare_job) family_call([&] { config.prepare_job(api_request_scope->request, body, job); });
+            job.cluster_lease = api_request_scope->cluster_lease;
         }
         if (api_request_scope) api_request_scope->attempted = true;
         auto ticket = queue.submit(std::move(job));
@@ -3185,6 +3187,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         }
         impl.authorize(request);
         if (refuse_unexpected_worker(request, response, impl.config.deployment)) return;
+        if (refuse_unavailable_ownership(request, response, impl.config.deployment, request_scope.cluster_lease)) return;
         if (ollama_route) { impl.ollama_api(request, response); return; }
         if (handle_deployment_route(request, response, impl.queue, impl.config.deployment, impl.config.on_drain)) return;
         if (request.method == "GET" && request.path == "/v1/cache/stats" && impl.config.state_cache_stats) {

@@ -5,6 +5,9 @@
 #include "strix/serve/router_cli.hpp"
 #include "strix/serve/router_options.hpp"
 
+#include <array>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -140,6 +143,24 @@ void values_and_errors() {
 // Every forwarded option of the table is accepted by the router's parser (one table, no drift), and the launcher
 // helper keeps the arguments unchanged while refusing what it owns.
 void one_table() {
+    const std::string prices = "router-calibration-" + worker_instance_id() + ".json";
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{prices};
+    std::ofstream(prices) << R"({"version":1,"execution_identity":"fixture","profile":"exact",
+        "memory_fit_single_node":true,"local_ms":[10,12],"lockstep_ms":[7,11],"arrival_gather_ms":4,
+        "prefill_ms_per_ktok":100,"long_prefill_tokens":4096,"prefix_credit":0.8,"min_gain":0.03,"pair_setup_ms":2})";
+    const std::string adaptive = "--adaptive-cluster=" + prices;
+    const auto resolved = parse({adaptive});
+    require(resolved.proxy.cluster && resolved.proxy.cluster->arrival_gather_ms == 4 &&
+            router_policy_json(resolved).find("adaptive_cluster"), "adaptive calibration");
+    refuses([&] { (void)parse({adaptive, adaptive}); }, "duplicate", "two calibrations");
+    for (const auto* option : {"--no-slot-cap", "--no-work-aware", "--queue-aging-tokens-per-ms=0",
+                               "--max-queued=1", "--queue-timeout-ms=7"})
+        refuses([&] { (void)parse({adaptive, option}); }, "--adaptive-cluster", "unbounded admission");
+    refuses([&] { (void)parse_router_command_line(std::array<std::string_view, 1>{adaptive}); },
+            "whole workers", "missing workers");
     for (const auto& option : router_options::kOptions) {
         if (!option.forwarded) continue;
         std::vector<std::string_view> args{option.name};
@@ -149,14 +170,14 @@ void one_table() {
             : option.name == "--status-target" ? "/api/status"
             : option.name == "--guard-cost-ratio" ? "0.85"
             : option.name == "--poll-ms" ? "250" : "16";
-        if (option.takes_value) args.push_back(sample);
+        if (option.takes_value) args.push_back(option.name == "--adaptive-cluster" ? std::string_view(prices) : sample);
         try {
             (void)parse(args);
         } catch (const std::exception& e) {
             require(false, std::string("router parser accepts the table option ") + std::string(option.name) + ": " + e.what());
         }
     }
-    const std::vector<std::string> forwarded{"--preset", "optimal", "--no-slot-cap", "--max-queued=8", "--poll-ms", "40"};
+    const std::vector<std::string> forwarded{"--preset", "optimal", "--no-slot-cap", "--max-queued=8", "--poll-ms", "40", adaptive};
     require(router_options::launcher_arguments(forwarded) == forwarded, "launcher forwards router options unchanged");
     refuses([] { (void)router_options::launcher_arguments(std::vector<std::string>{"--listen", "0.0.0.0:1"}); },
             "--listen is set by the launcher itself", "launcher owns --listen");
@@ -164,6 +185,8 @@ void one_table() {
             "is not a strix-router option", "engine option refused on a pair launch");
     refuses([] { (void)router_options::launcher_arguments(std::vector<std::string>{"--max-queued"}); },
             "--max-queued: missing value", "missing forwarded value");
+    std::ofstream(prices) << R"({"version":1,"version":2})";
+    refuses([&] { (void)parse({adaptive}); }, "--adaptive-cluster", "duplicate calibration field");
 }
 
 } // namespace

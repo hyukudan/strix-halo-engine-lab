@@ -128,6 +128,7 @@ ReplicaRouterOptions router_options(const ReplicaProxyConfig& config) {
     options.cohort_dilation = config.cohort_dilation;
     options.estimator_warmup_samples = config.estimator_warmup_samples;
     options.estimator_stale_placements = config.estimator_stale_placements;
+    options.cluster = config.cluster;
     return options;
 }
 
@@ -150,16 +151,6 @@ bool session_command_route(const HttpRequest& request) {
     if (slash == std::string_view::npos || slash == 0U) return false;
     const auto op = tail.substr(slash + 1U);
     return op == "checkpoint" || op == "park" || op == "resume";
-}
-
-// Requests that run a generation on the worker and so occupy one of its slots. Everything else the proxy forwards
-// (model list, capabilities, cache statistics, tokenize, session commands and deletes) is a control request.
-bool generation_route(const HttpRequest& request) {
-    if (request.method != "POST") return false;
-    const std::string_view path = request.path;
-    return path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/responses" ||
-           path == "/v1/messages" || path == "/api/chat" || path == "/api/generate" ||
-           (path.starts_with("/v1/sessions/") && path.ends_with("/generate"));
 }
 
 // True for the payload of an unnamed SSE event that carries generated output: a chat or text completion chunk with
@@ -271,7 +262,7 @@ ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect
     std::string body;
     const auto result = http_fetch(request, body);
     if (result.ok && result.head.status == 200) {
-        if (auto parsed = replica_state_from_status(body)) {
+        if (auto parsed = replica_state_from_status(body, config_.cluster.has_value())) {
             // Legacy status writers publish the context only through the model list. A missing model list is
             // harmless: placement falls back to the published KV pool size.
             if (parsed->healthy && parsed->context_tokens == 0U &&
@@ -320,7 +311,7 @@ void ReplicaProxy::admit_distinct_workers() {
     const bool published = std::any_of(states.begin(), states.end(),
         [](const ReplicaState& state) { return !state.execution_identity.empty(); });
     std::string execution;
-    if (published || config_.pair) {
+    if (published || config_.pair || config_.cluster) {
         for (std::size_t r = 0; r < states.size(); ++r) {
             if (states[r].execution_identity.empty())
                 throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
@@ -331,6 +322,15 @@ void ReplicaProxy::admit_distinct_workers() {
         }
         execution = states.front().execution_identity;
     }
+    if (config_.cluster) {
+        if (execution != config_.cluster->execution_identity)
+            throw std::invalid_argument("adaptive cluster: calibration does not match worker execution_identity");
+        if (!cluster_members_compatible(*config_.cluster, states))
+            throw std::invalid_argument("adaptive cluster: incompatible worker group, ranks or tier");
+        admitted_group_ = states.front().cluster.group;
+        first_rank_ = states.front().cluster.rank;
+    }
+    ++status_sweep_;
     admitted_execution_ = std::move(execution);
     connect_hosts_ = std::move(connect_hosts);
     states_ = std::move(states);
@@ -338,11 +338,17 @@ void ReplicaProxy::admit_distinct_workers() {
 
 void ReplicaProxy::refresh() {
     const bool pinned = !connect_hosts_.empty();
+    if (config_.cluster && !pinned) {
+        admit_distinct_workers();
+        return;
+    }
     if (!pinned) {
         for (std::size_t r = 0; r < config_.replicas.size(); ++r) {
             const auto routed_before = router_.inflight(r);
+            const auto reserved_before = router_.reserved_kv(r);
             auto next = probe(r, {});
             next.routed_at_probe = std::max(routed_before, router_.inflight(r));
+            next.reserved_kv_at_probe = std::min(reserved_before, router_.reserved_kv(r));
             const std::lock_guard lock(mutex_);
             const bool replaced = states_[r].worker_instance_id != next.worker_instance_id;
             if ((states_[r].healthy && !next.healthy) || replaced) router_.forget(r);
@@ -351,6 +357,7 @@ void ReplicaProxy::refresh() {
             next.ewma_ms_per_token = router_.ewma_ms_per_token(r);
             next.ewma_prefill_ms_per_ktok = router_.ewma_prefill_ms_per_ktok(r);
             states_[r] = std::move(next);
+            if (r + 1U == config_.replicas.size()) ++status_sweep_;
             // Published and announced under one lock: no arrival places on the new state before the queue's turn.
             capacity_changed();
         }
@@ -360,12 +367,24 @@ void ReplicaProxy::refresh() {
     std::vector<ReplicaState> next;
     for (std::size_t r = 0; r < connect_hosts_.size(); ++r) {
         const auto routed_before = router_.inflight(r);
+        const auto reserved_before = router_.reserved_kv(r);
         next.push_back(probe(r, connect_hosts_[r]));
         next.back().routed_at_probe = std::max(routed_before, router_.inflight(r));
+        next.back().reserved_kv_at_probe = std::min(reserved_before, router_.reserved_kv(r));
     }
 
     // Publish one sweep together so a changed identity cannot temporarily add a duplicate load slot.
     const std::lock_guard lock(mutex_);
+    ++status_sweep_;
+    if (config_.cluster) {
+        const auto& first = next.front().cluster;
+        if (!cluster_members_compatible(*config_.cluster, next) || first.group != admitted_group_ ||
+            (!admitted_group_.empty() && (first.rank != first_rank_ ||
+                std::any_of(next.begin(), next.end(), [&](const auto& worker) {
+                    return !worker.healthy || worker.execution_identity != admitted_execution_ || worker.worker_instance_id.empty();
+                }))))
+            for (auto& worker : next) worker.healthy = false;
+    }
     for (std::size_t r = 0; r < next.size(); ++r) {
         auto& state = next[r];
         const auto& id = state.worker_instance_id;
@@ -423,6 +442,11 @@ Json ReplicaProxy::status() const {
         if (!admitted_execution_.empty() && s.execution_identity != admitted_execution_)
             row.set("refusal", Json("execution_identity differs from the admitted workers"));
         row.set("capacity", std::move(capacity));
+        if (config_.cluster) {
+            row.set("phase_prompt_rows", s.phase_prompt_rows);
+            if (!s.cluster.group.empty()) row.set("cluster", cluster_worker_json(s.cluster));
+            if (!s.cluster_status.is_null()) row.set("cluster_status", s.cluster_status);
+        }
         row.set("inflight", Json(router_.inflight(r)));
         row.set("decode_slots_inflight", Json(router_.decode_slots_inflight(r)));
         row.set("prefill_tokens_inflight", Json(router_.prefill_tokens_inflight(r)));
@@ -440,6 +464,17 @@ Json ReplicaProxy::status() const {
     }
     Json out = Json::object();
     out.set("replicas", std::move(replicas));
+    out.set("status_sweep", status_sweep_);
+    if (config_.cluster) {
+        auto stats = router_.cluster_counters().json();
+        auto admitted = Json::object();
+        for (std::size_t i = 0; i < acknowledged_.size(); ++i)
+            admitted.set(std::string(cluster_mode_name(static_cast<ClusterExecutionMode>(i))), acknowledged_[i]);
+        stats.set("acknowledged", std::move(admitted));
+        stats.set("ownership_declines", ownership_declines_);
+        stats.set("policy", cluster_policy_json(*config_.cluster));
+        out.set("adaptive_cluster", std::move(stats));
+    }
     if (config_.pair) out.set("pair_decode", Json("replica"));
     if (!admitted_execution_.empty()) out.set("execution_identity", Json(admitted_execution_));
     out.set("retried_before_send", Json(retried_.load()));
@@ -485,7 +520,7 @@ void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& respon
 }
 
 ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excluded,
-    std::optional<std::uint64_t> turn) {
+    std::optional<std::uint64_t> turn, AdmissionDrain* drain) {
     // Selection also publishes affinity. Order both with refresh's health and affinity updates.
     const std::lock_guard lock(mutex_);
     Placed placed;
@@ -495,12 +530,31 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
         placed.stale = true;
         return placed;
     }
-    placed.replica = router_.place(route, states_, excluded);
+    placed.replica = router_.place(route, states_, excluded, drain);
     placed.reason = router_.last_reason();
     if (placed.replica != kNoReplica) {
         route.kv_bytes_required = estimated_kv_bytes(route, states_[placed.replica]);
-        placed.generation = generations_[placed.replica];
-        placed.expect_worker = states_[placed.replica].worker_instance_id;
+        // The ledger is charged. Keep rollback under the placement lock
+        // until the nonthrowing move to the forwarding guard is possible.
+        try {
+#ifdef STRIX_REPLICA_PROXY_TEST_PAUSE
+            STRIX_REPLICA_PROXY_TEST_PAUSE(copy_metadata);
+#endif
+            placed.generation = generations_[placed.replica];
+            placed.expect_worker = states_[placed.replica].worker_instance_id;
+            if (config_.cluster && route.holds_slot) {
+                placed.mode = router_.cluster_counters().last.mode;
+                placed.group = states_[placed.replica].cluster.group;
+                if (!placed.group.empty()) {
+                    placed.ownership = placed.mode == ClusterExecutionMode::lockstep_pair ? "joint" : "local";
+                    placed.peer = states_.at(1U - placed.replica).worker_instance_id;
+                }
+            }
+        } catch (...) {
+            router_.finished(placed.replica, route);
+            if (route.holds_slot) capacity_changed();
+            throw;
+        }
     }
     return placed;
 }
@@ -517,7 +571,9 @@ HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t
     out.connect_timeout_ms = config_.connect_timeout_ms;
     out.idle_timeout_ms = config_.idle_timeout_ms;
     for (const auto& h : request.headers)
-        if (!hop_by_hop(h.first) && h.first != kExpectWorkerHeader && h.first != kExpectExecutionHeader)
+        if (!hop_by_hop(h.first) && h.first != kExpectWorkerHeader && h.first != kExpectExecutionHeader &&
+            h.first != kClusterOwnershipHeader && h.first != kClusterPeerHeader && h.first != kClusterGroupHeader &&
+            h.first != kAdmittedOwnershipHeader && h.first != kAdmittedEpochHeader)
             out.headers.push_back(h);
     // Dispatch-time admission: the worker that accepts this connection checks that it is the instance placed
     // here and executes the admitted identity, and refuses (409 + x-strix-refusal) before any work otherwise.
@@ -634,7 +690,8 @@ void ReplicaProxy::delete_session(const HttpRequest& request, HttpResponseWriter
 
 void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& response) {
     RouteKeyStorage storage;
-    auto route = route_request_from_http(request.path, request.header("x-session-id"), request.body, storage);
+    auto route = route_request_from_http(request.path, request.header("x-session-id"), request.body, storage,
+                                          config_.cluster.has_value());
     if (const auto session = session_delete_id(request); !session.empty()) {
         delete_session(request, response, session);
         return;
@@ -646,9 +703,20 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
     const bool measured = generates_tokens && config_.work == WorkPolicy::priced;
     std::uint64_t kv_per_token = 0;
     std::size_t max_queued = config_.max_queued;
+    AdmissionBatch batch;
     {
         const std::lock_guard lock(mutex_);
         kv_per_token = kv_bytes_per_token();
+        if (generates_tokens && config_.cluster && !admitted_group_.empty() && route.session_key.empty() &&
+            !route.media_parts && route.prompt_tokens && route.prompt_tokens < config_.cluster->long_prefill_tokens) {
+            batch.estimated_tokens = route.estimated_tokens;
+            bool idle = true;
+            for (std::size_t r = 0; r < states_.size(); ++r) {
+                const auto& s = states_[r];
+                idle &= s.healthy && !s.capacity.slots_busy && !s.capacity.queue_depth && !router_.inflight(r);
+            }
+            if (idle) batch.gather = std::chrono::milliseconds(config_.cluster->arrival_gather_ms);
+        }
         if (max_queued == ReplicaProxyConfig::kAutoMaxQueued) {
             std::uint64_t slots = 0;
             for (const auto& state : states_)
@@ -662,23 +730,24 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
 #ifdef STRIX_REPLICA_PROXY_TEST_PAUSE
         STRIX_REPLICA_PROXY_TEST_PAUSE(before_placement);
 #endif
-        // A slot-holding request joins the queue behind the requests already waiting; it never takes a freed slot
-        // ahead of them. With nobody waiting it is placed directly.
-        const bool behind_waiters = config_.slot_cap && route.holds_slot && queue_.queued() != 0U;
+        // A retry never starts a new gather. Keep the existing priority
+        // queue as the only owner of waiting requests and their deadlines.
+        if (route.local_only || excluded) batch = {};
+        const bool behind_waiters = config_.slot_cap && route.holds_slot &&
+            (queue_.queued() != 0U || (max_queued && batch.gather.count() > 0));
         Placed placed;
         if (behind_waiters) placed.reason = RouteReason::saturated;
         else placed = place(route, excluded);
         const char* refusal = nullptr;
         if (placed.replica == kNoReplica && placed.reason == RouteReason::saturated) {
-            // Every worker is at its cap: wait for a completion instead of pushing past slots_total.
             const auto waited = queue_.wait(route.prompt_tokens, max_queued,
-                std::chrono::milliseconds(std::max(config_.queue_timeout_ms, 0)), [&](std::uint64_t turn) {
-                    placed = place(route, excluded, turn);
+                std::chrono::milliseconds(std::max(config_.queue_timeout_ms, 0)), [&](std::uint64_t turn, AdmissionDrain& drain) {
+                    placed = place(route, excluded, turn, &drain);
                     if (placed.stale) return AdmissionQueue::Try::stale;
                     if (placed.replica != kNoReplica) return AdmissionQueue::Try::placed;
                     return placed.reason == RouteReason::saturated ? AdmissionQueue::Try::saturated
                                                                  : AdmissionQueue::Try::unplaceable;
-                }, [&] { return response.client_gone(); });
+                }, [&] { return response.client_gone(); }, AdmissionQueue::kCancelPoll, batch);
             if (waited != AdmissionQueue::Result::full) ++queued_total_;   // it entered the queue
             if (waited == AdmissionQueue::Result::cancelled) return;
             if (waited == AdmissionQueue::Result::full) { ++queue_rejected_; refusal = "every replica slot is busy and the admission queue is full"; }
@@ -711,11 +780,17 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             }
             ~Placement() { release(); }
         } placement{*this, replica, route};
-        const HttpClientRequest out = outgoing(request, replica, expect_worker);
+        auto out = outgoing(request, replica, expect_worker);
+        if (!placed.ownership.empty()) {
+            out.headers.emplace_back(std::string(kClusterOwnershipHeader), placed.ownership);
+            out.headers.emplace_back(std::string(kClusterPeerHeader), placed.peer);
+            out.headers.emplace_back(std::string(kClusterGroupHeader), placed.group);
+        }
 
         // Streams (SSE, or any body without a length) pass through as they arrive; a body with a Content-Length is
         // delivered whole, so the client sees the same bytes and the same framing a replica would send.
         bool started = false, streaming = false, client_lost = false, refused = false, unverified = false;
+        bool ownership_declined = false;
         int status = 0;
         std::string content_type, buffered;
         std::vector<std::pair<std::string, std::string>> headers;
@@ -732,6 +807,11 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         sink.cancelled = [&] { return response.client_gone(); };
         sink.on_head = [&](const HttpClientHead& head) {
             status = head.status;
+            if (status == 409 && !placed.ownership.empty() && head.header(kRefusalHeader) == kRefusalClusterOwnership &&
+                head.header(kAdmittedWorkerHeader) == expect_worker) {
+                ownership_declined = true;
+                return true;
+            }
             // The worker refused the placement before doing any work: never relay it, place the request again.
             if (head.status == 409 && head.header(kRefusalHeader) == kRefusalWorkerIdentity) {
                 refused = true;
@@ -743,10 +823,31 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             // work (tokens); an error the worker returns before its dispatch check (authentication 401 / 403, a bad
             // request) did no work and is relayed as is, so an admitted worker's auth failure keeps its status and
             // its health.
-            if (!expect_worker.empty() && head.status >= 200 && head.status < 300 &&
-                head.header(kAdmittedWorkerHeader) != expect_worker) {
-                unverified = true;
-                return false;
+            if (head.status >= 200 && head.status < 300) {
+                if ((!expect_worker.empty() && head.header(kAdmittedWorkerHeader) != expect_worker) ||
+                    (!placed.ownership.empty() && head.header(kAdmittedOwnershipHeader) != placed.ownership)) {
+                    unverified = true;
+                    return false;
+                }
+                if (placed.mode != ClusterExecutionMode::count) {
+                    const std::lock_guard lock(mutex_);
+                    if (!placed.ownership.empty()) {
+                        const auto value = head.header(kAdmittedEpochHeader);
+                        std::uint64_t epoch = 0;
+                        const auto end = value.data() + value.size();
+                        const auto parsed = std::from_chars(value.data(), end, epoch);
+                        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                            unverified = true;
+                            return false;
+                        }
+                        if (generations_[replica] == generation && states_[1U - replica].worker_instance_id == placed.peer) {
+                            const auto leader = states_[replica].cluster.rank == 0 ? replica : 1U - replica;
+                            router_.confirm_ownership(leader, placed.ownership == "joint", epoch);
+                        }
+                    }
+                    ++acknowledged_[static_cast<std::size_t>(placed.mode)];
+                    headers.emplace_back("X-Strix-Cluster-Mode", cluster_mode_name(placed.mode));
+                }
             }
             content_type = head.header("content-type");
             for (const auto& h : head.headers)
@@ -766,7 +867,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             return true;
         };
         sink.on_data = [&](std::string_view data) {
-            if (refused || unverified) return true;
+            if (refused || unverified || ownership_declined) return true;
             if (!streaming) { buffered.append(data); return true; }
             // Bytes alone say nothing about the phase: a worker writes its first event and progress comments while
             // it still prefills. Only a token event moves the request from the prefill ledger to decode.
@@ -775,7 +876,10 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                 if (!placement.completion.first_token_seen) {
                     first_output = last_output;
                     placement.completion.first_token_seen = true;
-                    router_.first_token(replica, route, elapsed_ms(dispatched, first_output));
+                    // Release the prefill ledger on every route. Joint samples
+                    // (including a later split) cannot train a local estimator.
+                    const bool local = placed.mode != ClusterExecutionMode::lockstep_pair;
+                    router_.first_token(replica, route, local ? elapsed_ms(dispatched, first_output) : 0.0);
                 }
             }
             if (!response.write(data)) { client_lost = true; return false; }
@@ -784,7 +888,8 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         const auto result = http_exchange(out, sink);
         // A complete SSE generation stream gives one per-event sample: first to last token event over the events
         // in between. A body that is not an SSE stream has no token boundaries and gives none.
-        if (result.ok && !client_lost && placement.completion.first_token_seen) {
+        if (result.ok && !client_lost && placement.completion.first_token_seen &&
+            placed.mode != ClusterExecutionMode::lockstep_pair) {
             placement.completion.tokens = events.tokens();
             placement.completion.decode_ms = elapsed_ms(first_output, last_output);
         }
@@ -793,6 +898,21 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             ++unmeasured_;
         placement.release();
 
+        if (ownership_declined) {
+            // The verified worker did no work. Keep it healthy and make at
+            // most one local attempt, still subject to the same ownership gate.
+            {
+                const std::lock_guard lock(mutex_);
+                ++ownership_declines_;
+            }
+            if (placed.ownership == "joint" && !route.local_only) {
+                route.local_only = true;
+                continue;
+            }
+            response.send(503, "application/json", error_body("overloaded_error", "rank ownership unavailable"),
+                          {{"Retry-After", "1"}});
+            return;
+        }
         if (refused || unverified) {
             // Same quarantine as a failed status probe; the next sweep re-admits the worker only with the admitted
             // execution. Nothing of this attempt reached the client, so another replica may take the request.
@@ -800,6 +920,11 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                 const std::lock_guard lock(mutex_);
                 (void)quarantine(replica, generation);
                 ++(refused ? counters_[replica].refused : counters_[replica].unverified);
+            }
+            if (unverified && config_.cluster) {
+                // Work may already have executed. Never replay it.
+                response.send(502, "application/json", error_body("worker_error", "unverified cluster dispatch"));
+                return;
             }
             excluded |= 1ULL << replica;
             ++retried_;
