@@ -5,7 +5,7 @@
 #include "core/row_transforms.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_argmax_core.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 
 namespace strix::core {
 

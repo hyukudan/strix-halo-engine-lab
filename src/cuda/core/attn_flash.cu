@@ -2690,9 +2690,9 @@ unsigned lanes_detail::row_split_slice_rows(const AttentionDims& d, std::span<fl
 // shared-memory opt-in (flash_smem::reserve), or the occupancy query sees the 48 KiB default.
 template <class LY, class Lanes>
 std::pair<unsigned, unsigned> row_split_residency() {
-    constexpr auto kernel = flash_row_split_decode_work<LY, Lanes>;
-    constexpr auto bytes = smem_bytes<LY>();
     static const auto resident = [] {
+        constexpr auto kernel = flash_row_split_decode_work<LY, Lanes>;
+        constexpr auto bytes = smem_bytes<LY>();
         int device = 0, sms = 0, per_sm = 0;
         if (cudaGetDevice(&device) != cudaSuccess ||
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||

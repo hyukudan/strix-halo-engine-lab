@@ -288,6 +288,10 @@ if(TARGET strix_inkling2_mini_checkpoint)
     target_include_directories(strix-inkling2-mini-cuda PRIVATE ${_cc_root}/src)
     target_link_libraries(strix-inkling2-mini-cuda PRIVATE strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve
         strix_spec_dflash strix_draft_runner strix_inkling2_mini_forward_cuda)
+    if(MSVC)
+        # The generated host code for this entry point exceeds the standard COFF section limit.
+        target_compile_options(strix-inkling2-mini-cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+    endif()
     foreach(t strix-inkling2-mini-cuda strix_inkling2_mini_forward_cuda)
         target_compile_options(${t} PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)

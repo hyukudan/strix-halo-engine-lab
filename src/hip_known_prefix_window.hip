@@ -44,7 +44,7 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/hip_launch_context.hpp"
 #include <functional>
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/prepared_tensor_views.hpp"

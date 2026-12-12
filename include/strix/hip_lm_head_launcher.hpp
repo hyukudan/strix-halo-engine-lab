@@ -3,7 +3,7 @@
 #include "strix/execution_binding.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
-#include "strix/core/mtp_launchers.hpp"
+#include "strix/core/mtp_draft_launchers.hpp"
 
 #include <cstdint>
 #include <span>

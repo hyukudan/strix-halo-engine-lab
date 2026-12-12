@@ -3,7 +3,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
-#include "strix/core/mtp_launchers.hpp"
+#include "strix/core/mtp_draft_launchers.hpp"
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/q8_0_rule.hpp"

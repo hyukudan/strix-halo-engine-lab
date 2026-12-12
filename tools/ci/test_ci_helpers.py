@@ -1,5 +1,4 @@
-"""Tests of the CI helpers: change classification (ci_changes.py), unittest sharding (unittest_shard.py) and the
-host CTest partition across jobs (ctest_partition.py)."""
+"""Coverage, change classification, build dependencies and cache isolation in CI."""
 import contextlib
 import hashlib
 import io
@@ -7,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,9 +14,14 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import check_msvc_deps  # noqa: E402
 import ci_changes  # noqa: E402
 import ctest_partition  # noqa: E402
 import unittest_shard  # noqa: E402
+
+# These projects use no compiler. Lint hosts without Ninja can exercise
+# the same configure and automatic regeneration checks with CMake's default.
+GENERATOR_ARGS = ['-G', 'Ninja'] if shutil.which('ninja') else []
 
 
 def never(_path):
@@ -50,7 +55,11 @@ class Classify(unittest.TestCase):
         for path in ('src/core/x.cpp', 'include/strix/a.hpp', 'CMakeLists.txt', 'cmake/StrixDevice.cmake',
                      'src/hip_shared_expert_launcher.hip', 'tests/hip_launcher_tests.cpp',
                      'lab/uma_residency/hip_residency.hip', '.github/workflows/ci.yml', 'apps/x.cpp',
-                     'data/devices/profiles.toml'):
+                     'data/devices/profiles.toml', 'data/profile/all_on.json', 'tools/build/hip_ccache.py',
+                     'tools/ci/ccache_report.sh', 'tools/hip_dense_iu4_cols_probe.hip',
+                     'src/cuda/core/nvfp4_reference.cpp', 'src/cuda/weight/runtime.cpp',
+                     'tests/qwen35_host_guards/prepare.py',
+                     'src/cuda/core/dense/dense.cu', 'src/qwen35/cuda/engine_prefill.cu'):
             self.check([path], True, True)
 
     def test_non_hip_paths(self):
@@ -65,6 +74,42 @@ class Classify(unittest.TestCase):
                      'tools/kernel_scratch_known.txt', 'tools/kernel_scratch_known_models.txt',
                      'tools/kernel_scratch_targets.txt'):
             self.check([path], True, True)
+
+
+class CompilerDependencies(unittest.TestCase):
+    def test_msvc_header_must_be_recorded_for_both_objects(self):
+        def deps(obj):
+            return (f'CMakeFiles\\test.dir\\{obj}: #deps 1, deps mtime 1234 (VALID)\n'
+                    '    D:\\project\\src\\cpu\\core\\backend.hpp\n')
+
+        first, second = check_msvc_deps.CONSUMERS
+        report = deps(first) + deps(second)
+        self.assertEqual(check_msvc_deps.missing_deps(report), [])
+        for bad in ('', deps(first).replace('VALID', 'STALE'), deps(first).replace('#deps 1', '#deps 0'),
+                    deps(first).replace('backend.hpp', 'other.hpp')):
+            self.assertEqual(check_msvc_deps.missing_deps(bad + deps(second)), [first])
+
+    def test_hip_cache_preserves_device_options_and_bypasses_response_files(self):
+        launcher = pathlib.Path(__file__).resolve().parents[1] / 'build' / 'hip_ccache.py'
+        probe = ('import json,os,sys; print(json.dumps([os.environ["CCACHE_NAMESPACE"],'
+                 'os.environ.get("CCACHE_DISABLE"),sys.argv[1:]]))')
+        env = os.environ.copy()
+        env.pop('CCACHE_DISABLE', None)
+
+        def launch(*options):
+            result = subprocess.check_output([sys.executable, '-B', launcher, sys.executable, '-c', probe,
+                                              *options], text=True, env=env)
+            namespace, disabled, forwarded = json.loads(result)
+            self.assertEqual(forwarded, list(options))
+            return namespace, disabled
+
+        base = launch('-DTEST=1', '-UTEST', '--offload-arch=gfx1151')
+        self.assertIsNone(base[1])
+        self.assertEqual(base, launch('-D', 'TEST=1', '-U', 'TEST', '--offload-arch=gfx1151'))
+        self.assertNotEqual(base, launch('-UTEST', '-DTEST=1', '--offload-arch=gfx1151'))
+        self.assertNotEqual(base, launch('-DTEST=0', '-UTEST', '--offload-arch=gfx1151'))
+        self.assertNotEqual(base, launch('-DTEST=1', '-UTEST', '--offload-arch=gfx1100'))
+        self.assertEqual(launch('@options.rsp')[1], '1')
 
 
 class Configure(unittest.TestCase):
@@ -95,7 +140,7 @@ if(NOT Python3_Interpreter_FOUND OR NOT TARGET Python3::Interpreter)
     message(FATAL_ERROR "Interpreter results did not reach the caller")
 endif()
 ''')
-            command = ['cmake', '-S', tmp, '-B', str(src / 'build'), '-G', 'Ninja',
+            command = ['cmake', '-S', tmp, '-B', str(src / 'build'), *GENERATOR_ARGS,
                        f'-DHELPER={helper.as_posix()}', f'-DPython3_EXECUTABLE={pathlib.Path(sys.executable).as_posix()}']
             for attempt in (1, 2):
                 result = subprocess.run(command, capture_output=True, text=True)
@@ -271,11 +316,12 @@ cmake_minimum_required(VERSION 3.20)
 project(extract NONE)
 include("${HELPER}")
 strix_extract_fixture("${CMAKE_BINARY_DIR}/generated" "${CMAKE_SOURCE_DIR}/extract.py")
+add_custom_target(check_slice DEPENDS "${CMAKE_BINARY_DIR}/generated/slice.inc")
 ''')
             script = src / 'extract.py'
             script.write_text('from pathlib import Path\nimport sys\n'
                               '(Path(sys.argv[1]) / "slice.inc").write_bytes(b"first")\n')
-            command = ['cmake', '-S', tmp, '-B', str(build), '-G', 'Ninja',
+            command = ['cmake', '-S', tmp, '-B', str(build), *GENERATOR_ARGS,
                        f'-DHELPER={helper.as_posix()}', f'-DPython3_EXECUTABLE={pathlib.Path(sys.executable).as_posix()}']
             subprocess.run(command, check=True, stdout=subprocess.PIPE)
             output = build / 'generated/slice.inc'
@@ -286,7 +332,8 @@ strix_extract_fixture("${CMAKE_BINARY_DIR}/generated" "${CMAKE_SOURCE_DIR}/extra
             subprocess.run(command, check=True, stdout=subprocess.PIPE)
             self.assertEqual(output.stat().st_mtime_ns, stamp)
             script.write_text(script.read_text().replace('first', 'second'))
-            subprocess.run(['cmake', '--build', build], check=True, stdout=subprocess.PIPE)
+            subprocess.run(['cmake', '--build', build, '-j2', '--target', 'check_slice'],
+                           check=True, stdout=subprocess.PIPE)
             self.assertEqual(output.read_bytes(), b'second')
 
 

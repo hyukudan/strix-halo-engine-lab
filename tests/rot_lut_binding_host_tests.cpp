@@ -281,7 +281,7 @@ void test_qwen_sites() {
 struct SourceMatrix {
     std::size_t rows = 0, columns = 0;
     std::vector<std::uint8_t> bf16;
-    wei::PackMatrixSource source;
+    wei::PackMatrixSource source{};  // BF16 has no separate scale payload.
     wei::Digest256 digest{};
     std::vector<float> values;
 };
