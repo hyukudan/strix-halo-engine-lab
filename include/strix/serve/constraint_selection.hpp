@@ -10,16 +10,15 @@
 #include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/json_constraint.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/token_sampling.hpp"
 
 namespace strix::serve {
 
 [[nodiscard]] TokenSamplingPolicy token_sampling_policy(const SamplingParameters&) noexcept;
 
-// Apply logit-transform-v1 to a final logits row in place before selection.
-using ReplyTokenCounts = std::unordered_map<std::uint32_t, std::uint64_t>;
-void apply_logit_transform(std::span<float>, const LogitTransform&,
-    std::span<const std::uint32_t> prompt_ids, const ReplyTokenCounts&);
+// The reply counts logit-transform-v1 reads (apply_logit_transform, strix/serve/logit_transform_selection.hpp).
+using ReplyTokenCounts = TokenCounts;
 
 class ConstraintWindowSelection;
 class ConstraintWindowReceipt;

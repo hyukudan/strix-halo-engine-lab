@@ -101,15 +101,18 @@ with tempfile.TemporaryDirectory(prefix="queue-owner-", dir=scratch) as temp:
 
 print("PASS receipted Git snapshot and source audit negatives; current source gate retains seven unresolved rows")
 
-for relative in ("include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
-                 "src/minimax/serve/serve_runtime.cpp", "src/serve/cohort_decode.cpp"):
-    with tempfile.TemporaryDirectory(prefix="host-pin-", dir=scratch) as temp:
-        tree = pathlib.Path(temp) / "tree"
-        copy_scope(tree)
+with tempfile.TemporaryDirectory(prefix="host-pin-", dir=scratch) as temp:
+    tree = pathlib.Path(temp) / "tree"
+    copy_scope(tree)
+    for relative in ("include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
+                     "include/strix/serve/logit_transform_selection.hpp", "include/strix/token_penalties.hpp",
+                     "src/minimax/serve/serve_runtime.cpp", "src/serve/cohort_decode.cpp"):
         owner = tree / relative
-        owner.write_bytes(owner.read_bytes() + b"\n// selector drift\n")
+        original = owner.read_bytes()
+        owner.write_bytes(original + b"\n// selector drift\n")
         edited = audit(tree)
         assert edited.returncode != 0 and relative in edited.stdout, edited.stdout
         owner.unlink()
         removed = audit(tree)
         assert removed.returncode != 0 and relative in removed.stdout, removed.stdout
+        owner.write_bytes(original)

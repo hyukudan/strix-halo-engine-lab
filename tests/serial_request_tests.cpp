@@ -165,6 +165,81 @@ private:
     bool active_ = false, stop_on_eos_ = true;
 };
 
+// A model whose turn ends on more than one marker: every stop id ends the request like eos_token_id.
+void multi_stop_tests() {
+    // Replies 1, 2, 3, ... (the next id after the one consumed).
+    const auto count_up = [](std::uint32_t token, std::uint64_t) { return token + 1U; };
+    const std::array<std::uint32_t, 2> extra{5U, 3U};
+    strix::SerialTokenContinuationRequest request{0U, 4U, 16U, 64U, 12U, 9U};
+    const auto single = strix::execute_serial_token_continuation(request, count_up);
+    expect(single.generated_tokens == std::vector<std::uint32_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) &&
+        single.stop_reason == strix::SerialRequestStopReason::eos, "one stop id keeps the single-EOS behavior");
+    expect(request.stops_at(9U) && !request.stops_at(3U), "no extra stop is consulted by default");
+
+    request.extra_stop_tokens = extra;
+    std::vector<std::uint32_t> emitted;
+    std::uint32_t steps = 0;
+    const auto stopped = strix::execute_serial_token_continuation(request,
+        [&](std::uint32_t token, std::uint64_t position) { ++steps; return count_up(token, position); },
+        [&](std::uint32_t token) { emitted.push_back(token); });
+    expect(stopped.generated_tokens == std::vector<std::uint32_t>({0, 1, 2, 3}) && emitted == stopped.generated_tokens &&
+        stopped.stop_reason == strix::SerialRequestStopReason::eos && steps == 3U,
+        "the first extra stop ends the request without a further step");
+    expect(request.stops_at(3U) && request.stops_at(5U) && request.stops_at(9U) && !request.stops_at(4U),
+        "stop membership covers the EOS and every extra id");
+
+    // An extra stop as the first selected id ends the request before any decode.
+    auto at_once = request;
+    at_once.initial_token = 5U;
+    steps = 0;
+    const auto immediate = strix::execute_serial_token_continuation(at_once,
+        [&](std::uint32_t token, std::uint64_t position) { ++steps; return count_up(token, position); });
+    expect(immediate.generated_tokens == std::vector<std::uint32_t>({5}) && steps == 0U,
+        "an initial stop id needs no decode step");
+
+    // stop_on_eos off: no id stops (fixed-length benchmarks), and the extra ids are not even validated.
+    auto fixed = request;
+    fixed.stop_on_eos = false;
+    const std::array<std::uint32_t, 1> outside{99U};
+    fixed.extra_stop_tokens = outside;
+    const auto full = strix::execute_serial_token_continuation(fixed, count_up);
+    expect(full.generated_tokens.size() == 12U && !fixed.stops_at(3U) && !fixed.stops_at(9U),
+        "a fixed-length request ignores every stop id");
+
+    auto invalid = request;
+    invalid.extra_stop_tokens = outside;
+    bool rejected = false;
+    try { (void)strix::execute_serial_token_continuation(invalid, count_up); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    expect(rejected, "an extra stop outside the vocabulary is refused");
+
+    // Windows: a stop may only be the last id of a window, whichever stop it is.
+    const auto windowed = strix::execute_window_token_continuation(request, 4U,
+        [](std::uint32_t anchor, std::uint64_t, std::uint32_t room, std::vector<std::uint32_t>& out) {
+            for (std::uint32_t i = 1U; i <= room; ++i) {
+                out.push_back(anchor + i);
+                if (out.back() == 3U) break;
+            }
+        });
+    expect(windowed.generated_tokens == stopped.generated_tokens &&
+        windowed.stop_reason == strix::SerialRequestStopReason::eos, "a window ends on an extra stop");
+    rejected = false;
+    try {
+        (void)strix::execute_window_token_continuation(request, 4U,
+            [](std::uint32_t anchor, std::uint64_t, std::uint32_t room, std::vector<std::uint32_t>& out) {
+                for (std::uint32_t i = 1U; i <= room; ++i) out.push_back(anchor + i);
+            });
+    } catch (const std::logic_error&) { rejected = true; }
+    expect(rejected, "a window that runs past an extra stop is refused");
+
+    // The resident queue selects against one id on the device: it refuses a request that names more.
+    FakeResidentQueue queue;
+    rejected = false;
+    try { (void)strix::execute_resident_decode(request, queue); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    expect(rejected && queue.begins == 0U, "the resident queue must refuse extra stop ids before it starts");
+}
+
 void resident_decode_tests() {
     constexpr std::uint32_t eos = 65536U;
     using Reason = strix::SerialRequestStopReason;
@@ -809,6 +884,7 @@ void prepared_target_cursor_tests() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--bench-resident-decode") return benchmark_resident_decode();
     resident_decode_tests();
+    multi_stop_tests();
     {
         const auto set_environment=[](const char* name,const char* value) {
 #if defined(_WIN32)

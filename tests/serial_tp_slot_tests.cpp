@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -161,6 +162,101 @@ void serial_lane() {
           "second request settles independently");
 }
 
+// An engine that commits every decode row when it runs (a looped depth): no deferred window, nothing to drop.
+struct CommittedNative {
+    enum class LogitRows { last, all };
+    struct Rows {
+        const float* logits = nullptr;
+    };
+
+    [[nodiscard]] std::uint32_t vocab() const { return 2U; }
+    Rows forward_prefill(const std::uint32_t* ids, std::uint32_t n, LogitRows want) {
+        check(want == LogitRows::last, "prefill publishes the last row");
+        return run(ids, n);
+    }
+    Rows forward_commit(const std::uint32_t* ids, std::uint32_t n, LogitRows want) {
+        check(want == LogitRows::last && n == 1U, "a committed decode step is one row");
+        ++steps;
+        return run(ids, n);
+    }
+    void read_top(Rows, std::uint32_t n, std::uint32_t* out) const {
+        check(n == 1U, "one pick per committed call");
+        *out = pick;
+    }
+    void read_logits(Rows rows, std::uint32_t n, float* out) const { std::copy_n(rows.logits, n * vocab(), out); }
+
+    Rows run(const std::uint32_t* ids, std::uint32_t n) {
+        seen.insert(seen.end(), ids, ids + n);
+        pick = ids[n - 1U] % 2U;
+        logits = {static_cast<float>(ids[n - 1U]), -static_cast<float>(ids[n - 1U])};
+        return {logits.data()};
+    }
+    std::vector<std::uint32_t> seen;
+    std::uint32_t pick = 0, steps = 0;
+    std::array<float, 2> logits{};
+};
+
+struct CommittedPhases {
+    static constexpr bool committed_rows = true;
+    Events& events;
+    void begin_prompt(CommittedNative& engine) const {
+        engine.seen.clear();
+        ++events.prompt;
+    }
+    void begin_decode(CommittedNative&) const { ++events.split; }
+    void finish_decode() const { ++events.drain; }
+};
+
+void committed_lane() {
+    static_assert(serve::serial_slot_commits_rows<CommittedPhases> && !serve::serial_slot_commits_rows<Phases>);
+    CommittedNative native;
+    Events events;
+    serve::SerialSlot lane(native, CommittedPhases{events});
+    lane.configure_slots(1U);
+    const std::array prompt_group{strix::session::SlotRows{0U, 2U}};
+    const std::array step_group{strix::session::SlotRows{0U, 1U}};
+    const std::array prompt{1U, 3U};
+    std::array<std::uint32_t, 2> picks{};
+    const auto pick = std::span(picks).first(1U);
+    std::array<float, 2> logits{};
+    lane.reset_slot(0U);
+    lane.forward_slots(prompt_group, prompt, 1U, picks);
+    check(picks[1] == 1U && native.steps == 0U, "prompt pieces run the prefill");
+
+    // A window of more than one row would need rows the engine can drop.
+    const std::array window{4U, 7U};
+    rejects<std::invalid_argument>([&] { lane.forward_slots(prompt_group, window, 0U, picks); });
+    const std::array first{4U};
+    lane.forward_slots(step_group, first, 0U, pick);
+    check(picks[0] == 0U && native.steps == 1U && native.seen == std::vector{1U, 3U, 4U} && events.split == 1U,
+          "a decode step commits its row when it runs");
+    lane.read_slot_logits(0U, logits);
+    check(logits == std::array{4.0F, -4.0F}, "committed step logits");
+    rejects<std::logic_error>([&] { lane.forward_slots(step_group, first, 0U, pick); });
+    rejects<std::invalid_argument>([&] { lane.commit_slots(std::array{2U}); });
+    lane.commit_slots(std::array{1U});
+    check(native.seen.size() == 3U, "keeping the row commits nothing twice");
+    const std::array second{7U};
+    lane.forward_slots(step_group, second, 0U, pick);
+    check(picks[0] == 1U && native.seen == std::vector{1U, 3U, 4U, 7U} && events.split == 1U && events.drain == 2U,
+          "the second step continues the committed state");
+
+    // Dropping a row the engine already holds ends the request: no further step until the next prompt.
+    lane.commit_slots(std::array{0U});
+    rejects<std::logic_error>([&] { lane.forward_slots(step_group, first, 0U, pick); });
+    lane.release_slot(0U);
+    rejects<std::logic_error>([&] { lane.forward_slots(step_group, first, 0U, pick); });
+    lane.reset_slot(0U);
+    lane.forward_slots(prompt_group, prompt, 1U, picks);
+    lane.forward_slots(step_group, first, 0U, pick);
+    check(native.seen == std::vector{1U, 3U, 4U} && events.prompt == 2U, "the next prompt starts from a reset engine");
+    // A release with the row still pending (cancellation) drops it the same way.
+    lane.release_slot(0U);
+    lane.reset_slot(0U);
+    lane.forward_slots(prompt_group, prompt, 1U, picks);
+    check(native.seen == std::vector{1U, 3U} && events.prompt == 3U, "a released lane serves its next request");
+}
+
 void policy() {
     check(serve::serial_tp_rates("240.5,220") == std::vector{240.5, 220.0}, "ordered declared rates");
     for (const auto* bad : {"", "1", ",1", "1,", "1,2,3", "1,0", "nan,2", "1,2junk"})
@@ -192,6 +288,7 @@ void policy() {
 
 int main() {
     serial_lane();
+    committed_lane();
     policy();
     std::cout << "serial TP slot tests passed\n";
 }

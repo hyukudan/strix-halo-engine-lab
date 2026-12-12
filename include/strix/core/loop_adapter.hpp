@@ -753,6 +753,14 @@ struct ThinkingRows {
         return scan(tokens, n, [&](std::size_t r, bool active) { flags[r] = active ? 1U : 0U; });
     }
 
+    // Commits the window: advances `inside` over it and returns its thinking rows (a host mirror of an engine's
+    // committed rows, for accounting).
+    std::size_t commit(const std::uint32_t* tokens, std::size_t n) {
+        std::size_t rows = 0;
+        inside = scan(tokens, n, [&](std::size_t, bool active) { rows += active ? 1U : 0U; });
+        return rows;
+    }
+
 private:
     template <class Emit>
     bool scan(const std::uint32_t* tokens, std::size_t n, Emit emit) const {
@@ -765,6 +773,49 @@ private:
         return in;
     }
 };
+
+// The single-token markers of a chat template's thinking block, looked up in the model's vocabulary when the ids are
+// not given.
+inline constexpr std::string_view kThinkingOpenMarker = "<think>", kThinkingCloseMarker = "</think>";
+
+// `lookup(text)` is the id of the vocabulary token with exactly that text (any id >= vocab: absent). The rows are
+// enabled only when both markers resolve to distinct ids inside the vocabulary.
+template <class Lookup>
+[[nodiscard]] ThinkingRows thinking_rows_from_vocabulary(Lookup&& lookup, std::uint32_t vocab) {
+    ThinkingRows rows;
+    const std::uint32_t open = lookup(kThinkingOpenMarker), close = lookup(kThinkingCloseMarker);
+    if (open < vocab && close < vocab && open != close) {
+        rows.open = open;
+        rows.close = close;
+    }
+    return rows;
+}
+
+// The thinking rows of one request as the engine committed them: every prompt row the caller passes (the rows that
+// ran: a request cancelled inside its prompt passes the executed prefix), then every generated id that was fed back
+// (all but the last one, which no row consumed). The extrapolation of a looped depth runs on exactly these
+// rows, so generated == 0 with thinking rows enabled means it never ran during decode: the prompt closed the block
+// (inside_after_prompt false and no later opening marker) or the reply never opened one.
+struct ThinkingRowAccount {
+    std::uint64_t prompt = 0, generated = 0;
+    std::uint64_t fed = 0;  // generated ids a row consumed (all but the last): 0 when the reply is one token or none
+    bool inside_after_prompt = false;
+    // (Appended last, so positional initialisers of the leading fields stay valid.)
+    std::uint64_t emitted = 0;  // generated ids: 0 = the request produced no token, 1 = the reply is its first token
+};
+[[nodiscard]] inline ThinkingRowAccount account_thinking_rows(ThinkingRows rows, std::span<const std::uint32_t> prompt,
+                                                              std::span<const std::uint32_t> generated) {
+    ThinkingRowAccount account;
+    rows.inside = false;
+    account.prompt = rows.commit(prompt.data(), prompt.size());
+    account.inside_after_prompt = rows.enabled() && rows.inside;
+    account.emitted = generated.size();
+    if (!generated.empty()) {
+        account.fed = generated.size() - 1U;
+        account.generated = rows.commit(generated.data(), generated.size() - 1U);
+    }
+    return account;
+}
 
 // ---- selective exit (LoopPlan::selective, --loop-exit on) ----
 // Sidecar layout ("selective_exit" adapter, one set per exit pass k = plan.exit_min_passes .. plan.passes-1):

@@ -65,6 +65,9 @@ void validate_token_continuation(const SerialTokenContinuationRequest& request) 
         (request.stop_on_eos && request.eos_token_id >= request.vocab_size) ||
         !request.context_capacity || request.start_position > request.context_capacity)
         throw std::invalid_argument("invalid serial token continuation");
+    if (request.stop_on_eos)
+        for (const auto stop : request.extra_stop_tokens)
+            if (stop >= request.vocab_size) throw std::invalid_argument("invalid serial token continuation");
 }
 
 std::uint64_t continuation_steps(const SerialTokenContinuationRequest& request) {
@@ -100,7 +103,7 @@ SerialGreedyRequestResult continue_serial(const SerialTokenContinuationRequest& 
         if (result.generated_tokens.empty()) mark_first_token();
         result.generated_tokens.push_back(next);
         if (emit) emit(next);
-        if (request.stop_on_eos && next == request.eos_token_id) {
+        if (request.stops_at(next)) {
             result.stop_reason = SerialRequestStopReason::eos;
             return result;
         }
@@ -146,8 +149,7 @@ SerialGreedyRequestResult execute_window_token_continuation(
             if (ready.empty() || ready.size() > room)
                 throw std::logic_error("serial token window produced an invalid reply");
             for (std::size_t i = 0U; i < ready.size(); ++i)
-                if (ready[i] >= request.vocab_size ||
-                    (request.stop_on_eos && ready[i] == request.eos_token_id && i + 1U != ready.size()))
+                if (ready[i] >= request.vocab_size || (request.stops_at(ready[i]) && i + 1U != ready.size()))
                     throw std::logic_error("serial token window crossed a stop");
         }
         return ready[cursor++];
@@ -158,6 +160,8 @@ SerialGreedyRequestResult execute_resident_decode(
     const SerialTokenContinuationRequest& request, ResidentDecodeQueue& queue,
     const std::function<void(std::span<const std::uint32_t>)>& emit) {
     validate_token_continuation(request);
+    if (request.stop_on_eos && !request.extra_stop_tokens.empty())
+        throw std::invalid_argument("resident decode stops on one token ID");
     SerialGreedyRequestResult result;
     result.final_position = request.start_position;
     if (!request.max_new_tokens) return result;

@@ -92,6 +92,8 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/pair/replicated_state.hpp",
     "include/strix/serve/fixed_kv_cohort.hpp",
     "include/strix/serve/forward_graphs.hpp",
+    "include/strix/serve/logit_transform_selection.hpp",
+    "include/strix/token_penalties.hpp",
     "include/strix/serve/pair_lane_spec.hpp",
     "include/strix/serve/prefill_group.hpp",
     "include/strix/serve/proposal_depth.hpp",

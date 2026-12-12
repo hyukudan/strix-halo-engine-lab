@@ -3,6 +3,7 @@
 // engine resolves through the request's EmbedTable, and usage, receipts, /tokenize and capabilities follow.
 #include "../examples/skeleton_engine/skeleton_engine.hpp"
 
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/media.hpp"
 #include "strix/profile/decline.hpp"
 
@@ -562,6 +563,204 @@ void refusals() {
     CHECK(owned.post("/v1/chat/completions", chat_body(image_part(2, 2))).status == 200);
     CHECK(seen.size() == 1U && seen[0] == 4U);
 }
+// The byte tokenizer with an absent id for a marker it does not hold: the selection policy looks markers up.
+class MarkerlessBytes final : public sv::ApiTokenizer {
+public:
+    std::vector<std::uint32_t> encode(std::string_view text, bool special = true) const override { return bytes_.encode(text, special); }
+    std::string decode(std::span<const std::uint32_t> ids, bool skip = false) const override { return bytes_.decode(ids, skip); }
+    std::string token_bytes(std::uint32_t id) const override { return bytes_.token_bytes(id); }
+    std::size_t vocab_size() const override { return bytes_.vocab_size(); }
+    std::uint32_t find(std::string_view text) const override {
+        return text == "<eos>" || text.size() == 1U ? bytes_.find(text) : UINT32_MAX;
+    }
+    std::uint32_t eos_token() const override { return bytes_.eos_token(); }
+
+private:
+    skeleton::ByteTokenizer bytes_;
+};
+
+// An engine that executes a transform-only request the way the shared session does: the selection is built from the
+// job's ConstraintSpec (transform + prompt history) and decides one row per step.
+struct TransformEngine final : sv::GenerationEngine {
+    std::uint64_t context_tokens() const override { return skeleton::kContext; }
+    bool supports_embed_rows() const override { return true; }
+    sv::GenerationStats generate(sv::GenerationJob& job) override {
+        prompt = job.prompt;
+        reply.clear();
+        history =job.constraint ? job.constraint->prompt_ids : std::vector<std::uint32_t>{};
+        if (job.on_admitted) job.on_admitted();
+        sv::GenerationStats stats;
+        stats.prompt_tokens = job.prompt.size();
+        if (!job.constraint) return stats;
+        sv::LogitTransformSelection selection(job.constraint->transform, job.constraint->prompt_ids);
+        std::vector<float> logits(skeleton::kVocab, -4.0F);
+        logits['#'] = 3.0F;  // the real token of the image rows leads
+        logits['z'] = 2.0F;
+        while (stats.generated_tokens < job.max_tokens) {
+            selection.reset();
+            const auto id = selection.select(logits);  // MtpSelectionError here was the defect
+            selection.seal()->publish();
+            ++stats.generated_tokens;
+            reply.push_back(id);
+            if (!job.on_tokens(std::span<const std::uint32_t>(&id, 1))) break;
+        }
+        stats.constraint = selection.verdict(stats.finish, false);
+        return stats;
+    }
+    std::vector<std::uint32_t> prompt, history, reply;
+};
+
+// A media request with a repetition penalty: the transform's prompt history holds the real token of every image row
+// at the row's own position (no virtual id reaches the logits row), so the request runs and the penalty covers the
+// image token (regression: the expanded prompt's virtual ids made the penalized selection throw).
+void penalties_with_images() {
+    auto adapter = std::make_shared<FakeAdapter>();
+    TransformEngine engine;
+    sv::GenerationQueue queue;
+    sv::ApiConfig config;
+    config.model_id = "skeleton";
+    config.sampling_policy = "reject";
+    config.stop_tokens = {skeleton::kEos};
+    config.default_thinking = false;
+    config.chat_renderer = render;
+    config.vision.adapters = {adapter};
+    config.vision.media.limits.max_images = 3;
+    config.engine_logit_transforms = true;
+    sv::ApiService api(std::move(config), sv::ApiTokenizerBinding(std::make_shared<MarkerlessBytes>()), queue,
+                       skeleton::kContext, false);
+    std::thread worker([&] { queue.run(engine); });
+    const auto post = [&](const std::string& body) {
+        sv::HttpRequest request;
+        request.method = "POST";
+        request.path = request.target = "/v1/chat/completions";
+        request.body = body;
+        Writer writer;
+        api.handle(request, writer);
+        return writer;
+    };
+    const auto with_image = chat_body(R"({"type":"text","text":"hi"},)" + image_part(2, 2), R"(,"repetition_penalty":4.0)");
+    const auto reply = post(with_image);
+    if (reply.status != 200) std::cerr << reply.body << "\n";
+    CHECK(reply.status == 200);
+    CHECK(embed_ids(engine.prompt) == 4U);                 // the engine still receives the virtual ids of the rows
+    CHECK(engine.history.size() == engine.prompt.size());  // absolute positions are kept
+    CHECK(embed_ids(engine.history) == 0U);                // and the penalty history holds vocabulary ids only
+    bool resolved = engine.history.size() == engine.prompt.size();
+    for (std::size_t i = 0; resolved && i < engine.prompt.size(); ++i)
+        resolved = engine.history[i] == (ss::is_embed_id(engine.prompt[i]) ? std::uint32_t{'#'} : engine.prompt[i]);
+    CHECK(resolved);
+    // '#' (3.0 / 4 = 0.75) falls below 'z' (2.0): the image rows' real token is penalized like a prompt token.
+    CHECK(!engine.reply.empty() && engine.reply.front() == 'z');
+
+    // The same fields on a text prompt keep the prompt ids as they are.
+    const auto text = post(chat_body(R"({"type":"text","text":"hi"})", R"(,"repetition_penalty":4.0)"));
+    CHECK(text.status == 200);
+    CHECK(engine.history == engine.prompt && !engine.reply.empty() && engine.reply.front() == '#');
+    queue.shutdown();
+    worker.join();
+}
+
+// A family presentation (GenerationJob::output) that frames its reply as text, thinking, text: the engine publishes
+// each frame as its own delta, as a family reply parser does.
+struct FramedEngine final : sv::GenerationEngine {
+    std::uint64_t context_tokens() const override { return skeleton::kContext; }
+    sv::GenerationStats generate(sv::GenerationJob& job) override {
+        if (job.on_admitted) job.on_admitted();
+        sv::GenerationStats stats;
+        stats.prompt_tokens = job.prompt.size();
+        for (const auto& [content, reasoning] : frames) {
+            job.output->publish({content, reasoning});
+            const std::uint32_t id = 'x';
+            ++stats.generated_tokens;
+            if (!job.on_tokens(std::span<const std::uint32_t>(&id, 1))) break;
+        }
+        stats.finish = "stop";
+        return stats;
+    }
+    std::vector<std::pair<std::string, std::string>> frames;
+};
+
+// The chat deltas of an SSE body in order, adjacent deltas of one kind joined: "c:" content, "r:" reasoning.
+std::vector<std::string> framed_deltas(const std::string& body) {
+    std::vector<std::string> out;
+    std::istringstream lines(body);
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("data: {", 0) != 0) continue;
+        const auto event = sv::parse_json(line.substr(6));
+        const auto* choices = event.find("choices");
+        if (!choices || !choices->is_array() || choices->size() == 0) continue;
+        const auto* delta = choices->as_array().front().find("delta");
+        if (!delta) continue;
+        for (const auto& [key, tag] : {std::pair{"content", "c:"}, std::pair{"reasoning_content", "r:"}}) {
+            const auto* text = delta->find(key);
+            if (!text || !text->is_string() || text->as_string().empty()) continue;
+            if (!out.empty() && out.back().rfind(tag, 0) == 0) out.back() += text->as_string();
+            else out.push_back(tag + text->as_string());
+        }
+    }
+    return out;
+}
+
+// A stop string that never matches makes each stop filter hold back the tail of its text. Frames of the other kind
+// must not overtake that tail: the stream keeps the family's frame order (regression: reasoning was emitted before
+// the content tail of the frame before it, here and at the final flush).
+void family_frame_order() {
+    FramedEngine engine;
+    sv::GenerationQueue queue;
+    sv::ApiConfig config;
+    config.model_id = "skeleton";
+    config.sampling_policy = "reject";
+    config.stop_tokens = {skeleton::kEos};
+    config.default_thinking = false;
+    config.chat_renderer = render;
+    config.prepare_job = [](const sv::HttpRequest&, const sv::Json&, sv::GenerationJob& job) {
+        job.output = std::make_shared<sv::GenerationOutput>();
+    };
+    sv::ApiService api(std::move(config), sv::ApiTokenizerBinding(std::make_shared<skeleton::ByteTokenizer>()), queue,
+                       skeleton::kContext, false);
+    std::thread worker([&] { queue.run(engine); });
+    const auto post = [&](const std::string& more) {
+        sv::HttpRequest request;
+        request.method = "POST";
+        request.path = request.target = "/v1/chat/completions";
+        request.body = chat_body(R"({"type":"text","text":"hi"})", more);
+        Writer writer;
+        api.handle(request, writer);
+        return writer;
+    };
+    using Frames = std::vector<std::pair<std::string, std::string>>;
+    using Deltas = std::vector<std::string>;
+    // One byte, shorter than the held tail: nothing leaves before the next frame arrives.
+    engine.frames = Frames{{"A", ""}, {"", "B"}, {"C", ""}};
+    auto stream = post(R"(,"stream":true,"stop":["!!"])");
+    CHECK(stream.status == 200);
+    CHECK(framed_deltas(stream.body) == (Deltas{"c:A", "r:B", "c:C"}));
+    // Longer frames: part of each leaves at once, its tail before the next frame.
+    engine.frames = Frames{{"Alpha", ""}, {"", "Beta"}, {"Gamma", ""}, {"", "Delta"}};
+    stream = post(R"(,"stream":true,"stop":["!!!"])");
+    CHECK(framed_deltas(stream.body) == (Deltas{"c:Alpha", "r:Beta", "c:Gamma", "r:Delta"}));
+    // Without a stop string nothing is held: the order was and stays the family's.
+    stream = post(R"(,"stream":true)");
+    CHECK(framed_deltas(stream.body) == (Deltas{"c:Alpha", "r:Beta", "c:Gamma", "r:Delta"}));
+    // A stop string split over two frames of one kind by a frame of the other kind is not a match.
+    engine.frames = Frames{{"A!", ""}, {"", "B"}, {"!C", ""}};
+    stream = post(R"(,"stream":true,"stop":["!!"])");
+    CHECK(framed_deltas(stream.body) == (Deltas{"c:A!", "r:B", "c:!C"}));
+    // A matched stop still ends the reply inside its frame.
+    engine.frames = Frames{{"A", ""}, {"", "B"}, {"C!!D", ""}, {"", "E"}};
+    stream = post(R"(,"stream":true,"stop":["!!"])");
+    CHECK(framed_deltas(stream.body) == (Deltas{"c:A", "r:B", "c:C"}));
+    // The buffered reply holds the same split.
+    engine.frames = Frames{{"Alpha", ""}, {"", "Beta"}, {"Gamma", ""}};
+    const auto whole = post(R"(,"stop":["!!"])");
+    CHECK(whole.status == 200);
+    const auto message = sv::parse_json(whole.body);
+    CHECK(at(message, {"choices"}).as_array().front().find("message")->find("content")->as_string() == "AlphaGamma");
+    CHECK(at(message, {"choices"}).as_array().front().find("message")->find("reasoning_content")->as_string() == "Beta");
+    queue.shutdown();
+    worker.join();
+}
 } // namespace
 
 int main() {
@@ -579,6 +778,8 @@ int main() {
         prepared_prompt_lifetime();
         capabilities();
         images();
+        penalties_with_images();
+        family_frame_order();
         refusals();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: exception " << e.what() << "\n";

@@ -545,6 +545,130 @@ void exercise_sampling() {
           "positive temperature rounded to zero and ran greedy");
     check(refused->stats().error_status == 400, "a sampling refusal did not carry HTTP 400");
 }
+// A request whose only selection policy is its logit transform (penalties, logit_bias) is executed by the session
+// through the shared selection when the backend reads final logits: greedy or sampled, with the terminal verdict.
+void exercise_logit_transforms() {
+    Backend backend;
+    backend.sampled = true;  // final logits {-4, 3, 2}: unpenalized, id 1 repeats forever
+    sv::GenerationQueue queue;
+    sv::CohortConfig config;
+    config.prompt_share = 0.0;
+    config.context_draft = false;
+    sv::CohortSession session(queue, backend, config);
+    session.set_fake_clock(1.0);
+    auto& runtime = session.runtime();
+    sv::ApiConfig api;
+    api.sampling_policy = "sampling-v1";
+    session.configure_api(api);
+    check(runtime.capabilities().logit_transforms && api.engine_sampled_transforms,
+          "a logits-reading cohort did not advertise the shared logit transforms");
+
+    const auto penalty = [](double presence, double frequency, double repetition) {
+        sv::LogitTransform transform;
+        transform.presence = presence;
+        transform.frequency = frequency;
+        transform.repetition = repetition;
+        return transform;
+    };
+    const auto transformed = [](std::vector<std::uint32_t> prompt, std::uint32_t count, sv::LogitTransform transform) {
+        auto request = job(std::move(prompt), count);
+        auto spec = std::make_shared<sv::ConstraintSpec>();
+        spec->transform = std::move(transform);
+        spec->prompt_ids = request.prompt;
+        request.constraint = std::move(spec);
+        return request;
+    };
+    const auto run = [&](const sv::GenerationJob& request) {
+        const auto ticket = queue.submit(request);
+        drain_owner(runtime, queue);
+        return ticket;
+    };
+
+    // Neutral fields never reach the engine as a constraint (the API omits it); the plain greedy route is untouched.
+    const auto plain = job({0, 2}, 5);
+    check(drain(run(plain)) == solo(plain), "the unpenalized greedy route changed");
+
+    const auto presence = run(transformed({0, 2}, 5, penalty(1.5, 0.0, 1.0)));
+    check(drain(presence) == std::vector<std::uint32_t>{1, 2, 1, 1, 1}, "presence 1.5 did not move greedy off the repeated id");
+    const auto verdict = presence->stats().constraint;
+    check(verdict && verdict->status == "incomplete" && verdict->reason == "max_output_tokens" &&
+          verdict->execution == "serial-host" && verdict->profile_rows == 5U && presence->stats().sampling == "greedy",
+          "a transform request omitted its terminal verdict");
+    check(drain(run(transformed({0, 2}, 6, penalty(0.0, 0.6, 1.0)))) == std::vector<std::uint32_t>{1, 1, 2, 1, 2, 1},
+          "frequency 0.6 did not spread the greedy picks");
+    // Repetition counts prompt ids: id 1 in the prompt loses the first pick.
+    check(drain(run(transformed({0, 1}, 4, penalty(0.0, 0.0, 2.0)))) == std::vector<std::uint32_t>{2, 1, 1, 1},
+          "repetition 2.0 ignored the prompt or the reply");
+    sv::LogitTransform biased;
+    biased.bias = {{2U, 1.5}};
+    check(drain(run(transformed({0, 2}, 3, biased))) == std::vector<std::uint32_t>{2, 2, 2}, "logit_bias was not applied");
+
+    // A stop id selected from the transformed row ends the request with a complete verdict.
+    auto stopping = transformed({0, 2}, 5, penalty(1.5, 0.0, 1.0));
+    stopping.stop_tokens = {2U};
+    const auto stopped = run(stopping);
+    const auto stopped_ids = drain(stopped);
+    check(!stopped_ids.empty() && stopped_ids.front() == 1U && stopped_ids.size() <= 2U &&
+          stopped->stats().constraint && stopped->stats().constraint->status == "complete",
+          "a stop id selected under penalties did not end the request");
+
+    // Beside an unpenalized request of the same cohort: each keeps its own tokens.
+    const auto beside = job({9, 7}, 6);
+    const auto greedy = queue.submit(beside);
+    const auto mixed = queue.submit(transformed({0, 2}, 6, penalty(0.0, 0.6, 1.0)));
+    drain_owner(runtime, queue);
+    check(drain(greedy) == solo(beside) && !greedy->stats().constraint &&
+          drain(mixed) == std::vector<std::uint32_t>{1, 1, 2, 1, 2, 1},
+          "a penalized request changed with cohort width or leaked into its neighbour");
+
+    // Sampled: a transform without effect draws the tokens of the plain sampled request (same seed, same absolute
+    // positions); a penalty moves the draws off the repeated id; the seed reproduces them.
+    auto sampled_plain = job({0, 2}, 24);
+    sampled_plain.sampling.temperature = 0.5;
+    sampled_plain.sampling.seed = 77;
+    sampled_plain.sampling.seeded = true;
+    const auto reference = drain(run(sampled_plain));
+    const auto sampled = [&](sv::LogitTransform transform) {
+        auto request = transformed({0, 2}, 24, std::move(transform));
+        request.sampling = sampled_plain.sampling;
+        return request;
+    };
+    sv::LogitTransform inert;
+    inert.bias = {{0U, 0.0}};
+    const auto inert_ticket = run(sampled(inert));
+    check(drain(inert_ticket) == reference && inert_ticket->stats().sampling == "sampling-v1",
+          "an inert transform changed the sampled tokens or lost the sampling policy");
+    const auto penalized = drain(run(sampled(penalty(0.0, 1.0, 1.0))));
+    check(std::ranges::count(penalized, 1U) < std::ranges::count(reference, 1U) && penalized != reference &&
+          penalized == drain(run(sampled(penalty(0.0, 1.0, 1.0)))),
+          "a sampled penalty did not move the draws off the repeated id reproducibly");
+
+    // A row the transform cannot serve fails that request alone.
+    sv::LogitTransform outside;
+    outside.bias = {{50U, 1.0}};
+    const auto refused = run(transformed({0, 2}, 3, outside));
+    bool done = false;
+    check(refused->wait(std::chrono::milliseconds(0), done, false).empty() && done && !refused->error().empty() &&
+          refused->stats().constraint && refused->stats().constraint->status == "failed",
+          "a transform outside the vocabulary did not fail its request");
+    check(drain(run(plain)) == solo(plain), "a failed transform request damaged the lane");
+
+    // A backend without final logits cannot apply a transform: the capability is off and the request is refused.
+    Backend blind;
+    sv::GenerationQueue blind_queue;
+    sv::CohortSession blind_session(blind_queue, blind, config);
+    sv::ApiConfig blind_api;
+    blind_api.sampling_policy = "sampling-v1";
+    blind_session.configure_api(blind_api);
+    check(!blind_session.runtime().capabilities().logit_transforms && !blind_api.engine_sampled_transforms,
+          "a backend without final logits advertised logit transforms");
+    const auto unserved = blind_queue.submit(transformed({0, 2}, 3, penalty(1.0, 0.0, 1.0)));
+    drain_owner(blind_session.runtime(), blind_queue);
+    done = false;
+    check(unserved->wait(std::chrono::milliseconds(0), done, false).empty() && done &&
+          unserved->error().find("selection policy") != std::string::npos,
+          "a transform request ran on a backend that cannot apply it");
+}
 void exercise_hooks() {
     Backend backend;
     sv::GenerationQueue queue;
@@ -1554,6 +1678,7 @@ int main(int argc, char** argv) {
         exercise_receipt_split();
     exercise_live_requests();
         exercise_sampling();
+        exercise_logit_transforms();
         exercise_hooks();
         exercise_idle_and_annotate();
         exercise_completion_allocation_failures();

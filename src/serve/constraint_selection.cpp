@@ -150,28 +150,6 @@ TokenSamplingPolicy token_sampling_policy(const SamplingParameters& p) noexcept 
         static_cast<float>(p.min_p), p.seed};
 }
 
-void apply_logit_transform(std::span<float> row, const LogitTransform& t,
-        std::span<const std::uint32_t> prompt_ids, const ReplyTokenCounts& reply_counts) {
-    // Apply sign-sensitive repetition to prompt and reply tokens once, then presence and frequency over the reply, then bias.
-    const auto at = [&](std::uint32_t id) -> float& {
-        if (id >= row.size()) throw std::out_of_range("logit transform token outside vocabulary");
-        return row[id];
-    };
-    if (t.repetition != 1) {
-        std::vector<bool> seen(row.size(), false);
-        for (auto token : prompt_ids) seen.at(token) = true;
-        for (const auto& [token, count] : reply_counts) { (void)count; seen.at(token) = true; }
-        for (std::size_t i = 0; i < row.size(); ++i) if (seen[i])
-            row[i] = static_cast<float>(row[i] > 0 ? row[i] / t.repetition : row[i] * t.repetition);
-    }
-    for (const auto& [token, count] : reply_counts) {
-        at(token) -= static_cast<float>(t.presence);
-        at(token) -= static_cast<float>(t.frequency * static_cast<double>(count));
-    }
-    for (const auto& [token, bias] : t.bias) at(token) += static_cast<float>(bias);
-    for (auto value : row) if (!std::isfinite(value)) throw ConstraintError("nonfinite transformed logits");
-}
-
 ConstraintSelection::Staged ConstraintSelection::select(std::span<const float> logits, const Prepared& p) const {
     return select_impl(logits, p, nullptr, 0);
 }

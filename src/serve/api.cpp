@@ -647,9 +647,7 @@ struct ApiService::Impl {
         prompt.tokens = std::move(expanded.tokens);
         prompt.embeds = std::make_shared<const session::EmbedTable>(std::move(leases));
         req.table = prompt.embeds;
-        req.real = prompt.tokens;
-        for (auto& id : req.real)
-            if (session::is_embed_id(id)) id = prompt.embeds->find(session::embed_handle(id))->real_token_id;
+        req.real = session::real_token_ids(prompt.tokens, prompt.embeds.get());
         req.receipts = Json::object(); req.listing = Json::array();
         std::vector<Json> listed(count);
         for (const auto& entry : media_kinds) {
@@ -1258,7 +1256,7 @@ struct ApiService::Impl {
     }
     std::shared_ptr<const ConstraintSpec> selection_policy(const Json& body,
         std::shared_ptr<const ConstraintSpec> base, const std::vector<std::uint32_t>& prompt,
-        const ResolvedSampling& params, bool completion = false) const {
+        const ResolvedSampling& params, bool completion = false, const session::EmbedTable* embeds = nullptr) const {
         const auto bad = [](const std::string& field, const std::string& message) {
             throw ApiError(400, "invalid_request_error", message, field);
         };
@@ -1269,9 +1267,9 @@ struct ApiService::Impl {
                 bad(key, std::string(key) + " is out of range");
             return v->as_double();
         };
-        t.presence = number("presence_penalty", 0, -2, 2);
-        t.frequency = number("frequency_penalty", 0, -2, 2);
-        t.repetition = number("repetition_penalty", 1, .1, 10);
+        t.presence = number("presence_penalty", 0, -kMaxTokenPenalty, kMaxTokenPenalty);
+        t.frequency = number("frequency_penalty", 0, -kMaxTokenPenalty, kMaxTokenPenalty);
+        t.repetition = number("repetition_penalty", 1, kMinRepetitionPenalty, kMaxRepetitionPenalty);
         if (const auto* bias = body.find("logit_bias"); bias && !bias->is_null()) {
             if (!bias->is_object() || bias->size() > 1024) bad("logit_bias", "logit_bias must be an object with at most 1024 entries");
             for (const auto& [key, value] : bias->as_object()) {
@@ -1321,7 +1319,11 @@ struct ApiService::Impl {
         }
         if (!scores && !t.active()) return base;
         auto spec = base ? std::make_shared<ConstraintSpec>(*base) : std::make_shared<ConstraintSpec>();
-        spec->transform = std::move(t); spec->logprobs = scores; spec->top_logprobs = top; spec->prompt_ids = prompt;
+        // The transform's prompt history is vocabulary ids at the prompt's positions: a media prompt holds virtual ids
+        // (bit 31), which index no logit; each stands for the real token of its span there. Built only here: a
+        // request without scores or a transform returned above and copies no prompt.
+        spec->transform = std::move(t); spec->logprobs = scores; spec->top_logprobs = top;
+        spec->prompt_ids = embeds ? session::real_token_ids(prompt, embeds) : prompt;
         if (!base) spec->eos_ids = config.stop_tokens;
         return spec;
     }
@@ -1352,7 +1354,8 @@ struct ApiService::Impl {
     std::shared_ptr<const ConstraintSpec> constraint(const Json& body, const ChatPrompt& prompt,
         const ResolvedSampling& params, const std::vector<std::string>& stops, std::uint32_t budget,
         bool responses = false) const {
-        auto base = selection_policy(body, json_constraint(body, prompt, params, stops, responses), prompt.tokens, params);
+        auto base = selection_policy(body, json_constraint(body, prompt, params, stops, responses), prompt.tokens, params,
+            false, prompt.embeds.get());
         const auto* options = body.find("strix");
         const auto* policy = options && options->is_object() ? options->find("thinking_policy") : nullptr;
         const bool fields = options && options->is_object() &&
@@ -1507,28 +1510,35 @@ struct ApiService::Impl {
             out.reasoning += text;
             if (on_delta && !emit_delta({true, text})) { ticket->cancel(); stopped = true; }
         };
+        const auto family_content = [&](const std::string& text) {
+            if (text.empty()) return;
+            out.text += text;
+            const bool ok = on_delta ? emit_delta({false, text}) : !on_text || on_text(text);
+            if (!ok) { ticket->cancel(); stopped = true; }
+        };
         const auto family_deltas = [&] {
             if (!out.family) return;
             for (auto& delta : out.family->drain()) {
                 if (stopped) continue;
-                family_reasoning(reasoning_filter->push(delta.reasoning));
-                if (reasoning_filter->matched()) { out.matched = reasoning_filter->match(); ticket->cancel(); stopped = true; }
-                if (stopped) continue;
+                // Frame order: each stop filter holds back the tail that could still become a stop string. A frame
+                // of the other kind ends that tail (a stop string never spans two frames), so it is emitted before
+                // the new frame's text: at most one filter holds text at any time, here and at the final flush.
+                if (!delta.reasoning.empty()) {
+                    family_content(filter.finish());
+                    if (stopped) continue;
+                    family_reasoning(reasoning_filter->push(delta.reasoning));
+                    if (reasoning_filter->matched()) { out.matched = reasoning_filter->match(); ticket->cancel(); stopped = true; }
+                    if (stopped) continue;
+                }
                 if (!delta.content.empty()) family_reasoning(reasoning_filter->finish());
                 if (stopped) continue;
-                const auto text = filter.push(delta.content);
-                if (!text.empty()) {
-                    out.text += text;
-                    const bool ok = on_delta ? emit_delta({false, text}) : !on_text || on_text(text);
-                    if (!ok) { ticket->cancel(); stopped = true; }
-                }
+                family_content(filter.push(delta.content));
                 if (filter.matched()) { out.matched = filter.match(); ticket->cancel(); stopped = true; }
                 if (!stopped && delta.tool_calls.size() && on_delta) {
                     // Flush visible text before the structured event; the family
                     // supplies parsed calls, while this drain owns delivery.
                     family_reasoning(reasoning_filter->finish());
-                    const auto tail=filter.finish();
-                    if (!tail.empty()) { out.text+=tail; if (!emit_delta({false,tail})) {ticket->cancel();stopped=true;} }
+                    if (!stopped) family_content(filter.finish());
                     if (!stopped && !emit_delta({false,"",delta.tool_calls})) {ticket->cancel();stopped=true;}
                     if (!stopped) out.streamed_tools=true;
                 }
@@ -1580,11 +1590,14 @@ struct ApiService::Impl {
         }
         if (out.family && out.family->finish_tokens) out.family->finish_tokens();
         family_deltas();
-        if (out.family && !stopped) family_reasoning(reasoning_filter->finish());
-        if (spec && (spec->program || spec->thinking)) { if (!emit(utf8.flush())) ticket->cancel(); }
+        if (out.family) {
+            // Only the last frame can still hold a tail. Use the same delivery and cancellation rules as above.
+            if (!stopped) family_reasoning(reasoning_filter->finish());
+            if (!stopped) family_content(filter.finish());
+        } else if (spec && (spec->program || spec->thinking)) { if (!emit(utf8.flush())) ticket->cancel(); }
         else if (!out.matched.size()) {
             const auto tail = filter.push(utf8.flush()) + filter.finish();
-            if (!tail.empty()) { out.text += tail; if (out.family && on_delta) on_delta({{false, tail}}); else if (on_text) on_text(tail); }
+            if (!tail.empty()) { out.text += tail; if (on_text) on_text(tail); }
         }
         if (config.timed_completion_envelope && !on_text && !on_delta) {
             auto visible = out.token_ids;

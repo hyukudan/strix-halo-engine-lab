@@ -9,10 +9,19 @@
 
 namespace strix::serve {
 
+// Phases::committed_rows (optional, default false): the engine commits a decode window whole when it runs (its
+// state has no deferred rows to drop), e.g. a looped depth. Such a slot serves target-only schedules
+// (CohortConfig::max_draft 0): one decode row per step through Engine::forward_commit; a row the owner then drops
+// (keep 0: its request ends) leaves the slot unusable until the next reset.
+template <class Phases>
+inline constexpr bool serial_slot_commits_rows = requires { requires Phases::committed_rows; };
+
 // Expose one contiguous native state to PackedSlotCohort. The cohort owns
 // scheduling and presents eager prompt pieces and staged decode windows.
 template <class Engine, class Phases>
 class SerialSlot {
+    static constexpr bool kCommitted = serial_slot_commits_rows<Phases>;
+
 public:
     SerialSlot(Engine& engine, Phases phases) : engine_(engine), phases_(phases) {}
 
@@ -28,11 +37,16 @@ public:
         phase_ = Phase::prompt;
         pending_ = 0;
         score_count_ = 0;
+        dropped_ = false;
     }
 
     void release_slot(std::uint32_t lane) {
         require_lane(lane);
-        if (pending_) engine_.commit(0);
+        if constexpr (kCommitted) {
+            if (pending_) dropped_ = true;
+        } else {
+            if (pending_) engine_.commit(0);
+        }
         phase_ = Phase::idle;
         pending_ = 0;
         score_count_ = 0;
@@ -43,7 +57,7 @@ public:
         if (groups.size() != 1U || groups.front().slot != 0U || groups.front().rows != tokens.size() ||
             tokens.empty() || top.size() != tokens.size() || eager > 1U)
             throw std::invalid_argument("invalid serial slot forward");
-        if (phase_ == Phase::idle || pending_ || (eager && phase_ != Phase::prompt))
+        if (phase_ == Phase::idle || pending_ || dropped_ || (eager && phase_ != Phase::prompt))
             throw std::logic_error("serial slot forward outside its phase");
 
         const auto count = groups.front().rows;
@@ -61,7 +75,12 @@ public:
             phases_.begin_decode(engine_);
             phase_ = Phase::decode;
         }
-        rows_ = engine_.forward_rows(tokens.data(), count, Logits::all);
+        if constexpr (kCommitted) {
+            if (count != 1U) throw std::invalid_argument("a committed serial slot decodes one row per step");
+            rows_ = engine_.forward_commit(tokens.data(), count, Logits::last);
+        } else {
+            rows_ = engine_.forward_rows(tokens.data(), count, Logits::all);
+        }
         pending_ = count;
         engine_.read_top(rows_, count, top.data());
         phases_.finish_decode();
@@ -72,7 +91,11 @@ public:
     void commit_slots(std::span<const std::uint32_t> keep) {
         if (keep.size() != 1U || pending_ == 0U || keep.front() > pending_)
             throw std::invalid_argument("invalid serial slot commit");
-        engine_.commit(keep.front());
+        if constexpr (kCommitted) {
+            dropped_ = keep.front() != pending_;  // the engine already holds the row
+        } else {
+            engine_.commit(keep.front());
+        }
         pending_ = 0;
         score_count_ = 0;
     }
@@ -98,6 +121,7 @@ private:
     std::uint32_t pending_ = 0;
     std::uint32_t first_score_ = 0;
     std::uint32_t score_count_ = 0;
+    bool dropped_ = false;  // committed rows only: the engine holds a row its owner dropped
 };
 
 }  // namespace strix::serve

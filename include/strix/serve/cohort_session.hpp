@@ -3,6 +3,7 @@
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/group_member_outcomes.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/session_runtime.hpp"
 
 #include <chrono>
@@ -74,6 +75,10 @@ struct CohortSessionHooks {
     // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs, thinking
     // budgets, logprobs, logit transforms. The session advertises them to the shared admission (session::Capabilities)
     // only when set; default false: such jobs are refused before prepare, as before.
+    // Logit transforms (penalties, logit_bias) are the exception: with logit_transforms unset, a backend that reads
+    // final logits serves a request whose only selection policy is its transform through the shared
+    // LogitTransformSelection (one row per step on the transformed row; greedy, or the request's sampler). Set
+    // logit_transforms only for an owner that builds the transform's selection itself in prepare.
     bool constraints = false;
     bool thinking_budget = false;
     bool logprobs = false;
@@ -168,7 +173,10 @@ private:
     struct Admitted {
         session::KvHandle handle;
         ReservedCompletion<GenerationStats> reserve;
+        std::shared_ptr<LogitTransformSelection> transform{};  // the shared transform selection of this request, if any
     };
+    // The session itself executes transform-only selections (the owner does not, the backend reads final logits).
+    [[nodiscard]] bool shared_logit_transforms() const;
     std::map<std::uint64_t, Admitted> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};

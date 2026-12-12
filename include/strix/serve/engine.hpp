@@ -4,6 +4,7 @@
 #include "strix/serve/chat_template.hpp"
 
 #include "strix/serve/short_first.hpp"
+#include "strix/token_penalties.hpp"
 
 #include <array>
 #include <atomic>
@@ -40,7 +41,9 @@ struct ThinkingPolicy {
 struct LogitTransform {
     double presence = 0, frequency = 0, repetition = 1;
     std::vector<std::pair<std::uint32_t, double>> bias;
-    bool active() const { return presence != 0 || frequency != 0 || repetition != 1 || !bias.empty(); }
+    // The penalty part: the shared definition every entry point applies (strix/token_penalties.hpp).
+    [[nodiscard]] TokenPenalties penalties() const noexcept { return {presence, frequency, repetition}; }
+    bool active() const { return penalties().active() || !bias.empty(); }
 };
 struct TokenScore {
     std::uint32_t id = 0;

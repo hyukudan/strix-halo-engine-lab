@@ -180,7 +180,7 @@ session::Capabilities CohortSession::caps() const {
     capability.constraints = owner_.constraints;
     capability.thinking_budget = owner_.thinking_budget;
     capability.logprobs = owner_.logprobs;
-    capability.logit_transforms = owner_.logit_transforms;
+    capability.logit_transforms = owner_.logit_transforms || shared_logit_transforms();
     capability.embed_rows = owner_.embed_rows;
     capability.owner_control = true;
     return capability;
@@ -191,8 +191,14 @@ void CohortSession::bind_embeds(session::KvHandle&, std::shared_ptr<const sessio
     if (table && !owner_.embed_rows) throw std::invalid_argument("engine does not support embedding rows");
 }
 
+bool CohortSession::shared_logit_transforms() const {
+    return !owner_.logit_transforms && backend_.supports_final_logits();
+}
+
 void CohortSession::configure_api(ApiConfig& config) const {
     runtime_.configure_api(config);
+    // The shared transform selection samples from the transformed row itself (LogitTransformSelection).
+    if (shared_logit_transforms()) config.engine_sampled_transforms = true;
     config.http_slots = slots_;
     const auto sampling = config.capabilities_extra;
     const auto capacity = backend_.prompt_group_capacity();
@@ -462,6 +468,20 @@ void CohortSession::turn(SessionRuntime& owner) {
                     throw std::invalid_argument("temperature is too small to sample with");
                 if (home_ && owner_.turn) request.turn = owner_.turn(job);
                 if (owner_.prepare) owner_.prepare(job, request);
+                if (job.constraint && !request.selection) {
+                    // No owner selection: only a transform-only policy is the session's own (the shared admission
+                    // refused the others unless the owner advertised them and then left them unbound).
+                    const auto& spec = *job.constraint;
+                    if (spec.program || spec.thinking || spec.logprobs || !spec.transform.active() ||
+                        !shared_logit_transforms())
+                        throw std::invalid_argument("selection: the engine did not bind this request's selection policy");
+                    auto transform = std::make_shared<LogitTransformSelection>(
+                        spec.transform, spec.prompt_ids, make_job_sampler(job.sampling, request.sampler_options));
+                    request.selection = transform;
+                    request.selection_reads_logits = true;
+                    request.sampling = {};  // the selection owns the draw: the lane runs one target row per step
+                    entry.mapped().transform = std::move(transform);
+                }
                 handle = owner.activate(0, true).state;
             } catch (const std::invalid_argument& error) {
                 // a request error (sampling, an owner prepare refusal): HTTP 400, not the execution-failure default
@@ -630,6 +650,11 @@ void CohortSession::turn(SessionRuntime& owner) {
             metrics.set("restored_rows", Json(result.restored));
             metrics.set("restored_reply_rows", Json(result.restored_reply));
             stats.engine_extra.emplace_back("cohort_scheduler", metrics.dump());
+        }
+        if (const auto admitted = requests_.find(result.id); admitted != requests_.end() && admitted->second.transform) {
+            const auto& transform = *admitted->second.transform;
+            if (transform.sampled()) stats.sampling = "sampling-v1";
+            stats.constraint = transform.verdict(stats.finish, !result.error.empty());
         }
         if (owner_.annotate) owner_.annotate(job, result, stats);
     };
