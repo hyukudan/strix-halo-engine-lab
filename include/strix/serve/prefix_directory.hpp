@@ -63,6 +63,10 @@ public:
     // Ties prefer a sealed entry, then the older one.
     PrefixMatch lookup(const PrefixKey& key, std::span<const std::uint32_t> tokens) const;
 
+    // A sealed state at exactly P, never a clipped cut or an in-flight
+    // producer. The caller must also validate the paired leaf and its owner.
+    PrefixMatch lookup_exact(const PrefixKey& key, std::span<const std::uint32_t> tokens) const;
+
     // Every in-flight entry of the same identity whose usable length (common prefix, one suffix token left to the
     // caller) is at least min_tokens, ascending by entry. For families whose join point is not monotone in the common
     // length (a boundary certified against each producer's own plan), the caller chooses among them.

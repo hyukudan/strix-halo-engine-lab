@@ -1,6 +1,7 @@
 #include "strix/spec/lookup/mtp_context_draft.hpp"
 #include "strix/spec/mtp/mtp_window_controller.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
+#include "wide_copy_host.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -18,7 +19,7 @@ void check(bool ok, const std::string& what) {
 using V = std::vector<std::uint32_t>;
 using strix::MtpContextDraft;
 using strix::MtpContextDraftConfig;
-V bytes(const std::string& s) { V out; for (const unsigned char c : s) out.push_back(c); return out; }
+V bytes(const std::string& s) { V out; for (const char c : s) out.push_back(static_cast<unsigned char>(c)); return out; }
 // Reference of MtpContextDraft::lookup with one index per suffix length (the incumbent's semantics, brute force):
 // the longest n in [min,max] with an exact earlier occurrence followed by a committed token, its majority vote.
 struct RefLookup { V out; std::uint32_t suffix = 0, support = 0, occurrences = 0; };
@@ -73,7 +74,65 @@ V prompt_like(std::size_t n, std::uint32_t seed) {
     return out;
 }
 }
+static void wide_transactions() {
+    using strix::spec::commit_wide_prefix;
+    using strix::spec::WideCommit;
+    for (const unsigned width : {8U, 16U, 32U}) {
+        V inputs(width);
+        for (unsigned r = 0; r < width; ++r) inputs[r] = r + 10U;
+        for (unsigned keep = 0; keep <= width; ++keep) {
+            V target;
+            for (unsigned row = 0; row < keep; ++row)
+                target.push_back(row + 1U == keep ? 999U : inputs[row + 1U]);
+            const V base{1, 2, 3};
+            V state = base;
+            state.insert(state.end(), inputs.begin(), inputs.end());
+            unsigned restores = 0;
+            const auto rollback = [&] { state = base; ++restores; };
+            const auto replay = [&](std::size_t row, unsigned token, unsigned expected) {
+                check(state.size() == base.size() + row && target.at(row) == expected, "wide replay order");
+                state.push_back(token);
+                return true;
+            };
+            const auto result = commit_wide_prefix(inputs, target, width, {}, true, rollback, replay);
+            V reference = base;
+            reference.insert(reference.end(), inputs.begin(), inputs.begin() + keep);
+            check(state == reference && restores == (keep < width ? 1U : 0U), "only verified teacher inputs survive");
+            check(result == (keep == width ? WideCommit::full : keep ? WideCommit::prefix : WideCommit::restored),
+                  "wide disposition at every rejection position");
+            if (!keep || keep == width) continue;
+            const V stops{999U};
+            check(commit_wide_prefix(inputs, target, width, stops, true, rollback, replay) == WideCommit::prefix &&
+                  state == reference, "EOS corrects without being consumed");
+            target.back() = inputs[keep];
+            check(commit_wide_prefix(inputs, target, keep, {}, true, rollback, replay) == WideCommit::prefix &&
+                  state == reference, "matching final budget selection remains pending");
+            check(commit_wide_prefix(inputs, target, width, {}, false, rollback, replay) == WideCommit::restored &&
+                  state == base, "disabled prefix admission restores checkpoint");
+            const auto reject = [&](std::size_t row, unsigned token, unsigned expected) {
+                return replay(row, token, expected) && row + 1U < keep;
+            };
+            check(commit_wide_prefix(inputs, target, keep, {}, true, rollback, reject) == WideCommit::restored &&
+                  state == base, "replay disagreement restores every mutated row");
+            bool failed = false;
+            try {
+                (void)commit_wide_prefix(inputs, target, keep, {}, true, rollback,
+                    [&](std::size_t, unsigned token, unsigned) -> bool {
+                        state.push_back(token);
+                        throw std::runtime_error("injected replay failure");
+                    });
+            } catch (const std::runtime_error&) { failed = true; }
+            check(failed && state == base, "exception before publication restores checkpoint");
+            target.push_back(999U);
+            check(commit_wide_prefix(inputs, target, keep, {}, true, rollback, replay) == WideCommit::restored &&
+                  state == base, "over-budget transaction refused");
+        }
+    }
+}
+
 int main() {
+    wide_transactions();
+    strix::spec::test::wide_handoff();
     {
         MtpContextDraft d;
         d.reset(V{1,1});
