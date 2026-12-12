@@ -100,13 +100,8 @@ struct DecodeScratch {
 // matrix.columns). hipErrorInvalidValue for a view, a row count or a pointer outside the contract.
 [[nodiscard]] inline hipError_t project_rows(const MatrixView& matrix, const float* input, unsigned rows,
     const DecodeScratch& scratch, float* out, hipStream_t stream) {
-    if (matrix.rows == 0U || rows == 0U || rows > kMaxRowsInteger || input == nullptr || out == nullptr ||
-        scratch.codes == nullptr || scratch.scales == nullptr)
-        return hipErrorInvalidValue;
-    if (const auto status = pack_a8(input, rows, matrix.columns, scratch.codes, scratch.scales, stream);
-        status != hipSuccess)
-        return status;
-    return integer(matrix, scratch.codes, scratch.scales, rows, out, stream);
+    return project_integer_group(input, rows, matrix.columns, scratch.codes, scratch.scales, rows, 1U,
+        [&](std::size_t) { return IntegerTarget{&matrix, out}; }, stream);
 }
 
 // The FP16 evaluation of `rows` FP32 input rows; `packed` holds rows x matrix.columns FP16 bit patterns.

@@ -161,12 +161,22 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
     const auto& c = I.caches[layer];
     const RopeRow* rope = rope_->table(r.rope);
     const bool prep = phase != Phase::attend, attend = phase != Phase::prep;
+    // select_kernel emits the whole pool in order through kTopK. Only the candidate
+    // source still reads scores to build its mask. Use the graph's position bound,
+    // never the position of the first replay. Compression and index K stay live.
+    const auto index_ratio = prep && r.owns_index ? I.plan[static_cast<std::size_t>(r.kv_source)].ratio : 0U;
+    const auto needs_scores = [&](std::uint64_t count) { return r.candidate_source || count > kTopK; };
     // the attention's own F16 projections, one launch
     if (prep) {
         F16RowsView v{};
         v.rows = io.rows;
-        const auto job = [&](const std::uint16_t* wt, std::uint32_t width, std::uint32_t count, const float* x, float* out) {
+        const auto job = [&](const std::uint16_t* wt, std::uint32_t width, std::uint32_t count, const float* x, float* out, bool active = true) {
             if (wt == nullptr) throw std::invalid_argument("ds41 cuda attention: missing F16 weight");
+            if (!active) {
+                if ((reinterpret_cast<std::uintptr_t>(wt) & 15U) != 0U)
+                    throw std::invalid_argument("ds41 cuda f16 rows: width % 256, 16-byte aligned weights");
+                return;
+            }
             v.jobs[v.job_count++] = F16Job{wt, width, count, x, width, out, count};
         };
         if (r.owns_kv) {
@@ -174,8 +184,9 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
             if (r.ratio == 2U) job(w.compressor_gate, o.hidden, kHeadDim, io.x, I.cscore);
         }
         if (r.owns_index) {
-            job(w.index_q_b, o.q_lora_rank, kIdxHeads * kIdxDim, io.qr, I.iq);
-            job(w.index_proj, o.hidden, kIdxHeads, io.x, I.iw);
+            const bool project = needs_scores((io.pos_bound + 1U) / index_ratio);
+            job(w.index_q_b, o.q_lora_rank, kIdxHeads * kIdxDim, io.qr, I.iq, project);
+            job(w.index_proj, o.hidden, kIdxHeads, io.x, I.iw, project);
         }
         if (v.job_count != 0U) enqueue_f16_rows(v, stream);
     }
@@ -203,12 +214,11 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
         const std::uint32_t n = std::min(W, io.rows - w0);
         const std::uint64_t bound = io.pos_bound - (io.rows - w0 - n);  // >= the window's last position (rows are consecutive)
         if (prep && r.owns_index) {
-            const auto& src = I.plan[static_cast<std::size_t>(r.kv_source)];
             const auto& sc = I.caches[static_cast<std::size_t>(r.kv_source)];
-            const std::uint32_t max_count = static_cast<std::uint32_t>((bound + 1U) / src.ratio);
+            const std::uint32_t max_count = static_cast<std::uint32_t>((bound + 1U) / index_ratio);
             IndexView iv{};
             iv.rows = n;
-            iv.ratio = src.ratio;
+            iv.ratio = index_ratio;
             iv.max_count = max_count;
             iv.q = I.iq + std::size_t{w0} * kIdxHeads * kIdxDim;
             iv.w = I.iw + std::size_t{w0} * kIdxHeads;
@@ -217,10 +227,10 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
             iv.idx_cache = sc.idx_cache;
             iv.scores = I.scores;
             iv.qprep = I.qprep;
-            enqueue_index_scores(iv, stream);
+            if (needs_scores(max_count)) enqueue_index_scores(iv, stream);
             SelectView sv{};
             sv.rows = n;
-            sv.ratio = src.ratio;
+            sv.ratio = index_ratio;
             sv.max_count = max_count;
             sv.topk = kTopK;
             sv.cand_blocks = kCandBlocks;

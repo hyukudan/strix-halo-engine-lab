@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xee70775dcd36fd67ULL},
+{"CMakeLists.txt", 0xa4a5aaaa0a5afa68ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x0fd0fc416943302fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -159,7 +159,7 @@
 {"src/cuda/models/minimax/mm_rtx_layercut.inc", 0x31025a00b914c5e2ULL},
 {"src/cuda/models/minimax/mm_rtx_pack.cpp", 0x59b595ac985cf661ULL},
 {"src/cuda/models/minimax/mm_rtx_pack.hpp", 0x59615297c683dc0cULL},
-{"src/cuda/models/minimax/mm_rtx_prefill_main.cu", 0xd7c5d79f40c3be6aULL},
+{"src/cuda/models/minimax/mm_rtx_prefill_main.cu", 0x35ecfadff2659ee1ULL},
 {"src/cuda/models/minimax/mm_rtx_prep.hpp", 0xa845922f9eb5533eULL},
 {"src/cuda/models/minimax/mm_rtx_select.hpp", 0xcbdec2e0e071371bULL},
 {"src/cuda/models/minimax/mm_rtx_weights.cpp", 0x6b3d0433e41315e9ULL},
@@ -339,7 +339,7 @@
 {"src/moe_core/hip_moe_prefill_g3.inc", 0xd907dfa8b0d46c6bULL},
 {"src/moe_core/hip_moe_prefill_p1.inc", 0xa7428979e4d58c7dULL},
 {"src/moe_core/hip_moe_prefill_p1da16.inc", 0x091be5b8b77cbcb5ULL},
-{"src/moe_core/hip_moe_rot_lut_rows.inc", 0x59403dcce039f891ULL},
+{"src/moe_core/hip_moe_rot_lut_rows.inc", 0xf040250e6652d365ULL},
 {"src/moe_core/hip_moe_wave_rows.inc", 0x99ca9d8d275fd565ULL},
 {"src/moe_core/hip_prefill_wide_tile.hpp", 0xe73a5c4cfe08b98eULL},
 {"src/moe_core/int4_layer_policy.hpp", 0x907bf99b08c9a6d6ULL},
