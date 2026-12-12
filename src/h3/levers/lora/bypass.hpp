@@ -62,13 +62,13 @@ __global__ __launch_bounds__(256) void down_kernel(const std::uint16_t* __restri
     const std::uint32_t tid = threadIdx.x, tr = tid / 16U, tc = tid % 16U, r0 = blockIdx.x * kTile, jb = blockIdx.y * kTile;
     const std::uint32_t lr = tid / 4U, lk = (tid % 4U) * 8U;  // staging: one 16-byte load of x and of A per thread
     const bool row_ok = r0 + lr < rows, a_ok = jb + lr < rank;
-    const std::uint16_t* xr = x + static_cast<std::uint64_t>(r0 + lr) * x_ld + lk;
-    const std::uint16_t* ar = a + static_cast<std::uint64_t>(jb + lr) * k + lk;
+    const auto xi = static_cast<std::uint64_t>(r0 + lr) * x_ld + lk;
+    const auto ai = static_cast<std::uint64_t>(jb + lr) * k + lk;
     float acc[4][4] = {};
     for (std::uint32_t k0 = 0; k0 < k; k0 += kKc) {
         uint4 xv = make_uint4(0U, 0U, 0U, 0U), av = make_uint4(0U, 0U, 0U, 0U);
-        if (row_ok) xv = *reinterpret_cast<const uint4*>(xr + k0);
-        if (a_ok) av = *reinterpret_cast<const uint4*>(ar + k0);
+        if (row_ok) xv = *reinterpret_cast<const uint4*>(x + xi + k0);
+        if (a_ok) av = *reinterpret_cast<const uint4*>(a + ai + k0);
         const std::uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w}, aw[4] = {av.x, av.y, av.z, av.w};
         if (k0) core::lds_barrier();  // only reuse of the previous LDS tile needs ordering
 #pragma unroll
@@ -108,7 +108,9 @@ __global__ __launch_bounds__(256) void up_add_kernel(const std::uint16_t* __rest
     const std::uint32_t tid = threadIdx.x, tr = tid / 16U, tc = tid % 16U, r0 = blockIdx.y * kTile, c0 = blockIdx.x * kTile;
     float acc[4][4] = {};
     for (std::uint32_t jb = 0; jb < rank; jb += kTile) {
-        const std::uint32_t jn = rank - jb < kTile ? rank - jb : kTile;
+        // The admitted rank is a multiple of 32. Both the half tile and
+        // the full tile contain whole groups of four reduction pairs.
+        const std::uint32_t jn = rank - jb < kTile ? kTile / 2U : kTile;
         if (jb) core::lds_barrier();  // previous chunk consumed
 #pragma unroll
         for (std::uint32_t h = 0; h < 2U; ++h) {  // 64 x 64 bf16 of t and of B: two 16-byte loads of each per thread
