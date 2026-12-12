@@ -171,6 +171,46 @@ void shared_geometry() {
           "absent width and depth keep the first row of the architecture");
 }
 
+void native_positions() {
+    for (const auto& model : ModelContract::described_qwen_contracts()) {
+        const std::string arch(model.gguf_architecture);
+        const auto key = arch + ".";
+        auto file = header(arch, model.hidden_size, model.hidden_layers);
+        file.metadata.push_back(number(key + "context_length", model.max_position_embeddings));
+        file.metadata.push_back(number(key + "rope.dimension_count", model.rotary_dim()));
+        gguf::MetadataEntry theta;
+        theta.key = key + "rope.freq_base";
+        theta.type = gguf::ValueType::float32;
+        theta.floating_value = model.rope_theta;
+        file.metadata.push_back(theta);
+        check(qd::verified_native_positions(file) == model.max_position_embeddings, "native length from contract");
+        for (auto it = file.metadata.begin(); it != file.metadata.end(); ++it) {
+            auto missing = file;
+            missing.metadata.erase(missing.metadata.begin() + (it - file.metadata.begin()));
+            check(throws([&] { (void)qd::verified_native_positions(missing); }), "missing " + it->key);
+            auto wrong = file;
+            auto& field = wrong.metadata.at(static_cast<std::size_t>(it - file.metadata.begin()));
+            if (field.unsigned_value) ++*field.unsigned_value;
+            if (field.string_value) field.string_value = "other";
+            if (field.floating_value) field.floating_value = 1.0;
+            check(throws([&] { (void)qd::verified_native_positions(wrong); }), "mismatched " + it->key);
+        }
+        file.metadata[2] = number(key + "block_count", model.hidden_layers + model.mtp_full_attention_layers);
+        file.metadata.push_back(number(key + "nextn_predict_layers", model.mtp_full_attention_layers));
+        check(qd::verified_native_positions(file) == model.max_position_embeddings, "MTP pack includes extra blocks");
+        file.metadata.push_back(text(key + "rope.scaling.type", "none"));
+        check(qd::verified_native_positions(file) == model.max_position_embeddings, "explicitly unscaled pack");
+        file.metadata.back().string_value = "yarn";
+        check(throws([&] { (void)qd::verified_native_positions(file); }), "unsupported scaling");
+        for (const auto* suffix : {"rope.scaling.factor", "rope.scale_linear"}) {
+            file.metadata.back() = theta;
+            file.metadata.back().key = key + suffix;
+            file.metadata.back().floating_value = 2.0;
+            check(throws([&] { (void)qd::verified_native_positions(file); }), "scaled native positions");
+        }
+    }
+}
+
 void admission() {
     const auto q = ModelContract::qwen4_35b_a3b();
     const auto f = ModelContract::qwen38_flash_next();
@@ -238,6 +278,7 @@ int main(int argc, char** argv) {
         qwen4_contract(root);
         gguf_resolution();
         shared_geometry();
+        native_positions();
         admission();
         registry_select(root);
     } catch (const std::exception& e) {

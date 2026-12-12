@@ -22,8 +22,13 @@ public:
     static RotaryDescriptor yarn(std::uint32_t factor);
     RotaryMode mode() const { return factor_ ? RotaryMode::yarn : RotaryMode::native; }
     std::uint32_t factor() const { return factor_; }
+    // The YaRN basis and conservative fallback for an unidentified checkpoint.
+    // Native capacity belongs to the described model, outside rotary identity.
     static constexpr std::uint32_t original_max = 262144;
     std::uint32_t effective_max() const { return original_max * (factor_ ? factor_ : 1U); }
+    std::uint64_t position_limit(std::uint64_t native_positions) const {
+        return factor_ ? effective_max() : native_positions;
+    }
     static constexpr std::uint32_t rotary_dim = 64, index_rotary_dim = 64;
     static constexpr double theta = 10000000.0, beta_fast = 32.0, beta_slow = 1.0;
     static constexpr std::array<std::uint32_t, 3> sections{11, 11, 10};
@@ -35,6 +40,7 @@ public:
     std::vector<std::byte> canonical_bytes() const;
     ModelContentIdentity sha256() const;
     std::string json() const;
+    std::string json(std::uint64_t native_positions) const;
     friend bool operator==(const RotaryDescriptor&, const RotaryDescriptor&) = default;
 private:
     explicit RotaryDescriptor(std::uint32_t factor) : factor_(factor) {}
@@ -79,5 +85,7 @@ std::uint32_t parse_qwen_rope_yarn(std::string_view value);
 std::uint32_t recommended_qwen_rope_yarn(std::uint64_t context) noexcept;
 RotaryDescriptor validate_qwen_rotary_request(std::uint32_t factor,
     bool context_explicit, std::uint64_t context, bool baseline);
+RotaryDescriptor validate_qwen_rotary_request(std::uint32_t factor,
+    bool context_explicit, std::uint64_t context, bool baseline, std::uint64_t native_positions);
 
 } // namespace strix
