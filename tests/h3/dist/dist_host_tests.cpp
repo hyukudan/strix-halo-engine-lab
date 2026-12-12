@@ -29,6 +29,7 @@
 #include "h3/dist/host_attn.hpp"
 #include "h3/dist/host_dist.hpp"
 #include "h3/dist/kv_exchange.hpp"
+#include "h3/dist/sparse_wire.hpp"
 
 using namespace strix::h3;
 using namespace strix::h3::dist;
@@ -409,8 +410,88 @@ void forward_tables_tests() {
     check(t.rope_id != id2 && same(t, ForwardTables::build(g, L2, q)), "forward tables: new inv_freq recomputes the rope");
 }
 
+void sparse_wire_tests() {
+    namespace wire = sparse_wire;
+    const Split sp = Split::sparse(37734);
+    const wire::Geometry g(sp, 130U);
+    const auto& left = g.block[0];
+    const auto& right = g.block[1];
+    check(left.prefix == 256 && right.prefix == 0 && left.tiles == 294 && right.tiles == 296 &&
+        g.control_bytes == left.centroid_bytes() + 256U * kInner * 2U, "wire: prefix covers whole dense query tiles");
+    check(throws([] { (void)wire::Geometry(Split::of(400), 0); }) &&
+        throws([&] { (void)wire::Geometry(sp, sp.S); }), "wire: reject wrong cut and prefix");
+    std::vector<unsigned> a(g.mask_words), b(g.mask_words);
+    const unsigned stride = right.words * kHeads;
+    std::vector<unsigned> m(4U * stride);
+    std::fill_n(m.begin(), 2U * stride, 0xffffffffU);
+    m[2U * stride + right.words] = 2U;
+    m[3U * stride + right.words] = 6U;
+    m[3U * stride + right.words * 50U] = 2U;
+    m.back() = 1U << ((right.tiles - 1U) % 32U);
+    for (unsigned i = 0; i < stride; ++i) a[i] = wire::request_word(m.data(), i, right.words, 2, 4);
+    b[1] = 1U;
+    wire::Request x, y;
+    x.plan(g, 0, a, b);
+    y.plan(g, 1, b, a);
+    check(x.receive == std::vector<wire::Tile>{{1, 64}, {1, 128}, {50, 64}, {55, 295U * 64U}} &&
+        x.send == std::vector<wire::Tile>{{0, 2048}} && x.receive == y.send && x.send == y.receive,
+        "wire: union within each head, repeated and overlapping tiles, both block owners");
+    check(x.frames.size() == 1 && y.frames.size() == 1 && x.frames[0].bytes == y.frames[0].bytes &&
+        x.frames[0].bytes == left.result_bytes() + 4U * wire::tile_bytes, "wire: peer prefix FP32 and length agreement");
+    // Independent scalar oracle for every BF16 lane of a full tile
+    // and the final ragged tile. Include the V^T pitch and K padding.
+    bool layout = true;
+    for (const auto& t : x.receive) {
+        for (unsigned i = 0; i < 2U * wire::plane_vectors; ++i) {
+            const auto v = wire::locate(t, i, right.rows, sp.vt_pitch(), sp.k_bytes() / 16U);
+            for (unsigned lane = 0; lane < 8; ++lane) {
+                const bool vt = i >= wire::plane_vectors;
+                const unsigned e = (i % wire::plane_vectors) * 8U + lane;
+                const unsigned r = t.row + (vt ? e % 64U : e / kHeadDim);
+                const unsigned d = t.head * kHeadDim + (vt ? e / 64U : e % kHeadDim);
+                const auto expected = vt ? sp.k_bytes() / 2U + d * sp.vt_pitch() + r : std::size_t{r} * kInner + d;
+                layout = layout && ((lane < v.valid) == (r < right.rows)) &&
+                    (r >= right.rows || (v.vector * 8U + lane == expected && expected < sp.message_bytes() / 2U));
+            }
+        }
+    }
+    check(layout, "wire: exact K / V transpose vector addresses and final valid lanes");
+    a.back() |= 0x80000000U;
+    check(throws([&] { x.plan(g, 0, a, b); }) && throws([&] { x.plan(g, 0, {}, b); }),
+        "wire: reject out-of-range tile and container size mismatch");
+    for (const unsigned rows : {256U, 257U, 401U, 4097U, 37734U}) {
+        const wire::Geometry f(Split::sparse(rows), rows / 8U);
+        std::vector<unsigned> mask(f.mask_words), empty(f.mask_words);
+        const auto& peer = f.block[1];
+        for (unsigned h = 0; h < kHeads; ++h)
+            for (unsigned j = 0; j < peer.tiles; ++j) mask[h * peer.words + j / 32U] |= 1U << (j % 32U);
+        x.plan(f, 0, mask, empty);
+        y.plan(f, 1, empty, mask);
+        std::size_t received = 0;
+        bool ok = x.frames.size() == y.frames.size() && !x.frames.empty();
+        for (std::size_t i = 0; ok && i < x.frames.size(); ++i) {
+            const auto& u = x.frames[i];
+            const auto& v = y.frames[i];
+            ok = u.bytes == v.bytes && u.bytes <= f.capacity && u.first == received && u.tx == v.rx &&
+                u.rx == v.tx && u.first == v.first;
+            received += u.rx;
+        }
+        check(ok && received == kHeads * peer.tiles && x.receive == y.send && x.send.empty(),
+            "wire: saturated vs empty, ring-bounded frames at S=" + std::to_string(rows));
+        if (peer.words > f.block[0].words) {
+            empty.back() = 1U;
+            check(throws([&] { x.plan(f, 0, mask, empty); }), "wire: reject nonzero mask padding");
+        }
+    }
+    const wire::Geometry none(sp, 0);
+    a.assign(g.mask_words, 0);
+    x.plan(none, 0, a, a);
+    check(x.frames.empty(), "wire: no prefix and no selected tiles needs no payload");
+}
+
 void unit_tests() {
     std::printf("[unit]\n");
+    sparse_wire_tests();
     admission_tests();
     block::QLinear fc1;
     check(block::fuse_fc1(fc1, true) && !block::fuse_fc1(fc1, false), "FC1: only requested int8 rows are permuted");
@@ -583,6 +664,7 @@ int main(int argc, char** argv) {
     try {
         for (const auto& md : modes) {
             if (md == "unit") unit_tests();
+            else if (md == "wire") sparse_wire_tests();
             else if (md == "forward") fixture_case("dit_t2va_small", 50);
             else if (md == "mid") fixture_case("dit_t2va_mid", 4);
             else { std::printf("unknown mode %s\n", md.c_str()); return 2; }

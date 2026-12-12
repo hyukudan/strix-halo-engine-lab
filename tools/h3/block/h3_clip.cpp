@@ -116,6 +116,7 @@ struct Args {
     bool sampler_set = false;
     bool dump_velocity = false;   // write every step's model output (bf16) + sigma to <out>/velocity/
     bool sparse = false;
+    bool prune_sparse_kv = false;
     float sparse_tau = 0.75F;
     std::uint32_t sparse_dense_calls = 3;
     std::string sparse_dense_layers;  // extra dense DiT layers, e.g. "39-42"
@@ -139,7 +140,7 @@ void usage() {
         "              [--lora h3-lora-fasth3-6step-v1|h3-lora-turbo-v12-v1 [--lora-strength x] [--lora-file F]] (step LoRAs,\n"
         "               FAST-class: preset strength / steps from the identity, Euler simple; file from H3_MODELS by default)\n"
         "              [--fbc 0.08 | --fbc-observe]\n"
-        "              [--sparse 0.75 [--sparse-dense-layers 39-42] [--sparse-dense-calls 3]]\n"
+        "              [--sparse 0.75 [--sparse-dense-layers 39-42] [--sparse-dense-calls 3] [--sparse-kv full|pruned]]\n"
         "              [--fast-vae [--fast-vae-weights F]] (h3-vae-fast24-v1, FAST-class) [--decode-only LATENT_DIR (1 node)]\n"
         "              [--dump-velocity] (per step: <out>/velocity/step_NN_{video,audio}_neg_v_bf16.bin + index.txt)\n"
         "              [--dit single|dist] [--world 1|2 --rank R --transport usb4auto|usb4gpu|usb4-host|emulate] [--vae-shift 1]\n"
@@ -224,6 +225,10 @@ Args parse(int argc, char** argv) {
         else if (k == "--sparse") {
             a.sparse = true;
             a.sparse_tau = std::stof(val());
+        } else if (k == "--sparse-kv") {
+            const auto v = val();
+            if (v != "full" && v != "pruned") throw std::invalid_argument("--sparse-kv must be full or pruned");
+            a.prune_sparse_kv = v == "pruned";
         } else if (k == "--sparse-dense-layers") a.sparse_dense_layers = val();
         else if (k == "--sparse-dense-calls") a.sparse_dense_calls = static_cast<std::uint32_t>(std::stoul(val()));
         else if (k == "--fbc") {
@@ -283,6 +288,8 @@ Args parse(int argc, char** argv) {
     if (a.transport != "usb4auto" && a.transport != "usb4gpu" && a.transport != "usb4-host" && a.transport != "emulate")
         throw std::runtime_error("--transport usb4auto | usb4gpu | usb4-host | emulate");
     if (a.pair.coherent && a.world != 2) throw std::invalid_argument("coherent K/V requires --world 2");
+    if (a.prune_sparse_kv && (!a.sparse || a.world != 2 || a.dit != "dist"))
+        throw std::invalid_argument("--sparse-kv pruned requires --sparse, --dit dist and --world 2");
     if (!a.decode_only.empty() && a.world != 1) throw std::runtime_error("--decode-only: one node");
     const bool needs_prompt = a.decode_only.empty() && (a.rank == 0 || (a.world == 2 && a.transport == "emulate"));
     if (needs_prompt && a.tok.empty()) throw std::runtime_error("tokenizer dir required (--tok or H3_TOKENIZER_DIR)");
@@ -492,7 +499,7 @@ std::string shared_assets(const Args& a) {
         o << "step_lora=" << a.step_lora << " " << content_id(a.step_lora_file) << " strength=" << hexf(a.lora_strength) << "\n";
     o << "accel turbo=" << a.turbo << " strength=" << hexf(a.strength) << " fbc=" << a.fbc << " observe=" << a.fbc_observe
       << " threshold=" << hexf(a.fbc_threshold) << "\n";
-    o << "pair staging=" << a.pair.coherent << " defer=" << a.pair.defer_crc << "\n";
+    o << "pair staging=" << a.pair.coherent << " defer=" << a.pair.defer_crc << " prune=" << a.prune_sparse_kv << "\n";
     if (a.sparse) o << "sparse tau=" << hexf(a.sparse_tau) << " dense_calls=" << a.sparse_dense_calls << " dense_layers=" << a.sparse_dense_layers << "\n";
     return o.str();
 }
@@ -711,7 +718,8 @@ private:
 
 std::uint64_t accel_flags(const Args& a) {
     return (a.turbo ? 1ULL : 0ULL) | (a.fbc ? 2ULL : 0ULL) | (a.fbc_observe ? 4ULL : 0ULL) | (a.sparse ? 8ULL : 0ULL) |
-           (a.step_lora.empty() ? 0ULL : 16ULL) | (static_cast<std::uint64_t>(f2bits(a.step_lora.empty() ? a.strength : a.lora_strength)) << 32);
+           (a.step_lora.empty() ? 0ULL : 16ULL) | (a.prune_sparse_kv ? 32ULL : 0ULL) |
+           (static_cast<std::uint64_t>(f2bits(a.step_lora.empty() ? a.strength : a.lora_strength)) << 32);
 }
 // The LoRA bypass holder of a run: Turbo v4 (E-grid adaLN + merged fc2) or a step-LoRA identity (run-time fc2).
 bool lora_bypass(const Args& a) { return a.turbo || !a.step_lora.empty(); }
@@ -788,6 +796,23 @@ struct ModelSlot {
 // The two-node schedule (dist DeviceDistRank). world 1: comm == nullptr, both key blocks local. world 2 on rank 0:
 // sends STEP (sigma + stream inputs) to rank 1, both run the forward, then the per-step telemetry is exchanged and
 // checked (rank 1's attention contract rows, and the gathered velocity must hash the same on both ranks).
+// Capture the whole block and router identity for a later same-build
+// comparison. The distributed digest already exists on every forward.
+void report_wire(const Args& a, unsigned rank, unsigned step, const dst::DeviceRunResult& result, const dst::DistAccel* acc) {
+    if (!result.pruned_visits && !a.dump_velocity) return;
+    std::ostringstream line;
+    line << "[wire] rank=" << rank << " step=" << step << " visits=" << result.pruned_visits
+         << " tiles_tx=" << result.sparse_tiles_tx << " tiles_rx=" << result.sparse_tiles_rx
+         << " bytes=" << result.sparse_wire_bytes << " full_bytes=" << result.sparse_full_bytes;
+    if (a.dump_velocity) {
+        line << std::hex << " residual=";
+        for (const auto& d : result.digest) line << d[0] << ',' << d[1] << '/';
+        line << " lut=";
+        if (acc) for (const auto d : acc->last().lut_digest) line << d << '/';
+    }
+    std::printf("%s\n", line.str().c_str());
+}
+
 class DistBackend final : public DitBackend {
 public:
     DistBackend(const blk::GlobalWeights& g, std::shared_ptr<dst::DeviceModel> m, const blk::PackedLayout& L, const dst::Split& sp, Link* link,
@@ -811,9 +836,11 @@ public:
         tables_.update(g_, L_, p);
         dst::DeviceRunOptions opt;
         opt.coherent_kv = args_.pair.coherent;
+        opt.prune_sparse_kv = args_.prune_sparse_kv;
         opt.hashes = false;
         opt.timing = false;
         auto f = R_.forward(L_, p, in, tables_, m_->num_blocks(), opt, accel_);
+        report_wire(args_, 0, step_, f.run, accel_);
         si.flushed = f.run.flushed_groups;
         si.bound_rows = f.run.attn_bound_rows;
         si.score = f.run.admission_bound;
@@ -1018,9 +1045,11 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
             tables.update(g, *lay, p);
             dst::DeviceRunOptions opt;
             opt.coherent_kv = a.pair.coherent;
+            opt.prune_sparse_kv = a.prune_sparse_kv;
             opt.hashes = false;
             opt.timing = false;
             const auto f = R->forward(*lay, p, in, tables, model->num_blocks(), opt, acc.get());
+            report_wire(a, 1, c.step + 1U, f.run, acc.get());
             PeerStep mine;
             mine.flushed = f.run.flushed_groups;
             mine.bound_rows = f.run.attn_bound_rows;

@@ -78,6 +78,7 @@ struct DeviceRunOptions {
     // block (the reference schedule). Both ranks must use the same value (the image CLI handshakes it).
     std::uint32_t pair_split_tail_pct = 0;
     bool coherent_kv = false;  // opt in on both ranks, one message, mapped host routes only
+    bool prune_sparse_kv = false;  // exchange centroids and request only the peer tiles this rank will read
 };
 
 // Thrown only by the throw_in_flight test hook.
@@ -96,6 +97,11 @@ struct DeviceBlockTiming {
 
 struct DeviceRunResult {
     bool coherent_kv = false;  // admitted by both ranks
+    // Per-rank payload counts. Include centroid, prefix, request and padding
+    // bytes in sparse_wire_bytes. Neither byte count includes transport trailers.
+    unsigned pruned_visits = 0;
+    std::uint64_t sparse_tiles_tx = 0, sparse_tiles_rx = 0;
+    std::uint64_t sparse_wire_bytes = 0, sparse_full_bytes = 0;
     std::vector<std::array<std::uint64_t, 2>> hash;    // [block][key block] FNV-1a (opt.hashes), 0 where not owned
     std::vector<std::array<std::uint64_t, 2>> digest;  // [block][key block] device digest (always), 0 where not owned
     std::uint64_t attn_bound_rows = 0;               // attention contract telemetry of this rank (both ranks' sum != 0 throws)

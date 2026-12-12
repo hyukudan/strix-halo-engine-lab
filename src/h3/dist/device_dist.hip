@@ -26,11 +26,13 @@
 #include "h3/block/weights_device.hpp"
 #include "h3/gemm/api.hpp"
 #include "h3/dist/accel.hpp"
+#include "h3/dist/sparse_wire_hip.hpp"
 #include "h3/levers/fbc/fbc.hpp"
 #include "h3/levers/lora/turbo.hpp"
 #include "h3/levers/sparse/attn_sparse.hpp"
 #include "h3/levers/sparse/router.hpp"
 #include "strix/dist/communicator_hip.hpp"
+#include "strix/pinned_host.hpp"
 
 namespace strix::h3::dist {
 
@@ -402,6 +404,124 @@ bool DeviceModel::fc1_plain() const {
 namespace lora = strix::h3::levers::lora;
 namespace fbcl = strix::h3::levers::fbc;
 namespace spz = strix::h3::levers::sparse;
+namespace wire = sparse_wire;
+
+namespace {
+
+// Keep the control messages and tile maps for the life of this clip.
+// The payload itself borrows the other parity's idle full-size buffers.
+struct SparseWire {
+    wire::Geometry g;
+    unsigned own, peer, rows, prefix_rows;
+    Buf control_tx, control_rx, send_map, recv_map;
+    wire::Request request;
+    std::vector<unsigned> incoming;
+    Events ready{1};
+    void* host = nullptr;
+    unsigned* mapped = nullptr;
+
+    SparseWire(const Split& split, unsigned prefix, unsigned block)
+        : g(split, prefix), own(block), peer(1U - block), rows(split.S), prefix_rows(prefix),
+          control_tx(g.control_bytes), control_rx(g.control_bytes),
+          send_map(std::size_t{g.block[own].tiles} * kHeads * sizeof(wire::Tile)),
+          recv_map(std::size_t{g.block[peer].tiles} * kHeads * sizeof(wire::Tile)), incoming(g.mask_words) {
+        ck(host_pin::allocate(&host, g.mask_words * sizeof(unsigned), hipHostMallocCoherent), "wire host request");
+        void* device = nullptr;
+        const auto status = hipHostGetDevicePointer(&device, host, 0);
+        if (status != hipSuccess) {
+            static_cast<void>(host_pin::release(host));
+            ck(status, "wire request alias");
+        }
+        mapped = static_cast<unsigned*>(device);
+    }
+    ~SparseWire() {
+        if (host) static_cast<void>(host_pin::release(host));
+    }
+
+    // Pack the canonical BF16 centroids and any dense prefix queries.
+    // Both ranks derive the two ordered FP32 stats partials from these
+    // exact centroids. There is no separate statistics message.
+    void start_control(strix::dist::Communicator& comm, const std::uint16_t* kc, const attn::Queries& q,
+                       std::uint64_t id, hipStream_t s) const {
+        const auto& b = g.block[own];
+        auto* tx = control_tx.as<std::byte>();
+        ck(hipMemcpyAsync(tx, kc, b.centroid_bytes(), hipMemcpyDeviceToDevice, s), "wire centroids");
+        if (b.prefix)
+            ck(hipMemcpyAsync(tx + b.centroid_bytes(), q.q, b.query_bytes(), hipMemcpyDeviceToDevice, s), "wire queries");
+        const auto used = b.centroid_bytes() + b.query_bytes();
+        if (used < g.control_bytes) ck(hipMemsetAsync(tx + used, 0, g.control_bytes - used, s), "wire control pad");
+        comm.start(s, tx, g.control_bytes, {static_cast<unsigned>(strix::dist::TagKind::control), 0xADU, id});
+    }
+    void finish_control(strix::dist::Communicator& comm, std::uint16_t* kc, hipStream_t s) const {
+        comm.finish(s, control_rx.as<void>());
+        ck(hipMemcpyAsync(kc, control_rx.as<void>(), g.block[peer].centroid_bytes(), hipMemcpyDeviceToDevice, s),
+           "wire remote centroids");
+    }
+
+    void plan(strix::dist::Communicator& comm, const unsigned* mask, std::uint64_t id, hipStream_t s, DeviceRunResult& result) {
+        const auto& a = g.block[own];
+        const wire::Union op{mask, mapped, g.block[peer].words, (a.prefix + 127U) / 128U, (a.rows + 127U) / 128U};
+        ck(core::pointwise::elements(g.mask_words, op, s), "wire request union");
+        // One host dependency on the variable-length request. No readback
+        // of LUT lengths, entries or per-layer device telemetry.
+        ck(hipEventRecord(ready.v[0], s), "wire request ready");
+        ck(hipEventSynchronize(ready.v[0]), "wire request wait");
+        comm.check_exchanges();
+        const std::span<const unsigned> local(static_cast<const unsigned*>(host), g.mask_words);
+        comm.exchange_host(std::as_bytes(local), std::as_writable_bytes(std::span(incoming)),
+            {static_cast<unsigned>(strix::dist::TagKind::control), 0xAEU, id});
+        request.plan(g, own, local, incoming);
+        send_map.copy(request.send, s);
+        recv_map.copy(request.receive, s);
+        ++result.pruned_visits;
+        result.sparse_tiles_tx += request.send.size();
+        result.sparse_tiles_rx += request.receive.size();
+        result.sparse_wire_bytes += g.control_bytes + local.size_bytes();
+        result.sparse_full_bytes += g.capacity + (result.coherent_kv ? 0U : 2U * kInner * sizeof(float));
+    }
+
+    void pack(const Split& split, const wire::Frame& frame, const attn::KeyBlock& local, std::byte* tx,
+              unsigned* bound, hipStream_t s) const {
+        const auto& b = g.block[peer];
+        const auto prefix = frame.first ? 0 : b.result_bytes();
+        if (prefix) {
+            // These are exactly the rows whose router selects all tiles.
+            // Preserve the unmerged FP32 state, including mc and l.
+            auto* q = control_rx.as<std::uint16_t>() + b.centroid_bytes() / 2U;
+            auto* out = reinterpret_cast<float*>(tx);
+            const attn::Queries queries{q, kHeadDim, kInner, b.prefix, kHeads, kHeadDim};
+            const attn::Partials pp{out, out + std::size_t{b.prefix} * kInner, b.prefix, kHeads, kHeadDim, bound};
+            attn::launch_partials(queries, &local, 1, pp, 0, s);
+        }
+        if (frame.tx)
+            ck(wire::copy_tiles<true>(local.k, tx + prefix, split, own, send_map.as<wire::Tile>() + frame.first, frame.tx, s),
+               "wire pack");
+        const auto used = prefix + frame.tx * wire::tile_bytes;
+        if (used < frame.bytes) ck(hipMemsetAsync(tx + used, 0, frame.bytes - used, s), "wire payload pad");
+    }
+
+    void unpack(const Split& split, const wire::Frame& frame, const std::byte* rx, void* dest,
+                const attn::Partials& p, hipStream_t s) const {
+        const auto& a = g.block[own];
+        const auto prefix = frame.first ? 0 : a.result_bytes();
+        if (prefix) {
+            const auto offset = std::size_t{peer} * kHeads * p.rows;
+            const auto* src = reinterpret_cast<const float*>(rx);
+            const auto restore = [&](float* dst, const float* in, std::size_t width) {
+                const auto bytes = a.prefix * width * sizeof(float);
+                ck(hipMemcpy2DAsync(dst + offset * width, p.rows * width * sizeof(float), in, bytes, bytes, kHeads,
+                                    hipMemcpyDeviceToDevice, s), "wire prefix partial");
+            };
+            restore(p.o, src, kHeadDim);
+            restore(p.ml, src + std::size_t{a.prefix} * kInner, 2U);
+        }
+        if (frame.rx)
+            ck(wire::copy_tiles<false>(rx + prefix, dest, split, peer, recv_map.as<wire::Tile>() + frame.first, frame.rx, s),
+               "wire unpack");
+    }
+};
+
+}  // namespace
 
 struct DistAccel::Impl {
     const block::TurboV4* T = nullptr;
@@ -420,6 +540,7 @@ struct DistAccel::Impl {
     std::uint32_t sp_call = 0, sp_P = 0;
     Buf kc, qbar, thrb, st, mv, lut_err, lutd, reports;
     spz::DeviceLut lut[2];  // stream-owned scratch, independent of the number of layers
+    std::unique_ptr<SparseWire> wire_cache;
     void bind_sparse(std::uint32_t S, std::uint32_t r, std::uint32_t nb) {
         const std::size_t KT = (S + 63U) / 64U, QB = (r + 63U) / 64U + 1U;
         kc.reserve(KT * kInner * 2U);
@@ -480,6 +601,7 @@ struct DeviceDistRank::Impl {
     gemm::Workspace ws;
     hipEvent_t source_free[2] = {}, last_use[2] = {};
     bool src_pending[2] = {false, false};
+    bool packed_tx[2] = {false, false};
     // split schedule (DeviceRunOptions::pair_split_tail_pct): exchange stream, per-part source events, V^T buffers
     hipStream_t sx = nullptr;
     hipEvent_t part_free[2][2] = {}, ev_produced = nullptr, ev_rx = nullptr;
@@ -621,6 +743,57 @@ struct DeviceDistRank::Impl {
         comm->finish(s, rx[j].as<void>());
         in_flight = false;
     }
+    // Both parities are idle at entry. The current one owns canonical
+    // K/V, the other supplies transport scratch. Unpack into the current
+    // RX on s, so only the request's tiles are valid for the sparse walk.
+    template <class Local>
+    void exchange_pruned(SparseWire& w, int par, unsigned layer, std::uint64_t id, const attn::KeyBlock& local,
+                         const attn::Partials& p, DeviceRunResult& result, Local run_local) {
+        const int j = 1 - par;
+        last_started = layer;
+        bool ran = false;
+        for (const auto& frame : w.request.frames) {
+            std::byte* mapped = nullptr;
+            if (result.coherent_kv) {
+                // A short final frame may use a different direct route.
+                mapped = static_cast<std::byte*>(comm->send_staging(frame.bytes));
+                if (!comm->agree_exchange(mapped != nullptr, frame.bytes, comm->max_bytes(),
+                        {static_cast<unsigned>(strix::dist::TagKind::control), 0xAFU, id})) mapped = nullptr;
+                ++result.sparse_wire_bytes;
+            }
+            if (!mapped) {
+                wait_tx(j);
+                packed_tx[j] = true;
+            }
+            w.pack(sp, frame, local, mapped ? mapped : tx[j].as<std::byte>(), p.bound_rows, s);
+            const strix::dist::Tag message{static_cast<unsigned>(strix::dist::TagKind::raw_slots),
+                0xC0000000U | static_cast<unsigned>(frame.first), id};
+            in_flight = true;
+            if (mapped) comm->start_staged(s, frame.bytes, message);
+            else src_pending[j] = comm->start_async(s, tx[j].as<void>(), rx[j].as<void>(), frame.bytes, message,
+                                                     last_use[j], source_free[j]);
+            if (!ran) {
+                run_local();
+                ran = true;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::byte* payload;
+            if (mapped) payload = static_cast<const std::byte*>(comm->finish_staged(s));
+            else {
+                finish(j);
+                payload = rx[j].as<std::byte>();
+            }
+            result.timing[layer].finish_host_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            result.sparse_wire_bytes += frame.bytes;
+            w.unpack(sp, frame, payload, rx[par].as<void>(), p, s);
+            if (mapped) {
+                comm->release_staged(s);
+                in_flight = false;
+            } else ck(hipEventRecord(last_use[j], s), "wire scratch last use");
+        }
+        if (!ran) run_local();
+    }
     // Any failure with an exchange possibly in flight: stop the transport's submission, then drain the GPU.
     void fail(const char* why) noexcept {
         if (comm) comm->cancel_pending(why);
@@ -691,6 +864,8 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
     constexpr std::uint64_t kSW = kInner;  // row pitch of Q / K (56 x 128)
     spz::Geometry geo{};
     const bool sparse_fw = A && A->sparse_on && !(geo = spz::geometry(sp.S, A->sp_P)).dense;
+    if (opt.prune_sparse_kv && (role.world != 2U || !A || !A->sparse_on || opt.inject != Inject::none))
+        throw std::invalid_argument("h3 sparse wire: requires two sparse ranks without fault injection");
     std::uint32_t qi0 = 0, qi1 = 0, qt0 = 0, qt1 = 0;
     if (sparse_fw) {
         if (geo.cut != sp.cut) throw std::invalid_argument("h3 dist sparse: the rank split must be Split::sparse(S) (cut 128 floor(S / 256))");
@@ -960,12 +1135,24 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             if (turbo) pm(kpTurbo);
             // K4: Q, K, V^T (K and V^T straight into the TX message / the 1-node buffer)
             const bool sl = sparse_fw && spz::sparse_call(A->spp, geo, A->sp_call, i);
-            const bool staged = res.coherent_kv;
+            const auto sparse_id = sl ? (std::uint64_t{A->sp_call} << 32U) | i : 0U;
+            SparseWire* prune = nullptr;
+            if (sl && opt.prune_sparse_kv) {
+                auto& w = A->wire_cache;
+                if (!w || w->rows != sp.S || w->prefix_rows != geo.P || w->own != role.block())
+                    w = std::make_unique<SparseWire>(sp, geo.P, role.block());
+                prune = w.get();
+            }
+            const bool staged = res.coherent_kv && !prune;
             std::uint16_t* kdst;
             std::uint16_t* vtdst;
             if (role.world == 2U) {
                 I.wait_tx(par);
                 kdst = staged ? I.staged_tx() : I.tx[par].as<std::uint16_t>();
+                if (!staged && !prune && I.packed_tx[par]) {
+                    I.clear_padding(kdst);
+                    I.packed_tx[par] = false;
+                }
                 vtdst = kdst + sp.k_bytes() / 2U;
             } else {
                 kdst = I.kloc.as<std::uint16_t>();
@@ -983,7 +1170,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 I.in_flight = true;
                 I.last_started = i;
                 const auto msg_tag = sl ? strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots), 0xACU,
-                    (std::uint64_t{A->sp_call} << 32U) | i} : I.tag(i);
+                    sparse_id} : I.tag(i);
                 I.comm->start_staged(s, sp.message_bytes(), msg_tag);
             }
             const auto finish_kv = [&] {
@@ -1012,21 +1199,23 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 // The transport orders the producer and consumer on s.
                 // Match both indices in the checked identity (also carried
                 // by direct transfers). No temporary host vectors or fences.
-                if (role.world == 2U && !staged) {
-                    const strix::dist::Tag stats_tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xAAU,
-                        (std::uint64_t{A->sp_call} << 32U) | i};
+                if (prune) {
+                    I.in_flight = true;
+                    prune->start_control(*I.comm, kcb + std::size_t{r0 / 64U} * kSW, Q, sparse_id, s);
+                } else if (role.world == 2U && !staged) {
+                    const strix::dist::Tag stats_tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xAAU, sparse_id};
                     I.in_flight = true;
                     I.comm->start(s, st + std::size_t{role.block()} * 2U * kSW, 2U * kSW * sizeof(float), stats_tag);
                 }
                 spz::launch_query_centroids(I.q.as<std::uint16_t>(), kSW, geo, qi0, qi1, qbar, s);
-                if (role.world == 2U && !staged) {
+                if (role.world == 2U && !staged && !prune) {
                     I.comm->finish(s, st + std::size_t{role.peer_block()} * 2U * kSW);
                     I.in_flight = false;
                 }
                 pm(kpSparse);
             }
             if (role.world == 2U) {
-                if (!staged) I.start(par, i);
+                if (!staged && !prune) I.start(par, i);
                 if (hook && opt.inject == Inject::throw_in_flight) {
                     I.injected = true;
                     throw InjectedFailure("injected failure in block " + std::to_string(i) + " with the exchange in flight");
@@ -1047,17 +1236,22 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             pm(kpScans);
             if (sl) {
                 float* st = A->st.as<float>();
-                if (staged) {
-                    // A second message would overwrite mapped K/V. Derive
-                    // the peer statistics from its exact received rows with
-                    // the same centroid and ordered reduction as the owner.
-                    finish_kv();
+                if (staged || prune) {
+                    // Same ordered reduction of the peer's centroids. With
+                    // mapped K/V derive them from received rows, otherwise
+                    // the pruned protocol already sent the centroids.
                     const auto peer = role.peer_block();
                     std::uint32_t j0, j1;
                     ktiles(peer, j0, j1);
                     auto* kc_peer = kcb + std::size_t{j0} * kSW;
                     auto* st_peer = st + std::size_t{peer} * 2U * kSW;
-                    spz::launch_key_centroids(remote, kSW, geo, j0, j1, kc_peer, s);
+                    if (prune) {
+                        prune->finish_control(*I.comm, kc_peer, s);
+                        I.in_flight = false;
+                    } else {
+                        finish_kv();
+                        spz::launch_key_centroids(remote, kSW, geo, j0, j1, kc_peer, s);
+                    }
                     spz::launch_stats_partial(kc_peer, j1 - j0, st_peer, st_peer + kSW, s);
                 }
                 spz::launch_stats_finalize(st, st + kSW, st + 2U * kSW, st + 3U * kSW, geo.KT, A->mv.as<float>(), A->mv.as<float>() + kSW, s);
@@ -1065,7 +1259,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 pm(kpSparse);
             }
             // sparse partial of key block b (its kc must be in place): LUT part of this rank's query tiles, K1 sparse
-            auto sparse_partial = [&](unsigned b, const attn::KeyBlock& blk) {
+            auto prepare_lut = [&](unsigned b) {
                 std::uint32_t j0, j1;
                 ktiles(b, j0, j1);
                 auto& lut = A->lut[b];
@@ -1073,22 +1267,40 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 spz::enqueue_lut(lut, A->reports.as<spz::LutReport>() + index, geo, A->spp, qt0, qt1, qbar, thr,
                     j0, j1, kcb + std::size_t{j0} * kSW, s);
                 const spz::BlockLut bl{lut.entries.as<std::int32_t>(), lut.offsets.as<std::uint32_t>(), j0};
-                spz::launch_sparse_partials(Q, &blk, &bl, 1, P, b, A->lut_err.as<unsigned>(), sv);
                 launch_lut_digest(bl.entries, bl.offsets, (qt1 - qt0) * spz::kHeads, std::uint64_t{qt0} * spz::kHeads,
                     b, A->lutd.as<unsigned long long>() + index, s);
+                return bl;
+            };
+            auto sparse_partial = [&](unsigned b, const attn::KeyBlock& blk) {
+                const auto bl = prepare_lut(b);
+                spz::launch_sparse_partials(Q, &blk, &bl, 1, P, b, A->lut_err.as<unsigned>(), sv);
             };
             if (role.world == 2U) {
                 const unsigned own = role.block(), peer = role.peer_block();
                 const attn::KeyBlock kb_own = I.key_block(kdst, vtdst, sp.rows(own));
-                if (sl) sparse_partial(own, kb_own);
-                else attn::launch_partials(Q, &kb_own, 1, P, own, sv);
-                rec(i, 2);
-                pm(kpAttnLocal);
-                if (!remote) finish_kv();
+                const auto run_local = [&] {
+                    if (sl) sparse_partial(own, kb_own);
+                    else attn::launch_partials(Q, &kb_own, 1, P, own, sv);
+                    rec(i, 2);
+                    pm(kpAttnLocal);
+                };
+                spz::BlockLut peer_lut{};
+                if (prune) {
+                    peer_lut = prepare_lut(peer);
+                    prune->plan(*I.comm, A->lut[peer].mask.as<unsigned>(), sparse_id, s, res);
+                    I.exchange_pruned(*prune, par, i, sparse_id, kb_own, P, res, run_local);
+                    remote = I.msg_k(I.rx[par]);
+                } else {
+                    run_local();
+                    if (!remote) finish_kv();
+                }
                 rec(i, 3);
                 pm(kpExchWait);
                 const attn::KeyBlock kb_peer = I.key_block(remote, remote + sp.k_bytes() / 2U, sp.rows(peer));
-                if (sl) {
+                if (prune) {
+                    spz::launch_sparse_partials(Q, &kb_peer, &peer_lut, 1, P, peer, A->lut_err.as<unsigned>(), sv,
+                                                prune->g.block[own].prefix);
+                } else if (sl) {
                     if (!staged) {
                         std::uint32_t j0, j1;
                         ktiles(peer, j0, j1);

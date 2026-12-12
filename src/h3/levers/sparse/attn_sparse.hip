@@ -78,10 +78,12 @@ bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15
 }  // namespace
 
 static void launch_sparse_partials_stage(const Queries& q, const KeyBlock* blocks, const BlockLut* luts, unsigned nblocks, const Partials& p, unsigned slot0,
-                                  unsigned* lut_errors, void* stream, unsigned stage) {
+                                  unsigned* lut_errors, void* stream, unsigned stage, unsigned first_row) {
     if (!nblocks || nblocks > kMaxBlocksPerLaunch || q.dim != 128U || !q.q || !q.rows || !q.heads || !aligned16(q.q) || q.q_hs % 8U || q.q_rs % 8U ||
         p.rows != q.rows || p.heads != q.heads || p.dim != q.dim || !p.o || !p.ml || !aligned16(p.o) || (reinterpret_cast<std::uintptr_t>(p.ml) & 7U))
         throw std::invalid_argument("h3 sparse attn: queries / partials");
+    if (first_row > q.rows || (first_row < q.rows && first_row % 128U))
+        throw std::invalid_argument("h3 sparse attn: prefix must end on a query tile");
     Args a{};
     a.q = q;
     for (unsigned b = 0; b < nblocks; ++b) {
@@ -97,9 +99,16 @@ static void launch_sparse_partials_stage(const Queries& q, const KeyBlock* block
     a.p = p;
     a.slot0 = slot0;
     a.lut_errors = lut_errors;
+    if (first_row == q.rows) return;
+    a.q.q += first_row * q.q_rs;
+    a.q.rows -= first_row;
+    a.p.o += std::uint64_t{first_row} * p.dim;
+    a.p.ml += std::uint64_t{first_row} * 2U;
+    for (unsigned b = 0; b < nblocks; ++b)
+        a.luts[b].offsets += std::uint64_t{first_row / 128U} * q.heads;
     const auto s = static_cast<hipStream_t>(stream);
     static_cast<void>(hipGetLastError());
-    const dim3 grid((q.rows + 127U) / 128U, q.heads, nblocks);
+    const dim3 grid((a.q.rows + 127U) / 128U, q.heads, nblocks);
     if (stage == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, sparse_flash_kernel<4U>, grid, dim3(256), 0, s, a);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, sparse_flash_kernel<kLutStage>, grid, dim3(256), 0, s, a);
     const hipError_t e = hipGetLastError();
@@ -107,12 +116,12 @@ static void launch_sparse_partials_stage(const Queries& q, const KeyBlock* block
 }
 
 void launch_sparse_partials(const Queries& q, const KeyBlock* blocks, const BlockLut* luts, unsigned nblocks, const Partials& p, unsigned slot0,
-                            unsigned* lut_errors, void* stream) {
-    launch_sparse_partials_stage(q, blocks, luts, nblocks, p, slot0, lut_errors, stream, kLutStage);
+                            unsigned* lut_errors, void* stream, unsigned first_row) {
+    launch_sparse_partials_stage(q, blocks, luts, nblocks, p, slot0, lut_errors, stream, kLutStage, first_row);
 }
 void launch_sparse_partials_small_stage_for_test(const Queries& q, const KeyBlock* blocks, const BlockLut* luts, unsigned nblocks, const Partials& p,
                                                  unsigned slot0, unsigned* lut_errors, void* stream) {
-    launch_sparse_partials_stage(q, blocks, luts, nblocks, p, slot0, lut_errors, stream, 4U);
+    launch_sparse_partials_stage(q, blocks, luts, nblocks, p, slot0, lut_errors, stream, 4U, 0U);
 }
 
 }  // namespace strix::h3::levers::sparse

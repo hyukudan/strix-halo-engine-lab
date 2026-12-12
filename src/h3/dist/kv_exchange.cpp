@@ -1,13 +1,75 @@
-// In-process K/V exchange pair (see kv_exchange.hpp).
+// Host plans for the sparse exchange and in-process K/V pair.
 #include "h3/dist/kv_exchange.hpp"
+#include "h3/dist/sparse_wire.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <deque>
 #include <stdexcept>
 
 namespace strix::h3::dist {
+
+namespace sparse_wire {
+
+Geometry::Geometry(const Split& split, unsigned prefix_rows) {
+    if (split.S > (1U << 20U) || split.cut != Split::sparse(split.S).cut || prefix_rows >= split.S)
+        throw std::invalid_argument("h3 sparse wire: bad geometry");
+    capacity = split.message_bytes();
+    const unsigned end = (prefix_rows + query_rows - 1U) / query_rows * query_rows;
+    for (unsigned b = 0; b < 2; ++b) {
+        Block& k = block[b];
+        k.rows = split.rows(b);
+        k.tiles = (k.rows + key_rows - 1U) / key_rows;
+        k.words = (k.tiles + 31U) / 32U;
+        // Every prefix query needs ALL keys. Send its Q to that key
+        // owner and return its (o, mc, l) without an extra rounding.
+        // If that would fill the message, keep these queries in the union.
+        if (end > split.first(b)) k.prefix = std::min(k.rows, end - split.first(b));
+        if (k.result_bytes() + tile_bytes > capacity) k.prefix = 0;
+        control_bytes = std::max(control_bytes, k.centroid_bytes() + k.query_bytes());
+        mask_words = std::max(mask_words, std::size_t{kHeads} * k.words);
+    }
+}
+
+static void enumerate(Block keys, std::span<const unsigned> mask, std::vector<Tile>& tiles) {
+    tiles.clear();
+    for (std::size_t i = 0; i < mask.size(); ++i) {
+        for (unsigned bits = mask[i]; bits; bits &= bits - 1U) {
+            const auto h = static_cast<unsigned>(i / keys.words);
+            const auto j = static_cast<unsigned>(i % keys.words) * 32U + static_cast<unsigned>(std::countr_zero(bits));
+            if (h >= kHeads || j >= keys.tiles) throw std::runtime_error("h3 sparse wire: request outside key block");
+            tiles.push_back({h, j * key_rows});
+        }
+    }
+}
+
+void Request::plan(const Geometry& g, unsigned own, std::span<const unsigned> local, std::span<const unsigned> peer) {
+    if (own > 1 || local.size() != g.mask_words || peer.size() != g.mask_words)
+        throw std::invalid_argument("h3 sparse wire: request shape");
+    const Block& a = g.block[own];
+    const Block& b = g.block[1U - own];
+    enumerate(a, peer, send);
+    enumerate(b, local, receive);
+    frames.clear();
+    // The usual case is one frame. A nearly full union plus prefix
+    // results can exceed the existing K/V ring. Fragment on tile
+    // boundaries instead of transmitting any unrequested K/V.
+    const std::size_t count = std::max(send.size(), receive.size());
+    std::size_t tx_header = b.result_bytes(), rx_header = a.result_bytes();
+    for (std::size_t first = 0; first < count || tx_header || rx_header;) {
+        const auto limit = (g.capacity - std::max(tx_header, rx_header)) / tile_bytes;
+        if (!limit) throw std::logic_error("h3 sparse wire: no room for one tile");
+        const auto tx = std::min(limit, send.size() - std::min(first, send.size()));
+        const auto rx = std::min(limit, receive.size() - std::min(first, receive.size()));
+        frames.push_back({first, tx, rx, std::max(tx_header + tx * tile_bytes, rx_header + rx * tile_bytes)});
+        tx_header = rx_header = 0;
+        first += limit;
+    }
+}
+
+}  // namespace sparse_wire
 
 namespace {
 const std::array<std::uint32_t, 256>& crc_table() {
