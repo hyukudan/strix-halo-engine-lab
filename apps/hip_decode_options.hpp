@@ -489,6 +489,8 @@ struct Options {
     bool print_model_graph = false, print_plan = false;
     bool print_cache_family = false;
     strix::RotaryDescriptor rotary = strix::RotaryDescriptor::native();
+    std::uint64_t native_positions = strix::RotaryDescriptor::original_max;
+    [[nodiscard]] std::uint64_t position_limit() const { return rotary.position_limit(native_positions); }
     bool prefill_exact_fp16 = false;
     unsigned prefill_disabled = 0U;
     std::size_t q8_planes4_tensors = 0U;
@@ -1634,7 +1636,7 @@ inline void validate_resolved_requested_logprobs(const Options& options, std::ui
         throw std::invalid_argument("requested logprobs require serial full-output generation without scalar, window, lookup, serving, cache, RAW or reference modes");
     if (!vocabulary || vocabulary > std::numeric_limits<std::uint32_t>::max())
         throw std::invalid_argument("requested logprobs require a uint32 vocabulary");
-    if (options.logprob_token_ids.size() > 64U || options.context_tokens > options.rotary.effective_max() ||
+    if (options.logprob_token_ids.size() > 64U || options.context_tokens > options.position_limit() ||
         options.context_tokens > 1048576U / options.logprob_token_ids.size())
         throw std::invalid_argument("requested logprob receipt exceeds bounded row/value capacity");
     for (const auto id : options.logprob_token_ids)
@@ -1660,7 +1662,7 @@ inline void validate_teacher_forced_score(const Options& options) {
         (!teacher_forced_tiled(options) || options.known_prefix_output_policy != strix::KnownWindowOutputPolicy::all_rows))
         throw std::invalid_argument("teacher-forced score over a known prefix requires the tiled prefill "
             "(--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T) with the all-rows output policy");
-    if (options.generate_tokens != 1 || options.tokens.size() < 2 || options.tokens.size() > options.rotary.effective_max() ||
+    if (options.generate_tokens != 1 || options.tokens.size() < 2 || options.tokens.size() > options.position_limit() ||
         options.execution.mode != DecodeExecutionMode::eager || options.execution.integer_head != DecodeIntegerHead::none ||
         !options.logprob_token_ids.empty() || options.gpu_greedy_token || options.mtp.enabled || options.mtp.supplied ||
         options.prompt_lookup || !options.serving_prefix_files.empty() || options.prefix_cache_roundtrip ||
@@ -2426,8 +2428,9 @@ inline void validate_resolved_qsa_gqa(const Options& options) {
     if (options.qsa_gqa_heads_per_block != 1 &&
         (!options.deferred_moe_status || options.execution.mode != strix::DecodeExecutionMode::eager ||
          options.execution.integer_head != strix::DecodeIntegerHead::none || options.prefix_cache_roundtrip ||
-         options.context_tokens > options.rotary.effective_max()))
-        throw std::invalid_argument("QSA grouped attention requires eager D1 without integer head or roundtrip and context<=262144");
+         options.context_tokens > options.position_limit()))
+        throw std::invalid_argument("QSA grouped attention requires eager D1 without integer head or roundtrip and context<=" +
+            std::to_string(options.position_limit()));
 }
 
 inline void validate_resolved_qsa_hierarchical_selection(const Options& options) {

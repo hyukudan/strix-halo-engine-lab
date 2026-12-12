@@ -1442,7 +1442,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     if (baseline) {
         if (o.rotary.mode() == RotaryMode::yarn) {
             o.suppressed_yarn_request = "--rope-yarn=" + std::to_string(o.rotary.factor());
-            o.rotary = validate_qwen_rotary_request(0,o.context_explicit,o.context_tokens,true);
+            o.rotary = validate_qwen_rotary_request(0,o.context_explicit,o.context_tokens,true,o.native_positions);
         }
         if (result.environment.contains("STRIX_QWEN_ROPE_YARN")) {
             result.suppressed.emplace_back("STRIX_QWEN_ROPE_YARN");
@@ -3356,7 +3356,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     if (o.rotary.mode() == strix::RotaryMode::yarn)
         out << "{\"rotary\":" << (config.rotary_identity.descriptor().mode() == RotaryMode::yarn ?
             config.rotary_identity.json() : o.rotary.json()) << ',';
-    else out << "{\"rotary\":" << o.rotary.json() << ',';
+    else out << "{\"rotary\":" << o.rotary.json(o.native_positions) << ',';
     out << "\"weight_plans\":" << serve::Json(strix::weight::family_plan_notice(config.weight_plans)).dump() << ',';
     out << "\"profile\":" << o.product_profile.json() << ',';
     out << "\"gdn_recurrent_state\":\"" << recurrent_state_type_name(config.recurrent_state) << "\",";

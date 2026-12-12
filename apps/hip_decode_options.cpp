@@ -6,6 +6,7 @@
 // built with different capabilities do not link.
 
 #include "hip_decode_options.hpp"
+#include "strix/qwen_model_description.hpp"
 
 namespace strix::decode_cli {
 inline namespace STRIX_DECODE_CLI_BUILD {
@@ -1957,14 +1958,34 @@ Options parse_options(
         } else spec.context = static_cast<std::uint32_t>(options.context_tokens);
         options.deployment_spec = std::make_shared<const strix::deploy::Spec>(std::move(spec));
     }
+    // A native request above the common extent needs the actual checkpoint.
+    // Do this before HTTP and multi-rank storage policies can infer the opt-in.
+    std::optional<strix::session::MtpTargetShape> model_shape;
+    const auto inspect_native_positions = [&] {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(options.model_path, ec)) {
+            const auto header = gguf::read_file(options.model_path);
+            options.native_positions = qwen_description::verified_native_positions(header);
+            model_shape = strix::session::mtp_target_shape(header);
+        }
+    };
     // CLI and server share this refusal. Capacity never opts into experimental arithmetic.
     // Validate a known native prompt's complete extent even when --context was omitted.
-    if (!yarn_factor || options.baseline)
-        (void)strix::validate_qwen_rotary_request(0, options.context_explicit,
-            std::max(options.context_tokens, static_cast<std::uint64_t>(options.tokens.size()) + options.generate_tokens),
-            options.baseline);
+    std::uint64_t extent = options.context_tokens;
+    if (!yarn_factor || options.baseline) {
+        if (options.generate_tokens > UINT64_MAX - options.tokens.size())
+            throw std::invalid_argument("native rotary context overflows prompt plus generation");
+        extent = std::max(extent, static_cast<std::uint64_t>(options.tokens.size()) + options.generate_tokens);
+        if (extent > strix::RotaryDescriptor::original_max) inspect_native_positions();
+        if (options.native_positions > strix::RotaryDescriptor::original_max) {
+            if (!options.context_explicit || !options.unqualified_context)
+                throw std::invalid_argument("native rotary context beyond 262144 requires --context and --unqualified-context");
+            if (extent > options.context_tokens)
+                throw std::invalid_argument("native rotary context requires --context to cover prompt plus generation");
+        }
+    }
     options.rotary = strix::validate_qwen_rotary_request(yarn_factor,
-        options.context_explicit, options.context_tokens, options.baseline);
+        options.context_explicit, extent, options.baseline, options.native_positions);
     if (options.rotary.mode() == strix::RotaryMode::yarn) {
         const auto reason = yarn_route_refusal(options);
         if (!reason.empty()) throw std::invalid_argument(reason);
@@ -2047,7 +2068,6 @@ Options parse_options(
 #endif
     // Direct HIP invocations have no launcher preset. Match the GGUF target even
     // with --no-mtp. An unknown target keeps the existing implicit policy.
-    std::optional<strix::session::MtpTargetShape> model_shape;
     const auto target_shape = [&]() -> const strix::session::MtpTargetShape& {
         if (!model_shape) model_shape = strix::session::mtp_target_shape(options.model_path);
         return *model_shape;

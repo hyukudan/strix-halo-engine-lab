@@ -1452,7 +1452,7 @@ static int run_decode_entry(
         auto weights = strix::qwen_fused::read_model_header(options.model_path);
         strix::qwen::q8_planes4::admit(weights);
         strix::qwen_packs::require_qwen4_h32_pack(weights, h32_tier_admitted());
-        auto described_model = strix::qwen_description::resolve_described_model(weights);
+        auto described_model = strix::qwen_description::resolve_described_model(weights, options.native_positions);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
         const auto graph = strix::qwen_description::model_graph_from_contract(described_model);
@@ -1573,7 +1573,7 @@ static int run_decode_entry(
     const auto planes4_tensors = options.q8_planes4_tensors = strix::qwen::q8_planes4::admit(info);
     strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
         planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
-    auto model = strix::qwen_description::resolve_described_model(info);
+    auto model = strix::qwen_description::resolve_described_model(info, options.native_positions);
     // The served model name is the resolved contract's unless --http-model-id states one.
     if (!options.http_model_id_explicit) options.http_model_id = std::string(model.name);
     strix::decode_cli::resolve_mtp_decode_policies(options, model);

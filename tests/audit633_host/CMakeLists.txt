@@ -16,7 +16,7 @@ add_executable(audit633-host regression.cpp
     "${STRIX_ROOT}/src/moe_q4k_a8_runtime.cpp"
     "${STRIX_ROOT}/src/q6p_registry.cpp"
     "${STRIX_ROOT}/src/sparse_key_selection_plan.cpp")
-target_include_directories(audit633-host PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${STRIX_ROOT}/include")
+target_include_directories(audit633-host PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${STRIX_ROOT}/include" "${STRIX_ROOT}/src")
 target_compile_features(audit633-host PRIVATE cxx_std_20)
 if(MSVC)
     target_compile_options(audit633-host PRIVATE /W4 /WX /permissive- /Gy)
@@ -26,6 +26,6 @@ else()
     target_compile_options(audit633-host PRIVATE -Wall -Wextra -Werror -ffunction-sections -fdata-sections)
     target_link_options(audit633-host PRIVATE -Wl,--gc-sections)
 endif()
-foreach(case implicit-context explicit-context explicit-yarn native-boundary runtime-ceiling runtime-automatic)
+foreach(case implicit-context explicit-context explicit-yarn native-boundary native-model runtime-ceiling runtime-automatic)
     add_test(NAME audit633-${case} COMMAND audit633-host ${case})
 endforeach()
