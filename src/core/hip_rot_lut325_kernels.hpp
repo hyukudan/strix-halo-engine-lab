@@ -1,7 +1,5 @@
 #pragma once
 
-#include <hip/hip_runtime.h>
-
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
 #include "core/rot_lut325_device.hpp"
@@ -23,11 +21,6 @@ inline constexpr auto kXTable = table(rl::kX);
 inline constexpr auto kYTable = table(rl::kY);
 
 struct Wave32 {
-    using Error = hipError_t;
-    using Stream = hipStream_t;
-    static constexpr Error invalid = hipErrorInvalidValue, success = hipSuccess;
-    static Error last_error() { return hipGetLastError(); }
-
     __device__ explicit Wave32(unsigned) {}
     // One panel per complete wave. Keeping this base scalar on the
     // single-input schedule leaves room for independent activation loads.

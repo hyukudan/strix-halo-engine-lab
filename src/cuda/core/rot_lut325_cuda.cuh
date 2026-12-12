@@ -25,11 +25,6 @@ inline constexpr auto kYTable = table(rl::kY);
 // holds one level per coordinate. Shuffles address the two 16-lane
 // subgroups independently, including repeated or divergent selectors.
 struct Warp32 {
-    using Error = cudaError_t;
-    using Stream = cudaStream_t;
-    static constexpr Error invalid = cudaErrorInvalidValue, success = cudaSuccess;
-    static Error last_error() { return cudaGetLastError(); }
-
     float x, y;
     __device__ static __forceinline__ float entry(Words t, unsigned lane) {
         const unsigned u = __byte_perm(lane & 8U ? t.c : t.a, lane & 8U ? t.d : t.b, lane & 7U);

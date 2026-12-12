@@ -153,30 +153,31 @@ __global__ void project(Work w) {
     }
 }
 
-template <class Ops>
-typename Ops::Error launch(const Launch& a, typename Ops::Stream stream) {
+template <class Ops, class Runtime>
+typename Runtime::Error launch(const Launch& a, typename Runtime::Stream stream) {
+    using Grid = typename Runtime::Grid;
     const auto p = a.checked_plan();
-    if (!p) return Ops::invalid;
+    if (!p) return Runtime::invalid;
     const auto s = a.shape;
-    prepare<Ops><<<dim3((s.groups() + kWaves - 1) / kWaves, p.input_rows), kThreads, 0, stream>>>(
+    prepare<Ops><<<Grid((s.groups() + kWaves - 1) / kWaves, p.input_rows), kThreads, 0, stream>>>(
         a.x.data(), a.scratch.data(), s.groups(), s.lanes());
-    if (const auto status = Ops::last_error(); status != Ops::success) return status;
+    if (const auto status = Runtime::last_error(); status != Runtime::success) return status;
     const bool combine = !a.routes.coefficients.empty();
     const Work w{a.image.data(), reinterpret_cast<const float4*>(a.scratch.data()), a.routes.ids.data(),
                  combine ? a.scratch.data() + p.x_floats : a.output.data(),
                  s.rows, s.experts, a.inputs, static_cast<unsigned>(std::countr_zero(s.lanes())),
                  p.steps, p.panels, p.top_k, a.routes.slot_inputs};
-    const dim3 grid(1 + (p.panels - 1) / kWaves, p.top_k ? p.projections : 1);
+    const Grid grid(1 + (p.panels - 1) / kWaves, p.top_k ? p.projections : 1);
     if (p.top_k) project<Ops, 1, true><<<grid, kThreads, 0, stream>>>(w);
     else if (a.inputs == 1) project<Ops, 1, false><<<grid, kThreads, 0, stream>>>(w);
     else if (a.inputs == 2) project<Ops, 2, false><<<grid, kThreads, 0, stream>>>(w);
     else if (a.inputs <= 4) project<Ops, 4, false><<<grid, kThreads, 0, stream>>>(w);
     else if (a.inputs <= 8) project<Ops, 8, false><<<grid, kThreads, 0, stream>>>(w);
     else project<Ops, 16, false><<<grid, kThreads, 0, stream>>>(w);
-    if (const auto status = Ops::last_error(); status != Ops::success || !combine) return status;
-    moe_core::rot_lut325::combine<Ops><<<dim3(1 + (s.rows - 1) / kThreads, a.inputs), kThreads, 0, stream>>>(
+    if (const auto status = Runtime::last_error(); status != Runtime::success || !combine) return status;
+    moe_core::rot_lut325::combine<Ops><<<Grid(1 + (s.rows - 1) / kThreads, a.inputs), kThreads, 0, stream>>>(
         w.projected, a.routes.coefficients.data(), a.output.data(), p.top_k, s.rows);
-    return Ops::last_error();
+    return Runtime::last_error();
 }
 
 }  // namespace strix::core::rot_lut325::device
