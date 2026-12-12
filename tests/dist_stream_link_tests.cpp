@@ -588,6 +588,30 @@ struct EnvScope {
     EnvScope& operator=(const EnvScope&) = delete;
 };
 
+void test_setup_exceptions() {
+    const EnvScope integrity("STRIX_DIST_USB4_INTEGRITY", "1");
+    const auto attempt = [](const char* name, const char* value, bool valid) {
+        const EnvScope setting(name, value);
+        int fds[2]{};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) throw std::runtime_error("socketpair");
+        bool opened = false;
+        try {
+            auto transport = dist::usb4_host_descriptors({fds[0]}, {"local"}, {1U}, 0, std::chrono::milliseconds(200));
+            opened = transport->verifies_delivery();
+        } catch (const std::exception&) {}
+        require(opened == valid, std::string("setup option ") + name + "=" + value);
+        require(::fcntl(fds[0], F_GETFD) < 0 && errno == EBADF, "setup must close owned FD");
+        ::close(fds[1]);
+    };
+    for (const char* bad : {"-1", "x", "32z", "9999999999999999999999999"})
+        attempt("STRIX_DIST_USB4_EAGER", bad, false);
+    for (const char* bad : {"-1", "1,", "0,1", "999999", "1x"})
+        attempt("STRIX_DIST_USB4_READ_CPUS", bad, false);
+    attempt("STRIX_DIST_USB4_TIMEOUT_MS", "-1", false);
+    attempt("STRIX_XPORT_SMALL_SPIN", "bogus", false);
+    attempt("STRIX_XPORT_SMALL_SPIN", "auto", true);
+}
+
 // STRIX_DIST_USB4_SMALL_RESEND=0 (the default; `value` null runs it unset): damage in a small message sent without a
 // copy is detected and named, not delivered.
 void test_small_damage(const char* value = "0") {
@@ -1038,6 +1062,7 @@ int main() {
     ::setenv("STRIX_DIST_USB4_LOSS_MS", "100", 1);
     ::setenv("STRIX_DIST_USB4_ACK_MS", "300", 1);
     ::setenv("STRIX_DIST_USB4_RESENDS", "3", 1);
+    test_setup_exceptions();
     test_unit_format();
     // The defaults (nothing set): small messages go without a copy (STRIX_DIST_USB4_SMALL_RESEND=0) and an exchange
     // owns its links (STRIX_DIST_USB4_EAGER_OWN=1). Bulk damage is repaired, small damage is named, pipelined chunks

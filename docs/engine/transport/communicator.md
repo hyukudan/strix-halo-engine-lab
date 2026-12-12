@@ -160,6 +160,8 @@ stay explicit opt-ins.
 | `STRIX_DIST_GPU_WEIGHTED` | 1 | GPU-direct parts follow the cable weights. `0`: equal parts. |
 | `STRIX_DIST_GPU_SCATTER_FENCE` | `release` | Wave-level release fences in the scatter kernel. `seq_cst`: the block-level fence. |
 | `STRIX_DIST_GPU_EVENT_WITNESS` | 0 with `release`, 1 with `seq_cst` | `0` is admitted only with the `release` scatter (an explicit `0` with `seq_cst` is refused); `1` confirms the producer event with either form. |
+| `STRIX_DIST_USB4_READ_CPUS`, `STRIX_DIST_USB4_WRITE_CPUS` | unset | Optional CPU lists with one entry per host stream. Invalid lists and failed affinity requests stop setup. |
+| `STRIX_XPORT_SMALL_SPIN` | unset | `auto` enables small-message spinning for a nonzero eager size. Explicit `0` and `1` select the policy directly. |
 
 Both ranks must run the same values. With pairing, the single-CRC choice travels in the pairing plan (protocol 3)
 and a difference fails both ranks by name before any exchange; without pairing the first chunk's trailer names it.

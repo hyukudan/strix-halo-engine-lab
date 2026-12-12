@@ -9,6 +9,7 @@
 #include "strix/dist/transport_spec.hpp"
 #include "dist_crc32c_parallel.hpp"
 #include "dist_pairing_rules.hpp"
+#include "dist/worker_affinity.hpp"
 #include "dist_crc32c_vector.hpp"
 #include "dist_latency_trace.hpp"
 #include "dist_stream_link.hpp"
@@ -180,16 +181,10 @@ std::chrono::microseconds worker_spin() {
 
 class Worker {
 public:
-    Worker() : thread_([this] { run(); }) {}
+    explicit Worker(bool small_spin = xport::SmallProgress::parse(envcfg::text("STRIX_XPORT_SMALL_SPIN")))
+        : small_spin_(small_spin), thread_([this] { run(); }) {}
     // Runs this worker on one CPU only (the communicator's progress thread: STRIX_DIST_PROGRESS_CPU).
-    void pin(int cpu) {
-        if (cpu < 0 || cpu >= CPU_SETSIZE) fail("dist: CPU outside cpu_set_t range");
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(cpu, &set);
-        if (const int e = pthread_setaffinity_np(thread_.native_handle(), sizeof(set), &set); e != 0)
-            fail("dist: cannot pin worker to CPU " + std::to_string(cpu) + ": " + std::strerror(e));
-    }
+    void pin(int cpu) { pin_worker(thread_, cpu); }
     void name(const std::string& value) {
         if (const int e = pthread_setname_np(thread_.native_handle(), value.c_str()); e != 0)
             fail("dist: cannot name worker: " + std::string(std::strerror(e)));
@@ -308,15 +303,14 @@ private:
     alignas(64) std::atomic<std::uint64_t> finished_{0};
     alignas(64) std::atomic<bool> stop_{false};
     std::atomic<std::int64_t> idle_spin_us_{worker_spin().count()};
-    const bool small_spin_ = xport::SmallProgress::parse(strix::envcfg::text("STRIX_XPORT_SMALL_SPIN"));
+    const bool small_spin_;
     std::thread thread_;
 };
 
 // No-progress timeout of a USB4 host stream: STRIX_DIST_USB4_TIMEOUT_MS when set, else `fallback`. The data path
 // (Usb4HostTransport) and the pairing/probe loops below share it, so a stalled peer fails them on the same budget.
 std::chrono::milliseconds usb4_stream_timeout(std::chrono::milliseconds fallback = std::chrono::milliseconds(120000)) {
-    if (const char* t = strix::envcfg::text("STRIX_DIST_USB4_TIMEOUT_MS"); t && *t) return std::chrono::milliseconds(std::stoll(t));
-    return fallback;
+    return std::chrono::milliseconds(envcfg::number<std::int64_t>("STRIX_DIST_USB4_TIMEOUT_MS", fallback.count(), 1, max_wait_ms.count()));
 }
 
 // Pairing and probe transfers on non-blocking streams. The success path is the plain write/read loop; only the
@@ -421,15 +415,13 @@ public:
     Usb4HostTransport(std::vector<int> fds, std::vector<std::string> names, std::vector<std::uint32_t> weights,
                       std::size_t min_part = 0, std::chrono::milliseconds timeout = std::chrono::milliseconds(120000),
                       bool integrity = usb4_integrity_wanted(), std::vector<std::unique_ptr<link::Link>> links = {})
-        : names_(std::move(names)), fds_(std::move(fds)), weights_(std::move(weights)), min_part_(min_part), timeout_(timeout),
+        : names_(std::move(names)), streams_{std::move(fds)}, weights_(std::move(weights)), min_part_(min_part), timeout_(timeout),
           integrity_(integrity), links_(std::move(links)) {
         if (fds_.empty() || fds_.size() > 8U || names_.size() != fds_.size() || weights_.size() != fds_.size()) {
-            for (const int fd : fds_) ::close(fd);
             fail("usb4 host transport takes one to eight streams, each with a name and a weight");
         }
         for (const auto w : weights_)
             if (w == 0U) {
-                for (const int fd : fds_) ::close(fd);
                 fail("usb4 host transport weights must be positive");
             }
         timeout_ = usb4_stream_timeout(timeout_);
@@ -437,7 +429,6 @@ public:
         for (const int fd : fds_)
             if (const int flags = ::fcntl(fd, F_GETFL); flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
                 const int error = errno;
-                for (const int open_fd : fds_) ::close(open_fd);
                 fail(std::string("usb4 host transport: cannot make a stream non-blocking: ") + std::strerror(error));
             }
         // The links carry the sequence/acknowledgement state of each stream (the open probe already used them).
@@ -446,53 +437,37 @@ public:
                 for (std::size_t k = 0; k < fds_.size(); ++k)
                     links_.push_back(std::make_unique<link::Link>(fds_[k], names_[k], usb4_link_options(timeout_)));
             if (links_.size() != fds_.size()) {
-                for (const int fd : fds_) ::close(fd);
                 fail("usb4 host transport: one integrity link per stream");
             }
             for (auto& l : links_) l->set_abort(&aborted_);
         } else {
             links_.clear();
         }
-        // The service thread keeps every link's repair going while the calling threads wait on other streams.
-        if (integrity_) servicer_ = std::thread([this] { service_loop(); });
         // STRIX_DIST_USB4_EAGER=N: messages of at most N bytes are moved on the calling thread, with no hand-off to the
         // per-stream threads. Every direction of every stream progresses in one poll loop, so a part larger than what
         // a stream buffers cannot deadlock two ranks that both write before they read.
         // Default 65536 since P17.3 (deepseek41 pair, layout 1: R1 decode +2.8 %, R6 / batch equal, same bits); =0 off.
-        eager_ = std::size_t{65536};
-        if (const char* e = strix::envcfg::text("STRIX_DIST_USB4_EAGER"); e && *e) eager_ = std::min<std::size_t>(std::stoull(e), std::size_t{1} << 20U);
-        // Optional singleton masks per stream, in topology/receipt order. Unspecified: inherited affinity.
-        // Validate the complete list before starting any jobs; a partial map is an error, not an unpinned fallback.
-        const auto cpus = [this](const char* key) {
-            std::vector<int> result;
-            if (const char* text = std::getenv(key); text && *text) {
-                std::stringstream input(text);
-                for (std::string item; std::getline(input, item, ',');) {
-                    std::size_t end = 0;
-                    const int cpu = std::stoi(item, &end);
-                    if (end != item.size() || cpu < 0 || cpu >= CPU_SETSIZE) fail(std::string(key) + ": invalid CPU");
-                    result.push_back(cpu);
-                }
-                if (result.size() != fds_.size()) fail(std::string(key) + ": needs exactly one CPU per stream");
-            }
+        eager_ = std::min<std::size_t>(envcfg::number<std::size_t>("STRIX_DIST_USB4_EAGER", 65536), std::size_t{1} << 20U);
+        small_spin_ = xport::SmallProgress::parse(envcfg::text("STRIX_XPORT_SMALL_SPIN"), eager_);
+        // Validate both maps before starting any thread. Workers own their
+        // joins. The service thread is the last fallible construction step.
+        const auto cpus = [this](const char* key, const char* text) {
+            auto result = worker_cpus(key, text);
+            if (!result.empty() && result.size() != fds_.size())
+                fail(std::string(key) + ": needs exactly one CPU per stream");
             return result;
         };
-        try {
-            small_spin_ = xport::SmallProgress::parse(strix::envcfg::text("STRIX_XPORT_SMALL_SPIN"));
-            const auto write_cpus = cpus("STRIX_DIST_USB4_WRITE_CPUS");
-            const auto read_cpus = cpus("STRIX_DIST_USB4_READ_CPUS");
-            for (std::size_t i = 0; i < fds_.size(); ++i) {
-                writers_.push_back(std::make_unique<Worker>());
-                readers_.push_back(std::make_unique<Worker>());
-                if (!write_cpus.empty()) writers_.back()->pin(write_cpus[i]);
-                if (!read_cpus.empty()) readers_.back()->pin(read_cpus[i]);
-                if (latency::enabled() || !write_cpus.empty()) writers_.back()->name("u4-w" + std::to_string(i));
-                if (latency::enabled() || !read_cpus.empty()) readers_.back()->name("u4-r" + std::to_string(i));
-            }
-        } catch (...) {
-            close_all();
-            throw;
+        const auto write_cpus = cpus("STRIX_DIST_USB4_WRITE_CPUS", envcfg::text("STRIX_DIST_USB4_WRITE_CPUS"));
+        const auto read_cpus = cpus("STRIX_DIST_USB4_READ_CPUS", envcfg::text("STRIX_DIST_USB4_READ_CPUS"));
+        for (std::size_t i = 0; i < fds_.size(); ++i) {
+            writers_.push_back(std::make_unique<Worker>(small_spin_));
+            readers_.push_back(std::make_unique<Worker>(small_spin_));
+            if (!write_cpus.empty()) writers_.back()->pin(write_cpus[i]);
+            if (!read_cpus.empty()) readers_.back()->pin(read_cpus[i]);
+            if (latency::enabled() || !write_cpus.empty()) writers_.back()->name("u4-w" + std::to_string(i));
+            if (latency::enabled() || !read_cpus.empty()) readers_.back()->name("u4-r" + std::to_string(i));
         }
+        if (integrity_) servicer_ = std::thread([this] { service_loop(); });
     }
     [[nodiscard]] std::chrono::milliseconds control_timeout() const noexcept override { return timeout_; }
     ~Usb4HostTransport() override {
@@ -1228,7 +1203,13 @@ private:
         }
     }
     std::vector<std::string> names_;
-    std::vector<int> fds_;
+    // Own the FDs even when an option, link or worker constructor throws.
+    // close_all() marks every closed descriptor -1, including on abort.
+    struct Streams {
+        std::vector<int> values;
+        ~Streams() { for (int fd : values) if (fd >= 0) (void)::close(fd); }
+    } streams_;
+    std::span<int> fds_{streams_.values};
     std::vector<std::uint32_t> weights_;
     std::size_t min_part_ = 0, eager_ = 0;
     std::array<std::pair<std::size_t, std::size_t>, 4> table_{}; // (message bytes up to, streams), STRIX_DIST_USB4_STREAMS
@@ -2571,18 +2552,16 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     if (!group_.valid_link() || !transport_ || max_bytes_ == 0U)
         throw std::invalid_argument("dist communicator needs a valid peer, a transport and a size bound");
     if (const char* c = strix::envcfg::text("STRIX_DIST_PROGRESS_CPU"); c && *c) {
-        progress_->worker.pin(std::stoi(c));
+        progress_->worker.pin(envcfg::number<int>("STRIX_DIST_PROGRESS_CPU", -1, 0, CPU_SETSIZE - 1));
         progress_->worker.name("u4-progress");
     }
     if (latency::enabled()) progress_->worker.name("u4-progress");
     if (const char* c = strix::envcfg::text("STRIX_DIST_PROGRESS_SPIN_US"); c && *c) {
-        const auto duration = std::stoll(c);
-        if (duration < 0 || duration > 10000)
-            throw std::invalid_argument("STRIX_DIST_PROGRESS_SPIN_US must be 0..10000");
+        const auto duration = envcfg::number<int>("STRIX_DIST_PROGRESS_SPIN_US", 0, 0, 10000);
         progress_->worker.idle_spin(std::chrono::microseconds(duration));
     }
     if (const char* v = strix::envcfg::text("STRIX_DIST_ASYNC_START"); v && std::string(v) == "1") async_start_ = true;
-    if (const char* t = strix::envcfg::text("STRIX_DIST_WAIT_TIMEOUT_MS"); t && *t) wait_timeout_ = std::chrono::milliseconds(std::stoll(t));
+    wait_timeout_ = std::chrono::milliseconds(envcfg::number<std::int64_t>("STRIX_DIST_WAIT_TIMEOUT_MS", wait_timeout_.count(), 1, max_wait_ms.count()));
     if (const char* t = strix::envcfg::text("STRIX_DIST_HOST_D2H_KERNEL_BYTES"); t && *t) {
         d2h_kernel_bytes_ = std::stoull(t);
         if (d2h_kernel_bytes_ > (std::size_t{1} << 20U))

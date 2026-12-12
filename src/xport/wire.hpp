@@ -30,6 +30,13 @@ void exchange_payload_tail(Wire&& wire, const std::byte* tx, std::byte* rx,
     return crc && deferred_requested && transport_verifies;
 }
 
+// Encode the effective CRC policy even on a short inline frame where
+// deferred and previous are both clear. The existing plan field is echoed
+// and checked by both peers. No extra bytes or additional control frame.
+[[nodiscard]] constexpr std::uint64_t channel_crc_plan(std::uint64_t plan, bool crc, bool deferred) noexcept {
+    return plan ^ (!crc ? 0x4352434f46460001ULL : deferred ? 0ULL : 0x435243494e4c0001ULL);
+}
+
 // Transport receives exactly payload followed by the engine's trailer, with no added header.
 template<class Transport, class Trailer>
 void exchange_frame(Transport& transport, std::byte* tx, std::byte* rx,
