@@ -61,7 +61,7 @@ struct Norms { float x, error; };
 template <class Popcount>
 STRIX_TIER_HD int sign_dot(unsigned mask, const Activation& a, Popcount popcount) {
     int selected = -128 * popcount(mask & a.masks[7]);
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
 #endif
     for (unsigned b = 0; b < 7U; ++b) selected += (1 << b) * popcount(mask & a.masks[b]);
