@@ -51,6 +51,8 @@
 #include "strix/pair/executable_identity.hpp"
 #include "dist/lockstep_slots_hip.hpp"
 #include "strix/dist/lockstep_head_hip.hpp"
+#include "strix/dist/lockstep_options.hpp"
+#include "strix/dist/lockstep_hybrid_hip.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 #include "core/bf16_lm_head_greedy_hip.hpp"
 #include "strix/dist/open_transport.hpp"
@@ -140,6 +142,12 @@ struct Args {
     bool coop_head = false, coop_slots = false;
     bool packed = false, lockstep = false, lockstep_head = false;
     std::string lockstep_wire;
+    bool attention_tp = false, split_kv = false;
+    strix::dist::lockstep::ColumnPolicy attention{};
+    unsigned pulse_us = 0;
+    bool rounded_slots = false, row_cuts = false, balance_tiles = false;
+    strix::spec::DraftTrunk trunk = strix::spec::DraftTrunk::replicated;
+    bool pair_graph = false, parallel_draft = false, ordered_draft = false;
     strix::dist::lockstep::WireMode mode = strix::dist::lockstep::WireMode::exact_slots;
     std::string dflash;
     strix::dflash_rot_lut::PackRequest rot_lut;
@@ -228,8 +236,9 @@ std::unique_ptr<MiniResidentDecoder> load(const Args& a) {
     const auto t = Clock::now();
     const bool draft = !a.dflash.empty();
     const auto limit = draft ? std::min(a.positions, mini_verify_limit(a.packed)) : 0U;
-    const bool graphs = !a.lockstep && !a.coop_slots && !a.coop_head && (a.packed ? MiniForwardBackend::resolve_step_graphs()
-                                                             : MiniForwardBackend::default_step_graphs);
+    const bool graphs = (!a.lockstep || a.pair_graph) && !a.coop_slots && !a.coop_head &&
+        (a.packed ? MiniForwardBackend::resolve_step_graphs(a.pair_graph) : MiniForwardBackend::default_step_graphs);
+    if (a.pair_graph && !graphs) throw std::invalid_argument("the resident graph policy declined --pair-graph");
     auto d = std::make_unique<MiniResidentDecoder>(a.checkpoint, a.positions, a.width, a.packed, graphs,
         strix::weight::RoleStorage{}, limit, draft, 1U, a.tail, false, false, false, MiniLowBitRows{}, 0U,
         limit == kMiniWideVerifyRows);
@@ -249,16 +258,22 @@ std::unique_ptr<MiniResidentDecoder> load(const Args& a) {
         if (mini_hip_register_grouped_moe(tier))
             throw std::invalid_argument("the pair runner requires the grouped BF16 target, not the register arm");
         if (decision.grouped && caps.min_rows) d->set_wide_expert_batch_decode(caps);
+        if (a.pair_graph) {
+            const bool fold = d->set_prepared_round_fold(mini_prepared_round_fold(tier));
+            std::cerr << "lockstep prepared_round_fold=" << unsigned(fold) << '\n';
+        }
         std::cerr << strix::serve::require_hip_moe_arm(d->hip_moe_receipt(), setting,
             strix::serve::explicit_switch(strix::envcfg::text(strix::serve::kHipPretileSwitch.data()))) << '\n';
         if (draft) {
             d->bind_dense_profile(draft_tier);
             d->bind_history_repair(draft_tier);
             d->set_verify_rows(mini_speculation_verify_rows(mini_verify_rows(tier), true));
-            d->set_window_programs(false);  // the same eager target windows on both arms
+            d->set_window_programs(a.pair_graph);
         }
     }
-    if (a.lockstep) d->set_window_programs(false);
+    if (a.lockstep && !draft) d->set_window_programs(false);
+    if (a.pair_graph && draft && !d->window_programs())
+        throw std::invalid_argument("the resident window policy declined --pair-graph");
     std::printf("load time %.1f s; chunk %u tail capacity %u packed_decode=%u step_graphs=%u screened=%u\n",
                 ms_since(t) / 1000.0, a.width, d->prefill_tail_rows(), unsigned(a.packed), unsigned(graphs),
                 unsigned(d->head().screened));
@@ -324,27 +339,44 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
     const unsigned rank = a.lockstep ? topo.local_rank : 0U;
     const bool speculative = !a.dflash.empty();
     std::unique_ptr<MiniResidentDFlash> draft;
-    if (speculative && !rank) {
+    if (speculative && (!rank || a.parallel_draft)) {
         if (const auto why = mini_dflash_asset_problem(a.dflash); !why.empty())
             throw std::invalid_argument("invalid --dflash checkpoint: " + why);
         mini_bind_draft(d, a.rot_lut, a.dflash, draft_tier, std::cerr);
         draft = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{d}, a.dflash, draft_tier);
+        if (a.ordered_draft) draft->bind_ordered_draft_head();
     }
 
     std::unique_ptr<ls::LockstepLink> link;
     std::unique_ptr<SplitSlots> slots;
     std::unique_ptr<ls::LockstepHead> head;
-    std::uint64_t steps = 0;
+    std::unique_ptr<ls::LockstepGraph> graph;
+    std::unique_ptr<ls::HybridJoin> columns;
+    std::unique_ptr<ls::LockstepDraft> parallel;
+    const auto steps = [&] { return link ? link->traffic().heads : 0U; };
     if (a.lockstep) {
         const auto& weights = d.step_program_weights();
         if (!d.hip_moe_receipt().grouped || weights.compact_head_bound())
             throw std::invalid_argument("lockstep requires grouped BF16 experts and BF16 unembedding");
-        auto opened = coop::open_cooperative_channel(&topo, rank, a.transport);
+        auto opened = coop::open_cooperative_channel(&topo, rank, a.transport, false, a.pair_graph);
         if (!opened.host) throw std::runtime_error("lockstep requires a connected peer");
         std::cerr << opened.receipt << '\n';
-        link = std::make_unique<ls::LockstepLink>(std::move(opened), rank, SplitSlots::capacity(a.mode), d.stream());
+        const auto column_bytes = a.attention_tp ? ls::aligned_bytes(
+            sizeof(float) * coop::max_rows * (kQueryWidth + (a.split_kv ? kKvWidth : 0U))) : 0U;
+        link = std::make_unique<ls::LockstepLink>(std::move(opened), rank,
+            std::max(SplitSlots::capacity(a.trunk == strix::spec::DraftTrunk::replicated
+                ? a.mode : ls::WireMode::exact_slots, a.rounded_slots), column_bytes), d.stream());
         strix::pair::PairHello hello;
-        hello.protocol = 0x494c5331U;
+        hello.protocol = 0x494c5332U;
+        hello.route = unsigned(a.pair_graph) | (unsigned(a.parallel_draft) << 1U) |
+                      (unsigned(a.rot_lut.off) << 2U) | (unsigned(a.rot_lut.named()) << 3U) |
+                      (unsigned(a.ordered_draft) << 4U) | (unsigned(a.attention_tp) << 5U) |
+                      (unsigned(a.split_kv) << 6U) | (unsigned(a.trunk) << 7U) | (unsigned(a.rounded_slots) << 9U) |
+                      (unsigned(a.row_cuts) << 10U) | (unsigned(a.attention.output) << 11U) |
+                      (unsigned(a.attention.rounded) << 12U) | (unsigned(a.balance_tiles) << 13U) |
+                      (unsigned(a.attention.heads) << 14U) | (unsigned(a.attention.partial) << 15U);
+        hello.profile = static_cast<unsigned>(draft_tier);
+        hello.slots = d.max_verify_rows();
         hello.rank = rank;
         hello.executable_sha256 = strix::pair::executable_identity().bytes;
         hello.model_sha256 = strix::pack_content_identity(a.checkpoint).bytes;
@@ -355,9 +387,23 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
                           a.repeat, fnv_bytes(prompt.data(), prompt.size() * sizeof(unsigned)),
                           static_cast<unsigned>(a.mode), unsigned(speculative)};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange_host(out, in); });
+        link->configure_pulse(a.pulse_us);
+        if (a.attention_tp) columns = std::make_unique<ls::HybridJoin>(*link, column_bytes, a.attention);
+        if (a.pair_graph) graph = std::make_unique<ls::LockstepGraph>(*link, true);
+        if (a.parallel_draft) {
+            const auto assets = strix::pack_content_identity(a.dflash).bytes;
+            link->agree(std::as_bytes(std::span(assets)), "draft checkpoint");
+            if (a.rot_lut.named()) {
+                const auto pack = strix::pack_content_identity(a.rot_lut.path).bytes;
+                link->agree(std::as_bytes(std::span(pack)), "draft projection pack");
+            }
+            parallel = std::make_unique<ls::LockstepDraft>(*link, bool(graph), a.trunk);
+            draft->bind_parallel_drafter(*parallel);
+        }
         slots = std::make_unique<SplitSlots>(*link, a.mode, kLogicalVisits,
             [&](unsigned l) { return weights.experts(l); },
-            [&](unsigned l) { return d.step_program_backend().cooperative_pretile(l); });
+            [&](unsigned l) { return d.step_program_backend().cooperative_pretile(l); }, a.rounded_slots,
+            a.row_cuts, a.balance_tiles);
         const auto matrix = MiniResidentModel::unembed(weights);
         if (matrix.size() != std::size_t{kVocabulary} * kHiddenWidth)
             throw std::invalid_argument("unexpected unembedding geometry");
@@ -381,8 +427,22 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
             try { decoder.synchronize(); } catch (...) {}
             decoder.set_eager_head({});
             decoder.step_program_backend().set_cooperative_slots(nullptr);
+            decoder.step_program_backend().set_attention_columns(nullptr, false);
+            decoder.step_program_backend().programs().unbind_pair_graph();
         }
     } reset{d, bool(link)};
+    if (graph) d.step_program_backend().programs().bind_pair_graph(
+        *graph, kLogicalVisits * (columns ? 1U + a.attention.joins() : 1U) + 1U);
+    std::uint64_t initial = 0;
+    if (link) {
+        d.step_program_backend().set_cooperative_slots(slots.get());
+        if (columns) d.step_program_backend().set_attention_columns(columns.get(), a.split_kv);
+        d.set_eager_head([&](const float* hidden, unsigned rows, strix::HipGreedyRowsReply* picks, hipStream_t stream) {
+            const auto next = speculative || steps() - initial + 2U >= a.gen ? 0U :
+                ls::wire_bytes(a.mode, 1, kHiddenWidth, kExpertsPerToken);
+            head->enqueue(hidden, rows, steps() + 1U, next, picks, stream);
+        });
+    }
     const auto position = [&] { return std::uint64_t{d.committed()}; };
     const auto swap = rounds::compact_verify_exchange([&](auto out, auto in) { link->exchange_host(out, in); });
     for (unsigned pass = 0; pass < a.repeat; ++pass) {
@@ -397,17 +457,15 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
         const auto prefill_ms = ms_since(begin);
         std::vector<unsigned> ids{first};
         const auto before = slots ? slots->split_visits() : 0U;
-        const auto initial = steps;
+        initial = steps();
+        const auto initial_trunk = link ? link->traffic().trunk : 0U;
+        const auto initial_pulses = link ? link->pulses() : 0U;
+        const auto initial_joins = link ? link->traffic().joins : 0U;
+        const auto initial_drafts = link ? link->traffic().drafts : 0U;
+        const auto initial_graphs = graph ? graph->launches() : 0U;
+        const auto initial_draft_graphs = parallel ? parallel->launches() : 0U;
         if (link) {
-            d.step_program_backend().set_cooperative_slots(slots.get());
-            d.set_eager_head([&, initial](const float* hidden, unsigned rows, strix::HipGreedyRowsReply* picks, hipStream_t stream) {
-                const auto next = speculative || steps - initial + 2U >= a.gen ? 0U :
-                    ls::wire_bytes(a.mode, 1, kHiddenWidth, kExpertsPerToken);
-                head->enqueue(hidden, rows, ++steps, next, picks, stream);
-            });
-            unsigned peer{};
-            link->exchange_host(std::as_bytes(std::span(&first, 1)), std::as_writable_bytes(std::span(&peer, 1)));
-            if (first != peer) throw std::runtime_error("lockstep prefill pick mismatch");
+            link->agree(std::as_bytes(std::span(&first, 1)), "prefill pick");
         }
         std::uint64_t passes = 0, accepted = 0;
         ClockSampler clk;
@@ -420,7 +478,7 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
             }
         } else {
             strix::spec::EngineVerifyTarget<MiniResidentDecoder> target(d);
-            if (rank) {
+            if (rank && !parallel) {
                 const auto stats = rounds::pair_follow(target, swap, position, nullptr, &ids);
                 passes = stats.passes;
                 accepted = stats.committed - passes;
@@ -436,10 +494,10 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
                 const strix::SerialTokenContinuationRequest request{
                     first, prompt.size(), kOutputVocabulary, a.positions, a.gen, kMiniEosToken, false};
                 rounds::PairVerifyLeader leader(target, swap, position);
-                strix::spec::VerifyTarget& verifier = link ? static_cast<strix::spec::VerifyTarget&>(leader) : target;
+                strix::spec::VerifyTarget& verifier = link && !parallel ? static_cast<strix::spec::VerifyTarget&>(leader) : target;
                 ids = strix::spec::execute_block_token_continuation(request, prompt, block, verifier,
                     std::min(d.max_verify_rows(), rounds::kMaxRows)).generated_tokens;
-                if (link) leader.finish();
+                if (link && !parallel) leader.finish();
                 const auto& stats = block.stats();
                 passes = stats.passes;
                 accepted = std::accumulate(stats.source_accepted.begin(), stats.source_accepted.end(), std::uint64_t{});
@@ -449,30 +507,39 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
         if (link) link->quiesce(d.stream());
         const auto decode_ms = ms_since(start);
         const long mhz = clk.stop();
-        if (link) {
-            d.set_eager_head({});
-            d.step_program_backend().set_cooperative_slots(nullptr);
-        }
+        const auto joins = link ? link->traffic().joins - initial_joins : 0U;
+        if (joins != (columns ? kLogicalVisits * passes * a.attention.joins() : 0U) || (columns && columns->failures()))
+            throw std::runtime_error("incomplete or non-finite attention joins");
         const auto split = slots ? slots->split_visits() - before : 0U;
-        const auto traps = head ? head->divergence_traps() : 0U;
+        const auto traps = (head ? head->divergence_traps() : 0U) + (parallel ? parallel->divergence_traps() : 0U);
+        const auto drafts = link ? link->traffic().drafts - initial_drafts : 0U;
         if (ids.size() != a.gen || passes + accepted != ids.size() - 1U ||
-            (link && (split != kLogicalVisits * passes || steps - initial != passes || traps)))
+            (link && (split != kLogicalVisits * passes || steps() - initial != passes || traps)))
             throw std::runtime_error("incomplete lockstep continuation");
         const auto digest = state_digest(d);
         if (link) {
             const std::array<std::uint64_t, 4> result{passes, accepted, digest,
                 fnv_bytes(ids.data(), ids.size() * sizeof(unsigned))};
-            auto other = result;
-            link->exchange_host(std::as_bytes(std::span(result)), std::as_writable_bytes(std::span(other)));
-            if (result != other) throw std::runtime_error("lockstep committed state or token mismatch");
+            link->agree(std::as_bytes(std::span(result)), "committed state or tokens");
         }
         std::printf("inkling-lockstep-v1 rank=%u prefill_ms=%.3f decode_ms=%.3f tok_per_s=%.3f rounds=%llu "
                     "accepted=%llu split_visits=%llu split_heads=%llu prepost_misses=%llu divergence_traps=%u "
-                    "state_fnv=%016llx wire=%s pass=%u sclk_mhz=%ld ids", rank, prefill_ms, decode_ms,
+                    "attention_joins=%llu draft_heads=%llu target_graphs=%llu target_captures=%u draft_graphs=%llu draft_captures=%u "
+                    "attention_output=%u attention_rounded=%u attention_heads=%u attention_sum=%u rounded_slots=%u row_cuts=%u balance_tiles=%u wire_identity=%s draft_joins=%llu pulse_us=%u pulses=%llu state_fnv=%016llx wire=%s pass=%u sclk_mhz=%ld ids", rank, prefill_ms, decode_ms,
                     decode_ms > 0 ? 1000. * double(ids.size() - 1U) / decode_ms : 0.,
                     static_cast<unsigned long long>(passes), static_cast<unsigned long long>(accepted),
-                    static_cast<unsigned long long>(split), static_cast<unsigned long long>(steps - initial),
+                    static_cast<unsigned long long>(split), static_cast<unsigned long long>(steps() - initial),
                     static_cast<unsigned long long>(link ? link->prepost_misses() : 0U), traps,
+                    static_cast<unsigned long long>(joins), static_cast<unsigned long long>(drafts),
+                    static_cast<unsigned long long>(graph ? graph->launches() - initial_graphs : 0U),
+                    graph ? graph->captures() : 0U,
+                    static_cast<unsigned long long>(parallel ? parallel->launches() - initial_draft_graphs : 0U),
+                    parallel ? parallel->captures() : 0U, unsigned(a.attention.output), unsigned(a.attention.rounded),
+                    unsigned(a.attention.heads), unsigned(a.attention.partial),
+                    unsigned(a.rounded_slots), unsigned(a.row_cuts), unsigned(a.balance_tiles),
+                    link ? ls::wire_identity(a.mode, a.row_cuts) : "single",
+                    static_cast<unsigned long long>(link ? link->traffic().trunk - initial_trunk : 0U), a.pulse_us,
+                    static_cast<unsigned long long>(link ? link->pulses() - initial_pulses : 0U),
                     static_cast<unsigned long long>(digest), link ? a.lockstep_wire.c_str() : "single", pass + 1U, mhz);
         for (auto id : ids) std::printf(" %u", id);
         std::puts("");
@@ -594,6 +661,25 @@ int main(int argc, char** argv) try {
         else if (s == "--rank") a.legacy_rank = int(parse_u32(next()));
         else if (s == "--lockstep-ep2") a.lockstep = true;
         else if (s == "--lockstep-head") a.lockstep_head = true;
+        else if (s == "--lockstep-rounded-slots") a.rounded_slots = true;
+        else if (s == "--lockstep-draft-tp") a.trunk = ls::draft_trunk(next());
+        else if (s == "--lockstep-pulse-us") a.pulse_us = parse_u32(next());
+        else if (s == "--lockstep-balance") a.balance_tiles = true;
+        else if (s == "--lockstep-row-cuts") a.row_cuts = true;
+        else if (s == "--pair-graph") a.pair_graph = true;
+        else if (s == "--attention-output") a.attention.output = true;
+        else if (s == "--attention-rounded") a.attention.rounded = true;
+        else if (s == "--attention-tp") {
+            const auto value = next();
+            if (value != "q" && value != "qkv" && value != "heads" && value != "sum")
+                throw std::invalid_argument("--attention-tp expects q, qkv, heads or sum");
+            a.attention_tp = true;
+            a.split_kv = value == "qkv";
+            a.attention.heads = value == "heads" || value == "sum";
+            a.attention.partial = value == "sum";
+        }
+        else if (s == "--ordered-draft") a.ordered_draft = true;
+        else if (s == "--parallel-draft") a.parallel_draft = true;
         else if (s == "--lockstep-wire") a.lockstep_wire = next();
         else if (s == "--coop-head") a.coop_head = true;
         else if (s == "--packed-decode") a.packed = true;
@@ -618,9 +704,32 @@ int main(int argc, char** argv) try {
     if (a.checkpoint.empty() || a.ids.empty() || a.width == 0U)
         throw std::invalid_argument("usage: --checkpoint FILE --prompt-ids @FILE [--generate 32] [--prefill-chunk N] [--tail N] "
                                     "[--positions N] [--repeat 2] [--placement auto|pair|single] [--cut K] "
-                                    "[--packed-decode] [--dflash DIR] [--lockstep-ep2 [--lockstep-head] "
+                                    "[--packed-decode] [--pair-graph] [--lockstep-pulse-us N] [--dflash DIR [--ordered-draft]] [--lockstep-ep2 [--lockstep-head] [--lockstep-rounded-slots] [--lockstep-balance] [--lockstep-row-cuts] [--attention-tp q|qkv|heads|sum [--attention-output] [--attention-rounded]] [--parallel-draft] [--lockstep-draft-tp off|ffn|all] "
                                     "[--lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce]] "
                                     "[--topology FILE --node ID | --rank R] [--transport usb4auto|usb4gpu|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots [--coop-wire exact_slots|fast_bf16_reduce]] | --self-cut K1[,K2..]");
+    if (a.row_cuts && (!a.lockstep || a.lockstep_wire.empty() || a.lockstep_wire == "exact_slots"))
+        throw std::invalid_argument("--lockstep-row-cuts requires a reduced lockstep wire");
+    if (a.balance_tiles && (!a.lockstep || (!a.lockstep_wire.empty() && a.lockstep_wire != "exact_slots")))
+        throw std::invalid_argument("--lockstep-balance requires exact slots");
+    if (a.rounded_slots && (!a.lockstep || (!a.lockstep_wire.empty() && a.lockstep_wire != "exact_slots")))
+        throw std::invalid_argument("--lockstep-rounded-slots requires lockstep exact slots");
+    if (a.trunk != strix::spec::DraftTrunk::replicated && (!a.pair_graph || !a.parallel_draft))
+        throw std::invalid_argument("--lockstep-draft-tp requires parallel draft graphs");
+    if (a.pulse_us && (!a.pair_graph || a.transport != "usb4gpu" || !a.lockstep ||
+                       (!a.dflash.empty() && !a.parallel_draft)))
+        throw std::invalid_argument("--lockstep-pulse-us requires GPU-direct graphs and symmetric execution");
+    if (a.attention.partial && (a.lockstep_wire.empty() || a.lockstep_wire == "exact_slots" ||
+        a.attention.output || a.attention.rounded))
+        throw std::invalid_argument("--attention-tp sum requires a reduced wire and no extra attention options");
+    if ((a.attention.output || a.attention.rounded) && !a.attention_tp)
+        throw std::invalid_argument("attention projection options need --attention-tp");
+    if (a.attention_tp && (!a.lockstep || !a.pair_graph))
+        throw std::invalid_argument("--attention-tp requires --lockstep-ep2 and --pair-graph");
+    if (a.ordered_draft && a.dflash.empty()) throw std::invalid_argument("--ordered-draft requires --dflash");
+    if (a.parallel_draft && (!a.lockstep || a.dflash.empty()))
+        throw std::invalid_argument("--parallel-draft requires --lockstep-ep2 and --dflash");
+    if (a.pair_graph && !a.lockstep && !a.packed && a.dflash.empty())
+        throw std::invalid_argument("--pair-graph requires a packed scalar or block route");
     if (!a.lockstep && (a.lockstep_head || !a.lockstep_wire.empty()))
         throw std::invalid_argument("--lockstep-head and --lockstep-wire require --lockstep-ep2");
     if (a.lockstep) {
@@ -629,9 +738,7 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("--lockstep-ep2 requires an uncut USB4 pair");
         a.packed = true;
         if (a.lockstep_wire.empty()) a.lockstep_wire = "exact_slots";
-        if (a.lockstep_wire == "fast_fp32_reduce") a.mode = ls::WireMode::fast_fp32_reduce;
-        else if (a.lockstep_wire == "fast_bf16_reduce") a.mode = ls::WireMode::fast_bf16_reduce;
-        else if (a.lockstep_wire != "exact_slots") throw std::invalid_argument("invalid --lockstep-wire");
+        a.mode = ls::wire_mode(a.lockstep_wire);
     }
     if (!a.dflash.empty()) {
         if (!a.self_cut.empty() || a.coop_head || a.coop_slots || a.cut || a.pipe_profile)

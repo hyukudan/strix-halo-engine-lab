@@ -83,3 +83,29 @@ can exercise eager, recorded and back-to-back transfers over the same links.
 Qualify a binding on the intended machines with a matched one-device control,
 both ranks' full tokens and state evidence, recorded graph and exchange counts,
 zero divergence and prepost misses, and repeated warm decode and prefill times.
+
+## Inkling2-Mini binding
+
+Use the packed decode path of `strix-inkling2-mini-pair` on both ranks with
+the same checkpoint, prompt, context, generation count and numerical options.
+For the paired path select `--placement pair --lockstep-ep2 --rank R` and
+`--transport usb4gpu` or `--transport usb4auto`. The control uses
+`--placement single`. Set `--pair-graph` on both paths to compare replay.
+Omit it to keep eager pair execution.
+
+* `--lockstep-wire exact_slots` preserves global slot order.
+  `--lockstep-rounded-slots` applies only at the existing BF16 dot boundary.
+  `--lockstep-balance` selects whole-expert cuts by tile count.
+  `--lockstep-row-cuts` is for reduced wires and keeps the owner of an
+  earlier row independent of future proposals.
+* `--attention-tp q|qkv` splits projections. The `heads` form partitions
+  attention work. `--attention-output` distributes output columns and
+  `--attention-rounded` packs at a BF16 boundary. The `sum` form splits the
+  output reduction and requires a reduced wire.
+* For block proposals supply `--dflash DIR` to both ranks, then select
+  `--parallel-draft` with paired graphs. `--ordered-draft` selects the same
+  projection order on single and paired runs. `--lockstep-draft-tp off|ffn|all`
+  controls trunk partitioning separately from head partitioning.
+* The `inkling-lockstep-v1` line reports per-pass visits, head exchanges,
+  captures, launches, generated IDs and state digest. Compare corresponding
+  passes, including accepted counts and round counts.
