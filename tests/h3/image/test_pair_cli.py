@@ -1,13 +1,14 @@
 """Asset-free image regime inspection and invalid-policy gates."""
 import argparse
 import json
+import os
 import subprocess
 
 
 def run(binary):
-    def invoke(*args, valid=True):
+    def invoke(*args, valid=True, env=None):
         p = subprocess.run([binary, "--model", "missing-test-assets", "--print-config", *args],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=env)
         assert (p.returncode == 0) == valid, (args, p.stdout, p.stderr)
         return json.loads(p.stdout) if valid else None
 
@@ -15,6 +16,27 @@ def run(binary):
     pair = invoke("--world", "2", "--rank", "1", "--attn-score-2p15")
     assert pair["parallel"] == "sequence" and pair["attn_score_limit"] == "2^15-extended"
     assert pair["transport"] == "usb4gpu" and pair["transport_effective"] == "pending-pairing"
+    chunk = os.environ.get("STRIX_DIST_HOST_CHUNK_BYTES")
+    assert pair["host_chunk_bytes"] == int(chunk or 1048576)
+    # The 1024-square tail is 128 K rows and 128 V rows. The smallest
+    # eligible split is 64 rows. start_pipeline needs bytes > chunk.
+    clean = os.environ.copy()
+    clean.pop("STRIX_DIST_HOST_CHUNK_BYTES", None)
+    threshold = invoke("--world", "2", env=clean)["host_chunk_bytes"]
+    assert threshold < 64 * 2 * 7168 * 2 < 128 * 2 * 7168 * 2 <= 4194304
+    for value in (0, 65536, 4194304, 16777216):
+        explicit = dict(clean, STRIX_DIST_HOST_CHUNK_BYTES=str(value))
+        assert invoke("--world", "2", env=explicit)["host_chunk_bytes"] == value
+    for value in ("1", "65537", "16777280", "1M"):
+        invoke("--world", "2", env=dict(clean, STRIX_DIST_HOST_CHUNK_BYTES=value), valid=False)
+    assert pair["pair_staging"] == "copy"
+    stage = invoke("--world", "2", "--pair-staging", "coherent", "--pair-crc", "inline")
+    assert stage["pair_staging"] == "coherent" and stage["pair_crc_requested"] == "inline"
+    assert stage["host_chunk_bytes"] == int(chunk or 4194304)
+    invoke("--world", "2", "--pair-staging", "coherent", "--pair-split-tail", "20", valid=False)
+    invoke("--pair-staging", "coherent", valid=False)
+    invoke("--world", "2", "--pair-staging", "unknown", valid=False)
+    invoke("--world", "2", "--pair-crc", "off", valid=False)
     assert pair["vae_parallel"] and pair["pair_fc1"] == "plain"
     assert invoke("--world", "2", "--pair-fc1", "fused")["pair_fc1"] == "fused-if-int8"
     assert invoke("--dist", "--pair-fc1", "fused")["pair_fc1"] == "fused-if-int8"

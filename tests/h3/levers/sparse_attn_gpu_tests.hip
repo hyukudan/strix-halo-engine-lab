@@ -60,12 +60,12 @@ struct Problem {
         hq = randbf(static_cast<std::size_t>(S) * W, 1.0F, seed);
         hk = randbf(static_cast<std::size_t>(S) * W, 1.0F, seed + 1);
         hv = randbf(static_cast<std::size_t>(S) * W, 1.0F, seed + 2);
-        std::vector<std::uint16_t> vt(static_cast<std::size_t>(H) * D * pitch, 0x7fc0U);
+        std::vector<std::uint16_t> hvt(static_cast<std::size_t>(H) * D * pitch, 0x7fc0U);
         for (std::uint32_t j = 0; j < S; ++j)
-            for (std::uint64_t e = 0; e < W; ++e) vt[e * pitch + j] = hv[j * W + e];
+            for (std::uint64_t e = 0; e < W; ++e) hvt[e * pitch + j] = hv[j * W + e];
         q = up(hq);
         k = up(hk);
-        this->vt = up(vt);
+        vt = up(hvt);
     }
     attn::KeyBlock block(std::uint32_t j0, std::uint32_t j1) const {
         return attn::KeyBlock{k + j0 * W, vt + j0, D, W, D * pitch, pitch, j1 - j0};

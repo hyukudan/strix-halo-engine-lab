@@ -142,7 +142,7 @@ __device__ __forceinline__ std::uint64_t mix64(std::uint64_t z) {
 template <class T>
 __device__ __forceinline__ T scan_wave(T v) {
 #pragma unroll
-    for (int d = 16; d; d >>= 1) {
+    for (unsigned d = 16U; d; d >>= 1U) {
         const T other = __shfl_down(v, d, 32);
         if constexpr (std::is_same_v<T, unsigned>) v = v > other ? v : other;
         else v += other;
@@ -597,6 +597,21 @@ struct DeviceDistRank::Impl {
             src_pending[j] = false;
         }
     }
+    // A mapped message shares the control channel's storage. Only the
+    // padding needs clearing. The two producer kernels overwrite every
+    // active element. No control exchange may intervene before start.
+    void clear_padding(std::uint16_t* msg) const {
+        if (n < sp.max_rows())
+            ck(hipMemsetAsync(msg + std::size_t{n} * kInner, 0, std::size_t{sp.max_rows() - n} * kInner * 2U, s), "K padding");
+        if (n < pitch)
+            ck(hipMemset2DAsync(msg + sp.k_bytes() / 2U + n, pitch * 2U, 0, (pitch - n) * 2U, kInner, s), "V padding");
+    }
+    std::uint16_t* staged_tx() const {
+        auto* msg = static_cast<std::uint16_t*>(comm->send_staging(sp.message_bytes()));
+        if (!msg) throw std::runtime_error("h3 dist: agreed K/V staging became unavailable");
+        clear_padding(msg);
+        return msg;
+    }
     void start(int j, std::uint32_t layer) {
         in_flight = true;
         last_started = layer;
@@ -742,7 +757,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
     constexpr int kEv = 5;
     Events events(opt.timing ? std::size_t{nblocks} * kEv + 1 : 0U);
     std::vector<hipEvent_t>& ev = events.v;
-    auto rec = [&](std::uint32_t i, int k) {
+    auto rec = [&](std::uint32_t i, unsigned k) {
         if (opt.timing) ck(hipEventRecord(ev[std::size_t{i} * kEv + k], s), "event record");
     };
     res.hash.assign(nblocks, {0, 0});
@@ -779,8 +794,13 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         ? (mx * (100U - opt.pair_split_tail_pct) / 100U) / 64U * 64U : 0U;
     bool dense_all = true;
     for (std::uint32_t i = 0; i < nblocks; ++i) dense_all = dense_all && !M.blocks[i].dense_bf16;
-    const bool use_split = role.world == 2U && split_a >= 64U && split_a + 64U <= std::min(sp.rows(0), sp.rows(1)) && dense_all &&
+    const bool use_split = nblocks && role.world == 2U && split_a >= 64U && split_a + 64U <= std::min(sp.rows(0), sp.rows(1)) && dense_all &&
         !sparse_fw && !fbc_on && !turbo && !opt.hashes && opt.inject == Inject::none;
+    if (role.world == 2U && opt.coherent_kv && !use_split) {
+        const auto bytes = sp.message_bytes();
+        res.coherent_kv = I.comm->agree_exchange(I.comm->send_staging(bytes) != nullptr, bytes, I.comm->max_bytes(),
+            strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xABU, I.request++});
+    }
     auto split_forward = [&]() {
         I.ensure_split();
         const std::uint32_t a = split_a, np = sp.rows(role.peer_block());
@@ -939,11 +959,13 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             if (turbo) A->T->device().apply(lora::Site::kQkv, i, h, kHidden, n, qkv, 3U * kInner, s);
             if (turbo) pm(kpTurbo);
             // K4: Q, K, V^T (K and V^T straight into the TX message / the 1-node buffer)
+            const bool sl = sparse_fw && spz::sparse_call(A->spp, geo, A->sp_call, i);
+            const bool staged = res.coherent_kv;
             std::uint16_t* kdst;
             std::uint16_t* vtdst;
             if (role.world == 2U) {
                 I.wait_tx(par);
-                kdst = I.tx[par].as<std::uint16_t>();
+                kdst = staged ? I.staged_tx() : I.tx[par].as<std::uint16_t>();
                 vtdst = kdst + sp.k_bytes() / 2U;
             } else {
                 kdst = I.kloc.as<std::uint16_t>();
@@ -956,7 +978,23 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             pm(kpTranspose);
             rec(i, 1);
             const bool hook = opt.inject != Inject::none && static_cast<std::int64_t>(i) == opt.inject_block;
-            const bool sl = sparse_fw && spz::sparse_call(A->spp, geo, A->sp_call, i);
+            const std::uint16_t* remote = nullptr;
+            if (staged) {
+                I.in_flight = true;
+                I.last_started = i;
+                const auto msg_tag = sl ? strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots), 0xACU,
+                    (std::uint64_t{A->sp_call} << 32U) | i} : I.tag(i);
+                I.comm->start_staged(s, sp.message_bytes(), msg_tag);
+            }
+            const auto finish_kv = [&] {
+                const auto f0 = std::chrono::steady_clock::now();
+                if (staged) remote = static_cast<const std::uint16_t*>(I.comm->finish_staged(s));
+                else {
+                    I.finish(par);
+                    remote = I.msg_k(I.rx[par]);
+                }
+                res.timing[i].finish_host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
+            };
             std::uint16_t* kcb = sl ? A->kc.as<std::uint16_t>() : nullptr;
             float* qbar = sl ? A->qbar.as<float>() : nullptr;
             float* thr = sl ? A->thrb.as<float>() : nullptr;
@@ -974,21 +1012,21 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 // The transport orders the producer and consumer on s.
                 // Match both indices in the checked identity (also carried
                 // by direct transfers). No temporary host vectors or fences.
-                if (role.world == 2U) {
+                if (role.world == 2U && !staged) {
                     const strix::dist::Tag stats_tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xAAU,
                         (std::uint64_t{A->sp_call} << 32U) | i};
                     I.in_flight = true;
                     I.comm->start(s, st + std::size_t{role.block()} * 2U * kSW, 2U * kSW * sizeof(float), stats_tag);
                 }
                 spz::launch_query_centroids(I.q.as<std::uint16_t>(), kSW, geo, qi0, qi1, qbar, s);
-                if (role.world == 2U) {
+                if (role.world == 2U && !staged) {
                     I.comm->finish(s, st + std::size_t{role.peer_block()} * 2U * kSW);
                     I.in_flight = false;
                 }
                 pm(kpSparse);
             }
             if (role.world == 2U) {
-                I.start(par, i);  // the transfer progresses from here (pipeline workers), finish only joins
+                if (!staged) I.start(par, i);
                 if (hook && opt.inject == Inject::throw_in_flight) {
                     I.injected = true;
                     throw InjectedFailure("injected failure in block " + std::to_string(i) + " with the exchange in flight");
@@ -1009,6 +1047,19 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             pm(kpScans);
             if (sl) {
                 float* st = A->st.as<float>();
+                if (staged) {
+                    // A second message would overwrite mapped K/V. Derive
+                    // the peer statistics from its exact received rows with
+                    // the same centroid and ordered reduction as the owner.
+                    finish_kv();
+                    const auto peer = role.peer_block();
+                    std::uint32_t j0, j1;
+                    ktiles(peer, j0, j1);
+                    auto* kc_peer = kcb + std::size_t{j0} * kSW;
+                    auto* st_peer = st + std::size_t{peer} * 2U * kSW;
+                    spz::launch_key_centroids(remote, kSW, geo, j0, j1, kc_peer, s);
+                    spz::launch_stats_partial(kc_peer, j1 - j0, st_peer, st_peer + kSW, s);
+                }
                 spz::launch_stats_finalize(st, st + kSW, st + 2U * kSW, st + 3U * kSW, geo.KT, A->mv.as<float>(), A->mv.as<float>() + kSW, s);
                 spz::launch_thresholds(qbar, qi1 - qi0, A->mv.as<float>(), A->mv.as<float>() + kSW, A->spp.tau, thr, s);
                 pm(kpSparse);
@@ -1033,21 +1084,24 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 else attn::launch_partials(Q, &kb_own, 1, P, own, sv);
                 rec(i, 2);
                 pm(kpAttnLocal);
-                const auto f0 = std::chrono::steady_clock::now();
-                I.finish(par);
-                res.timing[i].finish_host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
+                if (!remote) finish_kv();
                 rec(i, 3);
                 pm(kpExchWait);
-                const attn::KeyBlock kb_peer = I.key_block(I.msg_k(I.rx[par]), I.msg_vt(I.rx[par]), sp.rows(peer));
-                if (sl) {  // the remote block's kc from RX (same kernel, same bits as on its owner), then its LUT part
-                    std::uint32_t j0, j1;
-                    ktiles(peer, j0, j1);
-                    spz::launch_key_centroids(I.msg_k(I.rx[par]), kSW, geo, j0, j1, kcb + std::size_t{j0} * kSW, s);
+                const attn::KeyBlock kb_peer = I.key_block(remote, remote + sp.k_bytes() / 2U, sp.rows(peer));
+                if (sl) {
+                    if (!staged) {
+                        std::uint32_t j0, j1;
+                        ktiles(peer, j0, j1);
+                        spz::launch_key_centroids(remote, kSW, geo, j0, j1, kcb + std::size_t{j0} * kSW, s);
+                    }
                     sparse_partial(peer, kb_peer);
                 } else {
                     attn::launch_partials(Q, &kb_peer, 1, P, peer, sv);
                 }
-                ck(hipEventRecord(I.last_use[par], s), "rx last use");  // the H2D of block i + 2 into RX[par] waits on it
+                if (staged) {
+                    I.comm->release_staged(s);  // last peer reader enqueued, next host trailer checks any deferred CRC
+                    I.in_flight = false;
+                } else ck(hipEventRecord(I.last_use[par], s), "rx last use");
             } else {
                 for (unsigned kb = 0; kb < 2; ++kb) {
                     const attn::KeyBlock blk = I.key_block(kdst + std::size_t{sp.first(kb)} * kInner, vtdst + sp.first(kb), sp.rows(kb));
@@ -1126,16 +1180,16 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                     struct Msg {
                         std::uint32_t ready, chunks, run_id, call_index;
                         double n, d;
-                    } m{ready ? 1U : 0U, static_cast<std::uint32_t>(ch.size()), A->run_id, A->call_index, mine.n, mine.d}, pm{};
-                    I.comm->exchange_host(std::as_bytes(std::span(&m, 1)), std::as_writable_bytes(std::span(&pm, 1)),
+                    } m{ready ? 1U : 0U, static_cast<std::uint32_t>(ch.size()), A->run_id, A->call_index, mine.n, mine.d}, peer_msg{};
+                    I.comm->exchange_host(std::as_bytes(std::span(&m, 1)), std::as_writable_bytes(std::span(&peer_msg, 1)),
                         strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xA6U, I.request++});
-                    if (pm.run_id != m.run_id || pm.call_index != m.call_index)
+                    if (peer_msg.run_id != m.run_id || peer_msg.call_index != m.call_index)
                         throw std::runtime_error("h3 dist fbc: the ranks are in different sampling runs / calls (run " + std::to_string(m.run_id) + " call " +
-                            std::to_string(m.call_index) + " vs peer run " + std::to_string(pm.run_id) + " call " + std::to_string(pm.call_index) + ")");
-                    if (pm.ready != m.ready) throw std::runtime_error("h3 dist fbc: the cache state differs between the ranks");
+                            std::to_string(m.call_index) + " vs peer run " + std::to_string(peer_msg.run_id) + " call " + std::to_string(peer_msg.call_index) + ")");
+                    if (peer_msg.ready != m.ready) throw std::runtime_error("h3 dist fbc: the cache state differs between the ranks");
                     blocks.resize(2);
                     blocks[role.block()] = mine;
-                    blocks[role.peer_block()] = fbcl::Sums{pm.n, pm.d};
+                    blocks[role.peer_block()] = fbcl::Sums{peer_msg.n, peer_msg.d};
                 } else if (ready) {
                     blocks = sp.cut ? fbcl::split_block_sums(ch, n, sp.cut) : std::vector<fbcl::Sums>{mine};
                 }
@@ -1200,16 +1254,16 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         const std::uint32_t kk[3] = {kHidden, kInner, kFfn};
         Events qe(2);
         for (int k = 0; k < 3; ++k) {
-            std::vector<double> t;
+            std::vector<double> times;
             for (int r = 0; r < 6; ++r) {
                 ck(hipEventRecord(qe.v[0], s), "q ev");
                 gemm::launch_quantize(src[k], kk[k], n, kk[k], I.ws.codes(), I.ws.row_scale(), I.ws.flush(), s);
                 ck(hipEventRecord(qe.v[1], s), "q ev");
                 ck(hipStreamSynchronize(s), "q sync");
-                if (r) t.push_back(ms_between(qe.v[0], qe.v[1]));
+                if (r) times.push_back(ms_between(qe.v[0], qe.v[1]));
             }
-            std::sort(t.begin(), t.end());
-            res.quantize_ms[k] = t[t.size() / 2];
+            std::sort(times.begin(), times.end());
+            res.quantize_ms[k] = times[times.size() / 2];
         }
     }
     ck(hipMemcpy(res.digest.data(), I.digests.as<void>(), std::size_t{nblocks} * 2U * 8U, hipMemcpyDeviceToHost), "digests");
@@ -1273,7 +1327,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         char b[400];
         std::snprintf(b, sizeof b,
             "exchanges %llu bytes %.1f MB stage %.3f s wire %.3f s check %.3f s overlap %.3f s finish_wait %.3f s pipeline_reuse_wait %.3f s",
-            static_cast<unsigned long long>(st.exchanges), st.bytes_sent / 1e6, st.stage, st.wire, st.check, st.overlap, st.finish_wait,
+            static_cast<unsigned long long>(st.exchanges), static_cast<double>(st.bytes_sent) / 1e6, st.stage, st.wire, st.check, st.overlap, st.finish_wait,
             st.pipeline_reuse_wait);
         res.comm_stats = b;
     }
@@ -1505,8 +1559,8 @@ DeviceDistRank::AttnBench DeviceDistRank::bench_attention_impl(unsigned reps) {
     fill_bf16(I.q.as<std::uint16_t>(), std::size_t{I.n} * kInner, 11 + I.role.rank, 0.5F, s);
     for (int j = 0; j < 2; ++j) {
         I.wait_tx(j);
-        fill_bf16(I.tx[j].as<std::uint16_t>(), sp.message_bytes() / 2U, 101 + 7 * j + I.role.rank, 1.0F, s);
-        fill_bf16(I.rx[j].as<std::uint16_t>(), sp.message_bytes() / 2U, 301 + 7 * j + I.role.rank, 1.0F, s);
+        fill_bf16(I.tx[j].as<std::uint16_t>(), sp.message_bytes() / 2U, 101 + 7U * static_cast<unsigned>(j) + I.role.rank, 1.0F, s);
+        fill_bf16(I.rx[j].as<std::uint16_t>(), sp.message_bytes() / 2U, 301 + 7U * static_cast<unsigned>(j) + I.role.rank, 1.0F, s);
     }
     ck(hipStreamSynchronize(s), "bench fill");
     const attn::Queries Q = I.queries();
