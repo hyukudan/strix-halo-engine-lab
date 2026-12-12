@@ -10132,7 +10132,8 @@ if(STRIX_FAMILY_GLM5)
         endif()
         string(SUBSTRING "${strix_glm_mla_prefill_src}" ${strix_glm_mla_begin} -1 strix_glm_mla_wrappers)
         string(REPLACE "}  // namespace strix::glm::pf" "" strix_glm_mla_wrappers "${strix_glm_mla_wrappers}")
-        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/glm_mla_dispatch/mla_wrappers.inc" "${strix_glm_mla_wrappers}")
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/glm_mla_dispatch/mla_wrappers.inc"
+            CONTENT "@strix_glm_mla_wrappers@" @ONLY)
         add_executable(strix-glm-mla-dispatch-host-tests tests/glm_mla_dispatch_host_tests.cpp)
         target_compile_features(strix-glm-mla-dispatch-host-tests PRIVATE cxx_std_20)
         target_include_directories(strix-glm-mla-dispatch-host-tests PRIVATE src include
@@ -10161,8 +10162,8 @@ if(STRIX_FAMILY_GLM5)
         math(EXPR strix_glm_overlap_length "${strix_glm_overlap_end} - ${strix_glm_overlap_begin}")
         string(SUBSTRING "${strix_glm_mla_prefill_src}" ${strix_glm_overlap_begin}
             ${strix_glm_overlap_length} strix_glm_overlap_guard)
-        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/glm_env_arms/overlap_guard.inc"
-            "${strix_glm_overlap_guard}(void)tokens; (void)n; (void)C; (void)s; ++diagnostic_calls;\n}\n")
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/glm_env_arms/overlap_guard.inc"
+            CONTENT "@strix_glm_overlap_guard@(void)tokens; (void)n; (void)C; (void)s; ++diagnostic_calls;\n}\n" @ONLY)
         add_executable(strix-glm-env-arms-host-tests tests/glm_env_arms_host_tests.cpp)
         target_compile_features(strix-glm-env-arms-host-tests PRIVATE cxx_std_20)
         target_include_directories(strix-glm-env-arms-host-tests PRIVATE include

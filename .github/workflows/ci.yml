@@ -277,9 +277,12 @@ jobs:
       # tree is configured only. Their receipt covers exactly the registered names HOST_AUX_CTEST_REGEX matches.
       - name: Build-independent host tests
         shell: bash
+        env:
+          UNITTEST_SHARD_DIR: ${{ github.workspace }}/host-aux-methods
         run: |
           set -euo pipefail
           {
+            python3 -B tools/qualification/option_qual/tests/historical.py --fetch-base
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSTRIX_BACKEND_CPU=ON \
               -DPython3_EXECUTABLE="$(command -v python3)"
             ctest --test-dir build --show-only=json-v1 > host-aux-ctest-registered.json
@@ -288,6 +291,7 @@ jobs:
               --kept-out host-aux-ctest-not-run.json --moved-out host-aux-ctest-expected.json
             ctest --test-dir build --parallel "$(nproc)" --output-on-failure --no-tests=error \
               -R "$HOST_AUX_CTEST_REGEX" --output-junit "$PWD/host-aux-ctest-junit.xml"
+            python3 -B tools/ci/unittest_shard.py --verify tools.qualification.option_qual.tests.test_end_to_end
           } 2>&1 | tee host-aux.log
 
       - name: Preserve individual host test outcomes
@@ -411,6 +415,7 @@ jobs:
             host-aux-ctest-expected.json
             host-aux-ctest-junit.xml
             host-aux-ctest-evidence.json
+            host-aux-methods/*.json
             build/Testing/Temporary/LastTest.log
             build/Testing/Temporary/LastTestsFailed.log
           if-no-files-found: warn

@@ -38,7 +38,7 @@ if(length LESS 1)
     message(FATAL_ERROR "Reversed native binding markers")
 endif()
 string(SUBSTRING "${source}" ${start} ${length} binding)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/current_binding.inc" "${binding}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/current_binding.inc" CONTENT "@binding@" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${QWEN_ROOT}/apps/hip_http_serve.hpp")
 
 add_executable(qwen_session_owner_tests replay_tests.cpp

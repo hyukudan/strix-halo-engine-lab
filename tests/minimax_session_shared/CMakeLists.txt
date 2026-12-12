@@ -52,7 +52,7 @@ endif()
 # change a production scheduling or API operation.
 file(READ "${MM_SOURCE_ROOT}/tests/minimax_lead_tests.cpp" lead_test)
 string(REPLACE "return {engine.controls, queue.work};" "minimax_replay_scenario(*this);\n        return {engine.controls, queue.work};" lead_test "${lead_test}")
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lead_fixture.inc" "${lead_test}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/lead_fixture.inc" CONTENT "@lead_test@" @ONLY)
 file(READ "${MM_SOURCE_ROOT}/src/serve/engine.cpp" queue_source)
 include("${REPO_ROOT}/cmake/StrixReplayObservation.cmake")
 strix_replay_count("${lead_test}" "minimax_replay_scenario(*this);" scenario_hooks)
@@ -60,7 +60,7 @@ if(NOT scenario_hooks EQUAL 1)
     message(FATAL_ERROR "Replay scenario observation seam changed: ${scenario_hooks}")
 endif()
 strix_replay_observe_queue("${queue_source}" queue_fixture)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/queue_fixture.cpp" "${queue_fixture}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/queue_fixture.cpp" CONTENT "@queue_fixture@" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${MM_SOURCE_ROOT}/src/serve/engine.cpp" "${MM_SOURCE_ROOT}/tests/minimax_lead_tests.cpp")
 if(MINIMAX_ORIGINAL_SOURCES)
@@ -148,8 +148,11 @@ endif()
 
 # Compile the archived original source/header closure, including its own queue.
 # Never describe a current-source translation unit as an original comparison.
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp"
-    "#include \"strix/serve/engine.hpp\"\nvoid minimax_replay_submitted() {}\nvoid minimax_replay_tokens(strix::serve::GenerationTicket*,std::span<const std::uint32_t>) {}\n")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp" CONTENT [=[
+#include "strix/serve/engine.hpp"
+void minimax_replay_submitted() {}
+void minimax_replay_tokens(strix::serve::GenerationTicket*,std::span<const std::uint32_t>) {}
+]=] @ONLY)
 if(MINIMAX_ORIGINAL_SOURCES)
 file(READ "${CMAKE_CURRENT_LIST_DIR}/fixtures/baseline.json" baseline)
 string(JSON original_count LENGTH "${baseline}" sha256_raw)
@@ -251,11 +254,9 @@ if(NOT MINIMAX_SESSION_BASELINE)
     if(NOT TARGET strix_session)
         include("${REPO_ROOT}/cmake/StrixSession.cmake")
     endif()
-    if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/generated/strix/build_info.hpp")
-        set(STRIX_BUILD_JSON "{\"format\":\"strix-build\",\"revision\":1,\"status\":\"unavailable\"}")
-        configure_file("${REPO_ROOT}/include/strix/build_info.hpp.in"
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/strix/build_info.hpp" @ONLY)
-    endif()
+    set(STRIX_BUILD_JSON "{\"format\":\"strix-build\",\"revision\":1,\"status\":\"unavailable\"}")
+    configure_file("${REPO_ROOT}/include/strix/build_info.hpp.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/strix/build_info.hpp" @ONLY)
     target_include_directories(minimax_replay_family PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/shared_api_tests.cpp" AND NOT TARGET minimax_shared_api_tests)
         add_executable(minimax_shared_api_tests shared_api_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")

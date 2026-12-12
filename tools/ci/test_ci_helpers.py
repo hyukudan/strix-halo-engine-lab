@@ -1,13 +1,17 @@
 """Tests of the CI helpers: change classification (ci_changes.py), unittest sharding (unittest_shard.py) and the
 host CTest partition across jobs (ctest_partition.py)."""
+import contextlib
 import hashlib
+import io
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ci_changes  # noqa: E402
@@ -86,6 +90,30 @@ class Shard(unittest.TestCase):
     def test_bad_arguments(self):
         self.assertEqual(unittest_shard.main(['x', 'm', '2', '2']), 2)
         self.assertEqual(unittest_shard.main(['x', 'm']), 2)
+
+    def test_skip_fails_even_if_unittest_succeeds(self):
+        class Case(unittest.TestCase):
+            @unittest.skip('missing oracle')
+            def test_missing(self):
+                pass
+
+        with mock.patch.object(unittest_shard, 'discover', return_value=[Case('test_missing')]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(unittest_shard.main(['x', 'm', '0', '1']), 1)
+
+    def test_method_receipts_cover_the_discovered_ids_once(self):
+        tests = [self.Fake(k) for k in ('c', 'a', 'b')]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            (path / '0.json').write_text(json.dumps({'module': 'm', 'count': 2, 'passed': ['a', 'c']}))
+            with self.assertRaises(ValueError):
+                unittest_shard.verify('m', tests, path)
+            for bad in ([], ['a'], ['b', 'b'], ['other']):
+                (path / '1.json').write_text(json.dumps({'module': 'm', 'count': 2, 'passed': bad}))
+                with self.assertRaises(ValueError):
+                    unittest_shard.verify('m', tests, path)
+            (path / '1.json').write_text(json.dumps({'module': 'm', 'count': 2, 'passed': ['b']}))
+            unittest_shard.verify('m', tests, path)
 
 
 class Scratch(unittest.TestCase):
@@ -190,6 +218,36 @@ class Scratch(unittest.TestCase):
         self.assertEqual(len(scratch.known_growth(grown, renamed)), 1)
         moved = scratch.parse_known(['k_new private=16 vgpr_spill=2 sgpr_spill=0 from=k_gone'])
         self.assertEqual(len(scratch.known_growth(moved, renamed)), 1)
+
+
+class GeneratedFixture(unittest.TestCase):
+    def test_extract_keeps_equal_outputs_and_tracks_the_generator(self):
+        helper = pathlib.Path(__file__).resolve().parents[2] / 'tests/cmake/ExtractFixture.cmake'
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            build = src / 'build'
+            (src / 'CMakeLists.txt').write_text('''\
+cmake_minimum_required(VERSION 3.20)
+project(extract NONE)
+include("${HELPER}")
+strix_extract_fixture("${CMAKE_BINARY_DIR}/generated" "${CMAKE_SOURCE_DIR}/extract.py")
+''')
+            script = src / 'extract.py'
+            script.write_text('from pathlib import Path\nimport sys\n'
+                              '(Path(sys.argv[1]) / "slice.inc").write_bytes(b"first")\n')
+            command = ['cmake', '-S', tmp, '-B', str(build), '-G', 'Ninja',
+                       f'-DHELPER={helper.as_posix()}', f'-DPython3_EXECUTABLE={pathlib.Path(sys.executable).as_posix()}']
+            subprocess.run(command, check=True, stdout=subprocess.PIPE)
+            output = build / 'generated/slice.inc'
+            self.assertEqual(output.read_bytes(), b'first')
+            # Make a rewrite detectable even on coarse timestamp filesystems.
+            os.utime(output, (1000000000, 1000000000))
+            stamp = output.stat().st_mtime_ns
+            subprocess.run(command, check=True, stdout=subprocess.PIPE)
+            self.assertEqual(output.stat().st_mtime_ns, stamp)
+            script.write_text(script.read_text().replace('first', 'second'))
+            subprocess.run(['cmake', '--build', build], check=True, stdout=subprocess.PIPE)
+            self.assertEqual(output.read_bytes(), b'second')
 
 
 class CtestPartition(unittest.TestCase):

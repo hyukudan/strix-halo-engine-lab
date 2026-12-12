@@ -5,15 +5,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 get_filename_component(ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ExtractFixture.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/extract.py"
     "${ROOT}/src/hip_deepseek41_prefill.hip"
     "${ROOT}/src/hip_ds41_layer.hip"
     "${ROOT}/src/hip_ds41_prefill.hip"
     "${ROOT}/src/core/f16_dense_q8a8.hpp"
     "${ROOT}/src/hip/weight/ggml_sources.hpp")
-execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract.py"
-    "${ROOT}" "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+strix_extract_fixture("${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/extract.py" "${ROOT}")
 function(host_target name)
     add_executable(${name} ${ARGN})
     target_include_directories(${name} PRIVATE "${ROOT}/include" "${CMAKE_CURRENT_BINARY_DIR}")

@@ -7,15 +7,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT TARGET strix_serve
 endif()
 get_filename_component(SERIAL_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-execute_process(COMMAND "${CMAKE_COMMAND}" "-DPYTHON=${Python3_EXECUTABLE}"
-    "-DSOURCE=${SERIAL_ROOT}/apps/hip_http_serve.hpp" "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}"
-    -P "${CMAKE_CURRENT_LIST_DIR}/extract_reference.cmake" RESULT_VARIABLE rc)
-if(NOT rc EQUAL 0)
-    message(FATAL_ERROR "Serial production binding extraction refused")
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ExtractFixture.cmake")
+strix_extract_fixture("${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_LIST_DIR}/extract_reference.cmake"
+    "-DSOURCE=${SERIAL_ROOT}/apps/hip_http_serve.hpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SERIAL_ROOT}/apps/hip_http_serve.hpp"
-    "${SERIAL_ROOT}/apps/hip_session_store.hpp"
-    "${CMAKE_CURRENT_LIST_DIR}/extract_reference.cmake")
+    "${SERIAL_ROOT}/apps/hip_session_store.hpp")
 # Compile the real queue with its existing deterministic submission seam.
 # This supplies queue symbols before the ordinary serve archive is searched.
 add_library(serial_observed_queue STATIC "${SERIAL_ROOT}/src/serve/engine.cpp")
