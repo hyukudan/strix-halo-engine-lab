@@ -15,6 +15,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "h3/vae/vae_plan.hpp"
 #include "h3/vae/vae_ref.hpp"
@@ -432,7 +433,7 @@ void test_ops(const std::string& root, const std::string& weights, bool quick) {
         check(d.rel_l2() < 2e-3, "norm_out + proj_out");
         const Diff du = diff_f16(unpatchify(H16(ref_pr.begin(), ref_pr.begin() + std::ptrdiff_t(std::size_t(P) * kProj)), nt, ny, nx),
                                  fx.f16("tap_dec_out"));
-        check(du.bitwise() && du.n == fx.info("tap_dec_out").numel(), "unpatchify bitwise");
+        check(du.bitwise() && std::cmp_equal(du.n, fx.info("tap_dec_out").numel()), "unpatchify bitwise");
     }
 }
 }  // namespace
