@@ -51,6 +51,22 @@ q = k = v = 0, beta = 0 and carry the prefix of row `m - 1`.
 
 **Persistent scratch** grows per (device, stream) and is never shrunk. It holds Q16/K16 and v rows, T'16/P16 and (e, f).
 
+### Raw output spans
+
+The optional output prologue (`STRIX_QPF2K_GDN_OUT_PROLOGUE=1` with a declared
+`STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES` budget) hands off FP32 rows in whole chunks.
+On gfx1151 with Clang 23 or later, the BF16-input, FP32-state span scan finishes packing
+each Y panel before scheduling the next and forms its output row offsets at the store.
+C32 forms multiples of the uniform stride at output. C64 computes its staging
+row as the wave index plus eight rows per iteration and reconstructs the
+key-major state store from the lane indices after the loop.
+The input addresses, ascending WMMA chains, state layouts and span boundaries are unchanged.
+
+Schedule parity uses the ordinary raw scan of the **same revision** as its reference.
+The host output-prologue test checks C64 staging, pitched stores and tails. The HIP chunk fixture
+compares raw rows, recurrent state and convolution history byte for byte in both layouts.
+The chunk option retains its existing numerical identity and admission rules.
+
 ## Test
 
 `strix-hip-gdn-fp16-chunk-tests` exits with 77 when no GPU is present.
