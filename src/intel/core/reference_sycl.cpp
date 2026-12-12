@@ -15,6 +15,7 @@
 
 #include <limits>
 #include <map>
+#include <optional>
 #include <utility>
 #endif
 
@@ -29,8 +30,8 @@ public:
     void gather(core::Q8Rows matrix, std::uint32_t row, std::span<float> output) override {
         if (row >= matrix.rows || output.size() != matrix.width)
             throw std::invalid_argument("invalid Intel embedding row");
-        Operation op(transfers_);
-        const auto* source = weights(op, matrix) + static_cast<std::size_t>(row) * matrix.row_bytes;
+        Operation op(transfers_, &ReferenceStats::gather);
+        const auto* source = weights(op, matrix, row);
         auto* destination = op.output(output);
         op.execute(sycl::range<1>(output.size()), [=](sycl::id<1> item) {
             const auto i = static_cast<std::uint32_t>(item[0]);
@@ -43,7 +44,7 @@ public:
         if (!matrix.width || !matrix.rows || input.empty() || input.size() % matrix.width ||
             output.size() % matrix.rows || output.size() / matrix.rows != input.size() / matrix.width)
             throw std::invalid_argument("invalid Intel dense linear extents");
-        Operation op(transfers_);
+        Operation op(transfers_, &ReferenceStats::q8_linear);
         const auto* coefficients = weights(op, matrix);
         const auto width = matrix.width;
         const auto pitch = matrix.row_bytes;
@@ -63,8 +64,9 @@ public:
 #else
         (void)plan;
 #endif
-        Operation op(transfers_);
-        const auto* w = op.input(matrix.values);
+        Operation op(transfers_, &ReferenceStats::f32_linear);
+        const auto* w = op.input(matrix.values, matrix.role == core::F32Rows::Role::selected_expert
+            ? Operation::Input::selected_expert : Operation::Input::coefficients);
         const auto width = matrix.width;
         scalar_linear(op, matrix.rows, width, input, output, [=](std::size_t row, const float* x) {
             const auto* wr = w + row * width;
@@ -80,7 +82,7 @@ public:
         bias = bias.first(policy.selection_bias ? policy.experts : 0U);
         ids = ids.first(policy.top_k);
         selected_weights = selected_weights.first(policy.top_k);
-        Operation op(transfers_);
+        Operation op(transfers_, &ReferenceStats::route);
         const auto* s = op.input(scores);
         const auto* b = op.input(bias);
         auto* i = op.output(ids);
@@ -96,7 +98,7 @@ public:
         if (!width || input.empty() || input.size() % width || output.size() != input.size() ||
             (!scale.empty() && scale.size() != width) || !(epsilon > 0.0F))
             throw std::invalid_argument("invalid Intel RMSNorm extents");
-        Operation op(transfers_);
+        Operation op(transfers_, &ReferenceStats::rms_norm);
         const auto* x = op.input(input);
         const auto* w = op.input(scale);
         auto* y = op.output(output);
@@ -115,7 +117,7 @@ public:
             interleaved.size() % 2U || interleaved.size() > width)
             throw std::invalid_argument("invalid Intel RoPE extents");
         if (interleaved.empty()) return;
-        Operation op(transfers_);
+        Operation op(transfers_, &ReferenceStats::rope);
         auto* x = op.inout(heads);
         const auto* angles = op.input(interleaved);
         op.execute(sycl::range<2>(heads.size() / width, interleaved.size() / 2U), [=](sycl::id<2> item) {
@@ -130,7 +132,7 @@ public:
 
     void attention(const core::DenseAttentionRow& row, std::span<float> output) override {
         const auto count = attention_score_elements(row, output.size());
-        Operation op(transfers_);
+        Operation op(transfers_, &ReferenceStats::attention);
         const auto width = row.width;
         const auto width_kv = std::size_t(row.kv_heads) * width;
         const auto group_size = row.heads / row.kv_heads;
@@ -193,7 +195,7 @@ private:
         for (std::size_t n = 0; n < matrix.rows; ++n)
             for (std::size_t k = 0; k < matrix.width; ++k)
                 b[packed_b_offset(k, n, matrix.rows)] = static_cast<sycl::half>(matrix.values[n * matrix.width + k]);
-        Operation op(transfers_);
+        Operation op(transfers_, &ReferenceStats::f32_linear);
         const auto* x = op.input(std::span<const sycl::half>(a));
         const auto* w = op.input(std::span<const sycl::half>(b));
         auto* y = op.output(output, plan.padded_batch * matrix.rows);
@@ -204,14 +206,24 @@ private:
 #endif
 
     struct Image {
-        std::size_t bytes;
+        std::uint32_t rows, width;
         session::Buffer buffer;
     };
-    const std::uint8_t* weights(Operation& op, core::Q8Rows matrix) {
+    const std::uint8_t* weights(Operation& op, core::Q8Rows matrix, std::optional<std::uint32_t> row = {}) {
         const auto bytes = q8_weight_grid_bytes(matrix);
-        auto& image = weights_.try_emplace(matrix.data, Image{bytes, {}}).first->second;
-        if (image.bytes != bytes) throw std::invalid_argument("inconsistent Intel matrix size");
-        return op.image(image.buffer, matrix.data, bytes);
+        const auto offset = row ? static_cast<std::size_t>(*row) * matrix.row_bytes : 0;
+        auto found = weights_.find(matrix.data);
+        if (found == weights_.end() || !found->second.buffer) {
+            if (row && transfers_.stage_gather(bytes, matrix.width * sizeof(float))) {
+                const std::span<const std::uint8_t> packed(matrix.data + offset, matrix.row_bytes);
+                return op.input(packed, Operation::Input::packed_row);
+            }
+            found = weights_.insert_or_assign(matrix.data, Image{matrix.rows, matrix.width, {}}).first;
+        }
+        auto& image = found->second;
+        if (image.rows != matrix.rows || image.width != matrix.width)
+            throw std::invalid_argument("inconsistent Intel matrix shape");
+        return op.image(image.buffer, matrix.data, bytes) + offset;
     }
     LinearPolicy policy_;
     detail::ReferenceTransfers transfers_; // released after all device allocations

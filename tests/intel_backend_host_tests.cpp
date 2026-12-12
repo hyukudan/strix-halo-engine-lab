@@ -300,6 +300,13 @@ void reference_admission() {
     catch (const std::overflow_error&) { rejected = true; }
     require(rejected, "context extent overflow refused");
 }
+
+void reference_options(bool enabled) {
+    const auto options = intel::reference_options();
+    require(options.batch_submissions == enabled && options.reuse_scratch == enabled &&
+            options.print_stats == enabled && options.gather_image_limit == (enabled ? 65536U : 0U),
+            "Intel reference schedule overrides");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -313,6 +320,8 @@ int main(int argc, char** argv) {
         if (name == "dense") dense_boundaries_and_bits();
         else if (name == "memory") memory_boundaries();
         else if (name == "reference") reference_admission();
+        else if (name == "schedule-on") reference_options(true);
+        else if (name == "schedule-off") reference_options(false);
         else if (name == "linear-plan") linear_plan();
         else {
             require(name.empty(), "unknown test name");

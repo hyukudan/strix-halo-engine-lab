@@ -39,6 +39,27 @@ uses the host clock. The deferred CPU tests compare output bits between
 schedules and inject submission and completion errors. Native arithmetic,
 generated code and complete workload timing still require device qualification.
 
+The shared resolver reads these opt-in controls at reference construction. Use
+`0` or leave the variable unset to restore each default independently.
+
+| Control | Effect |
+|---|---|
+| `STRIX_INTEL_REFERENCE_BATCH=1` | Complete each operator once, including both attention kernels. |
+| `STRIX_INTEL_REFERENCE_REUSE=1` | Retain separate aligned device buffers and host staging at the largest size used by each operand slot. |
+| `STRIX_INTEL_GATHER_IMAGE_BYTES` | A positive decimal byte limit stages one packed Q8 row on a gather miss if the table exceeds this size, the single-allocation limit or the available budget. |
+| `STRIX_INTEL_REFERENCE_STATS=1` | Report queue counters and per-operator host time on stderr when the reference closes. |
+
+These are EXACT schedule candidates. A reference borrows immutable packed Q8
+storage for its lifetime. Open a new reference for a replacement model. A full
+projection still needs the entire image and a later gather reuses it. Decoded
+FP32 coefficients and mutable activation, routing and state spans are borrowed
+per call. Reuse never skips their uploads. The `selected_expert_bytes` counter
+is the subset of `fp32_weight_bytes` used for selected expert projections.
+The live allocation limit includes
+cached images and scratch. A rejected allocation before submission leaves the
+queue usable. Hardware allocation limits provide a ceiling, with no guarantee
+that free memory will suffice.
+
 ## 1. Interface mapping
 
 | Shared interface (HIP today) | SYCL form |

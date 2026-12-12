@@ -1,10 +1,20 @@
 #include "reference.hpp"
 #include "intel/arch/xe2/caps.hpp"
+#include "strix/env_flags.hpp"
 
 #include <limits>
 #include <stdexcept>
 
 namespace strix::intel {
+
+ReferenceOptions reference_options() {
+    ReferenceOptions options;
+    options.batch_submissions = envcfg::flag("STRIX_INTEL_REFERENCE_BATCH", false, EnvFlagMatch::exact);
+    options.reuse_scratch = envcfg::flag("STRIX_INTEL_REFERENCE_REUSE", false, EnvFlagMatch::exact);
+    options.gather_image_limit = envcfg::number<std::uint64_t>("STRIX_INTEL_GATHER_IMAGE_BYTES", 0);
+    options.print_stats = envcfg::flag("STRIX_INTEL_REFERENCE_STATS", false, EnvFlagMatch::exact);
+    return options;
+}
 
 std::string_view reference_refusal(Status status, const Capabilities& caps) noexcept {
     switch (status) {

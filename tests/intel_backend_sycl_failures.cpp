@@ -140,6 +140,9 @@ void failed_completion() {
 void wfmt_intel_queue_test();
 void intel_reference_submission_test();
 void intel_reference_drain_test();
+void intel_reference_scratch_test();
+void intel_hy4_schedule_test();
+void intel_gemma4_schedule_test();
 int main(int argc, char** argv) {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -155,6 +158,13 @@ int main(int argc, char** argv) {
         else if (name == "completion") failed_completion();
         else if (name == "submission") intel_reference_submission_test();
         else if (name == "drain") intel_reference_drain_test();
+        else if (name == "scratch") intel_reference_scratch_test();
+#if defined(STRIX_INTEL_TEST_HY4)
+        else if (name == "hy4") intel_hy4_schedule_test();
+#endif
+#if defined(STRIX_INTEL_TEST_GEMMA4)
+        else if (name == "gemma4") intel_gemma4_schedule_test();
+#endif
         else if (name == "queues") wfmt_intel_queue_test();
         else throw std::runtime_error("unknown SYCL boundary test");
     } catch (const std::exception& e) {

@@ -10,6 +10,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace {
 using namespace strix;
@@ -82,6 +83,8 @@ Results exercise(bool batched) {
     require(stats->operators == 6 && stats->waits == (batched ? 6U : 22U) && stats->waits == queue->waits &&
             stats->kernels == queue->kernels && stats->upload_bytes + stats->download_bytes == queue->copy_bytes &&
             queue->pending.empty(), "synchronous reference counters");
+    require(stats->gather.calls == 2 && stats->q8_linear.calls == 1 && stats->rms_norm.calls == 1 &&
+            stats->rope.calls == 1 && stats->attention.calls == 1, "empty rotation must not create a stage");
     ref.reset();
     require(stats->live_bytes == 0 && stats->allocations == stats->releases, "retire all dense operands");
 
@@ -111,6 +114,8 @@ Results exercise(bool batched) {
     routed->route(policy, scores, bias, result.ids, result.weights);
     require(result.ids == std::array{0U, 2U, 1234U} && result.weights[2] == -7.0F, "two route readbacks and guards");
     require(stats->operators == 9 && stats->waits == (batched ? 9U : 35U), "routed terminal completions");
+    require(stats->f32_linear.calls == 2 && stats->route.calls == 1 && stats->fp32_weight_bytes == 2 * sizeof(w),
+            "routed coefficient accounting");
     return result;
 }
 } // namespace
@@ -132,6 +137,7 @@ void intel_reference_drain_test() {
                                Failure::first_wait, Failure::both_waits}) {
         intel::ReferenceOptions options;
         options.batch_submissions = true;
+        options.reuse_scratch = true;
         options.stats = std::make_shared<intel::ReferenceStats>();
         auto ref = intel::open_reference(options);
         const auto queue = fake::queues.back();
@@ -167,4 +173,86 @@ void intel_reference_drain_test() {
             require(queue->pending.empty() && queue->releases == 5, "drained work leaked");
         }
     }
+}
+
+void intel_reference_scratch_test() {
+    fake::execute = true;
+    constexpr std::uint32_t width = 42U * 256U;
+    constexpr std::size_t row_bytes = 34 * (width / 32);
+    static_assert(row_bytes == 11424);
+    std::vector<std::uint8_t> packed(5 * row_bytes);
+    for (std::size_t i = 0; i < packed.size(); i += 34) {
+        packed[i + 1] = 0x3cU;
+        packed[i + 2] = static_cast<std::uint8_t>(i / row_bytes + 1);
+        packed[i + 33] = 0xffU;
+    }
+    const core::Q8Rows matrix{packed.data(), 5, width, row_bytes};
+    std::vector<float> output(width + 2, -11.0F);
+    auto live = std::span(output).subspan(1, width);
+    intel::ReferenceOptions options;
+    options.stats = std::make_shared<intel::ReferenceStats>();
+    options.batch_submissions = true;
+    options.reuse_scratch = true;
+    options.gather_image_limit = row_bytes;
+    auto ref = intel::open_reference(options);
+    const auto queue = fake::queues.back();
+    ref->gather(matrix, 4, live);
+    require(queue->largest_allocation == live.size_bytes() && queue->allocations == 2 &&
+            options.stats->upload_bytes == row_bytes && options.stats->staged_row_bytes == row_bytes &&
+            options.stats->image_bytes == 0, "cold packed row should not allocate or upload a table");
+    require(live.front() == 5.0F && live.back() == -1.0F, "last packed row");
+    ref->gather(matrix, 1, live);
+    require(live.front() == 2.0F && output.front() == -11.0F && output.back() == -11.0F, "reused row and guards");
+    require(queue->allocations == 2 && options.stats->scratch_hits == 2 &&
+            options.stats->scratch_bytes == row_bytes + live.size_bytes(), "fixed-size row scratch");
+
+    // A projection registers its immutable image even when a cold gather
+    // would stream one row. The next gather must reuse the tied head.
+    std::vector<float> x(width);
+    x.front() = 3.0F;
+    std::array<float, 5> logits{};
+    ref->linear(matrix, x, logits);
+    require(logits == std::array{3.0F, 6.0F, 9.0F, 12.0F, 15.0F}, "projection after streamed gather");
+    const auto resident = *options.stats;
+    ref->gather(matrix, 2, live);
+    require(live.front() == 3.0F && resident.image_bytes == packed.size() &&
+            options.stats->upload_bytes == resident.upload_bytes && options.stats->image_hits == 1 &&
+            options.stats->allocations == resident.allocations, "tied head residency");
+    bool refused = false;
+    std::vector<float> reshaped(width * 5U);
+    try { ref->gather({packed.data(), 1, width * 5U, row_bytes * 5U}, 0, reshaped); }
+    catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "mismatched matrix view");
+    ref.reset();
+    require(options.stats->live_bytes == 0 && options.stats->scratch_bytes == 0 && options.stats->image_bytes == 0 &&
+            queue->allocations == queue->releases, "scratch and image retirement");
+
+    packed[2] = 7U; // A new reference starts a fresh immutable model lifetime.
+    fake::max_allocation_bytes = live.size_bytes();
+    options.gather_image_limit = packed.size();
+    options.device_bytes = live.size_bytes() + row_bytes;
+    ref = intel::open_reference(options);
+    const auto bounded = fake::queues.back();
+    ref->gather(matrix, 0, live);
+    require(live.front() == 7.0F && bounded->allocations == 2 &&
+            options.stats->live_bytes == options.device_bytes, "per-allocation pressure must stage one row");
+    const auto before = bounded->submitted;
+    refused = false;
+    try { ref->linear(matrix, x, logits); }
+    catch (const std::length_error&) { refused = true; }
+    require(refused && bounded->submitted == before && options.stats->allocation_failures == 1,
+            "oversize image refused before submission");
+    ref->gather(matrix, 4, live);
+    require(bounded->allocations == 2 && live.front() == 5.0F, "admission failure must not poison queue");
+    ref.reset();
+    fake::max_allocation_bytes = 1ULL << 31;
+    options.gather_image_limit = 0;
+    options.device_bytes = packed.size() + live.size_bytes() - 1;
+    ref = intel::open_reference(options);
+    const auto tight = fake::queues.back();
+    refused = false;
+    try { ref->gather(matrix, 0, live); }
+    catch (const std::length_error&) { refused = true; }
+    require(refused && !tight->submitted && tight->releases == tight->allocations &&
+            options.stats->live_bytes == 0, "failed cold bind retained an uninitialized image");
 }

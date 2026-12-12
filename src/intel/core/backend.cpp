@@ -65,6 +65,7 @@ Status open_queue(int ordinal, Queue* queue, Capabilities* caps) {
                     fresh.arch = device::intel_arch_from_device_id(d.get_info<sycl::ext::intel::info::device::device_id>());
                 fresh.compute_units = d.get_info<sycl::info::device::max_compute_units>();
                 fresh.global_bytes = d.get_info<sycl::info::device::global_mem_size>();
+                fresh.max_allocation_bytes = d.get_info<sycl::info::device::max_mem_alloc_size>();
                 fresh.local_bytes = d.get_info<sycl::info::device::local_mem_size>();
                 fresh.integrated = device::intel_arch_integrated(fresh.arch);
 #if defined(STRIX_HAVE_SYCL_MATRIX)

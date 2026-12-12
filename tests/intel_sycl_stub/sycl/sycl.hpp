@@ -35,6 +35,7 @@ struct Work {
     std::size_t fail_copy=0, fail_kernel=0, fail_wait=0;
 };
 inline bool execute=false, have_device=true;
+inline std::uint64_t global_bytes = 1ULL << 32, max_allocation_bytes = 1ULL << 31;
 inline std::vector<std::shared_ptr<Work>> queues;
 inline void submit(const std::shared_ptr<Work>& work,std::function<void()> action) {
     work->pending.push_back(std::move(action)); ++work->submitted;
@@ -52,6 +53,7 @@ namespace device {
 struct name { using type = std::string; };
 struct max_compute_units { using type = std::uint32_t; };
 struct global_mem_size { using type = std::uint64_t; };
+struct max_mem_alloc_size { using type = std::uint64_t; };
 struct local_mem_size { using type = std::uint64_t; };
 }
 }
@@ -72,7 +74,9 @@ struct device {
     bool has(aspect) const { return true; }
     template<class T> typename T::type get_info() const {
         if (test::fault == test::Fault::info && ++test::info_calls == 3) throw exception{};
-        if constexpr (std::is_arithmetic_v<typename T::type>) return static_cast<typename T::type>(0xe200U);
+        if constexpr (std::is_same_v<T, info::device::global_mem_size>) return test::global_bytes;
+        else if constexpr (std::is_same_v<T, info::device::max_mem_alloc_size>) return test::max_allocation_bytes;
+        else if constexpr (std::is_arithmetic_v<typename T::type>) return static_cast<typename T::type>(0xe200U);
         else return typename T::type{};
     }
 };

@@ -31,9 +31,9 @@ struct LinearPlan {
 // Both factories use the shared executor and may be called before reading a model.
 // Q8 rows are borrowed and immutable until destruction for the device cache.
 // Operations on one reference are externally serialized.
-[[nodiscard]] std::unique_ptr<core::DenseReference> open_reference(ReferenceOptions = {});
+[[nodiscard]] std::unique_ptr<core::DenseReference> open_reference(ReferenceOptions = reference_options());
 // Decoded FP32 rows and transformed routing scores are borrowed per call.
 [[nodiscard]] std::unique_ptr<core::RoutedReference> open_routed_reference(
-    LinearPolicy = LinearPolicy::reference, ReferenceOptions = {});
+    LinearPolicy = LinearPolicy::reference, ReferenceOptions = reference_options());
 
 } // namespace strix::intel
