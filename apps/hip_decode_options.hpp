@@ -444,6 +444,8 @@ struct Options {
     std::optional<strix::qwen::profile::Name> product_profile_requested;
     strix::qwen::profile::Inputs product_profile_inputs;
     strix::qwen::profile::Resolution product_profile;
+    strix::profile::moe_expansion::Request moe_request{};
+    bool target_only_requested = false;
     // Device class (architecture) and the device product identity (device/hip_cost_identity.hpp) the profile ladder reads.
     std::string profile_device_class, profile_device_product;
     // The promotion scope of this run (pack content identity, route cli / serve, ranks), read once in parse_options and only
@@ -1706,8 +1708,50 @@ inline void validate_mtp_pair_handoff_request(const Options& o) {
 [[nodiscard]] inline bool compact_prompt_memory(const Options& o) noexcept {
     return !o.http_serve && (!o.mtp.enabled || mtp_single_prompt_cli(o));
 }
+// A target-only HTTP experiment uses the same eager serial owner as the CLI.
+// Confirm the binding against the loaded model before constructing that owner.
+[[nodiscard]] inline bool serial_moe_http(const Options& o) noexcept {
+    return o.http_serve && o.target_only_requested && o.moe_request.numeric() && !o.mtp.enabled;
+}
+// Resolve from the trained contract before planning. An explicit native k is a
+// bypass, including when a drafter was discovered in the normal way. The one
+// new serving mode is an explicit target-only serial control for A/B tests.
+inline void bind_moe_expansion(Options& o, const ModelContract& model) {
+    auto& width = o.product_profile.moe_expansion;
+    if (!o.moe_request.given()) {
+        width = {};
+        return;
+    }
+    width = strix::profile::moe_expansion::resolve(o.moe_request, model.name, "hip",
+        model.num_experts_per_token, model.num_experts, model.norm_topk_probability);
+    if (!width.active() && !serial_moe_http(o)) return;
+    if (!width.bound)
+        throw std::invalid_argument("--moe-topk target-only HTTP requires the Qwen4-35B-A3B HIP binding");
+    if (!o.target_only_requested || o.mtp.enabled || o.mtp.supplied || !o.mtp.cohort.empty() ||
+        !o.dflash_directory.empty() || o.prompt_lookup)
+        throw std::invalid_argument("--moe-topk requires --no-mtp and no other draft or verification route");
+    if (o.execution.mode != DecodeExecutionMode::eager || o.known_prefix_window || o.known_prefix_prefill_rows ||
+        o.teacher_prompt_route || o.prefill_numerical_profile || o.prefill_fast_components ||
+        o.numerical_profile != DecodeNumericalProfile::exact_v5 || o.q4k_a8g32_gate_up || o.rotary.mode() != RotaryMode::native)
+        throw std::invalid_argument("--moe-topk requires eager serial prompt and decode with native rotary and BF16 expert inputs");
+    if (o.serving_concurrency != 1 || o.serving_tensor_cohort_rows != 1 || o.http_batch || !o.serving_prefix_files.empty() ||
+        o.deployment_spec || o.pair_form || o.pair_mode || !o.image_rows.empty() || !o.vision_projector.empty())
+        throw std::invalid_argument("--moe-topk requires a single-device, single-request text target");
+    if (o.rtx_state_import || !o.rtx_state_import_file.empty() || o.session_management_requested || o.session_options_requested ||
+        !o.session_save.empty() || !o.session_load.empty() || !o.session_dir.empty() || o.prefix_cache_roundtrip ||
+        o.prefix_cache_host_bytes || o.prefix_batch_cert || !o.prefix_cache_dir.empty() || o.prefix_cache_contract ||
+        (o.supplied_options.contains("--prefix-cache") && o.prefix_cache) ||
+        (o.supplied_options.contains("--session-cache") && o.session_cache) ||
+        !o.reference_path.empty() || !o.raw_recording_path.empty() || o.print_cache_family)
+        throw std::invalid_argument("--moe-topk excludes prefix and session caches, state import, capture and replay");
+    if (o.print_model_graph || o.print_plan)
+        throw std::invalid_argument("--moe-topk execution policy requires --print-effective-config for inspection");
+    o.prompt_capability = false;
+    o.prefix_cache = false;
+    o.session_cache = false;
+}
 [[nodiscard]] inline bool http_prefill_pending(const Options& o) noexcept {
-    return o.http_serve && !o.known_prefix_prefill_rows && !o.known_prefix_prefill_explicit &&
+    return o.http_serve && !serial_moe_http(o) && !o.known_prefix_prefill_rows && !o.known_prefix_prefill_explicit &&
         !o.known_prefix_rows_explicit;
 }
 [[nodiscard]] inline std::uint32_t mtp_calibration_rows(const Options& o) noexcept {
@@ -1966,7 +2010,13 @@ inline void resolve_http_route(Options& o) {
         return;
     }
     o.http_slot_reason = http_batch_incompatibility(o);
-    if (o.http_batch_explicit && !o.http_batch_cap) {
+    if (serial_moe_http(o)) {
+        if (o.http_batch_cap || o.http_build_slots_at_admission)
+            throw std::invalid_argument("--moe-topk target-only serving requires one serial request (--http-batch 0)");
+        o.http_batch = 0;
+        o.http_slot_reason = "serial MoE target";
+        o.http_selection_mtp = false;
+    } else if (o.http_batch_explicit && !o.http_batch_cap) {
         o.http_batch = 0;
         o.http_slot_reason = "explicit single route";
     } else if (!o.http_slot_reason.empty()) {
@@ -1994,7 +2044,7 @@ inline void resolve_http_route(Options& o) {
 // spelling, state import without a slot cap) or admit_http_batch_slots returns 0 at every capacity (live session
 // control). This lets the synthesized bundle use the correct window policy before the fit.
 [[nodiscard]] inline bool http_route_known_single(const Options& o) noexcept {
-    return o.http_serve && (serial_pair_http(o) || (o.http_batch_explicit && !o.http_batch_cap) ||
+    return o.http_serve && (serial_pair_http(o) || serial_moe_http(o) || (o.http_batch_explicit && !o.http_batch_cap) ||
                             (o.rtx_state_import && !o.http_batch_explicit) || o.session_live_control);
 }
 
@@ -2103,7 +2153,7 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
     if ((pair && std::string_view(pair) == "1") ||
         (o.deployment_spec && deploy::staged_topology(o.deployment_spec->topology)))
         throw std::invalid_argument("Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable");
-    if (!serial_pair_http(o) && ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only))
+    if (!serial_pair_http(o) && !serial_moe_http(o) && ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only))
         throw std::invalid_argument("--http-serve requires the tiled MTP route (--mtp with a calibration golden, "
             "--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T)");
     if (o.http_port > 65535U || o.http_bind.empty() || o.http_model_id.empty() || !o.http_default_max_tokens ||
@@ -3015,6 +3065,8 @@ inline std::span<const strix::serve::config_file::Option> hip_serve_config_optio
         {"context", "--context", Kind::value}, {"deploy", "--deploy", Kind::value}, {"pair_form", "--pair-form", Kind::value},
         {"pair_mode", "--pair-mode", Kind::value},
         {"residency", "--residency", Kind::value},
+        {"moe_topk", "--moe-topk", Kind::value},
+        {"moe_norm_scale", "--moe-norm-scale", Kind::value, 0, {}, "--moe-topk"},
         {"mtp_bundle", "--mtp-bundle", Kind::path}, {"release_manifest", "--release-manifest", Kind::path},
         {"model_retained_budget", "--model-retained-budget", Kind::value}, {"model_setup_peak_budget", "--model-setup-peak-budget", Kind::value},
         {"prefill.exact_fp16", "--prefill-exact-fp16", Kind::flag, 0, "--config"},
@@ -3405,7 +3457,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
     Options& options, const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     qwen_lever::Mode mode, bool has_q4k_a8_runtime, bool permit_generation_defaults) {
     OptimizationProfileResolution result;
-    const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime, options.lever_ext);
+    const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime, options.lever_ext,
+                                             options.product_profile.moe_expansion.plan);
     const auto product_tier = lever_tier(options.product_profile.profile);
     // The shared pending admission (as C64 and compact BF16 activation): unqualified candidate arms run only with it.
     const bool pending_allowed = options.product_profile_inputs.allow_pending ||
@@ -3665,7 +3718,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
                 " moe_wmma_rawdots=declined-no-wmma";
     }
     result.automatic_applied = true;
-    const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";
+    const std::string base = fast && options.product_profile.moe_expansion.active() ?
+        "capability-fast-reference-moe-v1" : fast ? "capability-fast-a8-v1" : "capability-exact-v1";
     result.selected = base;
     result.reason = std::string("capability-") + std::string(qwen_lever::mode_name(mode));
     if (ordinary_cpu_generation(options, permit_generation_defaults)) {

@@ -342,7 +342,15 @@ inline std::string batch_service_receipt(const BatchServiceStats& s) {
 using MtpServeRunner = std::function<MtpServeResult(const MtpServeRequest&)>;
 using MtpDecodeServe = std::function<void(const MtpServeRunner&,bool selection_mtp_available)>;
 class MtpBatchRunner;
-struct MtpBatchSlotSetup;
+// Complete the slot type before instantiating the target owner's vector.
+struct MtpDecodeTargetParents;
+using MtpDecodeWindowFactory=std::function<std::shared_ptr<HipMtpWindowVerifier>(std::shared_ptr<HipMtpTargetHidden>)>;
+struct MtpBatchSlotSetup {
+    std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
+    SerialSessionContext* session = nullptr;
+    DirectLaunchDispatcher* dispatcher = nullptr;
+    MtpDecodeWindowFactory make_window;
+};
 // Batched decoding (--http-batch, cohort requests on the tiled prompt): after the calibration replay the
 // bridge builds one slot per request it can hold and hands the runner to this hook.
 using MtpDecodeBatchServe = std::function<void(MtpBatchRunner&)>;
@@ -515,7 +523,6 @@ inline std::string mtp_sampling_receipt(const MtpCliOptions& m,const TokenSample
     out<<"}";
     return out.str();
 }
-using MtpDecodeWindowFactory=std::function<std::shared_ptr<HipMtpWindowVerifier>(std::shared_ptr<HipMtpTargetHidden>)>;
 struct MtpDecodeQualificationContext {
     const Options& options;
     std::shared_ptr<MtpDecodeTargetParents> parents;
@@ -1653,12 +1660,6 @@ struct MtpBatchRequest {
 struct MtpCacheConversation {
     std::string id;
     serve::CacheRetention retention=serve::CacheRetention::server_policy;
-};
-struct MtpBatchSlotSetup {
-    std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
-    SerialSessionContext* session = nullptr;
-    DirectLaunchDispatcher* dispatcher = nullptr;
-    MtpDecodeWindowFactory make_window;
 };
 // One single-request MTP cycle: the wide copy cycle when the caller admits it (`wide` non-null; the cycle may still
 // decline), else the greedy runtime's cycle. The single-request command, the batch runner's lone slot and the served

@@ -26,6 +26,7 @@ struct ProfileContract {
     Name base;
     enum class Depth { none, native, unbound, adapter };
     Depth depth = Depth::none;
+    bool expanded_width = false;
 
     [[nodiscard]] const char* requested_word() const {
         return requested == Name::standard ? "exact" : name(requested);
@@ -34,9 +35,11 @@ struct ProfileContract {
         return base == Name::standard ? "exact" : name(base);
     }
     [[nodiscard]] bool reports_quality() const {
-        return requested == Name::quality || depth != Depth::none;
+        return requested == Name::quality || depth != Depth::none || expanded_width;
     }
     [[nodiscard]] const char* quality_json() const {
+        if (expanded_width)
+            return R"({"intervention":"moe-width","effective":true,"reason":"explicit-width","qualification":"pending"})";
         if (depth == Depth::adapter)
             return R"({"intervention":"loop","effective":true,"reason":"depth-adapter","qualification":"pending"})";
         if (depth == Depth::unbound)

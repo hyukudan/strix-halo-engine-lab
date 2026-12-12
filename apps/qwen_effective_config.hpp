@@ -12,6 +12,7 @@
 
 #include "strix/compact_stage_images.hpp"
 #include "strix/qwen_router_bf16.hpp"
+#include "strix/execution_buffers.hpp"
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
@@ -195,7 +196,7 @@ inline bool storage_location_environment(std::string_view name) {
     return name == "HOME" || name == "XDG_CACHE_HOME";
 }
 template<class Get>
-inline Environment requested_prefill_environment(Get get) {
+inline Environment requested_prefill_environment(Get get, moe::Expansion expansion = {}) {
     Environment env;
     for (const auto& item : qpf2k::defaults)
         if (const char* value = get(item.name)) env.emplace(item.name, value);
@@ -224,6 +225,11 @@ inline Environment requested_prefill_environment(Get get) {
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_BITCALC_LOGITS_OUT", "STRIX_BITCALC_FORCE_TOKENS"})
         if (get(name)) env.emplace(name, "1");
+    if (expansion.active()) {
+        for (const char* name : {"STRIX_MOE_ROUTES_IN", "STRIX_MOE_ROUTES_OUT", "STRIX_MOE_ROUTE_NULL",
+                                 "STRIX_MOE_ROUTE_STATS", "STRIX_MOE_H32_IMAGE", "STRIX_MOE_EXPERT_GEMM"})
+            if (const char* value = get(name); value && *value) env.emplace(name, value);
+    }
     // OFF keeps the complete historical inspection image, including its environment map.
     for(const char* name:{"STRIX_QSA_MTP_POOL","STRIX_QSA_MTP_POOL_CHECK","STRIX_MTP_LOGITS_DIGEST","STRIX_MTP_STEP_LOGITS_DIGEST"})
         if(const char* value=get(name); value && value[0]!='0') env.emplace(name,value);
@@ -233,8 +239,8 @@ inline Environment requested_prefill_environment(Get get) {
         env.emplace("STRIX_PREFILL_HC_DOWN_I8", value);
     return env;
 }
-inline Environment requested_prefill_environment() {
-    auto env = requested_prefill_environment([](const char* name) { return ::strix::envcfg::text(name); });
+inline Environment requested_prefill_environment(moe::Expansion expansion = {}) {
+    auto env = requested_prefill_environment([](const char* name) { return ::strix::envcfg::text(name); }, expansion);
     if (const char* value = ::strix::envcfg::text("STRIX_QWEN_HC_Q4_PACK"); value && *value)
         env.emplace("STRIX_QWEN_HC_Q4_PACK", value);
     // The shared off spellings of the switch (0 / off / false / no / none) are "no pack", not a file of that name.
@@ -1486,6 +1492,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 memory.ple_reclaim_page, &result.ple_rolling_h, &result.ple_rolling_bound, &result.ple_rolling_cap);
         return result;
     };
+    if (o.product_profile.moe_expansion.active() || serial_moe_http(o)) return decline("serial-moe-target");
     if (baseline) return decline("baseline");
     if (ctx_exact_memory_enabled(exact_environment,"STRIX_QSA_SCORE_RING"))
         (void)qsa_score_ring_rows_override(exact_environment("STRIX_QSA_SCORE_RING_ROWS"));
@@ -2247,7 +2254,7 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory,
     const Environment& requested, const gguf::FileInfo& info, const ModelManifest& manifest) {
     auto& o = result.options;
-    if (!o.http_serve) return;
+    if (!o.http_serve || serial_moe_http(o)) return;
     const auto notice = [&](std::string reason) {
         result.serve_prefill_notice = "Qwen serve-prefill: " + std::move(reason) + "\n";
     };
@@ -2325,6 +2332,7 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
 }
 // Stage A is pure: no host budget estimate, device work or directory probes.
 inline std::string cache_defaults_suppression(const Options& o, const Environment& env) {
+    if (o.product_profile.moe_expansion.active() || serial_moe_http(o)) return "serial-moe-target";
     if (o.baseline || env_is(env,"STRIX_BASELINE","1")) return "baseline";
     if (const auto i=env.find("STRIX_QPF2K_DEFAULTS"); i!=env.end() && !i->second.empty() && i->second[0]=='0')
         return "defaults-suppressed";
@@ -2814,12 +2822,63 @@ inline void resolve_qsa_decode_split_k(Options& o, bool gfx1151, bool paired, st
         error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on gfx1151 without grouped QSA";
 }
 
+// The pilot owns one eager target for the entire prompt and continuation.
+// Resolve before any route-dependent profile exports or workspace estimates.
+inline void admit_serial_moe_target(RequestedOptions& request, const ModelContract& model,
+                                    const gguf::FileInfo& info, const ModelManifest& manifest) {
+    auto& o = request.options;
+    bind_moe_expansion(o, model);
+    const auto& width = o.product_profile.moe_expansion;
+    if (!width.active() && !serial_moe_http(o)) return;
+    if (request.paired_prefill) throw std::invalid_argument("--moe-topk cannot use paired prefill");
+    const auto& env = request.environment;
+    if ((!o.supplied_options.contains("--prefix-cache") && env.contains("STRIX_PREFIX_CACHE") &&
+         !env_is(env, "STRIX_PREFIX_CACHE", "0")) ||
+        (!o.supplied_options.contains("--session-cache") && env.contains("STRIX_SESSION_CACHE") &&
+         !env_is(env, "STRIX_SESSION_CACHE", "0")))
+        throw std::invalid_argument("--moe-topk requires prefix and session caches off");
+    if (!width.active()) return;
+    qwen_lever::validate_expansion_inputs(model, info, manifest);
+    std::string missing = "expert geometry";
+    if (!qwen_lever::routed_expert_triplets(model, manifest, width.plan, &missing))
+        throw std::invalid_argument("--moe-topk requires an admitted router and separate serial gate, up and down tensors at " + missing);
+    // Keep the user's base tier and independent levers. An incompatible
+    // automatic proposal is withdrawn before publishing the profile. Never
+    // silently lower an explicit request.
+    for (auto& entry : o.product_profile.entries) {
+        const auto name = entry.lever->name;
+        if (name != "moe_route_prune" && name != "moe_decode_dot2" && name != "decode_f32_residual" &&
+            name != "moe_route_bf16") continue;
+        if (entry.value.empty() || entry.value == entry.lever->builtin) continue;
+        if (qwen_entry_explicit(entry) || entry.cli_override)
+            throw std::invalid_argument("--moe-topk conflicts with " + std::string(name));
+        entry.status = qwen::profile::Status::pending;
+        entry.target = entry.value;
+        entry.value = std::string(entry.lever->builtin);
+        entry.reason = "serial MoE expansion requires unpruned BF16 reference routing and experts";
+        if (!entry.ladder.empty()) entry.ladder += " / declined by route: " + entry.reason + " -> default=" + entry.value;
+        request.environment.erase(std::string(entry.lever->env));
+    }
+    for (const char* key : {"STRIX_MOE_ROUTES_IN", "STRIX_MOE_ROUTES_OUT", "STRIX_MOE_ROUTE_NULL",
+                            "STRIX_RTX_EXPORT_STATE", "STRIX_QRTX_STEP_DUMP"})
+        if (const auto it = env.find(key); it != env.end() && !it->second.empty())
+            throw std::invalid_argument(std::string("--moe-topk excludes capture and replay: ") + key);
+    if (env_is(env, "STRIX_MOE_ROUTE_STATS", "1"))
+        throw std::invalid_argument("--moe-topk excludes route capture statistics");
+    for (const char* key : {"STRIX_QPF2K_MOE_ROUTE_PRUNE", "STRIX_MOE_DECODE_DOT2", "STRIX_MOE_H32_IMAGE",
+                            "STRIX_MOE_EXPERT_GEMM", "STRIX_QPF2K_MOE_ROUTE_BF16", "STRIX_IU4R_A8_EXPERTS"})
+        if (const auto it = env.find(key); it != env.end() && !it->second.empty() &&
+            it->second != "0" && it->second != "off")
+            throw std::invalid_argument(std::string("--moe-topk requires reference expert arithmetic: ") + key);
+}
+
 inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
     // Stage proposals locally. Route admission needs resolved prefill/serving
     // options and model writers; no candidate reaches process switch readers yet.
     auto proposed = request;
+    admit_serial_moe_target(proposed, model, info, manifest);
     admit_product_profile(proposed.options);
     const auto h32 = proposed.environment.find("STRIX_MOE_H32_IMAGE");
     const auto tap = proposed.environment.find("STRIX_IU4_TAP_DIR");
@@ -2881,14 +2940,16 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             pass_it==proposed.environment.end()?std::string_view{}:std::string_view(pass_it->second));
         charged_memory.estimate=[inner=charged_memory.estimate,&model,pass_rows](const Options& options) {
             auto r=inner(options);
+            const auto top_k = moe::execution_top_k(options.product_profile.moe_expansion.plan,
+                                                    model.num_experts_per_token, model.num_experts);
             if(!options.prompt_moe_wmma||options.known_prefix_prefill_rows<16U||
                options.known_prefix_prefill_rows>strix::known_prefill_max_rows||!model.num_experts||model.num_experts>512U||
-               !model.num_experts_per_token||model.num_experts_per_token>16U||model.hidden_size>65536U||
+               !top_k||top_k>moe::kMaxExpandedTopK||model.hidden_size>65536U||
                model.moe_intermediate_size>65536U)
                 return r;
             const auto extra=strix::moe_prompt_pass::envelope_scratch_bytes(options.known_prefix_prefill_rows,pass_rows,
                 static_cast<unsigned>(model.hidden_size),static_cast<unsigned>(model.moe_intermediate_size),
-                static_cast<unsigned>(model.num_experts),static_cast<unsigned>(model.num_experts_per_token));
+                static_cast<unsigned>(model.num_experts),static_cast<unsigned>(top_k));
             r.runtime_payload=prefill_checked_add(r.runtime_payload,extra);
             if(!r.owners.empty()) {
                 r.owners["moe_kquant_prompt_pass"]=extra;
@@ -3034,6 +3095,25 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             return true;
         }();
         (void)noted;
+    }
+    if (o.product_profile.moe_expansion.active() &&
+        (o.known_prefix_window || o.known_prefix_prefill_rows || o.mtp.enabled || o.q4k_a8g32_gate_up ||
+         o.moe_decode_dot2 || o.moe_h32_stage || o.qwen_decode_f32_residual || o.prefill_moe_route_bf16 ||
+         !o.rot_lut_pack.empty() || o.turbo.rotated_a8_experts || o.prefix_cache_host_bytes || o.session_management_requested))
+        throw std::invalid_argument("--moe-topk final route is incompatible with the serial BF16 target");
+    if (o.product_profile.moe_expansion.active()) {
+        // Use the ordinary allocator's checked geometry. The optional shared
+        // gate is independent of the selected routed weights.
+        ExecutionBufferRequest buffers;
+        buffers.moe_expansion = o.product_profile.moe_expansion.plan;
+        buffers.parallel_moe_router = o.parallel_moe_router;
+        buffers.moe_route_validation = o.parallel_moe_router;
+        buffers.moe_wave_rows = o.moe_wave_rows;
+        const auto plan = build_serial_execution_buffer_plan(model, buffers);
+        o.product_profile.moe_expansion.workspace = {
+            plan.route_index_bytes, plan.route_weight_bytes, plan.router_workspace_bytes, plan.mlp_intermediate_bytes,
+            o.wave_moe_router_topk ? "wave" : o.ranked_moe_router_topk ? "ranked" :
+                o.parallel_moe_router ? "parallel" : "serial", o.moe_wave_rows};
     }
     if (!result.error.empty()) result.admitted = false;
     if (o.http_serve && !o.baseline && o.prefix_cache && o.prefix_cache_host_bytes &&
@@ -3276,7 +3356,8 @@ inline std::vector<std::string> effective_prefill_argv(const Options& o) {
 inline std::string yarn_json_error(std::string_view value) {
     std::ostringstream out;
     constexpr char hex[] = "0123456789abcdef";
-    for (const unsigned char ch : value) {
+    for (const char c : value) {
+        const auto ch = static_cast<unsigned char>(c);
         if (ch == '"' || ch == '\\') out << '\\' << static_cast<char>(ch);
         else if (ch < 32U) out << "\\u00" << hex[ch >> 4U] << hex[ch & 15U];
         else out << static_cast<char>(ch);
@@ -3323,6 +3404,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
             config.rotary_identity.json() : o.rotary.json()) << ',';
     else out << "{\"rotary\":" << o.rotary.json() << ',';
     out << "\"weight_plans\":" << serve::Json(strix::weight::family_plan_notice(config.weight_plans)).dump() << ',';
+    if (o.moe_request.given()) out << "\"moe_expansion\":" << o.product_profile.moe_expansion.json().dump() << ',';
     out << "\"profile\":" << o.product_profile.json() << ',';
     out << "\"gdn_recurrent_state\":\"" << recurrent_state_type_name(config.recurrent_state) << "\",";
     out << "\"ple_paged_inflight_ios\":" << o.ple_paged_inflight_ios << ',';

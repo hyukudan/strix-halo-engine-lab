@@ -69,6 +69,14 @@ Options parse_options(
             const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
             const bool draft_policy_flag=mtp_native_history_option(arg,acceptance) || arg.starts_with("--mtp-confidence-cut=");
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
+            if (i >= 2 && strix::profile::moe_expansion::is_option(arg)) {
+                expanded.push_back(arg);
+                if (eq == std::string::npos) {
+                    if (++i >= argc) throw std::invalid_argument(arg + " requires a value");
+                    expanded.emplace_back(argv[i]);
+                }
+                continue;
+            }
             if (i >= 2 && (flag == "--pair-form" || flag == pair::mode_option)) {
                 expanded.push_back(arg);
                 if (eq == std::string::npos) expanded.emplace_back(argv[++i]);
@@ -280,7 +288,7 @@ Options parse_options(
             "usage: strix-hip-decode-token MODEL.gguf [TOKEN_ID ...] "
             "[--mtp-bundle FILE] "
             "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide|first]] [--mtp-confidence-cut=P]] [--mtp-draft-profile base|distill-d|distill-g|qwen4-1207] (explicit source/conversion/cast/budget options required)] "
-            "[--profile exact|fast|turbo] [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
+            "[--profile exact|fast|turbo|quality] [--moe-topk off|N] [--moe-norm-scale none|eq4] (Qwen4 expansion to 10/12/16 requires --no-mtp) [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
             "[--numerical-profile exact-v5|hc-splitk-f32-v1|q51-a8-down-v1|hc-splitk-f32+q51-a8-down-v1|q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-deferred-norm-f32+q51-q80-a8-down-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1] [--prefill-numerical-profile NAME] "
             "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] [--rot-lut-pack PACK [--rot-lut-source CHECKPOINT]] "
             "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..32768 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
@@ -321,6 +329,10 @@ Options parse_options(
             argv[index];
         if (argument.starts_with("--")) options.supplied_options.emplace(argument.substr(0, argument.find('=')));
         const auto equals = argument.find('=');
+        if (options.moe_request.take(argument, [&]() -> std::string_view {
+            if (++index >= argc) throw std::invalid_argument(std::string(argument) + " requires a value");
+            return argv[index];
+        })) continue;
         if (sampling.read(argument.substr(0, equals), [&]() -> std::string_view {
             if (equals != std::string_view::npos) return argument.substr(equals + 1U);
             if (index + 1 >= argc) throw std::invalid_argument(std::string(argument) + " needs a value");
@@ -357,7 +369,10 @@ Options parse_options(
             continue;
         }
         if (argument == "--baseline") { options.baseline = true; continue; }
-        if (strix::session::speculation_opt_out_argument(argument)) continue;
+        if (strix::session::speculation_opt_out_argument(argument)) {
+            options.target_only_requested = true;
+            continue;
+        }
         if (argument == "--rope-yarn" || argument.starts_with("--rope-yarn=")) {
             if (yarn_cli) throw std::invalid_argument("duplicate --rope-yarn");
             const auto equal = argument.find('=');
@@ -1833,12 +1848,13 @@ Options parse_options(
             if (!levers::publish_and_export(key, "0"))
                 throw std::runtime_error("--no-graph: cannot publish graph off control");
     }
+    options.moe_request.validate();
     validate_release_manifest(options);
 
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
-        !(options.http_serve && serial_pair_http(options)) &&
+        !(options.http_serve && serial_pair_http(options)) && !serial_moe_http(options) &&
         options.reference_path.empty()) {
         throw std::invalid_argument(
             "at least one token id or --reference is required");

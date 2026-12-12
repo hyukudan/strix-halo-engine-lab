@@ -880,6 +880,19 @@ void qwen4_hip_route_parity(const fs::path& data) {
                     strix::profile::native_profile_option(implicit.args) == "exact",
                 "Qwen4 projects its EXACT default to HIP even though the unidentified target defaults to FAST");
     }
+    for (const auto* verb : {"run", "serve"}) {
+        for (const auto* tier : {"exact", "fast", "turbo", "quality"}) {
+            const auto request = parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--profile", tier,
+                "--asset", "MODEL.gguf", "--moe-topk=12", "--", "--no-mtp", "--moe-norm-scale", "eq4"});
+            auto cmd = resolve(request, registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+            strix::profile::moe_expansion::Request forwarded;
+            forwarded.extract(cmd.args);
+            require(forwarded.width == 12 && forwarded.scale == strix::moe::NormScale::eq4 &&
+                    std::ranges::count(cmd.args, "--no-mtp") == 1, "Qwen4 launch forwards one MoE policy and target-only");
+        }
+    }
+    refuses([] { (void)parse({"run", "qwen4-35b-a3b", "--moe-topk", "10", "--", "--moe-topk", "16"}); },
+            "duplicate --moe-topk");
     const auto run = launch("run");
     auto serve = launch("serve");
     require(run.executable == serve.executable && run.native_resolution && serve.native_resolution,

@@ -5,6 +5,8 @@
 #include "strix/power/sampler.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/constraint_selection.hpp"
+#include "strix/serve/serial_target.hpp"
+#include "strix/serve/request_fields.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,7 +39,6 @@
 namespace {
 #ifdef _WIN32
 using TestSocket = SOCKET;
-constexpr TestSocket invalid_socket = INVALID_SOCKET;
 void close_socket(TestSocket fd) { (void)::closesocket(fd); }
 int socket_option(TestSocket fd,int level,int option,const void* value,int size) {
     return ::setsockopt(fd,level,option,static_cast<const char*>(value),size);
@@ -48,7 +49,6 @@ struct SocketRuntime {
 };
 #else
 using TestSocket = int;
-constexpr TestSocket invalid_socket = -1;
 void close_socket(TestSocket fd) { (void)::close(fd); }
 int socket_option(TestSocket fd,int level,int option,const void* value,socklen_t size) {
     return ::setsockopt(fd,level,option,value,size);
@@ -1114,6 +1114,11 @@ void test_ollama_contract(std::uint16_t port, const std::string& auth, ScriptedE
     check(post("/api/embed", R"({"model":"test-model","input":"x"})").status == 501, "ollama embed refused (no embedding engine)");
     check(post("/api/pull", R"({"model":"x"})").status == 501 && http(port, "DELETE", "/api/delete", "{}", auth).status == 501, "ollama management refused");
     check(post("/api/nope", "{}").status == 404, "ollama unknown route");
+    for (const char* path : {"/api/chat", "/api/generate"}) {
+        const auto refused = post(path, R"({"model":"test-model","options":{"moe_norm_scale":"eq4"}})");
+        check(refused.status == 400 && refused.body.find("options.moe_norm_scale") != std::string::npos,
+              "MoE overrides refused before protocol translation");
+    }
     const auto mirostat = post("/api/chat", R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"options":{"mirostat":2}})");
     check(mirostat.status == 400 && error_of(mirostat).find("mirostat") != std::string::npos, "ollama refuses result-changing options it cannot execute");
     check(post("/api/chat", R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"options":{"bogus":1}})").status == 400, "ollama unknown option");
@@ -1199,7 +1204,57 @@ void test_ollama_contract(std::uint16_t port, const std::string& auth, ScriptedE
     check(bytes > 0 && us < 200.0, "ollama re-encode cost per token frame");
 }
 
+void test_serial_target_rows() {
+    struct Target final : strix::SerialGreedyStepBackend {
+        std::vector<std::uint32_t> inputs;
+        std::uint64_t state_rows = 0;
+        std::vector<float> execute(std::uint32_t token, std::uint64_t position) override {
+            check(position == inputs.size(), "serial target consumes each row once");
+            inputs.push_back(token);
+            std::vector<float> logits(8, -1.0F);
+            logits.at((token + 1U) % 8U) = 2.0F;
+            return logits;
+        }
+        void execute_state(std::uint32_t token, std::uint64_t position) override {
+            ++state_rows;
+            (void)execute(token, position);
+        }
+        std::optional<strix::GreedyPrefixRestore> try_restore_greedy_prefix(const strix::SerialGreedyRequest&) override {
+            throw std::logic_error("serial target must not attempt a prefix restore");
+        }
+    } target;
+    const std::uint32_t prompt[]{5, 1, 2};
+    const strix::SerialGreedyRequest request{prompt, 8, 8, 5, 5};
+    for (const bool sample : {false, true}) {
+        target.inputs.clear();
+        target.state_rows = 0;
+        strix::TokenSampler sampler({1.0F, 1U, 1.0F, 0.0F, 37U}, {});
+        SerialTargetRows rows(target, sample ? &sampler : nullptr, nullptr);
+        std::vector<std::uint32_t> emitted;
+        std::vector<GenerationProgress> progress;
+        const auto final = run_serial_target(rows, request,
+            [&](std::uint32_t token) { emitted.push_back(token); return true; },
+            [&](const GenerationProgress& update) { progress.push_back(update); });
+        check(final == 5 && target.state_rows == 2 && target.inputs == std::vector<std::uint32_t>({5,1,2,3,4}) &&
+              emitted == std::vector<std::uint32_t>({3,4,5}), "fresh serial target stops at EOS with pending last token");
+        check(progress.size() == 3 && progress.front().phase == GenerationPhase::prefill &&
+              progress.back() == GenerationProgress{GenerationPhase::decode, 3, 0, 3}, "serial prompt progress");
+    }
+    target.inputs.clear();
+    SerialTargetRows rows(target, nullptr, nullptr);
+    const auto cancelled = run_serial_target(rows, request, [](std::uint32_t) { return false; });
+    check(cancelled == 3 && target.inputs.size() == 3, "disconnect stops before the next decode row");
+    target.inputs.clear();
+    auto bounded = request;
+    bounded.context_capacity = 4;
+    check(run_serial_target(rows, bounded, [](std::uint32_t) { return true; }) == 4, "serial context limit");
+    target.inputs.clear();
+    bounded.max_new_tokens = 1;
+    check(run_serial_target(rows, bounded, [](std::uint32_t) { return true; }) == 3, "serial token budget");
+}
+
 void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
+    test_serial_target_rows();
     ScriptedEngine engine(tokenizer);
     GenerationQueue queue;
     ApiConfig config;
@@ -1255,6 +1310,30 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
         const auto& error = at(doc, "error");
         return at(error, "param").as_string() == field && at(error, "message").as_string().find(message) != std::string::npos;
     };
+    {
+        const auto before = engine.prompts().size();
+        for (const auto* path : {"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"}) {
+            for (const auto* field : {"moe_topk", "moe_top_k", "--moe-topk", "moeNormScale", "moe-norm-scale",
+                                      "moe_norm_scale", "moe_expansion"}) {
+                auto body = Json::object();
+                body.set(field, Json());
+                const auto refused = post(path, body, enabled);
+                check(refused.status == 400 && refused.body.find(field) != std::string::npos &&
+                          refused.body.find("server startup") != std::string::npos,
+                      std::string("request cannot override ") + field + " on " + path);
+            }
+            const auto nested = post(path, parse_json(R"({"extra_body":{"strix":{"moe":{"top_k":12}}}})"), enabled);
+            check(nested.status == 400 && nested.body.find("extra_body.strix.moe.top_k") != std::string::npos,
+                  std::string("nested MoE override refused on ") + path);
+            const auto vendor = post(path, parse_json(R"({"extra_body":{"custom":[{"moeTopK":16}]}})"), enabled);
+            check(vendor.status == 400 && vendor.body.find("extra_body.custom[0].moeTopK") != std::string::npos,
+                  std::string("SDK contains nested MoE override on ") + path);
+        }
+        check(engine.prompts().size() == before, "MoE overrides never acquire the engine");
+        refuse_moe_overrides(parse_json(R"({"tools":[{"parameters":{"moe_topk":{}}}],"extra_body":{"response_format":{"schema":{"moe_norm_scale":{}}}}})"));
+        check(post("/v1/completions", parse_json(R"({"prompt":"moe_topk","max_tokens":1,"temperature":1,"top_k":1})"),
+                   enabled).status == 200, "token sampler top_k remains a request control");
+    }
     {   // request_timings: the plain per-request split under `timings`, absent without the option.
         auto timed_config = config;
         timed_config.request_timings = true;

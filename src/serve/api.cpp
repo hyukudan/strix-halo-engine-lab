@@ -1052,6 +1052,8 @@ struct ApiService::Impl {
         catch (const JsonError& e) { throw ollama::RequestError(400, "invalid_json", std::string("invalid JSON body: ") + e.what()); }
         if (!body.is_object()) throw ollama::RequestError(400, "invalid_json", "the request body must be a JSON object");
         if (show) { ollama::require_model(body, served, true); document(ollama::show(served)); return; }
+        try { refuse_moe_overrides(body); }
+        catch (const RequestFieldError& e) { throw ollama::RequestError(400, "invalid_request_error", e.what()); }
         const auto route = chat ? ollama::Route::chat : ollama::Route::generate;
         auto translated = ollama::translate(route, body, served);
         ollama::ResponseWriter writer(response, route, config.model_id, translated.no_effect);
@@ -3235,6 +3237,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         }
         const bool token_route = request.path=="/v1/chat/completions" || request.path=="/v1/completions" ||
             request.path=="/v1/messages" || request.path=="/v1/responses" || request.path=="/tokenize" || request.path=="/detokenize";
+        if (token_route && request.path.starts_with("/v1/")) {
+            try { refuse_moe_overrides(body); }
+            catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+        }
         if (!impl.tokenizer && token_route) throw ApiError(503,"server_error","tokenizer is unavailable");
         if (token_route && impl.config.validate_request) family_call([&] { impl.config.validate_request(request, body); });
         if (request.path == "/v1/chat/completions") impl.chat_completions(request, response, body);
