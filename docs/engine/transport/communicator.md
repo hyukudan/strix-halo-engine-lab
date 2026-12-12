@@ -199,6 +199,17 @@ than the GPU-direct capacity).
   Host-path pairing skips them. A gpu_direct stream pairs with the stream of the same name at the other end of
   the same cable; the cable map comes from the host-path streams of that cable, so every cable keeps one
   host-mode stream. The endpoint identity reported by the driver (QUERY) must name the peer host of that cable.
+  Pairing takes one ring per controller and cable before additional rings on those cables,
+  then applies the stream limit. Both ranks must use compatible setup code. They agree on the
+  epoch, pool identity, route, geometry and prepost policy and verify the HELLO on each ring.
+  The SGU ioctl layout and the 64-byte data header are unchanged.
+- **Startup diagnostics.** Each opened ring reports ConfigFS `gpu_poll`, the inherited module value,
+  effective polling or IRQ mode, `gpu_stall_ms`, `gpu_poll_budget`, `thunderbolt.clx`,
+  `throttling` and `latency_qos_us`. Unreadable values are marked unknown. For a controlled
+  latency trial the host owner can provision `gpu_poll=1` before open, `gpu_poll_budget=256`
+  and `gpu_stall_ms=0` on both hosts. The last setting disables driver stall detection,
+  so keep finite application and process deadlines. Record CLx and power policy. Setup
+  reads these settings and never changes the driver, firmware or IOMMU.
 - **Arenas.** Per stream, a TX and an RX window of `ring_frames` x 4 KB in device memory, exported as DMA-BUF and
   imported once; `depth` slots (4) per direction, `floor((ring_frames - depth) / depth)` frames each (1 MB with
   1024 frames). The terminal frame of every operation is built and checked by the kernel (patch 0016): epoch,
@@ -288,7 +299,8 @@ than the GPU-direct capacity).
   - **HELLO.** An in-band HELLO on every ring gives the cable map, since a ring is point to point. Crossed cables and
     stream numbering that differs between the hosts are accepted; a ring whose HELLO endpoints do not match its
     QUERY identity both ways is refused.
-  - **Ring order.** The rings are ranked by measured 64 B round trip, and ring 0 carries the one-ring messages.
+  - **Ring order.** Rank 0 uses measured 64 B round trips to order the rings, spreading
+    each round across controllers and cables. Ring 0 carries one-ring messages.
   - **Ring limit.** `max_streams` keeps the first rings of that agreed order.
   - App transports: `usb4gpu4:HOST:PORT` (rank, batch) and `usb4-gpu4:HOST:PORT` (prefill), where rank 0 listens on
     PORT.

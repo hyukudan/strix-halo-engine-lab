@@ -2216,17 +2216,11 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         // the order of their first stream), so a message on k streams spreads over the cables. Both ranks
         // derive it from rank 0's indices and the cable partition, which they share.
         {
-            std::vector<std::string> cable_order;
-            for (const auto i : accepted)
-                if (std::find(cable_order.begin(), cable_order.end(), candidates[i].info.xdomain) == cable_order.end())
-                    cable_order.push_back(candidates[i].info.xdomain);
-            std::map<std::size_t, std::pair<std::size_t, std::size_t>> key;  // candidate -> (position in cable, cable)
-            std::map<std::string, std::size_t> seen;
-            for (const auto i : accepted) {
-                const auto& x = candidates[i].info.xdomain;
-                key[i] = {seen[x]++, static_cast<std::size_t>(std::find(cable_order.begin(), cable_order.end(), x) - cable_order.begin())};
-            }
-            std::stable_sort(accepted.begin(), accepted.end(), [&](std::size_t a, std::size_t b) { return key[a] < key[b]; });
+            std::vector<std::string> cables;
+            for (const auto i : accepted) cables.push_back(candidates[i].info.xdomain);
+            const auto prior = accepted;
+            std::size_t k = 0;
+            for (const auto j : rules::spread_cables(cables, false)) accepted[k++] = prior[j];
         }
         // The data path keeps the descriptors non-blocking (poll() bounds every wait, so a deadline or an abort always
         // ends it; a blocking read could outlive both).

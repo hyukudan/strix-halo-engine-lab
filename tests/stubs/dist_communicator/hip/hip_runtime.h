@@ -12,6 +12,9 @@ using hipStream_t = StubStream*;
 using hipEvent_t = StubEvent*;
 enum hipMemcpyKind { hipMemcpyHostToHost, hipMemcpyHostToDevice, hipMemcpyDeviceToHost, hipMemcpyDeviceToDevice, hipMemcpyDefault };
 enum hipDeviceAttribute_t { hipDeviceAttributeHostNativeAtomicSupported = 1, hipDeviceAttributeIntegrated = 2 };
+using hipDeviceptr_t = void*;
+inline constexpr unsigned hipMemRangeHandleTypeDmaBufFd = 1U;
+hipError_t hipMemGetHandleForAddressRange(int*, hipDeviceptr_t, std::size_t, unsigned, unsigned);
 inline constexpr unsigned hipHostMallocDefault = 0U, hipHostMallocPortable = 1U, hipHostMallocMapped = 2U,
                           hipHostMallocCoherent = 4U, hipHostMallocNonCoherent = 8U;
 inline constexpr unsigned hipHostRegisterDefault = 0U, hipHostRegisterMapped = 2U, hipExtHostRegisterCoarseGrained = 8U;

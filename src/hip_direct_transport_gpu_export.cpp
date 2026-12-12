@@ -10,6 +10,7 @@
 #include <utility>
 
 #if defined(__linux__)
+#include "dist/export_fd.hpp"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -82,8 +83,7 @@ void HipDirectGpuExportIo::export_dma_buf(const DirectGpuExportAllocation& alloc
     hip_check(calls_.dma_buf_range_export(&descriptor, reinterpret_cast<hipDeviceptr_t>(allocation.base),
         static_cast<std::size_t>(allocation.bytes)), "HIP DMA-BUF range export");
     if (descriptor < 0) throw std::runtime_error("HIP export returned no owned descriptor");
-    const auto flags = calls_.get_fd_flags(descriptor);
-    if (flags < 0 || calls_.set_fd_flags(descriptor, flags | FD_CLOEXEC) != 0) throw std::runtime_error("HIP export FD close-on-exec setup failed");
+    protect_export_fd(descriptor, calls_.get_fd_flags, calls_.set_fd_flags);
 #else
     static_cast<void>(allocation); static_cast<void>(descriptor); unsupported();
 #endif
