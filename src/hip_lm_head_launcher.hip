@@ -832,12 +832,19 @@ void q4_g64_draft_head_selector(LmHeadRowsViews views,const void* weights,std::u
     mtp_draft_selector::reduce<Second>(row<rows?logits[threadIdx.x]:0.0F,select.ids,rows,select.partials,select.done,
         select.step,select.slots,select.reply,select.halt,select.cut,select.schedule);
 }
-template <unsigned Waves, unsigned Rows, unsigned Groups, bool PartialOnly = false>
+template <unsigned Waves, unsigned Rows, unsigned Groups>
 __global__ __launch_bounds__(32U * Waves)
 void prefetch8_wave_q8_lm_head_rows_greedy_kernel(LmHeadRowsViews views, LmHeadRowsRecords records, const void* weights,
     std::uint32_t input_width, std::uint32_t output_width) {
     extern __shared__ uint4 staged[];
-    lm_head_rows_body<Waves, Rows, Groups, false, true, false, false, false, PartialOnly>(staged, views, weights, input_width, output_width, &records);
+    lm_head_rows_body<Waves, Rows, Groups, false, true>(staged, views, weights, input_width, output_width, &records);
+}
+template <unsigned Waves, unsigned Rows, unsigned Groups>
+__global__ __launch_bounds__(32U * Waves)
+void prefetch8_wave_q8_lm_head_rows_partial_kernel(LmHeadRowsViews views, LmHeadRowsRecords records, const void* weights,
+    std::uint32_t input_width, std::uint32_t output_width) {
+    extern __shared__ uint4 staged[];
+    lm_head_rows_body<Waves, Rows, Groups, false, true, false, false, false, true>(staged, views, weights, input_width, output_width, &records);
 }
 template <unsigned Waves, unsigned Rows, unsigned Groups>
 __global__ __launch_bounds__(32U * Waves)
@@ -2407,38 +2414,33 @@ void launch_hip_q8_head_rows_greedy_slice(const std::uint16_t* hidden, const voi
         throw std::invalid_argument("invalid Q8_0 greedy slice");
     constexpr unsigned waves = 8U, tile = hip_greedy_rows_partial_logits;
     const unsigned blocks = 1U + (count - 1U) / tile;
-    LmHeadRowsViews views{};
-    LmHeadRowsRecords records{};
-    for (unsigned r = 0; r < rows; ++r) {
-        views.input[r] = hidden + r * width;
-        records.row[r] = reinterpret_cast<LeanGreedy*>(partials.address) + std::size_t{r} * blocks;
-    }
     const auto* weights = static_cast<const Q8Block*>(bank) + std::size_t{first} * (width / 32U);
-    const auto run = [&]<unsigned N>() {
-        constexpr auto kernel = prefetch8_wave_q8_lm_head_rows_greedy_kernel<waves, N, tile / waves, true>;
-        constexpr unsigned best = waves * N * sizeof(LeanGreedy);
-        const unsigned inputs = N * width * 2U;
-        const unsigned lds = best + (inputs + best <= lm_head_rows_lds_limit ? inputs : 0U);
-        STRIX_HIP_LAUNCH_GGL(Wave32, kernel, dim3(blocks), dim3(32U * waves), lds,
-            reinterpret_cast<hipStream_t>(stream), views, records, weights, width, count);
-    };
-    switch (rows) {
-    case 1: run.template operator()<1>(); break;
-    case 2: run.template operator()<2>(); break;
-    case 3: run.template operator()<3>(); break;
-    case 4: run.template operator()<4>(); break;
-    case 5: run.template operator()<5>(); break;
-    case 6: run.template operator()<6>(); break;
-    case 7: run.template operator()<7>(); break;
-    case 8: run.template operator()<8>(); break;
-    case 9: run.template operator()<9>(); break;
-    case 10: run.template operator()<10>(); break;
-    case 11: run.template operator()<11>(); break;
-    case 12: run.template operator()<12>(); break;
-    case 13: run.template operator()<13>(); break;
-    case 14: run.template operator()<14>(); break;
-    case 15: run.template operator()<15>(); break;
-    case 16: run.template operator()<16>(); break;
+    for (unsigned offset = 0; offset < rows; offset += 8U) {
+        const unsigned chunk = std::min(rows - offset, 8U);
+        LmHeadRowsViews views{};
+        LmHeadRowsRecords records{};
+        for (unsigned r = 0; r < chunk; ++r) {
+            views.input[r] = hidden + (offset + r) * width;
+            records.row[r] = reinterpret_cast<LeanGreedy*>(partials.address) + std::size_t{offset + r} * blocks;
+        }
+        const auto run = [&]<unsigned N>() {
+            constexpr auto kernel = prefetch8_wave_q8_lm_head_rows_partial_kernel<waves, N, tile / waves>;
+            constexpr unsigned best = waves * N * sizeof(LeanGreedy);
+            const unsigned inputs = N * width * 2U;
+            const unsigned lds = best + (inputs + best <= lm_head_rows_lds_limit ? inputs : 0U);
+            STRIX_HIP_LAUNCH_GGL(Wave32, kernel, dim3(blocks), dim3(32U * waves), lds,
+                reinterpret_cast<hipStream_t>(stream), views, records, weights, width, count);
+        };
+        switch (chunk) {
+        case 1: run.template operator()<1>(); break;
+        case 2: run.template operator()<2>(); break;
+        case 3: run.template operator()<3>(); break;
+        case 4: run.template operator()<4>(); break;
+        case 5: run.template operator()<5>(); break;
+        case 6: run.template operator()<6>(); break;
+        case 7: run.template operator()<7>(); break;
+        case 8: run.template operator()<8>(); break;
+        }
     }
     check_hip(hipGetLastError(), "Q8_0 greedy slice launch");
 }

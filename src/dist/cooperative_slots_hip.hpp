@@ -5,6 +5,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/device/topology.hpp"
+#include "strix/hip/arch.hpp"
 #include "strix/hip_check.hpp"
 
 #include <atomic>
@@ -114,9 +115,11 @@ public:
             hipDeviceProp_t properties{};
             hip_check(hipGetDevice(&ordinal));
             hip_check(hipGetDeviceProperties(&properties, ordinal));
-            const std::string_view arch(properties.gcnArchName);
-            rate = device::describe_hip_profile(arch.substr(0, arch.find(':')),
-                static_cast<unsigned>(properties.multiProcessorCount), properties.integrated != 0).memory_gbytes_ps;
+            const auto arch = hip::arch::base_name(properties.gcnArchName);
+            const auto units = properties.multiProcessorCount > 0
+                ? hip::arch::compute_units_from(arch, static_cast<unsigned>(properties.multiProcessorCount))
+                : 0U;
+            rate = device::describe_hip_profile(arch, units, properties.integrated != 0).memory_gbytes_ps;
         }
         double peer_rate{};
         link.host->exchange(std::as_bytes(std::span(&rate, 1)), std::as_writable_bytes(std::span(&peer_rate, 1)));
