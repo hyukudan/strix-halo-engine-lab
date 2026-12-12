@@ -54,7 +54,6 @@ hc::Spec hc_spec(unsigned hidden, hc::Site site, bool checkpoint = false) {
     spec.pre_eps = spec.comb_eps = spec.norm_eps = kHcEps;
     if (checkpoint) {
         spec.norm_eps = kRmsEps;
-        spec.norm_eps_outside_sqrt = site == hc::Site::sublayer;
         spec.store = hc::Store::bf16;
     }
     return spec;
@@ -203,7 +202,9 @@ LayerResult FirstRowReference::block(unsigned layer, std::span<const float> stre
                                read(hp + "alpha_res", 1).front()};
         const auto fn = read(hp + "mapping_proj.weight", site.flat() * site.mix_rows());
         const auto base = read(hp + "bias", site.mix_rows());
-        auto mix = hc::mixes(site, residual, {{}, fn, base, scale, hc::FnLayout::feature_major});
+        const auto mix_epsilon = shape_.contracts.checkpoint_hc
+            ? hc::MixEpsilon::outside_sqrt : hc::MixEpsilon::inside_sqrt;
+        auto mix = hc::mixes(site, residual, {{}, fn, base, scale, hc::FnLayout::feature_major, mix_epsilon});
         std::vector<float> normalized(shape_.hidden);
         const auto variance = shape_.contracts.checkpoint_hc
             ? hc::CollapseVariance::before_store : hc::CollapseVariance::after_store;

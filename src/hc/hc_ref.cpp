@@ -59,7 +59,7 @@ std::vector<float> raw_mixes(const Spec& spec, std::span<const float> streams, c
     const float mean_square =
         ds41::chunked_dot_of([&](std::size_t i) { return streams[i]; }, [&](std::size_t i) { return streams[i]; }, n) /
         static_cast<float>(n);
-    const float r = mix_rms_inverse(mean_square, spec.norm_eps, spec.norm_eps_outside_sqrt);
+    const float r = mix_rms_inverse(mean_square, spec.norm_eps, w.epsilon_position);
     std::vector<float> mix(rows);
     for (std::size_t m = 0; m < rows; ++m) {
         float d;

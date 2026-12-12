@@ -270,7 +270,7 @@ namespace norm = strix::ops::norm;
 // RMS eps after the root; the collapse feeding the norm keeps FP32 (CollapseVariance::before_store).
 constexpr hc::Spec kSite{.streams = 4, .hidden = 0, .site = hc::Site::sublayer, .comb = hc::Comb::sinkhorn,
                          .sinkhorn_iters = 0, .fn = hc::FnType::f32, .store = hc::Store::bf16,
-                         .post_magnitude = 2.0F, .norm_eps_outside_sqrt = true};
+                         .post_magnitude = 2.0F};
 constexpr hc::Spec kCollapseF32 = [] {
     auto spec = kSite;
     spec.store = hc::Store::f32;
@@ -324,11 +324,10 @@ bool hc_site(const ernie::CheckpointWeights& weights, const std::string& layer, 
     host.post_magnitude = 2.0F;
     host.pre_eps = host.comb_eps = kEps;
     host.norm_eps = kEps;
-    host.norm_eps_outside_sqrt = true;
     host.store = hc::Store::bf16;
     auto host_f32 = host;
     host_f32.store = hc::Store::f32;
-    const hc::SiteWeights w{{}, fn, base, scale, hc::FnLayout::feature_major};
+    const hc::SiteWeights w{{}, fn, base, scale, hc::FnLayout::feature_major, hc::MixEpsilon::outside_sqrt};
     std::vector<float> sub(std::size_t{kRows} * hidden), mixes(std::size_t{kRows} * kMix), m(sub.size()),
         normalized(sub.size());
     next.assign(streams.size(), 0.0F);
@@ -365,7 +364,7 @@ bool hc_site(const ernie::CheckpointWeights& weights, const std::string& layer, 
     auto parallel = serial;
     parallel.output = d_parallel.p;
     using DeclaredNorm = norm::DeclaredSqrtOf<norm::Bf16RoundedNumeratorTraits>;
-    if (!ok(hcc::enqueue_mixes<kSite>(d_stream.p, d_fn.p, d_base.p, d_scale.p, kRows, hidden, kIters, kEps, kEps, d_mix.p,
+    if (!ok(hcc::enqueue_mixes<kSite, hc::MixEpsilon::outside_sqrt>(d_stream.p, d_fn.p, d_base.p, d_scale.p, kRows, hidden, kIters, kEps, kEps, d_mix.p,
                                       d_partial.p, s), "mixes") ||
         !ok(hcc::enqueue_collapse<kCollapseF32>(d_stream.p, d_mix.p, kRows, hidden, d_m.p, s), "collapse") ||
         !ok(norm::enqueue_rms_bf16_rows_rounded_numerator(serial, kEps, norm::RmsRowsReduction::serial_reference, s),
@@ -374,7 +373,7 @@ bool hc_site(const ernie::CheckpointWeights& weights, const std::string& layer, 
             "norm parallel") ||
         !ok(hcc::enqueue_expand<kSite>(hcc::SubSum{d_sub.p, nullptr, nullptr}, d_stream.p, d_mix.p, kRows, hidden,
                                        d_next.p, s), "expand") ||
-        !ok(hcc::enqueue_mix_collapse_rms<kSite, strix::hc::Store::f32, DeclaredNorm, 4096U>(
+        !ok(hcc::enqueue_mix_collapse_rms<kSite, strix::hc::Store::f32, DeclaredNorm, 4096U, hc::MixEpsilon::outside_sqrt>(
                 d_stream.p, d_fn.p, d_base.p, d_scale.p, kRows, kIters, kEps, kEps, d_gain.p, kEps, d_fused_mix.p,
                 d_partial.p, d_fused.p, s), "fused mix, collapse and norm") ||
         !ok(hipDeviceSynchronize(), "sync"))
@@ -434,7 +433,7 @@ bool hc_layer(const std::string& dir, unsigned layer) {
 // The checkpoint head closure on the device: pre-only mixes (RMS eps inside the root), BF16 collapse store.
 constexpr hc::Spec kHead{.streams = 4, .hidden = 0, .site = hc::Site::head, .comb = hc::Comb::sinkhorn,
                          .sinkhorn_iters = 0, .fn = hc::FnType::f32, .store = hc::Store::bf16,
-                         .post_magnitude = 2.0F, .norm_eps_outside_sqrt = false};
+                         .post_magnitude = 2.0F};
 
 bool head(const std::string& dir) {
     ernie::Inventory inventory;

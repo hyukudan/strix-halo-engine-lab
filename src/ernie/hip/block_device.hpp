@@ -37,10 +37,10 @@ inline constexpr unsigned kHidden = 4096U, kStreams = 4U, kFlat = kStreams * kHi
 inline constexpr float kHcEps = 1.0e-6F;
 inline constexpr hc::Spec kSiteSpec{.streams = 4, .hidden = 0, .site = hc::Site::sublayer, .comb = hc::Comb::sinkhorn,
                                     .sinkhorn_iters = 0, .fn = hc::FnType::f32, .store = hc::Store::bf16,
-                                    .post_magnitude = 2.0F, .norm_eps_outside_sqrt = true};
+                                    .post_magnitude = 2.0F};
 inline constexpr hc::Spec kHeadSpec{.streams = 4, .hidden = 0, .site = hc::Site::head, .comb = hc::Comb::sinkhorn,
                                     .sinkhorn_iters = 0, .fn = hc::FnType::f32, .store = hc::Store::bf16,
-                                    .post_magnitude = 2.0F, .norm_eps_outside_sqrt = false};
+                                    .post_magnitude = 2.0F};
 
 // The checkpoint's feature-major fn plane [flat][mix] as mix-major rows [mix][flat] (load-time data).
 inline const float* fn_rows(Weights& w, const std::string& name, unsigned mix) {
@@ -93,7 +93,7 @@ public:
     hipError_t collapse(const float* streams, unsigned rows, float* normalized, hipStream_t s) const {
         if (rows == 0U || rows > scratch_->rows) return hipErrorInvalidValue;
         using Norm = norm::DeclaredSqrtOf<norm::Bf16RoundedNumeratorTraits>;
-        return hcc::enqueue_mix_collapse_rms<kSiteSpec, hc::Store::f32, Norm, kHidden>(
+        return hcc::enqueue_mix_collapse_rms<kSiteSpec, hc::Store::f32, Norm, kHidden, hc::MixEpsilon::outside_sqrt>(
             streams, fn_, base_, scale_, rows, kSinkhorn, kHcEps, kHcEps, gain_, kHcEps, scratch_->mix,
             scratch_->partial, normalized, s);
     }

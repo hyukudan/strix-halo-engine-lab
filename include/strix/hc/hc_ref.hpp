@@ -20,6 +20,7 @@ struct SiteWeights {
     std::span<const float> base;            // [mix_rows]
     std::span<const float> scale;           // [scale_count]
     FnLayout layout = FnLayout::mix_major;  // feature_major F32: [flat][mix_rows]
+    MixEpsilon epsilon_position = MixEpsilon::inside_sqrt;
 };
 
 struct Mix {
@@ -27,7 +28,7 @@ struct Mix {
     std::vector<float> comb;       // [streams][streams] (row = source copy), empty unless Comb::sinkhorn
 };
 
-// mix[m] = dot(fn[m], x) * r. The spec places norm_eps inside or outside the RMS square root.
+// mix[m] = dot(fn[m], x) * r. The site policy places norm_eps inside or outside the RMS square root.
 [[nodiscard]] std::vector<float> raw_mixes(const Spec& spec, std::span<const float> streams, const SiteWeights& w);
 // pre / post / comb from the raw mixes (the split, then the Sinkhorn stage when Comb::sinkhorn).
 [[nodiscard]] Mix split(const Spec& spec, std::span<const float> raw, std::span<const float> base,
