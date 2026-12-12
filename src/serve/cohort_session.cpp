@@ -476,6 +476,11 @@ void CohortSession::turn(SessionRuntime& owner) {
                 request.sampling = job_sampling_policy(job.sampling);
                 request.retain = job.cache_retention != CacheRetention::no_store;  // reuse stays the backend's (no_store keeps reads)
                 request.cache_conversation = job.cache_conversation;
+                if (cohort_.visible_prefill()) {
+                    auto ticket = owner.reservation()->ticket;
+                    ticket->request_visibility();
+                    request.visible_age_ms = [ticket = std::move(ticket)] { return ticket->visible_age_ms(); };
+                }
                 if (job.sampling.temperature > 0.0 && !token_sampling_enabled(request.sampling))
                     throw std::invalid_argument("temperature is too small to sample with");
                 if (home_ && owner_.turn) request.turn = owner_.turn(job);

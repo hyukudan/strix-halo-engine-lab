@@ -1025,6 +1025,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         }
         envcfg::record(rolling_option, requested, config_.rolling_prefill ? "1" : "0");
     } else config_.rolling_prefill = false;
+    config_.visible_prefill = envcfg::flag("STRIX_SERVE_VISIBLE_PREFILL", config_.visible_prefill,
+                                           EnvFlagMatch::exact) && config_.rolling_prefill && config_.rolling_prefill_cost;
     if (config_.rolling_prefill && config_.max_num_batched_tokens == 0U)
         config_.max_num_batched_tokens = 8192U;
     {
@@ -3400,15 +3402,23 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (frozen && std::ranges::any_of(step_lanes, &StepLane::prompt)) {
         std::size_t decoders = 0U;
         double oldest_emit = std::numeric_limits<double>::infinity();
+        const auto boundary = config_.visible_prefill ? now_ms() : 0.0;
         for (const auto& entry : step_lanes) {
             if (entry.prompt) continue;
             ++decoders;
             const auto last = lanes_[entry.lane]->last_emit_ms;
-            if (last >= 0.0) oldest_emit = std::min(oldest_emit, last);
+            if (last < 0.0) continue;
+            const auto& lane = *lanes_[entry.lane];
+            if (config_.visible_prefill && lane.request.visible_age_ms) {
+                const double age = StepPlanner::publication_age(boundary - last, boundary - lane.result.first_ms,
+                                                                lane.request.visible_age_ms());
+                oldest_emit = std::min(oldest_emit, boundary - age);
+            } else oldest_emit = std::min(oldest_emit, last);
         }
         decode_price = frozen->decode_ms(decoders);
+        if (config_.visible_prefill) decode_price = std::max(decode_price, last_decode_ms_);
         if (std::isfinite(oldest_emit)) {
-            elapsed_since_emit = now_ms() - oldest_emit;
+            elapsed_since_emit = (config_.visible_prefill ? boundary : now_ms()) - oldest_emit;
             // The target stays fixed across arrivals. Reserve the cost of the
             // round planned at this boundary.
             gap_target = gap_bounded ? config_.prompt_gap_ms : rolling_prefill_gap_ms_;
@@ -3635,7 +3645,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             !gap_bounded && gap_target == 0.0 && !startup_trial;
         const bool prefill_burst = !lane_decoding || burst_follow || decoding_group;
         const bool wide = !rolling && capacity.passes > 1U && prefill_burst;
-        const auto group_window = rolling ? (can_widen ? arena_rows : 0U)
+        const auto short_rows = config_.visible_prefill && lane_decoding && gap_target > 0.0
+            ? StepPlanner::short_pass_rows(prompt_room, capacity.rows, prefill_ms_left,
+                frozen->prefill.a_ms, frozen->prefill.b_ms, frozen->prefill.member_ms) : 0U;
+        const auto group_window = short_rows ? short_rows : rolling ? (can_widen ? arena_rows : 0U)
             : burst_window && (!lane_decoding || (burst_follow && config_.burst_admission)) ? capacity.burst_rows : 0U;
         const auto unit = plan.prompt.front().rows ? plan.prompt.front().rows : units[0];
         const std::uint64_t head_rows = group_window != 0U ? group_window : burst_follow && wide ? full_slice : unit;
@@ -3682,6 +3695,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 const std::uint64_t rows = lanes_[i]->prompt_left();
                 GroupCandidate c;
                 c.id = i;
+                c.image_rows = bool(lanes_[i]->request.embeds);
                 c.rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, std::numeric_limits<std::uint32_t>::max()));
                 c.arrival_seq = head_first ? offered++ : lanes_[i]->order;  // the head first, then oldest first
                 c.route_class = backend_.prompt_route_class_scoped(rows, lanes_[i]->result.weight_extent);
@@ -3712,14 +3726,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 });
             }
             PrefillGroupPolicy policy =
-                one_pass_burst ? config_.prompt_group.widened_for_burst(capacity) : config_.prompt_group;
+                (one_pass_burst || short_rows) ? config_.prompt_group.widened_for_burst(capacity) : config_.prompt_group;
             if (decoding_group && wide) {
                 if (!policy.explicit_members)
                     policy.max_members = std::max(policy.max_members, static_cast<std::uint32_t>(
                         std::min<std::uint64_t>(capacity.members, PrefillGroupPolicy::kBurstMaxMembers)));
                 policy.route_lookahead = std::max(policy.route_lookahead, PrefillGroupPolicy::kBurstRouteLookahead);
             }
-            const auto group_room = rolling && !rolling_wide ? std::min<std::uint64_t>(want, units[0]) : want;
+            const auto group_room = rolling && !rolling_wide && !short_rows ? std::min<std::uint64_t>(want, units[0]) : want;
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, group_room));
             constexpr std::uint32_t kPackingLookahead = 4U;
             if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},

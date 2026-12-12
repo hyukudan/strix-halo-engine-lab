@@ -584,3 +584,20 @@ topology, vocabulary and generation, and successful state restore. Change the
 generation or clear the cache before replacing a producer. The current request
 selects its own first token. Prompt scoring, embeddings and private draft state
 require the ordinary path. Device identity and latency qualification are pending.
+
+### Retained graphs and visible-output deadlines
+
+* `STRIX_SERVE_RETAIN_GRAPHS=1` preserves eligible scalar programs across
+  plain prompts and resizes the HIP window cache at prewarm boundaries
+  without flushing hot entries. Installed replay promotes a complete binding.
+  Existing graph controls, physical slot invalidation and launch epochs apply.
+* `STRIX_SERVE_VISIBLE_PREFILL=1` requires unified rolling prefill with a
+  calibrated cost table. Streaming requests report the age of their last
+  successful text or tool delta. Before the first delta the clock runs from
+  the first generated ID. Other consumers use ID publication. The planner
+  reserves the larger of measured and calibrated decode time and packs short
+  prompts within one physical pass, the remaining token budget and deadline.
+  Explicit group limits and aging still apply. An indivisible piece may miss
+  the target after one deferral to ensure progress.
+
+Both settings default off pending device qualification.

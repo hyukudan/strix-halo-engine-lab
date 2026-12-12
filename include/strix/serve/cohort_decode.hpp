@@ -962,6 +962,7 @@ struct CohortRequest {
     std::shared_ptr<const session::EmbedTable> embeds = {};
     std::string cache_template = "rendered-ids-v1";
     bool prompt_scores = false;  // a final row cannot satisfy prompt logprobs
+    std::function<double()> visible_age_ms{};  // negative for non-streaming consumers
 };
 
 struct CohortResult {
@@ -1351,6 +1352,7 @@ struct CohortConfig {
     // resident device at startup. Zero leaves the clock-free default.
     std::uint32_t round_calibration_vocabulary = 0U;
     std::shared_ptr<const LaneDepthCalibration> wide_verify_calibration{};
+    bool visible_prefill = false;
     bool prompt_leaf_replay = false;  // STRIX_SERVE_PROMPT_LEAF, explicit pending device qualification
 };
 
@@ -1523,6 +1525,7 @@ public:
     [[nodiscard]] std::uint64_t burst_retries() const noexcept { return burst_retries_; }
     // Gap-bounded pieces whose predicted pass + decode round exceeded prompt_gap_ms (the floor or an indivisible piece
     // was the only choice), and the largest predicted excess (ms).
+    [[nodiscard]] bool visible_prefill() const noexcept { return config_.visible_prefill; }
     [[nodiscard]] std::uint64_t gap_overshoots() const noexcept { return gap_overshoots_; }
     [[nodiscard]] double gap_overshoot_ms() const noexcept { return gap_overshoot_ms_; }
     // Lone-lane speculation (CohortConfig::lane_speculation): speculator steps run, hand-overs to the round

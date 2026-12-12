@@ -165,8 +165,13 @@ public:
     // Keep the command-line cache at its original limit. A budgeted server
     // may use a second set of entries for physical bindings outside slot 0.
     void configure_window_prewarm(bool extra_slots) noexcept {
-        window_graphs_.reset_limit(extra_slots ? 2U * exec::kWidthGraphCacheEntries : exec::kWidthGraphCacheEntries);
-        window_graphs_.release_input();
+        const auto limit = (extra_slots ? 2U : 1U) * exec::kWidthGraphCacheEntries;
+        if (retain_ && model_.stable_weights() && model_.host_taps_off()) {
+            window_graphs_.resize_limit(limit);  // the retained programs bind the existing descriptor
+        } else {
+            window_graphs_.reset_limit(limit);
+            window_graphs_.release_input();
+        }
         prewarmed_windows_only_ = false;
     }
 #endif
@@ -243,6 +248,12 @@ public:
     bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
                                 Work& work, const exec::CohortProgramKey& key,
                                 bool full_step = false, bool scored = false) {
+        // No retained binding may cross a launch-policy change, including
+        // scored and table programs indexed by width on other backends.
+        if (retain_ && cohort_epoch_ != launch_epoch()) {
+            invalidate_cohort_width_graphs();
+            cohort_epoch_ = launch_epoch();
+        }
         const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step :
             key.step == exec::CohortStepClass::mixed ? exec::GraphRoute::mixed :
             std::is_same_v<typename Graphs::DeviceRow, exec::CohortTableRow>
@@ -477,6 +488,10 @@ public:
             model_.clear_flags();
             return false;
         }
+        if (retain_ && scalar_epoch_ != launch_epoch()) {
+            graph_.invalidate();
+            scalar_epoch_ = launch_epoch();
+        }
         model_.prepare_route(chunk.rows, ResidentAppendKind::decode);
         // The scalar append body starts the chunk and clears status before
         // embedding. Replay that prologue once per token.
@@ -516,7 +531,13 @@ public:
     }
 
     bool abandon_capture() noexcept;
-    // A prompt drops the one-row step program only. The verify window programs are position-free like the cohort
+    // Only a plain prompt may preserve the scalar program. Head, slot,
+    // arithmetic and workspace changes still invalidate unconditionally.
+    void begin_prompt() {
+        if (!retain_ || !model_.stable_weights() || !model_.host_taps_off() || scalar_epoch_ != launch_epoch())
+            graph_.invalidate();
+    }
+    // The verify window programs are position-free like the cohort
     // programs (row positions and the slot come from the step block, every other address is fixed for this backend's
     // lifetime), so they stay captured across requests; a change of levers, head form or low-bit arithmetic still drops
     // them through abandon_capture / reset_step_graph.
@@ -631,6 +652,9 @@ private:
     Model& model_;
     device::native::Stream stream_;
     bool step_graphs_;
+    bool retain_ = retain_forward_graphs();
+    std::uint64_t scalar_epoch_ = launch_epoch();
+    std::uint64_t cohort_epoch_ = launch_epoch();
     bool cohort_step_graphs_ = false;
     bool alternate_experts_ = false;
     std::optional<unsigned> step_token_;

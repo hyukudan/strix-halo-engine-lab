@@ -57,16 +57,34 @@ public:
         limit_ = std::clamp(limit, std::size_t{1U}, Capacity);
     }
 
-    Programs& touch(const Key& key) {
-        std::size_t rank = 0U;
-        for (; rank < size_; ++rank) {
+    // An installed-only replay is a use. A failed probe never reserves a
+    // slot or evicts a prewarmed binding.
+    [[nodiscard]] Programs* find(const Key& key) noexcept {
+        for (std::size_t rank = 0; rank < size_; ++rank) {
             auto& entry = *entries_[order_[rank]];
             if (entry.key == key) {
                 ++stats_.hits;
                 promote(rank);
-                return entry.programs;
+                return &entry.programs;
             }
         }
+        return nullptr;
+    }
+
+    // Only at a retired owner boundary. Keep addresses and MRU order stable
+    // across budget changes, including pressure on a multi-stage program.
+    void resize_limit(std::size_t limit) noexcept {
+        limit_ = std::clamp(limit, std::size_t{1U}, Capacity);
+        while (size_ > limit_) {
+            auto& slot = entries_[order_[--size_]];
+            remember_evicted(slot->key);
+            slot.reset();
+        }
+    }
+
+    Programs& touch(const Key& key) {
+        if (auto* hit = find(key)) return *hit;
+        auto rank = size_;
         ++stats_.misses;
         forget_evicted(key);
         if (size_ < limit_) {
