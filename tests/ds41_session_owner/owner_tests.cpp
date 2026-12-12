@@ -210,7 +210,9 @@ public:
     deepseek41::BatchForward& fwd;
 };
 }
-namespace {
+// The captured entry includes helpers for both the legacy and the adopted lead.
+// Each fixture build calls only the helpers used by that revision.
+namespace owner_fixture {
 using strix::deepseek41::BatchForward;
 using strix::deepseek41::BatchRow;
 using strix::deepseek41::BatchSequence;
@@ -305,11 +307,19 @@ void actual_lead(Args a,const Prepare& prepare) {
     const auto group_capacity=prefill?prefill->group_capacity():serve::PrefillGroupCapacity{0U};
     serve::GenerationQueue queue(a.max_queue);
     witness::queue=&queue;
-    witness::peer=[](auto out,auto in){if(out.size()!=512)return;Control c;std::memcpy(&c,out.data(),offsetof(Control,extra_rows));
+    witness::peer=[](auto out,auto in){
+        constexpr auto fields=offsetof(Control,extra_rows);
+        if(out.size()!=fields)return;
+        Control c;
+        std::memcpy(std::as_writable_bytes(std::span(&c,1)).data(),out.data(),fields);
         if(c.command==static_cast<unsigned>(Command::import_state))witness::import_digest=c.pkey;
-        if(c.command==static_cast<unsigned>(Command::heartbeat)){c.pkey=witness::import_digest?witness::import_digest:1;std::memcpy(in.data(),&c,offsetof(Control,extra_rows));}
+        if(c.command==static_cast<unsigned>(Command::heartbeat)){c.pkey=witness::import_digest?witness::import_digest:1;std::memcpy(in.data(),&c,fields);}
         // The echoed frame stands for rank 1: the Lockstep control rejects a peer that reports the same rank.
-        Control r;std::memcpy(&r,in.data(),offsetof(Control,extra_rows));r.rank=r.rank==0U?1U:0U;std::memcpy(in.data(),&r,offsetof(Control,extra_rows));};
+        Control r;
+        std::memcpy(std::as_writable_bytes(std::span(&r,1)).data(),in.data(),fields);
+        r.rank=r.rank==0U?1U:0U;
+        std::memcpy(in.data(),&r,fields);
+    };
     serve::ApiConfig config;config.model_id="host-ds41";config.default_max_tokens=3;
     config.sampling_policy="greedy";config.default_thinking=false;
     std::vector<std::string> words{"a","b","c","d","e","f","g","h","i","j","<eos>"};
@@ -353,7 +363,8 @@ std::string run_case() {
     std::thread observer;
     actual_lead(a,[&](auto& q,auto&,auto&,auto&,auto&){
         for(unsigned n=0;n<4;++n){serve::GenerationJob j;j.prompt={n+1,n+2};j.max_tokens=n+1;
-            if(n==1)j.stop_tokens={5};tickets.push_back(q.submit(std::move(j)));}
+            if(n==1)j.stop_tokens={5};
+            tickets.push_back(q.submit(std::move(j)));}
         observer=std::thread([&]{for(auto& t:tickets){bool done=false;while(!done)(void)t->wait(std::chrono::milliseconds(10),done,false);}stop_requested().store(true);});
     });
     observer.join();
@@ -481,6 +492,7 @@ void failure_case(bool unknown){
 }
 }
 int main(int argc,char** argv) try {
+    using namespace owner_fixture;
     if(argc==2 && std::string(argv[1])=="--fail-sentinel")throw std::runtime_error("deliberate active-check sentinel");
     if(argc==2 && std::string(argv[1])=="--failure"){failure_case(false);failure_case(true);std::cout<<"DS41 actual lead failure cleanup PASS\n";return 0;}
     const bool extra=argc>1 && (std::string(argv[1])=="--extended" || std::string(argv[1])=="--capture-extended" || std::string(argv[1])=="--compare-extended");

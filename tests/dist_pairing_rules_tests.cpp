@@ -154,6 +154,12 @@ void test_route_table_message() {
 }  // namespace
 
 int main() {
+    const std::vector<std::string> cables{"0-1", "0-1", "0-2", "1-1", "1-1", "0-1"};
+    expect(rules::spread_cables(cables, true) == std::vector<std::size_t>{0, 3, 2, 1, 4, 5},
+           "Direct spreads over controllers before sibling cables and before the next ring of any cable");
+    expect(rules::spread_cables(cables, false) == std::vector<std::size_t>{0, 2, 3, 1, 4, 5},
+           "host cable order remains stable");
+    expect(rules::spread_cables({}, true).empty(), "empty selection");
     test_cable_order();
     test_cable_ceiling();
     test_route_load();

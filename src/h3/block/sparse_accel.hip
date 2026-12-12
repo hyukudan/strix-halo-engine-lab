@@ -20,10 +20,10 @@ struct SparseOp final : DeviceAttentionOp {
     FlashDeviceAttention dense;
     void run(const std::uint16_t* d_q, const std::uint16_t* d_k, const std::uint16_t* d_vt, std::uint64_t vt_pitch, std::uint32_t rows,
         std::uint32_t keys, bool split, std::uint16_t* d_out, void* stream) override {
-        if (split) sa->run(d_q, d_k, d_vt, vt_pitch, rows, keys, d_out, static_cast<hipStream_t>(stream));
+        if (split) sa->run(d_q, d_k, d_vt, vt_pitch, rows, keys, d_out, static_cast<hipStream_t>(stream), dense.bound_counter(stream));
         else dense.run(d_q, d_k, d_vt, vt_pitch, rows, keys, split, d_out, stream);
     }
-    // the sparse path's contract counter is checked by end_forward (LUT violations); dense calls of this op report here
+    // LUT errors have a separate end_forward check. Score violations from either path accumulate here.
     std::uint64_t bound_rows(void* stream) override { return dense.bound_rows(stream); }
     void reset_bound_rows(void* stream) override { dense.reset_bound_rows(stream); }
 };

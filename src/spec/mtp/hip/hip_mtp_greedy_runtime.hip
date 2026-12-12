@@ -1037,6 +1037,15 @@ std::vector<std::uint32_t> HipMtpGreedyRuntime::propose_wide(const HipMtpTargetH
     } catch(...) {fail_cycle();throw;}
     return tokens;
 }
+HipMtpTargetHiddenTicket HipMtpGreedyRuntime::replay_wide_row(std::uint32_t token) {
+    auto& i=*impl_;
+    require(i.busy && !i.failed && i.wide_open && !i.target->token_sampler() &&
+            i.session->next_position>=i.wide_frontier &&
+            i.session->next_position-i.wide_frontier<=i.candidates.size(),
+            "MTP wide row requires a restored open greedy proposal");
+    return i.target->execute_serial(*i.session,i.resources,*i.dispatcher,token);
+}
+
 HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_wide_cycle(const HipMtpTargetHiddenTicket& initial,
     HipMtpTargetHiddenTicket final_target,std::span<const MtpDeviceView> hidden,std::span<const std::uint32_t> inputs,
     std::vector<std::uint32_t> emitted,std::uint32_t verified,std::uint32_t rows,std::uint32_t budget,
@@ -1065,7 +1074,8 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_wide_cycle(const HipMtpTarge
         out.final_target=std::move(final_target);
         out.proposed_candidates=static_cast<std::uint32_t>(i.candidates.size());
         out.accepted_candidates=accepted;out.consumed_target_rows=n;
-        out.attempted_target_window=true;out.accepted_target_window=n==rows;out.target_checkpoint_restored=false;
+        out.attempted_target_window=true;out.accepted_target_window=n==rows;out.target_checkpoint_restored=n<rows;
+        if(n<rows) i.wide_resume=i.session->next_position;
         out.target_window_rows=rows;
         out.emitted_tokens=std::move(emitted);
         out.eos=std::find(eos.begin(),eos.end(),out.emitted_tokens.back())!=eos.end();

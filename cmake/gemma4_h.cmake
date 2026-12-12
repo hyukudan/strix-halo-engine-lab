@@ -43,9 +43,12 @@ if(BUILD_TESTING)
         endforeach()
         function(strix_gemma4_route_test app slots arm selection version)
             set(test "gemma4-exl3-route-${app}-${slots}-${arm}-${selection}")
+            if(ARGC GREATER 5)
+                string(APPEND test "-explicit")
+            endif()
             add_test(NAME ${test} COMMAND strix-gemma4-serve-route-invariance-tests ${app} ${version}
                 --model unused-bf16 --rope-tables unused-rope --backend host --profile quality --draft off
-                --exl3-arm "${CMAKE_CURRENT_BINARY_DIR}/gemma4-route-${arm}" --print-effective-config)
+                --exl3-arm "${CMAKE_CURRENT_BINARY_DIR}/gemma4-route-${arm}" --print-effective-config ${ARGN})
             set_tests_properties(${test} PROPERTIES TIMEOUT 60 LABELS "cpu;gemma4"
                 ENVIRONMENT "STRIX_G4_SERVE_BATCH=1;STRIX_G4_SERVE_SLOTS=${slots};STRIX_G4_EXL3_IDENTITY=${selection}")
         endfunction()
@@ -54,11 +57,10 @@ if(BUILD_TESTING)
                 if(app STREQUAL "decode" AND slots EQUAL 8)
                     continue()
                 endif()
-                # Automatic M5 keeps the incumbent crossover (v3 at eight slots); explicit values are slot-invariant.
+                # Automatic serve capacity keeps the CLI arithmetic. Explicit streams select the M5 crossover.
+                strix_gemma4_route_test(${app} ${slots} M5 auto 1)
                 if(slots EQUAL 8)
-                    strix_gemma4_route_test(${app} ${slots} M5 auto 3)
-                else()
-                    strix_gemma4_route_test(${app} ${slots} M5 auto 1)
+                    strix_gemma4_route_test(${app} ${slots} M5 auto 3 --streams 8)
                 endif()
                 foreach(version 1 2 3)
                     strix_gemma4_route_test(${app} ${slots} M5 v${version} ${version})
