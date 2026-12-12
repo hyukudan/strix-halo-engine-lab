@@ -801,11 +801,11 @@ public:
             link_->bcast(buf.data(), buf.size() * 2, true);
         }
         ++step_;
-        const dst::ForwardTables t = dst::ForwardTables::build(g_, L_, p);
+        tables_.update(g_, L_, p);
         dst::DeviceRunOptions opt;
         opt.hashes = false;
         opt.timing = false;
-        auto f = R_.forward(L_, p, in, t, m_->num_blocks(), opt, accel_);
+        auto f = R_.forward(L_, p, in, tables_, m_->num_blocks(), opt, accel_);
         si.flushed = f.run.flushed_groups;
         si.bound_rows = f.run.attn_bound_rows;
         si.score = f.run.admission_bound;
@@ -875,6 +875,7 @@ private:
     dst::Split sp_;
     Link* link_;
     dst::DistAccel* accel_;
+    dst::ForwardTables tables_;
     dst::DeviceDistRank R_;
     std::uint32_t step_ = 0;
 };
@@ -926,6 +927,7 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
     std::unique_ptr<blk::PackedLayout> lay;
     std::unique_ptr<blk::TurboV4> turbo;
     std::unique_ptr<dst::DistAccel> acc;
+    dst::ForwardTables tables;
     std::unique_ptr<dst::DeviceDistRank> R;
     dst::Split r1_split{};
     blk::ForwardPlanConfig pcfg;
@@ -1002,11 +1004,11 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
             in.video_x.assign(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(nv));
             in.audio_x.assign(buf.begin() + static_cast<std::ptrdiff_t>(nv), buf.end());
             in.text = text;
-            const dst::ForwardTables t = dst::ForwardTables::build(g, *lay, p);
+            tables.update(g, *lay, p);
             dst::DeviceRunOptions opt;
             opt.hashes = false;
             opt.timing = false;
-            const auto f = R->forward(*lay, p, in, t, model->num_blocks(), opt, acc.get());
+            const auto f = R->forward(*lay, p, in, tables, model->num_blocks(), opt, acc.get());
             PeerStep mine;
             mine.flushed = f.run.flushed_groups;
             mine.bound_rows = f.run.attn_bound_rows;

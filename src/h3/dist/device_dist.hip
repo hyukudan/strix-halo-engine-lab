@@ -58,6 +58,16 @@ public:
     }
     template <class T> T* as() const { return static_cast<T*>(p_); }
     std::size_t bytes() const { return n_; }
+    void reserve(std::size_t bytes) {
+        if (!p_ || bytes > n_) *this = Buf(bytes);
+    }
+    // The owner retains v until its stream has drained. Only copy the
+    // active range even when the previous step had more time rows.
+    template <class T> void copy(const std::vector<T>& v, hipStream_t stream) {
+        const auto bytes = v.size() * sizeof(T);
+        reserve(bytes);
+        if (bytes) ck(hipMemcpyAsync(p_, v.data(), bytes, hipMemcpyHostToDevice, stream), "step upload");
+    }
 
 private:
     void* p_ = nullptr;
@@ -70,6 +80,17 @@ template <class T> Buf upload(const T* data, std::size_t n) {
     return b;
 }
 template <class T> Buf upload(const std::vector<T>& v) { return upload(v.data(), v.size()); }
+
+// Declared after the host vectors used by async copies. On a failed
+// launch or allocation, drain before those vectors go out of scope.
+struct CopyScope {
+    hipStream_t stream;
+    ~CopyScope() { if (stream) static_cast<void>(hipStreamSynchronize(stream)); }
+    void finish(const char* label) {
+        ck(hipStreamSynchronize(stream), label);
+        stream = nullptr;
+    }
+};
 
 // Owning set of HIP events (released on every exit path, including a throw after the block loop).
 struct Events {
@@ -478,6 +499,7 @@ struct DeviceDistRank::Impl {
     std::uint64_t request = 0;
     Buf rope_c, rope_s;          // uploaded ForwardTables::rope, valid while rope_id matches (0 = none)
     std::uint64_t rope_id = 0;
+    Buf temb, mrow, ada, delta, mod[2][6];  // step workspace, split schedule uses both modulation banks
     Buf digests;             // [nblocks][2] unsigned long long (device digests of the owned key blocks)
     Buf norms;               // [nblocks][3] unsigned: max ||q||, max ||k|| (fp32 bits), max |V| (bf16 bits) of the rank's rows
 
@@ -690,25 +712,29 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         I.rope_id = t.rope_id;
     }
     const Buf &d_rc = I.rope_c, &d_rs = I.rope_s;
-    Buf d_temb = upload(t.t_emb), d_mrow = upload(t.mod_row);
+    Buf &d_temb = I.temb, &d_mrow = I.mrow, &d_ada = I.ada, &d_delta = I.delta;
+    d_temb.copy(t.t_emb, s);
+    d_mrow.copy(t.mod_row, s);
     const std::uint32_t nt = t.n_t, mrows = nt * 3U;
-    Buf d_ada(std::size_t{nt} * 6U * kHidden * 3U * 4U);
-    Buf d_mod[6];
+    d_ada.reserve(std::size_t{nt} * 6U * kHidden * 3U * 4U);
+    auto& d_mod = I.mod[0];
     std::uint16_t* mod[6];
     for (int j = 0; j < 6; ++j) {
-        d_mod[j] = Buf(std::size_t{mrows} * kHidden * 2);
+        d_mod[j].reserve(std::size_t{mrows} * kHidden * 2);
         mod[j] = d_mod[j].as<std::uint16_t>();
     }
-    Buf d_delta, d_f1;
+    // Attention merge consumes both FP32 slots before FC1 on s. In the
+    // split schedule pre(i + 1, head) touches no partials and the next
+    // attention starts after post(i, tail). Reuse those bytes for K5.
+    static_assert(2U * kInner * sizeof(float) >= 2U * kFfn * sizeof(std::uint16_t));
+    Buf& d_f1 = I.po;
     const bool turbo_ada = turbo && A->T->has_adaln(), turbo_fc2 = turbo && A->T->has_fc2();  // Turbo v4 / step LoRAs
     if (turbo_ada) {
         if (A->deltas.nt != nt || A->deltas.blocks.size() < std::size_t{nblocks} * nt * A->deltas.block_out) throw std::logic_error("h3 dist turbo: adaLN deltas");
-        d_delta = upload(A->deltas.blocks);
+        d_delta.copy(A->deltas.blocks, s);
     }
-    if (unfused) d_f1 = Buf(std::size_t{n} * 2U * kFfn * 2U);
     I.ws.reset_flush_count(s);
     ck(hipMemsetAsync(I.bound.as<void>(), 0, 4, s), "bound counter reset");
-    ck(hipStreamSynchronize(s), "setup");
     std::uint16_t* x = I.x.as<std::uint16_t>();
     std::uint16_t* h = I.h.as<std::uint16_t>();
     std::uint16_t* o = I.o.as<std::uint16_t>();
@@ -730,9 +756,9 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
     res.hash.assign(nblocks, {0, 0});
     res.digest.assign(nblocks, {0, 0});
     res.timing.assign(nblocks, {});
-    I.digests = Buf(std::size_t{nblocks} * 2U * 8U);
+    I.digests.reserve(std::size_t{nblocks} * 2U * 8U);
     ck(hipMemsetAsync(I.digests.as<void>(), 0, std::size_t{nblocks} * 2U * 8U, s), "digest reset");
-    I.norms = Buf(std::size_t{nblocks} * kAdmitPerBlock * 4U);
+    I.norms.reserve(std::size_t{nblocks} * kAdmitPerBlock * 4U);
     ck(hipMemsetAsync(I.norms.as<void>(), 0, std::size_t{nblocks} * kAdmitPerBlock * 4U, s), "norm reset");
     std::vector<std::uint16_t> host_x;
     const auto w0 = std::chrono::steady_clock::now();
@@ -770,10 +796,10 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         const std::size_t head_bytes = std::size_t{2U * a} * kInner * 2U, tail_bytes = std::size_t{2U * (mx - a)} * kInner * 2U;
         std::uint16_t* vto = I.vt_own.as<std::uint16_t>();
         std::uint16_t* vtp = I.vt_peer.as<std::uint16_t>();
-        Buf d_mod_next[6];
+        auto& d_mod_next = I.mod[1];
         std::uint16_t* mods[2][6];
         for (int j = 0; j < 6; ++j) {
-            d_mod_next[j] = Buf(std::size_t{mrows} * kHidden * 2);
+            d_mod_next[j].reserve(std::size_t{mrows} * kHidden * 2);
             mods[0][j] = mod[j];
             mods[1][j] = d_mod_next[j].as<std::uint16_t>();
         }
@@ -1330,7 +1356,15 @@ DeviceDistRank::ForwardResult DeviceDistRank::forward_impl(const block::PackedLa
                 all_a.begin() + static_cast<std::ptrdiff_t>((i + 1) * block::kAudioDim));
             da.push_back(static_cast<std::int32_t>(r - r0));
         }
-        Buf d_lv = upload(lv), d_la = upload(la), d_dv = upload(dv), d_da = upload(da);
+        // The first DiT block overwrites all four scratch views after
+        // embedding. Each view is sized for n rows, including empty ranks.
+        static_assert(2U * kHidden >= sizeof(float) * std::max(block::kVideoPatch, block::kAudioDim));
+        Buf &d_lv = I.h, &d_la = I.o, &d_dv = I.q, &d_da = I.ao;
+        CopyScope embed{s};
+        d_lv.copy(lv, s);
+        d_la.copy(la, s);
+        d_dv.copy(dv, s);
+        d_da.copy(da, s);
         std::uint16_t* x = I.x.as<std::uint16_t>();
         if (!dv.empty())
             block::gpu::launch_patch_proj(d_lv.as<float>(), static_cast<std::uint32_t>(dv.size()), block::kVideoPatch, M.vproj_w.as<float>(),
@@ -1344,7 +1378,7 @@ DeviceDistRank::ForwardResult DeviceDistRank::forward_impl(const block::PackedLa
         if (seg_overlap(L, block::SegKind::text, r0, n, a, b))
             ck(hipMemcpyAsync(x + std::size_t{a - r0} * kHidden, in.text.data() + std::size_t{a - ts.start} * kHidden,
                    std::size_t{b - a} * kHidden * 2, hipMemcpyHostToDevice, s), "text rows");
-        ck(hipStreamSynchronize(s), "embed");  // the host vectors above go out of scope
+        embed.finish("embed");  // the host vectors above go out of scope
     }
     const auto t1 = now();
     fr.run = run_blocks(t, g.basis, nblocks, opt, false);
@@ -1359,16 +1393,17 @@ DeviceDistRank::ForwardResult DeviceDistRank::forward_impl(const block::PackedLa
         d_abw = upload(abank.w);
         d_abb = upload(abank.b);
     }
-    Buf d_temb = upload(t.t_emb);
-    Buf d_fada(std::size_t{t.n_t} * 2U * kHidden * 4U);
+    // The final layer uses this same step's embedding and fewer adaLN
+    // columns. run_blocks has finished using the block workspace.
+    const Buf &d_temb = I.temb, &d_fada = I.ada;
     block::gpu::launch_linear_f64(d_temb.as<float>(), g.basis, t.n_t, M.final_ada_w.as<float>(), M.final_ada_b.as<float>(), 2U * kHidden, g.basis,
         d_fada.as<float>(), sv);
-    Buf d_fdelta;
+    Buf& d_fdelta = I.delta;
     if (I.acc && I.acc->impl().turbo_on() && I.acc->impl().T->has_adaln()) {
         const DistAccel::Impl& A = I.acc->impl();
         if (A.deltas.final_out != 2U * kHidden || A.deltas.final.size() != std::size_t{t.n_t} * A.deltas.final_out)
             throw std::runtime_error("h3 dist turbo: final adaLN deltas");
-        d_fdelta = upload(A.deltas.final);
+        d_fdelta.copy(A.deltas.final, s);
         launch_add_f32(d_fada.as<float>(), d_fdelta.as<float>(), std::uint64_t{t.n_t} * A.deltas.final_out, s);
     }
     struct Part {
@@ -1381,20 +1416,22 @@ DeviceDistRank::ForwardResult DeviceDistRank::forward_impl(const block::PackedLa
     };
     Part parts[2] = {{block::SegKind::video, p.video_t_row, block::kVideoPatch, bank ? &d_vbw : &M.vout_w, bank ? &d_vbb : &M.vout_b, {}},
         {block::SegKind::audio, p.audio_t_row, block::kAudioDim, bank ? &d_abw : &M.aout_w, bank ? &d_abb : &M.aout_b, {}}};
+    CopyScope final_rows{s};
     for (auto& pt : parts) {
         std::uint32_t a = 0, b = 0;
         if (!seg_overlap(L, pt.kind, r0, n, a, b)) continue;
         pt.a = a - L.find(pt.kind).start;
         pt.m = b - a;
-        Buf d_f(std::size_t{pt.m} * kHidden * 4U), d_rows(std::size_t{pt.m} * pt.nout * 4U);
+        static_assert(3U * kInner * 2U >= kHidden * sizeof(float));
+        const Buf &d_f = I.qkv, &d_rows = I.h;
         const float* sh = d_fada.as<float>() + std::size_t{pt.trow} * 2U * kHidden;
         block::gpu::launch_final_mod(I.x.as<std::uint16_t>(), a - r0, pt.m, M.final_norm.as<std::uint16_t>(), sh, sh + kHidden, kNormEps,
             d_f.as<float>(), sv);
         block::gpu::launch_linear_f64(d_f.as<float>(), kHidden, pt.m, pt.w->as<float>(), pt.b->as<float>(), pt.nout, kHidden, d_rows.as<float>(), sv);
         pt.rows.resize(std::size_t{pt.m} * pt.nout);
         ck(hipMemcpyAsync(pt.rows.data(), d_rows.as<void>(), pt.rows.size() * 4, hipMemcpyDeviceToHost, s), "final rows");
-        ck(hipStreamSynchronize(s), "final layer");
     }
+    final_rows.finish("final layer");
     const auto t3 = now();
     // ---- gather: one symmetric exchange of each rank's final rows (padded to the larger count), so both ranks
     // hold the full velocity (rank 0 feeds the sampler)
