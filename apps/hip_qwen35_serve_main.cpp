@@ -5,10 +5,12 @@
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/qwen35/hip_loop_cli.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
+#include "strix/serve/native_loop_service.hpp"
 #include "strix/serve/packed_layer_stage.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/pair_cohort_service.hpp"
@@ -16,6 +18,7 @@
 #include "strix/serve/serial_slot.hpp"
 #include "strix/serve/serial_tp.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
+#include "strix/serve/stop_tokens.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +27,8 @@
 #include <csignal>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -46,6 +51,12 @@ struct Options {
     std::vector<double> tp_rates;
     q::HipDenseSpecArgs spec;
     bool draft = true, mixed = true, trace = false;
+    // Looped depth (strix/serve/loop_cli.hpp, the decode command line's flags): one serial lane, EXACT base.
+    sv::LoopCliArgs loop;
+    // --profile: the tier of a looped depth, read and admitted as the decode command line does
+    // (q::resolve_hip_loop_arithmetic; unset: STRIX_PROFILE). The native depth resolves only quality.
+    std::optional<strix::profile::Name> profile;
+    bool explicit_slots = false, explicit_packed_rows = false, explicit_group_rows = false;
 };
 
 // Per-lane MTP drafts of the packed cohort: the model's MTP layer (in the GGUF) on each slot's own MTP cache, every
@@ -63,7 +74,6 @@ std::uint32_t number(std::string_view text, std::string_view option) {
 
 Options parse(int argc, char** argv) {
     Options o;
-    bool explicit_packed_rows = false;
     constexpr auto group_rows = sv::PrefillGroupPolicy::kDefaultMaxRows;
     o.prompt_groups = sv::PrefillGroupPolicy::from_env([](const char* name) {
         const char* value = strix::envcfg::text(name);
@@ -82,10 +92,17 @@ Options parse(int argc, char** argv) {
         } else if (flag == "--max-tokens") {
             o.max_tokens = number(next(), flag);
             if (o.max_tokens == 0U) throw std::invalid_argument("--max-tokens must be positive");
-        } else if (flag == "--slots") o.slots = number(next(), flag);
+        } else if (flag == "--slots") {
+            o.slots = number(next(), flag);
+            o.explicit_slots = true;
+        } else if (o.loop.read(flag, next)) {
+        } else if (flag == "--profile") {
+            if (o.profile) throw std::invalid_argument("duplicate --profile");
+            o.profile = strix::profile::parse(next());
+        }
         else if (flag == "--packed-rows") {
             o.engine.packed_rows = number(next(), flag);
-            explicit_packed_rows = true;
+            o.explicit_packed_rows = true;
         }
         else if (flag == "--context") o.engine.max_positions = number(next(), flag);
         else if (flag == "--tp-pair") o.tensor_pair = true;
@@ -111,6 +128,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--separate-prefill") o.mixed = false;
         else if (flag == "--linear-kv") o.engine.packed_paged_kv = false;
         else if (flag == "--group-rows") {
+            o.explicit_group_rows = true;
             o.prompt_groups.max_rows = number(next(), flag);
             o.prompt_groups.mode = o.prompt_groups.max_rows == 0U
                 ? sv::PrefillGroupPolicy::Mode::off : sv::PrefillGroupPolicy::Mode::automatic;
@@ -120,7 +138,7 @@ Options parse(int argc, char** argv) {
     }
     // The CLI apps' one resolver (decode / spec pass their profile, cohort and this server have none: FAST column).
     o.engine.decode_attn_core = q::decode_attn_core::resolve(std::nullopt);
-    o.engine.packed_rows = sv::bind_wide_cohort_rows("STRIX_QWEN_HIP_WIDE_ROWS", o.engine.packed_rows, 64U, explicit_packed_rows,
+    o.engine.packed_rows = sv::bind_wide_cohort_rows("STRIX_QWEN_HIP_WIDE_ROWS", o.engine.packed_rows, 64U, o.explicit_packed_rows,
         o.tensor_pair ? "fixed-tensor-pair-width" : nullptr);
     if (!q::HipEngine::supports_packed_rows(o.engine.packed_rows))
         throw std::invalid_argument("--packed-rows expects 16, 32 or 64");
@@ -152,6 +170,14 @@ Options parse(int argc, char** argv) {
 }
 
 using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
+
+// A chat turn of the family ends on <|im_end|>, the pack's tokenizer EOS is <|endoftext|>: every route stops on both
+// (strix/serve/stop_tokens.hpp), so neither marker is decoded past or leaks into a reply.
+std::vector<std::uint32_t> dense_stop_tokens(const sv::BpeTokenizer& tokenizer) {
+    auto stops = sv::chatml_stop_tokens(tokenizer);
+    if (stops.empty()) throw std::invalid_argument("the model's tokenizer names no end token");
+    return stops;
+}
 
 sv::CohortSessionHooks dense_job_hooks(std::uint32_t vocab) {
     sv::CohortSessionHooks hooks;
@@ -217,8 +243,7 @@ public:
         api_.handle(request, response);
     }
     [[nodiscard]] sv::Json generate_tokens(const Options& o) {
-        const std::uint32_t stop_ids[] = {tokenizer_->eos_token()};
-        return sv::run_token_cli(runtime(), queue_, o.prompt_u32, o.max_tokens, stop_ids);
+        return sv::run_token_cli(runtime(), queue_, o.prompt_u32, o.max_tokens, dense_stop_tokens(*tokenizer_));
     }
 
 private:
@@ -237,7 +262,7 @@ private:
         config.infer_filter_temperature = true;
         config.default_max_tokens = o.max_tokens;
         config.request_timings = true;
-        config.stop_tokens = {tokenizer_->eos_token()};
+        config.stop_tokens = dense_stop_tokens(*tokenizer_);
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = !spec_.speculation_off,
                                      mtp = engine_->has_mtp(), paged = o.engine.packed_paged_kv,
                                      lane_spec = !spec_.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false),
@@ -321,7 +346,7 @@ void serve_pair(const Options& options) {
     api.default_temperature = 0.0;
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
-    api.stop_tokens = {tokenizer->eos_token()};
+    api.stop_tokens = dense_stop_tokens(*tokenizer);
     api.capabilities_extra = [cut = options.pair_cut, group_rows, draft = config.context_draft,
                               lane_spec = config.price_mixed_rows](sv::Json& out) {
         out.set("layer_cut", sv::Json(std::uint64_t{cut}));
@@ -344,8 +369,7 @@ void serve_pair(const Options& options) {
     sv::PairCohortService service(backend, *link, config, std::move(hooks), replica, std::move(api), tokenizer, 64,
                                   [] { return stopping.load(std::memory_order_relaxed); });
     if (!options.prompt_u32.empty()) {
-        const std::uint32_t stop_ids[] = {tokenizer->eos_token()};
-        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, stop_ids).dump() << '\n';
+        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, dense_stop_tokens(*tokenizer)).dump() << '\n';
         return;
     }
     auto http = options.http;
@@ -409,7 +433,7 @@ void serve_tensor_pair(const Options& options) {
     api.default_temperature = 0.0;
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
-    api.stop_tokens = {tokenizer->eos_token()};
+    api.stop_tokens = dense_stop_tokens(*tokenizer);
     api.capabilities_extra = [](sv::Json& out) {
         out.set("placement", "tensor");
         out.set("kv_layout", "linear");
@@ -418,13 +442,100 @@ void serve_tensor_pair(const Options& options) {
     sv::PairCohortService service(backend, link, config, dense_job_hooks(engine->vocab()), replica, std::move(api),
                                   tokenizer, 64, [] { return stopping.load(std::memory_order_relaxed); });
     if (!options.prompt_u32.empty()) {
-        const std::uint32_t stop_ids[] = {tokenizer->eos_token()};
-        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, stop_ids).dump() << '\n';
+        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, dense_stop_tokens(*tokenizer)).dump() << '\n';
         return;
     }
     auto http = options.http;
     service.configure_listener(http);
     sv::serve_session(http, service, true);
+}
+// Looped depth (--loop): the engine runs a looped window as one committed window over the whole model, so the server
+// binds it as one serial lane (SerialSlot with committed rows) under the target-only schedule: one request at a time,
+// one target row per step, no drafts. Sampling, stop ids, logit transforms and the API are the shared cohort session's.
+struct LoopedPhases {
+    static constexpr bool committed_rows = true;
+    void begin_prompt(q::HipEngine& engine) const { engine.reset(); }
+    void begin_decode(q::HipEngine&) const {}
+    void finish_decode() const {}
+};
+
+void serve_looped(const Options& options, const sv::LoopCliSetup& loop, const q::HipLoopArithmetic& arithmetic,
+                  std::shared_ptr<const sv::BpeTokenizer> tokenizer) {
+    // The engine's own defaults are the EXACT class (exact decode walk and KV, exact wide prompt windows): the base
+    // the depth adapter runs on, and the only arithmetic the shared resolver admits for a looped depth (checked here
+    // against what it resolved). No slots are configured, so none of the packed-cohort options apply.
+    if (arithmetic.prefill.base_profile() != strix::profile::Name::standard || arithmetic.decode_kv.split ||
+        arithmetic.decode_kv.shadow() || arithmetic.decode_kv.bf16_tail)
+        throw std::logic_error("looped depth: the resolved arithmetic is not the engine's EXACT class");
+    q::HipEngineOptions engine_options;
+    engine_options.max_positions = options.engine.max_positions;
+    auto engine = q::HipEngine::from_gguf(options.model, engine_options);
+    const auto loaded = q::load_hip_loop(*engine, loop, options.loop, options.model);
+    std::cerr << loaded.engine_line << '\n'
+              << "loop: --loop " << loop.decision.value.word << " -> " << loop.decision.passes << " passes ("
+              << loop.decision.reason << "), schedule " << loop.decision.plan.order() << ", adapter " << loaded.adapter
+              << ", thinking rows " << loop.think_source << '\n'
+              << "loop-plan " << loop.receipt("exact").dump() << std::endl;
+    if (const auto warning = loop.startup_warning(); !warning.empty()) std::cerr << warning << std::endl;
+
+    sv::SerialSlot slot(*engine, LoopedPhases{});
+    const auto rows = q::HipEngine::max_rows();
+    sv::PackedSlotCohort backend(slot, 1U, rows, engine_options.max_positions);
+    const auto prompt_rows = engine->prefill_rows();
+    backend.set_prompt_passes(sv::packed_short_prompt_passes(prompt_rows, rows, 0U, false, false, {1U, 0U}));
+    auto config = sv::serial_tp_schedule(prompt_rows);  // target-only: no drafts, prompts outside the decode forward
+    sv::bind_lane_spec_regime(config, 16U, "depth-adapter");
+    config.trace_steps = options.trace;
+
+    if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
+    auto hooks = dense_job_hooks(engine->vocab());
+    // Each request states the rows its extrapolation ran on; a prompt that closes the thinking block leaves none.
+    // The prompt rows are the ones the engine ran: the lane is reset only by the next request, so at this point the
+    // engine's committed positions are this request's prompt frontier plus the ids it was fed. A request cancelled
+    // inside its prompt (or refused before it ran: no lane) does not count the thinking rows of the unexecuted rest.
+    hooks.annotate = [&loop, &engine](const sv::GenerationJob& job, const sv::CohortResult& result,
+                                     sv::GenerationStats& stats) {
+        const auto executed = result.lane == UINT32_MAX
+            ? std::size_t{0} : std::min<std::size_t>(job.prompt.size(), engine->committed());
+        const auto account = loop.account(std::span(job.prompt).first(executed), result.ids);
+        stats.engine_extra.emplace_back("loop_thinking", loop.account_json(account).dump());
+        if (const auto warning = loop.account_warning(account); !warning.empty())
+            std::cerr << warning << " (request " << result.id << ")" << std::endl;
+    };
+    sv::GenerationQueue queue(64);
+    sv::CohortSession session(queue, backend, config, std::move(hooks));
+    sv::ApiConfig api;
+    session.configure_api(api);
+    api.model_id = "qwen3.8-27b";
+    api.engine_description = "HIP dense looped depth (serial lane)";
+    api.infer_filter_temperature = true;
+    api.default_max_tokens = options.max_tokens;
+    api.request_timings = true;
+    api.stop_tokens = dense_stop_tokens(*tokenizer);
+    api.capabilities_extra = [cohort = std::move(api.capabilities_extra), plan = loop.receipt("exact")](sv::Json& out) {
+        if (cohort) cohort(out);
+        out.set("scheduler", "cohort");
+        out.set("kv_layout", "linear");
+        out.set("drafter", "off");
+        out.set("loop", plan);
+    };
+    sv::ApiService service_api(std::move(api), tokenizer, queue, engine_options.max_positions,
+                               backend.supports_final_logits());
+    if (!options.prompt_u32.empty()) {
+        std::cout << sv::run_token_cli(session.runtime(), queue, options.prompt_u32, options.max_tokens,
+                                       dense_stop_tokens(*tokenizer)).dump() << '\n';
+        return;
+    }
+    sv::NativeLoopService::Bindings bindings;
+    bindings.handle = [&service_api](const sv::HttpRequest& request, sv::HttpResponseWriter& response) {
+        service_api.handle(request, response);
+    };
+    bindings.listening = [passes = loop.decision.passes](const sv::HttpServerConfig&, std::uint16_t port) {
+        std::cerr << "Qwen dense looped depth listening on port " << port << " passes=" << passes << std::endl;
+    };
+    bindings.stop_requested = [] { return stopping.load(std::memory_order_relaxed); };
+    sv::NativeLoopService service(session.runtime(), std::move(bindings));
+    sv::serve_session(options.http, service, true);
 }
 }  // namespace
 
@@ -433,6 +544,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--packed-rows 16|32|64] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
+                         "Looped depth (one serial lane, EXACT base, no drafts): [--profile exact|quality] --loop N|auto --loop-spec MODEL.toml"
+                         " [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off]\n"
                          "One request through the same scheduler: --prompt-u32 FILE [--max-tokens N]\n"
                          "Pair: --pair-cut L --rank 0|1 [--transport usb4auto|tcp] [--peer HOST] [--pair-port N]"
                          " [--prefix-cache-mb N] [--sessions]\n"
@@ -447,9 +560,33 @@ int main(int argc, char** argv) {
                                               });
         const auto kept = pair ? strix::pair::strip_flags(argc, argv, "STRIX_QWEN35_SERVE") : std::vector<char*>{};
         const auto options = parse(argc, argv);
+        // The model's vocabulary is read only if the thinking ids must be found (a looped depth that extrapolates).
+        std::shared_ptr<const sv::BpeTokenizer> tokenizer;
+        const auto tier = sv::loop_cli_tier(options.profile);
+        const auto loop = sv::resolve_loop_cli(options.loop, tier, [&](std::string_view text) {
+            if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
+            return tokenizer->find(text);
+        });
+        if (!loop.looped() && options.profile && *options.profile != strix::profile::Name::quality)
+            throw std::invalid_argument("--profile: this server resolves only quality at the native depth "
+                                        "(a tier is the looped depth's)");
+        // Before any load: a setting the looped lane cannot honor is refused by name, never accepted and dropped.
+        q::admit_hip_loop_serve(loop, {.pair = pair,
+                                       .slots = options.explicit_slots,
+                                       .packed_rows = options.explicit_packed_rows,
+                                       .group_rows = options.explicit_group_rows,
+                                       .prefix_cache = options.prefix_cache_mb != 0U,
+                                       .sessions = options.sessions,
+                                       .mtp = options.spec.mtp});
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
-        if (options.tensor_pair) {
+        if (loop.looped()) {
+            // Use the decode CLI's profile, prefill and KV admission before constructing the engine.
+            strix::profile::Inputs inputs;
+            inputs.profile = tier;
+            const auto arithmetic = q::resolve_hip_loop_arithmetic(true, inputs, {}, {});
+            serve_looped(options, loop, arithmetic, std::move(tokenizer));
+        } else if (options.tensor_pair) {
             serve_tensor_pair(options);
         } else if (pair) {
             serve_pair(options);

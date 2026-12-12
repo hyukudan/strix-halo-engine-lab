@@ -38,6 +38,20 @@ namespace {
 namespace sv = strix::serve;
 namespace mini = strix::inkling2;
 
+// Letter tokens a.. plus the reply-grammar markers the served chat parser resolves from the tokenizer (appended, so the
+// letters keep their ids); the stop token is the model's, outside this small vocabulary.
+std::shared_ptr<const sv::BpeTokenizer> letter_tokenizer(std::size_t letters) {
+    std::vector<std::string> tokens;
+    for (std::size_t i = 0; i < letters; ++i) tokens.push_back(std::string(1, static_cast<char>('a' + i)));
+    std::vector<std::int32_t> types(tokens.size(), 1);
+    for (const char* marker : {"<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+                               "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>"}) {
+        tokens.emplace_back(marker);
+        types.push_back(3);
+    }
+    return sv::BpeTokenizer::from_parts(std::move(tokens), std::move(types), {}, "o200k");
+}
+
 // A TURBO resolution on HIP (CLI parse or served run) binds turbo-wide as its tier default (Preset::tier_default) and
 // exports its members to the process once, as a real process does. This test resolves many tiers and backends in one
 // process, so each such call restores the members' previous values when it returns.
@@ -447,7 +461,7 @@ void http_media() {
         };
         sv::ServiceFactories factories;
         mini::install_mini_service(factories, {create, create}, [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+            return letter_tokenizer(4);
         }, [](const sv::Json& messages, const sv::Json&, const sv::Json&) {
             std::string out = "a";
             const auto& content = *messages.as_array().back().find("content");
@@ -584,8 +598,7 @@ void conversations(const char* root) {
             return mini::MiniServeCohort{std::make_unique<Backend>(
                 std::make_unique<ConversationFixture>(restores), options.context, 2U, options.slots), {}, {}};
         }}, [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d", "e", "f", "g", "h"},
-                                               {1, 1, 1, 1, 1, 1, 1, 1}, {}, "o200k");
+            return letter_tokenizer(8);
         }, [](const sv::Json& messages, const sv::Json&, const sv::Json&) {
             return messages.as_array().back().find("content")->as_string();
         });
@@ -1144,7 +1157,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     sv::ServiceFactories factories;
     mini::install_mini_service(factories, {create, create},
         [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+            return letter_tokenizer(4);
         }, {});
     const auto* factory = factories.find("inkling2");
     require(factory != nullptr, "Inkling service factory was not registered");
@@ -1175,7 +1188,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             (std::string_view(backend) == "hip" ? native.hip : native.cuda) = create;
             mini::install_mini_service(native_factories, std::move(native),
                 [](const std::string&) {
-                    return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+                    return letter_tokenizer(4);
                 }, {});
             for (const auto* tier : {"fast", "turbo"}) {
                 const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
@@ -2276,8 +2289,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     else backends.cuda = create;
     mini::install_mini_service(factories, std::move(backends),
         [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d", "e", "f", "g", "h"},
-                                                 {1, 1, 1, 1, 1, 1, 1, 1}, {}, "o200k");
+            return letter_tokenizer(8);
         },
         [](const sv::Json& messages, const sv::Json&, const sv::Json& effort) {
             require(effort.as_string() == "none", "wrong chat effort");
@@ -2580,7 +2592,7 @@ void hip_refuses(const char* root, W4a4 selected) {
     };
     mini::install_mini_service(factories, std::move(backends),
         [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b"}, {1, 1}, {}, "o200k");
+            return letter_tokenizer(2);
         },
         [](const sv::Json&, const sv::Json&, const sv::Json&) { return std::string("a"); });
     const char* args[]{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
@@ -2629,7 +2641,7 @@ void served_zero_flag_grouped_moe(const char* root) {
             throw std::runtime_error("zero-flag served options captured");
         };
         mini::install_mini_service(factories, std::move(backends),
-            [](const std::string&) { return sv::BpeTokenizer::from_parts({"a", "b"}, {1, 1}, {}, "o200k"); },
+            [](const std::string&) { return letter_tokenizer(2); },
             [](const sv::Json&, const sv::Json&, const sv::Json&) { return std::string("a"); });
         std::vector<std::string> strings{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
                                          "--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier};

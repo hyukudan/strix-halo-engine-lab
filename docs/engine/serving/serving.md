@@ -1161,6 +1161,28 @@ untransformed greedy output. Neutral values (0, 0, 1, empty bias) without a scor
 request retain the ordinary route. JSON constraints compose as transform, mask,
 greedy; scoring uses the resulting eligible row.
 
+A cohort session whose backend reads final logits executes a request whose only
+selection policy is its transform (penalties or `logit_bias`, without JSON, scoring
+or a thinking budget) through the shared transform selection. It runs one target
+row per step and selects from the transformed row: the lowest-ID maximum at
+temperature 0, or the request's `sampling-v1` draw at the absolute position of the
+selected token. Such a session advertises `penalties`, `logit_bias` and sampled
+transforms in `/v1/capabilities`, and the reply carries the terminal verdict with
+`execution:"serial-host"`. A backend that cannot read final logits keeps refusing
+the fields by name. For a prompt with media rows, the transform's prompt history
+holds the real vocabulary token of each row at that row's position, so the
+repetition penalty reads vocabulary IDs only and a sampled draw keeps the absolute
+position of the expanded prompt. The dense HIP server stops on the tokenizer EOS and on the
+chat template's turn-end tokens `<|im_end|>` and `<|endoftext|>` when the
+vocabulary holds them, on every route.
+
+Inkling 2 chat replies keep the model's text and thinking frames in emission
+order, including when a stop string leaves bytes buffered at a frame boundary.
+Generated user, system and tool messages are suppressed. Bare text remains
+assistant content. The reusable parser publishes a tool call only when the
+frame header and JSON body name the same declared tool. The Mini server
+continues to reject tool requests.
+
 CPU tests cover these contracts. Native GPU qualification still needs complete IDs,
 first-token route coverage, logits/state digests, mixed-slot isolation and workload
 cost measurements for the executing model/profile; a compile check is not that gate.

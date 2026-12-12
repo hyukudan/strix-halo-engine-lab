@@ -6804,6 +6804,7 @@ int main() { return 0; }"
         set_target_properties(strix-hip-qwen35-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_qwen35_hip_engine strix_spec strix_dist strix_device strix_tp_xport strix_deploy)  # --deploy: shared admission; --tp-rank: pair link, topology rates
         target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_model_preset strix_weight_archive)  # --loop: [loop] spec, adapter sidecar
+        target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_serve)  # the model's vocabulary: --stop-on-eos markers, thinking ids
         # Manual GPU check of the loop adapter device bodies against the host reference (prints max error; no ctest).
         add_executable(strix-loop-adapter-device-check tests/loop_adapter_device_check.hip)
         set_target_properties(strix-loop-adapter-device-check PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -8134,6 +8135,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-qwen35-config-tests)
     add_test(NAME strix-qwen35-config-tests COMMAND strix-qwen35-config-tests)
     set_tests_properties(strix-qwen35-config-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+    # Looped depth of the decode CLI and the server (strix/qwen35/hip_loop_cli.hpp): the one arithmetic resolver
+    # of both entry points and the server's route admission, on the host.
+    if(TARGET strix_model_preset)
+        add_executable(strix-qwen35-hip-loop-cli-tests tests/qwen35_hip_loop_cli_tests.cpp)
+        target_link_libraries(strix-qwen35-hip-loop-cli-tests PRIVATE strix_family_qwen35 strix_model_preset strix_serve_json)
+        strix_target_warnings(strix-qwen35-hip-loop-cli-tests)
+        add_test(NAME strix-qwen35-hip-loop-cli-tests COMMAND strix-qwen35-hip-loop-cli-tests "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(strix-qwen35-hip-loop-cli-tests PROPERTIES LABELS "cpu;profile" TIMEOUT 30)
+    endif()
     add_subdirectory(tests/qwen35_host_guards)
 endif()
 endif()

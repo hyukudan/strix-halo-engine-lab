@@ -40,11 +40,12 @@
 #include "strix/pair/tp_inputs.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/pair_plan.hpp"
-#include "strix/core/loop_adapter_file.hpp"
-#include "strix/core/loop_spec.hpp"
-#include "strix/profile/loop.hpp"
+#include "strix/qwen35/hip_loop_cli.hpp"
 #include "strix/serial_request.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/sampling_cli.hpp"
+#include "strix/serve/stop_tokens.hpp"
+#include "strix/token_penalties.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -103,8 +104,11 @@ int main(int argc, char** argv) try {
     HipDenseSpecArgs spec_args;  // the family's shared speculation flags (hip_dense_spec_costs.hpp)
     PrefillFlags pf;  // prompt windows: engine defaults unless a width / row path is asked (prefill_windows.hpp)
     unsigned gen = 16, maxpos = 0, repeat = 1;
-    std::optional<std::uint32_t> stop_token;
-    bool stop_on_eos = false;  // fixed-budget benchmarks unless either stop option is supplied
+    // Stop ids (one sorted set): --stop-token ID[,ID...] (may repeat) or --stop-on-eos (the tokenizer EOS plus the
+    // ChatML turn-end markers of the model's vocabulary; explicit ids take precedence). Neither: a fixed token budget
+    // (benchmarks never stop early).
+    std::vector<std::uint32_t> stop_tokens;
+    bool stop_on_eos = false, stop_from_tokenizer = false;
     std::string deploy;         // --deploy FILE|auto: shared tp2 admission before any device owner
     bool deploy_check = false;  // --deploy-check: print the plan only
     int tp_rank = -1;
@@ -115,12 +119,10 @@ int main(int argc, char** argv) try {
     double tp_gap_us = -1.0;       // --tp-gap-us: measured host gap per join of the staged route (a receipt value); < 0 = unknown
     bool tp_force = false;
     std::string state_in, state_out;  // --state-in / --state-out: prompt state image (strix/session/state_image.hpp)
-    // Looped depth: --loop off|N|auto (env STRIX_LOOP) over the [loop] section of --loop-spec MODEL.toml, the adapter
-    // sidecar --loop-adapter FILE (default: the [loop.adapter] file beside the GGUF), --loop-think OPEN,CLOSE token ids
-    // of the thinking block (the extrapolation runs on its rows; none without them).
-    std::string loop_text, loop_spec_path, loop_adapter_path, loop_think;
+    // Looped depth: --loop, --loop-spec, --loop-adapter, --loop-think (strix/serve/loop_cli.hpp, shared with the server).
+    strix::serve::LoopCliArgs loop_args;
     hip_profile::KvFlags kv_flags;  // --kv / --decode-attn (hip_profile::resolve_decode_kv)
-    strix::serve::SamplingCli sampling;
+    strix::serve::SamplingCli sampling{strix::serve::SamplingCli::Penalties::executed};
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
         auto next = [&]() -> std::string {
@@ -131,10 +133,9 @@ int main(int argc, char** argv) try {
         else if (a == "--model") model = next();
         else if (a == "--prompt-ids") ids_arg = next();
         else if (a == "--gen") gen = strix::core::parse_u32(next());
-        else if (a == "--stop-on-eos") stop_on_eos = true;
+        else if (a == "--stop-on-eos") stop_on_eos = stop_from_tokenizer = true;
         else if (a == "--stop-token") {
-            if (stop_token) throw std::invalid_argument("duplicate --stop-token");
-            stop_token = strix::core::parse_u32(next());
+            strix::serve::read_stop_token_list(next(), a, stop_tokens);
             stop_on_eos = true;
         }
         else if (sampling.read(a, next)) {}
@@ -176,15 +177,7 @@ int main(int argc, char** argv) try {
         // windows are batch-invariant in EXACT, so the continued run is the uninterrupted one. One rank, no MTP, one pass.
         else if (a == "--state-in") state_in = next();
         else if (a == "--state-out") state_out = next();
-        else if (a == "--loop") { loop_text = next(); (void)strix::profile::loop::parse_value_text(loop_text); }
-        else if (a == "--loop-spec") loop_spec_path = next();
-        else if (a == "--loop-adapter") {
-            loop_adapter_path = next();
-            if (loop_adapter_path.empty()) throw std::invalid_argument("--loop-adapter requires a file");
-        } else if (a == "--loop-think") {
-            loop_think = next();
-            if (loop_think.empty()) throw std::invalid_argument("--loop-think requires OPEN,CLOSE");
-        }
+        else if (loop_args.read(a, next)) {}
         else throw std::invalid_argument("unknown flag " + a);
     }
     // The profile resolves for this run (before load): prompt length, device class and product, the IU4 pack, one rank.
@@ -200,62 +193,48 @@ int main(int argc, char** argv) try {
     const auto prompt = parse_ids(ids_arg);
     // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
     // only with the adapter loaded (HipEngine::load_loop_adapter below), one rank, no MTP, no state image.
+    // --profile, else STRIX_PROFILE: the one reader of both entry points (strix/serve/loop_cli.hpp).
     auto profile_inputs = command.inputs;
-    if (!profile_inputs.profile) {
-        if (const char* tier = strix::envcfg::text("STRIX_PROFILE"); tier && *tier)
-            profile_inputs.profile = strix::profile::parse(tier);
-    }
-    std::optional<strix::model_description::ModelDescription> description;
-    strix::core::LoopSpec loop_spec;
-    if (!loop_spec_path.empty()) {
-        description = strix::model_description::load(loop_spec_path);
-        loop_spec = strix::core::loop_spec(*description);
-    }
-    const auto loop = [&] {
+    profile_inputs.profile = strix::serve::loop_cli_tier(profile_inputs.profile);
+    // Load the tokenizer only for automatic thinking markers.
+    std::shared_ptr<const strix::serve::BpeTokenizer> tokenizer;
+    const auto vocabulary = [&]() -> const strix::serve::BpeTokenizer& {
+        if (model.empty()) throw std::invalid_argument("the model's vocabulary requires --model GGUF");
+        if (!tokenizer) tokenizer = strix::serve::BpeTokenizer::load_gguf(model);
+        return *tokenizer;
+    };
+    const auto loop_setup = strix::serve::resolve_loop_cli(loop_args, profile_inputs.profile, [&](std::string_view text) {
         try {
-            return strix::profile::loop::launch(description ? &*description : nullptr, profile_inputs.profile, loop_text);
-        } catch (const std::invalid_argument& error) {
-            if (description) throw;
-            throw std::invalid_argument(std::string(error.what()) + " (use --loop-spec MODEL.toml for loop settings)");
+            return vocabulary().find(text);
+        } catch (const std::exception&) {
+            return UINT32_MAX;  // no readable vocabulary (an inspection without the model): the ids stay unbound
         }
-    }();
-    if (!description && loop.value.word == "auto" && loop.value.origin != strix::lever::ValueOrigin::profile)
-        throw std::invalid_argument("--loop auto needs --loop-spec MODEL.toml");
-    if (loop.plan.selective()) throw std::invalid_argument("--loop: the depth adapter requires fixed exit");
-    const bool looped = loop.changes_schedule();
-    const bool report_loop = description || loop.reported();
-    if (!looped && (!loop_adapter_path.empty() || !loop_think.empty()))
-        throw std::invalid_argument("--loop-adapter and --loop-think require --loop-spec and a non-native loop depth");
-    strix::core::ThinkingRows think;
-    if (!loop_think.empty()) {
-        const auto ids = parse_ids(loop_think);
-        if (ids.size() != 2U || std::count(loop_think.begin(), loop_think.end(), ',') != 1)
-            throw std::invalid_argument("--loop-think OPEN,CLOSE (two token ids)");
-        think.open = std::uint32_t(ids[0]);
-        think.close = std::uint32_t(ids[1]);
-        if (const auto* vocab = description->find("dims.vocab")) {
-            if (const auto* size = std::get_if<std::int64_t>(&vocab->data); size && *size > 0 && *size <= 0x7FFFFFFF)
-                think.validate(static_cast<std::uint32_t>(*size));
-        }
-    }
+    });
+    const auto& loop = loop_setup.decision;
+    const bool looped = loop_setup.looped();
+    const bool report_loop = loop_setup.reported();
     if (looped) {
         if (tp_rank >= 0 || !state_in.empty() || !state_out.empty())
             throw std::invalid_argument("--loop: one rank, no --state-in / --state-out (the state image holds the stock layers)");
-        if (loop_spec.adapter.empty()) throw std::invalid_argument("--loop: the [loop] section declares no adapter");
-        if (!loop.plan.looped() || loop.plan.first == 0U || loop.plan.kv != strix::core::LoopKv::per_pass ||
-            loop.plan.state != strix::core::LoopState::per_pass || loop.plan.exit != strix::core::LoopExit::fixed)
-            throw std::invalid_argument("--loop: the depth adapter requires a range after layer 0, per-pass KV/state and fixed exit");
-        spec_args.mtp = "off";  // the drafter is calibrated per depth; the spec line below reports it
+        // The drafter is calibrated per depth: an explicit --mtp FILE is refused by name, as the server refuses it
+        // (strix/serve/loop_cli.hpp); auto / off / none run target-only and the spec line below reports it.
+        strix::serve::require_loop_cli_no_drafter(loop_setup, spec_args.mtp);
+        spec_args.mtp = "off";
     }
-    // An explicit ID takes precedence over GGUF EOS. Resolve the token before device setup.
-    if (stop_on_eos && !stop_token) {
+    // Explicit IDs take precedence over the tokenizer's end markers. Resolve the set before device setup.
+    if (stop_from_tokenizer && stop_tokens.empty()) {
         if (model.empty()) throw std::invalid_argument("--stop-on-eos requires --model GGUF");
-        const auto info = strix::gguf::read_file(model);
-        const auto* eos = info.find_metadata("tokenizer.ggml.eos_token_id");
-        if (!eos || !eos->unsigned_value || *eos->unsigned_value > 0xFFFFFFFFULL)
-            throw std::invalid_argument("--stop-on-eos requires a valid GGUF tokenizer.ggml.eos_token_id");
-        stop_token = static_cast<std::uint32_t>(*eos->unsigned_value);
+        // Embedding rows define the vocabulary even when the GGUF has no BPE encoder.
+        const auto vocab = strix::qwen35::config_from_gguf(strix::gguf::read_file(model)).vocab;
+        stop_tokens = strix::serve::gguf_chatml_stop_tokens(model, vocab);
     }
+    const auto stops = [&](std::uint32_t id) { return strix::serve::is_stop_token(stop_tokens, id); };
+    // Token penalties (strix/token_penalties.hpp): the penalized row is decided on the host from the target logits,
+    // one row per step (no drafts: a draft verified against the unpenalized target would not be the request's token).
+    const auto penalties = sampling.penalties();
+    const bool penalized = penalties.active();
+    const bool host_rows = samples || penalized;
+    if (penalized && repeat > 1U) throw std::invalid_argument("--repeat: token penalties follow one reply (use one pass)");
     // The prefill regime (shared with the speculative app, hip_profile::run_regime): device product, prompt, capacity and
     // settings; unreadable GGUF header: no IU4 pack, no FAST cell (the load below reports it).
     const std::string device_product = inspect ? std::string{} : strix::device::hip_cost_device_identity();
@@ -268,26 +247,19 @@ int main(int argc, char** argv) try {
     const auto promotion = strix::profile::promotion_scope(promotion_wanted, device_product, model, "cli", tp_rank < 0 ? 1U : 2U);
     const auto prefill_run = hip_profile::run_regime(device_product, prompt.size(), capacity, gen, settings, promotion);
     profile_inputs.regime = prefill_run.regime(prompt.size());
-    // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
-    auto profile = hip_profile::resolve_prefill(hip_profile::App::decode, profile_inputs, pf, HipEngine::max_rows(),
-                                                      {true, iu4_pack});
     if (tp_rank >= 0 && (kv_flags.bf16_tail || kv_flags.kv.value == strix::session::kv_precision::Precision::k8v4))
         throw std::invalid_argument("--kv-bf16-tail and --kv k8v4 require single-device split-K decode");
-    const auto decode_kv = hip_profile::resolve_decode_kv(profile.base_profile(), kv_flags, looped);
+    // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
+    // The tier, the prompt windows and the decode KV / walk resolve through the one resolver of both entry points
+    // (strix/qwen35/hip_loop_cli.hpp): a looped depth admits and refuses here exactly what the server does.
+    auto arithmetic = strix::qwen35::resolve_hip_loop_arithmetic(looped, profile_inputs, pf, kv_flags, {true, iu4_pack});
+    auto& profile = arithmetic.prefill;
+    const auto& decode_kv = arithmetic.decode_kv;
     std::string loop_json;
     if (report_loop) {
         using Depth = strix::profile::ProfileContract::Depth;
         profile.depth = looped ? Depth::adapter : Depth::native;
-        auto receipt = loop.json();
-        receipt.set("decode_walk", decode_kv.split ? "split" : "exact");
-        const double omega = looped && loop.passes >= loop_spec.adapter_omega_min_passes ? loop_spec.adapter_omega : 0.0;
-        receipt.set("omega", omega);
-        using strix::serve::Json;
-        receipt.set("think_open", think.enabled() ? Json(std::uint64_t{think.open}) : Json(nullptr));
-        receipt.set("think_close", think.enabled() ? Json(std::uint64_t{think.close}) : Json(nullptr));
-        receipt.set("extrapolation_active", omega != 0.0 && think.enabled());
-        if (looped) receipt.set("speculation", "off: depth adapter");
-        loop_json = receipt.dump();
+        loop_json = loop_setup.receipt(decode_kv.split ? "split" : "exact").dump();
     }
     const bool inspect_kv = report_loop || profile.quality_fallback() || kv_flags.kv.given() || kv_flags.bf16_tail ||
                             kv_flags.walk != hip_profile::DecodeWalk::tier;
@@ -318,8 +290,10 @@ int main(int argc, char** argv) try {
         std::printf("tp rates: %.1f, %.1f GB/s (%s)\n", tp_rates[0], tp_rates[1], rr.source.c_str());
     }
     if (model.empty() || pf.rows > HipEngine::max_rows())
-        throw std::invalid_argument("usage: --model GGUF [--prompt-ids 1,2,3] [--gen N] [--stop-token ID] [--stop-on-eos] "
-                                    "[--loop off|N|auto] [--loop-spec MODEL.toml] [--loop-adapter FILE] [--loop-think OPEN,CLOSE] "
+        throw std::invalid_argument("usage: --model GGUF [--prompt-ids 1,2,3] [--gen N] [--stop-token ID[,ID...]] [--stop-on-eos] "
+                                    "[--temperature T] [--top-p P] [--top-k K] [--min-p P] [--seed N] "
+                                    "[--presence-penalty X] [--frequency-penalty X] [--repetition-penalty X] "
+                                    "[--loop off|N|auto] [--loop-spec MODEL.toml] [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off] "
                                     "[--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     strix::core::require_capacity(prompt.size(), gen, 0xFFFFFFFFULL);
@@ -360,23 +334,16 @@ int main(int argc, char** argv) try {
     const auto t_load0 = std::chrono::steady_clock::now();
     auto E = HipEngine::from_gguf(model, opt);
     const unsigned V = E->vocab();
-    if (stop_token && *stop_token >= V) throw std::invalid_argument("stop token ID outside vocabulary");
+    if (!stop_tokens.empty() && stop_tokens.back() >= V) throw std::invalid_argument("stop token ID outside vocabulary");
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     std::printf("load time %.1f s\n", load_s);
     if (looped) {
-        const auto& lc = E->config();
-        // The engine's GDN kernels read value heads in tiled order (value head j -> key head j % key heads).
-        const strix::core::ValueHeadOrder order{lc.gdn_key_heads, lc.gdn_value_heads, lc.gdn_key_dim, lc.gdn_value_dim, true};
-        const std::string adapter = !loop_adapter_path.empty()
-                                        ? loop_adapter_path
-                                        : (std::filesystem::path(model).parent_path() / loop_spec.adapter).string();
-        think.validate(lc.vocab);
-        const auto t_ad0 = std::chrono::steady_clock::now();
-        const auto pack = strix::core::load_loop_adapter_pack(adapter, loop.plan, loop_spec, lc.hidden, order);
-        std::printf("%s\n", E->load_loop_adapter(loop.plan, pack, think).c_str());
-        std::printf("loop: --loop %s -> %u passes (%s), schedule %s, adapter %s (%.1f s)\n", loop.value.word.c_str(),
-                    loop.passes, loop.reason.c_str(), loop.plan.order().c_str(), adapter.c_str(),
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ad0).count());
+        const auto loaded = strix::qwen35::load_hip_loop(*E, loop_setup, loop_args, model);
+        std::printf("%s\n", loaded.engine_line.c_str());
+        std::printf("loop: --loop %s -> %u passes (%s), schedule %s, adapter %s (%.1f s), thinking rows %s\n",
+                    loop.value.word.c_str(), loop.passes, loop.reason.c_str(), loop.plan.order().c_str(),
+                    loaded.adapter.c_str(), loaded.seconds, loop_setup.think_source.c_str());
+        if (const auto warning = loop_setup.startup_warning(); !warning.empty()) std::fprintf(stderr, "%s\n", warning.c_str());
     } else if (report_loop) {
         std::printf("loop: --loop %s -> native depth %u (%s)\n", loop.value.word.c_str(), loop.passes, loop.reason.c_str());
     }
@@ -397,7 +364,7 @@ int main(int argc, char** argv) try {
         tp_opened.reset();
     };
     // Speculation: one shared resolver (hip_spec_defaults.hpp). --dump-logits needs every position's logits: one row per step.
-    auto plan = resolve_hip_dense_spec(model, spec_args, !dump.empty());
+    auto plan = resolve_hip_dense_spec(model, spec_args, !dump.empty() || penalized);
     std::unique_ptr<HipMtpChain> chain;
     std::unique_ptr<strix::spec::DraftRows> drows;
     if (!plan.mtp_source.empty()) {
@@ -413,15 +380,28 @@ int main(int argc, char** argv) try {
                 chain && chain->device_feed() ? "device" : "host");
     std::vector<std::uint32_t> uprompt(prompt.begin(), prompt.end());
     std::vector<float> dumped;
-    std::vector<float> sample_logits(samples ? V : 0U);
+    std::vector<float> sample_logits(host_rows ? V : 0U);
+    // A neutral request keeps no penalty history (no copy of the prompt, no reply counts).
+    std::optional<strix::TokenPenaltyHistory> history;
+    if (penalized) history.emplace(penalties, uprompt);
+    if (penalized)
+        std::printf("token penalties: presence %g frequency %g repetition %g (logit-transform-v1; host rows, speculation off)\n",
+                    penalties.presence, penalties.frequency, penalties.repetition);
     std::optional<strix::TokenSampler> token_sampler;
     if (samples) token_sampler.emplace(sampling_policy, strix::TokenSamplerOptions{.acceptance = strix::SampledAcceptance::coupled});
     const auto sample_row = [&](HipRowsOut row, unsigned index, std::uint64_t position) {
-        if (!row.logits) throw std::logic_error("sampled decode requires target logits");
+        if (!row.logits) throw std::logic_error("host-selected decode requires target logits");
         row.logits += std::size_t(index) * V;
         std::uint32_t id{};
-        if (E->sample_logits_rows(row, *token_sampler, position, std::span(&id, 1))) return id;
+        if (!penalized) {
+            if (E->sample_logits_rows(row, *token_sampler, position, std::span(&id, 1))) return id;
+            E->read_logits(row, 1U, sample_logits.data());
+            return row_rule.row_token(sample_logits, position);
+        }
+        // The penalized row decides: the lowest-id maximum at temperature 0, else the position's sampling-v1 draw.
         E->read_logits(row, 1U, sample_logits.data());
+        history->apply(sample_logits);
+        // The caller records the selected token (history.accept): once per reply token, on every rank.
         return row_rule.row_token(sample_logits, position);
     };
     std::uint32_t top[HipEngine::max_rows()];
@@ -521,7 +501,7 @@ int main(int argc, char** argv) try {
             o = E->forward_range(place.first(), place.last(), tok.data(), w.rows, head ? LogitRows::last : LogitRows::none);
             if (!place.head()) return;
             if (head) {
-                if (samples) first_top = sample_row(o, 0U, uprompt.size());
+                if (host_rows) first_top = sample_row(o, 0U, uprompt.size());
                 else E->read_top(o, 1, &first_top);
             }
             if (!chain) return;
@@ -611,7 +591,7 @@ int main(int argc, char** argv) try {
             // A window of more rows than the decode window returns every row's logits but only the last row's argmax
             // (engine: the all-rows head of a wide window); read what it returns.
             const unsigned tops = m > HipEngine::max_rows() ? 1U : m;
-            if (samples && last) first_top = sample_row(o, m - 1U, uprompt.size());
+            if (host_rows && last) first_top = sample_row(o, m - 1U, uprompt.size());
             else {
                 E->read_top(o, tops, ptop.data());
                 first_top = ptop[tops - 1U];
@@ -630,6 +610,9 @@ int main(int argc, char** argv) try {
         std::printf("prefill %u/%u (%s): %zu tokens %.1f ms = %.1f tok/s\n", pass + 1U, repeat,
                     pass == 0U ? "cold" : pass + 1U == repeat ? "warm" : "mid", prompt.size(), pf_ms, double(prompt.size()) * 1000.0 / pf_ms);
     }
+    // The first reply token enters the penalty history once, after every prefill route: a layer-split rank that received
+    // it from the head rank records the same token as the rank that selected it.
+    if (history) history->accept(first_top);
     if (opt.prefill_liveness)
         std::printf("prefill liveness: trunk K/V-only windows %llu\n",
                     static_cast<unsigned long long>(E->prefill_kv_only_windows()));
@@ -714,7 +697,7 @@ int main(int argc, char** argv) try {
         if (tp_on) {
             E->enable_tp(std::uint32_t(tp_rank), tp_rates,
                          HipEngine::TpGather{&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn},
-                         samples || !dump.empty());
+                         host_rows || !dump.empty());
             std::printf("%s\n", E->tp_receipt().c_str());
         }
     }
@@ -745,7 +728,7 @@ int main(int argc, char** argv) try {
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
     const bool speculative = !plan.speculation_off && state_in.empty() && state_out.empty();
     const auto start_committed = E->committed();
-    const bool pipelined = gen > 1U && !stop_on_eos && !speculative && !samples && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
+    const bool pipelined = gen > 1U && !stop_on_eos && !speculative && !host_rows && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
         E->supports_pipelined_decode() && strix::envcfg::flag("STRIX_RESIDENT_DECODE", false);
     const auto t0 = std::chrono::steady_clock::now();
     if (speculative) {  // every proposed token is verified against the target
@@ -782,12 +765,12 @@ int main(int argc, char** argv) try {
         if (chain) target.set_observer([&](const HipRowsOut& o, std::uint32_t r) { chain->observe_verify(o, r); });
         sp::BlockSpeculator spec(selector, target, row_rule);
         spec.start(out[0]);
-        while (out.size() < gen && out.back() != stop_token) {
+        while (out.size() < gen && !stops(out.back())) {
             sp::StepParams p;
             p.remaining = gen - std::uint32_t(out.size());
             p.max_rows = HipEngine::max_rows();
             p.context = E->committed();
-            p.eos = stop_token;  // truncate accepted drafts at the stop, before target commit
+            p.stop_tokens = stop_tokens;  // truncate accepted drafts at a stop, before target commit
             const auto r = spec.step(out, p);
             if (r.emitted == 0) break;
             ++steps;
@@ -806,13 +789,17 @@ int main(int argc, char** argv) try {
     } else if (pipelined) {
         generated = E->decode_pipelined(first_top, std::max(gen, 1U));
     } else {
+        const std::span<const std::uint32_t> stop_set(stop_tokens);
         const strix::SerialTokenContinuationRequest request{
-            first_top, start_committed, V, maxpos, std::max(gen, 1U), stop_token.value_or(0U), stop_on_eos};
+            first_top, start_committed, V, maxpos, std::max(gen, 1U), stop_set.empty() ? 0U : stop_set.front(),
+            !stop_set.empty(), stop_set.subspan(std::min<std::size_t>(1U, stop_set.size()))};
         generated = strix::execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
             const auto id = static_cast<int>(input);
             const auto row = forward(1, &id);
-            if (samples) return sample_row(row, 0U, position + 1U);
-            return top[0];
+            if (!host_rows) return top[0];
+            const auto selected = sample_row(row, 0U, position + 1U);
+            if (history) history->accept(selected);
+            return selected;
         }).generated_tokens;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -821,6 +808,16 @@ int main(int argc, char** argv) try {
     if (tpg) tpg->finish();  // the channel's last gathers are checked before any result is printed
     std::printf("decode host loop: %s\n", speculative ? "speculative" : pipelined ? "resident" : "scalar");
     if (samples) std::puts("sampling-v1: target rows use position-keyed coupled draws");
+    if (looped) {
+        // The rows the extrapolation ran on: a prompt that closes its thinking block leaves none during decode.
+        const auto account = loop_setup.account(uprompt, generated);
+        std::printf("loop thinking rows: prompt %llu, generated %llu of %zu fed (inside after prompt %d, omega %g, ids %s)\n",
+                    static_cast<unsigned long long>(account.prompt), static_cast<unsigned long long>(account.generated),
+                    generated.empty() ? std::size_t{0} : generated.size() - 1U, int(account.inside_after_prompt),
+                    loop_setup.omega, loop_setup.think_source.c_str());
+        if (const auto warning = loop_setup.account_warning(account); !warning.empty())
+            std::fprintf(stderr, "%s\n", warning.c_str());
+    }
     if (chain)
         std::printf("mtp catch-up: K/V-only chunks %llu\n", static_cast<unsigned long long>(chain->kv_calls()));
     std::printf("generated:");
