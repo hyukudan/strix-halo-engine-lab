@@ -29,6 +29,7 @@
 #include "h3/dist/host_attn.hpp"
 #include "h3/dist/host_dist.hpp"
 #include "h3/dist/kv_exchange.hpp"
+#include "h3/dist/norm_scan.hpp"
 #include "h3/dist/sparse_wire.hpp"
 
 using namespace strix::h3;
@@ -410,6 +411,54 @@ void forward_tables_tests() {
     check(t.rope_id != id2 && same(t, ForwardTables::build(g, L2, q)), "forward tables: new inv_freq recomputes the rope");
 }
 
+void exact_norm_tests() {
+    std::array<std::uint16_t, kHeadDim> x{};
+    const auto exact = [&](bool expect_retry) {
+        unsigned peak = 0;
+        for (auto v : x) peak = std::max(peak, v & 0x7fffU);
+        const auto base = norm_scan::base_exponent(peak);
+        bool retry = false;
+        std::uint64_t total = 0;
+        double ref = 0;
+        for (auto v : x) {
+            const auto u = norm_scan::units(v & 0x7fffU, base, retry);
+            total += std::uint64_t{u} * u;
+            const double d = gemm::bf16_to_f32(v);
+            ref += d * d;
+        }
+        if (retry != expect_retry) return false;
+        if (retry) return true;
+        return total <= norm_scan::sum_mask && norm_scan::restore(norm_scan::encode(total, base)) == ref;
+    };
+    bool ok = true;
+    for (unsigned raw = 0; raw < 65536U; ++raw) {
+        x.fill(static_cast<std::uint16_t>(raw));
+        ok &= exact((raw & 0x7f80U) == 0x7f80U);
+    }
+    check(ok, "norm: every BF16 payload, both zero signs, subnormals, infinities and NaNs");
+    ok = true;
+    for (unsigned hi = 1; hi <= 254U; ++hi) {
+        for (unsigned gap = 0; gap < hi; ++gap) {
+            x.fill(static_cast<std::uint16_t>((hi << 7U) | 127U));
+            x[0] = static_cast<std::uint16_t>((hi - gap) << 7U);
+            x[1] = 0x8000U;
+            ok &= exact(gap > 15U);
+        }
+    }
+    check(ok, "norm: every normal exponent pair, exact through gap 15, FP64 retry beyond");
+    unsigned seed = 41;
+    ok = true;
+    for (unsigned i = 0; i < 8192; ++i) {
+        for (auto& v : x) {
+            seed = 1664525U * seed + 1013904223U;
+            const unsigned e = (i % 239U) + (seed >> 28U);
+            v = static_cast<std::uint16_t>((e << 7U) | (seed & 0x807fU));
+        }
+        ok &= exact(false);
+    }
+    check(ok, "norm: mixed signs and mantissas in 8192 finite windows equal ordered binary64 sums");
+}
+
 void sparse_wire_tests() {
     namespace wire = sparse_wire;
     const Split sp = Split::sparse(37734);
@@ -491,6 +540,7 @@ void sparse_wire_tests() {
 
 void unit_tests() {
     std::printf("[unit]\n");
+    exact_norm_tests();
     sparse_wire_tests();
     admission_tests();
     block::QLinear fc1;
@@ -664,6 +714,7 @@ int main(int argc, char** argv) {
     try {
         for (const auto& md : modes) {
             if (md == "unit") unit_tests();
+            else if (md == "norm") exact_norm_tests();
             else if (md == "wire") sparse_wire_tests();
             else if (md == "forward") fixture_case("dit_t2va_small", 50);
             else if (md == "mid") fixture_case("dit_t2va_mid", 4);

@@ -26,6 +26,7 @@
 #include "h3/block/weights_device.hpp"
 #include "h3/gemm/api.hpp"
 #include "h3/dist/accel.hpp"
+#include "h3/dist/norm_scan.hpp"
 #include "h3/dist/sparse_wire_hip.hpp"
 #include "h3/levers/fbc/fbc.hpp"
 #include "h3/levers/lora/turbo.hpp"
@@ -177,42 +178,51 @@ __global__ __launch_bounds__(256) void digest_kernel(const std::uint16_t* x, std
 // Max over (row, head) of ||v||_2 of a token-major [rows][56][128] bf16 buffer (row pitch kInner), fp64 sum rounded
 // up to fp32, folded with an unsigned atomic max (non-negative floats order as their bits).
 __global__ __launch_bounds__(256) void max_norm_kernel(const std::uint16_t* v, std::uint64_t vectors, unsigned* out) {
-    // Four consecutive lanes fetch one 64-byte strip. Transpose in LDS
-    // so each lane can still sum its vector in the reference dimension order.
+    // Each wave reads a contiguous 256-byte head and reduces its
+    // exact scaled integer squares. Redistribute the 256 results over
+    // all lanes for the correctly rounded root and any wide retries.
     static_assert(kHeadDim == 128);
-    using Strip = unsigned __attribute__((ext_vector_type(4)));
-    __shared__ Strip tile[256][4];
+    __shared__ std::uint64_t partial[256];
     const unsigned t = threadIdx.x;
     const std::uint64_t first = std::uint64_t{blockIdx.x} * 256U;
-    double ss = 0;
 #pragma unroll 1
-    for (unsigned d = 0; d < kHeadDim; d += 32U) {
-        Strip strip[4];
+    for (unsigned i = t / 32U; i < 256U && first + i < vectors; i += 8U) {
+        const uint2 b = reinterpret_cast<const uint2*>(v + (first + i) * kHeadDim)[t % 32U];
+        const unsigned mag[4] = {b.x & 0x7fffU, (b.x >> 16U) & 0x7fffU, b.y & 0x7fffU, (b.y >> 16U) & 0x7fffU};
+        const unsigned high = max(max(mag[0], mag[1]), max(mag[2], mag[3]));
+        const auto peak = __builtin_amdgcn_readfirstlane(static_cast<int>(scan_wave(high)));
+        const auto base = norm_scan::base_exponent(static_cast<unsigned>(peak));
+        bool wide = false;
+        unsigned long long sum = 0;
 #pragma unroll
-        for (unsigned i = 0; i < 4U; ++i) {
-            const std::uint64_t r = first + t / 4U + i * 64U;
-            // Duplicating the final vector for idle lanes leaves the max unchanged.
-            const auto row = r < vectors ? r : vectors - 1U;
-            strip[i] = *reinterpret_cast<const Strip*>(v + row * kHeadDim + d + (t % 4U) * 8U);
+        for (unsigned d = 0; d < 4U; ++d) {
+            const auto x = norm_scan::units(mag[d], base, wide);
+            sum += std::uint64_t{x} * x;
         }
-        if (d) core::lds_barrier();
+        const auto encoded = __any(wide) ? norm_scan::retry : norm_scan::encode(scan_wave(sum), base);
+        if (!(t % 32U)) partial[i] = encoded;
+    }
+    core::lds_barrier();
+    double ss = 0;
+    if (first + t < vectors) {
+        const auto encoded = partial[t];
+        if (encoded != norm_scan::retry) {
+            ss = norm_scan::restore(encoded);
+        } else {
+            // Wider exponents and all nonfinite inputs use the original
+            // ascending FP64 sum. A BF16 square is exact in binary64.
+            const auto* row = v + (first + t) * kHeadDim;
+#pragma unroll 1
+            for (unsigned d = 0; d < kHeadDim; d += 8U) {
+                using Strip = unsigned __attribute__((ext_vector_type(4)));
+                const Strip words = *reinterpret_cast<const Strip*>(row + d);
 #pragma unroll
-        for (unsigned i = 0; i < 4U; ++i) {
-            const unsigned r = t / 4U + i * 64U;
-            tile[r][(t % 4U) ^ ((r / 2U) % 4U)] = strip[i];
-        }
-        core::lds_barrier();
-#pragma unroll
-        for (unsigned i = 0; i < 4U; ++i) {
-            const Strip words = tile[t][i ^ ((t / 2U) % 4U)];
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) {
-                // A BF16 square is exact in FP64, even at the exponent
-                // extremes. Fusing its addition keeps the single rounding.
-                const double x = __uint_as_float(words[j] << 16);
-                const double y = __uint_as_float(words[j] & 0xffff0000U);
-                ss = __builtin_fma(x, x, ss);
-                ss = __builtin_fma(y, y, ss);
+                for (unsigned j = 0; j < 4U; ++j) {
+                    const double x = __uint_as_float(words[j] << 16);
+                    const double y = __uint_as_float(words[j] & 0xffff0000U);
+                    ss = __builtin_fma(x, x, ss);
+                    ss = __builtin_fma(y, y, ss);
+                }
             }
         }
     }
