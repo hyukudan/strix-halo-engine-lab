@@ -120,6 +120,8 @@ constexpr const char* exact_scope_files[] = {
     "src/spec/lookup/context_proposer.cpp",
     "include/strix/spec/lookup/index.hpp",
     "src/spec/lookup/index.cpp",
+    "include/strix/spec/suffix_automaton.hpp",
+    "src/spec/lookup/suffix_automaton.cpp",
     "include/strix/spec/selector/drafting.hpp",
     "src/spec/selector/drafting.cpp",
     "include/strix/spec/lane/draft_width.hpp",
