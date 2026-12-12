@@ -18,6 +18,34 @@ int main() try {
         return initialize_prefill_config({options, env});
     };
     {
+        Environment requested{{"STRIX_DFLASH_TAP_RING", "1"}, {"STRIX_DFLASH_TAP_BATCH", "0"},
+                              {"STRIX_DFLASH_TAP_TAIL", "1"}, {"STRIX_DFLASH_SURVIVAL_FEEDBACK", "1"},
+                              {"STRIX_PREFIX_CACHE_INTERMEDIATE_LIMIT", "1"}, {"STRIX_PREFIX_CACHE_REPLAY_TAIL", "64"}};
+        const auto snapshot = requested_prefill_environment([&](const char* key) -> const char* {
+            const auto it = requested.find(key);
+            return it == requested.end() ? nullptr : it->second.c_str();
+        });
+        auto options = plain;
+        options.http_serve = true;
+        options.dflash_directory = "drafter";
+        const auto json = serve::parse_json(effective_config_json(resolve(options, snapshot)));
+        const auto* draft = json.find("dflash_schedule_requests");
+        check(draft && draft->find("tap_ring")->as_bool() && draft->find("tap_tail")->as_bool() &&
+              !draft->find("tap_batch")->as_bool() && draft->find("survival_feedback")->as_bool() &&
+              draft->find("admission")->as_string() == "runtime-admission-required", "schedule inspection");
+        const auto* prefix = json.find("prefix_cache");
+        check(prefix && prefix->find("replay_tail_requested")->as_string() == "64" &&
+              prefix->find("replay_admission")->as_string() == "runtime-admission-required", "replay inspection");
+        const auto no_budget = serve::parse_json(effective_config_json(resolve(options, {{"STRIX_PREFIX_CACHE_REPLAY_TAIL", "64"}})));
+        check(no_budget.find("prefix_cache")->find("replay_admission")->as_string() == "no-intermediate-budget",
+              "suffix replay requires an intermediate budget");
+        options.baseline = true;
+        check(serve::parse_json(effective_config_json(resolve(options, snapshot))).find("dflash_schedule_requests")
+              ->find("admission")->as_string() == "baseline", "baseline suppresses draft schedules");
+        check(!serve::parse_json(effective_config_json(resolve(plain))).find("dflash_schedule_requests"),
+              "unrequested drafter changed inspection");
+    }
+    {
         namespace pr = qwen::profile;
         const auto lookup = [](const char*) -> const char* { return nullptr; };
         const auto fast = pr::resolve(pr::Name::fast, {{},lookup,false});

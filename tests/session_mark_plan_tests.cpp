@@ -348,6 +348,25 @@ void rendering_budget() {
           "inactive plans need no partial renderings");
 }
 
+void capture_schedule() {
+    using strix::cuda::qwen_prefix::capture_points;
+    const std::array<std::uint32_t, 4U> seams{19U, 28U, 39U, 66U};
+    for (unsigned n = 0U; n <= 128U; ++n)
+        for (const auto stride : {0U, 4U, 8U, 20U, 48U})
+            for (const auto start : {0U, 4U, 16U, 68U})
+                for (const auto guard : {1U, 8U, 64U, 500U}) {
+                    const auto grid = capture_points(n, 4U, start, stride, 31U);
+                    const auto selected = capture_points(n, 4U, start, stride, 31U, 2U, seams, guard);
+                    check(std::includes(grid.begin(), grid.end(), selected.begin(), selected.end()),
+                          "guard introduced a prefill stop");
+                    check(grid.empty() || (!selected.empty() && selected.back() == grid.back()),
+                          "guard displaced the original endpoint");
+                    check(selected.size() <= 4U, "guard exceeded root, end and intermediate budget");
+                }
+    check(capture_points(64U, 4U, 0U, 8U, 0U, 1U, {}, 8U) == Marks{48U, 60U},
+          "the latest existing stop strictly before the mutable suffix");
+}
+
 void option_parsing() {
     using strix::serve::parse_prefix_intermediate_limit;
     check(parse_prefix_intermediate_limit("0") == 0 && parse_prefix_intermediate_limit("2") == 2, "zero is an explicit limit");
@@ -370,6 +389,7 @@ int main() {
         message_rewind();
         guarded_replay();
         rendering_budget();
+        capture_schedule();
         option_parsing();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "session mark plan tests FAILED: %s\n", e.what());

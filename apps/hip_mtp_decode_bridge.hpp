@@ -421,6 +421,11 @@ struct MtpDecodeTargetParents final {
         bool width_adapt = false;
         HipMtpTargetStepObserver serial;
         std::function<void(HipMtpWindowVerifier&)> windows;
+        std::function<void(std::uint64_t)> prompt_rows;
+        void begin_prompt(std::uint64_t rows) const {
+            if (proposer) proposer->begin_sequence();
+            if (prompt_rows) prompt_rows(rows);
+        }
     } block_draft;
     // Set: serve requests after the calibration replay instead of the command-line request.
     MtpDecodeServe serve;
@@ -2269,7 +2274,7 @@ private:
         s.parents->tiled.reset_state();
         *s.session = s.parents->tiled.fresh;
         if (s.window) s.window->begin_session();
-        if (s.parents->block_draft.proposer) s.parents->block_draft.proposer->begin_sequence();
+        s.parents->block_draft.begin_prompt(s.request.prompt.size());
         s.target->replace_token_sampler({});
         // Predictor priming and cache checkpoints use the configured draft identity for every prompt.
         enable_draft_(*s.runtime, s.request.prompt, s.request.sampler);
@@ -4060,7 +4065,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         parents->tiled.reset_state();
                         session=parents->tiled.fresh;
                         if(window)window->begin_session();
-                        if(parents->block_draft.proposer)parents->block_draft.proposer->begin_sequence();
+                        parents->block_draft.begin_prompt(q.prompt.size());
                         target->replace_token_sampler({});
                         // Keep predictor priming/checkpoints identical under the shared cache identity.
                         if(parents->tiled.cache) parents->tiled.cache->set_retention(

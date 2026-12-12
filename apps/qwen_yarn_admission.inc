@@ -76,6 +76,12 @@ inline constexpr std::array yarn_environment_rules{
     // the restoration is admitted.
     YarnEnvironmentRule{"STRIX_MTP_COHORT_ACCEPT_GRAPH", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_DFLASH_GRAPH", YarnEnvironmentClass::off_switch, "0"},
+    // Sliding draft windows and bounded prefix reuse require their own rotary state qualification.
+    YarnEnvironmentRule{"STRIX_DFLASH_TAP_RING", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_DFLASH_TAP_BATCH", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_DFLASH_TAP_TAIL", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_DFLASH_SURVIVAL_FEEDBACK", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_PREFIX_CACHE_REPLAY_TAIL", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_MTP_RESIDENT_WINDOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_ACCEPT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_CONTINUATION", YarnEnvironmentClass::nonrotary, "0|1"},

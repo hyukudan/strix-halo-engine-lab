@@ -14,6 +14,7 @@
 #include "strix/prefix_state_cache.hpp"
 #include "strix/prefix_restore_plan.hpp"
 #include "strix/serve/prefix_cache_queue_binding.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include "strix/session_state_cache.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -891,6 +892,7 @@ public:
         r.tail = 1;
         r.max_intermediate = limit;
         r.message_starts = message_starts;
+        if (*limit) r.replay_tail = serve::prefix_replay_tail();
         const std::array<std::uint64_t, 1> roots{prefix_root_capture(root, plan_n_, plan_.rows)};
         r.joiners = roots;
         publication_marks_ = session::plan_marks(r);

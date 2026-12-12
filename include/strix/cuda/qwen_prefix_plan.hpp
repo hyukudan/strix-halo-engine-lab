@@ -20,7 +20,7 @@ inline std::uint64_t lookup_limit(std::uint64_t tokens) { return session::mark_l
 inline std::vector<std::uint64_t> capture_points(std::uint64_t tokens, std::uint32_t block,
     std::uint64_t restored, std::uint64_t stride, std::uint64_t root = 0,
     std::optional<std::uint64_t> max_intermediate = {},
-    std::span<const std::uint32_t> message_starts = {}) {
+    std::span<const std::uint32_t> message_starts = {}, std::uint64_t replay_tail = 0U) {
     validate_block(block);
     if (stride && stride % block) throw std::invalid_argument("--prefix-cache-stride must be 0 or a multiple of --prefix-cache-block");
     session::MarkPlanRequest request;
@@ -32,6 +32,12 @@ inline std::vector<std::uint64_t> capture_points(std::uint64_t tokens, std::uint
     request.tail = 2;
     request.max_intermediate = max_intermediate;
     request.message_starts = message_starts;
+    // Snap only to an existing prefill stop. With no stride, only the root and end are stops.
+    if (replay_tail && max_intermediate.value_or(0U)) {
+        request.replay_tail = replay_tail;
+        request.replay_grid = stride;
+        if (!stride) request.max_intermediate = 0U;
+    }
     return session::plan_marks(request);
 }
 

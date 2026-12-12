@@ -254,6 +254,7 @@ struct Held {
     b.stream = held.stream.get();
     b.projector = held.projector.get();
     b.tier = o.product_profile.profile;
+    b.schedule = profile::drafter::post_mix_schedule(b.tier, o.baseline);
     b.hidden = static_cast<std::uint32_t>(model.hidden_size);
     b.streams = static_cast<std::uint32_t>(model.hc_count);
     b.target_layers = static_cast<std::uint32_t>(model.hidden_layers);
@@ -343,11 +344,19 @@ struct TapStore {
             const auto row = resolve_dispatch_write(c, 0);
             const auto element = site->element_bytes(row.bytes);
             if (element == 0U) return "a tap row is neither BF16 nor FP32";
-            drafter->capture(layer, reinterpret_cast<const void*>(row.address), element, c.position,
-                             hip_execution_stream());
+            drafter->capture_step_row({layer, c.position, row.address, row.bytes, element,
+                                       row.allocation_generation, hip_execution_stream()});
             return nullptr;
         } catch (const std::exception&) {
             return "a tap copy failed";
+        }
+    }
+    [[nodiscard]] const char* finish_step() const noexcept {
+        try {
+            drafter->finish_step();
+            return nullptr;
+        } catch (const std::exception&) {
+            return "a tap step failed";
         }
     }
 };
@@ -416,7 +425,8 @@ public:
           drafter_(detail::binding(o, model, manifest, residency, held_)),
           stage_(next, drafter_, model.hidden_size, model.hc_count),
           taps_(stage_.site(), TapStore{&drafter_, &stage_.site()}, o.context_tokens, drafter_.context_rows()) {
-        taps_.set_floor(prompt_rows_);
+        if (drafter_.tap_tail()) taps_.begin_prompt(prompt_rows_);
+        else taps_.set_floor(prompt_rows_);
         // The prompt a tiled prefill computes in blocks never passes before_token(): its ids are the shortlist
         // head's context all the same.
         drafter_.context_tokens(o.tokens);
@@ -486,10 +496,10 @@ public:
                 ? "--dflash: a capture layer has no following layer whose input mix carries its block-input row "
                   "(--dflash-tap stream0 or mean reads the layer's own residual)"
                 : "--dflash: a capture layer has no MLP injection step in the serial plan");
-        // A command line request's prompt is known: its ids are the shortlist head's context, and only its last
-        // context rows are ever read. A served request's prompt is not: every block keeps its last context rows.
+        // The CLI knows its prompt here. A served lane receives the prompt length at admission.
         if (!o.http_serve) {
-            taps_.set_floor(o.tokens.size());
+            if (drafter_.tap_tail()) taps_.begin_prompt(o.tokens.size());
+            else taps_.set_floor(o.tokens.size());
             drafter_.context_tokens(o.tokens);
         }
         detail::record(std::cerr, "speculation", drafter_, site_, held_,
@@ -512,6 +522,8 @@ public:
     template <class Parents>
     void bind(Parents& parents) {
         parents.block_draft.proposer = proposer_;
+        if (drafter_.tap_tail())
+            parents.block_draft.prompt_rows = [this](std::uint64_t rows) { taps_.begin_prompt(rows); };
         // The binding's decision (speculation arm, not --baseline, STRIX_DFLASH_WIDTH_ADAPT) as the proposer holds it.
         parents.block_draft.width_adapt = drafter_.block_stats().adaptive;
         parents.block_draft.serial = [this](const ExecutionDispatchContext& c) { taps_.tap(c); };

@@ -21,6 +21,8 @@
 #include "strix/residual_precision_route.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/profile/drafter.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 #include "strix/family_unbound_levers.hpp"
 #include <iostream>
 #include "strix/serve/owner_admission.hpp"
@@ -229,6 +231,11 @@ inline Environment requested_prefill_environment(Get get) {
         if(const char* value=get(name); value && value[0]!='0') env.emplace(name,value);
     for (const auto& option : kPrefillOptions)
         if (const char* value = get(option.env.data())) env.emplace(option.env, value);
+    for (const auto key : {profile::drafter::kTapRingEnv, profile::drafter::kTapBatchEnv,
+                           profile::drafter::kTapTailEnv, profile::drafter::kSurvivalFeedbackEnv})
+        if (const char* value = get(key.data()); value && std::string_view(value) == "1") env.emplace(key, value);
+    for (const auto* key : {serve::kPrefixIntermediateEnv, "STRIX_PREFIX_CACHE_REPLAY_TAIL"})
+        if (const char* value = get(key); value && *value) env.emplace(key, value);
     if (const char* value = get("STRIX_PREFILL_HC_DOWN_I8"); value && std::string_view(value) == "1")
         env.emplace("STRIX_PREFILL_HC_DOWN_I8", value);
     return env;
@@ -3392,6 +3399,21 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         out << "\"mtp_paged_lookup\":" << mtp_paged_lookup_policy(o).dump() << ',';
     if (o.mtp.burst_depth) out << "\"mtp_burst_depth\":" << mtp_burst_depth_policy(o).dump() << ',';
     if (!o.mtp.block_drafter.empty()) out << "\"block_drafter_file\":" << mtp_block_drafter_policy(o).dump() << ',';
+    // Inspection knows the requests. Only the live adapter can admit a window, a physical saving and a width cut.
+    if (!o.dflash_directory.empty()) {
+        const auto schedule = profile::drafter::post_mix_schedule(o.product_profile.profile, o.baseline,
+            [&](const char* name) -> const char* {
+                const auto it = config.environment.find(name);
+                return it == config.environment.end() ? nullptr : it->second.c_str();
+            });
+        auto requests = serve::Json::object();
+        requests.set("tap_ring", serve::Json(schedule.ring_requested));
+        requests.set("tap_batch", serve::Json(schedule.batch_requested));
+        requests.set("tap_tail", serve::Json(schedule.tail_requested));
+        requests.set("survival_feedback", serve::Json(schedule.feedback_requested));
+        requests.set("admission", serve::Json(o.baseline ? "baseline" : "runtime-admission-required"));
+        out << "\"dflash_schedule_requests\":" << requests.dump() << ',';
+    }
     out << "\"measurement\":{\"logits_capture\":"
         << (config.environment.contains("STRIX_BITCALC_LOGITS_OUT") ? "true" : "false")
         << ",\"forced_tokens\":"
@@ -3424,6 +3446,12 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     prefix.set("budget",serve::Json(o.prefix_cache_host_bytes));
     prefix.set("retention",serve::Json(o.prefix_cache_retention));
     prefix.set("reason",serve::Json(o.prefix_cache_reason));
+    if (o.http_serve && config.environment.contains("STRIX_PREFIX_CACHE_REPLAY_TAIL")) {
+        const auto it = config.environment.find(serve::kPrefixIntermediateEnv);
+        const bool bounded = it != config.environment.end() && serve::parse_prefix_intermediate_limit(it->second) != 0U;
+        prefix.set("replay_tail_requested", serve::Json(config.environment.at("STRIX_PREFIX_CACHE_REPLAY_TAIL")));
+        prefix.set("replay_admission", serve::Json(bounded ? "runtime-admission-required" : "no-intermediate-budget"));
+    }
     const bool disk=o.prefix_cache && o.prefix_cache_host_bytes && o.prefix_cache_disk && !o.prefix_cache_dir.empty();
     prefix.set("disk",serve::Json(disk));
     prefix.set("certified_disk",serve::Json(disk && !o.baseline));
