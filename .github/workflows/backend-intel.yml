@@ -22,6 +22,7 @@ on:
       - 'src/vision/**'
       - 'include/strix/**'
       - 'data/devices/**'
+      - 'data/catalog/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
       - 'tests/backend_workflow_paths_tests.py'
@@ -35,6 +36,7 @@ on:
       - 'tests/intel_*'
       - 'tests/gpu_port_host_tests.cpp'
       - 'tests/vulkan*'
+      - 'tests/vulkan/**'
       - 'tests/metal*'
 
 permissions:
@@ -78,19 +80,47 @@ jobs:
 
   vulkan:
     runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        compiler: [glslangValidator, glslc, source, offline]
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools and Vulkan headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools
-      - name: Compile Vulkan reference and host tests
+      - name: Verify the SDK-free build
+        if: matrix.compiler == 'offline'
         run: |
           cmake -S . -B build/backend-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTRIX_BACKEND_VULKAN=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF \
+            -DSTRIX_VULKAN_HEADERS:PATH=OFF -DSTRIX_VULKAN_GLSL_COMPILER:FILEPATH=OFF \
             -DSTRIX_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=ON
-          cmake --build build/backend-vulkan --target strix_vulkan_core strix-gpu-port-host-tests
-          test -s build/backend-vulkan/strix_vulkan_rms.spv
+          cmake --build build/backend-vulkan --parallel 2 --target strix-vulkan-runtime-tests strix-vulkan-rms-tests
+          ctest --test-dir build/backend-vulkan --output-on-failure --no-tests=error -R '^strix-vulkan-'
+      - name: Install Vulkan tools, validation and CPU driver
+        if: matrix.compiler != 'offline'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools glslc spirv-tools \
+            mesa-vulkan-drivers vulkan-validationlayers
+      - name: Build and verify the scalar Vulkan operator
+        if: matrix.compiler != 'offline'
+        env:
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -f "$icd"
+          export VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd"
+          compiler=OFF
+          if [ "$COMPILER" != source ]; then compiler=$(command -v "$COMPILER"); fi
+          cmake -S . -B build/backend-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRIX_BACKEND_VULKAN=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF \
+            -DSTRIX_VULKAN_GLSL_COMPILER:FILEPATH="$compiler" -DSTRIX_VULKAN_SOFTWARE_TESTS=ON \
+            -DSTRIX_VULKAN_TEST_VALIDATION=ON -DSTRIX_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=ON
+          cmake --build build/backend-vulkan --parallel 2 --target strix-gpu-port-host-tests strix-vulkan-runtime-tests strix-vulkan-rms-tests
+          if [ "$COMPILER" != source ]; then
+            test -s build/backend-vulkan/strix_vulkan_rms.spv
+          fi
+          ctest --test-dir build/backend-vulkan --output-on-failure --no-tests=error \
+            -R '^strix-(gpu-port-|vulkan-)' -E '^strix-vulkan-software$'
+          ctest --test-dir build/backend-vulkan --output-on-failure --no-tests=error -R '^strix-vulkan-software$'
 
   metal:
     runs-on: macos-15

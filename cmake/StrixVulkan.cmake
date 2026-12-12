@@ -1,28 +1,47 @@
-option(STRIX_BACKEND_VULKAN "Build the Vulkan reference scaffold" OFF)
+option(STRIX_BACKEND_VULKAN "Build the Vulkan reference backend" OFF)
 include("${CMAKE_CURRENT_LIST_DIR}/StrixGpuPort.cmake")
+
+# Admission, lease lifetime and fence failure tests require no SDK or driver.
+if(BUILD_TESTING)
+    add_executable(strix-vulkan-runtime-tests tests/vulkan/runtime_tests.cpp)
+    target_link_libraries(strix-vulkan-runtime-tests PRIVATE strix_gpu_port)
+    strix_target_warnings(strix-vulkan-runtime-tests)
+    add_test(NAME strix-vulkan-runtime COMMAND strix-vulkan-runtime-tests)
+    set_tests_properties(strix-vulkan-runtime PROPERTIES LABELS "cpu;backend")
+endif()
 if(NOT STRIX_BACKEND_VULKAN)
     return()
 endif()
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR "The Vulkan reference scaffold currently targets Linux")
-endif()
 
-find_path(STRIX_VULKAN_HEADERS NAMES vulkan/vulkan.h
-    HINTS "$ENV{VULKAN_SDK}" PATH_SUFFIXES include REQUIRED)
-find_program(STRIX_VULKAN_GLSL_COMPILER NAMES glslangValidator glslc
+find_path(STRIX_VULKAN_HEADERS NAMES vulkan/vulkan.h HINTS "$ENV{VULKAN_SDK}" PATH_SUFFIXES include)
+find_program(STRIX_VULKAN_GLSL_COMPILER NAMES glslangValidator glslc glslang
     HINTS "$ENV{VULKAN_SDK}" PATH_SUFFIXES bin)
+find_program(STRIX_SPIRV_VAL NAMES spirv-val HINTS "$ENV{VULKAN_SDK}" PATH_SUFFIXES bin)
+
 set(_vulkan_shader "${PROJECT_SOURCE_DIR}/src/vulkan/core/rms_norm.comp")
 set(_vulkan_header "${CMAKE_CURRENT_BINARY_DIR}/strix_vulkan_rms_shader.hpp")
 set(_vulkan_embed "${CMAKE_CURRENT_LIST_DIR}/StrixGpuPortShader.cmake")
-add_library(strix_vulkan_core STATIC src/vulkan/core/backend.cpp
-    src/vulkan/core/backend_vulkan.cpp "${_vulkan_header}")
-target_link_libraries(strix_vulkan_core PUBLIC strix_gpu_port PRIVATE ${CMAKE_DL_LIBS})
-target_include_directories(strix_vulkan_core SYSTEM PRIVATE "${STRIX_VULKAN_HEADERS}")
+add_library(strix_vulkan_core STATIC src/vulkan/core/backend.cpp "${_vulkan_header}")
+target_link_libraries(strix_vulkan_core PUBLIC strix_gpu_port)
 target_include_directories(strix_vulkan_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_compile_definitions(strix_vulkan_core PRIVATE STRIX_HAVE_VULKAN=1)
+target_compile_definitions(strix_vulkan_core PRIVATE STRIX_VULKAN_SHADER_INFO=1)
 strix_target_warnings(strix_vulkan_core)
 
-if(STRIX_VULKAN_GLSL_COMPILER)
+set(_vulkan_native 0)
+if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND STRIX_VULKAN_HEADERS
+   AND EXISTS "${STRIX_VULKAN_HEADERS}/vulkan/vulkan.h")
+    set(_vulkan_native 1)
+    target_sources(strix_vulkan_core PRIVATE src/vulkan/core/backend_vulkan.cpp)
+    target_link_libraries(strix_vulkan_core PRIVATE ${CMAKE_DL_LIBS})
+    target_include_directories(strix_vulkan_core SYSTEM PRIVATE "${STRIX_VULKAN_HEADERS}")
+    target_compile_definitions(strix_vulkan_core PRIVATE STRIX_HAVE_VULKAN=1)
+else()
+    message(STATUS "Vulkan native headers or platform loader unavailable. Building offline checks and refusal stub.")
+endif()
+
+set(_vulkan_compiled 0)
+if(STRIX_VULKAN_GLSL_COMPILER AND EXISTS "${STRIX_VULKAN_GLSL_COMPILER}")
+    set(_vulkan_compiled 1)
     get_filename_component(_vulkan_compiler "${STRIX_VULKAN_GLSL_COMPILER}" NAME_WE)
     set(_vulkan_spirv "${CMAKE_CURRENT_BINARY_DIR}/strix_vulkan_rms.spv")
     if(_vulkan_compiler STREQUAL "glslc")
@@ -32,16 +51,52 @@ if(STRIX_VULKAN_GLSL_COMPILER)
     endif()
     add_custom_command(OUTPUT "${_vulkan_spirv}"
         COMMAND "${STRIX_VULKAN_GLSL_COMPILER}" ${_vulkan_flags} -o "${_vulkan_spirv}" "${_vulkan_shader}"
-        DEPENDS "${_vulkan_shader}" VERBATIM)
+        DEPENDS "${_vulkan_shader}" "${STRIX_VULKAN_GLSL_COMPILER}" VERBATIM)
     set(_vulkan_mode spirv)
     set(_vulkan_input "${_vulkan_spirv}")
     target_compile_definitions(strix_vulkan_core PRIVATE STRIX_VULKAN_HAS_SPIRV=1)
 else()
-    message(STATUS "Vulkan GLSL compiler unavailable: embedding checked source; RMSNorm dispatch will refuse")
+    message(STATUS "Vulkan GLSL compiler unavailable. Embedding checked source. RMSNorm dispatch will refuse.")
     set(_vulkan_mode glsl)
     set(_vulkan_input "${_vulkan_shader}")
 endif()
 add_custom_command(OUTPUT "${_vulkan_header}"
     COMMAND "${CMAKE_COMMAND}" "-DMODE=${_vulkan_mode}" "-DINPUT=${_vulkan_input}"
-        "-DOUTPUT=${_vulkan_header}" -P "${_vulkan_embed}"
+        "-DOUTPUT=${_vulkan_header}" "-DVULKAN_COMPILER=${STRIX_VULKAN_GLSL_COMPILER}" -P "${_vulkan_embed}"
     DEPENDS "${_vulkan_input}" "${_vulkan_embed}" VERBATIM)
+
+if(BUILD_TESTING)
+    add_executable(strix-vulkan-rms-tests tests/vulkan/rms_norm_tests.cpp)
+    target_link_libraries(strix-vulkan-rms-tests PRIVATE strix_vulkan_core)
+    strix_target_warnings(strix-vulkan-rms-tests)
+    if(MSVC)
+        target_compile_options(strix-vulkan-rms-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-vulkan-rms-tests PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME strix-vulkan-build COMMAND strix-vulkan-rms-tests build ${_vulkan_native} ${_vulkan_compiled})
+    set_tests_properties(strix-vulkan-build PROPERTIES LABELS "cpu;backend")
+    if(_vulkan_compiled)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME strix-vulkan-shader-interface
+                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/vulkan/shader_interface.py" "${_vulkan_spirv}")
+            set_tests_properties(strix-vulkan-shader-interface PROPERTIES LABELS "cpu;backend")
+        endif()
+        if(STRIX_SPIRV_VAL)
+            add_test(NAME strix-vulkan-spirv-val COMMAND "${STRIX_SPIRV_VAL}" --target-env vulkan1.1 "${_vulkan_spirv}")
+            set_tests_properties(strix-vulkan-spirv-val PROPERTIES LABELS "cpu;backend")
+        endif()
+    endif()
+
+    # Ordinary CTest runs never open a system driver. Explicit software runs
+    # use a supplied CPU library or a loader isolated to a CPU ICD by CI.
+    option(STRIX_VULKAN_SOFTWARE_TESTS "Run the native RMSNorm fixture on a CPU Vulkan implementation" OFF)
+    option(STRIX_VULKAN_TEST_VALIDATION "Require validation in the software test" OFF)
+    set(STRIX_VULKAN_TEST_LOADER "" CACHE FILEPATH "Optional absolute path to the software Vulkan library")
+    if(_vulkan_native AND STRIX_VULKAN_SOFTWARE_TESTS)
+        add_test(NAME strix-vulkan-software COMMAND strix-vulkan-rms-tests software
+            "${STRIX_VULKAN_TEST_LOADER}" "$<BOOL:${STRIX_VULKAN_TEST_VALIDATION}>")
+        set_tests_properties(strix-vulkan-software PROPERTIES LABELS "cpu;backend;exactness" TIMEOUT 240)
+    endif()
+endif()

@@ -36,6 +36,7 @@ REQUIRED = {
         "tests/inkling2/**"
     ],
     ".github/workflows/backend-intel.yml": [
+        "data/catalog/**",
         "src/core/**",
         "src/exec/**",
         "src/attn_core/**",
@@ -60,6 +61,7 @@ REQUIRED = {
         "tests/intel_*",
         "tests/gpu_port_host_tests.cpp",
         "tests/vulkan*",
+        "tests/vulkan/**",
         "tests/metal*"
     ]
 }
