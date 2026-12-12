@@ -25,7 +25,8 @@
 // the outputs; rank 1 holds the DiT weights and serves the requests of rank 0 in lockstep (BEGIN: layout + refined
 // text; STEP: sigma + stream inputs, then both ranks run the forward; VAE: normalized latent, rank 1 decodes the calls
 // [n/2 + shift, n) of the canonical order and streams each piece (chunk canvas or a cut chunk's tiles) to rank 0's frame
-// assembler as soon as it is ready; END). Rank 1 keeps no state across invocations, so the
+// assembler as soon as it is ready. FAST24 can instead partition whole temporal blocks,
+// exchange the shifted boundary on odd layers and gather RGB frames. Rank 1 keeps no state across invocations, so the
 // resume is rank 0's alone.
 #include <algorithm>
 #include <array>
@@ -100,6 +101,7 @@ struct Args {
     strix::h3::dist::PairOptions pair;
     int vae_shift = 1;            // world 2: decoder calls moved from rank 1 to rank 0 (split at n / 2 + shift)
     bool fast_vae = false;        // h3-vae-fast24-v1 (FAST-class): the distilled 24-layer decoder, whole clip in one pass
+    bool fast_shard = false;      // two ranks, whole temporal blocks
     std::string fast_vae_weights;
     std::string decode_only;      // dir with latent_video_f32.bin + latent_audio_f32.bin: VAE + outputs only (1 node)
     // accelerated forms (FAST-class, default off = dense): h3-turbo-v4-bypass and h3-fbc-v1
@@ -141,7 +143,8 @@ void usage() {
         "               FAST-class: preset strength / steps from the identity, Euler simple; file from H3_MODELS by default)\n"
         "              [--fbc 0.08 | --fbc-observe]\n"
         "              [--sparse 0.75 [--sparse-dense-layers 39-42] [--sparse-dense-calls 3] [--sparse-kv full|pruned]]\n"
-        "              [--fast-vae [--fast-vae-weights F]] (h3-vae-fast24-v1, FAST-class) [--decode-only LATENT_DIR (1 node)]\n"
+        "              [--fast-vae [--fast-vae-weights F] [--fast-vae-shard off|temporal]] (h3-vae-fast24-v1, FAST-class)\n"
+        "              [--decode-only LATENT_DIR (1 node)]\n"
         "              [--dump-velocity] (per step: <out>/velocity/step_NN_{video,audio}_neg_v_bf16.bin + index.txt)\n"
         "              [--dit single|dist] [--world 1|2 --rank R --transport usb4auto|usb4gpu|usb4-host|emulate] [--vae-shift 1]\n"
         "              [--pair-staging copy|coherent] [--pair-crc inline|deferred]\n"
@@ -201,6 +204,11 @@ Args parse(int argc, char** argv) {
         else if (k == "--ckpt") a.ckpt = val();
         else if (k == "--vae") a.vae_video = val();
         else if (k == "--fast-vae") a.fast_vae = true;
+        else if (k == "--fast-vae-shard") {
+            const auto v = val();
+            if (v != "off" && v != "temporal") throw std::invalid_argument("--fast-vae-shard must be off or temporal");
+            a.fast_shard = v == "temporal";
+        }
         else if (k == "--fast-vae-weights") a.fast_vae_weights = val();
         else if (k == "--decode-only") a.decode_only = val();
         else if (k == "--dump-velocity") a.dump_velocity = true;
@@ -288,8 +296,10 @@ Args parse(int argc, char** argv) {
     if (a.transport != "usb4auto" && a.transport != "usb4gpu" && a.transport != "usb4-host" && a.transport != "emulate")
         throw std::runtime_error("--transport usb4auto | usb4gpu | usb4-host | emulate");
     if (a.pair.coherent && a.world != 2) throw std::invalid_argument("coherent K/V requires --world 2");
-    if (a.prune_sparse_kv && (!a.sparse || a.world != 2 || a.dit != "dist"))
-        throw std::invalid_argument("--sparse-kv pruned requires --sparse, --dit dist and --world 2");
+    if (a.prune_sparse_kv && (!a.sparse || a.world != 2))
+        throw std::invalid_argument("--sparse-kv pruned requires --sparse and --world 2");
+    if (a.fast_shard && (!a.fast_vae || a.world != 2))
+        throw std::invalid_argument("--fast-vae-shard temporal requires --fast-vae and --world 2");
     if (!a.decode_only.empty() && a.world != 1) throw std::runtime_error("--decode-only: one node");
     const bool needs_prompt = a.decode_only.empty() && (a.rank == 0 || (a.world == 2 && a.transport == "emulate"));
     if (needs_prompt && a.tok.empty()) throw std::runtime_error("tokenizer dir required (--tok or H3_TOKENIZER_DIR)");
@@ -500,6 +510,7 @@ std::string shared_assets(const Args& a) {
     o << "accel turbo=" << a.turbo << " strength=" << hexf(a.strength) << " fbc=" << a.fbc << " observe=" << a.fbc_observe
       << " threshold=" << hexf(a.fbc_threshold) << "\n";
     o << "pair staging=" << a.pair.coherent << " defer=" << a.pair.defer_crc << " prune=" << a.prune_sparse_kv << "\n";
+    if (a.fast_shard) o << "temporal=" << vae::fast::kIdentity << " " << content_id(a.fast_vae_weights) << "\n";
     if (a.sparse) o << "sparse tau=" << hexf(a.sparse_tau) << " dense_calls=" << a.sparse_dense_calls << " dense_layers=" << a.sparse_dense_layers << "\n";
     return o.str();
 }
@@ -582,6 +593,21 @@ std::uint64_t fnv_vec(const std::vector<T>& v) {
     return fnv64(v.data(), v.size() * sizeof(T));
 }
 
+// One digest per FP32 frame before conversion to RGB. The same sequence
+// is emitted by the whole decoder and by the two temporal ranges.
+void report_frames(const std::vector<float>& frames, std::size_t plane, unsigned first) {
+    const auto count = frames.size() / (3U * plane);
+    std::ostringstream line;
+    line << "[vae-fp32] first=" << first << " hashes=" << std::hex;
+    for (std::size_t f = 0; f < count; ++f) {
+        auto h = std::uint64_t{0xcbf29ce484222325ULL};
+        for (std::size_t c = 0; c < 3; ++c)
+            h = fnv64(frames.data() + (c * count + f) * plane, plane * sizeof(float), h);
+        line << h << '/';
+    }
+    std::printf("%s\n", line.str().c_str());
+}
+
 std::uint32_t f2bits(float f) {
     std::uint32_t u;
     std::memcpy(&u, &f, 4);
@@ -662,7 +688,9 @@ private:
 
 #ifdef H3_CLIP_DIST
 // ---- two-node control protocol over the communicator's symmetric host exchange (both ranks call in lockstep)
-enum Cmd : std::uint32_t { kReady = 1, kBegin = 2, kStep = 3, kVae = 4, kEnd = 5, kHello = 6 };
+enum Cmd : std::uint32_t {
+    kReady = 1, kBegin = 2, kStep = 3, kVae = 4, kEnd = 5, kHello = 6, kPrepareFast = 7, kFastVae = 8
+};
 constexpr std::uint64_t kCtlMagic = 0x48334c4950ULL;  // "H3CLIP"
 struct Ctl {
     std::uint64_t magic = kCtlMagic;
@@ -680,6 +708,33 @@ class Link {
 public:
     explicit Link(sd::Communicator& c) : c_(c) {}
     sd::Communicator& comm() { return c_; }
+    vae::fast::TemporalShard temporal(const vae::fast::TemporalPlan& plan) {
+        return {plan, [this, rank = plan.rank](unsigned layer, vae::fast::Boundary direction,
+                                  void* device, void* scratch, std::size_t bytes, void* stream) {
+            const bool returning = direction == vae::fast::Boundary::attention;
+            const bool sending = returning ? rank == 1 : rank == 0;
+            const auto s = static_cast<hipStream_t>(stream);
+            try {
+                for (std::size_t off = 0; off < bytes;) {
+                    const auto n = std::min(bytes - off, c_.max_bytes());
+                    const auto identity = tag(sd::TagKind::raw_slots, 0xD000U + layer * 2U + unsigned(returning));
+                    auto* data = static_cast<std::byte*>(device) + off;
+                    if (!c_.transfer(s, sending, data, n, identity)) {
+                        // A direct engine without one-way support gets a
+                        // symmetric exchange. QKV is dead on both edges.
+                        if (!sending && hipMemsetAsync(scratch, 0, n, s) != hipSuccess)
+                            throw std::runtime_error("h3 clip: temporal padding");
+                        c_.exchange(s, sending ? data : scratch, sending ? scratch : data, n, identity);
+                    }
+                    off += n;
+                }
+            } catch (...) {
+                c_.cancel_pending("h3 clip: temporal transfer failed");
+                static_cast<void>(hipStreamSynchronize(s));
+                throw;
+            }
+        }};
+    }
     Ctl ctl(const Ctl& mine) {
         Ctl peer;
         c_.exchange_host(std::as_bytes(std::span<const Ctl>(&mine, 1)), std::as_writable_bytes(std::span<Ctl>(&peer, 1)),
@@ -715,6 +770,32 @@ private:
     sd::Communicator& c_;
     std::uint64_t req_ = 1;
 };
+
+std::vector<std::uint8_t> temporal_decode(Link& link, vae::fast::GpuDecoder& decoder,
+    const vae::fast::TemporalPlan& plan, const vae::H16& z, bool dump, double& seconds, double& gather) {
+    const auto shard = link.temporal(plan);
+    const auto plane = std::size_t(plan.h) * std::size_t(plan.w) * 256U;
+    auto frames = decoder.decode(z, plan.count, plan.h, plan.w, &seconds, &shard);
+    link.comm().check_exchanges();
+    if (frames.size() != 3U * std::size_t(plan.frames()) * plane)
+        throw std::runtime_error("h3 clip: temporal frame count");
+    const auto t0 = now_s();
+    if (dump) report_frames(frames, plane, unsigned(decoder.frames(plan.first)));
+    auto rgb = vae::rgb24(frames, plane);
+    if (plan.rank) {
+        link.bcast(rgb.data(), rgb.size(), true);
+    } else {
+        const auto count = std::size_t(decoder.frames(plan.total_t)) * 3U * plane;
+        const auto own = rgb.size();
+        rgb.resize(count);
+        link.bcast(rgb.data() + own, count - own, false);
+    }
+    gather = now_s() - t0;
+    std::printf("[vae] FAST24 rank %d latents [%d,%d) rows %u, even layers local, odd layers %zu B state + %zu B attention, "
+                "decode %.3f s, RGB gather %.3f s\n", plan.rank, plan.first, plan.first + plan.count, plan.rows,
+                plan.state_bytes(), plan.attention_bytes(), seconds, gather);
+    return rgb;
+}
 
 std::uint64_t accel_flags(const Args& a) {
     return (a.turbo ? 1ULL : 0ULL) | (a.fbc ? 2ULL : 0ULL) | (a.fbc_observe ? 4ULL : 0ULL) | (a.sparse ? 8ULL : 0ULL) |
@@ -971,6 +1052,8 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
     blk::ForwardPlanConfig pcfg;
     std::vector<std::uint16_t> text;
     Ctl reply;
+    std::future<strix::h3::Timed<std::unique_ptr<vae::fast::GpuDecoder>>> fast_job;
+    auto load_fast = [&] { return std::make_unique<vae::fast::GpuDecoder>(a.fast_vae_weights); };
     bool hello = false;
     for (;;) {
         const Ctl c = link.ctl(reply);
@@ -1078,6 +1161,25 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
                 comm.cancel_pending("h3 clip rank 1: sparse call / layers differ");
                 throw std::runtime_error("h3 clip rank 1: the sparse model call / layer count differs between the ranks");
             }
+        } else if (c.cmd == kPrepareFast) {
+            if (!a.fast_shard || fast_job.valid()) throw std::runtime_error("h3 clip: unexpected FAST24 preload");
+            fast_job = strix::h3::start_alongside(load_fast);
+        } else if (c.cmd == kFastVae) {
+            if (!a.fast_shard || c.a[0] > 4096 || c.a[1] > 256 || c.a[2] > 256)
+                throw std::runtime_error("h3 clip: unexpected FAST24 geometry");
+            R.reset();
+            acc.reset();
+            turbo.reset();
+            model.reset();
+            if (pre.valid()) pre.get().reset();
+            const auto plan = vae::fast::temporal_plan(int(c.a[0]), int(c.a[1]), int(c.a[2]), 1);
+            if (c.a[3] != unsigned(plan.cut) || c.a[4] != plan.latent_size())
+                throw std::runtime_error("h3 clip: FAST24 plan mismatch");
+            vae::H16 z(plan.latent_size());
+            link.bcast(z.data(), z.size() * 2U, false);
+            auto decoder = fast_job.valid() ? fast_job.get().value : load_fast();
+            double seconds = 0, gather = 0;
+            static_cast<void>(temporal_decode(link, *decoder, plan, z, c.a[5] != 0, seconds, gather));
         } else if (c.cmd == kVae) {
             R.reset();
             acc.reset();
@@ -1197,11 +1299,8 @@ int run_decode_only(const Args& a) {
     const std::size_t plane = static_cast<std::size_t>(a.height) * a.width;
     const std::size_t F = frames.size() / (3 * plane);
     if (F * 3 * plane != frames.size() || F == 0) throw std::runtime_error("decode-only: decoder frame count");
-    std::vector<std::uint8_t> rgb(F * plane * 3);
-    for (std::size_t f = 0; f < F; ++f)
-        for (std::size_t i = 0; i < plane; ++i)
-            for (std::size_t c = 0; c < 3; ++c)
-                rgb[(f * plane + i) * 3 + c] = static_cast<std::uint8_t>(std::clamp(frames[(c * F + f) * plane + i] * 255.0F, 0.0F, 255.0F));
+    if (a.dump_velocity && a.fast_vae) report_frames(frames, plane, 0);
+    auto rgb = vae::rgb24(frames, plane);
     write_bin(od / "frames_rgb24.raw", rgb.data(), rgb.size());
     write_wav(od / "audio.wav", wave, 2, 32000);
     write_previews(od, rgb, F, a.width, a.height);
@@ -1429,8 +1528,8 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             vload_bg = t.seconds;
             return std::move(t.value);
         };
-        // the VAE stage's measured (else modelled) time of THIS route (36L: calls split over the ranks; fast 24L: the
-        // whole clip on rank 0 alone)
+        // Keep the whole-clip estimate for FAST24 until a sharded run
+        // supplies a local timing. Do not assume a speedup for admission.
         auto vae_estimate = [&]() {
             const int calls = vae::make_plan(tm.latent_t, lh, lw).calls();
             const double rec_vae = read_timings(od / "timing.txt").vae_s;
@@ -1645,8 +1744,16 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             const std::size_t nsteps = sig.size() - 1;
             // The video VAE loads on a thread during sampling; decoding waits for it. Only when the remaining steps and
             // the VAE stage are predicted to fit the budget (a budget stop waits for the load before it returns).
-            if (!a.serial_vae && left() > static_cast<double>(nsteps - carry.next) * step_est * 1.15 + vae_estimate())
+            if (!a.serial_vae && left() > static_cast<double>(nsteps - carry.next) * step_est * 1.15 + vae_estimate()) {
                 vae_job = strix::h3::start_alongside(load_video_vae);
+#ifdef H3_CLIP_DIST
+                if (a.fast_shard && tm.latent_t > 5) {
+                    Ctl c;
+                    c.cmd = kPrepareFast;
+                    peer_link()->ctl(c);
+                }
+#endif
+            }
             const double setup_s = now_s() - t_all;
             while (carry.next < nsteps) {
                 // one step at a time; checkpoint after each; stop when the next step would not fit (every step, also
@@ -1709,6 +1816,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
         t0 = now_s();
         const double t_vae0 = t0;
         std::vector<float> frames;
+        std::vector<std::uint8_t> rgb;
         double vdec_s = 0, vload_s = 0, vgather_s = 0;
         std::vector<float> wave;
         double adec_ms = 0, aload_s = 0;
@@ -1722,7 +1830,25 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             vae::H16 z(final_video.size());
             for (std::size_t i = 0; i < z.size(); ++i) z[i] = vae::f2h(final_video[i]);  // the VAE's fp16 input
 #ifdef H3_CLIP_DIST
-            if (ctx.world2() && !a.fast_vae) {
+            if (a.fast_shard && tm.latent_t > 5) {
+                Link* link = peer_link();
+                const auto own = vae::fast::temporal_plan(tm.latent_t, lh, lw, 0);
+                const auto peer = vae::fast::temporal_plan(tm.latent_t, lh, lw, 1);
+                auto tail = vae::fast::local_latents(peer, z);
+                Ctl c;
+                c.cmd = kFastVae;
+                c.a[0] = unsigned(tm.latent_t);
+                c.a[1] = unsigned(lh);
+                c.a[2] = unsigned(lw);
+                c.a[3] = unsigned(own.cut);
+                c.a[4] = tail.size();
+                c.a[5] = a.dump_velocity;
+                link->ctl(c);
+                link->bcast(tail.data(), tail.size() * 2U, true);
+                VideoVae pre = take_vae();
+                vload_s = now_s() - t0;
+                rgb = temporal_decode(*link, *pre.fast, own, vae::fast::local_latents(own, z), a.dump_velocity, vdec_s, vgather_s);
+            } else if (ctx.world2() && !a.fast_vae) {
                 Link* link = peer_link();
                 // calls split at n/2 + shift (shift = calls moved to rank 0; rank 0 also runs the audio VAE); rank 1
                 // streams its pieces (chunk canvases / the cut chunk's tiles) while it decodes, a receive thread here
@@ -1792,7 +1918,8 @@ int run_rank0(const Args& a, RankCtx& ctx) {
                     now_s() - tj);
             } else
 #endif
-            if (a.fast_vae) {  // h3-vae-fast24-v1: the whole clip in one pass on rank 0 (world 2: rank 1 only gets END)
+            if (a.fast_vae) {
+                if (a.fast_shard) std::printf("[vae] FAST24 one temporal block, decoding locally\n");
                 VideoVae pre = take_vae();
                 vload_s = now_s() - t0;
                 frames = pre.fast->decode(z, tm.latent_t, lh, lw, &vdec_s);
@@ -1804,7 +1931,8 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             }
         }
         const std::size_t plane = static_cast<std::size_t>(a.height) * a.width;
-        const std::size_t F = frames.size() / (3 * plane);
+        const std::size_t F = (rgb.empty() ? frames.size() : rgb.size()) / (3 * plane);
+        if (a.dump_velocity && a.fast_vae && rgb.empty()) report_frames(frames, plane, 0);
         std::printf("[vae] video: load %.1f s, decode %.1f s -> %zu frames %dx%d\n", vload_s, vdec_s, F, a.width, a.height);
         if (vload_bg >= 0) std::printf("[vae] video decoder loaded during sampling in %.1f s (load above = the wait for it)\n", vload_bg);
         std::fflush(stdout);
@@ -1815,13 +1943,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
 
         // ---- 4. dump: uint8 RGB as the reference's video save ((x * 255).clamp(0, 255).byte(): truncation)
         t0 = now_s();
-        std::vector<std::uint8_t> rgb(F * plane * 3);
-        for (std::size_t f = 0; f < F; ++f)
-            for (std::size_t i = 0; i < plane; ++i)
-                for (std::size_t c = 0; c < 3; ++c) {
-                    const float v = std::clamp(frames[(c * F + f) * plane + i] * 255.0F, 0.0F, 255.0F);
-                    rgb[(f * plane + i) * 3 + c] = static_cast<std::uint8_t>(v);
-                }
+        if (rgb.empty()) rgb = vae::rgb24(frames, plane);
         write_bin(std::filesystem::path(a.out) / "frames_rgb24.raw", rgb.data(), rgb.size());
         write_wav(std::filesystem::path(a.out) / "audio.wav", wave, 2, 32000);
         write_previews(od, rgb, F, a.width, a.height);
