@@ -69,6 +69,50 @@ private:
     }
 };
 
+void model_catalog(const fs::path& data) {
+    const auto entries = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto matrix = support::load(data / "support/matrix.toml");
+    const auto catalog = strix::model::bindings();
+    const auto routes = strix::model::launch_routes();
+    require(catalog.size() == entries.size(), "one binding per registry description");
+    for (const auto& entry : entries) {
+        const auto bound = [&](const auto& row) { return row.describes(entry); };
+        require(std::ranges::count_if(catalog, bound) == 1, "model binding and registry disagree");
+        const auto& binding = *std::ranges::find_if(catalog, bound);
+        auto wrong = entry;
+        wrong.family += "_other";
+        require(!binding.describes(wrong), "description ID alone cannot admit a different family");
+        if (entry.family == "qwen35" || entry.id == "inkling2_small")
+            require(binding.engine_key.empty(), "no implicit dense or inspection-only service");
+        if (entry.id == "inkling2_mini")
+            require(binding.engine_key == entry.id, "Mini keeps its own installer key");
+    }
+    for (const auto& route : routes) {
+        const bool serving = route.function == "serve";
+        const auto accepts = [&](const auto& entry) { return route.matches(entry, serving, route.backend); };
+        const auto entry = std::ranges::find_if(entries, accepts);
+        require(entry != entries.end(), "launcher source absent from registry");
+        auto missing_app = *entry;
+        missing_app.apps.clear();
+        require(!accepts(missing_app) && !route.matches(*entry, !serving, {}) &&
+                !route.matches(*entry, serving, "absent"), "launcher requires source, function and backend");
+        require(std::ranges::any_of(matrix.rows, [&](const auto& row) {
+            return row.family == route.family && row.backend == route.backend && row.function == route.function;
+        }), "launcher has no matching support contract");
+    }
+    // Sharing a source or changing a known ID's family cannot confer admission.
+    for (auto entry : entries) {
+        if (entry.id != "inkling2_small") continue;
+        for (const auto& route : routes) {
+            entry.apps = {std::string(route.source)};
+            require(!route.matches(entry, false, {}), "inspection-only shape inherited a Mini route");
+            entry.id = "qwen3_8_27b";
+            require(!route.matches(entry, false, {}), "known ID changed family");
+            entry.id = "inkling2_small";
+        }
+    }
+}
+
 void parsing() {
     require(parse({"--version"}).verb == Verb::version, "version alias");
     require(parse({"version"}).verb == Verb::version, "version command");
@@ -1150,6 +1194,7 @@ int main() {
         const Probes probes;
         const ExecutableExists exists = [](const auto&) { return true; };
         parsing();
+        model_catalog(STRIX_CLI_BUILD_DATA);
         inspection(STRIX_CLI_FIXTURE, probes, exists);
         support_policy(STRIX_CLI_FIXTURE, exists);
         launch(STRIX_CLI_FIXTURE, exists);

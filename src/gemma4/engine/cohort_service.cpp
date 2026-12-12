@@ -7,6 +7,7 @@
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/greedy_row_selection.hpp"
+#include "strix/serve/model_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
 
 #include <algorithm>
@@ -242,7 +243,7 @@ class PlainService final : public sv::SessionService {
 public:
     PlainService(const ServePreparation& p, SessionAssets assets, const std::string& input)
         : assets_(std::move(assets)), settings_(p),
-          stops_{assets_.tokenizer->find("<eos>"), assets_.tokenizer->find("<turn|>")},
+          stops_(gemma4::serve::stop_tokens(*assets_.tokenizer)),
           backend_(std::make_unique<Slots>(*assets_.backend), assets_.backend->config().max_positions, kFrame,
                    static_cast<std::uint32_t>(cohort_serve_slots(p.deployment_slots)),
                    [](Slots& slots, const sv::CohortPrefillScope& scope, bool) { slots.prefill_scope(scope); }, kRows),
@@ -278,16 +279,11 @@ private:
         const auto& request = settings_.options.request;
         config.deployment = router_deployment(settings_.deployment, *assets_.backend, request, bool(assets_.drafts),
                                               strix::profile::name(settings_.options.profile.name));
-        config.default_temperature = request.sampling.temperature;
-        config.default_top_p = request.sampling.top_p;
-        config.default_top_k = request.sampling.top_k;
-        config.default_min_p = request.sampling.min_p;
-        config.default_seed = request.sampling.seed;
-        config.float_sampling_parameters = true;
+        sv::apply_sampling_defaults(config, request.sampling.policy());
         config.default_max_tokens = static_cast<std::uint32_t>(request.max_tokens);
         config.strict_context_limit = true;
         config.request_timings = true;
-        config.stop_tokens.assign(stops_.begin(), stops_.end());
+        config.stop_tokens = stops_;
         config.responses = false;
         config.ollama_api = false;
         config.validate_request = [](const sv::HttpRequest& req, const sv::Json& body) {
@@ -301,7 +297,7 @@ private:
 
     SessionAssets assets_;
     ServePreparation settings_;
-    std::array<std::uint32_t, 2> stops_;
+    std::vector<std::uint32_t> stops_;
     sv::FixedKvCohort<Slots> backend_;
     sv::GenerationQueue queue_;
     sv::CohortSession session_;

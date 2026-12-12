@@ -1,4 +1,5 @@
 #include "strix/qwen35/config.hpp"
+#include "strix/weight/gguf_metadata.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -15,9 +16,9 @@ namespace {
 std::uint32_t number(const gguf::FileInfo& info, const std::string& key) {
     const auto* e = info.find_metadata(key);
     if (e == nullptr) bad(key, "missing");
-    if (!e->unsigned_value.has_value() || *e->unsigned_value == 0 || *e->unsigned_value > 0xFFFFFFFFULL)
-        bad(key, "not a positive 32-bit integer");
-    return static_cast<std::uint32_t>(*e->unsigned_value);
+    const auto value = weight::gguf_u32(e, 1U);
+    if (!value) bad(key, "not a positive 32-bit integer");
+    return *value;
 }
 
 double real(const gguf::FileInfo& info, const std::string& key) {
@@ -31,8 +32,7 @@ double real(const gguf::FileInfo& info, const std::string& key) {
 }  // namespace
 
 Config config_from_gguf(const gguf::FileInfo& info) {
-    const auto* arch = info.find_metadata("general.architecture");
-    if (arch == nullptr || !arch->string_value.has_value() || *arch->string_value != kArchitecture)
+    if (!weight::GgufMetadata{info}.architecture_is(kArchitecture))
         bad("general.architecture", std::string("expected \"") + kArchitecture + "\"");
     Config c;
     const std::string p = std::string(kArchitecture) + ".";
@@ -54,10 +54,9 @@ Config config_from_gguf(const gguf::FileInfo& info) {
     const auto inner = number(info, p + "ssm.inner_size");
     c.full_attention_interval = number(info, p + "full_attention_interval");
     // nextn_predict_layers may legitimately be 0 (no MTP), so it is read without the positivity rule.
-    const auto* nextn = info.find_metadata(p + "nextn_predict_layers");
-    if (nextn == nullptr || !nextn->unsigned_value.has_value() || *nextn->unsigned_value > 1)
-        bad(p + "nextn_predict_layers", "missing or not 0/1");
-    c.mtp_layers = static_cast<std::uint32_t>(*nextn->unsigned_value);
+    const auto nextn = weight::gguf_u32(info.find_metadata(p + "nextn_predict_layers"), 0U, 1U);
+    if (!nextn) bad(p + "nextn_predict_layers", "missing or not 0/1");
+    c.mtp_layers = *nextn;
 
     if (c.kv_heads > c.heads || c.heads % c.kv_heads != 0) bad(p + "attention.head_count_kv", "must divide head_count");
     if (c.rotary_dim > c.head_dim || c.rotary_dim % 2 != 0) bad(p + "rope.dimension_count", "even and <= key_length");

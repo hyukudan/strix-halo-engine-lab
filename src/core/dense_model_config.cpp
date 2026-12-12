@@ -1,4 +1,5 @@
 #include "strix/dense_model_config.hpp"
+#include "strix/weight/gguf_metadata.hpp"
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -26,7 +27,7 @@ bool boolean(const Json& j, const char* key, bool fallback) {
     const auto* p = j.find(key); return p ? p->as_bool() : fallback;
 }
 std::uint32_t extent(const gguf::MetadataEntry* e, const std::string& key) {
-    if (e && e->unsigned_value && *e->unsigned_value <= UINT32_MAX) return static_cast<std::uint32_t>(*e->unsigned_value);
+    if (const auto value = weight::gguf_u32(e)) return *value;
     if (e && e->signed_value && *e->signed_value >= 0 && *e->signed_value <= UINT32_MAX)
         return static_cast<std::uint32_t>(*e->signed_value);
     throw std::runtime_error("missing/invalid GGUF dimension: " + key);
@@ -96,9 +97,9 @@ DenseConfig dense_config_from_hf(const Json& root) {
 }
 DenseConfig dense_config_from_gguf(const gguf::FileInfo& info) {
     DenseConfig c;
-    const auto* arch = info.find_metadata("general.architecture");
-    if (!arch || !arch->string_value) throw std::runtime_error("missing GGUF architecture");
-    c.model_type = *arch->string_value;
+    const auto arch = weight::GgufMetadata{info}.text("general.architecture");
+    if (!arch) throw std::runtime_error("missing GGUF architecture");
+    c.model_type = *arch;
     const auto prefix = c.model_type + ".";
     const auto get = [&](const char* key) { return info.find_metadata(prefix + key); };
     const auto dim = [&](const char* key, std::uint32_t fallback) { const auto* p = get(key); return p ? extent(p, key) : fallback; };
@@ -106,8 +107,7 @@ DenseConfig dense_config_from_gguf(const gguf::FileInfo& info) {
         const auto* p = get(key);
         if (!p) return fallback;
         if (p->floating_value) return *p->floating_value;
-        if (p->unsigned_value) return static_cast<double>(*p->unsigned_value);
-        if (p->signed_value) return static_cast<double>(*p->signed_value);
+        if (const auto value = weight::gguf_number(p)) return *value;
         throw std::runtime_error(std::string("invalid GGUF real: ") + key);
     };
     c.hidden = extent(get("embedding_length"), "embedding_length");

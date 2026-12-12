@@ -1,5 +1,6 @@
 #include "api.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/model_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "native_memory.hpp"
 #include "session_engine.hpp"
@@ -421,12 +422,8 @@ struct Api::Impl {
         c.deployment=deployment;c.model_id=model;c.default_thinking=false;
         c.chat_extension_fields={"dflash","thinking_budget","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);
-        c.float_sampling_parameters=true;
-        c.infer_filter_temperature = true;
-        if (defaults.sampling.temperature != 0.0F || defaults.sampling.explicit_temperature)
-            c.default_temperature=defaults.sampling.temperature;
-        c.default_top_p=defaults.sampling.top_p;
-        c.default_top_k=defaults.sampling.top_k;c.default_min_p=defaults.sampling.min_p;c.default_seed=defaults.sampling.seed;
+        strix::serve::apply_sampling_defaults(c, defaults.sampling.policy(), strix::serve::FilterTemperature::infer,
+                                             defaults.sampling.explicit_temperature);
         c.request_timings=true;c.strict_context_limit=true;c.strict_request_json=true;c.compact_chat_envelope=true;c.chat_id_prefix="chatcmpl-g4-";
         c.sse_keepalive_seconds=0;c.sse_progress_seconds=0;
         c.capabilities_extra=[this, cohort = std::move(c.capabilities_extra)](Json& out) {
@@ -512,7 +509,8 @@ struct Api::Impl {
                     if(value!="on" && value!="off" && value!="auto")throw RequestFieldError("dflash","dflash must be on/off/auto");
                     t->request.generation.dflash=value=="on"?DraftMode::on:value=="off"?DraftMode::off:DraftMode::automatic;
                 }
-                prepared.emplace();prepared->ids=job.prompt;prepared->stop_ids={adapter.tokenizer().find("<eos>"),adapter.tokenizer().find("<turn|>")};
+                prepared.emplace();prepared->ids=job.prompt;
+                prepared->stop_ids=gemma4::serve::stop_tokens(adapter.tokenizer());
             } else {
                 prepared=std::move(t->prepared);
             }

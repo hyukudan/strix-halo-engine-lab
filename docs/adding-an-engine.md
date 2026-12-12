@@ -60,7 +60,7 @@ Two production families are worked examples of the two ways to adopt it:
 | Tokenizer | `serve::BpeTokenizer`, or any `serve::ApiTokenizer` (`include/strix/serve/tokenizer.hpp`) | `ByteTokenizer` |
 | Renderer and parser | `ApiConfig::chat_renderer`, optional `output_parser`, `stop_tokens` (`include/strix/serve/api.hpp`); shared templates live in `include/strix/serve/chat_template.hpp` | the lambda in `Service` |
 | Service | A `serve::SessionService` that owns backend, engine, queue, `SessionRuntime` and `ApiService` (`include/strix/serve/run.hpp`) | `skeleton::Service` |
-| Registration | `install_session_service(ServiceFactories&)` under the registry `family` value, referenced from `install_service_factories` in `src/serve/run.cpp` behind the family's CMake option | `install_session_service` |
+| Registration | Declare the service target and namespace in the [family catalog](thin-model-binding.md). Its `install_session_service(ServiceFactories&)` installs the registry `family` when the target is built. | `install_session_service` |
 
 ### The Engine contract
 
@@ -286,13 +286,13 @@ because they are no longer read raw.
 
 ## Checklist
 
-1. `models/<model>.toml`, registry row, CMake option `STRIX_FAMILY_<NAME>`.
-2. Model code under `src/<family>/`: tensors, numerics, kernels that are truly
-   model-specific. Reuse `src/core`, `src/moe_core`, `src/attn_core`.
-3. `session::Engine` adapter and `KvStore` hooks; report capabilities truthfully.
+1. Complete the [binding records](thin-model-binding.md) and declare the supported stages.
+2. Keep tensor names, required arithmetic and family hooks under `src/<family>/`.
+   Extend shared operations in `src/core`, `src/moe_core`, `src/attn_core` or `src/cuda/core`.
+3. Bind the `session::Engine` adapter and `KvStore` hooks. Report capabilities truthfully.
    A family with image input sets `embed_rows` and resolves virtual ids in its
    embed stage; every other family rejects them before a write.
-4. `SessionService` and `install_session_service`; no `main()` and no request loop.
+4. Bind `SessionService` and `install_session_service` to the shared shell.
 5. Host test with the CPU backend or a scripted engine, in the style of
-   `tests/skeleton_engine_tests.cpp`; device exactness gate for the real kernels.
+   `tests/skeleton_engine_tests.cpp`. Run the device exactness gate for the real kernels.
 6. Documentation in `docs/models/` and a row in the family table.

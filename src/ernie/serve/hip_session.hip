@@ -247,7 +247,8 @@ public:
                     [&](std::uint32_t lane) { rank_.select_slot(lane); });
                 decode_work_ = {.physical_rows = rows, .passes = step.passes, .max_pass_rows = step.max_pass_rows};
             } catch (...) {
-                if (shapes_.mode() != pair::DecodeShapeMode::grouped) abort();
+                // Latch the failure before lane cleanup can send to a broken peer.
+                abort();
                 throw;
             }
             return;

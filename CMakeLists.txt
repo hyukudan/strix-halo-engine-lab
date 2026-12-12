@@ -2163,6 +2163,17 @@ add_executable(strix-memory-plan apps/memory_plan_main.cpp)
 target_link_libraries(strix-memory-plan PRIVATE strix_core)
 strix_target_warnings(strix-memory-plan)
 
+# The host package includes the chain planner even when the test suite is disabled.
+add_executable(strix-qwen-chain-plan apps/qwen_chain_plan_main.cpp)
+target_include_directories(strix-qwen-chain-plan PRIVATE include)
+target_compile_features(strix-qwen-chain-plan PRIVATE cxx_std_20)
+target_link_libraries(strix-qwen-chain-plan PRIVATE strix_serve_json)
+if(MSVC)
+    target_compile_options(strix-qwen-chain-plan PRIVATE /W4 /WX /EHsc /wd4996)
+else()
+    target_compile_options(strix-qwen-chain-plan PRIVATE -Wall -Wextra -Werror -Wshadow -Wsign-conversion)
+endif()
+
 # Syntax-only model description reader (models/*.toml); model contracts live in explicit per-engine adapters.
 # Backend-neutral descriptive graph; no runtime/device dependencies or global src include.
 add_library(strix_model_graph STATIC src/model_graph/model_graph.cpp src/model_graph/plan.cpp)
@@ -2538,14 +2549,11 @@ target_link_libraries(strix-hy4-dfly PRIVATE strix_hy4_dfly_ref)
 strix_target_warnings(strix-hy4-dfly)
 
 # Host-only serving front end (no GPU): JSON, tokenizer, chat template, HTTP and the API mapping.
+include(cmake/StrixServeSources.cmake)
+strix_serve_frontend_sources(_serve_frontend)
 add_library(strix_serve STATIC
-    src/serve/json_constraint.cpp
-    src/serve/constraint_selection.cpp
-    src/serve/bpe_tokenizer.cpp
+    ${_serve_frontend}
     src/serve/prompt_stream.cpp
-    src/serve/token_memo.cpp
-    src/serve/chat_template.cpp
-    src/serve/deepseek_chat.cpp
     src/serve/glm_chat.cpp
     src/serve/chat_template_kit.cpp
     src/serve/hy4_chat.cpp
@@ -2553,17 +2561,8 @@ add_library(strix_serve STATIC
     src/serve/ernie_chat.cpp
     src/serve/serial_generation_cli.cpp
     src/serve/qgate_runner.cpp
-    src/serve/repetition_guard.cpp
     src/core/sha256.cpp
     src/serve/file_key.cpp
-    src/serve/http_server.cpp
-    src/serve/engine.cpp
-    src/serve/api.cpp
-    src/serve/ollama.cpp
-    src/serve/deployment.cpp
-    src/serve/request_fields.cpp
-    src/serve/health.cpp
-    src/serve/media.cpp
 )
 target_include_directories(strix_serve PUBLIC include PRIVATE src/serve src)
 target_compile_features(strix_serve PUBLIC cxx_std_20)
@@ -10790,15 +10789,6 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-pair-window-ring-tests)
     add_test(NAME strix-pair-window-ring-tests COMMAND strix-pair-window-ring-tests)
     set_tests_properties(strix-pair-window-ring-tests PROPERTIES TIMEOUT 60)
-    add_executable(strix-qwen-chain-plan apps/qwen_chain_plan_main.cpp)
-    target_include_directories(strix-qwen-chain-plan PRIVATE include)
-    target_compile_features(strix-qwen-chain-plan PRIVATE cxx_std_20)
-    target_link_libraries(strix-qwen-chain-plan PRIVATE strix_serve_json)
-    if(MSVC)
-        target_compile_options(strix-qwen-chain-plan PRIVATE /W4 /WX /EHsc /wd4996)
-    else()
-        target_compile_options(strix-qwen-chain-plan PRIVATE -Wall -Wextra -Werror -Wshadow -Wsign-conversion)
-    endif()
     add_test(NAME strix-qwen-chain-plan-1gbe COMMAND strix-qwen-chain-plan --rows 32768 --card-rate 4320
         --node-rate 1600 --link-mbps 118 --decoder card)
     set_tests_properties(strix-qwen-chain-plan-1gbe PROPERTIES

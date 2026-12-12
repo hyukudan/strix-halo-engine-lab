@@ -92,8 +92,6 @@ function(strix_link_qwen_serve)
         strix_heavy_compile_targets(strix_qwen_hip_decode)  # created after the deferred heavy list ran
         target_link_libraries(strix_qwen_serve_options PRIVATE strix_hip_runtime)
         target_link_libraries(strix-hip-decode-token PRIVATE strix_qwen_hip_decode)
-        target_link_libraries(strix_session_shell PRIVATE strix_qwen_hip_decode)
-        strix_serve_register_engine(qwen strix::qwen)
         if(TARGET strix-qwen-serve-factory-tests)
             target_link_libraries(strix-qwen-serve-factory-tests PRIVATE strix_hip_runtime)
             target_compile_definitions(strix-qwen-serve-factory-tests PRIVATE STRIX_EXPECT_QWEN_SERVICE=1)

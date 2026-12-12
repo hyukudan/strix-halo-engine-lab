@@ -17,6 +17,14 @@
 #include <sstream>
 
 namespace strix::serve {
+
+void bind_cohort_generation(const GenerationJob& job, CohortRequest& request) {
+    request.prompt = job.prompt;
+    request.max_tokens = job.max_tokens;
+    request.stop = job.stop_tokens;
+    request.sampling = job_sampling_policy(job.sampling);
+}
+
 namespace {
 
 session::Hooks request_lease_hooks() {
@@ -470,25 +478,27 @@ void CohortSession::turn(SessionRuntime& owner) {
                 if (job.cluster_lease.guard && !job.cluster_lease)
                     throw std::runtime_error("cluster ownership expired before admission");
                 request.id = id;
-                request.prompt = job.prompt;
-                request.max_tokens = job.max_tokens;
-                request.stop = job.stop_tokens;
-                request.sampling = job_sampling_policy(job.sampling);
+                bind_cohort_generation(job, request);
                 request.retain = job.cache_retention != CacheRetention::no_store;  // reuse stays the backend's (no_store keeps reads)
                 request.cache_conversation = job.cache_conversation;
                 if (job.sampling.temperature > 0.0 && !token_sampling_enabled(request.sampling))
                     throw std::invalid_argument("temperature is too small to sample with");
                 if (home_ && owner_.turn) request.turn = owner_.turn(job);
+                // A transform needs the full target row, including the first
+                // prompt decision. Resolve demand before any rank builds its
+                // traits, but construct the transaction after sampler setup.
+                const auto* spec = job.constraint.get();
+                const bool shared_transform = spec && !spec->program && !spec->thinking && !spec->logprobs &&
+                                              spec->transform.active() && shared_logit_transforms();
+                request.selection_reads_logits = shared_transform;
                 if (owner_.prepare) owner_.prepare(job, request);
-                if (job.constraint && !request.selection) {
+                if (spec && !request.selection) {
                     // No owner selection: only a transform-only policy is the session's own (the shared admission
                     // refused the others unless the owner advertised them and then left them unbound).
-                    const auto& spec = *job.constraint;
-                    if (spec.program || spec.thinking || spec.logprobs || !spec.transform.active() ||
-                        !shared_logit_transforms())
+                    if (!shared_transform)
                         throw std::invalid_argument("selection: the engine did not bind this request's selection policy");
                     auto transform = std::make_shared<LogitTransformSelection>(
-                        spec.transform, spec.prompt_ids, make_job_sampler(job.sampling, request.sampler_options));
+                        spec->transform, spec->prompt_ids, make_job_sampler(job.sampling, request.sampler_options));
                     request.selection = transform;
                     request.selection_reads_logits = true;
                     request.sampling = {};  // the selection owns the draw: the lane runs one target row per step

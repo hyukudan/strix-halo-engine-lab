@@ -38,6 +38,9 @@ strix::serve::GenerationJob PreparedPrompt::job(std::uint32_t maximum) const {
     out.max_tokens = maximum;
     return out;
 }
+std::vector<std::uint32_t> stop_tokens(const Tokenizer& tokenizer) {
+    return {tokenizer.find("<eos>"), tokenizer.find("<turn|>")};
+}
 Adapter::Adapter(std::shared_ptr<const Tokenizer> tokenizer) : tokenizer_(std::move(tokenizer)) {
     if (!tokenizer_ || tokenizer_->find("<bos>") != 2 || tokenizer_->find("<eos>") != 1 || tokenizer_->find("<turn|>") != 106)
         throw std::invalid_argument("gemma4 adapter: incompatible tokenizer boundaries");
@@ -46,7 +49,7 @@ PreparedPrompt Adapter::prepare(const ChatInput& input) const {
     PreparedPrompt out;
     out.rendered = render_chat(input);
     out.ids = tokenizer_->encode(out.rendered);
-    out.stop_ids = {tokenizer_->find("<eos>"), tokenizer_->find("<turn|>")};
+    out.stop_ids = stop_tokens(*tokenizer_);
     out.starts_in_reasoning = out.rendered.ends_with("<|channel>thought\n");
     return out;
 }

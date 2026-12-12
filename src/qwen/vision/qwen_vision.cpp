@@ -1,6 +1,7 @@
 #include "qwen_vision.hpp"
 
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/vision/gguf_projector.hpp"
 #include "strix/vision/image.hpp"
 
 #include <algorithm>
@@ -19,36 +20,6 @@ namespace {
 [[noreturn]] void bad(const std::string& what) { throw std::invalid_argument("qwen vision: " + what); }
 void require(bool ok, const std::string& what) {
     if (!ok) bad(what);
-}
-
-const gguf::MetadataEntry& meta(const gguf::FileInfo& info, const std::string& key) {
-    const auto* entry = info.find_metadata(key);
-    require(entry != nullptr, "missing metadata " + key);
-    return *entry;
-}
-std::uint32_t meta_u32(const gguf::FileInfo& info, const std::string& key) {
-    const auto& e = meta(info, key);
-    require(e.unsigned_value.has_value(), "metadata " + key + " must be unsigned");
-    require(*e.unsigned_value <= 0xffffffffULL, "metadata " + key + " is out of range");
-    return static_cast<std::uint32_t>(*e.unsigned_value);
-}
-float meta_f32(const gguf::FileInfo& info, const std::string& key) {
-    const auto& e = meta(info, key);
-    require(e.floating_value.has_value(), "metadata " + key + " must be a float");
-    return static_cast<float>(*e.floating_value);
-}
-bool meta_flag(const gguf::FileInfo& info, const std::string& key) {
-    const auto* e = info.find_metadata(key);
-    if (e == nullptr) return false;
-    require(e->boolean_value.has_value(), "metadata " + key + " must be a boolean");
-    return *e->boolean_value;
-}
-std::array<float, 3> meta_rgb(const gguf::FileInfo& info, const std::string& key) {
-    const auto& e = meta(info, key);
-    require(e.array_length.has_value() && *e.array_length == 3 && e.floating_array.size() == 3,
-            "metadata " + key + " must be a float array of 3 values");
-    return {static_cast<float>(e.floating_array[0]), static_cast<float>(e.floating_array[1]),
-            static_cast<float>(e.floating_array[2])};
 }
 
 const char* filter_name(vision::Filter f) {
@@ -81,51 +52,28 @@ gguf::Limits vision_gguf_limits() {
 }
 
 VisionConfig validate_vision(const gguf::FileInfo& info) {
-    const auto text = [&](const std::string& key) {
-        const auto& e = meta(info, key);
-        require(e.string_value.has_value(), "metadata " + key + " must be a string");
-        return *e.string_value;
-    };
-    require(text("general.architecture") == "clip", "general.architecture must be clip");
-    require(text("clip.projector_type") == "qwen3vl_merger", "clip.projector_type must be qwen3vl_merger");
-    require(meta_flag(info, "clip.has_vision_encoder"), "the file has no vision encoder");
-    require(!meta_flag(info, "clip.has_audio_encoder"), "a file with an audio encoder is not supported");
-    require(meta_flag(info, "clip.use_gelu") && !meta_flag(info, "clip.use_silu"), "the MLP activation must be GELU (clip.use_gelu)");
+    const vision::GgufProjector fields{info, require};
+    fields.validate_type("qwen3vl_merger");
+    require(fields.flag("clip.use_gelu") && !fields.flag("clip.use_silu"), "the MLP activation must be GELU (clip.use_gelu)");
 
     VisionConfig c;
-    c.layers = meta_u32(info, "clip.vision.block_count");
-    c.width = meta_u32(info, "clip.vision.embedding_length");
-    c.heads = meta_u32(info, "clip.vision.attention.head_count");
-    c.mlp_width = meta_u32(info, "clip.vision.feed_forward_length");
-    c.projection = meta_u32(info, "clip.vision.projection_dim");
-    c.patch = meta_u32(info, "clip.vision.patch_size");
-    c.merge = meta_u32(info, "clip.vision.spatial_merge_size");
-    c.eps = meta_f32(info, "clip.vision.attention.layer_norm_epsilon");
-    c.mean = meta_rgb(info, "clip.vision.image_mean");
-    c.stddev = meta_rgb(info, "clip.vision.image_std");
+    fields.read_dimensions(c);
+    c.merge = fields.u32("clip.vision.spatial_merge_size");
+    c.eps = fields.f32("clip.vision.attention.layer_norm_epsilon");
+    c.mean = fields.rgb("clip.vision.image_mean", vision::GgufProjector::Channels::rgb);
+    c.stddev = fields.rgb("clip.vision.image_std", vision::GgufProjector::Channels::rgb);
     if (const auto* deep = info.find_metadata("clip.vision.is_deepstack_layers")) {
         require(deep->array_length.has_value() && deep->unsigned_array.size() == *deep->array_length,
                 "clip.vision.is_deepstack_layers must be a boolean array");
         for (const auto v : deep->unsigned_array) require(v == 0, "DeepStack layers are not supported by this tower");
     }
 
-    require(c.layers > 0 && c.layers <= 256, "block_count is out of range");
-    require(c.heads > 0 && c.width > 0 && c.width <= 16384 && c.width % c.heads == 0, "width must be a multiple of the head count");
-    require(c.head_dim() % 4U == 0, "head dimension must be a multiple of 4 (two rotary axes)");
-    require(c.mlp_width > 0 && c.mlp_width <= 65536, "feed_forward_length is out of range");
-    require(c.projection > 0 && c.projection <= 65536, "projection_dim is out of range");
-    require(c.patch > 0 && c.patch <= 64, "patch_size is out of range");
-    require(c.merge > 0 && c.merge <= 8, "spatial_merge_size is out of range");
+    fields.validate_dimensions(c);
     require(std::isfinite(c.eps) && c.eps > 0.0F && c.eps < 1e-2F, "norm epsilon is out of range");
     for (std::size_t i = 0; i < 3; ++i)
         require(std::isfinite(c.mean[i]) && std::isfinite(c.stddev[i]) && c.stddev[i] > 0.0F, "image mean / std is out of range");
 
-    std::map<std::string, const gguf::TensorInfo*> have;
-    for (const auto& t : info.tensors) {
-        require(have.emplace(t.name, &t).second, "duplicate tensor " + t.name);
-        require(t.ggml_type == 0 || t.ggml_type == 1 || t.ggml_type == 30,
-                "tensor " + t.name + " must be stored as F32, F16 or BF16 (a quantized projector file is not supported)");
-    }
+    const auto have = fields.tensors();
     const auto pos_it = have.find("v.position_embd.weight");
     require(pos_it != have.end(), "missing tensor v.position_embd.weight");
     const auto& pos_dims = pos_it->second->dimensions;

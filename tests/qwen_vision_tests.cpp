@@ -224,10 +224,11 @@ vision::Image synthetic_image(int w, int h) {
     im.width = w;
     im.height = h;
     im.rgb.resize(im.pixels() * 3U);
+    std::size_t offset = 0;
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x)
             for (int c = 0; c < 3; ++c)
-                im.rgb[(static_cast<std::size_t>(y) * w + x) * 3U + c] = static_cast<std::uint8_t>((x * 37 + y * 11 + c * 80) % 256);
+                im.rgb[offset++] = static_cast<std::uint8_t>((x * 37 + y * 11 + c * 80) % 256);
     return im;
 }
 
@@ -235,6 +236,12 @@ void test_validate() {
     const auto c = qwen_vision::validate_vision(small_file().info());
     CHECK(c.layers == kLayers && c.width == kW && c.heads == 2 && c.mlp_width == kM && c.projection == kP);
     CHECK(c.patch == kPatch && c.merge == kMerge && c.pos_grid == kGrid && c.head_dim() == 8 && c.merged_width() == 4 * kW);
+    {
+        // The Qwen projector requires exactly three channels.
+        File f = small_file();
+        f.set("clip.vision.image_mean", std::vector<float>{0.1F, 0.3F, 0.7F, 0.9F});
+        CHECK(throws([&] { (void)qwen_vision::validate_vision(f.info()); }));
+    }
     {
         File f = small_file();
         f.set("clip.projector_type", std::string("glm5v"));

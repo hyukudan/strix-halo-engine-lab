@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "strix/cli/generation_args.hpp"
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/device/cuda_enumerator.hpp"
@@ -180,6 +181,7 @@ int main(int argc, char** argv) {
         std::uint32_t pf_chunk = 2048, pf_repeat = 1, pf_slots = 2, pf_wave_min = 0;
         std::uint32_t pf_inflight = q::EngineOptions{}.prefill_inflight, pf_ramp = 0;  // bounded submission / ramp
         bool joint_workload = true;
+        const strix::cli::GenerationArgs generation{model, ids_arg, n_gen, rows_cap, max_pos, print_cfg, "--n-gen"};
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             // Joint receipts describe the plain single-session workload. Other execution forms need their own binding.
@@ -191,15 +193,11 @@ int main(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
                 return argv[++i];
             };
-            if (a == "--model") model = next();
-            else if (a == "--synthetic-full") synth = next();
-            else if (a == "--prompt-ids") ids_arg = next();
+            if (generation.read(a, next)) continue;
+            if (a == "--synthetic-full") synth = next();
             else if (a == "--prompt-len") prompt_len = strix::core::parse_u32(next());
             else if (a == "--ctx-fill") ctx_fill = strix::core::parse_u32(next());
-            else if (a == "--n-gen") n_gen = strix::core::parse_u32(next());
-            else if (a == "--rows") rows_cap = strix::core::parse_u32(next());
             else if (a == "--decode-rows") decode_rows = strix::core::parse_u32(next());
-            else if (a == "--max-pos") max_pos = strix::core::parse_u32(next());
             else if (a == "--profile") profile = strix::qwen35::profile::parse(next());  // one tier word; exact = default
             else if (strix::session::kv_precision::take(argc, argv, i, kv_request)) {}  // --kv X / --kv=X
             else if (a == "--prefill-arith") lever_cli.emplace_back("prefill_arith", next());
@@ -253,7 +251,6 @@ int main(int argc, char** argv) {
                 if (v != "nvfp4" && v != "bf16") throw std::runtime_error("--turbo-lm-head expects nvfp4|bf16");
                 topt.turbo_lm_head = v == "nvfp4";
             } else if (a == "--turbo-save-pack") save_pack = next();  // write the onfly NVFP4 weights of --model (BF16 gguf) as a converted pack, then exit
-            else if (a == "--print-effective-config") print_cfg = true;
             else if (a == "--qual-null-order") topt.qual_null_order = true;
             else if (a == "--dump-logits") dump = next();
             else if (a == "--dump-cont") dump_cont = next();  // last prompt row (big prefill or windows of --rows) + decode rows only
@@ -694,7 +691,7 @@ int main(int argc, char** argv) {
             std::vector<double> s2(step_ms.begin() + (step_ms.size() > 2 ? 2 : 0), step_ms.end());
             double sum = 0;
             for (double m : s2) sum += m;
-            const double mean = sum / s2.size();
+            const double mean = sum / static_cast<double>(s2.size());
             std::sort(s2.begin(), s2.end());
             const double bytes = static_cast<double>(E->weight_bytes()) + static_cast<double>(E->state_bytes_per_pass());
             std::printf("decode: rows %u ctx %u graphs %d nodes %llu: %zu steps, mean %.3f ms (median %.3f min %.3f), %.2f tok/s, "
@@ -711,7 +708,8 @@ int main(int argc, char** argv) {
                 hi = std::max(hi, m);
                 sm += m;
             }
-            std::printf("sm clock MHz: min %d avg %.0f max %d (%zu samples)\n", lo, sm / clk.mhz.size(), hi, clk.mhz.size());
+            std::printf("sm clock MHz: min %d avg %.0f max %d (%zu samples)\n", lo,
+                        sm / static_cast<double>(clk.mhz.size()), hi, clk.mhz.size());
         }
         return 0;
     } catch (const std::exception& e) {

@@ -79,6 +79,13 @@ void test_validate() {
             CHECK(!c.embed_norm && !c.final_norm && c.swiglu_limit == 0.6F && c.mean[1] == 0.4F && c.stddev[2] == 0.2F);
         }
     const File good = small_file(false, true);
+    {
+        // This family accepts additional channels and uses only RGB.
+        File extra = good;
+        extra.set("clip.vision.image_mean", std::vector<float>{0.1F, 0.3F, 0.7F, 0.9F});
+        const auto c = glm::validate_vision(extra.info());
+        CHECK(c.mean[0] == 0.1F && c.mean[1] == 0.3F && c.mean[2] == 0.7F);
+    }
     const auto bad_meta = [&](const std::function<void(File&)>& edit, const char* needle) {
         File f = good;
         edit(f);

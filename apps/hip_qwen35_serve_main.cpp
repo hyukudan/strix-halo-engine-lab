@@ -8,6 +8,7 @@
 #include "strix/qwen35/hip_loop_cli.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/qwen35/serve_policy.hpp"
+#include "strix/serve/cli_options.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
@@ -23,7 +24,6 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
-#include <charconv>
 #include <csignal>
 #include <iostream>
 #include <memory>
@@ -40,37 +40,27 @@ std::atomic<bool> stopping{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 void stop(int) { stopping.store(true, std::memory_order_relaxed); }
 
-struct Options {
-    std::string model, prompt_u32;
-    sv::HttpServerConfig http;
+struct Options : sv::PackedServeOptions {
+    std::string prompt_u32;
     q::HipEngineOptions engine;
     sv::PrefillGroupPolicy prompt_groups;
-    std::uint32_t slots = 8, pair_cut = 0, prefix_cache_mb = 0, max_tokens = 4096;
+    std::uint32_t pair_cut = 0, prefix_cache_mb = 0, max_tokens = 4096;
     std::uint16_t pair_port = 29650;
     bool sessions = false, tensor_pair = false;
     std::vector<double> tp_rates;
     q::HipDenseSpecArgs spec;
-    bool draft = true, mixed = true, trace = false;
     // Looped depth (strix/serve/loop_cli.hpp, the decode command line's flags): one serial lane, EXACT base.
     sv::LoopCliArgs loop;
     // --profile: the tier of a looped depth, read and admitted as the decode command line does
     // (q::resolve_hip_loop_arithmetic; unset: STRIX_PROFILE). The native depth resolves only quality.
     std::optional<strix::profile::Name> profile;
-    bool explicit_slots = false, explicit_packed_rows = false, explicit_group_rows = false;
+    bool explicit_packed_rows = false, explicit_group_rows = false;
 };
 
 // Per-lane MTP drafts of the packed cohort: the model's MTP layer (in the GGUF) on each slot's own MTP cache, every
 // asked lane drafted in one MTP round (HipEngine::mtp_slot_rows).
 using Drafts = sv::SlotMtpDrafts<q::HipEngine, q::HipChainDev>;
 static_assert(strix::spec::MtpRoundEngine<q::HipEngine>, "HipEngine: MTP round hook");
-
-std::uint32_t number(std::string_view text, std::string_view option) {
-    std::uint32_t value = 0;
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (ec != std::errc{} || end != text.data() + text.size())
-        throw std::invalid_argument(std::string(option) + " expects an unsigned integer");
-    return value;
-}
 
 Options parse(int argc, char** argv) {
     Options o;
@@ -81,59 +71,38 @@ Options parse(int argc, char** argv) {
     }, sv::PrefillGroupPolicy::Mode::automatic, group_rows + 1U);
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
-        const auto next = [&]() -> std::string_view {
-            if (++i == argc) throw std::invalid_argument(std::string(flag) + " needs a value");
-            return argv[i];
-        };
-        if (flag == "--model") o.model = next();
-        else if (flag == "--prompt-u32") {
-            o.prompt_u32 = next();
-            if (o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 needs a path");
-        } else if (flag == "--max-tokens") {
-            o.max_tokens = number(next(), flag);
-            if (o.max_tokens == 0U) throw std::invalid_argument("--max-tokens must be positive");
-        } else if (flag == "--slots") {
-            o.slots = number(next(), flag);
-            o.explicit_slots = true;
-        } else if (o.loop.read(flag, next)) {
+        const auto next = strix::cli::value_after(argc, argv, i);
+        const auto number = [flag](std::string_view text) { return Options::number(text, flag); };
+        if (o.read(flag, next, o.engine.max_positions) || sv::read_pair_capacity(o, flag, next, number) ||
+            o.loop.read(flag, next)) continue;
+        if (flag == "--prompt-u32") sv::read_prompt_path(o.prompt_u32, next());
+        else if (flag == "--max-tokens") {
+            o.max_tokens = number(next());
+            if (!o.max_tokens) throw std::invalid_argument("--max-tokens must be positive");
         } else if (flag == "--profile") {
             if (o.profile) throw std::invalid_argument("duplicate --profile");
             o.profile = strix::profile::parse(next());
         }
         else if (flag == "--packed-rows") {
-            o.engine.packed_rows = number(next(), flag);
+            o.engine.packed_rows = number(next());
             o.explicit_packed_rows = true;
         }
-        else if (flag == "--context") o.engine.max_positions = number(next(), flag);
         else if (flag == "--tp-pair") o.tensor_pair = true;
         else if (flag == "--tp-rates") o.tp_rates = sv::serial_tp_rates(next());
-        else if (flag == "--pair-cut") {
-            o.pair_cut = number(next(), flag);
-            if (o.pair_cut == 0U) throw std::invalid_argument("--pair-cut must be positive");
-        } else if (flag == "--pair-port") {
-            const auto port = number(next(), flag);
+        else if (flag == "--pair-port") {
+            const auto port = number(next());
             if (port == 0 || port > 65535U) throw std::invalid_argument("--pair-port expects 1..65535");
             o.pair_port = static_cast<std::uint16_t>(port);
-        } else if (flag == "--prefix-cache-mb") o.prefix_cache_mb = number(next(), flag);
-        else if (flag == "--sessions") o.sessions = true;
-        else if (flag == "--bind") o.http.bind_address = next();
-        else if (flag == "--port") {
-            const auto port = number(next(), flag);
-            if (port > 65535U) throw std::invalid_argument("--port exceeds 65535");
-            o.http.port = static_cast<std::uint16_t>(port);
-        } else if (flag == "--no-draft") o.draft = false;
-        else if (flag == "--no-mtp" || flag == "--mtp") {
+        } else if (flag == "--no-mtp" || flag == "--mtp") {
             (void)q::parse_hip_dense_spec_arg(std::string(flag), [&] { return std::string(next()); }, o.spec);
         }
-        else if (flag == "--separate-prefill") o.mixed = false;
         else if (flag == "--linear-kv") o.engine.packed_paged_kv = false;
         else if (flag == "--group-rows") {
             o.explicit_group_rows = true;
-            o.prompt_groups.max_rows = number(next(), flag);
+            o.prompt_groups.max_rows = number(next());
             o.prompt_groups.mode = o.prompt_groups.max_rows == 0U
                 ? sv::PrefillGroupPolicy::Mode::off : sv::PrefillGroupPolicy::Mode::automatic;
         }
-        else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
     // The CLI apps' one resolver (decode / spec pass their profile, cohort and this server have none: FAST column).

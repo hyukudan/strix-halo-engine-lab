@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "strix/weight/gguf_metadata.hpp"
 
 #include <cmath>
 #include <map>
@@ -7,11 +8,7 @@
 namespace strix::gemma4 {
 namespace {
 double numeric(const strix::gguf::MetadataEntry* e) {
-    if (e) {
-        if (e->unsigned_value) return double(*e->unsigned_value);
-        if (e->signed_value) return double(*e->signed_value);
-        if (e->floating_value) return *e->floating_value;
-    }
+    if (const auto value = weight::gguf_number(e)) return *value;
     throw std::runtime_error("missing/nonnumeric gemma4 GGUF metadata");
 }
 std::string canonical_name(const std::string& name) {
@@ -48,8 +45,7 @@ ModelManifest load_gguf_model(const std::filesystem::path& path) {
     gguf::FileInfo info;
     auto status = weight::load_gguf(source, info, limits);
     if (!status) throw std::runtime_error("gemma4 GGUF: " + status.detail);
-    const auto* arch = info.find_metadata("general.architecture");
-    if (!arch || arch->string_value != "gemma4") throw std::runtime_error("GGUF architecture is not gemma4");
+    if (!weight::GgufMetadata{info}.architecture_is("gemma4")) throw std::runtime_error("GGUF architecture is not gemma4");
     const std::map<std::string, double> fields = {{"block_count",42},{"context_length",65536},{"embedding_length",2560},
         {"feed_forward_length",10240},{"attention.head_count",8},{"attention.head_count_kv",2},{"rope.freq_base",1000000},
         {"rope.freq_base_swa",10000},{"attention.layer_norm_rms_epsilon",double(norm_eps)},{"attention.key_length",512},
@@ -75,7 +71,7 @@ ModelManifest load_gguf_model(const std::filesystem::path& path) {
     }
     m.storage.push_back(storage);
     m.model_hash = hash_bytes(storage->data(), storage->size());
-    if (info.find_metadata("general.file_type")) m.gguf_file_type = std::int32_t(numeric(info.find_metadata("general.file_type")));
+    if (const auto* type = info.find_metadata("general.file_type")) m.gguf_file_type = std::int32_t(numeric(type));
     std::size_t frozen = 0, rope_markers = 0;
     for (const auto& t : index.tensors) {
         WeightFormat format;

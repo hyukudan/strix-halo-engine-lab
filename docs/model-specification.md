@@ -7,6 +7,8 @@ A model is a TOML specification of its checkpoint and forward pass. Register its
 under `models/spec/` uses `strix-model/v2` and is referenced by `[exec].spec` on routes
 that bind it. A `strix-model/v1` description can also supply presets and family data
 for a compiled binding. Creating a registry row alone adds a selectable description.
+See [Thin model binding](thin-model-binding.md) for the build catalog, service
+adapter and tests that connect an existing implementation to that description.
 
 Map each stage to a shared operation. Extend its existing form with a trait or policy
 when the model needs a different operand or epilogue. The family supplies checkpoint

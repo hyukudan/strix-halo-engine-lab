@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/serve/api.hpp"
+#include "strix/serve/model_sampling.hpp"
 #include "strix/serve/stop_tokens.hpp"
 
 #include <algorithm>
@@ -10,9 +10,6 @@
 
 namespace strix::serve {
 
-// Route defaults are applied before deployment and request overrides. An
-// omitted temperature and an explicit zero have different receipt sources.
-enum class FilterTemperature { infer, greedy };
 enum class TurnEnd { eos, chatml };
 
 struct GenerationPolicy {
@@ -30,8 +27,7 @@ struct GenerationPolicy {
 
     template<class Tokenizer>
     void bind(ApiConfig& config, const Tokenizer& tokenizer) const {
-        config.infer_filter_temperature = filter_temperature == FilterTemperature::infer;
-        if (!config.infer_filter_temperature) config.default_temperature = 0.0;
+        apply_filter_temperature(config, filter_temperature);
         config.stop_tokens = stops(tokenizer);
     }
 

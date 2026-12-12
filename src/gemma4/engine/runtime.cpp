@@ -13,9 +13,9 @@
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 #include "strix/spec/draft/drafter_source.hpp"
+#include "strix/option_value.hpp"
 #include "strix/serve/sampling_cli.hpp"
 
-#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -55,12 +55,6 @@ void bind_main_device(int& argc, char** argv) {
 }
 namespace {
 namespace draft_data = model_data::nemotron_3_5_bolt_e4b::drafter::policy;
-std::uint64_t unsigned_number(const std::string& value) {
-    std::uint64_t n = 0;
-    const auto [end,error] = std::from_chars(value.data(),value.data()+value.size(),n);
-    if (error != std::errc{} || end != value.data()+value.size()) throw std::invalid_argument("invalid unsigned option value");
-    return n;
-}
 class MetadataBackend final : public Backend {
 public:
     MetadataBackend(std::unique_ptr<Backend> backend, strix::serve::Json metadata)
@@ -214,8 +208,13 @@ Options parse_options(int argc, char** argv) {
     bool dflash_given = false, draft_off = false, allow_pending = false, no_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        const auto value = [&]() -> std::string { if (++i == argc) throw std::invalid_argument("missing value for "+arg); return argv[i]; };
-        const auto number = [&](std::uint64_t maximum) { const auto n = unsigned_number(value()); if (n > maximum) throw std::invalid_argument("option outside range: "+arg); return n; };
+        const auto value = cli::value_after(argc, argv, i, cli::MissingValue::missing);
+        const auto number = [&](std::uint64_t maximum) {
+            const auto n = core::parse_number<std::uint64_t>(value());
+            if (!n) throw std::invalid_argument("invalid unsigned option value");
+            if (*n > maximum) throw std::invalid_argument("option outside range: " + arg);
+            return *n;
+        };
         if (session::kv_precision::take(argc, argv, i, kv_request)) continue;
         if (arg == "--model") o.model = value();
         else if (arg == "--deploy") o.deploy = value();

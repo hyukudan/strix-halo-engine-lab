@@ -13,6 +13,7 @@
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
 #include "ernie/hip/rank_device.hpp"
 #include "ernie/hip/rot_lut_device.hpp"
+#include "strix/option_value.hpp"
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
@@ -651,10 +652,7 @@ int run(int argc, char** argv) {
     pr::resolve_profile(args, settings);
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
-        const auto value = [&]() -> std::string {
-            if (i + 1 >= args.size()) throw std::invalid_argument("missing value for " + a);
-            return args[++i];
-        };
+        const auto value = strix::cli::value_after(args, i, strix::cli::MissingValue::missing);
         if (kvp::take(a, value, kv_request)) continue;
         if (a == "--tp" || a == "--layer-cut") {
             const auto requested = a == "--tp" ? pr::RankLayout::tensor : pr::RankLayout::layer_cut;

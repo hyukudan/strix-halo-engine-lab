@@ -10,6 +10,7 @@
 //   strix-qwen4-vision-{hip,cuda} gate MMPROJ.gguf IMAGE [--cos-min C] [--rel-max R]
 //       device tower gate: the device encoder (HIP Encoder / CudaEncoder) and the host reference on the same patches;
 //       tower output and projected rows compared (per-row cosine minimum, relative L2). Exit 0 = PASS.
+#include "strix/cli/binary_io.hpp"
 #include "qwen/vision/qwen_vision.hpp"
 
 #include "strix/model_content_hash.hpp"
@@ -44,25 +45,8 @@ namespace {
 namespace vis = strix::vision;
 namespace qv = strix::qwen_vision;
 
-std::vector<std::byte> read_bytes(const std::string& path, std::uint64_t max_bytes) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) throw std::runtime_error("cannot open " + path);
-    const auto size = static_cast<std::uint64_t>(in.tellg());
-    if (size > max_bytes) throw std::invalid_argument(path + " is larger than " + std::to_string(max_bytes) + " bytes");
-    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
-    in.seekg(0);
-    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!in) throw std::runtime_error("short read of " + path);
-    return bytes;
-}
-
-template <class T>
-void write_values(const std::string& path, const std::vector<T>& values) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(T)));
-    out.flush();
-    if (!out) throw std::runtime_error("cannot write " + path);
-}
+using strix::cli::read_bytes;
+using strix::cli::write_values;
 
 struct Tower {
     vis::GgufWeights source;

@@ -1,4 +1,5 @@
 #include "strix/weight/admission.hpp"
+#include "strix/weight/gguf_metadata.hpp"
 #include "strix/weight/tensor_access.hpp"
 #include "strix/weight/formats/microscaled_matrix.hpp"
 
@@ -11,8 +12,7 @@
 #include "gemma4/model/model.hpp"
 #include "h3/block/safetensors.hpp"
 #include <cstring>
-#include <algorithm>
-#include <array>
+#include <span>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +24,31 @@ void check(bool condition,const char* message){if(!condition)throw std::runtime_
 void u64(std::vector<Byte>& b,std::uint64_t n,unsigned width=8){for(unsigned i=0;i<width;++i)b.push_back(Byte((n>>(8*i))&255));}
 void text(std::vector<Byte>& b,std::string_view s){u64(b,s.size());for(auto c:s)b.push_back(Byte(c));}
 std::vector<Byte> safe(std::string header,std::size_t payload){std::vector<Byte> b;u64(b,header.size());for(char c:header)b.push_back(Byte(c));for(std::size_t i=0;i<payload;++i)b.push_back(Byte(i&255));return b;}
+void metadata_fields_test() {
+    strix::gguf::FileInfo file;
+    auto& arch = file.metadata.emplace_back();
+    arch.key = "general.architecture";
+    arch.string_value = "fixture";
+    auto& field = file.metadata.emplace_back();
+    field.key = "dimension";
+    const GgufMetadata fields{file};
+    check(fields.architecture_is("fixture") && !fields.architecture_is("fixture2") &&
+          !fields.text("absent") && !fields.unsigned_value("general.architecture"), "GGUF metadata types");
+    field.signed_value = 7;
+    check(!gguf_u32(&field) && gguf_number(&field) == 7.0 && !fields.unsigned_value(field.key),
+          "signed metadata is numeric only on opted-in fields");
+    field.signed_value.reset();
+    field.unsigned_value = 0;
+    check(gguf_u32(&field) == 0U && !gguf_u32(&field, 1U) && !fields.real(field.key),
+          "zero admission depends on the field");
+    field.unsigned_value = 2;
+    check(!gguf_u32(&field, 0U, 1U) && gguf_u32(&field, 1U) == 2U, "field-specific maximum");
+    field.unsigned_value = UINT32_MAX;
+    check(gguf_u32(&field) == UINT32_MAX, "maximum unsigned dimension");
+    ++*field.unsigned_value;
+    check(!gguf_u32(&field) && !gguf_u32(nullptr) && !gguf_number(nullptr), "missing or oversized dimension");
+}
+
 void tensor_access_test() {
     auto wire = safe(R"({
         "fp32":{"dtype":"F32","shape":[1],"data_offsets":[4,8]},
@@ -44,6 +69,14 @@ void tensor_access_test() {
     TensorSchemaSummary summary;
     check(bool(validate_tensor_schema(index, schema, summary)) && summary.tensors == 4 &&
           summary.ignored_tensors == 1 && summary.bytes == 41, "admit exact tensor schema");
+    auto bad = index;
+    bad.tensors.front().wire_dtype = "unexpected";
+    check(validate_tensor_schema(bad, schema, summary).code == Error::unknown_format && summary.bytes == 41,
+          "a dtype mismatch must not publish a partial summary");
+    bad = index;
+    bad.tensors.front().extents.push_back(1);
+    check(validate_tensor_schema(bad, schema, summary).code == Error::unsupported_shape && summary.bytes == 41,
+          "an extra axis must fail even when the element count matches");
 
     constexpr std::string_view manifest = R"({"metadata":{"total_size":43},"weight_map":{
         "fp32":"single.safetensors","bf16":"single.safetensors","codes":"single.safetensors",
@@ -112,19 +145,9 @@ static void dequantized_matrix_test() {
 }
 // Read the actual GGUF index so the binder sees the raw spellings, before
 // any family loader renames them. The generic maps are first-match ordered.
-static void ordered_roles() {
-    struct Case { const char* name; Role role; };
-    constexpr Case cases[] = {
-        {"blk.0.attn_output.weight", Role::attention_o},
-        {"output.weight", Role::head},
-        {"lm_head.weight", Role::head},
-        {"token_embd.weight", Role::embedding},
-        {"blk.2.attn_q_norm.weight", Role::norm},
-        {"draft.1.attn_output.weight", Role::attention_o},
-        {"blk.0.ffn_gate_inp.weight", Role::router},
-        {"blk.0.ffn_gate_exps.weight", Role::expert_gate},
-        {"unknown.weight", Role::dense_up},  // legacy fallback
-    };
+struct RoleCase { const char* name; Role role; };
+
+static TensorIndex role_index(std::span<const RoleCase> cases) {
     std::vector<Byte> gg;
     for (const char c : std::string_view("GGUF")) gg.push_back(Byte(c));
     u64(gg, 3, 4);
@@ -146,6 +169,27 @@ static void ordered_roles() {
     gg.resize(gg.size() + static_cast<std::size_t>(offset));
     TensorIndex index;
     check(bool(index_gguf(memory_source(gg), index)), "ordered role GGUF");
+    return index;
+}
+
+static void ordered_roles() {
+    constexpr RoleCase cases[] = {
+        {"blk.0.attn_output.weight", Role::attention_o},
+        {"output.weight", Role::head},
+        {"lm_head.weight", Role::head},
+        {"token_embd.weight", Role::embedding},
+        {"blk.2.attn_q_norm.weight", Role::norm},
+        {"blk.3.attn_k.weight", Role::attention_k},
+        {"blk.4.attn_v.weight", Role::attention_v},
+        {"blk.5.o_proj.weight", Role::attention_o},
+        {"model.down_proj.bias", Role::bias},
+        {"model.down_proj.weight", Role::dense_down},
+        {"draft.1.attn_output.weight", Role::attention_o},
+        {"blk.0.ffn_gate_inp.weight", Role::router},
+        {"blk.0.ffn_gate_exps.weight", Role::expert_gate},
+        {"unknown.weight", Role::dense_up},  // legacy fallback
+    };
+    const auto index = role_index(cases);
     const auto verify = [&](auto bind) {
         WeightMap map;
         check(bool(bind(index, map)) && map.size() == std::size(cases), "ordered role admission");
@@ -157,9 +201,32 @@ static void ordered_roles() {
     };
     for (auto bind : {bind_ds41, bind_gemma4, bind_glm, bind_minimax, bind_h3, bind_vision}) verify(bind);
     verify([](const TensorIndex& tensors, WeightMap& map) { return bind_qwen(tensors, map); });
+
+    // Prefix exceptions and the vision fallback must not leak into other schemas.
+    constexpr RoleCase special[] = {
+        {"embed.weight", Role::embedding}, {"adaln_t_table", Role::lookup_row}, {"rope.inv_freq", Role::auxiliary},
+        {"blk.1.ssm_a", Role::auxiliary}, {"blk.1.ssm_d", Role::auxiliary}, {"blk.1.ssm_a.extra", Role::dense_up}
+    };
+    const auto aliases = role_index(special);
+    WeightMap map;
+    check(bool(bind_h3(aliases, map)) && map.size() == 3 && map[0].binding.role == Role::dense_up &&
+          map[1].binding.role == Role::lookup_row && map[2].binding.role == Role::auxiliary, "H3 standalone roles");
+    map.clear();
+    check(bool(bind_qwen(aliases, map)) && map.size() == 3 && map[0].binding.role == Role::embedding &&
+          map[1].binding.tensor == aliases.tensors[3].id && map[1].binding.role == Role::auxiliary &&
+          map[2].binding.tensor == aliases.tensors[4].id && map[2].binding.role == Role::auxiliary, "Qwen exact SSM suffixes");
+    map.clear();
+    check(bool(bind_vision(aliases, map)) && map.size() == std::size(special) &&
+          map[0].binding.role == Role::embedding && map[1].binding.role == Role::dense_up, "vision fallback");
+    for (auto bind : {bind_ds41, bind_gemma4, bind_glm, bind_minimax}) {
+        map.clear();
+        check(bool(bind(aliases, map)) && map.size() == 1 && map[0].binding.role == Role::embedding,
+              "family inherited a standalone alias");
+    }
 }
 
 bool wfmt_readers_test() try {
+    metadata_fields_test();
     ordered_roles();
     tensor_access_test();
     dequantized_matrix_test();

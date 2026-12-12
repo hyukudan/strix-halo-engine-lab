@@ -3,6 +3,7 @@
 #include "strix/serve/api.hpp"
 #include "strix/serve/chat_template_kit.hpp"
 #include "strix/serve/json_constraint.hpp"
+#include "strix/serve/token_output.hpp"
 
 #include <algorithm>
 #include <array>
@@ -615,18 +616,8 @@ void bind_ernie_chat(ApiConfig& config, std::shared_ptr<const BpeTokenizer> toke
         if (previous) previous(request, body, job);
         const auto context = std::dynamic_pointer_cast<const ErnieRequest>(job.family_context);
         if (!context) return;
-        auto output = std::make_shared<GenerationOutput>();
-        output->tool_frames_parsed = true;
-        auto parser = std::make_shared<ErnieCompletion>(tokenizer, markers, context->thinking, context->tools, context->tools_off);
-        const std::weak_ptr<GenerationOutput> weak = output;
-        output->consume_tokens = [parser, weak](std::span<const std::uint32_t> ids) {
-            if (const auto presentation = weak.lock()) parser->push(ids, *presentation);
-            return true;
-        };
-        output->finish_tokens = [parser, weak] {
-            if (const auto presentation = weak.lock()) parser->finish(*presentation);
-        };
-        job.output = std::move(output);
+        job.output = make_token_output<ErnieCompletion>(
+            tokenizer, markers, context->thinking, context->tools, context->tools_off);
     };
 }
 

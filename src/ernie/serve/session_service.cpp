@@ -1,4 +1,6 @@
 #include "ernie/serve/session_service.hpp"
+#include "strix/serve/cli_options.hpp"
+#include "strix/serve/model_service.hpp"
 
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/ernie/rot_lut.hpp"
@@ -9,7 +11,6 @@
 #include "strix/weight/rot_lut_family.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <filesystem>
 #include <iostream>
 #include <cstdio>
@@ -27,15 +28,11 @@ sv::Json entry(sv::Json value, const char* from) {
     return e;
 }
 
-struct Prepared final : sv::ServicePreparation {
+struct Prepared {
     Options options;
 };
 
-const Prepared& prepared(const sv::ServiceSelection& selection) {
-    const auto p = std::dynamic_pointer_cast<const Prepared>(selection.preparation);
-    if (!p) throw std::invalid_argument("ernie service has not passed validation");
-    return *p;
-}
+constexpr sv::ModelServiceBinding<Prepared> binding{kFamily, "--model"};
 
 // Replica router admission (serve::bind_worker_execution_identity): the checkpoint content (persistent digest cache, a
 // warm start reads metadata only), the resolved profile and every value of this route that changes tokens.
@@ -142,11 +139,9 @@ sv::CohortSessionHooks CohortOwner::hooks(LeaderAssets& assets) {
         if (job.copy_rows) throw std::invalid_argument("ERNIE serving does not support copy_rows");
         if (job.window_rows) throw std::invalid_argument("ERNIE serving does not support window_rows");
     };
-    h.prepare = [ids_only = assets.greedy_id_only](const sv::GenerationJob& job, sv::CohortRequest& request) {
-        // CohortSession installs the transform after prepare. The follower's
-        // score wire must already cover the prompt and every selected row.
-        const bool transform = job.constraint && job.constraint->transform.active();
-        request.traits = {token_sampling_enabled(request.sampling) ? 2U : (transform || !ids_only) ? 1U : 0U};
+    h.prepare = [ids_only = assets.greedy_id_only](const sv::GenerationJob&, sv::CohortRequest& request) {
+        const bool scores = request.selection_reads_logits || !ids_only;
+        request.traits = {token_sampling_enabled(request.sampling) ? 2U : scores ? 1U : 0U};
         request.sampler_options.acceptance = SampledAcceptance::coupled;
     };
     if (assets.abort)
@@ -169,33 +164,29 @@ Options parse_options(std::span<const std::string> arguments) {
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (pair::take_pair_option(args, i, o.pair)) continue;
         const auto& a = args[i];
-        const auto value = [&]() -> const std::string& {
-            if (i + 1 >= args.size()) throw std::invalid_argument(a + " needs a value");
-            return args[++i];
-        };
+        const auto value = cli::value_after(args, i);
         if (session::kv_precision::take(a, value, kv_request)) continue;
+        const auto count = [&a](const std::string& text) {
+            const auto n = core::parse_number<std::uint32_t>(text);
+            if (!n || !*n) throw std::invalid_argument(a + " needs a positive integer, got '" + text + "'");
+            return *n;
+        };
+        const auto max_slots = o.lane_speculation ? pair::kServeSlots : kCohortSlots;
+        if (sv::read_service_option(o, a, value, count, max_slots)) continue;
         if (a == "--world" || a == "--session-cache-mb") {
-            const auto& text = value();
-            std::uint32_t n = 0;
-            const auto* end = text.data() + text.size();
-            const auto [ptr, ec] = std::from_chars(text.data(), end, n);
+            const auto n = core::parse_number<std::uint32_t>(value());
             if (a == "--session-cache-mb") {
-                if (ec != std::errc{} || ptr != end) throw std::invalid_argument(a + " needs a nonnegative integer");
-                o.session_cache_mb = n;
+                if (!n) throw std::invalid_argument(a + " needs a nonnegative integer");
+                o.session_cache_mb = *n;
             } else {
-                if (ec != std::errc{} || ptr != end || n == 0U || n > 2U)
-                    throw std::invalid_argument(a + " needs an integer in 1..2");
-                o.world = n;
+                if (!n || *n == 0U || *n > 2U) throw std::invalid_argument(a + " needs an integer in 1..2");
+                o.world = *n;
             }
         } else if (a == "--prefix-cache") {
-            const auto& mode = value();
-            if (mode != "on" && mode != "off") throw std::invalid_argument("--prefix-cache needs on or off");
-            o.prefix_reuse = mode == "on";
+            o.prefix_reuse = cli::on_off(a, value());
             o.prefix_reuse_given = true;
         } else if (a == "--pair-decode-batch") {
-            const auto& mode = value();
-            if (mode != "on" && mode != "off") throw std::invalid_argument(a + " needs on or off");
-            o.pair_decode_batch = mode == "on";
+            o.pair_decode_batch = cli::on_off(a, value());
             o.pair_decode_batch_given = true;
         } else if (a == "--pair-decode-shape") {
             const auto& mode = value();
@@ -221,31 +212,7 @@ Options parse_options(std::span<const std::string> arguments) {
             else if (a == "--session-load") cli.load = path;
             else if (a == "--session-output") cli.output = path;
             else cli.control_output = path;
-        } else if (a == "--prompt-u32") {
-            o.prompt_u32 = value();
-            if (o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 needs a path");
         } else if (a == "--tokenizer") o.tokenizer = value();
-        else if (a == "--max-tokens" || a == "--slots") {
-            const auto& text = value();
-            std::uint32_t n = 0;
-            const auto* end = text.data() + text.size();
-            const auto [ptr, ec] = std::from_chars(text.data(), end, n);
-            if (text.empty() || ec != std::errc{} || ptr != end || n == 0U)
-                throw std::invalid_argument(a + " needs a positive integer, got '" + text + "'");
-            if (a == "--slots") {
-                const auto max_slots = o.lane_speculation ? pair::kServeSlots : kCohortSlots;
-                if (n > max_slots) throw std::invalid_argument("--slots must be 1.." + std::to_string(max_slots));
-                o.slots = n;
-                o.slots_given = true;
-            } else {
-                o.max_tokens = n;
-                o.max_tokens_given = true;
-            }
-        } else if (a == "--model-id") {
-            o.model_id = value();
-            if (o.model_id.empty()) throw std::invalid_argument("--model-id must not be empty");
-        } else if (a == "--print-effective-config") o.print_effective_config = true;
-        else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
     if (!o.slots_given && (o.pair.context > pair::kContextLimit || (o.pair_layout == "tensor" && o.world == 2U))) o.slots = 1U;
@@ -562,25 +529,11 @@ void install_session_service(sv::ServiceFactories& factories) {
 }
 
 void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader loader) {
-    sv::ServiceFactory f;
-    f.asset_option = "--model";
-    f.validate = [](const sv::ServiceSelection& s) {
-        auto p = std::make_shared<Prepared>();
-        p->options = parse_options(s.arguments);
-        s.preparation = std::move(p);
-    };
-    f.early_exit = [](const sv::ServiceSelection& s, std::ostream& out) -> std::optional<int> {
-        const auto& p = prepared(s);
-        if (p.options.help) { out << usage(); return 0; }
-        if (p.options.print_effective_config) { out << effective_config(p.options).dump() << '\n'; return 0; }
-        return std::nullopt;
-    };
-    f.inspect = [](const sv::ServiceSelection& s, std::ostream& out) {
-        out << s.model.id << '\t' << s.model.name << '\t' << s.model.description << '\n'
-            << effective_config(prepared(s).options).dump() << '\n';
-    };
+    auto f = binding.factory([](const sv::ServiceSelection& s, Prepared& p) {
+        p.options = parse_options(s.arguments);
+    }, usage, [](const Prepared& p) { return effective_config(p.options); });
     f.create = [loader = std::move(loader)](const sv::ServiceSelection& s) -> std::unique_ptr<sv::SessionService> {
-        const auto& p = prepared(s);
+        const auto& p = binding.prepared(s);
         pair::resolve_settings(p.options.pair);
         if (!loader) throw std::runtime_error("ernie device binding requires a build with the ERNIE HIP rank");
         session::kv_precision::emit_receipt(p.options.kv);

@@ -10,6 +10,8 @@
 //   Rank 0 runs layers [0, K) with the embedding, rank 1 [K, depth) with the head (K default hy4_hip_plan pair_cut);
 //   each loads only its layers. The prompt crosses as the X rows of each window (pair::Pipe), decode as one X row per
 //   token with the token relayed back: the same work as one node, so the ids and logits equal the one-node run.
+#include "strix/cli/binary_io.hpp"
+#include "strix/cli/token_input.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "strix/pair/wire_mode.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
@@ -25,6 +27,7 @@
 #include "strix/hy4/tp_layout.hpp"
 #include "strix/hy4/placement_policy.hpp"
 #include "strix/hy4/profile_options.hpp"
+#include "strix/option_value.hpp"
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/weight_pack.hpp"
 #include "strix/env_flags.hpp"
@@ -183,37 +186,6 @@ int run_gate_ref(strix::hy4::hipbind::Forward& fwd, const std::vector<std::uint3
     return 0;
 }
 
-std::vector<std::uint32_t> read_ids(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open " + path);
-    std::stringstream s;
-    s << in.rdbuf();
-    std::vector<std::uint32_t> ids;
-    std::string token;
-    for (const char ch : s.str() + ",") {
-        if (ch >= '0' && ch <= '9') {
-            token += ch;
-        } else if (!token.empty()) {
-            ids.push_back(static_cast<std::uint32_t>(std::stoul(token)));
-            token.clear();
-        }
-    }
-    return ids;
-}
-
-std::uint64_t fnv(const std::vector<float>& v) {
-    std::uint64_t h = 1469598103934665603ULL;
-    for (const float f : v) {
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &f, sizeof bits);
-        for (int b = 0; b < 4; ++b) {
-            h ^= (bits >> (8 * b)) & 0xFFU;
-            h *= 1099511628211ULL;
-        }
-    }
-    return h;
-}
-
 std::uint32_t greedy(const std::vector<float>& logits) {  // first max, lowest token on ties (the host rule of run())
     std::uint32_t best = 0;
     for (std::uint32_t i = 1; i < logits.size(); ++i)
@@ -229,7 +201,7 @@ void print_top(std::size_t p, std::uint32_t token, const std::vector<float>& log
                       [&logits](std::uint32_t a, std::uint32_t b) { return logits[a] > logits[b] || (logits[a] == logits[b] && a < b); });
     std::cout << "pos " << p << " in " << token << " argmax " << order.front() << " top";
     for (std::size_t j = 0; j < k; ++j) std::cout << ' ' << order[j] << ':' << std::setprecision(4) << logits[order[j]];
-    std::cout << " fnv " << std::hex << fnv(logits) << std::dec << "\n";
+    std::cout << " fnv " << std::hex << strix::cli::logits_fnv(logits) << std::dec << "\n";
 }
 
 void agree_hy4_pair(strix::dist::Transport& transport, unsigned rank,
@@ -370,7 +342,7 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
         const double wall = ms_since(t0);
         pin.reset();
         pout.reset();
-        const std::uint64_t digest = place.head() ? fnv(head_logits) : 0U;
+        const std::uint64_t digest = place.head() ? strix::cli::logits_fnv(head_logits) : 0U;
         if (pass == 0U) digest0 = digest;
         std::cout << "prefill tokens=" << prompt.size() << " rows=" << W << " stage " << rank << " run " << pass << " ("
                   << (pass == 0U ? "cold" : "warm") << ") ms=" << std::setprecision(1) << wall << " tok_s="
@@ -584,7 +556,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
         pipes.reset();
         pipes_now = nullptr;
         mux.close();
-        const std::uint64_t digest = head_rank ? fnv(head_logits) : 0U;
+        const std::uint64_t digest = head_rank ? strix::cli::logits_fnv(head_logits) : 0U;
         if (pass == 0U) digest0 = digest;
         double busy = 0;
         for (const auto& w : own) busy += w.ms;
@@ -701,13 +673,10 @@ int run(int argc, char** argv) {
         const std::string& a = args[i];
         const bool more = i + 1 < args.size();
         if (a == "--print-effective-config") print_config = true;
-        else if (a == "--ids-file" && more) prompt = read_ids(args[++i]);
-        else if (a == "--teacher" && more) teacher = read_ids(args[++i]);
+        else if (a == "--ids-file" && more) prompt = strix::cli::read_digit_run_ids(args[++i]);
+        else if (a == "--teacher" && more) teacher = strix::cli::read_digit_run_ids(args[++i]);
         else if (a == "--gen" && more) gen = static_cast<std::uint32_t>(std::stoul(args[++i]));
-        else if (sampling.read(a, [&]() -> const std::string& {
-            if (!more) throw std::invalid_argument(a + " needs a value");
-            return args[++i];
-        })) {}
+        else if (sampling.read(a, strix::cli::value_after(args, i))) {}
         else if (a == "--layers" && more) o.depth = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--context" && more) o.context = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--top" && more) top = static_cast<std::uint32_t>(std::stoul(args[++i]));
@@ -773,9 +742,8 @@ int run(int argc, char** argv) {
         else if (!a.empty() && a[0] != '-') o.parts.emplace_back(a);
         else throw std::invalid_argument("unknown argument " + a);
     }
-    const auto sampling_policy = sampling.policy();
-    const bool samples = strix::token_sampling_enabled(sampling_policy);
-    const strix::spec::RowRule row_rule(sampling_policy, strix::next_token_sampling_request_identity());
+    const auto row_rule = sampling.row_rule();
+    const bool samples = row_rule.sampled();
     if (samples && (tp_rank >= 0 || strix::envcfg::text("HY4_RANK") || !deploy_file.empty() ||
                     !teacher.empty() || gref.on))
         throw std::invalid_argument("Hy4 CLI sampling requires single-rank generation without teacher or reference capture");
@@ -1111,7 +1079,7 @@ int run(int argc, char** argv) {
     // the warm figure and the first the cold one; their last-position digests must equal the final pass's.
     for (std::uint32_t r = 1; (o.prompt_rows != 0U || rows_prompt) && r < repeat; ++r) {
         const auto s0 = clock::now();
-        const std::uint64_t digest = fnv(rows_prompt ? vrows_prompt(false) : fwd.prefill(prompt));
+        const std::uint64_t digest = strix::cli::logits_fnv(rows_prompt ? vrows_prompt(false) : fwd.prefill(prompt));
         const double ms = std::chrono::duration<double, std::milli>(clock::now() - s0).count();
         std::cout << "prefill run " << r << " of " << repeat << " tokens=" << prompt.size() << " ms=" << std::setprecision(1) << ms
                   << " tok_s=" << 1000.0 * static_cast<double>(prompt.size()) / ms << " logits_fnv64 " << std::hex << digest << std::dec
@@ -1125,7 +1093,7 @@ int run(int argc, char** argv) {
         prompt_ms = std::chrono::duration<double, std::milli>(clock::now() - s0).count();
         std::cout << "prefill tokens=" << prompt.size() << " verify_rows=" << prompt_vrows << " ms=" << std::setprecision(1) << prompt_ms
                   << " tok_s=" << std::setprecision(1) << 1000.0 * static_cast<double>(prompt.size()) / prompt_ms
-                  << " logits_fnv64 " << std::hex << fnv(prompt_logits) << std::dec << " [position-by-position bits]\n";
+                  << " logits_fnv64 " << std::hex << strix::cli::logits_fnv(prompt_logits) << std::dec << " [position-by-position bits]\n";
         p0 = prompt.size() - 1U;
     }
     // The pair prime of the batched prompt (TP pair): the route of the shared rule, both ranks decide alike (same prompt,
@@ -1176,7 +1144,7 @@ int run(int argc, char** argv) {
         std::cout << "prefill tokens=" << prompt.size() << " rows=" << o.prompt_rows << " ms=" << std::setprecision(1) << prompt_ms
                   << " tok_s=" << std::setprecision(1) << 1000.0 * static_cast<double>(prompt.size()) / prompt_ms << " [windows embed "
                   << t.embed << " engram " << t.engram << " attn " << t.attention << " ffn " << t.ffn << " head " << t.head << " total "
-                  << t.total << "] logits_fnv64 " << std::hex << fnv(prompt_logits) << std::dec << '\n';
+                  << t.total << "] logits_fnv64 " << std::hex << strix::cli::logits_fnv(prompt_logits) << std::dec << '\n';
         p0 = prompt.size() - 1U;
     }
     // tp placement, decided once from measurements: both ranks first run kTpCalib decode-form steps one node (each holds
@@ -1343,7 +1311,7 @@ int run(int argc, char** argv) {
         if (!device) {
             std::cout << " top";
             for (std::size_t j = 0; j < k; ++j) std::cout << ' ' << order[j] << ':' << std::setprecision(4) << logits[order[j]];
-            std::cout << " fnv " << std::hex << fnv(logits) << std::dec;
+            std::cout << " fnv " << std::hex << strix::cli::logits_fnv(logits) << std::dec;
         }
         std::cout << " ms " << std::setprecision(1) << step_ms;
         if (timing) {

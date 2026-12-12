@@ -229,6 +229,10 @@ int main() {
     CHECK(j.find("\"wb_stream\":{\"value\":\"on\",\"status\":\"profile\",\"effective\":\"on\",\"switch\":\"--wb-stream --no-wb-stream STRIX_DS41_WB_STREAM\"") !=
           std::string::npos);
     CHECK(j.rfind("{\"profile\":\"default\",\"app\":\"replica\",\"qualification\":\"qualified\",\"allow_pending\":false,\"levers\":{", 0) == 0);
+    // The profile digest includes the exact escaping of effective values.
+    const auto escaped = none.json([](std::string_view) { return std::string("\n\r\t\"\\\x01"); });
+    constexpr std::string_view expected_escape = R"json("effective":"\u000a\u000d\u0009\"\\\u0001")json";
+    CHECK(escaped.find(expected_escape) != std::string::npos);
 
     // Every row, every native option, both apps: baseline is ordered with CLI;
     // own environment booleans and empty values retain the replica's policy.

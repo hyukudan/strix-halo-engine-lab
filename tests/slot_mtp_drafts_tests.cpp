@@ -278,7 +278,7 @@ void packed_cohort_drafts_equal_lone() {
     SB_CHECK(engine.round_passes > before, "the round ran");
     for (const auto& p : asked) {
         std::vector<std::uint32_t> got;
-        cohort.propose(p.lane, p.room, got, prob);
+        cohort.propose(p, got, prob);
         const auto ref = lone_drafts(p.lane, lanes[p.lane], p.room);
         SB_CHECK(got == ref && got.size() == p.room, "lane %u: round drafts == lone chain (%zu ids)", p.lane, got.size());
     }

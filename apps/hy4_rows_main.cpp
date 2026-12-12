@@ -34,6 +34,8 @@
 //     ring: the context-parallel window ring (strix/pair/window_ring.hpp: window k on rank k % 2, every layer, the peer's
 //     cache rows of window k-1 before each layer; both ranks end with every row, no relayout; bits = the one-node prime;
 //     needs two windows). RING line: run / wait / load / save split and the bytes moved.
+#include "strix/cli/binary_io.hpp"
+#include "strix/cli/token_input.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_prime.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
@@ -70,40 +72,12 @@
 namespace {
 namespace hb = strix::hy4::hipbind;
 
-std::vector<std::uint32_t> read_ids(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open " + path);
-    std::stringstream ss;
-    ss << in.rdbuf();
-    std::vector<std::uint32_t> ids;
-    std::string token;
-    for (const char ch : ss.str() + ",") {
-        if (ch >= '0' && ch <= '9') token += ch;
-        else if (!token.empty()) {
-            ids.push_back(static_cast<std::uint32_t>(std::stoul(token)));
-            token.clear();
-        }
-    }
-    return ids;
-}
 std::vector<double> read_list(const std::string& text) {
     std::vector<double> v;
     std::stringstream ss(text);
     std::string item;
     while (std::getline(ss, item, ',')) v.push_back(std::stod(item));
     return v;
-}
-std::uint64_t fnv(const float* v, std::size_t n) {
-    std::uint64_t h = 1469598103934665603ULL;
-    for (std::size_t i = 0; i < n; ++i) {
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, v + i, sizeof bits);
-        for (int b = 0; b < 4; ++b) {
-            h ^= (bits >> (8 * b)) & 0xFFU;
-            h *= 1099511628211ULL;
-        }
-    }
-    return h;
 }
 std::uint32_t argmax(const float* v, std::size_t n) {  // first max, lowest token on ties (the device greedy rule)
     std::size_t best = 0;
@@ -381,12 +355,12 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             const bool more = i + 1 < argc;
-            if (a == "--ids-file" && more) contents.emplace_back("prompt", read_ids(argv[++i]));
+            if (a == "--ids-file" && more) contents.emplace_back("prompt", strix::cli::read_digit_run_ids(argv[++i]));
             else if (a == "--content" && more) {  // LABEL=PATH
                 const std::string v = argv[++i];
                 const auto eq = v.find('=');
                 if (eq == std::string::npos) throw std::invalid_argument("--content LABEL=PATH");
-                contents.emplace_back(v.substr(0, eq), read_ids(v.substr(eq + 1U)));
+                contents.emplace_back(v.substr(0, eq), strix::cli::read_digit_run_ids(v.substr(eq + 1U)));
             }
             else if (a == "--context" && more) o.context = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             else if (a == "--prompt-rows" && more) o.prompt_rows = static_cast<std::uint32_t>(std::stoul(argv[++i]));
@@ -499,7 +473,7 @@ int main(int argc, char** argv) {
             std::vector<float> state;
             for (std::uint32_t i = 0; i < G; ++i) {
                 const auto& logits = f.step(t[i], state);
-                plain_fnv.push_back(fnv(logits.data(), logits.size()));
+                plain_fnv.push_back(strix::cli::logits_fnv(logits));
                 t.push_back(argmax(logits.data(), logits.size()));
             }
             {  // the plain steps after the prime: compared across prime routes (bits of the primed state)
@@ -520,7 +494,7 @@ int main(int argc, char** argv) {
                 const auto g = f.rows_greedy();
                 std::uint32_t bits = 0, ids = 0;
                 for (std::uint32_t r = 0; r < R; ++r) {
-                    const auto h = fnv(lg.data() + r * vocab, vocab);
+                    const auto h = strix::cli::logits_fnv({lg.data() + r * vocab, vocab});
                     bits += h == plain_fnv[r] ? 1U : 0U;
                     ids += g[r] == t[r + 1U] ? 1U : 0U;
                     if (h != plain_fnv[r]) std::printf("  R%u row %u fnv %016llx plain %016llx\n", R, r, static_cast<unsigned long long>(h),

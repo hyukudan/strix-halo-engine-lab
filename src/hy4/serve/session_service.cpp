@@ -1,4 +1,7 @@
 #include "hy4/serve/session_service.hpp"
+#include "strix/serve/cli_options.hpp"
+#include "strix/serve/model_service.hpp"
+#include "strix/weight/gguf_metadata.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "strix/profiles/hy4.hpp"
@@ -11,7 +14,6 @@
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/weight/tensor_map.hpp"
 #include <algorithm>
-#include <charconv>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -24,11 +26,9 @@ namespace {
 
 template <class T>
 T number(const std::string& flag, const std::string& text) {
-    T value{};
-    const auto* end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
-    if (text.empty() || ec != std::errc{} || ptr != end) throw std::invalid_argument(flag + " needs a non-negative integer, got '" + text + "'");
-    return value;
+    const auto value = core::parse_number<T>(text);
+    if (!value) throw std::invalid_argument(flag + " needs a non-negative integer, got '" + text + "'");
+    return *value;
 }
 
 std::string origin(bool given, const char* otherwise) { return given ? "cli" : otherwise; }
@@ -53,16 +53,12 @@ std::vector<std::string> thinking_off(const sv::Hy4ChatDialect& dialect) {
     return off;
 }
 
-struct Prepared final : sv::ServicePreparation {
+struct Prepared {
     Options options;
     PackFacts pack;
 };
 
-const Prepared& prepared(const sv::ServiceSelection& selection) {
-    const auto p = std::dynamic_pointer_cast<const Prepared>(selection.preparation);
-    if (!p) throw std::invalid_argument("hy4_flash service has not passed validation");
-    return *p;
-}
+constexpr sv::ModelServiceBinding<Prepared> binding{kFamily, "--gguf"};
 
 sv::ApiConfig api_config(const Prepared& p, const std::string& execution_identity) {
     sv::ApiConfig config;
@@ -129,38 +125,18 @@ Options parse_options(std::span<const std::string> arguments) {
     o.head_q8 = overrides.head_q8;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
-        const auto value = [&]() -> const std::string& {
-            if (i + 1 >= args.size()) throw std::invalid_argument(a + " needs a value");
-            return args[++i];
-        };
+        const auto value = cli::value_after(args, i);
         if (session::kv_precision::take(a, value, kv_request)) continue;
+        const auto count = [&a](const std::string& text) { return number<std::uint32_t>(a, text); };
+        const auto max_slots = o.lane_speculation ? hipbind::rows::kMaxServeSlots : hipbind::rows::kMaxVerifyRows;
+        if (sv::read_service_option(o, a, value, count, max_slots) || sv::read_pair_capacity(o, a, value, count))
+            continue;
         if (a == "--gguf") o.gguf = value();
         else if (a == "--ctx") { o.ctx = number<std::uint64_t>(a, value()); o.ctx_given = true; }
-        else if (a == "--max-tokens") {
-            o.max_tokens = number<std::uint32_t>(a, value());
-            if (o.max_tokens == 0) throw std::invalid_argument("--max-tokens must be positive");
-            o.max_tokens_given = true;
-        } else if (a == "--prompt-u32") {
-            o.prompt_u32 = value();
-            if (o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 needs a path");
-        } else if (a == "--model-id") {
-            o.model_id = value();
-            if (o.model_id.empty()) throw std::invalid_argument("--model-id must not be empty");
-            o.model_id_given = true;
-        } else if (a == "--print-effective-config") o.print_effective_config = true;
         else if (::strix::session::speculation_opt_out_argument(a)) o.no_mtp = true;
         else if (a == "--dfly") {
             o.dfly = value();
             if (o.dfly.empty()) throw std::invalid_argument("--dfly takes FILE, beside or off");
-        } else if (a == "--slots") {
-            o.slots = number<std::uint32_t>(a, value());
-            const auto maximum = o.lane_speculation ? hipbind::rows::kMaxServeSlots : hipbind::rows::kMaxVerifyRows;
-            if (o.slots == 0U || o.slots > maximum)
-                throw std::invalid_argument("--slots must be 1.." + std::to_string(maximum));
-            o.slots_given = true;
-        } else if (a == "--pair-cut") {
-            o.pair_cut = number<std::uint32_t>(a, value());
-            if (o.pair_cut == 0U) throw std::invalid_argument("--pair-cut must be positive");
         } else if (a == "--tp2") o.tensor_pair = true;
         else if (a == "--rank") {
             o.pair_rank = number<unsigned>(a, value());
@@ -173,10 +149,7 @@ Options parse_options(std::span<const std::string> arguments) {
             o.transport = value();
             if (o.transport != "tcp" && o.transport != "usb4auto")
                 throw std::invalid_argument("--transport expects tcp or usb4auto");
-        } else if (a == "--prefix-cache-mb") o.prefix_cache_mb = number<std::uint32_t>(a, value());
-        else if (a == "--sessions") o.sessions = true;
-        else if (a == "--help" || a == "-h") o.help = true;
-        else throw std::invalid_argument("unknown hy4_flash option: " + a + " (see --help)");
+        } else throw std::invalid_argument("unknown hy4_flash option: " + a + " (see --help)");
     }
     namespace kvf = session::kv_forms;
     o.kv = kvf::resolve(kvf::Engine::hy4, kvf::Backend::hip,
@@ -229,26 +202,25 @@ PackFacts read_pack_facts(const Options& options) {
     PackFacts facts;
     if (options.gguf.empty()) return facts;
     const auto info = gguf::read_file(options.gguf);
-    const auto* arch = info.find_metadata("general.architecture");
-    if (!arch || arch->string_value.value_or("") != kArchitecture)
+    const weight::GgufMetadata fields{info};
+    if (!fields.architecture_is(kArchitecture))
         throw std::invalid_argument(options.gguf + ": not a " + std::string(kArchitecture) + " pack");
-    const auto* tmpl = info.find_metadata("tokenizer.chat_template");
-    if (!tmpl || !tmpl->string_value) throw std::invalid_argument(options.gguf + ": the pack carries no tokenizer.chat_template");
-    facts.dialect = sv::hy4_chat_dialect(*tmpl->string_value);
+    const auto tmpl = fields.text("tokenizer.chat_template");
+    if (!tmpl) throw std::invalid_argument(options.gguf + ": the pack carries no tokenizer.chat_template");
+    facts.dialect = sv::hy4_chat_dialect(*tmpl);
     facts.dialect_from_pack = true;
-    if (const auto* eos = info.find_metadata("tokenizer.ggml.eos_token_id"); eos && eos->unsigned_value &&
-        *eos->unsigned_value != sv::hy4_stop_tokens[0])
-        throw std::invalid_argument(options.gguf + ": eos_token_id " + std::to_string(*eos->unsigned_value) + " differs from the template's 120025");
-    if (const auto* ctx = info.find_metadata(std::string(kArchitecture) + ".context_length"); ctx && ctx->unsigned_value)
-        facts.context_length = *ctx->unsigned_value;
-    if (const auto* nextn = info.find_metadata(std::string(kArchitecture) + ".nextn_predict_layers"); nextn && nextn->unsigned_value)
-        facts.next_token_block = *nextn->unsigned_value > 0U;
-    if (const auto* t = info.find_metadata("general.sampling.temp"); t && t->floating_value) {
-        facts.card_temperature = *t->floating_value;
+    if (const auto eos = fields.unsigned_value("tokenizer.ggml.eos_token_id"); eos && *eos != sv::hy4_stop_tokens[0])
+        throw std::invalid_argument(options.gguf + ": eos_token_id " + std::to_string(*eos) + " differs from the template's 120025");
+    if (const auto ctx = fields.unsigned_value(std::string(kArchitecture) + ".context_length"))
+        facts.context_length = *ctx;
+    if (const auto nextn = fields.unsigned_value(std::string(kArchitecture) + ".nextn_predict_layers"))
+        facts.next_token_block = *nextn > 0U;
+    if (const auto t = fields.real("general.sampling.temp")) {
+        facts.card_temperature = *t;
         facts.card_from_pack = true;
     }
-    if (const auto* p = info.find_metadata("general.sampling.top_p"); p && p->floating_value) {
-        facts.card_top_p = *p->floating_value;
+    if (const auto p = fields.real("general.sampling.top_p")) {
+        facts.card_top_p = *p;
         facts.card_from_pack = true;
     }
     if (const auto* k = info.find_metadata("general.sampling.top_k"); k && (k->signed_value || k->unsigned_value)) {
@@ -453,29 +425,12 @@ void install_session_service(sv::ServiceFactories& factories) {
 }
 
 void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader loader) {
-    sv::ServiceFactory f;
-    f.asset_option = "--gguf";
-    f.validate = [](const sv::ServiceSelection& s) {
-        auto p = std::make_shared<Prepared>();
-        p->options = parse_options(s.arguments);
-        p->pack = read_pack_facts(p->options);
-        s.preparation = std::move(p);
-    };
-    f.early_exit = [](const sv::ServiceSelection& s, std::ostream& out) -> std::optional<int> {
-        const auto& p = prepared(s);
-        if (p.options.help) { out << usage(); return 0; }
-        if (p.options.print_effective_config) {
-            out << effective_config(p.options, p.pack).dump() << '\n';
-            return 0;
-        }
-        return std::nullopt;
-    };
-    f.inspect = [](const sv::ServiceSelection& s, std::ostream& out) {
-        const auto& p = prepared(s);
-        out << s.model.id << '\t' << s.model.name << '\t' << s.model.description << '\n' << effective_config(p.options, p.pack).dump() << '\n';
-    };
+    auto f = binding.factory([](const sv::ServiceSelection& s, Prepared& p) {
+        p.options = parse_options(s.arguments);
+        p.pack = read_pack_facts(p.options);
+    }, usage, [](const Prepared& p) { return effective_config(p.options, p.pack); });
     f.create = [loader = std::move(loader)](const sv::ServiceSelection& s) -> std::unique_ptr<sv::SessionService> {
-        const auto& p = prepared(s);
+        const auto& p = binding.prepared(s);
         if (p.options.gguf.empty()) throw std::invalid_argument("hy4_flash serve requires --gguf PATH");
         if (!loader) throw std::runtime_error("hy4_flash device binding requires a build with STRIX_FAMILY_HY4=ON");
         md::Query q;

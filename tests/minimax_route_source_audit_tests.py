@@ -136,4 +136,22 @@ with tempfile.TemporaryDirectory(prefix="host-pin-", dir=scratch) as temp:
         assert removed.returncode != 0 and relative in removed.stdout, removed.stdout
         owner.write_bytes(original)
 
+    # Each relocated selector must be covered independently. The executable
+    # emits every stale path in one diagnostic, so these checks can share I/O.
+    moved = ("cmake/StrixModelFamilies.cmake", "cmake/StrixServeSources.cmake", "cmake/families/builtin.cmake",
+             "include/strix/model_binding.hpp", "include/strix/option_value.hpp", "include/strix/core/parse_number.hpp",
+             "include/strix/serve/sampling_cli.hpp", "include/strix/spec/verify/row_rule.hpp")
+    for relative in moved:
+        (tree / relative).write_bytes(snapshot[relative] + b"\n// binding drift\n")
+    extra = "cmake/families/unreviewed.cmake"
+    (tree / extra).write_bytes(b"# new family\n")
+    result = audit(tree)
+    assert result.returncode != 0 and "untracked in-scope: " + extra in result.stdout, result.stdout
+    for relative in moved:
+        assert "stale receipt: " + relative in result.stdout, result.stdout
+        (tree / relative).unlink()
+    result = audit(tree)
+    for relative in moved:
+        assert result.returncode != 0 and "stale receipt: " + relative in result.stdout, result.stdout
+
 print("PASS frozen fixture hashes and source audit negatives")

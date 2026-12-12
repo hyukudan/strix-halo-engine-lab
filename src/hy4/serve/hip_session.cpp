@@ -16,7 +16,7 @@
 #include "strix/serve/packed_layer_stage.hpp"
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/cohort_decode.hpp"
-#include "strix/serve/job_sampling.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "strix/serve/tokenizer.hpp"
 #include "strix/weight_pack.hpp"
 
@@ -280,12 +280,9 @@ public:
         sv::CohortDecoder decoder(lane, config);
 
         sv::CohortRequest request;
-        request.prompt = job.prompt;
-        request.sampling = sv::job_sampling_policy(job.sampling);
+        sv::bind_cohort_generation(job, request);
         request.sampler_options.acceptance = SampledAcceptance::coupled;
-        request.max_tokens = job.max_tokens;
         if (available < job.max_tokens) request.context_tokens = available;
-        request.stop = job.stop_tokens;
         request.cancelled = job.client_gone;
         request.publish = job.on_tokens;
         if (job.on_admitted) job.on_admitted();
