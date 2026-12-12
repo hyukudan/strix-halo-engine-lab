@@ -8,6 +8,13 @@ the original lab script (services 0-2.0 and 1-2.0, streams data0/data1), then
 calls usb4stream-describe to write /run/usb4stream-layout.json (version 2:
 original per-stream keys plus link/remote/topology information). If describe
 is missing or fails, the version-1 layout is written so consumers keep working.
+
+The default layout stays host-only. For a separate, owner-provisioned Direct
+latency trial, leave a host stream on each cable and set gpu_direct=1 and
+gpu_poll=1 on the other endpoint before opening it on either rank. Check
+thunderbolt_stream.gpu_poll_budget=256 and record thunderbolt.clx on both
+hosts. Use thunderbolt_stream.gpu_stall_ms=0 only with bounded application
+and process deadlines because it disables the driver's stall check.
 """
 import json
 import os

@@ -20,6 +20,7 @@ void bounds() {
     bool rejected = false;
     try { (void)P::parse("10"); } catch (const std::invalid_argument&) { rejected = true; }
     require(rejected && !P::parse(nullptr) && !P::parse("0") && P::parse("1"));
+    require(!P::parse("auto") && !P::parse("auto", 0) && P::parse("auto", 65536));
     require(!P::eligible(0) && P::eligible(1) && P::eligible(P::max_frame_bytes) && !P::eligible(P::max_frame_bytes + 1));
     namespace k = strix::glm::kvshard;
     constexpr auto trailer = sizeof(strix::glm::xfer::Trailer);

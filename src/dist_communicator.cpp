@@ -9,6 +9,8 @@
 #include "strix/dist/transport_spec.hpp"
 #include "dist_crc32c_parallel.hpp"
 #include "dist_pairing_rules.hpp"
+#include "dist/usb4_sysfs.hpp"
+#include "dist/worker_affinity.hpp"
 #include "dist_crc32c_vector.hpp"
 #include "dist_latency_trace.hpp"
 #include "dist_stream_link.hpp"
@@ -48,6 +50,7 @@
 #include <new>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace strix::dist {
 namespace {
@@ -180,16 +183,10 @@ std::chrono::microseconds worker_spin() {
 
 class Worker {
 public:
-    Worker() : thread_([this] { run(); }) {}
+    explicit Worker(bool small_spin = xport::SmallProgress::parse(envcfg::text("STRIX_XPORT_SMALL_SPIN")))
+        : small_spin_(small_spin), thread_([this] { run(); }) {}
     // Runs this worker on one CPU only (the communicator's progress thread: STRIX_DIST_PROGRESS_CPU).
-    void pin(int cpu) {
-        if (cpu < 0 || cpu >= CPU_SETSIZE) fail("dist: CPU outside cpu_set_t range");
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(cpu, &set);
-        if (const int e = pthread_setaffinity_np(thread_.native_handle(), sizeof(set), &set); e != 0)
-            fail("dist: cannot pin worker to CPU " + std::to_string(cpu) + ": " + std::strerror(e));
-    }
+    void pin(int cpu) { pin_worker(thread_, cpu); }
     void name(const std::string& value) {
         if (const int e = pthread_setname_np(thread_.native_handle(), value.c_str()); e != 0)
             fail("dist: cannot name worker: " + std::string(std::strerror(e)));
@@ -308,15 +305,14 @@ private:
     alignas(64) std::atomic<std::uint64_t> finished_{0};
     alignas(64) std::atomic<bool> stop_{false};
     std::atomic<std::int64_t> idle_spin_us_{worker_spin().count()};
-    const bool small_spin_ = xport::SmallProgress::parse(strix::envcfg::text("STRIX_XPORT_SMALL_SPIN"));
+    const bool small_spin_;
     std::thread thread_;
 };
 
 // No-progress timeout of a USB4 host stream: STRIX_DIST_USB4_TIMEOUT_MS when set, else `fallback`. The data path
 // (Usb4HostTransport) and the pairing/probe loops below share it, so a stalled peer fails them on the same budget.
 std::chrono::milliseconds usb4_stream_timeout(std::chrono::milliseconds fallback = std::chrono::milliseconds(120000)) {
-    if (const char* t = strix::envcfg::text("STRIX_DIST_USB4_TIMEOUT_MS"); t && *t) return std::chrono::milliseconds(std::stoll(t));
-    return fallback;
+    return std::chrono::milliseconds(envcfg::number<std::int64_t>("STRIX_DIST_USB4_TIMEOUT_MS", fallback.count(), 1, max_wait_ms.count()));
 }
 
 // Pairing and probe transfers on non-blocking streams. The success path is the plain write/read loop; only the
@@ -408,6 +404,15 @@ link::Options usb4_link_options(std::chrono::milliseconds timeout) {
     return o;
 }
 
+// Ownership starts in the factory, before copying names or allocating the
+// transport. Moving the whole set leaves the previous owner empty.
+struct Usb4Streams {
+    explicit Usb4Streams(std::vector<int>&& fds) noexcept : values(std::move(fds)) {}
+    Usb4Streams(Usb4Streams&& other) noexcept { values.swap(other.values); }
+    ~Usb4Streams() { for (int fd : values) if (fd >= 0) (void)::close(fd); }
+    std::vector<int> values;
+};
+
 // Host path of USB4 streams. Each stream has a persistent writer and a persistent reader, so a stream's
 // part of a message is written and read at the same time and messages of any size go through (a writer
 // that ran ahead of its reader blocked once a part exceeded what the two rings buffer). Every transfer
@@ -418,18 +423,16 @@ link::Options usb4_link_options(std::chrono::milliseconds timeout) {
 // `min_part` bytes per stream use fewer streams (the first k of the order, which alternates cables).
 class Usb4HostTransport final : public Transport, public link::VerifiedExchange {
 public:
-    Usb4HostTransport(std::vector<int> fds, std::vector<std::string> names, std::vector<std::uint32_t> weights,
+    Usb4HostTransport(Usb4Streams fds, std::vector<std::string> names, std::vector<std::uint32_t> weights,
                       std::size_t min_part = 0, std::chrono::milliseconds timeout = std::chrono::milliseconds(120000),
                       bool integrity = usb4_integrity_wanted(), std::vector<std::unique_ptr<link::Link>> links = {})
-        : names_(std::move(names)), fds_(std::move(fds)), weights_(std::move(weights)), min_part_(min_part), timeout_(timeout),
+        : names_(std::move(names)), streams_{std::move(fds)}, weights_(std::move(weights)), min_part_(min_part), timeout_(timeout),
           integrity_(integrity), links_(std::move(links)) {
         if (fds_.empty() || fds_.size() > 8U || names_.size() != fds_.size() || weights_.size() != fds_.size()) {
-            for (const int fd : fds_) ::close(fd);
             fail("usb4 host transport takes one to eight streams, each with a name and a weight");
         }
         for (const auto w : weights_)
             if (w == 0U) {
-                for (const int fd : fds_) ::close(fd);
                 fail("usb4 host transport weights must be positive");
             }
         timeout_ = usb4_stream_timeout(timeout_);
@@ -437,7 +440,6 @@ public:
         for (const int fd : fds_)
             if (const int flags = ::fcntl(fd, F_GETFL); flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
                 const int error = errno;
-                for (const int open_fd : fds_) ::close(open_fd);
                 fail(std::string("usb4 host transport: cannot make a stream non-blocking: ") + std::strerror(error));
             }
         // The links carry the sequence/acknowledgement state of each stream (the open probe already used them).
@@ -446,53 +448,37 @@ public:
                 for (std::size_t k = 0; k < fds_.size(); ++k)
                     links_.push_back(std::make_unique<link::Link>(fds_[k], names_[k], usb4_link_options(timeout_)));
             if (links_.size() != fds_.size()) {
-                for (const int fd : fds_) ::close(fd);
                 fail("usb4 host transport: one integrity link per stream");
             }
             for (auto& l : links_) l->set_abort(&aborted_);
         } else {
             links_.clear();
         }
-        // The service thread keeps every link's repair going while the calling threads wait on other streams.
-        if (integrity_) servicer_ = std::thread([this] { service_loop(); });
         // STRIX_DIST_USB4_EAGER=N: messages of at most N bytes are moved on the calling thread, with no hand-off to the
         // per-stream threads. Every direction of every stream progresses in one poll loop, so a part larger than what
         // a stream buffers cannot deadlock two ranks that both write before they read.
         // Default 65536 since P17.3 (deepseek41 pair, layout 1: R1 decode +2.8 %, R6 / batch equal, same bits); =0 off.
-        eager_ = std::size_t{65536};
-        if (const char* e = strix::envcfg::text("STRIX_DIST_USB4_EAGER"); e && *e) eager_ = std::min<std::size_t>(std::stoull(e), std::size_t{1} << 20U);
-        // Optional singleton masks per stream, in topology/receipt order. Unspecified: inherited affinity.
-        // Validate the complete list before starting any jobs; a partial map is an error, not an unpinned fallback.
-        const auto cpus = [this](const char* key) {
-            std::vector<int> result;
-            if (const char* text = std::getenv(key); text && *text) {
-                std::stringstream input(text);
-                for (std::string item; std::getline(input, item, ',');) {
-                    std::size_t end = 0;
-                    const int cpu = std::stoi(item, &end);
-                    if (end != item.size() || cpu < 0 || cpu >= CPU_SETSIZE) fail(std::string(key) + ": invalid CPU");
-                    result.push_back(cpu);
-                }
-                if (result.size() != fds_.size()) fail(std::string(key) + ": needs exactly one CPU per stream");
-            }
+        eager_ = std::min<std::size_t>(envcfg::number<std::size_t>("STRIX_DIST_USB4_EAGER", 65536), std::size_t{1} << 20U);
+        small_spin_ = xport::SmallProgress::parse(envcfg::text("STRIX_XPORT_SMALL_SPIN"), eager_);
+        // Validate both maps before starting any thread. Workers own their
+        // joins. The service thread is the last fallible construction step.
+        const auto cpus = [this](const char* key, const char* text) {
+            auto result = worker_cpus(key, text);
+            if (!result.empty() && result.size() != fds_.size())
+                fail(std::string(key) + ": needs exactly one CPU per stream");
             return result;
         };
-        try {
-            small_spin_ = xport::SmallProgress::parse(strix::envcfg::text("STRIX_XPORT_SMALL_SPIN"));
-            const auto write_cpus = cpus("STRIX_DIST_USB4_WRITE_CPUS");
-            const auto read_cpus = cpus("STRIX_DIST_USB4_READ_CPUS");
-            for (std::size_t i = 0; i < fds_.size(); ++i) {
-                writers_.push_back(std::make_unique<Worker>());
-                readers_.push_back(std::make_unique<Worker>());
-                if (!write_cpus.empty()) writers_.back()->pin(write_cpus[i]);
-                if (!read_cpus.empty()) readers_.back()->pin(read_cpus[i]);
-                if (latency::enabled() || !write_cpus.empty()) writers_.back()->name("u4-w" + std::to_string(i));
-                if (latency::enabled() || !read_cpus.empty()) readers_.back()->name("u4-r" + std::to_string(i));
-            }
-        } catch (...) {
-            close_all();
-            throw;
+        const auto write_cpus = cpus("STRIX_DIST_USB4_WRITE_CPUS", envcfg::text("STRIX_DIST_USB4_WRITE_CPUS"));
+        const auto read_cpus = cpus("STRIX_DIST_USB4_READ_CPUS", envcfg::text("STRIX_DIST_USB4_READ_CPUS"));
+        for (std::size_t i = 0; i < fds_.size(); ++i) {
+            writers_.push_back(std::make_unique<Worker>(small_spin_));
+            readers_.push_back(std::make_unique<Worker>(small_spin_));
+            if (!write_cpus.empty()) writers_.back()->pin(write_cpus[i]);
+            if (!read_cpus.empty()) readers_.back()->pin(read_cpus[i]);
+            if (latency::enabled() || !write_cpus.empty()) writers_.back()->name("u4-w" + std::to_string(i));
+            if (latency::enabled() || !read_cpus.empty()) readers_.back()->name("u4-r" + std::to_string(i));
         }
+        if (integrity_) servicer_ = std::thread([this] { service_loop(); });
     }
     [[nodiscard]] std::chrono::milliseconds control_timeout() const noexcept override { return timeout_; }
     ~Usb4HostTransport() override {
@@ -1228,7 +1214,9 @@ private:
         }
     }
     std::vector<std::string> names_;
-    std::vector<int> fds_;
+    // close_all() marks every closed descriptor -1, including on abort.
+    Usb4Streams streams_;
+    std::span<int> fds_{streams_.values};
     std::vector<std::uint32_t> weights_;
     std::size_t min_part_ = 0, eager_ = 0;
     std::array<std::pair<std::size_t, std::size_t>, 4> table_{}; // (message bytes up to, streams), STRIX_DIST_USB4_STREAMS
@@ -1387,19 +1375,10 @@ constexpr std::uint32_t plan_single_crc = 4U;     // rank 0 runs the single-CRC 
 template <class T> std::uint32_t body_crc(const T& value) {
     return crc32c(std::span<const std::byte>(reinterpret_cast<const std::byte*>(&value), offsetof(T, crc)));
 }
-std::string read_text(const std::string& path) {
-    std::ifstream in(path);
-    std::string text;
-    std::getline(in, text);
-    while (!text.empty() && (text.back() == '\n' || text.back() == ' ' || text.back() == '\r')) text.pop_back();
-    return text;
-}
+using usb4::read_text;
 bool exists(const std::string& path) {
     struct stat st{};
     return ::stat(path.c_str(), &st) == 0;
-}
-double leading_number(const std::string& text) {
-    try { return text.empty() ? 0.0 : std::stod(text); } catch (...) { return 0.0; }
 }
 std::int32_t trailing_number(const std::string& text) {
     std::size_t i = text.size();
@@ -1491,14 +1470,11 @@ std::vector<Candidate> layout_candidates(const Usb4AutoOptions& options, std::ve
         const auto dot = c.service.rfind('.');
         c.info.xdomain = dot == std::string::npos ? c.service : c.service.substr(0, dot);
         const auto dash = c.info.xdomain.find('-');
-        c.info.domain = dash == std::string::npos ? -1 : static_cast<std::int32_t>(leading_number(c.info.xdomain.substr(0, dash)));
+        c.info.domain = dash == std::string::npos ? -1 : static_cast<std::int32_t>(usb4::leading_number(c.info.xdomain.substr(0, dash)));
         if (const auto* cable = entry.find("cable"); cable && cable->is_string()) c.info.cable = cable->as_string();
         if (const auto* local = entry.find("local"); local && local->is_object())
             if (const auto* port = local->find("usb4_port"); port && port->is_number()) c.info.usb4_port = static_cast<std::int32_t>(port->as_int());
-        const auto x = options.sysfs + "/" + c.info.xdomain + "/";
-        const double rx = leading_number(read_text(x + "rx_speed")) * std::max(1.0, leading_number(read_text(x + "rx_lanes")));
-        const double tx = leading_number(read_text(x + "tx_speed")) * std::max(1.0, leading_number(read_text(x + "tx_lanes")));
-        c.info.link_gbps = std::min(rx, tx);
+        c.info.link_gbps = usb4::link_gbps(options.sysfs, c.info.xdomain);
         out.push_back(std::move(c));
     }
     std::sort(out.begin(), out.end(), [](const Candidate& a, const Candidate& b) { return a.info.key < b.info.key; });
@@ -2004,23 +1980,20 @@ std::pair<std::unique_ptr<Transport>, std::unique_ptr<Transport>> memory_pair() 
 std::unique_ptr<Transport> usb4_host(const std::vector<std::string>& devices, const std::vector<std::uint32_t>& weights) {
     if (devices.empty() || devices.size() > max_streams) fail("usb4 host transport takes one to eight stream devices");
     if (!weights.empty() && weights.size() != devices.size()) fail("usb4 host transport: one weight per device");
-    std::vector<int> fds;
-    for (const auto& path : devices) {
+    Usb4Streams streams{std::vector<int>(devices.size(), -1)};
+    for (std::size_t k = 0; k < devices.size(); ++k) {
         // Non-blocking open: a stream whose link is down fails at once (ENXIO) instead of waiting for it.
-        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) {
-            for (const int open_fd : fds) ::close(open_fd);
-            fail("cannot open " + path + ": " + std::strerror(errno));
-        }
-        fds.push_back(fd); // stays non-blocking: poll() bounds every wait (deadline, abort)
+        streams.values[k] = ::open(devices[k].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+        if (streams.values[k] < 0) fail("cannot open " + devices[k] + ": " + std::strerror(errno));
     }
-    return std::make_unique<Usb4HostTransport>(std::move(fds), devices,
+    return std::make_unique<Usb4HostTransport>(std::move(streams), devices,
                                                weights.empty() ? std::vector<std::uint32_t>(devices.size(), 1U) : weights);
 }
 
 std::unique_ptr<Transport> usb4_host_descriptors(std::vector<int> fds, std::vector<std::string> names, std::vector<std::uint32_t> weights,
                                                  std::size_t min_part, std::chrono::milliseconds timeout) {
-    return std::make_unique<Usb4HostTransport>(std::move(fds), std::move(names), std::move(weights), min_part, timeout);
+    Usb4Streams streams{std::move(fds)};
+    return std::make_unique<Usb4HostTransport>(std::move(streams), std::move(names), std::move(weights), min_part, timeout);
 }
 
 std::vector<Usb4LayoutStream> usb4_layout_streams(const Usb4AutoOptions& options) {
@@ -2082,7 +2055,13 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     if (options.rank == unspecified_peer || options.peer_rank() == options.rank) fail("usb4 pairing: invalid link ranks");
     Usb4Topology topo;
     topo.local_host = host_name();
-    auto candidates = layout_candidates(options, topo.rejected);
+    // Cover open/reopen, the handshake and all fallible plan construction.
+    // Each accepted descriptor moves to the transport's owner exactly once.
+    struct Pairing {
+        std::vector<Candidate> streams;
+        ~Pairing() { for (const auto& c : streams) if (c.fd >= 0) (void)::close(c.fd); }
+    } pairing{layout_candidates(options, topo.rejected)};
+    auto& candidates = pairing.streams;
     std::random_device random;
     Handshake hs;
     hs.rank = options.rank;
@@ -2093,7 +2072,6 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     hs.nonce = (static_cast<std::uint64_t>(random()) << 32U) ^ random() ^
         static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ static_cast<std::uint64_t>(::getpid());
     for (auto& c : candidates) open_stream(c);
-    const auto close_all = [&] { for (auto& c : candidates) if (c.fd >= 0) { ::close(c.fd); c.fd = -1; } };
     const auto start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point first_done{};
     while (true) {
@@ -2101,10 +2079,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         for (std::size_t i = 0; i < candidates.size(); ++i) {
             auto& c = candidates[i];
             if (c.dead) continue;
-            if (!handshake_done(c, hs.role)) {
-                try { moved = handshake_step(c, static_cast<std::uint32_t>(i), hs) || moved; }
-                catch (...) { close_all(); throw; }
-            }
+            if (!handshake_done(c, hs.role)) moved = handshake_step(c, static_cast<std::uint32_t>(i), hs) || moved;
             if (c.dead) continue;
             if (handshake_done(c, hs.role)) { if (first_done == std::chrono::steady_clock::time_point{}) first_done = std::chrono::steady_clock::now(); }
             else all = false;
@@ -2138,7 +2113,6 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                   : "the peer's hello arrived but the handshake did not complete (one direction only?)");
     }
     const auto fail_all = [&](const std::string& what) {
-        close_all();
         std::string all = "usb4 pairing: " + what;
         for (const auto& r : topo.rejected) all += "; " + r;
         fail(all);
@@ -2163,7 +2137,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     std::sort(accepted.begin(), accepted.end(), [&](std::size_t a, std::size_t b) {
         return candidates[a].info.rank0_index < candidates[b].info.rank0_index;
     });
-    try {
+    {
         // Rank 0's accepted streams are a subset of rank 1's (rank 0 completes only on rank 1's
         // acknowledgement, which rank 1 writes when it completes). Rank 0 sends its set on its first
         // stream; rank 1 looks for it on all of its streams, keeps that set and echoes it.
@@ -2235,17 +2209,11 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         // the order of their first stream), so a message on k streams spreads over the cables. Both ranks
         // derive it from rank 0's indices and the cable partition, which they share.
         {
-            std::vector<std::string> cable_order;
-            for (const auto i : accepted)
-                if (std::find(cable_order.begin(), cable_order.end(), candidates[i].info.xdomain) == cable_order.end())
-                    cable_order.push_back(candidates[i].info.xdomain);
-            std::map<std::size_t, std::pair<std::size_t, std::size_t>> key;  // candidate -> (position in cable, cable)
-            std::map<std::string, std::size_t> seen;
-            for (const auto i : accepted) {
-                const auto& x = candidates[i].info.xdomain;
-                key[i] = {seen[x]++, static_cast<std::size_t>(std::find(cable_order.begin(), cable_order.end(), x) - cable_order.begin())};
-            }
-            std::stable_sort(accepted.begin(), accepted.end(), [&](std::size_t a, std::size_t b) { return key[a] < key[b]; });
+            std::vector<std::string> cables;
+            for (const auto i : accepted) cables.push_back(candidates[i].info.xdomain);
+            const auto prior = accepted;
+            std::size_t k = 0;
+            for (const auto j : rules::spread_cables(cables, false)) accepted[k++] = prior[j];
         }
         // The data path keeps the descriptors non-blocking (poll() bounds every wait, so a deadline or an abort always
         // ends it; a blocking read could outlive both).
@@ -2393,8 +2361,9 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
             stream_weights.push_back(weights.weight[k]);
             topo.streams.push_back(c.info);
         }
-        for (const auto i : accepted) candidates[i].fd = -1; // owned by the transport from here on
-        auto transport = std::make_unique<Usb4HostTransport>(std::move(fds), std::move(names), std::move(stream_weights), weights.min_part,
+        Usb4Streams streams{std::move(fds)};
+        for (const auto i : accepted) candidates[i].fd = -1;
+        auto transport = std::make_unique<Usb4HostTransport>(std::move(streams), std::move(names), std::move(stream_weights), weights.min_part,
                                                              options.io_timeout, integrity, std::move(links));
         std::array<std::pair<std::size_t, std::size_t>, 4> table{};
         for (std::size_t i = 0; i < 4U && weights.streams_count[i]; ++i)
@@ -2403,9 +2372,6 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         topo.min_part_bytes = weights.min_part;
         if (topology) *topology = std::move(topo);
         return transport;
-    } catch (...) {
-        close_all();
-        throw;
     }
 }
 
@@ -2571,18 +2537,16 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     if (!group_.valid_link() || !transport_ || max_bytes_ == 0U)
         throw std::invalid_argument("dist communicator needs a valid peer, a transport and a size bound");
     if (const char* c = strix::envcfg::text("STRIX_DIST_PROGRESS_CPU"); c && *c) {
-        progress_->worker.pin(std::stoi(c));
+        progress_->worker.pin(envcfg::number<int>("STRIX_DIST_PROGRESS_CPU", -1, 0, CPU_SETSIZE - 1));
         progress_->worker.name("u4-progress");
     }
     if (latency::enabled()) progress_->worker.name("u4-progress");
     if (const char* c = strix::envcfg::text("STRIX_DIST_PROGRESS_SPIN_US"); c && *c) {
-        const auto duration = std::stoll(c);
-        if (duration < 0 || duration > 10000)
-            throw std::invalid_argument("STRIX_DIST_PROGRESS_SPIN_US must be 0..10000");
+        const auto duration = envcfg::number<int>("STRIX_DIST_PROGRESS_SPIN_US", 0, 0, 10000);
         progress_->worker.idle_spin(std::chrono::microseconds(duration));
     }
     if (const char* v = strix::envcfg::text("STRIX_DIST_ASYNC_START"); v && std::string(v) == "1") async_start_ = true;
-    if (const char* t = strix::envcfg::text("STRIX_DIST_WAIT_TIMEOUT_MS"); t && *t) wait_timeout_ = std::chrono::milliseconds(std::stoll(t));
+    wait_timeout_ = std::chrono::milliseconds(envcfg::number<std::int64_t>("STRIX_DIST_WAIT_TIMEOUT_MS", wait_timeout_.count(), 1, max_wait_ms.count()));
     if (const char* t = strix::envcfg::text("STRIX_DIST_HOST_D2H_KERNEL_BYTES"); t && *t) {
         d2h_kernel_bytes_ = std::stoull(t);
         if (d2h_kernel_bytes_ > (std::size_t{1} << 20U))
@@ -2673,11 +2637,17 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     }
 }
 Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct, std::size_t max_bytes)
+    : Communicator(group, std::move(transport), std::move(direct), max_bytes, DeviceRouting::configured) {}
+Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct,
+                           std::size_t max_bytes, DeviceRouting routing)
     : Communicator(group, std::move(transport), max_bytes) {
     direct_ = std::move(direct);
     if (direct_) direct_chunk_overlap_ = strix::envcfg::flag("STRIX_DIST_GPU_CHUNK_OVERLAP", true);
-    if (direct_) configure_routes();
     if (direct_ && trace_) direct_->set_trace(trace_);
+    if (direct_) {
+        if (routing == DeviceRouting::lockstep) enable_lockstep_gpu_routes();
+        else configure_routes();
+    }
 }
 
 void Communicator::resize_bytes(std::size_t bytes, bool grow_pipeline) {
@@ -2767,7 +2737,7 @@ void Communicator::configure_routes() {
         else if (host_allowed && max_bytes_ >= 65536U)
             routes_ = parse_routes("65536:host,1048576:gpu:2,inf:mix:" + all + ":35");
         else
-            routes_ = parse_routes("32768:gpu:1,262144:gpu:2,inf:gpu:" + all);
+            enable_lockstep_gpu_routes();
         return;
     }
     if (mode == "gpu") { routes_ = {Route{SIZE_MAX, true, 0}}; return; }
@@ -2922,6 +2892,13 @@ void Communicator::configure_routes() {
                                                                          std::to_string(max_bytes_) + ")");
     stats_ = CommunicatorStats{};
 }
+void Communicator::enable_lockstep_gpu_routes() {
+    routes_ = parse_routes("32768:gpu:1,262144:gpu:2,inf:gpu:" + std::to_string(direct_->rings()));
+}
+void Communicator::set_next_direct_hint(std::size_t next_bytes) noexcept {
+    hinted_ = true;
+    next_hint_ = next_bytes;
+}
 void Communicator::set_routes(const std::string& table) {
     if (!direct_) throw std::logic_error("dist routes: no device exchange");
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
@@ -2949,6 +2926,7 @@ void Communicator::signal_cancel(const std::string& reason) noexcept {
         if (terminal_.empty()) terminal_ = reason;
     }
     cancel_.store(true, std::memory_order_release);
+    if (direct_) direct_->signal_cancel(reason.c_str());
     if (pipeline_) pipeline_->fail();
     // Phase 1 only wakes: no progress_ / CRC-worker reset and no write of started_, because a thread that is inside
     // start_host() / finish() on this communicator still dereferences them. retire_cancelled() frees them after it joined.
@@ -2963,6 +2941,7 @@ void Communicator::retire_cancelled() noexcept {
     // reading it (wait(): delivered / idle), for example after a one-phase cancel_pending() from another thread, and
     // wakes with the cancellation; a later post() refuses. The communicator releases it.
     if (progress_) progress_->worker.retire_cancelled();
+    if (direct_) direct_->retire_cancelled();
     // The CRC workers retire in place as well: a caller still inside an exchange dereferences them (join, post) and
     // then sees the cancellation; they are released with the pipeline.
     if (pipeline_) {
@@ -3178,7 +3157,11 @@ void Communicator::start_direct_chunk(hipStream_t stream, std::size_t offset, st
     const auto n = std::min(chunk, direct_bytes_ - offset);
     // After the final chunk, predict the first chunk of another message of this size.
     const auto remaining = direct_bytes_ - offset - n;
-    const auto after = remaining ? std::min(chunk, remaining) : chunk;
+    // A single short message may fit the full capacity, including the
+    // bytes above the 64-byte-rounded limit used for non-final chunks.
+    const auto predicted = hinted_ && next_hint_ <= direct_->capacity() ? next_hint_ : chunk;
+    const auto after = remaining ? std::min(chunk, remaining) : predicted;
+    if (!remaining) hinted_ = false;
     direct_->use_rings(direct_offset_ ? mix_rings_ : route(n).rings);
     direct_hint(after, direct_offset_ ? mix_rings_ : route(after).rings);
     direct_->start(stream, direct_local_ ? static_cast<const std::byte*>(direct_local_) + offset : nullptr, n,
@@ -3214,6 +3197,7 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
     if (trace_pending_) flush_trace();
+    if (hinted_ && (!direct_ || !bytes || !route(bytes).direct)) hinted_ = false;
     if (direct_ && bytes > 0U && route(bytes).direct) {
         // Device to device. The kernel checks each operation's framing (epoch, sequence, size, slot); the identity
         // of the collective (plan, request, tag, layer) and a checksum of the payload travel in-band and are checked
@@ -3234,7 +3218,13 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
         if (host) start_host(stream, local, host);
         if (direct_bytes_ <= capacity) {
             direct_->use_rings(r.rings);
-            direct_hint(direct_bytes_, r.rings); // the next message on the rings is likely this size again
+            if (hinted_) {
+                const auto next = next_hint_ > capacity ? chunk : next_hint_;
+                direct_hint(next, next ? route(next).rings : r.rings);
+                hinted_ = false;
+            } else {
+                direct_hint(direct_bytes_, r.rings);
+            }
             direct_->start(stream, direct_local_, direct_bytes_, ExchangeIdentity{group_.plan, tag.request, tag.kind, tag.layer});
         } else if (direct_chunk_overlap_) {
             start_direct_chunk(stream, 0, chunk);

@@ -1,5 +1,10 @@
 // Setup of the GPU-direct exchange over real USB4 streams in gpu_direct mode, and the DMA-BUF arenas.
 #include "strix/env_flags.hpp"
+#include "dist/export_fd.hpp"
+#include "dist/usb4_driver_state.hpp"
+#include "dist/usb4_sysfs.hpp"
+#include "dist_pairing_rules.hpp"
+#include "strix/dist/gpu_direct_parts.hpp"
 #include "strix/dist/communicator.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/transport_spec.hpp"
@@ -9,6 +14,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <set>
 #include <cerrno>
 #include <optional>
 #include <system_error>
@@ -19,7 +27,6 @@
 #include <cstdlib>
 #include <array>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <random>
 #include <sstream>
@@ -33,13 +40,6 @@ namespace {
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("gpu-direct setup: " + what); }
 void check(hipError_t e, const char* what) {
     if (e != hipSuccess) fail(std::string(what) + ": " + hipGetErrorString(e));
-}
-std::string read_line(const std::string& path) {
-    std::ifstream in(path);
-    std::string text;
-    std::getline(in, text);
-    while (!text.empty() && (text.back() == '\n' || text.back() == ' ' || text.back() == '\r')) text.pop_back();
-    return text;
 }
 // "69323804-a1a7-9067-ffff-ffffffffffff" -> 16 bytes in printed order.
 std::array<std::uint8_t, 16> parse_uuid(const std::string& text) {
@@ -68,7 +68,10 @@ std::string swap_text(Transport& control, const std::string& mine) {
     std::memcpy(out.data(), mine.data(), mine.size());
     control.exchange(out, in);
     const auto* chars = reinterpret_cast<const char*>(in.data());
-    return std::string(chars, strnlen(chars, message_bytes));
+    const auto length = strnlen(chars, message_bytes);
+    if (length == message_bytes || !std::all_of(chars + length, chars + message_bytes, [](char c) { return !c; }))
+        fail("malformed control message padding");
+    return std::string(chars, length);
 }
 std::vector<std::string> split_lines(const std::string& text) {
     std::vector<std::string> out;
@@ -77,47 +80,62 @@ std::vector<std::string> split_lines(const std::string& text) {
     return out;
 }
 
+struct ArenaFd {
+    int fd = -1;
+    sgu_buffer description{};
+    bool identified = false;
+
+    bool same_file() const noexcept {
+        struct stat st{};
+        return ::fstat(fd, &st) == 0 && static_cast<std::uint64_t>(st.st_dev) == description.fd_device &&
+               static_cast<std::uint64_t>(st.st_ino) == description.fd_inode;
+    }
+    void require_current() const {
+        const int flags = ::fcntl(fd, F_GETFD);
+        if (!identified || flags < 0 || !(flags & FD_CLOEXEC) || !same_file())
+            fail("DMA-BUF descriptor changed or lost close-on-exec");
+    }
+    ~ArenaFd() {
+        // Never close somebody else's replacement for a stale descriptor.
+        if (fd >= 0 && (!identified || same_file())) (void)::close(fd);
+    }
+    void bind(void* pointer, std::size_t bytes, std::uint64_t generation) {
+        check(hipMemGetHandleForAddressRange(&fd, reinterpret_cast<hipDeviceptr_t>(pointer), bytes, hipMemRangeHandleTypeDmaBufFd, 0),
+              "DMA-BUF export of an arena (hipMemGetHandleForAddressRange)");
+        if (fd < 0) fail("DMA-BUF export returned no descriptor");
+        transport::protect_export_fd(fd, [](int f) { return ::fcntl(f, F_GETFD); },
+                                     [](int f, int flags) { return ::fcntl(f, F_SETFD, flags); });
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !st.st_ino) fail("fstat of an exported DMA-BUF failed");
+        description.fd = fd;
+        description.full_bytes = description.window_bytes = bytes;
+        description.allocation_generation = generation;
+        description.fd_device = static_cast<std::uint64_t>(st.st_dev);
+        description.fd_inode = static_cast<std::uint64_t>(st.st_ino);
+        identified = true;
+    }
+};
 struct ArenaOwner {
     void* tx = nullptr;
     void* rx = nullptr;
-    int tx_fd = -1, rx_fd = -1;
+    ArenaFd tx_fd, rx_fd;
+    bool initializing = false;
     ~ArenaOwner() {
-        if (tx_fd >= 0) ::close(tx_fd);
-        if (rx_fd >= 0) ::close(rx_fd);
-        (void)hipDeviceSynchronize(); // nothing may still read or write the arenas
+        if (initializing && hipStreamSynchronize(nullptr) != hipSuccess) {
+            std::fputs("gpu-direct: arena initialization retirement failed, storage quarantined\n", stderr);
+            return;
+        }
         if (tx) (void)hipFree(tx);
         if (rx) (void)hipFree(rx);
     }
 };
-sgu_buffer describe(int fd, std::size_t bytes, std::uint64_t generation) {
-    struct stat st{};
-    if (::fstat(fd, &st) != 0) fail("fstat of an exported DMA-BUF failed");
-    sgu_buffer b{};
-    b.fd = fd;
-    b.full_bytes = bytes;
-    b.window_offset = 0;
-    b.window_bytes = bytes;
-    b.allocation_generation = generation;
-    b.fd_device = static_cast<std::uint64_t>(st.st_dev);
-    b.fd_inode = static_cast<std::uint64_t>(st.st_ino);
-    return b;
-}
-int export_dma_buf(void* pointer, std::size_t bytes) {
-    int fd = -1;
-    check(hipMemGetHandleForAddressRange(&fd, reinterpret_cast<hipDeviceptr_t>(pointer), bytes, hipMemRangeHandleTypeDmaBufFd, 0),
-          "DMA-BUF export of an arena (hipMemGetHandleForAddressRange)");
-    if (fd < 0) fail("DMA-BUF export returned no descriptor");
-    const int flags = ::fcntl(fd, F_GETFD);
-    if (flags >= 0) (void)::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-    return fd;
-}
-
 
 // Opens one gpu_direct stream (non-blocking open, bounded EAGAIN retry), checks its endpoint identity (QUERY: the
 // peer must be the host of the stream's cable in sysfs) and exports its arenas.
 struct OpenedLink {
     GpuDirectLink link;
     sgu_query query{};
+    std::string driver;
 };
 OpenedLink open_link(const Usb4LayoutStream& stream, const Usb4AutoOptions& options, const GpuDirectSetup& setup, std::uint64_t generation) {
     const std::string cfg = stream.configfs;
@@ -127,7 +145,7 @@ OpenedLink open_link(const Usb4LayoutStream& stream, const Usb4AutoOptions& opti
     const auto preflight = [cfg, checked] {
         const auto now = std::chrono::steady_clock::now();
         if (now - *checked < std::chrono::milliseconds(100)) return;
-        if (read_line(cfg + "/gpu_direct") != "1") throw std::runtime_error("gpu-direct: " + cfg + " is no longer in gpu_direct mode");
+        if (usb4::read_text(cfg + "/gpu_direct") != "1") throw std::runtime_error("gpu-direct: " + cfg + " is no longer in gpu_direct mode");
         *checked = now;
     };
     // The open is non-blocking: a stream whose peer end is not ready yet answers EAGAIN at once (0019), so
@@ -144,17 +162,23 @@ OpenedLink open_link(const Usb4LayoutStream& stream, const Usb4AutoOptions& opti
         }
     }
     OpenedLink out;
+    out.driver = usb4_driver_state(cfg, usb4::read_text);
+    std::fprintf(stderr, "gpu-direct %s %s\n", stream.key.c_str(), out.driver.c_str());
     auto io = std::move(*opened);
     auto& q = out.query;
     q.fence.abi_major = SGU_ABI_MAJOR;
     q.fence.abi_minor = SGU_ABI_MINOR;
     const auto r = io.ioctl_call(SGU_IOC_QUERY, &q);
     if (r.result != 0) fail(stream.device + ": QUERY failed (errno " + std::to_string(r.error) + "): not a gpu_direct stream of this driver?");
+    if (q.fence.abi_major != SGU_ABI_MAJOR || q.fence.abi_minor != SGU_ABI_MINOR ||
+        q.fence.abi_cookie != SGU_ABI_COOKIE || q.frame_bytes != SGU_FRAME_BYTES ||
+        q.ring_frames < 32U || q.ring_frames > SGU_MAX_FRAMES)
+        fail(stream.device + ": unsupported QUERY ABI or ring geometry");
     if (q.state != SGU_STATE_OPEN)
         fail(stream.device + ": the stream's GPU session is in state " + std::to_string(q.state) +
              " (not open): a previous session did not end cleanly; restart both ranks, or ask for a controller reset if it persists");
     // The peer of this stream must be the host of its cable.
-    const auto peer_id = parse_uuid(read_line(options.sysfs + "/" + stream.xdomain + "/unique_id"));
+    const auto peer_id = parse_uuid(usb4::read_text(options.sysfs + "/" + stream.xdomain + "/unique_id"));
     if (!same_uuid(q.fence.peer_uuid, peer_id)) fail(stream.device + ": the stream's peer is not the host of cable " + stream.xdomain);
     auto& link = out.link;
     link.name = stream.device;
@@ -180,37 +204,215 @@ std::string hex16(const std::uint8_t* b) {
     for (int i = 0; i < 16; ++i) { out += d[b[i] >> 4U]; out += d[b[i] & 15U]; }
     return out;
 }
+std::atomic<std::uint64_t> last_epoch{0};
 std::uint64_t wall_clock_ns() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    if (now <= 0) fail("invalid session clock");
+    return std::max(last_epoch.load(), static_cast<std::uint64_t>(now));
 }
 std::uint64_t random64() {
     std::random_device random;
     return ((static_cast<std::uint64_t>(random()) << 32U) ^ random()) | 1U;
 }
 
+
+std::string word(std::istream& in) {
+    std::string value;
+    if (!(in >> value)) fail("incomplete peer record");
+    return value;
+}
+void end_record(std::istream& in) {
+    std::string extra;
+    if (in >> extra) fail("unexpected field in peer record");
+}
+std::uint64_t number(std::istream& in, std::uint64_t maximum = UINT64_MAX) {
+    const auto text = word(in);
+    std::uint64_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value > maximum) fail("invalid number in peer record");
+    return value;
+}
+void agree(Transport& control, const std::string& record) {
+    if (swap_text(control, record) != record) fail("peer disagreed on " + record);
+}
+
+struct Session {
+    std::uint64_t epoch = 0, pool = 0, nonce = 0;
+    std::string text() const { return std::to_string(epoch) + " " + std::to_string(pool) + " " + std::to_string(nonce); }
+};
+struct DirectPolicy {
+    bool spread = envcfg::flag("STRIX_DIST_GPU_SPREAD_CABLES", false, EnvFlagMatch::exact);
+    bool cable_shares = envcfg::flag("STRIX_DIST_GPU_CABLE_SHARES", false, EnvFlagMatch::exact);
+    bool weighted;
+
+    // Mixed layouts weight each ring by default. All-Direct keeps equal
+    // parts unless weighting or active cable shares are explicitly requested.
+    explicit DirectPolicy(bool mixed) : weighted(envcfg::flag("STRIX_DIST_GPU_WEIGHTED", mixed || cable_shares)) {
+        if (!weighted) cable_shares = false;
+    }
+    std::string text() const {
+        return "schedule 1 spread " + std::to_string(spread) + " weighted " + std::to_string(weighted) +
+               " cable_shares " + std::to_string(cable_shares);
+    }
+    GpuDirectOptions options(const Session& session, const GpuDirectSetup& setup) const {
+        return {.epoch = session.epoch, .pool_identity = session.pool, .timeout = setup.timeout,
+                .weighted = weighted, .cable_shares = cable_shares};
+    }
+};
+
+std::uint32_t rate_mbps(double gbps) {
+    return gbps > 0 && gbps <= UINT32_MAX / 1000U ? static_cast<std::uint32_t>(std::lround(gbps * 1000.0)) : 0U;
+}
+
+// Compare the entire vector only after both ends name the same physical
+// rings in the same order. No partial agreement on individual measurements.
+void agree_weights(Transport& control, std::vector<std::uint32_t>& weights) {
+    std::string record = "weights";
+    for (auto weight : weights) record += " " + std::to_string(weight);
+    // Unknown rates only affect a cut that actually uses those rings.
+    if (swap_text(control, record) != record) std::fill(weights.begin(), weights.end(), 0U);
+}
+
+void validate_setup(const Usb4AutoOptions& usb, const GpuDirectSetup& setup) {
+    if (usb.rank > 1 || setup.depth < 2 || setup.depth > SGU_MAX_QUEUE_DEPTH || !setup.max_streams ||
+        setup.max_streams > gpu_direct_max_links || setup.timeout.count() <= 0)
+        fail("invalid rank, depth, stream limit or timeout");
+}
+Session agree_session(Transport& control, std::uint32_t rank, const GpuDirectSetup& setup, std::uint64_t clock,
+                      std::uint64_t peer_clock, const std::string& inventory, const DirectPolicy& policy) {
+    // All lengths and names come from our bounded inventory. Compare the
+    // complete peer manifest before opening a single DMA-BUF.
+    const std::string manifest = " ABI " + std::to_string(SGU_ABI_COOKIE) + " " + std::to_string(SGU_ABI_MAJOR) +
+        "." + std::to_string(SGU_ABI_MINOR) + " depth " + std::to_string(setup.depth) +
+        " max " + std::to_string(setup.max_streams) + " route " + std::to_string(device_route_identity(configured_device_route())) +
+        " " + policy.text() + " " + inventory;
+    const auto floor = std::max(clock, peer_clock);
+    if (!peer_clock || floor >= UINT64_MAX - 1U) fail("invalid peer clock or epoch exhausted");
+    Session mine;
+    if (!rank) {
+        auto prior = last_epoch.load();
+        do {
+            if (prior >= UINT64_MAX - 1U) fail("session epoch exhausted");
+            mine.epoch = std::max(floor, prior) + 1U;
+        } while (!last_epoch.compare_exchange_weak(prior, mine.epoch));
+        mine.pool = random64();
+        mine.nonce = random64();
+    }
+    const auto peer = swap_text(control, "SGPD2 " + mine.text() + manifest);
+    std::istringstream input(peer);
+    if (word(input) != "SGPD2") fail("wrong peer plan version");
+    const Session other{number(input), number(input), number(input)};
+    if (peer != "SGPD2 " + other.text() + manifest) fail("peer manifest differs");
+    if (rank == 0) {
+        if (other.epoch || other.pool || other.nonce) fail("both ranks proposed a session");
+    } else {
+        if (other.epoch <= floor || other.epoch == UINT64_MAX || !other.pool || !other.nonce) fail("invalid session from rank 0");
+        mine = other;
+        auto prior = last_epoch.load();
+        while (prior < mine.epoch && !last_epoch.compare_exchange_weak(prior, mine.epoch)) {}
+    }
+    agree(control, "session " + mine.text() + manifest);
+    return mine;
+}
+
+// Validate the physical binding on both setup paths, including a full
+// peer-index permutation, before the first payload or latency probe.
+struct Binding {
+    std::vector<std::size_t> order;
+    std::vector<std::string> peer_keys;
+    std::vector<std::uint32_t> rates_mbps;
+};
+Binding bind_rings(GpuDirectLinks& exchange, std::uint32_t rank, Transport& control, const std::vector<GpuDirectRing>& rings,
+                   std::uint64_t nonce, bool mapped, GpuDirectBootstrapOptions options = {}) {
+    const auto count = rings.size();
+    if (!count || count > gpu_direct_max_links || count != exchange.link_count() || rank > 1 || !nonce)
+        fail("invalid HELLO session");
+    if (!options.rates_mbps.empty() && options.rates_mbps.size() != count) fail("one rate required per ring");
+    const auto route = std::to_string(device_route_identity(configured_device_route()));
+    agree(control, "HELLO " + std::to_string(nonce) + " " + std::to_string(count) + " route " + route +
+                   " spread " + std::to_string(options.spread_cables) + " rates " + std::to_string(options.rates_mbps.size()));
+    std::vector<std::string> hello;
+    for (std::size_t j = 0; j < count; ++j) {
+        const auto& r = rings[j];
+        std::ostringstream h;
+        h << "SGPD-HELLO " << rank << ' ' << j << ' ' << nonce << ' ' << r.local_id << ' ' << r.peer_id << ' ' << r.stream << ' ' << r.key_token();
+        hello.push_back(h.str());
+    }
+    const auto got = exchange.hello(hello, std::chrono::milliseconds(15000));
+    if (got.size() != count) fail("incomplete set of HELLOs");
+    Binding result;
+    result.order.assign(count, count);
+    result.peer_keys.resize(count);
+    // Both peers describe the same map, rank-0 position -> rank-1
+    // position. Only rank 1 needs that permutation for its local reorder.
+    std::array<bool, gpu_direct_max_links> seen{};
+    std::vector<std::size_t> rank1_position(count);
+    for (std::size_t j = 0; j < count; ++j) {
+        const auto& r = rings[j];
+        std::istringstream h(got[j]);
+        if (word(h) != "SGPD-HELLO" || number(h, 1) != 1U - rank) fail(r.name + ": invalid HELLO rank");
+        const auto index = static_cast<std::size_t>(number(h, count - 1U));
+        if (number(h) != nonce) fail(r.name + ": the HELLO is not from this session");
+        if (word(h) != r.peer_id || word(h) != r.local_id) fail(r.name + ": the HELLO's endpoints do not match this stream's QUERY identity");
+        const auto stream = word(h), key = word(h);
+        end_record(h);
+        if (mapped && (index != j || stream != r.stream)) fail(r.name + ": unexpected mapped ring in HELLO");
+        if (seen[index]) fail("duplicated peer ring in HELLO");
+        seen[index] = true;
+        const auto rank0_position = rank ? index : j;
+        rank1_position[rank0_position] = rank ? j : index;
+        result.order[rank0_position] = j;
+        result.peer_keys[j] = key + (stream != r.stream ? " (named " + stream + " there)" : "");
+    }
+    std::ostringstream mapping;
+    mapping << "binding " << nonce;
+    for (auto position : rank1_position) mapping << ' ' << position;
+    agree(control, mapping.str());
+    exchange.reorder(result.order);
+    if (!options.rates_mbps.empty()) {
+        for (auto j : result.order) result.rates_mbps.push_back(options.rates_mbps[j]);
+        agree_weights(control, result.rates_mbps);
+        exchange.set_weights(result.rates_mbps);
+    }
+    // Compare canonical cable groups only after putting both ranks into the
+    // same physical order. This also covers min_part, slot and prepost policy.
+    agree(control, "parameters " + exchange.parameters() + " route " + route);
+    return result;
+}
 } // namespace
 
 GpuDirectArena export_gpu_direct_arena(std::size_t window_bytes, std::uint64_t generation) {
+    if (!window_bytes || window_bytes % SGU_FRAME_BYTES || window_bytes > SGU_MAX_IMPORTED_BYTES / 2U ||
+        !generation || generation == UINT64_MAX)
+        fail("bad arena extent or generation");
     auto owner = std::make_shared<ArenaOwner>();
     check(hipMalloc(&owner->tx, window_bytes), "TX arena");
     check(hipMalloc(&owner->rx, window_bytes), "RX arena");
+    owner->initializing = true;
     check(hipMemset(owner->tx, 0, window_bytes), "TX arena");
     check(hipMemset(owner->rx, 0, window_bytes), "RX arena");
-    owner->tx_fd = export_dma_buf(owner->tx, window_bytes);
-    owner->rx_fd = export_dma_buf(owner->rx, window_bytes);
+    check(hipStreamSynchronize(nullptr), "arena initialization");
+    owner->initializing = false;
+    owner->tx_fd.bind(owner->tx, window_bytes, generation);
+    owner->rx_fd.bind(owner->rx, window_bytes, generation + 1U);
     GpuDirectArena arena;
     arena.tx = owner->tx;
     arena.rx = owner->rx;
-    arena.pool.tx = describe(owner->tx_fd, window_bytes, generation);
-    arena.pool.rx = describe(owner->rx_fd, window_bytes, generation + 1U);
+    arena.pool.tx = owner->tx_fd.description;
+    arena.pool.rx = owner->rx_fd.description;
     arena.pool.lifetime = owner;
-    arena.pool.require_current = [] {};
-    arena.pool.gpu_quiescent = [] { return hipDeviceSynchronize() == hipSuccess; };
+    arena.pool.require_current = [owner] { owner->tx_fd.require_current(); owner->rx_fd.require_current(); };
+    // These are the exporter's only GPU writes. The exchange adds its
+    // own proof covering all later users before importing the pool.
+    arena.pool.gpu_quiescent = [owner] { return !owner->initializing; };
     return arena;
 }
 
 std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, const Usb4Topology& topology, Transport& control,
                                                 GpuDirectSetup setup, std::string* receipt) {
+    validate_setup(options, setup);
+    const DirectPolicy policy(true);
     // 1. This rank's gpu_direct streams (attached now), and its cable map: rank-0 index of each host stream ->
     //    this rank's XDomain of that stream.
     std::vector<Usb4LayoutStream> gpu;
@@ -219,7 +421,8 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
     std::ostringstream mine;
     for (const auto& s : topology.streams) mine << "host " << s.rank0_index << ' ' << s.xdomain << '\n';
     for (const auto& s : gpu) mine << "gpu " << s.xdomain << ' ' << s.stream << '\n';
-    mine << "clock " << wall_clock_ns() << '\n';
+    const auto clock = wall_clock_ns();
+    mine << "clock " << clock << '\n';
     const auto theirs = swap_text(control, mine.str());
     // 2. Cable map local XDomain -> peer XDomain, through the host streams both ranks paired.
     std::map<std::uint32_t, std::string> peer_host;
@@ -227,15 +430,25 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
     std::vector<std::pair<std::string, std::string>> peer_gpu;
     for (const auto& line : split_lines(theirs)) {
         std::istringstream in(line);
-        std::string kind, a, b;
-        in >> kind >> a >> b;
-        if (kind == "clock") peer_clock = std::stoull(a);
-        if (kind == "host") peer_host[static_cast<std::uint32_t>(std::stoul(a))] = b;
-        else if (kind == "gpu") peer_gpu.emplace_back(a, b);
+        const auto kind = word(in);
+        if (kind == "clock" && !peer_clock) peer_clock = number(in);
+        else if (kind == "host") {
+            const auto idx = static_cast<std::uint32_t>(number(in, UINT32_MAX));
+            if (!peer_host.emplace(idx, word(in)).second) fail("duplicate peer host stream");
+        } else if (kind == "gpu") {
+            const auto xdomain = word(in);
+            peer_gpu.emplace_back(xdomain, word(in));
+        } else fail("unexpected peer inventory record");
+        end_record(in);
     }
-    std::map<std::string, std::string> cable;
-    for (const auto& s : topology.streams)
-        if (auto it = peer_host.find(s.rank0_index); it != peer_host.end()) cable[s.xdomain] = it->second;
+    std::map<std::string, std::string> cable, inverse;
+    for (const auto& stream : topology.streams) {
+        const auto it = peer_host.find(stream.rank0_index);
+        if (it == peer_host.end() || cable.emplace(stream.xdomain, it->second).first->second != it->second ||
+            inverse.emplace(it->second, stream.xdomain).first->second != stream.xdomain)
+            fail("inconsistent peer cable map");
+    }
+    if (peer_host.size() != topology.streams.size()) fail("peer host stream count differs");
     // 3. Pairs: my (X, dataN) with the peer's (cable[X], dataN); ordered by rank 0's (XDomain, stream name).
     struct Pair { Usb4LayoutStream local; std::string peer_xdomain; std::string order; };
     std::vector<Pair> pairs;
@@ -248,54 +461,37 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
         pairs.push_back({s, it->second, (options.rank == 0U ? s.xdomain : it->second) + "/" + s.stream});
     }
     std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.order < b.order; });
-    if (pairs.size() > setup.max_streams) pairs.resize(setup.max_streams); // both ranks keep the same prefix
-    // 4. Plan: rank 0's pair list, epoch and pool identity; rank 1 checks the list and adopts the numbers.
-    // The epoch must exceed every earlier session's on these devices (the driver refuses lower ones): the wall clock
-    // in nanoseconds, above both ranks' clocks (exchanged with the inventory). Never random.
-    std::ostringstream plan;
-    std::uint64_t epoch = 0, pool_identity = 0;
-    if (options.rank == 0U) {
-        epoch = std::max(wall_clock_ns(), peer_clock) + 1U;
-        pool_identity = random64();
+    if (policy.spread) {
+        std::vector<std::string> domains;
+        for (const auto& p : pairs) domains.push_back(p.order.substr(0, p.order.find('/')));
+        std::vector<Pair> spread;
+        for (auto i : rules::spread_cables(domains, true)) spread.push_back(std::move(pairs[i]));
+        pairs = std::move(spread);
     }
-    plan << epoch << ' ' << pool_identity << ' ' << pairs.size();
-    for (const auto& p : pairs) plan << ' ' << p.order;
-    const auto peer_plan = swap_text(control, plan.str());
-    std::string agreed = options.rank == 0U ? plan.str() : peer_plan;
-    {
-        std::istringstream in(agreed);
-        std::size_t count = 0;
-        in >> epoch >> pool_identity >> count;
-        std::vector<std::string> names(count);
-        for (auto& n : names) in >> n;
-        std::vector<std::string> own;
-        for (const auto& p : pairs) own.push_back(p.order);
-        if (names != own) fail("the two ranks paired different gpu_direct streams (rank 0: " + agreed + "; this rank: " + plan.str() + ")");
-    }
+    if (pairs.size() > setup.max_streams) pairs.resize(setup.max_streams);
+    std::string inventory = "paired " + std::to_string(pairs.size());
+    for (const auto& p : pairs) inventory += " " + p.order;
+    const auto session = agree_session(control, options.rank, setup, clock, peer_clock, inventory, policy);
     if (pairs.empty()) {
         std::string why = "no USB4 stream is in gpu_direct mode on both ranks";
         for (const auto& u : unpaired) why += "; unpaired: " + u;
         fail(why + ". Streams enter gpu_direct mode through their configfs attribute (root), which this code never writes.");
     }
-    // 4b. Part weights (STRIX_DIST_GPU_WEIGHTED, default 1; =0: equal parts, the earlier default): the raw link rate of
-    //     each pair's cable (this rank's sysfs, through the host streams of the same XDomain), in the agreed pair
-    //     order. Both ranks swap them and keep them only when they are the same on both sides; otherwise (a rate
-    //     unknown, or the switch set on one rank only) every link gets weight 0 and the parts stay equal.
-    const bool weighted = strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", true);
+    // Host pairing already supplied rates for these XDomains.
     std::vector<std::uint32_t> weights;
-    std::string weight_text = weighted ? "weights" : "weights off";
     for (const auto& p : pairs) {
         double gbps = 0.0;
-        for (const auto& s : topology.streams)
-            if (s.xdomain == p.local.xdomain) gbps = std::max(gbps, s.link_gbps);
-        weights.push_back(static_cast<std::uint32_t>(std::lround(gbps * 1000.0)));
-        weight_text += ' ' + std::to_string(weights.back());
+        for (const auto& stream : topology.streams)
+            if (stream.xdomain == p.local.xdomain) gbps = std::max(gbps, stream.link_gbps);
+        weights.push_back(rate_mbps(gbps));
     }
-    if (swap_text(control, weight_text) != weight_text) std::fill(weights.begin(), weights.end(), 0U);
+    agree_weights(control, weights);
     // 5. Open, check the endpoint identity, export arenas, then import and arm (inside gpu_direct_exchange).
     std::vector<GpuDirectLink> links;
     std::ostringstream text;
-    text << "gpu-direct: " << pairs.size() << " stream(s), epoch " << std::hex << epoch << std::dec;
+    text << "gpu-direct: " << pairs.size() << " stream(s), epoch " << std::hex << session.epoch << std::dec << ", " << policy.text();
+    std::vector<GpuDirectRing> rings;
+    std::map<std::string, std::uint32_t> groups;
     std::uint64_t generation = 1;
     for (std::size_t j = 0; j < pairs.size(); ++j) {
         const auto& p = pairs[j];
@@ -303,73 +499,58 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
         auto& q = opened.query;
         auto link = std::move(opened.link);
         link.weight = weights[j];
+        link.cable = groups.emplace(p.local.xdomain, static_cast<std::uint32_t>(j + 1U)).first->second;
+        rings.push_back({p.local.key + " " + p.local.device, p.local.stream, hex16(q.fence.local_uuid), hex16(q.fence.peer_uuid)});
         generation += 2U;
         text << "; " << p.local.key << ' ' << p.local.device << " <-> peer " << p.peer_xdomain << '/' << p.local.stream << " (" << q.ring_frames
-             << " frames, weight " << link.weight << ")";
+             << " frames, cable rate " << link.weight << " Mb/s, " << opened.driver << ")";
         links.push_back(std::move(link));
     }
     for (const auto& u : unpaired) text << "; not used: " << u;
-    GpuDirectOptions o;
-    o.epoch = epoch;
-    o.pool_identity = pool_identity;
-    o.timeout = setup.timeout;
-    o.weighted = weighted;
-    auto exchange = gpu_direct_exchange(std::move(links), o);
-    (void)swap_text(control, "armed"); // both ranks imported and armed before the first exchange
-    if (receipt) *receipt = text.str() + "; " + exchange->name();
+    auto exchange = gpu_direct_exchange(std::move(links), policy.options(session, setup));
+    agree(control, "armed " + session.text() + " " + exchange->parameters());
+    (void)bind_rings(*exchange, options.rank, control, rings, session.nonce, true);
+    agree(control, "ready " + session.text());
+    if (receipt) *receipt = text.str() + "; " + exchange->name() + "; " + exchange->parameters();
     return exchange;
 }
 
 std::string gpu_direct_bootstrap(GpuDirectLinks& exchange, std::uint32_t rank, Transport& control, const std::vector<GpuDirectRing>& rings,
-                                 std::uint64_t nonce) {
-    if (rings.size() != exchange.link_count()) throw std::invalid_argument("gpu-direct bootstrap: one ring description per link");
-    // The communicator may start collective route calibration as soon as setup returns.
-    const auto params = exchange.parameters() + " route " + std::to_string(device_route_identity(configured_device_route()));
-    const auto peer_params = swap_text(control, params);
-    if (params != peer_params) fail("the ranks' session parameters differ (this rank: " + params + "; peer: " + peer_params + ")");
-    // 4. HELLO on every ring: who is at the other end of each cable (rank 0's index of that ring).
-    std::vector<std::string> hello;
-    for (std::size_t j = 0; j < rings.size(); ++j) {
-        std::ostringstream h;
-        h << "SGPD-HELLO " << rank << ' ' << j << ' ' << nonce << ' ' << rings[j].local_id << ' ' << rings[j].peer_id << ' ' << rings[j].stream << ' ' << rings[j].key_token();
-        hello.push_back(h.str());
-    }
-    const auto got = exchange.hello(hello, std::chrono::milliseconds(15000));
-    std::vector<std::size_t> rank0_index(rings.size());
-    std::vector<std::string> peer_key(rings.size());
-    for (std::size_t j = 0; j < rings.size(); ++j) {
-        std::istringstream h(got[j]);
-        std::string magic, sender_local, sender_peer, stream, key;
-        std::uint32_t sender = 0;
-        std::size_t index = 0;
-        std::uint64_t n = 0;
-        h >> magic >> sender >> index >> n >> sender_local >> sender_peer >> stream >> key;
-        const std::string where = rings[j].name;
-        if (magic != "SGPD-HELLO" || n != nonce) fail(where + ": the HELLO is not from this session (" + got[j] + ")");
-        if (sender == rank) fail(where + ": the HELLO came from the same rank");
-        if (sender_local != rings[j].peer_id || sender_peer != rings[j].local_id) fail(where + ": the HELLO's endpoints do not match this stream's QUERY identity");
-        if (index >= rings.size()) fail(where + ": bad ring index in the HELLO");
-        rank0_index[j] = rank == 0U ? j : index;
-        peer_key[j] = key + (stream != rings[j].stream ? " (named " + stream + " there)" : "");
-    }
-    // Rank 1 puts its rings in rank 0's order (each index exactly once).
-    std::vector<std::size_t> order(rings.size(), rings.size());
-    for (std::size_t j = 0; j < rings.size(); ++j) {
-        if (order[rank0_index[j]] != rings.size()) fail("two rings report the same rank-0 ring in their HELLO: a crossed or duplicated cable");
-        order[rank0_index[j]] = j;
-    }
-    exchange.reorder(order);
+                                 std::uint64_t nonce, GpuDirectBootstrapOptions options) {
+    const auto binding = bind_rings(exchange, rank, control, rings, nonce, false, options);
+    const auto& order = binding.order;
+    const auto& peer_key = binding.peer_keys;
     // 5. Latency ranking: 64-byte round trips on every ring; rank 0 orders the rings by p50 and both apply it.
     const auto rtt = exchange.round_trip_us(16, 64);
+    if (rtt.size() != rings.size()) fail("invalid set of latency measurements");
     std::vector<std::size_t> by_latency(rtt.size());
     for (std::size_t j = 0; j < by_latency.size(); ++j) by_latency[j] = j;
     std::stable_sort(by_latency.begin(), by_latency.end(), [&](auto x, auto y) { return rtt[x] < rtt[y]; });
+    if (options.spread_cables) {
+        std::vector<std::string> domains;
+        for (auto j : by_latency) {
+            const auto key = rings[order[j]].key_token();
+            const auto service = key.substr(0, key.find('/'));
+            domains.push_back(service.substr(0, service.rfind('.')));
+        }
+        const auto prior = by_latency;
+        std::size_t k = 0;
+        for (auto j : rules::spread_cables(domains, true)) by_latency[k++] = prior[j];
+    }
     std::ostringstream ranking;
     for (auto j : by_latency) ranking << j << ' ';
     const auto peer_ranking = swap_text(control, ranking.str());
     std::istringstream rk(rank == 0U ? ranking.str() : peer_ranking);
     std::vector<std::size_t> final_order;
-    for (std::size_t j; rk >> j;) final_order.push_back(j);
+    std::string chosen = "order";
+    for (std::size_t k = 0; k < rings.size(); ++k) {
+        const auto j = static_cast<std::size_t>(number(rk, rings.size() - 1U));
+        if (std::find(final_order.begin(), final_order.end(), j) != final_order.end()) fail("duplicate ring in agreed order");
+        final_order.push_back(j);
+        chosen += " " + std::to_string(j);
+    }
+    end_record(rk);
+    agree(control, chosen);
     std::ostringstream text;
     std::vector<std::string> ordered_names;
     for (std::size_t j = 0; j < rings.size(); ++j) ordered_names.push_back(rings[order[j]].name + " <-> peer " + peer_key[order[j]]);
@@ -377,14 +558,21 @@ std::string gpu_direct_bootstrap(GpuDirectLinks& exchange, std::uint32_t rank, T
         if (j >= ordered_names.size()) fail("bad ring order from rank 0");
         char us[32];
         std::snprintf(us, sizeof us, "%.1f", rtt[j]);
-        text << "; " << ordered_names[j] << " (64 B round trip p50 " << us << " us here)";
+        text << "; " << ordered_names[j] << " (64 B round trip p50 " << us << " us here";
+        if (!binding.rates_mbps.empty()) {
+            if (binding.rates_mbps[j]) text << ", cable rate " << binding.rates_mbps[j] << " Mb/s";
+            else text << ", cable rate unknown";
+        }
+        text << ')';
     }
     exchange.reorder(final_order);
-    (void)swap_text(control, "ready");
+    agree(control, "ready " + std::to_string(nonce) + " " + exchange.parameters());
     return text.str();
 }
 
 std::unique_ptr<DeviceExchange> usb4_gpu_direct_all(const Usb4AutoOptions& options, Transport& control, GpuDirectSetup setup, std::string* receipt) {
+    validate_setup(options, setup);
+    const DirectPolicy policy(false);
     // 1. Inventory: this rank's gpu_direct streams, in a fixed local order; the clock for a fresh epoch.
     std::vector<Usb4LayoutStream> gpu;
     for (auto& st : usb4_layout_streams(options))
@@ -392,61 +580,60 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct_all(const Usb4AutoOptions& optio
     std::sort(gpu.begin(), gpu.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
     // max_streams applies after the bootstrap (to the agreed latency order): the local key order differs between
     // the hosts, so cutting this list would keep different rings at the two ends.
+    if (gpu.size() > gpu_direct_max_links) fail("too many GPU rings to bootstrap");
     const auto clock = wall_clock_ns();
     std::ostringstream mine;
     mine << gpu.size() << ' ' << clock;
     for (const auto& st : gpu) mine << ' ' << st.stream;
-    const auto theirs = swap_text(control, mine.str());
-    std::istringstream in(theirs);
-    std::size_t peer_count = 0;
-    std::uint64_t peer_clock = 0;
-    in >> peer_count >> peer_clock;
-    std::vector<std::string> peer_names(peer_count);
-    for (auto& n : peer_names) in >> n;
-    std::vector<std::string> names;
+    std::istringstream in(swap_text(control, mine.str()));
+    const auto peer_count = number(in, gpu_direct_max_links);
+    const auto peer_clock = number(in);
+    std::vector<std::string> peer_names, names;
+    for (std::size_t j = 0; j < peer_count; ++j) peer_names.push_back(word(in));
+    end_record(in);
     for (const auto& st : gpu) names.push_back(st.stream);
-    auto a = names, b = peer_names;
-    std::sort(a.begin(), a.end());
-    std::sort(b.begin(), b.end());
-    if (gpu.empty() || a != b)
-        fail("the ranks have different sets of gpu_direct streams (this rank: " + mine.str() + "; peer: " + theirs +
-             "). Every stream of both cables must be in gpu_direct mode at both ends (configfs, set by root; never written here)");
-    // 2. Epoch strictly above both clocks (so above every earlier session), pool identity and nonce from rank 0.
-    std::ostringstream plan;
-    if (options.rank == 0U) plan << std::max(clock, peer_clock) + 1U << ' ' << random64() << ' ' << random64();
-    else plan << "-";
-    const auto peer_plan = swap_text(control, plan.str());
-    std::istringstream agreed(options.rank == 0U ? plan.str() : peer_plan);
-    std::uint64_t epoch = 0, pool_identity = 0, nonce = 0;
-    agreed >> epoch >> pool_identity >> nonce;
-    if (!epoch || !pool_identity || !nonce) fail("no plan from rank 0");
+    std::sort(names.begin(), names.end());
+    std::sort(peer_names.begin(), peer_names.end());
+    if (gpu.empty() || names != peer_names) fail("the ranks have different or empty sets of gpu_direct streams");
+    std::string inventory = "all " + std::to_string(names.size());
+    for (const auto& name : names) inventory += " " + name;
+    const auto session = agree_session(control, options.rank, setup, clock, peer_clock, inventory, policy);
     // 3. Open, check, export, import and arm every stream; both ranks armed before any TX.
     std::vector<GpuDirectLink> links;
     std::vector<std::string> local_id, peer_id;
+    std::map<std::string, std::uint32_t> groups;
+    std::vector<std::uint32_t> rates;
+    std::string settings;
     std::uint64_t generation = 1;
     for (const auto& st : gpu) {
         auto opened = open_link(st, options, setup, generation);
         generation += 2U;
         local_id.push_back(hex16(opened.query.fence.local_uuid));
         peer_id.push_back(hex16(opened.query.fence.peer_uuid));
+        settings += "; " + st.key + " " + opened.driver;
+        const auto [group, first] = groups.emplace(st.xdomain, static_cast<std::uint32_t>(links.size() + 1U));
+        opened.link.cable = group->second;
+        if (policy.weighted) {
+            // Sample each XDomain once. HELLO establishes the common
+            // physical order before the rates become exchange weights.
+            rates.push_back(first ? rate_mbps(usb4::link_gbps(options.sysfs, st.xdomain)) : rates[group->second - 1U]);
+        }
         links.push_back(std::move(opened.link));
     }
-    GpuDirectOptions o;
-    o.epoch = epoch;
-    o.pool_identity = pool_identity;
-    o.timeout = setup.timeout;
-    auto exchange = gpu_direct_exchange(std::move(links), o);
-    (void)swap_text(control, "armed");
+    auto exchange = gpu_direct_exchange(std::move(links), policy.options(session, setup));
+    agree(control, "armed " + session.text());
     std::vector<GpuDirectRing> rings;
     for (std::size_t j = 0; j < gpu.size(); ++j) rings.push_back({gpu[j].key + " " + gpu[j].device, gpu[j].stream, local_id[j], peer_id[j]});
     std::ostringstream text;
-    text << "gpu-direct over every ring: " << gpu.size() << " stream(s), epoch " << std::hex << epoch << std::dec << ", rings by latency:";
-    text << gpu_direct_bootstrap(*exchange, options.rank, control, rings, nonce);
+    text << "gpu-direct over every ring: " << gpu.size() << " stream(s), epoch " << std::hex << session.epoch << std::dec
+         << ", " << policy.text() << (policy.spread ? ", rings by cable and latency" : ", rings by latency");
+    text << gpu_direct_bootstrap(*exchange, options.rank, control, rings, session.nonce, {policy.spread, rates});
     if (setup.max_streams < gpu.size()) {
         exchange->keep(setup.max_streams);
         text << "; using the first " << setup.max_streams << " ring(s)";
     }
-    if (receipt) *receipt = text.str() + "; " + exchange->name();
+    agree(control, "active " + exchange->parameters());
+    if (receipt) *receipt = text.str() + settings + "; " + exchange->name() + "; " + exchange->parameters();
     return exchange;
 }
 
@@ -455,8 +642,10 @@ std::size_t usb4_gpu_direct_streams(const Usb4AutoOptions& options, Transport& c
     for (const auto& st : usb4_layout_streams(options))
         if (st.gpu_direct && st.attached) ++mine;
     const auto theirs = swap_text(control, "gpu_direct streams " + std::to_string(mine));
-    std::size_t peer = 0;
-    if (theirs.rfind("gpu_direct streams ", 0) == 0) peer = static_cast<std::size_t>(std::stoull(theirs.substr(19)));
+    std::istringstream record(theirs);
+    if (word(record) != "gpu_direct" || word(record) != "streams") fail("wrong peer stream inventory");
+    const auto peer = static_cast<std::size_t>(number(record, UINT32_MAX));
+    end_record(record);
     if ((!mine || !peer) && why)
         *why = "no USB4 stream in gpu_direct mode on " + std::string(!mine && !peer ? "either rank" : !mine ? "this rank" : "the peer");
     return std::min(mine, peer);

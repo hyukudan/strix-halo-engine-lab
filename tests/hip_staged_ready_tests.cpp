@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -152,8 +153,8 @@ void mixed_fallback(bool reads_only) {
                     for (unsigned j = 0; j < batch; ++j) {
                         const auto gen = i + 1U - static_cast<unsigned>(batch) + j;
                         const auto value = static_cast<unsigned char>(17U + 3U * gen + 1U - r);
-                        expect(std::all_of(got.begin() + j * stride, got.begin() + j * stride + sizes[j],
-                                           [value](unsigned char v) { return v == value; }),
+                        const auto payload = std::span(got).subspan(j * stride, sizes[j]);
+                        expect(std::ranges::all_of(payload, [value](unsigned char v) { return v == value; }),
                                "mixed fallback data corrupted or RX reused before consumer");
                     }
                 }

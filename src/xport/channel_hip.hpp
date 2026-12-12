@@ -148,9 +148,12 @@ public:
     void consumers_retired(bool retired) noexcept { consumers_retired_ &= retired; }
     // The stream waits for the peer's message of the oldest send() not yet received; returns its payload (RX slot).
     [[nodiscard]] const void* recv();
-    // As recv() without the stream wait packet: the consumer kernels wait in-kernel (glmx_wait), saving the command
+    // As recv() without the checked acquire kernel: the consumer kernels wait in-kernel (glmx_wait), saving the command
     // processor's wake-up and the launch behind it. Same lifetime rules as recv().
     [[nodiscard]] RxView recv_view();
+    // Acquire and optionally copy in the first consuming kernel. Every
+    // stream observes the terminal sentinel and the view's wait budget.
+    static void acquire_view(RxView view, hipStream_t stream, void* dst = nullptr, std::size_t bytes = 0);
     // The local payload of the exchange recv() just returned (its TX slot), for consumers of (part0, part1).
     [[nodiscard]] const void* last_local() const noexcept;
     // Exchange row fold. fold_next(op): the next send()'s exchange is folded by the progress thread before its RX flag

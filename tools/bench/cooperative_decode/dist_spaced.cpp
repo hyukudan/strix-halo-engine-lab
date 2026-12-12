@@ -4,6 +4,7 @@
 #include "strix/dist/cooperative_channel_hip.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/link_layout.hpp"
+#include "strix/dist/lockstep_link_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/hip_check.hpp"
 
@@ -30,13 +31,13 @@ struct Buffers {
     hipEvent_t begin{}, computed{}, end{};
     void* send{};
     void* recv{};
-    void init() {
+    void init(std::size_t bytes = capacity) {
         hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         hip_check(hipEventCreate(&begin));
         hip_check(hipEventCreate(&end));
         hip_check(hipEventCreate(&computed));
-        hip_check(hipMalloc(&send, capacity));
-        hip_check(hipMalloc(&recv, capacity));
+        hip_check(hipMalloc(&send, bytes));
+        hip_check(hipMalloc(&recv, bytes));
     }
     ~Buffers() {
         if (computed) (void)hipEventDestroy(computed);
@@ -84,6 +85,127 @@ __global__ void echo_pattern(coop::Frame frame, const unsigned* input, strix::di
     for (unsigned j = threadIdx.x; j < frame.reply_bytes / 4U; j += blockDim.x)
         static_cast<unsigned*>(tx.data)[j] = input[j % (frame.bytes / 4U)];
     coop::publish_frame(tx);
+}
+
+constexpr unsigned full_messages = 48U, tail_bytes = 128U;
+constexpr unsigned messages = full_messages + 1U;
+
+// Outside the timed interval, generate or check every word of every message.
+// Separate slots catch missed writes, reordering and a stale short tail. The
+// failure word remains set until this size band is checked on the host.
+template<bool verify>
+__global__ void pass_pattern(unsigned* tx, unsigned* rx, unsigned words, unsigned pass,
+                             unsigned rank, unsigned* failure) {
+    constexpr unsigned tail_words = tail_bytes / sizeof(unsigned);
+    const auto n = full_messages * words + tail_words;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const unsigned expected = ((rank << 31U) | (pass << 6U) | (i / words)) ^ (i * 0x9e3779b9U);
+        if constexpr (verify) {
+            if (rx[i] != expected) atomicOr(failure, 1U);
+        } else {
+            tx[i] = expected;
+            rx[i] = ~(expected ^ 0x80000000U);
+        }
+    }
+}
+
+// Measure a complete GPU pass. Subtract the programmed wall-clock work and
+// amortize the exposed remainder (including dispatch gaps) over 49 messages.
+int lockstep_ep2(unsigned rank, const std::string& transport, unsigned count, unsigned warmup) {
+    using namespace strix::dist;
+    constexpr std::array payloads{4608U, 16384U, 36864U, 65536U, 167936U, 331776U};
+    OpenTransportOptions opts;
+    opts.usb.rank = rank;
+    auto opened = open_transport(transport, opts);
+    const auto layout = classify_link(opened.usb4_topology.streams, bool(opened.direct)).key();
+    std::fprintf(stderr, "%s layout=%s\n", opened.receipt.c_str(), layout.c_str());
+    if (transport == "usb4gpu" && !opened.direct)
+        throw std::runtime_error("lockstep benchmark requires the requested Direct rings");
+    Buffers b;
+    b.init(full_messages * payloads.back() + tail_bytes + sizeof(unsigned));
+    lockstep::LockstepLink link(std::move(opened), rank, payloads.back(), b.stream);
+    PairAbortOnUnwind guard(&link.transport(), rank);
+    const auto& schedule = link.schedule();
+    std::array<unsigned, 6U + payloads.size()> config{
+        0x45503202U, count, warmup, unsigned(transport == "usb4gpu"), full_messages, tail_bytes};
+    std::copy(payloads.begin(), payloads.end(), config.begin() + 6);
+    auto peer = config;
+    link.exchange_host(std::as_bytes(std::span(config)), std::as_writable_bytes(std::span(peer)));
+    if (peer != config) throw std::runtime_error("lockstep benchmark configuration mismatch");
+    int device{}, khz{};
+    hip_check(hipGetDevice(&device));
+    hip_check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device));
+    if (khz <= 0) throw std::runtime_error("missing GPU wall clock rate");
+    auto* tx = static_cast<unsigned*>(b.send);
+    auto* rx = static_cast<unsigned*>(b.recv);
+    for (const auto bytes : payloads) {
+        Samples samples(count);
+        std::array<unsigned, messages> pass{};
+        pass.fill(bytes);
+        pass.back() = tail_bytes;
+        const auto before = link.direct_stats();
+        const auto exchanges = link.exchanges();
+        const auto direct = link.direct_exchanges();
+        const unsigned words = bytes / sizeof(unsigned);
+        auto* failure = rx + full_messages * words + tail_bytes / sizeof(unsigned);
+        hip_check(hipMemsetAsync(failure, 0, sizeof(unsigned), b.stream));
+        for (unsigned i = 0; i < warmup + count; ++i) {
+            pass_pattern<false><<<256, 256, 0, b.stream>>>(tx, rx, words, i, rank, failure);
+            hip_check(hipGetLastError());
+            hip_check(hipStreamSynchronize(b.stream));
+            const auto start = Clock::now();
+            hip_check(hipEventRecord(b.begin, b.stream));
+            std::uint64_t work = 0;
+            for (unsigned j = 0; j < messages; ++j) {
+                const auto ticks = std::uint64_t(khz) * (150U + (j % 5U) * 50U) / 1000U;
+                work += ticks;
+                compute_delay<<<1, 64, 0, b.stream>>>(ticks);
+                hip_check(hipGetLastError());
+                const auto next = schedule.next_direct(pass, j, i + 1U < warmup + count);
+                link.exchange(b.stream, tx + j * words, rx + j * words, pass[j], next,
+                              {j == full_messages ? 3U : 2U, j, i});
+            }
+            hip_check(hipEventRecord(b.end, b.stream));
+            hip_check(hipEventSynchronize(b.end));
+            const auto elapsed = Clock::now() - start;
+            link.check();
+            if (i >= warmup) {
+                float ms{};
+                hip_check(hipEventElapsedTime(&ms, b.begin, b.end));
+                samples.wall.push_back(std::chrono::duration<double, std::micro>(elapsed).count());
+                samples.gpu.push_back(double(ms) * 1000.);
+                samples.idle.push_back((samples.gpu.back() - double(work) * 1000. / khz) / messages);
+            }
+            pass_pattern<true><<<256, 256, 0, b.stream>>>(tx, rx, words, i, 1U - rank, failure);
+            hip_check(hipGetLastError());
+        }
+        link.quiesce(b.stream);
+        unsigned failed{};
+        hip_check(hipMemcpy(&failed, failure, sizeof(failed), hipMemcpyDeviceToHost));
+        if (failed) throw std::runtime_error("lockstep payload mismatch");
+        const auto after = link.direct_stats();
+        const auto gpu = link.direct_exchanges() - direct;
+        const auto total = link.exchanges() - exchanges;
+        const auto misses = after.prepost_misses - before.prepost_misses;
+        const auto chunks = after.exchanges - before.exchanges;
+        if (misses || (schedule.direct_capacity >= bytes && chunks != gpu))
+            throw std::runtime_error("unexpected Direct scratch exchange in lockstep pass");
+        std::printf("{\"rank\":%u,\"layout\":\"%s\",\"transport\":\"%s\",\"operation\":\"lockstep-ep2\","
+                    "\"bytes\":%u,\"samples\":%u,\"warmup\":%u,\"channel_bytes\":%zu,\"direct_capacity\":%zu,"
+                    "\"direct_calls\":%llu,\"channel_calls\":%llu,\"direct_chunks\":%llu,"
+                    "\"preposted\":%llu,\"prepost_misses\":%llu,\"verified_messages\":%llu",
+                    rank, layout.c_str(), transport.c_str(), bytes, count, warmup,
+                    schedule.channel_bytes, schedule.direct_capacity,
+                    static_cast<unsigned long long>(gpu), static_cast<unsigned long long>(total - gpu),
+                    static_cast<unsigned long long>(chunks), static_cast<unsigned long long>(after.preposted - before.preposted),
+                    static_cast<unsigned long long>(misses), static_cast<unsigned long long>(total));
+        Samples::report("wall_total", samples.wall);
+        Samples::report("gpu_total", samples.gpu);
+        Samples::report("exposed_wire", samples.idle);
+        std::puts("}");
+        std::fflush(stdout);
+    }
+    return 0;
 }
 
 int asymmetric(unsigned rank, const std::string& transport, unsigned count, unsigned warmup, unsigned spin) {
@@ -188,8 +310,9 @@ int main(int argc, char** argv) try {
     }
     if (rank > 1 || !count || (transport != "usb4auto" && transport != "usb4gpu"))
         throw std::invalid_argument("--rank 0|1 [--transport usb4auto|usb4gpu] [--samples N] [--warmup N]");
+    if (mode == "lockstep-ep2") return lockstep_ep2(rank, transport, count, warmup);
     if (mode == "asymmetric-overlap") return asymmetric(rank, transport, count, warmup, spin);
-    if (mode != "spaced") throw std::invalid_argument("--mode spaced|asymmetric-overlap");
+    if (mode != "spaced") throw std::invalid_argument("--mode spaced|asymmetric-overlap|lockstep-ep2");
     OpenTransportOptions opts;
     opts.usb.rank = rank;
     auto opened = open_transport(transport, opts);

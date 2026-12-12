@@ -6,6 +6,7 @@
 #include "xport/wire.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <functional>
@@ -48,6 +49,7 @@ struct Runtime {
     std::array<Work, 3> tails{};
     std::vector<Work> events{nullptr}, nodes;
     unsigned syncs = 0, reuses = 0, records = 0;
+    bool retirement_ok = true, record_ok = true;
     Work submit(Stream stream, std::function<void()> action = {}, Work dependency = {}) {
         auto node = std::make_shared<Node>();
         node->deps = {tails.at(stream), dependency};
@@ -58,6 +60,7 @@ struct Runtime {
     }
     static InputTag tag(const InputTag& value) { return value; }
     void record(Event& event, Stream stream) {
+        if (!record_ok) throw std::runtime_error("event record failed");
         if (!event) { event = static_cast<unsigned>(events.size()); events.push_back(nullptr); }
         events.at(event) = submit(stream);
         ++records;
@@ -70,9 +73,13 @@ struct Runtime {
     void copy(void* dst, const void* src, std::size_t bytes, Stream stream) {
         submit(stream, [=] { std::memcpy(dst, src, bytes); });
     }
+    template<class View> requires requires (View view) { view.ready; }
+    void copy(void* dst, const View& view, std::size_t bytes, Stream stream) {
+        acquire(view, stream);
+        copy(dst, view.payload, bytes, stream);
+    }
     void destroy(Event) {}
-    void synchronize(Stream) { run(); }
-    void synchronize_event(Event) { run(); }
+    bool retire(Stream, std::span<const Event>, std::chrono::milliseconds) { run(); return retirement_ok; }
     void run() {
         ++syncs;
         // Adversarial order: newer wire writes run before old consumers unless
@@ -81,7 +88,11 @@ struct Runtime {
     }
 };
 struct FakeChannel {
-    struct Options { unsigned stream = 0, depth = 2; std::size_t capacity = 13; } opt;
+    struct Options {
+        unsigned stream = 0, depth = 2;
+        std::size_t capacity = 13;
+        std::chrono::milliseconds timeout{10};
+    } opt;
     struct View { const void* payload; std::uint64_t sequence; Work ready; };
     Runtime& runtime;
     std::array<std::array<std::byte, 13>, 2> txs{}, rxs{};
@@ -92,6 +103,8 @@ struct FakeChannel {
     unsigned drains = 0;
     bool fail = false;
     bool idle = true;
+    bool released = false;
+    void consumers_retired(bool ok) { released = ok; }
     strix::xport::Stats totals{};
     explicit FakeChannel(Runtime& value) : runtime(value) {}
     const Options& options() const { return opt; }
@@ -147,6 +160,24 @@ struct Legacy {
     void release_staged_ready(unsigned s) { release_staged(s); }
 };
 using Facade = strix::xport::ChannelCommunicator<FakeChannel, Legacy, Runtime>;
+void retirement_test() {
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        Runtime runtime;
+        FakeChannel channel{runtime};
+        Legacy legacy;
+        std::array<std::byte, 12> tx{}, rx{};
+        runtime.retirement_ok = fault != 1;
+        runtime.record_ok = fault != 2;
+        {
+            Facade facade(&legacy, &channel, runtime);
+            bool failed = false;
+            try { facade.exchange(1, tx.data(), rx.data(), tx.size(), {}); }
+            catch (const std::runtime_error&) { failed = true; }
+            require(failed == (fault == 2), "consumer record error was lost");
+        }
+        require(channel.released == (fault == 0), "unproved external consumer released");
+    }
+}
 void accounting_test() {
     Runtime runtime;
     FakeChannel channel{runtime};
@@ -325,6 +356,7 @@ void wire_test() {
 }
 }
 int main() try {
+    retirement_test();
     accounting_test(); lease_test(); staged_and_seed_test(); same_stream_release_test(); legacy_and_failure_test(); ds41_adapter_test(); read_ahead_test(); wire_test();
     std::cout << "DS41 structure host tests: PASS (leases, wrap, chunks, seeds, same-stream release, fallback, failures, layer readiness, wire)\n";
     return 0;

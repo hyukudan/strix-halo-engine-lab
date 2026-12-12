@@ -466,7 +466,7 @@ public:
             if (!owned_) return l_->progress_eager(need_rx);
             if (l_->abort_ && l_->abort_->load(std::memory_order_acquire)) throw Stopped{};
             bool moved = l_->pump_rx(true);
-            moved |= l_->step_tx_locked();
+            moved |= l_->step_tx_locked(true);
             if (!moved) l_->check_ack_timeout_locked();
             return moved;
         }
@@ -776,6 +776,10 @@ private:
             // Pieces without flag_ack leave once written (nothing will acknowledge them alone).
             if (!(written && (!m.ack ? true : acked >= end))) break;
             for (auto it = attempts_.begin(); it != attempts_.end() && it->first < end;) it = attempts_.erase(it);
+            // The first write may be complete while a timeout replay is
+            // still writing its RESYNC or a duplicate. Never leave the
+            // replay cursor pointing into the prefix released by a late ACK.
+            send_seq_ = std::max(send_seq_, end);
             queue_.pop_front();
         }
     }
@@ -787,13 +791,12 @@ private:
     // Writes what it can (one unit at a time, whole units only). Returns whether bytes moved.
     std::optional<Usb4IntegrityFault> integrity_fault_;  // protected by tx_mutex_
 
+    // The writer holds tx_mutex_ and excludes on_control() via ctl_mutex_
+    // (or both side locks for an exclusive, unretained send).
     void advance_written(std::uint64_t seq) {
         written_through_ = std::max(written_through_, seq + 1U);
         // The acknowledgement clock starts when the tail is written; it only runs while something is queued.
-        if (written_through_ >= next_seq_ && !queue_.empty()) {
-            std::lock_guard c(ctl_mutex_);
-            last_ack_change_ = clock::now();
-        }
+        if (written_through_ >= next_seq_ && !queue_.empty()) last_ack_change_ = clock::now();
     }
     // A pending lazy ACK rides in front of the DATA unit just started, in the same writev.
     void ride_lazy_ack() {
@@ -813,7 +816,7 @@ private:
         std::lock_guard lock(tx_mutex_);
         return step_tx_locked();
     }
-    bool step_tx_locked() {
+    bool step_tx_locked(bool exclusive = false) {
         bool moved = false;
         for (;;) {
             if (cur_.busy) {
@@ -831,6 +834,12 @@ private:
                     const auto off = cur_.done - head;
                     iov[0] = iovec{const_cast<std::byte*>(cur_.payload.data() + off), cur_.payload.size() - off};
                 }
+                // A peer can ACK the last bytes before writev returns. Serialize
+                // this one nonblocking write and its watermark with ACK credit.
+                // Exclusive already owns RX and TX. With an empty queue it
+                // also has no shared acknowledgement clock to update.
+                std::unique_lock control(ctl_mutex_, std::defer_lock);
+                if (cur_.data && !(exclusive && queue_.empty())) control.lock();
                 const auto n = ::writev(fd_, iov.data(), count);
                 if (n < 0) {
                     if (errno == EAGAIN || errno == EINTR) return moved;
@@ -842,11 +851,12 @@ private:
                 cur_.done += static_cast<std::size_t>(n);
                 if (cur_.done < total) continue;
                 cur_.busy = false;
+                if (cur_.data) advance_written(cur_.seq);
+                if (control.owns_lock()) control.unlock();
                 bump();  // a writer waiting for send_written() while another thread wrote its unit
                 if (cur_.data) {
                     tally(counters_.pieces_out);
                     tally(counters_.bytes_out, cur_.payload.size());
-                    advance_written(cur_.seq);
                 }
                 release_acked();
                 continue;
@@ -890,14 +900,16 @@ private:
                 bool damage = false;
                 {
                     std::lock_guard c(ctl_mutex_);
-                    from = resend_from_;
+                    // An ACK can overtake a pending timeout before we even
+                    // build RESYNC. Acknowledged prefixes need no replay.
+                    from = std::max(resend_from_, acked_);
                     damage = resend_damage_;
                     ctl_resend_.store(false, std::memory_order_release);
                 }
                 if (from > next_seq_) fail("the peer asks for " + piece_text(from) + ", beyond the last sent (" + std::to_string(next_seq_.load()) + ")");
-                if (from < next_seq_ && !find(from)) fail_unrepairable(from);
-                if (from < next_seq_) {
+                if (from < send_seq_) {
                     const auto* m = find(from);
+                    if (!m) fail_unrepairable(from);
                     // Everything from `from` on is sent again. A retained message only has retained messages behind it
                     // (begin_send_locked), so the whole span is resendable when its first piece is.
                     if (!m->ack) fail_unrepairable(from);
@@ -959,7 +971,10 @@ private:
                     if (fault == Usb4IntegrityFault::lost_piece) {
                         // Leave the original bytes queued for normal retransmission.
                         // As with a driver losing a write, advance only the sender's write cursor.
-                        advance_written(send_seq_++);
+                        {
+                            std::lock_guard c(ctl_mutex_);
+                            advance_written(send_seq_++);
+                        }
                         bump();
                         moved = true;
                         continue;
@@ -1048,6 +1063,7 @@ private:
     void on_control(const Unit& u) {
         if (u.kind == kind_ack) {
             std::lock_guard c(ctl_mutex_);
+            if (u.seq > written_through_) fail("acknowledgement beyond the last written piece");
             if (u.seq > acked_) {
                 acked_ = u.seq;
                 last_ack_change_ = clock::now();

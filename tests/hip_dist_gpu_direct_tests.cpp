@@ -9,6 +9,7 @@
 // receiving stream trapping before anything consumes the data, so each failure case runs in a child process:
 // ranks that disagree on a size (terminal check), on a tag (in-band identity), a silent peer (deadline).
 
+#include "dist_gpu_queue_fake.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/levers.hpp"
@@ -42,161 +43,7 @@ void check(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
 }
 
-constexpr std::uint32_t ring_frames = 256, depth = 4;
-
-// ---- fake driver ---------------------------------------------------------------------------------------------
-struct FakeOp {
-    sgu_prepare_slot prep{};
-    bool submitted = false, complete = false, failed = false;
-};
-struct FakeSide;
-struct FakeWire {
-    std::mutex mutex;
-    FakeSide* side[2] = {nullptr, nullptr};
-};
-struct FakeSide {
-    FakeWire* wire = nullptr;
-    int rank = 0;
-    std::array<std::uint8_t, 16> local{}, peer{};
-    sgu_fence fence{};
-    // Arenas in host-mapped coherent memory: the fake moves bytes with the CPU, like a NIC, never through a GPU
-    // queue (a GPU copy could sit behind a stream that waits for this very delivery). The ranks' kernels reach
-    // them through their device pointers.
-    void* tx = nullptr;
-    void* rx = nullptr;
-    void* tx_device = nullptr;
-    void* rx_device = nullptr;
-    std::map<std::uint64_t, FakeOp> ops; // by handle
-    std::deque<sgu_event> events;
-    std::uint64_t generation = 0;
-    bool silent = false; // a peer that never delivers (models a stalled or dead rank)
-
-    FakeSide& other() { return *wire->side[1 - rank]; }
-    static std::uint32_t frames_of(const sgu_prepare& p) { return static_cast<std::uint32_t>((p.payload_bytes + 4095U) / 4096U) + 1U; }
-    void complete(FakeOp& op, bool failed) {
-        op.complete = true;
-        op.failed = failed;
-        const auto& p = op.prep.operation;
-        const std::uint32_t total = frames_of(p);
-        for (std::uint32_t first = 0; first < total; first += SGU_EVENT_BATCH) {
-            sgu_event e{};
-            e.fence = fence;
-            e.handle = p.handle;
-            e.sequence = p.sequence;
-            e.payload_bytes = p.payload_bytes;
-            e.monotonic_ns = 12345U + p.handle;
-            e.direction = p.direction;
-            e.status = failed ? SGU_EVENT_FAILED : SGU_EVENT_COMPLETE;
-            e.first_frame = first;
-            e.count = std::min<std::uint32_t>(SGU_EVENT_BATCH, total - first);
-            e.total_frames = total;
-            for (std::uint32_t n = 0; n < e.count; ++n) {
-                const std::uint32_t logical = first + n;
-                const bool terminal = logical + 1U == total;
-                const std::uint64_t offset = terminal ? std::uint64_t{ring_frames - depth + op.prep.slot} * 4096U : p.pool_offset + std::uint64_t{logical} * 4096U;
-                const std::uint32_t bytes = terminal ? p.terminal_bytes : static_cast<std::uint32_t>(std::min<std::uint64_t>(4096U, p.payload_bytes - std::uint64_t{logical} * 4096U));
-                auto& f = e.frames[n];
-                f.pool_offset = offset;
-                f.capacity = 4096;
-                f.expected_bytes = bytes;
-                f.actual_bytes = bytes;
-                f.physical_slot = static_cast<std::uint32_t>(offset / 4096U);
-                f.error_flags = failed && terminal ? SGU_FRAME_ERROR_TERMINAL : 0U;
-            }
-            events.push_back(e);
-        }
-    }
-    // Physical order, as the ring: the oldest submitted TX of `from` lands in the oldest posted RX of `to` (no lookup
-    // by sequence). The receiver's kernel rejects a terminal that does not match that RX (sequence, size, slot).
-    static void deliver(FakeSide& from, FakeSide& to) {
-        if (from.silent || to.silent) return;
-        while (true) {
-            FakeOp* tx = nullptr;
-            FakeOp* rx = nullptr;
-            for (auto& [h, op] : from.ops)
-                if (op.prep.operation.direction == SGU_DIRECTION_TX && op.submitted && !op.complete) { tx = &op; break; }
-            for (auto& [h, op] : to.ops)
-                if (op.prep.operation.direction == SGU_DIRECTION_RX && op.submitted && !op.complete) { rx = &op; break; }
-            if (!tx || !rx) return;
-            const bool same = rx->prep.operation.sequence == tx->prep.operation.sequence &&
-                              rx->prep.operation.payload_bytes == tx->prep.operation.payload_bytes && rx->prep.slot == tx->prep.slot;
-            if (same)
-                std::memcpy(static_cast<std::byte*>(to.rx) + rx->prep.operation.pool_offset,
-                            static_cast<const std::byte*>(from.tx) + tx->prep.operation.pool_offset, tx->prep.operation.payload_bytes);
-            from.complete(*tx, false);
-            to.complete(*rx, !same);
-        }
-    }
-    strix::transport::GpuQueueSyscall ioctl(unsigned long command, void* argument) {
-        std::lock_guard lock(wire->mutex);
-        const auto ok = strix::transport::GpuQueueSyscall{0, 0};
-        switch (command) {
-        case SGU_IOC_QUERY: {
-            auto& q = *static_cast<sgu_query*>(argument);
-            q.fence.abi_cookie = SGU_ABI_COOKIE;
-            q.fence.device_instance[0] = static_cast<std::uint8_t>(1 + rank);
-            std::memcpy(q.fence.local_uuid, local.data(), 16);
-            std::memcpy(q.fence.peer_uuid, peer.data(), 16);
-            q.state = SGU_STATE_OPEN;
-            q.frame_bytes = SGU_FRAME_BYTES;
-            q.ring_frames = ring_frames;
-            q.maximum_sg_entries = SGU_MAX_SG_ENTRIES;
-            q.maximum_window_bytes = std::uint64_t{ring_frames} * SGU_FRAME_BYTES;
-            q.maximum_imported_bytes = SGU_MAX_IMPORTED_BYTES;
-            q.maximum_event_batch = SGU_EVENT_BATCH;
-            fence = q.fence;
-            return ok;
-        }
-        case SGU_IOC_QUEUE: {
-            auto& c = *static_cast<sgu_queue_config*>(argument);
-            c.maximum_depth = SGU_MAX_QUEUE_DEPTH;
-            c.features = SGU_CAP_MULTI_OP | SGU_CAP_NONBLOCK_SUBMIT | SGU_CAP_SESSION_RECOVERY | SGU_CAP_TERMINAL_HEADER;
-            return ok;
-        }
-        case SGU_IOC_IMPORT: {
-            auto& v = *static_cast<sgu_import*>(argument);
-            v.fence.import_generation = ++generation;
-            fence = v.fence;
-            return ok;
-        }
-        case SGU_IOC_ARM: case SGU_IOC_STOP: case SGU_IOC_RELEASE: {
-            auto& a = *static_cast<sgu_action*>(argument);
-            if (command == SGU_IOC_STOP) a.result = SGU_RESULT_CONTROLLER_STOPPED;
-            return ok;
-        }
-        case SGU_IOC_PREPARE_SLOT: {
-            const auto& p = *static_cast<sgu_prepare_slot*>(argument);
-            if (p.operation.flags != SGU_PREPARE_TERMINAL_HEADER || p.operation.terminal_bytes != SGU_TERMINAL_HEADER_BYTES)
-                return {-1, EINVAL};
-            ops[p.operation.handle].prep = p;
-            return ok;
-        }
-        case SGU_IOC_SUBMIT: {
-            auto& a = *static_cast<sgu_action*>(argument);
-            auto it = ops.find(a.handle);
-            if (it == ops.end()) return {-1, EINVAL};
-            it->second.submitted = true;
-            a.queued_frames = frames_of(it->second.prep.operation);
-            deliver(*this, other());
-            deliver(other(), *this);
-            return ok;
-        }
-        case SGU_IOC_EVENT: {
-            if (events.empty()) return {-1, EAGAIN};
-            auto& e = *static_cast<sgu_event*>(argument);
-            e = events.front();
-            events.pop_front();
-            return ok;
-        }
-        case SGU_IOC_RETIRE: {
-            ops.erase(static_cast<sgu_action*>(argument)->handle);
-            return ok;
-        }
-        default:
-            return {-1, ENOTTY};
-        }
-    }
-};
+using namespace strix::test::gpu_queue;
 
 struct Rank {
     std::vector<std::unique_ptr<FakeSide>> sides;
@@ -211,7 +58,7 @@ std::array<std::uint8_t, 16> uuid(std::uint8_t v) { std::array<std::uint8_t, 16>
 std::pair<std::unique_ptr<strix::dist::GpuDirectLinks>, std::unique_ptr<strix::dist::GpuDirectLinks>>
 make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std::size_t streams, std::chrono::milliseconds timeout,
           std::vector<FakeSide*>* rank1_sides = nullptr, const std::vector<std::size_t>* rank1_order = nullptr,
-          const std::vector<std::uint32_t>* weights = nullptr) {
+          const std::vector<std::uint32_t>* weights = nullptr, bool cable_shares = false) {
     std::vector<strix::dist::GpuDirectLink> links[2];
     Rank* ranks[2] = {&r0, &r1};
     for (std::size_t k = 0; k < streams; ++k) {
@@ -234,6 +81,7 @@ make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std
             strix::dist::GpuDirectLink link;
             link.name = "fake" + std::to_string(k);
             if (weights) link.weight = weights->at(k);
+            link.cable = static_cast<std::uint32_t>(k % 2U + 1U);
             FakeSide* raw = side.get();
             link.io.lifetime = std::make_shared<int>(0);
             link.io.ioctl_call = [raw](unsigned long c, void* a) { return raw->ioctl(c, a); };
@@ -269,6 +117,7 @@ make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std
     strix::dist::GpuDirectOptions o;
     o.epoch = 7; o.pool_identity = 9; o.timeout = timeout;
     o.weighted = weights != nullptr;  // the weighted cut (STRIX_DIST_GPU_WEIGHTED, default 1 in usb4_gpu_direct)
+    o.cable_shares = cable_shares;
     return {strix::dist::gpu_direct_exchange(std::move(links[0]), o), strix::dist::gpu_direct_exchange(std::move(links[1]), o)};
 }
 
@@ -280,13 +129,15 @@ std::vector<std::byte> pattern(std::size_t n, unsigned seed) {
 
 // Both ranks run the same exchanges (sizes in the same order) through a Communicator each. `weights`: the links'
 // cable weights (a faster pair of rings beside a slower one: unequal parts, the slot edges included).
-void test_exchanges(bool chunk_overlap, const std::vector<std::uint32_t>* weights = nullptr) {
+void test_exchanges(bool chunk_overlap, const std::vector<std::uint32_t>* weights = nullptr, bool cable_shares = false) {
     std::vector<std::unique_ptr<FakeWire>> wires;
     Rank r0, r1;
-    auto [d0, d1] = make_pair(wires, r0, r1, 4, std::chrono::milliseconds(20000), nullptr, nullptr, weights);
-    if (weights)
-        expect(d0->parameters().find("split weighted-64B-floor") != std::string::npos && d0->parameters() == d1->parameters(),
+    auto [d0, d1] = make_pair(wires, r0, r1, 4, std::chrono::milliseconds(20000), nullptr, nullptr, weights, cable_shares);
+    if (weights) {
+        const auto* rule = cable_shares ? "split active-cable-64B-floor" : "split weighted-64B-floor";
+        expect(d0->parameters().find(rule) != std::string::npos && d0->parameters() == d1->parameters(),
                "weighted parts named in the session parameters: " + d0->parameters());
+    }
     const std::size_t cap = d0->capacity();
     std::cout << "pair ready: capacity " << cap << " B" << std::endl;
     auto [t0, t1] = strix::dist::memory_pair();
@@ -374,7 +225,7 @@ void test_exchanges(bool chunk_overlap, const std::vector<std::uint32_t>* weight
 
 // The bootstrap without host-mode streams: rank 1 lists its rings in a crossed order; the in-band HELLO puts them in
 // rank 0's order (exchanges are byte-exact only if every part lands on the matching ring), then both apply rank
-// 0's latency ranking. A renumbered stream (dataN differs at the two ends) fails with that reason.
+// 0's latency ranking. HELLO indices identify a ring even if its stream name differs.
 // renumber: rank 1 names one ring's stream differently (fine); foreign: rank 1's ring 1 reports another peer.
 std::vector<strix::dist::GpuDirectRing> fake_rings(unsigned rank, const std::vector<std::size_t>& physical, bool renumber, bool foreign) {
     std::vector<strix::dist::GpuDirectRing> out;
@@ -403,11 +254,8 @@ std::string run_bootstrap(bool renumber, bool foreign = false) {
     std::string error0;
     try { receipt0 = strix::dist::gpu_direct_bootstrap(*d0, 0, *t0, fake_rings(0, straight, renumber, foreign), 42); }
     catch (const std::exception& e) { error0 = e.what(); }
-    if (!error0.empty() || !error1.empty()) {
-        peer.join(); // both ranks refuse at the HELLO check, before the next control message
-        return "FAILED: " + error0 + " | " + error1;
-    }
     peer.join();
+    if (!error0.empty() || !error1.empty()) return "FAILED: " + error0 + " | " + error1;
     // Both ranks keep the first three rings of the agreed order (the way max_streams applies after the bootstrap).
     d0->keep(3);
     d1->keep(3);
@@ -763,6 +611,7 @@ int main(int argc, char** argv) try {
     {
         const std::vector<std::uint32_t> gen3_gen2{40000U, 20000U, 40000U, 20000U};
         test_exchanges(false, &gen3_gen2);
+        test_exchanges(false, &gen3_gen2, true);
     }
     test_bootstrap();
     test_router();

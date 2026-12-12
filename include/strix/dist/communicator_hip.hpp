@@ -15,6 +15,11 @@ public:
     // host copy and no CPU wait on the caller's thread; larger ones (and the host-side collectives of the setup)
     // use `transport`. The same calls, in the same order on both ranks.
     Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct, std::size_t max_bytes);
+    // Lockstep owns its host wire through Channel. Install only GPU routes
+    // before startup, without first running any host/mixed calibration.
+    enum class DeviceRouting { configured, lockstep };
+    Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct,
+                 std::size_t max_bytes, DeviceRouting routing);
     ~Communicator();
     Communicator(const Communicator&) = delete;
     Communicator& operator=(const Communicator&) = delete;
@@ -170,6 +175,8 @@ public:
     // all-GPU-direct mode).
     [[nodiscard]] const std::vector<Route>& routes() const noexcept { return routes_; }
     [[nodiscard]] std::string route_text() const;
+    // One-shot hint for a symmetric direct exchange. Zero ends a prepost chain.
+    void set_next_direct_hint(std::size_t next_bytes) noexcept;
     // Replaces the route table (same syntax as an explicit STRIX_DIST_ROUTE). Both ranks, same table, between exchanges.
     void set_routes(const std::string& table);
     // Throws if a device exchange has failed or was refused by the receiving GPU. A failed exchange already stopped
@@ -287,12 +294,15 @@ private:
     bool direct_chunk_overlap_ = false;
     std::vector<Route> routes_;
     void configure_routes();
+    void enable_lockstep_gpu_routes();
     [[nodiscard]] const Route& route(std::size_t bytes) const;
     void start_host(hipStream_t stream, const void* local, std::size_t bytes);
     void finish_host(hipStream_t stream, void* remote);
     bool staged_ = false;  // the exchange in flight is a fused-staging one (start_staged)
     bool fused_ = true;    // fused staging (STRIX_DIST_STAGING=copy: off): staging buffers coherent, send_staging() available
     const void* direct_local_ = nullptr;
+    std::size_t next_hint_ = 0;
+    bool hinted_ = false;
     // The device exchange's part: bytes, offset in the message (non-zero when a mixed route sent the head over the
     // host path), and the mixed route's rings.
     std::size_t direct_bytes_ = 0, direct_offset_ = 0;
