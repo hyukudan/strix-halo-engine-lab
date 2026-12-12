@@ -5757,6 +5757,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     add_executable(strix-inkling2-mini-pair apps/inkling2_mini_pair_main.hip)
     target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_embed_splice_hip strix_core
         strix_serve strix_device_hip strix_device strix_dist)
+    target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_lockstep strix_spec_dflash strix_draft_runner strix_hip_token_sampling)
     target_include_directories(strix-inkling2-mini-pair PRIVATE src)
     strix_target_warnings(strix-inkling2-mini-pair)
     target_compile_options(strix-inkling2-mini-pair PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math

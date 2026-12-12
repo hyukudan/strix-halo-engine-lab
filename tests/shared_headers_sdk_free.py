@@ -48,6 +48,7 @@ NATIVE_HEADERS = {
     "include/strix/dist/lockstep_link_hip.hpp",  # Stream-ordered HIP exchange.
     "include/strix/dist/lockstep_head_hip.hpp",  # HIP split greedy projection.
     "src/moe_core/expert_window_scan_hip.hpp",  # Shared HIP expert mask scan.
+    "src/dist/lockstep_slots_hip.hpp",  # HIP launch binding for cooperative expert slots.
     "src/moe_core/lockstep_ep_hip.hpp",  # HIP partition, wire packing and combine.
     "include/strix/dist/cooperative_channel_hip.hpp",  # HIP async cooperative channel and device frame publish helper.
     "include/strix/dist/gpu_direct.hpp",
