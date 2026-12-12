@@ -280,6 +280,39 @@ int main(int argc,char** argv) try {
             return args;
         };
         write(path,target_gguf(40U,2048U,1048576U));
+        for (const bool http : {false,true}) {
+            for (const std::string tier : {"exact","fast","turbo"}) {
+                auto args=long_args("16384",http,false);
+                *std::find(args.begin(),args.end(),"exact")=tier;
+                if (!http) args.pop_back(); // remove the target-only override
+                env("STRIX_MTP_SURVIVAL_FEEDBACK","1");
+                env("STRIX_MTP_BURST_DEPTH","0");
+                const auto check_feedback=[&](bool eligible) {
+                    EffectiveConfig cfg;
+                    cfg.options=parse_deferred(args);
+                    const auto policy=mtp_burst_depth_policy(cfg.options);
+                    const auto* feedback=policy.find("survival_feedback");
+                    require(feedback && feedback->find("requested")->as_bool() &&
+                            feedback->find("eligible")->as_bool()==eligible &&
+                            feedback->find("identity")->as_string()==spec::dflash::burst_feedback_identity,
+                            "MTP feedback requires the admitted chained burst route");
+                    const auto config=serve::parse_json(effective_config_json(cfg));
+                    const auto* burst=config.find("mtp_burst_depth");
+                    require(burst && burst->dump()==policy.dump(),"HTTP and inspection agree on feedback");
+                };
+                check_feedback(false);
+                env("STRIX_MTP_BURST_DEPTH","1");
+                check_feedback(tier!="exact");
+                env("STRIX_MTP_CONTROLLER","survival");
+                check_feedback(false);
+                env("STRIX_MTP_CONTROLLER","");
+                env("STRIX_MTP_SURVIVAL_FEEDBACK","0");
+                require(!mtp_burst_depth_policy(parse_deferred(args)).find("survival_feedback"),
+                        "feedback off preserves the burst receipt");
+                env("STRIX_MTP_SURVIVAL_FEEDBACK","");
+                env("STRIX_MTP_BURST_DEPTH","");
+            }
+        }
         require(qwen_description::resolve_described_model(gguf::read_file(path),1048576U)
                     .effective_max_positions()==1048576U,"verified execution header");
         for (const bool http : {false,true}) {

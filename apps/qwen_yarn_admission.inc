@@ -82,6 +82,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_DFLASH_TAP_BATCH", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_DFLASH_TAP_TAIL", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_DFLASH_SURVIVAL_FEEDBACK", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_MTP_SURVIVAL_FEEDBACK", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_PREFIX_CACHE_REPLAY_TAIL", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_MTP_RESIDENT_WINDOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_ACCEPT", YarnEnvironmentClass::nonrotary, "0|1"},

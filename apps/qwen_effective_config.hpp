@@ -3425,7 +3425,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     // Opt-in draft sources: reported when requested, so a configuration without them prints the same text as before.
     if (o.mtp.paged_lookup == lookup::PagedLookupMode::on)
         out << "\"mtp_paged_lookup\":" << mtp_paged_lookup_policy(o).dump() << ',';
-    if (o.mtp.burst_depth) out << "\"mtp_burst_depth\":" << mtp_burst_depth_policy(o).dump() << ',';
+    if (o.mtp.burst_depth || o.mtp.burst_feedback.requested)
+        out << "\"mtp_burst_depth\":" << mtp_burst_depth_policy(o).dump() << ',';
     if (!o.mtp.block_drafter.empty()) out << "\"block_drafter_file\":" << mtp_block_drafter_policy(o).dump() << ',';
     // Inspection knows the requests. Only the live adapter can admit a window, a physical saving and a width cut.
     if (!o.dflash_directory.empty()) {

@@ -2174,6 +2174,8 @@ Options parse_options(
     options.mtp.paged_lookup = paged_levers::lookup_mode();
     options.mtp.paged_lookup_oracle = strix::envcfg::flag("STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE", false);
     options.mtp.burst_depth = strix::envcfg::flag("STRIX_MTP_BURST_DEPTH", false);
+    options.mtp.burst_feedback = strix::profile::drafter::mtp_feedback(
+        options.product_profile.profile, options.baseline, options.mtp.burst_depth);
     if (options.mtp.block_drafter.empty())
         if (const char* file = strix::envcfg::text("STRIX_BLOCK_DRAFTER_FILE"); file != nullptr && file[0] != 0)
             options.mtp.block_drafter = file;

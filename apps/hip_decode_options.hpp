@@ -14,6 +14,7 @@
 #include "strix/serve/state_cache_stats.hpp"
 #include "strix/qwen/cache_admission.hpp"
 #include "strix/profiles/qwen.hpp"
+#include "strix/profile/drafter.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/levers.hpp"
 
@@ -231,6 +232,7 @@ struct MtpCliOptions {
     lookup::PagedLookupMode paged_lookup=lookup::paged_lookup_default;
     bool paged_lookup_oracle=false; // STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE=1 (diagnostic): device rows against the host statement
     bool burst_depth=false;
+    profile::drafter::MtpFeedback burst_feedback{};
     std::string block_drafter;
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
@@ -942,6 +944,15 @@ inline serve::Json mtp_burst_depth_policy(const Options& o) {
     json.set("reason",serve::Json(std::string(spec::dflash::burst_depth_admission_name(admission))));
     json.set("needs",serve::Json("drafter.policy.burst"));
     json.set("identity",serve::Json(std::string(spec::dflash::burst_depth_identity)));
+    if(o.mtp.burst_feedback.requested) {
+        const bool eligible=o.mtp.burst_feedback.eligible && admission==spec::dflash::BurstDepthAdmission::on;
+        auto feedback=serve::Json::object();
+        feedback.set("requested",serve::Json(true));
+        feedback.set("eligible",serve::Json(eligible));
+        feedback.set("identity",serve::Json(std::string(spec::dflash::burst_feedback_identity)));
+        feedback.set("reason",serve::Json(eligible ? "needs-priced-solo-verify" : "burst-not-admitted"));
+        json.set("survival_feedback",std::move(feedback));
+    }
     return json;
 }
 inline serve::Json mtp_block_drafter_policy(const Options& o) {
