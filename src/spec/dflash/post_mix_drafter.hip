@@ -152,7 +152,7 @@ struct SpeculationOps {
     [[nodiscard]] bool commit_through(std::uint64_t end);
     [[nodiscard]] std::string closed() const;
     void restart(std::uint32_t anchor, std::uint64_t position);
-    void draft(std::uint32_t depth, std::vector<std::uint32_t>& out);
+    void draft(std::uint32_t depth, std::vector<std::uint32_t>& out, DraftSurvivalCalibration* feedback);
     void accept(std::span<const std::uint32_t> emitted);
     [[nodiscard]] std::uint32_t max_depth() const;
     void committed_ids(std::uint64_t position, std::span<const std::uint32_t> ids);
@@ -174,6 +174,7 @@ struct PostMixDrafter::Impl {
         out.enabled = b.width_adapt;
         if (b.width_adapt && b.width_planner) {
             out.burst = b.width_planner->burst;
+            out.survival_feedback = b.survival_feedback && b.width_cut;
             out.max_block = b.width_planner->block;
             out.carry = b.pass_carry;
             if (out.carry)
@@ -222,6 +223,8 @@ void SpeculationOps::begin_sequence() noexcept {
     self->state->begin_sequence();
     self->started = false;
     self->fed = false;
+    if (self->adaptation.survival_feedback && self->drafter.width_planner_bound())
+        self->drafter.width_planner().reset_lane(0U);
 }
 
 // Taps arrive on the target's producer streams (serial rows, verify windows, prompt blocks); the drafter reads the
@@ -248,7 +251,7 @@ void SpeculationOps::restart(std::uint32_t anchor, std::uint64_t position) {
         self->fed_end = position;
     }
 }
-void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out) {
+void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out, DraftSurvivalCalibration* feedback) {
     const auto begin = std::chrono::steady_clock::now();
     self->drafter.draft(self->none, depth, out);
     self->draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
@@ -259,9 +262,11 @@ void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out)
     planner.observe_draft_ms(self->draft_ms);
     if (!planner.optimizer().cost_model().calibrated()) {
         ++self->width.uncalibrated;
+        // The first pass has no measured verify cost yet. Collect the selector forecast without cutting it.
+        if (feedback) (void)self->drafter.solo_width_plan(feedback);
         return;
     }
-    const auto plan = self->drafter.solo_width_plan();
+    const auto plan = self->drafter.solo_width_plan(feedback);
     ++self->width.planned;
     // At least one proposal: a round without one is left to the owner's drafts and costs the drafter its step.
     const auto keep = std::max<std::size_t>(1U, std::min<std::size_t>(plan.width.draft_count, out.size()));
@@ -385,6 +390,8 @@ std::string PostMixDrafter::head_json() const {
     char rate[32];
     std::snprintf(rate, sizeof rate, "%.4f", shortlist.shortlist_hit_rate());
     const auto& facts = self.state->facts();
+    const auto* feedback = self.speculation ? self.speculation->feedback() : nullptr;
+    const auto stats = feedback ? feedback->stats() : DraftSurvivalCalibration::Stats{};
     std::string out = "{\"head\":\"" + self.head_name + "\",\"taps\":{\"ring_requested\":" +
         (facts.tap_ring_requested ? "true" : "false") + ",\"ring\":" + n(facts.tap_ring) +
         ",\"positions\":" + n(facts.max_positions) + ",\"bytes\":" +
@@ -401,7 +408,10 @@ std::string PostMixDrafter::head_json() const {
         (self.drafter.width_planner_bound() ? "true" : "false") + ",\"cut\":" + (self.width_cut ? "true" : "false") +
         ",\"planned\":" + n(self.width.planned) + ",\"uncalibrated\":" + n(self.width.uncalibrated) +
         ",\"would_cut\":" + n(self.width.would_cut) + ",\"rows_cut\":" + n(self.width.rows_cut) + ",\"applied\":" +
-        n(self.width.applied) + "}}";
+        n(self.width.applied) + "},\"survival_feedback\":{\"enabled\":" + (feedback ? "true" : "false") +
+        ",\"passes\":" + n(stats.passes) + ",\"reached\":" + n(stats.reached) + ",\"accepted\":" +
+        n(stats.accepted) + ",\"prior_squared_error\":" + std::to_string(stats.prior_squared_error) +
+        ",\"squared_error\":" + std::to_string(stats.squared_error) + "}}";
     return out;
 }
 

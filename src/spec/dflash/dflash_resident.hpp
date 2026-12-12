@@ -1085,9 +1085,9 @@ public:
     [[nodiscard]] const ResidentWidthPlanner& width_planner() const { return bound_width_planner(); }
     // The solo pass's verify width (and micro-tree) from the selector probabilities of the last submitted draft, for
     // the solo slot. The reply carries p1 only, so the plan is p2-bounded.
-    [[nodiscard]] SoloWidthPlan solo_width_plan() const {
+    [[nodiscard]] SoloWidthPlan solo_width_plan(DraftSurvivalCalibration* feedback = nullptr) const {
         return bound_width_planner().plan_solo(solo_slot_, std::span(solo_confidence_).first(solo_drafts_), {},
-                                               solo_position_);
+                                               solo_position_, feedback);
     }
     // Proposal counts of a cohort's next pass from each lane's gear under the verify row budget, for
     // LaneRequest::count. A pass whose lanes differ in count packs only the live head rows when

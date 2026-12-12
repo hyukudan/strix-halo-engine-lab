@@ -119,6 +119,7 @@ struct PostMixDrafterBinding {
     // Bound physical tap storage by the drafter's sliding window plus a speculative write. Off keeps a flat plane.
     bool tap_ring = false;
     bool tap_batch = false;  // coalesce resolved rows of one target step, including padded arena layouts
+    bool survival_feedback = false;  // conditional on width_adapt, a bound width planner and width_cut
 };
 
 // Accepted length per round of the fixed-depth loop: tokens per round = accepted + 1.

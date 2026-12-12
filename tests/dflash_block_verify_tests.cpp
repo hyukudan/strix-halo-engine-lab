@@ -783,6 +783,58 @@ void promote(BlockProposalController<CarryOps>& c) {
     check(c.gear_block() == 16U, "carry: a full window promotes the gear to B16");
 }
 
+struct ForecastOps : CarryOps {
+    std::uint64_t position = 0U;
+    std::vector<double> predictions;
+    void draft(std::uint32_t k, std::vector<std::uint32_t>& out, strix::spec::DraftSurvivalCalibration* feedback) {
+        CarryOps::draft(k, out);
+        if (!feedback) return;
+        strix::spec::LaneDraftCandidates candidates;
+        candidates.count = k;
+        candidates.p1.fill(0.6F);
+        candidates.p2.fill(0.3F);
+        const auto priced = feedback->begin_pass({}, candidates, position);
+        predictions.assign(priced.begin(), priced.end());
+    }
+};
+
+void pass_feedback() {
+    auto adaptation = carry_adaptation(true);
+    adaptation.survival_feedback = true;
+    BlockProposalController<ForecastOps> c(ForecastOps{}, adaptation);
+    BlockProposal out;
+    c.ops().position = 10U;
+    c.propose(1U, 10U, 7U, out);
+    const auto cold = out.acceptance;
+    check(c.feedback() && cold == c.ops().predictions, "fresh proposal uses the pass confidence");
+    const auto first = run_of(100U, 8U);
+    c.committed(BlockCycle{1U, 10U, first, 7U, 7U, true});
+    c.ops().position = 18U;
+    c.ops().next_id = 200U;
+    c.propose(107U, 18U, 7U, out);
+    check(out.acceptance[0] > cold[0], "successful rows move a later forecast");
+    const auto second = run_of(200U, 8U);
+    c.committed(BlockCycle{107U, 18U, second, 7U, 7U, true});
+    c.propose(207U, 26U, 7U, out);
+    check(out.acceptance.size() == 7U && c.ops().predictions.size() == 15U &&
+          std::equal(out.acceptance.begin(), out.acceptance.end(), c.ops().predictions.begin() + 8U),
+          "carried rows use the original pass's depth, skipping the pending id");
+    const auto third = run_of(208U, 2U);
+    c.committed(BlockCycle{207U, 26U, third, 7U, 1U, true});
+    check(c.feedback()->stats().reached == 16U && c.feedback()->stats().accepted == 15U,
+          "the verified carry teaches its observed prefix only");
+    c.begin_sequence();
+    c.ops().position = 28U;
+    c.propose(209U, 28U, 7U, out);
+    check(out.acceptance == cold, "reused lane starts with fresh confidence at the same frontier");
+    c.committed(BlockCycle{209U, 28U, third, 2U, 2U, false});
+    check(c.feedback()->stats().reached == 16U, "owner cycles do not teach block forecasts");
+    adaptation.survival_feedback = false;
+    BlockProposalController<ForecastOps> off(ForecastOps{}, adaptation);
+    off.propose(0U, 0U, 7U, out);
+    check(!off.feedback() && out.acceptance[0] == off.row_acceptance().at(0U), "off keeps owner estimates");
+}
+
 void pass_carry_route_bound() {
     auto adaptation = carry_adaptation(true);
     adaptation.max_block = 8U;
@@ -1259,6 +1311,7 @@ int main() {
     adaptive_arbiter();
     adaptive_identity();
     adaptive_sequence_reset();
+    pass_feedback();
     pass_carry_route_bound();
     pass_carry_rules();
     pass_carry_identity();

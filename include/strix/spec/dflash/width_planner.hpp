@@ -117,12 +117,14 @@ public:
 
     // Solo verify width from the pass's own proposal probabilities, bounded by solo_draft_cap(slot).
     [[nodiscard]] SoloWidthPlan plan_solo(std::uint32_t slot, std::span<const float> p1, std::span<const float> p2,
-                                          std::uint32_t position) const {
+                                          std::uint32_t position, DraftSurvivalCalibration* feedback = nullptr) const {
         SoloWidthPlan out;
         out.gear_block = gear_block(slot);
         const auto candidates = make_candidates(p1, p2, solo_draft_cap(slot), out.p2_bounded);
         out.drafted = candidates.count;
-        out.width = optimizer_.optimize_solo(candidates, context_blocks(position));
+        const auto forecast = feedback ? feedback->begin_pass(optimizer_.survival_model(), candidates, position)
+                                       : std::span<const double>{};
+        out.width = optimizer_.optimize_solo(candidates, context_blocks(position), -1.0, forecast);
         out.tree = out.p2_bounded ? chain_only(out.width.draft_count)
                                   : optimizer_.plan_solo_micro_tree(candidates, out.width.draft_count);
         return out;

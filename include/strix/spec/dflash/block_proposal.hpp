@@ -15,6 +15,7 @@
 //   std::uint32_t max_depth()                  ids one draft can hold (block - 1)
 // Optional operations (bound when the type has them):
 //   void begin_sequence() noexcept             invalidate request-owned tap history before a fresh or restored prompt
+//   void draft(depth, ids, DraftSurvivalCalibration*)   the pass prices and records live forecasts when non-null
 //   void committed_ids(std::uint64_t position, std::span<const std::uint32_t> ids)
 //                                              the ids every committed cycle published from `position` on, this
 //                                              source's cycles and the others, in stream order and before accept()
@@ -215,6 +216,7 @@ struct BlockAdaptation {
     // Pass carry (see the header): one pass drafts the gear's ids and the ids past the route's window wait for the
     // next cycle. Needs `enabled` and `burst`; off: a pass drafts what one window takes, as before.
     bool carry = false;
+    bool survival_feedback = false;  // use the pass's calibrated conditional probabilities at both width decisions
 };
 
 // Which draft source runs the cycles of a lane: this block source or the window owner's own drafts. Both arms are
@@ -345,6 +347,11 @@ public:
           rows_(ops_.max_depth(), 0.6, 2.0, adaptation.enabled ? adaptation.acceptance_keep : 1.0, adaptation.enabled) {
         stats_.accepted_histogram.assign(std::size_t{ops_.max_depth()} + 1U, 0U);
         stats_.adaptive = adaptation_.enabled;
+        if constexpr (requires(Ops& source, std::vector<std::uint32_t>& ids, DraftSurvivalCalibration* feedback) {
+                          source.draft(1U, ids, feedback);
+                      }) {
+            if (adaptation_.enabled && adaptation_.survival_feedback) feedback_.emplace(adaptation_.acceptance_keep);
+        }
         if (adaptation_.enabled && adaptation_.burst) gear_.emplace(*adaptation_.burst);
         carry_ = gear_.has_value() && adaptation_.carry;
         stats_.carry = carry_;
@@ -367,6 +374,7 @@ public:
         return gear_ ? std::min(gear_->block_size(), std::max(limit, 2U)) : 0U;
     }
     [[nodiscard]] const RowAcceptance& row_acceptance() const noexcept { return rows_; }
+    [[nodiscard]] const DraftSurvivalCalibration* feedback() const noexcept { return feedback_ ? &*feedback_ : nullptr; }
     // Ids of the last pass that wait for the next cycle (0: none; the next cycle drafts).
     [[nodiscard]] std::size_t carry_waiting() const noexcept { return tail_armed_ ? tail_.size() : 0U; }
 
@@ -408,8 +416,7 @@ public:
             tail_.erase(tail_.begin(), tail_.begin() + static_cast<std::ptrdiff_t>(count));
             tail_armed_ = false;  // armed again by this cycle's commit, when ids still wait
             row_base_ = tail_row_;
-            out.acceptance.resize(out.tokens.size());
-            for (std::uint32_t j = 0U; j < out.tokens.size(); ++j) out.acceptance[j] = rows_.at(row_base_ + j);
+            price(position, out);
             ++stats_.carried;
             stats_.carried_ids += count;
             drafted_ = true;
@@ -427,7 +434,11 @@ public:
                 synced_ = true;
                 anchor_ = position;
             }
-            ops_.draft(std::min(pass, ops_.max_depth()), out.tokens);
+            const auto count = std::min(pass, ops_.max_depth());
+            if constexpr (requires { ops_.draft(count, out.tokens, static_cast<DraftSurvivalCalibration*>(nullptr)); })
+                ops_.draft(count, out.tokens, feedback_ ? &*feedback_ : nullptr);
+            else
+                ops_.draft(count, out.tokens);
         } catch (const std::exception& error) {
             return fail(error.what(), out);
         } catch (...) {
@@ -445,8 +456,7 @@ public:
             ++stats_.gear_rounds[gear_->gear() == BurstGear::b4 ? 0U : drafted >= 15U ? 2U : 1U];
             if (gear_limited) ++stats_.gear_limited;
         }
-        out.acceptance.resize(out.tokens.size());
-        for (std::uint32_t j = 0U; j < out.tokens.size(); ++j) out.acceptance[j] = rows_.at(j);
+        price(position, out);
         drafted_ = true;
         drafted_rows_ = static_cast<std::uint32_t>(out.tokens.size());
         proposed_at_ = std::chrono::steady_clock::now();
@@ -471,6 +481,8 @@ public:
         stats_.emitted += cycle.emitted.size();
         ++stats_.accepted_histogram[std::min<std::size_t>(cycle.accepted, stats_.accepted_histogram.size() - 1U)];
         rows_.observe(cycle.verified, cycle.accepted, row_base_);
+        if (feedback_)
+            feedback_->observe(cycle.position, cycle.verified, cycle.accepted, cycle.emitted.size());
         if (gear_ && !cycle.emitted.empty())
             (void)gear_->observe_round(static_cast<std::uint32_t>(std::min<std::size_t>(cycle.emitted.size(), 0xffffU)));
         if (!synced_ || anchor_ != cycle.position || cycle.emitted.empty()) {
@@ -530,6 +542,12 @@ public:
     [[nodiscard]] Ops& ops() noexcept { return ops_; }
 
 private:
+    void price(std::uint64_t position, spec::BlockProposal& out) const {
+        out.acceptance.resize(out.tokens.size());
+        for (std::uint32_t j = 0U; j < out.tokens.size(); ++j) out.acceptance[j] = rows_.at(row_base_ + j);
+        if (feedback_) feedback_->apply(position, row_base_, out.acceptance);
+    }
+
     // The waiting ids of the last pass are no longer what a pass would propose after the pending id.
     void drop_carry() noexcept {
         if (!tail_.empty()) ++stats_.carry_dropped;
@@ -563,6 +581,7 @@ private:
         }
         // Reuse the allocated row storage; no allocation in this noexcept path.
         rows_.reset();
+        if (feedback_) feedback_->reset();
         timed_ = false;
     }
     // The arbiter's sample of a committed cycle: the wall time since the previous commit, when that commit ended
@@ -637,6 +656,7 @@ private:
     Ops ops_;
     BlockAdaptation adaptation_;
     RowAcceptance rows_;
+    std::optional<DraftSurvivalCalibration> feedback_;
     std::optional<AsymmetricBurstController> gear_;
     std::optional<SourceArbiter> arbiter_;
     std::function<double()> now_ms_;
