@@ -8,6 +8,7 @@
 // Gate (G3 on the host): 1 node (block_forward_host with the canonical 2-block split) == world 1 == world 2
 // (rank 0 | rank 1 concatenated) == world 2 with swapped ranks, bitwise, per block (FNV-1a of each key block's rows).
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -31,6 +32,7 @@
 #include "h3/dist/kv_exchange.hpp"
 #include "h3/dist/norm_scan.hpp"
 #include "h3/dist/sparse_wire.hpp"
+#include "h3/levers/sparse/router_ref.hpp"
 
 using namespace strix::h3;
 using namespace strix::h3::dist;
@@ -459,6 +461,80 @@ void exact_norm_tests() {
     check(ok, "norm: mixed signs and mantissas in 8192 finite windows equal ordered binary64 sums");
 }
 
+// Compare the requests made by the two ranks with one global LUT.
+// The prefix may cross the rank boundary or be too large to return.
+void routed_wire_test(unsigned rows, unsigned prefix) {
+    namespace wire = sparse_wire;
+    namespace router = levers::sparse;
+    const auto sp = Split::sparse(rows);
+    const auto g = router::geometry(rows, prefix);
+    const wire::Geometry route(sp, prefix);
+    constexpr unsigned stride = kHeads * kHeadDim;
+    static_assert(stride == router::kHeads * router::kDim);
+    std::vector<std::uint16_t> k(std::size_t{g.KT} * stride);
+    std::vector<float> q(k.size());
+    std::mt19937 rng(rows + prefix);
+    for (auto& v : k) v = gemm::f32_to_bf16(static_cast<float>(static_cast<int>(rng() % 129U) - 64) / 64.0F);
+    for (auto& v : q) v = static_cast<float>(static_cast<int>(rng() % 129U) - 64) / 64.0F;
+    const auto split = std::size_t{g.cut / router::kTile} * stride;
+    const auto mid = k.begin() + static_cast<std::ptrdiff_t>(split);
+    const std::vector<std::uint16_t> kc[2] = {{k.begin(), mid}, {mid, k.end()}};
+    const auto stats = router::stats_finalize({router::stats_partial(kc[0], route.block[0].tiles),
+                                               router::stats_partial(kc[1], route.block[1].tiles)});
+    const router::Params policy;
+    const auto thr = router::thresholds(q, g.KT, stats, policy.tau);
+    const auto full = router::route(g, policy, 0, g.QT, q, thr, 0, g.KT, k);
+    router::validate_lut(full);
+    std::vector<unsigned> request[2];
+    std::vector<wire::Tile> expected[2];
+    bool ok = true;
+    for (unsigned r = 0; r < 2; ++r) {
+        const unsigned peer = 1U - r;
+        const auto& a = route.block[r];
+        const auto& b = route.block[peer];
+        const auto t0 = sp.first(r) / router::kQTile, t1 = t0 + (a.rows + router::kQTile - 1U) / router::kQTile;
+        const auto j0 = sp.first(peer) / router::kTile, j1 = j0 + b.tiles;
+        const auto begin = q.begin() + static_cast<std::ptrdiff_t>(std::size_t{2U * t0} * stride);
+        const std::vector<float> qb(begin, begin + static_cast<std::ptrdiff_t>(std::size_t{a.tiles} * stride));
+        const auto limits = router::thresholds(qb, a.tiles, stats, policy.tau);
+        const auto local = router::route(g, policy, t0, t1, qb, limits, j0, j1, kc[peer]);
+        router::validate_lut(local);
+        std::vector<unsigned> words(std::size_t{t1 - t0} * kHeads * b.words);
+        std::vector<bool> used(kHeads * b.tiles);
+        for (unsigned t = t0; t < t1; ++t) {
+            for (unsigned h = 0; h < kHeads; ++h) {
+                const unsigned n = (t - t0) * kHeads + h;
+                for (auto i = local.offsets[n]; i < local.offsets[n + 1U]; ++i) {
+                    const auto j = static_cast<unsigned>(local.entries[i]) - j0;
+                    words[n * b.words + j / 32U] |= 1U << (j % 32U);
+                }
+                const unsigned l = t * kHeads + h;
+                if ((t - t0) * router::kQTile < a.prefix) {
+                    ok &= full.offsets[l + 1U] - full.offsets[l] == g.KT;
+                    continue;
+                }
+                for (auto i = full.offsets[l]; i < full.offsets[l + 1U]; ++i) {
+                    const auto j = static_cast<unsigned>(full.entries[i]);
+                    if (j >= j0 && j < j1) used[h * b.tiles + j - j0] = true;
+                }
+            }
+        }
+        request[r].resize(route.mask_words);
+        for (unsigned i = 0; i < kHeads * b.words; ++i)
+            request[r][i] = wire::request_word(words.data(), i, b.words, (a.prefix + 127U) / 128U, t1 - t0);
+        for (unsigned h = 0; h < kHeads; ++h)
+            for (unsigned j = 0; j < b.tiles; ++j)
+                if (used[h * b.tiles + j]) expected[r].push_back({h, j * router::kTile});
+    }
+    for (unsigned r = 0; r < 2; ++r) {
+        wire::Request plan;
+        plan.plan(route, r, request[r], request[1U - r]);
+        ok &= plan.receive == expected[r] && plan.send == expected[1U - r];
+    }
+    check(ok, "wire: split router requests exactly the global LUT tiles, rows=" + std::to_string(rows) +
+        ", prefix=" + std::to_string(prefix));
+}
+
 void sparse_wire_tests() {
     namespace wire = sparse_wire;
     const Split sp = Split::sparse(37734);
@@ -536,6 +612,11 @@ void sparse_wire_tests() {
     a.assign(g.mask_words, 0);
     x.plan(none, 0, a, a);
     check(x.frames.empty(), "wire: no prefix and no selected tiles needs no payload");
+    routed_wire_test(256, 0);
+    routed_wire_test(257, 1);
+    routed_wire_test(401, 200);
+    routed_wire_test(897, 129);
+    routed_wire_test(4097, 0);
 }
 
 void unit_tests() {
