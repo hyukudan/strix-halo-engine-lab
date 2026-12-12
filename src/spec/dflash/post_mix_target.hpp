@@ -178,12 +178,12 @@ private:
         const auto position = first + span.skip;
         const auto count = run.count - span.skip;
         const auto mixed = address + span.skip * run.pitch;
-        // Two logical rows can reuse a slot before a read. Order the writes as well as the final reader if
-        // the producing stream changes (e.g. at the transition from prompt to verification).
-        if (facts_.tap_ring) fence_.order_writer(producer, [&](Stream prior) {
+        // Even a flat plane shares the failure word. A late clear on one stream must not erase a
+        // nonfinite input observed on another. Only switching writers needs a device-side edge.
+        fence_.order_writer(producer, [&](Stream prior) {
             const auto event = producer_event(prior);
-            device_ops::check(hipEventRecord(event, prior), "post-mix taps: record the last ring writer");
-            device_ops::check(hipStreamWaitEvent(producer, event, 0U), "post-mix taps: order ring writes");
+            device_ops::check(hipEventRecord(event, prior), "post-mix taps: record the last writer");
+            device_ops::check(hipStreamWaitEvent(producer, event, 0U), "post-mix taps: order writes");
         });
         fence_.note(producer);
         // A new sequence: a failure of the previous one does not close this one. The clear precedes the copy on the

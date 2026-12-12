@@ -278,8 +278,8 @@ class PostMixProducerFence {
 public:
     explicit PostMixProducerFence(Stream reader) : reader_(reader), writer_(reader) {}
 
-    // Ring slots can alias before the next read. Order the new writer after the previous writer on a stream
-    // change. The reader owns the initial failure-word clear.
+    // All producers share the failure word, including its initial clear on the reader and any sequence
+    // restart. Ring slots can also alias before a read. Order writers only on a stream change.
     template <class Wait>
     void order_writer(Stream producer, Wait&& wait) {
         if (writer_ == producer) return;

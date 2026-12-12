@@ -124,6 +124,19 @@ int main() {
     for (const int writer : {7, 3, 3, 2, 2, 7})
         fence.order_writer(writer, [&](int prior) { waits.push_back(prior); });
     check(waits == std::vector<int>{7, 3, 2}, "ring writes missing a stream edge");
+    // Failure-word ownership transfers only once the wait succeeds. A cancelled request can
+    // start a new one on a different writer even if the previous request had no reader.
+    bool failed = false;
+    try {
+        fence.order_writer(4, [](int) { throw std::runtime_error("event failure"); });
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    check(failed, "event failure swallowed");
+    waits.clear();
+    for (const int writer : {4, 4, 6, 6, 4})
+        fence.order_writer(writer, [&](int prior) { waits.push_back(prior); });
+    check(waits == std::vector<int>{7, 4, 6}, "lost failure-word clear or redundant stream edge");
     geometry();
     prompt_suffix();
     rotating_plane();
