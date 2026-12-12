@@ -247,8 +247,9 @@ endif()
 add_executable(qwen_route_bf16_operator tests/cuda/qwen_moe_tests.cu)
 target_include_directories(qwen_route_bf16_operator PRIVATE tests/cuda)
 target_link_libraries(qwen_route_bf16_operator PRIVATE strix_qwen_cuda)
+# The fixture uses the host constexpr IQ4 codebook to build its device constants.
 target_compile_options(qwen_route_bf16_operator PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
 add_executable(qwen_gsq_source_test tests/cuda/qwen_gsq_source_test.cu)
 target_link_libraries(qwen_gsq_source_test PRIVATE strix_qwen_cuda)
 target_compile_options(qwen_gsq_source_test PRIVATE

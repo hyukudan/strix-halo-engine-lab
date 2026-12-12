@@ -192,6 +192,9 @@ void set_prefill_da16(int on);
 void set_prefill_da16_issue(int on);
 // MoE header reuse test hook: overrides STRIX_QPF2K_MOE_HDR (1 = gate/up header reuse kernel; -1 = environment).
 void set_prefill_hdr(int on);
+// Test hook for a same-header comparison. Suppression cannot enable the option.
+void suppress_prefill_scale_reuse(bool suppress);
+bool prefill_scale_reuse_ran(); // Last prefill on this host thread used the Q4_K DA16 scale cache.
 // Test hooks: STRIX_QPF2K_MOE_TIERS / STRIX_QPF2K_MOE_DOWN_LDS_EPI, default OFF;
 // -1 restores the environment. Enable tiers before reserve_prefill_pools so setup
 // reserves the lists; execution never allocates. Tune 82 splits; 80/88 are already narrow.

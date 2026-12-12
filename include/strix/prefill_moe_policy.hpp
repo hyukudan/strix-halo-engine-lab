@@ -37,6 +37,7 @@ struct PrefillMoePolicy {
     unsigned p1_lag = 6;              // STRIX_QPF2K_MOE_LAG: 1..65535, else 6
     bool p1_stats = false;            // STRIX_QPF2K_MOE_P1STATS starts with '1'
     bool hdr = false;                 // STRIX_QPF2K_MOE_HDR == "1"
+    bool reuse_scales = false;        // STRIX_QPF2K_MOE_REUSE_SCALES == "1"
     bool xor64 = false;               // STRIX_QPF2K_MOE_XOR64 == "1"
     bool da16 = false;                // STRIX_QPF2K_MOE_DA16 == "1"
     int core2_raw = 0;                // STRIX_QPF2K_MOE (atoi); validity checked at the core2 site
@@ -69,6 +70,7 @@ struct PrefillMoePolicy {
         p.p1_lag = range(number("STRIX_QPF2K_MOE_LAG", 6), 1, 65535, 6U);
         p.p1_stats = first1("STRIX_QPF2K_MOE_P1STATS");
         p.hdr = exact1("STRIX_QPF2K_MOE_HDR");
+        p.reuse_scales = exact1("STRIX_QPF2K_MOE_REUSE_SCALES");
         p.xor64 = exact1("STRIX_QPF2K_MOE_XOR64");
         p.da16 = exact1("STRIX_QPF2K_MOE_DA16");
         p.core2_raw = number("STRIX_QPF2K_MOE", 0);
@@ -99,6 +101,7 @@ struct PrefillMoePolicy {
         fn("STRIX_QPF2K_MOE_LAG", n(p1_lag));
         fn("STRIX_QPF2K_MOE_P1STATS", b(p1_stats));
         fn("STRIX_QPF2K_MOE_HDR", b(hdr));
+        fn("STRIX_QPF2K_MOE_REUSE_SCALES", b(reuse_scales));
         fn("STRIX_QPF2K_MOE_XOR64", b(xor64));
         fn("STRIX_QPF2K_MOE_DA16", b(da16));
         fn("STRIX_QPF2K_MOE", n(core2_raw));

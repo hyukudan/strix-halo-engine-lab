@@ -312,6 +312,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_MOE_ADAPTIVE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_CUDA_MOE_COMMIT_INJECT` | flag | off | exact | `docs/engine/prefill/routed-moe-organizations.md` |
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_NVFP4_ROWS64` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_WIDE_NATIVE_TILE` | flag | off | unclassified | `docs/optimizations.md` |
@@ -1811,6 +1812,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_MOE_LAG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_MC` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_P1STATS` | flag | off | unclassified | `docs/reference/qwen-yarn-host-table.md` |
+| `STRIX_QPF2K_MOE_REUSE_SCALES` | flag | off | exact | `docs/engine/prefill/routed-moe-organizations.md` |
 | `STRIX_QPF2K_MOE_ROUTE` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_ROUTE_BF16` | text | site | profile | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_ROUTE_CTRL` | text | site | profile | `docs/engine/prefill/moe-tiers.md` |

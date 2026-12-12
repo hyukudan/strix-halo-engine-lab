@@ -107,6 +107,55 @@ __global__ __launch_bounds__((Tile::Threads)) void project_quantized_prefill_f16
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
     project_quantized_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
+
+// The fixture and production dispatch share this specialization. K256
+// scales stay in registers for four K64 steps. Neither the per-group factors
+// nor the short-dequant exactness check and fallback move out of the body.
+struct ReuseDecodedScalesTile : F16TileX<strix::moe_core::KQuantScaleReuse::tune,0U> {
+    static constexpr bool ReuseDecodedScales=true;
+};
+STRIX_MOE_PREFILL_SHARED_STATE(
+    struct PrefillScaleReuseState { bool suppressed=false; bool ran=false; };
+    inline PrefillScaleReuseState& prefill_scale_reuse_state(){static thread_local PrefillScaleReuseState s;return s;}
+)
+
+template<unsigned Tune>
+void launch_da16_q4k_hdr(const detail::PrefillTail& pass,dim3 grid,const uint4* a16,unsigned* arrive,uint4* image,
+                          bool other_schedule) {
+    using Plan=strix::moe_core::KQuantScaleReuse;
+    using Base=F16TileX<Tune,0U>;
+    const auto launch=[&]<class Tile>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune,Tile>),
+            grid,dim3(Tile::Threads),0,pass.stream,pass.gate,pass.up,pass.rows,pass.request.shape.hidden,
+            pass.request.shape.rows,a16,arrive,image);
+    };
+    if constexpr(Tune==Plan::tune) {
+        static const bool requested=::strix::qpf2k::flag("STRIX_QPF2K_MOE_REUSE_SCALES",false,strix::EnvFlagMatch::exact);
+        const bool q4k_pair=pass.request.gate_type==12U&&pass.request.up_type==12U;
+        if(requested&&!prefill_scale_reuse_state().suppressed&&
+           Plan::eligible(pass.tune,q4k_pair,pass.rows.route_bf16||pass.rows.route_i8,other_schedule)) {
+            static const bool admitted=[] {
+                const auto base=project_quantized_prefill_f16x_da16_mg<false,Tune,Base>;
+                const auto cached=project_quantized_prefill_f16x_da16_mg<false,Tune,ReuseDecodedScalesTile>;
+                hipFuncAttributes a{};
+                int before=0,after=0;
+                hip_check(hipFuncGetAttributes(&a,reinterpret_cast<const void*>(cached)),"MoE scale reuse resources");
+                hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&before,base,Base::Threads,0),"MoE header occupancy");
+                hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&after,cached,Base::Threads,0),"MoE scale reuse occupancy");
+                const bool ok=Plan::resources(a.localSizeBytes,before,after);
+                std::fprintf(stderr,"moe-scale-reuse %s vgpr=%d lds=%zu local=%zu blocks=%d->%d\n",
+                    ok?"ADMIT":"DECLINE",a.numRegs,a.sharedSizeBytes,a.localSizeBytes,before,after);
+                return ok;
+            }();
+            if(admitted) {
+                launch.template operator()<ReuseDecodedScalesTile>();
+                prefill_scale_reuse_state().ran=true;
+                return;
+            }
+        }
+    }
+    launch.template operator()<Base>();
+}
 // K-quant envelope, clamped routed experts: project_quantized_prefill_f16x_clamped (header reuse on, same launch bounds) + the image.
 template<unsigned Tune,class Tile=F16TileX<Tune,0U>>
 __global__ __launch_bounds__((Tile::Threads),prefill_core2_min_waves(Tune,0U)) void project_quantized_prefill_f16x_clamped_da16(

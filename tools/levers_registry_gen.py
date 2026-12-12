@@ -42,6 +42,10 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
+    "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
+    # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
+    "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
     "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.

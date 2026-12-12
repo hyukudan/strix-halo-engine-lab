@@ -2006,6 +2006,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     // windows already route exactly their rows), so the real rows' bits are unchanged. Prefill blocks and the tiered
     // path keep `pad`.
     const std::uint32_t moe_rows = moe_block_rows(moe_rows_policy(cfg.moe_real_rows, tier != nullptr), window, rows, pad);
+    const bool inject_at_commit = !window && moe::commit_injection_requested() &&
+        moe_slot_merge::CommitInjection::admits(moe_rows, pad, window, tier != nullptr, route_policy.enabled,
+            nvtx_on() || after_layer || trace_file || ::strix::cuda::core::route_tap_active());
     for (std::uint32_t i = 0; i < count; ++i)
         ck(cudaMemcpyAsync(ids + seg[i].offset, seg[i].tokens, std::uint64_t{seg[i].rows} * 4, cudaMemcpyHostToDevice, stream), "ids");
     nv.push("embed");
@@ -2275,7 +2278,11 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         nv.push("moe_routed");
         if (!tier) {
             // FAST form: prefill blocks only; the receipt records what was dispatched (native experts fall back).
-            executed_forms.moe_mma |= moe::enqueue(mr, moe_rows, geometry.model.hidden, ew, tables, nullptr, stream, cfg.forms.moe_mma && !window);
+            // The prefill block owns separate allocations for each image. The combined
+            // scratch is private to the combine/inject pair and has no subsequent reader.
+            const moe_slot_merge::CommitInjection post{shared_out, wide, injection, wide_next};
+            executed_forms.moe_mma |= moe::enqueue(mr, moe_rows, geometry.model.hidden, ew, tables, nullptr, stream,
+                                                    cfg.forms.moe_mma && !window, inject_at_commit ? &post : nullptr);
         } else {
             // Tiered: the prologue reads the real ids; publish maps them to slots (misses -> the zero slot) and hands the
             // misses to the host; the routed kernels run on the slot routes; gather brings the host raw dots back.
@@ -2308,10 +2315,14 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             ck(cudaGetLastError(), "moe sticky");
         }
         if (side) ck(cudaStreamWaitEvent(stream, side_join, 0), "side join wait");
-        nv.push("hc");
-        hc::combine(shared_out, routed_out, pad, combined, stream);
-        inject(combined);
-        nv.pop();
+        if (inject_at_commit) {
+            std::swap(wide, wide_next);
+        } else {
+            nv.push("hc");
+            hc::combine(shared_out, routed_out, pad, combined, stream);
+            inject(combined);
+            nv.pop();
+        }
         if (l == geometry.model.layers - 1U) {
             if (f32_residual) hc::draft_tap(wide_f32, pad, tap, stream);
             else ck(cudaMemcpyAsync(window ? tap : block_tap(), wide, std::uint64_t{pad} * geometry.model.expanded() * 2,
