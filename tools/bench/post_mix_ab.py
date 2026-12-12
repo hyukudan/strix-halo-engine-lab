@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local HIP post-mix, prefill tile and bounded prefix A/B. Run from a clean checkout after the device is free.
+"""Local HIP draft, prefill, bounded prefix and chat tool A/B. Run from a clean checkout on an idle device.
 
 Run --help for inputs. The build check needs no device. A live run compiles and checks the
 production tap owner before starting the engine. All receipts, logs and prompts stay private.
@@ -28,6 +28,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from serve_bench import sse_data, validate_emission_trace
+import chat_tool_stream
 
 SWITCH = {
     "ring": "STRIX_DFLASH_TAP_RING",
@@ -35,6 +36,7 @@ SWITCH = {
     "tail": "STRIX_DFLASH_TAP_TAIL",
     "feedback": "STRIX_DFLASH_SURVIVAL_FEEDBACK",
     "mtp-feedback": "STRIX_MTP_SURVIVAL_FEEDBACK",
+    "tools": "STRIX_SERVE_TOOL_DELTAS",
     "replay": "STRIX_PREFIX_CACHE_REPLAY_TAIL",
     "tile": "STRIX_PROMPT_TILE_MAX",
 }
@@ -140,6 +142,9 @@ def prepare(args, env):
 
 def prompts(ids, arm, count):
     require(all(type(i) is int and 0 <= i < 2**32 for i in ids), "invalid prompt ID")
+    if arm == "tools":
+        require(len(ids) >= 128, "need 128 token IDs to warm up the server")
+        return [("warmup", ids[-128:], 16)]
     require(len(ids) >= count and count >= 4097, "need a real prompt extending past the first ring wrap")
     full = ids[:count]
     turns = [("warmup", ids[-128:], 16), ("cold", full, None)]
@@ -164,6 +169,8 @@ def settings(arm, candidate, diagnostic, base, tile_max=0):
         env = {SWITCH[arm]: str(tile_max or 8192) if candidate else "0"}
     elif arm == "mtp-feedback":
         env = {"STRIX_MTP_BURST_DEPTH": "1", SWITCH[arm]: str(int(candidate))}
+    elif arm == "tools":
+        env = {SWITCH[arm]: str(int(candidate))}
     else:
         env = {SWITCH[name]: str(int(switches[name])) for name in DRAFT_ARMS}
         if tile_max:
@@ -175,13 +182,13 @@ def settings(arm, candidate, diagnostic, base, tile_max=0):
     return switches, env
 
 
-def signature(result, prompt, count, log, diagnostic):
+def signature(result, rows, count, log, diagnostic, *, finish="length"):
     usage, s = result["usage"], result["strix"]
     ids = s["token_ids"]
-    require(usage["prompt_tokens"] == len(prompt) and usage["completion_tokens"] == len(ids) == count,
+    require(usage["prompt_tokens"] == rows and usage["completion_tokens"] == len(ids) == count,
             "truncated workload or incorrect prompt length")
-    require(result["choices"][0]["finish_reason"] == "length" and all(type(i) is int and i >= 0 for i in ids),
-            "require complete fixed-length greedy answers")
+    require(result["choices"][0]["finish_reason"] == finish and all(type(i) is int and i >= 0 for i in ids),
+            "require a complete greedy answer with the declared finish")
     require(s["sampling"] == "greedy" and s["mtp_cycles"] > 0, "wrong generation route")
     require(all(math.isfinite(s[k]) and s[k] > 0 for k in ("prefill_ms", "decode_ms")), "missing engine timing")
     sig = {"ids": ids}
@@ -194,9 +201,9 @@ def signature(result, prompt, count, log, diagnostic):
     sig.update({k: s[k] for k in (*fields, "final_state_position", "final_state_components")})
     summaries = SUMMARY.findall(log)
     require(len(summaries) == 1, "need one complete MTP ledger per request")
-    stream, begin, end, rows, vocab, coverage, digest = summaries[0]
-    start = len(prompt) - 1
-    require(coverage == "COMPLETE" and (int(begin), int(end), int(rows)) == (start, start + count, count)
+    stream, begin, end, recorded, vocab, coverage, digest = summaries[0]
+    start = rows - 1
+    require(coverage == "COMPLETE" and (int(begin), int(end), int(recorded)) == (start, start + count, count)
             and int(vocab) > max(ids) and int(end) == sig["final_state_position"], "wrong ledger frontier")
     chain = bytes(32)
     steps = STEPS.findall(log)
@@ -316,6 +323,10 @@ def check_pair(left, right, arm, diagnostic):
         require(all(left["burst"][k] == right["burst"][k] for k in ("route_block", "model_block")),
                 "MTP block limits changed")
         return
+    if arm == "tools":
+        require("chat_tool_deltas" not in left and right.get("chat_tool_deltas", {}).get("early_names", 0) > 0,
+                "need early tool names by the alternate policy only")
+        return
     if arm == "replay":
         for run, expected in ((left, 8192), (right, 10240)):
             require(run["turns"]["cold"]["cached"] == 0 and run["turns"]["edit"]["cached"] == expected,
@@ -368,18 +379,22 @@ def launch(args, command_line, env, log, directory):
     require(process.returncode == 0, "unclean HTTP shutdown")
 
 
+def post_first_ms(final, count):
+    measured, why = validate_emission_trace(final["strix"]["token_emissions"], count)
+    require(measured is not None, why)
+    stamps, sizes = measured
+    require(sizes[0] == 1 and stamps[-1] > stamps[0], "no post-first-token interval")
+    return (stamps[-1] - stamps[0]) / 1e6
+
+
 def stream_result(response, start, count, clock=time.monotonic):
     final = first = None
     for payload in sse_data(response):
         now = clock()
         if payload == b"[DONE]":
             require(final is not None and first is not None, "incomplete stream")
-            measured, why = validate_emission_trace(final["strix"]["token_emissions"], count)
-            require(measured is not None, why)
-            stamps, sizes = measured
-            require(sizes[0] == 1 and stamps[-1] > stamps[0], "no post-first-token interval")
             return final, dict(wall_ms=1000 * (now - start), first_text_ms=1000 * (first - start),
-                               post_first_ms=(stamps[-1] - stamps[0]) / 1e6)
+                               post_first_ms=post_first_ms(final, count))
         event = json.loads(payload)
         require("error" not in event and final is None, "failed or duplicate terminal event")
         choice = event["choices"][0]
@@ -390,13 +405,22 @@ def stream_result(response, start, count, clock=time.monotonic):
     raise ValueError("stream ended without [DONE]")
 
 
-def complete(base, prompt, count, timeout):
-    body = dict(prompt=prompt, max_tokens=count, temperature=0, return_token_ids=True,
-                return_token_emissions=True, stream=True)
-    request = urllib.request.Request(base + "/v1/completions", data=json.dumps(body).encode(),
+def complete(base, prompt, count, timeout, *, chat_candidate=None):
+    chat = chat_candidate is not None
+    body = dict(max_tokens=count, temperature=0, return_token_ids=True, return_token_emissions=True, stream=True)
+    if chat:
+        body.update(**prompt, enable_thinking=False, stream_options=dict(include_usage=True))
+    else:
+        body["prompt"] = prompt
+    url = base + ("/v1/chat/completions" if chat else "/v1/completions")
+    request = urllib.request.Request(url, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
     start = time.monotonic()
     with LOOPBACK.open(request, timeout=timeout) as response:
+        if chat:
+            final, elapsed = chat_tool_stream.collect(sse_data(response), start, chat_candidate)
+            elapsed["post_first_ms"] = post_first_ms(final, final["usage"]["completion_tokens"])
+            return final, elapsed
         return stream_result(response, start, count)
 
 
@@ -443,7 +467,7 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
             "--session-cache", "off"]
     if args.context > 8192:
         argv += ["--unqualified-context"]
-    if cache_off or args.arm in ("tile", "mtp-feedback"):
+    if cache_off or args.arm in ("tile", "mtp-feedback", "tools"):
         argv += ["--prefix-cache", "off"]
     elif args.arm == "replay":
         argv += ["--prefix-cache-host-bytes", str(args.cache_bytes), "--prefix-cache-every", "4096",
@@ -479,14 +503,29 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
         caps = check_loaded(directory, route, profile)
         if args.arm == "mtp-feedback":
             require(caps.get("mtp_burst_depth") == config["mtp_burst_depth"], "live burst policy changed")
+        if args.arm == "tools":
+            policy = caps.get("chat_tool_deltas")
+            require((policy is not None) == candidate and (not candidate or
+                    (policy["eligible"] and policy["requested"] and policy["identity"] == chat_tool_stream.IDENTITY)),
+                    "wrong live chat tool policy")
         with path.open("rb") as reader:
             reader.seek(0, 2)
             for name, prompt, size in turns:
                 count = size or args.generate
-                result, elapsed = complete(base, prompt, count, args.timeout)
+                chat = args.arm == "tools" and name == "cold"
+                result, elapsed = complete(base, prompt, count, args.timeout, chat_candidate=candidate if chat else None)
                 write(directory / (name + ".json"), result)
                 receipt = reader.read().decode(errors="replace")
-                sig = signature(result, prompt, count, receipt, diagnostic)
+                if chat:
+                    rows = result["usage"]["prompt_tokens"]
+                    generated = result["usage"]["completion_tokens"]
+                    require(0 < generated <= count and 0 < rows <= args.context - generated, "invalid chat budget")
+                    sig = signature(result, rows, generated, receipt, diagnostic, finish="tool_calls")
+                    sig.update(prompt_rows=rows, assistant=result["assistant"])
+                    if candidate:
+                        data["chat_tool_deltas"] = result["strix"]["chat_tool_deltas"]
+                else:
+                    sig = signature(result, len(prompt), count, receipt, diagnostic)
                 cached = result["usage"]["prompt_tokens_details"]["cached_tokens"]
                 s = result["strix"]
                 require(s["profile"]["profile"] == profile, "profile changed after admission")
@@ -510,6 +549,8 @@ def assets(args):
     bundle = Path(str(args.model) + ".mtp-bundle.json")
     sidecar = args.model.parent / "MTP" / "qwen4-35b-a3b-mtp-1207-q8_0.gguf"
     files = [args.binary, args.model, args.prompt]
+    if args.arm == "tools":
+        files.append(args.tool_request)
     if bundle.is_file():
         opts = json.loads(bundle.read_text(encoding="utf-8"))["options"]
         files += [bundle, bundle.parent / opts["--mtp-sidecar"]]
@@ -544,7 +585,10 @@ def interleave(args, env, turns, diagnostic):
     metrics = {}
     for name, prompt, requested in turns[1:]:
         stats = {}
-        for key in ("wall_ms", "first_text_ms", "prompt_ms", "decode_ms", "post_first_ms"):
+        first = ("first_name_ms", "first_arguments_ms") if args.arm == "tools" else ("first_text_ms",)
+        reference = diagnostic[False]["turns"][name]["signature"]
+        rows = reference.get("prompt_rows", len(prompt))
+        for key in ("wall_ms", *first, "prompt_ms", "decode_ms", "post_first_ms"):
             off, on = ([p[active]["turns"][name][key] for p in results] for active in (False, True))
             a, b = statistics.median(off), statistics.median(on)
             stats[key] = dict(off=off, on=on, off_median=a, on_median=b, off_over_on=a / b,
@@ -555,10 +599,10 @@ def interleave(args, env, turns, diagnostic):
                 for active, side, ms in ((False, "off", a), (True, "on", b)):
                     cached = diagnostic[active]["turns"][name]["cached"]
                     stats[key][side + "_cached"] = cached
-                    stats[key][side + "_computed_tok_s"] = (len(prompt) - cached) * 1000 / ms
-                    stats[key][side + "_logical_tok_s"] = len(prompt) * 1000 / ms
+                    stats[key][side + "_computed_tok_s"] = (rows - cached) * 1000 / ms
+                    stats[key][side + "_logical_tok_s"] = rows * 1000 / ms
             if key == "post_first_ms":
-                post_first = (requested or args.generate) - 1
+                post_first = (len(reference["ids"]) if args.arm == "tools" else requested or args.generate) - 1
                 stats[key].update(off_tok_s=post_first * 1000 / a, on_tok_s=post_first * 1000 / b)
         metrics[name] = stats
     return metrics
@@ -575,7 +619,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=5, help="timed no-model passes per shape")
     parser.add_argument("--power", help="operator-recorded power mode and limit, required for device runs")
     parser.add_argument("--model", type=Path, help="target GGUF with the pinned MTP sidecar beside it")
-    parser.add_argument("--draft", type=Path, help="post-mix draft directory, omit for mtp-feedback, replay and tile")
+    parser.add_argument("--draft", type=Path, help="post-mix draft directory, for ring, batch, tail and feedback")
+    parser.add_argument("--tool-request", type=Path, help="private JSON with messages and tools for the tools arm")
     parser.add_argument("--prompt", type=Path, help="private plain-text token IDs, whitespace separated")
     parser.add_argument("--arm", choices=SWITCH, help="single lever under test")
     parser.add_argument("--base", choices=DRAFT_ARMS, nargs="*", default=[],
@@ -597,6 +642,10 @@ def main():
         require(args.arm and args.model and args.prompt and bool(args.draft) == (args.arm in DRAFT_ARMS),
                 "supply --arm --model --prompt and --draft only for draft arms")
         require(args.arm not in args.base and (args.arm in DRAFT_ARMS or not args.base), "inconsistent switch set")
+        require(bool(args.tool_request) == (args.arm == "tools"), "supply --tool-request only for the tools arm")
+        if args.arm == "tools":
+            require(not args.tile_max, "tool delivery uses the native tile on both sides")
+            args.rows = 128
         if args.arm == "mtp-feedback":
             require(args.profile in ("fast", "turbo") and not args.tile_max,
                     "mtp-feedback needs FAST or TURBO and the native automatic tile")
@@ -609,7 +658,7 @@ def main():
                     "need a smaller tile and at least two tiles of input")
             require(args.tile_max != 8192 or args.context >= 32768, "T16384 control needs context >= 32768")
         require(args.generate >= 16 and args.rows + args.generate <= args.context, "invalid generation budget")
-    for key in ("binary", "model", "prompt", "draft", "out", "rocm"):
+    for key in ("binary", "model", "prompt", "draft", "out", "rocm", "tool_request"):
         path = getattr(args, key)
         if path is not None:
             # Keep model symlinks so adjacent sidecars are discovered under the given path.
@@ -635,6 +684,8 @@ def main():
     write(args.out / "assets.json", files)
     ids = list(map(int, args.prompt.read_text(encoding="utf-8").split()))
     turns = prompts(ids, args.arm, args.rows)
+    if args.arm == "tools":
+        turns.append(("cold", chat_tool_stream.tool_request(args.tool_request), None))
     (args.out / "calibration.ids").write_text(" ".join(map(str, ids[:64])) + "\n", encoding="ascii")
     diagnostic = {active: run(args, env, turns, active, True, "identity") for active in (False, True)}
     check_pair(diagnostic[False], diagnostic[True], args.arm, True)
@@ -654,6 +705,10 @@ def main():
         result["diagnostic_survival"] = diagnostic[True]["survival"]
     if args.arm == "mtp-feedback":
         result["diagnostic_burst"] = {name: diagnostic[flag]["burst"] for name, flag in (("off", False), ("on", True))}
+    if args.arm == "tools":
+        witness = diagnostic[True]["turns"]["cold"]["signature"]
+        result.update(rows=witness["prompt_rows"], generated=len(witness["ids"]),
+                      chat_tool_deltas=diagnostic[True]["chat_tool_deltas"])
     write(args.out / "comparison.json", result)
     print(json.dumps(result, indent=2, allow_nan=False))
 

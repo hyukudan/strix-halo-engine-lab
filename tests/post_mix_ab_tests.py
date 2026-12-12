@@ -64,6 +64,11 @@ def sample(arm, active):
         turns["edit"] = item(10240 if active else 8192)
     if arm == "mtp-feedback":
         return dict(turns=turns, route={"T": 2048}, **ab.check_burst(burst(active), active))
+    if arm == "tools":
+        data = dict(turns=turns, route={"T": 2048})
+        if active:
+            data["chat_tool_deltas"] = dict(early_names=1)
+        return data
     counts = dict(launches=20, rows=100, bytes=400)
     if active and arm != "replay":
         counts.update(launches=10, rows=50, bytes=200)
@@ -150,7 +155,7 @@ class Checks(unittest.TestCase):
     def test_step_chain(self):
         result, log = response()
         def verify(text):
-            return ab.signature(result, [2, 3, 5], 2, text, True)
+            return ab.signature(result, 3, 2, text, True)
         self.assertEqual(verify(log)["ids"], [1, 7])
         for text in ("", log + log, log.replace("COMPLETE", "NO-REFERENCE"),
                      log.replace("begin=2", "begin=1"), log.replace("position=2", "position=1"),
@@ -159,7 +164,7 @@ class Checks(unittest.TestCase):
             self.assertRaises(ValueError, verify, text)
         result["strix"]["final_state_components"].clear()
         self.assertRaises(ValueError, verify, log)
-        self.assertEqual(ab.signature(result, [2, 3, 5], 2, "", False), {"ids": [1, 7]})
+        self.assertEqual(ab.signature(result, 3, 2, "", False), {"ids": [1, 7]})
         result["choices"][0]["finish_reason"] = "stop"
         self.assertRaises(ValueError, ab.signature, result, [2, 3, 5], 2, "", False)
 
@@ -218,6 +223,60 @@ class Checks(unittest.TestCase):
         for change in (dict(cuts=0), dict(route_block=4)):
             other = dict(right, burst=dict(right["burst"], **change))
             self.assertRaises(ValueError, ab.check_pair, left, other, arm, False)
+
+    def test_tool_request(self):
+        self.assertEqual(len(ab.prompts([5] * 128, "tools", 128)), 1)
+        self.assertRaises(ValueError, ab.prompts, [5] * 127, "tools", 128)
+        body = dict(messages=[dict(role="user", content="one")],
+                    tools=[dict(type="function", function=dict(name="record"))])
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "request.json"
+            path.write_text(json.dumps(body))
+            self.assertEqual(ab.chat_tool_stream.tool_request(path), body)
+            for change in (dict(messages=[]), dict(tools=[]), dict(temperature=1)):
+                path.write_text(json.dumps(dict(body, **change)))
+                self.assertRaises(ValueError, ab.chat_tool_stream.tool_request, path)
+
+    def test_tool_stream(self):
+        def part(i, arg, new=False):
+            f = dict(arguments=arg)
+            p = dict(index=i, function=f)
+            if new:
+                f["name"] = "record"
+                p.update(id=f"call_{i}", type="function")
+            return p
+
+        def event(*parts, finish=None, **extra):
+            return dict(choices=[dict(delta=dict(tool_calls=list(parts)), finish_reason=finish)], **extra)
+
+        receipt = dict(identity=ab.chat_tool_stream.IDENTITY, early_names=1, closed_before_finish=2, calls=2)
+        header = event(part(0, "", True))
+        arguments = '{"x":"\\\\\\n"}'
+        args = event(part(0, arguments))
+        second = event(part(1, "{}", True))
+        terminal = event(finish="tool_calls", strix=dict(chat_tool_deltas=receipt))
+        usage = dict(choices=[], usage=dict(completion_tokens=8))
+        active = [header, args, second, terminal, usage]
+
+        def collect(events, candidate=True, done=True):
+            payloads = [json.dumps(e).encode() for e in events]
+            if done:
+                payloads.append(b"[DONE]")
+            return ab.chat_tool_stream.collect(payloads, 0, candidate, iter(range(1, 16)).__next__)
+
+        result, costs = collect(active)
+        self.assertEqual(costs, dict(first_name_ms=1000, first_arguments_ms=2000, wall_ms=6000))
+        self.assertEqual(result["assistant"]["calls"][0]["arguments"], arguments)
+        disabled = [event(part(0, arguments, True), part(1, "{}", True)), dict(terminal, strix={}), usage]
+        control, costs = collect(disabled, False)
+        self.assertEqual(costs["first_name_ms"], costs["first_arguments_ms"])
+        self.assertEqual(result["assistant"], control["assistant"])
+        for bad in ([header, *active], [args, *active], [header, args, args, *active[2:]],
+                    [header, args, *active[3:]], active[:-1], [event(part(2, "{}", True)), *active],
+                    [*active[:3], dict(terminal, strix=dict(chat_tool_deltas=dict(receipt, early_names=0))), usage],
+                    [*active[:3], event(finish="length"), usage], disabled):
+            self.assertRaises(ValueError, collect, bad)
+        self.assertRaises(ValueError, collect, active, True, False)
 
     def test_completed_stream(self):
         terminal, _ = response()
@@ -286,7 +345,8 @@ class Checks(unittest.TestCase):
                 stream.flush()
                 yield stream
 
-            def complete(stream, prompt, count, timeout):
+            def complete(stream, prompt, count, timeout, *, chat_candidate=None):
+                self.assertIsNone(chat_candidate)
                 result, log = response()
                 result["usage"]["prompt_tokens_details"] = {"cached_tokens": 0}
                 result["strix"].update(profile={"profile": "default"}, mtp_proposed=1, mtp_accepted=0, **PREFILL)

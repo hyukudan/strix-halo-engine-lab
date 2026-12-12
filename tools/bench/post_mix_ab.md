@@ -1,4 +1,4 @@
-# Measuring post-mix drafting and prefix replay
+# Measuring draft scheduling, prefill, prefix replay and chat tool delivery
 
 Use [post_mix_ab.py](post_mix_ab.py) on a free, single visible gfx1151. It compares one experimental
 schedule with its off switch. It leaves all defaults unchanged. Run from a clean checkout with a
@@ -56,6 +56,7 @@ python3 -B tools/bench/post_mix_ab.py --binary build/strix-hip-decode-token \
 | `tail` | Fewer tapped rows in the server. A short prompt after the long one checks that the floor resets. |
 | `feedback` | Observed forecast adjustments, planning and a live cut. Inspect `diagnostic_survival` by draft depth, the accepted histogram, width choices and fallback counts. |
 | `mtp-feedback` | Omit `--draft`. Both sides must bind the native burst policy with measured verify costs. Require matched observations, adjusted forecasts and a cut on the candidate. |
+| `tools` | Omit `--draft`. Use `--tool-request FILE` to compare direct chat tool events against the same final answer. |
 | `replay` | Omit `--draft`. A separate cache-off run and an exact edited-suffix restore at the expected frontier are required. |
 | `tile` | Omit `--draft`. Compare the native automatic owner against the stated smaller ceiling. Both sides must serve the same full request and agree on every identity check. |
 
@@ -102,6 +103,24 @@ Each feedback diagnostic compares both forecasts on the same reached rows of the
 `observed` is conditional acceptance. `prior` and `forecast` are mean predicted probabilities.
 The Brier scores average the squared prediction errors on those rows. Never count the untested
 suffix of a shortened window as rejections. Compare the complete A/B timing separately.
+
+The `tools` case takes a private JSON object with just `messages` and `tools`. Provide a
+benign task that reliably generates named function calls. The request is greedy, with
+thinking disabled. Supply at least 128 real token IDs for the discarded warmup. The chat
+request uses its own rendered prompt. This case allows a complete `tool_calls` finish
+within the output budget. Both sides must produce identical IDs, content, reasoning,
+names and serialized arguments. Random call IDs are checked for consistency within a
+response. The client never invokes a tool.
+
+```sh
+python3 tools/bench/post_mix_ab.py --binary "$BIN" --model "$MODEL" --prompt "$IDS" \
+  --power "$POWER" --profile exact --arm tools --tool-request "$CHAT" --out "$OUT/tools"
+```
+
+Inspect `first_name_ms` and `first_arguments_ms` alongside `wall_ms`. A name arriving
+before its arguments is a delivery observation. The accepted candidate must close every
+call and report an early name on the live stream. Measure the first complete argument
+object separately. A single call at the end of the reply can leave that time unchanged.
 
 The replay case caps automatic admission at T2048 on both arms and the uncached reference.
 It uses a fixed byte budget and one optional checkpoint. It edits token
