@@ -365,6 +365,11 @@ def complete(base, prompt, count, timeout):
 def check_route(config, profile, context, limit):
     require(config["profile"]["profile"] == profile, "resolved a different profile")
     require(config["http_slots"]["route"] == "single" and config["http_slots"]["slots"] == 1, "wrong slot mode")
+    rotary = config["rotary"]
+    require(rotary["rope_mode"] == "native" and rotary["factor"] == rotary["table_bytes"] == 0 and
+            rotary["original_max"] == rotary["effective_max"] >= context, "native position contract refused")
+    if context > 8192:
+        require(config["longer_context_qualified"] is False, "unexpected longer-context qualification")
     # "admitted" is the CLI prompt decision. HTTP creates its own tiled owner before the first request.
     require(not config["error"] and config["serve_automatic_prefill"] and
             config["context"] == context and config["T"] > 0, "automatic HTTP tiled route refused")
@@ -374,7 +379,7 @@ def check_route(config, profile, context, limit):
                 policy["rows"] == config["T"] == limit, "requested tile not admitted")
     else:
         require("prompt_tile_limit" not in config, "unexpected tile ceiling")
-    return {k: config[k] for k in ("context", "T", "prefill_profile", "decode_profile",
+    return {k: config[k] for k in ("context", "rotary", "T", "prefill_profile", "decode_profile",
                                    "numerical_profile_pair_identity", "kv", *PREFILL_ID)}
 
 

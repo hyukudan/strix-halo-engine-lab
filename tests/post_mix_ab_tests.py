@@ -20,6 +20,8 @@ PREFILL = dict(prefill_identity="base", prefill_identity_hash="3" * 16, prefill_
 
 def effective(tile, cap=0):
     config = dict(profile={"profile": "default"}, admitted=False, serve_automatic_prefill=True, error="",
+                  rotary=dict(rope_mode="native", factor=0, table_bytes=0, original_max=262144, effective_max=262144),
+                  longer_context_qualified=False,
                   T=tile, context=16384, http_slots=dict(route="single", slots=1), kv={}, decode_profile="base",
                   prefill_profile="base", numerical_profile_pair_identity="id", **PREFILL)
     if cap:
@@ -118,6 +120,16 @@ class Checks(unittest.TestCase):
                     self.assertRaises(ValueError, ab.check_loaded, path, route, "default")
             ab.write(path / "capabilities.json", dict(caps, kv={"precision": "other"}))
             self.assertRaises(ValueError, ab.check_loaded, path, route, "default")
+
+    def test_native_long_context(self):
+        config = dict(effective(8192), context=1048576)
+        self.assertRaises(ValueError, ab.check_route, config, "default", 1048576, 0)
+        config["rotary"].update(original_max=1048576, effective_max=1048576)
+        self.assertEqual(ab.check_route(config, "default", 1048576, 0)["rotary"], config["rotary"])
+        for change in (dict(rope_mode="yarn"), dict(factor=4), dict(table_bytes=8), dict(original_max=262144)):
+            bad = dict(config, rotary=dict(config["rotary"], **change))
+            self.assertRaises(ValueError, ab.check_route, bad, "default", 1048576, 0)
+        self.assertRaises(ValueError, ab.check_route, dict(config, longer_context_qualified=True), "default", 1048576, 0)
 
     def test_step_chain(self):
         result, log = response()

@@ -67,6 +67,15 @@ to test batching with ring storage fixed on both sides. Change the profile only 
 Use `--tile-max 8192` on a draft arm to require T8192 in both runs. The harness verifies the actual
 server tile and context against inspection and the live capabilities against the inspected policies.
 
+For long native Qwen4 requests, first pass the short identity runs. Increase `--context` and `--rows`
+separately. For example, start with `--context 262144 --rows 261632 --pairs 0`, then
+`--context 1048576 --rows 261632 --pairs 0` to change capacity alone. Only after both configurations
+fit, use `--context 1048576 --rows 1048064 --pairs 0` with a sufficiently long private ID file.
+The harness requests an unqualified context, checks native RoPE, zero table bytes and matching
+model limits, and requires the longer context to remain unqualified. The flat control can exceed
+available memory. A refused control is a capacity observation and supplies no timing ratio.
+Use `--base ring` for follow-up tests of the other draft arms at a fixed bounded allocation.
+
 For T16384 versus T8192 use a private input of at least 32,768 IDs. The runtime still has to admit
 the larger owner. The control uses normal selection. The candidate sets only
 [`STRIX_PROMPT_TILE_MAX`](../../docs/engine/prefill/known-prefix-prefill.md#bound-the-automatic-tile).
