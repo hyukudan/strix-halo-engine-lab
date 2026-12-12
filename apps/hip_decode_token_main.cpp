@@ -1283,7 +1283,8 @@ static int run_decode_entry(
             "  --deploy FILE|auto --deploy-check (host-only deployment JSON; includes effective config)\n"
             "  --pair-mode auto|replica|split|disaggregate (server config: pair_mode)\n"
             "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
-            "  --profile exact|fast|turbo (none: the FAST preset; exact: the bit-exact reference; also accepts quality)\n"
+            "  --profile exact|fast|turbo|quality (default EXACT for identified Qwen4-35B-A3B, FAST otherwise)\n"
+            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (greedy MTP verification or serial scoring)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
             "  --optimization-profile auto|manual (default auto, qualified checkpoint only)\n"
             "  --baseline / STRIX_BASELINE=1 (historical resolution, controlled defaults off)\n"
@@ -1451,7 +1452,7 @@ static int run_decode_entry(
         auto weights = strix::qwen_fused::read_model_header(options.model_path);
         strix::qwen::q8_planes4::admit(weights);
         strix::qwen_packs::require_qwen4_h32_pack(weights, h32_tier_admitted());
-        auto described_model = strix::qwen_description::resolve_described_model(weights);
+        auto described_model = strix::qwen_description::resolve_described_model(weights, options.native_positions);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
         const auto graph = strix::qwen_description::model_graph_from_contract(described_model);
@@ -1572,7 +1573,7 @@ static int run_decode_entry(
     const auto planes4_tensors = options.q8_planes4_tensors = strix::qwen::q8_planes4::admit(info);
     strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
         planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
-    auto model = strix::qwen_description::resolve_described_model(info);
+    auto model = strix::qwen_description::resolve_described_model(info, options.native_positions);
     // The served model name is the resolved contract's unless --http-model-id states one.
     if (!options.http_model_id_explicit) options.http_model_id = std::string(model.name);
     strix::decode_cli::resolve_mtp_decode_policies(options, model);

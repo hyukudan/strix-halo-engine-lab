@@ -168,6 +168,70 @@ void test_cut() {
     BURST_CHECK(selector.describe().find("route_block=8") != std::string::npos, "describe: %s", selector.describe().c_str());
 }
 
+void test_chain_feedback() {
+    const auto policy = fixture_policy();
+    bd::BurstDepthRoute route;
+    route.verify_widths = {1U, 2U, 4U, 8U};
+    route.lanes = 2U;
+    bd::BurstDepthSelector off(policy, route);
+    BURST_CHECK(!off.feedback(0U) && off.receipt().find("survival_feedback") == std::string::npos,
+                "disabled feedback retains the incumbent receipt");
+    route.survival_feedback = true;
+    bd::BurstDepthSelector on(policy, route);
+    const std::vector<float> p(7U, 0.92F), second(7U, 0.04F);
+    // Both lanes have outstanding forecasts. The first lane's final five proposals came from a copy.
+    for (unsigned slot : {0U, 1U}) {
+        BURST_CHECK(on.verify_drafts(slot, p, second, 100U) == 7U, "cold cut before a measured launch");
+        BURST_CHECK(on.feedback(slot) && on.feedback(slot)->stats().reached == 0U, "no evidence before commit");
+    }
+    on.observe_round(0U, 5U, 8U, 100U, 1.5, 0.2, {7U, 4U, 2U});
+    on.observe_round(1U, 1U, 8U, 100U, 1.5, 0.2, {7U, 0U, 7U});
+    const auto& a = on.feedback(0U)->stats();
+    const auto& b = on.feedback(1U)->stats();
+    BURST_CHECK(a.reached == 2U && a.accepted == 2U && !a.by_depth[2].reached &&
+                b.reached == 1U && !b.accepted && !b.by_depth[1].reached, "wrong labels or lane crossover");
+    const auto prior = on.planner().plan_solo(0U, p, second, 105U).width.step_survival;
+    (void)on.verify_drafts(0U, p, second, 105U);
+    const auto adjusted = on.last_plan().width.step_survival;
+    (void)on.verify_drafts(1U, p, second, 101U);
+    BURST_CHECK(adjusted[0] > prior[0] && adjusted[1] > prior[1] && adjusted[2] == prior[2] &&
+                on.last_plan().width.step_survival[0] < prior[0], "the solo planner must use each lane's evidence");
+    on.observe_round(0U, 3U, 8U, 105U, 1.5, 0.2, {7U, 2U, 0U});
+    on.observe_round(1U, 2U, 8U, 102U, 1.5, 0.2, {7U, 1U, 7U});
+    BURST_CHECK(a.reached == 2U && b.reached == 1U, "external or stale forecasts counted");
+    (void)on.verify_drafts(0U, p, {}, 108U);
+    (void)on.draft_limit(0U, 7U);  // abandon and start another cycle at the same frontier
+    on.observe_round(0U, 2U, 8U, 108U, 1.5, 0.2, {7U, 1U, 7U});
+    BURST_CHECK(a.reached == 2U, "abandoned cycle trained the next forecast");
+    on.reset_lane(0U);
+    (void)on.verify_drafts(0U, p, second, 100U);
+    BURST_CHECK(on.last_plan().width.step_survival == prior && a.reached == 2U, "reset must retain only counters");
+    on.observe_round(0U, 1U, 8U, 100U, 1.5, 0.2, {7U, 1U, 7U});
+    BURST_CHECK(a.reached == 3U && a.accepted == 3U, "no rejection after a stop token");
+    const auto receipt = on.receipt();
+    BURST_CHECK(receipt.find(bd::burst_feedback_identity) != std::string::npos &&
+                receipt.find("\"lanes\":[{\"passes\":") != std::string::npos &&
+                receipt.find("\"by_depth\":[{\"depth\":1") != std::string::npos, "missing feedback witness");
+
+    // Sweep a fixed synthetic cost surface. A reached rejection must be able to change a real verify choice,
+    // with an independent control using identical timestamps, gear and candidate probabilities.
+    bool shortened = false;
+    for (unsigned i = 1U; i < 100U && !shortened; ++i) {
+        const std::vector<float> signal(7U, static_cast<float>(i) / 100.0F);
+        const std::vector<float> runner(7U, 0.005F);
+        bd::BurstDepthSelector sample(policy, route);
+        (void)sample.verify_drafts(0U, signal, runner, 12U);
+        sample.observe_round(0U, 1U, 8U, 12U, 1.5, 0.2, {7U, 0U, 7U});
+        const auto control = sample.planner().plan_solo(0U, signal, runner, 13U);
+        const auto kept = sample.verify_drafts(0U, signal, runner, 13U);
+        shortened = kept < control.width.draft_count;
+        // Even a report that counts a foreign extension must not teach past this cut.
+        sample.observe_round(0U, 8U, 8U, 13U, 1.5, 0.2, {7U, 7U, 7U});
+        BURST_CHECK(sample.feedback(0U)->stats().reached == 1U + kept, "tail beyond the cut was counted");
+    }
+    BURST_CHECK(shortened, "no cost-model cut responded to predictor feedback");
+}
+
 void test_admission() {
     using A = bd::BurstDepthAdmission;
     BURST_CHECK(bd::resolve_burst_depth(false, true, true, true, true, true) == A::off, "off by default");
@@ -186,6 +250,7 @@ int main() {
     test_route_bound();
     test_gears();
     test_cut();
+    test_chain_feedback();
     test_admission();
     std::puts("dflash burst depth tests: ok");
     return 0;

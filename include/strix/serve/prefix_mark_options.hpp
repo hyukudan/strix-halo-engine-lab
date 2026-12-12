@@ -15,6 +15,13 @@ namespace strix::serve {
 inline constexpr std::string_view kPrefixIntermediateOption = "--prefix-cache-intermediate-limit";
 inline constexpr char kPrefixIntermediateEnv[] = "STRIX_PREFIX_CACHE_INTERMEDIATE_LIMIT";
 
+// Server-level scheduling hint. Only a positive intermediate budget can spend space on a replay mark.
+// Read once for the renderer and capture owners, before doing any work for a bounded prompt.
+[[nodiscard]] inline std::uint64_t prefix_replay_tail() {
+    static const auto tokens = envcfg::number<std::uint64_t>("STRIX_PREFIX_CACHE_REPLAY_TAIL", 0U);
+    return tokens;
+}
+
 [[nodiscard]] inline std::uint64_t parse_prefix_intermediate_limit(std::string_view value) {
     if (value.empty()) throw std::invalid_argument("--prefix-cache-intermediate-limit requires a non-negative integer");
     std::uint64_t n = 0;

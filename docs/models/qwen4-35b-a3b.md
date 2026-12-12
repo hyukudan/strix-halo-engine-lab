@@ -29,6 +29,16 @@ quantization buffers. The receipt records tensor bytes and the output file SHA-2
 Q4_K target fits on a 128 GiB Strix Halo node in the documented regime. Context and
 HTTP slots consume additional memory.
 
+### Native context on HIP
+
+The model declares 1,048,576 positions. Above 262,144, request the complete capacity
+with `--context 1048576 --unqualified-context` and verify the
+[native rotary contract](../getting-started/engine-reference.md#command-line) in
+`--print-effective-config`. The CLI and HTTP server check the checkpoint geometry
+before admitting the request. The resulting `longer_context_qualified` value is
+`false`. Host admission alone establishes neither memory fit nor long-context quality.
+Reserve space for generation within the requested capacity.
+
 ## Generate from the CLI
 
 [Build the three HIP tools](../getting-started/README.md#build) and
@@ -173,10 +183,16 @@ engine never fetches the drafter. It has two arms.
 
 ```sh
 # speculation (MTP route, drafter bundle beside the model)
-strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --dflash DIR
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --profile fast --dflash DIR --dflash-speculate
 # acceptance arm, for an A/B of the same proposals without a verify window
 strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --no-mtp --dflash DIR --dflash-score-only
 ```
+
+For a recognized target, omitting `--profile` selects EXACT. With MTP active, select the
+speculation arm explicitly to keep that tier. Use `--no-mtp` for the scoring arm.
+The [optional post-mix schedules](../engine/speculative/block-drafter-levers.md#post-mix-storage-copies-and-draft-width)
+remain off by default. Check `dflash_schedule_requests` in `--print-effective-config` and the
+live `strix-dflash-head/v1` receipt after shutdown.
 
 Status: implemented, compiled and host-tested. The tap row the checkpoint was trained on is
 **not established** (see [tap point](#tap-point)): no acceptance or speed number is published
@@ -237,7 +253,10 @@ the ids equal those of the same command without `--dflash`.
   (`context_rows` in the binding record), so a tiled prompt block stores only its last
   context rows (and the sequence start), and a committed row without taps (a restored
   prefix) delays the drafter until the stored rows cover its context instead of closing the
-  plane. The plane itself is still sized by the context (five BF16 rows of H per position).
+  plane. By default the allocation covers every context position with five BF16 rows
+  of H each. `STRIX_DFLASH_TAP_RING=1` requests bounded storage for a finite window.
+  Check `taps.ring` and `taps.bytes` in the exit receipt. This changes only the
+  drafter's raw feature storage. The target still needs its full state budget.
 - The drafter reads the pack's `token_embd.weight` and `output.weight` in place in their
   checkpoint layout: Q8_0, Q5_1, Q4_K, Q6_K, BF16, F16 or F32 rows. No copy of either
   table is built. The head reads the table once per call (one launch scores every proposal
@@ -276,8 +295,10 @@ the ids equal those of the same command without `--dflash`.
   ([pass carry](../engine/speculative/burst-depth-and-block-drafter-contract.md#pass-carry)).
   Both launches are the route's 8-row owner. No device receipt exists yet.
 - Every one of these changes proposals only: generated ids are the target's own.
-- Record at exit: `strix-dflash-head/v1` (the head, shortlist passes, full passes and the
-  reason of each fallback, hit rate, planned and applied width cuts, block rows tapped).
+- The speculation arm writes `strix-dflash-head/v1` at exit. Check the head, shortlist
+  hit rate, fallbacks, tap allocation and copy counts, and planned and applied width cuts.
+  With `STRIX_DFLASH_SURVIVAL_FEEDBACK=1` it also records conditional acceptance and
+  paired forecast errors at each reached depth in `survival_feedback.by_depth`.
 - `--dflash-rot-lut PACK` replaces the drafter's projection matrices with rot-lut images
   coded from `DIR/model.safetensors` (admitted by checkpoint digest; a layer is replaced
   whole). Calls of up to 16 rows use the integer evaluation, wider calls the FP16 tile

@@ -283,15 +283,23 @@ organization flags, and target-input export/diagnostic routes. **MTP decode and 
 fast prefill automatically yet.** GSQ manifests decline the new auto route; default-injected settings are
 filtered per GSQ owner, so GSQ runs without the former requirement to disable the whole default set.
 
-Long prompts run with the default command up to the model maximum of 262,144 tokens (prompt plus generation):
-the automatic context is clamped to that maximum, the admission estimate credits the PLE pages that reclaim will
-free, and the tile falls back from T16384 (when eligible) to T8192, T4096 and then T2048 before the route declines,
-reporting each failed tile and its reason. A prompt plus generation above the native 262,144 positions, or an
-explicit `--context` above it, is refused unless experimental YaRN is explicitly requested. The diagnostic
-recommends `--rope-yarn 2` up to 524,288 or `--rope-yarn 4` up to 1,048,576, together with an explicit
-`--context`; prompts above 524,288 ids need `--prompt-ids FILE`. These are supported extents, not qualified
-model-fidelity or complete-workload bands. HTTP uses the same opt-in rule and still refuses YaRN execution.
-Every request native RoPE admits keeps it. Automatically discovered MTP bundle runtime budgets grow to the
+The automatic prompt route accepts up to 262,144 positions including generation. Its memory estimate
+credits reclaimable PLE pages and tries T16384 when eligible, then T8192, T4096 and T2048. It reports
+each failed tile and the reason. Use `--prompt-ids FILE` for large prompts.
+
+On HIP, **Qwen4-35B-A3B** can request its longer native extent explicitly. For example, use
+`--context 1048576 --unqualified-context` on the CLI or HTTP server. The checkpoint must declare the
+architecture, width, block count, context length, rotary dimensions and frequency base that the model
+specifies. Both preflight and execution check the header. The prompt plus generation must fit.
+The positions use native RoPE with no coefficient table. `--print-effective-config` reports the
+admitted rotary extent and `longer_context_qualified: false`. This opt-in establishes host admission
+only. Device memory, model fidelity, drafter and serving gates still apply independently.
+
+**Flash Next** retains its native 262,144-position limit. Experimental YaRN requires explicit
+`--context` and `--rope-yarn 2` up to 524,288 or `--rope-yarn 4` up to 1,048,576. The
+[serving restrictions](../engine/serving/serving.md) apply. Capacity never selects YaRN.
+
+Automatically discovered MTP bundle runtime budgets grow to the
 predictor's need at the admitted context (2,304 bytes per position plus workspace). Explicit CLI or bundle
 budgets remain ceilings and refuse insufficient capacity on CLI and serving paths alike. Startup and
 `--print-effective-config` report requested/effective runtime bytes and their source on stderr. A

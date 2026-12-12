@@ -1033,6 +1033,28 @@ event and close without a final finish reason or `[DONE]`. Messages sends
 and closes without `message_delta` or `message_stop`. These errors affect only the
 request; the server continues serving.
 
+#### Early tool-call delivery
+
+`STRIX_SERVE_TOOL_DELTAS=1` opts direct `POST /v1/chat/completions` streams into earlier
+tool events. Set `0` or omit the switch to keep final delivery. Restart the service between
+settings. The switch changes only the timing and grouping of events. It uses the built-in
+`<tool_call>` parser, a nonempty tool list and the standard chat envelope. Custom parsers,
+family-supplied output, translated requests, selection specifications, disabled tools and
+other API routes retain their usual contracts.
+
+Collect `delta.tool_calls` by `index`. The first part carries `id`, `type` and the function
+name. Concatenate `function.arguments` at that index. If the name arrives first, the argument
+string starts empty. Argument values are sent once the call closes, or from the final parse
+for a cut frame. A later parameter with the same key can replace the earlier value before
+closure. The stream checks delivered names and argument bytes against the final parse. A
+disagreement fails the stream. Wait for successful completion and validate the arguments
+before using a call. A name alone, truncation or a failed response cannot authorize an action.
+
+When requested, `GET /v1/capabilities` reports `chat_tool_deltas.eligible`. A participating
+stream with receipts enabled reports `tool-frame-deltas@1`, `early_names`,
+`closed_before_finish` and `calls` in the final `strix.chat_tool_deltas` object.
+Compare time to first function name and first closed call separately from generation speed.
+
 ### Thinking budget
 
 `thinking-budget-v1` is an explicit, token-changing selection policy. Chat and Responses requests opt in with:

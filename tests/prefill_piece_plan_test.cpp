@@ -26,6 +26,40 @@ void check(bool ok, const char* what, std::uint64_t a = 0, std::uint64_t b = 0, 
 
 using V = std::vector<std::uint32_t>;
 
+void tile_limit() {
+    using namespace strix::prefill;
+    constexpr std::uint32_t choices[]{256U, 1024U, 16U, 8192U, 2048U, 4096U};
+    static_assert(TileLimit{}.primary(16384U, 11000U, choices) == 16384U);
+    static_assert(TileLimit{8192U}.primary(16384U, 11000U, choices) == 8192U);
+    static_assert(TileLimit{3000U}.primary(8192U, 32768U, choices) == 2048U);
+    static_assert(TileLimit{4096U}.primary(8192U, 1300U, choices) == 1024U);
+    for (const auto* value : {"", "0", "00"})
+        check(TileLimit::parse(value).allows(UINT32_MAX), "tile limit off");
+    for (const auto* value : {"-1", " 32", "1.5", "+16", "8192x", "4294967296"}) {
+        bool refused = false;
+        try { (void)TileLimit::parse(value); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "invalid tile limit");
+    }
+    bool refused = false;
+    try { (void)TileLimit{15U}.primary(2048U, 3000U, choices); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "never invent a tile below the smallest supported size");
+    for (unsigned cap = 16U; cap <= 16384U; ++cap) {
+        const auto limit = TileLimit{cap};
+        const auto tile = limit.primary(16384U, 32768U, choices);
+        const auto expected = cap >= 16384U ? 16384U : cap >= 8192U ? 8192U : cap >= 4096U ? 4096U :
+                              cap >= 2048U ? 2048U : cap >= 1024U ? 1024U : cap >= 256U ? 256U : 16U;
+        check(tile == expected && limit.allows(tile), "largest supported tile under limit", cap, tile, expected);
+        check(limit.primary(tile, 32768U, choices) == tile, "limit never widens", cap, tile);
+    }
+    const MeasuredCallCost costs[]{{32768U, 32768U, 1U}, {32768U, 16384U, 4U}, {32768U, 8192U, 3U},
+                                   {32768U, 4096U, 2U}, {32768U, 2048U, 3U}, {65536U, 2048U, 1U}};
+    const auto limit = TileLimit::parse("8192");
+    const auto primary = limit.primary(16384U, 32768U, choices);
+    check(faster_measured_calls(costs, 32768U, primary, limit) == V{4096U}, "rank against clipped incumbent");
+    check(faster_measured_calls(costs, 65536U, primary, limit).empty(), "missing capped reference");
+    check(faster_measured_calls(costs, 32768U, 16384U) == V{32768U, 4096U, 2048U, 8192U}, "uncapped ranking");
+}
+
 // Reference: the previous body of qwen_prefill::plan_blocks (validation is shared and unchanged, so it is called as is).
 V ref_plan_blocks(std::uint64_t position, const V& blocks, bool tail_large, std::uint32_t final_rows) {
     strix::cuda::qwen_prefill::validate_blocks(blocks);
@@ -180,6 +214,7 @@ void shared_traits() {
 }  // namespace
 
 int main() {
+    tile_limit();
     shared_traits();
     sweep_blocks();
     sweep_chunks();

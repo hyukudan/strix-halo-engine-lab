@@ -22,8 +22,12 @@
 // anchor again once the held rows cover its window (serves()). A windowed commit behind the frontier (the target
 // resumed its sequence at a restored position without computing a row) rewinds like a tap below the frontier: the
 // plane keeps the positions before it. Position 0 keeps its meaning as the sequence start, so a block that begins at
-// position 0 always taps that row.
+// position 0 always taps that row. A bounded plane retires rows at write time, even when the target subsequently
+// rejects those writes. Logical positions never wrap. Only the tap storage and its pending layer masks do.
 // Home: shared (strix::spec::dflash).
+#include "strix/attn/cache_rows.hpp"
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -32,48 +36,94 @@
 
 namespace strix::spec::dflash {
 
+// Keep a whole *preceding* window plus one full speculative write, including a rejected tail. An unbounded
+// attention span, a non-saving layout or an unrepresentable power of two keeps the flat allocation (ring == 0).
+[[nodiscard]] constexpr unsigned post_mix_tap_ring(unsigned capacity, unsigned window, unsigned write_rows) noexcept {
+    const auto need = std::uint64_t{window} + write_rows;
+    if (window == 0U || write_rows == 0U || need >= capacity || need > (1U << 31U)) return 0U;
+    const auto slots = attn::cache_rows::window_ring(window, write_rows + 1U);
+    return slots < capacity ? slots : 0U;
+}
+
 class PostMixTapLedger {
 public:
     enum class Capture : std::uint8_t {
-        ignore,   // closed: store nothing
+        ignore,   // closed or already overwritten: store nothing
         store,    // store the tap
-        restart,  // a new sequence starts at position 0: clear the failure word, then store the tap
+        restart,  // first write of a restarted sequence: clear the failure word, then store the tap
     };
 
-    PostMixTapLedger(unsigned taps, std::uint64_t capacity) : taps_(taps), capacity_(capacity) {
+    PostMixTapLedger(unsigned taps, std::uint64_t capacity, unsigned ring = 0U)
+        : taps_(taps), capacity_(capacity), ring_(ring) {
         if (taps == 0U || taps > 32U || capacity == 0U)
             throw std::invalid_argument("post-mix tap ledger: 1 to 32 taps and a nonzero capacity");
         all_ = taps == 32U ? ~0U : (1U << taps) - 1U;
+        if (ring_ != 0U && (!attn::cache_rows::is_pow2(ring_) || ring_ > capacity))
+            throw std::invalid_argument("post-mix tap ledger: invalid ring capacity");
+        pending_.resize(ring_);
+    }
+
+    // A served request can start at a restored prefix with no tap at position zero. It must not inherit the
+    // preceding request's rows, even when the two logical frontiers coincide. Clear the device word on first use.
+    void begin_sequence() noexcept {
+        rewind_to(0U);
+        closed_.clear();
+        clear_on_store_ = true;
     }
 
     // Before the tap of column block `index` at `position` is stored.
     [[nodiscard]] Capture capture(unsigned index, std::uint64_t position) {
         if (index >= taps_) throw std::invalid_argument("post-mix tap ledger: the tap index is outside the plane");
         const auto bit = 1U << index;
-        Capture verdict = Capture::store;
-        if (position == 0U && (committed_ != 0U || (!pending_.empty() && (pending_.front() & bit) != 0U))) {
-            committed_ = 0U;
-            base_ = 0U;
-            ++generation_;
-            pending_.clear();
-            closed_.clear();
-            verdict = Capture::restart;
+        if (position == 0U && (committed_ != 0U || (first_taps_ & bit) != 0U || !closed_.empty())) {
+            begin_sequence();
         } else if (!closed_.empty()) {
             return Capture::ignore;
         } else if (position < committed_) {
-            committed_ = position;
-            if (base_ > position) base_ = position;  // nothing below the resumed position is held
-            ++generation_;
-            pending_.clear();
+            rewind_to(position);
         }
         if (position >= capacity_) {
             close("the tap plane capacity is exhausted");
             return Capture::ignore;
         }
-        const auto offset = static_cast<std::size_t>(position - committed_);
-        if (offset >= pending_.size()) pending_.resize(offset + 1U, 0U);
-        pending_[offset] |= bit;
-        return verdict;
+        if (position == 0U) first_taps_ |= bit;  // still a sequence marker after slot zero wraps
+        if (position >= pending_end_) {
+            const auto prior = pending_end_;
+            pending_end_ = position + 1U;
+            if (ring_ == 0U) {
+                pending_.resize(static_cast<std::size_t>(pending_end_ - committed_), 0U);
+            } else {
+                // Layer-major prompts can jump from row zero straight to the last window. Clear new masks only,
+                // bounded by the physical ring, never by the gap. A later layer cannot resurrect a retired row.
+                const auto floor = overwrite_floor();
+                base_ = std::max(base_, std::min(committed_, floor));
+                for (auto p = std::max(prior, floor); p < pending_end_; ++p) pending_[index_of(p)] = 0U;
+            }
+        }
+        if (position < pending_floor()) return Capture::ignore;
+        pending_[index_of(position)] |= bit;
+        if (!clear_on_store_) return Capture::store;
+        clear_on_store_ = false;
+        return Capture::restart;
+    }
+
+    struct Stores {
+        std::uint32_t skip = 0U;  // already retired leading rows
+        bool restart = false;
+    };
+
+    // Consecutive rows of one layer. The only possible hole is a retired prefix: writes advance by one and the
+    // full run fits in distinct slots. Reject invalid launch bounds before changing the pending masks.
+    [[nodiscard]] Stores capture_rows(unsigned index, std::uint64_t first, std::uint32_t count) {
+        if (!count || (ring_ && count > ring_) || first >= capacity_ || count > capacity_ - first)
+            throw std::invalid_argument("post-mix tap ledger: invalid capture run");
+        Stores result;
+        for (std::uint32_t i = 0U; i < count; ++i) {
+            const auto action = capture(index, first + i);
+            if (action == Capture::ignore) ++result.skip;
+            if (action == Capture::restart) result.restart = true;
+        }
+        return result;
     }
 
     // The target committed every position below `end`. False when the ledger is (or becomes) closed.
@@ -83,15 +133,17 @@ public:
             close("the committed frontier moved behind the tap plane");
             return false;
         }
-        const auto rows = static_cast<std::size_t>(end - committed_);
-        for (std::size_t i = 0U; i < rows; ++i)
-            if (i >= pending_.size() || pending_[i] != all_) {
-                close(i < pending_.size() && pending_[i] != 0U ? "a committed position misses a tapped layer"
-                                                                : "a committed position has no taps");
+        if (ring_ != 0U) {
+            close("a bounded tap plane needs a sliding window");
+            return false;
+        }
+        for (auto i = committed_; i < end; ++i)
+            if (!complete(i)) {
+                close(i < pending_end_ && pending_[index_of(i)] != 0U ? "a committed position misses a tapped layer"
+                                                                      : "a committed position has no taps");
                 return false;
             }
-        committed_ = end;
-        pending_.clear();
+        finish(end);
         return true;
     }
     // The windowed commit: every position below `end` is committed, whether or not it was tapped. The positions of
@@ -101,23 +153,22 @@ public:
     bool commit_through(std::uint64_t end, std::uint64_t window) {
         if (window == 0U) return commit_through(end);
         if (!closed_.empty()) return false;
+        if (end > capacity_ || (ring_ != 0U && window > ring_)) {
+            close("the committed window exceeds the tap plane capacity");
+            return false;
+        }
         if (end < committed_) {
             // The target resumed its own sequence at `end` (a restored prefix): the rows below it stay held.
-            committed_ = end;
-            if (base_ > end) base_ = end;
-            ++generation_;
-            pending_.clear();
+            rewind_to(end);
             return true;
         }
-        const auto rows = static_cast<std::size_t>(end - committed_);
-        std::size_t held = rows;  // offset of the first row of the complete suffix
-        while (held != 0U && held - 1U < pending_.size() && pending_[held - 1U] == all_) --held;
-        if (held != 0U) {
-            base_ = committed_ + held;
+        auto held = end;
+        while (held > committed_ && complete(held - 1U)) --held;
+        if (held != committed_) {
+            base_ = held;
             ++generation_;  // rows a reader may have taken as held are not
         }
-        committed_ = end;
-        pending_.clear();
+        finish(end);
         return true;
     }
     // A draft anchored at `anchor` reads the plane rows [anchor - window, anchor) (window 0: every row below the
@@ -141,31 +192,56 @@ public:
 
     void close(const char* reason) {
         if (closed_.empty()) closed_ = reason;
-        pending_.clear();
+        finish(committed_);
     }
 
     [[nodiscard]] std::uint64_t committed() const noexcept { return committed_; }
+    [[nodiscard]] bool awaiting_store() const noexcept { return clear_on_store_; }
     // The lowest position such that every position of [base, committed) holds all its taps.
     [[nodiscard]] std::uint64_t base() const noexcept { return base_; }
     // Changes whenever a committed row of the plane may have been replaced or dropped: a new sequence, a frontier
     // that rewound, a commit that raised the base. A reader that projected rows of the plane keeps them while the
-    // generation it read them under still holds; plain commits of new rows do not change it.
+    // generation it read them under still holds. Ordinary ring rotation retires only older rows and does not
+    // invalidate projections of the current window.
     [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
     [[nodiscard]] std::uint64_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] const std::string& closed() const noexcept { return closed_; }
     // Positions after the frontier that hold at least one tap (diagnostics and tests).
-    [[nodiscard]] std::size_t pending_rows() const noexcept { return pending_.size(); }
+    [[nodiscard]] std::size_t pending_rows() const noexcept {
+        return static_cast<std::size_t>(pending_end_ - pending_floor());
+    }
     [[nodiscard]] bool complete(std::uint64_t position) const noexcept {
-        return position >= committed_ && position - committed_ < pending_.size() &&
-               pending_[static_cast<std::size_t>(position - committed_)] == all_;
+        return position >= pending_floor() && position < pending_end_ && pending_[index_of(position)] == all_;
     }
 
 private:
+    [[nodiscard]] std::uint64_t overwrite_floor() const noexcept {
+        return ring_ && pending_end_ > ring_ ? pending_end_ - ring_ : 0U;
+    }
+    [[nodiscard]] std::uint64_t pending_floor() const noexcept {
+        return std::max(committed_, overwrite_floor());
+    }
+    [[nodiscard]] std::size_t index_of(std::uint64_t position) const noexcept {
+        return static_cast<std::size_t>(ring_ ? position & (ring_ - 1U) : position - committed_);
+    }
+    void finish(std::uint64_t end) noexcept {
+        committed_ = pending_end_ = end;
+        first_taps_ = 0U;
+        if (!ring_) pending_.clear();
+    }
+    void rewind_to(std::uint64_t end) noexcept {
+        finish(end);
+        base_ = std::min(base_, end);
+        ++generation_;
+    }
+
     unsigned taps_;
     std::uint64_t capacity_;
-    std::uint32_t all_ = 0U;
-    std::uint64_t committed_ = 0U, base_ = 0U, generation_ = 0U;
-    std::vector<std::uint32_t> pending_;  // [position - committed_] -> stored taps
+    unsigned ring_;
+    std::uint32_t all_ = 0U, first_taps_ = 0U;
+    std::uint64_t committed_ = 0U, base_ = 0U, generation_ = 0U, pending_end_ = 0U;
+    bool clear_on_store_ = false;
+    std::vector<std::uint32_t> pending_;  // valid only for [pending_floor(), pending_end_)
     std::string closed_;
 };
 
@@ -173,15 +249,18 @@ private:
 // taps its rows from the returned index on (its last `keep` rows; every row when it has no more), and row 0 as well
 // when the block starts the sequence (position 0, PostMixTapLedger's restart). `keep` 0: every row.
 // The union over consecutive blocks holds the last `keep` rows before any block end, so a prompt of any length leaves
-// the plane serving the anchors after it.
+// the plane serving the anchors after it. When the request supplies a known floor, skip even the row-context
+// lookups below it. A tiled prompt has contiguous logical positions, independent of the physical pitch.
 struct PrefillTapRows {
     std::uint32_t first = 0U;   // rows [first, rows) are tapped
     bool sequence_start = false;  // row 0 is tapped too (first != 0 and the block starts at position 0)
 };
 [[nodiscard]] constexpr PrefillTapRows prefill_tap_rows(std::uint64_t first_position, std::uint32_t rows,
-                                                        std::uint64_t keep) noexcept {
+                                                        std::uint64_t keep, std::uint64_t floor = 0U) noexcept {
     PrefillTapRows out;
     out.first = keep != 0U && rows > keep ? static_cast<std::uint32_t>(rows - keep) : 0U;
+    if (keep && floor > first_position)
+        out.first = std::max(out.first, static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, floor - first_position)));
     out.sequence_start = out.first != 0U && first_position == 0U;
     return out;
 }
@@ -197,7 +276,16 @@ struct PrefillTapRows {
 template <class Stream>
 class PostMixProducerFence {
 public:
-    explicit PostMixProducerFence(Stream reader) : reader_(reader) {}
+    explicit PostMixProducerFence(Stream reader) : reader_(reader), writer_(reader) {}
+
+    // All producers share the failure word, including its initial clear on the reader and any sequence
+    // restart. Ring slots can also alias before a read. Order writers only on a stream change.
+    template <class Wait>
+    void order_writer(Stream producer, Wait&& wait) {
+        if (writer_ == producer) return;
+        wait(writer_);
+        writer_ = producer;
+    }
 
     void note(Stream producer) {
         stale_ = true;
@@ -216,7 +304,7 @@ public:
     [[nodiscard]] std::size_t pending() const noexcept { return producers_.size(); }
 
 private:
-    Stream reader_;
+    Stream reader_, writer_;
     std::vector<Stream> producers_;
     bool stale_ = true;  // the word is unread at construction
 };

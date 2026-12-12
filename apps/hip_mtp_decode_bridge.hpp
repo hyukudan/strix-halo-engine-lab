@@ -241,6 +241,7 @@ inline void bind_mtp_history_copy(const Options& o, HipMtpGreedyRuntime& greedy,
 struct MtpDraftSources {
     std::shared_ptr<lookup::paged_engine::PagedLookupDraft> paged;  // null: not admitted
     std::optional<spec::dflash::BurstDepthPolicy> burst;            // nullopt: not admitted
+    bool burst_feedback=false;
     spec::dflash::BlockDrafterRoute block=spec::dflash::BlockDrafterRoute::off;
 };
 // `slots`: requests the route decodes at once (1: the CLI and the single HTTP runner).
@@ -284,8 +285,12 @@ inline MtpDraftSources resolve_mtp_draft_sources(const Options& o,const ModelCon
                 policy->max_block,o.mtp.window_rows,policy->burst.b8_to_b16_promote,policy->burst.b16_hold_min,
                 policy->burst.b4_recover_min);
             out.burst=std::move(policy);
+            out.burst_feedback=o.mtp.burst_feedback.eligible;
         }
     }
+    if(o.mtp.burst_feedback.requested && !out.burst_feedback)
+        profile::record_decline({std::string(profile::drafter::kMtpFeedbackEnv),"1","0",profile::DeclineOrigin::resolver,
+            regime,"MTP survival feedback requires an admitted chained burst policy in FAST or TURBO"},std::cerr);
     if(!o.mtp.block_drafter.empty()) {
         using spec::dflash::BlockDrafterRoute;
         const auto decline=[&](BlockDrafterRoute route,std::string reason) {
@@ -318,9 +323,13 @@ inline MtpDraftSources resolve_mtp_draft_sources(const Options& o,const ModelCon
 // Per request, after the incumbent sources (the same selection rule as the history copy).
 inline void bind_mtp_draft_sources(const MtpDraftSources& sources,HipMtpGreedyRuntime& greedy,
     std::span<const std::uint32_t> prompt,bool selection_admitted) {
-    if(!selection_admitted) return;
-    if(sources.paged) (void)greedy.enable_paged_lookup(sources.paged,prompt);
-    if(sources.burst) (void)greedy.enable_burst_depth(*sources.burst);
+    if(selection_admitted && sources.paged) (void)greedy.enable_paged_lookup(sources.paged,prompt);
+    if(sources.burst) {
+        const bool bound=selection_admitted && greedy.enable_burst_depth(*sources.burst,sources.burst_feedback);
+        if(sources.burst_feedback && !bound)
+            profile::record_decline({std::string(profile::drafter::kMtpFeedbackEnv),"1","0",profile::DeclineOrigin::backend,
+                {},"the request did not bind an adaptive greedy MTP burst window"},std::cerr);
+    }
 }
 inline void note_mtp_draft_sources(const HipMtpGreedyRuntime& greedy,MtpServeResult& result) {
     if(const auto* owner=greedy.paged_lookup()) result.paged_lookup=owner->receipt();
@@ -421,6 +430,11 @@ struct MtpDecodeTargetParents final {
         bool width_adapt = false;
         HipMtpTargetStepObserver serial;
         std::function<void(HipMtpWindowVerifier&)> windows;
+        std::function<void(std::uint64_t)> prompt_rows;
+        void begin_prompt(std::uint64_t rows) const {
+            if (proposer) proposer->begin_sequence();
+            if (prompt_rows) prompt_rows(rows);
+        }
     } block_draft;
     // Set: serve requests after the calibration replay instead of the command-line request.
     MtpDecodeServe serve;
@@ -2269,7 +2283,7 @@ private:
         s.parents->tiled.reset_state();
         *s.session = s.parents->tiled.fresh;
         if (s.window) s.window->begin_session();
-        if (s.parents->block_draft.proposer) s.parents->block_draft.proposer->begin_sequence();
+        s.parents->block_draft.begin_prompt(s.request.prompt.size());
         s.target->replace_token_sampler({});
         // Predictor priming and cache checkpoints use the configured draft identity for every prompt.
         enable_draft_(*s.runtime, s.request.prompt, s.request.sampler);
@@ -4060,7 +4074,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         parents->tiled.reset_state();
                         session=parents->tiled.fresh;
                         if(window)window->begin_session();
-                        if(parents->block_draft.proposer)parents->block_draft.proposer->begin_sequence();
+                        parents->block_draft.begin_prompt(q.prompt.size());
                         target->replace_token_sampler({});
                         // Keep predictor priming/checkpoints identical under the shared cache identity.
                         if(parents->tiled.cache) parents->tiled.cache->set_retention(

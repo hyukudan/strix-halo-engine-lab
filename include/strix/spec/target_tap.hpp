@@ -24,6 +24,7 @@
 // EXACT: a tap is read-only on the target. Taking it changes no target row.
 
 #include "strix/attn/cache_rows.hpp"
+#include "strix/core/row_index.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -151,6 +152,13 @@ struct PostMixStreamMeanLaunch;
 [[nodiscard]] STRIX_TARGET_TAP_HD inline float widen(std::uint16_t bf16) { return attn::cache_rows::decode(bf16); }
 [[nodiscard]] STRIX_TARGET_TAP_HD inline float widen(float value) { return value; }
 
+template <bool Masked>
+[[nodiscard]] STRIX_TARGET_TAP_HD inline std::size_t plane_offset(attn::cache_rows::Rows layout,
+                                                                std::uint64_t position, std::uint64_t mask) {
+    if constexpr (Masked) return static_cast<std::size_t>(position & mask) * layout.width;
+    return attn::cache_rows::row_offset(layout, position);
+}
+
 // Element i copies one BF16 of stream 0 of one source row into its tap's column block of the plane (the post-mix row
 // of post_mix_stream0, or the one-stream row of block_input). Source is
 // std::uint16_t (BF16 rows, bit copy) or float (FP32 rows, RNE). A value that fails stores_finite raises the failure
@@ -160,15 +168,24 @@ struct PostMixStreamMeanLaunch;
 template <class Source>
 struct CopyPostMixStream0 {
     STRIX_TARGET_TAP_HD void operator()(std::size_t i) const {
+        store(i, std::size_t{streams} * hidden);
+    }
+    STRIX_TARGET_TAP_HD void store(std::size_t i, std::size_t pitch) const {
         const auto row = i / hidden, column = i % hidden;
-        const attn::cache_rows::Rows layout{tap_count * hidden, ring};
-        const Source value = mixed[row * streams * hidden + column];
-        if (!stores_finite(value)) raise(failure);
-        plane[attn::cache_rows::row_offset(layout, first_position + row) + std::size_t{tap_index} * hidden + column] =
-            bits(value);
+        store_at<false>(row, column, pitch, 0U);
     }
 
 private:
+    template <class> friend struct PitchedTapCopy;
+    template <bool Masked>
+    STRIX_TARGET_TAP_HD void store_at(std::size_t row, std::size_t column, std::size_t pitch, std::uint64_t mask) const {
+        const attn::cache_rows::Rows layout{tap_count * hidden, ring};
+        const Source value = mixed[row * pitch + column];
+        if (!stores_finite(value)) raise(failure);
+        plane[plane_offset<Masked>(layout, first_position + row, mask) + std::size_t{tap_index} * hidden + column] =
+            bits(value);
+    }
+
     CopyPostMixStream0(const Source* mixed_rows, std::uint16_t* tap_plane, unsigned row_width, unsigned stream_count,
                        unsigned index, unsigned count, std::uint64_t first, unsigned ring_slots, unsigned* flag)
         : mixed(mixed_rows), plane(tap_plane), hidden(row_width), streams(stream_count), tap_index(index),
@@ -224,9 +241,19 @@ template <class Source>
 template <class Source>
 struct CopyPostMixStreamMean {
     STRIX_TARGET_TAP_HD void operator()(std::size_t i) const {
+        store(i, std::size_t{streams} * hidden);
+    }
+    STRIX_TARGET_TAP_HD void store(std::size_t i, std::size_t pitch) const {
         const auto row = i / hidden, column = i % hidden;
+        store_at<false>(row, column, pitch, 0U);
+    }
+
+private:
+    template <class> friend struct PitchedTapCopy;
+    template <bool Masked>
+    STRIX_TARGET_TAP_HD void store_at(std::size_t row, std::size_t column, std::size_t pitch, std::uint64_t mask) const {
         const attn::cache_rows::Rows layout{tap_count * hidden, ring};
-        const Source* at = mixed + row * streams * hidden + column;
+        const Source* at = mixed + row * pitch + column;
         float sum = 0.0F;
         bool finite = true;
         for (unsigned s = 0U; s < streams; ++s) {
@@ -236,11 +263,10 @@ struct CopyPostMixStreamMean {
         }
         const float mean = sum / static_cast<float>(streams);
         if (!finite || !stores_finite(mean)) raise(failure);
-        plane[attn::cache_rows::row_offset(layout, first_position + row) + std::size_t{tap_index} * hidden + column] =
+        plane[plane_offset<Masked>(layout, first_position + row, mask) + std::size_t{tap_index} * hidden + column] =
             bits(mean);
     }
 
-private:
     CopyPostMixStreamMean(const Source* mixed_rows, std::uint16_t* tap_plane, unsigned row_width, unsigned stream_count,
                           unsigned index, unsigned count, std::uint64_t first, unsigned ring_slots, unsigned* flag)
         : mixed(mixed_rows), plane(tap_plane), hidden(row_width), streams(stream_count), tap_index(index),
@@ -287,6 +313,26 @@ template <class Source>
                                           first_position, ring, failure),
             rows * contract.hidden};
 }
+
+// Constant pitch (including tight rows) and an optional power-of-two ring. The host checks the launch
+// extent before narrowing an element index. A flat layout's all-ones mask leaves its absolute slot intact.
+template <class Copy>
+struct PitchedTapCopy {
+    Copy copy;
+    std::size_t pitch;  // source elements per physical row
+    core::rows::RowIndex32 index;
+    std::uint64_t mask;
+
+    PitchedTapCopy(Copy body, std::size_t stride, std::size_t elements)
+        : copy(body), pitch(stride), index(body.hidden, elements), mask(std::uint64_t{body.ring} - 1U) {
+        if (body.ring && !attn::cache_rows::is_pow2(body.ring))
+            throw std::invalid_argument("target tap copy: expected a power-of-two ring");
+    }
+    STRIX_TARGET_TAP_HD void operator()(std::size_t i) const {
+        const auto [row, column] = index(static_cast<std::uint32_t>(i));
+        copy.template store_at<true>(row, column, pitch, mask);
+    }
+};
 
 }  // namespace target_tap
 

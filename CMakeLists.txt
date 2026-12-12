@@ -3287,7 +3287,7 @@ if(BUILD_TESTING)
     # (split-half, shortlist head, ragged head). Host oracles, bitwise.
     # dflash_rot_lut_pack_option: --dflash-rot-lut PACK | off and the discovery of a pack beside the drafter.
     foreach(block_drafter_test IN ITEMS dflash_split_half_attention dflash_shortlist_head dflash_width_planner spec_target_tap
-                                         dflash_drafter_levers dflash_rot_lut_pack_option)
+                                         dflash_drafter_levers dflash_rot_lut_pack_option dflash_tap_ring dflash_tap_batch)
         string(REPLACE "_" "-" block_drafter_target "strix-${block_drafter_test}-tests")
         add_executable(${block_drafter_target} tests/${block_drafter_test}_tests.cpp)
         target_include_directories(${block_drafter_target} PRIVATE include src)
@@ -3298,6 +3298,11 @@ if(BUILD_TESTING)
         strix_target_warnings(${block_drafter_target})
         add_test(NAME ${block_drafter_target} COMMAND ${block_drafter_target})
     endforeach()
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME strix-post-mix-ab-tests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/post_mix_ab_tests.py)
+        set_tests_properties(strix-post-mix-ab-tests PROPERTIES LABELS "cpu;spec")
+    endif()
     add_executable(strix-mtp-draft-head-batch-plan-tests tests/mtp_draft_head_batch_plan_tests.cpp)
     target_include_directories(strix-mtp-draft-head-batch-plan-tests PRIVATE include)
     target_compile_features(strix-mtp-draft-head-batch-plan-tests PRIVATE cxx_std_20)

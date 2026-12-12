@@ -37,10 +37,12 @@
 // next proposal reads. A drafter serves one of the two arms: observe() or block_proposer(), never both.
 // Home: shared (strix::spec::dflash).
 #include "strix/engine_profile.hpp"
+#include "strix/profile/drafter.hpp"
 #include "strix/spec/dflash/block_proposal.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/dflash/draft_head.hpp"
 #include "strix/spec/dflash/packed_projector.hpp"
+#include "strix/spec/dflash/post_mix_capture.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
 #include "strix/spec/dflash/width_planner.hpp"
@@ -69,7 +71,7 @@ struct PostMixDrafterBinding {
     std::filesystem::path directory;       // config.json + model.safetensors of the drafter
     profile::Name tier = profile::Name::standard;
     std::uint32_t hidden = 0U, streams = 0U, target_layers = 0U, vocab = 0U;
-    std::uint32_t max_positions = 0U;      // capacity of the committed tap plane
+    std::uint32_t max_positions = 0U;      // logical position limit of the committed tap plane
     // Which H-wide row of a tapped layer the drafter was trained on (strix/spec/target_tap.hpp): stream 0 of the
     // post-mix rows, their mean over the streams, or the next layer's collapsed block input.
     spec::TargetTapPoint tap_point = spec::TargetTapPoint::post_mix_stream0;
@@ -115,6 +117,8 @@ struct PostMixDrafterBinding {
     // Optional images of the drafter's projection matrices (packed_projector.hpp), owned by the caller and alive for
     // the drafter's lifetime. nullptr: the drafter uploads and runs its BF16 matrices.
     PackedProjector* projector = nullptr;
+    // Optional ring storage, step-local tap copies and feedback on adaptive verification.
+    profile::drafter::PostMixSchedule schedule{};
 };
 
 // Accepted length per round of the fixed-depth loop: tokens per round = accepted + 1.
@@ -220,6 +224,9 @@ public:
     // row; nullptr: the default stream): the post-mix row [streams][hidden] of `layer` for the post-mix points, the
     // block input row [hidden] of layer + 1 for block_input. element_bytes: 2 = BF16, 4 = FP32.
     void capture(std::uint32_t layer, const void* mixed, unsigned element_bytes, std::uint64_t position, void* producer);
+    // A window or prompt observer submits the rows of one step and flushes before the target reuses its arena.
+    void capture_step_row(const PostMixTapRow& row);
+    void finish_step();
     void commit(std::uint64_t position);
     // The target committed every position below `end` (rows a block or a window computed ahead of the frontier and
     // their taps): waits for the device, then publishes the plane. A no-op when the plane is already at or past
@@ -232,6 +239,8 @@ public:
     // Plane rows before an anchor a draft reads (the drafter's sliding context; 0: every row): what a target passes
     // to prefill_tap_rows as `keep`.
     [[nodiscard]] std::uint32_t context_rows() const noexcept;
+    // Install a per-request tap floor before any target row is consumed.
+    [[nodiscard]] bool tap_tail() const noexcept;
     // Before the target computes `token` at `position` (generated = the id was chosen by the target, not supplied).
     void observe(std::uint32_t token, std::uint64_t position, bool generated);
     [[nodiscard]] const PostMixShadowStats& stats() const noexcept;

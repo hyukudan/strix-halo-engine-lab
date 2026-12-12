@@ -1,4 +1,5 @@
 #include "strix/prefix_state_cache.hpp"
+#include "strix/session/mark_plan.hpp"
 #include "strix/prefix_restore_plan.hpp"
 #include "strix/model_content_hash.hpp"
 #include "../apps/prefix_state_cache_identity.hpp"
@@ -572,6 +573,32 @@ int main(int argc, char** argv) {
             require(store.find_longest(under_b, overlay_tokens, T, 9) == nullptr, "overlay B misses overlay A store");
         }
         const auto id = identity_of("identity A"), other = identity_of("identity B");
+        // The ordinary segment cache matches [0, p). A suffix may begin exactly at p when
+        // there is no separate token check. Spend one intermediate mark in either schedule.
+        for (const bool guarded : {false, true}) {
+            std::vector<std::uint32_t> seed(6U * T + 1U, 11U);
+            strix::PrefixStateCache store({1ULL << 20, {}, 0}, heap);
+            const auto snapshots = build(store, id, seed);
+            strix::session::MarkPlanRequest plan;
+            plan.tokens = seed.size();
+            plan.block = T;
+            plan.tail = 1U;
+            plan.stride = 2U * T;
+            plan.max_intermediate = 1U;
+            plan.replay_tail = guarded ? T + 1U : 0U;
+            plan.replay_lookahead = false;
+            const auto marks = strix::session::plan_marks(plan);
+            require(marks.size() == 2U, "replay increased checkpoint budget");
+            for (const auto p : marks) require(store.insert(snapshots.at(p / T - 1U)), "insert replay checkpoint");
+            const auto unchanged = store.find_longest(id, seed, T, seed.size() - 1U);
+            require(unchanged && unchanged->position == 6U * T, "replay dropped endpoint");
+            seed[5U * T] = 91U;
+            const auto hit = store.find_longest(id, seed, T, seed.size() - 1U);
+            require(hit && hit->position == (guarded ? 5U : 4U) * T, "replay misses stable segment");
+            seed[5U * T - 1U] = 92U;
+            const auto earlier = store.find_longest(id, seed, T, seed.size() - 1U);
+            require(guarded ? !earlier : (earlier && earlier->position == 4U * T), "replay crossed an edit");
+        }
         std::vector<std::uint32_t> tokens;
         for (std::uint32_t i = 0; i < 18; ++i) tokens.push_back(100 + i);  // 4 full blocks + 2
 

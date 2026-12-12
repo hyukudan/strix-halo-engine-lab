@@ -111,6 +111,8 @@ SITE_TIERS = {
     "STRIX_HCW_NORM16": "fast",
     "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
     "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
+    # Opt-in earlier chat events, identical final parser and target token selection.
+    "STRIX_SERVE_TOOL_DELTAS": "operational",
     # GLM pair schedule and MTP transfers apply to every admitted numerical profile.
     "STRIX_GLM_MTP_PINNED_REPLY": "operational",
     "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
@@ -156,6 +158,10 @@ SITE_TIERS = {
     # Same document: opt-in pass carry of an external block drafter (default off). A pass wider than the route's
     # widest verify window keeps its remaining ids for the next cycle. Scheduling only, as above.
     "STRIX_DFLASH_PASS_CARRY": "exact",
+    # Optional checkpoint selection inside an existing intermediate budget. Off at zero or without a budget.
+    "STRIX_PREFIX_CACHE_REPLAY_TAIL": "exact",
+    # Opt-in bound on automatic owner trials. Existing arithmetic and capacity admission still apply.
+    "STRIX_PROMPT_TILE_MAX": "exact",
     # docs/engine/speculative/block-drafter-levers.md: default-off A/B switch of the post-mix drafter's tap order
     # (=1: a device-wide completion before every commit and a failure-word readback on every health check, the
     # earlier order). Order and waits only: every tap and every proposal has the same value under either setting.

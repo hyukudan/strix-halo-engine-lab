@@ -88,6 +88,86 @@ void drive(ResidentWidthPlanner& planner, std::uint32_t slot, std::uint32_t acce
         (void)planner.observe_round(slot, accepted);
 }
 
+void feedback_cases() {
+    expect(throws([] { DraftSurvivalCalibration bad(0.0); }) &&
+           throws([] { DraftSurvivalCalibration bad(std::nan("")); }), "invalid feedback retention refused");
+    const auto c = config(8U, 2U);
+    ResidentWidthPlanner planner(c);
+    std::array<float, 7U> p1{0.7F, 0.6F, 0.4F, 0.3F, 0.2F, 0.8F, 0.9F};
+    const auto plain = planner.plan_solo(0U, p1, {}, 11U);
+    DraftSurvivalCalibration feedback(0.75);
+    const auto cold = planner.plan_solo(0U, p1, {}, 11U, &feedback);
+    expect(cold.width.step_survival == plain.width.step_survival &&
+           cold.width.tokens_per_ms == plain.width.tokens_per_ms, "cold start uses the unmodified model");
+    feedback.observe(11U, 7U, 1U, 2U);
+    const auto next = planner.plan_solo(0U, p1, {}, 13U, &feedback);
+    expect(feedback.stats().reached == 2U && feedback.stats().accepted == 1U &&
+           next.width.step_survival[0] > plain.width.step_survival[0] &&
+           next.width.step_survival[1] < plain.width.step_survival[1] &&
+           next.width.step_survival[2] == plain.width.step_survival[2], "only reached rows change");
+    const auto predicted = plain.width.step_survival[0];
+    const auto odds = predicted / (1.0 - predicted) * 2.0 * (2.0 - predicted) / (1.0 + predicted);
+    expect(std::abs(next.width.step_survival[0] - odds / (1.0 + odds)) < 1e-14, "smoothed odds correction");
+    std::array<double, 7U> owner{};
+    feedback.apply(13U, 0U, owner);
+    double run = 1.0;
+    for (unsigned j = 0U; j < owner.size(); ++j) {
+        run *= owner[j];
+        expect(run == next.width.cumulative_survival[j], "the owner receives conditional rather than joint rates", j);
+    }
+    feedback.observe(13U, 7U, 1U, 1U);
+    expect(feedback.stats().reached == 3U, "a stop token does not imply a subsequent rejection");
+    const auto& evidence = feedback.stats();
+    const auto& first = evidence.by_depth[0];
+    const auto& second = evidence.by_depth[1];
+    expect(first.reached == 2U && first.accepted == 2U && first.adjusted == 1U &&
+           first.prior_sum == predicted * 2.0 && first.forecast_sum == predicted + owner[0] &&
+           second.reached == 1U && second.accepted == 0U && second.adjusted == 0U &&
+           second.prior_sum == second.forecast_sum && !evidence.by_depth[2].reached,
+           "conditional counts cover only the observed prefix and its actual forecasts");
+    expect(std::abs(evidence.squared_error - (first.squared_error + second.squared_error)) < 1e-14 &&
+           std::abs(evidence.prior_squared_error - (first.prior_squared_error + second.prior_squared_error)) < 1e-14 &&
+           first.squared_error < first.prior_squared_error && second.squared_error == second.prior_squared_error,
+           "calibration and prior errors use the same reached rows");
+    feedback.observe(13U, 7U, 1U, 2U);
+    expect(feedback.stats().reached == 3U, "a second commit cannot reuse the same forecast");
+    (void)planner.plan_solo(0U, p1, {}, 15U, &feedback);
+    feedback.observe(16U, 7U, 0U, 1U);
+    (void)planner.plan_solo(0U, p1, {}, 17U, &feedback);
+    feedback.observe(17U, 7U, 0U, 0U);
+    expect(feedback.stats().reached == 3U, "a mismatched position or a discarded slot teaches nothing");
+    feedback.reset();
+    expect(planner.plan_solo(0U, p1, {}, 13U, &feedback).width.step_survival == plain.width.step_survival,
+           "lane reuse forgets its previous text");
+    bool bounded = false;
+    const auto candidates = planner.make_candidates(p1, {}, 7U, bounded);
+    const auto& opt = planner.optimizer();
+    expect(throws([&] { (void)opt.optimize_solo(candidates, 0U, -1.0, std::span(owner).first(3U)); }),
+           "partial forecast refused");
+    owner[0] = std::nan("");
+    expect(throws([&] { (void)opt.optimize_solo(candidates, 0U, -1.0, owner); }), "non-finite forecast refused");
+    // Two lanes see the same scores and launch costs. One repeatedly rejects a tail, the other accepts it.
+    // The test asks whether the priced width changes, without any wall-clock threshold or speed claim.
+    bool narrowed = false, widened = false;
+    for (unsigned bin = 1U; bin < 100U; ++bin) {
+        p1.fill(static_cast<float>(bin) / 100.0F);
+        const auto initial = planner.plan_solo(0U, p1, {}, 0U).width.draft_count;
+        DraftSurvivalCalibration misses(0.75), hits(0.75);
+        for (unsigned i = 0U; i < 32U; ++i) {
+            (void)planner.plan_solo(0U, p1, {}, i, &misses);
+            (void)planner.plan_solo(1U, p1, {}, i, &hits);
+            misses.observe(i, 7U, 1U, 2U);
+            hits.observe(i, 7U, 7U, 8U);
+        }
+        const auto a = planner.plan_solo(0U, p1, {}, 32U, &misses).width;
+        const auto b = planner.plan_solo(1U, p1, {}, 32U, &hits).width;
+        narrowed |= a.draft_count < initial;
+        widened |= b.draft_count > initial;
+        expect(b.draft_count >= initial && b.draft_count <= 7U, "successful lane respects launch ceiling", bin);
+    }
+    expect(narrowed && widened, "observed misses and hits can move a decision both ways");
+}
+
 void gear_cases() {
     ResidentWidthPlanner wide(config(16U, 2U));
     expect(wide.gear_block(0U) == 8U && wide.draft_depth(0U) == 7U, "a lane starts in the B = 8 gear");
@@ -460,6 +540,7 @@ void ragged_cases() {
 }  // namespace
 
 int main() {
+    feedback_cases();
     gear_cases();
     solo_cases();
     cohort_cases();

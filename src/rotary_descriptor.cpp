@@ -65,12 +65,13 @@ std::uint64_t append_rotary_identity(std::uint64_t hash, const RotaryIdentity& r
     }
     return hash;
 }
-std::string RotaryDescriptor::json() const {
+std::string RotaryDescriptor::json() const { return json(original_max); }
+std::string RotaryDescriptor::json(std::uint64_t native_positions) const {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(17) << "{\"rope_mode\":\"" << (factor_ ? "yarn" : "native")
-        << "\",\"factor\":" << factor_ << ",\"original_max\":" << original_max
-        << ",\"effective_max\":" << effective_max() << ",\"rotary_dim\":64,\"index_rotary_dim\":64"
+        << "\",\"factor\":" << factor_ << ",\"original_max\":" << (factor_ ? original_max : native_positions)
+        << ",\"effective_max\":" << position_limit(native_positions) << ",\"rotary_dim\":64,\"index_rotary_dim\":64"
         << ",\"theta\":" << theta << ",\"mrope_sections\":[11,11,10],\"mrope_interleaved\":true"
         << ",\"beta_fast\":32,\"beta_slow\":1,\"truncate\":true,\"attention_factor\":" << attention_factor()
         << ",\"math_version\":\"" << math_version << "\",\"generator\":\"fp64-libm-to-f32-rne\""
@@ -92,9 +93,16 @@ std::uint32_t recommended_qwen_rope_yarn(std::uint64_t context) noexcept {
 }
 RotaryDescriptor validate_qwen_rotary_request(std::uint32_t factor,
     bool explicit_context, std::uint64_t context, bool baseline) {
+    return validate_qwen_rotary_request(factor, explicit_context, context, baseline, RotaryDescriptor::original_max);
+}
+RotaryDescriptor validate_qwen_rotary_request(std::uint32_t factor,
+    bool explicit_context, std::uint64_t context, bool baseline, std::uint64_t native_positions) {
     if (baseline) factor = 0;
     if (!factor) {
-        if (context > RotaryDescriptor::original_max) {
+        if (context > native_positions) {
+            if (native_positions != RotaryDescriptor::original_max)
+                throw std::invalid_argument("native rotary context cannot exceed the model limit " +
+                    std::to_string(native_positions));
             const auto recommendation = recommended_qwen_rope_yarn(context);
             throw std::invalid_argument("native rotary context cannot exceed 262144; --unqualified-context does not extend RoPE; " +
                 (recommendation ? "experimental opt-in requires --rope-yarn " + std::to_string(recommendation) +
@@ -102,6 +110,8 @@ RotaryDescriptor validate_qwen_rotary_request(std::uint32_t factor,
         }
         return RotaryDescriptor::native();
     }
+    if (native_positions != RotaryDescriptor::original_max)
+        throw std::invalid_argument("YaRN requires the original training extent of 262144 positions");
     const auto descriptor = RotaryDescriptor::yarn(factor);
     if (!explicit_context) throw std::invalid_argument("YaRN requires explicit --context");
     if (!context || context > descriptor.effective_max())

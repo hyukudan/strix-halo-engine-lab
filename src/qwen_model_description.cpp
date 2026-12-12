@@ -4,6 +4,7 @@
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/qwen/model_geometry.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -412,6 +413,29 @@ ModelContract resolve_gguf_contract(const gguf::FileInfo& file) {
     for (auto& m : ModelContract::described_qwen_contracts())
         if (m.gguf_architecture == *arch->string_value) return m;  // nothing fits: its GGUF check reports every key
     return ModelContract::qwen38_flash_next();  // assert_gguf_matches refuses it as before
+}
+
+std::uint64_t verified_native_positions(const gguf::FileInfo& file) {
+    const auto model = resolve_gguf_contract(file);
+    const auto checked = assert_gguf_matches(model, file);
+    const std::string prefix = std::string(model.gguf_architecture) + ".";
+    const auto require_checked = [&](const std::string& key) {
+        if (std::find(checked.begin(), checked.end(), key) == checked.end())
+            throw std::invalid_argument("native rotary context requires GGUF " + key);
+    };
+    require_checked("general.architecture");
+    for (const auto* key : {"embedding_length", "block_count", "context_length",
+                            "rope.dimension_count", "rope.freq_base"})
+        require_checked(prefix + key);
+    if (const auto* e = file.find_metadata(prefix + "rope.scaling.type");
+        e && (e->type != gguf::ValueType::string ||
+              (e->string_value != "none" && e->string_value != "default")))
+        throw std::invalid_argument("native rotary context requires unscaled checkpoint positions");
+    for (const auto* key : {"rope.scaling.factor", "rope.scale_linear"}) {
+        if (const auto* e = file.find_metadata(prefix + key); e && e->floating_value != 1.0)
+            throw std::invalid_argument("native rotary context rejects " + e->key);
+    }
+    return model.max_position_embeddings;
 }
 
 } // namespace strix::qwen_description

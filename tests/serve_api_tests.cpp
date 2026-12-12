@@ -3,6 +3,7 @@
 // SSE), tool calls, stop strings, Anthropic messages (plain and events), errors and API keys,
 // two concurrent clients through the FIFO queue, and cancellation when a client disconnects.
 #include "strix/power/sampler.hpp"
+#include "strix/levers.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/constraint_selection.hpp"
 
@@ -147,6 +148,10 @@ public:
         if (prompt.find("TOOL") != std::string::npos)
             script = "Need weather.\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
                      "<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        if (prompt.find("TWO_TOOLS") != std::string::npos)
+            script = "Ignore <tool_call> in reasoning</think>Calls.<tool_call><function=get_weather>"
+                     "<parameter=days>1</parameter><parameter=days>2</parameter></function></tool_call>"
+                     "<tool_call><function=get_weather><parameter=city>Oslo</parameter></function></tool_call><|im_end|>";
         if (prompt.find("LONG") != std::string::npos) { script.clear(); for (int i = 0; i < 400; ++i) script += "word "; }
         // A cancelled stream must remain active well past its first response frame even on a heavily loaded CI runner.
         if (prompt.find("LONG_ABORT") != std::string::npos) { script.clear(); for (int i = 0; i < 4000; ++i) script += "word "; }
@@ -1199,6 +1204,73 @@ void test_ollama_contract(std::uint16_t port, const std::string& auth, ScriptedE
     check(bytes > 0 && us < 200.0, "ollama re-encode cost per token frame");
 }
 
+template<class Request>
+void test_tool_delivery(const Request& call, ApiService& on, ApiService& off, ApiService& custom) {
+    const auto caps = [&](ApiService& api) { return parse_json(call(api, "GET", "/v1/capabilities").body); };
+    check(at(at(caps(on), "chat_tool_deltas"), "eligible").as_bool() && !caps(off).find("chat_tool_deltas") &&
+          !at(at(caps(custom), "chat_tool_deltas"), "eligible").as_bool(), "tool delta capability and parser admission");
+    const char* path = "/v1/chat/completions";
+    auto request = parse_json(R"({"model":"test-model","max_tokens":500,"messages":[{"role":"user","content":"TWO_TOOLS"}],
+        "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{
+        "days":{"type":"integer"},"city":{"type":"string"}}}}}]})");
+    for (const bool cut : {false, true}) {
+        request.set("stream", Json(false));
+        if (cut) request.set("stop", Json("lo</parameter>"));
+        const auto plain = parse_json(call(on, "POST", path, request.dump()).body);
+        const auto& choice = at(plain, "choices").as_array().front();
+        const auto& message = at(choice, "message");
+        const auto& expected = at(message, "tool_calls").as_array();
+        check(expected.size() == 2 && at(at(expected.front(), "function"), "arguments").as_string() == R"({"days":2})",
+              "canonical last value and typed argument");
+        request.set("stream", Json(true));
+        for (auto* api : {&off, &custom, &on}) {
+            const auto response = call(*api, "POST", path, request.dump());
+            const auto events = sse_data(response.body);
+            std::vector<std::string> arguments, names;
+            std::set<std::string> ids;
+            std::string text, thought;
+            std::size_t chunks = 0;
+            for (const auto& event : events) {
+                const auto& delta = at(at(event, "choices").as_array().front(), "delta");
+                if (const auto* c = delta.find("content")) text += c->as_string();
+                if (const auto* c = delta.find("reasoning_content")) thought += c->as_string();
+                const auto* calls = delta.find("tool_calls");
+                if (!calls) continue;
+                ++chunks;
+                for (const auto& part : calls->as_array()) {
+                    const auto i = static_cast<std::size_t>(at(part, "index").as_int());
+                    const auto& function = at(part, "function");
+                    if (const auto* name = function.find("name")) {
+                        check(i == names.size() && at(part, "type").as_string() == "function", "ordered tool headers");
+                        ids.insert(at(part, "id").as_string());
+                        names.push_back(name->as_string());
+                        arguments.emplace_back();
+                    } else check(!part.find("id") && !part.find("type"), "argument continuation without a second ID");
+                    arguments.at(i) += at(function, "arguments").as_string();
+                }
+            }
+            check(names.size() == 2 && ids.size() == 2 && chunks == (api == &on ? 4U : 1U),
+                  "exactly one ID per tool, opted-in names precede arguments");
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto& f = at(expected[i], "function");
+                check(names.at(i) == at(f, "name").as_string() && arguments.at(i) == at(f, "arguments").as_string(),
+                      "joined tool deltas equal the final parser");
+            }
+            check(text == at(message, "content").as_string() && thought == at(message, "reasoning_content").as_string() &&
+                  at(at(events.back(), "choices").as_array().front(), "finish_reason").dump() == at(choice, "finish_reason").dump(),
+                  "stream keeps content, reasoning and finish");
+            const auto* receipt = at(events.back(), "strix").find("chat_tool_deltas");
+            check((api == &on) == (receipt != nullptr), "only the active route reports streamed tool counts");
+            if (receipt) check(at(*receipt, "calls").as_int() == 2 && at(*receipt, "early_names").as_int() == 2 &&
+                               at(*receipt, "closed_before_finish").as_int() == (cut ? 1 : 2), "tool frame counts");
+        }
+    }
+    request.set("tool_choice", Json("none"));
+    const auto hidden = call(on, "POST", path, request.dump());
+    check(hidden.status == 200 && hidden.body.find("\"tool_calls\":") == std::string::npos &&
+          hidden.body.find("\"chat_tool_deltas\"") == std::string::npos, "withheld calls have no name or argument deltas");
+}
+
 void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     ScriptedEngine engine(tokenizer);
     GenerationQueue queue;
@@ -1249,6 +1321,18 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     const auto post = [&](const char* path, const Json& request, ApiService& api) {
         return call(api, "POST", path, request.dump());
     };
+    {
+        const auto service = [&](const char* value, bool custom) {
+            strix::levers::LeverSet startup;
+            startup.set("STRIX_SERVE_TOOL_DELTAS", value);
+            const strix::levers::RequestScope scope(startup, strix::levers::RequestScope::Layer::startup);
+            auto options = config;
+            if (custom) options.output_parser = parse_assistant_output;
+            return std::make_unique<ApiService>(options, tokenizer, queue, engine.context_tokens(), false);
+        };
+        auto on = service("1", false), off = service("0", false), custom = service("1", true);
+        test_tool_delivery(call, *on, *off, *custom);
+    }
     const auto error_is = [](const Reply& reply, std::string_view field, std::string_view message) {
         if (reply.status != 400) return false;
         const auto doc = parse_json(reply.body);

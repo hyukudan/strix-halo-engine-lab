@@ -13,7 +13,8 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 struct Options {
-    bool baseline=false, context_explicit=false, rotary_automatic=false;
+    bool baseline=false, context_explicit=false, rotary_automatic=false, unqualified_context=false;
+    std::uint64_t native_positions=strix::RotaryDescriptor::original_max;
     std::uint64_t context_tokens=8192, generate_tokens=1;
     std::vector<std::uint32_t> tokens{1};
     strix::RotaryDescriptor rotary=strix::RotaryDescriptor::native();
@@ -22,6 +23,7 @@ Options admit(Options options, std::uint32_t yarn_factor=0, bool off=false) {
     // Legacy inputs remain available when compiling the original PR's block.
     [[maybe_unused]] const std::optional<std::string> yarn_cli=off ? std::optional<std::string>("off") : std::nullopt;
     [[maybe_unused]] const std::optional<std::string> yarn_env;
+    [[maybe_unused]] const auto inspect_native_positions=[] {};
 #include "admission.inc"
     return options;
 }
@@ -71,6 +73,16 @@ int main(int argc, char** argv) try {
         const auto native=admit(o);
         require(native.rotary==strix::RotaryDescriptor::native() && !native.context_explicit,
             "native admission and automatic storage selection stay unchanged");
+    } else if (test=="native-model") {
+        o.context_tokens=o.native_positions=1048576;
+        o.context_explicit=true;
+        refuses(o,"--unqualified-context");
+        o.unqualified_context=true;
+        require(admit(o).rotary==strix::RotaryDescriptor::native(),"declared extent keeps native arithmetic");
+        ++o.context_tokens;
+        refuses(o,"model limit");
+        o.generate_tokens=UINT64_MAX;
+        refuses(o,"overflows");
     } else if (test=="runtime-ceiling" || test=="runtime-automatic") {
         const strix::ModelContract model;
         constexpr std::uint64_t requested=134217728, capacity=131200;

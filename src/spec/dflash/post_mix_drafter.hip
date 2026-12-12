@@ -112,6 +112,8 @@ static_assert(requires(const PostMixTarget& target) {
     facts.max_positions = b.max_positions;
     // A draft reads the plane rows of the drafter's sliding context (window 0: every committed row).
     facts.window = config.window;
+    facts.tap_batch = b.schedule.use_batch();
+    if (b.schedule.use_ring()) facts.tap_ring = post_mix_tap_ring(b.max_positions, config.window, config.block);
     facts.shortlist = b.shortlist;
     facts.shortlist.vocab = b.vocab;
     facts.pressure = b.pressure;
@@ -145,10 +147,11 @@ const char* post_mix_table_name(std::uint32_t ggml_type) noexcept {
 // The drafter operations of the speculation arm (spec::dflash::BlockProposalController).
 struct SpeculationOps {
     PostMixDrafter::Impl* self = nullptr;
+    void begin_sequence() noexcept;
     [[nodiscard]] bool commit_through(std::uint64_t end);
     [[nodiscard]] std::string closed() const;
     void restart(std::uint32_t anchor, std::uint64_t position);
-    void draft(std::uint32_t depth, std::vector<std::uint32_t>& out);
+    void draft(std::uint32_t depth, std::vector<std::uint32_t>& out, DraftSurvivalCalibration* feedback);
     void accept(std::span<const std::uint32_t> emitted);
     [[nodiscard]] std::uint32_t max_depth() const;
     void committed_ids(std::uint64_t position, std::span<const std::uint32_t> ids);
@@ -170,6 +173,7 @@ struct PostMixDrafter::Impl {
         out.enabled = b.width_adapt;
         if (b.width_adapt && b.width_planner) {
             out.burst = b.width_planner->burst;
+            out.survival_feedback = b.schedule.use_feedback() && b.width_cut;
             out.max_block = b.width_planner->block;
             out.carry = b.pass_carry;
             if (out.carry)
@@ -180,7 +184,7 @@ struct PostMixDrafter::Impl {
     explicit Impl(const PostMixDrafterBinding& b)
         : config(admitted_config(b)), state(make_state(b, config)),
           drafter(PostMixTarget{state}, b.directory, b.tier, {}, 1U, 0U, 0U, lever_lookup(b)),
-          shadow(config.block - 1U), width_cut(b.width_cut), adaptation(adaptation_of(b, config)),
+          shadow(config.block - 1U), width_cut(b.width_cut), adaptation(adaptation_of(b, config)), schedule(b.schedule),
           head_name(b.head != nullptr ? std::string(b.head->identity())
                                       : std::string(post_mix_table_name(b.head_ggml_type)) + "-in-place") {}
 
@@ -207,12 +211,21 @@ struct PostMixDrafter::Impl {
     bool fed = false;
     bool width_cut = false;
     BlockAdaptation adaptation;      // block_proposer(): the controller's adaptive width
+    profile::drafter::PostMixSchedule schedule;
     double draft_ms = 0.0;           // wall of the last draft (enqueue + id read), for the planner's cost model
     WidthStats width;
     std::string head_name;
     std::vector<std::uint32_t> none;
     std::shared_ptr<BlockProposalController<SpeculationOps>> speculation;
 };
+
+void SpeculationOps::begin_sequence() noexcept {
+    self->state->begin_sequence();
+    self->started = false;
+    self->fed = false;
+    if (self->adaptation.survival_feedback && self->drafter.width_planner_bound())
+        self->drafter.width_planner().reset_lane(0U);
+}
 
 // Taps arrive on the target's producer streams (serial rows, verify windows, prompt blocks); the drafter reads the
 // plane on its own stream. healthy() orders the drafter's stream after every producer's queued taps (a device-side
@@ -238,7 +251,7 @@ void SpeculationOps::restart(std::uint32_t anchor, std::uint64_t position) {
         self->fed_end = position;
     }
 }
-void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out) {
+void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out, DraftSurvivalCalibration* feedback) {
     const auto begin = std::chrono::steady_clock::now();
     self->drafter.draft(self->none, depth, out);
     self->draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
@@ -249,9 +262,11 @@ void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out)
     planner.observe_draft_ms(self->draft_ms);
     if (!planner.optimizer().cost_model().calibrated()) {
         ++self->width.uncalibrated;
+        // The first pass has no measured verify cost yet. Collect the selector forecast without cutting it.
+        if (feedback) (void)self->drafter.solo_width_plan(feedback);
         return;
     }
-    const auto plan = self->drafter.solo_width_plan();
+    const auto plan = self->drafter.solo_width_plan(feedback);
     ++self->width.planned;
     // At least one proposal: a round without one is left to the owner's drafts and costs the drafter its step.
     const auto keep = std::max<std::size_t>(1U, std::min<std::size_t>(plan.width.draft_count, out.size()));
@@ -296,6 +311,9 @@ void PostMixDrafter::capture(std::uint32_t layer, const void* mixed, unsigned el
 
 void PostMixDrafter::commit(std::uint64_t position) { impl_->state->commit(position); }
 
+void PostMixDrafter::capture_step_row(const PostMixTapRow& row) { impl_->state->capture_step_row(row); }
+void PostMixDrafter::finish_step() { impl_->state->finish_step(); }
+
 bool PostMixDrafter::commit_through(std::uint64_t end) {
     auto& state = *impl_->state;
     // Forward only: a target that resumed below the frontier taps the resumed row, which rewinds the plane.
@@ -307,6 +325,7 @@ bool PostMixDrafter::commit_through(std::uint64_t end) {
 }
 
 std::uint32_t PostMixDrafter::context_rows() const noexcept { return impl_->state->facts().window; }
+bool PostMixDrafter::tap_tail() const noexcept { return impl_->schedule.use_tail() && context_rows() != 0U; }
 
 void PostMixDrafter::context_tokens(std::span<const std::uint32_t> ids) {
     if (!ids.empty()) impl_->drafter.observe_prompt_tokens(0U, ids);
@@ -371,7 +390,27 @@ std::string PostMixDrafter::head_json() const {
     const auto shortlist = self.drafter.shortlist_stats();
     char rate[32];
     std::snprintf(rate, sizeof rate, "%.4f", shortlist.shortlist_hit_rate());
-    std::string out = "{\"head\":\"" + self.head_name + "\",\"shortlist\":{\"bound\":" +
+    const auto& facts = self.state->facts();
+    const auto* feedback = self.speculation ? self.speculation->feedback() : nullptr;
+    const auto stats = feedback ? feedback->stats() : DraftSurvivalCalibration::Stats{};
+    const auto& schedule = self.schedule;
+    const auto reason = [&](bool requested, bool enabled, const char* decline) {
+        return !requested ? "off" : schedule.baseline ? "baseline" : enabled ? "enabled" : decline;
+    };
+    std::string out = "{\"head\":\"" + self.head_name + "\",\"taps\":{\"ring_requested\":" +
+        (schedule.ring_requested ? "true" : "false") + ",\"ring\":" + n(facts.tap_ring) +
+        ",\"ring_reason\":\"" + reason(schedule.ring_requested, facts.tap_ring != 0U,
+                                      facts.window ? "no-capacity-saving" : "full-context") + "\"" +
+        ",\"positions\":" + n(facts.max_positions) + ",\"bytes\":" +
+        n(self.state->contract().bytes_per_token() * facts.tap_slots()) +
+        ",\"tail_requested\":" + (schedule.tail_requested ? "true" : "false") +
+        ",\"tail\":" + (tap_tail() ? "true" : "false") +
+        ",\"tail_reason\":\"" + reason(schedule.tail_requested, tap_tail(), "full-context") + "\"" +
+        ",\"batch_requested\":" + (schedule.batch_requested ? "true" : "false") +
+        ",\"batch_reason\":\"" + reason(schedule.batch_requested, facts.tap_batch, "unavailable") + "\"" +
+        ",\"batch\":" + (facts.tap_batch ? "true" : "false") + ",\"launches\":" +
+        n(self.state->tap_launches()) + ",\"pitched\":" + n(self.state->pitched_launches()) +
+        ",\"rows\":" + n(self.state->tap_rows()) + "},\"shortlist\":{\"bound\":" +
         (self.drafter.shortlist_head_bound() ? "true" : "false") + ",\"shortlist_passes\":" +
         n(shortlist.shortlist_steps) + ",\"full_passes\":" + n(shortlist.full_steps) + ",\"fallback_anchor\":" +
         n(shortlist.fallback_anchor) + ",\"fallback_window\":" + n(shortlist.fallback_window) +
@@ -381,7 +420,11 @@ std::string PostMixDrafter::head_json() const {
         (self.drafter.width_planner_bound() ? "true" : "false") + ",\"cut\":" + (self.width_cut ? "true" : "false") +
         ",\"planned\":" + n(self.width.planned) + ",\"uncalibrated\":" + n(self.width.uncalibrated) +
         ",\"would_cut\":" + n(self.width.would_cut) + ",\"rows_cut\":" + n(self.width.rows_cut) + ",\"applied\":" +
-        n(self.width.applied) + "}}";
+        n(self.width.applied) + "},\"survival_feedback\":{\"enabled\":" + (feedback ? "true" : "false") +
+        ",\"requested\":" + (schedule.feedback_requested ? "true" : "false") +
+        ",\"reason\":\"" + reason(schedule.feedback_requested, feedback != nullptr,
+                                  "requires-adaptive-speculation-and-width-cut") + "\"" +
+        "," + survival_evidence_fields(stats) + "}}";
     return out;
 }
 

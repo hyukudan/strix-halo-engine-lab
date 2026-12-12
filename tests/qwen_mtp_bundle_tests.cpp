@@ -1,4 +1,6 @@
 #include "../apps/qwen_effective_config.hpp"
+#include "../apps/qwen_model_description_hook.hpp"
+#include <bit>
 #include <iostream>
 #include "strix/levers.hpp"
 
@@ -23,15 +25,20 @@ template<class F> void refuses(F f) {
     require(threw,"expected refusal");
 }
 // A header-only GGUF v3 (no tensors) declaring the drafter-target identity keys discovery reads.
-std::string target_gguf(std::uint32_t layers, std::uint32_t hidden=2560U) {
+std::string target_gguf(std::uint32_t layers, std::uint32_t hidden=2560U, std::uint32_t positions=0U) {
     std::string out("GGUF");
     const auto u32=[&](std::uint32_t v) { for(int i=0;i<4;++i)out.push_back(static_cast<char>((v>>(8*i))&255U)); };
     const auto u64=[&](std::uint64_t v) { for(int i=0;i<8;++i)out.push_back(static_cast<char>((v>>(8*i))&255U)); };
     const auto str=[&](const std::string& v) { u64(v.size());out+=v; };
-    u32(3);u64(0);u64(3);
+    u32(3);u64(0);u64(positions ? 6U : 3U);
     str("general.architecture");u32(8);str("qwen4exp");
     str("qwen4exp.block_count");u32(4);u32(layers);
     str("qwen4exp.embedding_length");u32(4);u32(hidden);
+    if (positions) {
+        str("qwen4exp.context_length");u32(4);u32(positions);
+        str("qwen4exp.rope.dimension_count");u32(4);u32(64U);
+        str("qwen4exp.rope.freq_base");u32(6);u32(std::bit_cast<std::uint32_t>(10000000.0F));
+    }
     out.resize((out.size()+31U)/32U*32U,char{0});
     return out;
 }
@@ -259,6 +266,89 @@ int main(int argc,char** argv) try {
             const auto picked=parse_deferred(args);
             require(picked.mtp.enabled && picked.mtp.sidecar==qwen_sidecar.string() &&
                     picked.mtp.sidecar_sha256==draft.sidecar_sha256,"all routes and tiers resolve the 1207 pin");
+        }
+
+        // A wide native request needs the same declared context on CLI and on the served MTP route.
+        const auto& path = qwen_model;
+        const auto long_args = [&](const char* capacity, bool http, bool opt_in) {
+            std::vector<std::string> args{"decode",path.string()};
+            args.insert(args.end(), 17U, "1");
+            args.insert(args.end(), {"--generate","16","--context",capacity,"--profile","exact"});
+            if (http) args.insert(args.end(), {"--http-batch","0","--http-serve"});
+            else args.emplace_back("--no-mtp");
+            if (opt_in) args.emplace_back("--unqualified-context");
+            return args;
+        };
+        write(path,target_gguf(40U,2048U,1048576U));
+        for (const bool http : {false,true}) {
+            for (const std::string tier : {"exact","fast","turbo"}) {
+                auto args=long_args("16384",http,false);
+                *std::find(args.begin(),args.end(),"exact")=tier;
+                if (!http) args.pop_back(); // remove the target-only override
+                env("STRIX_MTP_SURVIVAL_FEEDBACK","1");
+                env("STRIX_MTP_BURST_DEPTH","0");
+                const auto check_feedback=[&](bool eligible) {
+                    EffectiveConfig cfg;
+                    cfg.options=parse_deferred(args);
+                    const auto policy=mtp_burst_depth_policy(cfg.options);
+                    const auto* feedback=policy.find("survival_feedback");
+                    require(feedback && feedback->find("requested")->as_bool() &&
+                            feedback->find("eligible")->as_bool()==eligible &&
+                            feedback->find("identity")->as_string()==spec::dflash::burst_feedback_identity,
+                            "MTP feedback requires the admitted chained burst route");
+                    const auto config=serve::parse_json(effective_config_json(cfg));
+                    const auto* burst=config.find("mtp_burst_depth");
+                    require(burst && burst->dump()==policy.dump(),"HTTP and inspection agree on feedback");
+                };
+                check_feedback(false);
+                env("STRIX_MTP_BURST_DEPTH","1");
+                check_feedback(tier!="exact");
+                env("STRIX_MTP_CONTROLLER","survival");
+                check_feedback(false);
+                env("STRIX_MTP_CONTROLLER","");
+                env("STRIX_MTP_SURVIVAL_FEEDBACK","0");
+                require(!mtp_burst_depth_policy(parse_deferred(args)).find("survival_feedback"),
+                        "feedback off preserves the burst receipt");
+                env("STRIX_MTP_SURVIVAL_FEEDBACK","");
+                env("STRIX_MTP_BURST_DEPTH","");
+            }
+        }
+        require(qwen_description::resolve_described_model(gguf::read_file(path),1048576U)
+                    .effective_max_positions()==1048576U,"verified execution header");
+        for (const bool http : {false,true}) {
+            for (const auto* capacity : {"262145","524288","1048576"}) {
+                refuses([&] { (void)parse_deferred(long_args(capacity,http,false)); });
+                const auto o = parse_deferred(long_args(capacity,http,true));
+                require(o.position_limit()==1048576U && o.context_tokens==std::stoull(capacity) &&
+                        o.unqualified_context && o.mtp.enabled==http && o.rotary==RotaryDescriptor::native() &&
+                        o.rotary.canonical_bytes().empty(), "native long CLI/HTTP request");
+                EffectiveConfig config;
+                config.options=o;
+                const auto inspection=effective_config_json(config);
+                require(inspection.find("\"original_max\":1048576,\"effective_max\":1048576")!=std::string::npos &&
+                        inspection.find("\"longer_context_qualified\":false")!=std::string::npos,
+                        "native long positions have an unqualified receipt");
+            }
+            refuses([&] { (void)parse_deferred(long_args("1048577",http,true)); });
+        }
+        auto master=long_args("1048576",false,true);
+        master.insert(master.end(),{"--baseline","--rope-yarn","4"});
+        const auto off=parse(master);
+        require(off.rotary==RotaryDescriptor::native() && off.position_limit()==1048576U &&
+                !off.suppressed_yarn_request.empty(),"baseline keeps native limit and suppresses YaRN");
+        auto too_short=long_args("262145",false,true);
+        const auto count=std::find(too_short.begin(),too_short.end(),"--generate");
+        *std::next(count)="262144";
+        refuses([&] { (void)parse(too_short); });
+        auto implicit=too_short;
+        implicit.erase(std::find(implicit.begin(),implicit.end(),"--context"),implicit.end());
+        implicit.emplace_back("--no-mtp");
+        refuses([&] { (void)parse(implicit); });
+        for (const auto& data : {target_gguf(40U,2048U),target_gguf(40U,2048U,262144U),
+                                 target_gguf(48U,2560U,262144U),target_gguf(48U,2560U,1048576U)}) {
+            write(path,data);
+            refuses([&] { (void)parse_deferred(long_args("524288",false,true)); });
+            refuses([&] { (void)qwen_description::resolve_described_model(gguf::read_file(path),1048576U); });
         }
     }
     {

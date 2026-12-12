@@ -374,7 +374,11 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_SPLIT_HALF` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_SPLIT_KV` | flag | on | unclassified | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_STAGED_LANE_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DFLASH_SURVIVAL_FEEDBACK` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
+| `STRIX_DFLASH_TAP_BATCH` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_TAP_DEVICE_SYNC` | flag | off | exact | `docs/engine/speculative/block-drafter-levers.md` |
+| `STRIX_DFLASH_TAP_RING` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
+| `STRIX_DFLASH_TAP_TAIL` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_TOPK_ONEPASS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_WIDTH_ADAPT` | flag | on | exact | `docs/engine/speculative/burst-depth-and-block-drafter-contract.md` |
 | `STRIX_DISPATCH_FUSE` | flag | off | unclassified | `docs/engine/optimization-table.md` |
@@ -1567,6 +1571,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_SERVE_WIDE` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_STEP_LOGITS_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_MTP_SURVIVAL_ADAPT` | number | site | unclassified | `docs/getting-started/engine-reference.md` |
+| `STRIX_MTP_SURVIVAL_FEEDBACK` | text | site | profile | `docs/engine/speculative/burst-depth-and-block-drafter-contract.md` |
 | `STRIX_MTP_TILED_START` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_VERIFY_LOG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MTP_VERIFY_WIDTH_PROOF` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1683,6 +1688,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFIX_CACHE_DIGEST` | flag | off | unclassified | `docs/engine/prefill/prompt-batch.md` |
 | `STRIX_PREFIX_CACHE_DIGEST_COMPONENTS` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_PREFIX_CACHE_LOOKUP` | flag | on | unclassified | `docs/engine/serving/prefix-state-cache.md` |
+| `STRIX_PREFIX_CACHE_REPLAY_TAIL` | number | site | exact | `docs/engine/serving/prefix-state-cache.md` |
 | `STRIX_PREFIX_CACHE_ROW_CLASS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PRINT_DEVICE_PROFILE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PRINT_EXEC_PLAN` | text | site | unclassified | `docs/architecture/minimax-model-graph.es.md` |
@@ -1710,6 +1716,7 @@ Removal candidates, not proven dead.
 | `STRIX_PROMPT_BATCH_ROWS` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_PROMPT_BATCH_SHARED` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_PROMPT_STATE_DIGEST` | flag | off | unclassified | `docs/engine/prefill/prefill-state-receipts.md` |
+| `STRIX_PROMPT_TILE_MAX` | number | site | exact | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_PROMPT_WINDOW` | flag | on | unclassified | `docs/engine/prefill/prompt-batch.md` |
 | `STRIX_PROMPT_WINDOW_COHORT` | flag | on | unclassified | `docs/engine/prefill/prompt-batch.md` |
 | `STRIX_Q35_GDN_ROLLBACK` | choice | site | unclassified | **UNDOCUMENTED** |
@@ -2211,6 +2218,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_TOKEN_MEMO` | flag | on | unclassified | `docs/engine/serving/token-memo.md` |
 | `STRIX_SERVE_TOKEN_MEMO_ENTRIES` | number | site | unclassified | `docs/engine/serving/token-memo.md` |
 | `STRIX_SERVE_TOKEN_MEMO_MB` | number | site | unclassified | `docs/engine/serving/token-memo.md` |
+| `STRIX_SERVE_TOOL_DELTAS` | text | site | operational | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_TURBO_WIDE_PIPELINE` | text | site | profile | `docs/models/inkling2-mini/README.md` |
 | `STRIX_SERVE_UNIFIED_TOKEN_BUDGET` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_UNIFORM_VERIFY_WINDOWS` | number | site | unclassified | **UNDOCUMENTED** |
