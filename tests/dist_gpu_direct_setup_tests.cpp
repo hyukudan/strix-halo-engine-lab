@@ -94,15 +94,17 @@ void driver_state() {
         {mod + "gpu_stall_ms", "0"}, {"/sys/module/thunderbolt/parameters/clx", "N"}};
     const auto observe = [&] { return usb4_driver_state("cfg", [&](const std::string& path) { return values[path]; }); };
     const auto state = observe();
-    for (const auto* item : {"gpu_poll=-1", "completion=poll", "gpu_stall_ms=0", "gpu_poll_budget=256", "thunderbolt.clx=N",
-                             "throttling=unknown", "latency_qos_us=unknown"})
+    for (const auto* item : {"config.gpu_poll=-1", "module.gpu_poll=Y", "completion_inferred=poll", "module.gpu_stall_ms=0",
+                             "module.gpu_poll_budget=256", "thunderbolt.clx=N", "config.throttling=unknown", "config.latency_qos_us=unknown"})
         require(state.find(item) != std::string::npos, "missing driver attribute");
+    require(state.find("completion=") == std::string::npos, "claimed session completion mode");
     values["cfg/gpu_poll"] = "0";
     values["/sys/module/thunderbolt/parameters/clx"] = "1";
-    require(observe().find("WARNING: IRQ") != std::string::npos && observe().find("WARNING: CLx") != std::string::npos,
+    require(observe().find("completion_inferred=IRQ") != std::string::npos &&
+            observe().find("WARNING: IRQ") != std::string::npos && observe().find("WARNING: CLx") != std::string::npos,
             "IRQ or CLx misconfiguration went unreported");
     values.clear();
-    require(observe().find("completion=unknown") != std::string::npos, "invented driver mode");
+    require(observe().find("completion_inferred=unknown") != std::string::npos, "invented driver mode");
 }
 
 void descriptor() {
@@ -155,7 +157,7 @@ void setup() {
     const auto open = [&](unsigned count) { return usb4_gpu_direct(usb, topology, peer, {4, count}, &receipt); };
     (void)open(2);
     require(selected == std::vector<std::string>{"0-1.0/data0", "1-1.0/data0"}, "truncated before spreading");
-    require(hello_count == 1 && receipt.find("completion=poll") != std::string::npos, "mixed layout skipped HELLO or driver receipt");
+    require(hello_count == 1 && receipt.find("completion_inferred=poll") != std::string::npos, "mixed layout skipped HELLO or driver receipt");
     (void)open(3);
     require(groups == std::vector<std::uint32_t>{1, 2, 1}, "ring-to-cable binding");
     auto all = usb4_gpu_direct_all(usb, peer, {4, 2}, &receipt);

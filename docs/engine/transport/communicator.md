@@ -204,9 +204,13 @@ than the GPU-direct capacity).
   then applies the stream limit. Both ranks must use compatible setup code. They agree on the
   epoch, pool identity, route, geometry and prepost policy and verify the HELLO on each ring.
   The SGU ioctl layout and the 64-byte data header are unchanged.
-- **Startup diagnostics.** Each opened ring reports ConfigFS `gpu_poll`, the inherited module value,
-  effective polling or IRQ mode, `gpu_stall_ms`, `gpu_poll_budget`, `thunderbolt.clx`,
-  `throttling` and `latency_qos_us`. Unreadable values are marked unknown. For a controlled
+- **Startup diagnostics.** After opening each ring, setup samples ConfigFS
+  `config.gpu_poll` and `module.gpu_poll`. The receipt infers `completion_inferred`
+  from those values, using the module parameter when ConfigFS reads `-1`.
+  The UAPI does not report the active session mode. Configuration can change
+  between open and this observation. The snapshot also records `gpu_stall_ms`,
+  `gpu_poll_budget`, `thunderbolt.clx`, `throttling` and `latency_qos_us`.
+  Unreadable values are marked unknown. For a controlled
   latency trial the host owner can provision `gpu_poll=1` before open, `gpu_poll_budget=256`
   and `gpu_stall_ms=0` on both hosts. The last setting disables driver stall detection,
   so keep finite application and process deadlines. Record CLx and power policy. Setup
