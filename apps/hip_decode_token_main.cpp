@@ -4,6 +4,9 @@
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/core/mtp_launchers.hpp"
 #include "strix/dist/cooperative_head_hip.hpp"
+#include "strix/dist/lockstep_generation.hpp"
+#include "strix/dist/lockstep_target_hip.hpp"
+#include "strix/dist/lockstep_witness_hip.hpp"
 #include "strix/pair/executable_identity.hpp"
 #include "qwen_dflash_binding.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
@@ -1344,6 +1347,8 @@ static int run_decode_entry(
             "  --release-manifest FILE (HTTP only, no multi-input modes; verify assets rooted beside FILE)\n"
             "  --prefetch-q8-qsa-input (opt-in exact-tree Q8 input projections)\n"
             "  --prefetch-q8-shared-expert (opt-in exact-tree Q8 gate/up/down)\n"
+            "  --lockstep-rank 0|1|local [--lockstep-transport usb4gpu|usb4auto] [--lockstep-repeat N]\n"
+            "  --lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce [--lockstep-eager] [--lockstep-tp] [--lockstep-output-sum] [--lockstep-pulse-us N] [--lockstep-draft-tp off|ffn|all] [--lockstep-mtp-head]\n"
             "  --execution-mode eager|graph (default eager); --no-graph disables serial/MTP/DFlash replay\n"
             "  --deferred-moe-status (owned eager C1 completion before token publication)\n"
             "  --graph-workspace-bytes BYTES --graph-executable-bytes BYTES\n"
@@ -1357,6 +1362,7 @@ static int run_decode_entry(
         return 0;
     }
     // Separate from the prefill/handoff ranks. No pair placement or drafter defaults change.
+    const auto lockstep = strix::dist::lockstep::Options::take(argc, argv);
     std::optional<unsigned> coop_rank;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) != "--coop-head-rank") continue;
@@ -1414,6 +1420,16 @@ static int run_decode_entry(
     options.qwen_pair_native_tail = strix::qwen_pp::native_tail_requested();
     if (resident_requested && (strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
         throw std::invalid_argument("--pair-form selects its own executor; clear the legacy pair prefill/handoff switches");
+    if (lockstep.rank && (coop_rank || scoped || deploy_requested || strix::qwen_pp::pipe_enabled() ||
+        options.http_serve || options.tokens.empty() || options.generate_tokens < 2U || options.print_cache_family ||
+        strix::decode_cli::mtp_sampling(options.mtp) || options.session_options_requested || options.rtx_state_import ||
+        options.prompt_lookup || options.prefix_cache_host_bytes || options.prefix_cache_roundtrip ||
+        !options.reference_path.empty() || !options.raw_recording_path.empty() || !options.validation_final_state_path.empty() ||
+        !options.serving_prefix_files.empty() || options.teacher_forced_score || !options.logprob_token_ids.empty() ||
+        !options.dflash_rot_lut_pack.empty() || options.rotary.mode() != strix::RotaryMode::native ||
+        options.execution.integer_head != strix::DecodeIntegerHead::none ||
+        strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::acceptance))
+        throw std::invalid_argument("lockstep requires fresh standalone greedy generation of at least two tokens");
     if (coop_rank && (scoped || deploy_requested || strix::qwen_pp::pipe_enabled() || options.http_serve ||
         options.tokens.empty() || !options.generate_tokens || options.print_cache_family ||
         strix::qwen_dflash::arm(options) != strix::qwen_dflash::Arm::none))
@@ -1497,7 +1513,7 @@ static int run_decode_entry(
     }
     // The server has no serial fallback (it requires the MTP route): its setup error is reported as it is.
     // A pair rank must keep its agreed MTP contract, including on setup refusal.
-    bundle_retry.selected=options.mtp.enabled && !options.mtp_bundle_path.empty() && !options.http_serve && !pair_mtp_handoff;
+    bundle_retry.selected=options.mtp.enabled && !options.mtp_bundle_path.empty() && !options.http_serve && !pair_mtp_handoff && !lockstep.rank;
 #if defined(STRIX_MTP_MODEL_QUALIFICATION_RUNNER)
     options.mtp_cli_phase_retirement=false;
 #endif
@@ -1894,6 +1910,16 @@ static int run_decode_entry(
         {options, requested_environment, !target_input_export,
          strix::qwen_pp::pipe_enabled() || strix::decode_cli::disaggregate_http_requested(options)}, model, info, manifest,
         admitted_content, prompt_capabilities, prompt_memory);
+    if (lockstep.rank && effective.options.execution.mode == strix::DecodeExecutionMode::graph) {
+        auto& schedule = effective.options;
+        // The graph uses the graph aggregate status. Select only exact,
+        // device-input-safe operators from the shared capability profile.
+        schedule.prompt_capability = false;
+        effective.organization = strix::decode_cli::resolve_capability_profile(schedule, model, info, manifest,
+            strix::qwen_lever::Mode::exact, has_auto_a8_runtime, false);
+        schedule.deferred_moe_status = false;
+        if (!schedule.moe_wave_rows) throw std::invalid_argument("graph did not admit exact expert wave rows");
+    }
     options = effective.options;
     if (pair_mtp_handoff && !strix::decode_cli::mtp_tiled_prompt(options))
         throw std::invalid_argument("pair handoff MTP requires a resolved tiled prompt");
@@ -2093,6 +2119,22 @@ static int run_decode_entry(
     strix::decode_cli::validate_http_serving_memory(options,prompt_memory);
     if (options.print_effective_config) {
         auto config = strix::device::with_topology_field(strix::decode_cli::effective_config_json(effective));
+        if (lockstep.rank) {
+            auto json = strix::serve::parse_json(config);
+            json.set("lockstep_rank", lockstep.paired() ? std::to_string(*lockstep.rank) : "\"local\"");
+            json.set("lockstep_wire", "\"" + std::string(strix::dist::lockstep::wire_name(lockstep.wire)) + "\"");
+            json.set("lockstep_graph", lockstep.graph ? "true" : "false");
+            json.set("lockstep_draft_tp", std::to_string(unsigned(lockstep.trunk)));
+            json.set("lockstep_pulse_us", std::to_string(lockstep.pulse_us));
+            json.set("lockstep_columns", lockstep.columns ? "true" : "false");
+            json.set("lockstep_down_columns", lockstep.down_columns ? "true" : "false");
+            json.set("lockstep_output_columns", lockstep.output_columns ? "true" : "false");
+            json.set("lockstep_logits", lockstep.logit_witness ? "true" : "false");
+            json.set("lockstep_balance", lockstep.balance_tiles ? "true" : "false");
+            json.set("lockstep_mtp_head", lockstep.mtp_head ? "true" : "false");
+            json.set("lockstep_output_sum", lockstep.output_sum ? "true" : "false");
+            config = json.dump() + "\n";
+        }
         if (coop_rank) {
             auto json = strix::serve::parse_json(config);
             json.set("coop_head_requested", std::to_string(*coop_rank));
@@ -4134,6 +4176,28 @@ static int run_decode_entry(
     // --dflash DIR (qwen_dflash_binding.hpp): the acceptance arm wraps the serial steps' dispatcher; the speculation
     // arm is bound to the MTP route's parents below. Without the option nothing is built and the serial steps keep
     // their dispatcher.
+    std::unique_ptr<strix::dist::lockstep::LogitWitness> logit_witness;
+    std::unique_ptr<strix::HipSerialGraph> graph;
+    std::shared_ptr<const SharedWindowStream> lockstep_stream;
+    std::unique_ptr<strix::dist::lockstep::TargetSession> split_target;
+#include "hip_qwen_lockstep.inc"
+    if (lockstep.rank) {
+        const bool quantized_window = options.product_profile.profile == strix::profile::Name::fast &&
+            options.mtp.enabled && options.q4k_a8g32_gate_up && !a8_down_q51 && !a8_down_q80;
+        if ((options.product_profile.profile != strix::profile::Name::standard && !quantized_window) ||
+            (options.mtp.enabled ? !options.mtp.window_expert_union || !options.mtp.window_prefix :
+                !graph_mode || !lockstep.graph))
+            throw std::invalid_argument("lockstep needs a full exact or FAST Q4_K MTP window, or a serial exact device graph");
+        if ((lockstep.balance_tiles || lockstep.down_columns) && quantized_window)
+            throw std::invalid_argument("split down and tile balancing require a floating-point expert union");
+        if (lockstep.mtp_head && (!options.mtp.enabled || !options.mtp.draft_chain ||
+            strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::speculation))
+            throw std::invalid_argument("--lockstep-mtp-head needs the native MTP chain");
+        if (lockstep.paired() && options.mtp.enabled) {
+            lockstep_stream = std::make_shared<const SharedWindowStream>(false);
+            split_target = open_lockstep(lockstep_stream->stream);
+        }
+    }
     std::unique_ptr<strix::qwen_dflash::Binding> dflash_binding;
     std::unique_ptr<strix::qwen_dflash::Speculation> dflash_speculation;
     strix::qwen_dflash::validate(options);
@@ -4144,13 +4208,13 @@ static int run_decode_entry(
         break;
     case strix::qwen_dflash::Arm::speculation:
         dflash_speculation = std::make_unique<strix::qwen_dflash::Speculation>(options, model, manifest,
-            model_residency.binding(), compiled);
+            model_residency.binding(), compiled, split_target ? split_target->draft() : nullptr,
+            lockstep_stream ? lockstep_stream->stream : nullptr, lockstep.rank.has_value());
         break;
     case strix::qwen_dflash::Arm::none:
         break;
     }
     strix::EagerExecutionDispatcher& dispatcher = dflash_binding ? dflash_binding->dispatcher() : target_dispatcher;
-    std::unique_ptr<strix::HipSerialGraph> graph;
     if (graph_mode) {
         strix::GraphMemoryRequest graph_memory;
         graph_memory.workspace_bytes_per_instance = options.execution.graph_workspace_bytes;
@@ -4158,6 +4222,7 @@ static int run_decode_entry(
         graph_memory.capture_peak_bytes = options.execution.graph_capture_peak_bytes;
         graph_memory.budget_bytes = options.execution.graph_budget_bytes;
         graph = std::make_unique<strix::HipSerialGraph>(compiled, launcher_catalog, experiment_owner, graph_memory);
+        if (lockstep.paired()) split_target = open_lockstep(static_cast<hipStream_t>(graph->stream()));
     }
     // --image-rows: the images of the prompt for the whole run (shared image prompt hooks, Qwen spec binding).
     std::unique_ptr<strix::HipImagePrompt> image_prompt;
@@ -5009,6 +5074,7 @@ static int run_decode_entry(
         auto parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
             experiment_owner, launcher_catalog, std::move(owned_ple), ple_history_hash_contract);
         parents->assets = ple_mtp_assets;
+        if (split_target) parents->draft_selector = split_target->selector();
         // --dflash speculation arm: the request's state (HTTP: slot 0) proposes from the block drafter.
         if (dflash_speculation) dflash_speculation->bind(*parents);
         if (compiled_prefill && !strix::decode_cli::mtp_tiled_prompt(options)) {
@@ -5177,6 +5243,10 @@ static int run_decode_entry(
                     request_parents->resources, window_memory->scratch, window_memory->scope, std::static_pointer_cast<const void>(window_memory),
                     union_bytes ? strix::q51_known_rows::Workspace{window_memory->union_scratch,
                         std::static_pointer_cast<const void>(window_memory)} : strix::q51_known_rows::Workspace{}));
+                if (split_target)
+                    owners.back()->bind_lockstep(split_target->binding(), [&](std::size_t step) {
+                        return dflash_speculation && dflash_speculation->observes(step);
+                    });
                 if (identified_build && !options.profile_device_product.empty() && (window_rows == 4U || window_rows == 8U)) {
                     const auto identity = std::string(strix::spec::mtp_verify_proof_schema) + '|' +
                         std::string(build) + '|' + model_identity + '|' + options.profile_device_product + '|' +
@@ -5424,7 +5494,7 @@ static int run_decode_entry(
         // Batched decoding: cohort requests on the tiled prompt (one slot per request) or --http-batch N.
         std::size_t batch_slots = tiled_route && !options.mtp.cohort.empty() ? 1U + options.mtp.cohort.size()
             : strix::decode_cli::ordinary_http_batch_slots(options);
-        std::shared_ptr<const SharedWindowStream> batch_stream;
+        std::shared_ptr<const SharedWindowStream> batch_stream = lockstep_stream;
         std::vector<std::unique_ptr<CohortStack>> batch_stacks;
         std::function<bool()> batch_memory_ok;
         if (options.http_serve && tiled_route) {
@@ -5930,7 +6000,8 @@ static int run_decode_entry(
                     strix::sha256_file_content(golden,strix::FileHashPolicy::cached));
             });
         }
-        for (std::uint32_t repeat = 0; repeat < options.mtp.sample_repeats; ++repeat) {
+        const auto repeats = lockstep.rank ? lockstep.repeats : options.mtp.sample_repeats;
+        for (std::uint32_t repeat = 0; repeat < repeats; ++repeat) {
             if (repeat) {
                 if (ple_reclaimer) {
                     ple_turn = ple_reclaimer->begin_turn();
@@ -5938,6 +6009,9 @@ static int run_decode_entry(
                 }
                 strix::initialize_hip_fresh_runtime_memory(memory.scratch(), memory.state());
                 session = fresh_session;
+                // The predictor allocation belongs to the completed request.
+                // Its QSA leases must retire with that owner.
+                if (lockstep.rank) parents->resources.qsa_committed_pool.reset();
             }
             request_options.mtp.sample_seed = options.mtp.sample_seed + repeat;
             strix::decode_cli::run_mtp_decode_bridge(request_options, model, compiled, parents, session, direct_dispatcher,
@@ -5955,6 +6029,8 @@ static int run_decode_entry(
                 , {}, {}, false
 #endif
                 , [&] { bundle_retry.target_mutated=true; });
+            if (split_target) split_target->finish(std::cerr);
+            if (logit_witness) logit_witness->finish(std::cerr);
             if (ple_turn) ple_turn->finish();
             std::cout.flush();
         }
@@ -6608,6 +6684,27 @@ static int run_decode_entry(
             generation_eos;
         bitcalc.prepare(model.vocab_size, options.tokens.size(), options.generate_tokens);
         request.emission_hook = bitcalc.hook();
+        if (lockstep.rank) {
+            if (!graph || request.emission_hook || known_prefix_backend || prefill_digest ||
+                strix::mtp_step_logits_digest_enabled())
+                throw std::invalid_argument("lockstep graph requires scalar greedy generation without logits observers");
+            const auto fresh = session;
+            strix::dist::lockstep::GreedyContinuation::Advance advance;
+            if (split_target) advance = [&](std::uint32_t token, std::uint64_t position) {
+                if (session.next_position != position) throw std::logic_error("lockstep position drift");
+                const auto messages = model.hidden_layers *
+                    (split_target->binding().routed_messages() + split_target->binding().attention_messages()) + 1U;
+                return graph->execute_greedy(session, token, split_target->binding(), messages);
+            };
+            strix::dist::lockstep::GreedyContinuation continuation(backend, std::move(advance));
+            continuation.run(request, lockstep.repeats, [&] {
+                strix::initialize_hip_fresh_runtime_memory(memory.scratch(), memory.state());
+                session = fresh;
+            }, std::cout);
+            if (split_target) split_target->finish(std::cerr);
+            if (logit_witness) logit_witness->finish(std::cerr);
+            return 0;
+        }
         const auto plain_sampler = strix::decode_cli::mtp_sampling(options.mtp)
             ? strix::decode_cli::make_mtp_sampler(strix::decode_cli::mtp_sampling_policy(options.mtp), options.mtp)
             : nullptr;

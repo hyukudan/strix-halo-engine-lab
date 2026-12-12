@@ -6888,7 +6888,7 @@ int main() { return 0; }"
         target_include_directories(strix-hip-mtp-model-qualification PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
         # Same link closure as strix-hip-decode-token: the runner compiles the same main.
         target_link_libraries(strix-hip-mtp-model-qualification PRIVATE
-            strix_hip_runtime strix_mtp_projection_component_fixtures strix_serve strix_serve_json strix_assets
+            strix_hip_runtime strix_lockstep strix_mtp_projection_component_fixtures strix_serve strix_serve_json strix_assets
             strix_qwen_model_description strix_device_profile strix_native_batch_owner
             strix_spec_dflash_post_mix_hip strix_hip_rot_lut)
         # Large state snapshots are diagnostic-only. Prefer the system SHA-256

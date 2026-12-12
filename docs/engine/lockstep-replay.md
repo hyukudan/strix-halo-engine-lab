@@ -109,3 +109,34 @@ Omit it to keep eager pair execution.
 * The `inkling-lockstep-v1` line reports per-pass visits, head exchanges,
   captures, launches, generated IDs and state digest. Compare corresponding
   passes, including accepted counts and round counts.
+
+## Qwen4 sparse binding
+
+The standalone greedy decoder accepts `--lockstep-rank local|0|1`.
+Use `local` for the one-device control. On physical peers set
+`--lockstep-transport usb4gpu|usb4auto`, supply identical prompt IDs and
+use the same admitted checkpoint and drafter assets. This path requires a
+fresh request. It excludes sampling, serving, restored sessions and custom
+rotary policies. Use `--lockstep-repeat N` to repeat generation with the
+loaded weights.
+
+* With `--no-mtp`, use the resident serial graph and device PLE gather.
+  For native verification, the compact chain can split its selector with
+  `--lockstep-mtp-head`. For block verification, use the admitted DFlash2
+  bundle and a fixed width. The pair exchanges ranked candidates before
+  applying the local selector. `--lockstep-draft-tp off|ffn|all` controls
+  trunk partitioning.
+* `--lockstep-tp` partitions recurrent and indexed attention heads within
+  the all-visible indexer budget. The native output projection consumes
+  reassembled heads. `--lockstep-output-columns` splits complete output dots
+  with a second join. `--lockstep-output-sum` changes the reduction and
+  requires a reduced wire. `--lockstep-down-tp` distributes expert down
+  columns after activation exchange and requires exact slots.
+* Use `--lockstep-logits` for one diagnostic pass. It retains head inputs
+  in stream order, then projects and hashes the FP32 vocabulary for each
+  retained row outside the generation loop. Compare every ordinal and
+  digest, including padded verification rows. This diagnostic is separate
+  from throughput measurement.
+* Read the cumulative `lockstep-target-v1` counters on both ranks. A
+  reduced wire changes the numerical contract even with an exact base
+  profile. It remains experimental pending held-out quality qualification.
