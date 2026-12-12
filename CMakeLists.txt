@@ -145,6 +145,17 @@ if(STRIX_ENABLE_CUDA_TRELLIS AND (NOT STRIX_ENABLE_CUDA_DS41 OR NOT STRIX_FAMILY
 endif()
 option(STRIX_BACKEND_CPU "Build the CPU backend scaffold (src/cpu) and its host tests" OFF)
 option(STRIX_USE_OPENSSL_SHA256 "Use OpenSSL for full-file SHA-256 verification" OFF)
+option(STRIX_USE_RDMA_TRANSPORT "Build the RoCEv2 RDMA host transport (rdma-listen/rdma-connect); needs the rdma-core headers and libibverbs" ON)
+set(STRIX_HAVE_RDMA OFF)
+if(STRIX_USE_RDMA_TRANSPORT AND UNIX AND NOT APPLE)
+    find_path(STRIX_INFINIBAND_INCLUDE_DIR infiniband/verbs.h)
+    find_library(STRIX_IBVERBS_LIBRARY NAMES ibverbs)
+    if(STRIX_INFINIBAND_INCLUDE_DIR AND STRIX_IBVERBS_LIBRARY)
+        set(STRIX_HAVE_RDMA ON)
+    else()
+        message(STATUS "rdma-core headers or libibverbs not found: the RDMA transport is stubbed out (TCP and USB4 unaffected)")
+    endif()
+endif()
 option(STRIX_CHECK_KERNEL_SCRATCH "Fail the build when a kernel's private scratch/spills exceed tools/kernel_scratch_allowance.txt (known kernels: their record in tools/kernel_scratch_known.txt)" OFF)
 # Post-build check of every amdgcn code object linked into target (tools/check_kernel_scratch.py).
 # Records measured on one toolchain only (e.g. tools/kernel_scratch_known_node.txt for the ROCm node build of the
@@ -8041,7 +8052,7 @@ endif()
 
 if(STRIX_ENABLE_HIP_RUNTIME)
     # Two-rank distributed runtime: transports and the device-buffer communicator.
-    add_library(strix_dist STATIC src/dist_communicator.cpp src/dist_gpu_direct.cpp src/dist_gpu_direct_setup.cpp
+    add_library(strix_dist STATIC src/dist_communicator.cpp src/dist_rdma.cpp src/dist_gpu_direct.cpp src/dist_gpu_direct_setup.cpp
         src/dist_gpu_direct_copy.hip src/dist_host_copy.hip src/dist_staged_ready.hip src/linux_gpu_queue.cpp
         src/xport/device_crc32c.hip)
     target_include_directories(strix_dist PUBLIC include)
@@ -8051,6 +8062,13 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     target_compile_definitions(strix_dist PUBLIC $<$<COMPILE_LANGUAGE:CXX>:__HIP_PLATFORM_AMD__=1>)
     find_package(Threads REQUIRED)
     target_link_libraries(strix_dist PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}" Threads::Threads PRIVATE strix_serve strix_dist_stream)
+    if(STRIX_HAVE_RDMA)
+        target_include_directories(strix_dist SYSTEM PRIVATE "${STRIX_INFINIBAND_INCLUDE_DIR}")
+        target_link_libraries(strix_dist PRIVATE "${STRIX_IBVERBS_LIBRARY}")
+        target_compile_definitions(strix_dist PRIVATE STRIX_HAVE_RDMA=1)
+    else()
+        target_compile_definitions(strix_dist PRIVATE STRIX_HAVE_RDMA=0)
+    endif()
     strix_target_warnings(strix_dist)
     target_link_libraries(strix_hip_runtime PUBLIC strix_dist)
     add_executable(strix-dist-tcp-probe apps/dist_tcp_probe_main.cpp)

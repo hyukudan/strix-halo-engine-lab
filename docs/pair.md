@@ -70,7 +70,8 @@ PerfOpt on/off only on the same kernel.
 - Transport internals: [two-rank communicator](engine/transport/communicator.md),
   [direct GPU transport over USB4](architecture/16-direct-gpu-transport.md),
   [multi-node and USB4 architecture](architecture/12-multi-node-and-usb4.md),
-  [USB4 controller recovery](engine/transport/usb4-controller-recovery.md).
+  [USB4 controller recovery](engine/transport/usb4-controller-recovery.md),
+  [RoCE v2 RDMA host transport](engine/transport/communicator.md#roce-v2-rdma-host-transport) (`rdma-listen` / `rdma-connect`).
 - DeepSeek transport and prefill exchange defaults: [production defaults](models/deepseek-v4.1/production-defaults.md),
   [long contexts on two nodes](models/deepseek-v4.1/long-context.md).
 

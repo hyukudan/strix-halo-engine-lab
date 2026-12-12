@@ -2019,6 +2019,13 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_SCREENED_LM_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_SHARED_DOWN_NARROW` | flag | on | unclassified | `docs/README.md` |
 | `STRIX_QWEN_YARN_MTP` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
+| `STRIX_RDMA_DEV` | text | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_GID_INDEX` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_INLINE_BYTES` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_QP_TIMEOUT` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_SGID_IP` | text | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_SLOT_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_SPIN_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RECURRENT_STATE` | text | site | fast | `docs/engine/recurrent-state.md` |
 | `STRIX_RECURRENT_STATE_ACCUM` | text | site | turbo | `docs/engine/recurrent-state.md` |
 | `STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT` | flag | off | unclassified | **UNDOCUMENTED** |

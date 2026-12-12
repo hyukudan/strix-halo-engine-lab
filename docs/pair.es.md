@@ -67,7 +67,8 @@ PerfOpt activado/desactivado solo con el mismo kernel.
 - Internos del transporte: [comunicador de dos ranks](engine/transport/communicator.md),
   [transporte GPU directo por USB4](architecture/16-direct-gpu-transport.md),
   [arquitectura multinodo y USB4](architecture/12-multi-node-and-usb4.md),
-  [recuperación del controlador USB4](engine/transport/usb4-controller-recovery.md).
+  [recuperación del controlador USB4](engine/transport/usb4-controller-recovery.md),
+  [transporte de host RDMA RoCE v2](engine/transport/communicator.md#roce-v2-rdma-host-transport) (`rdma-listen` / `rdma-connect`).
 - Valores predeterminados de transporte e intercambio de prefill de DeepSeek:
   [valores predeterminados de producción](models/deepseek-v4.1/production-defaults.md),
   [contextos largos en dos nodos](models/deepseek-v4.1/long-context.md).

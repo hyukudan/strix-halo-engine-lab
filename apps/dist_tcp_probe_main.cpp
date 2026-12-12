@@ -2,6 +2,7 @@
 // whole messages over the distributed runtime's transports.
 //   rank 0: strix-dist-tcp-probe listen PORT [SIZES...]       | usb4 0 DEV[,DEV...] [SIZES...] | auto 0 [SIZES...]
 //   rank 1: strix-dist-tcp-probe connect HOST PORT [SIZES...] | usb4 1 DEV[,DEV...] [SIZES...] | auto 1 [SIZES...]
+//   rank 0: strix-dist-tcp-probe rdma-listen PORT [SIZES...]   (RoCEv2; rdma-connect HOST PORT on rank 1)
 // "auto" pairs every live USB4 stream by handshake (usb4_host_auto) and prints the topology receipt.
 // STRIX_PROBE_GAPS_US=0,100,1000,3000 sets the idle gaps before each round trip (default 0).
 // STRIX_PROBE_KEEPALIVE_US=N fills each gap with 64-byte exchanges every N us instead of sleeping (an
@@ -32,7 +33,7 @@ std::vector<std::string> split(const std::string& text) {
 
 int main(int argc, char** argv) try {
     if (argc < 3) {
-        std::cerr << "usage: strix-dist-tcp-probe listen PORT [SIZES...] | connect HOST PORT [SIZES...] | usb4 RANK DEV[,DEV] [SIZES...]\n";
+        std::cerr << "usage: strix-dist-tcp-probe listen PORT [SIZES...] | connect HOST PORT [SIZES...] | rdma-listen PORT [SIZES...] | rdma-connect HOST PORT [SIZES...] | usb4 RANK DEV[,DEV] [SIZES...]\n";
         return 2;
     }
     const std::string mode = argv[1];
@@ -42,6 +43,8 @@ int main(int argc, char** argv) try {
     int next = 0;
     if (mode == "listen") { transport = strix::dist::tcp_listen(static_cast<std::uint16_t>(std::stoi(argv[2])), timeout); leader = true; next = 3; }
     else if (mode == "connect") { transport = strix::dist::tcp_connect(argv[2], static_cast<std::uint16_t>(std::stoi(argv[3])), timeout); next = 4; }
+    else if (mode == "rdma-listen") { transport = strix::dist::rdma_listen(static_cast<std::uint16_t>(std::stoi(argv[2])), timeout); leader = true; next = 3; }
+    else if (mode == "rdma-connect") { transport = strix::dist::rdma_connect(argv[2], static_cast<std::uint16_t>(std::stoi(argv[3])), timeout); next = 4; }
     else if (mode == "usb4") { transport = strix::dist::usb4_host(split(argv[3])); leader = std::string(argv[2]) == "0"; next = 4; }
     else if (mode == "auto") {
         strix::dist::Usb4AutoOptions options;
