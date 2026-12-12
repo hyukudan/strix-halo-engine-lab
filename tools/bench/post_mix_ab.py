@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local HIP post-mix and bounded prefix A/B. Run from a clean checkout after the device is free.
+"""Local HIP post-mix, prefill tile and bounded prefix A/B. Run from a clean checkout after the device is free.
 
 Run --help for inputs. The build check needs no device. A live run compiles and checks the
 production tap owner before starting the engine. All receipts, logs and prompts stay private.
@@ -35,15 +35,19 @@ SWITCH = {
     "tail": "STRIX_DFLASH_TAP_TAIL",
     "feedback": "STRIX_DFLASH_SURVIVAL_FEEDBACK",
     "replay": "STRIX_PREFIX_CACHE_REPLAY_TAIL",
+    "tile": "STRIX_PROMPT_TILE_MAX",
 }
+DRAFT_ARMS = ("ring", "batch", "tail", "feedback")
+PREFILL_ID = ("prefill_identity", "prefill_identity_hash", "prefill_options_active")
+LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DIAGNOSTICS = (
     "STRIX_PREFIX_CACHE_DIGEST", "STRIX_PREFIX_CACHE_DIGEST_COMPONENTS",
     "STRIX_FINAL_STATE_DIGEST", "STRIX_PROMPT_STATE_DIGEST", "STRIX_MTP_STEP_LOGITS_DIGEST",
 )
 SHA = re.compile(r"[0-9a-f]{64}")
-SUMMARY = re.compile(r"mtp-step-logits summary stream=\S+ begin=(\d+) end=(\d+) count=(\d+) "
+SUMMARY = re.compile(r"mtp-step-logits summary stream=(\S+) begin=(\d+) end=(\d+) count=(\d+) "
                      r"vocab=(\d+) coverage=(\S+) sha256=(\S+)")
-STEPS = re.compile(r"mtp-step-logits committed stream=\S+ position=(\d+) vocab=(\d+) sha256=(\S+)")
+STEPS = re.compile(r"mtp-step-logits committed stream=(\S+) position=(\d+) vocab=(\d+) sha256=(\S+)")
 POINTS = ("block_input", "post_mix_stream0", "post_mix_stream_mean")
 
 
@@ -148,12 +152,17 @@ def prompts(ids, arm, count):
     return turns
 
 
-def settings(arm, candidate, diagnostic, base):
+def settings(arm, candidate, diagnostic, base, tile_max=0):
     switches = {name: name in base or (candidate and name == arm) for name in SWITCH}
     if arm == "replay":
-        env = {SWITCH[arm]: "64" if candidate else "0", "STRIX_PREFIX_CACHE_INTERMEDIATE_LIMIT": "1"}
+        env = {SWITCH[arm]: "64" if candidate else "0", "STRIX_PREFIX_CACHE_INTERMEDIATE_LIMIT": "1",
+               SWITCH["tile"]: "2048"}
+    elif arm == "tile":
+        env = {SWITCH[arm]: str(tile_max or 8192) if candidate else "0"}
     else:
-        env = {key: str(int(switches[name])) for name, key in SWITCH.items() if name != "replay"}
+        env = {SWITCH[name]: str(int(switches[name])) for name in DRAFT_ARMS}
+        if tile_max:
+            env[SWITCH["tile"]] = str(tile_max)
         if diagnostic:
             env["STRIX_DFLASH_GRAPH_TRACE"] = "1"
     if diagnostic:
@@ -180,15 +189,16 @@ def signature(result, prompt, count, log, diagnostic):
     sig.update({k: s[k] for k in (*fields, "final_state_position", "final_state_components")})
     summaries = SUMMARY.findall(log)
     require(len(summaries) == 1, "need one complete MTP ledger per request")
-    begin, end, rows, vocab, coverage, digest = summaries[0]
+    stream, begin, end, rows, vocab, coverage, digest = summaries[0]
     start = len(prompt) - 1
     require(coverage == "COMPLETE" and (int(begin), int(end), int(rows)) == (start, start + count, count)
             and int(vocab) > max(ids) and int(end) == sig["final_state_position"], "wrong ledger frontier")
     chain = bytes(32)
     steps = STEPS.findall(log)
-    require(len(steps) == count and steps[0][2] == s["terminal_logits_digest"], "lost prompt logits")
-    for pos, (source, width, row) in enumerate(steps, start):
-        require(pos == int(source) and width == vocab and SHA.fullmatch(row), "gap in committed logits")
+    require(len(steps) == count and steps[0][3] == s["terminal_logits_digest"], "lost prompt logits")
+    for pos, (owner, source, width, row) in enumerate(steps, start):
+        require(owner == stream and pos == int(source) and width == vocab and SHA.fullmatch(row),
+                "gap or wrong stream in committed logits")
         chain = hashlib.sha256(chain + pos.to_bytes(8, "little") + bytes.fromhex(row)).digest()
     require(digest == chain.hex(), "step logits digest did not recompute")
     sig.update(chain=digest, vocab=int(vocab))
@@ -224,8 +234,11 @@ def check_head(log, switches, diagnostic):
     return {"stats": stats, "head": h}
 
 
-def check_same_outputs(left, right):
-    require(left["route"] == right["route"], "route, arithmetic or capacity changed")
+def check_same_outputs(left, right, *, compare_tiles=False):
+    a, b = dict(left["route"]), dict(right["route"])
+    if compare_tiles:
+        require(a.pop("T") > b.pop("T"), "the ceiling did not reduce the admitted tile")
+    require(a == b, "route, arithmetic or capacity changed")
     require(left["turns"].keys() == right["turns"].keys(), "different request lists")
     for name, turn in left["turns"].items():
         a, b = turn["signature"], right["turns"][name]["signature"]
@@ -234,7 +247,9 @@ def check_same_outputs(left, right):
 
 
 def check_pair(left, right, arm, diagnostic):
-    check_same_outputs(left, right)
+    check_same_outputs(left, right, compare_tiles=arm == "tile")
+    if arm == "tile":
+        return
     if arm == "replay":
         for run, expected in ((left, 8192), (right, 10240)):
             require(run["turns"]["cold"]["cached"] == 0 and run["turns"]["edit"]["cached"] == expected,
@@ -247,12 +262,12 @@ def check_pair(left, right, arm, diagnostic):
         require(b["launches"] < a["launches"], "no reduction in tap launches")
     if arm == "tail":
         require(b["rows"] < a["rows"], "no reduction in prompt rows tapped")
-    if arm == "feedback" and diagnostic:
+    if arm == "feedback":
         require(right["head"]["width_planner"]["applied"] > 0, "no applied width cuts in this workload")
 
 
 def get(url, timeout):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    with LOOPBACK.open(url, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -260,13 +275,14 @@ def get(url, timeout):
 def launch(args, command_line, env, log, directory):
     base = f"http://127.0.0.1:{args.port}"
     with socket.socket() as test:
+        test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         test.bind(("127.0.0.1", args.port))
     process = subprocess.Popen(command_line, cwd=ROOT, env=env, stdout=log, stderr=log)
     try:
         until = time.monotonic() + args.timeout
         while process.poll() is None and time.monotonic() < until:
             try:
-                with urllib.request.urlopen(base + "/health", timeout=2):
+                with LOOPBACK.open(base + "/health", timeout=2):
                     break
             except OSError:
                 time.sleep(0.25)
@@ -314,15 +330,40 @@ def complete(base, prompt, count, timeout):
     request = urllib.request.Request(base + "/v1/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
     start = time.monotonic()
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with LOOPBACK.open(request, timeout=timeout) as response:
         return stream_result(response, start, count)
+
+
+def check_route(config, profile, context, limit):
+    require(config["profile"]["profile"] == profile, "resolved a different profile")
+    require(config["http_slots"]["route"] == "single" and config["http_slots"]["slots"] == 1, "wrong slot mode")
+    # "admitted" is the CLI prompt decision. HTTP creates its own tiled owner before the first request.
+    require(not config["error"] and config["serve_automatic_prefill"] and
+            config["context"] == context and config["T"] > 0, "automatic HTTP tiled route refused")
+    if limit:
+        policy = config["prompt_tile_limit"]
+        require(policy["identity"] == "prompt-tile-max@1" and policy["automatic"] and
+                policy["rows"] == config["T"] == limit, "requested tile not admitted")
+    else:
+        require("prompt_tile_limit" not in config, "unexpected tile ceiling")
+    return {k: config[k] for k in ("context", "T", "prefill_profile", "decode_profile",
+                                   "numerical_profile_pair_identity", "kv", *PREFILL_ID)}
+
+
+def check_loaded(directory, route, profile):
+    caps = json.loads((directory / "capabilities.json").read_text(encoding="utf-8"))
+    require(caps["profile"]["profile"] == profile and all(caps[k] == route[k] for k in ("kv", *PREFILL_ID)),
+            "live profile, KV or prefill policy differs from inspection")
+    log = (directory / "server.log").read_text(errors="replace")
+    loaded = re.findall(r"Qwen serve-prefill: automatic T(\d+) context=(\d+)", log)
+    require(set(loaded) == {(str(route["T"]), str(route["context"]))}, "tile or context changed after inspection")
 
 
 def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
     directory = args.out / (label + ("-on" if candidate else "-off"))
     directory.mkdir()
     print(directory.name, flush=True)
-    enabled, extra = settings(args.arm, candidate, diagnostic, args.base)
+    enabled, extra = settings(args.arm, candidate, diagnostic, args.base, args.tile_max)
     env = {**common, **extra}
     argv = [str(args.binary), str(args.model), "--prompt-ids", str(args.out / "calibration.ids"),
             "--generate", str(args.generate), "--profile", args.profile, "--context", str(args.context),
@@ -330,7 +371,7 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
             "--session-cache", "off"]
     if args.context > 8192:
         argv += ["--unqualified-context"]
-    if cache_off:
+    if cache_off or args.arm == "tile":
         argv += ["--prefix-cache", "off"]
     elif args.arm == "replay":
         argv += ["--prefix-cache-host-bytes", str(args.cache_bytes), "--prefix-cache-every", "4096",
@@ -345,24 +386,23 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
     write(directory / "effective.json", config)
     # The standard column selected by --profile exact is serialized as "default".
     profile = "default" if args.profile == "exact" else args.profile
-    require(config["profile"]["profile"] == profile, "resolved a different profile")
-    require(config["http_slots"]["route"] == "single" and config["http_slots"]["slots"] == 1, "wrong slot mode")
-    require(config["admitted"] and config["context"] == args.context and config["T"] > 0, "tiled route refused")
+    route = check_route(config, profile, args.context, int(extra.get(SWITCH["tile"], 0)))
     if cache_off:
         require(not config["prefix_cache"]["enabled"] and config["T"] == 2048, "wrong cold reference")
     elif args.arm == "replay":
         p = config["prefix_cache"]
-        require(p["budget"] == args.cache_bytes and config["T"] == 2048 and
+        require(p["enabled"] and p["budget"] == args.cache_bytes and config["T"] == 2048 and
+                p["replay_admission"] == "runtime-admission-required" and
                 int(p["replay_tail_requested"]) == (64 if candidate else 0), "need fixed cache budget and T=2048")
-    else:
+    elif args.arm in DRAFT_ARMS:
         req = config["dflash_schedule_requests"]
         require(all(req[key] is enabled[k] for k, key in
                     (("ring", "tap_ring"), ("batch", "tap_batch"), ("tail", "tap_tail"),
                      ("feedback", "survival_feedback"))), "wrong draft request in effective configuration")
-    data = {"turns": {}, "route": {k: config[k] for k in
-            ("context", "T", "prefill_profile", "decode_profile", "numerical_profile_pair_identity", "kv")}}
+    data = {"turns": {}, "route": route}
     path = directory / "server.log"
     with path.open("wb") as stream, launch(args, argv, env, stream, directory) as base:
+        check_loaded(directory, route, profile)
         with path.open("rb") as reader:
             reader.seek(0, 2)
             for name, prompt, size in turns:
@@ -377,11 +417,12 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
                 require(not s.get("state_cache_capture_refusal"), "capture declined")
                 if cache_off or args.arm != "replay":
                     require(cached == 0, "unexpected cached prompt")
+                sig["prefill"] = {k: s[k] for k in PREFILL_ID}
                 data["turns"][name] = dict(signature=sig, cached=cached, **elapsed, prompt_ms=s["prefill_ms"],
                                            decode_ms=s["decode_ms"], proposed=s["mtp_proposed"], accepted=s["mtp_accepted"])
             if args.arm == "replay" and not cache_off:
                 write(directory / "cache.json", get(base + "/v1/cache/stats", 30))
-    if args.arm != "replay":
+    if args.arm in DRAFT_ARMS:
         data.update(check_head(path.read_text(errors="replace"), enabled, diagnostic))
     write(directory / "result.json", data)
     return data
@@ -398,7 +439,7 @@ def assets(args):
             files.append(bundle.parent / opts["--mtp-golden"])
     else:
         files.append(sidecar)
-    if args.arm != "replay":
+    if args.arm in DRAFT_ARMS:
         files += [args.draft / "config.json", *sorted(args.draft.glob("*.safetensors*"))]
         require(any(f.suffix == ".safetensors" for f in files), "missing draft weights")
         if args.profile != "exact":
@@ -416,20 +457,28 @@ def interleave(args, env, turns, diagnostic):
             ref = diagnostic[active]
             require(row["route"] == ref["route"], "route changed with diagnostics disabled")
             for name, turn in row["turns"].items():
-                require(turn["signature"]["ids"] == ref["turns"][name]["signature"]["ids"],
-                        f"MISMATCH {name} with diagnostics disabled")
+                require(all(value == ref["turns"][name]["signature"][key]
+                            for key, value in turn["signature"].items()), f"MISMATCH {name} with diagnostics disabled")
             pair[active] = row
         check_pair(pair[False], pair[True], args.arm, False)
         results.append(pair)
 
     metrics = {}
-    for name, _, requested in turns[1:]:
+    for name, prompt, requested in turns[1:]:
         stats = {}
         for key in ("wall_ms", "first_text_ms", "prompt_ms", "decode_ms", "post_first_ms"):
             off, on = ([p[active]["turns"][name][key] for p in results] for active in (False, True))
             a, b = statistics.median(off), statistics.median(on)
             stats[key] = dict(off=off, on=on, off_median=a, on_median=b, off_over_on=a / b,
+                              off_mad=statistics.median(abs(x - a) for x in off),
+                              on_mad=statistics.median(abs(y - b) for y in on),
                               paired_delta_ms=[y - x for x, y in zip(off, on)])
+            if key == "prompt_ms":
+                for active, side, ms in ((False, "off", a), (True, "on", b)):
+                    cached = diagnostic[active]["turns"][name]["cached"]
+                    stats[key][side + "_cached"] = cached
+                    stats[key][side + "_computed_tok_s"] = (len(prompt) - cached) * 1000 / ms
+                    stats[key][side + "_logical_tok_s"] = len(prompt) * 1000 / ms
             if key == "post_first_ms":
                 post_first = (requested or args.generate) - 1
                 stats[key].update(off_tok_s=post_first * 1000 / a, on_tok_s=post_first * 1000 / b)
@@ -448,11 +497,13 @@ def main():
     parser.add_argument("--rounds", type=int, default=5, help="timed no-model passes per shape")
     parser.add_argument("--power", help="operator-recorded power mode and limit, required for device runs")
     parser.add_argument("--model", type=Path, help="target GGUF with the pinned MTP sidecar beside it")
-    parser.add_argument("--draft", type=Path, help="post-mix draft directory, unused for replay")
+    parser.add_argument("--draft", type=Path, help="post-mix draft directory, omit for replay and tile")
     parser.add_argument("--prompt", type=Path, help="private plain-text token IDs, whitespace separated")
     parser.add_argument("--arm", choices=SWITCH, help="single lever under test")
-    parser.add_argument("--base", choices=tuple(SWITCH)[:-1], nargs="*", default=[],
+    parser.add_argument("--base", choices=DRAFT_ARMS, nargs="*", default=[],
                         help="leave these other draft levers on in both arms")
+    parser.add_argument("--tile-max", type=int, choices=(2048, 4096, 8192, 16384), default=0,
+                        help="tile arm candidate ceiling (default 8192), or fixed tile on both draft arms")
     parser.add_argument("--rows", type=int, default=12351)
     parser.add_argument("--generate", type=int, default=256)
     parser.add_argument("--context", type=int, default=16384)
@@ -464,6 +515,19 @@ def main():
     args = parser.parse_args()
     require(1 <= args.rounds <= 100 and args.pairs >= 0 and args.pairs % 2 == 0, "invalid rounds or pairs")
     require(args.check_build or (args.power and args.power.strip()), "record the power state")
+    if not (args.check_build or args.fixture_only):
+        require(args.arm and args.model and args.prompt and bool(args.draft) == (args.arm in DRAFT_ARMS),
+                "supply --arm --model --prompt and --draft only for draft arms")
+        require(args.arm not in args.base and (args.arm in DRAFT_ARMS or not args.base), "inconsistent switch set")
+        if args.arm == "replay":
+            require(args.tile_max in (0, 2048) and args.rows == 12351, "replay needs T2048 and 12351 prompt IDs")
+            args.tile_max = 2048
+        if args.arm == "tile":
+            args.tile_max = args.tile_max or 8192
+            require(args.tile_max < 16384 and args.rows >= 2 * args.tile_max,
+                    "need a smaller tile and at least two tiles of input")
+            require(args.tile_max != 8192 or args.context >= 32768, "T16384 control needs context >= 32768")
+        require(args.generate >= 16 and args.rows + args.generate <= args.context, "invalid generation budget")
     for key in ("binary", "model", "prompt", "draft", "out", "rocm"):
         path = getattr(args, key)
         if path is not None:
@@ -480,16 +544,12 @@ def main():
         write(args.out / "host.json", dict(commit=command(["git", "rev-parse", "HEAD"]), kernel=platform.release(),
               power=args.power, iommu_perfopt=perfopt.read_text().strip() if perfopt.is_file() else "unavailable",
               device_selection={k: env[k] for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES") if k in env},
-              profile=args.profile, arm=args.arm, base=args.base, pairs=args.pairs))
+              profile=args.profile, arm=args.arm, base=args.base, tile_max=args.tile_max, pairs=args.pairs))
     prepare(args, env)
     if args.check_build or args.fixture_only:
         print("Build check passed" if args.check_build else "No-model checks passed")
         return
 
-    require(args.arm and args.model and args.prompt and (args.arm == "replay" or args.draft),
-            "supply --arm --model --prompt and, for draft arms, --draft")
-    require(args.arm not in args.base and (args.arm != "replay" or not args.base), "inconsistent switch set")
-    require(args.generate >= 16 and args.rows + args.generate <= args.context, "invalid generation budget")
     files = assets(args)
     write(args.out / "assets.json", files)
     ids = list(map(int, args.prompt.read_text(encoding="utf-8").split()))
@@ -506,7 +566,8 @@ def main():
     require(host["commit"] == command(["git", "rev-parse", "HEAD"]) and
             not command(["git", "status", "--porcelain"]), "checkout changed during comparison")
     result = dict(host=host, device=(args.out / "device.log").read_text(encoding="utf-8").strip(),
-                  route=diagnostic[True]["route"], rows=args.rows, generated=args.generate,
+                  route=diagnostic[True]["route"], control_route=diagnostic[False]["route"],
+                  rows=args.rows, generated=args.generate,
                   identity="EXACT within selected profile", pairs=args.pairs, timing=metrics)
     write(args.out / "comparison.json", result)
     print(json.dumps(result, indent=2, allow_nan=False))

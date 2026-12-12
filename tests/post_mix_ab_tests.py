@@ -15,6 +15,17 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "bench"))
 import post_mix_ab as ab
 
+PREFILL = dict(prefill_identity="base", prefill_identity_hash="3" * 16, prefill_options_active=[])
+
+
+def effective(tile, cap=0):
+    config = dict(profile={"profile": "default"}, admitted=False, serve_automatic_prefill=True, error="",
+                  T=tile, context=16384, http_slots=dict(route="single", slots=1), kv={}, decode_profile="base",
+                  prefill_profile="base", numerical_profile_pair_identity="id", **PREFILL)
+    if cap:
+        config["prompt_tile_limit"] = dict(automatic=True, rows=cap, identity="prompt-tile-max@1")
+    return config
+
 
 def response():
     s = dict(token_ids=[1, 7], prefill_ms=20.0, decode_ms=5.0, sampling="greedy", mtp_cycles=1,
@@ -41,7 +52,8 @@ def sample(arm, active):
     counts = dict(launches=20, rows=100, bytes=400)
     if active and arm != "replay":
         counts.update(launches=10, rows=50, bytes=200)
-    return dict(turns=turns, route={"T": 2048}, head=dict(taps=counts, width_planner=dict(applied=1)))
+    return dict(turns=turns, route={"T": 8192 if arm == "tile" and not active else 2048},
+                head=dict(taps=counts, width_planner=dict(applied=1)))
 
 
 class Checks(unittest.TestCase):
@@ -73,12 +85,39 @@ class Checks(unittest.TestCase):
 
     def test_one_switch(self):
         for arm in ab.SWITCH:
-            base = [] if arm in ("ring", "replay") else ["ring"]
+            base = ["ring"] if arm in ab.DRAFT_ARMS and arm != "ring" else []
             for diag in (False, True):
                 a, b = [ab.settings(arm, flag, diag, base)[1] for flag in (False, True)]
                 self.assertEqual({k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}, {ab.SWITCH[arm]})
                 for k in ab.DIAGNOSTICS:
                     self.assertEqual(k in a, diag)
+                if arm == "replay":
+                    self.assertEqual(a[ab.SWITCH["tile"]], "2048")
+                if arm == "tile":
+                    self.assertEqual(b[ab.SWITCH["tile"]], "8192")
+        for active in (False, True):
+            self.assertEqual(ab.settings("batch", active, False, [], 4096)[1][ab.SWITCH["tile"]], "4096")
+
+    def test_http_owner(self):
+        config = effective(8192)
+        route = ab.check_route(config, "default", 16384, 0)
+        self.assertEqual(route["T"], 8192)
+        for bad in (dict(config, admitted=True, serve_automatic_prefill=False), dict(config, error="failed"),
+                    dict(config, context=8192), effective(2048, 2048)):
+            self.assertRaises(ValueError, ab.check_route, bad, "default", 16384, 0)
+        self.assertRaises(ValueError, ab.check_route, effective(2048, 8192), "default", 16384, 8192)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            caps = dict(profile=config["profile"], kv=config["kv"], **PREFILL)
+            ab.write(path / "capabilities.json", caps)
+            for tile in (2048, 8192):
+                (path / "server.log").write_text(f"Qwen serve-prefill: automatic T{tile} context=16384\n")
+                if tile == 8192:
+                    ab.check_loaded(path, route, "default")
+                else:
+                    self.assertRaises(ValueError, ab.check_loaded, path, route, "default")
+            ab.write(path / "capabilities.json", dict(caps, kv={"precision": "other"}))
+            self.assertRaises(ValueError, ab.check_loaded, path, route, "default")
 
     def test_step_chain(self):
         result, log = response()
@@ -87,7 +126,8 @@ class Checks(unittest.TestCase):
         self.assertEqual(verify(log)["ids"], [1, 7])
         for text in ("", log + log, log.replace("COMPLETE", "NO-REFERENCE"),
                      log.replace("begin=2", "begin=1"), log.replace("position=2", "position=1"),
-                     log.replace("e" * 64, "f" * 64), log.replace("count=2", "count=1")):
+                     log.replace("e" * 64, "f" * 64), log.replace("count=2", "count=1"),
+                     log.replace("stream=0x1", "stream=0x2", 1)):
             self.assertRaises(ValueError, verify, text)
         result["strix"]["final_state_components"].clear()
         self.assertRaises(ValueError, verify, log)
@@ -135,18 +175,20 @@ class Checks(unittest.TestCase):
                 wrong = deepcopy(b)
                 wrong["turns"]["cold"]["signature"][key] = "wrong"
                 self.assertRaises(ValueError, ab.check_pair, a, wrong, arm, True)
-            self.assertRaises(ValueError, ab.check_pair, a, dict(b, route={}), arm, False)
+            self.assertRaises(ValueError, ab.check_pair, a, dict(b, route=dict(b["route"], kv="other")), arm, False)
 
     def test_interleave(self):
         args = SimpleNamespace(arm="ring", pairs=4, generate=256)
         references = {flag: sample(args.arm, flag) for flag in (False, True)}
-        turns = [("warmup", [], 16), ("cold", [], None)]
+        turns = [("warmup", [], 16), ("cold", [1] * 1000, None)]
         def run(*args):
             return deepcopy(references[args[3]])
         with patch.object(ab, "run", side_effect=run) as mock:
             stats = ab.interleave(args, {}, turns, references)
             self.assertEqual(list(stats), ["cold"])
             self.assertEqual(stats["cold"]["decode_ms"]["off_over_on"], 1.25)
+            self.assertEqual(stats["cold"]["prompt_ms"]["on_computed_tok_s"], 50000)
+            self.assertEqual(stats["cold"]["prompt_ms"]["off_mad"], 0)
             self.assertEqual([a.args[3] for a in mock.call_args_list], [False, True, True, False] * 2)
         with patch.object(ab, "run", return_value=sample("ring", False)):
             self.assertRaises(ValueError, ab.interleave, args, {}, turns, references)
@@ -155,27 +197,28 @@ class Checks(unittest.TestCase):
         # Exercise the actual receipt files, inspection and log cursor with independent request ledgers.
         with tempfile.TemporaryDirectory() as temp:
             args = SimpleNamespace(out=Path(temp), binary="engine", model="model", context=16384, cache_bytes=4096,
-                                   profile="exact", port=8080, arm="replay", base=[], generate=2, timeout=1)
+                                   profile="exact", port=8080, arm="replay", tile_max=0, base=[], generate=2, timeout=1)
             calls = []
 
             def inspect(argv, **kwargs):
                 tail = kwargs["env"][ab.SWITCH["replay"]]
-                config = dict(profile={"profile": "default"}, admitted=True, T=2048, context=args.context,
-                              http_slots=dict(route="single", slots=1), kv={}, decode_profile="base",
-                              prefill_profile="base", numerical_profile_pair_identity="id",
-                              prefix_cache=dict(enabled="--prefix-cache-host-bytes" in argv, budget=4096,
-                                                replay_tail_requested=tail))
+                config = effective(2048, int(kwargs["env"][ab.SWITCH["tile"]]))
+                config["prefix_cache"] = dict(enabled="--prefix-cache-host-bytes" in argv, budget=4096,
+                                              replay_tail_requested=tail, replay_admission="runtime-admission-required")
                 return SimpleNamespace(returncode=0, stdout=json.dumps(config), stderr="")
 
             @contextmanager
             def launch(_, argv, env, stream, directory):
                 calls.append(argv)
+                ab.write(directory / "capabilities.json", dict(profile={"profile": "default"}, kv={}, **PREFILL))
+                stream.write(b"Qwen serve-prefill: automatic T2048 context=16384 tile-max=2048\n")
+                stream.flush()
                 yield stream
 
             def complete(stream, prompt, count, timeout):
                 result, log = response()
                 result["usage"]["prompt_tokens_details"] = {"cached_tokens": 0}
-                result["strix"].update(profile={"profile": "default"}, mtp_proposed=1, mtp_accepted=0)
+                result["strix"].update(profile={"profile": "default"}, mtp_proposed=1, mtp_accepted=0, **PREFILL)
                 stream.write(log.encode())
                 stream.flush()
                 return result, dict(wall_ms=30.0, first_text_ms=25.0, post_first_ms=5.0)

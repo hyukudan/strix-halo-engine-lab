@@ -5,6 +5,16 @@ schedule with its off switch. It leaves all defaults unchanged. Run from a clean
 strict release build of `strix-hip-decode-token` from that checkout and the matching ROCm installation.
 Set `ROCM_PATH` for a nonstandard installation. The compiler must support HIP wave32 for gfx1151.
 
+For the Q4K/A8 route use one binary for the entire sweep. The configure step can also use an
+existing build with matching options.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRIX_ENABLE_HIP_RUNTIME=ON -DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DSTRIX_HIP_ARCHS=gfx1151 -DSTRIX_WARNINGS_AS_ERRORS=ON
+cmake --build build --target strix-hip-decode-token
+```
+
 The following build check requires neither a GPU nor a model. Choose a fresh private output directory
 outside the checkout for each command. `OUT` is the parent of those directories.
 
@@ -46,6 +56,7 @@ python3 -B tools/bench/post_mix_ab.py --binary build/strix-hip-decode-token \
 | `tail` | Fewer tapped rows in the server. A short prompt after the long one checks that the floor resets. |
 | `feedback` | Observed forecast trials, planning and a live cut. Inspect squared error per reached row, accepted histogram, width choices and fallback counts. |
 | `replay` | Omit `--draft`. A separate cache-off run and an exact edited-suffix restore at the expected frontier are required. |
+| `tile` | Omit `--draft`. Compare the native automatic owner against the stated smaller ceiling. Both sides must serve the same full request and agree on every identity check. |
 
 Use `--pairs 0` for just the diagnostic comparisons. The default four pairs alternate order after
 the identity gate. Each load gets a discarded first request. Diagnostic runs check all token IDs,
@@ -53,8 +64,22 @@ the terminal prompt logits, every committed FP32 vocabulary-row hash, its recomp
 the complete state digests and components. Draft runs require graph capture and reuse. Timed runs
 omit digest and graph tracing and must reproduce the same IDs. Use `--base ring` with `--arm batch`
 to test batching with ring storage fixed on both sides. Change the profile only in a separate run.
+Use `--tile-max 8192` on a draft arm to require T8192 in both runs. The harness verifies the actual
+server tile and context against inspection and the live capabilities against the inspected policies.
 
-The replay case uses T=2048, a fixed byte budget and one optional checkpoint. It edits token
+For T16384 versus T8192 use a private input of at least 32,768 IDs. The runtime still has to admit
+the larger owner. The control uses normal selection. The candidate sets only
+[`STRIX_PROMPT_TILE_MAX`](../../docs/engine/prefill/known-prefix-prefill.md#bound-the-automatic-tile).
+The harness refuses a fallback to the same tile or below the requested one.
+
+```sh
+python3 -B tools/bench/post_mix_ab.py --binary build/strix-hip-decode-token \
+  --model "$MODEL" --prompt "$IDS" --power "$POWER" --profile exact \
+  --arm tile --rows 32768 --context 33280 --tile-max 8192 --out "$OUT/tile"
+```
+
+The replay case caps automatic admission at T2048 on both arms and the uncached reference.
+It uses a fixed byte budget and one optional checkpoint. It edits token
 12,287 of 12,351 (zero-based), invalidating the final mark at 12,288. The unchanged ladder should
 restore 8,192 rows. The 64-token guard should restore 10,240. The test stops if the expected
 checkpoint was unavailable. Check the cold publication cost as well as the edited turn.
@@ -63,5 +88,7 @@ Read `comparison.json` together with each arm's effective configuration, capabil
 logs and result. The first-text time excludes empty policy events. The post-first rate divides
 the remaining tokens by the interval between first and last committed server publications.
 It is separate from the engine decode time, prompt time and total client wall time. Compare
-paired deltas and medians across prompt classes and lengths, including noise and cold costs.
+paired deltas and median absolute deviations across prompt classes and lengths, including noise and
+cold costs. Prompt rates use the entire engine prompt interval. Logical rate counts all input IDs.
+Computed rate excludes the restored prefix. Keep prompt, answer and post-first rates separate.
 An identity check or a shorter kernel interval alone cannot qualify a default.
