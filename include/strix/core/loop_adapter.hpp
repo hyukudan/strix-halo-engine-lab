@@ -720,12 +720,24 @@ inline void require_loop_start(bool slots_configured, unsigned committed, unsign
     if (committed || pending) throw std::logic_error("load_loop_adapter: reset the single-pass sequence first");
 }
 
+inline void require_fixed_loop_exit(const LoopPlan& plan) {
+    if (plan.selective() || plan.exit != LoopExit::fixed)
+        throw std::invalid_argument("looped depth: the depth adapter requires fixed exit, no selective exit");
+}
+
 // Rows inside a thinking block (the extrapolation's row gate): the row of the opening token and every row after it
 // up to, not including, the closing token. The state carries across windows of one sequence (advance after commit).
 struct ThinkingRows {
     std::uint32_t open = ~0U, close = ~0U;
     bool inside = false;
     [[nodiscard]] bool enabled() const { return open != ~0U && close != ~0U; }
+    void validate(std::uint32_t vocab) const {
+        if ((open == ~0U) != (close == ~0U))
+            throw std::invalid_argument("thinking rows require both opening and closing token IDs");
+        if (!enabled()) return;
+        if (open == close) throw std::invalid_argument("thinking token IDs must be distinct");
+        if (open >= vocab || close >= vocab) throw std::invalid_argument("thinking token ID outside vocabulary");
+    }
     static constexpr std::size_t mask_rows = std::numeric_limits<std::uint64_t>::digits;
 
     // Both representations preview the window. Only the caller committing it advances inside.

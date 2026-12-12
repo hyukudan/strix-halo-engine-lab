@@ -26,6 +26,7 @@
 #include <initializer_list>
 #include <optional>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -103,6 +104,9 @@ core::LayerSet a4w4_layers(unsigned layers);
 const core::NullSite* dense_null_site(unsigned layers, unsigned width);
 strix::attn::KvBf16Window kv_shadow_window();
 void linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s, const WideScratch& wide, const Iu4Scratch& iu4);
+void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s);
+void linear_ready(const Tensor& w, const float* x, bool ready, float* out, unsigned rows, hipStream_t s,
+                  const WideScratch& wide, const Iu4Scratch& iu4);
 void group_ready(std::initializer_list<std::pair<const Tensor*, float*>> members, const float* x, bool ready, unsigned rows,
                  hipStream_t s, const WideScratch& wide, const Iu4Scratch& iu4);
 void mlp_ready(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, float* h, float* out, unsigned rows, hipStream_t s,
@@ -312,16 +316,46 @@ struct HipEngine::Impl {
         std::vector<LoopLayer> layers;                // by physical layer (empty lora / no mixer: none)
         std::vector<std::vector<Layer>> pass_layers;  // [pass - 1][layer - first]: weights of L, own state
         float *anchor = nullptr, *m_prev = nullptr, *ns = nullptr, *na = nullptr, *ta = nullptr, *t = nullptr,
-              *delta = nullptr, *site = nullptr, *g = nullptr, *u = nullptr;
+              *delta = nullptr, *g = nullptr, *u = nullptr;
         std::uint8_t* think_dev = nullptr;
-        std::uint8_t* think_host = nullptr;  // pinned, rows of the window
-        std::vector<std::pair<void*, std::size_t>> state;  // per-pass KV / GDN allocations (zeroed by reset)
-        std::vector<void*> owned;                          // every other allocation of the loop
+        struct DeviceFree { void operator()(void* p) const noexcept { (void)hipFree(p); } };
+        struct HostFree { void operator()(void* p) const noexcept { (void)hipHostFree(p); } };
+        std::unique_ptr<std::uint8_t, HostFree> think_host;  // pinned, rows of the window
+        std::vector<std::pair<void*, std::size_t>> state;  // non-owning, zeroed once by reset_state
+        std::vector<std::unique_ptr<void, DeviceFree>> owned;
         core::loop_bytes::Footprint bytes;
-        ~LoopData() {
-            for (const auto& allocation : state) (void)hipFree(allocation.first);
-            for (auto* p : owned) (void)hipFree(p);
-            if (think_host) (void)hipHostFree(think_host);
+
+        template <typename Elem> Elem* loop_alloc(std::size_t size, bool is_state) {
+            Elem* p = nullptr;
+            HK(hipMalloc(&p, size));
+            owned.push_back(std::unique_ptr<void, DeviceFree>(p));
+            if (is_state) state.emplace_back(p, size);
+            else HK(hipMemset(p, 0, size));  // padded scratch rows may be read by the row buckets
+            return p;
+        }
+        float* loop_f32(const std::vector<float>& v, unsigned visits = 1U) {
+            const auto size = core::loop_bytes::mul(v.size(), sizeof(float));
+            bytes.adapter_weight(size, visits);
+            auto* p = loop_alloc<float>(size, false);
+            HK(hipMemcpy(p, v.data(), size, hipMemcpyHostToDevice));
+            return p;
+        }
+        Tensor loop_gain(const std::vector<float>& v, unsigned visits = 1U) {  // FP32 gain of the shared rmsnorm
+            Tensor tensor;
+            tensor.data = reinterpret_cast<std::uint8_t*>(loop_f32(v, visits));
+            tensor.inputs = unsigned(v.size()); tensor.outputs = 1U; tensor.fmt = 0U; tensor.bytes = tensor.row_bytes = v.size() * 4U;
+            return tensor;
+        }
+        Tensor loop_rows(const core::AdapterMatrix& m, unsigned visits = 1U) {  // BF16 rows of the shared dense family
+            std::vector<std::uint16_t> h(m.w.size());
+            for (std::size_t i = 0; i < h.size(); ++i) h[i] = numeric::bf16_bits::float_to_bf16(m.w[i]);
+            Tensor tensor;
+            tensor.bytes = core::loop_bytes::mul(h.size(), sizeof(std::uint16_t));
+            bytes.adapter_weight(tensor.bytes, visits);
+            tensor.data = loop_alloc<std::uint8_t>(tensor.bytes, false);
+            HK(hipMemcpy(tensor.data, h.data(), tensor.bytes, hipMemcpyHostToDevice));
+            tensor.inputs = m.cols; tensor.outputs = m.rows; tensor.fmt = 30U; tensor.row_bytes = std::size_t(m.cols) * 2U;
+            return tensor;
         }
     } lp;
 
@@ -338,7 +372,14 @@ struct HipEngine::Impl {
         bool operator==(const FfnBinding&) const = default;
     };
     std::uint64_t ffn_workspace_generation = 0;
-    std::optional<::strix::serve::ForwardGraphs<FfnBinding, 16>> ffn_graphs;
+    using FfnGraphs = ::strix::serve::ForwardGraphs<FfnBinding, 16>;
+    std::optional<FfnGraphs> ffn_graphs;
+    struct LoopWindow {
+        bool fuse;
+        _Float16* xh_pre;
+        FfnGraphs::Programs* programs;
+        const float* carry = nullptr;
+    };
 
     ~Impl() {
         if (stream) (void)hipStreamSynchronize(stream);
@@ -382,7 +423,8 @@ struct HipEngine::Impl {
 
     void load(const std::string& path);
 
-    void reset_state();
+    void reset_state(LoopData& data);
+    void reset_state() { reset_state(lp); }
 
     std::size_t qkv_round_stride() const { return std::size_t{opt.packed_rows} * GC; }
     std::size_t scalar_round_stride() const { return std::size_t{opt.packed_rows} * GH; }
@@ -654,46 +696,12 @@ struct HipEngine::Impl {
                             const std::uint16_t* k, const std::uint16_t* v, unsigned slots_cap, unsigned live_requests);
 
     // ---- looped depth -------------------------------------------------------------------------------------------------
-    template <class T> T* loop_alloc(std::size_t bytes, bool state) {
-        T* p = nullptr;
-        alloc0(&p, bytes);
-        HK(hipMemsetAsync(p, 0, bytes, stream));
-        if (state) lp.state.emplace_back(p, bytes);
-        else lp.owned.push_back(p);
-        return p;
-    }
-    float* loop_f32(const std::vector<float>& v, unsigned visits = 1U) {
-        const auto bytes = core::loop_bytes::mul(v.size(), sizeof(float));
-        lp.bytes.adapter_weight(bytes, visits);
-        auto* p = loop_alloc<float>(bytes, false);
-        HK(hipMemcpy(p, v.data(), bytes, hipMemcpyHostToDevice));
-        return p;
-    }
-    Tensor loop_gain(const std::vector<float>& v, unsigned visits = 1U) {  // FP32 gain of the shared rmsnorm
-        Tensor t;
-        t.data = reinterpret_cast<std::uint8_t*>(loop_f32(v, visits));
-        t.inputs = unsigned(v.size()); t.outputs = 1U; t.fmt = 0U; t.bytes = t.row_bytes = v.size() * 4U;
-        return t;
-    }
-    Tensor loop_rows(const core::AdapterMatrix& m, unsigned visits = 1U) {  // BF16 rows of the shared dense family
-        if (m.cols % 16U != 0U) throw std::invalid_argument("loop adapter: projection inputs must be a multiple of 16");
-        std::vector<std::uint16_t> h(m.w.size());
-        for (std::size_t i = 0; i < h.size(); ++i) h[i] = numeric::bf16_bits::float_to_bf16(m.w[i]);
-        Tensor t;
-        t.bytes = core::loop_bytes::mul(h.size(), sizeof(std::uint16_t));
-        lp.bytes.adapter_weight(t.bytes, visits);
-        t.data = loop_alloc<std::uint8_t>(t.bytes, false);
-        HK(hipMemcpy(t.data, h.data(), t.bytes, hipMemcpyHostToDevice));
-        t.inputs = m.cols; t.outputs = m.rows; t.fmt = 30U; t.row_bytes = std::size_t(m.cols) * 2U;
-        return t;
-    }
-
     std::string load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack, const core::ThinkingRows& think);
 
     void loop_lora(const LoopLayer* ad, core::AdapterSite s, unsigned slot, const float* in, float* out, unsigned n);
     void loop_add(float* acc, const float* rhs, std::size_t count);
 
-    void loop_layer(Layer& y, unsigned l, unsigned n, unsigned pos, const LoopLayer* ad, unsigned slot);
+    void loop_layer(Layer& y, core::LayerVisit visit, unsigned n, unsigned pos, const LoopLayer* ad, LoopWindow& window);
 
     HipRowsOut run_looped(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
                           bool packed);

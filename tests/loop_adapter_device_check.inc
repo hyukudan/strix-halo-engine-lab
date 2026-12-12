@@ -101,7 +101,7 @@ int run(unsigned rows, unsigned width, std::mt19937& g, double limit) {
         sc::rms_norm_reference(crow(state), mnorm, u);
         sc::low_rank_row(u, mix_a, mix_b, ones, row(delta_m), tmp, false);
         // extrapolation of m = state from ref; rows 1, 4, 7, ... are not thinking rows (row 0 and row 63 are)
-        thinking[r] = r % 3U == 1U ? 0U : 1U;
+        thinking[r] = r % 3U == 1U && r != 64U ? 0U : 1U;
         sc::loopcd_row_reference(crow(state), crow(ref), 0.15F, thinking[r] != 0U, row(want_c));
     }
     float *d_anchor = up(anchor), *d_ns = up(ns), *d_delta = up(delta_e), *d_gs = up(gate_state), *d_gm = up(gate_mix);
@@ -155,6 +155,7 @@ int main() {
     fail += run(3, 1000, g, limit);  // a width that is not a multiple of the block
     fail += run(63, 5120, g, limit);  // inline mask: one short of the mask width
     fail += run(64, 5120, g, limit);  // inline mask: full width, bit 63 set
+    fail += run(65, 5120, g, limit);  // byte flags: row 64 active beyond the inline mask
     std::puts(fail == 0 ? "loop adapter device check PASS (limit 1e-5)" : "loop adapter device check FAIL");
     return fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

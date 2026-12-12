@@ -93,6 +93,20 @@ The binding selects the exact BF16 attention walk, refuses split attention and
 shadow KV overrides and disables MTP. Inspection reports the plan before device
 execution. Adapter qualification remains pending.
 
+For this decoder, `--profile` overrides `STRIX_PROFILE` for both loop selection
+and prefill. With the model specification, `--profile quality --loop auto`
+selects the declared default depth. Use `--loop off` for native depth.
+`--loop-adapter FILE` and `--loop-think OPEN,CLOSE` require a changed schedule.
+The delimiter IDs must be distinct and in the vocabulary. The loop receipt
+reports the depth's `omega`, both IDs (null when omitted) and whether
+extrapolation is enabled for thinking rows.
+
+Generation keeps the fixed `--gen N` budget by default. To include a terminal
+token and stop there, use `--stop-token ID` or `--stop-on-eos` for the GGUF
+`tokenizer.ggml.eos_token_id`. An explicit ID takes precedence. Either option
+disables resident pipelining. Speculative verification stops at the first
+terminal selection, including one inside an accepted draft.
+
 ## Observing generated repetition
 
 The shared serial generation CLI accepts `--loop-guard off|observe`. HTTP generation

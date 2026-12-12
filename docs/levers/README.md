@@ -586,7 +586,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_PREFILL_MOE_V2_PIPE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_MOE_V2_Q8` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_PREFILL_MOE_V2_SIGNS` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_PREFILL_MOE_WINDOW_CAP` | number | site | unclassified | `README.md` |
+| `STRIX_DS41_PREFILL_MOE_WINDOW_CAP` | number | site | unclassified | `docs/results.es.md` |
 | `STRIX_DS41_PREFILL_OVERLAP` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_O_A8_FUSED` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_O_B_ONE` | text | site | unclassified | `docs/measured-gains.es.md` |
@@ -1700,6 +1700,7 @@ Removal candidates, not proven dead.
 | `STRIX_PROBE_STAGED` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_STAGED_READY` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_SYNC` | flag | on | diagnostic | `docs/engine/transport/communicator.md` |
+| `STRIX_PROFILE` | text | site | unclassified | `docs/engine/loop-and-quality.md` |
 | `STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS` | integer | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PROMPT_BATCH` | flag | on | unclassified | `docs/README.md` |
 | `STRIX_PROMPT_BATCH_AUTO` | text | site | unclassified | `docs/engine/optimization-table.md` |

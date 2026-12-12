@@ -73,6 +73,13 @@ bool refuses(const std::function<void()>& f) {
 void thinking_masks() {
     using strix::core::ThinkingRows;
     ThinkingRows cursor{7U, 8U};
+    ThinkingRows{}.validate(9U);
+    cursor.validate(9U);
+    check(refuses([] { ThinkingRows{7U, 7U}.validate(9U); }), "equal thinking IDs refused");
+    check(refuses([] { ThinkingRows{9U, 7U}.validate(9U); }), "opening ID at vocab refused");
+    check(refuses([] { ThinkingRows{7U, 10U}.validate(9U); }), "closing ID past vocab refused");
+    check(refuses([] { ThinkingRows{7U, ~0U}.validate(9U); }), "missing closing ID refused");
+    check(refuses([] { ThinkingRows{~0U, 7U}.validate(9U); }), "missing opening ID refused");
     for (unsigned n : {1U, 16U, 63U, 64U, 65U}) {
         std::vector<std::uint32_t> ids(n, 2U);
         std::vector<std::uint8_t> flags(n);
@@ -112,6 +119,10 @@ void thinking_masks() {
 void state_admission() {
     using namespace strix::core;
     require_loop_start(false, 0, 0);
+    auto depth = plan(4);
+    require_fixed_loop_exit(depth);
+    depth.exit_threshold = 0.5;
+    check(depth.selective() && refuses([&] { require_fixed_loop_exit(depth); }), "selective fixed-depth plan refused");
     check(refuses<std::logic_error>([] { require_loop_start(true, 0, 0); }), "slots before adapter refused");
     check(refuses<std::logic_error>([] { require_loop_start(false, 1, 0); }), "single-pass prefix before adapter refused");
     check(refuses<std::logic_error>([] { require_loop_start(false, 0, 1); }), "pending window before adapter refused");
