@@ -423,6 +423,7 @@
 {"src/xport/bulk_crc32c.hpp", 0x6544b865fda8d066ULL},
 {"src/xport/busy_telemetry.hpp", 0x20191357045efe60ULL},
 {"src/xport/channel.hpp", 0x1ca0e54549618a53ULL},
+    {"src/xport/channel_bytes.hpp", 0xa28dd3171ccc6e06ULL},
 {"src/xport/channel_communicator.hpp", 0x0f8b7a4bd8186192ULL},
 {"src/xport/channel_device.hpp", 0x689bfc5373fbe2faULL},
 {"src/xport/channel_hip.hpp", 0xd60311667e42de7aULL},
