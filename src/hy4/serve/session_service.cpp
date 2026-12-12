@@ -8,6 +8,7 @@
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/serial_session_service.hpp"
+#include "strix/serve/stop_tokens.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/weight/tensor_map.hpp"
 #include <algorithm>
@@ -226,9 +227,12 @@ Options parse_options(std::span<const std::string> arguments) {
 }
 
 PackFacts read_pack_facts(const Options& options) {
+    if (options.gguf.empty()) return {};
+    return pack_facts(options, gguf::read_file(options.gguf));
+}
+
+PackFacts pack_facts(const Options& options, const gguf::FileInfo& info) {
     PackFacts facts;
-    if (options.gguf.empty()) return facts;
-    const auto info = gguf::read_file(options.gguf);
     const auto* arch = info.find_metadata("general.architecture");
     if (!arch || arch->string_value.value_or("") != kArchitecture)
         throw std::invalid_argument(options.gguf + ": not a " + std::string(kArchitecture) + " pack");
@@ -236,9 +240,15 @@ PackFacts read_pack_facts(const Options& options) {
     if (!tmpl || !tmpl->string_value) throw std::invalid_argument(options.gguf + ": the pack carries no tokenizer.chat_template");
     facts.dialect = sv::hy4_chat_dialect(*tmpl->string_value);
     facts.dialect_from_pack = true;
-    if (const auto* eos = info.find_metadata("tokenizer.ggml.eos_token_id"); eos && eos->unsigned_value &&
-        *eos->unsigned_value != sv::hy4_stop_tokens[0])
-        throw std::invalid_argument(options.gguf + ": eos_token_id " + std::to_string(*eos->unsigned_value) + " differs from the template's 120025");
+    if (const auto* eos = info.find_metadata("tokenizer.ggml.eos_token_id")) {
+        if (!eos->unsigned_value && !eos->signed_value)
+            throw std::invalid_argument(options.gguf + ": eos_token_id must be an integer");
+        // The GGUF reader has already extended the scalar to its signed or unsigned 64-bit field.
+        const auto raw = eos->signed_value ? static_cast<std::uint64_t>(*eos->signed_value) : *eos->unsigned_value;
+        if (sv::metadata_token_id(raw, sizeof(raw), eos->signed_value.has_value()) != sv::hy4_stop_tokens[0])
+            throw std::invalid_argument(options.gguf + ": eos_token_id differs from the template's " +
+                                        std::to_string(sv::hy4_stop_tokens[0]));
+    }
     if (const auto* ctx = info.find_metadata(std::string(kArchitecture) + ".context_length"); ctx && ctx->unsigned_value)
         facts.context_length = *ctx->unsigned_value;
     if (const auto* nextn = info.find_metadata(std::string(kArchitecture) + ".nextn_predict_layers"); nextn && nextn->unsigned_value)
@@ -274,6 +284,18 @@ PackFacts read_pack_facts(const Options& options) {
     return decision;
 }
 
+ServedDecode served_decode(const Options& options, const PackFacts& pack) {
+    const auto decision = served_speculation(options, pack);
+    // Disabling drafts can decline mixed speculation. It cannot shrink an
+    // admitted target-only batch below the number of independent anchors.
+    const bool wide = options.lane_speculation && options.slots > 1U && options.pair_cut == 0U &&
+        (!options.mixed_rounds.requested || decision.enabled || options.slots > hipbind::rows::kMaxVerifyRows);
+    const auto rows = wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows;
+    if (options.slots > rows) throw std::invalid_argument("Hy4 slots exceed the resolved verify capacity");
+    return {decision, rows, wide, decision.enabled && pack.next_token_block && draft_data::mtp,
+            !options.tensor_pair || options.pair_rank.value_or(0U) == 0U};
+}
+
 sv::Json effective_config(const Options& options, const PackFacts& pack) {
     auto values = sv::Json::object();
     values.set("gguf", entry(options.gguf.empty() ? sv::Json() : sv::Json(options.gguf), options.gguf.empty() ? "unset" : "cli"));
@@ -307,7 +329,10 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     auto sampling = sv::Json::object();
     sampling.set("default", sv::Json("greedy (exact)"));
     sampling.set("policy", sv::Json("sampling-v1"));
-    sampling.set("engine_samples", sv::Json(options.pair_cut == 0U));
+    const bool cohort_logits = options.slots > 1U || options.tensor_pair;
+    sampling.set("engine_samples", sv::Json(cohort_logits || kSerialSamples));
+    sampling.set("logit_transforms", sv::Json(cohort_logits));
+    if (options.sessions) sampling.set("named_sessions_greedy_only", sv::Json(true));
     auto card = sv::Json::object();
     card.set("temperature", sv::Json(pack.card_temperature));
     card.set("top_p", sv::Json(pack.card_top_p));
@@ -350,27 +375,26 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     }
     out.set("kv", sv::parse_json(options.kv.json()));
     // The decode route the native rank resolves for a whole-model request (one node or a TP rank): the same decision.
-    const auto decision = served_speculation(options, pack);
+    const auto decode = served_decode(options, pack);
+    const auto& decision = decode.speculation;
     auto speculation = sv::Json::object();
     speculation.set("enabled", sv::Json(decision.enabled));
     speculation.set("source", sv::Json(std::string(decision.source)));
     speculation.set("exact", sv::Json(true));
-    const bool wide = options.lane_speculation && options.slots > 1U && options.pair_cut == 0U &&
-        (!options.mixed_rounds.requested || decision.enabled);
-    const bool price = wide && (!options.mixed_rounds.requested ||
+    const bool price = decode.wide_cohort && decision.enabled && (!options.mixed_rounds.requested ||
         (options.mixed_rounds.price_rows && resolved->resolution.profile != ::strix::profile::Name::standard));
     speculation.set("shared_row_cost", sv::Json(price));
-    speculation.set("verify_round_rows", sv::Json(std::uint64_t{
-        wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows}));
+    speculation.set("verify_round_rows", sv::Json(std::uint64_t{decode.verify_rows}));
     const auto block = ::strix::hy4::resolve_block_drafter(
-        options.slots > 1U ? "off" : options.dfly, options.gguf, decision.enabled);
-    speculation.set("mtp", sv::Json(decision.enabled && pack.next_token_block && draft_data::mtp));
+        options.slots > 1U || !decode.drafts_here ? "off" : options.dfly, options.gguf, decision.enabled);
+    speculation.set("mtp", sv::Json(decode.mtp));
     speculation.set("lookup", sv::Json(decision.enabled && draft_data::lookup));
     speculation.set("block_source", sv::Json(std::string(::strix::spec::drafter_source_name(block.source))));
     if (options.tensor_pair) {
         // Rank 0 drafts (one-node next-token block, DFly2, lookup); both ranks run every verify pass. Greedy lanes only:
         // a sampled request decodes one row per pass, as before.
         speculation.set("drafter_rank", sv::Json(std::uint64_t{0}));
+        speculation.set("mtp_resident", sv::Json(decode.load_mtp()));
         speculation.set("sampled_drafts", sv::Json(false));
         speculation.set("tp_switch", entry(sv::Json(options.tp_speculation),
                                            options.tp_speculation ? "builtin" : "env STRIX_HY4_TP_SERVE_SPEC"));
@@ -412,6 +436,7 @@ void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pa
         return sv::parse_hy4_output(text, thinking, tools, dialect);
     };
     config.tool_call_marker = sv::hy4_tool_marker;
+    config.reasoning_end_marker = dialect.reasoning_end();
     config.stop_tokens.assign(sv::hy4_stop_tokens.begin(), sv::hy4_stop_tokens.end());
 }
 
