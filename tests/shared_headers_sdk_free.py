@@ -157,6 +157,9 @@ NATIVE_HEADERS = {
     "src/core/hip_host_ready.hpp",
     "src/core/hip_row_compaction.hpp",  # HIP staging copies of the tensor-parallel state compaction.
     "src/core/hip_screened_head.hpp",
+    "src/core/hip_tiered_head.hpp",  # HIP entry point of the tiered screened-head trait.
+    "src/core/tiered_head_device.hpp",  # Wave32 and warp kernels, instantiated by the two launchers.
+    "src/core/tiered_head_resident.hpp",  # Device buffer owner and native stream binding.
     "src/core/hip_weight_uploader.hpp",
     "src/core/integer_projection_device.hpp",  # CUDA/HIP bodies of the signed integer projection images.
     "src/core/i4_shadow.hpp",

@@ -38,6 +38,7 @@
 #include "core/row_transforms.hpp"
 #include "core/screened_head.hpp"
 #include "core/screened_head_plan.hpp"
+#include "core/tiered_head_resident.hpp"
 #include "core/streaming_weight_load.hpp"
 #include "dense/rows_bf16_epilogue.cuh"
 #include "head_argmax.cuh"
@@ -49,6 +50,7 @@ namespace strix::cuda::core::head_screened {
 namespace ha = ::strix::head_argmax;
 namespace plan = ::strix::core::screened_head_plan;
 namespace sh = ::strix::core::screened_head;
+namespace tiered = ::strix::core::tiered_head;
 
 using plan::Grids;
 using plan::HeadSpec;
@@ -71,6 +73,8 @@ __device__ __forceinline__ float head_transform(float y, float cap) {
 }
 
 namespace detail {
+
+inline constexpr unsigned pass1_tile_limit = 2U;
 
 // The explicit graph executor owns its edge types. Only eager submission and
 // stream capture can opt these stages into the runtime's programmatic edges.
@@ -145,7 +149,7 @@ __global__ void __launch_bounds__(plan::kPass1Waves * 32U, 2) pass1_kernel(Plane
                                                                         unsigned groups, Strides strides, sh::Bound bound,
                                                                         State* state, float* upper, unsigned* key2) {
     enter_stage<Pdl>();
-    constexpr unsigned TileRows = plan::pass1_tile_rows(Lanes, 2U);
+    constexpr unsigned TileRows = plan::pass1_tile_rows(Lanes, pass1_tile_limit);
     extern __shared__ __align__(16) float xs[];
     __shared__ float nxs[Lanes];
     const auto map = plan::pass1_map(blockIdx.x, gridDim.x, groups);
@@ -560,7 +564,7 @@ inline const State* lane_state(const Launch& a, unsigned lane = 0U) {
 // (plan_fault names the condition, no device call ran). Otherwise device is the stage's launch status; pending is the
 // runtime error already recorded on this thread before prep (a launch status read with cudaGetLastError reports it too,
 // so a stage named with pending != cudaSuccess may not be the first failure).
-enum class Stage : std::uint8_t { none, plan, prep, pass1, compact, pass2, pick };
+enum class Stage : std::uint8_t { none, plan, prep, pass1, compact, pass2, pick, tiered_head };
 struct EnqueueFault {
     Stage stage = Stage::none;
     plan::LaunchFault plan_fault = plan::LaunchFault::none;
@@ -568,7 +572,7 @@ struct EnqueueFault {
     cudaError_t pending = cudaSuccess;
 };
 inline const char* stage_name(Stage stage) noexcept {
-    constexpr const char* names[] = {"none", "plan", "prep", "pass1", "compact", "pass2", "pick"};
+    constexpr const char* names[] = {"none", "plan", "prep", "pass1", "compact", "pass2", "pick", "tiered head"};
     return names[static_cast<unsigned>(stage)];
 }
 // "plan (host): <condition>" or "device stage <name>: <error> (pending before enqueue: <error>)".
@@ -642,8 +646,15 @@ public:
                               stream));
         check(cudaStreamSynchronize(stream));
         const auto built = plan::plan_resident(host, rows, width, bits);
-        host = {};
         build(built, {device_weights, rows, width, softcap}, max_lanes);
+        // Explicit five-leaf programs and runner-up requests still use
+        // launch(). Share their native weights, charge both proposal images.
+        if (usable()) {
+            tiered_ = tiered::Resident::build(
+                {rows, width, tiered::Format::bf16, 2U * width, tiered::bf16_order, softcap},
+                device_weights, {reinterpret_cast<const std::uint8_t*>(host.data()), host.size() * 2U},
+                max_lanes, stream);
+        }
     }
 
     ResidentScreen(detail::candidates::View candidates, unsigned rows, unsigned width, float softcap,
@@ -689,7 +700,8 @@ private:
 
 public:
     [[nodiscard]] bool usable() const noexcept { return scratch_ != nullptr; }
-    [[nodiscard]] std::size_t device_bytes() const noexcept { return bytes_; }
+    [[nodiscard]] const tiered::Resident* tiered() const noexcept { return tiered_.get(); }
+    [[nodiscard]] std::size_t device_bytes() const noexcept { return bytes_ + (tiered_ ? tiered_->device_bytes() : 0U); }
     [[nodiscard]] unsigned max_lanes() const noexcept { return max_lanes_; }
     void set_grids(const Grids& g) noexcept { grids_ = g; }
     [[nodiscard]] const Grids& grids() const noexcept { return grids_; }
@@ -725,6 +737,12 @@ public:
             if (fault) *fault = {Stage::plan, plan::LaunchFault::lanes, cudaErrorInvalidValue, cudaSuccess};
             return cudaErrorInvalidValue;
         }
+        if (tiered_) {
+            const auto pending = fault ? cudaPeekAtLastError() : cudaSuccess;
+            const auto rc = tiered_->greedy(x, lanes, lanes == 1U ? head_.width : x_stride, emit, stream);
+            if (fault && rc != cudaSuccess) *fault = {Stage::tiered_head, plan::LaunchFault::none, rc, pending};
+            return rc;
+        }
         return head_screened::enqueue(launch(x, lanes, x_stride), emit, stream, fault);
     }
 
@@ -755,6 +773,7 @@ private:
         return device;
     }
 
+    std::unique_ptr<tiered::Resident> tiered_;
     Device data_, residual_, amplitude_, scratch_;
     PlaneView view_{};
     sh::Bound bound_{};

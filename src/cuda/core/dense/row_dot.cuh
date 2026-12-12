@@ -22,11 +22,11 @@ __device__ __forceinline__ void dot_bf16(const std::uint16_t* wrow, std::size_t 
                                          std::uint32_t rows, int lane, float (&acc)[ORO][R], bool stream_weights = false) {
     const std::uint32_t nch = in >> 3;
 #pragma unroll 2
-    for (std::uint32_t c = lane; c < nch; c += 32) {
+    for (std::uint32_t c = static_cast<std::uint32_t>(lane); c < nch; c += 32) {
         float w[ORO][8];
 #pragma unroll
         for (int oi = 0; oi < ORO; ++oi) {
-            const auto* packed = reinterpret_cast<const uint4*>(wrow + oi * row_stride) + c;
+            const auto* packed = reinterpret_cast<const uint4*>(wrow + static_cast<std::size_t>(oi) * row_stride) + c;
             const uint4 u = stream_weights ? core::streaming_weight_load(packed, true) : __ldg(packed);
             w[oi][0] = bf16_lo(u.x); w[oi][1] = bf16_hi(u.x); w[oi][2] = bf16_lo(u.y); w[oi][3] = bf16_hi(u.y);
             w[oi][4] = bf16_lo(u.z); w[oi][5] = bf16_hi(u.z); w[oi][6] = bf16_lo(u.w); w[oi][7] = bf16_hi(u.w);
@@ -44,6 +44,41 @@ __device__ __forceinline__ void dot_bf16(const std::uint16_t* wrow, std::size_t 
                     for (int j = 0; j < 8; ++j) sacc = mac(sacc, w[oi][j], xv[j]);
                     acc[oi][r] = sacc;
                 }
+            }
+        }
+    }
+}
+
+// The block scale follows the 32 ordered code products. Both the dense
+// projection and its mapped shortlist must keep this boundary.
+template <int R>
+__device__ __forceinline__ void dot_q8(const unsigned char* wrow, const float* x, std::uint32_t in, std::uint32_t rows,
+                                       int lane, float (&acc)[R]) {
+    const std::uint32_t nb = in >> 5;
+    for (std::uint32_t b = static_cast<std::uint32_t>(lane); b < nb; b += 32) {
+        const std::uint16_t* p = reinterpret_cast<const std::uint16_t*>(wrow + static_cast<std::size_t>(b) * 34);
+        const float d = __half2float(__ushort_as_half(__ldg(p)));
+        float q[32];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const std::uint32_t v = __ldg(p + 1 + j);
+            q[2 * j] = static_cast<float>(static_cast<std::int8_t>(v & 0xFF));
+            q[2 * j + 1] = static_cast<float>(static_cast<std::int8_t>(v >> 8));
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (static_cast<std::uint32_t>(r) < rows) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * in + b * 32);
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const float4 a = xp[k];
+                    s = __fadd_rn(s, __fmul_rn(q[4 * k], a.x));
+                    s = __fadd_rn(s, __fmul_rn(q[4 * k + 1], a.y));
+                    s = __fadd_rn(s, __fmul_rn(q[4 * k + 2], a.z));
+                    s = __fadd_rn(s, __fmul_rn(q[4 * k + 3], a.w));
+                }
+                acc[r] = __fadd_rn(acc[r], __fmul_rn(d, s));
             }
         }
     }
