@@ -5,6 +5,7 @@ if(TARGET strix_spec)
 endif()
 
 add_library(strix_lookup STATIC "${CMAKE_CURRENT_LIST_DIR}/../src/spec/lookup/index.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/spec/lookup/suffix_automaton.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/spec/lookup/consensus_copy.cpp")
 target_include_directories(strix_lookup PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../include")
 target_compile_features(strix_lookup PUBLIC cxx_std_20)

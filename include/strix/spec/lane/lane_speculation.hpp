@@ -126,6 +126,7 @@ public:
             std::uint32_t model_depth = 0;
             std::function<double()> clock_ms;
             bool prefer_model = false;
+            spec::SamConfig dual_sam{};
         };
 
         Linear(const Config& config, spec::ChainDrafter* model);
@@ -169,7 +170,8 @@ public:
     // rest of its request (lookup_only()). Two or more arms (CohortBackend::lane_chain_arms, asked first) build one
     // drafter per arm under an ArmSelector whose clock is the lane drafters' (tune_lane_speculation's clock_ms); a
     // resume restarts them only when the backend offers the same arms (names, drafter or none) in the same order.
-    void start(std::uint32_t anchor, std::span<const std::uint32_t> stream);
+    void start(std::uint32_t anchor, std::span<const std::uint32_t> stream,
+               std::size_t prompt_size = std::dynamic_extent);
     // One speculator step (spec::BlockSpeculator::step): appends the emitted ids to `out`. Requires active().
     spec::StepRecord step(std::vector<std::uint32_t>& out, const spec::StepParams& params);
     [[nodiscard]] spec::BlockSpeculator::Offer offer(const spec::StepParams& params);

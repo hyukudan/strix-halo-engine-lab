@@ -18,7 +18,11 @@ void check(bool ok, const std::string& what) {
 using V = std::vector<std::uint32_t>;
 using strix::MtpContextDraft;
 using strix::MtpContextDraftConfig;
-V bytes(const std::string& s) { V out; for (const unsigned char c : s) out.push_back(c); return out; }
+V bytes(const std::string& s) {
+    V out;
+    for (const char c : s) out.push_back(static_cast<unsigned char>(c));
+    return out;
+}
 // Reference of MtpContextDraft::lookup with one index per suffix length (the incumbent's semantics, brute force):
 // the longest n in [min,max] with an exact earlier occurrence followed by a committed token, its majority vote.
 struct RefLookup { V out; std::uint32_t suffix = 0, support = 0, occurrences = 0; };

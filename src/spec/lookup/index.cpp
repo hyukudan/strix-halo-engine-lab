@@ -36,7 +36,6 @@ public:
         if (total < 2 || n_ < 2) return m;
         const std::uint64_t cur = total - 1, low = n_ > cap_ ? n_ - cap_ : 0;
         const auto tok = [&](std::uint64_t i) { return i < n_ ? ring_[i % cap_] : extra[std::size_t(i - n_)]; };
-        want = std::min(want, max_draft);
         for (const auto L : levels) {
             if (L < std::max(1U, min_length) || cur + 1 < L + low) continue;
             const auto key = hash(tok, cur, L);
@@ -47,11 +46,7 @@ public:
             if (!same) continue; // hash collision
             std::uint32_t len = L;
             while (len < max_match_ && e >= len + low && tok(e - len) == tok(cur - len)) ++len;
-            m.length = len;
-            m.distance = cur - e;
-            m.source_end = e;
-            for (std::uint64_t i = e + 1; i <= cur && m.available < want; ++i) m.next[m.available++] = tok(i);
-            return m;
+            return match(len, e, extra, want);
         }
         return m;
     }
@@ -111,6 +106,17 @@ private:
     std::size_t mask_ = 0;
 };
 } // namespace
+
+Match Index::match(std::uint32_t length, std::uint64_t source_end,
+                   std::span<const std::uint32_t> extra, std::uint32_t want) const {
+    Match result;
+    result.length = length;
+    result.source_end = source_end;
+    result.distance = tokens() + extra.size() - 1U - source_end;
+    const auto out = std::span(result.next).first(std::min(want, max_draft));
+    result.available = static_cast<std::uint32_t>(continuation(source_end, extra, out));
+    return result;
+}
 
 std::unique_ptr<Index> make_ngram_index(const IndexConfig& config) { return std::make_unique<NgramIndex>(config); }
 

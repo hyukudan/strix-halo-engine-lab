@@ -1,9 +1,11 @@
 #pragma once
 
 #include "strix/spec/lookup/index.hpp"
+#include "strix/spec/draft/dual_sam_policy.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -17,6 +19,8 @@ struct Proposal {
     std::uint64_t distance = 0;         // recency of the source occurrence
     bool resumed = false;               // continued from the copy cursor
     std::uint64_t run = 0;              // copy run id (a fresh source starts a new run; resumed proposals keep it)
+    SamSource sam_source = SamSource::none;
+    std::uint32_t hit_count = 0;
     [[nodiscard]] std::uint32_t bucket() const;  // survival bucket (fresh match class, or resumed run class)
 };
 inline constexpr std::uint32_t lookup_buckets = 6;  // fresh: match 2-3, 4-7, 8-15, 16+; resumed: run < 16, >= 16
@@ -25,25 +29,36 @@ struct ProposerConfig {
     strix::lookup::IndexConfig index{1U << 17, 64};  // 128K tokens: prompt + output of every suite task
     std::uint32_t min_match = 2;                     // shortest fresh match proposed
     std::uint32_t edit_copy_scan = 0;                // committed history to search on an ordinary lookup miss
+    SamConfig dual_sam{};
 };
 
 class ContextProposer {
 public:
     explicit ContextProposer(const ProposerConfig& config = {});
     // Emitted tokens, once each, in stream order (prompt first). Advances or drops the copy cursor.
-    void commit(std::span<const std::uint32_t> tokens);
+    void commit(std::span<const std::uint32_t> tokens, const SamPromptPtr& shared_prompt = {});
     // Continuation of stream + extra (extra = a hypothetical prefix, e.g. a model draft to extend), at most max_len.
     [[nodiscard]] Proposal propose(std::span<const std::uint32_t> extra, std::uint32_t max_len);
     // The same into a caller-owned proposal (its token storage is reused across steps).
     void propose(Proposal& out, std::span<const std::uint32_t> extra, std::uint32_t max_len);
-    [[nodiscard]] std::uint64_t tokens() const { return index_->tokens(); }
-    [[nodiscard]] std::size_t bytes() const { return index_->bytes(); }
+    [[nodiscard]] std::uint64_t tokens() const { return index_ ? index_->tokens() : sam_ ? sam_->tokens() : 0U; }
+    [[nodiscard]] std::size_t bytes() const { return index_ ? index_->bytes() : sam_ ? sam_->bytes() : 0U; }
+    [[nodiscard]] SamMode sam_mode() const noexcept { return config_.dual_sam.mode; }
+    [[nodiscard]] SamRoute sam_route() const noexcept { return choice_.route; }
+    [[nodiscard]] const SamPromptPtr& sam_prompt() const noexcept { return config_.dual_sam.prefix; }
+    // Narrow the feedback to the rows actually delivered to the verifier.
+    void observe_sam(std::uint32_t proposed, std::uint32_t accepted) noexcept;
+    void reset_confidence() noexcept;
 
 private:
     void propose_edit(Proposal& out, std::size_t max_len) const;
 
     ProposerConfig config_;
     std::unique_ptr<strix::lookup::Index> index_;
+    std::optional<DualSam> sam_;
+    std::optional<SamPolicy> policy_;
+    SamChoice choice_{};
+    SamProposal pending_{};
     bool cursor_valid_ = false;
     std::uint64_t cursor_ = 0;  // source position whose successor is predicted to be the next emitted token
     std::uint32_t run_ = 0;     // tokens the cursor has followed (anchor match included)

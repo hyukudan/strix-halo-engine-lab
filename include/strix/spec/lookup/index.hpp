@@ -48,6 +48,12 @@ public:
     [[nodiscard]] virtual std::uint64_t oldest() const = 0;
     [[nodiscard]] virtual std::uint64_t tokens() const = 0;
     [[nodiscard]] virtual std::size_t bytes() const = 0;
+
+protected:
+    // Both indexes expose the same bounded legacy continuation. Wider
+    // callers may read more at source_end through continuation().
+    [[nodiscard]] Match match(std::uint32_t length, std::uint64_t source_end,
+                              std::span<const std::uint32_t> extra, std::uint32_t want) const;
 };
 
 struct IndexConfig {

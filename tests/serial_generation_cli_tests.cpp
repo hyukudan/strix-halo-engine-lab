@@ -765,6 +765,27 @@ int main(int argc, char** argv) try {
     check(metrics && slash == '/' && drafted > 0 && accepted == drafted && passes > 0 &&
           std::abs(mean - static_cast<double>(accepted) / static_cast<double>(passes)) < 1e-5,
           "report actual accepted and drafted counts and mean per proposal");
+    for (const std::string mode : {"dual-sam", "dual-sam-hybrid"}) {
+        const auto sam = repeated(mode);
+        check(sam.code == 0 && sam.out.starts_with(plain.out.substr(0, generated_end)) && inputs == plain_inputs,
+              "Dual-SAM serial ids and committed prefix");
+        check(sam.out.find("speculation mode " + mode + " acceptance ") != std::string::npos &&
+              sam.out.find(" draft_passes 0 ") == std::string::npos, "Dual-SAM proposal receipt");
+        check(loaded_mode == (mode == "dual-sam" ? CliSpeculation::lookup : CliSpeculation::automatic),
+              "only the hybrid requests a model drafter");
+    }
+    set_env("STRIX_SPEC_DUAL_SAM", "standalone");
+    check(repeated("auto").out.find("speculation mode dual-sam ") != std::string::npos,
+          "Dual-SAM environment opt-in");
+    check(repeated("lookup").out.find("speculation mode lookup ") != std::string::npos,
+          "explicit lookup overrides Dual-SAM");
+    check(repeated("off").out.find("speculation mode") == std::string::npos && loaded_mode == CliSpeculation::off,
+          "explicit target-only overrides Dual-SAM");
+    set_env("STRIX_MTP", "0");
+    check(repeated("dual-sam-hybrid").out.find("speculation mode") == std::string::npos &&
+          loaded_mode == CliSpeculation::off, "master off overrides Dual-SAM");
+    set_env("STRIX_MTP", nullptr);
+    set_env("STRIX_SPEC_DUAL_SAM", nullptr);
     tunes = seeds = 0;
     const auto automatic = repeated("auto");
     check(tunes == 1 && seeds == 1 && loaded_mode == CliSpeculation::automatic,

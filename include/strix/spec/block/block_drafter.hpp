@@ -247,7 +247,13 @@ public:
     explicit BlockDrafter(BlockConfig config = {}, ChainDrafter* chain = nullptr);
     void set_row_rule(const RowRule& rule);
     // Emitted stream tokens in order, once each (prompt first; the anchor is part of the stream).
-    void commit(std::span<const std::uint32_t> tokens) { if (proposer_) proposer_->commit(tokens); }
+    void commit(std::span<const std::uint32_t> tokens, const SamPromptPtr& shared_prompt = {}) {
+        if (proposer_) proposer_->commit(tokens, shared_prompt);
+    }
+    [[nodiscard]] SamMode sam_mode() const noexcept { return config_.proposer.dual_sam.mode; }
+    [[nodiscard]] const SamPromptPtr& sam_prompt() const noexcept {
+        return proposer_ ? proposer_->sam_prompt() : config_.proposer.dual_sam.prefix;
+    }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
     // Accountant for calibrated linear passes: charge the verify rows actually used and
@@ -282,6 +288,11 @@ public:
     // launch (optional): handed to ChainDrafter::draft_prelaunch for every chain call of this block.
     [[nodiscard]] Block next(const StepParams& params, const PrelaunchFn* launch = nullptr);
     [[nodiscard]] Block run(Plan&& plan, const StepParams& params, const PrelaunchFn* launch);
+    // Return a consumed copy window's storage after all observers have read it.
+    void recycle_copy(Block& block) noexcept {
+        if (config_.proposer.dual_sam.enabled() && block.source == Source::lookup)
+            proposal_.tokens.swap(block.drafts);
+    }
     // After the pass. verify_ms = wall of verify + commit (without drafting). emitted = accepted drafts + next token.
     // path: verify rows of a tree's accepted path (empty: rows 0..emitted.size()-1 of a linear block).
     void observe(const Block& block, std::uint32_t accepted, double verify_ms, std::span<const std::uint32_t> emitted,
@@ -545,7 +556,7 @@ public:
 
 private:
     std::size_t select(const StepParams& params);
-    StepRecord record(const Block& block, std::uint64_t context, std::uint32_t accepted,
+    StepRecord record(Block& block, std::uint64_t context, std::uint32_t accepted,
                       double verify_ms, std::span<const std::uint32_t> greedy,
                       std::span<const std::uint32_t> emitted, bool sibling_taken = false);
 

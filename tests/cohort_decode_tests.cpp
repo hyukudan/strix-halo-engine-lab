@@ -2640,7 +2640,7 @@ void test_gap_debt() {
         bool repaid = true;
         for (int k = 0; k < 20000 && !b_done; ++k) {
             const double debt = dec.prompt_debt_ms();
-            const std::size_t pieces = std::count(be.trace.begin(), be.trace.end(), 'P');
+            const auto pieces = static_cast<std::size_t>(std::count(be.trace.begin(), be.trace.end(), 'P'));
             dec.step();
             if (pieces != 0U && std::count(be.trace.begin(), be.trace.end(), 'P') > static_cast<std::ptrdiff_t>(pieces) &&
                 debt > 1e-9)
