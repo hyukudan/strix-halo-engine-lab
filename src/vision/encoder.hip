@@ -1,5 +1,4 @@
-// HIP runner of the shared vision encoder, arithmetic identity "vision-f16-attn2-v1" (default: two-term attention)
-// or "vision-f16-v1" (EncoderOptions::attention_terms 1, one-term attention), class FAST.
+// Shared HIP vision encoder: "vision-f16-v1" (one term, default) or "vision-f16-attn2-v1" (two terms), class FAST.
 // The device projector (default on) adds its identity suffix: see Encoder::effective_arithmetic().
 //
 // Every linear (patch embedding over flattened patches, qkv, out, MLP, projector) is the shared dense FP16 tall GEMM
@@ -7,7 +6,7 @@
 // epilogue), activations rounded to FP16 by the core, FP32 accumulation. Attention is the shared dense flash core
 // (attn_core/dense_flash_prefill.hpp) under a non-causal policy: mask::bidir_* gives every row a window of n logical
 // keys and the policy backs logical key p with physical key p % n, so the causal core computes full bidirectional
-// attention unchanged. The attention operands Q, K, V, P are hi + lo FP16 terms by default (the core's kTerms 2:
+// attention unchanged. The attention operands Q, K, V, P are optionally hi + lo FP16 terms (the core's kTerms 2:
 // hi.hi + hi.lo + lo.hi per product, ~3 x 2^-22 |ab| instead of ~2^-10 |ab| for normal f16 remainders, 2^-25
 // absolute below; bounds in attn_core/two_term_model.hpp; 3x the attention WMMA); attention_terms
 // 1 is the one-term form. Norms, activations, rotary rotation, residual and the softmax stay FP32.
@@ -26,6 +25,7 @@
 #include "../attn_core/dense_flash_prefill.hpp"
 #include "../attn_core/masks.hpp"
 #include "../core/f16_dense_tall.hpp"
+#include "../core/lds_barrier.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -317,8 +317,24 @@ __global__ __launch_bounds__(256) void split_lo_kernel(const float* x, float* lo
     lo[i] = __builtin_isfinite(hi) ? v - hi : 0.0F;
 }
 
+// Producer of f16_dense_tall::X16Cols. tile_rows is the physical pitch in rows, unchanged across
+// short MLP tails, so no live result can become padding on the next chunk or the next layer.
+__device__ __forceinline__ void put_operand(float* dst, unsigned r, unsigned c, unsigned pitch, unsigned, float v) {
+    dst[static_cast<std::size_t>(r) * pitch + c] = v;
+}
+__device__ __forceinline__ void put_operand(_Float16* dst, unsigned r, unsigned c, unsigned, unsigned tile_rows, float v) {
+    // Pin the FP32 store boundary before the RNE cast (as in x16_tiles_map2_kernel).
+    asm volatile("" : "+v"(v));
+    dst[layout::operand_index(r, c, tile_rows)] = static_cast<_Float16>(v);
+}
+
+__device__ __forceinline__ float gelu_tanh(float v) {
+    return 0.5F * v * (1.0F + tanhf(0.79788456080286536F * (v + 0.044715F * v * v * v)));
+}
+
 // One work-group per row. layer != 0: LayerNorm (mean removed); else RMSNorm. y = (x - mean) * rsqrt(var + eps) * w + b.
-__global__ __launch_bounds__(256) void norm_kernel(const float* x, unsigned xstride, float* y, unsigned ystride, unsigned n,
+template <class Out>
+__global__ __launch_bounds__(256) void norm_kernel(const float* x, unsigned xstride, Out* y, unsigned ystride, unsigned n,
                                                    const float* w, const float* b, float eps, unsigned layer) {
     __shared__ float part[256];
     const unsigned tid = threadIdx.x;
@@ -348,8 +364,8 @@ __global__ __launch_bounds__(256) void norm_kernel(const float* x, unsigned xstr
         __syncthreads();
     }
     const float inv = 1.0F / sqrtf(part[0] / static_cast<float>(n) + eps);
-    float* yr = y + static_cast<std::size_t>(blockIdx.x) * ystride;
-    for (unsigned i = tid; i < n; i += 256U) yr[i] = (xr[i] - mean) * inv * w[i] + b[i];
+    for (unsigned i = tid; i < n; i += 256U)
+        put_operand(y, blockIdx.x, i, ystride, gridDim.x, (xr[i] - mean) * inv * w[i] + b[i]);
 }
 
 // Sum of the work-group's 256 partial sums in the order of the LDS tree of norm_kernel: the levels of step 128, 64 and
@@ -372,7 +388,8 @@ __device__ __forceinline__ float tree_sum(float* part, float s) {
 // norm_kernel for n <= 2048 (EncoderForms::norm_wave): each thread keeps its (at most 8) elements of the row in
 // registers for the three passes and the reductions are tree_sum. Same sums in the same order, same formula.
 inline constexpr unsigned kNormWaveWidth = 2048;
-__global__ __launch_bounds__(256) void norm_wave_kernel(const float* x, unsigned xstride, float* y, unsigned ystride, unsigned n,
+template <class Out>
+__global__ __launch_bounds__(256) void norm_wave_kernel(const float* x, unsigned xstride, Out* y, unsigned ystride, unsigned n,
                                                         const float* w, const float* b, float eps, unsigned layer) {
     __shared__ float part[256];
     const unsigned tid = threadIdx.x;
@@ -400,11 +417,10 @@ __global__ __launch_bounds__(256) void norm_wave_kernel(const float* x, unsigned
             s += d * d;
         }
     const float inv = 1.0F / sqrtf(tree_sum(part, s) / static_cast<float>(n) + eps);
-    float* yr = y + static_cast<std::size_t>(blockIdx.x) * ystride;
 #pragma unroll
     for (unsigned k = 0; k < 8U; ++k) {
         const unsigned i = tid + 256U * k;
-        if (i < n) yr[i] = (v[k] - mean) * inv * w[i] + b[i];
+        if (i < n) put_operand(y, blockIdx.x, i, ystride, gridDim.x, (v[k] - mean) * inv * w[i] + b[i]);
     }
 }
 
@@ -454,6 +470,57 @@ __global__ __launch_bounds__(256) void qk_norm_kernel(float* qkv, unsigned qstri
     }
 }
 
+// Tiled inputs use the shared core's fragment load, weight staging and WMMA chains. The first
+// MLP product writes the activation tile directly. Other products keep their FP32 affine store.
+struct StageArgs {
+    const _Float16 *x, *w;
+    const float* bias;
+    float* dst;
+    _Float16* act;
+    unsigned* failure;
+    unsigned in, rows, tile_rows, tiles, tile0, n, pitch;
+    float scale;
+    bool add, skip;
+};
+struct StageCols {
+    const StageArgs& a;
+    __device__ __forceinline__ tall::ColumnTile tile(unsigned i) const {
+        const unsigned t = a.tile0 + i;
+        const bool live = t < a.tiles;
+        return {a.w + static_cast<std::size_t>(live ? t : 0U) * 16U * a.in, nullptr, 0U, live};
+    }
+};
+template <bool Gelu> struct StageStore {
+    const StageArgs& a;
+    unsigned bad = 0;
+    struct Tile { unsigned col; float bias; };
+    __device__ __forceinline__ Tile open(unsigned i, const tall::ColumnTile&, unsigned c) const {
+        const unsigned col = (a.tile0 + i) * 16U + c;
+        return {col, a.bias[col]};
+    }
+    __device__ __forceinline__ void put(Tile t, unsigned r, float v) {
+        if (t.col >= a.n) return;
+        v = v * a.scale + t.bias;
+        if constexpr (Gelu) {
+            v = gelu_tanh(v);
+            put_operand(a.act, r, t.col, 0U, a.pitch, v);
+        } else {
+            float& dst = a.dst[static_cast<std::size_t>(r) * a.pitch + t.col];
+            if (a.add) v += dst;
+            dst = v;
+        }
+        if (!__builtin_isfinite(v)) bad = 1U;
+    }
+    __device__ __forceinline__ void close() const { if (bad) atomicOr(a.failure, kNonfinite); }
+    template <class F> __device__ __forceinline__ void run(F&& f) { f(*this); }
+};
+template <unsigned TC, bool Gelu>
+__global__ __launch_bounds__(256) void staged_kernel(StageArgs a) {
+    __shared__ tall::Storage<TC> lds;
+    const tall::X16Cols<StageCols> cols{{a}, a.x, a.tile_rows};
+    tall::core<TC>(nullptr, a.in, a.rows, cols, lds, StageStore<Gelu>{a}, a.skip);
+}
+
 struct ActArgs {
     const float* mid;   // [rows][mstride] raw GEMM sums
     float* out;         // [rows][ostride]
@@ -480,14 +547,14 @@ __global__ __launch_bounds__(256) void act_kernel(ActArgs a) {
     } else {
         const float v = m[j] * a.scale + a.bias[j];
         y = a.mode == 0U ? 0.5F * v * (1.0F + erff(v * 0.70710678118654752F))
-                         : 0.5F * v * (1.0F + tanhf(0.79788456080286536F * (v + 0.044715F * v * v * v)));
+                         : gelu_tanh(v);
     }
     if (!__builtin_isfinite(y)) atomicOr(a.failure, kNonfinite);
     a.out[r * a.ostride + j] = y;
 }
 
 // qkv sums -> rotated FP32 queries [row][head][dp], FP16 keys [slot][heads * dp] and FP16 V^T [heads * dp][slots],
-// keys and values repeated cyclically over the tile's logical positions. One work-group per logical position.
+// keys and values repeated cyclically over the tile's logical positions.
 struct PackArgs {
     const float* qkv;   // [rows][qstride]: q | k | v, each [heads][d], scale and bias applied
     const float* cosv;  // [rows][d / 2] or null
@@ -500,57 +567,98 @@ struct PackArgs {
     unsigned* failure;
     unsigned qstride, row0, n, slot0, heads, d, dp, w, vstride, half;
 };
-// pack_storage_kernel is the same body for keys in storage order (EncoderForms::key_range): slot s < n holds row s
-// once, slots n .. round16(n) hold zero keys (the fixed key range never reads past key n - 1).
-template <bool Storage> __device__ __forceinline__ void pack_body(PackArgs a) {
-    const unsigned slot = blockIdx.x, src = a.row0 + (Storage ? (slot < a.n ? slot : 0U) : mask::bidir_key(slot, a.n)), hw = a.heads * a.dp, hd = a.d / 2U;
+// Each logical (slot, component) computes the same Q/K rotation and half operands in both store schedules.
+// The storage-order form fills its final tile with zeroes. The rotated form wraps even in its padding.
+template <bool Storage>
+__device__ __forceinline__ bool pack_one(const PackArgs& a, unsigned slot, unsigned e, _Float16& hi, _Float16& lo) {
+    const unsigned src = a.row0 + (Storage ? (slot < a.n ? slot : 0U) : mask::bidir_key(slot, a.n));
+    const unsigned hw = a.heads * a.dp, hd = a.d / 2U;
     const float* row = a.qkv + static_cast<std::size_t>(src) * a.qstride;
+    const unsigned h = e / a.dp, d = e % a.dp;
+    float qv = 0.0F, kv = 0.0F, vv = 0.0F;
+    if (d < a.d && (!Storage || slot < a.n)) {
+        const unsigned at = h * a.d + d;
+        qv = row[at];
+        kv = row[a.w + at];
+        vv = row[2U * a.w + at];
+        if (a.cosv) {
+            const bool first = a.half ? d < hd : (d & 1U) == 0U;
+            const unsigned pair = a.half ? (first ? d : d - hd) : d >> 1U;
+            const unsigned other = h * a.d + (a.half ? (first ? d + hd : d - hd) : d ^ 1U);
+            const float c = a.cosv[static_cast<std::size_t>(src) * hd + pair], s = a.sinv[static_cast<std::size_t>(src) * hd + pair];
+            const float qo = row[other], ko = row[a.w + other];
+            qv = first ? qv * c - qo * s : qv * c + qo * s;
+            kv = first ? kv * c - ko * s : kv * c + ko * s;
+        }
+    }
+    if (slot < a.n) a.q[(static_cast<std::size_t>(src) * a.heads + h) * a.dp + d] = qv;
+    const _Float16 kh = static_cast<_Float16>(kv), vh = static_cast<_Float16>(vv);
+    const bool bad = !__builtin_isfinite(static_cast<float>(kh)) || !__builtin_isfinite(static_cast<float>(vh));
+    a.k[static_cast<std::size_t>(a.slot0 + slot) * hw + e] = kh;
+    hi = vh;
+    if (a.klo) {
+        using attn_core::tile::Operand;
+        a.klo[static_cast<std::size_t>(a.slot0 + slot) * hw + e] =
+            __builtin_bit_cast(_Float16, attn_core::tile::to_operand2<Operand::f16>(kv).lo);
+        lo = __builtin_bit_cast(_Float16, attn_core::tile::to_operand2<Operand::f16>(vv).lo);
+    }
+    return bad;
+}
+template <bool Storage> __global__ __launch_bounds__(256) void pack_direct_kernel(PackArgs a) {
+    const unsigned slot = blockIdx.x;
     bool bad = false;
-    for (unsigned e = threadIdx.x; e < hw; e += 256U) {
-        const unsigned h = e / a.dp, d = e % a.dp;
-        float qv = 0.0F, kv = 0.0F, vv = 0.0F;
-        if (d < a.d && (!Storage || slot < a.n)) {
-            const unsigned at = h * a.d + d;
-            qv = row[at];
-            kv = row[a.w + at];
-            vv = row[2U * a.w + at];
-            if (a.cosv) {
-                const bool first = a.half ? d < hd : (d & 1U) == 0U;
-                const unsigned pair = a.half ? (first ? d : d - hd) : d >> 1U;
-                const unsigned other = h * a.d + (a.half ? (first ? d + hd : d - hd) : d ^ 1U);
-                const float c = a.cosv[static_cast<std::size_t>(src) * hd + pair], s = a.sinv[static_cast<std::size_t>(src) * hd + pair];
-                const float qo = row[other], ko = row[a.w + other];
-                qv = first ? qv * c - qo * s : qv * c + qo * s;
-                kv = first ? kv * c - ko * s : kv * c + ko * s;
-            }
-        }
-        if (slot < a.n) a.q[(static_cast<std::size_t>(src) * a.heads + h) * a.dp + d] = qv;
-        const _Float16 kh = static_cast<_Float16>(kv), vh = static_cast<_Float16>(vv);
-        bad |= !__builtin_isfinite(static_cast<float>(kh)) || !__builtin_isfinite(static_cast<float>(vh));
-        a.k[static_cast<std::size_t>(a.slot0 + slot) * hw + e] = kh;
-        a.vt[static_cast<std::size_t>(e) * a.vstride + a.slot0 + slot] = vh;
-        if (a.klo) {
-            using attn_core::tile::Operand;
-            a.klo[static_cast<std::size_t>(a.slot0 + slot) * hw + e] =
-                __builtin_bit_cast(_Float16, attn_core::tile::to_operand2<Operand::f16>(kv).lo);
-            a.vtlo[static_cast<std::size_t>(e) * a.vstride + a.slot0 + slot] =
-                __builtin_bit_cast(_Float16, attn_core::tile::to_operand2<Operand::f16>(vv).lo);
-        }
+    for (unsigned e = threadIdx.x; e < a.heads * a.dp; e += 256U) {
+        _Float16 hi, lo;
+        bad |= pack_one<Storage>(a, slot, e, hi, lo);
+        const std::size_t i = static_cast<std::size_t>(e) * a.vstride + a.slot0 + slot;
+        a.vt[i] = hi;
+        if (a.klo) a.vtlo[i] = lo;
     }
     if (bad) atomicOr(a.failure, kOperandRange);
 }
-__global__ __launch_bounds__(256) void pack_kernel(PackArgs a) { pack_body<false>(a); }
-__global__ __launch_bounds__(256) void pack_storage_kernel(PackArgs a) { pack_body<true>(a); }
+
+// A half-wave reads adjacent components. After the LDS transpose eight adjacent lanes write 128 B
+// of one component, with no row crossing even for the final 16/32/48 slots. Only LDS is shared.
+using PT = layout::PackTile;
+template <bool Storage> __global__ __launch_bounds__(PT::threads) void pack_kernel(PackArgs a, unsigned cap) {
+    __shared__ _Float16 hi[PT::slots][PT::pitch], lo[PT::slots][PT::pitch];
+    const unsigned tid = threadIdx.x, first = blockIdx.x * PT::slots, base = blockIdx.y * PT::dims;
+    const unsigned d = tid % PT::dims;
+    bool bad = false;
+#pragma unroll 1
+    for (unsigned s = tid / PT::dims; s < PT::slots && first + s < cap; s += PT::threads / PT::dims) {
+        _Float16 vh, vl;
+        bad |= pack_one<Storage>(a, first + s, base + d, vh, vl);
+        hi[s][d] = vh;
+        if (a.klo) lo[s][d] = vl;
+    }
+    core::lds_barrier();
+    const unsigned e = PT::write_dim(tid), s = PT::write_slot(tid);
+    if (tid < PT::stores && first + s < cap) {
+        using H8 = _Float16 __attribute__((ext_vector_type(8)));
+        H8 v, l;
+#pragma unroll
+        for (unsigned j = 0; j < PT::vector; ++j) {
+            v[j] = hi[s + j][e];
+            if (a.klo) l[j] = lo[s + j][e];
+        }
+        const std::size_t i = static_cast<std::size_t>(base + e) * a.vstride + a.slot0 + first + s;
+        *reinterpret_cast<H8*>(a.vt + i) = v;
+        if (a.klo) *reinterpret_cast<H8*>(a.vtlo + i) = l;
+    }
+    if (bad) atomicOr(a.failure, kOperandRange);
+}
 
 // Attention output [row][head][dp] -> GEMM input [row][heads * d] (pitch ostride).
-__global__ __launch_bounds__(256) void compact_kernel(const float* ao, float* out, unsigned ostride, unsigned heads, unsigned d,
+template <class Out>
+__global__ __launch_bounds__(256) void compact_kernel(const float* ao, Out* out, unsigned ostride, unsigned heads, unsigned d,
                                                       unsigned dp, unsigned rows) {
     const unsigned w = heads * d;
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
     if (i >= static_cast<std::size_t>(rows) * w) return;
     const std::size_t r = i / w;
     const unsigned c = static_cast<unsigned>(i % w);
-    out[r * ostride + c] = ao[(r * heads + c / d) * dp + c % d];
+    put_operand(out, static_cast<unsigned>(r), c, ostride, rows, ao[(r * heads + c / d) * dp + c % d]);
 }
 
 __global__ __launch_bounds__(256) void splice_kernel(float* dst, std::size_t dstride, const std::uint16_t* src, unsigned width,
@@ -572,13 +680,21 @@ struct AttnArgs {
     unsigned* failure;
     unsigned n, row0, slot0, heads, vstride;
 };
-inline constexpr unsigned kPositions = 64;  // query rows per work-group: 4 waves share every staged K/V tile
-// Terms: FP16 terms per attention operand (EncoderOptions::attention_terms): 2 = hi + lo (default), 1 = one term.
+// Terms: FP16 terms per attention operand (EncoderOptions::attention_terms): 2 = hi + lo, 1 = one term (default).
 template <unsigned D, unsigned DP, unsigned Terms>
 struct BidirPolicy {
     using Args = AttnArgs;
     static constexpr unsigned kTerms = Terms;
-    using Shape = attn_core::dense::Shape<DP, 1, 1, kPositions>;
+    // With two terms and padded D=80 there are 160 pieces per tile. Eight waves
+    // need only one 16-byte prefetch per plane per lane. Keep the original register
+    // budget here: the generic eight-wave occupancy target spills the low terms.
+    // The encoder never splits K. Each wave still owns the same 16 consecutive
+    // queries with the same first and last active 16-key tiles in ascending order.
+    static constexpr bool wide_pair = Terms == 2 && DP == 80;
+    using Shape = attn_core::dense::Shape<DP, 1, 1, wide_pair ? 128U : 64U>;
+    static_assert(!wide_pair || Shape::per_thread == 1);
+    static constexpr unsigned kWavesPerEu = wide_pair ? 5U :
+        attn_core::dense::occupancy_target(Shape::frags, Shape::per_thread, Terms, Shape::waves);
     static constexpr float kInvSqrt = D == 64U ? 0.125F : D == 72U ? 0.11785113019775792F : 0.11180339887498948F;
     static constexpr float kScaleLog2 = kInvSqrt * 1.44269504088896341F;
     static constexpr attn_core::tile::Operand kOp = attn_core::tile::Operand::f16;
@@ -814,10 +930,7 @@ struct Encoder::Impl {
 
     // y[rows][p.n16] = raw sums of x[rows][p.inp] (scale and bias are the caller's epilogue). With `lo`/`ylo`
     // (split activations) the FP16 rounding residue of x goes through a second GEMM and is added.
-    static bool fused() {
-        static const bool on = envcfg::flag("STRIX_VISION_GEMM_EPILOGUE", true);
-        return on;
-    }
+    static bool fused() { return layout::fused_epilogue(); }
     void gemm(const Panel& p, const float* x, unsigned rows, float* y, float* lo, float* ylo) const {
         const unsigned cap = std::max(128U, static_cast<unsigned>(0xFFFFFFFFULL / (4ULL * p.inp)) / 128U * 128U);
         for (unsigned r0 = 0; r0 < rows; r0 += cap) {
@@ -950,14 +1063,37 @@ struct Encoder::Impl {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, affine_kernel, dim3(blocks_of(static_cast<std::size_t>(rows) * p.n)), dim3(256), 0, stream, dst, dstride, src,
                            p.n16, p.n, rows, p.b.as<const float>(), p.inv, add ? 1U : 0U, failure.as<unsigned>());
     }
-    void norm(const float* x, float* y, unsigned pitch, unsigned rows, const Dev& w, const Dev& b) const {
+    template <bool Gelu = false>
+    void staged(const Panel& p, const _Float16* x, unsigned tile_rows, unsigned rows, float* dst,
+                unsigned pitch, bool add, _Float16* act = nullptr) const {
+        const bool tail = tall::tail_policy();
+        const unsigned cap = std::min(65535U * tall::kRows, std::max(128U, static_cast<unsigned>(0xFFFFFFFFULL / (4ULL * p.inp)) / 128U * 128U));
+        for (unsigned r0 = 0; r0 < rows; r0 += cap) {
+            const unsigned nr = std::min(cap, rows - r0), gy = (nr + tall::kRows - 1U) / tall::kRows;
+            StageArgs a{x + std::size_t{r0} * 64U, p.w.as<const _Float16>(), p.b.as<const float>(),
+                        dst ? dst + std::size_t{r0} * pitch : nullptr, act ? act + std::size_t{r0} * 64U : nullptr,
+                        failure.as<unsigned>(), p.inp, nr, tile_rows, p.n16 / 16U, 0U, p.n, pitch, p.inv, add, tail};
+            const tall::Plan pl = tall::plan(a.tiles, nr, tail);
+            if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_kernel<16, Gelu>), dim3(pl.full, gy), dim3(256), 0, stream, a);
+            a.tile0 = pl.full * 16U;
+            const dim3 grid(pl.gy, gy);
+            switch (pl.tc) {
+            case 4: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_kernel<4, Gelu>), grid, dim3(256), 0, stream, a); break;
+            case 2: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_kernel<2, Gelu>), grid, dim3(256), 0, stream, a); break;
+            case 1: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_kernel<1, Gelu>), grid, dim3(256), 0, stream, a); break;
+            default: break;
+            }
+        }
+    }
+    template <class Out>
+    void norm(const float* x, Out* y, unsigned pitch, unsigned rows, const Dev& w, const Dev& b) const {
         const unsigned layer = cfg.norm == EncoderConfig::Norm::layernorm ? 1U : 0U;
         if (opt.forms.norm_wave && cfg.width <= kNormWaveWidth) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_wave_kernel, dim3(rows), dim3(256), 0, stream, x, pitch, y, pitch, cfg.width,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_wave_kernel<Out>, dim3(rows), dim3(256), 0, stream, x, pitch, y, pitch, cfg.width,
                                w.as<const float>(), b.as<const float>(), cfg.eps, layer);
             return;
         }
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_kernel, dim3(rows), dim3(256), 0, stream, x, pitch, y, pitch, cfg.width, w.as<const float>(),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_kernel<Out>, dim3(rows), dim3(256), 0, stream, x, pitch, y, pitch, cfg.width, w.as<const float>(),
                            b.as<const float>(), cfg.eps, layer);
     }
     template <template <unsigned, unsigned, unsigned> class Policy, unsigned Terms> void attention_terms(const AttnArgs& a, unsigned d) const {
@@ -1240,10 +1376,15 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
         }
         void norm_embed() { im.norm(x, x, g.wp, N, im.enw, im.enb); }  // in place: each thread rewrites only the elements it read
         void layer_begin(unsigned) { tl = std::chrono::steady_clock::now(); }
-        void attn_norm(unsigned l) { im.norm(x, nrm, g.wp, N, im.blocks[l].n1w, im.blocks[l].n1b); }
+        void block_norm(const Dev& weight, const Dev& bias) {
+            if (g.stage_f16) im.norm(x, reinterpret_cast<_Float16*>(nrm), g.wp, N, weight, bias);
+            else im.norm(x, nrm, g.wp, N, weight, bias);
+        }
+        void attn_norm(unsigned l) { block_norm(im.blocks[l].n1w, im.blocks[l].n1b); }
         void qkv(unsigned l) {
             const auto& B = im.blocks[l];
-            im.linear(B.qkv, nrm, N, qkvb, qkvb, g.q16, false, lo, ylo);
+            if (g.stage_f16) im.staged(B.qkv, reinterpret_cast<_Float16*>(nrm), N, N, qkvb, g.q16, false);
+            else im.linear(B.qkv, nrm, N, qkvb, qkvb, g.q16, false, lo, ylo);
             if (c.qk_norm)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qk_norm_kernel, dim3(N, (2U * g.heads + 7U) / 8U), dim3(256), 0, stream, qkvb, g.q16, g.heads, g.d,
                                    g.w, B.qnw.as<const float>(), B.qnb.as<const float>(), B.knw.as<const float>(), B.knb.as<const float>(),
@@ -1256,8 +1397,15 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
             const unsigned cap = layout::key_slots(n, storage);
             const PackArgs pa{qkvb, dcos, dsin, q, k, vt, klo, vtlo, im.failure.as<unsigned>(), g.q16, row0, n, slot0, g.heads, g.d, g.dp, g.w, slots,
                               c.rope_pairing == EncoderConfig::RopePairing::half ? 1U : 0U};
-            if (storage) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_storage_kernel, dim3(cap), dim3(256), 0, stream, pa);
-            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_kernel, dim3(cap), dim3(256), 0, stream, pa);
+            if (im.opt.forms.pack_tiled) {
+                const dim3 grid((cap + PT::slots - 1U) / PT::slots, g.hw / PT::dims);
+                if (storage) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_kernel<true>, grid, dim3(PT::threads), 0, stream, pa, cap);
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_kernel<false>, grid, dim3(PT::threads), 0, stream, pa, cap);
+            } else if (storage) {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_direct_kernel<true>, dim3(cap), dim3(256), 0, stream, pa);
+            } else {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_direct_kernel<false>, dim3(cap), dim3(256), 0, stream, pa);
+            }
             const AttnArgs aa{q, ao, k, vt, klo, vtlo, im.failure.as<unsigned>(), n, row0, slot0, g.heads, slots};
             im.attention(aa, g.d);
             slot0 += cap;
@@ -1265,15 +1413,29 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
         void out_proj(unsigned l) {
             const float* attn = ao;
             if (g.compact) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, compact_kernel, dim3(blocks_of(static_cast<std::size_t>(N) * g.w)), dim3(256), 0, stream,
+                if (g.stage_f16) {
+                    auto* const tile = reinterpret_cast<_Float16*>(cmp);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, compact_kernel<_Float16>, dim3(blocks_of(static_cast<std::size_t>(N) * g.w)),
+                                         dim3(256), 0, stream, static_cast<const float*>(ao), tile, g.wp, g.heads, g.d, g.dp, N);
+                    im.staged(im.blocks[l].out, tile, N, N, x, g.wp, true);
+                    return;
+                }
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, compact_kernel<float>, dim3(blocks_of(static_cast<std::size_t>(N) * g.w)), dim3(256), 0, stream,
                                    static_cast<const float*>(ao), cmp, g.wp, g.heads, g.d, g.dp, N);
                 attn = cmp;
             }
             im.linear(im.blocks[l].out, attn, N, o, x, g.wp, true, lo, ylo);
         }
-        void mlp_norm(unsigned l) { im.norm(x, nrm, g.wp, N, im.blocks[l].n2w, im.blocks[l].n2b); }
+        void mlp_norm(unsigned l) { block_norm(im.blocks[l].n2w, im.blocks[l].n2b); }
         void mlp(unsigned l, unsigned r0, unsigned nr) {  // one row chunk, so the wide middle stays under the workspace cap
             const auto& B = im.blocks[l];
+            if (g.stage_f16) {
+                auto* const tile = reinterpret_cast<_Float16*>(act);
+                const auto* const input = reinterpret_cast<const _Float16*>(nrm) + std::size_t{r0} * 64U;
+                im.staged<true>(B.mlp1, input, N, nr, nullptr, g.chunk, false, tile);
+                im.staged(B.mlp2, tile, g.chunk, nr, x + std::size_t{r0} * g.wp, g.wp, true);
+                return;
+            }
             if (im.pair_mlp(B.mlp1, mode, mlo != nullptr)) {
                 im.mlp_pair(B.mlp1, nrm + static_cast<std::size_t>(r0) * g.wp, nr, act, g.mp, c.swiglu_gate_first, c.swiglu_limit, mlo != nullptr);
             } else {
@@ -1292,8 +1454,11 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
             }
         }
         void final_norm() {
-            im.norm(x, nrm, g.wp, N, im.fnw, im.fnb);
-            hidden = nrm;
+            // A staged norm holds half tiles, never a hidden row. The last norm can overwrite x
+            // just like norm_embed: all taps have already been collected.
+            float* const result = g.stage_f16 ? x : nrm;
+            im.norm(x, result, g.wp, N, im.fnw, im.fnb);
+            hidden = result;
         }
     } steps{im, c, g, stats, stream, N, slots, mode, dpos, dcos, dsin, dpatch, x, nrm, qkv, q, ao, cmp, o, o2, lo, ylo, mid, act, mlo, mylo, k, vt, klo, vtlo, 0, {}, nullptr};
     steps.hidden = x;
@@ -1316,16 +1481,21 @@ void Encoder::linear(const Tensor& w, const Tensor& bias, const float* x, std::s
     if (!w || !x || !y || !rows || rows > 0x00FFFFFFU) throw std::invalid_argument("vision encoder: linear operands");
     const Panel& p = im.panel_for(w, bias);
     const unsigned nr = static_cast<unsigned>(rows);
-    std::vector<float> padded(rows * p.inp, 0.0F);
-    for (std::size_t r = 0; r < rows; ++r) std::memcpy(&padded[r * p.inp], x + r * p.in, std::size_t{p.in} * 4U);
-    grow(im.px, padded.size() * 4U);
+    const std::size_t bytes = rows * p.inp * sizeof(float);
+    std::vector<float> padded;
+    if (p.inp != p.in) {
+        padded.resize(rows * p.inp);
+        for (std::size_t r = 0; r < rows; ++r) std::memcpy(&padded[r * p.inp], x + r * p.in, std::size_t{p.in} * 4U);
+        x = padded.data();
+    }
+    grow(im.px, bytes);
     grow(im.py, rows * p.n16 * 4U);
     if (im.opt.split_activations) {
-        grow(im.plo, padded.size() * 4U);
+        grow(im.plo, bytes);
         grow(im.pylo, rows * p.n16 * 4U);
     }
     ck(hipMemsetAsync(im.failure.p, 0, 4U, im.stream), "failure clear");
-    ck(hipMemcpyAsync(im.px.p, padded.data(), padded.size() * 4U, hipMemcpyHostToDevice, im.stream), "linear upload");
+    ck(hipMemcpyAsync(im.px.p, x, bytes, hipMemcpyHostToDevice, im.stream), "linear upload");
     float* const lo = im.opt.split_activations ? im.plo.as<float>() : nullptr;
     float* const ylo = im.opt.split_activations ? im.pylo.as<float>() : nullptr;
     im.linear(p, im.px.as<const float>(), nr, im.py.as<float>(), im.py.as<float>(), p.n16, false, lo, ylo);

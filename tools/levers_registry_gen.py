@@ -42,6 +42,9 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # docs/engine/vision-adapters.md: explicit schedules within the selected HIP arithmetic.
+    "STRIX_VISION_PACK_TILED": "exact",
+    "STRIX_VISION_STAGE_F16": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
     # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.

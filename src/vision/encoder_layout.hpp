@@ -20,6 +20,27 @@ ProjectorGeometry projector_geometry(const EncoderOutput&, unsigned grid_h, unsi
 inline constexpr unsigned kGemmIn = 128;  // f16_dense_tall: in % 128 == 0
 inline constexpr unsigned kGemmOut = 16;  // 16 outputs per column tile
 inline constexpr std::size_t kAlign = 256;
+bool fused_epilogue();
+
+// V transpose. All admitted head pitches and slot counts are multiples of 16. A final short group
+// therefore has whole vectors. Pad the LDS row to stagger its banks during the transposed reads.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_VISION_LAYOUT_HD __host__ __device__
+#else
+#define STRIX_VISION_LAYOUT_HD
+#endif
+struct PackTile {
+    static constexpr unsigned dims = 16, slots = 64, pitch = dims + 2, vector = 8, threads = 256;
+    static constexpr unsigned stores = dims * slots / vector;
+    static_assert(slots % vector == 0 && stores <= threads && slots * dims % threads == 0);
+    STRIX_VISION_LAYOUT_HD static constexpr unsigned write_dim(unsigned lane) { return lane * vector / slots; }
+    STRIX_VISION_LAYOUT_HD static constexpr unsigned write_slot(unsigned lane) { return lane * vector % slots; }
+};
+// Inverse of f16_dense_tall::X16Cols::fragment for a single element.
+STRIX_VISION_LAYOUT_HD constexpr std::size_t operand_index(unsigned row, unsigned col, unsigned tile_rows) {
+    return (static_cast<std::size_t>(col / 64U) * tile_rows + row) * 64U + col % 64U;
+}
+#undef STRIX_VISION_LAYOUT_HD
 
 constexpr unsigned round_up(unsigned v, unsigned m) { return (v + m - 1U) / m * m; }
 constexpr std::size_t aligned(std::size_t bytes) { return (bytes + kAlign - 1U) / kAlign * kAlign; }
@@ -39,7 +60,7 @@ struct Geometry {
     unsigned rows = 0, slots = 0;
     unsigned w = 0, wp = 0, w16 = 0, heads = 0, d = 0, dp = 0, hw = 0, q16 = 0, p = 0, pp = 0;
     unsigned m1 = 0, m116 = 0, m = 0, mp = 0, chunk = 0;
-    bool compact = false, split = false, learned = false, rope = false;
+    bool compact = false, split = false, learned = false, rope = false, stage_f16 = false;
     unsigned attn_terms = 1;  // EncoderOptions::attention_terms
     // bytes
     std::size_t patches = 0, pos = 0, trig = 0, x = 0, nrm = 0, qkv = 0, q = 0, ao = 0, cmp = 0, o = 0, k = 0, vt = 0;
@@ -70,16 +91,18 @@ inline Geometry geometry(const EncoderConfig& c, unsigned rows, unsigned slots, 
     g.mp = round_up(g.m, kGemmIn);
     g.compact = g.dp != g.d || g.hw != g.wp;  // attention output is not already a [rows][wp] GEMM input
     g.split = opt.split_activations;
+    g.stage_f16 = opt.forms.stage_f16 && !g.split && c.mlp == EncoderConfig::Mlp::gelu_tanh && fused_epilogue();
     g.learned = c.has_learned();
     g.rope = c.has_rope();
     const std::size_t n = rows;
     g.patches = aligned(n * g.pp * 4U);
     g.pos = aligned(n * g.w * 4U);  // also holds an adapter addend when the config has no learned table
     g.trig = g.rope ? aligned(n * (g.d / 2U) * 4U) : 0U;
-    g.x = g.nrm = aligned(n * g.wp * 4U);
+    g.x = aligned(n * g.wp * 4U);
+    g.nrm = aligned(n * g.wp * (g.stage_f16 ? 2U : 4U));
     g.qkv = aligned(n * g.q16 * 4U);
     g.q = g.ao = aligned(n * g.hw * 4U);
-    g.cmp = g.compact ? aligned(n * g.wp * 4U) : 0U;
+    g.cmp = g.compact ? g.nrm : 0U;
     g.o = aligned(n * g.w16 * 4U);
     g.k = g.vt = aligned(std::size_t{slots} * g.hw * 2U);
     g.attn_terms = opt.attention_terms;
@@ -88,7 +111,9 @@ inline Geometry geometry(const EncoderConfig& c, unsigned rows, unsigned slots, 
         g.lo = aligned(n * std::max(g.pp, g.wp) * 4U);
         g.ylo = aligned(n * std::max(g.q16, g.w16) * 4U);
     }
-    const std::size_t per_row = (std::size_t{g.m116} + g.mp + g.w16 + (g.split ? std::max(g.wp, g.mp) + std::max(g.m116, g.w16) : 0U)) * 4U;
+    // With tiled FP16 operands the first store is GELU and the second is a residual directly into x.
+    const std::size_t per_row = g.stage_f16 ? std::size_t{g.mp} * 2U :
+        (std::size_t{g.m116} + g.mp + g.w16 + (g.split ? std::max(g.wp, g.mp) + std::max(g.m116, g.w16) : 0U)) * 4U;
     std::size_t cap = per_row ? opt.mlp_workspace_bytes / per_row : n;
     cap = std::max<std::size_t>(cap / 128U * 128U, 128U);
     // Balanced chunks (scheduling only: every row's sums are the same in any chunk): the fewest chunks under the cap,
@@ -100,9 +125,9 @@ inline Geometry geometry(const EncoderConfig& c, unsigned rows, unsigned slots, 
     g.chunk = static_cast<unsigned>(std::min<std::size_t>(execution_chunk, n));
     // Allocation must cover every smaller admitted image, even when balancing reduces this execution's chunk.
     const std::size_t chunk = std::min(cap, (n + 127U) / 128U * 128U);
-    g.mid = aligned(chunk * g.m116 * 4U);
-    g.act = aligned(chunk * g.mp * 4U);
-    g.o2 = aligned(chunk * g.w16 * 4U);
+    g.mid = g.stage_f16 ? 0U : aligned(chunk * g.m116 * 4U);
+    g.act = aligned(chunk * g.mp * (g.stage_f16 ? 2U : 4U));
+    g.o2 = g.stage_f16 ? 0U : aligned(chunk * g.w16 * 4U);
     if (g.split) {
         g.mlo = aligned(chunk * std::max(g.wp, g.mp) * 4U);
         g.mylo = aligned(chunk * std::max(g.m116, g.w16) * 4U);
