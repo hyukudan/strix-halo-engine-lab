@@ -482,6 +482,15 @@ def burst_report(concurrency, max_tokens, events, cycles, slots, ledger_before=N
 # Live client
 
 
+def load_prompt_ids(path):
+    with open(path, encoding="utf-8") as stream:
+        ids = json.load(stream)
+    if (not isinstance(ids, list) or not ids or
+            any(type(token) is not int or not 0 <= token <= 0xffffffff for token in ids)):
+        raise ValueError("expected a nonempty JSON array of unsigned 32-bit integers")
+    return ids
+
+
 def request_body(prompt, max_tokens, chat, extra):
     body = dict(max_tokens=max_tokens, temperature=0, stream=True, stream_options=dict(include_usage=True))
     if chat:
@@ -577,12 +586,16 @@ def sse_data(response):
             yield line[5:].strip()
 
 
-def stream_request(url, body, timeout, clock=time.perf_counter):
+def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=None):
     """Sends one streamed request and returns its event record (see request_metrics)."""
     event = dict(arrival=clock(), token_times=[], chunk_token_counts=[], tokens=None, error=None)
     request = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
+            for key, header in (("replica", "X-Strix-Replica"), ("cluster_mode", "X-Strix-Cluster-Mode")):
+                value = getattr(response, "headers", {}).get(header)
+                if value:
+                    event[key] = value
             for payload in sse_data(response):
                 now = clock()
                 if payload == b"[DONE]":
@@ -598,6 +611,8 @@ def stream_request(url, body, timeout, clock=time.perf_counter):
                     break
                 if _chunk_has_text(chunk):
                     event["token_times"].append(now)
+                    if on_content is not None:
+                        on_content(len(event["token_times"]))
                     count = measured_chunk_tokens(chunk)
                     if count is None:
                         event["chunk_token_counts"] = None
@@ -620,6 +635,8 @@ def stream_request(url, body, timeout, clock=time.perf_counter):
                 for key in ID_KEYS:
                     ids = find_key(chunk.get("strix"), key)
                     if isinstance(ids, list):
+                        if all(type(token) is int and 0 <= token <= 0xffffffff for token in ids):
+                            event["ids_count"] = len(ids)
                         event["ids_sha256"] = hashlib.sha256(",".join(map(str, ids)).encode()).hexdigest()
                         break
     except (urllib.error.URLError, OSError, ValueError) as error:
@@ -900,11 +917,7 @@ def main(argv=None):
                 prompts.append(stream.read())
         for path in args.prompt_ids_file:
             try:
-                with open(path, encoding="utf-8") as stream:
-                    ids = json.load(stream)
-                if (not isinstance(ids, list) or not ids or
-                        any(type(token) is not int or not 0 <= token <= 0xffffffff for token in ids)):
-                    raise ValueError("expected a nonempty JSON array of unsigned 32-bit integers")
+                ids = load_prompt_ids(path)
             except (OSError, ValueError) as error:
                 raise SystemExit(f"--prompt-ids-file {path}: {error}") from error
             prompts.append(ids)

@@ -91,6 +91,10 @@ struct CohortSessionHooks {
     // held while exactly one request is live (strix/device/dispatch_keepalive_lifecycle.hpp), never armed per step.
     // Unset: nothing is reported (scheduling and bits unchanged either way).
     std::function<void(std::size_t)> live_requests;
+    // Optional ownership mailbox. Service runs on the forward owner after
+    // committed decisions and before the next admission, including at idle.
+    std::function<bool()> ownership_pending{};
+    std::function<void(std::uint32_t)> service_ownership{};
 };
 
 // The quiet window of a one-pass burst gather after `admitted` requests (the reference V1 scheduler takes every

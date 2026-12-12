@@ -82,6 +82,8 @@ public:
     std::uint32_t rows_per_forward() const override { return pass_rows_; }
     std::uint32_t rows_per_round() const override { return lanes(); }
     std::uint32_t max_positions() const override { return reject_startup ? 4096U : 32U; }
+    sv::PhaseProgram program{};
+    sv::PhaseProgram phase_program() const override { return program; }
     std::uint32_t max_window(std::uint32_t) const override { return reject_startup ? pass_rows_ : 1U; }
     sv::PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
     sv::PrefillGroupCapacity prompt_group_capacity() const override {
@@ -1288,6 +1290,23 @@ void exercise_group_capabilities() {
     }
 }
 
+void exercise_phase_admission() {
+    for (const bool scheduled : {false, true}) {
+        for (const auto limit : {0U, 17U, 128U}) {
+            Backend backend;
+            backend.program = {.enabled = true, .piece_rows = 4U, .prompt_rows = limit};
+            sv::GenerationQueue queue;
+            sv::CohortConfig config;
+            config.forward_prompts = scheduled;
+            sv::CohortSession session(queue, backend, config, {});
+            sv::ApiConfig api;
+            session.configure_api(api);
+            const auto expected = scheduled ? (limit == 17U ? 17U : backend.max_positions()) : 0U;
+            check(api.deployment.phase_prompt_rows == expected, "phase admission exceeded effective limits");
+        }
+    }
+}
+
 void exercise_arrival_gather() {
     {
         const sv::CohortSessionHooks defaults;
@@ -1687,6 +1706,7 @@ int main(int argc, char** argv) {
         exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();
+        exercise_phase_admission();
         exercise_arrival_gather();
         exercise_compatibility();
         exercise_step_budget();

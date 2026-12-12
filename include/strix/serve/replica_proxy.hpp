@@ -9,6 +9,7 @@
 #include "strix/serve/json.hpp"
 #include "strix/serve/replica_router.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -74,6 +75,7 @@ struct ReplicaProxyConfig {
     // Shortest prompt first; each waited ms counts as this many fewer tokens. A short prompt's head start is bounded
     // by half of queue_timeout_ms.
     double queue_aging_tokens_per_ms = 8.0;
+    std::optional<ClusterPolicy> cluster{};
 };
 
 class ReplicaProxy {
@@ -119,6 +121,8 @@ private:
         std::uint64_t generation = 0;
         RouteReason reason = RouteReason::none;
         std::string expect_worker;
+        std::string ownership, group, peer;
+        ClusterExecutionMode mode = ClusterExecutionMode::count;
         bool stale = false;   // a queued attempt whose turn ended before it could place (capacity changed)
     };
     void forward(const HttpRequest& request, HttpResponseWriter& response);
@@ -131,7 +135,8 @@ private:
     // Caller holds mutex_; returns whether the quarantine was applied.
     bool quarantine(std::size_t replica, std::uint64_t generation);
     // `turn`: the admission queue's turn of a waiting request. Its placement happens only while that turn is current.
-    Placed place(RouteRequest& route, std::uint64_t excluded, std::optional<std::uint64_t> turn = {});
+    Placed place(RouteRequest& route, std::uint64_t excluded, std::optional<std::uint64_t> turn = {},
+                 AdmissionDrain* drain = nullptr);
     void capacity_changed();  // caller holds mutex_: wakes the admission queue in step with the change
     [[nodiscard]] std::uint64_t kv_bytes_per_token() const;  // caller holds mutex_
     ReplicaState probe(std::size_t replica, const std::string& connect_host) const;
@@ -141,10 +146,15 @@ private:
     mutable std::mutex mutex_;
     std::vector<std::string> connect_hosts_; // populated once by policy admission, before serving
     std::string admitted_execution_;         // the workers' common execution_identity (empty: not published)
+    std::string admitted_group_;             // never change a worker's role on a status refresh
+    std::uint32_t first_rank_ = 0;
+    std::uint64_t status_sweep_ = 0;
     std::vector<ReplicaState> states_;
     std::vector<std::uint64_t> generations_; // advances when a slot's worker or availability changes
     std::vector<Counters> counters_;
     AdmissionQueue queue_;
+    std::array<std::uint64_t, static_cast<std::size_t>(ClusterExecutionMode::count)> acknowledged_{};
+    std::uint64_t ownership_declines_ = 0;
     std::atomic<std::uint64_t> retried_{0}, unplaced_{0}, queued_total_{0}, queue_timeouts_{0}, queue_rejected_{0},
         unmeasured_{0};
 };

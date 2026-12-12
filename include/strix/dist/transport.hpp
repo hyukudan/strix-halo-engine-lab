@@ -39,6 +39,9 @@ public:
         exchange(out, in);
     }
     [[nodiscard]] virtual std::string name() const = 0;
+    // Deadline for a pending control exchange. Zero declines detached
+    // service, which needs periodic progress independently of backend work.
+    [[nodiscard]] virtual std::chrono::milliseconds control_timeout() const noexcept { return {}; }
     // Whether abort (including with an empty reason) ends pending peer I/O without destroying the transport.
     [[nodiscard]] virtual bool supports_peer_abort() const noexcept { return false; }
     // Stops the transport for good and closes its channel, so the peer's pending reads end at once (the peer sees
@@ -53,6 +56,11 @@ public:
         abort(why);
         if (originated)
             std::fprintf(stderr, "pair failure: rank %u reason %s\n", failure.rank, pair::failure_name(failure.reason));
+    }
+    // A recorded abort closes admission even if the diagnostic cannot
+    // attribute its reason to a specific rank.
+    [[nodiscard]] bool failure_recorded() const noexcept {
+        return failure_.load(std::memory_order_acquire) != 0;
     }
     [[nodiscard]] std::optional<pair::Failure> pair_failure() const noexcept {
         return pair::decode_failure(failure_.load(std::memory_order_acquire));

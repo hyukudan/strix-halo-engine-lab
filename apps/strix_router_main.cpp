@@ -1,5 +1,5 @@
-// strix-router: places API requests across independent engine replicas (one full engine per node).
-// Each replica is an ordinary strix HTTP server; the router only reads its status route and forwards bytes.
+// strix-router places API requests across independent workers, an admitted
+// dual-role pair or a sharded leader. Physical ownership stays on the workers.
 // The command line (option table, policy presets) is shared with the launchers: strix/serve/router_cli.hpp.
 
 #include "strix/model_description.hpp"
@@ -57,6 +57,8 @@ int main(int argc, char** argv) {
         if (!description_path.empty()) {
             const auto preset = strix::profile::resolve_replica_router(strix::model_description::load(description_path),
                 tier, static_cast<std::uint32_t>(proxy_config.replicas.size()), command.explicit_replica);
+            if (proxy_config.cluster && preset.requested != proxy_config.cluster->tier)
+                throw std::invalid_argument("--adaptive-cluster: profile differs from the resolved model preset");
             if (command.print) {
                 auto effective = preset.config;
                 if (proxy_config.pair) effective.set("pair_decode", strix::serve::Json("replica"));
@@ -66,6 +68,8 @@ int main(int argc, char** argv) {
             }
             proxy.admit_distinct_workers();
             std::cout << "effective-multi-device " << preset.config.find("multi_device")->dump() << std::endl;
+        } else if (proxy_config.cluster) {
+            proxy.admit_distinct_workers();
         } else {
             proxy.refresh();
         }

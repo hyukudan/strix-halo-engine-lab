@@ -1,5 +1,7 @@
 #include "strix/serve/replica_router.hpp"
 
+#include "strix/serve/co_forward_policy.hpp"
+#include "strix/serve/cluster_handoff.hpp"
 #include "strix/serve/json.hpp"
 
 #include <algorithm>
@@ -163,6 +165,15 @@ std::size_t prompt_text_bytes(std::string_view prompt) {
 
 } // namespace
 
+bool cluster_members_compatible(const ClusterPolicy& policy, std::span<const ReplicaState> states) {
+    if (states.size() != (policy.memory_fit_single_node ? 2U : 1U)) return false;
+    const auto& a = states.front().cluster;
+    const auto& b = states.back().cluster;
+    if (a.group.empty() && b.group.empty()) return true;
+    return states.size() == 2 && a.group == b.group && a.rank < 2 && b.rank < 2 && a.rank != b.rank &&
+        a.tier == policy.tier && b.tier == policy.tier && states.front().worker_instance_id != states.back().worker_instance_id;
+}
+
 std::uint64_t estimated_kv_bytes(const RouteRequest& request, const ReplicaState& worker) noexcept {
     if (request.kv_bytes_per_token == 0U) return request.kv_bytes_required;
     auto rows = std::max<std::uint64_t>(1U, request.estimated_tokens);
@@ -206,6 +217,11 @@ ReplicaRouter::ReplicaRouter(std::size_t replicas, const ReplicaRouterOptions& o
       sessions_(options.affinity_entries), chains_(options.affinity_entries),
       session_ways_(std::clamp<std::size_t>(options.affinity_entries, 1U, kSessionWays)) {
     if (replicas == 0 || replicas > kMaxReplicas) throw std::invalid_argument("replica router: 1..64 replicas");
+    if (options.cluster) {
+        validate_cluster_policy(*options.cluster);
+        if (replicas != (options.cluster->memory_fit_single_node ? 2U : 1U) || !priced_ || !options.slot_cap)
+            throw std::invalid_argument("adaptive cluster: require priced work, slot cap and one leader or two whole workers");
+    }
     if (options.affinity_entries == 0) throw std::invalid_argument("replica router: affinity_entries must be positive");
     if (options.block_bytes == 0) throw std::invalid_argument("replica router: block_bytes must be positive");
     if (options.work != WorkPolicy::count && options.work != WorkPolicy::tokens && options.work != WorkPolicy::priced)
@@ -264,17 +280,43 @@ void ReplicaRouter::bind_session_slot(std::uint64_t key, std::size_t replica) no
     *target = Session{key, static_cast<std::uint32_t>(replica + 1U), ++session_clock_};
 }
 
+void ReplicaRouter::observe_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept {
+    if (confirmed_epoch_ && epoch <= *confirmed_epoch_) return;
+    confirmed_epoch_ = epoch;
+    joint_leader_ = joint ? leader : kNoReplica;
+    if (!joint) split_at_ = std::chrono::steady_clock::now();
+}
+
+void ReplicaRouter::confirm_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (options_.cluster && leader < inflight_.size()) observe_ownership(leader, joint, epoch);
+}
+
 std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const ReplicaState> states) {
     return place(request, states, 0);
 }
 
 std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const ReplicaState> states,
-    std::uint64_t excluded) {
+    std::uint64_t excluded, AdmissionDrain* drain) {
     if (states.size() != inflight_.size()) throw std::invalid_argument("replica router: one state per replica");
+    if (drain) drain->requested = 0;
     const std::lock_guard lock(mutex_);
     const std::size_t n = inflight_.size();
+    const auto* policy = options_.cluster ? &*options_.cluster : nullptr;
+    const bool paired = policy && n == 2 && !states[0].cluster.group.empty() &&
+        cluster_members_compatible(*policy, states);
+    const bool consistent = paired && states[0].ownership_epoch &&
+        states[0].ownership_epoch == states[1].ownership_epoch && states[0].joint == states[1].joint;
+    if (consistent)
+        observe_ownership(states[0].cluster.rank == 0 ? 0U : 1U, states[0].joint, *states[0].ownership_epoch);
+    const auto shadow = [&](std::size_t r) {
+        return consistent && states[r].joint && states[r].cluster.rank == 1 &&
+            states[r].capacity.shadow_epoch == *states[r].ownership_epoch;
+    };
     const auto load = [&](std::size_t r) -> std::uint64_t {
-        const std::uint64_t reported = reported_load(states[r]);
+        auto reported = reported_load(states[r]);
+        if (shadow(r) && reported != UINT64_MAX)
+            reported -= std::min(states[r].capacity.shadow_slots, states[r].capacity.slots_busy);
         if (!states[r].routed_at_probe) return std::max(reported, inflight_[r]);
         if (reported == ~0ULL) return reported;
         // Untracked work (placed outside this router) as of the probe, plus the router's live count.
@@ -282,17 +324,28 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         const std::uint64_t own = inflight_[r];
         return untracked > ~std::uint64_t{0} - own ? ~std::uint64_t{0} : own + untracked;
     };
-    const auto candidate = [&](std::size_t r) { return states[r].healthy && !((excluded >> r) & 1U); };
+    const auto candidate = [&](std::size_t r) {
+        return states[r].healthy && !((excluded >> r) & 1U) &&
+            (!policy || (states[r].execution_identity == policy->execution_identity && !states[r].worker_instance_id.empty()));
+    };
     // A request that holds no slot (a control request) is outside the cap, the KV credit and every ledger.
     const bool holds = request.holds_slot;
     const auto slot_free = [&](std::size_t r) {
-        return !options_.slot_cap || !holds || load(r) < states[r].capacity.slots_total;
+        if (!options_.slot_cap || !holds) return true;
+        return !(drain && (drain->reserved & (1ULL << r))) && load(r) < states[r].capacity.slots_total;
+    };
+    const auto reserved_kv_outstanding = [&](std::size_t r) -> std::uint64_t {
+        const auto total = reserved_kv_bytes_[r];
+        if (!states[r].reserved_kv_at_probe || !states[r].routed_at_probe ||
+            states[r].capacity.slots_busy < *states[r].routed_at_probe)
+            return total;
+        return total - std::min(total, *states[r].reserved_kv_at_probe);
     };
     const auto kv_fits = [&](std::size_t r, bool without_own_reservations) {
         const auto required = estimated_kv_bytes(request, states[r]);
         if (required == 0U || !holds) return true;
         const auto free = states[r].capacity.kv_bytes_free.value_or(0U);
-        const auto held = without_own_reservations ? 0U : std::min(free, reserved_kv_bytes_[r]);
+        const auto held = without_own_reservations ? 0U : std::min(free, reserved_kv_outstanding(r));
         return required <= free - held;
     };
     const auto usable = [&](std::size_t r) { return candidate(r) && slot_free(r) && kv_fits(r, false); };
@@ -347,19 +400,34 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                 if (cost[r] <= fastest * (1.0 + options_.speed_tie)) cost[r] = fastest;
             }
         };
-        resolve(prefill_cost, ewma_prefill_, &ReplicaState::ewma_prefill_ms_per_ktok, 1000.0);
-        resolve(decode_cost, ewma_decode_, &ReplicaState::ewma_ms_per_token, 1.0);
+        resolve(prefill_cost, ewma_prefill_, &ReplicaState::ewma_prefill_ms_per_ktok,
+                policy ? policy->prefill_ms_per_ktok : 1000.0);
+        resolve(decode_cost, ewma_decode_, &ReplicaState::ewma_ms_per_token, policy ? policy->curve.local_ms.front() : 1.0);
     }
     const auto own_cost = [&](std::size_t r) {   // the request alone on an idle replica, nothing cached
         return prompt * prefill_cost[r] / 1000.0 + output * decode_cost[r];
     };
-    const auto cost = [&](std::size_t r, double prefix_fraction) {
+    const auto admission = [&](std::size_t r, double prefix_fraction) {
         const auto slots = load(r);
         const double untracked = static_cast<double>(slots - std::min(slots, inflight_[r]));
         const double prefilling = static_cast<double>(inflight_tokens_[r]) + untracked * prompt;
-        return (prefilling + (1.0 - prefix_fraction) * prompt) * prefill_cost[r] / 1000.0 +
-               (1.0 + options_.cohort_dilation * static_cast<double>(slots)) * output * decode_cost[r];
+        if (policy) {
+            auto price = cluster_admission_cost(*policy, {slots, prefilling, prefill_work(request), prompt * prefix_fraction,
+                                                         output, prefill_cost[r], decode_cost[r]});
+            // Count the prompt delay exposed to unprotected incumbent lanes.
+            const bool mixed = request.co_forward_eligible && !prefix_fraction && request.session_key.empty() &&
+                co_forward_tier(policy->tier) && prefill_work(request) <= states[r].phase_prompt_rows;
+            if (holds && slots && price.uncached_tokens >= policy->long_prefill_tokens && !mixed) {
+                if (policy->memory_fit_single_node && policy->defer_unprotected_prefill)
+                    price.ms = std::numeric_limits<double>::infinity();
+                price.ms += static_cast<double>(slots) * price.uncached_tokens * prefill_cost[r] / 1000;
+            }
+            return price;
+        }
+        return ClusterCost{(prefilling + (1.0 - prefix_fraction) * prompt) * prefill_cost[r] / 1000.0 +
+               (1.0 + options_.cohort_dilation * static_cast<double>(slots)) * output * decode_cost[r]};
     };
+    const auto cost = [&](std::size_t r, double fraction) { return admission(r, fraction).ms; };
     const auto idle = [&](std::size_t r) {
         return load(r) == 0U && (inflight_tokens_.empty() || inflight_tokens_[r] == 0U);
     };
@@ -367,7 +435,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         // Compare KV only when both workers publish a credit. A legacy/unknown value is not a zero.
         const auto kv = states[i].capacity.kv_bytes_free;
         if (!kv) return {};
-        return *kv - std::min(*kv, reserved_kv_bytes_[i]);
+        return *kv - std::min(*kv, reserved_kv_outstanding(i));
     };
     const auto less_loaded = [&](std::size_t a, std::size_t b) {
         if (work_aware) {
@@ -471,6 +539,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
             }
         }
     }
+    double chosen_fraction = 0;
     if (chosen == kNoReplica) {
         // Per replica: the depth of the deepest block recorded for it. The key of a block is the hash of the whole
         // prefix up to it, so a recorded block proves every block before it: a slot that another prompt took in
@@ -503,7 +572,8 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                 if (best == kNoReplica || (priced_ ? priced(r) < priced(best) : less_loaded(r, best))) best = r;
             }
             // A hot prefix may not pile a whole burst on one node: more than one request of imbalance overrides affinity.
-            bool keep = priced_ ? priced(best) <= priced(least) + own_cost(best)
+            bool keep = policy ? priced(best) < priced(least) || best == least
+                      : priced_ ? priced(best) <= priced(least) + own_cost(best)
                       : work_aware ? work(best) - work(least) <= static_cast<double>(incoming)
                                    : load(best) - load(least) <= 1U;
             // Nor may it leave a whole node idle: a busy holder keeps the request only for a long prefix that still
@@ -526,12 +596,14 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                         // Only what differs between the two replicas is compared. The decode both would pay is the
                         // same milliseconds on either side and pulls the ratio toward 1: with it, a large output
                         // limit alone moved a conversation off its cached prompt.
-                        const double common = std::min(own_decode(best), own_decode(peer));
+                        const double common = policy ? output * policy->curve.local_ms.front()
+                                                     : std::min(own_decode(best), own_decode(peer));
                         keep = priced(best) - common < options_.guard_cost_ratio * (priced(peer) - common);
                     }
                 }
             }
             if (keep) { chosen = best; reason = RouteReason::prefix; }
+            chosen_fraction = fraction(keep ? best : least);
         }
     }
     if (chosen == kNoReplica) {
@@ -539,6 +611,95 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         if (priced_) cursor_ = (chosen + 1U) % n;
     }
 
+    if (holds && policy) {
+        using Mode = ClusterExecutionMode;
+        const auto price = admission(chosen, chosen_fraction);
+        if (!std::isfinite(price.ms)) {
+            if (drain) drain->requested = 1ULL << chosen;
+            ++cluster_.prefill_deferrals;
+            return refused(true);
+        }
+        ClusterDemand demand;
+        demand.requests = 1;
+        demand.prompt_tokens = prompt;
+        demand.local_prefill_ms_per_ktok = prefill_cost[chosen];
+        demand.prefix_saved_ms = price.prefix_saved_ms;
+        demand.output_tokens = output;
+        for (std::size_t r = 0; r < n; ++r) {
+            if (!states[r].healthy) continue;
+            demand.requests += std::min(load(r), ~std::uint64_t{0} - demand.requests);
+            demand.prefill_pressure |= inflight_tokens_[r] >= policy->long_prefill_tokens;
+        }
+        demand.prefill_pressure |= price.uncached_tokens >= policy->long_prefill_tokens;
+        if (!cluster_members_compatible(*policy, states)) return refused(false);
+        std::size_t leader = kNoReplica;
+        if (!states.front().cluster.group.empty()) {
+            const auto& a = states[0].cluster;
+            const auto& b = states[1].cluster;
+            if (!candidate(0) || !candidate(1)) return refused(false);
+            leader = a.rank == 0 ? 0U : 1U;
+            const auto peer = 1U - leader;
+            if (!consistent) return refused(true); // sweep straddled a transition
+            demand.pair_active = joint_leader_ == leader && inflight_[leader] > 0;
+            for (std::size_t r = 0; r < 2; ++r) {
+                demand.local_limits[r] = states[r].capacity.slots_total;
+                const auto need = estimated_kv_bytes(request, states[r]);
+                if (need) {
+                    const auto free = free_kv(r).value_or(0);
+                    const auto retired = shadow(r) ? states[r].capacity.shadow_kv_bytes : 0;
+                    const auto available = free + std::min(UINT64_MAX - free, retired);
+                    const auto lanes = load(r);
+                    demand.local_limits[r] = std::min(demand.local_limits[r],
+                        lanes + std::min(UINT64_MAX - lanes, available / need));
+                }
+            }
+            if (drain && drain->batch_size > 1 && !request.local_only && !demand.prefill_pressure &&
+                request.session_key.empty() && !request.media_parts && !price.prefix_saved_ms)
+                demand.batch_size = drain->batch_size;
+            // Account for joint lanes on the shadow without counting them a
+            // second time in C. At split the old shadow may be retired in place.
+            const auto fits_batch = [&](std::size_t r) {
+                const auto need = estimated_kv_bytes(request, states[r]);
+                if (!need) return true;
+                const auto free = free_kv(r).value_or(0);
+                auto outstanding = r == leader ? 0U : reserved_kv_bytes_[leader];
+                if (shadow(r) && confirmed_epoch_ == states[r].ownership_epoch)
+                    outstanding -= std::min(outstanding, states[r].capacity.shadow_kv_bytes);
+                return outstanding <= free && need <= (free - outstanding) / demand.batch_size;
+            };
+            const bool owned = demand.requests == 1 || (demand.pair_active && !load(peer) &&
+                load(leader) == inflight_[leader]);
+            const bool rejoining = demand.requests == 1 && joint_leader_ == kNoReplica;
+            const bool dwell = std::chrono::steady_clock::now() - split_at_ >=
+                std::chrono::milliseconds(policy->rejoin_dwell_ms);
+            const bool rejoin_ok = !rejoining || cluster_rejoin_worthwhile(*policy,
+                {generation_work(request, options_.default_generation_tokens), price.prefix_saved_ms, idle(peer), dwell});
+            demand.lockstep_capable = !request.local_only && owned && rejoin_ok && usable(leader) && usable(peer) &&
+                fits_batch(leader) && fits_batch(peer) &&
+                demand.priced_width() <= std::min({std::uint64_t{a.lockstep_slots}, std::uint64_t{b.lockstep_slots},
+                                                   states[leader].capacity.slots_total, states[peer].capacity.slots_total}) &&
+                (reason != RouteReason::session || chosen == leader);
+            demand.lockstep_exact = a.exact && b.exact;
+            demand.can_split = a.can_split && b.can_split;
+        }
+        auto decision = choose_cluster_mode(*policy, demand);
+        if (request.local_only) decision.reason = "joint_admission_declined";
+        if (decision.mode == Mode::lockstep_pair) {
+            chosen = leader;
+            if (reason == RouteReason::prefix) reason = RouteReason::load;
+        } else {
+            // No live multi-lane reshuffle. Wait for a legal boundary, then
+            // place the newcomer on the released peer whenever possible.
+            if (joint_leader_ != kNoReplica && inflight_[joint_leader_] > 1) {
+                if (drain) drain->requested = 1ULL << joint_leader_;
+                return refused(true);
+            }
+        }
+        decision.selected = chosen;
+        decision.marginal_ms = price.ms;
+        decision.uncached_tokens = price.uncached_tokens;
+        cluster_.record(decision);
+    }
     if (holds) {
         ++inflight_[chosen];
         reserved_kv_bytes_[chosen] += estimated_kv_bytes(request, states[chosen]);
@@ -614,6 +775,8 @@ void ReplicaRouter::finished(std::size_t replica, const RouteRequest& request, c
 void ReplicaRouter::forget(std::size_t replica) noexcept {
     const std::lock_guard lock(mutex_);
     if (replica >= inflight_.size()) return;
+    confirmed_epoch_.reset();
+    joint_leader_ = kNoReplica;
     for (auto& s : sessions_) if (s.replica_plus_one == replica + 1U) s = Session{};
     for (auto& c : chains_) {
         c.mask &= ~(1ULL << replica);
@@ -664,6 +827,16 @@ std::uint64_t ReplicaRouter::inflight(std::size_t replica) const noexcept {
     return replica < inflight_.size() ? inflight_[replica] : 0;
 }
 
+std::uint64_t ReplicaRouter::reserved_kv(std::size_t replica) const noexcept {
+    const std::lock_guard lock(mutex_);
+    return replica < reserved_kv_bytes_.size() ? reserved_kv_bytes_[replica] : 0;
+}
+
+ClusterCounters ReplicaRouter::cluster_counters() const {
+    const std::lock_guard lock(mutex_);
+    return cluster_;
+}
+
 RouteReason ReplicaRouter::last_reason() const noexcept {
     const std::lock_guard lock(mutex_);
     return last_reason_;
@@ -682,9 +855,9 @@ std::size_t ReplicaRouter::matching_blocks(std::string_view prompt_bytes, std::s
     return depth;
 }
 
-std::optional<ReplicaState> replica_state_from_status(std::string_view status_json) {
+std::optional<ReplicaState> replica_state_from_status(std::string_view status_json, bool adaptive) {
     Json status;
-    try { status = parse_json(status_json); } catch (const std::exception&) { return std::nullopt; }
+    try { status = adaptive ? parse_json_unique(status_json) : parse_json(status_json); } catch (const std::exception&) { return std::nullopt; }
     if (!status.is_object()) return std::nullopt;
     ReplicaState out;
     out.context_tokens = json_u64(status.find("context_tokens"));
@@ -692,6 +865,41 @@ std::optional<ReplicaState> replica_state_from_status(std::string_view status_js
     if (instance && instance->is_string()) out.worker_instance_id = instance->as_string();
     const Json* execution = status.find("execution_identity");
     if (execution && execution->is_string()) out.execution_identity = execution->as_string();
+    if (adaptive && status.find("cluster_status") && !status.find("cluster")) return std::nullopt;
+    if (const auto* cluster = status.find("cluster"); adaptive && cluster) {
+        try { out.cluster = cluster_worker_from_json(*cluster); }
+        catch (const std::exception&) { return std::nullopt; }
+        if (const auto* stats = status.find("cluster_status")) {
+            if (!stats->find("epoch")) return std::nullopt;
+            const auto* mode = stats->find("ownership");
+            if (!mode || !mode->is_string() || (mode->as_string() != "joint" && mode->as_string() != "local"))
+                return std::nullopt;
+            out.cluster_status = Json::Object{{"ownership", mode->as_string()}};
+            for (const char* key : {"epoch", "splits", "joins", "declined", "control_tx_bytes", "state_tx_bytes",
+                                    "shadow_slots", "shadow_kv_bytes", "shadow_epoch"}) {
+                if (const auto* counter = stats->find(key)) {
+                    try {
+                        if (counter->as_int() < 0) return std::nullopt;
+                    } catch (const std::exception&) { return std::nullopt; }
+                    out.cluster_status.set(key, *counter);
+                }
+            }
+            const auto counter_value = [&](const char* name) {
+                const auto* field = stats->find(name);
+                return field ? static_cast<std::uint64_t>(field->as_int()) : 0U;
+            };
+            out.ownership_epoch = counter_value("epoch");
+            out.joint = mode->as_string() == "joint";
+            auto& c = out.capacity;
+            c.shadow_slots = counter_value("shadow_slots");
+            c.shadow_kv_bytes = counter_value("shadow_kv_bytes");
+            c.shadow_epoch = counter_value("shadow_epoch");
+            if ((c.shadow_slots || c.shadow_kv_bytes) && (!out.joint || out.cluster.rank != 1 ||
+                !stats->find("shadow_epoch") || c.shadow_epoch != *out.ownership_epoch || !c.shadow_slots))
+                return std::nullopt;
+        } else return std::nullopt;
+    }
+    out.phase_prompt_rows = json_u64(status.find("phase_prompt_rows"));
     const Json* capacity = status.find("capacity");
     if (capacity && capacity->is_object()) {
         out.capacity.slots_total = json_u64(capacity->find("slots_total"));
@@ -702,6 +910,7 @@ std::optional<ReplicaState> replica_state_from_status(std::string_view status_js
         out.kv_bytes_per_token = json_u64(capacity->find("kv_bytes_per_token"));
         out.kv_bytes_total = json_u64(capacity->find("kv_bytes_total"));
     }
+    if (out.capacity.shadow_slots > out.capacity.slots_busy) return std::nullopt;
     const Json* state = status.find("state");
     const bool refusing = state && state->is_string()
         && (state->as_string() == "failed" || state->as_string() == "draining");
@@ -710,7 +919,7 @@ std::optional<ReplicaState> replica_state_from_status(std::string_view status_js
 }
 
 RouteRequest route_request_from_http(std::string_view path, std::string_view session_header,
-    std::string_view body, RouteKeyStorage& storage) {
+    std::string_view body, RouteKeyStorage& storage, bool count_prompt_ids) {
     storage.session.clear();
     storage.prompt.clear();
     constexpr std::string_view sessions = "/v1/sessions/";
@@ -754,6 +963,23 @@ RouteRequest route_request_from_http(std::string_view path, std::string_view ses
     out.estimated_tokens = out.prompt_tokens = prompt_text_bytes(storage.prompt) / 4U +
         std::min<std::uint64_t>(media_parts, std::numeric_limits<std::uint32_t>::max()) * kRouteMediaTokenEstimate;
     if (is_json) {
+        // Match the completions API's token-array form. Vocabulary and
+        // remaining element validation stay with the worker.
+        if (count_prompt_ids && path == "/v1/completions") {
+            const auto* ids = parsed.find("prompt");
+            if (ids && ids->is_array() && ids->size() && ids->as_array().front().is_number()) {
+                out.estimated_tokens = out.prompt_tokens = ids->size();
+                // Only plain completion IDs give a known whole-prompt length.
+                // Unknown request extensions can install a sampler or a selector.
+                const auto* temperature = parsed.find("temperature");
+                out.co_forward_eligible = storage.session.empty() && temperature && temperature->is_number() &&
+                    temperature->as_double() == 0 && std::ranges::all_of(parsed.as_object(), [](const auto& member) {
+                        const auto& key = member.first;
+                        return key == "prompt" || key == "model" || key == "temperature" || key == "stream" ||
+                               key == "max_tokens" || key == "max_completion_tokens";
+                    });
+            }
+        }
         for (const char* key : {"max_completion_tokens", "max_output_tokens", "max_tokens"}) {
             const auto count = json_u64(parsed.find(key));
             if (count == 0) continue;

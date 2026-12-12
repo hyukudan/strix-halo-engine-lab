@@ -9,6 +9,7 @@
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/dist/exchange_transport.hpp"
 #include "strix/serve/replicated_cohort.hpp"
+#include "strix/serve/cohort_session.hpp"
 #ifdef STRIX_TEST_LANE_HOME
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/lane_state_file.hpp"
@@ -111,7 +112,8 @@ public:
     }
     void receive(std::span<std::byte> message) override {
         std::unique_lock lock(wire_->m);
-        wire_->cv.wait(lock, [&] { return wire_->aborted || !wire_->q[rank_].empty(); });
+        if (!wire_->cv.wait_for(lock, deadline, [&] { return wire_->aborted || !wire_->q[rank_].empty(); }))
+            throw std::runtime_error("test transport deadline");
         if (wire_->q[rank_].empty()) throw std::runtime_error("link aborted: " + wire_->why);
         auto got = std::move(wire_->q[rank_].front());
         wire_->q[rank_].pop_front();
@@ -122,6 +124,8 @@ public:
         send(out);
         receive(in);
     }
+    std::chrono::milliseconds deadline{30000};
+    std::chrono::milliseconds control_timeout() const noexcept override { return deadline; }
     std::string name() const override { return "test-queue"; }
     bool supports_peer_abort() const noexcept override { return true; }
     void abort(const std::string& why) override {
@@ -1937,6 +1941,355 @@ void run_frames() {
     check(refused, "frames: a call after close() is refused");
 }
 
+// The shadow is a complete replica at split. The follower's control loop
+// remains parked on the wire while its backend runs independent work.
+struct SwitchFixture {
+    FakeBackend device{2, 4, 23};
+    bool ready = true, corrupt = false, fault = false, missing = false, publication_fault = false;
+    std::uint64_t staged = 0, published = 0;
+    std::function<void(ClusterOwnership)> on_stage;
+    ReplicaOptions options;
+
+    SwitchFixture(QueueTransport& wire, std::uint32_t rank, ClusterReplicaPlan plan = {11, 12, true, true, true}) {
+        ClusterHandoffHooks hooks;
+        hooks.quiesce = [this](ClusterOwnership) -> std::optional<ClusterCheckpoint> {
+            if (!ready) return std::nullopt;
+            const auto& ctx = device.state().front();
+            if (ctx.empty()) return ClusterCheckpoint{0, 0, 11, corrupt ? 13U : 12U};
+            std::uint64_t digest = 1;
+            for (auto v : ctx) digest = 37 * digest + v;
+            return ClusterCheckpoint{7, ctx.size(), 11, 12, missing ? 0 : digest,
+                                     1U + next_id(ctx, 23) + (corrupt ? 1U : 0U), 1};
+        };
+        hooks.stage = [this](ClusterOwnership target, std::uint64_t epoch) {
+            if (fault) throw std::runtime_error("graph failed");
+            staged = epoch;
+            if (on_stage) on_stage(target);
+            if (publication_fault) throw std::bad_alloc();
+            if (staged != epoch || published + 1U != epoch) throw std::logic_error("wrong publication");
+        };
+        hooks.context = this;
+        hooks.publish = [](void* context, ClusterOwnership, std::uint64_t epoch) noexcept {
+            static_cast<SwitchFixture*>(context)->published = epoch;
+        };
+        hooks.abort = [&wire] { wire.abort("handoff aborted"); };
+        options.handoff = std::make_shared<ClusterHandoff>(rank, 123, plan, wire, std::move(hooks));
+    }
+};
+
+// A local request may race either side of the first join vote. The follower's
+// published role is still local while staging. Neither ordering may allow both
+// the independent owner and the joint owner to launch on the same rank.
+void run_join_admission_race() {
+    using namespace std::chrono_literals;
+    using Owner = ClusterOwnership;
+    Pair link;
+    SwitchFixture a(link.t0, 0), b(link.t1, 1);
+    DeploymentCallbacks deployment;
+    deployment.execution_identity = [] { return "fixture"; };
+    ClusterAdmission admission;
+    admission.peer_instance = "leader";
+    admission.timeout = 10ms;
+    unsigned reservations = 0;
+    admission.reserve = [&](Owner, const HttpRequest&) { return std::make_shared<unsigned>(++reservations); };
+    admission.request_split = [](auto) { return false; };
+    bind_cluster_admission(deployment, {"fixture", 1, 2, strix::profile::Name::standard, true, true},
+                           b.options.handoff, std::move(admission));
+    const auto local = [&] { return deployment.cluster->acquire(false, "leader", {}); };
+    bool tried = false, crossed = false;
+    b.on_stage = [&](Owner target) {
+        if (target != Owner::joint) return;
+        tried = true;
+        crossed = static_cast<bool>(local());
+    };
+    Follower follower;
+    follower.start(b.device, link.t1, b.options);
+    {
+        ReplicatedCohort rep(a.device, link.t0, a.options);
+        check(rep.handoff(Owner::local, 0), "idle split before join race");
+        auto grant = local();
+        check(grant && reservations == 1, "idle local reservation refused");
+        const bool joined = rep.handoff(Owner::joint, 0);
+        check(!joined, "join crossed a queued local lease");
+        grant = {};
+        if (!joined) check(rep.handoff(Owner::joint, 0), "retired local lease still blocked a join");
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty() && tried && !crossed && reservations == 1,
+          "local admission crossed a staged join");
+}
+
+void run_handoff(bool deferred) {
+    using namespace std::chrono_literals;
+    using Owner = ClusterOwnership;
+    Pair link;
+    SwitchFixture a(link.t0, 0), b(link.t1, 1);
+    a.options.local_ops = b.options.local_ops = deferred;
+    Follower follower;
+    follower.start(b.device, link.t1, b.options);
+    std::uint64_t tx = 0;
+    link.t0.tamper = [&](auto& m, auto) { tx += m.size(); };
+    {
+        ReplicatedCohort rep(a.device, link.t0, a.options);
+        CohortSessionHooks session;
+        GenerationQueue queue;
+        rep.bind_handoff(session, queue);
+        std::vector<std::uint32_t> context(1024, 7);
+        rep.prefill(0, context, true);
+        auto step = [&](std::uint32_t token) {
+            const CohortGroup group{0, 1};
+            const std::uint32_t accept = 1;
+            std::uint32_t top = 0;
+            rep.verify({&group, 1}, {&token, 1}, {&top, 1});
+            rep.commit({&accept, 1});
+            context.push_back(token);
+            check(top == next_id(context, 23) && a.device.state()[0] == context, "handoff exact continuation");
+        };
+        step(3);
+        check(!a.options.handoff->request(Owner::local, 0ms) && !session.ownership_pending(), "timeout left intent");
+        a.ready = false;
+        bool split = false;
+        std::thread incoming([&] { split = a.options.handoff->request(Owner::local, 5s); });
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (!session.ownership_pending() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+        session.service_ownership(1);
+        const bool kept = session.ownership_pending() && a.options.handoff->ownership() == Owner::joint;
+        a.ready = true;
+        session.service_ownership(0);  // adapter reports a lane, scheduler reports idle
+        a.missing = b.missing = true;
+        session.service_ownership(1);  // even matching incomplete digests cannot authorize a split
+        a.missing = b.missing = false;
+        const auto before = tx;
+        session.service_ownership(1);
+        incoming.join();
+        check(kept && split && a.options.handoff->ownership() == Owner::local, "split did not wait for readiness");
+        check(tx - before == kReplicaBlockWords * 4U + 2U * 112U, "split sent state payload");
+        check(b.device.state()[0] == context, "last deferred commit missing at boundary");
+        const auto detached = tx;
+        step(4);
+        step(5);
+        rep.keepalive();
+        check(tx == detached && b.device.state()[0].size() + 2 == context.size(), "local step used wire");
+        check(!rep.handoff(Owner::joint, 1), "stale shadow rejoined");
+        step(6);
+        // Simulate separately paid catch-up, outside the control protocol.
+        b.device.prefill(0, context, true);
+        check(rep.handoff(Owner::joint, 1), "caught-up shadow refused");
+        step(7);
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty() && a.published == 2 && b.published == 2, "wrong handoff epochs");
+    check(!a.options.handoff->request(Owner::joint, 0ms) && b.options.handoff->ownership() == Owner::closed,
+          "closed binding admitted work");
+    check(a.device.state() == b.device.state(), "replicated state after rejoin");
+    const auto stats = a.options.handoff->status();
+    check(stats.find("declined")->as_int() == 4 && stats.find("state_tx_bytes")->as_int() == 0 &&
+          stats.find("splits")->as_int() == 1 && stats.find("joins")->as_int() == 1, "handoff receipt");
+}
+
+#ifdef STRIX_TEST_LANE_HOME
+void run_idle_handoff() {
+    using namespace std::chrono_literals;
+    Pair link;
+    SwitchFixture a(link.t0, 0), b(link.t1, 1);
+    Follower follower;
+    follower.start(b.device, link.t1, b.options);
+    {
+        ReplicatedCohort rep(a.device, link.t0, a.options);
+        CohortSessionHooks hooks;
+        GenerationQueue queue;
+        rep.bind_handoff(hooks, queue);
+        CohortSession session(queue, rep, {}, std::move(hooks));
+        unsigned wakes = 0;
+        queue.set_idle_control([&] { ++wakes; });
+        auto owner = std::async(std::launch::async, [&] {
+            while (session.runtime().step(true)) {}
+        });
+        const bool released = a.options.handoff->request(ClusterOwnership::local, 5s);
+        const bool rejoined = a.options.handoff->request(ClusterOwnership::joint, 5s);
+        queue.shutdown();
+        owner.get();
+        check(released && rejoined && wakes && a.published == 2, "blocked owner did not wake for idle regroup");
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty() && b.published == 2, "idle peer failed to regroup");
+}
+
+void run_session_split() {
+    using namespace std::chrono_literals;
+    Pair link;
+    SwitchFixture a(link.t0, 0), b(link.t1, 1);
+    Follower follower;
+    follower.start(b.device, link.t1, b.options);
+    {
+        ReplicatedCohort rep(a.device, link.t0, a.options);
+        CohortSessionHooks hooks;
+        hooks.arrival_gather = 0us;
+        GenerationQueue queue;
+        rep.bind_handoff(hooks, queue);
+        CohortConfig config;
+        config.context_draft = false;
+        CohortSession session(queue, rep, config, std::move(hooks));
+        session.set_fake_clock(1.0);
+        const auto jobs = requests(2, 23);
+        GenerationJob job;
+        job.prompt = jobs[0].prompt;
+        job.max_tokens = jobs[0].max_tokens;
+        auto ticket = queue.submit(std::move(job));
+        session.runtime().step(false);
+        session.runtime().step(false);
+        check(session.runtime().live() == 1, "handoff fixture lost C1");
+        DeploymentCallbacks deployment;
+        deployment.execution_identity = [] { return "fixture"; };
+        ClusterAdmission incoming_control;
+        incoming_control.peer_instance = "leader";
+        incoming_control.timeout = 5s;
+        incoming_control.reserve = [](ClusterOwnership target, const HttpRequest&) -> std::shared_ptr<void> {
+            return target == ClusterOwnership::local ? std::make_shared<int>(1) : nullptr;
+        };
+        incoming_control.request_split = [&](auto timeout) {
+            return a.options.handoff->request(ClusterOwnership::local, timeout);
+        };
+        bind_cluster_admission(deployment, {"fixture", 1, 2, strix::profile::Name::standard, true, true},
+                               b.options.handoff, std::move(incoming_control));
+        check(!deployment.cluster->acquire(false, "stale", {}), "changed peer was not rejected");
+        ClusterLease grant;
+        std::thread incoming([&] { grant = deployment.cluster->acquire(false, "leader", {}); });
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (!a.options.handoff->pending() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+        session.runtime().step(false);
+        incoming.join();
+        check(grant && b.options.handoff->ownership() == ClusterOwnership::local,
+              "CohortSession did not service split at next step");
+        const auto rounds = rep.rounds();
+        // The adapter retires only the duplicate. Reuse its capacity for B.
+        b.device.release(0);
+        CohortDecoder peer(b.device, config);
+        peer.submit(jobs[1]);
+        for (int tick = 0; tick < 100 && (session.runtime().live() || !peer.idle()); ++tick) {
+            if (session.runtime().live()) session.runtime().step(false);
+            if (!peer.idle()) peer.step();
+        }
+        bool done = false;
+        const auto ids = ticket->wait(0ms, done, false);
+        const auto other = peer.take_finished();
+        check(done && ticket->error().empty() && ids == solo(jobs[0], 23), "A IDs across C1 -> C2");
+        check(other.size() == 1 && other[0].ids == solo(jobs[1], 23), "B IDs on released peer");
+        check(rep.rounds() == rounds && queue.snapshot().completed == 1, "local session sent joint work");
+        queue.shutdown();
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty(), "split follower did not close");
+}
+#endif
+
+void run_handoff_failures() {
+    using namespace std::chrono_literals;
+    using Owner = ClusterOwnership;
+    for (unsigned component = 0; component < 3; ++component) {
+        Pair link;
+        unsigned sent = 0;
+        link.t0.tamper = link.t1.tamper = [&](auto&, auto) { ++sent; };
+        for (unsigned rank = 0; rank < 2; ++rank) {
+            bool refused = false;
+            try {
+                SwitchFixture sharded(rank ? link.t1 : link.t0, rank,
+                    {11, 12, component != 0, component != 1, component != 2});
+            } catch (const std::invalid_argument&) { refused = true; }
+            check(refused && !sent, "matching sharded fingerprints admitted");
+        }
+    }
+    {
+        Pair link;
+        link.t0.deadline = 3s;
+        link.t1.deadline = 150ms;
+        SwitchFixture a(link.t0, 0), b(link.t1, 1);
+        unsigned callbacks = 0;
+        b.options.on_keepalive = [&] { ++callbacks; };
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        ReplicatedCohort rep(a.device, link.t0, a.options);
+        check(rep.handoff(Owner::local, 0), "split before timed interval");
+        std::this_thread::sleep_for(500ms);
+        check(rep.handoff(Owner::joint, 0), "join after transport deadline");
+        rep.close();
+        follower.thread.join();
+        check(follower.error.empty() && !callbacks, "heartbeat touched the local backend");
+    }
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        Pair link;
+        SwitchFixture a(link.t0, 0), b(link.t1, 1);
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        ReplicatedCohort rep(a.device, link.t0, a.options);
+        check(rep.handoff(Owner::local, 0), "initial split");
+        if (fault == 2) {
+            DeploymentCallbacks deployment;
+            deployment.execution_identity = [] { return "fixture"; };
+            ClusterAdmission admission;
+            admission.peer_instance = "peer";
+            admission.timeout = 100ms;
+            admission.reserve = [](Owner, const HttpRequest&) { return std::make_shared<int>(0); };
+            bind_cluster_admission(deployment, {"fixture", 0, 2, strix::profile::Name::standard, true, true},
+                                   a.options.handoff, std::move(admission));
+            auto lease = deployment.cluster->acquire(false, "peer", {});
+            check(lease && lease.epoch == 1, "local lease missing committed epoch");
+            // A deadline can be recorded before the failing rank is known.
+            link.t0.abort_pair({strix::pair::Failure::unknown_rank, strix::pair::FailureReason::deadline},
+                               "failed control");
+            check(!lease && !deployment.cluster->acquire(false, "peer", {}), "transport failure left lease valid");
+            bool stopped = false;
+            try { rep.keepalive(); } catch (const std::runtime_error&) { stopped = true; }
+            check(stopped, "local owner ignored transport failure");
+        } else {
+            (fault ? b : a).publication_fault = true;
+            bool failed = false;
+            try { (void)rep.handoff(Owner::joint, 0); } catch (const std::exception&) { failed = true; }
+            check(failed, "join publication fault ignored");
+        }
+        follower.thread.join();
+        check(a.published == 1 && b.published == 1 && a.options.handoff->ownership() == Owner::failed &&
+              b.options.handoff->ownership() == Owner::failed, "failed join published a new role");
+    }
+    for (unsigned test = 0; test < 7; ++test) {
+        Pair link;
+        SwitchFixture a(link.t0, 0), b(link.t1, 1);
+        if (test == 0) b.ready = false;
+        if (test == 1) b.corrupt = true;
+        if (test == 2) b.fault = true;
+        if (test == 3) link.t0.tamper = [](auto& bytes, auto index) {
+            if (index == 1 && bytes.size() == 112) bytes[8] ^= std::byte{1};  // corrupted round
+        };
+        if (test == 4) b.options.handoff.reset();
+        if (test == 5) a.publication_fault = true;
+        if (test == 6) b.publication_fault = true;
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        bool failed = false;
+        {
+            ReplicatedCohort rep(a.device, link.t0, a.options);
+            try {
+                check(!rep.handoff(ClusterOwnership::local, 0), "split without agreement");
+                check(a.options.handoff->ownership() == ClusterOwnership::joint, "decline lost ownership");
+                rep.close();
+            } catch (const std::exception&) {
+                failed = true;
+            }
+        }
+        follower.thread.join();
+        if (test >= 5)
+            check(!a.options.handoff->request(Owner::local, 0ms) && !b.options.handoff->wait_for(Owner::local, 0ms) &&
+                  !a.options.handoff->epoch() && !b.options.handoff->epoch(), "uncommitted epoch served");
+        check(failed == (test != 0) && !a.published && !b.published, "handoff failure publication");
+        check(a.options.handoff->ownership() == (test ? ClusterOwnership::failed : ClusterOwnership::closed),
+              "failed handoff became runnable");
+    }
+}
+
 // Rank 0's third control block carries a wrong round: rank 1 stops with a protocol error before applying it.
 void run_tamper() {
     Pair link;
@@ -1969,6 +2322,14 @@ void run_tamper() {
 }  // namespace
 
 int main() {
+#ifdef STRIX_TEST_LANE_HOME
+    run_idle_handoff();
+    run_session_split();
+#endif
+    run_join_admission_race();
+    run_handoff(true);
+    run_handoff(false);
+    run_handoff_failures();
     run_layer_slots();
     run_layer_units();
     run_identity(true, "local ops");

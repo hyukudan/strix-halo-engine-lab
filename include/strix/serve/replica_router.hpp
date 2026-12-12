@@ -1,7 +1,7 @@
 #pragma once
 
-// Placement policy for N independent engine replicas (one full engine per node). Pure host: descriptors in, replica
-// index out. No sockets, no engine types. A front end fills ReplicaState from each replica's status route and calls
+// Placement policy for independent replicas, a detachable pair or a sharded service leader.
+// No sockets or engine types. A front end fills ReplicaState from each replica's status route and calls
 // place() / first_token() / finished() around every forwarded request.
 
 #include "strix/serve/deployment.hpp"
@@ -35,12 +35,24 @@ struct ReplicaState {
     // live, so a request that finished after the probe no longer weighs on the replica until the next sweep.
     // Unset: the reported load and the router's count are combined by their maximum (the previous rule).
     std::optional<std::uint64_t> routed_at_probe{};
+    // Router KV bytes reserved before and still live after the probe above (lower bound already accounted for when
+    // slots_busy >= routed_at_probe). Unset preserves the incumbent subtraction of all router KV reservations.
+    std::optional<std::uint64_t> reserved_kv_at_probe{};
     double ewma_prefill_ms_per_ktok = 0; // time to first token per 1000 prompt tokens; 0 = unknown
     // Published by the worker in its status capacity (`kv_bytes_per_token`, `kv_bytes_total`); 0 = not published.
     std::uint64_t kv_bytes_per_token = 0;
     std::uint64_t kv_bytes_total = 0;
     std::uint64_t context_tokens = 0; // published context limit; 0 = unknown
+    ClusterWorker cluster{};          // empty group = independent endpoint
+    std::optional<std::uint64_t> ownership_epoch{};
+    bool joint = false;
+    Json cluster_status{};            // whitelisted physical counters from the last probe
+    std::uint64_t phase_prompt_rows = 0; // zero or absent = no effective phase-program bound
 };
+
+// A pair binding is all-or-nothing. Plain replicas have no group, and a
+// capacity-sharded endpoint cannot advertise the detachable pair contract.
+[[nodiscard]] bool cluster_members_compatible(const ClusterPolicy& policy, std::span<const ReplicaState> states);
 
 struct RouteRequest {
     std::string_view session_key;   // named session / conversation id; empty = none
@@ -59,11 +71,26 @@ struct RouteRequest {
     // Estimated credit: clamp to the selected worker's context or pool before reserving. The front end records
     // the selected byte count in kv_bytes_required for finished(), so a later status refresh cannot change it.
     std::uint64_t kv_bytes_per_token = 0;
+    bool co_forward_eligible = false; // exact prompt rows, greedy whole prompt, no selection policy
+    bool local_only = false;  // a coordinated worker explicitly declined joint admission before work
 };
 
 [[nodiscard]] std::uint64_t estimated_kv_bytes(const RouteRequest& request, const ReplicaState& worker) noexcept;
 
 inline constexpr std::size_t kNoReplica = static_cast<std::size_t>(-1);
+
+// One admission turn. A long prompt may need an idle device even when
+// slots are free. Only later waiters in priority order yield that device.
+struct AdmissionDrain {
+    std::uint64_t reserved = 0;  // worker mask held by earlier waiters
+    std::uint64_t requested = 0; // mask to hold while this request waits
+    std::uint64_t batch_size = 1; // equal-shaped waiters, no capacity granted in advance
+};
+
+struct AdmissionBatch {
+    std::uint64_t estimated_tokens = 0; // zero excludes this waiter from burst pricing
+    std::chrono::milliseconds gather{};
+};
 
 // Why place() chose a replica; reported by front ends, not used by the policy. `saturated` accompanies kNoReplica:
 // a healthy replica exists but every one is at its slot cap (or its KV is held by requests this router placed), so
@@ -119,6 +146,7 @@ struct ReplicaRouterOptions {
     // the sample of that request replaces it. In between the estimate moves linearly, and a new sample weighs
     // against the old estimate by the same fraction. 0 = an estimate never ages.
     std::uint32_t estimator_stale_placements = 32;
+    std::optional<ClusterPolicy> cluster{};
 };
 
 // Policy order:
@@ -153,7 +181,8 @@ public:
     // Returns the replica index, or kNoReplica. states.size() must equal replicas().
     std::size_t place(const RouteRequest& request, std::span<const ReplicaState> states);
     // As place(), never choosing a replica whose bit is set in `excluded` (a replica that just refused a connection).
-    std::size_t place(const RouteRequest& request, std::span<const ReplicaState> states, std::uint64_t excluded);
+    std::size_t place(const RouteRequest& request, std::span<const ReplicaState> states, std::uint64_t excluded,
+                      AdmissionDrain* drain = nullptr);
 
     // The placed request produced its first output token: its prompt leaves the prefill ledger and (ttft_ms > 0) the
     // replica's prefill estimator takes the sample. At most once per placement; a request that holds no slot is
@@ -166,6 +195,10 @@ public:
     };
     void finished(std::size_t replica, const RouteRequest& request) noexcept;
     void finished(std::size_t replica, const RouteRequest& request, const Completion& completion) noexcept;
+
+    // A verified response from this pair incarnation. Late responses from
+    // earlier epochs cannot reverse a confirmed split or restart its dwell.
+    void confirm_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept;
 
     // A replica restarted or went away: drop the sessions, prefix chains and speed estimates recorded for it.
     void forget(std::size_t replica) noexcept;
@@ -181,12 +214,14 @@ public:
     [[nodiscard]] std::size_t replicas() const noexcept { return inflight_.size(); }
     // Requests placed and not finished (each holds one decode slot from placement to completion).
     [[nodiscard]] std::uint64_t inflight(std::size_t replica) const noexcept;
+    [[nodiscard]] std::uint64_t reserved_kv(std::size_t replica) const noexcept;
     [[nodiscard]] std::uint64_t decode_slots_inflight(std::size_t replica) const noexcept { return inflight(replica); }
     // Prompt tokens placed whose first output has not arrived (priced policy; the token sum of the tokens policy).
     [[nodiscard]] std::uint64_t prefill_tokens_inflight(std::size_t replica) const noexcept;
     [[nodiscard]] double ewma_ms_per_token(std::size_t replica) const noexcept;
     [[nodiscard]] double ewma_prefill_ms_per_ktok(std::size_t replica) const noexcept;
     [[nodiscard]] RouteReason last_reason() const noexcept;
+    [[nodiscard]] ClusterCounters cluster_counters() const;
     // Number of leading full prompt blocks proven for `replica`: the depth of the deepest block recorded for it
     // (test and status aid).
     [[nodiscard]] std::size_t matching_blocks(std::string_view prompt_bytes, std::size_t replica) const noexcept;
@@ -221,6 +256,11 @@ private:
     std::uint32_t session_clock_ = 0;   // advances on every session use; compared by distance, so it may wrap
     std::size_t cursor_ = 0;
     RouteReason last_reason_ = RouteReason::none;
+    ClusterCounters cluster_;
+    void observe_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept;
+    std::optional<std::uint64_t> confirmed_epoch_;
+    std::size_t joint_leader_ = kNoReplica;
+    std::chrono::steady_clock::time_point split_at_{};
 };
 
 // Bounded wait for a slot. A request that place() answered `saturated` parks its thread here; a completion calls
@@ -240,27 +280,44 @@ private:
 // ahead of the queue. (An attempt that takes no argument has no such lock and keeps the plain per-wake order.)
 class AdmissionQueue {
 public:
+    static constexpr std::chrono::milliseconds kCancelPoll{50};
     enum class Try : std::uint8_t { placed, saturated, unplaceable, stale };
     enum class Result : std::uint8_t { admitted, full, timeout, cancelled, unplaceable };
 
     explicit AdmissionQueue(double aging_tokens_per_ms = 8.0)
         : aging_(aging_tokens_per_ms >= 0.0 ? aging_tokens_per_ms : 0.0) {}
 
+    // Ordering key, also usable with a simulated monotonic clock.
+    [[nodiscard]] double priority(std::uint64_t prompt_tokens, double arrival_ms,
+                                  std::chrono::milliseconds timeout) const noexcept {
+        const double tokens = static_cast<double>(prompt_tokens);
+        const double head_start = aging_ > 0.0 ? std::min(tokens,
+            aging_ * static_cast<double>(std::max<std::chrono::milliseconds::rep>(timeout.count(), 0)) / 2.0) : tokens;
+        return head_start + arrival_ms * aging_;
+    }
+
     // Blocks until attempt() returns placed (admitted) or unplaceable, `timeout` passes, cancelled() turns true
     // (polled every `poll`) or `max_queued` requests are already waiting (full, attempt never called).
-    // attempt is called as attempt(turn) when it accepts the turn (a std::uint64_t), else as attempt().
+    // attempt(turn, drain) may reserve a device until the next wake. Also
+    // accepts attempt(turn) and attempt() for callers without idle constraints.
     template<class Attempt, class Cancelled>
     Result wait(std::uint64_t prompt_tokens, std::size_t max_queued, std::chrono::milliseconds timeout,
-        Attempt&& attempt, Cancelled&& cancelled, std::chrono::milliseconds poll = std::chrono::milliseconds(50)) {
+        Attempt&& attempt, Cancelled&& cancelled, std::chrono::milliseconds poll = kCancelPoll,
+        AdmissionBatch batch = {}) {
         const auto start = std::chrono::steady_clock::now();
         std::unique_lock lock(mutex_);
         if (waiters_.size() >= max_queued) return Result::full;
         // aging 0: plain shortest-first, in which nothing bounds the head start (a stated choice, not a default).
-        const double tokens = static_cast<double>(prompt_tokens);
-        const double head_start = aging_ > 0.0 ? std::min(tokens,
-            aging_ * static_cast<double>(std::max<std::chrono::milliseconds::rep>(timeout.count(), 0)) / 2.0) : tokens;
-        Waiter self{head_start + std::chrono::duration<double, std::milli>(start - origin_).count() * aging_,
-                    ++sequence_, 0U};
+        const double arrival_ms = std::chrono::duration<double, std::milli>(start - origin_).count();
+        Waiter self{priority(prompt_tokens, arrival_ms, timeout), ++sequence_, 0U, 0U, prompt_tokens, batch.estimated_tokens};
+        // A single, non-extending window. A heterogeneous arrival ends the
+        // gather early and the normal age order applies to all waiters.
+        if (waiters_.empty()) {
+            gather_until_ = start + std::min(timeout / 2, batch.gather);
+        } else if (start < gather_until_ && !self.matches(*waiters_.front())) {
+            gather_until_ = start;
+            cv_.notify_all();
+        }
         waiters_.push_back(&self);
         // Every exit, an exception of attempt() or cancelled() included, removes the waiter before its frame dies.
         struct Leave {
@@ -272,18 +329,37 @@ public:
                 if (!held.owns_lock()) held.lock();
                 if (attempting) queue.attempting_ = false;
                 std::erase(queue.waiters_, &waiter);
+                if (waiter.drain) ++queue.epoch_; // reconsider holds on cancellation or timeout
                 queue.cv_.notify_all();
             }
         } leave{*this, self, lock};
+        if (start < gather_until_) {
+            const auto deadline = gather_until_;
+            cv_.wait_until(lock, deadline, [&] { return gather_until_ < deadline; });
+            lock.unlock();
+            const bool gone = cancelled();
+            lock.lock();
+            if (gone) return Result::cancelled;
+        }
         for (;;) {
             if (next() == &self) {
                 // One attempt at a time: while the first waiter in order tries, no later one may take its slot.
                 const std::uint64_t turn = epoch_, tried_before = self.tried;
                 self.tried = turn;
+                AdmissionDrain drain;
+                if constexpr (std::is_invocable_v<Attempt&, std::uint64_t, AdmissionDrain&>) {
+                    bool compatible = true;
+                    for (const auto* other : waiters_) {
+                        if (before(*other, self)) drain.reserved |= other->drain;
+                        compatible &= self.matches(*other);
+                    }
+                    if (compatible) drain.batch_size = waiters_.size();
+                }
                 attempting_ = leave.attempting = true;
                 lock.unlock();
                 Try outcome;
-                if constexpr (std::is_invocable_v<Attempt&, std::uint64_t>) outcome = attempt(turn);
+                if constexpr (std::is_invocable_v<Attempt&, std::uint64_t, AdmissionDrain&>) outcome = attempt(turn, drain);
+                else if constexpr (std::is_invocable_v<Attempt&, std::uint64_t>) outcome = attempt(turn);
                 else outcome = attempt();
                 lock.lock();
                 attempting_ = leave.attempting = false;
@@ -292,6 +368,7 @@ public:
                 // stale: capacity changed while this waiter tried, so it did not use its turn; the order of the
                 // new wake decides who tries first. saturated: the next waiter of this wake takes its turn.
                 if (outcome == Try::stale) self.tried = tried_before;
+                else self.drain = drain.requested;
                 cv_.notify_all();
                 continue;
             }
@@ -322,13 +399,22 @@ public:
     }
 
 private:
-    struct Waiter { double key; std::uint64_t sequence, tried; };
+    struct Waiter {
+        double key;
+        std::uint64_t sequence, tried, drain, prompt, tokens;
+        bool matches(const Waiter& other) const noexcept {
+            return tokens && prompt == other.prompt && tokens == other.tokens;
+        }
+    };
+    static bool before(const Waiter& a, const Waiter& b) noexcept {
+        return a.key < b.key || (a.key == b.key && a.sequence < b.sequence);
+    }
     // The first waiter in order that has not tried since the last wake; none while an attempt is running.
     [[nodiscard]] const Waiter* next() const noexcept {
         if (attempting_) return nullptr;
         const Waiter* best = nullptr;
         for (const auto* w : waiters_)
-            if (w->tried < epoch_ && (!best || w->key < best->key || (w->key == best->key && w->sequence < best->sequence)))
+            if (w->tried < epoch_ && (!best || before(*w, *best)))
                 best = w;
         return best;
     }
@@ -337,6 +423,7 @@ private:
     std::condition_variable cv_;
     std::vector<Waiter*> waiters_;
     std::chrono::steady_clock::time_point origin_ = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point gather_until_{};
     double aging_;
     std::uint64_t epoch_ = 1, sequence_ = 0;
     bool attempting_ = false;
@@ -345,7 +432,7 @@ private:
 // ReplicaState from the body of a replica's status route (`capacity` object of deployment_status, `state`).
 // healthy = the body parses, carries a capacity with slots_total > 0 and the state is neither failed nor draining.
 // nullopt when the body is not a JSON object.
-[[nodiscard]] std::optional<ReplicaState> replica_state_from_status(std::string_view status_json);
+[[nodiscard]] std::optional<ReplicaState> replica_state_from_status(std::string_view status_json, bool adaptive = false);
 
 // Prompt rows one media part (an image) is priced at by route_request_from_http: the router does not decode the image,
 // and a worker turns it into a few hundred to about a thousand embedding rows whatever its encoded byte size.
@@ -356,9 +443,10 @@ inline constexpr std::uint64_t kRouteMediaTokenEstimate = 768;
 // `storage.prompt` as a digest of its bytes ("strix-media:<32 hex>:<byte count>"), not as its text: the key keeps the
 // identity of the image, so equal leading images still share a prefix, and the token estimate counts
 // kRouteMediaTokenEstimate per media part instead of a quarter of the encoded bytes. A request without media gets
-// the bytes it always had.
+// the bytes it always had. Calibrated routing counts completion token IDs
+// directly. Keep the existing byte estimate for incumbent placement.
 struct RouteKeyStorage { std::string session, prompt; };
 [[nodiscard]] RouteRequest route_request_from_http(std::string_view path, std::string_view session_header,
-    std::string_view body, RouteKeyStorage& storage);
+    std::string_view body, RouteKeyStorage& storage, bool count_prompt_ids = false);
 
 } // namespace strix::serve
