@@ -628,7 +628,8 @@ struct Executor::Impl {
 
     void participate() {
         std::size_t completed = 0;
-        while (next1.load(std::memory_order_relaxed) < n1) {
+        for (;;) {
+            if (next1.load(std::memory_order_relaxed) >= n1) break;
             const auto first = next1.fetch_add(claims.gate_groups, std::memory_order_relaxed);
             if (first >= n1) break;
             for (u32 g = 0; g < claims.gate_groups; ++g) gate_item(first + g);
@@ -643,7 +644,8 @@ struct Executor::Impl {
             if (++spins > 20000) { std::this_thread::yield(); spins = 0; }
         }
         if (bad.load(std::memory_order_relaxed)) return;
-        while (next2.load(std::memory_order_relaxed) < n2) {
+        for (;;) {
+            if (next2.load(std::memory_order_relaxed) >= n2) break;
             const auto i = next2.fetch_add(1, std::memory_order_relaxed);
             if (i >= n2) break;
             down_item(i);
