@@ -2238,6 +2238,7 @@ Removal candidates, not proven dead.
 | `STRIX_SPEC_CONTENT` | text | site | unclassified | `docs/engine/speculative/decode-defaults.md` |
 | `STRIX_SPEC_CONTINUOUS_DRAFT_PROBES` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_DEVICE_ACCEPT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_SPEC_DUAL_SAM` | choice | site | exact | `docs/engine/speculative/dual-sam.md` |
 | `STRIX_SPEC_EDIT_COPY_SCAN` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_FIXED_DEPTH` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SPEC_FIXED_DEPTH_MIN_ACCEPT` | number | site | unclassified | **UNDOCUMENTED** |

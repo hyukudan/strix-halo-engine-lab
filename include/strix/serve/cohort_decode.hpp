@@ -7,6 +7,7 @@
 #include "strix/exec/descriptor.hpp"
 #include "strix/exec/route_counters.hpp"
 #include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/draft/dual_sam_policy.hpp"
 #include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -1216,6 +1217,8 @@ struct CohortConfig {
         LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
         // A shared round proposer can span multiple physical target passes.
         bool round_proposer = false;
+        // Explicit host-only copy source with an optional model fallback.
+        spec::SamConfig dual_sam{};
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target

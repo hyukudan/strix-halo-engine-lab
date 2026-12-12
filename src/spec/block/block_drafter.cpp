@@ -36,6 +36,16 @@ BlockDrafter::BlockDrafter(BlockConfig config, ChainDrafter* chain)
         (!config_.fixed_costs || config_.fixed_chain_ms.size() < config_.chain_max_k ||
          std::ranges::any_of(config_.fixed_chain_ms, [](double ms) { return !std::isfinite(ms) || ms <= 0.0; })))
         throw std::invalid_argument("block drafter: fixed chain prices must cover all draft depths");
+    auto& sam = config_.proposer.dual_sam;
+    sam.mode = config_.force_lookup ? SamMode::off : resolve_sam_mode(sam.mode);
+    if (sam.enabled()) {
+        config_.copy = true;
+        config_.hybrid = false;  // alternate whole windows, never feed a suffix prefix to a block drafter
+        config_.siblings = false;
+        config_.max_block = std::min(config_.max_block, sam.max_verify_rows);
+        proposal_.tokens.reserve(kSamMaxDraft);
+        if (sam.mode == SamMode::standalone) chain_ = nullptr;
+    }
     if (config_.copy) proposer_.emplace(config_.proposer);
     if (!config_.clock_ms) config_.clock_ms = [] {
         using clock = std::chrono::steady_clock;
@@ -49,6 +59,7 @@ void BlockDrafter::set_row_rule(const RowRule& rule) {
     if (sampled_ != rule.sampled()) {
         arbiter_.reset_observations();  // keeps the verify seed table: the observations are what the rule owns
         adaptive_acceptance_ = {};
+        if (proposer_) proposer_->reset_confidence();
         ext_ = {};
         sib_q_ = {};
         gap_q_ = {};
@@ -150,11 +161,14 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
     }
     const auto max_rows = config_.adaptive_draft.verify_rows(std::min(params.max_rows, config_.max_block),
                                                              params.live_lanes, adaptive_acceptance_);
-    if (proposer_) proposer_->propose(proposal_, {}, config_.max_block - 1);
+    const bool sam = config_.proposer.dual_sam.enabled();
+    const auto proposal_rows = sam ? std::min(max_rows, params.remaining) : config_.max_block;
+    if (proposer_) proposer_->propose(proposal_, {}, proposal_rows ? proposal_rows - 1U : 0U);
     else proposal_.tokens.clear();
     StepInput in;
     in.lookup = config_.copy ? &proposal_ : nullptr;
-    const bool use_chain = chain_ && config_.chain && (price_draft_arm || !chain_->defer_draft());
+    const bool suffix_first = sam && proposer_->sam_route() != SamRoute::model;
+    const bool use_chain = !suffix_first && chain_ && config_.chain && (price_draft_arm || !chain_->defer_draft());
     in.model_max_k = use_chain ? std::min(config_.chain_max_k, config_.max_block - 1) : 0;
     if (in.model_max_k > 0) {
         model_ms_.resize(in.model_max_k);
@@ -164,7 +178,7 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
     in.remaining = params.remaining;
     in.max_rows = max_rows;
     in.context = params.context;
-    in.force_lookup = config_.force_lookup;
+    in.force_lookup = config_.force_lookup || suffix_first;
     in.live_lanes = params.live_lanes;
     in.content = params.content;
     in.price_draft_arm = price_draft_arm;
@@ -188,9 +202,14 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
         return plan;
     }
     if (d.source == Source::lookup) {
-        b.drafts.assign(proposal_.tokens.begin(), proposal_.tokens.begin() + std::ptrdiff_t(d.k));
         b.copy = d.k;
         b.bucket = std::min(proposal_.bucket(), lookup_buckets - 1);
+        if (sam) {
+            b.drafts.swap(proposal_.tokens);
+            b.drafts.resize(d.k);
+            return plan;
+        }
+        b.drafts.assign(proposal_.tokens.begin(), proposal_.tokens.begin() + std::ptrdiff_t(d.k));
         // Hybrid: the copy proposal ended below the window; extend it with the chain when that pays.
         const std::uint32_t n = d.k;
         const auto limit = draft_depth_for_lanes(config_.arbiter.max_draft_by_live, params.live_lanes,
@@ -473,6 +492,8 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     const bool censored = accepted < b.drafts.size() && accepted < emitted.size() &&
                           b.drafts[accepted] == emitted[accepted];
     o.prefix_censored = censored && accepted < o.proposed;
+    if (config_.proposer.dual_sam.enabled())
+        proposer_->observe_sam(censored ? o.accepted : b.copy, std::min(o.accepted, b.copy));
     o.rows = b.rows();
     o.verify_ms = verify_ms;
     o.draft_ms = b.draft_ms;
@@ -611,6 +632,10 @@ void BlockSpeculator::set_row_rule(const RowRule& rule) {
     else drafter_->set_row_rule(rule);
     target_.set_row_rule(rule);
     row_rule_ = rule;
+    if (drafter_->sam_mode() != SamMode::off) {
+        rows_.reserve(kSamMaxDraft);
+        greedy_.reserve(kSamMaxDraft);
+    }
 }
 
 void BlockSpeculator::report_all_on(std::ostream& out) const {
@@ -623,7 +648,7 @@ void BlockSpeculator::set_wide_copy(std::uint32_t rows, std::span<const std::uin
     if (rows == 1) throw std::invalid_argument("wide copy needs an anchor and at least one candidate");
     wide_copy_rows_ = rows;
     wide_copy_.reset();
-    if (rows == 0) return;
+    if (rows == 0 || drafter_->sam_mode() != SamMode::off) return;
     MtpContextDraftConfig config;
     config.copy_edit = true;
     wide_copy_.emplace(mtp_context_observe_config(config));
@@ -638,14 +663,17 @@ std::size_t BlockSpeculator::select(const StepParams& params) {
 }
 
 BlockSpeculator::Offer BlockSpeculator::offer(const StepParams& params) {
-    if (row_rule_.sampled() || params.tree_rows != 0U || params.remaining == 0U || params.max_rows == 0U)
-        throw std::logic_error("block speculator: a shared offer requires a greedy linear window");
+    if ((row_rule_.sampled() && drafter_->sam_mode() == SamMode::off) ||
+        params.tree_rows != 0U || params.remaining == 0U || params.max_rows == 0U)
+        throw std::logic_error("block speculator: a shared offer requires an admitted linear window");
     const auto arm = select(params);
     return {drafter_->plan(params), params, arm};
 }
 
 ChainDrafter& BlockSpeculator::prepare_chain(const Offer& offer) {
-    return drafter_->prepare_chain(offer.plan, offer.params);
+    auto& chain = drafter_->prepare_chain(offer.plan, offer.params);
+    if (row_rule_.sampled()) chain.set_first_position(offer.params.context + 1U);
+    return chain;
 }
 
 Block BlockSpeculator::complete(Offer& offer) {
@@ -660,6 +688,9 @@ StepRecord BlockSpeculator::settle(const Offer& offer, Block&& block, std::span<
                                   std::uint32_t keep, double verify_ms) {
     if (greedy.empty() || greedy.size() > block.rows() || keep == 0U || keep > greedy.size())
         throw std::logic_error("block speculator: shared result outside the offered window");
+    if (drafter_->sam_mode() != SamMode::off &&
+        keep > greedy_verified_rows(block.drafts, greedy, greedy.size(), offer.params.stop_tokens))
+        throw std::logic_error("block speculator: result extends past a rejected or stopped draft");
     if (greedy.size() < block.rows()) {
         block.drafts.resize(greedy.size() - 1U);
         block.copy = std::min(block.copy, static_cast<std::uint32_t>(block.drafts.size()));
@@ -809,7 +840,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     return r;
 }
 
-StepRecord BlockSpeculator::record(const Block& block, std::uint64_t context, std::uint32_t accepted,
+StepRecord BlockSpeculator::record(Block& block, std::uint64_t context, std::uint32_t accepted,
                                   double verify_ms, std::span<const std::uint32_t> greedy,
                                   std::span<const std::uint32_t> emitted, bool sibling_taken) {
     StepRecord r;
@@ -842,6 +873,7 @@ StepRecord BlockSpeculator::record(const Block& block, std::uint64_t context, st
     r.emitted = std::uint32_t(emitted.size());
     r.verify_ms = verify_ms;
     r.draft_ms = block.draft_ms;
+    drafter_->recycle_copy(block);
     return r;
 }
 

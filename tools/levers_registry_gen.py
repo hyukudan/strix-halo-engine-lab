@@ -147,6 +147,8 @@ SITE_TIERS = {
     # Drafts only (the target verifies every token); FAST and TURBO admit it, EXACT declines it until an identity
     # receipt covers its verify windows (the rule of the suffix-copy family it owns).
     "STRIX_PAGED_TRIGRAM_LOOKUP": "fast",
+    # Opt-in host proposals on a serial-equivalent target. Every selection is the target's.
+    "STRIX_SPEC_DUAL_SAM": "exact",
     # docs/engine/speculative/burst-depth-and-block-drafter-contract.md. Opt-in draft schedule and checkpoint check of
     # the greedy verify-window route (default off / unset): drafts only, FAST and TURBO admit them, EXACT declines.
     "STRIX_MTP_BURST_DEPTH": "fast",

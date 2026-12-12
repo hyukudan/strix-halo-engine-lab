@@ -7,6 +7,7 @@
 
 ## Implementation
 
+- [Dual-SAM host drafting and exact verification](dual-sam.md).
 - [Native MTP runtime](mtp-native-runtime.md), [verify-window plan](verify-window-plan.md), [depth controller](mtp-depth-controller.md) and [cost tables](mtp-cost-tables.md).
 - [Block drafter contract](burst-depth-and-block-drafter-contract.md), [block drafter controls](block-drafter-levers.md) and [Eagle file format](eagle-format.md).
 - [Model qualification](mtp-model-qualification.md) and [golden files](mtp-forward-golden-file.md).

@@ -5,6 +5,7 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/draft/fixed_depth.hpp"
+#include "strix/spec/draft/dual_sam_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,13 @@
 #include <vector>
 
 namespace strix::serve {
+
+// Physical rows include the pending anchor. Confidence can further shorten
+// the window, but can never widen a grant or the target's admitted capacity.
+[[nodiscard]] constexpr std::uint32_t sam_verify_limit(std::uint32_t granted,
+                                                        const spec::SamConfig& config) noexcept {
+    return config.enabled() ? std::min({granted, config.max_verify_rows, spec::kSamMaxDraft}) : granted;
+}
 
 [[nodiscard]] constexpr std::uint32_t padded_verify_width(std::uint32_t active, std::uint32_t capacity) noexcept;
 

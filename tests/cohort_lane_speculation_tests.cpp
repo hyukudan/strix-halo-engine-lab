@@ -888,6 +888,39 @@ void test_default_off() {
     check(dec.lane_speculation_steps() == 0 && be.chain_starts[0] == 0, "off: no speculator");
 }
 
+void test_dual_sam_lanes() {
+    for (const auto width : {1U, 2U}) {
+        for (const auto mode : {spec::SamMode::standalone, spec::SamMode::hybrid}) {
+            SpecBackend backend(width, true, true);
+            if (width > 1U) backend.mixed_rows = kRows;
+            auto cfg = spec_config();
+            auto& lane = cfg.lane_speculation;
+            lane.dual_sam.mode = mode;
+            lane.dual_sam.limits = {1025U, 2049U};
+            lane.max_live = width;
+            lane.batch_verify = width > 1U;
+            CohortDecoder decoder(backend, cfg);
+            const auto first = request(1U, kPromptA, 512U);
+            const auto other = request(2U, kPromptB, 169U);
+            decoder.submit(first);
+            if (width > 1U) decoder.submit(other);
+            decoder.run();
+            const auto results = collect(decoder);
+            check(results.at(1).error.empty() && results.at(1).ids == solo(first), "Dual-SAM serial continuation");
+            if (width > 1U)
+                check(results.at(2).error.empty() && results.at(2).ids == solo(other), "Dual-SAM lane isolation");
+            check(results.at(1).accepted > 0U && decoder.lane_speculation_steps() > 0U,
+                  "Dual-SAM accepted copies after warmup");
+            if (mode == spec::SamMode::standalone) {
+                check(backend.chain_starts[0] == 0U && backend.stream_reports == 0U && backend.drafts[0] == 0U,
+                      "standalone must leave the model drafter unopened");
+            } else {
+                check(backend.chain_starts[0] != 0U && backend.drafts[0] != 0U, "hybrid cold start uses the chain");
+            }
+        }
+    }
+}
+
 // Grouped targets prepare each lane, verify the concatenated rows once, then
 // feed each lane its own target selections. Capacity of one row exercises the
 // fallback used when the cohort fills the physical target step.
@@ -1981,7 +2014,8 @@ void test_resident_wide_round() {
                 }
             }
             const auto bucket = wide_verify_plan().lane_bucket(static_cast<unsigned>(groups.size()));
-            const bool capture = !std::exchange(installed[std::countr_zero(bucket)], true);
+            const auto slot = static_cast<std::size_t>(std::countr_zero(bucket));
+            const bool capture = !std::exchange(installed[slot], true);
             work = {.physical_rows = bucket, .passes = 1U, .captures = unsigned{capture},
                     .replays = unsigned{!capture}, .round_readbacks = 1U, .round_frontier_miss = frontier_miss};
             if (measured_decoder) {
@@ -3286,6 +3320,8 @@ void test_speculation_floor_guard() {
             case Decision::suspended: ++suspended; losing.observe_plain(10.0, 8.0); break;
         }
     }
+    check(plain > 0U && suspended > 0U && floored + plain + suspended == 4000U,
+          "guard: a loss exercises both plain probes and suspension");
     check(!suspension_rounds.empty() &&
           suspension_rounds.front() < 2U + SpeculationFloorGuard::kMinFloorSamples + SpeculationFloorGuard::kLossStreak,
           "guard: a losing width suspends after kMinFloorSamples floored rounds and kLossStreak losing evaluations");
@@ -3793,6 +3829,7 @@ int main(int argc, char** argv) {
         test_adaptive_table_decoder();
         return failures != 0;
     }
+    test_dual_sam_lanes();
     test_speculation_floor_resolver();
     test_speculation_floor_keeps_probe();
     test_speculation_floor_guard();

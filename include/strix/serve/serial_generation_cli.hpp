@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/exec/descriptor.hpp"
+#include "strix/spec/draft/dual_sam_policy.hpp"
 #include "strix/spec/selector/chain_arm.hpp"
 #include "strix/quality/scl.hpp"
 #include "strix/serve/qgate_runner.hpp"
@@ -238,6 +239,7 @@ struct SerialGenerationOptions {
     quality::scl::Params scl{};  // resolved --scl / STRIX_SCL (off by default)
     RepetitionMode loop_guard = RepetitionMode::off;
     QgateOptions qgate{};        // resolved --qgate* / STRIX_QGATE* (off unless a prompts file is named)
+    spec::SamConfig dual_sam{};  // standalone loads the lookup target, hybrid admits the automatic model chain
 };
 
 // The Q-gate multi-prompt mode of run_serial_generation (qgate_runner.hpp); out receives the receipt line.
