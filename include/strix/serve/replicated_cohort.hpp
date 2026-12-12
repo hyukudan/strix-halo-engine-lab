@@ -118,6 +118,12 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override;
     [[nodiscard]] bool supports_final_logits() const override;
+    [[nodiscard]] PromptLeafPlan prompt_leaf_plan() const override {
+        if (!lane_state_supported()) return {};
+        auto plan = local_.prompt_leaf_plan();
+        plan.topology = "replicated-pair";
+        return plan;
+    }
     // rank 0 decides; with collective_reads rank 1 makes the same read (its share of the gather) and discards it
     std::span<const float> read_final_logits(std::uint32_t lane) override;
     // Device sampling is a replicated trait (rank 0 query: both ranks bind the same engine). sample_final is treated

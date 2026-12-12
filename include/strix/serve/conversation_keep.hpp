@@ -72,6 +72,10 @@ public:
     const KeepEntry* lookup(const KeepIdentity& identity, std::span<const std::uint32_t> prompt);
     const KeepEntry* get(std::uint64_t id) const;
 
+    // Exact prompt boundary only. The payload owner must validate the paired
+    // native row before using this result to bypass the suffix.
+    const KeepEntry* find_prompt(const KeepIdentity&, std::span<const std::uint32_t>) const;
+
     // Two-phase store. prepare() stages one candidate (refuses and counts it when the budget is 0, the payload is
     // empty, the id is 0 / kept, or it alone exceeds the budget). victims() is the ordered eviction list that
     // makes room: the equal-key entry first, then intermediates, then endpoints, LRU within each class.

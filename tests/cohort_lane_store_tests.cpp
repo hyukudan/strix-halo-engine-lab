@@ -61,7 +61,26 @@ public:
     explicit LaneBackend(std::uint32_t lanes) : ctx_(lanes) {}
     std::uint32_t lanes() const override { return static_cast<std::uint32_t>(ctx_.size()); }
     std::uint32_t rows_per_forward() const override { return 16; }
-    std::uint32_t max_positions() const override { return 4096; }
+    std::uint32_t max_positions() const override { return 300000; }
+    bool prefill_emits_first() const override { return whole; }
+    bool supports_final_logits() const override { return whole; }
+    PromptLeafPlan prompt_leaf_plan() const override { return {generation, kVocab}; }
+    std::uint32_t prefill_top(std::uint32_t lane) override {
+        ++top_reads;
+        return next_id(ctx_.at(lane));
+    }
+    std::span<const float> read_final_logits(std::uint32_t lane) override {
+        ++score_reads;
+        Rows state = ctx_.at(lane);
+        for (const auto& [slot, rows] : window_)
+            if (slot == lane) state.insert(state.end(), rows.begin(), rows.end());
+        scores_.assign(kVocab, -0.5F);
+        scores_[next_id(state)] = 0.125F;
+        return scores_;
+    }
+    bool whole = false;
+    std::uint64_t generation = 1U, top_reads = 0, score_reads = 0;
+    std::vector<float> scores_;
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
         if (first) check(ctx_.at(lane).empty(), "a first prefill into a used lane");
@@ -183,6 +202,89 @@ CohortConfig config(CohortLaneHome* home) {
     cfg.context_draft = false;
     cfg.lane_home = home;
     return cfg;
+}
+
+void test_prompt_leaf_replay() {
+    LaneBackend backend(2);
+    backend.whole = true;
+    auto policy = retention(false);
+    policy.policy.max_bytes = 16U << 20;
+    CohortLaneStore home(backend, policy);
+    auto cfg = config(&home);
+    cfg.prompt_leaf_replay = true;
+    cfg.prompt_slice = 8192;
+    CohortDecoder decoder(backend, cfg);
+    auto r = request(1, prompt_of(262144, 9), 4);
+    r.cache_conversation = "tenant";
+    const auto cold = run_one(decoder, r);
+    check(cold.ids == solo(r.prompt, 4) && !cold.restored && home.stats().leaves_kept == 1,
+          "whole: cold state and row published together");
+    const auto reads = backend.score_reads;
+    const auto tops = backend.top_reads;
+    backend.scores_.assign(kVocab, 1000.0F);
+    r.id++;
+    const auto warm = run_one(decoder, r);
+    check(warm.ids == cold.ids && warm.restored == r.prompt.size() && warm.leaf_replayed &&
+          backend.prompt_rows == r.prompt.size(), "whole: no redundant forward or final prompt token");
+    check(backend.score_reads == reads && backend.top_reads == tops, "whole: no stale backend scratch reads");
+    r.retain = false;
+    r.id++;
+    r.sampling.temperature = 2.0F;
+    r.sampling.seed = 123U;
+    const auto sampled = run_one(decoder, r);
+    r.reuse = false;
+    r.id++;
+    const auto control = run_one(decoder, r);
+    check(sampled.leaf_replayed && !control.restored && sampled.ids == control.ids &&
+          sampled.ids != cold.ids, "whole: current seeded decision and continuation match cold");
+    r.reuse = true;
+    r.sampling = {};
+    auto miss = [&](CohortRequest changed, const char* label) {
+        changed.id = ++r.id;
+        const auto result = run_one(decoder, changed);
+        check(!result.restored && !result.leaf_replayed && result.ids == solo(changed.prompt, 4), label);
+    };
+    auto changed = r;
+    changed.prompt[12345] ^= 1U;
+    miss(changed, "whole: literal middle token mismatch");
+    changed = r;
+    changed.prompt.back() ^= 1U;
+    miss(changed, "whole: last token mismatch");
+    changed = r;
+    changed.cache_conversation = "other";
+    miss(changed, "whole: scope mismatch");
+    changed = r;
+    changed.cache_template += "2";
+    miss(changed, "whole: rendering mismatch");
+    changed = r;
+    changed.prompt_scores = true;
+    miss(changed, "whole: prompt scoring needs fresh rows");
+    backend.decline = true;
+    miss(r, "whole: backend refusal starts cold");
+    backend.decline = false;
+    ++backend.generation;
+    miss(r, "whole: changed plan epoch");
+    --backend.generation;
+    r.stop = {cold.ids.front()};
+    r.id++;
+    const auto stopped = run_one(decoder, r);
+    check(stopped.leaf_replayed && stopped.ids.size() == 1 && stopped.finish == "stop",
+          "whole: current stop policy applies on the cached first row");
+    r.stop.clear();
+    r.max_tokens = 1;
+    auto other = request(++r.id, prompt_of(8192, 1), 1);
+    const auto expected = run_one(decoder, other);
+    other.id = ++r.id;
+    ++r.id;
+    decoder.submit(other);
+    decoder.submit(r);
+    decoder.run();
+    const auto both = decoder.take_finished();
+    check(both.size() == 2, "whole: simultaneous hits");
+    for (const auto& result : both)
+        check(result.leaf_replayed && result.ids.front() ==
+              (result.id == other.id ? expected.ids.front() : cold.ids.front()),
+              "whole: independent rows over slot turnover");
 }
 
 void test_no_home_is_round_one() {
@@ -602,6 +704,7 @@ void test_session_cli() {
 
 int main() {
     try {
+        test_prompt_leaf_replay();
         test_no_home_is_round_one();
         test_prompt_checkpoint(false);
         test_prompt_checkpoint(true);

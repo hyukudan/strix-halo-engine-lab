@@ -11,7 +11,8 @@ namespace strix::serve {
 namespace {
 
 session::Policy home_policy(session::Policy policy) {
-    // A cohort lane's last prompt token is its first decode row: a restored prefix always leaves it.
+    // Ordinary lookups always leave a suffix. Only a separate, sealed leaf
+    // can supply the last row without another forward.
     policy.leave_one_token = true;
     return policy;
 }
@@ -30,7 +31,7 @@ CohortRetention checked(CohortBackend& backend, CohortRetention retention) {
 CohortLaneStore::CohortLaneStore(CohortBackend& backend, CohortRetention retention)
     : backend_(backend), retention_(checked(backend, std::move(retention))),
       lane_handle_(backend.lanes()), slot_lane_(backend.lanes(), UINT32_MAX),
-      resident_(backend.lanes()),
+      resident_(backend.lanes()), leaf_retained_(backend.lanes()),
       store_(backend.lanes(), 1U, hooks()), cache_(home_policy(retention_.policy), retention_.owner) {}
 
 CohortLaneStore::~CohortLaneStore() {
@@ -113,15 +114,50 @@ void CohortLaneStore::release(std::uint32_t lane) noexcept {
 }
 
 std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& request) {
+    return admit_impl(lane, request, nullptr, nullptr);
+}
+
+std::uint64_t CohortLaneStore::admit_with_leaf(std::uint32_t lane, const CohortRequest& request,
+        const session::PromptLeafKey& key, std::shared_ptr<const session::PromptLeaf>& leaf) {
+    leaf.reset();
+    return admit_impl(lane, request, &key, &leaf);
+}
+
+std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortRequest& request,
+        const session::PromptLeafKey* key, std::shared_ptr<const session::PromptLeaf>* leaf) {
     if (lane >= lane_handle_.size()) throw std::out_of_range("cohort lane store: lane out of range");
     release(lane);  // a lane is fresh at admission: a lease left by an unretired request ends here
     const auto handle = store_.acquire();
     slot_lane_[handle.slot] = lane;
     lane_handle_[lane] = handle;
     const auto& prompt = request.prompt;
+    leaf_retained_[lane] = 0;
     const auto candidate = resident_prefix_rows(lane, request);
     const auto retained_prompt = std::exchange(resident_[lane], {}).prompt_rows;
-    if (!request.reuse || prompt.size() < 2U) return 0;
+    if (!request.reuse || request.prompt_scores || prompt.empty()) return 0;
+    if (key && !request.turn && prompt_mode()) {
+        auto hit = cache_.lookup_leaf(prompt, retention_.identity, *key);
+        if (hit && cache_.leaf_current(hit, prompt, retention_.identity, *key)) {
+            restore_rows_ = prompt.size();
+            try {
+                // restore_prompt checks store provenance and installs every
+                // rank or none. Alias the ledger lease until first selection.
+                if (store_.restore_prompt(handle, hit->state)) {
+                    *leaf = std::shared_ptr<const session::PromptLeaf>(hit, hit->leaf.get());
+                    leaf_retained_[lane] = 1;
+                    ++stats_.leaf_hits;
+                    ++stats_.hits;
+                    stats_.restored_rows += restore_rows_;
+                    return restore_rows_;
+                }
+                ++stats_.restore_declined;
+            } catch (...) {
+                ++stats_.restore_failed;
+                throw;
+            }
+        }
+    }
+    if (prompt.size() < 2U) return 0;
     if (resident_mode(request)) {
         std::uint64_t rows = 0;
         try {
@@ -180,7 +216,7 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
             }
         }
     } else if (!request.turn && prompt_mode()) {
-        hit = cache_.lookup(prompt, retention_.identity);
+        hit = cache_.lookup(prompt, retention_.identity, key);
     } else {
         return 0;  // nothing this request may restore: neither a hit nor a miss
     }
@@ -233,6 +269,22 @@ std::shared_ptr<session::PrefixSnapshot> CohortLaneStore::capture(std::uint32_t 
     return snap;
 }
 
+void CohortLaneStore::prompt_leaf(std::uint32_t lane, const CohortRequest& request,
+        std::span<const std::uint32_t> committed, std::shared_ptr<const session::PromptLeaf> leaf) noexcept {
+    if (!request.retain || request.turn || !prompt_mode() || !retention_.policy.store ||
+        !leaf || !std::ranges::equal(committed, request.prompt)) return;
+    try {
+        auto snapshot = capture(lane, committed);
+        if (cache_.admit_leaf(snapshot, std::move(leaf))) {
+            ++stats_.checkpoints;
+            ++stats_.leaves_kept;
+            leaf_retained_[lane] = 1;
+        }
+    } catch (...) {
+        ++stats_.capture_failed;
+    }
+}
+
 void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& request,
                                   std::span<const std::uint32_t> committed) noexcept {
     if (!request.retain || request.turn || !prompt_mode() || !retention_.policy.store || committed.empty()) return;
@@ -270,7 +322,8 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
                 } else {
                     ++stats_.turn_refused;
                 }
-            } else if (backend_.decode_rows_reusable() && !request.turn && prompt_mode()) {
+            } else if (backend_.decode_rows_reusable() && !request.turn && prompt_mode() &&
+                       !(leaf_retained_[lane] && committed.size() == request.prompt.size())) {
                 if (cache_.admit(capture(lane, committed))) ++stats_.terminal_kept;
             }
         }
