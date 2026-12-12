@@ -1666,16 +1666,16 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
             // Certified and legacy lookups never cross. Check before payload allocation.
             if (known == PrefixLookupTicket::disk_unknown) {
                 File probe(checkpoint_path(policy_.disk_directory, digest), "rb");
-                CheckpointHeader candidate;
+                CheckpointHeader probe_header;
                 if (!probe.open()) {
                     const auto unopenable = unopenable_checkpoint(checkpoint_path(policy_.disk_directory, digest));
                     if (refused == PrefixLookupMiss::none) refused = unopenable;
                     continue;
                 }
-                probe.read(&candidate, sizeof(candidate));
+                probe.read(&probe_header, sizeof(probe_header));
                 // A malformed marker is a stored candidate that does not verify: named like any unreadable file.
-                if (candidate.reserved > 1U) throw std::runtime_error("prefix cache checkpoint marker is malformed");
-                if (candidate.reserved != (eligible ? 1U : 0U)) continue;
+                if (probe_header.reserved > 1U) throw std::runtime_error("prefix cache checkpoint marker is malformed");
+                if (probe_header.reserved != (eligible ? 1U : 0U)) continue;
             } else if ((known == PrefixLookupTicket::disk_certified) != static_cast<bool>(eligible)) continue;
             auto candidate_refused = PrefixLookupMiss::none;
             auto loaded = load_from_disk(identity, digest, tokens.first(static_cast<std::size_t>(position)), block_rows,

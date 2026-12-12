@@ -9,9 +9,12 @@ The weight registry keeps two existing Q8_0 contracts distinct:
 
 Intel retains the public policy alias `dense-q8a8-f16-v1`. Its canonical host
 reference identity remains separate from the HIP policy bearing that spelling.
-Neither registration claims CPU/SYCL cross-device equality or qualifies XMX,
-AVX-512, AMX or NEON arithmetic. Unimplemented architecture registrations return
-unavailable; IQ, trellis and NVFP4 cannot silently use these Q8 routes.
+The CPU registry and the direct backend select the same Q8 body. AVX2 and
+AVX-512F/BW widen both signed operands, including -128, and accumulate each
+32-byte dot in integers. Every group keeps its scale order and tree lane.
+The kernel table reports Q8 and RMSNorm separately. RMSNorm also requires FMA
+for its strided chains. Unsupported requests return unavailable. CPU and SYCL
+retain separate arithmetic identities. IQ, trellis and NVFP4 cannot use these Q8 routes.
 
 `Q8Storage` owns raw block geometry. `Q8RawSource<CpuTree32>` and
 `Q8F16Source<IntelAscending>` supply compile-time operand access. Host adapters

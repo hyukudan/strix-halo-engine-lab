@@ -12,6 +12,10 @@ add_library(strix_backend_cpu STATIC
     ${_strix_cpu_root}/src/cpu/core/select.cpp
     ${_strix_cpu_root}/src/cpu/core/routed_expert.cpp
     ${_strix_cpu_root}/src/cpu/weight/registry.cpp
+    ${_strix_cpu_root}/src/cpu/arch/avx2/q8.cpp
+    ${_strix_cpu_root}/src/cpu/arch/avx2/rmsnorm.cpp
+    ${_strix_cpu_root}/src/cpu/arch/avx512/q8.cpp
+    ${_strix_cpu_root}/src/cpu/arch/avx512/rmsnorm.cpp
     ${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp)
 target_include_directories(strix_backend_cpu PUBLIC ${_strix_cpu_root}/src ${_strix_cpu_root}/include)
 target_link_libraries(strix_backend_cpu PUBLIC strix-weight strix_cpu_linear)
@@ -31,6 +35,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
         target_compile_options(strix_backend_cpu PRIVATE /arch:SSE2)
     else()
         target_compile_options(strix_backend_cpu PRIVATE -march=x86-64)
+        set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx2/q8.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+        set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx2/rmsnorm.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+        set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx512/q8.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw")
+        set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx512/rmsnorm.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
         set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c")
     endif()
 endif()

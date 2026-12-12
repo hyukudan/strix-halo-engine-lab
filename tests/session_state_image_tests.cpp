@@ -65,6 +65,14 @@ int main() {
     expect(same, "round trip regions bit for bit");
     expect(si::encode(back) == bytes, "re-encode is byte identical");
 
+    auto large = im;
+    auto& region = large.regions[1].bytes;
+    region.resize(2U * 65536U + 1U);
+    for (std::size_t i = 0; i < region.size(); ++i) region[i] = static_cast<std::byte>((i * 13U) & 255U);
+    const auto chunked = si::encode(large);
+    expect(si::decode(chunked, large.layout).regions[1].bytes == region,
+           "chunked root equals one-shot checksum across empty and large regions");
+
     const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto file = std::filesystem::temp_directory_path() / ("strix-state-image-" + std::to_string(suffix));
     struct Cleanup {

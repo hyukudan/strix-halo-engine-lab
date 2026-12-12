@@ -25,7 +25,11 @@ reason (`expert_residency`, `reason`, `vram_budget_bytes`, `vram_cap_bytes`, `vr
 
 Card budget (memory owner): the budget pays, in order, the dense core (attention, GDN, router, shared expert, LM
 head, MTP head), scratch, the session bytes of the requested context, one zero expert per layer and the margin; the
-rest is the expert pool (the same number of slots in every layer). If the requested context does not fit next to
+rest is the expert pool (the same number of slots in every layer). In the Qwen tiered binding the zero slot
+uses an expert ID, so a layer with 512 experts admits at most 511 usable slots. The resolver applies the binding
+limit before checking cold storage, promotion buffers and draft capacity. Full mode has no zero-slot remap.
+The receipt reports `exchange_ms` as null when the exchange has no timer.
+If the requested context does not fit next to
 the core, it is reduced in steps of 1,024 positions and the reason says so. The host must hold the experts that
 are not on the card plus the host tables (PLE 28.8 GB) plus 4 GiB: the resolver refuses tiered mode, with the
 numbers, when the available host memory is smaller (`STRIX_TIER_HOST_CHECK=0` turns the refusal into a warning; the
