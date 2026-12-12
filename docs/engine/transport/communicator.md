@@ -20,6 +20,9 @@ measured XFER/PFX host modules between complete communicator exchanges. See the
     stream per rank);
   - `tcp_listen` / `tcp_connect`: one TCP connection with `TCP_NODELAY`, bounded waits, for bring-up and
     debugging between hosts; a persistent sender thread does the send half of an exchange;
+  - `rdma_listen` / `rdma_connect`: the RoCE v2 host transport, one reliable-connected queue pair per rank for
+    hosts linked by RDMA-capable NICs; a TCP socket stays open beside it for control and liveness (see
+    *RoCE v2 RDMA host transport*);
   - `usb4_host(devices, weights)`: the host path of USB4 streams. The message is split over the listed streams
     (in the same order on both ranks) at 64-byte boundaries, in proportion to integer weights (equal by default),
     so the trailer travels in the last part; each stream has a persistent thread that writes its part and then
@@ -65,6 +68,45 @@ buffer is reused only after the work reading it is complete as seen by the CPU. 
 device fences: work submitted through HIP user queues publishes none to other DMA engines. The host-staged
 backends satisfy this with the stream synchronization at the start of `exchange` and the synchronous copy back;
 a device-buffer backend must check producer and consumer completion on the CPU before `submit` and `repost`.
+
+## RoCE v2 RDMA host transport
+
+`src/dist_rdma.cpp` implements `rdma_listen(port, timeout)` / `rdma_connect(host, port, timeout)`, a host
+transport for two hosts linked by RoCE v2 NICs. Pair binaries open it with the same `--transport` spellings as
+TCP: `rdma-listen:PORT` on one rank and `rdma-connect:HOST:PORT` on the other, where `HOST` is the peer's address
+on the RDMA-capable link. `strix-dist-tcp-probe rdma-listen PORT` / `rdma-connect HOST PORT` measures it the same
+way as the other backends.
+
+- **Wire protocol**: each message is copied into a registered send slot and posted as one RDMA WRITE WITH
+  IMMEDIATE into the peer's registered receive slot (the immediate carries the sequence). The receiver copies
+  the message out and answers with a one-byte SEND; the sender reuses its slot only after that acknowledgement,
+  so at most one message is in flight per direction. A message that arrives while the rank waits for something
+  else is copied to a pending buffer and acknowledged at once. The 64-byte trailer and its CRC are unchanged.
+- **Control channel**: the TCP connection opened first carries the queue pair exchange and the ready barrier,
+  then stays open so a dead peer is noticed without waiting for an RDMA timeout.
+- **Device and GID**: chosen by address. The rank takes the local address of its control connection and looks
+  for the RDMA device whose RoCE v2 GID table holds that address (as an IPv4-mapped GID), so no device name or
+  GID index is fixed in code or launch files; GID indices change when addresses are added or removed. The
+  settings below override the choice.
+- **Waits**: a wait for a completion spins on the completion queue for `STRIX_RDMA_SPIN_US`, then blocks on the
+  completion channel until the NIC raises an event, so an idle rank uses no CPU.
+- **Requirements**: Linux, an RDMA-capable NIC configured for RoCE v2, rdma-core (the `infiniband/verbs.h`
+  headers and `libibverbs` at build time, the user-space provider for the NIC at run time), and a locked-memory
+  limit large enough for the two registered slots (`ulimit -l unlimited`, or `LimitMEMLOCK=infinity` for a
+  systemd unit or container). A registration failure names memlock as the likely cause.
+- **Build**: CMake option `STRIX_USE_RDMA_TRANSPORT` (default `ON`). When the headers or the library are not
+  found, or the option is `OFF`, the transport compiles to a stub: the spellings still parse, opening one throws
+  `std::invalid_argument` naming what is missing, and TCP and USB4 are unaffected.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `STRIX_RDMA_SLOT_MIB` | 256 | Size of each registered message slot in MiB (1..1048576). It must hold the largest single message; a larger one fails at send naming this setting. Both slots are pinned for the life of the transport. |
+| `STRIX_RDMA_SPIN_US` | 10 | Microseconds a wait polls the completion queue before blocking on completion events (0..1000000; 0 blocks at once). |
+| `STRIX_RDMA_INLINE_BYTES` | 256 | Largest payload posted inline in the work request, which saves the NIC a DMA read (0..1024; 0 never inlines; the driver may grant less). |
+| `STRIX_RDMA_QP_TIMEOUT` | 14 | Queue pair ACK timeout exponent: 4.096 us x 2^n per attempt (0..31). |
+| `STRIX_RDMA_DEV` | unset | Use this RDMA device instead of the one found by address. |
+| `STRIX_RDMA_SGID_IP` | unset | Match the GID against this IPv4 address instead of the control connection's local address. |
+| `STRIX_RDMA_GID_INDEX` | unset | Use this GID index (0..255) instead of the one that matches the address. |
 
 ## Automatic USB4 pairing
 

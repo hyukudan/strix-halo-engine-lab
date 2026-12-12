@@ -1,6 +1,7 @@
 #pragma once
 // Host-only parsing shared by the transport opener and its tests. Every pair binary accepts the same spellings:
-// usb4auto / usb4-auto (host path), usb4gpu / usb4-gpu (GPU-direct streams), usb4:dev,... and tcp-listen/tcp-connect.
+// usb4auto / usb4-auto (host path), usb4gpu / usb4-gpu (GPU-direct streams), usb4:dev,... , tcp-listen/tcp-connect
+// and rdma-listen/rdma-connect (the RoCEv2 host transport).
 #include "strix/env_flags.hpp"
 
 #include <cstdint>
@@ -27,12 +28,13 @@ namespace strix::dist {
     return hash;
 }
 
-enum class TransportKind { tcp_listen, tcp_connect, usb4_host, usb4_auto, usb4_gpu };
+enum class TransportKind { tcp_listen, tcp_connect, usb4_host, usb4_auto, usb4_gpu, rdma_listen, rdma_connect };
 struct TransportSpellings {
     std::string_view host = "usb4auto", gpu = "usb4gpu", host_alias = "usb4-auto";
     bool tcp = true, devices = true;
     bool usb_suffix = true; // kind:rest ignores the USB4 rest
     std::string_view gpu_alias = "usb4-gpu";
+    bool rdma = true; // rdma-listen:P / rdma-connect:H:P (RoCEv2 host transport)
 };
 inline constexpr TransportSpellings pair_transport{};
 struct TransportSpec {
@@ -50,6 +52,12 @@ inline TransportSpec parse_transport(const std::string& spec, TransportSpellings
     if (spellings.tcp && kind == "tcp-connect") {
         const auto c2 = rest.rfind(':');
         return {TransportKind::tcp_connect, rest.substr(0, c2), static_cast<std::uint16_t>(std::stoul(rest.substr(c2 + 1))), {}};
+    }
+    if (spellings.rdma && kind == "rdma-listen")
+        return {TransportKind::rdma_listen, {}, static_cast<std::uint16_t>(std::stoul(rest)), {}};
+    if (spellings.rdma && kind == "rdma-connect") {
+        const auto c2 = rest.rfind(':');
+        return {TransportKind::rdma_connect, rest.substr(0, c2), static_cast<std::uint16_t>(std::stoul(rest.substr(c2 + 1))), {}};
     }
     if (!spellings.usb_suffix && colon != std::string::npos)
         throw std::invalid_argument("unknown transport " + spec);

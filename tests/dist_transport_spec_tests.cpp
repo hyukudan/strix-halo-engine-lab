@@ -41,17 +41,29 @@ int main() try {
     rejects("TCP-listen:29872", dialect);
     rejects("tcp-listen:", dialect);
     rejects("tcp-connect:peer:bad", dialect);
+    // The RoCEv2 endpoints: same shape as TCP, its own kind (the route key must not collide with a TCP one).
+    const auto rdma_listen = parse_transport("rdma-listen:17500", dialect);
+    require(rdma_listen.kind == TransportKind::rdma_listen && rdma_listen.port == 17500);
+    const auto rdma_connect = parse_transport("rdma-connect:peer:17500", dialect);
+    require(rdma_connect.kind == TransportKind::rdma_connect && rdma_connect.host == "peer" &&
+            rdma_connect.port == 17500);
+    require(negotiated_transport("rdma-listen:17500", false) == "rdma-listen:17500");
+    rejects("RDMA-listen:17500", dialect);
+    rejects("rdma-listen:", dialect);
+    rejects("rdma-connect:peer:bad", dialect);
+    rejects("rdma-connect:peer", dialect);
     rejects("usb4_gpu_auto", dialect); // manifest mapping remains an app concern
     // The former kind/rest split, including ignored USB4 suffixes and the stoul/narrowing TCP behavior.
     require(parse_transport("usb4-auto:ignored", dialect).kind == TransportKind::usb4_auto);
     require(parse_transport("tcp-listen:65537suffix", dialect).port == 1);
     const auto devices = parse_transport("usb4:a,,b,", dialect);
     require(devices.kind == TransportKind::usb4_host && devices.devices == std::vector<std::string>({"a", "", "b"}));
-    // A restricted dialect (no TCP, no device list, no suffix) still rejects what it does not admit.
-    const TransportSpellings strict{"usb4auto", "usb4gpu", "usb4-auto", false, false, false};
+    // A restricted dialect (no TCP, no RDMA, no device list, no suffix) still rejects what it does not admit.
+    const TransportSpellings strict{.tcp = false, .devices = false, .usb_suffix = false, .rdma = false};
     require(parse_transport("usb4-auto", strict).kind == TransportKind::usb4_auto);
     require(parse_transport("usb4-gpu", strict).kind == TransportKind::usb4_gpu);
     rejects("tcp-listen:29872", strict);
+    rejects("rdma-listen:17500", strict);
     rejects("usb4:a", strict);
     rejects("usb4auto:ignored", strict);
     rejects("usb4gpu:ignored", strict);
@@ -71,5 +83,5 @@ int main() try {
     require(measured_layout(classify_link(layout2bq, false), measured));
     require(!measured_layout(classify_link(layout2bq, true), measured));
     require(!measured_layout(classify_link(std::vector<Stream>{{"a", 40.0}}, false), measured));
-    std::cout << "PASS: one pair dialect, TCP endpoints, USB4 devices, aliases, rejection contracts and link layout keys\n";
+    std::cout << "PASS: one pair dialect, TCP and RDMA endpoints, USB4 devices, aliases, rejection contracts and link layout keys\n";
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

@@ -1,5 +1,5 @@
 #pragma once
-// The single TCP/USB4 opener. The host transport always owns control/small
+// The single TCP/RDMA/USB4 opener. The host transport always owns control/small
 // messages; a device exchange is returned separately for the size router.
 // Pair binaries call open_pair(); Communicator(group, host, direct, max_bytes) accepts a null direct (host path).
 #include "strix/dist/transport_spec.hpp"
@@ -29,6 +29,8 @@ inline OpenedTransport open_transport(const std::string& spec, const OpenTranspo
     switch (parsed.kind) {
     case TransportKind::tcp_listen: result.host = tcp_listen(parsed.port, options.usb.timeout); return result;
     case TransportKind::tcp_connect: result.host = tcp_connect(parsed.host, parsed.port, options.usb.timeout); return result;
+    case TransportKind::rdma_listen: result.host = rdma_listen(parsed.port, options.usb.timeout); return result;
+    case TransportKind::rdma_connect: result.host = rdma_connect(parsed.host, parsed.port, options.usb.timeout); return result;
     case TransportKind::usb4_host: result.host = usb4_host(parsed.devices); return result;
     case TransportKind::usb4_auto:
     case TransportKind::usb4_gpu: break;
