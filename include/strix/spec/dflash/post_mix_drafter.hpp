@@ -69,7 +69,7 @@ struct PostMixDrafterBinding {
     std::filesystem::path directory;       // config.json + model.safetensors of the drafter
     profile::Name tier = profile::Name::standard;
     std::uint32_t hidden = 0U, streams = 0U, target_layers = 0U, vocab = 0U;
-    std::uint32_t max_positions = 0U;      // capacity of the committed tap plane
+    std::uint32_t max_positions = 0U;      // logical position limit of the committed tap plane
     // Which H-wide row of a tapped layer the drafter was trained on (strix/spec/target_tap.hpp): stream 0 of the
     // post-mix rows, their mean over the streams, or the next layer's collapsed block input.
     spec::TargetTapPoint tap_point = spec::TargetTapPoint::post_mix_stream0;
@@ -115,6 +115,8 @@ struct PostMixDrafterBinding {
     // Optional images of the drafter's projection matrices (packed_projector.hpp), owned by the caller and alive for
     // the drafter's lifetime. nullptr: the drafter uploads and runs its BF16 matrices.
     PackedProjector* projector = nullptr;
+    // Bound physical tap storage by the drafter's sliding window plus a speculative write. Off keeps a flat plane.
+    bool tap_ring = false;
 };
 
 // Accepted length per round of the fixed-depth loop: tokens per round = accepted + 1.

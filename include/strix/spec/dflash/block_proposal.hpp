@@ -14,6 +14,7 @@
 //                                              last one is the next anchor (ChainDrafter::accept)
 //   std::uint32_t max_depth()                  ids one draft can hold (block - 1)
 // Optional operations (bound when the type has them):
+//   void begin_sequence() noexcept             invalidate request-owned tap history before a fresh or restored prompt
 //   void committed_ids(std::uint64_t position, std::span<const std::uint32_t> ids)
 //                                              the ids every committed cycle published from `position` on, this
 //                                              source's cycles and the others, in stream order and before accept()
@@ -522,6 +523,7 @@ public:
         synced_ = false;
         timed_ = false;
         if (adaptation_.enabled) restart_adaptation();
+        if constexpr (requires { { ops_.begin_sequence() } noexcept; }) ops_.begin_sequence();
     }
 
     [[nodiscard]] const BlockProposalStats& stats() const noexcept { return stats_; }

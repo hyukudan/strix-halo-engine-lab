@@ -112,6 +112,8 @@ static_assert(requires(const PostMixTarget& target) {
     facts.max_positions = b.max_positions;
     // A draft reads the plane rows of the drafter's sliding context (window 0: every committed row).
     facts.window = config.window;
+    facts.tap_ring_requested = b.tap_ring;
+    if (b.tap_ring) facts.tap_ring = post_mix_tap_ring(b.max_positions, config.window, config.block);
     facts.shortlist = b.shortlist;
     facts.shortlist.vocab = b.vocab;
     facts.pressure = b.pressure;
@@ -145,6 +147,7 @@ const char* post_mix_table_name(std::uint32_t ggml_type) noexcept {
 // The drafter operations of the speculation arm (spec::dflash::BlockProposalController).
 struct SpeculationOps {
     PostMixDrafter::Impl* self = nullptr;
+    void begin_sequence() noexcept;
     [[nodiscard]] bool commit_through(std::uint64_t end);
     [[nodiscard]] std::string closed() const;
     void restart(std::uint32_t anchor, std::uint64_t position);
@@ -213,6 +216,12 @@ struct PostMixDrafter::Impl {
     std::vector<std::uint32_t> none;
     std::shared_ptr<BlockProposalController<SpeculationOps>> speculation;
 };
+
+void SpeculationOps::begin_sequence() noexcept {
+    self->state->begin_sequence();
+    self->started = false;
+    self->fed = false;
+}
 
 // Taps arrive on the target's producer streams (serial rows, verify windows, prompt blocks); the drafter reads the
 // plane on its own stream. healthy() orders the drafter's stream after every producer's queued taps (a device-side
@@ -371,7 +380,11 @@ std::string PostMixDrafter::head_json() const {
     const auto shortlist = self.drafter.shortlist_stats();
     char rate[32];
     std::snprintf(rate, sizeof rate, "%.4f", shortlist.shortlist_hit_rate());
-    std::string out = "{\"head\":\"" + self.head_name + "\",\"shortlist\":{\"bound\":" +
+    const auto& facts = self.state->facts();
+    std::string out = "{\"head\":\"" + self.head_name + "\",\"taps\":{\"ring_requested\":" +
+        (facts.tap_ring_requested ? "true" : "false") + ",\"ring\":" + n(facts.tap_ring) +
+        ",\"positions\":" + n(facts.max_positions) + ",\"bytes\":" +
+        n(self.state->contract().bytes_per_token() * facts.tap_slots()) + "},\"shortlist\":{\"bound\":" +
         (self.drafter.shortlist_head_bound() ? "true" : "false") + ",\"shortlist_passes\":" +
         n(shortlist.shortlist_steps) + ",\"full_passes\":" + n(shortlist.full_steps) + ",\"fallback_anchor\":" +
         n(shortlist.fallback_anchor) + ",\"fallback_window\":" + n(shortlist.fallback_window) +

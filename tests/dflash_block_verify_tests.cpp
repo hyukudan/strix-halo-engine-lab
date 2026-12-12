@@ -1118,6 +1118,8 @@ void ledger_window_rules() {
 // ---------------------------------------------------------------------------------------------------------------
 // Optional controller operations
 struct HookOps {
+    unsigned sequences = 0U;
+    void begin_sequence() noexcept { ++sequences; }
     std::vector<std::uint32_t> fed;        // committed_ids, in order
     std::vector<std::uint64_t> fed_at;
     unsigned rounds = 0U;
@@ -1144,6 +1146,8 @@ struct HookOps {
 
 void controller_hooks() {
     BlockProposalController<HookOps> c(HookOps{});
+    c.begin_sequence();
+    check(c.ops().sequences == 1U, "sequence: a served lane resets the target's tap ledger before prefill");
     BlockProposal out;
     // A foreign cycle reports its ids and no round.
     const std::vector<std::uint32_t> foreign{11U, 12U};

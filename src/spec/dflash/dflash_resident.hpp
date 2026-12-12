@@ -897,7 +897,8 @@ struct BlockSplitQualification {
 //   q6p::Tensor prepare_selector_w6(bool tiled);     optional HIP target-owned, unscaled raw head for the selector.
 //                                                    A supplied image outlives the drafter and its stream work.
 //   unsigned vocab_out();
-//   std::span<const std::uint16_t> committed_taps();  BF16 [position][tap_width], device
+//   std::span<const std::uint16_t> committed_taps();  BF16 [slot][tap_width], device, flat unless the solo target
+//       supplies tap_ring() and serves_taps(position). Batched lanes supply their own flat spans.
 // Optional tap contract: TargetTapContract tap_contract() declares where the committed taps are taken
 // (strix/spec/target_tap.hpp, e.g. TargetTapPoint::post_mix_stream0 at the model's tap layers); the drafter refuses a
 // contract that does not serve its config's tap layers and row width.
@@ -2115,7 +2116,7 @@ private:
 
 public:
     void start(std::uint32_t anchor, std::uint32_t position) {
-        if (target_.committed_taps().size() != std::size_t{position} * c_.tap_width())
+        if (!valid_frontier(target_.committed_taps(), position))
             throw std::logic_error("invalid resident DFlash start frontier");
         draft_runner_.start(anchor, position);
         controller_.start(anchor, position);
@@ -2655,8 +2656,16 @@ private:
         const auto tw = c_.tap_width();
         for (auto first = append.begin; first < append.end;) {
             const auto rows = std::min(context_chunk(), append.end - first);
-            device_ops::transform<true>(std::size_t{rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
-                taps.data() + std::size_t{first} * tw, wide_.data(), rows * tw}, stream_, "widen DFlash taps");
+            // A wrapped chunk widens in two spans into the same scratch. Do not split its dense projection.
+            const auto spans = attn::cache_rows::slot_spans({tw, tap_ring()}, first, first + rows);
+            unsigned offset = 0U;
+            for (unsigned j = 0U; j < spans.count; ++j) {
+                const auto [slot, count] = spans.span[j];
+                const auto elements = static_cast<unsigned>(count) * tw;
+                device_ops::transform<true>(elements, core::row_transforms::WidenRepeatedBf16Row{
+                    taps.data() + slot * tw, wide_.data() + offset, elements}, stream_, "widen DFlash taps");
+                offset += elements;
+            }
             project_context_chunk(first, rows);
             first += rows;
         }
@@ -2835,10 +2844,23 @@ private:
         return on;
     }
 
+    [[nodiscard]] unsigned tap_ring() const noexcept {
+        if constexpr (requires { target_.tap_ring(); }) return target_.tap_ring();
+        return 0U;
+    }
+
+    [[nodiscard]] bool valid_frontier(std::span<const std::uint16_t> taps, std::uint64_t position) const {
+        if constexpr (requires { target_.tap_ring(); target_.serves_taps(position); }) {
+            if (const auto slots = tap_ring())
+                return target_.serves_taps(position) &&
+                       taps.size() == std::min<std::uint64_t>(slots, position) * c_.tap_width();
+        }
+        return taps.size() == position * c_.tap_width();
+    }
+
     [[nodiscard]] auto validated_taps(std::uint64_t position) const {
         const auto taps = target_.committed_taps();
-        const auto tw = c_.tap_width();
-        if (position == 0U || position > UINT32_MAX || taps.size() % tw != 0U || position != taps.size() / tw)
+        if (position == 0U || position > UINT32_MAX || !valid_frontier(taps, position))
             throw std::invalid_argument("invalid resident DFlash tap frontier");
         return taps;
     }
@@ -3549,9 +3571,13 @@ private:
     }
 
     void project_captured_context(const exec::DraftGraphInput* input, unsigned rows) {
-        device_ops::transform<true>(std::size_t{rows} * c_.tap_width(),
-            device_ops::WidenGraphTaps{input, wide_.data(), c_.tap_width(), failure_.data()},
-            stream_, "widen captured DFlash taps");
+        const device_ops::WidenGraphTaps widen{input, wide_.data(), c_.tap_width(), failure_.data()};
+        const auto elements = std::size_t{rows} * c_.tap_width();
+        if (const auto slots = tap_ring())
+            device_ops::transform<true>(elements, device_ops::WidenRingGraphTaps{widen, slots - 1U},
+                                        stream_, "widen captured DFlash tap ring");
+        else
+            device_ops::transform<true>(elements, widen, stream_, "widen captured DFlash taps");
         project_context_chunk(0U, rows, input);
     }
 

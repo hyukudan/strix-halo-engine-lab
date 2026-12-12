@@ -245,6 +245,24 @@ void test_draft_graph_metadata() {
         input.clear_failure = true;
         run(wide.size(), WidenGraphTaps{&input, wide.data(), pitch, &failure});
         expect(failure == 0U, "warm captured widening clears the draft failure");
+        // Same absolute positions, with row 11 in slot 3 of an eight-slot tap ring. The padded tail is zero,
+        // including a replay that jumps back to zero valid rows, and KV still sees logical positions.
+        std::array<std::uint16_t, block * pitch> wrapped{};
+        for (unsigned j = 0U; j < delta; ++j)
+            std::copy_n(input.taps + (input.tap_begin + j) * pitch, pitch,
+                        wrapped.data() + ((input.tap_begin + j) % block) * pitch);
+        auto replay = input;
+        replay.taps = wrapped.data();
+        std::array<float, block * pitch> actual{};
+        actual.fill(-1.0F);
+        failure = 1U;
+        run(actual.size(), WidenRingGraphTaps{{&replay, actual.data(), pitch, &failure}, block - 1U});
+        expect(failure == 0U && actual == wide && replay.tap_begin == 11U, "wrapped graph reads the same live rows");
+        replay.clear_failure = false;
+        failure = 1U;
+        run(actual.size(), WidenRingGraphTaps{{&replay, actual.data(), pitch, &failure}, block - 1U});
+        expect(failure == 1U && actual == wide, "wrapped graph retains an eager failure");
+        failure = 0U;
         std::array<std::uint16_t, ring_slots * pitch> ring_k{}, ring_v{};
         run(wide.size(), StoreIndirectKv{wide.data(), wide.data(), ring_k.data(), ring_v.data(),
             &input.tap_begin, &input.tap_rows, pitch, ring_slots, &failure});

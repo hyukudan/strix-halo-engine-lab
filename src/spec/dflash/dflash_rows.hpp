@@ -52,16 +52,28 @@ struct WidenGraphTaps {
     float* output;
     unsigned width;
     unsigned* failure;
+    template <bool Ring = false>
     [[nodiscard]] static STRIX_DFLASH_HD float value(const exec::DraftGraphInput& input, unsigned width,
-                                                      std::size_t i) {
-        return i / width < input.tap_rows
-            ? row_ops::decode_bf16(input.taps[std::size_t{input.tap_begin} * width + i]) : 0.0F;
+                                                      std::size_t i, unsigned mask = 0U) {
+        const auto row = i / width;
+        if (row >= input.tap_rows) return 0.0F;
+        // Only the source address wraps. Rotary, KV and graph publication keep the absolute tap_begin.
+        if constexpr (Ring)
+            return row_ops::decode_bf16(input.taps[((input.tap_begin + row) & mask) * width + i % width]);
+        return row_ops::decode_bf16(input.taps[std::size_t{input.tap_begin} * width + i]);
     }
 
-    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+    template <bool Ring>
+    STRIX_DFLASH_HD void store(std::size_t i, unsigned mask) const {
         if (i == 0U && input->clear_failure) *failure = 0U;
-        output[i] = value(*input, width, i);
+        output[i] = value<Ring>(*input, width, i, mask);
     }
+    STRIX_DFLASH_HD void operator()(std::size_t i) const { store<false>(i, 0U); }
+};
+
+struct WidenRingGraphTaps : WidenGraphTaps {
+    unsigned mask;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const { store<true>(i, mask); }
 };
 
 struct WidenRoundTaps {

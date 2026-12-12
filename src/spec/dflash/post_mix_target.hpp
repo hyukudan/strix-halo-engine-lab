@@ -9,7 +9,7 @@
 // proposal rows instead of the stored head.
 //
 // The state object owns what the drafter reads and the target does not keep: the committed tap plane
-// (BF16 [position][taps * hidden], flat) and its failure word. A target writes it per computed row and commits it by
+// (BF16 [slot][taps * hidden], flat or ring) and its failure word. A target writes it per computed row and commits it by
 // its frontier (the bookkeeping is spec::dflash::PostMixTapLedger, strix/spec/dflash/post_mix_ledger.hpp):
 //   capture(layer, rows, element_bytes, position, stream)   the tap row of the layer (the declared point), for every
 //                                                            tapped layer;
@@ -60,7 +60,7 @@ struct PostMixFacts {
     std::vector<std::uint32_t> tap_layers;     // the drafter's capture layers, in plane order
     // Which H-wide row of a tapped layer the plane stores (strix/spec/target_tap.hpp).
     TargetTapPoint point = TargetTapPoint::post_mix_stream0;
-    std::uint32_t max_positions = 0U;          // capacity of the flat tap plane
+    std::uint32_t max_positions = 0U;          // logical position limit
     // Plane rows before an anchor a draft reads (the drafter's sliding context; 0: every row, a strict plane).
     std::uint32_t window = 0U;
     unsigned dense_rows = 16U;                 // rows of one dense launch (the tight-row height)
@@ -78,6 +78,9 @@ struct PostMixFacts {
     // graph_identity). False: every pass is eager (the drafter's graph path declines this target by width).
     // It needs a drafter stream of the binding's own: a state on the default (null) stream declines it by name.
     bool draft_graph = false;
+    bool tap_ring_requested = false;
+    unsigned tap_ring = 0U;                    // 0: flat, else a power of two covering the live window + write
+    [[nodiscard]] unsigned tap_slots() const noexcept { return tap_ring ? tap_ring : max_positions; }
 };
 
 class PostMixState {
@@ -88,7 +91,7 @@ public:
         : facts_(std::move(facts)),
           contract_(TargetTapContract::at(facts_.point, facts_.hidden, facts_.streams, facts_.tap_layers)),
           stream_(stream), plane_(plane_elements(facts_, contract_)), failure_(1U), failure_host_(1U),
-          fence_(stream), ledger_(contract_.tap_count(), facts_.max_positions) {
+          fence_(stream), ledger_(contract_.tap_count(), facts_.max_positions, facts_.tap_ring) {
         if (facts_.tap_layers.size() > 32U) throw std::invalid_argument("post-mix taps: more than 32 tapped layers");
         // block_input reads the layer after the tapped one: that layer must exist.
         if (facts_.point == TargetTapPoint::block_input)
@@ -119,6 +122,7 @@ public:
     [[nodiscard]] std::uint64_t committed() const noexcept { return ledger_.committed(); }
     [[nodiscard]] std::uint64_t base() const noexcept { return ledger_.base(); }
     [[nodiscard]] std::uint64_t generation() const noexcept { return ledger_.generation(); }
+    void begin_sequence() noexcept { ledger_.begin_sequence(); }
     [[nodiscard]] const std::string& closed() const noexcept { return ledger_.closed(); }
     // The plane is committed exactly to `anchor` and holds the rows a draft anchored there reads.
     [[nodiscard]] bool serves(std::uint64_t anchor) const noexcept { return ledger_.serves(anchor, facts_.window); }
@@ -140,6 +144,13 @@ public:
             throw std::invalid_argument("post-mix taps: rows are neither BF16 nor FP32");
         const auto verdict = ledger_.capture(*index, position);
         if (verdict == PostMixTapLedger::Capture::ignore) return;
+        // Two logical rows can reuse a slot before a read. Order the writes as well as the final reader if
+        // the producing stream changes (e.g. at the transition from prompt to verification).
+        if (facts_.tap_ring) fence_.order_writer(producer, [&](Stream prior) {
+            const auto event = producer_event(prior);
+            device_ops::check(hipEventRecord(event, prior), "post-mix taps: record the last ring writer");
+            device_ops::check(hipStreamWaitEvent(producer, event, 0U), "post-mix taps: order ring writes");
+        });
         fence_.note(producer);
         // A new sequence: a failure of the previous one does not close this one. The clear precedes the copy on the
         // producer stream.
@@ -179,6 +190,7 @@ public:
     [[nodiscard]] bool healthy(bool every_call = false) {
         if (!ledger_.closed().empty()) return false;
         order_producers();
+        if (ledger_.awaiting_store()) return true;  // the word still belongs to the preceding request
         if (!every_call && !fence_.stale()) return true;
         unsigned* const word = failure_host_.span().data();
         device_ops::gpu::copy(word, failure_.data(), sizeof(unsigned), device_ops::gpu::device_to_host, stream_);
@@ -213,11 +225,13 @@ public:
         mix(reinterpret_cast<std::uintptr_t>(plane_.data()));
         mix(std::uint64_t{facts_.vocab} << 32U | facts_.hidden);
         mix(facts_.dense_rows);
+        if (facts_.tap_ring) mix(facts_.tap_ring);
         return hash == 0U ? 1U : hash;
     }
 
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const {
-        return {plane_.data(), static_cast<std::size_t>(ledger_.committed()) * contract_.tap_width()};
+        const auto rows = std::min<std::uint64_t>(ledger_.committed(), facts_.tap_slots());
+        return {plane_.data(), static_cast<std::size_t>(rows) * contract_.tap_width()};
     }
 
     // The target's own tables, lent in place. The stored head may be absent when the binding holds a head image
@@ -353,19 +367,24 @@ private:
         contract.validate(facts.target_layers);
         if (facts.vocab == 0U || facts.max_positions == 0U || facts.dense_rows == 0U)
             throw std::invalid_argument("post-mix target: unset vocabulary, plane capacity or dense rows");
-        return std::size_t{facts.max_positions} * contract.tap_width();
+        if (facts.tap_ring && (facts.window == 0U || facts.window >= facts.tap_ring ||
+            !attn::cache_rows::is_pow2(facts.tap_ring) || facts.tap_ring > facts.max_positions))
+            throw std::invalid_argument("post-mix target: invalid bounded tap geometry");
+        if (facts.tap_slots() > SIZE_MAX / contract.bytes_per_token())
+            throw std::invalid_argument("post-mix target: tap allocation overflows");
+        return std::size_t{facts.tap_slots()} * contract.tap_width();
     }
     template <class Source>
     [[nodiscard]] target_tap::PostMixStream0Launch<Source> tap_copy(std::uint32_t layer, const Source* mixed,
                                                                     std::uint64_t position) {
         return target_tap::copy_post_mix_stream0(contract_, facts_.target_layers, layer, mixed, 1U, plane_.data(),
-                                                 position, 0U, failure_.data());
+                                                 position, facts_.tap_ring, failure_.data());
     }
     template <class Source>
     [[nodiscard]] target_tap::PostMixStreamMeanLaunch<Source> tap_mean(std::uint32_t layer, const Source* mixed,
                                                                        std::uint64_t position) {
         return target_tap::copy_post_mix_stream_mean(contract_, facts_.target_layers, layer, mixed, 1U, plane_.data(),
-                                                     position, 0U, failure_.data());
+                                                     position, facts_.tap_ring, failure_.data());
     }
     template <class Launch>
     void launch(const Launch& copy, Stream producer) {
@@ -429,6 +448,8 @@ public:
     void head(const float* rows, unsigned count, float* logits) { state_->score(rows, count, logits); }
     [[nodiscard]] unsigned vocab_out() const { return state_->facts().vocab; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return state_->committed_taps(); }
+    [[nodiscard]] unsigned tap_ring() const noexcept { return state_->facts().tap_ring; }
+    [[nodiscard]] bool serves_taps(std::uint64_t position) const noexcept { return state_->serves(position); }
     [[nodiscard]] TargetTapContract tap_contract() const { return state_->contract(); }
 
     [[nodiscard]] shortlist::Geometry shortlist_geometry() const {
