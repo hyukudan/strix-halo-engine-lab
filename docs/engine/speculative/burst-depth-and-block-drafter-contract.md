@@ -13,6 +13,7 @@ block drafter is bound and has an off switch. Its [pass carry](#pass-carry) is o
 | `STRIX_PAGED_TRIGRAM_LOOKUP` | `0`, `1` | `0` | FAST, TURBO | a greedy verify-window route |
 | `STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE` | `0`, `1` | `0` | diagnostic | the lookup bound |
 | `STRIX_MTP_BURST_DEPTH` | `0`, `1` | `0` | FAST, TURBO | `[drafter.policy.burst]` in the model specification |
+| `STRIX_MTP_SURVIVAL_FEEDBACK` | `0`, `1` | `0` | FAST, TURBO | admitted chained burst depth and a measured solo verify cost |
 | `STRIX_BLOCK_DRAFTER_FILE` / `--block-drafter-file FILE` | a GGUF file | unset | FAST, TURBO | `[drafter.policy.block_contract]` in the model specification |
 | `STRIX_DFLASH_PASS_CARRY` | `0`, `1` | `0` | scheduling only | a bound block drafter with the adaptive width and `[drafter.policy.burst]` |
 
@@ -68,6 +69,26 @@ drafter alike.
 The policy is model data (`[drafter.policy.burst]`). Every model binds it the same way from its
 generated constants: `STRIX_MODEL_BURST_DEPTH_POLICY(strix::model_data::<model>)`. Startup prints
 `strix-burst-depth/v1`. A model without the table declines the switch with reason `policy`.
+
+### Chained MTP feedback
+
+`STRIX_MTP_SURVIVAL_FEEDBACK=1` lets the solo width cut learn from verified outcomes.
+It requires `STRIX_MTP_BURST_DEPTH=1` and keeps the burst policy's tier and route checks.
+Baseline, EXACT, the separate survival controller and an unpriced cycle cannot use it.
+Set the switch to `0` or omit it to keep the original logistic predictions. No setting of
+this switch changes block drafting, target verification or the maximum window.
+
+Each lane starts from the original probabilities. After a completed cut, the shared
+calibrator updates the conditional probability at each reached draft depth. The first
+verified rejection counts as one failure. Later rows, unverified proposals and a suffix
+from an external source carry no observations. The next cut uses the corrected curve
+with the existing measured costs. A new selector starts with no history.
+
+An admitted selector reports `survival_feedback` in its burst receipt under identity
+`mtp-burst-survival-feedback@1`. Each lane reports reached and accepted rows, with
+squared errors for the original and corrected predictions on the same observations,
+both overall and by depth. Require observations and actual window cuts before drawing
+conclusions from a timing run. The switch is opt-in pending device identity and timing.
 
 ## Adaptive width of a block proposal
 

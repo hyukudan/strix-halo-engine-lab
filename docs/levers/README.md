@@ -1571,6 +1571,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_SERVE_WIDE` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_STEP_LOGITS_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_MTP_SURVIVAL_ADAPT` | number | site | unclassified | `docs/getting-started/engine-reference.md` |
+| `STRIX_MTP_SURVIVAL_FEEDBACK` | text | site | profile | `docs/engine/speculative/burst-depth-and-block-drafter-contract.md` |
 | `STRIX_MTP_TILED_START` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_VERIFY_LOG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MTP_VERIFY_WIDTH_PROOF` | text | site | unclassified | **UNDOCUMENTED** |

@@ -48,8 +48,10 @@ inline constexpr std::string_view kTapTail = "draft.tap-tail";
 inline constexpr std::string_view kTapTailEnv = "STRIX_DFLASH_TAP_TAIL";
 inline constexpr std::string_view kSurvivalFeedback = "draft.survival-feedback";
 inline constexpr std::string_view kSurvivalFeedbackEnv = "STRIX_DFLASH_SURVIVAL_FEEDBACK";
+inline constexpr std::string_view kMtpFeedback = "draft.mtp-survival-feedback";
+inline constexpr std::string_view kMtpFeedbackEnv = "STRIX_MTP_SURVIVAL_FEEDBACK";
 
-inline constexpr std::array<Lever, 8> kLevers{{
+inline constexpr std::array<Lever, 9> kLevers{{
     {.name = kSplitKvWindow, .env = kSplitKvWindowEnv, .option = "",
      .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::bit_changing,
      .ready = {}, .runnable = {false, false, false, true}, .target = "1", .off = "0",
@@ -101,6 +103,12 @@ inline constexpr std::array<Lever, 8> kLevers{{
      .source = "opt-in reached-row feedback for adaptive greedy verification, pending target identity checks",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "draft-survival-feedback@1"}}},
      .env_flag_match = EnvFlagMatch::exact},
+    {.name = kMtpFeedback, .env = "STRIX_MTP_SURVIVAL_FEEDBACK", .option = "",
+     .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
+     .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "opt-in predictor feedback on the admitted MTP burst route, pending identity and workload checks",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "mtp-burst-survival-feedback@1"}}},
+     .env_flag_match = EnvFlagMatch::exact},
 }};
 inline constexpr Engine kProfile{"block-drafter", "", kLevers, false, "block-drafter-turbo-v1"};
 
@@ -146,6 +154,18 @@ namespace detail {
     return entry && entry->value == "1";
 }
 }  // namespace detail
+
+// Chained and block sources can serve different cycles in the same process. One request never enables the
+// other source, its burst controller or a wider tier. Final admission still belongs to the verify route.
+struct MtpFeedback {
+    bool requested = false;
+    bool eligible = false;
+};
+[[nodiscard]] inline MtpFeedback mtp_feedback(Name tier, bool baseline, bool burst, const Lookup& env = {}) {
+    if (!detail::asked(env, kMtpFeedbackEnv)) return {};
+    return {true, !baseline && burst && (tier == Name::fast || tier == Name::turbo) &&
+                  detail::resolved_on(tier, kMtpFeedback, kMtpFeedbackEnv, env)};
+}
 
 struct PostMixSchedule {
     bool ring_requested = false;

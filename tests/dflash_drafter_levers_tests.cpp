@@ -65,6 +65,12 @@ void table_rows() {
             expect(strix::profile::declared_identity(lever.identity, "1") ==
                        strix::profile::declared_identity(lever.identity, "0"),
                    "ragged head: the incumbent identity");
+        } else if (lever.name == pd::kMtpFeedback) {
+            ++found;
+            expect(lever.env == pd::kMtpFeedbackEnv && lever.kind == strix::profile::Kind::exact &&
+                   !lever.runnable[0] && lever.runnable[1] && !lever.runnable[2] && lever.runnable[3] &&
+                   strix::profile::declared_identity(lever.identity, "1") == "mtp-burst-survival-feedback@1",
+                   "native feedback stays within the burst tiers");
         } else if (lever.name == pd::kTapRing || lever.name == pd::kTapBatch || lever.name == pd::kTapTail ||
                    lever.name == pd::kSurvivalFeedback) {
             ++found;
@@ -76,7 +82,26 @@ void table_rows() {
                    std::string(key) + ": a versioned schedule of the target");
         }
     }
-    expect(found == 7U, "the schedules and head levers are rows of the shared table");
+    expect(found == 8U, "the schedules and head levers are rows of the shared table");
+}
+
+void mtp_feedback() {
+    for (const Name tier : kTiers) {
+        const auto block = with(pd::kSurvivalFeedbackEnv, "1");
+        expect(!pd::mtp_feedback(tier, false, true, block).requested, "block feedback enabled the MTP chain");
+        for (const char* off : {static_cast<const char*>(nullptr), "", "0", "11", "1x", "true"}) {
+            const auto v = pd::mtp_feedback(tier, false, true, with(pd::kMtpFeedbackEnv, off));
+            expect(!v.requested && !v.eligible, "native feedback needs a whole 1");
+        }
+        for (const bool baseline : {true, false})
+            for (const bool burst : {true, false}) {
+                const auto on = with(pd::kMtpFeedbackEnv, "1");
+                const auto v = pd::mtp_feedback(tier, baseline, burst, on);
+                expect(v.requested && v.eligible == (!baseline && burst && (tier == Name::fast || tier == Name::turbo)),
+                       "native feedback cannot enable burst, override baseline or widen the tier");
+                expect(!pd::post_mix_schedule(tier, baseline, on).use_feedback(), "native feedback enabled the block arm");
+            }
+    }
 }
 
 void post_mix() {
@@ -201,6 +226,7 @@ void split_kv_window_unchanged() {
 
 int main() {
     table_rows();
+    mtp_feedback();
     post_mix();
     split_half();
     shortlist_head();

@@ -222,6 +222,19 @@ void drafter() {
     namespace pd = strix::profile::drafter;
     using strix::profile::Name;
     for (const Name tier : {Name::standard, Name::fast, Name::quality, Name::turbo})
+        for (const bool burst : {true, false}) {
+            const auto settings = [tier, burst](const strix::profile::Lookup& env) {
+                const auto v = pd::mtp_feedback(tier, false, burst, env);
+                return sp::Config{{std::string(pd::kMtpFeedbackEnv), v.requested ? "1" : "0"},
+                                  {"eligible", v.eligible ? "1" : "0"}};
+            };
+            const auto cli = settings([](const char* key) { return pd::kMtpFeedbackEnv == key ? "1" : nullptr; });
+            const auto server = settings([&cli](const char* key) { return cli.at(key).c_str(); });
+            gate("drafter", cli, server, {});
+            check(cli.at("eligible") == (burst && (tier == Name::fast || tier == Name::turbo) ? "1" : "0"),
+                  "native feedback stays within the burst policy");
+        }
+    for (const Name tier : {Name::standard, Name::fast, Name::quality, Name::turbo})
         for (const auto key : {pd::kTapRingEnv, pd::kTapBatchEnv, pd::kTapTailEnv, pd::kSurvivalFeedbackEnv}) {
             const auto settings = [tier](const strix::profile::Lookup& env) {
                 const auto schedule = pd::post_mix_schedule(tier, false, env);
