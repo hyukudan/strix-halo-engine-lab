@@ -20,6 +20,7 @@ requested and effective schedules.
 ## Post-mix storage, copies and draft width
 
 Set one switch to `1` before startup. Unset it or set it to `0` to restore that schedule.
+See the [same-build A/B procedure](../../../tools/bench/post_mix_ab.md) for admission, identity and timing checks.
 `--baseline` suppresses all four. The model's existing draft route and profile restrictions still apply.
 The schedules remain experimental pending same-build device checks. None changes the target's arithmetic.
 

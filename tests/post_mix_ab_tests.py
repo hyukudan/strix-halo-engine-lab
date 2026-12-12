@@ -1,0 +1,194 @@
+"""Host-only checks of the post-mix qualification harness."""
+from copy import deepcopy
+from contextlib import contextmanager, redirect_stdout
+import hashlib
+import io
+import itertools
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "bench"))
+import post_mix_ab as ab
+
+
+def response():
+    s = dict(token_ids=[1, 7], prefill_ms=20.0, decode_ms=5.0, sampling="greedy", mtp_cycles=1,
+             final_state_position=4, terminal_logits_digest="a" * 64, prompt_state_digest="b" * 64,
+             final_state_digest="c" * 64, final_target_state_digest="d" * 64, final_state_components={"x": "e" * 64})
+    result = dict(usage=dict(prompt_tokens=3, completion_tokens=2), choices=[dict(finish_reason="length")], strix=s)
+    chain = bytes(32)
+    log = ""
+    for pos, byte in enumerate((0xaa, 0xee), 2):
+        payload = bytes([byte] * 32)
+        chain = hashlib.sha256(chain + pos.to_bytes(8, "little") + payload).digest()
+        log += f"mtp-step-logits committed stream=0x1 position={pos} vocab=20 sha256={payload.hex()}\n"
+    return result, log + ("mtp-step-logits summary stream=0x1 begin=2 end=4 count=2 vocab=20 "
+                          f"coverage=COMPLETE sha256={chain.hex()}\n")
+
+
+def sample(arm, active):
+    def item(cached):
+        return dict(signature={"ids": [1, 2]}, cached=cached, wall_ms=40.0 - 4.0 * active,
+                    prompt_ms=20.0, decode_ms=20.0 - 4.0 * active, first_text_ms=21.0, post_first_ms=19.0)
+    turns = {"cold": item(0), "warmup": item(0)}
+    if arm == "replay":
+        turns["edit"] = item(10240 if active else 8192)
+    counts = dict(launches=20, rows=100, bytes=400)
+    if active and arm != "replay":
+        counts.update(launches=10, rows=50, bytes=200)
+    return dict(turns=turns, route={"T": 2048}, head=dict(taps=counts, width_planner=dict(applied=1)))
+
+
+class Checks(unittest.TestCase):
+    def test_scratch(self):
+        names = ["PitchedTapCopy" + str(i) for i in range(4)] + ["WidenRingGraphTaps"]
+        rows = [dict(name=name, object="x.gfx1151", wave=32, private=0, dynamic_stack=0,
+                     vgpr_spill=0, sgpr_spill=0, vgpr=16, sgpr=27) for name in names]
+        self.assertEqual(len(ab.check_kernels(rows)), 5)
+        self.assertRaises(ValueError, ab.check_kernels, rows[:-1])
+        for key in ("private", "dynamic_stack", "vgpr_spill", "sgpr_spill", "wave"):
+            self.assertRaises(ValueError, ab.check_kernels, [*rows, dict(rows[0], **{key: 1})])
+
+    def test_fixture(self):
+        rows = [dict(point=p, element_bytes=b, padding=w, ring=r, batch=c, identity="EXACT",
+                     rounds=3, copy_ms_median=0.1)
+                for p, b, w, r, c in itertools.product(ab.POINTS, (2, 4), (0, 256), (0, 4096), (True, False))]
+        ab.check_fixture(rows, 3)
+        for bad in (rows[1:], rows + rows[:1], [dict(rows[0], copy_ms_median=float("nan")), *rows[1:]]):
+            self.assertRaises(ValueError, ab.check_fixture, bad, 3)
+
+    def test_workloads(self):
+        ids = list(range(12400))
+        warm, cold, edit = ab.prompts(ids, "replay", 12351)
+        self.assertEqual(len(warm[1]), 128)
+        self.assertEqual([i for i, t in enumerate(zip(cold[1], edit[1])) if t[0] != t[1]], [12287])
+        self.assertEqual(ab.prompts(ids, "tail", 8192)[-1][1], ids[:257])
+        self.assertRaises(ValueError, ab.prompts, ids, "ring", 4096)
+        self.assertRaises(ValueError, ab.prompts, [4] * len(ids), "replay", 12351)
+
+    def test_one_switch(self):
+        for arm in ab.SWITCH:
+            base = [] if arm in ("ring", "replay") else ["ring"]
+            for diag in (False, True):
+                a, b = [ab.settings(arm, flag, diag, base)[1] for flag in (False, True)]
+                self.assertEqual({k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}, {ab.SWITCH[arm]})
+                for k in ab.DIAGNOSTICS:
+                    self.assertEqual(k in a, diag)
+
+    def test_step_chain(self):
+        result, log = response()
+        def verify(text):
+            return ab.signature(result, [2, 3, 5], 2, text, True)
+        self.assertEqual(verify(log)["ids"], [1, 7])
+        for text in ("", log + log, log.replace("COMPLETE", "NO-REFERENCE"),
+                     log.replace("begin=2", "begin=1"), log.replace("position=2", "position=1"),
+                     log.replace("e" * 64, "f" * 64), log.replace("count=2", "count=1")):
+            self.assertRaises(ValueError, verify, text)
+        result["strix"]["final_state_components"].clear()
+        self.assertRaises(ValueError, verify, log)
+        self.assertEqual(ab.signature(result, [2, 3, 5], 2, "", False), {"ids": [1, 7]})
+        result["choices"][0]["finish_reason"] = "stop"
+        self.assertRaises(ValueError, ab.signature, result, [2, 3, 5], 2, "", False)
+
+    def test_execution_receipts(self):
+        h = dict(taps=dict(rows=400, launches=10, ring=4096, positions=16384, batch=True, tail=False),
+                 survival_feedback=dict(enabled=True, reached=3, passes=2), width_planner=dict(planned=2))
+        switches, _ = ab.settings("feedback", True, True, ["ring", "batch"])
+        log = ('strix-dflash-speculation/v1 {"failed":false,"verified":7}\n'
+               f'strix-dflash-head/v1 {json.dumps(h)} block_rows_tapped=400\n'
+               'dflash graph captures=1 launches=10 lane_captures=0\n')
+        self.assertEqual(ab.check_head(log, switches, True)["head"], h)
+        for bad in (log.replace("launches=10", "launches=1"), log + "taps_stopped=",
+                    log.replace('"verified":7', '"verified":0'), log.replace('"reached": 3', '"reached": 0'),
+                    log.replace('"batch": true', '"batch": false'), log.replace('"failed":false', '"failed":true')):
+            self.assertRaises(ValueError, ab.check_head, bad, switches, True)
+
+    def test_completed_stream(self):
+        terminal, _ = response()
+        terminal["choices"][0]["text"] = ""
+        terminal["strix"]["token_emissions"] = dict(clock="steady_ns", includes_stop_tokens=True,
+                                                   events=[[2, 1], [1000002, 1]])
+        initial = b'data: {"choices":[{"text":"","finish_reason":null}]}\n'
+        text = b'data: {"choices":[{"text":"answer","finish_reason":null}]}\n'
+        finish = b"data: " + json.dumps(terminal).encode() + b"\n"
+        done = b"data: [DONE]\n"
+        def read(data):
+            return ab.stream_result(io.BytesIO(data), 0, 2, iter(range(1, 10)).__next__)
+        self.assertEqual(read(initial + text + finish + done),
+                         (terminal, dict(wall_ms=4000.0, first_text_ms=2000.0, post_first_ms=1.0)))
+        for bad in (finish + done, text + done, text + finish, text + finish + finish + done,
+                    text + finish.replace(b"1000002", b"1") + done):
+            self.assertRaises(ValueError, read, bad)
+
+    def test_no_false_verdicts(self):
+        for arm in ab.SWITCH:
+            a, b = [sample(arm, flag) for flag in (False, True)]
+            ab.check_pair(a, b, arm, True)
+            if arm != "feedback":
+                self.assertRaises(ValueError, ab.check_pair, a, a, arm, True)
+            for key in ("ids", "chain", "final_state_components"):
+                wrong = deepcopy(b)
+                wrong["turns"]["cold"]["signature"][key] = "wrong"
+                self.assertRaises(ValueError, ab.check_pair, a, wrong, arm, True)
+            self.assertRaises(ValueError, ab.check_pair, a, dict(b, route={}), arm, False)
+
+    def test_interleave(self):
+        args = SimpleNamespace(arm="ring", pairs=4, generate=256)
+        references = {flag: sample(args.arm, flag) for flag in (False, True)}
+        turns = [("warmup", [], 16), ("cold", [], None)]
+        def run(*args):
+            return deepcopy(references[args[3]])
+        with patch.object(ab, "run", side_effect=run) as mock:
+            stats = ab.interleave(args, {}, turns, references)
+            self.assertEqual(list(stats), ["cold"])
+            self.assertEqual(stats["cold"]["decode_ms"]["off_over_on"], 1.25)
+            self.assertEqual([a.args[3] for a in mock.call_args_list], [False, True, True, False] * 2)
+        with patch.object(ab, "run", return_value=sample("ring", False)):
+            self.assertRaises(ValueError, ab.interleave, args, {}, turns, references)
+
+    def test_request_lifecycle(self):
+        # Exercise the actual receipt files, inspection and log cursor with independent request ledgers.
+        with tempfile.TemporaryDirectory() as temp:
+            args = SimpleNamespace(out=Path(temp), binary="engine", model="model", context=16384, cache_bytes=4096,
+                                   profile="exact", port=8080, arm="replay", base=[], generate=2, timeout=1)
+            calls = []
+
+            def inspect(argv, **kwargs):
+                tail = kwargs["env"][ab.SWITCH["replay"]]
+                config = dict(profile={"profile": "default"}, admitted=True, T=2048, context=args.context,
+                              http_slots=dict(route="single", slots=1), kv={}, decode_profile="base",
+                              prefill_profile="base", numerical_profile_pair_identity="id",
+                              prefix_cache=dict(enabled="--prefix-cache-host-bytes" in argv, budget=4096,
+                                                replay_tail_requested=tail))
+                return SimpleNamespace(returncode=0, stdout=json.dumps(config), stderr="")
+
+            @contextmanager
+            def launch(_, argv, env, stream, directory):
+                calls.append(argv)
+                yield stream
+
+            def complete(stream, prompt, count, timeout):
+                result, log = response()
+                result["usage"]["prompt_tokens_details"] = {"cached_tokens": 0}
+                result["strix"].update(profile={"profile": "default"}, mtp_proposed=1, mtp_accepted=0)
+                stream.write(log.encode())
+                stream.flush()
+                return result, dict(wall_ms=30.0, first_text_ms=25.0, post_first_ms=5.0)
+
+            with patch.object(ab.subprocess, "run", side_effect=inspect), patch.object(ab, "launch", launch), \
+                    patch.object(ab, "complete", complete), redirect_stdout(io.StringIO()):
+                requests = [("warmup", [1, 2, 3], 2), ("cold", [3, 4, 5], 2)]
+                data = ab.run(args, {}, requests, False, True, "cache", cache_off=True)
+            self.assertIn("--prefix-cache", calls[0])
+            self.assertNotIn("--prefix-cache-host-bytes", calls[0])
+            self.assertEqual(data["turns"]["cold"]["signature"]["ids"], [1, 7])
+            self.assertEqual(json.loads((args.out / "cache-off/result.json").read_text()), data)
+
+
+if __name__ == "__main__":
+    unittest.main()
