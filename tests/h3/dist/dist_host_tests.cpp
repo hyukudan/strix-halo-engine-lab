@@ -412,6 +412,13 @@ void forward_tables_tests() {
 void unit_tests() {
     std::printf("[unit]\n");
     admission_tests();
+    block::QLinear fc1;
+    check(block::fuse_fc1(fc1, true) && !block::fuse_fc1(fc1, false), "FC1: only requested int8 rows are permuted");
+    fc1.operand = gemm::Operand::w4a8;
+    check(!block::fuse_fc1(fc1, true), "FC1: packed rows keep checkpoint order");
+    fc1.operand = gemm::Operand::int8_convrot;
+    fc1.bf16.push_back(1);
+    check(!block::fuse_fc1(fc1, true), "FC1: dense rows keep checkpoint order");
     forward_tables_tests();
     check(crc32c_sw("123456789", 9) == 0xE3069283U, "crc32c check value");
     {

@@ -200,7 +200,7 @@ void GemmDeviceLinear::prepare(const std::shared_ptr<const BlockWeights>& b) {
     impl_->up(d.out, b->out);
     // Fused policy per block: the epilogue needs int8_convrot fc1 rows in swiglu order. Packed (W4A8) and dense BF16
     // fc1 keep checkpoint order and run fc1 + K5 here, so run() still returns SwiGLU(fc1) (same bits either way).
-    if (fused_ && b->fc1.operand==gemm::Operand::int8_convrot && b->fc1.bf16.empty()) {
+    if (fuse_fc1(b->fc1, fused_)) {
         const gemm::SwiGLUWeights p = gemm::permute_fc1_for_swiglu(b->fc1.w.data(), b->fc1.ws.data(), b->fc1.n, b->fc1.k);
         impl_->up(d.fc1, p.codes.data(), p.scales.data(), b->fc1.n, b->fc1.k);
         d.fc1_fused = true;

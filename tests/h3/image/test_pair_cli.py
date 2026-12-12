@@ -15,7 +15,11 @@ def run(binary):
     pair = invoke("--world", "2", "--rank", "1", "--attn-score-2p15")
     assert pair["parallel"] == "sequence" and pair["attn_score_limit"] == "2^15-extended"
     assert pair["transport"] == "usb4gpu" and pair["transport_effective"] == "pending-pairing"
-    assert pair["vae_parallel"]
+    assert pair["vae_parallel"] and pair["pair_fc1"] == "plain"
+    assert invoke("--world", "2", "--pair-fc1", "fused")["pair_fc1"] == "fused-if-int8"
+    assert invoke("--dist", "--pair-fc1", "fused")["pair_fc1"] == "fused-if-int8"
+    invoke("--pair-fc1", "fused", valid=False)
+    invoke("--world", "2", "--pair-fc1", "unknown", valid=False)
     assert invoke("--world", "2", "--transport", "usb4auto")["transport"] == "usb4auto"
     assert invoke("--world", "2", "--transport", "usb4-host")["transport"] == "usb4-host"
     batch = invoke("--world", "2", "--rank", "1", "--requests", "5")

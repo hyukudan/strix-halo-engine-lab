@@ -296,7 +296,7 @@ std::uint64_t residual_digest(const std::uint16_t* x, std::uint64_t n, std::uint
 // --------------------------------------------------------------------------------------------- resident weights
 struct DeviceModel::Impl {
     struct Block {
-        bool dense_bf16 = false;
+        bool dense_bf16 = false, fc1_fused = false;
         Buf qkv_c, qkv_s, out_c, out_s, fc1_c, fc1_s, fc2_c, fc2_s, norm1, norm2, qn, kn, ada_w, ada_b;
         std::array<Buf,3> qkv_p, out_p, fc1_p, fc2_p;
         std::uint32_t ada_n = 0;
@@ -307,7 +307,6 @@ struct DeviceModel::Impl {
     std::uint64_t bytes = 0;
     const block::GlobalWeights* g = nullptr;
     double weight_bound = 0;  // max over blocks of the weight-only operand bound (loose; info)
-    bool fc1_plain = false;   // fc1 in checkpoint order (unfused fc1 + K5 SwiGLU; needed by Turbo)
     Buf final_norm, final_ada_w, final_ada_b, vout_w, vout_b, aout_w, aout_b, vproj_w, vproj_b, aproj_w, aproj_b;
 };
 
@@ -331,7 +330,6 @@ double admission_bound(const block::BlockWeights& b) {
 DeviceModel::DeviceModel(const block::GlobalWeights& g, block::BlockSource& src, std::uint32_t nblocks, bool fc1_plain)
     : impl_(std::make_unique<Impl>()) {
     const std::uint32_t basis = g.basis;
-    impl_->fc1_plain = fc1_plain || !g.audio_enabled;
     impl_->basis = basis;
     impl_->g = &g;
     impl_->final_norm = upload(g.final_norm);
@@ -363,10 +361,13 @@ DeviceModel::DeviceModel(const block::GlobalWeights& g, block::BlockSource& src,
             for (const auto& buf:packed) impl_->bytes+=buf.bytes();
             impl_->bytes += c.bytes() + sc.bytes();
         };
-        q(b->qkv, d.qkv_c, d.qkv_s, d.qkv, d.qkv_p);
         d.dense_bf16 = !b->qkv.bf16.empty();
+        if (d.dense_bf16 != !b->out.bf16.empty() || d.dense_bf16 != !b->fc1.bf16.empty() || d.dense_bf16 != !b->fc2.bf16.empty())
+            throw std::invalid_argument("h3 dist: mixed dense and quantized block projections");
+        q(b->qkv, d.qkv_c, d.qkv_s, d.qkv, d.qkv_p);
         q(b->out, d.out_c, d.out_s, d.out, d.out_p);
-        if (fc1_plain || d.dense_bf16) {
+        d.fc1_fused = block::fuse_fc1(b->fc1, !fc1_plain);
+        if (!d.fc1_fused) {
             q(b->fc1, d.fc1_c, d.fc1_s, d.fc1, d.fc1_p);
         } else {
             const gemm::SwiGLUWeights p = gemm::permute_fc1_for_swiglu(b->fc1.w.data(), b->fc1.ws.data(), b->fc1.n, b->fc1.k);
@@ -392,7 +393,10 @@ DeviceModel::~DeviceModel() = default;
 std::uint32_t DeviceModel::num_blocks() const { return static_cast<std::uint32_t>(impl_->blocks.size()); }
 std::uint64_t DeviceModel::resident_bytes() const { return impl_->bytes; }
 double DeviceModel::weight_bound() const { return impl_->weight_bound; }
-bool DeviceModel::fc1_plain() const { return impl_->fc1_plain; }
+bool DeviceModel::fc1_fused(std::uint32_t block) const { return impl_->blocks.at(block).fc1_fused; }
+bool DeviceModel::fc1_plain() const {
+    return std::none_of(impl_->blocks.begin(), impl_->blocks.end(), [](const auto& b) { return b.fc1_fused; });
+}
 
 // --------------------------------------------------------------------------------------------- accelerators
 namespace lora = strix::h3::levers::lora;
@@ -663,8 +667,9 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
     I.injected = false;
     I.last_started = -1;
     DistAccel::Impl* A = I.acc ? &I.acc->impl() : nullptr;
-    const bool turbo = A && A->turbo_on(), fbc_on = A && A->fbc_on(), unfused = M.fc1_plain;
-    if (turbo && !unfused) throw std::invalid_argument("h3 dist: Turbo needs a DeviceModel built with fc1_plain (unfused fc1 in checkpoint order)");
+    const bool turbo = A && A->turbo_on(), fbc_on = A && A->fbc_on();
+    if (turbo && std::any_of(M.blocks.begin(), M.blocks.begin() + nblocks, [](const auto& b) { return b.fc1_fused; }))
+        throw std::invalid_argument("h3 dist: Turbo needs a DeviceModel built with fc1_plain (unfused fc1 in checkpoint order)");
     if (A) {
         if (fbc_on && opt.timing) throw std::invalid_argument("h3 dist: per-block timing with FirstBlockCache is not supported");
         A->bind(n);
@@ -845,7 +850,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             block::gpu::launch_gate_residual(xr, orow, mr + r, md[2], m, kHidden, sv);
             pm(kpOut);
             block::gpu::launch_rmsnorm_mod(xr, W.norm2.as<std::uint16_t>(), mr + r, md[4], md[3], m, kHidden, kNormEps, hr, sv);
-            if (unfused) {
+            if (!W.fc1_fused) {
                 std::uint16_t* f1 = d_f1.as<std::uint16_t>() + std::size_t{r} * 2U * kFfn;
                 gemm::linear(hr, kHidden, m, W.fc1, I.ws, f1, 2U * kFfn, s);
                 block::gpu::launch_swiglu(f1, m, kFfn, gemm::device_silu_table(), swr, sv);
@@ -1080,7 +1085,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             // MLP half
             block::gpu::launch_rmsnorm_mod(x, W.norm2.as<std::uint16_t>(), mr, mod[4], mod[3], n, kHidden, kNormEps, h, sv);
             pm(kpNorm);
-            if (unfused) {  // fc1 in checkpoint order [rows][28672], Turbo branch, K5 SwiGLU (== the fused epilogue's bits)
+            if (!W.fc1_fused) {  // fc1 in checkpoint order [rows][28672], Turbo branch, K5 SwiGLU (== the fused epilogue's bits)
                 std::uint16_t* f1 = d_f1.as<std::uint16_t>();
                 if (W.dense_bf16) core::bf16_wmma_rows::dense_bf16(h,W.fc1_c.as<std::uint16_t>(),n,2U*kFfn,kHidden,f1,sv);
                 else gemm::linear(h, kHidden, n, W.fc1, I.ws, f1, 2U * kFfn, s);

@@ -37,7 +37,8 @@ public:
     // fc1_plain: keep fc1 in checkpoint order (forward runs fc1 unfused + the K5 SwiGLU: the same bits as the fused
     // epilogue; required by Turbo). For Turbo the block source is block::MergedFc2Source. `g` is borrowed (keep it alive).
     DeviceModel(const block::GlobalWeights& g, block::BlockSource& blocks, std::uint32_t nblocks, bool fc1_plain = false);
-    bool fc1_plain() const;
+    bool fc1_plain() const;  // all resident blocks are in checkpoint order
+    bool fc1_fused(std::uint32_t block) const;
     // Worst-case operand bound from the q / k norm weights alone (loose: assumes every dim at max |w|; info only).
     // The admission gate is the measured one (DeviceRunResult::admission_bound).
     double weight_bound() const;
