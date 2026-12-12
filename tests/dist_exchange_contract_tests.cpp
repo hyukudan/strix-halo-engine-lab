@@ -461,14 +461,18 @@ void lockstep_schedule() {
     };
     constexpr unsigned limit = 65536U, slot = limit + 4U, large = 2U * limit + 76U;
     constexpr Schedule hybrid{large, slot, limit}, gpu{large, slot, 0}, host{large, 0, 0};
-    constexpr std::array pass{limit, slot, 128U, large, limit, slot, 128U};
+    constexpr std::array pass{slot, large, limit, 128U, slot, 128U, large, slot};
     expect(hybrid.has_channel() && !hybrid.direct(limit) && hybrid.direct(limit + 1U),
            "lockstep threshold includes the payload boundary");
     expect(!gpu.has_channel() && gpu.direct(1U) && !gpu.direct(0) && host.has_channel() && !host.direct(large),
            "zero threshold preserves Direct-only and Channel-only links");
-    expect(hybrid.next_direct(pass, 1, false) == large && hybrid.next_direct(pass, 5, true) == slot &&
-           !hybrid.next_direct(pass, 5, false) && gpu.next_direct(pass, 5, true) == 128U &&
-           !host.next_direct(pass, 1, true), "lockstep next Direct across Channel tail and repeated passes");
+    for (bool repeat : {false, true}) {
+        expect(hybrid.next_direct(pass, 0, repeat) == large && hybrid.next_direct(pass, 6, repeat) == slot &&
+               !hybrid.next_direct(pass, 1, repeat) && !hybrid.next_direct(pass, 4, repeat) &&
+               !hybrid.next_direct(pass, 5, repeat) && !hybrid.next_direct(pass, 7, repeat) &&
+               gpu.next_direct(pass, 4, repeat) == 128U && !gpu.next_direct(pass, 7, repeat) &&
+               !host.next_direct(pass, 1, repeat), "prepost only adjacent Direct calls within a pass");
+    }
     const auto pair = PairOptions{.direct = true, .max_bytes = large, .direct_capacity = slot,
                                   .routing = Communicator::DeviceRouting::lockstep};
     for (const bool overlap : {true, false}) {
@@ -497,10 +501,10 @@ void lockstep_schedule() {
             }
             const auto* direct = rank.direct;
             const std::vector<std::pair<std::size_t, unsigned>> expected{
-                {limit, 2}, {limit, 2}, {76, 1}, {slot, 2}, {slot, 2},
-                {limit, 2}, {limit, 2}, {76, 1}, {slot, 2}, {0, 2}};
-            if (rank.host->sent != startup + 4U * (limit + 128U) ||
-                direct->stats().bytes_tx != 2U * (large + 2U * slot) ||
+                {limit, 2}, {limit, 2}, {76, 1}, {0, 1}, {0, 2}, {limit, 2}, {76, 1}, {slot, 2}, {0, 2},
+                {limit, 2}, {limit, 2}, {76, 1}, {0, 1}, {0, 2}, {limit, 2}, {76, 1}, {slot, 2}, {0, 2}};
+            if (rank.host->sent != startup + 2U * (limit + 2U * 128U) ||
+                direct->stats().bytes_tx != 2U * (2U * large + 3U * slot) ||
                 direct->stats().exchanges != expected.size() || direct->predictions != expected || direct->drains)
                 throw std::runtime_error("wrong hybrid route, hint or unexpected drain");
             // A caller which knows only the next Channel size must suppress

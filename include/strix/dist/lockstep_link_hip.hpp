@@ -11,7 +11,8 @@ class LockstepLink {
 public:
     LockstepLink(OpenedTransport opened, unsigned rank, std::size_t capacity, hipStream_t stream);
     ~LockstepLink();
-    // next_hint is the next Direct payload, or zero to end the chain.
+    // Only hint an immediately adjacent Direct payload in this pass.
+    // Schedule::next_direct returns zero at route and pass boundaries.
     void exchange(hipStream_t stream, const void* tx, void* rx, std::size_t bytes,
                   std::size_t next_hint, Tag tag);
     void exchange_host(std::span<const std::byte> out, std::span<std::byte> in);

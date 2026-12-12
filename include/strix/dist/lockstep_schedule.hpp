@@ -31,7 +31,8 @@ struct Schedule {
     };
     void agree(Transport& wire, unsigned rank, const Policy& p) const {
         using Record = std::array<std::uint64_t, 16>;
-        Record mine{0x4c53505343480001ULL, rank, capacity, direct_capacity, channel_bytes,
+        // Version 2 ends preposting at every Channel and pass boundary.
+        Record mine{0x4c53505343480002ULL, rank, capacity, direct_capacity, channel_bytes,
                     p.rings, p.routes, p.epoch, p.plan, p.crc, p.deferred, p.depth, p.publish,
                     p.eager, p.busy, p.jobs};
         Record peer{};
@@ -43,13 +44,13 @@ struct Schedule {
             throw std::invalid_argument("lockstep: a Channel threshold needs host streams and Direct rings");
     }
 
-    // Skip intervening Channel calls. Zero explicitly ends the Direct chain,
-    // including the last full message before a Channel tail at the end of a run.
-    [[nodiscard]] std::size_t next_direct(std::span<const unsigned> pass, std::size_t index, bool repeat) const {
+    // A submitted RX runs against gpu_stall_ms. Neither Channel work nor
+    // the gap between passes has a time bound, even for a repeated pass.
+    [[nodiscard]] std::size_t next_direct(std::span<const unsigned> pass, std::size_t index, bool /*repeat*/) const {
         if (index >= pass.size()) throw std::out_of_range("lockstep: invalid pass index");
-        for (auto bytes : pass.subspan(index + 1U)) if (direct(bytes)) return bytes;
-        if (repeat) for (auto bytes : pass) if (direct(bytes)) return bytes;
-        return 0;
+        if (!direct(pass[index]) || index + 1U == pass.size()) return 0;
+        const auto next = pass[index + 1U];
+        return next <= capacity && direct(next) ? next : 0U;
     }
 
     template<class Comm, class Channel, class Stream, class Tag>

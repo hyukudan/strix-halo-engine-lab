@@ -296,8 +296,11 @@ than the GPU-direct capacity).
   inclusive payload threshold, ring table, effective CRC mode and Channel configuration.
   Only the payload counts towards this threshold. Eager host progress separately
   considers the frame including its trailer.
-  Pass the next **Direct** payload size to `exchange`, skipping any intervening
-  Channel messages. Pass zero to end the chain. Slot reuse follows stream order,
+  Use `Schedule::next_direct` to hint only the immediately following Direct
+  payload in the same pass. Pass zero before Channel work and at the end of
+  every pass, including repeated passes. A posted RX counts against
+  `gpu_stall_ms` throughout any gap. The next Direct call posts a fresh RX.
+  Consecutive chunks within a Direct message still prepost. Slot reuse follows stream order,
   and the next Channel message carries its deferred CRC. Switching routes needs
   no host drain or dummy exchange. Call `quiesce` at the final boundary on both ranks
   to seal any remaining CRC and retire Direct work. This opt-in EXACT schedule
