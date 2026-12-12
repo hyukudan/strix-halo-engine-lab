@@ -776,6 +776,10 @@ private:
             // Pieces without flag_ack leave once written (nothing will acknowledge them alone).
             if (!(written && (!m.ack ? true : acked >= end))) break;
             for (auto it = attempts_.begin(); it != attempts_.end() && it->first < end;) it = attempts_.erase(it);
+            // The first write may be complete while a timeout replay is
+            // still writing its RESYNC or a duplicate. Never leave the
+            // replay cursor pointing into the prefix released by a late ACK.
+            send_seq_ = std::max(send_seq_, end);
             queue_.pop_front();
         }
     }
@@ -890,14 +894,16 @@ private:
                 bool damage = false;
                 {
                     std::lock_guard c(ctl_mutex_);
-                    from = resend_from_;
+                    // An ACK can overtake a pending timeout before we even
+                    // build RESYNC. Acknowledged prefixes need no replay.
+                    from = std::max(resend_from_, acked_);
                     damage = resend_damage_;
                     ctl_resend_.store(false, std::memory_order_release);
                 }
                 if (from > next_seq_) fail("the peer asks for " + piece_text(from) + ", beyond the last sent (" + std::to_string(next_seq_.load()) + ")");
-                if (from < next_seq_ && !find(from)) fail_unrepairable(from);
-                if (from < next_seq_) {
+                if (from < send_seq_) {
                     const auto* m = find(from);
+                    if (!m) fail_unrepairable(from);
                     // Everything from `from` on is sent again. A retained message only has retained messages behind it
                     // (begin_send_locked), so the whole span is resendable when its first piece is.
                     if (!m->ack) fail_unrepairable(from);
@@ -1047,6 +1053,7 @@ private:
     }
     void on_control(const Unit& u) {
         if (u.kind == kind_ack) {
+            if (u.seq > next_seq_.load()) fail("acknowledgement beyond the last queued piece");
             std::lock_guard c(ctl_mutex_);
             if (u.seq > acked_) {
                 acked_ = u.seq;
