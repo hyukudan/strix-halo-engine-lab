@@ -25,6 +25,43 @@
 
 namespace strix::attn::rowgroup {
 
+// A 16-key step in the row-group walk. A single query broadcasts its low
+// half to both sets of heads. Paired queries each own half of a 32-bit ballot.
+template <bool Paired> struct ChunkKeys {
+    unsigned ballot;
+
+    STRIX_RG_HD constexpr unsigned keys(unsigned half) const {
+        return (ballot >> (Paired ? 16U * half : 0U)) & 0xffffU;
+    }
+    STRIX_RG_HD constexpr bool active(unsigned half) const {
+        return !Paired || keys(half) != 0U;  // the single-query caller already skipped empty chunks
+    }
+    STRIX_RG_HD constexpr bool includes(unsigned half, unsigned key) const {
+        return ((ballot >> (key + (Paired ? 16U * half : 0U))) & 1U) != 0U;
+    }
+};
+
+// Instruction-count screen for the four-row GQA8, D256 schedule. Collect
+// from completed union masks outside the timed path. Neither arm changes
+// selection, chunk boundaries or the order within a chunk.
+struct PairOverlap {
+    std::uint64_t both = 0, one = 0;
+
+    void observe(const std::uint8_t* masks, unsigned count) {
+        for (unsigned base = 0; base < count; base += 16U) {
+            unsigned active = 0;
+            for (unsigned k = 0; k < 16U && base + k < count; ++k) active |= masks[base + k];
+            for (unsigned r = 0; r < 4U; r += 2U) {
+                const unsigned pair = (active >> r) & 3U;
+                if (pair == 3U) ++both;
+                else if (pair) ++one;
+            }
+        }
+    }
+    // Both rows active: 128 -> 96 MMA. Just one: 64 -> 96.
+    constexpr bool fewer_mma() const { return both > one; }
+};
+
 // Number of entries of the ascending list a[0..n) that are < x.
 STRIX_RG_HD unsigned lower_bound(const std::uint32_t* a, unsigned n, std::uint32_t x) {
     unsigned lo = 0, hi = n;

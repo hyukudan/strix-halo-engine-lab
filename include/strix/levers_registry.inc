@@ -97,6 +97,7 @@
 {"STRIX_CUDA_PROGRAM_PDL", "flag", "on", "unclassified", ""},
 {"STRIX_CUDA_Q8_TMA", "flag", "off", "unclassified", ""},
 {"STRIX_CUDA_ROUTE_TOPK", "flag", "off", "unclassified", ""},
+{"STRIX_CUDA_ROWGROUP_PAIRED", "flag", "off", "exact", "docs/engine/kernels/qsa-rowgroup.md"},
 {"STRIX_CUDA_ROW_SPLIT_COMPACT", "integer", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_CUDA_ROW_SPLIT_PIPELINE", "flag", "on", "exact", "docs/optimizations.json"},
 {"STRIX_CUDA_ROW_WEIGHT_FUSE_A16", "flag", "on", "unclassified", ""},
