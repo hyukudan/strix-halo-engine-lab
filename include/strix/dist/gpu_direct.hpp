@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -135,13 +136,13 @@ struct GpuDirectLink {
     transport::GpuQueueIo io;
     transport::GpuQueueExpected expected; // identity, ring frames, depth, terminal mode
     GpuDirectArena arena;
-    // Relative rate of this stream's cable (Mb/s of the raw link; 0: unknown). With GpuDirectOptions::weighted and a
-    // nonzero weight on every link the parts of a message are cut in proportion (64-byte boundaries), so a faster cable
-    // carries the larger part; both ranks must pass the same weights in the same (agreed) link order. Unknown or all
-    // equal: equal parts.
+    // Relative cable rate in Mb/s, zero when unknown. Both ranks use the
+    // same rates in physical ring order. Weighted cuts use only the active
+    // prefix. An unknown active rate gives equal weight per ring, or per
+    // cable when cable_shares is enabled.
     std::uint32_t weight = 0;
-    // Nonzero identifies a physical cable shared by these rings. Only
-    // rings in the active prefix share its rate. Zero means independent.
+    // Nonzero identifies a physical cable for the opt-in cable_shares
+    // rule. Zero means an independent ring.
     std::uint32_t cable = 0;
 };
 
@@ -151,6 +152,7 @@ struct GpuDirectOptions {
     std::chrono::milliseconds timeout{30000};
     std::size_t min_part = 4096;     // a message uses floor(bytes / min_part) streams (at least one)
     bool weighted = false;           // cut parts by GpuDirectLink::weight (gpu_direct_parts.hpp); both ranks the same
+    bool cable_shares = false;       // divide each weight among active rings of its cable, only when weighted
 };
 
 // The exchange engine over its links, with the link-level steps of a bootstrap that has no host-mode stream.
@@ -166,6 +168,8 @@ public:
     [[nodiscard]] virtual std::string link_name(std::size_t j) const = 0;
     [[nodiscard]] virtual std::vector<std::string> hello(const std::vector<std::string>& mine, std::chrono::milliseconds timeout) = 0;
     virtual void reorder(const std::vector<std::size_t>& order) = 0; // new link j = old link order[j]
+    // Setup only. Install peer-agreed rates in the current physical order.
+    virtual void set_weights(std::span<const std::uint32_t> weights) = 0;
     virtual void keep(std::size_t count) = 0; // only the first `count` links from now on (the others are released)
     [[nodiscard]] virtual std::vector<double> round_trip_us(std::size_t rounds, std::size_t bytes) = 0;
     // Everything both ranks must have identical for the parts of a message to be cut the same way and land in the
@@ -194,19 +198,24 @@ struct GpuDirectSetup {
 [[nodiscard]] std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, const Usb4Topology& topology,
                                                               Transport& control, GpuDirectSetup setup, std::string* receipt = nullptr);
 
-// The link-level bootstrap over an engine's links (both ranks, before the first exchange): the session parameters
-// must be identical; HELLO on every ring, checked against each ring's endpoint identities both ways (a foreign
-// endpoint fails; crossed cables and stream numbering that differs between the hosts are fine: the pairing is
-// physical, the names are local); rank 1's links put in rank 0's order, then both put in rank 0's latency ranking. `control` carries only the small
-// agreement messages. Returns a receipt (one entry per ring, in the final order).
+// Before the first exchange, both ranks verify each HELLO against the
+// endpoint identities and agree on the physical mapping, even if the
+// cables cross or stream numbers differ. They compare rates and session
+// parameters in rank 0's order, then apply its latency ranking and optional
+// cable spreading. The receipt lists each ring in the final order.
 struct GpuDirectRing {
     std::string name;                // for messages: "0-2.0/data1 /dev/tbstream2"
-    std::string stream;              // dataN, the same at both ends of a cable
+    std::string stream;              // local dataN, also checked by name on the mixed layout
     std::string local_id, peer_id;   // endpoint identities from QUERY (hex)
     [[nodiscard]] std::string key_token() const { auto k = name.substr(0, name.find(' ')); return k.empty() ? "-" : k; }
 };
+struct GpuDirectBootstrapOptions {
+    bool spread_cables = false; // spread rank 0's latency order across controllers and cables
+    std::span<const std::uint32_t> rates_mbps{}; // local ring order, empty to keep the exchange's existing weights
+};
 [[nodiscard]] std::string gpu_direct_bootstrap(GpuDirectLinks& exchange, std::uint32_t rank, Transport& control,
-                                               const std::vector<GpuDirectRing>& rings, std::uint64_t nonce);
+                                               const std::vector<GpuDirectRing>& rings, std::uint64_t nonce,
+                                               GpuDirectBootstrapOptions options = {});
 
 // Fallback check before any GPU-direct setup, both ranks (one control message): the number of gpu_direct streams both
 // ranks have attached (0 if either has none; `why` then says which). A caller falls back to the host path when it is 0,

@@ -372,7 +372,7 @@ public:
             cables[j] = links_[j].cable;
         }
         return gpu_direct_geometry(bytes, rings, std::span(weights).first(links_.size()), capacity_, options_.min_part,
-                                   options_.weighted, std::span(cables).first(links_.size()));
+                                   options_.weighted, std::span(cables).first(options_.cable_shares ? links_.size() : 0U));
     }
     void expect_next(std::size_t bytes, unsigned rings) override { hint_bytes_ = bytes; hint_rings_ = rings; }
     bool use_direction(ExchangeDirection direction) override { next_direction_ = direction; return true; }
@@ -627,10 +627,22 @@ public:
                " prepost " + std::to_string(policy_.prepost) + " gap " + std::to_string(policy_.prepost && policy_.gap) +
                " event_witness 1 lazy_tx " + std::to_string(policy_.lazy_tx);
     }
-    // A group is named by its first position. Local cable numbers need
-    // not match the other host's numbers, even with crossed cables.
     [[nodiscard]] std::string split_rule() const {
         if (!options_.weighted) return "equal-64B-ceil";
+        if (!options_.cable_shares) {
+            // A later unknown rate cannot hide a weighted shorter prefix.
+            bool differs = false;
+            for (const auto& link : links_) {
+                if (!link.weight) break;
+                differs |= link.weight != links_.front().weight;
+            }
+            if (!differs) return "equal-64B-ceil";
+            std::string rule = "weighted-64B-floor";
+            for (std::size_t j = 0; j < links_.size(); ++j) rule += (j ? "/" : " ") + std::to_string(links_[j].weight);
+            return rule;
+        }
+        // A group is named by its first position. Local cable numbers need
+        // not match the other host's numbers, even with crossed cables.
         std::string rule = "active-cable-64B-floor";
         for (std::size_t j = 0; j < links_.size(); ++j) {
             std::size_t first = j;
@@ -675,6 +687,11 @@ public:
         std::vector<Link> next;
         for (auto j : order) next.push_back(std::move(links_[j]));
         links_ = std::move(next);
+    }
+    void set_weights(std::span<const std::uint32_t> weights) override {
+        if (next_ != 0U) throw std::logic_error("gpu-direct: weights are set only before the first exchange");
+        if (weights.size() != links_.size()) throw std::invalid_argument("gpu-direct: one weight per link");
+        for (std::size_t j = 0; j < links_.size(); ++j) links_[j].weight = weights[j];
     }
     void keep(std::size_t count) override {
         if (next_ != 0U) throw std::logic_error("gpu-direct: links are dropped only before the first exchange");

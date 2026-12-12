@@ -16,7 +16,8 @@ using namespace strix::test::gpu_queue;
 using namespace std::chrono_literals;
 
 struct Script {
-    std::array<Endpoint, 2> endpoints;
+    std::array<Endpoint, 3> endpoints;
+    std::array<std::uint64_t, 3> tx_bytes{};
     std::thread::id caller = std::this_thread::get_id();
     unsigned creations = 0, fail_create = 0;
     std::vector<hipEvent_t> producers;
@@ -30,7 +31,8 @@ struct Script {
     bool hold_first_scatter = false;
     std::uint64_t* produced = nullptr;
     bool unsafe_tx = false;
-    std::array<std::vector<std::byte>, 4> arenas;
+    std::array<std::vector<std::byte>, 6> arenas;
+    GpuDirectOptions options{1, 2};
     std::uint64_t flag() const {
         return __atomic_load_n(static_cast<const std::uint64_t*>(stub_signal), __ATOMIC_ACQUIRE);
     }
@@ -59,6 +61,7 @@ struct Script {
             if (on_receive) side.complete(op, false);
         } else {
             ++tx_submits;
+            tx_bytes[ring] = op.prep.operation.payload_bytes;
             unsafe_tx |= !witnessed.load();
             if (tx_first) side.complete(op, false);
             if (!stall && !on_receive) {
@@ -106,8 +109,10 @@ std::unique_ptr<GpuDirectLinks> Script::open(unsigned rings, std::chrono::millis
         tx.resize(ring_frames * SGU_FRAME_BYTES);
         rx.resize(tx.size());
         links.push_back({std::to_string(j), endpoint.io, endpoint.expected, {tx.data(), rx.data(), Endpoint::pool()}});
+        links.back().cable = j % 2U + 1U;
     }
-    return gpu_direct_exchange(std::move(links), {1, 2, timeout});
+    options.timeout = timeout;
+    return gpu_direct_exchange(std::move(links), options);
 }
 
 void exchange(DeviceExchange& direct, std::size_t bytes = 8192, ExchangeDirection dir = ExchangeDirection::both) {
@@ -116,6 +121,43 @@ void exchange(DeviceExchange& direct, std::size_t bytes = 8192, ExchangeDirectio
     require(direct.use_direction(dir), "direction unavailable");
     direct.start(nullptr, dir == ExchangeDirection::receive ? nullptr : &data, bytes, {});
     direct.finish(nullptr, dir == ExchangeDirection::send ? nullptr : &data);
+}
+
+void splits() {
+    // The active order is A, B, A. Check both the peer contract and the
+    // bytes handed to SUBMIT, including the 64-byte wire header.
+    using Rates = std::array<std::uint32_t, 3>;
+    const auto check = [](bool weighted, bool shares, Rates rates, const char* rule, std::array<std::uint64_t, 3> expected,
+                          unsigned rings = 3) {
+        Script script;
+        script.options.weighted = weighted;
+        script.options.cable_shares = shares;
+        auto direct = script.open(3);
+        bool rejected = false;
+        try { direct->set_weights(std::span(rates).first(2)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "partial weight vector accepted");
+        direct->set_weights(rates);
+        require(direct->parameters().find(rule) != std::string::npos, "incorrect split receipt");
+        direct->use_rings(rings);
+        exchange(*direct, 65536U - 64U);
+        direct->quiesce(nullptr);
+        require(script.tx_bytes == expected, "split did not match submitted parts");
+        rejected = false;
+        try { direct->set_weights(rates); }
+        catch (const std::logic_error&) { rejected = true; }
+        require(rejected, "rates changed after traffic");
+    };
+    constexpr Rates mixed{40000, 20000, 40000}, equal{40000, 40000, 40000};
+    check(false, false, mixed, "split equal-64B-ceil", {21888, 21888, 21760});
+    check(true, false, mixed, "split weighted-64B-floor 40000/20000/40000", {26176, 13120, 26240});
+    check(true, false, equal, "split equal-64B-ceil", {21888, 21888, 21760});
+    check(true, false, {40000, 20000, 0}, "split weighted-64B-floor 40000/20000/0", {43648, 21888, 0}, 2);
+    check(true, false, {40000, 20000, 0}, "split weighted-64B-floor 40000/20000/0", {21888, 21888, 21760});
+    check(true, true, mixed, "split active-cable-64B-floor 0/40000 1/20000 0/40000", {21888, 21888, 21760});
+    check(true, true, equal, "split active-cable-64B-floor", {16384, 32768, 16384});
+    check(true, true, mixed, "split active-cable-64B-floor", {43648, 21888, 0}, 2);
+    check(true, true, {}, "split active-cable-64B-floor", {16384, 32768, 16384});
 }
 
 void ordering(bool lazy) {
@@ -296,6 +338,7 @@ const char* gpu_direct_error_text(std::uint32_t) noexcept { return "test error";
 int main() {
     ::setenv("STRIX_DIST_GPU_PREPOST", "1", 1);
     ::setenv("STRIX_DIST_GPU_BLOCK_WAIT", "65536", 1);
+    splits();
     ordering(true);
     ordering(false);
     batches();

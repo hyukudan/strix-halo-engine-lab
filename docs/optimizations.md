@@ -130,9 +130,10 @@ Switches on the shared pair transport. On by default since their two-node USB4 d
 host pipeline, sealed per collective), `STRIX_DIST_HOST_CHUNK_BYTES=4194304`,
 `STRIX_DIST_USB4_SMALL_RESEND=0` and `STRIX_DIST_USB4_EAGER_OWN=1` (small messages without a
 copy, links owned by the eager loop), `STRIX_DIST_USB4_FAST_CABLE_FIRST=1`,
-`STRIX_DIST_GPU_WEIGHTED=1` and `STRIX_DIST_GPU_SCATTER_FENCE=release`. Their controls include
+`STRIX_DIST_GPU_WEIGHTED=1` (per ring on mixed layouts) and `STRIX_DIST_GPU_SCATTER_FENCE=release`. Their controls include
 `=0`, `SMALL_RESEND=1`, `HOST_CHUNK_BYTES=1048576` and `SCATTER_FENCE=seq_cst`.
 Cached DMA-BUF sends require `STRIX_DIST_GPU_EVENT_WITNESS=1` under either scatter form.
+An explicit `0` is refused.
 Preparing the next receive during compute is opt-in with `STRIX_DIST_GPU_GAP_PREPOST=1`.
 Other explicit options include
 `STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille) and
@@ -140,6 +141,18 @@ Other explicit options include
 Both ranks set the same values. Delivered bytes are unchanged; a frame lost in any pipelined
 chunk is repaired (host fixtures).
 [Switch table](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks) · [Fixtures](../tests/dist_exchange_contract_tests.cpp).
+
+<a id="usb4-direct-cable-options"></a>
+### USB4 Direct cable scheduling options
+Mixed layouts keep rank 0's name order and per-ring weighting. All-Direct keeps
+latency order and equal parts. Set `STRIX_DIST_GPU_WEIGHTED=1` for per-ring weighting
+on all-Direct. Two independent options are off by default on both layouts.
+`STRIX_DIST_GPU_SPREAD_CABLES=1` spreads the order before the stream limit.
+`STRIX_DIST_GPU_CABLE_SHARES=1` divides a cable's weight among its active rings
+and enables weighting unless `STRIX_DIST_GPU_WEIGHTED=0` forces equal parts.
+Set both options to `0` and unset `STRIX_DIST_GPU_WEIGHTED` to restore the layout defaults.
+Both ranks agree on the policy before opening the rings. Two-rank device qualification
+is pending for these options. [Setup and split rules](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks).
 
 <a id="pair-exchange-adapter"></a>
 ### Pair exchange adapter: join wire format and late round retirement

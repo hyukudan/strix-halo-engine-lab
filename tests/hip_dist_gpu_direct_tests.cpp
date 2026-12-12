@@ -58,7 +58,7 @@ std::array<std::uint8_t, 16> uuid(std::uint8_t v) { std::array<std::uint8_t, 16>
 std::pair<std::unique_ptr<strix::dist::GpuDirectLinks>, std::unique_ptr<strix::dist::GpuDirectLinks>>
 make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std::size_t streams, std::chrono::milliseconds timeout,
           std::vector<FakeSide*>* rank1_sides = nullptr, const std::vector<std::size_t>* rank1_order = nullptr,
-          const std::vector<std::uint32_t>* weights = nullptr) {
+          const std::vector<std::uint32_t>* weights = nullptr, bool cable_shares = false) {
     std::vector<strix::dist::GpuDirectLink> links[2];
     Rank* ranks[2] = {&r0, &r1};
     for (std::size_t k = 0; k < streams; ++k) {
@@ -81,6 +81,7 @@ make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std
             strix::dist::GpuDirectLink link;
             link.name = "fake" + std::to_string(k);
             if (weights) link.weight = weights->at(k);
+            link.cable = static_cast<std::uint32_t>(k % 2U + 1U);
             FakeSide* raw = side.get();
             link.io.lifetime = std::make_shared<int>(0);
             link.io.ioctl_call = [raw](unsigned long c, void* a) { return raw->ioctl(c, a); };
@@ -116,6 +117,7 @@ make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std
     strix::dist::GpuDirectOptions o;
     o.epoch = 7; o.pool_identity = 9; o.timeout = timeout;
     o.weighted = weights != nullptr;  // the weighted cut (STRIX_DIST_GPU_WEIGHTED, default 1 in usb4_gpu_direct)
+    o.cable_shares = cable_shares;
     return {strix::dist::gpu_direct_exchange(std::move(links[0]), o), strix::dist::gpu_direct_exchange(std::move(links[1]), o)};
 }
 
@@ -127,13 +129,15 @@ std::vector<std::byte> pattern(std::size_t n, unsigned seed) {
 
 // Both ranks run the same exchanges (sizes in the same order) through a Communicator each. `weights`: the links'
 // cable weights (a faster pair of rings beside a slower one: unequal parts, the slot edges included).
-void test_exchanges(bool chunk_overlap, const std::vector<std::uint32_t>* weights = nullptr) {
+void test_exchanges(bool chunk_overlap, const std::vector<std::uint32_t>* weights = nullptr, bool cable_shares = false) {
     std::vector<std::unique_ptr<FakeWire>> wires;
     Rank r0, r1;
-    auto [d0, d1] = make_pair(wires, r0, r1, 4, std::chrono::milliseconds(20000), nullptr, nullptr, weights);
-    if (weights)
-        expect(d0->parameters().find("split weighted-64B-floor") != std::string::npos && d0->parameters() == d1->parameters(),
+    auto [d0, d1] = make_pair(wires, r0, r1, 4, std::chrono::milliseconds(20000), nullptr, nullptr, weights, cable_shares);
+    if (weights) {
+        const auto* rule = cable_shares ? "split active-cable-64B-floor" : "split weighted-64B-floor";
+        expect(d0->parameters().find(rule) != std::string::npos && d0->parameters() == d1->parameters(),
                "weighted parts named in the session parameters: " + d0->parameters());
+    }
     const std::size_t cap = d0->capacity();
     std::cout << "pair ready: capacity " << cap << " B" << std::endl;
     auto [t0, t1] = strix::dist::memory_pair();
@@ -221,7 +225,7 @@ void test_exchanges(bool chunk_overlap, const std::vector<std::uint32_t>* weight
 
 // The bootstrap without host-mode streams: rank 1 lists its rings in a crossed order; the in-band HELLO puts them in
 // rank 0's order (exchanges are byte-exact only if every part lands on the matching ring), then both apply rank
-// 0's latency ranking. A renumbered stream (dataN differs at the two ends) fails with that reason.
+// 0's latency ranking. HELLO indices identify a ring even if its stream name differs.
 // renumber: rank 1 names one ring's stream differently (fine); foreign: rank 1's ring 1 reports another peer.
 std::vector<strix::dist::GpuDirectRing> fake_rings(unsigned rank, const std::vector<std::size_t>& physical, bool renumber, bool foreign) {
     std::vector<strix::dist::GpuDirectRing> out;
@@ -250,11 +254,8 @@ std::string run_bootstrap(bool renumber, bool foreign = false) {
     std::string error0;
     try { receipt0 = strix::dist::gpu_direct_bootstrap(*d0, 0, *t0, fake_rings(0, straight, renumber, foreign), 42); }
     catch (const std::exception& e) { error0 = e.what(); }
-    if (!error0.empty() || !error1.empty()) {
-        peer.join(); // both ranks refuse at the HELLO check, before the next control message
-        return "FAILED: " + error0 + " | " + error1;
-    }
     peer.join();
+    if (!error0.empty() || !error1.empty()) return "FAILED: " + error0 + " | " + error1;
     // Both ranks keep the first three rings of the agreed order (the way max_streams applies after the bootstrap).
     d0->keep(3);
     d1->keep(3);
@@ -610,6 +611,7 @@ int main(int argc, char** argv) try {
     {
         const std::vector<std::uint32_t> gen3_gen2{40000U, 20000U, 40000U, 20000U};
         test_exchanges(false, &gen3_gen2);
+        test_exchanges(false, &gen3_gen2, true);
     }
     test_bootstrap();
     test_router();

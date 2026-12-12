@@ -138,7 +138,8 @@ into the CRC-32C of the whole message it moved (one carry-less multiply per piec
 transport folds the streams' digests in message order (`link::VerifiedExchange`, `link::ExchangeDigests`).
 
 The host defaults keep single CRC, pipelined chunks of 4 MiB, eager link ownership and
-fastest-cable-first ordering. GPU-direct defaults to weighted parts and wave-release scatter.
+fastest-cable-first ordering. GPU-direct uses wave-release scatter. The mixed layout
+weights each ring by link rate by default. All-Direct starts with equal parts.
 Every cached TX also requires a system-release event. The transport scheduling changes below
 need separate two-rank device qualification before making a latency or model-identity claim.
 
@@ -153,7 +154,9 @@ need separate two-rank device qualification before making a latency or model-ide
 | `STRIX_DIST_USB4_CALIBRATE` | per-cable weights | `joint`: see "Per-cable capacity". |
 | `STRIX_DIST_USB4_CABLE_CEILING` | 0 (none) | `N` per mille of the cable's link rate. |
 | `STRIX_DIST_ROUTE` | `table` | `auto_loaded`: the `auto` size-grid measurement taken while a memory-read load runs on each rank's device. The load and the idle gap are declared, never compiled in: `STRIX_DIST_ROUTE_LOAD=ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES`, required with `auto_loaded`. |
-| `STRIX_DIST_GPU_WEIGHTED` | 1 | GPU-direct parts follow the cable weights. `0`: equal parts. |
+| `STRIX_DIST_GPU_WEIGHTED` | 1 mixed, 0 all-Direct | `1` weights each ring by its link rate. Explicit `0` forces equal parts and disables cable shares. |
+| `STRIX_DIST_GPU_SPREAD_CABLES` | 0 | `1` spreads the ring order across controllers and cables before applying the stream limit. |
+| `STRIX_DIST_GPU_CABLE_SHARES` | 0 | `1` divides each cable's weight among its active rings. Enables weighting unless explicitly disabled. |
 | `STRIX_DIST_GPU_SCATTER_FENCE` | `release` | Wave-level release fences in the scatter kernel. `seq_cst`: the block-level fence. |
 | `STRIX_DIST_GPU_EVENT_WITNESS` | 1 | Required for cached TX under both scatter forms. Explicit `0` is refused. |
 | `STRIX_DIST_LOCKSTEP_CHANNEL_BYTES` | 0 | Lockstep only. Positive values route payloads up to and including the byte limit through Channel. Both peers must have host streams and Direct rings. |
@@ -175,10 +178,16 @@ reports missing or damaged, or by the acknowledgement clock when the report itse
 (`STRIX_DIST_USB4_EAGER=0`) behind an unacknowledged pipelined chunk waits the linger (`STRIX_DIST_USB4_LINGER_US`)
 and then keeps a copy of its own message only; the chunk stays in its slab until the settle.
 
-With `STRIX_DIST_GPU_WEIGHTED` on, each active cable shares its rate equally among its active
-rings. A two-ring message on separate cables gets each cable's full rate even if a third idle
-ring shares one cable. The mixed layout uses agreed sysfs rates. Unknown or disagreeing rates
-give each cable an equal share. A weighted cut whose largest part would overflow a slot, or whose smallest part would fall below
+Both ranks agree on the ring order and split policy during setup. In mixed mode the
+host topology supplies the XDomain rates. For weighted all-Direct, each rank reads
+the slower of the two sysfs link rates (speed times lanes) and compares the vector
+in physical ring order after HELLO. A disagreement discards the entire rate vector.
+An unknown active rate gives equal parts per ring under the per-ring rule.
+
+With `STRIX_DIST_GPU_CABLE_SHARES=1`, each active cable shares its rate equally among its
+active rings. A two-ring message on separate cables gets each cable's full rate even if a
+third idle ring shares one cable. An unknown active rate gives each cable an equal share.
+A weighted cut whose largest part would overflow a slot, or whose smallest part would fall below
 the smaller of the minimum part and the equal part, keeps the equal parts. The host test
 `strix-dist-gpu-direct-parts-tests` checks the cuts for unequal rates, one cable and odd byte counts.
 
@@ -200,8 +209,9 @@ than the GPU-direct capacity).
   Host-path pairing skips them. A gpu_direct stream pairs with the stream of the same name at the other end of
   the same cable; the cable map comes from the host-path streams of that cable, so every cable keeps one
   host-mode stream. The endpoint identity reported by the driver (QUERY) must name the peer host of that cable.
-  Pairing takes one ring per controller and cable before additional rings on those cables,
-  then applies the stream limit. Both ranks must use compatible setup code. They agree on the
+  Pairing keeps rank 0's XDomain and stream name order. With `STRIX_DIST_GPU_SPREAD_CABLES=1`
+  it spreads that order across controllers and cables before applying the stream limit.
+  Both ranks must use compatible setup code. They agree on the
   epoch, pool identity, route, geometry and prepost policy and verify the HELLO on each ring.
   The SGU ioctl layout and the 64-byte data header are unchanged.
 - **Startup diagnostics.** After opening each ring, setup samples ConfigFS
@@ -325,8 +335,9 @@ than the GPU-direct capacity).
   - **HELLO.** An in-band HELLO on every ring gives the cable map, since a ring is point to point. Crossed cables and
     stream numbering that differs between the hosts are accepted; a ring whose HELLO endpoints do not match its
     QUERY identity both ways is refused.
-  - **Ring order.** Rank 0 uses measured 64 B round trips to order the rings, spreading
-    each round across controllers and cables. Ring 0 carries one-ring messages.
+  - **Ring order.** Rank 0 orders rings by median 64 B round-trip time. With
+    `STRIX_DIST_GPU_SPREAD_CABLES=1` it spreads that order across controllers and
+    cables. Ring 0 carries one-ring messages.
   - **Ring limit.** `max_streams` keeps the first rings of that agreed order.
   - App transports: `usb4gpu4:HOST:PORT` (rank, batch) and `usb4-gpu4:HOST:PORT` (prefill), where rank 0 listens on
     PORT.

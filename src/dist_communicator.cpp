@@ -9,6 +9,7 @@
 #include "strix/dist/transport_spec.hpp"
 #include "dist_crc32c_parallel.hpp"
 #include "dist_pairing_rules.hpp"
+#include "dist/usb4_sysfs.hpp"
 #include "dist/worker_affinity.hpp"
 #include "dist_crc32c_vector.hpp"
 #include "dist_latency_trace.hpp"
@@ -1374,19 +1375,10 @@ constexpr std::uint32_t plan_single_crc = 4U;     // rank 0 runs the single-CRC 
 template <class T> std::uint32_t body_crc(const T& value) {
     return crc32c(std::span<const std::byte>(reinterpret_cast<const std::byte*>(&value), offsetof(T, crc)));
 }
-std::string read_text(const std::string& path) {
-    std::ifstream in(path);
-    std::string text;
-    std::getline(in, text);
-    while (!text.empty() && (text.back() == '\n' || text.back() == ' ' || text.back() == '\r')) text.pop_back();
-    return text;
-}
+using usb4::read_text;
 bool exists(const std::string& path) {
     struct stat st{};
     return ::stat(path.c_str(), &st) == 0;
-}
-double leading_number(const std::string& text) {
-    try { return text.empty() ? 0.0 : std::stod(text); } catch (...) { return 0.0; }
 }
 std::int32_t trailing_number(const std::string& text) {
     std::size_t i = text.size();
@@ -1478,14 +1470,11 @@ std::vector<Candidate> layout_candidates(const Usb4AutoOptions& options, std::ve
         const auto dot = c.service.rfind('.');
         c.info.xdomain = dot == std::string::npos ? c.service : c.service.substr(0, dot);
         const auto dash = c.info.xdomain.find('-');
-        c.info.domain = dash == std::string::npos ? -1 : static_cast<std::int32_t>(leading_number(c.info.xdomain.substr(0, dash)));
+        c.info.domain = dash == std::string::npos ? -1 : static_cast<std::int32_t>(usb4::leading_number(c.info.xdomain.substr(0, dash)));
         if (const auto* cable = entry.find("cable"); cable && cable->is_string()) c.info.cable = cable->as_string();
         if (const auto* local = entry.find("local"); local && local->is_object())
             if (const auto* port = local->find("usb4_port"); port && port->is_number()) c.info.usb4_port = static_cast<std::int32_t>(port->as_int());
-        const auto x = options.sysfs + "/" + c.info.xdomain + "/";
-        const double rx = leading_number(read_text(x + "rx_speed")) * std::max(1.0, leading_number(read_text(x + "rx_lanes")));
-        const double tx = leading_number(read_text(x + "tx_speed")) * std::max(1.0, leading_number(read_text(x + "tx_lanes")));
-        c.info.link_gbps = std::min(rx, tx);
+        c.info.link_gbps = usb4::link_gbps(options.sysfs, c.info.xdomain);
         out.push_back(std::move(c));
     }
     std::sort(out.begin(), out.end(), [](const Candidate& a, const Candidate& b) { return a.info.key < b.info.key; });

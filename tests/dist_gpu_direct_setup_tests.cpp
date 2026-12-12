@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -35,14 +36,22 @@ std::uint64_t last_epoch = 0;
 unsigned hello_count = 0;
 
 struct Control : Transport {
-    std::string corrupt, response;
+    std::string corrupt, response, flip;
     std::string name() const override { return "script"; }
     void send(std::span<const std::byte>) override { throw std::logic_error("unexpected send"); }
     void receive(std::span<std::byte>) override { throw std::logic_error("unexpected receive"); }
     void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
         require(out.size() == in.size() && out.size() == 4096 + sizeof(Trailer), "control ABI changed");
         std::string record(reinterpret_cast<const char*>(out.data()));
-        if (record.starts_with("SGPD2 ")) record = "SGPD2 0 0 0" + record.substr(record.find(" ABI "));
+        if (record.starts_with("SGPD2 ")) {
+            record = "SGPD2 0 0 0" + record.substr(record.find(" ABI "));
+            if (!flip.empty()) {
+                const auto where = record.find(flip);
+                if (where == std::string::npos) throw std::logic_error("schedule field missing from manifest");
+                auto& value = record.at(where + flip.size());
+                value = value == '0' ? '1' : '0';
+            }
+        }
         if (record.starts_with("host ")) {
             // The opposite cable numbering must not affect the agreed prefix.
             std::replace(record.begin(), record.end(), '-', 'x');
@@ -58,6 +67,7 @@ struct Control : Transport {
 
 struct Links : GpuDirectLinks {
     std::vector<GpuDirectLink> links;
+    GpuDirectOptions options;
     std::size_t capacity() const noexcept override { return 1U << 18U; }
     void start(hipStream_t, const void*, std::size_t, const ExchangeIdentity&) override { throw std::logic_error("unexpected start"); }
     void finish(hipStream_t, void*) override { throw std::logic_error("unexpected finish"); }
@@ -71,6 +81,10 @@ struct Links : GpuDirectLinks {
         auto prior = std::move(links);
         links.clear();
         for (auto k : order) links.push_back(std::move(prior.at(k)));
+    }
+    void set_weights(std::span<const std::uint32_t> weights) override {
+        require(weights.size() == links.size(), "incomplete rate vector");
+        for (std::size_t j = 0; j < weights.size(); ++j) links[j].weight = weights[j];
     }
     void keep(std::size_t n) override { links.resize(n); }
     std::vector<double> round_trip_us(std::size_t, std::size_t) override {
@@ -128,7 +142,7 @@ struct CrossedLinks final : Links {
     }
 };
 
-void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch) {
+void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch, bool rate_mismatch = false) {
     std::barrier both(2);
     std::array<PeerControl, 2> control;
     std::array<CrossedLinks, 2> links;
@@ -144,12 +158,16 @@ void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch) {
         local.peer = &links[1U - rank];
         control[rank].peer = &control[1U - rank];
         std::vector<GpuDirectRing> rings;
+        std::vector<std::uint32_t> rates;
         for (std::size_t j = 0; j < crossed.size(); ++j) {
-            const auto wire = std::to_string(rank ? crossed[j] : j);
+            const auto physical = rank ? crossed[j] : j;
+            const auto wire = std::to_string(physical);
+            rates.push_back(physical % 2U ? 20000U : 40000U);
             local.links.emplace_back().name = wire;
             rings.push_back({wire, "data" + std::to_string(j), rank ? "B" : "A", rank ? "A" : "B"});
         }
-        try { (void)gpu_direct_bootstrap(local, rank, control[rank], rings, 42); }
+        if (rank && rate_mismatch) rates.front() = 10000U;
+        try { (void)gpu_direct_bootstrap(local, rank, control[rank], rings, 42, {false, rates}); }
         catch (const std::exception& e) { errors[rank] = e.what(); }
         both.arrive_and_drop();
     };
@@ -165,8 +183,11 @@ void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch) {
     for (auto j : links[0].remote) expected += " " + std::to_string(j);
     for (unsigned rank : {0U, 1U}) {
         require(errors[rank].empty() && control[rank].binding == expected, "crossed binding must be rank 0 to rank 1");
-        for (std::size_t j = 0; j < crossed.size(); ++j)
+        for (std::size_t j = 0; j < crossed.size(); ++j) {
             require(links[rank].link_name(j) == std::to_string(j), "crossed physical wire reordered incorrectly");
+            require(links[rank].links[j].weight == (rate_mismatch ? 0U : (j % 2U ? 20000U : 40000U)),
+                    "rates must be agreed in physical order or disabled on both ranks");
+        }
     }
 }
 
@@ -211,6 +232,10 @@ void descriptor() {
 }
 
 void setup() {
+    constexpr auto spread = "STRIX_DIST_GPU_SPREAD_CABLES";
+    constexpr auto shares = "STRIX_DIST_GPU_CABLE_SHARES";
+    constexpr auto weighted = "STRIX_DIST_GPU_WEIGHTED";
+    for (auto key : {spread, shares, weighted}) ::unsetenv(key);
     char name[] = "usb4-test-XXXXXX";
     require(::mkdtemp(name) != nullptr, "layout directory");
     const fs::path root(name);
@@ -220,10 +245,14 @@ void setup() {
     for (const std::string cable : {"0-1", "1-1"}) {
         fs::create_directory(root / cable);
         std::ofstream(root / cable / "unique_id") << "02000000-0000-0000-0000-000000000000";
+        std::ofstream(root / cable / "rx_speed") << "20.0 Gb/s";
+        std::ofstream(root / cable / "rx_lanes") << 2;
+        std::ofstream(root / cable / "tx_speed") << "20.0 Gb/s";
+        std::ofstream(root / cable / "tx_lanes") << (cable == "0-1" ? 2 : 1);
         Usb4StreamPair pair;
         pair.xdomain = cable;
         pair.rank0_index = static_cast<std::uint32_t>(topology.streams.size());
-        pair.link_gbps = 40;
+        pair.link_gbps = cable == "0-1" ? 40 : 20;
         topology.streams.push_back(pair);
         for (const std::string stream : {"data0", "data1"}) {
             const auto key = cable + ".0/" + stream;
@@ -237,14 +266,62 @@ void setup() {
     Control peer;
     std::string receipt;
     const auto open = [&](unsigned count) { return usb4_gpu_direct(usb, topology, peer, {4, count}, &receipt); };
+    const auto all = [&](unsigned count) { return usb4_gpu_direct_all(usb, peer, {4, count}, &receipt); };
+    const auto inspect = [](const auto& device) -> const Links& { return dynamic_cast<const Links&>(*device); };
+    const auto incumbent = [&] {
+        auto mixed = open(2);
+        require(selected == std::vector<std::string>{"0-1.0/data0", "0-1.0/data1"}, "mixed prefix changed");
+        require(inspect(mixed).options.weighted && !inspect(mixed).options.cable_shares, "mixed ring weighting changed");
+        require(receipt.find("completion_inferred=poll") != std::string::npos, "mixed layout skipped driver receipt");
+        auto direct = all(2);
+        require(inspect(direct).link_count() == 2 && inspect(direct).link_name(1) == "0-1.0/data1", "latency prefix changed");
+        require(!inspect(direct).options.weighted && !inspect(direct).options.cable_shares, "all-Direct default split changed");
+    };
+    incumbent();
+    require(hello_count == 2, "layout skipped HELLO");
+    for (auto field : {" spread ", " weighted ", " cable_shares "}) {
+        peer.flip = field;
+        refuses([&] { (void)open(1); });
+        refuses([&] { (void)all(1); });
+    }
+    peer.flip.clear();
+    ::setenv(spread, "1", 1);
     (void)open(2);
     require(selected == std::vector<std::string>{"0-1.0/data0", "1-1.0/data0"}, "truncated before spreading");
-    require(hello_count == 1 && receipt.find("completion_inferred=poll") != std::string::npos, "mixed layout skipped HELLO or driver receipt");
-    (void)open(3);
-    require(groups == std::vector<std::uint32_t>{1, 2, 1}, "ring-to-cable binding");
-    auto all = usb4_gpu_direct_all(usb, peer, {4, 2}, &receipt);
-    const auto& active = dynamic_cast<const Links&>(*all);
-    require(active.link_count() == 2 && active.link_name(1) == "1-1.0/data0", "all-Direct RTT order stacked a cable");
+    {
+        auto mixed = open(3);
+        require(groups == std::vector<std::uint32_t>{1, 2, 1}, "ring-to-cable binding");
+        require(inspect(mixed).links[1].weight == 20000 && !inspect(mixed).options.cable_shares, "spread changed ring weighting");
+        auto direct = all(2);
+        require(inspect(direct).link_name(1) == "1-1.0/data0" && !inspect(direct).options.weighted, "latency spread or split");
+    }
+    ::setenv(weighted, "1", 1);
+    {
+        auto direct = all(3);
+        const auto& active = inspect(direct);
+        require(active.options.weighted && !active.options.cable_shares && active.links[0].weight == 40000 &&
+                active.links[1].weight == 20000 && active.links[2].weight == 40000, "asymmetric XDomain rates or RTT reorder");
+        require(receipt.find("cable rate 40000 Mb/s") != std::string::npos && receipt.find("cable rate 20000 Mb/s") != std::string::npos,
+                "missing all-Direct rate receipt");
+    }
+    ::unsetenv(weighted);
+    ::setenv(shares, "1", 1);
+    {
+        auto mixed = open(3), direct = all(3);
+        require(inspect(mixed).options.cable_shares && inspect(direct).options.cable_shares &&
+                inspect(direct).options.weighted && inspect(direct).links[1].weight == 20000, "cable shares not enabled");
+        require(receipt.find("spread 1 weighted 1 cable_shares 1") != std::string::npos, "missing scheduling policy");
+    }
+    ::setenv(spread, "0", 1);
+    require(inspect(all(2)).link_name(1) == "0-1.0/data1", "shares implied spreading");
+    fs::remove(root / "1-1" / "tx_speed");
+    require(inspect(all(4)).links[2].weight == 0 && receipt.find("cable rate unknown") != std::string::npos,
+            "missing speed invented a rate");
+    ::setenv(weighted, "0", 1);
+    require(!inspect(open(3)).options.cable_shares && !inspect(all(3)).options.weighted, "weighting off ignored");
+    ::unsetenv(weighted);
+    ::setenv(shares, "0", 1);
+    incumbent();
     for (const auto* phase : {"host ", "SGPD2 ", "session ", "armed ", "HELLO ", "binding ", "parameters ", "ready "}) {
         peer.corrupt = phase;
         peer.response = "SGPD2 0 0 0 ABI wrong route paired 18446744073709551615";
@@ -306,6 +383,7 @@ std::unique_ptr<GpuDirectLinks> gpu_direct_exchange(std::vector<GpuDirectLink> l
         groups.push_back(link.cable);
     }
     auto mock = std::make_unique<Links>();
+    mock->options = options;
     mock->links = std::move(links);
     return mock;
 }
@@ -314,6 +392,7 @@ int main() {
     crossed_rings({2, 0, 3, 1}, false);
     crossed_rings({1, 2, 0}, false);
     crossed_rings({2, 0, 3, 1}, true);
+    crossed_rings({2, 0, 3, 1}, false, true);
     driver_state();
     descriptor();
     setup();
