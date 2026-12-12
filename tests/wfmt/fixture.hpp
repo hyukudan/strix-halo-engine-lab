@@ -28,7 +28,8 @@ inline NamedSlice named(std::string name,Scalar scalar,Shape shape,std::vector<B
 }
 inline Shape matrix(std::uint64_t rows,std::uint64_t width) { return {{rows,width,0,0},2}; }
 inline bool require(bool condition,const char* message) {
- if(!condition) std::cerr << message << '\n'; return condition;
+ if(!condition) std::cerr << message << '\n';
+ return condition;
 }
 WeightView fixture(const FormatDescriptor&,std::uint32_t seed);
 bool legacy_decode(const WeightView&,std::vector<float>&);

@@ -156,14 +156,13 @@ bool HybridDevice::launch(const MatrixView& view, hy::Role role, hy::Pass pass, 
         hip_check(tile_f16(view, fp16_, rows, out, stream), "FP16 evaluation");
         return true;
     }
-    const unsigned tile = std::min(max_rows_, hy::kIntegerRows);
-    for (unsigned first = 0; first < rows; first += tile) {
-        const unsigned count = std::min(tile, rows - first);
-        hip_check(pack_a8(input + std::size_t{first} * view.columns, count, view.columns, codes_, scales_, stream),
-                  "A8 input pack");
-        hip_check(integer(view, codes_, scales_, count, out + std::size_t{first} * view.rows, stream), "integer evaluation");
-    }
+    launch_status(project_integer_group(input, rows, view.columns, codes_, scales_, std::min(max_rows_, hy::kIntegerRows),
+        1U, [&](std::size_t) { return IntegerTarget{&view, out}; }, stream));
     return true;
+}
+
+void HybridDevice::launch_status(hipError_t status) {
+    hip_check(status, "integer projection");
 }
 
 }  // namespace strix::hip_rot_lut

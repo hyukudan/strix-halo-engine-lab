@@ -7,16 +7,14 @@
 //   routed_glu_valu<Bits>  gate and up of one output and slot in one wave (two routed_valu chains over one read of the
 //                       activation words) followed by the routed family's activation (routed_glu below), so the plain
 //                       step writes its activated [gate | up] slots in one launch instead of three;
-//   decode_tile / tile_dot  the tile step of that schedule as device functions, for a family whose own kernel walks
-//                       a matrix row once for several input rows (moe_core/hip_moe_rot_lut_rows.inc);
-//   load_tile           the storage words of a tile, for a kernel that issues its loads ahead of the decode;
+//   The shared rot_lut_lane load, decode and tile_dot also serve the grouped MoE kernels.
 //   routed_accumulate   the weighted, slot-ordered sum of the routed down results (routed_accumulate_step: one
 //                       uncontracted step of it, shared with the grouped trait);
 //   scatter_rows        a batched result written back to rows that are not consecutive in memory.
 // No model, no registry: strix/hip_rot_lut_binding.hpp (src/hip_rot_lut_binding.hip) launches them. Every kernel is a
 // template, so this header can sit in a translation unit beside the one that instantiates the evaluations.
 // Home: shared (HIP backend core).
-#include "core/lowprec_hip/iu4r_row_dot.hpp"
+#include "core/lowprec_hip/rot_lut_lane.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
@@ -58,75 +56,7 @@ __global__ __launch_bounds__(32) void stage_rows(StageRowsArgs p) {
         p.scales + static_cast<std::size_t>(r) * (p.width / fmt::kTile));
 }
 
-struct LoadWord {
-    __device__ __forceinline__ std::uint32_t operator()(const std::uint8_t* p) const {
-        std::uint32_t w;
-        __builtin_memcpy(&w, p, sizeof(w));
-        return w;
-    }
-};
-
-// One tile of one matrix row as a wave holds it: the level words of the lane's eight weights and the eight tier
-// nibbles. Decoded once, it serves every input row the wave evaluates against the tile.
-struct DecodedTile {
-    fmt::LevelWords levels;
-    std::uint32_t tiers;
-};
-template <unsigned Bits>
-__device__ __forceinline__ DecodedTile decode_tile(const std::uint8_t* tile, unsigned lane, const fmt::DeviceTable<Bits>& table) {
-    return {fmt::decode_tile_word(tile, lane, table, LoadWord{}), LoadWord{}(tile + fmt::Storage<Bits>::tier_offset)};
-}
-// The storage words of one tile as a lane reads them, before any decode: a kernel that issues the loads of several
-// tiles ahead of their use (moe_core/hip_moe_rot_lut_rows.inc) keeps these and decodes each tile when it applies it.
-// decode_tile(load_tile(tile, lane), lane, table) is decode_tile(tile, lane, table): the same words through
-// fmt::decode8, the statement fmt::decode_tile_word evaluates.
-template <unsigned Bits>
-struct TileWords {
-    std::uint32_t low;    // the lane's eight low nibbles
-    std::uint32_t high;   // lut6: the word of the high plane that holds the lane's half-word (0 at 4 bits)
-    std::uint32_t tiers;
-};
-template <unsigned Bits>
-__device__ __forceinline__ TileWords<Bits> load_tile(const std::uint8_t* tile, unsigned lane) {
-    TileWords<Bits> w{LoadWord{}(tile + 4U * lane), 0U, LoadWord{}(tile + fmt::Storage<Bits>::tier_offset)};
-    if constexpr (Bits == 6U) w.high = LoadWord{}(tile + fmt::Lut6Storage::low_bytes + 4U * (lane / 2U));
-    return w;
-}
-template <unsigned Bits>
-__device__ __forceinline__ DecodedTile decode_tile(const TileWords<Bits>& w, unsigned lane, const fmt::DeviceTable<Bits>& table) {
-    if constexpr (Bits == 6U) return {fmt::decode8(w.low, (w.high >> (16U * (lane % 2U))) & 0xffffU, table), w.tiers};
-    else return {fmt::decode8(w.low, table), w.tiers};
-}
-// The tile sum of a decoded tile against the lane's activation words of one input row (every lane returns the sum):
-// two 4-byte integer dots, the K32 group sums by two exchanges, then the eight tier folds in ascending group order.
-// The single statement of the lane schedule's tile step for routed_valu and the grouped MoE trait.
-__device__ __forceinline__ float tile_dot(const DecodedTile& tile, iu4r_a8::ActivationWords a) {
-    int dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, tile.levels.even), true, __builtin_bit_cast(int, a.even), 0, false);
-    dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, tile.levels.odd), true, __builtin_bit_cast(int, a.odd), dot, false);
-    dot += __shfl_xor(dot, 1, 32);
-    dot += __shfl_xor(dot, 2, 32);  // every lane now holds the sum of its K32 group
-    float tile_sum = 0.0F;
-#pragma unroll
-    for (unsigned g = 0; g < fmt::kGroups; ++g)
-        tile_sum = fmt::fold_group((tile.tiers >> (4U * g)) & 15U, __shfl(dot, static_cast<int>(4U * g), 32), tile_sum);
-    return tile_sum;
-}
-
-// Load-ahead helpers for the per-token lane schedule (routed_valu, routed_glu_valu): the same technique as the grouped
-// kernels (moe_core/hip_moe_rot_lut_rows.inc).  Issue Ahead tile loads at once so the memory subsystem pipelines them
-// while the wave decodes and applies the first; then shift and decode in order (same bits, same fold order).
-inline constexpr unsigned kValuAhead = 2U;
-template <unsigned Count, class F, unsigned C = 0U>
-__device__ __forceinline__ void valu_ahead_each(const F& f) {
-    if constexpr (C < Count) { f(C); valu_ahead_each<Count, F, C + 1U>(f); }
-}
-template <class T, unsigned Ahead>
-__device__ __forceinline__ void valu_ahead_next(T (&group)[Ahead]) {
-    static_assert(Ahead != 0U && Ahead <= 4U);
-    if constexpr (Ahead > 1U) group[0] = group[1];
-    if constexpr (Ahead > 2U) group[1] = group[2];
-    if constexpr (Ahead > 3U) group[2] = group[3];
-}
+inline constexpr unsigned kValuAhead = rot_lut_lane::kAhead;
 
 struct RoutedArgs {
     const std::uint8_t* tiles;               // experts x expert_rows rows
@@ -152,35 +82,26 @@ __global__ __launch_bounds__(32) void routed_valu(RoutedArgs p) {
     __builtin_memcpy(&table, p.tables + static_cast<std::size_t>(expert) * kBoundTableWords, sizeof(table));
     const std::size_t matrix_row = static_cast<std::size_t>(expert) * p.expert_rows + output;
     const std::uint8_t* row = p.tiles + matrix_row * S::row_bytes(p.width);
-    const float row_scale = p.row_scale[matrix_row];
+    const float row_scale = rot_lut_lane::load_scale(p.row_scale + matrix_row);
     const iu4r_a8::ActivationWords* codes = p.codes + static_cast<std::size_t>(slot) * p.code_stride;
     const float* scales = p.scales + static_cast<std::size_t>(slot) * p.scale_stride;
     const unsigned blocks = p.width / fmt::kTile;
+    struct InputTile {
+        rot_lut_lane::TileWords<Bits> weights;
+        iu4r_a8::ActivationWords codes;
+        float scale;
+    };
     float acc = 0.0F;
-    if constexpr (Ahead <= 1U) {
-        for (unsigned block = 0; block < blocks; ++block) {
-            const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
-            const float tile_sum = tile_dot(decode_tile<Bits>(tile, lane, table), codes[block * 32U + lane]);
-            acc = fmt::fold_tile(tile_sum, row_scale, scales[block], acc);
-        }
-    } else {
-        for (unsigned block = 0; block < blocks; block += Ahead) {
-            TileWords<Bits> words[Ahead];
-            valu_ahead_each<Ahead>([&](unsigned c) __attribute__((always_inline)) {
-                const std::size_t b = block + c < blocks ? block + c : blocks - 1U;
-                words[c] = load_tile<Bits>(row + b * S::tile_bytes, lane);
-            });
-            __builtin_amdgcn_sched_barrier(0);
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
-#pragma nounroll
-#endif
-            for (unsigned c = 0; c < Ahead && block + c < blocks; ++c) {
-                const float tile_sum = tile_dot(decode_tile<Bits>(words[0], lane, table), codes[(block + c) * 32U + lane]);
-                acc = fmt::fold_tile(tile_sum, row_scale, scales[block + c], acc);
-                valu_ahead_next(words);
-            }
-        }
-    }
+    rot_lut_lane::pipeline<Ahead>(blocks,
+        [&](unsigned b) {
+            return InputTile{rot_lut_lane::load_tile<Bits, (Ahead > 1U)>(row + static_cast<std::size_t>(b) * S::tile_bytes, lane),
+                             codes[b * 32U + lane], rot_lut_lane::load_scale(scales + b)};
+        },
+        [&](unsigned, const InputTile& data) {
+            const auto tile = rot_lut_lane::decode_tile(data.weights, lane, table);
+            acc = fmt::fold_tile(rot_lut_lane::tile_dot(tile, data.codes), row_scale,
+                                 data.scale, acc);
+        });
     if (lane == 0U) p.out[static_cast<std::size_t>(slot) * p.out_stride + output] = acc;
 }
 
@@ -227,39 +148,29 @@ __global__ __launch_bounds__(32) void routed_glu_valu(RoutedGluArgs p) {
     const std::size_t matrix_row = static_cast<std::size_t>(expert) * p.expert_rows + output;
     const std::uint8_t* gate_row = p.gate_tiles + matrix_row * S::row_bytes(p.width);
     const std::uint8_t* up_row = p.up_tiles + matrix_row * S::row_bytes(p.width);
-    const float gate_scale = p.gate_row_scale[matrix_row], up_scale = p.up_row_scale[matrix_row];
+    const float gate_scale = rot_lut_lane::load_scale(p.gate_row_scale + matrix_row);
+    const float up_scale = rot_lut_lane::load_scale(p.up_row_scale + matrix_row);
     const unsigned blocks = p.width / fmt::kTile;
     float gate = 0.0F, up = 0.0F;
-    if constexpr (Ahead <= 1U) {
-        for (unsigned block = 0; block < blocks; ++block) {
-            const std::size_t at = static_cast<std::size_t>(block) * S::tile_bytes;
-            const iu4r_a8::ActivationWords a = p.codes[block * 32U + lane];
-            const float scale = p.scales[block];
-            gate = fmt::fold_tile(tile_dot(decode_tile<Bits>(gate_row + at, lane, gate_table), a), gate_scale, scale, gate);
-            up = fmt::fold_tile(tile_dot(decode_tile<Bits>(up_row + at, lane, up_table), a), up_scale, scale, up);
-        }
-    } else {
-        for (unsigned block = 0; block < blocks; block += Ahead) {
-            TileWords<Bits> gw[Ahead], uw[Ahead];
-            valu_ahead_each<Ahead>([&](unsigned c) __attribute__((always_inline)) {
-                const std::size_t b = block + c < blocks ? block + c : blocks - 1U;
-                gw[c] = load_tile<Bits>(gate_row + b * S::tile_bytes, lane);
-                uw[c] = load_tile<Bits>(up_row + b * S::tile_bytes, lane);
-            });
-            __builtin_amdgcn_sched_barrier(0);
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
-#pragma nounroll
-#endif
-            for (unsigned c = 0; c < Ahead && block + c < blocks; ++c) {
-                const iu4r_a8::ActivationWords a = p.codes[(block + c) * 32U + lane];
-                const float scale = p.scales[block + c];
-                gate = fmt::fold_tile(tile_dot(decode_tile<Bits>(gw[0], lane, gate_table), a), gate_scale, scale, gate);
-                up = fmt::fold_tile(tile_dot(decode_tile<Bits>(uw[0], lane, up_table), a), up_scale, scale, up);
-                valu_ahead_next(gw);
-                valu_ahead_next(uw);
-            }
-        }
-    }
+    struct Pair {
+        rot_lut_lane::TileWords<Bits> gate, up;
+        iu4r_a8::ActivationWords codes;
+        float scale;
+    };
+    rot_lut_lane::pipeline<Ahead>(blocks,
+        [&](unsigned b) {
+            const std::size_t at = static_cast<std::size_t>(b) * S::tile_bytes;
+            return Pair{rot_lut_lane::load_tile<Bits, (Ahead > 1U)>(gate_row + at, lane), rot_lut_lane::load_tile<Bits, (Ahead > 1U)>(up_row + at, lane),
+                        p.codes[b * 32U + lane], rot_lut_lane::load_scale(p.scales + b)};
+        },
+        [&](unsigned, const Pair& words) {
+            const auto a = words.codes;
+            const float scale = words.scale;
+            const auto g = rot_lut_lane::decode_tile(words.gate, lane, gate_table);
+            const auto u = rot_lut_lane::decode_tile(words.up, lane, up_table);
+            gate = fmt::fold_tile(rot_lut_lane::tile_dot(g, a), gate_scale, scale, gate);
+            up = fmt::fold_tile(rot_lut_lane::tile_dot(u, a), up_scale, scale, up);
+        });
     if (lane == 0U) {
         float* out = p.out + static_cast<std::size_t>(slot) * p.out_stride;
         const bool valid = p.status == nullptr || *p.status == 0U;

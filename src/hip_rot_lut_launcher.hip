@@ -25,11 +25,6 @@ static_assert(kMaxRowsValu == kr::kMaxRowsValu && kMaxRowsInteger == kr::kMaxRow
 static_assert(sizeof(core::iu4r_a8::ActivationWords) == 2U * sizeof(std::uint32_t) &&
               alignof(core::iu4r_a8::ActivationWords) == alignof(std::uint32_t));
 
-bool view_admitted(const MatrixView& m) {
-    return (m.bits == 4U || m.bits == 6U) && m.rows != 0U && fmt::admits(m.columns) && m.tiles != nullptr &&
-           m.row_scale != nullptr;
-}
-
 fmt::Codebook16 codebook(const MatrixView& m, unsigned first) {
     return {m.table[first], m.table[first + 1U], m.table[first + 2U], m.table[first + 3U]};
 }
@@ -51,7 +46,7 @@ kr::IntegerArgs<Bits> integer_args(const MatrixView& m, const std::uint32_t* cod
 
 bool integer_admitted(const MatrixView& m, const std::uint32_t* codes, const float* scales, unsigned inputs,
                       const float* out, unsigned limit) {
-    return view_admitted(m) && codes != nullptr && scales != nullptr && out != nullptr && inputs != 0U && inputs <= limit;
+    return m.admitted() && codes != nullptr && scales != nullptr && out != nullptr && inputs != 0U && inputs <= limit;
 }
 
 // The level table of an entry header as launch words, and its FP16 table.
@@ -164,7 +159,7 @@ hipError_t integer(const MatrixView& m, const std::uint32_t* codes, const float*
 
 hipError_t tile_f16(const MatrixView& m, const std::uint16_t* input, unsigned inputs, float* out, hipStream_t stream,
                     unsigned waves) {
-    if (!view_admitted(m) || !m.fp16_lut || !input || !out || inputs == 0U) return hipErrorInvalidValue;
+    if (!m.admitted() || !m.fp16_lut || !input || !out || inputs == 0U) return hipErrorInvalidValue;
     const kr::F16Args args{m.tiles, m.row_scale, m.fp16_lut, input, out, m.rows, inputs, m.columns};
     return m.bits == 4U ? kr::launch_tile_f16<4>(args, stream, waves) : kr::launch_tile_f16<6>(args, stream, waves);
 }

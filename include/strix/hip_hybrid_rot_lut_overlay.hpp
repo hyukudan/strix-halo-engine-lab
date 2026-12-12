@@ -22,6 +22,8 @@
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -78,7 +80,21 @@ public:
     bool launch(const MatrixView& view, weight::hybrid_rot_lut::Role role, weight::hybrid_rot_lut::Pass pass, const float* input,
                 unsigned rows, float* out, hipStream_t stream) const;
 
+    // Decode is always integer for a bound head. Each output window must refer to the
+    // resident head and the same normalized input. Preserve the overlay's row tiling.
+    template <class TargetAt>
+    bool launch_head_rows(const HeadWindow& first, const float* input, unsigned rows, std::size_t count,
+                          const TargetAt& target_at, hipStream_t stream) const {
+        namespace hy = weight::hybrid_rot_lut;
+        if (!on() || !first || first.view.columns > width_ ||
+            hy::route(first.role, hy::Pass::decode, rows, wide_) != hy::Evaluation::integer) return false;
+        launch_status(project_integer_group(input, rows, first.view.columns, codes_, scales_,
+            std::min(max_rows_, hy::kIntegerRows), count, target_at, stream));
+        return true;
+    }
+
 private:
+    static void launch_status(hipError_t status);
     void release() noexcept;
     std::vector<Matrix> matrices_;
     std::uint32_t* codes_ = nullptr;   // a8_code_words(integer rows, widest K)

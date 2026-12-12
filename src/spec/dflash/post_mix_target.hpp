@@ -311,8 +311,7 @@ public:
                 const auto take = std::min(count - first, image->max_rows());
                 const float* hidden = rows + std::size_t{first} * facts_.hidden;
                 float* out = logits + std::size_t{first} * ids.vocab;
-                image->score(hidden, take, 0U, ids.static_rows, static_scores_->data(), stream_);
-                image->score_tail(hidden, take, tail_scores_->data(), stream_);
+                image->score_shortlist(hidden, take, ids.static_rows, static_scores_->data(), tail_scores_->data(), stream_);
                 device_ops::transform(std::size_t{take} * ids.static_rows,
                     row_ops::ScatterShortlistStatic{static_scores_->data(), out, ids.static_rows, ids.vocab}, stream_,
                     "post-mix target shortlist static scores");

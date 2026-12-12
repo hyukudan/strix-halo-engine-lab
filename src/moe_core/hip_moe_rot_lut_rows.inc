@@ -14,17 +14,17 @@
 // Single read. A wave owns output rows of one touched expert. It walks a matrix row once per pass of at most
 // kRotLutRowsPass pairs: every tile is decoded once and applied to all the pairs of the pass
 // (rot_lut_rows_tile_step). Lane j keeps the running sum of pair j (a register; a pair's row and sum reach the other
-// lanes by a lane permute, no memory). An expert with one pair (most touched experts of a window or a small cohort)
-// runs the per-token chain itself: every lane works on that pair, no permute and no repeated work.
-// Loads ahead. The storage words of the next tiles (kb::load_tile) are issued before the first of them is decoded,
+// lanes via a scalar lane read). The first pair is prefetched with the weights. Any other pairs in the pass
+// reuse the decoded words and tier values in the same full-wave dot.
+// Loads ahead. The storage words of the next tiles (kl::load_tile) are issued before the first of them is decoded,
 // so a wave keeps several weight loads in flight; the tiles are then applied in order (same bits).
 // One identity. Each (pair, output) element is the lane schedule of core::rot_lut_bound::routed_valu on the same
 // staged row: tile_dot per tile, fold_tile from +0 in ascending tile order; the activation is kb::routed_glu and the
 // accumulation kb::routed_accumulate_step, the statements of the plain step, neither contracted. The value of a row
 // does not depend on the step, the pass or the lane group it ran in, so the plain step, a window and a cohort agree
 // bit for bit.
-// Lane groups. Inside a pass the pairs run in whole groups of a constant Lane (unrolled), then one by one (fused
-// kernels); the kernels of the off arm repeat the group's first pair at a position past the pass and store nothing.
+// Lane groups. After the first pair, the fused kernels walk Lane owners at a time, guarding a partial group.
+// The off arm repeats the group's first pair at a position past the pass and stores nothing for that position.
 // Scalars. In the fused kernels everything the lanes of a wave share is one scalar (rot_lut_rows_uniform,
 // rot_lut_rows_of): the wave's output row, so its matrix rows, row scales and tile addresses, and a pair's staged row
 // and prior sum, read from the lane that owns the pair. A weight or activation load then takes a scalar base and the
@@ -88,76 +88,44 @@ __device__ __forceinline__ float rot_lut_rows_of(float v, std::uint32_t owner) {
     return __builtin_bit_cast(float, rot_lut_rows_of(__builtin_bit_cast(std::uint32_t, v), owner));
 }
 
-// One decoded tile of each of the N matrices of the wave's expert (gate and up, or down) against the pairs of a pass.
-// Lane j holds the staged input row of pair j of the pass in `input_row` and its N running sums in `sum`; with one
-// pair every lane holds that pair. Each sum advances by fold_tile(tile_dot(tile, row's words), ...): the statement
-// of routed_valu. The activation words and scale of a pair are read once for the N matrices.
-template <unsigned N, unsigned Lane>
-__device__ __forceinline__ void rot_lut_rows_tile_step(const core::rot_lut_bound::DecodedTile (&tile)[N],
-    const float (&row_scale)[N], RotLutRowsInput input, std::uint32_t code_stride, std::uint32_t blocks, std::uint32_t block,
-    std::uint32_t lane, std::uint32_t count, std::uint32_t input_row, float (&sum)[N]) {
-    namespace fmt = weight::rot_lut;
-    namespace kb = core::rot_lut_bound;
-    static_assert(N != 0U && Lane != 0U);
-    if (count == 1U) {  // the per-token chain: no permute, every lane on the one pair
-        const std::size_t r = rot_lut_rows_uniform(input_row);
-        const core::iu4r_a8::ActivationWords a = input.codes[r * code_stride + block * 32U + lane];
-        const float scale = input.scales[r * blocks + block];
-#pragma unroll
-        for (unsigned n = 0; n < N; ++n) sum[n] = fmt::fold_tile(kb::tile_dot(tile[n], a), row_scale[n], scale, sum[n]);
-        return;
-    }
-    std::uint32_t base = 0;
-    for (; base + Lane <= count; base += Lane) {
-        float next[Lane][N];
-#pragma unroll
-        for (unsigned l = 0; l < Lane; ++l) {
-            const std::uint32_t owner = base + l;
-            const std::size_t r = rot_lut_rows_of(input_row, owner);
-            const core::iu4r_a8::ActivationWords a = input.codes[r * code_stride + block * 32U + lane];
-            const float scale = input.scales[r * blocks + block];
-#pragma unroll
-            for (unsigned n = 0; n < N; ++n)
-                next[l][n] = fmt::fold_tile(kb::tile_dot(tile[n], a), row_scale[n], scale, rot_lut_rows_of(sum[n], owner));
-        }
-#pragma unroll
-        for (unsigned l = 0; l < Lane; ++l) {
-#pragma unroll
-            for (unsigned n = 0; n < N; ++n)
-                if (lane == base + l) sum[n] = next[l][n];
-        }
-    }
-    for (; base < count; ++base) {
-        const std::uint32_t owner = base;
-        const std::size_t r = rot_lut_rows_of(input_row, owner);
-        const core::iu4r_a8::ActivationWords a = input.codes[r * code_stride + block * 32U + lane];
-        const float scale = input.scales[r * blocks + block];
-#pragma unroll
-        for (unsigned n = 0; n < N; ++n) {
-            const float next = fmt::fold_tile(kb::tile_dot(tile[n], a), row_scale[n], scale, rot_lut_rows_of(sum[n], owner));
-            if (lane == base) sum[n] = next;
-        }
-    }
+// The first pair is known before the K loop. Fetch it with the tile instead of
+// serializing its VMEM behind the next weights. Other pairs reuse the same decode.
+struct RotLutRowsActivation {
+    core::iu4r_a8::ActivationWords codes;
+    float scale;
+};
+__device__ __forceinline__ RotLutRowsActivation rot_lut_rows_activation(RotLutRowsInput input,
+    std::size_t row, std::uint32_t blocks, std::uint32_t block, std::uint32_t lane) {
+    const auto at = row * blocks + block;
+    return {input.codes[at * 32U + lane], core::rot_lut_lane::load_scale(input.scales + at)};
 }
 
-// f(0), f(1), .., f(Count - 1), each call with a constant argument: the group of loads issued ahead. Written without
-// a loop so that the arrays the calls fill are indexed by constants from the start and stay registers (an unrolled
-// loop is unrolled after the arrays were given memory: the device compiler then keeps them in LDS).
-template <unsigned Count, class F, unsigned C = 0U>
-__device__ __forceinline__ void rot_lut_rows_each(const F& f) {
-    if constexpr (C < Count) {
-        f(C);
-        rot_lut_rows_each<Count, F, C + 1U>(f);
+// A lane owns one running sum per matrix. The dot and its ordered FP32 fold
+// execute on the full wave, then just the owner takes the new sum.
+template <unsigned N, unsigned Lane>
+__device__ __forceinline__ void rot_lut_rows_tile_step(const core::rot_lut_lane::DecodedTile (&tile)[N],
+    const float (&row_scale)[N], RotLutRowsInput input, RotLutRowsActivation first, std::uint32_t blocks, std::uint32_t block,
+    std::uint32_t lane, std::uint32_t count, std::uint32_t input_row, float (&sum)[N]) {
+    namespace fmt = weight::rot_lut;
+    namespace kl = core::rot_lut_lane;
+    static_assert(N != 0U && Lane != 0U);
+    const auto apply = [&](unsigned owner, RotLutRowsActivation a) {
+#pragma unroll
+        for (unsigned n = 0; n < N; ++n) {
+            const float prior = rot_lut_rows_of(sum[n], owner);
+            const float value = fmt::fold_tile(kl::tile_dot(tile[n], a.codes), row_scale[n], a.scale, prior);
+            if (lane == owner) sum[n] = value;
+        }
+    };
+    apply(0U, first);
+    for (unsigned base = 1U; base < count; base += Lane) {
+#pragma unroll
+        for (unsigned j = 0; j < Lane; ++j) {
+            const unsigned owner = base + j;
+            if (owner < count)
+                apply(owner, rot_lut_rows_activation(input, rot_lut_rows_of(input_row, owner), blocks, block, lane));
+        }
     }
-}
-// The group of values loaded ahead moves up one place: the tile step always takes element 0, so it exists once in
-// the kernel instead of once per position of the group, and no element is ever addressed by a variable index.
-template <class T, unsigned Ahead>
-__device__ __forceinline__ void rot_lut_rows_ahead_next(T (&group)[Ahead]) {
-    static_assert(Ahead != 0U && Ahead <= 4U);
-    if constexpr (Ahead > 1U) group[0] = group[1];
-    if constexpr (Ahead > 2U) group[1] = group[2];
-    if constexpr (Ahead > 3U) group[2] = group[3];
 }
 
 // Gate, up and the family's activation of the step's pairs in one launch. Grid ((outputs + 7) / 8, touched experts
@@ -173,6 +141,7 @@ __global__ __launch_bounds__(256) void rot_lut_rows_glu_kernel(RotLutRowsBank ga
     const std::uint32_t* status) {
     namespace fmt = weight::rot_lut;
     namespace kb = core::rot_lut_bound;
+    namespace kl = core::rot_lut_lane;
     using SG = fmt::Storage<GateBits>;
     using SU = fmt::Storage<UpBits>;
     static_assert(Ahead != 0U && kRotLutRowsPass == 32U);
@@ -189,8 +158,8 @@ __global__ __launch_bounds__(256) void rot_lut_rows_glu_kernel(RotLutRowsBank ga
     const std::size_t matrix_row = static_cast<std::size_t>(expert) * outputs + out;
     const std::uint8_t* gate_row = gate.tiles + matrix_row * SG::row_bytes(width);
     const std::uint8_t* up_row = up.tiles + matrix_row * SU::row_bytes(width);
-    const float row_scale[2] = {gate.row_scale[matrix_row], up.row_scale[matrix_row]};
-    const std::uint32_t blocks = width / fmt::kTile, code_stride = width / 8U;
+    const float row_scale[2] = {kl::load_scale(gate.row_scale + matrix_row), kl::load_scale(up.row_scale + matrix_row)};
+    const std::uint32_t blocks = width / fmt::kTile;
     const auto begin = offsets[expert], end = offsets[expert + 1U];
     for (auto first = begin; first < end; first += kRotLutRowsPass) {
         const std::uint32_t count = end - first < kRotLutRowsPass ? end - first : kRotLutRowsPass;
@@ -199,24 +168,25 @@ __global__ __launch_bounds__(256) void rot_lut_rows_glu_kernel(RotLutRowsBank ga
         const std::uint32_t pair = pairs[first + (lane < count ? lane : 0U)];
         const std::uint32_t pair_row = pair / top_k;
         float sum[2] = {0.0F, 0.0F};
-        for (std::uint32_t block = 0; block < blocks; block += Ahead) {
-            kb::TileWords<GateBits> gate_words[Ahead];
-            kb::TileWords<UpBits> up_words[Ahead];
-            rot_lut_rows_each<Ahead>([&](unsigned c) __attribute__((always_inline)) {
-                const std::size_t b = block + c < blocks ? block + c : blocks - 1U;  // past the row: its last tile again
-                gate_words[c] = kb::load_tile<GateBits>(gate_row + b * SG::tile_bytes, lane);
-                up_words[c] = kb::load_tile<UpBits>(up_row + b * SU::tile_bytes, lane);
+        const auto first_row = rot_lut_rows_uniform(pair_row);
+        struct Weights {
+            RotLutRowsActivation activation;
+            kl::TileWords<GateBits> gate;
+            kl::TileWords<UpBits> up;
+        };
+        kl::pipeline<Ahead>(blocks,
+            [&](unsigned b) {
+                const auto k = static_cast<std::size_t>(b);
+                const auto g = kl::load_tile<GateBits>(gate_row + k * SG::tile_bytes, lane);
+                const auto u = kl::load_tile<UpBits>(up_row + k * SU::tile_bytes, lane);
+                // Issue both planes before the activation so decoding need not drain VMEM.
+                __builtin_amdgcn_sched_barrier(0);
+                return Weights{rot_lut_rows_activation(input, first_row, blocks, b, lane), g, u};
+            },
+            [&](unsigned b, const Weights& w) {
+                const kl::DecodedTile tile[2] = {kl::decode_tile(w.gate, lane, gate_table), kl::decode_tile(w.up, lane, up_table)};
+                rot_lut_rows_tile_step<2U, Lane>(tile, row_scale, input, w.activation, blocks, b, lane, count, pair_row, sum);
             });
-            __builtin_amdgcn_sched_barrier(0);  // every weight load of the group before the first decode
-#pragma nounroll
-            for (unsigned c = 0; c < Ahead && block + c < blocks; ++c) {
-                const kb::DecodedTile tile[2] = {kb::decode_tile<GateBits>(gate_words[0], lane, gate_table),
-                    kb::decode_tile<UpBits>(up_words[0], lane, up_table)};
-                rot_lut_rows_tile_step<2U, Lane>(tile, row_scale, input, code_stride, blocks, block + c, lane, count, pair_row, sum);
-                rot_lut_rows_ahead_next(gate_words);
-                rot_lut_rows_ahead_next(up_words);
-            }
-        }
         if (lane < count) {
             float* slot = slots.at(pair_row, pair - pair_row * top_k);
             slot[out] = kb::routed_glu(sum[0], sum[1]);
@@ -239,6 +209,7 @@ __global__ __launch_bounds__(256) void rot_lut_rows_down_by_expert_kernel(RotLut
     const std::uint32_t* offsets, const std::uint32_t* pairs, float* pair_down, const std::uint32_t* status) {
     namespace fmt = weight::rot_lut;
     namespace kb = core::rot_lut_bound;
+    namespace kl = core::rot_lut_lane;
     using S = fmt::Storage<Bits>;
     static_assert(Outputs != 0U && Ahead != 0U && kRotLutRowsPass == 32U);
     if (*status != 0U || blockIdx.y >= summary->touched) return;
@@ -254,41 +225,43 @@ __global__ __launch_bounds__(256) void rot_lut_rows_down_by_expert_kernel(RotLut
     const std::uint8_t* row = bank.tiles + matrix_row * S::row_bytes(width);
     const std::size_t row_step = 8U * static_cast<std::size_t>(S::row_bytes(width));
     const float* row_scale = bank.row_scale + matrix_row;
-    const std::uint32_t blocks = width / fmt::kTile, code_stride = width / 8U, tiles = rows * blocks;
+    const std::uint32_t blocks = width / fmt::kTile, tiles = rows * blocks;
     const auto begin = offsets[expert], end = offsets[expert + 1U];
     for (auto first = begin; first < end; first += kRotLutRowsPass) {
         const std::uint32_t count = end - first < kRotLutRowsPass ? end - first : kRotLutRowsPass;
         const std::uint32_t pair = pairs[first + (lane < count ? lane : 0U)];  // lane j: pair first + j (see the glu kernel)
         float sum[1] = {0.0F};
         std::uint32_t load_row = 0, load_block = 0, apply_row = 0, apply_block = 0;
-        for (std::uint32_t tile0 = 0; tile0 < tiles; tile0 += Ahead) {
-            kb::TileWords<Bits> words[Ahead];
-            float scale[Ahead];
-            rot_lut_rows_each<Ahead>([&](unsigned c) __attribute__((always_inline)) {
-                // A position past the last tile reads the last tile again. The cursor advances by selects: a branch
-                // between two loads would make the wave wait for the first before it issues the second.
-                words[c] = kb::load_tile<Bits>(row + load_row * row_step + static_cast<std::size_t>(load_block) * S::tile_bytes, lane);
-                scale[c] = row_scale[8U * load_row];
-                const bool more = tile0 + c + 1U < tiles, wrap = more && load_block + 1U == blocks;
-                load_block = wrap ? 0U : load_block + (more ? 1U : 0U);
-                load_row += wrap ? 1U : 0U;
-            });
-            __builtin_amdgcn_sched_barrier(0);  // every weight load of the group before the first decode
-#pragma nounroll
-            for (unsigned c = 0; c < Ahead && tile0 + c < tiles; ++c) {
+        const auto first_row = rot_lut_rows_uniform(pair);
+        struct Weights {
+            RotLutRowsActivation activation;
+            kl::TileWords<Bits> words;
+            float scale;
+        };
+        kl::pipeline<Ahead>(tiles,
+            [&](unsigned) {
+                const auto* tile = row + load_row * row_step + static_cast<std::size_t>(load_block) * S::tile_bytes;
+                const auto words = kl::load_tile<Bits>(tile, lane);
+                __builtin_amdgcn_sched_barrier(0);
+                const Weights w{rot_lut_rows_activation(input, first_row, blocks, load_block, lane),
+                                words, kl::load_scale(row_scale + 8U * load_row)};
+                if (++load_block == blocks) {
+                    load_block = 0U;
+                    ++load_row;
+                }
+                return w;
+            },
+            [&](unsigned, const Weights& w) {
                 if (apply_block == 0U) sum[0] = 0.0F;
-                const kb::DecodedTile tile[1] = {kb::decode_tile<Bits>(words[0], lane, table)};
-                const float tile_scale[1] = {scale[0]};
-                rot_lut_rows_tile_step<1U, Lane>(tile, tile_scale, input, code_stride, blocks, apply_block, lane, count, pair, sum);
+                const kl::DecodedTile tile[1] = {kl::decode_tile(w.words, lane, table)};
+                const float tile_scale[1] = {w.scale};
+                rot_lut_rows_tile_step<1U, Lane>(tile, tile_scale, input, w.activation, blocks, apply_block, lane, count, pair, sum);
                 if (++apply_block == blocks) {
                     if (lane < count) pair_down[static_cast<std::size_t>(pair) * outputs + first_out + 8U * apply_row] = sum[0];
                     apply_block = 0U;
                     ++apply_row;
                 }
-                rot_lut_rows_ahead_next(words);
-                rot_lut_rows_ahead_next(scale);
-            }
-        }
+            });
     }
 }
 
@@ -326,10 +299,12 @@ __global__ __launch_bounds__(256) void rot_lut_rows_project_kernel(RotLutRowsBan
     const std::uint32_t* pairs, Addr<float> slots, const std::uint32_t* status) {
     namespace fmt = weight::rot_lut;
     namespace kb = core::rot_lut_bound;
+    namespace kl = core::rot_lut_lane;
     using S = fmt::Storage<Bits>;
     static_assert(Lane != 0U && kRotLutRowsPass == 32U);
     if (*status != 0U || blockIdx.y >= summary->touched) return;
-    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
+    const auto wave = rot_lut_rows_uniform(static_cast<std::uint32_t>(threadIdx.x) / 32U);
     const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + wave;
     if (out >= outputs) return;  // wave-uniform
     const auto expert = touched_list[blockIdx.y];
@@ -337,7 +312,7 @@ __global__ __launch_bounds__(256) void rot_lut_rows_project_kernel(RotLutRowsBan
     __builtin_memcpy(&table, bank.tables + static_cast<std::size_t>(expert) * kb::kBoundTableWords, sizeof(table));
     const std::size_t matrix_row = static_cast<std::size_t>(expert) * outputs + out;
     const std::uint8_t* row = bank.tiles + matrix_row * S::row_bytes(width);
-    const float row_scale = bank.row_scale[matrix_row];
+    const float row_scale = kl::load_scale(bank.row_scale + matrix_row);
     const std::uint32_t blocks = width / fmt::kTile, code_stride = width / 8U;
     const auto begin = offsets[expert], end = offsets[expert + 1U];
     for (auto first = begin; first < end; first += kRotLutRowsPass) {
@@ -350,15 +325,15 @@ __global__ __launch_bounds__(256) void rot_lut_rows_project_kernel(RotLutRowsBan
         }
         float sum = 0.0F;
         for (std::uint32_t block = 0; block < blocks; ++block) {
-            const kb::DecodedTile tile = kb::decode_tile<Bits>(row + static_cast<std::size_t>(block) * S::tile_bytes, lane, table);
+            const kl::DecodedTile tile = kl::decode_tile<Bits>(row + static_cast<std::size_t>(block) * S::tile_bytes, lane, table);
             for (std::uint32_t base = 0; base < count; base += Lane) {
                 float next[Lane];
 #pragma unroll
                 for (unsigned l = 0; l < Lane; ++l) {
-                    const int owner = static_cast<int>(base + l < count ? base + l : base);
-                    const std::size_t r = static_cast<std::uint32_t>(__shfl(static_cast<int>(pair_row), owner, 32));
-                    const float tile_sum = kb::tile_dot(tile, input.codes[r * code_stride + block * 32U + lane]);
-                    next[l] = fmt::fold_tile(tile_sum, row_scale, input.scales[r * blocks + block], __shfl(sum, owner, 32));
+                    const auto owner = base + l < count ? base + l : base;
+                    const std::size_t r = rot_lut_rows_of(pair_row, owner);
+                    const float tile_sum = kl::tile_dot(tile, input.codes[r * code_stride + block * 32U + lane]);
+                    next[l] = fmt::fold_tile(tile_sum, row_scale, kl::load_scale(input.scales + r * blocks + block), rot_lut_rows_of(sum, owner));
                 }
 #pragma unroll
                 for (unsigned l = 0; l < Lane; ++l)
@@ -383,11 +358,13 @@ __global__ __launch_bounds__(256) void rot_lut_rows_down_kernel(RotLutRowsBank b
     const std::uint32_t* status) {
     namespace fmt = weight::rot_lut;
     namespace kb = core::rot_lut_bound;
+    namespace kl = core::rot_lut_lane;
     using S = fmt::Storage<Bits>;
     static_assert(Lane != 0U);
     extern __shared__ float band_sums[];
     if (*status != 0U) return;
-    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
+    const auto wave = rot_lut_rows_uniform(static_cast<std::uint32_t>(threadIdx.x) / 32U);
     const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + wave;
     if (out >= outputs) return;  // wave-uniform
     const auto band_begin = static_cast<std::uint32_t>(blockIdx.y) * band_rows;
@@ -402,10 +379,10 @@ __global__ __launch_bounds__(256) void rot_lut_rows_down_kernel(RotLutRowsBank b
         __builtin_memcpy(&table, bank.tables + static_cast<std::size_t>(expert) * kb::kBoundTableWords, sizeof(table));
         const std::size_t matrix_row = static_cast<std::size_t>(expert) * outputs + out;
         const std::uint8_t* row = bank.tiles + matrix_row * S::row_bytes(width);
-        const float row_scale = bank.row_scale[matrix_row];
+        const float row_scale = kl::load_scale(bank.row_scale + matrix_row);
         const auto begin = offsets[expert], end = offsets[expert + 1U];
         for (std::uint32_t block = 0; block < blocks; ++block) {
-            const kb::DecodedTile tile = kb::decode_tile<Bits>(row + static_cast<std::size_t>(block) * S::tile_bytes, lane, table);
+            const kl::DecodedTile tile = kl::decode_tile<Bits>(row + static_cast<std::size_t>(block) * S::tile_bytes, lane, table);
             for (auto base = begin; base < end; base += Lane) {
                 std::uint32_t index[Lane];
                 bool live[Lane];
@@ -415,10 +392,10 @@ __global__ __launch_bounds__(256) void rot_lut_rows_down_kernel(RotLutRowsBank b
                     const std::size_t p = pairs[base + l < end ? base + l : base];
                     live[l] = base + l < end && p >= pair_begin && p < pair_end;
                     index[l] = live[l] ? static_cast<std::uint32_t>(p) - pair_begin : 0U;
-                    const float tile_sum = kb::tile_dot(tile, input.codes[p * code_stride + block * 32U + lane]);
+                    const float tile_sum = kl::tile_dot(tile, input.codes[p * code_stride + block * 32U + lane]);
                     // Lane 0 carries the sum; the other lanes' value is never stored.
                     const float prior = block == 0U || lane != 0U ? 0.0F : sums[index[l]];
-                    next[l] = fmt::fold_tile(tile_sum, row_scale, input.scales[p * blocks + block], prior);
+                    next[l] = fmt::fold_tile(tile_sum, row_scale, kl::load_scale(input.scales + p * blocks + block), prior);
                 }
 #pragma unroll
                 for (unsigned l = 0; l < Lane; ++l)

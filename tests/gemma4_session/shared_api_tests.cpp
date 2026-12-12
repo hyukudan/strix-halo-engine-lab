@@ -106,7 +106,7 @@ void routes(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g
         CHECK(j.find("usage")->find("completion_tokens")->as_int()==std::int64_t(ids.size()));
     }
     for (const auto min_p:{0.0,0.99}) {
-        auto request=body();request.set("temperature",3.5);request.set("min_p",min_p);
+        auto request=body();request.set("temperature",2.0);request.set("min_p",min_p);
         const auto actual=generated(response(http(api,request)));
         CHECK(actual==sampled_ids(request));
     }
@@ -136,11 +136,15 @@ void routes(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g
     CHECK(receipt->find("prefill_ms")->as_double()+receipt->find("decode_ms")->as_double()>0);
 }
 void invalid(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g::serve::Tokenizer> tok) {
+    // Unknown optional fields are refused only under the strict server policy.
+    environment("STRIX_G4_SERVE_STRICT_FIELDS","1");
     RealBackend backend(m,rope);e::Api api(backend,tok,{},e::DraftMode::off,"model");
+    environment("STRIX_G4_SERVE_STRICT_FIELDS","0");
     for(const auto* path:{"/v1/chat/completions","/v1/messages","/v1/responses"}) {
         for(const auto& field:std::vector<std::pair<std::string,Json>>{{"logprobs",true},{"min_p",1.0},{"presence_penalty",1},
             {"response_format",Json(Json::Object{{"type","json_object"}})},{"ngram_draft",true},{"session","public"},
-            {"dflash","invalid"},{"temperature",-1},{"temperature",1e-50},{"stream",1},{"unknown_policy",true},{"max_tokens",1.5}}) {
+            {"dflash","invalid"},{"temperature",-1},{"temperature",1e-50},{"temperature",3.5},
+            {"stream",1},{"unknown_policy",true},{"max_tokens",1.5}}) {
             auto request=converted(body(),path);request.set(field.first,field.second);
             const auto before=backend.log.calls;const auto w=route(api,path,request);
             CHECK(w.status==400 && w.bytes.find(field.first)!=std::string::npos && backend.log.calls==before);

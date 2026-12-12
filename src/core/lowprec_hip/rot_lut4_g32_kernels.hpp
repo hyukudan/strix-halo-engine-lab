@@ -9,7 +9,7 @@
 //   rows_valu<M>     M = 1 .. 4 input rows. One wave per output: lane l decodes word l of the tile into eight signed
 //                    level bytes (lut4: the nibble is the selector of a 16-entry signed codebook, four byte selects and
 //                    no sign step; lut6: two magnitude codebooks, a byte-mask pick and an in-byte sign) and takes two
-//                    signed 4-byte dots per input row; xor shuffles make the eight K32 sums.
+//                    signed 4-byte dots per input row; two quad reductions make the eight K32 sums.
 //   tile_iu8_multi<T> the tensor schedule, any row count. A workgroup of four waves covers 64 outputs x 16 T input rows
 //                    (T = 1 .. 4 input tiles; more rows take more workgroups along y). The same words are decoded into
 //                    the B operand of the signed 8-bit 16 x 16 x 16 tensor step, two steps per K32 group, ONCE per
@@ -45,7 +45,8 @@
 // These are operand bodies and no-model kernels (fixture and bench). A model path binds them as an operand trait of
 // its existing shared family (dense rows, grouped MoE, head), it does not launch these kernels as a second family.
 // Home: shared (HIP backend core).
-#include "core/lowprec_hip/iu4r_row_dot.hpp"
+#include "core/lds_barrier.hpp"
+#include "core/lowprec_hip/rot_lut_lane.hpp"
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -108,14 +109,7 @@ struct F16Args {
     unsigned outputs, inputs, width;
 };
 
-__device__ __forceinline__ std::uint32_t load_word(const std::uint8_t* p) {
-    std::uint32_t w;
-    __builtin_memcpy(&w, p, sizeof(w));
-    return w;
-}
-struct LoadWord {
-    __device__ __forceinline__ std::uint32_t operator()(const std::uint8_t* p) const { return load_word(p); }
-};
+using rot_lut_lane::load_word;
 __device__ __forceinline__ std::uint32_t load_aligned_word(const std::uint8_t* p) {
     return load_word(static_cast<const std::uint8_t*>(__builtin_assume_aligned(p, 4)));
 }
@@ -145,42 +139,9 @@ __global__ __launch_bounds__(32) void pack_f16(PackF16Args p) {
     for (unsigned j = 0; j < 8U; ++j) p.output[at + j] = __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(x[j]));
 }
 
-// Load-ahead helpers for the lane schedule (rows_valu): pre-load tile storage words so the memory subsystem
-// pipelines them while the wave decodes and applies the previous group.  Same technique as the grouped kernels
-// (moe_core/hip_moe_rot_lut_rows.inc).  Ahead = 2 is the default; Ahead = 1 restores the original schedule.
-inline constexpr unsigned kRowsValuAhead = 2U;
-template <unsigned Bits>
-struct ValuTileCache {
-    std::uint32_t low;    // the lane's eight low nibbles
-    std::uint32_t high;   // lut6: the lane-pair high-plane word (0 at 4 bits)
-    std::uint32_t tiers;
-};
-template <unsigned Bits>
-__device__ __forceinline__ ValuTileCache<Bits> valu_load_tile(const std::uint8_t* tile, unsigned lane) {
-    ValuTileCache<Bits> c{load_word(tile + 4U * lane), 0U, load_word(tile + fmt::Storage<Bits>::tier_offset)};
-    if constexpr (Bits == 6U) c.high = load_word(tile + fmt::Lut6Storage::low_bytes + 4U * (lane / 2U));
-    return c;
-}
-template <unsigned Bits>
-__device__ __forceinline__ fmt::LevelWords valu_decode_cache(const ValuTileCache<Bits>& c, unsigned lane,
-                                                             const fmt::DeviceTable<Bits>& table) {
-    if constexpr (Bits == 6U) return fmt::decode8(c.low, (c.high >> (16U * (lane % 2U))) & 0xffffU, table);
-    else return fmt::decode8(c.low, table);
-}
-template <unsigned Count, class F, unsigned C = 0U>
-__device__ __forceinline__ void valu_each(const F& f) {
-    if constexpr (C < Count) { f(C); valu_each<Count, F, C + 1U>(f); }
-}
-template <class T, unsigned Ahead>
-__device__ __forceinline__ void valu_next(T (&group)[Ahead]) {
-    static_assert(Ahead != 0U && Ahead <= 4U);
-    if constexpr (Ahead > 1U) group[0] = group[1];
-    if constexpr (Ahead > 2U) group[1] = group[2];
-    if constexpr (Ahead > 3U) group[2] = group[3];
-}
+inline constexpr unsigned kRowsValuAhead = rot_lut_lane::kAhead;
 
-// M = 1 .. 4: grid = outputs, one wave each.  Ahead > 1 issues that many tile loads before decoding the first;
-// the memory subsystem pipelines them while the wave applies the previous group (same bits, same fold order).
+// M = 1 .. 4: grid = outputs, one wave each. A single weight decode serves all M rows.
 template <unsigned Bits, unsigned M, unsigned Ahead = kRowsValuAhead>
 __global__ __launch_bounds__(32) void rows_valu(IntegerArgs<Bits> p) {
     static_assert(M >= 1U && M <= kMaxRowsValu);
@@ -188,74 +149,34 @@ __global__ __launch_bounds__(32) void rows_valu(IntegerArgs<Bits> p) {
     const unsigned lane = threadIdx.x, output = blockIdx.x;
     const unsigned blocks = p.width / fmt::kTile;
     const std::uint8_t* row = p.tiles + static_cast<std::size_t>(output) * S::row_bytes(p.width);
-    const float row_scale = p.row_scale[output];
-    float acc[M];
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
+    const float row_scale = rot_lut_lane::load_scale(p.row_scale + output);
+    struct InputTile {
+        rot_lut_lane::TileWords<Bits> weights;
+        iu4r_a8::ActivationWords codes[M];
+        float scales[M];
+    };
+    float acc[M]{};
+    rot_lut_lane::pipeline<Ahead>(blocks,
+        [&](unsigned b) {
+            InputTile data;
+            data.weights = rot_lut_lane::load_tile<Bits, (Ahead > 1U)>(row + static_cast<std::size_t>(b) * S::tile_bytes, lane);
 #pragma unroll
-#endif
-    for (unsigned m = 0; m < M; ++m) acc[m] = 0.0F;
-    if constexpr (Ahead <= 1U) {
-        for (unsigned block = 0; block < blocks; ++block) {
-            const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
-            const fmt::LevelWords levels = fmt::decode_tile_word(tile, lane, p.table, LoadWord{});
-            const std::uint32_t tiers = load_word(tile + S::tier_offset);
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
-#pragma unroll
-#endif
             for (unsigned m = 0; m < M; ++m) {
-                const auto a = p.codes[static_cast<std::size_t>(m) * (p.width / 8U) + block * 32U + lane];
-                int dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.even), true, __builtin_bit_cast(int, a.even), 0, false);
-                dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.odd), true, __builtin_bit_cast(int, a.odd), dot, false);
-                dot += __shfl_xor(dot, 1, 32);
-                dot += __shfl_xor(dot, 2, 32);
-                float tile_sum = 0.0F;
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
-#pragma unroll
-#endif
-                for (unsigned g = 0; g < fmt::kGroups; ++g)
-                    tile_sum = fmt::fold_group((tiers >> (4U * g)) & 15U, __shfl(dot, static_cast<int>(4U * g), 32), tile_sum);
-                acc[m] = fmt::fold_tile(tile_sum, row_scale, p.scales[static_cast<std::size_t>(m) * blocks + block], acc[m]);
+                const auto at = static_cast<std::size_t>(m) * blocks + b;
+                data.codes[m] = p.codes[at * 32U + lane];
+                data.scales[m] = rot_lut_lane::load_scale(p.scales + at);
             }
-        }
-    } else {
-        for (unsigned block = 0; block < blocks; block += Ahead) {
-            ValuTileCache<Bits> cached[Ahead];
-            valu_each<Ahead>([&](unsigned c) __attribute__((always_inline)) {
-                const std::size_t b = block + c < blocks ? block + c : blocks - 1U;
-                cached[c] = valu_load_tile<Bits>(row + b * S::tile_bytes, lane);
-            });
-            __builtin_amdgcn_sched_barrier(0);
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
-#pragma nounroll
-#endif
-            for (unsigned c = 0; c < Ahead && block + c < blocks; ++c) {
-                const fmt::LevelWords levels = valu_decode_cache(cached[0], lane, p.table);
-                const std::uint32_t tiers = cached[0].tiers;
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
+            return data;
+        },
+        [&](unsigned, const InputTile& data) {
+            const auto tile = rot_lut_lane::decode_tile(data.weights, lane, p.table);
 #pragma unroll
-#endif
-                for (unsigned m = 0; m < M; ++m) {
-                    const auto a = p.codes[static_cast<std::size_t>(m) * (p.width / 8U) + (block + c) * 32U + lane];
-                    int dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.even), true, __builtin_bit_cast(int, a.even), 0, false);
-                    dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.odd), true, __builtin_bit_cast(int, a.odd), dot, false);
-                    dot += __shfl_xor(dot, 1, 32);
-                    dot += __shfl_xor(dot, 2, 32);
-                    float tile_sum = 0.0F;
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
-#pragma unroll
-#endif
-                    for (unsigned g = 0; g < fmt::kGroups; ++g)
-                        tile_sum = fmt::fold_group((tiers >> (4U * g)) & 15U, __shfl(dot, static_cast<int>(4U * g), 32), tile_sum);
-                    acc[m] = fmt::fold_tile(tile_sum, row_scale, p.scales[static_cast<std::size_t>(m) * blocks + (block + c)], acc[m]);
-                }
-                valu_next(cached);
+            for (unsigned m = 0; m < M; ++m) {
+                acc[m] = fmt::fold_tile(rot_lut_lane::tile_dot(tile, data.codes[m]), row_scale, data.scales[m], acc[m]);
             }
-        }
-    }
+        });
     if (lane == 0U) {
-#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
-#endif
         for (unsigned m = 0; m < M; ++m) p.out[static_cast<std::size_t>(m) * p.outputs + output] = acc[m];
     }
 }
@@ -264,9 +185,9 @@ __global__ __launch_bounds__(32) void rows_valu(IntegerArgs<Bits> p) {
 // maps: strix/weight/formats/rot_lut_tile_plan.hpp. Wave v carries outputs n0 + 16 v + l % 16 (B); input tile t carries
 // inputs m0 + 16 t + l % 16 (A) and element e of its accumulator is input m0 + 16 t + l / 16 + 2 e.
 // Rows outside the matrix: an output row beyond the last reads the wave's last row inside the matrix (row 0 for a
-// wave wholly outside), an input row beyond the last reads input row 0. An element of the integer product depends on
+// wave wholly outside). Out-of-range inputs reuse row zero. An element of the integer product depends on
 // its own output and input row only and an integer sum cannot fault, so what those lanes compute reaches no stored
-// element (the stores skip them) and the K loop holds no branch and no mask.
+// element (the stores skip them). All 32 lanes reach both WMMA steps.
 // Stage use. The weight stage of a wave is written and read by that wave only, in program order, so it needs no
 // barrier. The activation stage and the block scales are written by the whole group: one barrier separates their
 // writers from the readers of the phase and one the readers from the writers of the next phase.
@@ -293,7 +214,7 @@ __global__ __launch_bounds__(128) void tile_iu8_multi(IntegerArgs<Bits> p) {
     const auto row_offset = [last_row, row_bytes](unsigned r) { return (r < last_row ? r : last_row) * row_bytes; };
     const std::uint8_t* wave_rows = p.tiles + static_cast<std::size_t>(wave_live ? first_output : 0U) * row_bytes;
     const std::uint32_t own_row = row_offset(lane_column);
-    const float row_scale = p.row_scale[has_output ? output : 0U];
+    const float row_scale = p.row_scale[plan::row_or_zero(output, p.outputs)];
     Float8 acc[TM];
 #pragma unroll
     for (unsigned t = 0; t < TM; ++t) acc[t] = Float8{};
@@ -307,59 +228,77 @@ __global__ __launch_bounds__(128) void tile_iu8_multi(IntegerArgs<Bits> p) {
         // registers of the T accumulators and of several decoded groups add up and the occupancy falls.
 #pragma unroll 1
         for (unsigned phase = 0; phase < plan::kPhases; ++phase) {
+            // Keep the staging indices local to this phase. Hoisted swizzled addresses
+            // otherwise occupy registers across every WMMA in the K loop.
+            unsigned slot_thread = thread;
+            asm volatile("" : "+v"(slot_thread));
+            const unsigned slot_lane = slot_thread % 32U;
 #pragma unroll
             for (unsigned i = 0; i < plan::kLowLoads; ++i) {
-                const plan::WeightSlot at = plan::low_load(lane, i);
-                low[wave][at.row][at.word] =
+                const plan::WeightSlot at = plan::low_load(slot_lane, i);
+                low[wave][at.row][plan::low_slot(at.row, at.word)] =
                     load_aligned_word(tiles + row_offset(at.row) + phase * (4U * plan::kPhaseLowWords) + 4U * at.word);
             }
             if constexpr (Bits == 6U) {
 #pragma unroll
                 for (unsigned i = 0; i < plan::kHighLoads; ++i) {
-                    const plan::WeightSlot at = plan::high_load(lane, i);
-                    high[wave][at.row][at.word] = load_aligned_word(tiles + row_offset(at.row) + S::low_bytes +
+                    const plan::WeightSlot at = plan::high_load(slot_lane, i);
+                    high[wave][at.row][plan::high_slot(at.row, at.word)] = load_aligned_word(tiles + row_offset(at.row) + S::low_bytes +
                                                                     phase * (4U * plan::kPhaseHighWords) + 4U * at.word);
                 }
             }
 #pragma unroll
             for (unsigned i = 0; i < TM; ++i) {
-                const plan::FragmentSlot at = plan::fragment_load(thread, i);
+                const plan::FragmentSlot at = plan::fragment_load(slot_thread, i);
                 const unsigned m = first_input + at.row;
-                const auto* source = p.codes + static_cast<std::size_t>(m < p.inputs ? m : 0U) * (p.width / 8U) + block * 32U +
+                const auto* source = p.codes + static_cast<std::size_t>(plan::row_or_zero(m, p.inputs)) * (p.width / 8U) + block * 32U +
                                      phase * plan::kPhaseLowWords + 2U * at.fragment;
                 iu8_wmma::Fragment fragment;
                 __builtin_memcpy(&fragment, source, sizeof(fragment));  // two K8 words: even, odd, even, odd
-                activation[at.row][at.fragment] = fragment;
+                activation[at.row][plan::fragment_slot(at.row, at.fragment)] = fragment;
             }
             if (phase == 0U && thread < kRows) {
                 const unsigned m = first_input + thread;
-                activation_scale[thread] = p.scales[static_cast<std::size_t>(m < p.inputs ? m : 0U) * blocks + block];
+                activation_scale[thread] = p.scales[static_cast<std::size_t>(plan::row_or_zero(m, p.inputs)) * blocks + block];
             }
-            __syncthreads();
+            lds_barrier();
 #pragma unroll 1
             for (unsigned g = 0; g < plan::kPhaseGroups; ++g) {
                 // This lane's K16 step of the group (lanes 0 .. 15 the first, 16 .. 31 the second), then the other
                 // one from the lane 16 away: every K8 word of the wave's 16 outputs is decoded once.
-                const std::uint32_t words[2] = {low[wave][lane_column][plan::lane_low_word(lane, g)],
-                                                low[wave][lane_column][plan::lane_low_word(lane, g) + 1U]};
+                const unsigned slot = plan::low_slot(lane_column, plan::lane_low_word(lane, g));
+                const std::uint32_t words[2] = {low[wave][lane_column][slot], low[wave][lane_column][slot + 1U]};
                 std::uint32_t pair[1] = {0U};
-                if constexpr (Bits == 6U) pair[0] = high[wave][lane_column][plan::lane_high_word(lane, g)];
+                if constexpr (Bits == 6U)
+                    pair[0] = high[wave][lane_column][plan::high_slot(lane_column, plan::lane_high_word(lane, g))];
                 const fmt::LevelWords w0 = fmt::decode_group_word(words, pair, 0U, p.table);
                 const fmt::LevelWords w1 = fmt::decode_group_word(words, pair, 1U, p.table);
                 const std::uint32_t own[4] = {w0.even, w0.odd, w1.even, w1.odd};
                 iu8_wmma::Fragment b0, b1;
 #pragma unroll
                 for (unsigned i = 0; i < 4U; ++i) {
-                    const std::uint32_t other = other_half(own[i]);
-                    b0[i] = __builtin_bit_cast(int, upper ? other : own[i]);
-                    b1[i] = __builtin_bit_cast(int, upper ? own[i] : other);
+                    b0[i] = __builtin_bit_cast(int, own[i]);
+                    b1[i] = __builtin_bit_cast(int, other_half(own[i]));
+                }
+                // RDNA 3/3.5 WMMA requires identical A and B in lanes l and l+16. Restore the upper
+                // lanes' K order in place, keeping only the two fragments live across the exchange.
+                if (upper) {
+#pragma unroll
+                    for (unsigned i = 0; i < 4U; ++i) {
+                        int x = b0[i], y = b1[i];
+                        STRIX_HIP_RDNA3_ASM(asm volatile("v_swap_b32 %0, %1" : "+v"(x), "+v"(y)));
+                        b0[i] = x;
+                        b1[i] = y;
+                    }
                 }
                 const float tier = fmt::tier_value((tiers >> (4U * (phase * plan::kPhaseGroups + g))) & 15U);
 #pragma unroll
                 for (unsigned t = 0; t < TM; ++t) {
-                    const iu8_wmma::Fragment* a = activation[16U * t + lane_column] + 2U * g;
-                    iu8_wmma::Accumulator sum = iu8_wmma::signed_k16(a[0], b0, iu8_wmma::Accumulator{});
-                    sum = iu8_wmma::signed_k16(a[1], b1, sum);
+                    const unsigned row = 16U * t + lane_column;
+                    const auto a0 = activation[row][plan::fragment_slot(row, 2U * g)];
+                    const auto a1 = activation[row][plan::fragment_slot(row, 2U * g + 1U)];
+                    iu8_wmma::Accumulator sum = iu8_wmma::signed_k16(a0, b0, iu8_wmma::Accumulator{});
+                    sum = iu8_wmma::signed_k16(a1, b1, sum);
 #pragma unroll
                     for (unsigned e = 0; e < 8U; ++e) tile_sum[t][e] = plan::fold_group_exact(tier, sum[e], tile_sum[t][e]);
                 }
@@ -372,7 +311,7 @@ __global__ __launch_bounds__(128) void tile_iu8_multi(IntegerArgs<Bits> p) {
                         acc[t][e] = fmt::fold_tile(tile_sum[t][e], row_scale, activation_scale[16U * t + lane_row + 2U * e], acc[t][e]);
                 }
             }
-            __syncthreads();
+            lds_barrier();
         }
     }
     if (!has_output) return;
@@ -419,7 +358,7 @@ __global__ __launch_bounds__(32 * Waves) void tile_f16(F16Args p) {
     const unsigned lane_column = lane % 16U, lane_row = lane / 16U;
 #pragma unroll
     for (unsigned i = 0; i < kEntries / kThreads; ++i) lut[i * kThreads + thread] = p.lut[i * kThreads + thread];
-    __syncthreads();
+    lds_barrier();
     const unsigned input_tile = blockIdx.y * Waves + wave;
     const unsigned output = blockIdx.x * 16U + lane_column, input = input_tile * 16U + lane_column;
     const unsigned first_input = input_tile * 16U + lane_row;
@@ -445,7 +384,7 @@ __global__ __launch_bounds__(32 * Waves) void tile_f16(F16Args p) {
 #pragma nounroll
             for (unsigned i = 0; i < kFragments / kThreads; ++i) decode(i);
         }
-        __syncthreads();
+        lds_barrier();
         const std::uint16_t* block_input = x + static_cast<std::size_t>(block) * fmt::kTile;
 #pragma unroll 4
         for (unsigned step = 0; step < 16U; ++step) {
@@ -463,8 +402,8 @@ __global__ __launch_bounds__(32 * Waves) void tile_f16(F16Args p) {
     }
 }
 
-inline bool shape_admitted(unsigned outputs, unsigned inputs, unsigned width) {
-    return outputs != 0U && inputs != 0U && fmt::admits(width) && (outputs + 15U) / 16U <= 65535U && inputs <= 65535U;
+constexpr bool shape_admitted(unsigned outputs, unsigned inputs, unsigned width) {
+    return outputs != 0U && inputs != 0U && fmt::admits(width) && outputs <= 65535U * 16U && inputs <= 65535U;
 }
 
 // Why the current device cannot run the tensor schedules (tile_iu8, tile_f16), or empty when it can. The answer comes
@@ -487,6 +426,9 @@ inline hipError_t launch_pack_f16(const PackF16Args& p, hipStream_t stream) {
 template <unsigned Bits, unsigned Ahead = kRowsValuAhead>
 inline hipError_t launch_rows_valu(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (!shape_admitted(p.outputs, p.inputs, p.width) || p.inputs > kMaxRowsValu) return hipErrorInvalidValue;
+    if constexpr (Ahead > 1U) {
+        if ((reinterpret_cast<std::uintptr_t>(p.tiles) & 3U) != 0U) return launch_rows_valu<Bits, 1U>(p, stream);
+    }
     switch (p.inputs) {
     case 1U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 1U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
     case 2U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 2U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;

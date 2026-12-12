@@ -3102,6 +3102,13 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-g32-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-g32-host-tests COMMAND strix-rot-lut-g32-host-tests)
     set_tests_properties(strix-rot-lut-g32-host-tests PROPERTIES LABELS "cpu")
+    # Exercise host dispatch and scratch reuse without a HIP runtime or a model.
+    add_executable(strix-rot-lut-group-host-tests tests/rot_lut_group_host_tests.cpp)
+    target_include_directories(strix-rot-lut-group-host-tests PRIVATE tests/stubs/hip_archguard src include)
+    target_compile_features(strix-rot-lut-group-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-rot-lut-group-host-tests)
+    add_test(NAME strix-rot-lut-group-host-tests COMMAND strix-rot-lut-group-host-tests)
+    set_tests_properties(strix-rot-lut-group-host-tests PROPERTIES LABELS "cpu")
     # rot-lut calibration: windowed (bounded-memory) routed-bank moments == the whole-bank moments, coder kernels.
     add_executable(strix-rot-lut-calib-stream-host-tests tests/rot_lut_calib_stream_host_tests.cpp)
     target_include_directories(strix-rot-lut-calib-stream-host-tests PRIVATE src include)
