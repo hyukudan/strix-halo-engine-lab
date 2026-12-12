@@ -54,6 +54,7 @@ struct CohortLaneStoreStats {
     std::uint64_t checkpoints = 0, terminal_kept = 0, turn_admitted = 0, turn_refused = 0;
     std::uint64_t capture_failed = 0, restore_declined = 0, restore_failed = 0;
     std::uint64_t resident_hits = 0, resident_reply_hits = 0, resident_reply_rows = 0;
+    std::uint64_t leaf_hits = 0, leaves_kept = 0;
 };
 
 class CohortLaneStore final : public CohortLaneHome {
@@ -66,6 +67,10 @@ public:
     CohortLaneStore& operator=(const CohortLaneStore&) = delete;
 
     std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override;
+    std::uint64_t admit_with_leaf(std::uint32_t, const CohortRequest&, const session::PromptLeafKey&,
+                                  std::shared_ptr<const session::PromptLeaf>&) override;
+    void prompt_leaf(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>,
+                     std::shared_ptr<const session::PromptLeaf>) noexcept override;
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, const CohortRequest& request) const noexcept override;
     [[nodiscard]] std::uint64_t restored_reply_rows(std::uint32_t lane) const noexcept override;
     void forget_resident(std::uint32_t lane) noexcept override;
@@ -94,6 +99,8 @@ public:
     [[nodiscard]] const session::Identity& identity() const noexcept { return retention_.identity; }
 
 private:
+    std::uint64_t admit_impl(std::uint32_t, const CohortRequest&, const session::PromptLeafKey*,
+                             std::shared_ptr<const session::PromptLeaf>*);
     [[nodiscard]] bool prompt_mode() const noexcept;
     [[nodiscard]] bool turn_mode() const noexcept;
     [[nodiscard]] bool resident_mode(const CohortRequest&) const noexcept;
@@ -114,6 +121,7 @@ private:
         std::uint64_t restored_reply = 0;
     };
     std::vector<ResidentLane> resident_;
+    std::vector<unsigned char> leaf_retained_;
     std::uint64_t capture_rows_ = 0, restore_rows_ = 0;  // rows of the hook call in progress
     session::KvStore store_;
     session::PrefixCache cache_;

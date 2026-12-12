@@ -15,6 +15,8 @@
 // Image --fast-vae-fp16 uses vae::GpuDecoder(image=true) and the shared kernels;
 // this class retains the distilled video's windowed and temporal policy.
 
+#include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -41,6 +43,36 @@ Geometry build_geometry(int T, int H, int W);
 // rope table rows from ids: c, s FP16 values [rows][24]
 void rope_from_ids(const std::vector<float>& ids, int rows, std::vector<float>& c, std::vector<float>& s);
 
+// Each rank owns complete 5-latent blocks, including the block's five
+// suffix rows. Rank 1 computes the whole crossing spatial window on odd
+// layers. Rank 0 keeps the suffix queries, which need their complete block.
+struct TemporalPlan {
+    int total_t, h, w, rank;
+    int cut, first, count;
+    unsigned row0, rows, boundary, tokens;
+    std::size_t state_bytes() const { return std::size_t{tokens + kSuffix} * kDim * sizeof(half_bits); }
+    std::size_t attention_bytes() const { return std::size_t{tokens} * kDim * sizeof(half_bits); }
+    int frames() const { return 4 * count - 3 * ((count + 4) / 5); }
+    std::size_t latent_size() const;
+    bool operator==(const TemporalPlan&) const = default;
+};
+
+TemporalPlan temporal_plan(int T, int H, int W, int rank);
+Geometry local_geometry(const TemporalPlan& plan);
+H16 local_latents(const TemporalPlan& plan, const H16& z);
+
+enum class Boundary { state, attention };
+struct TemporalShard {
+    TemporalPlan plan;
+    // layer, direction, device payload, idle device scratch for a symmetric
+    // fallback, bytes and stream. Enqueue before the next consumer returns.
+    std::function<void(unsigned, Boundary, void*, void*, std::size_t, void*)> transfer;
+};
+
+// Restore each complete block's frames in channel-major order. The
+// three-frame drop happens once per block even when the last is short.
+std::vector<float> finish_frames(const Geometry& g, const H16& projected);
+
 class GpuDecoder {
 public:
     explicit GpuDecoder(const std::string& weights);  // the fast decoder safetensors (FP32, unprefixed keys)
@@ -48,7 +80,10 @@ public:
     GpuDecoder(const GpuDecoder&) = delete;
     GpuDecoder& operator=(const GpuDecoder&) = delete;
     // normalized FP16 latents [24][T][H][W] -> FP32 frames [3][4 T - 3 nb][16 H][16 W] in [0, 1]
-    std::vector<float> decode(const H16& z_norm, int T, int H, int W, double* seconds = nullptr);
+    // When sharded, T counts this rank's latents and the caller supplies
+    // the global temporal plan and the two boundary transfers.
+    std::vector<float> decode(const H16& z_norm, int T, int H, int W, double* seconds = nullptr,
+                              const TemporalShard* shard = nullptr);
     int frames(int T) const { return 4 * T - 3 * ((T + 4) / 5); }
 
 private:

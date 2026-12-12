@@ -30,6 +30,7 @@ public:
         : backend_(backend), cache_(storage == Storage::lane ? bytes : 0U),
           slice_(slice), tail_(backend.prompt_tail_rows()), held_back_(!backend.prefill_emits_first()) {
         if (storage == Storage::paged) paged_.emplace(bytes);
+        else leaves_.resize(backend.lanes());
     }
 
     [[nodiscard]] static bool uses_lane_checkpoint(const CohortBackend& backend, std::uint64_t bytes) {
@@ -84,7 +85,7 @@ public:
             }
             return 0U;
         }
-        if (request.reuse) {
+        if (request.reuse && !request.prompt_scores && !request.embeds) {
             const auto* entry = cache_.lookup(identity(lane), lookup_key(request));
             if (entry) {
                 try {
@@ -100,6 +101,67 @@ public:
         }
         forget_resident(lane);
         return 0U;
+    }
+
+    std::uint64_t admit_with_leaf(std::uint32_t lane, const CohortRequest& request,
+            const session::PromptLeafKey& key, std::shared_ptr<const session::PromptLeaf>& leaf) override {
+        leaf.reset();
+        if (request.reuse && eligible(request) && !held_back_) {
+            if (paged_) {
+                const auto hit = paged_->find_leaf(key, request.prompt);
+                if (hit.entry && backend_.restore_lane_prefix(lane, hit.tokens, paged_->state(hit.entry))) {
+                    leaf = paged_->leaf(hit.entry);
+                    paged_->touch(hit.entry);
+                    return hit.tokens;
+                }
+            } else if (const auto& saved = leaves_.at(lane); saved && saved->matches(key, request.prompt.size())) {
+                const auto* entry = cache_.keep().find_prompt(leaf_identity(lane), request.prompt);
+                if (entry && cache_.acquire(entry->id)) {
+                    const auto* image = cache_.state(entry->id);
+                    if (image && backend_.restore_lane_checkpoint(lane, entry->frontier, *image)) {
+                        leaf = saved;
+                        cache_.touch(entry->id);
+                        return entry->frontier;
+                    }
+                    cache_.release(entry->id);
+                }
+            }
+        }
+        return admit(lane, request);
+    }
+
+    void prompt_leaf(std::uint32_t lane, const CohortRequest& request, std::span<const std::uint32_t> committed,
+                     std::shared_ptr<const session::PromptLeaf> leaf) noexcept override {
+        if (!leaf || !request.retain || held_back_ || !eligible(request) ||
+            leaf->tokens != request.prompt || !std::ranges::equal(committed, request.prompt)) return;
+        try {
+            if (paged_) {
+                if (committed.size() % attn::kv_grouped_rows::prefix_page_rows != 0U ||
+                    paged_->find_leaf(leaf->key, committed).entry) return;
+                const auto bytes = backend_.lane_prefix_bytes(lane, committed.size());
+                if (!bytes || bytes > UINT64_MAX - leaf->bytes()) return;
+                const auto charge = PagedEntries::charge(bytes + leaf->bytes(), committed.size());
+                if (!paged_->admits(charge)) return;
+                if (auto image = backend_.capture_lane_prefix(lane, committed.size()))
+                    (void)paged_->insert(committed, charge, std::move(image), std::move(leaf));
+            } else {
+                // Capture before dropping a borrowed cut. The old and staged
+                // images must fit together until the transfer has completed.
+                const auto bytes = backend_.lane_checkpoint_bytes(lane, committed.size());
+                if (!bytes || bytes > UINT64_MAX - leaf->bytes() ||
+                    !cache_.can_stage(bytes + leaf->bytes(), committed.size())) return;
+                auto state = backend_.capture_lane_checkpoint(lane, committed.size());
+                if (state.size() != bytes) return;
+                KeepCandidate candidate{id(lane), leaf_identity(lane), KeepKind::prompt_end,
+                                        {committed.begin(), committed.end()}, committed.size(), bytes};
+                forget_resident(lane);
+                if (!cache_.prepare(std::move(candidate), std::move(state), leaf->bytes())) return;
+                cache_.commit(true);
+                if (cache_.acquire(id(lane))) leaves_.at(lane) = std::move(leaf);
+            }
+        } catch (const std::exception&) {
+            // An optional snapshot failure never publishes a score by itself.
+        }
     }
 
     void prefill_checkpoint(std::uint32_t lane, const CohortRequest& request,
@@ -154,6 +216,7 @@ public:
     void forget_resident(std::uint32_t lane) noexcept override {
         cache_.release(id(lane));
         (void)cache_.erase(id(lane), KeepEvict::replaced);
+        if (lane < leaves_.size()) leaves_[lane].reset();
     }
 
     // Kept entries and their charged bytes (paged home: shared prefix images; lane home: lane checkpoints).
@@ -176,6 +239,16 @@ private:
         [[nodiscard]] PrefixMatch find(std::span<const std::uint32_t> tokens) const {
             return index_.lookup({}, tokens);
         }
+        [[nodiscard]] PrefixMatch find_leaf(const session::PromptLeafKey& key,
+                                            std::span<const std::uint32_t> tokens) const {
+            const auto match = index_.lookup_exact(leaf_index(key), tokens);
+            if (!match.entry) return {};
+            const auto& row = leaf(match.entry);
+            return row && row->matches(key, tokens.size()) ? match : PrefixMatch{};
+        }
+        [[nodiscard]] const std::shared_ptr<const session::PromptLeaf>& leaf(std::uint64_t id) const {
+            return entries_.at(id)->leaf;
+        }
         [[nodiscard]] const CohortPrefixImage& state(std::uint64_t id) const {
             return *entries_.at(id)->image;
         }
@@ -190,13 +263,14 @@ private:
         // node, the map node) happens before the first eviction, so a failed insert leaves the kept entries as they
         // were; the evictions and the publication that follow cannot fail.
         bool insert(std::span<const std::uint32_t> tokens, std::uint64_t charge,
-                    std::unique_ptr<const CohortPrefixImage> image) {
+                    std::unique_ptr<const CohortPrefixImage> image,
+                    std::shared_ptr<const session::PromptLeaf> leaf = {}) {
             if (!image || charge > budget_) return false;
-            const auto id = index_.seal({}, tokens);
+            const auto id = index_.seal(leaf ? leaf_index(leaf->key) : PrefixKey{}, tokens);
             if (id == 0U) return false;
             std::list<Entry> node;
             try {
-                node.push_back({id, charge, std::move(image)});
+                node.push_back({id, charge, std::move(image), std::move(leaf)});
                 entries_.emplace(id, node.begin());
             } catch (...) {
                 index_.withdraw(id);
@@ -215,9 +289,16 @@ private:
         }
 
     private:
+        // Nonzero generation separates terminal products from continuations.
+        // Hashes only narrow the candidates. find_leaf checks the full key.
+        static PrefixKey leaf_index(const session::PromptLeafKey& k) {
+            const std::hash<std::string> hash;
+            return {k.generation, hash(k.scope), hash(k.template_id) ^ hash(k.producer) ^ k.route};
+        }
         struct Entry {
             std::uint64_t id, charge;
             std::unique_ptr<const CohortPrefixImage> image;
+            std::shared_ptr<const session::PromptLeaf> leaf;
         };
 
         std::uint64_t budget_, bytes_ = 0U;
@@ -275,11 +356,12 @@ private:
 
     [[nodiscard]] bool eligible(const CohortRequest& request) const noexcept {
         return slice_ != 0U && slice_ % attn::kv_grouped_rows::prefix_page_rows == 0U &&
-               !request.turn && request.traits.empty();
+               !request.turn && !request.embeds && !request.prompt_scores && request.traits.empty();
     }
 
     static constexpr std::uint64_t id(std::uint32_t lane) { return std::uint64_t{lane} + 1U; }
     static constexpr KeepIdentity identity(std::uint32_t lane) { return {0U, id(lane)}; }
+    static constexpr KeepIdentity leaf_identity(std::uint32_t lane) { return {1U, id(lane)}; }
 
     [[nodiscard]] std::size_t checkpoint(const CohortRequest& request) const noexcept {
         // Complete nonterminal slices only. Leave more than the largest
@@ -296,6 +378,7 @@ private:
     CohortBackend& backend_;
     ConversationSnapshotCache cache_;
     std::optional<PagedEntries> paged_;
+    std::vector<std::shared_ptr<const session::PromptLeaf>> leaves_;
     std::size_t slice_, tail_;
     bool held_back_;
 };
