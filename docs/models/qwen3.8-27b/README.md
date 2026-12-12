@@ -73,7 +73,10 @@ For `strix-hip-qwen35-decode --loop-spec models/qwen3.8-27b.toml`, a change from
 depth selects the exact attention walk with per-pass BF16 KV and recurrent state.
 `--print-effective-config` reports the loop plan and KV decision before adapter loading.
 Split-K, shadow KV, `--kv-bf16-tail` and `STRIX_QWEN35_DECODE_ATTN_CORE=1` conflict with
-this route. `--loop off` preserves the usual tier defaults.
+this route. `--loop off` preserves the usual tier defaults. When the depth extrapolates
+and `--loop-think` is omitted, the thinking delimiters are the vocabulary's `<think>` and
+`</think>` tokens. `strix-hip-qwen35-serve` accepts the same loop options on a
+one-request serial route. [Loop options, stop tokens and penalties](../../engine/loop-and-quality.md).
 
 The incoming HIP Int4G16 identity (`kv-shadow-i4g16-v1`) passed TURBO on that 8K window
 set (pooled KL 0.00927, top-1 0.9887, dNLL +0.00176). Two windows exceeded the FAST

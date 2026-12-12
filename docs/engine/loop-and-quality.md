@@ -93,19 +93,75 @@ The binding selects the exact BF16 attention walk, refuses split attention and
 shadow KV overrides and disables MTP. Inspection reports the plan before device
 execution. Adapter qualification remains pending.
 
-For this decoder, `--profile` overrides `STRIX_PROFILE` for both loop selection
-and prefill. With the model specification, `--profile quality --loop auto`
+The decoder and server resolve looped depth and arithmetic together before
+constructing the engine. An explicit `--profile` overrides `STRIX_PROFILE`.
+A changed schedule requires the EXACT base. Both entry points accept `exact`
+and `quality` and reject `fast`, `turbo`, `STRIX_QWEN35_DECODE_ATTN_CORE=1`
+and an explicit `--mtp FILE`. For an explicit decoder window, use
+`--wide-exact N`. With the model specification, `--profile quality --loop auto`
 selects the declared default depth. Use `--loop off` for native depth.
-`--loop-adapter FILE` and `--loop-think OPEN,CLOSE` require a changed schedule.
-The delimiter IDs must be distinct and in the vocabulary. The loop receipt
-reports the depth's `omega`, both IDs (null when omitted) and whether
-extrapolation is enabled for thinking rows.
+`--loop-adapter FILE` and `--loop-think` require a changed schedule.
 
-Generation keeps the fixed `--gen N` budget by default. To include a terminal
-token and stop there, use `--stop-token ID` or `--stop-on-eos` for the GGUF
-`tokenizer.ggml.eos_token_id`. An explicit ID takes precedence. Either option
-disables resident pipelining. Speculative verification stops at the first
-terminal selection, including one inside an accepted draft.
+The adapter's extrapolation (`omega`) runs only on thinking rows, so the
+delimiters must be bound whenever the depth extrapolates. When `--loop-think` is
+omitted and `omega` is nonzero at the selected depth, the binding looks up the
+single tokens `<think>` and `</think>` in the model's vocabulary and uses their
+IDs. `--loop-think OPEN,CLOSE` overrides the lookup; the IDs must be distinct and
+in the vocabulary. `--loop-think off` runs the depth without thinking rows. The
+loop receipt reports `omega`, both IDs (null when unbound), `think_source`
+(`option`, `vocabulary`, `off`, `absent` or `unused`) and
+`extrapolation_active`. A depth whose `omega` is nonzero with no bound
+delimiters prints one warning at startup.
+
+Thinking rows are the rows the engine consumed between the opening and the
+closing delimiter: the opening row counts and the closing row does not. A chat
+template that closes the thinking block inside the prompt therefore leaves no
+generated thinking row. At the end of a looped run the decoder prints
+a `loop thinking rows:` line with the prompt and generated row counts and, when extrapolation was bound
+and no generated row was a thinking row, one warning on stderr that names the cause. Leave the block
+open at the end of the prompt for the extrapolation to run during decode. A reply of one token feeds
+no generated ID back, so its warning states that no decode row ran and names no other cause.
+
+Generation keeps the fixed `--gen N` budget by default, so fixed-length
+measurements are unchanged. To include a terminal token and stop there, use
+`--stop-token ID` or `--stop-on-eos`. `--stop-token` accepts one ID or a comma
+list (`--stop-token 248044,248046`) and may repeat; all spellings form one set.
+`--stop-on-eos` stops on the GGUF `tokenizer.ggml.eos_token_id` and on the chat
+template's turn-end tokens `<|im_end|>` and `<|endoftext|>` when the vocabulary
+holds them, because a pack's EOS names only one of the two. It requires a valid
+EOS ID within the engine's embedding rows. The decoder reads the scalar and
+optional marker spellings directly from GGUF metadata. A token-ID-only pack
+needs no BPE encoder or merge table.
+Explicit IDs take precedence over the vocabulary set. Either option disables resident
+pipelining. Speculative verification stops at the first terminal selection,
+including one inside an accepted draft.
+
+The same decoder executes the token penalties of
+[`logit-transform-v1`](serving/serving.md#chat-requests):
+`--presence-penalty P`, `--frequency-penalty F` (each in [-2, 2]) and
+`--repetition-penalty R` (in [0.1, 10]). They are applied to the FP32 row that
+selects each token, before greedy selection or the sampling transform, over the
+prompt and the generated IDs. The neutral values (0, 0, 1) are the default and
+keep the unpenalized route and its bits. A penalized run selects on the host
+from full logits, so it uses the serial decode route and refuses `--repeat`
+above one. Commands that do not execute the penalties refuse these options by
+name.
+
+The packed-slot HIP server (`strix-hip-qwen35-serve`) accepts the same
+`--loop`, `--loop-spec`, `--loop-adapter` and `--loop-think` options through
+the same resolver, adapter loader and thinking-row account. A changed schedule
+serves one request at a time on the committed-row serial slot, target-only,
+with exact KV. Before loading the model it refuses, by name, every setting that
+lane cannot honor: a pair route, an explicit `--slots`, `--packed-rows`,
+`--group-rows`, `--mtp FILE`, the prefix cache and sessions. `--no-mtp`,
+`--mtp auto`, `--mtp none` and `--mtp off` are accepted because the lane runs without drafts.
+Each completed request reports its thinking rows under `loop_thinking`
+(`prompt_rows`, `generated_rows`, `fed_rows`, `emitted_tokens`). On cancellation,
+only the executed prompt prefix contributes thinking rows. The warning
+distinguishes a request with no output from a one-token reply, since both
+feed zero tokens back. Native depth keeps the packed cohort route unchanged.
+Device qualification of the looped server route is pending. Host tests cover
+the resolver, the slot contract and the row account.
 
 ## Observing generated repetition
 

@@ -1,7 +1,15 @@
 #include "strix/serve/inkling2_chat.hpp"
+#include "strix/serve/api.hpp"
 #include "strix/serve/chat_template_kit.hpp"
+#include "strix/serve/engine.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <vector>
 #include <string>
 #include <string_view>
 
@@ -149,8 +157,339 @@ bool check_http_image_frames() {
     return matches("HTTP text unchanged", render_inkling2_http_chat(text), render_inkling2_chat(text));
 }
 
+namespace {
+
+// The checkpoint's reply grammar (make_inkling2_output / parse_inkling2_output). A fixture vocabulary holds the markers
+// as control tokens next to a few ordinary tokens, so ids stay explicit.
+namespace reply {
+
+enum Id : std::uint32_t {
+    model, thinking, text, invoke, end, sampling_end, stop, unused, plan, answer, hi, a_tilde, copyright, end_head,
+    end_tail, call, lookup, user, system_role, tool_role, other, other_call
+};
+using Ids = std::vector<std::uint32_t>;
+
+// roles: the vocabulary holds the headers of the other roles as control tokens (the checkpoint's does).
+std::shared_ptr<const BpeTokenizer> tokenizer(bool complete = true, bool roles = true) {
+    using Type = BpeTokenizer::TokenType;
+    std::vector<std::string> tokens{"<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+                                    "<|content_invoke_tool_json|>", complete ? "<|end_message|>" : "<|oops|>",
+                                    "<|content_model_end_sampling|>", "<|eos|>", "<|unused|>", "plan", "answer", "hi",
+                                    "\xC3\x83", "\xC2\xA9", "<|end_", "message|>", R"({"name":"lookup","args":{"q":1}})",
+                                    "lookup", roles ? "<|message_user|>" : "<|role_a|>",
+                                    roles ? "<|message_system|>" : "<|role_b|>", roles ? "<|message_tool|>" : "<|role_c|>",
+                                    "other", R"({"name":"other","args":{"q":2}})"};
+    std::vector<std::int32_t> types(tokens.size(), static_cast<std::int32_t>(Type::normal));
+    for (std::size_t i = 0; i <= unused; ++i) types[i] = static_cast<std::int32_t>(Type::control);
+    for (const auto id : {user, system_role, tool_role}) types[id] = static_cast<std::int32_t>(Type::control);
+    return BpeTokenizer::from_parts(std::move(tokens), std::move(types), {}, "o200k");
+}
+
+struct Reply {
+    std::string content, reasoning;
+    AssistantOutput parsed;
+};
+
+// Feeds the ids in the given pieces (each a count), then finishes and drains like the shared HTTP drain.
+Reply stream(const std::shared_ptr<const BpeTokenizer>& tok, const Ids& ids, const std::vector<std::size_t>& pieces,
+             const Json& tools = {}) {
+    const auto output = make_inkling2_output(tok, {stop}, tools);
+    std::size_t at = 0;
+    for (const auto count : pieces) {
+        const auto n = std::min(count, ids.size() - at);
+        if (!output->consume_tokens(std::span<const std::uint32_t>(ids).subspan(at, n))) throw std::runtime_error("stopped");
+        at += n;
+    }
+    output->finish_tokens();
+    Reply result;
+    for (auto& delta : output->drain()) {
+        result.content += delta.content;
+        result.reasoning += delta.reasoning;
+    }
+    result.parsed = output->parsed;
+    return result;
+}
+
+// The published deltas in order, adjacent deltas of one kind joined: "c:<content>" / "r:<reasoning>" per run. What a
+// client sees as the order of content and reasoning, independent of how many deltas carry each run.
+std::string order(const std::shared_ptr<const BpeTokenizer>& tok, const Ids& ids, const std::vector<std::size_t>& pieces) {
+    const auto output = make_inkling2_output(tok, {stop}, {});
+    std::size_t at = 0;
+    for (const auto count : pieces) {
+        const auto n = std::min(count, ids.size() - at);
+        if (!output->consume_tokens(std::span<const std::uint32_t>(ids).subspan(at, n))) throw std::runtime_error("stopped");
+        at += n;
+    }
+    output->finish_tokens();
+    std::string out;
+    char last = 0;
+    const auto add = [&](char kind, const std::string& text) {
+        if (text.empty()) return;
+        if (kind != last) {
+            if (!out.empty()) out += '|';
+            out += kind;
+            out += ':';
+        }
+        out += text;
+        last = kind;
+    };
+    for (const auto& delta : output->drain()) {
+        if (!delta.content.empty() && !delta.reasoning.empty()) return "mixed delta";  // one delta, two kinds: no order
+        add('r', delta.reasoning);
+        add('c', delta.content);
+    }
+    return out;
+}
+
+// Every chunking of the generation (one id at a time, fixed sizes, every two-piece split) agrees with the expectation;
+// with text_path, the decoded text through the non-streaming parser gives the same split.
+bool agrees(std::string_view label, const Ids& ids, std::string_view content, std::string_view reasoning,
+            bool text_path = true, const Json& tools = {}) {
+    const auto tok = tokenizer();
+    std::vector<std::vector<std::size_t>> shapes;
+    for (const std::size_t size : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{5}, ids.size() + 1})
+        shapes.push_back(std::vector<std::size_t>(ids.size() / size + 2, size));
+    for (std::size_t split = 0; split <= ids.size(); ++split) shapes.push_back({split, ids.size() + 1});
+    for (const auto& shape : shapes) {
+        const auto got = stream(tok, ids, shape, tools);
+        if (got.content != content || got.reasoning != reasoning) {
+            std::cerr << label << ": streamed content [" << got.content << "] reasoning [" << got.reasoning
+                      << "] expected [" << content << "] [" << reasoning << "]\n";
+            return false;
+        }
+    }
+    if (!text_path) return true;
+    Ids visible;
+    for (const auto id : ids)
+        if (id != stop) visible.push_back(id);
+    const auto parsed = parse_inkling2_output(tok->decode(visible), false, tools);
+    if (parsed.content != content || parsed.reasoning != reasoning) {
+        std::cerr << label << ": non-streaming content [" << parsed.content << "] reasoning [" << parsed.reasoning << "]\n";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace reply
+
+bool check_reply_parser() {
+    using namespace reply;
+    bool ok = true;
+    // thinking on: reasoning only in reasoning, the answer only in content, no marker or stop text anywhere
+    ok &= agrees("thinking on", {model, thinking, plan, end, model, text, answer, end, stop}, "answer", "plan");
+    // effort none: the empty thinking frame
+    ok &= agrees("effort none", {model, thinking, end, model, text, answer, end, stop}, "answer", "");
+    ok &= agrees("several text frames", {model, text, answer, end, model, text, hi, end, stop}, "answerhi", "");
+    ok &= agrees("sampling end marker", {model, text, answer, end, sampling_end}, "answer", "");
+    ok &= agrees("stop ends the reply", {model, text, answer, end, stop, model, text, hi, end}, "answer", "", false);
+    ok &= agrees("unknown control token is never text", {model, text, answer, unused, hi, end, stop}, "answerhi", "", false);
+    // unterminated frames keep what was produced (length or cancel)
+    ok &= agrees("unterminated thinking", {model, thinking, plan}, "", "plan");
+    ok &= agrees("unterminated text", {model, thinking, plan, end, model, text, answer}, "answer", "plan");
+    // UTF-8 split across tokens is held, never emitted as broken bytes
+    ok &= agrees("split UTF-8", {model, text, a_tilde, copyright, end, stop}, "\xC3\xA9", "");
+    ok &= agrees("split UTF-8 in reasoning", {model, thinking, a_tilde, copyright, end, model, text, hi, end, stop},
+                 "hi", "\xC3\xA9");
+    ok &= agrees("cut UTF-8 at the end", {model, text, answer, a_tilde}, "answer\xEF\xBF\xBD", "", false);
+    // literal marker text typed inside content is content on the token-id path
+    ok &= agrees("literal marker text", {model, text, end_head, end_tail, hi, end, stop}, "<|end_message|>hi", "", false);
+    ok &= agrees("literal marker text in thinking", {model, thinking, end_head, end_tail, end, model, text, hi, end, stop},
+                 "hi", "<|end_message|>", false);
+
+    // tool frames never reach content; a declared tool becomes a call
+    const auto tools = parse_json(R"([{"type":"function","function":{"name":"lookup","parameters":{}}}])");
+    const Ids frame{model, lookup, invoke, call, end, stop};
+    ok &= agrees("tool frame, no tools", frame, "", "");
+    ok &= agrees("tool frame, declared", frame, "", "", true, tools);
+    const auto called = stream(tokenizer(), frame, {1, 1, 1, 1, 1, 1}, tools);
+    if (called.parsed.tool_calls.size() != 1 || called.parsed.unfinished_call ||
+        called.parsed.tool_calls.as_array()[0].dump() != R"({"name":"lookup","arguments":{"q":1}})") {
+        std::cerr << "declared tool call not parsed: " << called.parsed.tool_calls.dump() << '\n';
+        ok = false;
+    }
+    if (called.parsed.tool_calls.size() != parse_inkling2_output(tokenizer()->decode(std::span<const std::uint32_t>(frame.data(), 5)), false, tools).tool_calls.size()) {
+        std::cerr << "text path and token path disagree on tool calls\n";
+        ok = false;
+    }
+    const auto undeclared = stream(tokenizer(), frame, {6}, parse_json(R"([{"function":{"name":"other"}}])"));
+    if (undeclared.parsed.tool_calls.size() != 0) { std::cerr << "undeclared tool call parsed\n"; ok = false; }
+    const auto cut = stream(tokenizer(), {model, lookup, invoke, call}, {4}, tools);
+    if (cut.parsed.tool_calls.size() != 0 || !cut.parsed.unfinished_call || !cut.content.empty()) {
+        std::cerr << "unterminated tool frame mishandled\n";
+        ok = false;
+    }
+    // A tool frame headed by one tool whose body names another is no call of either, on both parser paths
+    // (regression: the header was never read, so the body's tool was published under another tool's frame).
+    {
+        const auto both = parse_json(R"([{"type":"function","function":{"name":"lookup","parameters":{}}},
+                                         {"type":"function","function":{"name":"other","parameters":{}}}])");
+        const auto calls_of = [&](const Ids& ids) {
+            const auto streamed = stream(tokenizer(), ids, std::vector<std::size_t>(ids.size(), 1U), both);
+            Ids visible;
+            for (const auto id : ids)
+                if (id != stop) visible.push_back(id);
+            const auto parsed = parse_inkling2_output(tokenizer()->decode(visible), false, both);
+            if (streamed.parsed.tool_calls.dump() != parsed.tool_calls.dump() || !streamed.content.empty() ||
+                !parsed.content.empty() || streamed.parsed.unfinished_call || parsed.unfinished_call)
+                return std::string("paths disagree: ") + streamed.parsed.tool_calls.dump() + " / " + parsed.tool_calls.dump();
+            return streamed.parsed.tool_calls.dump();
+        };
+        const std::pair<Ids, std::string> cases[] = {
+            {{model, lookup, invoke, call, end, stop}, R"([{"name":"lookup","arguments":{"q":1}}])"},
+            {{model, other, invoke, other_call, end, stop}, R"([{"name":"other","arguments":{"q":2}}])"},
+            {{model, lookup, invoke, other_call, end, stop}, "[]"},   // header lookup, body other
+            {{model, other, invoke, call, end, stop}, "[]"},          // header other, body lookup
+            {{model, invoke, call, end, stop}, "[]"},                 // no header
+            {{model, lookup, other, invoke, call, end, stop}, "[]"},  // a longer header
+            // The header of an earlier message does not carry over, and a mismatch does not hide a later call.
+            {{model, lookup, text, hi, end, model, invoke, call, end, stop}, "paths disagree"},
+            {{model, lookup, invoke, other_call, end, model, other, invoke, other_call, end, stop},
+             R"([{"name":"other","arguments":{"q":2}}])"},
+        };
+        for (const auto& [ids, expected] : cases) {
+            auto got = calls_of(ids);
+            // The text case holds content ("hi"): only its calls are compared.
+            if (expected == "paths disagree") {
+                const auto streamed = stream(tokenizer(), ids, {ids.size()}, both);
+                got = streamed.parsed.tool_calls.size() == 0 && streamed.content == "hi" ? expected : "carried header";
+            }
+            if (got != expected) {
+                std::cerr << "tool frame header/body name: got " << got << " expected " << expected << '\n';
+                ok = false;
+            }
+        }
+    }
+
+    // A message of another role that the model goes on to write is not the assistant's: its frames reach neither
+    // content, reasoning nor a tool call on both parser paths, and the next model message is parsed as usual
+    // (regression: the role header was skipped and the frame after it became assistant content).
+    for (const auto role : {user, system_role, tool_role}) {
+        ok &= agrees("another role's text frame", {model, text, answer, end, role, text, hi, end, stop}, "answer", "");
+        ok &= agrees("another role's thinking frame", {model, thinking, plan, end, role, thinking, hi, end, stop}, "", "plan");
+        ok &= agrees("another role, then the model again",
+                     {model, text, answer, end, role, text, plan, end, model, text, hi, end, stop}, "answerhi", "");
+        ok &= agrees("another role first", {role, text, plan, end, model, thinking, plan, end, model, text, hi, end, stop},
+                     "hi", "plan");
+        ok &= agrees("another role with a speaker name", {model, text, answer, end, role, lookup, text, hi, end, stop},
+                     "answer", "");
+        ok &= agrees("another role, unterminated", {model, text, answer, end, role, text, hi}, "answer", "");
+        ok &= agrees("another role cuts a model frame", {model, text, answer, role, text, hi, end, stop}, "answer", "");
+        ok &= agrees("several frames of another role", {role, text, hi, end, role, text, plan, end, model, text, answer, end, stop},
+                     "answer", "");
+        // A tool frame inside another role's message is no call, and it does not count as an unfinished one.
+        const Ids foreign_call{model, text, answer, end, role, lookup, invoke, call, end, stop};
+        ok &= agrees("another role's tool frame", foreign_call, "answer", "", true, tools);
+        const auto foreign = stream(tokenizer(), foreign_call, {foreign_call.size()}, tools);
+        if (foreign.parsed.tool_calls.size() != 0 || foreign.parsed.unfinished_call) {
+            std::cerr << "a tool frame of another role became a call\n";
+            ok = false;
+        }
+        // An unfinished call of the model is still reported when another role's header cuts it.
+        const auto cut_call = stream(tokenizer(), {model, lookup, invoke, call, role, text, hi, end, stop}, {9}, tools);
+        if (cut_call.parsed.tool_calls.size() != 0 || !cut_call.parsed.unfinished_call || !cut_call.content.empty()) {
+            std::cerr << "a tool frame cut by another role's header was mishandled\n";
+            ok = false;
+        }
+    }
+    // The bare-text fallback stays: text outside every message is content, also after another role's message ended.
+    ok &= agrees("bare text", {answer, hi}, "answerhi", "");
+    ok &= agrees("bare text after a model frame", {model, text, answer, end, hi, stop}, "answerhi", "");
+    ok &= agrees("bare text after another role's message", {user, text, plan, end, hi, stop}, "hi", "");
+    // A vocabulary without the other role headers still binds: the model's own grammar is what the parser requires.
+    {
+        const auto plain = tokenizer(true, false);
+        const auto got = stream(plain, {model, thinking, plan, end, model, text, answer, end, stop}, {9});
+        if (got.content != "answer" || got.reasoning != "plan") {
+            std::cerr << "a vocabulary without the other role headers was not parsed\n";
+            ok = false;
+        }
+    }
+
+    const auto text_reply = stream(tokenizer(), {model, thinking, plan, end, model, text, answer, end, stop}, {9});
+    if (!text_reply.parsed.reasoning_complete || text_reply.parsed.unfinished_call) { std::cerr << "parsed flags wrong\n"; ok = false; }
+
+    // Frame order survives batching: a text frame, then a thinking frame, then text again streams content, reasoning,
+    // content for every chunking, as one-token delivery does (regression: a batch published reasoning first).
+    {
+        const Ids mixed{model, text, answer, end, model, thinking, plan, end, model, text, hi, end, stop};
+        const auto tok = tokenizer();
+        const std::string expected = "c:answer|r:plan|c:hi";
+        std::vector<std::vector<std::size_t>> shapes{std::vector<std::size_t>(mixed.size(), 1U), {mixed.size()}};
+        for (std::size_t split = 1; split < mixed.size(); ++split) shapes.push_back({split, mixed.size()});
+        for (const std::size_t size : {std::size_t{2}, std::size_t{3}, std::size_t{5}, std::size_t{7}})
+            shapes.push_back(std::vector<std::size_t>(mixed.size() / size + 1U, size));
+        for (const auto& shape : shapes) {
+            const auto got = order(tok, mixed, shape);
+            if (got != expected) {
+                std::cerr << "frame order with pieces of " << shape.front() << ": [" << got << "] expected [" << expected << "]\n";
+                ok = false;
+                break;
+            }
+        }
+        // Within one kind a batch is still one delta.
+        const auto output = make_inkling2_output(tok, {stop}, {});
+        const Ids one_kind{model, text, answer, hi, answer};
+        (void)output->consume_tokens(one_kind);
+        if (output->drain().size() != 1U) { std::cerr << "a one-kind batch was split into several deltas\n"; ok = false; }
+    }
+
+    try {
+        (void)make_inkling2_output(tokenizer(false), {stop});
+        std::cerr << "accepted a tokenizer without an atomic marker\n";
+        ok = false;
+    } catch (const std::invalid_argument&) {}
+    return ok;
+}
+
+// Binding: chat routes get a token-level presentation and the text parser; completions stay raw.
+bool check_reply_binding() {
+    ApiConfig config;
+    bool previous_called = false;
+    config.prepare_job = [&](const HttpRequest&, const Json&, GenerationJob&) { previous_called = true; };
+    bind_inkling2_chat(config, reply::tokenizer(), {reply::stop});
+    if (!config.output_parser) { std::cerr << "no output parser bound\n"; return false; }
+    const auto parsed = config.output_parser("<|message_model|><|content_text|>ok<|end_message|>", false, Json{});
+    if (parsed.content != "ok") { std::cerr << "bound parser content: " << parsed.content << '\n'; return false; }
+    for (const auto* path : {"/v1/chat/completions", "/v1/completions"}) {
+        HttpRequest request;
+        request.path = path;
+        GenerationJob job;
+        config.prepare_job(request, Json::object(), job);
+        const bool chat = std::string_view(path) == "/v1/chat/completions";
+        if (!previous_called || static_cast<bool>(job.output) != chat) {
+            std::cerr << "presentation binding wrong for " << path << '\n';
+            return false;
+        }
+    }
+    return true;
+}
+
+// "none", 0 and 0.0 are one level: the served effort, rendering the same prompt; others keep their meaning.
+bool check_effort_equivalence() {
+    for (const auto& zero : {Json("none"), Json(" none "), Json(0), Json(0.0), parse_json("0.0"), parse_json("0"), Json(false)}) {
+        if (!inkling2_effort_is_none(zero) ||
+            render_inkling2_chat(Json::array(), {}, zero) != render_inkling2_chat(Json::array(), {}, Json("none"))) {
+            std::cerr << "effort " << zero.dump() << " is not the served level\n";
+            return false;
+        }
+    }
+    for (const auto& other : {Json("low"), Json("high"), Json(0.5), Json(0.001)})
+        if (inkling2_effort_is_none(other)) { std::cerr << "effort " << other.dump() << " taken for none\n"; return false; }
+    for (const auto& invalid : {Json("unknown"), Json(1), Json(-0.1), Json::array()}) {
+        try {
+            (void)inkling2_effort_is_none(invalid);
+            std::cerr << "accepted invalid effort " << invalid.dump() << '\n';
+            return false;
+        } catch (const ChatTemplateError&) {}
+    }
+    return true;
+}
+
+}  // namespace
+
 int main() {
-    return check_template() && check_errors() && check_http_image_frames() && check_images() && check_cli_server_parity() &&
+    return check_template() && check_effort_equivalence() && check_reply_parser() && check_reply_binding() &&
+           check_errors() && check_http_image_frames() && check_images() && check_cli_server_parity() &&
            matches("shared compact JSON", chat_kit::compact_json(parse_json(R"({"z":[1e-4,1e-5,1e15,1e16,-0.0,-0],"a":0})"),
                                                                  chat_kit::JsonKeyOrder::recursive),
                    R"({"a":0,"z":[0.0001,1e-05,1000000000000000.0,1e+16,-0.0,0]})") ? 0 : 1;
