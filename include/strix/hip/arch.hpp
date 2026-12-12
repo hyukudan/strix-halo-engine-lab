@@ -135,7 +135,7 @@ constexpr std::string_view launch_refusal(std::string_view name, unsigned wave_s
 // Compile-time dispatch: template kernels take a Target parameter and read ArchTraits<T>::caps.
 template <Target T>
 struct ArchTraits {
-    static constexpr const ArchCaps& value = caps(T);
+    static constexpr ArchCaps value = caps(T);
     static constexpr bool wave32 = value.wave_size == 32U;
     static constexpr bool unified = value.memory == Memory::Unified;
 };
