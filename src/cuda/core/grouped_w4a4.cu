@@ -108,6 +108,13 @@ cudaError_t quantize_rows(const contract::QuantizeArgs<T>& args, cudaStream_t st
     return step::launch_step(kernel, (args.rows + 7U) / 8U, 256, 0, stream, args);
 }
 
+// Keep the small-M incumbent unless explicitly requested. The older CSR
+// projection has its own qualified default for the same cache-policy key.
+bool small_m_evict_first() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
 bool decode_weight_evict_first_enabled() {
     static const bool enabled = ::strix::env_flag_default_on("STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST");
     return enabled;
@@ -509,11 +516,11 @@ cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) 
         args.store_bf16_activation = true;
         *fused = true;
         return with_policy(selected, [&]<class P>() {
-            if constexpr (P::kBN >= 64U) return sm120::launch_small_m<P, false, true>(args, max_ctas, tile, stream);
+            if constexpr (P::kBN >= 64U) return sm120::launch_small_m<P, false, true>(args, max_ctas, tile, stream, small_m_evict_first());
             else return cudaErrorInvalidValue;
         });
     }
-    return with_policy(selected, [&]<class P>() { return sm120::launch_small_m<P>(args, max_ctas, tile, stream); });
+    return with_policy(selected, [&]<class P>() { return sm120::launch_small_m<P>(args, max_ctas, tile, stream, small_m_evict_first()); });
 }
 
 cudaError_t small_m_down(const SmallMArgs& a, cudaStream_t stream) {
@@ -536,13 +543,28 @@ cudaError_t small_m_down(const SmallMArgs& a, cudaStream_t stream) {
         return with_policy(selected, [&]<class P>() { return mx8::launch_small_m<P>(down, max_ctas, tile, stream); });
     }
     const auto image = contract::make_image(v.image, padded, a.intermediate);
-    auto status = quantize_rows(contract::QuantizeArgs<std::uint16_t>{v.bf16, a.intermediate, nullptr, padded,
-                                                                      a.intermediate, image, a.failure}, stream, a.rule);
+    // The combine table is the existing bijection from live token/expert
+    // assignments to sorted rows. Both the BF16 input and the quantized
+    // image retain their padded offsets. Tile descriptors bound all reads.
+    static const bool compact = envcfg::flag("STRIX_CUDA_NVFP4_SKIP_PADDING", false, EnvFlagMatch::exact);
+    contract::QuantizeArgs<std::uint16_t> quant{v.bf16, a.intermediate, nullptr, padded, a.intermediate, image, a.failure};
+    cudaError_t status;
+    if (compact && a.rows * a.top_k < padded) {
+        quant.rows = a.rows * a.top_k;
+        quant.index = v.combine;
+        if (!quantize_admitted(quant)) return cudaErrorInvalidValue;
+        if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
+        const auto kernel = a.rule == contract::ScaleRule::mse ? sm120::quantize_rows<std::uint16_t, true, 1U, true>
+                                                                : sm120::quantize_rows<std::uint16_t, false, 1U, true>;
+        status = step::launch_step(kernel, (quant.rows + 7U) / 8U, 256, 0, stream, quant);
+    } else {
+        status = quantize_rows(quant, stream, a.rule);
+    }
     if (status != cudaSuccess) return status;
     // The down descriptors were written by small_m_gate's prologue (small_m_gate precedes small_m_down on the stream).
     contract::Args args{{v.down_tiles, max_ctas, a.intermediate, a.hidden, v.tile_count + 1, a.failure, tile}, v.bf16, image};
     args.adaptive_decode_rows = true;
-    return with_policy(selected, [&]<class P>() { return sm120::launch_small_m<P>(args, max_ctas, tile, stream); });
+    return with_policy(selected, [&]<class P>() { return sm120::launch_small_m<P>(args, max_ctas, tile, stream, small_m_evict_first()); });
 }
 
 cudaError_t small_m_fused(const SmallMArgs& a, float* output, cudaStream_t stream) {
@@ -593,14 +615,14 @@ cudaError_t small_m_fused(const SmallMArgs& a, float* output, cudaStream_t strea
     gate.tiles.gate_cap = a.gate_cap;
     gate.tiles.up_cap = a.up_cap;
     const auto status = with_policy(gate_policy, [&]<class P>() {
-        if constexpr (P::kBN == 64U) return sm120::launch_small_m<P, false, true>(gate, max_ctas, tile, stream);
+        if constexpr (P::kBN == 64U) return sm120::launch_small_m<P, false, true>(gate, max_ctas, tile, stream, small_m_evict_first());
         else return cudaErrorInvalidValue;
     });
     if (status != cudaSuccess) return status;
     sm120::FusedDownArgs down{{{v.down_tiles, max_ctas, a.intermediate, a.hidden, v.tile_count + 1, a.failure, tile},
                                v.bf16, down_image}, combine};
     down.adaptive_decode_rows = true;
-    return with_policy(down_policy, [&]<class P>() { return sm120::launch_small_m<P>(down, max_ctas, tile, stream); });
+    return with_policy(down_policy, [&]<class P>() { return sm120::launch_small_m<P>(down, max_ctas, tile, stream, small_m_evict_first()); });
 }
 
 }  // namespace strix::cuda::core::grouped_w4a4

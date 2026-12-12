@@ -2,6 +2,8 @@
 // Native FP4 conversion and decode require an architecture-specific image.
 #include "strix/cuda_core/nvfp4.hpp"
 #include "rows_fp4.cuh"
+#include "strix/cuda_core/packed_rows.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/core/rows_plan.hpp"
 #include "core/dense_row_plan.hpp"
 #include "strix/cuda_core/dense.hpp"
@@ -193,7 +195,7 @@ struct Job {
     std::uint32_t out, ks, g0;  // g0 = first grid.x block of this job
 };
 struct Jobs {
-    static constexpr int capacity = 4;
+    static constexpr int capacity = PackedRows::capacity;
     Job j[capacity];
     int n;
 };
@@ -283,17 +285,26 @@ struct Mxfp8Decoder {
     }
 };
 
-template <int RB, int MT>
-__global__ void __launch_bounds__(kWarpsPerBlock * 32) fp4_gemv(const Jobs jobs, const After<const float> xa, std::uint32_t in, std::uint32_t rows) {
+template <int RB, int MT, bool Packed>
+__global__ void __launch_bounds__(kWarpsPerBlock * 32) fp4_gemv(const Jobs jobs, PackedRows layout, const After<const float> xa, std::uint32_t in, std::uint32_t rows) {
     extern __shared__ uint2 xs_dyn[];
     // PDL (scheduling only): this block's first weight records (constant data) are requested BEFORE pdl_wait, so the
     // weight stream overlaps the predecessor's tail. x, part and y are touched only after pdl_wait, and the dependent
     // kernel is released (pdl_trigger) only after it too (L2 footprint, common.cuh); After<> enforces the wait. The arithmetic below is unchanged.
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int ji = 0;
+    unsigned ji = 0, bx = 0, kidx = blockIdx.y;
+    if constexpr (Packed) {
+        const auto block = layout.locate(blockIdx.x);
+        ji = block.job;
+        const unsigned groups = jobs.j[ji].g0;
+        bx = block.local % groups;
+        kidx = block.local / groups;
+    } else {
 #pragma unroll
-    for (int q = 1; q < 4; ++q)
-        if (q < jobs.n && blockIdx.x >= jobs.j[q].g0) ji = q;
+        for (int q = 1; q < Jobs::capacity; ++q)
+            if (q < jobs.n && blockIdx.x >= jobs.j[q].g0) ji = static_cast<unsigned>(q);
+        bx = blockIdx.x - jobs.j[ji].g0;
+    }
     const Job& J = jobs.j[ji];
 #include "rows_fp4_gemv.cuh"
 }
@@ -306,6 +317,7 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) grouped_nvfp4(const Split
     const Job& J = job;
     const std::uint32_t in = job.in;
     const auto xa = job.x;
+    const unsigned bx = blockIdx.x - J.g0, kidx = blockIdx.y;
 #include "rows_fp4_gemv.cuh"
 }
 
@@ -334,12 +346,12 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) grouped_mxfp8(const Split
 
 // grid (blocks over the largest job, njobs): finalises split-K and fused jobs.
 template <class Table>
-__device__ __forceinline__ void reduce_split_k(const Table& jobs, std::uint32_t rows) {
+__device__ __forceinline__ void reduce_split_k(const Table& jobs, std::uint32_t rows, unsigned job, unsigned bx) {
     const PdlWaited waited = pdl_wait();
     pdl_trigger();  // after the wait: L2 footprint (common.cuh)
-    const auto& J = jobs.j[blockIdx.y];
+    const auto& J = jobs.j[job];
     if (J.ks <= 1 && J.w[1] == nullptr) return;
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t idx = static_cast<std::size_t>(bx) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<std::size_t>(J.out) * rows) return;
     const std::size_t stride = static_cast<std::size_t>(J.out) * rows;
     const float* part = J.part(waited);
@@ -358,12 +370,13 @@ __device__ __forceinline__ void reduce_split_k(const Table& jobs, std::uint32_t 
     J.y(waited)[idx] = v;
 }
 
-__global__ void fp4_reduce(const Jobs jobs, std::uint32_t rows) {
-    reduce_split_k(jobs, rows);
+__global__ void fp4_reduce(const Jobs jobs, std::uint32_t rows, PackedRows layout) {
+    const auto b = layout.size ? layout.locate(blockIdx.x) : PackedRows::Block{blockIdx.y, blockIdx.x};
+    reduce_split_k(jobs, rows, b.job, b.local);
 }
 
 __global__ void grouped_reduce(const SplitJobs jobs, std::uint32_t rows) {
-    reduce_split_k(jobs, rows);
+    reduce_split_k(jobs, rows, blockIdx.y, blockIdx.x);
 }
 
 // ------------------------------------------------------------------------------------------------- weight read-ahead
@@ -627,13 +640,33 @@ cudaError_t launch_gemv(Jobs& jobs, const float* x, std::uint32_t in, std::uint3
     // previous fully serialised form; same kernels, same bits).
     cudaError_t e = readahead_before(jobs, in, rows, kWarpsPerBlock * MT, gx, maxks, fused, s);
     if (e != cudaSuccess) return e;
-    e = launch_pdl_smem(fp4_gemv<RB, MT>, dim3(gx, maxks, fused ? 2 : 1), dim3(kWarpsPerBlock * 32),
-                        static_cast<std::size_t>(kSlab) * RB * 2048, s, jobs, x, in, rows);
+    // Keep read-ahead on the original logical grid. Only compact mixed
+    // projections, never the two planes of a fused gate/up.
+    static const bool compact = envcfg::flag("STRIX_CUDA_NVFP4_PACK_ROWS", false, EnvFlagMatch::exact);
+    PackedRows gemv{}, reduce{};
+    bool pack = compact && !fused && jobs.n > 1 && any_split;
+    for (int q = 0; pack && q < jobs.n; ++q) {
+        const auto& job = jobs.j[q];
+        const unsigned groups = (q + 1 < jobs.n ? jobs.j[q + 1].g0 : gx) - job.g0;
+        const auto tiles = (static_cast<std::uint64_t>(job.out) * rows + 255U) / 256U;
+        pack = tiles <= 0x7fffffffU && gemv.append(groups, job.ks) &&
+               reduce.append(static_cast<unsigned>(tiles), job.ks > 1U ? 1U : 0U);
+    }
+    const bool mixed = pack && gemv.blocks() < static_cast<std::uint64_t>(gx) * maxks;
+    // In the packed argument copy g0 carries the per-split width.
+    Jobs args = jobs;
+    if (mixed)
+        for (int q = 0; q < jobs.n; ++q)
+            args.j[q].g0 = (q + 1 < jobs.n ? jobs.j[q + 1].g0 : gx) - jobs.j[q].g0;
+    const auto kernel = mixed ? fp4_gemv<RB, MT, true> : fp4_gemv<RB, MT, false>;
+    const dim3 grid = mixed ? dim3(gemv.blocks()) : dim3(gx, maxks, fused ? 2 : 1);
+    e = launch_pdl_smem(kernel, grid, dim3(kWarpsPerBlock * 32),
+                        static_cast<std::size_t>(kSlab) * RB * 2048, s, args, gemv, x, in, rows);
     if (e == cudaSuccess) e = readahead_after(s);
     if (e != cudaSuccess || (!any_split && !fused)) return e;
     const std::size_t n = static_cast<std::size_t>(maxout) * rows;
-    return launch_pdl(fp4_reduce, dim3(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(jobs.n)), dim3(256), s,
-                      jobs, rows);
+    const dim3 reductions = pack ? dim3(reduce.blocks()) : dim3(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(jobs.n));
+    return launch_pdl(fp4_reduce, reductions, dim3(256), s, jobs, rows, pack ? reduce : PackedRows{});
 }
 
 cudaError_t launch_by_rows(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s) {
