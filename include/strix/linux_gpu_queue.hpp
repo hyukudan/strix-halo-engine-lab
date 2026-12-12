@@ -120,6 +120,10 @@ public:
     // Call after actual GPU producer/consumer work or authenticated peer credit.
     // Direction and exact epoch/import/handle/geometry are checked independently.
     void gpu_consumed(const GpuQueueOperation&);
+    // Direct's TX slot is reusable once the local controller has read it.
+    // This does not acknowledge remote delivery, GPU consumption or commit.
+    void tx_dma_complete(const GpuQueueOperation&);
+    // Sessions with peer credit call this only after authenticating the credit.
     void peer_consumed(const GpuQueueOperation&);
     void retire(const GpuQueueOperation&);
     [[nodiscard]] sgu_stats stats();

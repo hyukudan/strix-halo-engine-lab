@@ -701,7 +701,7 @@ private:
                 while (auto done = link.queue->poll()) {
                     const auto& op = done->operation;
                     if (op.direction == SGU_DIRECTION_TX) {
-                        link.queue->peer_consumed(op);
+                        link.queue->tx_dma_complete(op);
                         link.queue->retire(op);
                         if (!tx_done[i]) { tx_done[i] = true; --left; }
                     } else {
@@ -862,9 +862,8 @@ private:
     void handle(Link& link, const GpuQueueOperation& op) {
         auto& ops = op.direction == SGU_DIRECTION_TX ? link.tx_ops : link.rx_ops;
         if (op.direction == SGU_DIRECTION_TX) {
-            // The bytes left this slot: the peer had posted the matching RX (end-to-end flow control), so the
-            // slot may be overwritten by the next producer copy.
-            link.queue->peer_consumed(op);
+            // Local completion permits reuse of the TX slot. It conveys no peer credit.
+            link.queue->tx_dma_complete(op);
             link.queue->retire(op);
             ops[op.slot].reset();
             link.tx_free[op.slot].store(true, std::memory_order_release);
