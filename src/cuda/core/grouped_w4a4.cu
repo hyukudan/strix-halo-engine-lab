@@ -111,7 +111,10 @@ cudaError_t quantize_rows(const contract::QuantizeArgs<T>& args, cudaStream_t st
 // Keep the small-M incumbent unless explicitly requested. The older CSR
 // projection has its own qualified default for the same cache-policy key.
 bool small_m_evict_first() {
-    static const bool enabled = envcfg::flag("STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST", false, EnvFlagMatch::exact);
+    static const bool enabled = [] {
+        const char* v = ::strix::envcfg::text("STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST");
+        return v && (std::string_view(v) == "1" || std::string_view(v) == "true" || std::string_view(v) == "on");
+    }();
     return enabled;
 }
 
