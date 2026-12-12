@@ -861,6 +861,58 @@ struct LinkPair {
 bool has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
 std::uint64_t retained(const dist::link::Link& l) { return l.counters().retained.load(std::memory_order_relaxed); }
 
+void acknowledge(LinkPair& pair, dist::link::Link& sender, std::uint64_t through) {
+    using namespace dist::link;
+    Unit ack;
+    ack.kind = kind_ack;
+    ack.seq = through;
+    ack = sealed(ack);
+    require(::write(pair.sv[1], &ack, sizeof(ack)) == static_cast<ssize_t>(sizeof(ack)), "write cumulative ACK");
+    (void)sender.progress(false);
+}
+
+// Neither queue insertion nor a partial first write grants the peer credit.
+// Even after backpressure clears, the rejected ACK must not release the copy.
+void test_ack_before_first_write() {
+    using namespace dist::link;
+    for (bool partial : {false, true}) {
+        LinkPair pair;
+        const int small = 4096;
+        if (::setsockopt(pair.sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small))) throw std::runtime_error("SO_SNDBUF");
+        Link a(pair.sv[0], "backpressure", {});
+        const auto first = pattern(64, 13U), second = pattern(65536, 14U);
+        std::array<std::byte, 8192> buf{};
+        const auto drain = [&] {
+            while (::read(pair.sv[1], buf.data(), buf.size()) > 0) {}
+            require(errno == EAGAIN, "drain backpressure socket");
+        };
+        a.begin_send(first, true, true);
+        (void)a.progress(false);
+        require(a.send_written(), "first piece was not written");
+        drain();
+        if (!partial) {
+            while (::write(pair.sv[0], buf.data(), buf.size()) > 0) {}
+            require(errno == EAGAIN, "fill backpressure socket");
+        }
+        a.begin_send(second, true, true);
+        const bool moved = a.progress(false);
+        require(moved == partial && !a.send_written(), "expected a blocked or partial first write");
+        acknowledge(pair, a, 1);
+        bool refused = false;
+        try { acknowledge(pair, a, 2); }
+        catch (const Error& e) { refused = has(e.what(), "beyond the last written piece"); }
+        require(refused && has(a.state(), "acked 1 "), "credited an unwritten piece");
+        for (unsigned i = 0; i < 128 && !a.send_written(); ++i) {
+            drain();
+            (void)a.progress(false);
+        }
+        require(a.send_written() && a.retaining(), "premature ACK discarded the resend copy");
+        acknowledge(pair, a, 2);
+        a.settle();
+        require(!a.retaining(), "valid ACK failed to release the written piece");
+    }
+}
+
 // Arm a real ACK timeout, then deliver the cumulative ACK before the
 // retransmission can finish. At a unit boundary the prefix may be released
 // while an earlier RESYNC is still in flight. The suffix must stay readable.
@@ -893,15 +945,7 @@ void test_late_ack_during_replay() {
             require(a.counters().resends == 2, "replay selected before late ACK");
             drain_socket();
         }
-        const auto acknowledge = [&](std::uint64_t through) {
-            Unit ack;
-            ack.kind = kind_ack;
-            ack.seq = through;
-            ack = sealed(ack);
-            require(::write(pair.sv[1], &ack, sizeof(ack)) == static_cast<ssize_t>(sizeof(ack)), "write late ACK");
-            (void)a.progress(false);
-        };
-        acknowledge(1);
+        acknowledge(pair, a, 1);
         Unit resync{}, data{};
         const auto read_header = [&](Unit& u) {
             return ::read(pair.sv[1], &u, sizeof(u)) == static_cast<ssize_t>(sizeof(u)) && valid(u);
@@ -912,12 +956,12 @@ void test_late_ack_during_replay() {
                 "replay must skip only the acknowledged prefix");
         require(::read(pair.sv[1], buf.data(), buf.size()) == static_cast<ssize_t>(second.size()) &&
                 std::equal(second.begin(), second.end(), buf.begin()), "unacknowledged suffix changed");
-        acknowledge(2);
+        acknowledge(pair, a, 2);
         a.settle();
         require(!a.retaining() && retained(a) == 0, "late ACK left retained pieces");
         bool refused = false;
-        try { acknowledge(3); }
-        catch (const std::exception& e) { refused = has(e.what(), "beyond the last queued piece"); }
+        try { acknowledge(pair, a, 3); }
+        catch (const Error& e) { refused = has(e.what(), "beyond the last written piece"); }
         require(refused, "accepted an ACK for a future message");
     }
 }
@@ -1125,6 +1169,7 @@ int main() {
     ::setenv("STRIX_DIST_USB4_RESENDS", "3", 1);
     test_setup_exceptions();
     test_unit_format();
+    test_ack_before_first_write();
     test_late_ack_during_replay();
     // The defaults (nothing set): small messages go without a copy (STRIX_DIST_USB4_SMALL_RESEND=0) and an exchange
     // owns its links (STRIX_DIST_USB4_EAGER_OWN=1). Bulk damage is repaired, small damage is named, pipelined chunks
