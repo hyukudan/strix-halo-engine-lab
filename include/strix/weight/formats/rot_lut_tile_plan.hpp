@@ -19,9 +19,7 @@
 //   decode       a lane reads the two K8 words of ONE K16 step of its output (lanes 0 .. 15 step 0, lanes 16 .. 31
 //                step 1) and decodes them; the half-wave exchange gives every lane the other step, so each word is
 //                decoded once per wave instead of twice.
-// The group sum is exact in int32 and |sum| <= 32 * 127 * 127 < 2^22, so its FP32 value is taken as
-// group_dot_float(sum) (an integer add and one FP32 subtract): the same bits as the conversion in fold_group for every
-// sum in that range (the host test compares all of them). Every output element then sees fold_group's fused
+// The group sum is exact in int32 and exactly representable in FP32, including +0. Every output sees fold_group's fused
 // multiply-add in ascending g and fold_tile in ascending tile: the integer identity of the format, for any T and any
 // row count.
 // Home: shared (backend-neutral plan).
@@ -86,15 +84,29 @@ STRIX_ROT_LUT_PLAN_HD constexpr unsigned lane_step(unsigned lane) noexcept { ret
 STRIX_ROT_LUT_PLAN_HD constexpr unsigned lane_low_word(unsigned lane, unsigned g) noexcept { return 4U * g + 2U * lane_step(lane); }
 STRIX_ROT_LUT_PLAN_HD constexpr unsigned lane_high_word(unsigned lane, unsigned g) noexcept { return 2U * g + lane_step(lane); }
 
-// FP32 value of a K32 group sum without the integer conversion: 0x4b400000 is 1.5 * 2^23, a binade whose unit in the
-// last place is 1, so adding the sum to the bit pattern adds it to the value exactly while |sum| < 2^22, and the
-// subtraction of 1.5 * 2^23 is exact (the result of sum = 0 is +0, as the conversion's).
+// Physical stage indices only. Keep the low words in aligned pairs. Each of 16 lanes reads a different
+// bank pair, each of 32 lanes reads a different high bank, and eight rows use eight distinct sets of
+// four banks. The stores use the same involutions. The packed image and the step order never change.
+STRIX_ROT_LUT_PLAN_HD constexpr unsigned low_slot(unsigned row, unsigned word) noexcept {
+    return word ^ (row & 14U);
+}
+STRIX_ROT_LUT_PLAN_HD constexpr unsigned high_slot(unsigned row, unsigned word) noexcept {
+    return word ^ ((row / 4U) * 2U);
+}
+STRIX_ROT_LUT_PLAN_HD constexpr unsigned fragment_slot(unsigned row, unsigned fragment) noexcept {
+    return fragment ^ (row & 7U);
+}
+
+// Admitted row counts and padded indices are below 2^31. The high bit of the
+// unsigned difference is the borrow, so an out-of-range lane reads row zero.
+STRIX_ROT_LUT_PLAN_HD constexpr unsigned row_or_zero(unsigned row, unsigned count) noexcept {
+    return row * ((row - count) >> 31U);
+}
+
 inline constexpr int kGroupDotBound = static_cast<int>(kGroup) * 127 * 127;
-inline constexpr std::uint32_t kMagicBits = 0x4b400000U;
-inline constexpr float kMagicValue = 12582912.0F;
-static_assert(kGroupDotBound < (1 << 22));
+static_assert(kGroupDotBound < (1 << 24));
 STRIX_ROT_LUT_PLAN_HD float group_dot_float(int group_dot) noexcept {
-    return bit_cast_hd<float>(kMagicBits + static_cast<std::uint32_t>(group_dot)) - kMagicValue;
+    return static_cast<float>(group_dot);
 }
 STRIX_ROT_LUT_PLAN_HD float fold_group_exact(float tier, int group_dot, float tile_sum) noexcept {
     return __builtin_fmaf(tier, group_dot_float(group_dot), tile_sum);
@@ -148,7 +160,7 @@ inline std::vector<float> reference_tile_multi(const Image<Bits>& w, const Activ
                 for (auto& v : tile_sum) v.fill(0.0F);
                 std::vector<float> scale(rows, 0.0F);
                 for (unsigned phase = 0; phase < kPhases; ++phase) {
-                    // Stages. Rows outside the matrix read row 0 (weights: the wave's last row inside it).
+                    // Stages. Pad ragged inputs from row zero, ragged outputs from the last live row of the wave.
                     std::vector<std::uint32_t> low(kWaves * 16U * kPhaseLowWords, 0xdeadbeefU), high(kWaves * 16U * kPhaseHighWords, 0xdeadbeefU);
                     std::vector<detail::Fragment> a8(rows * kPhaseFragments);
                     std::vector<std::uint8_t> written(rows * kPhaseFragments, 0U);
@@ -161,21 +173,21 @@ inline std::vector<float> reference_tile_multi(const Image<Bits>& w, const Activ
                         };
                         for (unsigned i = 0; i < kLowLoads; ++i) {
                             const auto at = low_load(lane, i);
-                            low[(wave * 16U + at.row) * kPhaseLowWords + at.word] =
+                            low[(wave * 16U + at.row) * kPhaseLowWords + low_slot(at.row, at.word)] =
                                 rot_lut::detail::load32(tile_of(at.row) + phase * 4U * kPhaseLowWords + 4U * at.word);
                         }
                         if constexpr (Bits == 6U)
                             for (unsigned i = 0; i < kHighLoads; ++i) {
                                 const auto at = high_load(lane, i);
-                                high[(wave * 16U + at.row) * kPhaseHighWords + at.word] = rot_lut::detail::load32(
+                                high[(wave * 16U + at.row) * kPhaseHighWords + high_slot(at.row, at.word)] = rot_lut::detail::load32(
                                     tile_of(at.row) + S::low_bytes + phase * 4U * kPhaseHighWords + 4U * at.word);
                             }
                         for (unsigned i = 0; i < tm; ++i) {
                             const auto at = fragment_load(thread, i);
                             const unsigned m = first_input + at.row;
-                            a8[at.row * kPhaseFragments + at.fragment] =
+                            a8[at.row * kPhaseFragments + fragment_slot(at.row, at.fragment)] =
                                 fragment_of(m < inputs ? m : 0U, block * kTile + phase * (kTile / kPhases) + 16U * at.fragment);
-                            ++written[at.row * kPhaseFragments + at.fragment];
+                            ++written[at.row * kPhaseFragments + fragment_slot(at.row, at.fragment)];
                         }
                         if (phase == 0U && thread < rows) {
                             const unsigned m = first_input + thread;
@@ -193,8 +205,11 @@ inline std::vector<float> reference_tile_multi(const Image<Bits>& w, const Activ
                                 const unsigned column = lane % 16U, first_output = gx * kOutputs + wave * 16U;
                                 const bool live = first_output < outputs;
                                 const unsigned last_row = live ? std::min(15U, outputs - 1U - first_output) : 0U;
-                                const std::uint32_t* words = low.data() + (wave * 16U + column) * kPhaseLowWords + lane_low_word(lane, g);
-                                const std::uint32_t pair = Bits == 6U ? high[(wave * 16U + column) * kPhaseHighWords + lane_high_word(lane, g)] : 0U;
+                                const std::uint32_t* words = low.data() + (wave * 16U + column) * kPhaseLowWords +
+                                                             low_slot(column, lane_low_word(lane, g));
+                                const std::uint32_t pair = Bits == 6U
+                                    ? high[(wave * 16U + column) * kPhaseHighWords + high_slot(column, lane_high_word(lane, g))]
+                                    : 0U;
                                 const auto l0 = detail::decode_word<Bits>(words[0], pair & 0xffffU, table);
                                 const auto l1 = detail::decode_word<Bits>(words[1], pair >> 16U, table);
                                 own[lane].word = {l0.even, l0.odd, l1.even, l1.odd};
@@ -217,8 +232,8 @@ inline std::vector<float> reference_tile_multi(const Image<Bits>& w, const Activ
                                     auto& sum = tile_sum[(wave * 32U + lane) * tm + t];
                                     for (unsigned e = 0; e < 8U; ++e) {
                                         const unsigned row = 16U * t + lane / 16U + 2U * e;  // operand row of this element
-                                        const int dot = detail::fragment_dot(a8[row * kPhaseFragments + 2U * g], b0[column]) +
-                                                        detail::fragment_dot(a8[row * kPhaseFragments + 2U * g + 1U], b1[column]);
+                                        const int dot = detail::fragment_dot(a8[row * kPhaseFragments + fragment_slot(row, 2U * g)], b0[column]) +
+                                                        detail::fragment_dot(a8[row * kPhaseFragments + fragment_slot(row, 2U * g + 1U)], b1[column]);
                                         sum[e] = fold_group_exact(tier, dot, sum[e]);
                                     }
                                 }

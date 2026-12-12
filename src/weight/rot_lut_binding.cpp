@@ -68,8 +68,8 @@ Status plan_binding(std::span<const LowbitPackEntry> entries, std::span<const Mo
         if (const auto it = by_name.find(e.tensor); it != by_name.end()) {
             index = it->second;
         } else if (const auto split = split_expert_name(e.tensor)) {
-            if (const auto it = by_name.find(split->bank); it != by_name.end()) {
-                index = it->second;
+            if (const auto bank = by_name.find(split->bank); bank != by_name.end()) {
+                index = bank->second;
                 expert = split->expert;
                 banked = true;
             }

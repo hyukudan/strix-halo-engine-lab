@@ -323,9 +323,9 @@ struct Segment {
     std::uint32_t offset;          // first row in the block
 };
 
-// Decode windows: the routed MoE's failure words of every layer, accumulated (read only; the expert arithmetic is
+// The routed MoE's failure words of every layer, accumulated (read only; the expert arithmetic is
 // untouched). sticky[0] |= the CSR summary word 0 (a non-zero word makes the MoE skip every row of that layer, so the
-// whole window is suspect); sticky[1 + r] |= row r's status bits (which rows raised it).
+// whole window is suspect); sticky[1 + r] |= row r's status bits (decode only, zero rows for a summary alone).
 __global__ void moe_sticky_kernel(const std::uint32_t* summary, const std::uint32_t* status, std::uint32_t status_words,
                                   std::uint32_t rows, std::uint32_t* sticky) {
     const unsigned t = threadIdx.x;
@@ -523,7 +523,7 @@ struct Prefill::Impl : BlockFields {
     std::uint32_t tier_prefill_failure = 0;       // sticky until engine destruction
     std::uint32_t* tier_routes = nullptr;          // tiered: slot routes [cap][kTopK] the routed kernels read
     std::uint64_t engine_bytes = 0;                // device bytes held once loaded (measured)
-    void tier_step_end(std::uint64_t filled);      // between steps (stream synchronized): planner + expert moves;
+    void tier_step_end(std::uint64_t filled);      // drains the step with its counts, then planner + expert moves;
                                                    // filled = highest position written (receipt: context filled)
     std::FILE* trace_file = nullptr;               // Config::expert_trace (diagnostic)
     std::uint32_t* trace_host = nullptr;          // pinned [layer][rows][top_k]
@@ -1942,7 +1942,7 @@ std::string Prefill::describe() const {
         ",\"sidecar_weight_bytes\":" + std::to_string(impl_->mw.bytes) + ",\"single_weight_owner\":true}";
 }
 
-void Prefill::Impl::tier_step_end(std::uint64_t filled) { tier->note_context(filled); tier->after_step(stream); }
+void Prefill::Impl::tier_step_end(std::uint64_t filled) { tier->after_step(stream, filled); }
 bool Prefill::tiered() const { return impl_->tier != nullptr; }
 std::string Prefill::residency_json() const { return impl_->plan.json; }
 std::string Prefill::residency_receipt_json() const {
@@ -2285,14 +2285,25 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             executed_forms.moe_mma |= moe::enqueue_routed(mr, pad, ew, tables, stream, cfg.forms.moe_mma && !window);
             tier->wait_gather(rows, moe_raw, mr.rawdots.stride, moe_status, mr.status.stride, csr.summary, stream);
             if (!window) {
-                // Read every layer before its summary is cleared by the next prologue. No failed
-                // prefill may publish state or reuse a possibly poisoned exchange.
-                std::uint32_t failure = 0;
+                // Latch the pre-combine summary before the next prologue clears
+                // it. The exchange's sticky dead word suppresses later publishes
+                // and gathers even while the CPU is still handling a timeout.
+                // Per-layer export must check before each handoff. Otherwise
+                // the first possible publication is at the block boundary.
                 try {
-                    ck(cudaMemcpyAsync(&failure, csr.summary, sizeof(failure), cudaMemcpyDeviceToHost, stream), "prefill MoE status");
-                    ck(cudaStreamSynchronize(stream), "prefill MoE status");
-                    tier_prefill_failure |= failure;
-                    if (tier_prefill_failure) throw std::runtime_error("prefill: tiered expert worker or watchdog failure");
+                    auto* failure = csr.summary;
+                    if (!after_layer) {
+                        failure = &tier->exchange().dev().state->dead;
+                        moe_sticky_kernel<<<1, 32, 0, stream>>>(csr.summary, nullptr, 0, 0, failure);
+                        ck(cudaGetLastError(), "prefill MoE sticky");
+                    }
+                    if (after_layer || l + 1U == geometry.model.layers) {
+                        std::uint32_t bits = 0;
+                        ck(cudaMemcpyAsync(&bits, failure, sizeof(bits), cudaMemcpyDeviceToHost, stream), "prefill MoE status");
+                        ck(cudaStreamSynchronize(stream), "prefill MoE status");
+                        tier_prefill_failure |= bits;
+                        if (tier_prefill_failure) throw std::runtime_error("prefill: tiered expert worker or watchdog failure");
+                    }
                 } catch (...) {
                     tier_prefill_failure |= 8U;
                     for (std::uint32_t i = 0; i < count; ++i) poison(*seg[i].s);
@@ -2633,8 +2644,8 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
         out += bytes;
     };
     if (!m.cfg.export_state) {  // decode-only session: nothing leaves the device
-        ck(cudaStreamSynchronize(m.stream), "prefill");
         if (m.tier) m.tier_step_end(position);
+        else ck(cudaStreamSynchronize(m.stream), "prefill");
         timing.rows = position;
         timing.total_s = std::chrono::duration<double>(Clock::now() - t0).count();
         S.length = position;
@@ -2653,7 +2664,7 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
     timing.rows = position;
     S.length = position;
     timing.total_s = std::chrono::duration<double>(Clock::now() - t0).count();
-    if (m.tier) { ck(cudaStreamSynchronize(m.stream), "prefill"); m.tier_step_end(position); }
+    if (m.tier) m.tier_step_end(position);
     return timing;
 }
 
@@ -2857,7 +2868,8 @@ std::uint64_t cohort_high(const std::vector<CohortRows>& cohort) {
 
 std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& cohort, bool want_logits) {
     auto& m = *impl_;
-    // A replay bypasses the host launcher's slot check.
+    // A replay bypasses run_block and its exchange and slot checks.
+    if (m.tier_prefill_failure) throw std::runtime_error("prefill: tiered exchange is poisoned; recreate engine");
     if (m.tier) m.tier->require_promotion_health();
     if (cohort.size() > 1U) qwen_route::require_composition(m.route_policy.enabled, qwen_route::Composition::cohort);
     if (m.use_graphs) qwen_route::require_composition(m.route_policy.enabled, qwen_route::Composition::graphs);
@@ -3056,8 +3068,8 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
             logits.resize(std::uint64_t{total} * hc::kVocab);
             ck(cudaMemcpyAsync(logits.data(), m.head_logits, logits.size() * 4, cudaMemcpyDeviceToHost, m.stream), "logits d2h");
         }
-        ck(cudaStreamSynchronize(m.stream), "step");
         if (m.tier) m.tier_step_end(cohort_high(cohort));
+        else ck(cudaStreamSynchronize(m.stream), "step");
     } catch (...) {
         m.window = false;
         m.qsa_cut = nullptr;
@@ -3544,8 +3556,8 @@ std::uint64_t Prefill::prefill_chunk(SessionId session, const std::vector<std::u
     // the block buffers are rewritten: a deferred MTP call runs first, unless it is this session's and the state restarts
     m.mtp_on(qmd::Use::engine_block, S, from == 0);
     const auto rows = m.prefill_enqueue(S, tokens, position, from, max_rows, m.cfg.defer_prompt_mtp);
-    ck(cudaStreamSynchronize(m.stream), "prefill chunk");
     if (m.tier) m.tier_step_end(from + rows);
+    else ck(cudaStreamSynchronize(m.stream), "prefill chunk");
     S.length = from + rows;
     return S.length;
 }

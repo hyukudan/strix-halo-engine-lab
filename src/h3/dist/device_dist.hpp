@@ -37,7 +37,8 @@ public:
     // fc1_plain: keep fc1 in checkpoint order (forward runs fc1 unfused + the K5 SwiGLU: the same bits as the fused
     // epilogue; required by Turbo). For Turbo the block source is block::MergedFc2Source. `g` is borrowed (keep it alive).
     DeviceModel(const block::GlobalWeights& g, block::BlockSource& blocks, std::uint32_t nblocks, bool fc1_plain = false);
-    bool fc1_plain() const;
+    bool fc1_plain() const;  // all resident blocks are in checkpoint order
+    bool fc1_fused(std::uint32_t block) const;
     // Worst-case operand bound from the q / k norm weights alone (loose: assumes every dim at max |w|; info only).
     // The admission gate is the measured one (DeviceRunResult::admission_bound).
     double weight_bound() const;
@@ -76,6 +77,8 @@ struct DeviceRunOptions {
     // order: the bits do not change. V travels row-major and is transposed by the receiver. 0 = one message per
     // block (the reference schedule). Both ranks must use the same value (the image CLI handshakes it).
     std::uint32_t pair_split_tail_pct = 0;
+    bool coherent_kv = false;  // opt in on both ranks, one message, mapped host routes only
+    bool prune_sparse_kv = false;  // exchange centroids and request only the peer tiles this rank will read
 };
 
 // Thrown only by the throw_in_flight test hook.
@@ -93,6 +96,12 @@ struct DeviceBlockTiming {
 };
 
 struct DeviceRunResult {
+    bool coherent_kv = false;  // admitted by both ranks
+    // Per-rank payload counts. Include centroid, prefix, request and padding
+    // bytes in sparse_wire_bytes. Neither byte count includes transport trailers.
+    unsigned pruned_visits = 0;
+    std::uint64_t sparse_tiles_tx = 0, sparse_tiles_rx = 0;
+    std::uint64_t sparse_wire_bytes = 0, sparse_full_bytes = 0;
     std::vector<std::array<std::uint64_t, 2>> hash;    // [block][key block] FNV-1a (opt.hashes), 0 where not owned
     std::vector<std::array<std::uint64_t, 2>> digest;  // [block][key block] device digest (always), 0 where not owned
     std::uint64_t attn_bound_rows = 0;               // attention contract telemetry of this rank (both ranks' sum != 0 throws)

@@ -25,6 +25,13 @@ const KeepEntry* ConversationKeep::find(const KeepIdentity& identity, std::span<
     return best;
 }
 
+const KeepEntry* ConversationKeep::find_prompt(const KeepIdentity& identity,
+                                               std::span<const std::uint32_t> prompt) const {
+    if (prompt.empty()) return nullptr;
+    const auto* entry = find_equal(identity, prompt, key_hash(identity, prompt));
+    return entry && entry->kind == KeepKind::prompt_end && entry->frontier == prompt.size() ? entry : nullptr;
+}
+
 const KeepEntry* ConversationKeep::lookup(const KeepIdentity& identity, std::span<const std::uint32_t> prompt) {
     const auto* e = find(identity, prompt);
     if (!e) { ++counters_.misses; return nullptr; }
