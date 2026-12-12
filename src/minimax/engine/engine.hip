@@ -697,18 +697,18 @@ void Engine::Impl::alloc() {
         std::fprintf(stderr, "mm rank %u: prefill group width %u (STRIX_MM_PFX_DEPTH)\n", static_cast<unsigned>(opt.rank), pf_group);
     }
     if (pf != nullptr || pf_comm_interleave) {  // at start-up: no multi-GB allocation inside a prefill (KFD queue eviction)
-        pf_moe_cap = moe_opt ? strix::pair::prefill_group::moe_width(pf_moe_group, pf_group) : 1U;
+        pf_slots_rows = strix::envcfg::number<std::uint32_t>("STRIX_MM_PF_SLOTS_ROWS", pf_slots_rows);
+        const auto workspaces = strix::pair::prefill_group::moe_workspaces(
+            moe_opt, opt.slots, pf_group, pf_moe_group, pf_slots_rows, opt.max_rows);
+        pf_moe_cap = workspaces.prompt_width;
         if (pf_moe_cap > 1) {
             pf_gws_bytes = mmoe::prefill_moe_group_workspace_bound(static_cast<std::uint32_t>(pf_moe_cap * T));
             hip_ok(hipMalloc(&pf_gws, pf_gws_bytes), "prefill group moe workspace");
             std::fprintf(stderr, "mm rank %u: prefill MoE sub-group width up to %u (workspace %.2f GiB)\n",
                          static_cast<unsigned>(opt.rank), pf_moe_cap, static_cast<double>(pf_gws_bytes) / 1073741824.0);
         }
-        pf_slots_rows = strix::envcfg::number<std::uint32_t>("STRIX_MM_PF_SLOTS_ROWS", pf_slots_rows);
-        const bool slots_moe = moe_opt && pf_group >= 2 && pf_slots_rows != 0;
-        if (slots_moe) {
-            pf_sws_rows = static_cast<std::uint32_t>(std::min<std::size_t>(std::size_t{pf_group} * pf_slots_rows,
-                                                                          std::size_t{pf_group} * T));
+        pf_sws_rows = workspaces.slot_rows;
+        if (pf_sws_rows) {
             pf_sws_bytes = mmoe::prefill_moe_group_workspace_bound(pf_sws_rows);
             if (pf_gws != nullptr && pf_gws_bytes >= pf_sws_bytes) {
                 pf_sws = pf_gws;  // the long-prompt workspace already covers it (same stream, never concurrent)
@@ -720,7 +720,7 @@ void Engine::Impl::alloc() {
                          static_cast<unsigned>(opt.rank), pf_sws_rows, static_cast<double>(pf_sws_bytes) / 1073741824.0);
         }
         for (unsigned g = 1; g < pf_group; ++g) {
-            if (pf_moe_cap > 1 || slots_moe) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
+            if (workspaces.separate_routes()) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
             grp_h.push_back(dalloc<float>(T * kHidden));
             grp_hn.push_back(dalloc<float>(T * kHidden));
             if (pf_comm_interleave) {
@@ -1115,11 +1115,14 @@ std::vector<float> Engine::gate_logits(std::span<const std::uint32_t> tokens, st
 }
 std::uint32_t Engine::agree(std::uint32_t value) { return impl_->agree(value); }
 std::uint32_t Engine::peer(std::uint32_t value) { return impl_->peer(value); }
-std::vector<float> Engine::last_logits(std::size_t rows) const {
+std::vector<float> Engine::last_logits(std::size_t rows) const { return last_logits_range(0, rows); }
+std::vector<float> Engine::last_logits_range(std::size_t first, std::size_t rows) const {
     if (!impl_->resident.head) throw std::logic_error("MiniMax front has no logits");
-    if (rows == 0 || rows > impl_->opt.step_rows) throw std::invalid_argument("last_logits: target row capacity");
+    if (!rows || first >= impl_->opt.step_rows || rows > impl_->opt.step_rows - first)
+        throw std::invalid_argument("last_logits: target row capacity");
     std::vector<float> out(rows * impl_->vn);
-    hip_ok(hipMemcpy(out.data(), impl_->logits, out.size() * 4, hipMemcpyDeviceToHost), "last logits");
+    hip_ok(hipMemcpy(out.data(), impl_->logits + first * impl_->vn, out.size() * sizeof(float), hipMemcpyDeviceToHost),
+           "last logits");
     return out;
 }
 void Engine::abort(const std::string& reason) { impl_->comm.transport().abort(reason); }
@@ -1193,6 +1196,11 @@ void Engine::export_rows_layers(std::uint32_t slot, std::uint64_t pos0, std::uin
 }
 void Engine::import_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, const void* host) {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(const_cast<void*>(host)), false);
+}
+void Engine::import_prefix(std::uint32_t slot, std::uint64_t rows, std::uint64_t captured, const void* host) {
+    if (!host || !rows || rows > captured || captured > impl_->opt.capacity)
+        throw std::invalid_argument("import_prefix: invalid saved image");
+    impl_->state_rows(slot, 0, rows, static_cast<std::uint8_t*>(const_cast<void*>(host)), false, 0, kLayers, captured);
 }
 void Engine::import_layer(std::uint32_t slot, unsigned layer, std::uint64_t pos0, std::uint64_t n, const void* host) {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(const_cast<void*>(host)), false, layer, layer + 1);

@@ -444,9 +444,18 @@ void install_session_service(sv::ServiceFactories& factories) { install_session_
 void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader loader) {
     if(!loader)loader=load_native_service;
     sv::ServiceFactory f;
+    f.sampling_default = SampledAcceptance::coupled;
     f.validate=[](const sv::ServiceSelection& s) {
         description::validate(s.description);
-        s.preparation=std::make_shared<ServePreparation>(prepare_serve(s.arguments));
+        // Keep the shell's validated options. Both native routes decide each
+        // sampled token by its plain draw, without a rejection sampler.
+        if (s.sampler_options.acceptance != SampledAcceptance::coupled)
+            throw std::invalid_argument("MiniMax serving requires STRIX_MTP_SAMPLED_ACCEPT=coupled");
+        if (s.sampler_options.force_reject_row != TokenSamplerOptions::forced_rejection_off)
+            throw std::invalid_argument("MiniMax serving does not support STRIX_MTP_SAMPLED_FORCE_REJECT");
+        auto p = std::make_shared<ServePreparation>(prepare_serve(s.arguments));
+        p->sampler_options = s.sampler_options;
+        s.preparation = std::move(p);
     };
     f.early_exit=[](const sv::ServiceSelection& s,std::ostream& out)->std::optional<int> {
         const auto& p=prepared(s);
@@ -466,9 +475,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
     f.create=[loader](const sv::ServiceSelection& s) {
         const auto& p=prepared(s);
         strix::session::kv_precision::emit_receipt(p.kv);
-        auto assets=loader(p);
-        if (assets) assets->shared.sampler_options=s.sampler_options;
-        return std::make_unique<Service>(p,std::move(assets));
+        return std::make_unique<Service>(p,loader(p));
     };
     factories.install("minimax",std::move(f));
 }

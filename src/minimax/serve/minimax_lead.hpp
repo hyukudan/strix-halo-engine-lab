@@ -195,7 +195,8 @@ public:
         : eng_(eng), run_(run), sh_(shared), slots_(eng.slots()), capacity_(eng.capacity()), max_rows_(max_rows),
           plans_(slots_), stop_(stop), session_(session), taps_(taps),
           backend_(run), adapter_(backend_, slots_, capacity_, [this](auto h) { release_native(h); },
-              [this] { return eng_.prefill_progress(); }),
+              [this] { return eng_.prefill_progress(); }, false, ms::paired::InputProfile::off,
+              has_sampling_backend && shared.sampling),
           store_(slots_, 2, adapter_.storage_hooks()), runtime_(queue, adapter_, store_, {}, owner_hooks(), std::move(cache_owner)) {
         adapter_.attach(store_);
         if (sh_.prefix_reuse) {
@@ -970,12 +971,13 @@ private:
         const auto control_end = timeline_on_ ? Time::now() : Clock::time_point{};
         std::array<strix::session::KvHandle,kStepRows> bindings{};
         for (std::uint32_t i=0;i<c.rows;++i) bindings[i]=plans_[c.row[i].slot]->state;
-        auto next = adapter_.step(std::span(c.row, c.rows), append, std::span(bindings).first(c.rows));  // includes context appends
+        ms::SampledStepTaps taps(c, sample_mask);
+        auto next = adapter_.step(std::span(c.row, c.rows), append & ~taps.deferred, std::span(bindings).first(c.rows));
         if (sample_mask) select_sampled(sample_mask, choices, next);
-        const auto t_done = Time::now();
-        const double t_step = secs(t0, t_done);  // control exchange + step + appends, completed
+        auto t_done = Time::now();
+        double t_step = secs(t0, t_done);
         const bool windows = c.rows > n;
-        costs_.observe(windows ? (n == 1 ? 1U : 2U) : 0U, c.rows, t_step);
+        std::array<std::vector<std::uint32_t>, kStepRows> pending_emits;
         std::uint32_t accepted_total = 0, drafted_total = 0, windows_n = 0, rejected_n = 0;
         std::uint32_t lk_windows = 0, lk_drafted = 0, lk_accepted = 0;
         std::uint32_t k_min = ~0U, k_max = 0;
@@ -984,7 +986,7 @@ private:
             auto& r = plans_[s];
             const auto [first, rows] = span_of[i];
             ++r->x.cycles;
-            std::vector<std::uint32_t> emitted;
+            auto& emitted = pending_emits[i];
             const auto v = r->speculator->finish(std::span(next).subspan(first, rows), r->job.job.stop_tokens,
                                                   t_step * 1000.0, emitted);
             if (v.source == strix::spec::Source::lookup) {
@@ -1003,8 +1005,18 @@ private:
             r->x.accepted += v.accepted;
             r->pos += v.emitted;
             r->last = emitted.back();
-            (void)emit(r, emitted);
+            if (taps.deferred) taps.keep[i] = v.emitted;
+            else (void)emit(r, emitted);
         }
+        if (taps.deferred) {
+            // Emission can retire a slot. Finish both ranks' appends first.
+            const auto commit_start = Time::now();
+            taps.commit(eng_, run_, c, true);
+            t_done = Time::now();
+            t_step += secs(commit_start, t_done);
+            for (std::size_t i = 0; i < order.size(); ++i) (void)emit(plans_[order[i]], pending_emits[i]);
+        }
+        costs_.observe(windows ? (n == 1 ? 1U : 2U) : 0U, c.rows, t_step);
         add([&](Counters& k2) {
             k2.step_s += t_step;
             k2.draft_s += t_draft;

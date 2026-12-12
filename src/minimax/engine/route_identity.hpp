@@ -52,6 +52,16 @@ constexpr MtFit mtfit(unsigned rows) {
 #else
 #define STRIX_MM_ROUTE_HD
 #endif
+// Existing tight-grid control. Mode 2 adds the host-checked queue and
+// standalone gate/up bounds, pending native qualification.
+inline unsigned moe_grid_mode(const char* setting) {
+    const std::string_view value = setting ? setting : "1";
+    if (value == "0") return 0U;
+    if (value == "1") return 1U;
+    if (value == "2") return 2U;
+    throw std::invalid_argument("STRIX_MMX_MOE_TIGHT_GRID must be 0, 1 or 2");
+}
+
 // Physical decode selectors; arithmetic identity is unchanged (see route registry gates).
 STRIX_MM_ROUTE_HD inline constexpr bool moe_interleave(unsigned rows, bool enabled) { return enabled && rows == 8; }
 STRIX_MM_ROUTE_HD inline constexpr bool moe_single_slot(unsigned rows, unsigned count, unsigned singles,

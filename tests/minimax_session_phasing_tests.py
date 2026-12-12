@@ -65,12 +65,12 @@ with tempfile.TemporaryDirectory(prefix='mm-hash-runner-', dir=scratch) as direc
     # staged binary is executed.
     ldd_stub = root / 'ldd'
     ldd_log = root / 'ldd-refusal.log'
-    ldd_stub.write_text('#!/bin/sh\nprintf "%s\\n" "libmissing.so => not found" > "$LDD_LOG"\nprintf "%s\\n" "libmissing.so => not found"\n')
+    ldd_stub.write_bytes(b'#!/bin/sh\nprintf "%s\\n" "libmissing.so => not found" > "$LDD_LOG"\nprintf "%s\\n" "libmissing.so => not found"\n')
     ldd_stub.chmod(0o755)
     marker = root / 'executed'
-    fake.write_text('#!/bin/sh\nprintf executed > "$HASH_MARKER"\n')
+    fake.write_bytes(b'#!/bin/sh\nprintf executed > "$HASH_MARKER"\n')
     fake.chmod(0o755)
-    env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ.get('PATH', ''), HASH_MARKER=str(marker), LDD_LOG=str(ldd_log))
+    env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ.get('PATH', ''), HASH_MARKER=bash_path(marker), LDD_LOG=bash_path(ldd_log))
     refused = subprocess.run([bash, '-c', runner, 'gate', bash_path(fake), '/model', '/draft', '0'],
                              env=env, capture_output=True, text=True)
     assert refused.returncode == 2 and not marker.exists(), refused
@@ -92,7 +92,7 @@ functions = source[source.index('default_pair() {'):source.index('compare_defaul
 with tempfile.TemporaryDirectory(prefix='mm-scheduler-', dir=scratch) as directory:
     root = pathlib.Path(directory)
     binary = root / 'engine'
-    binary.write_text('#!/bin/bash\nprintf "%s %s %s\\n" "${STRIX_MM_SERVE_SCHED-unset}" "${STRIX_MM_SERVE_NEST-unset}" "${MM_DEFAULT_PROBE}"\n')
+    binary.write_bytes(b'#!/bin/bash\nprintf "%s %s %s\\n" "${STRIX_MM_SERVE_SCHED-unset}" "${STRIX_MM_SERVE_NEST-unset}" "${MM_DEFAULT_PROBE}"\n')
     binary.chmod(0o755)
     harness = functions + r'''
 set -eu
@@ -104,7 +104,7 @@ copy() { :; }
 launch_pair() { "${localcmd[@]}"; "${remote[@]}"; }
 default_pair off-serve-off serve "$2" off
 '''
-    result = subprocess.run([bash, '-c', harness, 'gate', str(root), str(binary)],
+    result = subprocess.run([bash, '-c', harness, 'gate', bash_path(root), bash_path(binary)],
                             capture_output=True, text=True, check=True, timeout=10)
     records = result.stdout.splitlines()
     assert len(records) == 4, records

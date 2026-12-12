@@ -616,6 +616,7 @@ void apply() {
     std::lock_guard<std::mutex> g(g_mutex);
     if (g_applied) return;
     const Lookup env = process_env;
+    (void)route::moe_grid_mode(env("STRIX_MMX_MOE_TIGHT_GRID"));
     for (const Resolved& r : resolve(env)) {
         if (r.source == Source::env) continue;
         if (export_env(r.item->env, r.value.c_str(), 0) == 0) strix::envcfg::note_default_export(r.item->env, r.value.c_str());
@@ -770,25 +771,64 @@ SessionConfig session_policy(const Cli& cli, const Lookup& env, bool explicit_cl
     c.enabled = c.reason.empty();
     return c;
 }
+std::map<std::string, std::string> cohort_cache_fields(const Cli& cli, const Lookup& env, std::string pack_digest,
+                                                       std::uint64_t route, std::uint64_t alignment, std::uint32_t step_rows) {
+    const auto resolution = profile_resolution(env, cli.rank);
+    auto fields = session_cache_identity_fields(env);
+    fields["producer"] = "minimax-cohort-kv-v2";
+    fields["pack"] = std::move(pack_digest);
+    fields["world"] = "2";
+    fields["template"] = "minimax-chat";
+    fields["capacity"] = std::to_string(cli.capacity);
+    fields["max_rows"] = std::to_string(cli.max_rows);
+    fields["slots"] = std::to_string(cli.slots);
+    fields["step_rows"] = std::to_string(step_rows);
+    fields["alignment"] = std::to_string(alignment);
+    fields["profile"] = profile::name(resolution.profile);
+    fields["profile-fingerprint"] = std::to_string(resolution.fingerprint());
+    fields["numeric-route"] = std::to_string(route);
+    fields["linear-order"] = linear_order(env);
+    return fields;
+}
+
+namespace {
+host_memory::Reading session_memory(std::uint64_t available) {
+    if (available != UINT64_MAX) return {0U, 0U, available, true};
+#ifdef _WIN32
+    MEMORYSTATUSEX m{}; m.dwLength = sizeof(m);
+    if (!GlobalMemoryStatusEx(&m)) return {};
+    return {m.ullTotalPhys, 0U, m.ullAvailPhys, true};
+#else
+    return host_memory::read_meminfo();
+#endif
+}
+} // namespace
+
+std::uint64_t cohort_state_budget(const Lookup& env, std::uint64_t cli_budget, std::uint64_t available) {
+    std::uint64_t limit = cli_budget ? cli_budget : 4ULL << 30U;
+    if (const char* text = env("STRIX_SESSION_RAM_BYTES")) {
+        std::uint64_t bytes = 0;
+        const auto* end = text + std::strlen(text);
+        const auto parsed = std::from_chars(text, end, bytes);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            throw std::invalid_argument("STRIX_SESSION_RAM_BYTES must be an unsigned byte count");
+        limit = cli_budget ? std::min(cli_budget, bytes) : bytes;
+    }
+    const auto memory = session_memory(available);
+    // Keep headroom for an incoming image alongside the retained shares.
+    return std::min({limit, memory.available / 4U, host_memory::usable_above_floor(memory) / 2U});
+}
+
 SessionConfig session_config(const Cli& cli, const Lookup& env, std::uint64_t available,
                              bool explicit_cli, const std::string& explicit_directory) {
     auto c = session_policy(cli, env, explicit_cli);
     auto value = [&](const char* key, const char* fallback) { const char* v = env(key); return std::string(v ? v : fallback); };
-    std::uint64_t total = 0;  // unknown when the caller passes MemAvailable: the floor keeps its 4 GiB minimum
-    if (available == UINT64_MAX) {
-        available = 0;
-#ifdef _WIN32
-        MEMORYSTATUSEX m{}; m.dwLength = sizeof(m);
-        if (GlobalMemoryStatusEx(&m)) { available = m.ullAvailPhys; total = m.ullTotalPhys; }
-#else
-        const auto reading = ::strix::host_memory::read_meminfo();
-        available = reading.available; total = reading.total;
-#endif
-    }
+    const auto memory = session_memory(available);
+    available = memory.available;
     // MemAvailable is read after the model load, so it is what remains for the host; a quarter admits the six-peak
     // capture guard at the default 8256-token context on the two-node serve route (~31 GB available -> ~7.7 GB).
     // The pool never takes the shared host floor (unchanged while MemAvailable >= 4/3 of the floor).
-    const auto host_floor = ::strix::host_memory::floor_bytes(total);
+    const auto host_floor = ::strix::host_memory::floor_bytes(memory.total);
     c.ram_bytes = std::min<std::uint64_t>({8ULL << 30, available / 4, available > host_floor ? available - host_floor : 0});
     if (env("STRIX_SESSION_RAM_BYTES")) c.ram_bytes = std::stoull(value("STRIX_SESSION_RAM_BYTES", "0"));
     auto xdg = value("XDG_CACHE_HOME", "");
@@ -863,6 +903,7 @@ void apply_host_defaults(const std::string& app) {
 }
 
 std::string effective_config(const Cli& cli, const Lookup& env) {
+    (void)route::moe_grid_mode(env("STRIX_MMX_MOE_TIGHT_GRID"));
     std::ostringstream o;
     o << "app=" << cli.app << "\n"
       << "decode_exchange=" << decode_exchange_name(decode_exchange(env)) << "\n"

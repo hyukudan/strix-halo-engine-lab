@@ -65,7 +65,11 @@ private:
   std::vector<float> logits_;
   std::uint64_t windows_ = 0, verified_ = 0, accepted_ = 0;
   Checkpoint capture(const std::string &);
-  std::vector<std::uint32_t> step(std::span<const engine::Row>, std::span<const std::uint32_t> stops = {});
+  struct StepResult {
+    std::vector<std::uint32_t> picks;
+    std::vector<float> logits;
+  };
+  StepResult step(std::span<const engine::Row>, std::span<const std::uint32_t> stops = {});
   std::uint32_t draft();
 };
 bool parse_option(RunOptions &, const std::string &,

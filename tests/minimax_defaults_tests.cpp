@@ -408,6 +408,21 @@ void test_baseline() {
         check(x.item == &first ? x.value == first.on : x.value == x.item->off, std::string("baseline + explicit ") + x.item->env);
 }
 
+void test_tight_grid_modes() {
+    for (const char* value : {"0", "1", "2"}) {
+        const EnvMap env{{"STRIX_MMX_MOE_TIGHT_GRID", value}};
+        const auto config = lines(md::effective_config(md::Cli{}, lookup(env)));
+        check(config.count(std::string("STRIX_MMX_MOE_TIGHT_GRID=") + value) == 1, "grid mode visible in inspection");
+    }
+    for (const char* value : {"", "-1", "3", "2x"}) {
+        const EnvMap env{{"STRIX_MMX_MOE_TIGHT_GRID", value}};
+        bool rejected = false;
+        try { (void)md::effective_config(md::Cli{}, lookup(env)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "invalid grid mode refused before execution");
+    }
+}
+
 void test_async_group() {
     const auto minimum = md::pf_async_min_rows(nullptr);
     check(minimum == 2048, "async minimum defaults to 2048");
@@ -468,6 +483,34 @@ void test_session_inspection() {
         }
     }
 }
+void test_cohort_retention() {
+    constexpr std::uint64_t gib = 1ULL << 30U;
+    const EnvMap none, explicit_limit{{"STRIX_SESSION_RAM_BYTES", "987654321"}};
+    check(md::cohort_state_budget(lookup(none), 0, 32 * gib) == 4 * gib, "preserve ordinary cohort budget");
+    check(md::cohort_state_budget(lookup(explicit_limit), 0, 32 * gib) == 987654321U, "explicit cohort budget");
+    check(md::cohort_state_budget(lookup(explicit_limit), 76800, 32 * gib) == 76800U, "honor the tighter cap");
+    check(md::cohort_state_budget(lookup(none), 0, 5 * gib) == gib / 2 &&
+          md::cohort_state_budget(lookup(none), 0, 4 * gib) == 0, "capture headroom protects the host floor");
+    for (const char* value : {"-1", "5G", "18446744073709551616"}) {
+        const EnvMap env{{"STRIX_SESSION_RAM_BYTES", value}};
+        bool refused = false;
+        try { (void)md::cohort_state_budget(lookup(env), 0, 32 * gib); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "invalid retention limit");
+    }
+    md::Cli cli;
+    cli.model_dir = "packs/model";
+    const EnvMap exact{{md::kProductProfileEnv, "exact"}}, fast{{md::kProductProfileEnv, "fast"}};
+    const auto fields = [&](const EnvMap& env, const char* digest, std::uint64_t route = 5U) {
+        return md::cohort_cache_fields(cli, lookup(env), digest, route, 1024U, 8U);
+    };
+    const auto base = fields(exact, "pack-a");
+    check(base != fields(exact, "pack-b") && base != fields(fast, "pack-a") && base != fields(exact, "pack-a", 6),
+          "same path and capacity require the same pack, profile and effective route");
+    ++cli.capacity;
+    check(base != fields(exact, "pack-a"), "cohort state layout includes capacity");
+}
+
 void test_session_defaults() {
     // Exercise the same shared negotiated-name helper as the serving app.
     for (const bool direct_live : {false, true}) {
@@ -1603,12 +1646,14 @@ int main(int argc, char** argv) {
         test_off_switches();
         test_pair_pipeline_declaration();
         test_resolution_sources();
+        test_tight_grid_modes();
         test_baseline();
         test_host_receipt();
         test_cli();
         test_async_group();
         test_serve_preflight();
         test_session_inspection();
+        test_cohort_retention();
         test_session_defaults();
         test_session_startup();
         test_implicit_profile();
