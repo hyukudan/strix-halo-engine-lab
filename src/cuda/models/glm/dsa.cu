@@ -362,7 +362,13 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
     const bool rowk=v.row_kernels&&!ref&&!accurate&&!v.node_mimic&&v.rows<=32;
     DSA_TRY(mark(0,0,false));for(unsigned j=0;j<5;++j){
         if(j==4)DSA_TRY(iqmark(0,false));
-        if((!rowk||j==0||j==4)&&!(skip_index&&j==4))layer_decode<<<dsa_projections[j].input/16*(dsa_projections[j].output/16),256,0,s>>>(matrices[j],a.weights[j]);
+        // Only Q-A and the index query feed the indexer. Row MMA reads
+        // packed weights directly, but FP32 row projections still read
+        // the decoded matrices (including the split Q-A index branch).
+        const bool index_matrix=j==0||j==4;
+        const bool used=(!v.index_only||index_matrix)&&!(skip_index&&j==4);
+        if(used&&(!rowk||(index_matrix&&index_fp32)))
+            layer_decode<<<dsa_projections[j].input/16*(dsa_projections[j].output/16),256,0,s>>>(matrices[j],a.weights[j]);
         if(j==4)DSA_TRY(iqmark(0,true));
     }DSA_TRY(cudaGetLastError());if(accurate){
         const U16* src[5]={a.weights[0],a.weights[4],w.key,w.gate,w.head_weight};

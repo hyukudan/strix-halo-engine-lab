@@ -139,23 +139,26 @@ struct Runner {
     unsigned score_tile_count = 0;
     bool attn_legacy = std::getenv("MM_RTX_ATTN_LEGACY") != nullptr;
     bool no_tail = std::getenv("MM_RTX_NO_TAIL") != nullptr;  // A/B: 128-row tiles only (no 64-row tail core)
-    // job tables: a pinned ring copied asynchronously (a blocking cudaMemcpy per call stalled the GPU ~20x per layer);
-    // a region is reused only after the device drains at the wrap
+    // Both job tables are used on the compute stream. Retire a half-ring
+    // at a time, independently of any in-flight weight uploads.
     static constexpr std::uint32_t kJobRing = 8192;
+    static constexpr std::uint32_t kRegion = kJobRing / 2;
+    std::array<cudaEvent_t, 2> retired{};
+    unsigned region = 0;
     fp::F32Job* jobs_d;
     std::uint32_t* kv_map = nullptr;  // k/v grouped call: xmap [4R] then ymap [4R]
     int sms = [] { int n = 0; cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0); return n; }();
     fp::F32Job* jobs_h = nullptr;
     std::uint32_t ring_at = 0;
-    std::vector<std::uint32_t> ids_h, maps_h;
-    std::vector<float> wts_h;
+    std::vector<std::uint32_t> routes_h;  // ids followed by weight bits
+    std::uint32_t* maps_h = nullptr;
     unsigned max_blocks = 1;
 
     void release() {
         msa_prep.reset();
         for (void* p : {static_cast<void*>(h), static_cast<void*>(hn), static_cast<void*>(q), static_cast<void*>(k), static_cast<void*>(kv_map),
                         static_cast<void*>(iq), static_cast<void*>(ik), static_cast<void*>(attn), static_cast<void*>(part[0]),
-                        static_cast<void*>(part[1]), static_cast<void*>(g), static_cast<void*>(u), static_cast<void*>(ye), static_cast<void*>(ys),
+                        static_cast<void*>(g), static_cast<void*>(u), static_cast<void*>(ye), static_cast<void*>(ys),
                         static_cast<void*>(xt), static_cast<void*>(raw), static_cast<void*>(scratch), static_cast<void*>(scores),
                         static_cast<void*>(sel), static_cast<void*>(sel_count), static_cast<void*>(ids_d), static_cast<void*>(maps_d),
                         static_cast<void*>(row_seq), static_cast<void*>(picks_d), static_cast<void*>(score_sequences_d),
@@ -166,6 +169,12 @@ struct Runner {
         score_tile_count = 0;
         cudaFreeHost(jobs_h);
         jobs_h = nullptr;
+        cudaFreeHost(maps_h);
+        maps_h = nullptr;
+        for (auto& event : retired) {
+            cudaEventDestroy(event);
+            event = nullptr;
+        }
     }
     void alloc(std::size_t rows, unsigned mb) {
         (void)cu::plan_msa_attention(rows, attn_legacy);
@@ -190,8 +199,8 @@ struct Runner {
         iq = dalloc<float>(R * fp::kIndexQuery.stride);
         ik = dalloc<float>(R * fp::kIndexKey.stride);
         attn = dalloc<float>(R * kQ);
-        part[0] = dalloc<float>(R * kHidden);
-        part[1] = dalloc<float>(R * kHidden);
+        part[0] = dalloc<float>(2 * R * kHidden);
+        part[1] = part[0] + R * kHidden;
         g = dalloc<float>(std::max(pairs * kExpertLocal, R * kDenseLocal));
         u = dalloc<float>(std::max(pairs * kExpertLocal, R * kDenseLocal));
         ye = dalloc<float>(pairs * kHidden);
@@ -207,10 +216,10 @@ struct Runner {
         maps_d = dalloc<std::uint32_t>(3 * pairs);
         jobs_d = dalloc<fp::F32Job>(kJobRing);
         ck(cudaHostAlloc(reinterpret_cast<void**>(&jobs_h), kJobRing * sizeof(fp::F32Job), cudaHostAllocDefault), "job ring");
-        ring_at = 0;
-        ids_h.resize(R * kTopE);
-        wts_h.resize(R * kTopE);
-        maps_h.resize(3 * pairs);
+        for (auto& event : retired) ck(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "job ring event");
+        region = ring_at = 0;
+        routes_h.resize(2 * pairs);
+        ck(cudaHostAlloc(reinterpret_cast<void**>(&maps_h), 3 * pairs * sizeof(*maps_h), cudaHostAllocDefault), "route maps");
     }
     // Tile geometry depends on row partitioning. Reuse it for equal-sized cut blocks.
     void prepare_msa_geometry(std::span<const cu::SeqView> seqs, cu::select::StridedScoreCache cache) {
@@ -257,9 +266,12 @@ struct Runner {
             jobs.insert(jobs.end(), tail.begin(), tail.end());
         }
         const auto nj = static_cast<std::uint32_t>(jobs.size());
-        if (ring_at + nj > kJobRing) {
-            ck(cudaDeviceSynchronize(), "job ring wrap");
-            ring_at = 0;
+        if (nj > kRegion) throw std::invalid_argument("grouped job table exceeds ring region");
+        if (ring_at + nj > (region + 1U) * kRegion) {
+            ck(cudaEventRecord(retired[region], nullptr), "retire jobs");
+            region ^= 1U;
+            ck(cudaEventSynchronize(retired[region]), "reuse jobs");
+            ring_at = region * kRegion;
         }
         std::memcpy(jobs_h + ring_at, jobs.data(), nj * sizeof(fp::F32Job));
         ck(cudaMemcpyAsync(jobs_d + ring_at, jobs_h + ring_at, nj * sizeof(fp::F32Job), cudaMemcpyHostToDevice, nullptr), "jobs");
@@ -292,19 +304,24 @@ struct Runner {
         fp::enqueue_swiglu(g, u, g, R * inter, nullptr);
         linear(m.down, g, inter, out, kHidden);
     }
-    // The engine's f32_moe for rank r (routes in ids_h / wts_h).
-    void moe(const hx::DevRank& rw, float* out) {
+    using ExpertOffsets = std::array<std::uint32_t, kExperts + 1>;
+    // Both rank slices use the same token order, slot map and router weights.
+    ExpertOffsets prepare_routes() {
         const std::size_t n = R, pairs = n * kTopE;
-        std::array<std::uint32_t, kExperts + 1> first{};
-        for (std::size_t i = 0; i < pairs; ++i) ++first[ids_h[i] + 1];
+        // This blocking read on the compute stream also retires the previous
+        // layer's maps upload before we reuse its pinned source.
+        ck(cudaMemcpy(routes_h.data(), ids_d, 2 * pairs * sizeof(*ids_d), cudaMemcpyDeviceToHost), "routes");
+        g_ph.lap(5);
+        ExpertOffsets first{};
+        for (std::size_t i = 0; i < pairs; ++i) ++first[routes_h[i] + 1];
         for (unsigned e = 0; e < kExperts; ++e) first[e + 1] += first[e];
         std::array<std::uint32_t, kExperts> fill{};
-        std::uint32_t* xmap = maps_h.data();
-        std::uint32_t* slot = maps_h.data() + pairs;
-        float* wt = reinterpret_cast<float*>(maps_h.data() + 2 * pairs);
+        std::uint32_t* xmap = maps_h;
+        std::uint32_t* slot = maps_h + pairs;
+        std::uint32_t* wt = maps_h + 2 * pairs;
         for (std::size_t t = 0; t < n; ++t) {
-            std::array<std::pair<std::uint32_t, float>, kTopE> r;
-            for (unsigned i = 0; i < kTopE; ++i) r[i] = {ids_h[t * kTopE + i], wts_h[t * kTopE + i]};
+            std::array<std::pair<std::uint32_t, std::uint32_t>, kTopE> r;
+            for (unsigned i = 0; i < kTopE; ++i) r[i] = {routes_h[t * kTopE + i], routes_h[pairs + t * kTopE + i]};
             std::sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
             for (unsigned i = 0; i < kTopE; ++i) {
                 const std::uint32_t at = first[r[i].first] + fill[r[i].first]++;
@@ -313,7 +330,11 @@ struct Runner {
                 wt[t * kTopE + i] = r[i].second;
             }
         }
-        ck(cudaMemcpy(maps_d, maps_h.data(), 3 * pairs * 4, cudaMemcpyHostToDevice), "maps");
+        ck(cudaMemcpyAsync(maps_d, maps_h, 3 * pairs * sizeof(*maps_h), cudaMemcpyHostToDevice, nullptr), "maps");
+        return first;
+    }
+    void moe(const hx::DevRank& rw, const ExpertOffsets& first, float* out) {
+        const std::size_t n = R, pairs = n * kTopE;
         std::vector<fp::F32Job> jg, ju, jd;
         for (unsigned e = 0; e < kExperts; ++e) {
             const std::uint32_t m = first[e + 1] - first[e];
@@ -335,7 +356,11 @@ struct Runner {
     void layer(const hx::DevLayer& w, const chain::Norm* norms, unsigned L,
                const strix::attn::SelectedBlockSequence* seqs_d) {
         g_ph.mark();
-        for (unsigned r = 0; r < 2; ++r) linear(w.r[r].q, hn, kHidden, q + r * kQLocal, kQ);
+        // The first two K/V jobs already map rank-major entries to 2*t+r.
+        // Q writes that layout, O reads it and emits contiguous rank partials.
+        const auto rows = static_cast<std::uint32_t>(R);
+        std::vector<fp::F32Job> jq{job(w.r[0].q, rows), job(w.r[1].q, rows)};
+        grouped(jq, hn, kHidden, kv_map, q, kQLocal, kv_map + 4 * R);
         {  // k and v of both ranks in one call (4 x 16 CTAs at 1K instead of 4 launches of 16)
             const auto n = static_cast<std::uint32_t>(R);
             std::vector<fp::F32Job> j{job(w.r[0].k, n), job(w.r[1].k, n), job(w.r[0].v, n), job(w.r[1].v, n)};
@@ -350,15 +375,14 @@ struct Runner {
             L, static_cast<unsigned>(R), max_blocks, score_tiles_d, score_tile_count};
         cu::msa_attend(seqs_d, score_args, q, picks_d, sel, sel_count, attn, nullptr, attn_legacy);
         g_ph.lap(3);
-        for (unsigned r = 0; r < 2; ++r) linear(w.r[r].o, attn + r * kQLocal, kQ, part[r], kHidden);
+        std::vector<fp::F32Job> jo{job(w.r[0].o, rows), job(w.r[1].o, rows)};
+        grouped(jo, attn, kQLocal, kv_map + 4 * R, part[0], kHidden);
         g_ph.lap(4);
         cu::post_exchange(h, part[0], part[1], residual_d, norms, hn, R, nullptr);
         if (w.moe) {
             cu::route(hn, w.router, w.bias, R, scratch, ids_d, reinterpret_cast<float*>(ids_d + R * kTopE), nullptr);
-            ck(cudaMemcpy(ids_h.data(), ids_d, R * kTopE * 4, cudaMemcpyDeviceToHost), "ids");
-            ck(cudaMemcpy(wts_h.data(), ids_d + R * kTopE, R * kTopE * 4, cudaMemcpyDeviceToHost), "wts");
-            g_ph.lap(5);
-            for (unsigned r = 0; r < 2; ++r) moe(w.r[r], part[r]);
+            const auto first = prepare_routes();
+            for (unsigned r = 0; r < 2; ++r) moe(w.r[r], first, part[r]);
         } else {
             g_ph.lap(5);
             for (unsigned r = 0; r < 2; ++r) mlp(w.r[r].dense, kDenseLocal, part[r]);
