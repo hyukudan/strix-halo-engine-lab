@@ -2,6 +2,7 @@
 // The HIP runtime first: gemm/ref.hpp (via the block headers) uses device intrinsics in its host/device helpers.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "core/lds_barrier.hpp"
 #include "core/pointwise.hpp"
 #include <hip/hip_runtime.h>
 
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <map>
 #include <thread>
+#include <type_traits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -114,37 +116,103 @@ __device__ __forceinline__ std::uint64_t mix64(std::uint64_t z) {
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
 }
-__global__ void digest_kernel(const std::uint16_t* x, std::uint64_t n, std::uint64_t index0, unsigned long long* out) {
+// Combine unsigned maxima or modulo-2^64 digest sums, one atomic per
+// workgroup. All lanes participate in the first reduction, even on tails.
+template <class T>
+__device__ __forceinline__ T scan_wave(T v) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        const T other = __shfl_down(v, d, 32);
+        if constexpr (std::is_same_v<T, unsigned>) v = v > other ? v : other;
+        else v += other;
+    }
+    return v;
+}
+template <class T>
+__device__ __forceinline__ void commit_scan(T v, T* out) {
+    static_assert(std::is_same_v<T, unsigned> || std::is_same_v<T, unsigned long long>);
+    __shared__ T waves[8];
+    const unsigned t = threadIdx.x;
+    v = scan_wave(v);
+    if ((t & 31U) == 0) waves[t >> 5U] = v;
+    core::lds_barrier();
+    if (t < 32U) {
+        v = scan_wave(t < 8U ? waves[t] : T{0});
+        if (!t) {
+            if constexpr (std::is_same_v<T, unsigned>) atomicMax(out, v);
+            else atomicAdd(out, v);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void digest_kernel(const std::uint16_t* x, std::uint64_t n, std::uint64_t index0, unsigned long long* out) {
     std::uint64_t acc = 0;
     for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += std::uint64_t{gridDim.x} * blockDim.x)
         acc += mix64(((index0 + i) << 16) | x[i]);
-    atomicAdd(out, static_cast<unsigned long long>(acc));
+    commit_scan(static_cast<unsigned long long>(acc), out);
 }
 // Max over (row, head) of ||v||_2 of a token-major [rows][56][128] bf16 buffer (row pitch kInner), fp64 sum rounded
 // up to fp32, folded with an unsigned atomic max (non-negative floats order as their bits).
-__global__ void max_norm_kernel(const std::uint16_t* v, std::uint64_t vectors, unsigned* out) {
-    const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= vectors) return;
-    const std::uint16_t* p = v + i * kHeadDim;
+__global__ __launch_bounds__(256) void max_norm_kernel(const std::uint16_t* v, std::uint64_t vectors, unsigned* out) {
+    // Four consecutive lanes fetch one 64-byte strip. Transpose in LDS
+    // so each lane can still sum its vector in the reference dimension order.
+    static_assert(kHeadDim == 128);
+    using Strip = unsigned __attribute__((ext_vector_type(4)));
+    __shared__ Strip tile[256][4];
+    const unsigned t = threadIdx.x;
+    const std::uint64_t first = std::uint64_t{blockIdx.x} * 256U;
     double ss = 0;
-    for (unsigned d = 0; d < kHeadDim; ++d) {
-        const double x = static_cast<double>(__uint_as_float(static_cast<unsigned>(p[d]) << 16));
-        ss += x * x;
+#pragma unroll 1
+    for (unsigned d = 0; d < kHeadDim; d += 32U) {
+        Strip strip[4];
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i) {
+            const std::uint64_t r = first + t / 4U + i * 64U;
+            // Duplicating the final vector for idle lanes leaves the max unchanged.
+            const auto row = r < vectors ? r : vectors - 1U;
+            strip[i] = *reinterpret_cast<const Strip*>(v + row * kHeadDim + d + (t % 4U) * 8U);
+        }
+        if (d) core::lds_barrier();
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i) {
+            const unsigned r = t / 4U + i * 64U;
+            tile[r][(t % 4U) ^ ((r / 2U) % 4U)] = strip[i];
+        }
+        core::lds_barrier();
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i) {
+            const Strip words = tile[t][i ^ ((t / 2U) % 4U)];
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) {
+                // A BF16 square is exact in FP64, even at the exponent
+                // extremes. Fusing its addition keeps the single rounding.
+                const double x = __uint_as_float(words[j] << 16);
+                const double y = __uint_as_float(words[j] & 0xffff0000U);
+                ss = __builtin_fma(x, x, ss);
+                ss = __builtin_fma(y, y, ss);
+            }
+        }
     }
-    const float nrm = __double2float_ru(sqrt(ss));
-    atomicMax(out, __float_as_uint(nrm));
+    commit_scan(__float_as_uint(__double2float_ru(sqrt(ss))), out);
 }
 // Max bf16 magnitude bits (& 0x7fff) of the V part of the fused QKV rows [rows][3 * 7168] (V at column 2 * 7168):
 // as unsigned, NaN > Inf > every finite magnitude, so one atomic max keeps a non-finite value visible.
-__global__ void max_abs_v_kernel(const std::uint16_t* qkv, std::uint64_t rows, unsigned* out) {
+__global__ __launch_bounds__(256) void max_abs_v_kernel(const std::uint16_t* qkv, std::uint64_t rows, unsigned* out) {
     unsigned m = 0;
-    const std::uint64_t n = rows * kInner;
-    for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += std::uint64_t{gridDim.x} * blockDim.x) {
-        const std::uint64_t r = i / kInner, c = i % kInner;
-        const unsigned b = qkv[r * (3U * kInner) + 2U * kInner + c] & 0x7fffU;
-        m = b > m ? b : m;
+    // Whole CTA rows, with no division/modulo in the vector walk.
+    static_assert(kInner % (256U * 4U) == 0);
+    for (std::uint64_t r = blockIdx.x; r < rows; r += gridDim.x) {
+        const auto* v = reinterpret_cast<const uint2*>(qkv + (3U * r + 2U) * kInner);
+#pragma unroll
+        for (unsigned c = 0; c < kInner / 4U; c += 256U) {
+            const uint2 b = v[c + threadIdx.x];
+            m = max(m, b.x & 0x7fffU);
+            m = max(m, (b.x >> 16U) & 0x7fffU);
+            m = max(m, b.y & 0x7fffU);
+            m = max(m, (b.y >> 16U) & 0x7fffU);
+        }
     }
-    atomicMax(out, m);
+    commit_scan(m, out);
 }
 // x[i] = x[i] + d[i] (fp32, the adaLN E-grid injection's plain add)
 void launch_add_f32(float* x, const float* d, std::uint64_t n, hipStream_t s) {
@@ -155,17 +223,17 @@ void launch_add_f32(float* x, const float* d, std::uint64_t n, hipStream_t s) {
 }
 void launch_max_abs_v(const std::uint16_t* qkv, std::uint64_t rows, unsigned* out, hipStream_t s) {
     if (!rows) return;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, max_abs_v_kernel, dim3(512), dim3(256), 0, s, qkv, rows, out);
+    STRIX_HIP_LAUNCH_GGL(Wave32, max_abs_v_kernel, dim3(static_cast<unsigned>(std::min<std::uint64_t>(512U, rows))), dim3(256), 0, s, qkv, rows, out);
     ck(hipGetLastError(), "v scan launch");
 }
 void launch_max_norm(const std::uint16_t* v, std::uint64_t vectors, unsigned* out, hipStream_t s) {
     if (!vectors) return;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, max_norm_kernel, dim3(static_cast<unsigned>((vectors + 255) / 256)), dim3(256), 0, s, v, vectors, out);
+    STRIX_HIP_LAUNCH_GGL(Wave32, max_norm_kernel, dim3(static_cast<unsigned>((vectors + 255) / 256)), dim3(256), 0, s, v, vectors, out);
     ck(hipGetLastError(), "norm launch");
 }
 // Order-free digest of LUT lists: sum over lists l (global list id = list0 + l, x 2 + key block) and positions e of
 // mix64(mix64(id) + e * golden + entry): a rank's lists add to the other rank's into the 1-node value.
-__global__ void lut_digest_kernel(const std::int32_t* entries, const std::uint32_t* offsets, std::uint32_t lists, std::uint64_t list0, unsigned kb,
+__global__ __launch_bounds__(256) void lut_digest_kernel(const std::int32_t* entries, const std::uint32_t* offsets, std::uint32_t lists, std::uint64_t list0, unsigned kb,
     unsigned long long* out) {
     std::uint64_t acc = 0;
     for (std::uint32_t l = blockIdx.x * blockDim.x + threadIdx.x; l < lists; l += gridDim.x * blockDim.x) {
@@ -173,17 +241,17 @@ __global__ void lut_digest_kernel(const std::int32_t* entries, const std::uint32
         for (std::uint32_t e = offsets[l]; e < offsets[l + 1U]; ++e)
             acc += mix64(id + std::uint64_t{e - offsets[l]} * 0x9e3779b97f4a7c15ULL + static_cast<std::uint32_t>(entries[e]));
     }
-    atomicAdd(out, static_cast<unsigned long long>(acc));
+    commit_scan(static_cast<unsigned long long>(acc), out);
 }
 void launch_lut_digest(const std::int32_t* entries, const std::uint32_t* offsets, std::uint32_t lists, std::uint64_t list0, unsigned kb,
     unsigned long long* out, hipStream_t s) {
     if (!lists) return;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, lut_digest_kernel, dim3(64), dim3(256), 0, s, entries, offsets, lists, list0, kb, out);
+    STRIX_HIP_LAUNCH_GGL(Wave32, lut_digest_kernel, dim3(64), dim3(256), 0, s, entries, offsets, lists, list0, kb, out);
     ck(hipGetLastError(), "lut digest launch");
 }
 void launch_digest(const std::uint16_t* x, std::uint64_t n, std::uint64_t index0, unsigned long long* out, hipStream_t s) {
     if (!n) return;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, digest_kernel, dim3(512), dim3(256), 0, s, x, n, index0, out);
+    STRIX_HIP_LAUNCH_GGL(Wave32, digest_kernel, dim3(512), dim3(256), 0, s, x, n, index0, out);
     ck(hipGetLastError(), "digest launch");
 }
 
