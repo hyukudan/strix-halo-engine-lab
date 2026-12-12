@@ -3574,7 +3574,7 @@ private:
         const device_ops::WidenGraphTaps widen{input, wide_.data(), c_.tap_width(), failure_.data()};
         const auto elements = std::size_t{rows} * c_.tap_width();
         if (const auto slots = tap_ring())
-            device_ops::transform<true>(elements, device_ops::WidenRingGraphTaps{widen, slots - 1U},
+            device_ops::transform<true>(elements, device_ops::WidenRingGraphTaps{widen, slots - 1U, elements},
                                         stream_, "widen captured DFlash tap ring");
         else
             device_ops::transform<true>(elements, widen, stream_, "widen captured DFlash taps");

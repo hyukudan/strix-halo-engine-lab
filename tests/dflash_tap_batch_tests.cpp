@@ -4,6 +4,7 @@
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/dflash/post_mix_steps.hpp"
 #include "strix/spec/target_tap.hpp"
+#include "strix/core/row_index.hpp"
 
 #include <array>
 #include <cstdint>
@@ -23,6 +24,51 @@ namespace tap = strix::spec::target_tap;
 
 void check(bool condition, const char* text) {
     if (!condition) throw std::runtime_error(text);
+}
+
+void row_mapping() {
+    using strix::core::rows::RowIndex32;
+    static_assert(RowIndex32(1U, UINT32_MAX)(UINT32_MAX - 1U).row == UINT32_MAX - 1U);
+    static_assert(RowIndex32(10240U, UINT32_MAX)(20479U).column == 10239U);
+    const auto verify = [](std::uint32_t width, std::uint32_t element) {
+        const auto [row, column] = RowIndex32(width, UINT32_MAX)(element);
+        check(row == element / width && column == element % width, "row index differs from integer division");
+    };
+    for (unsigned w = 1U; w <= 129U; ++w)
+        for (unsigned i = 0U; i < 8192U; ++i) verify(w, i);
+    for (const auto w : {1U, 2U, 3U, 2047U, 2048U, 2049U, 10240U, 65537U, 0x80000000U, UINT32_MAX}) {
+        const auto boundary = RowIndex32::max_rows(w) * w;
+        for (const auto i : {0U, w - 1U, w, boundary - 1U, boundary, UINT32_MAX - 1U, UINT32_MAX}) verify(w, i);
+    }
+    std::uint32_t seed = 0x72bb15U;
+    const auto next = [&] { return seed = 1664525U * seed + 1013904223U; };
+    for (unsigned n = 0U; n < 100000U; ++n) {
+        const auto width = next() | 1U;
+        verify(width, next());
+        verify((width >> 16U) + 1U, next());
+    }
+    for (const auto width : {0U, 1U}) {
+        bool refused = false;
+        try { (void)RowIndex32(width, std::uint64_t{UINT32_MAX} + width); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "invalid launch extent admitted");
+    }
+    const std::array layers{0U};
+    const auto contract = strix::spec::TargetTapContract::post_mix_stream0(1U, 1U, layers);
+    const std::array<std::uint16_t, 2U> input{0x3f80U, 0x4000U};
+    std::array<std::uint16_t, 4U> output{};
+    unsigned failed = 0U;
+    for (const auto slots : {3U, 4U}) {
+        const auto op = tap::copy_post_mix_stream0(contract, 1U, 0U, input.data(), input.size(),
+            output.data(), UINT64_C(0x1ffffffff), slots, &failed);
+        bool refused = false;
+        try {
+            const tap::PitchedTapCopy copy{op.copy, 1U, op.elements};
+            for (std::size_t i = 0; i < op.elements; ++i) copy(i);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused == (slots == 3U), "invalid mask geometry");
+    }
+    check(output[3] == input[0] && output[0] == input[1] && !failed, "64-bit tap wrap");
 }
 
 struct Site {
@@ -215,7 +261,7 @@ void equivalent(TargetTapPoint point, unsigned padding, unsigned slots, bool non
     unsigned failed_one = 0U, failed_many = 0U;
     const auto run = [&](const auto& op, bool batch) {
         for (std::size_t i = 0U; i < op.elements; ++i) {
-            if (batch) tap::PitchedTapCopy{op.copy, std::size_t{pitch}}(i);
+            if (batch) tap::PitchedTapCopy{op.copy, std::size_t{pitch}, op.elements}(i);
             else op.copy(i);
         }
     };
@@ -236,6 +282,7 @@ void equivalent(TargetTapPoint point, unsigned padding, unsigned slots, bool non
 }  // namespace
 
 int main() {
+    row_mapping();
     steps();
     runs();
     masks();

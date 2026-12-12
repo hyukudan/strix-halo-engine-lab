@@ -93,7 +93,7 @@ public:
           contract_(TargetTapContract::at(facts_.point, facts_.hidden, facts_.streams, facts_.tap_layers)),
           stream_(stream), plane_(plane_elements(facts_, contract_)), failure_(1U), failure_host_(1U),
           fence_(stream), ledger_(contract_.tap_count(), facts_.max_positions, facts_.tap_ring),
-          batch_(facts_.tap_batch ? facts_.tap_slots() : 1U) {
+          batch_(facts_.tap_batch ? std::min(facts_.tap_slots(), core::rows::RowIndex32::max_rows(contract_.hidden)) : 1U) {
         if (facts_.tap_layers.size() > 32U) throw std::invalid_argument("post-mix taps: more than 32 tapped layers");
         // block_input reads the layer after the tapped one: that layer must exist.
         if (facts_.point == TargetTapPoint::block_input)
@@ -190,12 +190,12 @@ private:
         // producer stream.
         if (span.restart) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), producer);
         const auto launch = [&](const auto& op) {
-            if (run.pitch == bytes || count == 1U) {
+            if (!facts_.tap_batch && !facts_.tap_ring) {
                 device_ops::transform(op.elements, op.copy, producer, "post-mix target tap");
             } else {
-                device_ops::transform(op.elements, target_tap::PitchedTapCopy{op.copy, run.pitch / element_bytes},
-                                      producer, "post-mix pitched target tap");
-                ++pitched_;
+                const target_tap::PitchedTapCopy planned{op.copy, run.pitch / element_bytes, op.elements};
+                device_ops::transform(op.elements, planned, producer, "post-mix pitched target tap");
+                if (count > 1U && run.pitch != bytes) ++pitched_;
             }
             ++launches_;
             stored_ += count;
@@ -251,6 +251,7 @@ public:
     // rows of serve::enqueue_resident_hip_dense with packed = false, and a PackedProjector's short-row schedule), so
     // a padded launch stores the eager launch's bits. 0 (no graph) unless the binding admits the draft graph.
     [[nodiscard]] unsigned graph_context_rows() const noexcept {
+        if (facts_.tap_ring && contract_.tap_width() > UINT32_MAX / core::gemv_rows::max_rows) return 0U;
         return facts_.draft_graph ? core::gemv_rows::max_rows : 0U;
     }
     // Every device address a captured pass reads through this target: the lent tables, the head image, the projector

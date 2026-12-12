@@ -16,7 +16,10 @@ python3 -B tools/bench/post_mix_ab.py --binary build/strix-hip-decode-token \
 Inspect `build.json` and both CSV inventories. The five added kernel forms must be present in the
 engine and the no-model fixture, wave32 with no private segment, dynamic stack or register spills.
 The repository-wide scratch guard still applies separately. Inspect compiler occupancy and generated
-instructions for the build being measured.
+instructions for the build being measured. Check the planned copies and ring graph reader for a
+high-word multiply and remainder correction in the row mapping. The stream mean still divides
+the FP32 sum by the stream count. Compare the original kernel code with a same-compiler build
+from before the change.
 
 For a device run, set `POWER` to the observed power policy and limit. The harness reads the running
 kernel and IOMMU PerfOpt setting. It never writes system settings. Use `--fixture-only --power "$POWER"`

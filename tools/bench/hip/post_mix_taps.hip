@@ -67,7 +67,7 @@ void graph_check(const df::PostMixState& state, const std::vector<std::uint16_t>
     Graph g;
     check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "start graph");
     if (state.facts().tap_ring)
-        df::device_ops::transform<true>(block * width, df::row_ops::WidenRingGraphTaps{widen, slots - 1U},
+        df::device_ops::transform<true>(block * width, df::row_ops::WidenRingGraphTaps{widen, slots - 1U, block * width},
                                         stream, "record ring");
     else
         df::device_ops::transform<true>(block * width, widen, stream, "record flat");

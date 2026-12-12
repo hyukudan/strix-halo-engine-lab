@@ -256,11 +256,11 @@ void test_draft_graph_metadata() {
         std::array<float, block * pitch> actual{};
         actual.fill(-1.0F);
         failure = 1U;
-        run(actual.size(), WidenRingGraphTaps{{&replay, actual.data(), pitch, &failure}, block - 1U});
+        run(actual.size(), WidenRingGraphTaps{{&replay, actual.data(), pitch, &failure}, block - 1U, actual.size()});
         expect(failure == 0U && actual == wide && replay.tap_begin == 11U, "wrapped graph reads the same live rows");
         replay.clear_failure = false;
         failure = 1U;
-        run(actual.size(), WidenRingGraphTaps{{&replay, actual.data(), pitch, &failure}, block - 1U});
+        run(actual.size(), WidenRingGraphTaps{{&replay, actual.data(), pitch, &failure}, block - 1U, actual.size()});
         expect(failure == 1U && actual == wide, "wrapped graph retains an eager failure");
         failure = 0U;
         std::array<std::uint16_t, ring_slots * pitch> ring_k{}, ring_v{};

@@ -34,6 +34,12 @@ The schedules remain experimental pending same-build device checks. None changes
   generation, layer and element type. Flush before the target reuses its step storage. Discontinuities
   split runs. Compare `taps.rows` with `taps.launches` and check `taps.pitched` for padded allocations.
   A serial producer can have equal row and launch counts with this switch enabled.
+  The ring and batch copies and the ring graph reader use a shared integer
+  [row index](../../../include/strix/core/row_index.hpp). The host computes an exact division plan
+  once per launch. A high-word product and at most one remainder correction recover the local
+  coordinates. Runs split before the element count exceeds 32 bits. Wider graph shapes stay eager.
+  A power-of-two mask wraps only the physical slot. Source pitches and address arithmetic retain
+  their full width.
 * **Prompt tail.** The server receives a new prompt length at admission. Keep position zero as a sequence
   marker and skip rows before the first draft's window. On a long prompt, even the row-context lookups
   of an early tile can be skipped after inspecting its first row. CLI already limits copies to that suffix.
