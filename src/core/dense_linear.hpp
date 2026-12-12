@@ -5,7 +5,7 @@
 #include "strix/exec/cohort_limits.hpp"
 // Dense decode projection binding of the shared small-row sweep (gemv_rows_direct.inc) to the shared
 // BF16 / Q8_0 chunk decoders (weight_decode.hpp). out[r][o] = sum_k W[o][k] * x[r][k], rows 1..16.
-// Epilogue kinds: store, or SiLU(gate) * up over two matrices that share every activation read.
+// Epilogue kinds include store, accumulate into FP32, and SiLU(gate) * up over two matrices sharing activation reads.
 // Home: shared (core): no model names; qwen35 binds it, Gemma4/Qwen4 can later.
 #include <array>
 #include <charconv>
@@ -174,7 +174,7 @@ inline constexpr unsigned kChunkGridMaxBlocks = 64U;
 namespace strix::core::dense_linear {
 
 enum class Epilogue : std::uint8_t { store, silu_mul, store_tight_rows, store_tight_rows_bf16, store_mapped, store_gathered,
-                                     store_gathered_bf16 };
+                                     store_gathered_bf16, accumulate };
 
 struct View {
     const std::uint8_t* data;
@@ -239,6 +239,7 @@ __device__ __forceinline__ void body(View w, View up, const float* x, float* out
 #define GEMV_ROWS_STORE(row, o, sa, sb)                                                                             \
     if (lane == 0 && (o) < outputs && (row) < nrows) {                                                              \
         if constexpr (paired_store) pair_store(out, o, sa, sb);                                                     \
+        else if constexpr (Ep == Epilogue::accumulate) out[std::size_t(row) * outputs + (o)] += (sa);              \
         else out[std::size_t(gather ? out_rows[(row)] : (row)) * outputs + (o)] =                                   \
             Ep == Epilogue::silu_mul ? silu(sa) * (sb) :                                                            \
             (Ep == Epilogue::store_tight_rows_bf16 || Ep == Epilogue::store_gathered_bf16)                          \
