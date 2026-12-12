@@ -418,29 +418,18 @@ struct DistAccel::Impl {
     bool sparse_on = false;
     spz::Params spp;
     std::uint32_t sp_call = 0, sp_P = 0;
-    std::size_t sp_bytes_kc = 0, sp_bytes_q = 0, sp_blocks = 0;
-    Buf kc, qbar, thrb, st, mv, lut_err, dummy, lutd;
+    Buf kc, qbar, thrb, st, mv, lut_err, lutd, reports;
+    spz::DeviceLut lut[2];  // stream-owned scratch, independent of the number of layers
     void bind_sparse(std::uint32_t S, std::uint32_t r, std::uint32_t nb) {
         const std::size_t KT = (S + 63U) / 64U, QB = (r + 63U) / 64U + 1U;
-        if (KT * kInner * 2U > sp_bytes_kc) {
-            kc = Buf(KT * kInner * 2U);
-            sp_bytes_kc = KT * kInner * 2U;
-        }
-        if (QB * kInner * 4U > sp_bytes_q) {
-            qbar = Buf(QB * kInner * 4U);
-            thrb = Buf(QB * kHeads * 4U);
-            sp_bytes_q = QB * kInner * 4U;
-        }
-        if (!st.bytes()) {
-            st = Buf(4U * kInner * 4U);
-            mv = Buf(2U * kInner * 4U);
-            lut_err = Buf(4U);
-            dummy = Buf(16U);
-        }
-        if (nb > sp_blocks) {
-            lutd = Buf(std::size_t{nb} * 2U * 8U);
-            sp_blocks = nb;
-        }
+        kc.reserve(KT * kInner * 2U);
+        qbar.reserve(QB * kInner * 4U);
+        thrb.reserve(QB * kHeads * 4U);
+        st.reserve(4U * kInner * 4U);
+        mv.reserve(2U * kInner * 4U);
+        lut_err.reserve(4U);
+        lutd.reserve(std::size_t{nb} * 2U * 8U);
+        reports.reserve(std::size_t{nb} * 2U * sizeof(spz::LutReport));
     }
     bool turbo_on() const { return T != nullptr; }
     bool fbc_on() const { return fbc_enabled; }
@@ -688,8 +677,6 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
     spz::Geometry geo{};
     const bool sparse_fw = A && A->sparse_on && !(geo = spz::geometry(sp.S, A->sp_P)).dense;
     std::uint32_t qi0 = 0, qi1 = 0, qt0 = 0, qt1 = 0;
-    std::vector<std::uint64_t> lut_entries;
-    std::vector<spz::DeviceLut> lut_keep;  // alive until the forward's final sync
     if (sparse_fw) {
         if (geo.cut != sp.cut) throw std::invalid_argument("h3 dist sparse: the rank split must be Split::sparse(S) (cut 128 floor(S / 256))");
         A->bind_sparse(sp.S, n, nblocks);
@@ -699,7 +686,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         qi1 = (r0 + n + 63U) / 64U;
         qt0 = r0 / 128U;
         qt1 = (r0 + n + 127U) / 128U;
-        lut_entries.assign(nblocks, 0);
+        ck(hipMemsetAsync(A->reports.as<void>(), 0, std::size_t{nblocks} * 2U * sizeof(spz::LutReport), s), "report reset");
         A->last.sparse = true;
         A->last.sparse_call = A->sp_call;
     }
@@ -984,20 +971,19 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                     spz::launch_key_centroids(kb, kSW, geo, j0, j1, kcb + std::size_t{j0} * kSW, s);
                     spz::launch_stats_partial(kcb + std::size_t{j0} * kSW, j1 - j0, st + std::size_t{b} * 2U * kSW, st + std::size_t{b} * 2U * kSW + kSW, s);
                 }
+                // The transport orders the producer and consumer on s.
+                // Match both indices in the checked identity (also carried
+                // by direct transfers). No temporary host vectors or fences.
+                if (role.world == 2U) {
+                    const strix::dist::Tag stats_tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xAAU,
+                        (std::uint64_t{A->sp_call} << 32U) | i};
+                    I.in_flight = true;
+                    I.comm->start(s, st + std::size_t{role.block()} * 2U * kSW, 2U * kSW * sizeof(float), stats_tag);
+                }
                 spz::launch_query_centroids(I.q.as<std::uint16_t>(), kSW, geo, qi0, qi1, qbar, s);
                 if (role.world == 2U) {
-                    const unsigned own = role.block(), peer = role.peer_block();
-                    std::vector<std::uint32_t> mine(2U * kSW + 2U), theirs(mine.size(), 0U);
-                    ck(hipMemcpyAsync(mine.data(), st + std::size_t{own} * 2U * kSW, 2U * kSW * 4U, hipMemcpyDeviceToHost, s), "stats d2h");
-                    ck(hipStreamSynchronize(s), "stats");
-                    mine[2U * kSW] = A->sp_call;
-                    mine[2U * kSW + 1U] = i;
-                    I.comm->exchange_host(std::as_bytes(std::span<const std::uint32_t>(mine)), std::as_writable_bytes(std::span<std::uint32_t>(theirs)),
-                        strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xAAU, I.request++});
-                    if (theirs[2U * kSW] != mine[2U * kSW] || theirs[2U * kSW + 1U] != mine[2U * kSW + 1U])
-                        throw std::runtime_error("h3 dist sparse: the ranks are at different model calls / layers (dense window)");
-                    ck(hipMemcpyAsync(st + std::size_t{peer} * 2U * kSW, theirs.data(), 2U * kSW * 4U, hipMemcpyHostToDevice, s), "stats h2d");
-                    ck(hipStreamSynchronize(s), "stats");  // `theirs` goes out of scope
+                    I.comm->finish(s, st + std::size_t{role.peer_block()} * 2U * kSW);
+                    I.in_flight = false;
                 }
                 pm(kpSparse);
             }
@@ -1031,14 +1017,14 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             auto sparse_partial = [&](unsigned b, const attn::KeyBlock& blk) {
                 std::uint32_t j0, j1;
                 ktiles(b, j0, j1);
-                spz::DeviceLut lut = spz::build_lut(geo, A->spp, qt0, qt1, qbar, thr, j0, j1, kcb + std::size_t{j0} * kSW, s);
-                const spz::BlockLut bl{lut.entries_n ? lut.entries.as<std::int32_t>() : A->dummy.as<std::int32_t>(), lut.offsets.as<std::uint32_t>(), j0};
+                auto& lut = A->lut[b];
+                const std::size_t index = std::size_t{i} * 2U + b;
+                spz::enqueue_lut(lut, A->reports.as<spz::LutReport>() + index, geo, A->spp, qt0, qt1, qbar, thr,
+                    j0, j1, kcb + std::size_t{j0} * kSW, s);
+                const spz::BlockLut bl{lut.entries.as<std::int32_t>(), lut.offsets.as<std::uint32_t>(), j0};
                 spz::launch_sparse_partials(Q, &blk, &bl, 1, P, b, A->lut_err.as<unsigned>(), sv);
-                if (lut.entries_n)
-                    launch_lut_digest(lut.entries.as<std::int32_t>(), lut.offsets.as<std::uint32_t>(), (qt1 - qt0) * spz::kHeads,
-                        std::uint64_t{qt0} * spz::kHeads, b, A->lutd.as<unsigned long long>() + std::size_t{i} * 2U + b, s);
-                lut_entries[i] += lut.entries_n;
-                lut_keep.push_back(std::move(lut));
+                launch_lut_digest(bl.entries, bl.offsets, (qt1 - qt0) * spz::kHeads, std::uint64_t{qt0} * spz::kHeads,
+                    b, A->lutd.as<unsigned long long>() + index, s);
             };
             if (role.world == 2U) {
                 const unsigned own = role.block(), peer = role.peer_block();
@@ -1195,6 +1181,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         if (A && A->sparse_on && !reused) ++A->sp_call;  // an FBC-reused call does not advance the dense window
         if (opt.timing) ck(hipEventRecord(ev.back(), s), "event record");
         ck(hipStreamSynchronize(s), "forward");
+        if (I.comm) I.comm->check_exchanges();
     } catch (const std::exception& e) {
         // stop the transport's submission before any buffer or event can be released, then drain the GPU
         I.fail(e.what());
@@ -1236,7 +1223,11 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             unsigned le = 0;
             ck(hipMemcpy(&le, A->lut_err.as<void>(), 4, hipMemcpyDeviceToHost), "lut errors");
             brows += le;
-            A->last.lut_entries = lut_entries;
+            std::vector<spz::LutReport> reports(std::size_t{nblocks} * 2U);
+            ck(hipMemcpy(reports.data(), A->reports.as<void>(), reports.size() * sizeof(spz::LutReport), hipMemcpyDeviceToHost), "lut counts");
+            A->last.lut_entries.resize(nblocks);
+            for (std::uint32_t k = 0; k < nblocks; ++k)
+                A->last.lut_entries[k] = std::uint64_t{reports[2U * k].entries} + reports[2U * k + 1U].entries;
             std::vector<unsigned long long> d(std::size_t{nblocks} * 2U);
             ck(hipMemcpy(d.data(), A->lutd.as<void>(), d.size() * 8U, hipMemcpyDeviceToHost), "lut digests");
             A->last.lut_digest.assign(nblocks, 0);

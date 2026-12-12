@@ -46,16 +46,10 @@ class SparseAttention {
 public:
     explicit SparseAttention(Params p = {}) : p_(p) {
         if (!(p.tau == p.tau)) throw std::invalid_argument("h3 sparse: tau NaN");
-        dev::check(hipMalloc(&lut_errors_, 4), "malloc");
-        dev::check(hipMemset(lut_errors_, 0, 4), "memset");
-        dev::check(hipMalloc(&dummy_, 16), "malloc");
+        dev::check(hipMemset(lut_errors_.as<void>(), 0, sizeof(unsigned)), "memset");
     }
     SparseAttention(const SparseAttention&) = delete;
     SparseAttention& operator=(const SparseAttention&) = delete;
-    ~SparseAttention() {
-        static_cast<void>(hipFree(lut_errors_));
-        static_cast<void>(hipFree(dummy_));
-    }
     const Params& params() const { return p_; }
     const SparseTelemetry& telemetry() const { return tele_; }
     void begin_run() {
@@ -69,15 +63,32 @@ public:
         layer_ = 0;
         in_forward_ = true;
         tele_.layer_density.clear();
+        pending_.clear();
     }
     void end_forward(hipStream_t s) {
         if (!in_forward_) throw std::logic_error("h3 sparse: end_forward without begin_forward");
         in_forward_ = false;
         ++call_;
+        // Each report pair is written by the two scans. Copy the pages
+        // once per forward alongside the existing LUT violation check.
+        host_.resize(2U * pending_.size());
+        for (std::size_t i = 0; i < pending_.size(); i += kPage) {
+            const auto bytes = 2U * std::min(kPage, pending_.size() - i) * sizeof(LutReport);
+            dev::check(hipMemcpyAsync(host_.data() + 2U * i, reports_[i / kPage].as<void>(), bytes, hipMemcpyDeviceToHost, s), "reports");
+        }
         unsigned errs = 0;
-        dev::check(hipMemcpyAsync(&errs, lut_errors_, 4, hipMemcpyDeviceToHost, s), "copy");
+        dev::check(hipMemcpyAsync(&errs, lut_errors_.as<void>(), sizeof(errs), hipMemcpyDeviceToHost, s), "copy");
         dev::check(hipStreamSynchronize(s), "sync");
         if (errs) throw std::runtime_error("h3 sparse: " + std::to_string(errs) + " LUT contract violations");
+        for (std::size_t i = 0; i < pending_.size(); ++i) {
+            const auto &a = host_[2U * i], &b = host_[2U * i + 1U];
+            const double density = (static_cast<double>(a.entries) + b.entries) / pending_[i].slots;
+            ++tele_.sparse_calls;
+            tele_.density_sum += density;
+            tele_.union_sum += a.union_sum + b.union_sum;
+            tele_.parts_sum += a.parts_sum + b.parts_sum;
+            tele_.layer_density[pending_[i].layer] = density;
+        }
     }
     // FBC reuse after block 0: close the forward WITHOUT advancing the model-call counter.
     void abandon_forward() {
@@ -132,44 +143,43 @@ public:
         launch_stats_finalize(st, st + W, st + 2 * W, st + 3 * W, g.KT, mean, var, s);
         launch_query_centroids(q, W, g, 0, g.KT, qbar_.as<float>(), s);
         launch_thresholds(qbar_.as<float>(), g.KT, mean, var, p_.tau, thr_.as<float>(), s);
-        const DeviceLut l0 = build_lut(g, p_, 0, g.QT, qbar_.as<float>(), thr_.as<float>(), 0, jc, kc, s);
-        const DeviceLut l1 = build_lut(g, p_, 0, g.QT, qbar_.as<float>(), thr_.as<float>(), jc, g.KT, kc + static_cast<std::size_t>(jc) * W, s);
-        const BlockLut luts[2] = {BlockLut{l0.entries_n ? l0.entries.as<std::int32_t>() : dummy_, l0.offsets.as<std::uint32_t>(), 0},
-                                  BlockLut{l1.entries_n ? l1.entries.as<std::int32_t>() : dummy_, l1.offsets.as<std::uint32_t>(), jc}};
+        const std::size_t idx = pending_.size();
+        if (idx / kPage >= reports_.size()) reports_.emplace_back(2U * kPage * sizeof(LutReport));
+        auto* report = reports_[idx / kPage].as<LutReport>() + 2U * (idx % kPage);
+        const auto* qb = qbar_.as<float>();
+        const auto* th = thr_.as<float>();
+        enqueue_lut(lut_[0], report, g, p_, 0, g.QT, qb, th, 0, jc, kc, s);
+        enqueue_lut(lut_[1], report + 1, g, p_, 0, g.QT, qb, th, jc, g.KT, kc + static_cast<std::size_t>(jc) * W, s);
+        const BlockLut luts[2] = {{lut_[0].entries.as<std::int32_t>(), lut_[0].offsets.as<std::uint32_t>(), 0},
+                                  {lut_[1].entries.as<std::int32_t>(), lut_[1].offsets.as<std::uint32_t>(), jc}};
         float* o = part_.as<float>();
         const attn::Partials parts{o, o + static_cast<std::size_t>(2) * kHeads * rows * kDim, rows, kHeads, kDim, bound_rows};
         const attn::Queries qq{q, kDim, W, rows, kHeads, kDim};
         const attn::KeyBlock blocks[2] = {attn::KeyBlock{k, vt, kDim, W, kDim * vt_pitch, vt_pitch, g.cut},
                                           attn::KeyBlock{k + static_cast<std::size_t>(g.cut) * W, vt + g.cut, kDim, W, kDim * vt_pitch, vt_pitch, keys - g.cut}};
-        launch_sparse_partials(qq, blocks, luts, 2, parts, 0, lut_errors_, s);
+        launch_sparse_partials(qq, blocks, luts, 2, parts, 0, lut_errors_.as<unsigned>(), s);
         attn::launch_merge(parts, 2, attn::Output{out, nullptr, W, nullptr}, s);
-        dev::check(hipStreamSynchronize(s), "sync");  // the LUT buffers (l0 / l1) are freed at scope exit
-        const double dens = static_cast<double>(l0.entries_n + l1.entries_n) / (static_cast<double>(g.QT) * kHeads * g.KT);
-        ++tele_.sparse_calls;
-        tele_.density_sum += dens;
-        tele_.union_sum += l0.union_sum + l1.union_sum;
-        tele_.parts_sum += l0.parts_sum + l1.parts_sum;
-        tele_.layer_density.push_back(dens);
+        // A later layer can reuse the workspace only after this stream's
+        // partial reads. No per-layer host fence or deferred buffer list.
+        pending_.push_back(Pending{layer, static_cast<double>(g.QT) * kHeads * g.KT});
+        tele_.layer_density.push_back(0.0);
     }
 
 private:
     Params p_;
     std::uint32_t P_ = 0, layer_ = 0, call_ = 0;
     bool in_forward_ = false;
-    unsigned* lut_errors_ = nullptr;
-    std::int32_t* dummy_ = nullptr;
     SparseTelemetry tele_;
-    struct Grow {
-        dev::Buf b;
-        std::size_t bytes = 0;
-        void need(std::size_t n) {
-            if (n <= bytes) return;
-            b = dev::Buf(n);
-            bytes = n;
-        }
-        template <class T> T* as() const { return b.as<T>(); }
+    dev::Buf lut_errors_{sizeof(unsigned)}, kc_, qbar_, st_, mv_, thr_, part_;
+    DeviceLut lut_[2];
+    struct Pending {
+        std::uint32_t layer;
+        double slots;
     };
-    Grow kc_, qbar_, st_, mv_, thr_, part_;
+    static constexpr std::size_t kPage = 64;
+    std::vector<Pending> pending_;
+    std::vector<dev::Buf> reports_;
+    std::vector<LutReport> host_;
 };
 
 }  // namespace strix::h3::levers::sparse
