@@ -1,0 +1,281 @@
+// Real Direct worker and LinuxGpuQueue against a scripted ioctl endpoint.
+// The HIP stub models event ordering and coherent words, never DMA visibility.
+#include "dist_gpu_queue_fixture.hpp"
+#include "strix/dist/gpu_direct.hpp"
+#include "strix/dist/gpu_direct_copy.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+namespace {
+using namespace strix::dist;
+using namespace strix::test::gpu_queue;
+using namespace std::chrono_literals;
+
+struct Script {
+    std::array<Endpoint, 2> endpoints;
+    std::thread::id caller = std::this_thread::get_id();
+    unsigned creations = 0, fail_create = 0;
+    std::vector<hipEvent_t> producers;
+    std::vector<unsigned> polls;
+    std::vector<std::uint64_t> retired_at;
+    unsigned delay = 0, retries = 0, stopped = 0, heads = 0, early_preposts = 0;
+    unsigned tx_submits = 0, rx_retires = 0;
+    std::atomic<unsigned> queries{0}, caller_queries{0};
+    std::atomic<bool> witnessed{false}, hold{false}, unexpected_query{false};
+    bool tx_first = true, on_receive = false, fault = false, stall = false;
+    bool hold_first_scatter = false;
+    std::uint64_t* produced = nullptr;
+    bool unsafe_tx = false;
+    std::array<std::vector<std::byte>, 4> arenas;
+    std::uint64_t flag() const {
+        return __atomic_load_n(static_cast<const std::uint64_t*>(stub_signal), __ATOMIC_ACQUIRE);
+    }
+
+    strix::transport::GpuQueueSyscall ioctl(unsigned ring, unsigned long command, void* arg) {
+        auto& side = endpoints[ring].side;
+        if (command == SGU_IOC_EVENT) {
+            polls.push_back(ring);
+            if (ring == 1 && delay) { --delay; return {-1, EAGAIN}; }
+        } else if (command == SGU_IOC_RETIRE) {
+            auto& action = *static_cast<sgu_action*>(arg);
+            if (action.direction == SGU_DIRECTION_TX) retired_at.push_back(flag());
+            else ++rx_retires;
+        } else if (command == SGU_IOC_STOP) ++stopped;
+        else if (command == SGU_IOC_SUBMIT && retries) { --retries; return {-1, EAGAIN}; }
+        const auto result = side.ioctl(command, arg);
+        if (command != SGU_IOC_SUBMIT || result.result) return result;
+        const auto& action = *static_cast<sgu_action*>(arg);
+        auto& op = side.ops.at(action.handle);
+        if (action.direction == SGU_DIRECTION_RX) {
+            if (action.sequence == 2 && !tx_submits) {
+                ++heads;
+                if (!witnessed.load()) ++early_preposts;
+                if (hold_first_scatter && heads == 2) __atomic_store_n(produced, std::uint64_t{1}, __ATOMIC_RELEASE);
+            }
+            if (on_receive) side.complete(op, false);
+        } else {
+            ++tx_submits;
+            unsafe_tx |= !witnessed.load();
+            if (tx_first) side.complete(op, false);
+            if (!stall && !on_receive) {
+                for (auto& [key, rx] : side.ops) {
+                    if (rx.prep.operation.direction == SGU_DIRECTION_RX && rx.prep.operation.sequence == action.sequence)
+                        side.complete(rx, fault);
+                }
+            }
+            if (!tx_first) side.complete(op, false);
+        }
+        return result;
+    }
+    std::unique_ptr<GpuDirectLinks> open(unsigned rings = 2, std::chrono::milliseconds timeout = 5s);
+};
+Script* test = nullptr;
+
+std::unique_ptr<GpuDirectLinks> Script::open(unsigned rings, std::chrono::milliseconds timeout) {
+    test = this;
+    stub_create = [](hipEvent_t* e, unsigned flags) {
+        require((flags & hipEventReleaseToSystem) != 0, "missing release to system");
+        if (++test->creations == test->fail_create) return hipErrorOutOfMemory;
+        *e = new StubEvent{false, flags};
+        if (test->creations % 2U) test->producers.push_back(*e);
+        return hipSuccess;
+    };
+    stub_query = [](hipEvent_t event) {
+        require(event->recorded, "an unrecorded event was queried");
+        if (test->caller == std::this_thread::get_id()) {
+            ++test->caller_queries;
+            if (test->hold.load()) test->unexpected_query.store(true);
+        } else if (std::find(test->producers.begin(), test->producers.end(), event) != test->producers.end()) {
+            ++test->queries;
+            if (test->hold.load()) return hipErrorNotReady;
+            test->witnessed.store(true);
+        }
+        return hipSuccess;
+    };
+    std::vector<GpuDirectLink> links;
+    for (unsigned j = 0; j < rings; ++j) {
+        auto& endpoint = endpoints[j];
+        endpoint.io.ioctl_call = [this, j](auto cmd, auto* arg) { return ioctl(j, cmd, arg); };
+        endpoint.io.ioctl_owned = endpoint.io.ioctl_call;
+        auto& tx = arenas[j * 2U];
+        auto& rx = arenas[j * 2U + 1U];
+        tx.resize(ring_frames * SGU_FRAME_BYTES);
+        rx.resize(tx.size());
+        links.push_back({std::to_string(j), endpoint.io, endpoint.expected, {tx.data(), rx.data(), Endpoint::pool()}});
+    }
+    return gpu_direct_exchange(std::move(links), {1, 2, timeout});
+}
+
+void exchange(DeviceExchange& direct, std::size_t bytes = 8192, ExchangeDirection dir = ExchangeDirection::both) {
+    // The device stub never accesses the payload.
+    static std::uint64_t data = 0;
+    require(direct.use_direction(dir), "direction unavailable");
+    direct.start(nullptr, dir == ExchangeDirection::receive ? nullptr : &data, bytes, {});
+    direct.finish(nullptr, dir == ExchangeDirection::send ? nullptr : &data);
+}
+
+void ordering(bool lazy) {
+    ::setenv("STRIX_DIST_GPU_LAZY_TX", lazy ? "1" : "0", 1);
+    Script script;
+    script.delay = 3;
+    script.retries = 2;
+    auto direct = script.open();
+    exchange(*direct);
+    direct->quiesce(nullptr);
+    require(script.queries == 1 && !script.unsafe_tx, "no-hint TX escaped its event");
+    require(script.polls == std::vector<unsigned>({0, 1, 0, 1, 1, 1, 1}), "EVENT over-drain, starvation or landed ring re-poll");
+    require(script.retired_at == std::vector<std::uint64_t>({1, 1}), "TX retired before RX release");
+    require(script.flag() == 1 && direct->stats().eagain_retries == 2, "wrong publication or retry count");
+}
+
+void lazy_and_one_way() {
+    ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
+    Script script;
+    script.tx_first = false;
+    auto direct = script.open(1);
+    exchange(*direct);
+    direct->quiesce(nullptr);
+    require(script.polls.size() == 2 && script.retired_at.size() == 1, "quiesce did not reap lazy TX");
+    exchange(*direct, 128, ExchangeDirection::send);
+    direct->quiesce(nullptr);
+    require(script.flag() == 1 && script.retired_at.size() == 2, "TX-only transfer published RX");
+    script.on_receive = true;
+    exchange(*direct, 128, ExchangeDirection::receive);
+    direct->quiesce(nullptr);
+    require(script.flag() == 3 && script.queries == 2, "RX-only transfer witnessed TX or missed release");
+    exchange(*direct, 128, ExchangeDirection::send);
+    exchange(*direct, 128, ExchangeDirection::send);
+    const auto at_finish = script.caller_queries.load();
+    direct->quiesce(nullptr);
+    require(script.caller_queries == at_finish, "TX-only reuse waited for an old RX event");
+    require(script.flag() == 3 && script.queries == 4 && script.rx_retires == 2, "directional slot reuse");
+    require(direct->stats().one_way == 4 && !script.unsafe_tx, "one-way TX or statistics");
+}
+
+void prepost(bool gap) {
+    ::setenv("STRIX_DIST_GPU_GAP_PREPOST", gap ? "1" : "0", 1);
+    Script script;
+    // The first scatter will never signal unless the worker submits both
+    // following receives before waiting for the producer record.
+    script.hold_first_scatter = gap;
+    auto direct = script.open();
+    direct->expect_next(8192, 2);
+    exchange(*direct);
+    direct->expect_next(128, 1);
+    exchange(*direct);
+    exchange(*direct, 128);
+    direct->quiesce(nullptr);
+    require(script.heads == 2 && script.early_preposts == (gap ? 2U : 0U), "next RX placement");
+    require(!script.unsafe_tx && script.queries == 3, "unwitnessed duplex TX");
+    require(direct->stats().preposted == 2 && !direct->stats().prepost_misses, "prepost not consumed");
+    require(script.rx_retires == 2, "narrowing a prepost stranded the old second ring");
+    direct->expect_next(128, 1);
+    exchange(*direct, 128);
+    direct->quiesce(nullptr);
+    require(direct->stats().exchanges == 5 && script.retired_at.size() == 7, "final prepost or lazy TX leaked");
+}
+
+void batches() {
+    Script script;
+    auto direct = script.open(1);
+    exchange(*direct, 324U * 1024U);
+    direct->quiesce(nullptr);
+    require(script.polls.size() == 4 && script.retired_at == std::vector<std::uint64_t>{1},
+            "partial EVENT counted as completion or drained past the last batch");
+}
+
+void contention() {
+    Script script;
+    auto direct = script.open(1);
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> trace(std::tmpfile(), &std::fclose);
+    require(trace != nullptr, "trace file");
+    direct->set_trace(trace.get());
+    script.hold = true;
+    exchange(*direct, 65536);
+    std::jthread release([&] {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (script.queries.load() < 500 && std::chrono::steady_clock::now() < deadline)
+            (void)direct->stats();
+        script.hold = false;
+    });
+    direct->quiesce(nullptr);
+    release.join();
+    require(!script.unexpected_query && script.caller_queries && script.queries >= 500, "caller contended with worker");
+    bool refused = false;
+    try { direct->set_trace(nullptr); } catch (const std::logic_error&) { refused = true; }
+    require(refused, "late replacement of live events");
+    direct.reset();
+}
+
+void failures() {
+    for (const auto* key : {"STRIX_DIST_GPU_AWAKE_CPUS", "STRIX_DIST_GPU_SPIN_US", "STRIX_DIST_GPU_BLOCK_WAIT",
+                            "STRIX_DIST_GPU_RX_LEAD_US", "STRIX_DIST_GPU_EVENT_WITNESS"}) {
+        ::setenv(key, std::string_view(key) == "STRIX_DIST_GPU_EVENT_WITNESS" ? "0" : "1,bad", 1);
+        Script script;
+        bool rejected = false;
+        try { auto direct = script.open(1); } catch (const std::invalid_argument&) { rejected = true; }
+        ::unsetenv(key);
+        require(rejected && !script.creations, "unsafe policy accepted");
+    }
+    for (unsigned i = 1; i <= 4; ++i) {
+        Script script;
+        script.fail_create = i;
+        bool rejected = false;
+        try { auto direct = script.open(1); } catch (const std::runtime_error&) { rejected = true; }
+        require(rejected && script.stopped, "partial event creation leaked its queue");
+    }
+    {
+        Script script;
+        auto direct = script.open(1);
+        script.hold = true;
+        exchange(*direct);
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (!script.queries && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        direct->signal_cancel("test cancellation");
+        direct->retire_cancelled();
+        script.hold = false;
+        require(script.stopped && !script.tx_submits && script.flag() == UINT64_MAX && direct->failure() == "test cancellation",
+                "producer cancellation did not wake and retire");
+    }
+    for (bool stall : {true, false}) {
+        Script script;
+        script.fault = !stall;
+        script.stall = stall;
+        auto direct = script.open(1, 100ms);
+        bool rejected = false;
+        try { exchange(*direct); direct->quiesce(nullptr); } catch (const std::exception&) { rejected = true; }
+        direct->retire_cancelled();
+        require(rejected && script.flag() == UINT64_MAX && !direct->failure().empty(), "deadline or terminal error failed open");
+    }
+}
+} // namespace
+
+namespace strix::dist {
+void enqueue_scatter(const GpuDirectParts&, const void*, const GpuDirectIdentity& id, GpuDirectScratch*, std::uint64_t* produced,
+                     hipStream_t, GpuDirectScatterFence) {
+    ::test->witnessed = false;
+    if (::test->hold_first_scatter && id.sequence == 1) { ::test->produced = produced; return; }
+    __atomic_store_n(produced, id.sequence, __ATOMIC_RELEASE);
+}
+void enqueue_gather(const GpuDirectParts&, void*, const GpuDirectIdentity&, GpuDirectScratch*, const std::uint64_t*,
+                    GpuDirectError*, hipStream_t) {}
+void enqueue_read_test(const void*, void*, std::size_t, int, unsigned, void*, hipStream_t) {}
+const char* gpu_direct_error_text(std::uint32_t) noexcept { return "test error"; }
+} // namespace strix::dist
+
+int main() {
+    ::setenv("STRIX_DIST_GPU_PREPOST", "1", 1);
+    ::setenv("STRIX_DIST_GPU_BLOCK_WAIT", "65536", 1);
+    ordering(true);
+    ordering(false);
+    batches();
+    lazy_and_one_way();
+    prepost(false);
+    prepost(true);
+    contention();
+    failures();
+}

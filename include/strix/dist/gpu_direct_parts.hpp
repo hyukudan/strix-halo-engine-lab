@@ -51,6 +51,22 @@ struct GpuDirectGeometry {
     return differ;
 }
 
+// Divide each cable's rate among just its active rings. The common
+// multiplier keeps exact ratios for 1..8 shares even for unknown rates
+// (equal cable capacity). Independent weights keep the original rules.
+[[nodiscard]] inline auto gpu_direct_shares(std::span<const std::uint32_t> rates, std::span<const std::uint32_t> cables) {
+    std::array<std::uint32_t, gpu_direct_max_links> out{};
+    if (rates.size() != cables.size() || rates.size() > out.size())
+        throw std::invalid_argument("gpu-direct: one cable per active ring");
+    const bool known = std::find(rates.begin(), rates.end(), 0U) == rates.end();
+    const auto scale = std::all_of(rates.begin(), rates.end(), [](auto w) { return w <= UINT32_MAX / 840U; }) ? 840U : 1U;
+    for (std::size_t j = 0; j < rates.size(); ++j) {
+        const auto shares = cables[j] ? static_cast<unsigned>(std::count(cables.begin(), cables.end(), cables[j])) : 1U;
+        out[j] = known ? rates[j] * scale / shares : 840U / shares;
+    }
+    return out;
+}
+
 // `wire` bytes over weights.size() rings in proportion to the weights: part j ends at wire * (w_0 + .. + w_j) / total,
 // rounded down to 64 bytes; the last part takes the rest. No cut (the caller keeps the equal parts) when the weights
 // do not differ, or when the cut would leave a part empty, larger than a slot, shorter than `floor` bytes, or a last
@@ -98,16 +114,19 @@ struct GpuDirectGeometry {
 //   weighted   cut the parts in proportion to the weights where gpu_direct_weighted_parts() admits it. A weighted part
 //              is never shorter than min_part unless the equal cut of the same message already has a shorter one.
 [[nodiscard]] inline GpuDirectGeometry gpu_direct_geometry(std::size_t bytes, unsigned rings, std::span<const std::uint32_t> weights,
-                                                           std::size_t capacity, std::size_t min_part, bool weighted) {
+                                                           std::size_t capacity, std::size_t min_part, bool weighted,
+                                                           std::span<const std::uint32_t> cables = {}) {
     const std::size_t links = weights.size();
     if (links == 0U || links > gpu_direct_max_links || capacity == 0U || min_part == 0U)
         throw std::invalid_argument("gpu-direct geometry: one to eight links, a slot size and a min_part");
+    if (!cables.empty() && cables.size() != links) throw std::invalid_argument("gpu-direct: wrong cable count");
+    if (bytes > SIZE_MAX - 3U - gpu_direct_wire_header_bytes) throw std::invalid_argument("gpu-direct: wire size overflow");
     GpuDirectGeometry g;
     g.bytes = bytes;
     const std::size_t padded = (bytes + 3U) / 4U * 4U, wire = padded + gpu_direct_wire_header_bytes;
-    const std::size_t fit = (wire + capacity - 1U) / capacity;
+    const std::size_t fit = 1U + (wire - 1U) / capacity;
     std::size_t used = rings ? std::clamp<std::size_t>(std::max<std::size_t>(rings, fit), 1U, links)
-                             : std::clamp<std::size_t>(wire / min_part, 1U, links);
+                             : std::clamp<std::size_t>(std::max(fit, wire / min_part), 1U, links);
     // The header (and at least one payload byte) must lie wholly in the last part.
     while (used > 1U && gpu_direct_part_stride(wire, used) * (used - 1U) + gpu_direct_wire_header_bytes + 4U > wire) --used;
     g.used = used;
@@ -116,11 +135,17 @@ struct GpuDirectGeometry {
         g.wire[j] = gpu_direct_equal_part(wire, j, used);
         smallest = std::min(smallest, g.wire[j].second);
     }
-    if (weighted)
+    if (weighted) {
+        std::array<std::uint32_t, gpu_direct_max_links> shares{};
+        if (!cables.empty()) {
+            shares = gpu_direct_shares(weights.first(used), cables.first(used));
+            weights = shares;
+        }
         if (const auto cut = gpu_direct_weighted_parts(wire, weights.first(used), capacity, std::min(min_part, smallest))) {
             g.wire = *cut;
             g.weighted = true;
         }
+    }
     for (std::size_t j = 0; j < used; ++j) g.parts[j] = g.wire[j];
     for (std::size_t j = 0; j < used; ++j)
         if (g.wire[j].second == 0U || g.wire[j].second > capacity)

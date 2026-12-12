@@ -215,6 +215,22 @@ void test_odd_sizes_sweep() {
 }  // namespace
 
 int main() {
+    {
+        constexpr std::array<std::uint32_t, 4> rates{40000, 40000, 40000, 40000}, cables{1, 2, 1, 2}, unknown{};
+        constexpr std::size_t bytes = 65536 - 64;
+        const auto two = gpu_direct_geometry(bytes, 2, rates, 65536, 4096, true, cables);
+        const auto three = gpu_direct_geometry(bytes, 3, rates, 65536, 4096, true, cables);
+        const auto four = gpu_direct_geometry(bytes, 4, rates, 65536, 4096, true, cables);
+        expect(!two.weighted && two.wire[0].second == 32768, "each active cable gets half on two rings");
+        expect(three.weighted && three.wire[0].second == 16384 && three.wire[1].second == 32768 &&
+               three.wire[2].second == 16384, "only the two sharing rings divide their cable's half");
+        expect(!four.weighted && four.wire[3].second == 16384, "two active pairs get equal parts");
+        expect(three.same(gpu_direct_geometry(bytes, 3, unknown, 65536, 4096, true, cables)), "no rate data, equal cable shares");
+        expect(!gpu_direct_geometry(bytes, 3, rates, 65536, 4096, false, cables).weighted, "equal-ring override");
+        constexpr std::array<std::uint32_t, 3> mixed{40000, 20000, 40000}, sharing{4, 9, 4};
+        expect(!gpu_direct_geometry(bytes, 3, mixed, 65536, 4096, true, sharing).weighted,
+               "two streams on a double-rate cable and one on a single-rate cable");
+    }
     test_equal_parts_are_the_incumbent();
     test_gen3_gen2();
     test_one_cable_fallback();

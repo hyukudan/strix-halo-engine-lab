@@ -137,14 +137,10 @@ the receiving link in the posted buffer before the piece counts as delivered. Ea
 into the CRC-32C of the whole message it moved (one carry-less multiply per piece, no second pass), and the
 transport folds the streams' digests in message order (`link::VerifiedExchange`, `link::ExchangeDigests`).
 
-The defaults are the ones a two-node USB4 device receipt qualified (clean link integrity, tokens identical to the
-earlier defaults, a faster handoff): single CRC, pipelined chunks of 4 MiB, small messages without a copy, links
-owned by the eager loop, the faster cable first, weighted GPU-direct parts and the wave-release scatter without
-the event query. None of them changes the bytes delivered, and each keeps an off switch that restores the earlier
-behavior (every chunk carries its payload CRC and is an acknowledged exchange of 1 MiB, every small message is kept
-until acknowledged, parts are equal, the scatter uses its block-level `seq_cst` fence and the producer event is
-confirmed). The remaining rows (`STRIX_DIST_USB4_CALIBRATE`, `STRIX_DIST_USB4_CABLE_CEILING`, `STRIX_DIST_ROUTE`)
-stay explicit opt-ins.
+The host defaults keep single CRC, pipelined chunks of 4 MiB, eager link ownership and
+fastest-cable-first ordering. GPU-direct defaults to weighted parts and wave-release scatter.
+Every cached TX also requires a system-release event. The transport scheduling changes below
+need separate two-rank device qualification before making a latency or model-identity claim.
 
 | switch | default | what it does, and the off switch |
 |---|---|---|
@@ -159,7 +155,12 @@ stay explicit opt-ins.
 | `STRIX_DIST_ROUTE` | `table` | `auto_loaded`: the `auto` size-grid measurement taken while a memory-read load runs on each rank's device. The load and the idle gap are declared, never compiled in: `STRIX_DIST_ROUTE_LOAD=ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES`, required with `auto_loaded`. |
 | `STRIX_DIST_GPU_WEIGHTED` | 1 | GPU-direct parts follow the cable weights. `0`: equal parts. |
 | `STRIX_DIST_GPU_SCATTER_FENCE` | `release` | Wave-level release fences in the scatter kernel. `seq_cst`: the block-level fence. |
-| `STRIX_DIST_GPU_EVENT_WITNESS` | 0 with `release`, 1 with `seq_cst` | `0` is admitted only with the `release` scatter (an explicit `0` with `seq_cst` is refused); `1` confirms the producer event with either form. |
+| `STRIX_DIST_GPU_EVENT_WITNESS` | 1 | Required for cached TX under both scatter forms. Explicit `0` is refused. |
+| `STRIX_DIST_GPU_GAP_PREPOST` | 0 | With preposting enabled, `1` prepares the next RX while the current producer runs. Both ranks agree before use. |
+| `STRIX_DIST_GPU_SPIN_US` | 300 | Idle spin budget in microseconds for the Direct progress worker. |
+| `STRIX_DIST_GPU_RX_LEAD_US` | 0 | Diagnostic delay between posting RX and waiting for the producer. |
+| `STRIX_DIST_GPU_TIMING` | 0 | Record scatter and gather times using system-release events. |
+| `STRIX_DIST_GPU_AWAKE_CPUS` | unset | Optional comma-separated CPUs to keep awake during active exchanges. |
 | `STRIX_DIST_USB4_READ_CPUS`, `STRIX_DIST_USB4_WRITE_CPUS` | unset | Optional CPU lists with one entry per host stream. Invalid lists and failed affinity requests stop setup. |
 | `STRIX_XPORT_SMALL_SPIN` | unset | `auto` enables small-message spinning for a nonzero eager size. Explicit `0` and `1` select the policy directly. |
 
@@ -173,18 +174,19 @@ reports missing or damaged, or by the acknowledgement clock when the report itse
 (`STRIX_DIST_USB4_EAGER=0`) behind an unacknowledged pipelined chunk waits the linger (`STRIX_DIST_USB4_LINGER_US`)
 and then keeps a copy of its own message only; the chunk stays in its slab until the settle.
 
-GPU-direct parts (`gpu_direct_parts.hpp`): with `STRIX_DIST_GPU_WEIGHTED` on (the default) the cut follows `GpuDirectLink::weight`
-(the sysfs link rate of each pair's cable, exchanged with the peer and used only when both ranks agree and the
-weights differ). A weighted cut whose largest part would overflow a slot, or whose smallest part would fall below
+With `STRIX_DIST_GPU_WEIGHTED` on, each active cable shares its rate equally among its active
+rings. A two-ring message on separate cables gets each cable's full rate even if a third idle
+ring shares one cable. The mixed layout uses agreed sysfs rates. Unknown or disagreeing rates
+give each cable an equal share. A weighted cut whose largest part would overflow a slot, or whose smallest part would fall below
 the smaller of the minimum part and the equal part, keeps the equal parts. The host test
 `strix-dist-gpu-direct-parts-tests` checks the cuts for unequal rates, one cable and odd byte counts.
 
-Scatter fences: in the default kernel (`release`) every wave of every block issues a release fence after its slot
-stores and before the block's barrier, so no lane leaves before its stores are complete, and the block counter and
-the record follow further release fences. Only in that form may the event query be dropped
-(`STRIX_DIST_GPU_EVENT_WITNESS=0`, its default there) and the record alone relied on.
-`STRIX_DIST_GPU_SCATTER_FENCE=seq_cst` restores the earlier kernel (a system-scope `seq_cst` fence on the first wave
-of each block, and the producer event confirmed before SUBMIT, which covers the other waves).
+The default scatter issues a release fence in every wave before the block barrier.
+`STRIX_DIST_GPU_SCATTER_FENCE=seq_cst` selects the block-level form. In both forms the
+host-mapped producer word tells the worker when to start querying the event. The worker must
+observe the event created with `hipEventReleaseToSystem` before TX SUBMIT, including one-way
+transfers, prepost hits, the last exchange and tracing. Reuse of an RX slot requires the
+consumer's system-release event. A DMA completion releases only the local TX slot.
 
 ## GPU-direct exchanges (`gpu_direct.hpp`)
 
@@ -206,10 +208,11 @@ than the GPU-direct capacity).
      the last part: magic, sequence, plan, request, size, collective tag, layer and a checksum of every 4-byte
      word, sum of `(w ^ (i * 0x9E3779B1)) * (2i + 1)`. Then an event is recorded. The RX slot's previous
      operation is retired once the CPU has seen its consumer copy complete.
-  2. Progress thread: PREPARE + SUBMIT of RX k, a CPU wait for the producer event (DMA-BUF reservations do not
-     see HIP work), PREPARE + SUBMIT of TX k, then EVENT polls until RX and TX are complete. It then writes
-     k + 1 into the completion flag (device signal memory).
-  3. `finish`: the stream waits for the flag (`hipStreamWaitValue32`). A gather kernel checks the flag's failure
+  2. The worker submits any missing RX, witnesses the producer event and submits TX.
+     It requests one EVENT per pending receive ring per sweep. Once all parts land, it publishes
+     k + 1 before retiring observed TX completions. A send-only transfer skips publication.
+     Lazy TX completions are collected at reuse or quiescence.
+  3. The stream waits for the flag (`hipStreamWaitValue64`). A gather kernel checks the flag's failure
      value, copies the RX slots into the caller's buffer and checks the received header against this rank's
      identity and the checksum of the received words. Then the consumer event is recorded. Neither call waits on
      the CPU for the GPU.
@@ -270,12 +273,12 @@ than the GPU-direct capacity).
     chunked message exactly, and otherwise a message of the same size again.
   - A wrong guess is seen the same way by both ranks, which make the same calls; both then complete one internal
     exchange of the guessed geometry (scratch buffers, a control identity) that posts the real one's receive.
-  - `Communicator::quiesce()` consumes a receive posted ahead the same way. Call it on both ranks at the same point
+  - `Communicator::quiesce()` consumes a receive posted ahead and drains outstanding TX. Call it on both ranks at the same point
     before staying idle for long (e.g. at the end of a request in a server): a posted receive counts against the
     driver's DMA deadline (30 s).
-- **Blocking wait.** After an exchange of at most 64 KB (`STRIX_DIST_GPU_BLOCK_WAIT=N`, 0 off, 1 every size), the
-  next exchange's caller waits for that exchange's gather instead of spinning. With polled completion this took
-  decode from 17.8 to 20.2 tok/s. Applied to prefill's large chunks it halved throughput, hence the size limit.
+- **Blocking wait.** After worker completion the next caller also waits for the previous gather
+  for messages up to 64 KiB (`STRIX_DIST_GPU_BLOCK_WAIT=N`, 0 off, 1 every size). This keeps
+  the caller out of the HIP runtime while the worker needs the producer event.
 - **Fallback.** `usb4_gpu_direct_streams()` exchanges both ranks' attached gpu_direct stream counts before any
   setup. When either rank has none, the apps continue on the host path (`usb4gpu` keeps its host streams;
   `usb4gpu4` opens `usb4_host_auto`), and both ranks make the same choice. A failure later in the setup throws

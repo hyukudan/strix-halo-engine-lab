@@ -106,7 +106,7 @@ struct DeviceWire {
     std::condition_variable ready;
     std::array<std::deque<std::vector<std::byte>>, 2> to; // to[r]: messages for rank r
 };
-class FakeDirect final : public DeviceExchange {
+class FakeDirect final : public DeviceExchange, public DeviceCancellation {
     std::shared_ptr<DeviceWire> wire_;
     unsigned rank_;
     bool one_way_form_;
@@ -116,6 +116,9 @@ class FakeDirect final : public DeviceExchange {
     DeviceExchangeStats stats_;
 public:
     std::atomic<unsigned> hints{0};
+    bool cancelled = false, retired = false;
+    void signal_cancel(const char*) noexcept override { cancelled = true; }
+    void retire_cancelled() noexcept override { retired = cancelled; }
     FakeDirect(std::shared_ptr<DeviceWire> wire, unsigned rank, bool one_way_form, std::size_t capacity)
         : wire_(std::move(wire)), rank_(rank), one_way_form_(one_way_form), capacity_(capacity) {}
     std::size_t capacity() const noexcept override { return capacity_; }
@@ -847,6 +850,16 @@ void pipeline_over_links() {
 
 int main() {
     setenv("STRIX_HOST_ANON_PIN", "0", 1);
+    {
+        PairOptions options;
+        options.direct = true;
+        auto peers = make_pair(options);
+        auto& rank = peers[0];
+        rank.comm->signal_cancel("test Direct wake");
+        expect(rank.direct->cancelled && !rank.direct->retired, "Direct phase one must only signal");
+        rank.comm->retire_cancelled();
+        expect(rank.direct->retired, "Direct phase two did not retire the worker");
+    }
     // HIP's pinned allocations must support the alignas(64) staged readiness control lines. A CPU stub
     // based on calloc's max_align_t guarantee is insufficient even when most ordinary tests happen to pass.
     void* coherent = nullptr;

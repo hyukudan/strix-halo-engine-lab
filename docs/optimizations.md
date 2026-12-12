@@ -130,9 +130,11 @@ Switches on the shared pair transport. On by default since their two-node USB4 d
 host pipeline, sealed per collective), `STRIX_DIST_HOST_CHUNK_BYTES=4194304`,
 `STRIX_DIST_USB4_SMALL_RESEND=0` and `STRIX_DIST_USB4_EAGER_OWN=1` (small messages without a
 copy, links owned by the eager loop), `STRIX_DIST_USB4_FAST_CABLE_FIRST=1`,
-`STRIX_DIST_GPU_WEIGHTED=1`, `STRIX_DIST_GPU_SCATTER_FENCE=release` and, only with it,
-`STRIX_DIST_GPU_EVENT_WITNESS=0`. Each one has its off switch (`=0`, `SMALL_RESEND=1`,
-`HOST_CHUNK_BYTES=1048576`, `SCATTER_FENCE=seq_cst`). Still explicit opt-ins:
+`STRIX_DIST_GPU_WEIGHTED=1` and `STRIX_DIST_GPU_SCATTER_FENCE=release`. Their controls include
+`=0`, `SMALL_RESEND=1`, `HOST_CHUNK_BYTES=1048576` and `SCATTER_FENCE=seq_cst`.
+Cached DMA-BUF sends require `STRIX_DIST_GPU_EVENT_WITNESS=1` under either scatter form.
+Preparing the next receive during compute is opt-in with `STRIX_DIST_GPU_GAP_PREPOST=1`.
+Other explicit options include
 `STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille) and
 `STRIX_DIST_ROUTE=auto_loaded` with `STRIX_DIST_ROUTE_LOAD`.
 Both ranks set the same values. Delivered bytes are unchanged; a frame lost in any pipelined

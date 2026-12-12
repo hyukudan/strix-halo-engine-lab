@@ -2655,8 +2655,8 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     : Communicator(group, std::move(transport), max_bytes) {
     direct_ = std::move(direct);
     if (direct_) direct_chunk_overlap_ = strix::envcfg::flag("STRIX_DIST_GPU_CHUNK_OVERLAP", true);
-    if (direct_) configure_routes();
     if (direct_ && trace_) direct_->set_trace(trace_);
+    if (direct_) configure_routes();
 }
 
 void Communicator::resize_bytes(std::size_t bytes, bool grow_pipeline) {
@@ -2928,6 +2928,7 @@ void Communicator::signal_cancel(const std::string& reason) noexcept {
         if (terminal_.empty()) terminal_ = reason;
     }
     cancel_.store(true, std::memory_order_release);
+    if (direct_) direct_->signal_cancel(reason.c_str());
     if (pipeline_) pipeline_->fail();
     // Phase 1 only wakes: no progress_ / CRC-worker reset and no write of started_, because a thread that is inside
     // start_host() / finish() on this communicator still dereferences them. retire_cancelled() frees them after it joined.
@@ -2942,6 +2943,7 @@ void Communicator::retire_cancelled() noexcept {
     // reading it (wait(): delivered / idle), for example after a one-phase cancel_pending() from another thread, and
     // wakes with the cancellation; a later post() refuses. The communicator releases it.
     if (progress_) progress_->worker.retire_cancelled();
+    if (direct_) direct_->retire_cancelled();
     // The CRC workers retire in place as well: a caller still inside an exchange dereferences them (join, post) and
     // then sees the cancellation; they are released with the pipeline.
     if (pipeline_) {

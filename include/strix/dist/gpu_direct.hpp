@@ -10,9 +10,9 @@
 //          after it; the progress thread is posted the exchange.
 //   progress thread: retire RX k - depth once the CPU has seen its consumer copy complete, PREPARE + SUBMIT
 //          RX k (same sequence and size as the peer's TX k), wait on the CPU for the producer copy's event,
-//          PREPARE + SUBMIT TX k, poll EVENT until RX k and TX k complete, then write the sequence into a
-//          host-mapped flag.
-//   finish (caller's thread): the stream waits for the flag (hipStreamWaitValue32), then device-to-device
+//          PREPARE + SUBMIT TX k, poll one EVENT per pending RX ring per sweep, publish RX before retiring
+//          observed TX completions. A send-only job has no RX publication.
+//   finish (caller's thread): the stream waits for the flag (hipStreamWaitValue64), then device-to-device
 //          copies the RX slot into the caller's buffer and records the consumer event. Nothing blocks.
 // Ordering: both ranks post and submit in sequence order; a TX that reaches the peer before its RX is posted
 // waits on end-to-end flow control. The kernel checks each received terminal (epoch, sequence, payload size,
@@ -47,12 +47,12 @@ struct DeviceExchangeStats {
     // transfer in one), and the one-way transfers among `exchanges`.
     std::uint64_t bytes_tx = 0, bytes_rx = 0, one_way = 0;
     double producer_wait = 0.0;  // progress thread: waiting for the producer copy before SUBMIT (seconds)
-    double completion_wait = 0.0; // from the last SUBMIT until RX and TX are complete
+    double completion_wait = 0.0; // last SUBMIT to job completion (lazy TX may still be outstanding)
     double eagain_retries = 0.0;
     std::uint64_t preposted = 0, prepost_misses = 0; // exchanges whose RX was posted early; wrong guesses
     // Breakdown (seconds, summed over exchanges): CPU side of the progress thread, then, with
     // STRIX_DIST_GPU_TIMING=1, the stream's own timeline (`timed` exchanges).
-    double submit = 0.0;   // witness seen -> every TX submitted
+    double submit = 0.0;   // witness seen -> every TX submitted (includes any late prepost)
     double rx_wait = 0.0;  // TX submitted -> every RX complete, flag written
     double tx_tail = 0.0;  // flag written -> every TX complete
     std::uint64_t timed = 0;
@@ -65,11 +65,27 @@ struct ExchangeIdentity {
     std::uint32_t tag = 0, layer = 0;
 };
 
+// Optional two-phase cancellation, independent of the DeviceExchange vtable.
+// Signalling must only wake waiters. Retirement joins the worker and stops
+// the queues without releasing storage still referenced by an exchange.
+class DeviceCancellation {
+public:
+    virtual ~DeviceCancellation() = default;
+    virtual void signal_cancel(const char* reason) noexcept = 0;
+    virtual void retire_cancelled() noexcept = 0;
+};
+
 // A device-memory exchange engine behind the communicator (one exchange at a time, both ranks in the same
 // order with the same sizes).
 class DeviceExchange {
 public:
     virtual ~DeviceExchange() = default;
+    void signal_cancel(const char* reason) noexcept {
+        if (auto* impl = dynamic_cast<DeviceCancellation*>(this)) impl->signal_cancel(reason);
+    }
+    void retire_cancelled() noexcept {
+        if (auto* impl = dynamic_cast<DeviceCancellation*>(this)) impl->retire_cancelled();
+    }
     [[nodiscard]] virtual std::size_t capacity() const noexcept = 0;
     virtual void start(hipStream_t stream, const void* local, std::size_t bytes, const ExchangeIdentity& identity) = 0;
     virtual void finish(hipStream_t stream, void* remote) = 0;
@@ -124,6 +140,9 @@ struct GpuDirectLink {
     // carries the larger part; both ranks must pass the same weights in the same (agreed) link order. Unknown or all
     // equal: equal parts.
     std::uint32_t weight = 0;
+    // Nonzero identifies a physical cable shared by these rings. Only
+    // rings in the active prefix share its rate. Zero means independent.
+    std::uint32_t cable = 0;
 };
 
 struct GpuDirectOptions {
