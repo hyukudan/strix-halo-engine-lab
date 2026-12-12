@@ -302,6 +302,15 @@ int cooperative_run(MiniResidentDecoder& d, const strix::device::Topology& topo,
         if (rank == 1U) { slots->serve(stream); return 0; }
     }
     auto run = run_cut(d, prompt, a.width, 1U, 0U);
+    struct UnbindSlots {
+        MiniResidentDecoder& decoder;
+        bool active;
+        ~UnbindSlots() {
+            if (!active) return;
+            try { decoder.synchronize(); } catch (...) {}
+            decoder.step_program_backend().set_cooperative_slots(nullptr);
+        }
+    } unbind_slots{d, bool(slots)};
     if (slots) d.step_program_backend().set_cooperative_slots(slots.get());
     unsigned paired = 0;
     const auto start = Clock::now();
@@ -313,17 +322,19 @@ int cooperative_run(MiniResidentDecoder& d, const strix::device::Topology& topo,
             run.ids.push_back(pick.front().id);
         } else {
             run.ids.push_back(d.decode(run.ids.back()));
+            if (slots) slots->check();
         }
     }
     d.synchronize();
     run.decode_ms = ms_since(start);
     if (head) head->stop();
     if (slots) {
+        unbind_slots.active = false;
         d.step_program_backend().set_cooperative_slots(nullptr);
         slots->stop();
     }
     std::printf("inkling-coop-v1 owner=0 prefill_ms=%.3f decode_ms=%.3f split_heads=%u split_visits=%llu ids",
-                run.prefill_ms, run.decode_ms, paired, static_cast<unsigned long long>(slots ? slots->visits : 0U));
+                run.prefill_ms, run.decode_ms, paired, static_cast<unsigned long long>(slots ? slots->split_visits() : 0U));
     for (auto id : run.ids) std::printf(" %u", id);
     std::puts("");
     return 0;

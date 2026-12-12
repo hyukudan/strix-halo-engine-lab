@@ -906,7 +906,9 @@ private:
             if (!dist::wait_until(deadline, produced, [&] { check_cancelled(); return false; }, [] { relax(); }))
                 throw std::runtime_error("gpu-direct: the producer copy did not complete in time");
             if (trace_) times_.produced = trace_wall_ns();
-            if (event_witness()) spin_event(send_ready_[x.slot], "the producer copy", deadline);
+            // One-way sends skip RX SUBMIT and prepost, so transfer() can submit TX before the AQL kernel-exit
+            // release flushes the cached TX arena unless the producer event is witnessed.
+            if (event_witness() || !x.rx) spin_event(send_ready_[x.slot], "the producer copy", deadline);
             trace("transfer: producer copy complete", x.sequence);
         }
         if (x.has_next) {

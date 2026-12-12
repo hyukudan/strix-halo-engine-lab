@@ -128,6 +128,7 @@ struct HipAsyncChannel::State {
             worker.join();
             release_waiters();
         }
+        if (transfer) (void)hipStreamSynchronize(transfer);
         if (complete) (void)hipEventDestroy(complete);
         if (transfer) (void)hipStreamDestroy(transfer);
         if (counters) (void)hipFree(counters);
@@ -147,7 +148,10 @@ struct HipAsyncChannel::State {
             const auto done = [&] {
                 const auto status = hipEventQuery(complete);
                 if (status == hipErrorNotReady) return false;
-                hip_check(status);
+                if (status != hipSuccess) {
+                    if (const auto why = direct->failure(); !why.empty()) throw std::runtime_error(why);
+                    hip_check(status);
+                }
                 return true;
             };
             if (!dist::wait_until(Clock::now() + timeout, done,
@@ -269,6 +273,7 @@ void HipAsyncChannel::stop() {
     if (!s.lost.load(std::memory_order_acquire)) {
         const Frame end{s.issued + 1U, 0, 0, 0, 0, 0, 0};
         s.link.host->send(std::as_bytes(std::span(&end, 1)));
+        if (s.link.direct) s.link.direct->quiesce(s.transfer);
     }
 }
 void HipAsyncChannel::serve(hipStream_t stream, const Responder& respond) {
@@ -277,7 +282,10 @@ void HipAsyncChannel::serve(hipStream_t stream, const Responder& respond) {
     for (std::uint64_t ticket = 1;; ++ticket) {
         Frame frame{};
         s.link.host->receive(std::as_writable_bytes(std::span(&frame, 1)));
-        if (!frame.rows && frame.ticket == ticket && !frame.bytes && !frame.reply_bytes) return;
+        if (!frame.rows && frame.ticket == ticket && !frame.bytes && !frame.reply_bytes) {
+            if (s.link.direct) s.link.direct->quiesce(s.transfer);
+            return;
+        }
         s.validate(frame, ticket);
         auto& in = s.rx[ticket % depth];
         auto& out = s.tx[ticket % depth];

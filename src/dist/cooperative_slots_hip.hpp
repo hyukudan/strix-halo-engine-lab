@@ -7,6 +7,8 @@
 #include "strix/device/topology.hpp"
 #include "strix/hip_check.hpp"
 
+#include <atomic>
+
 namespace strix::dist::coop {
 namespace ep = moe_core::cooperative_ep;
 namespace gd = moe_core::grouped_dispatch;
@@ -92,8 +94,9 @@ class CooperativeSlots final : public SlotHook {
         ep::return_window<<<std::max(1U, (elements + 255U) / 256U), 256, 0, stream>>>(a, slots, mode_, tx);
         hip_check(hipGetLastError());
     }
-    HipAsyncChannel::Responder responder() {
-        return [this](Frame frame, const void* input, ProducerStage tx, hipStream_t stream) {
+    HipAsyncChannel::Responder responder(bool replay) {
+        return [this, replay](Frame frame, const void* input, ProducerStage tx, hipStream_t stream) {
+            if (replay) replayed.fetch_add(1U, std::memory_order_relaxed);
             respond(frame, input, tx, stream);
         };
     }
@@ -156,9 +159,15 @@ public:
             hip_check(hipMemcpy(matrices_.data() + layer * experts, weights.data(), weights.size_bytes(),
                                 hipMemcpyHostToDevice), "bind cooperative resident bank");
         }
-        if (!rank) channel_.start(responder());
+        if (!rank) channel_.start(responder(true));
     }
     std::uint64_t visits = 0;
+    std::atomic<std::uint64_t> replayed{0};
+    [[nodiscard]] std::uint64_t split_visits() const noexcept {
+        const auto local = replayed.load(std::memory_order_acquire);
+        return visits > local ? visits - local : 0U;
+    }
+    void check() const { channel_.check(); }
     [[nodiscard]] bool admits_rows(unsigned rows) const override {
         if (!rows || rows > max_rows || !channel_.connected()) return false;
         const unsigned peer = rows * (k - local_experts(k, extra_));
@@ -189,7 +198,7 @@ public:
         ++visits;
         return true;
     }
-    void serve(hipStream_t stream) { channel_.serve(stream, responder()); }
+    void serve(hipStream_t stream) { channel_.serve(stream, responder(false)); }
     void stop() { channel_.stop(); channel_.check(); }
 };
 

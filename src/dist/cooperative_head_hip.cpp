@@ -74,6 +74,7 @@ struct HipHead::State {
         hip_check(hipHostGetDevicePointer(reinterpret_cast<void**>(&mapped), replies.data, 0));
     }
     ~State() {
+        if (packing) (void)hipStreamSynchronize(packing);
         channel.reset();
         if (terminal) (void)hipEventDestroy(terminal);
         if (hidden_ready) (void)hipEventDestroy(hidden_ready);
