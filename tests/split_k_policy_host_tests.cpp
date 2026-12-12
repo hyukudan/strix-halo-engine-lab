@@ -33,6 +33,12 @@ constexpr sk::Device kPro{188, 120};
 }  // namespace
 
 int main() {
+    const sk::Plan fast{sk::Profile::fast, kPro};
+    const auto captured = fast.splits(5120, 6144);
+    const sk::Plan exact{sk::Profile::exact, kPro};
+    const sk::Plan other{sk::Profile::fast, {128, 89}};
+    check(captured != exact.splits(5120, 6144) && other.splits(5120, 6144) == exact.splits(5120, 6144) &&
+          fast.splits(5120, 6144) == captured, "cold launch changed another owner's captured split");
     // 1. EXACT bits: identical factor on every shape (in = 128 .. 65536, out = 1 .. 262144 and the model shapes) and target.
     std::uint64_t n = 0, bad = 0;
     for (std::uint32_t in = 128; in <= 65536; in += 128)

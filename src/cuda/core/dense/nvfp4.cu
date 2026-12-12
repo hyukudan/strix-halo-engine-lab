@@ -104,10 +104,9 @@ __device__ __forceinline__ void mma16816(float (&c)[4], std::uint32_t a0, std::u
 
 // ---------------------------------------------------------------------------------------------------------------- GEMV
 constexpr int kWarpsPerBlock = 4;
-// split-K policy (strix/split_k_policy.hpp): depends on the shape and the process-wide profile, never on rows
-std::uint32_t g_target_warps = split_k::kExactTarget;  // EXACT target (test hook: nvfp4_set_split_target)
-split_k::Profile g_split_profile = split_k::Profile::exact;
-split_k::Device g_split_device{};
+// Standalone benchmarks only. Engine weights already carry the owner's split.
+thread_local std::uint32_t tuning_target = split_k::kExactTarget;
+thread_local split_k::Plan tuning_plan{};
 
 constexpr int kSlab = 4;  // K chunks (of 128) of activations staged in shared memory per barrier pair
 
@@ -765,7 +764,7 @@ cudaError_t quantize(const void* src, std::uint32_t out, std::uint32_t in, void*
 
 bool nvfp4_supported() { return cuda::arch::native_nvfp4_status() == cudaSuccess; }
 
-void nvfp4_set_split_target(std::uint32_t warps) { g_target_warps = warps ? warps : split_k::kExactTarget; }
+void nvfp4_set_split_target(std::uint32_t warps) { tuning_target = warps ? warps : split_k::kExactTarget; }
 
 cudaError_t nvfp4_device_key(split_k::Device* key) {
     int dev = 0, sms = 0, major = 0, minor = 0;
@@ -782,14 +781,13 @@ cudaError_t nvfp4_set_split_profile(bool fast) {
     // the key is recorded under EXACT too (reporting only: target() ignores the device under EXACT)
     split_k::Device d{};
     if (const cudaError_t e = nvfp4_device_key(&d); e != cudaSuccess) return e;
-    g_split_device = d;
-    g_split_profile = fast ? split_k::Profile::fast : split_k::Profile::exact;
+    tuning_plan = {fast ? split_k::Profile::fast : split_k::Profile::exact, d};
     return cudaSuccess;
 }
 
-const char* nvfp4_split_identity() { return split_k::identity(g_split_profile, g_split_device).data(); }
+const char* nvfp4_split_identity() { return split_k::identity(tuning_plan.profile, tuning_plan.device).data(); }
 
-split_k::Device nvfp4_split_device() { return g_split_device; }
+split_k::Device nvfp4_split_device() { return tuning_plan.device; }
 void nvfp4_set_readahead(int mode) { g_readahead_mode = mode < 0 ? -1 : (mode > 0 ? 1 : 0); }
 int nvfp4_thread_readahead(int mode) {
     const int prev = t_readahead_mode;
@@ -799,7 +797,7 @@ int nvfp4_thread_readahead(int mode) {
 std::uint64_t nvfp4_take_readahead_bytes() { return g_readahead_last.exchange(0); }
 
 std::uint32_t nvfp4_split_k(std::uint32_t out, std::uint32_t in) {
-    return split_k::factor(split_k::target(g_split_profile, g_split_device, out, in, g_target_warps), out, in);
+    return tuning_plan.splits(out, in, tuning_target);
 }
 
 cudaError_t nvfp4_quantize_bf16(const void* bf16, std::uint32_t out, std::uint32_t in, void* dst, float* gscale,
@@ -827,7 +825,8 @@ cudaError_t run_jobs(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t
     std::size_t need = 0;
     for (int q = 0; q < jobs.n; ++q) {
         Job& J = jobs.j[q];
-        J.ks = nvfp4_split_k(J.out, in);
+        if (!J.ks) J.ks = nvfp4_split_k(J.out, in);
+        if (!J.ks || J.ks > in / 128U) return cudaErrorInvalidValue;
         if (J.ks > 1 || J.w[1] != nullptr) need += static_cast<std::size_t>(J.w[1] ? 2 : 1) * J.ks * rows * J.out * 4;
     }
     float* workspace = nullptr;
@@ -874,6 +873,7 @@ cudaError_t nvfp4_dense_rows_multi(const Nvfp4Job* jobs, std::uint32_t n, const 
         J.j[q].gs[0] = w.gscale;
         J.j[q].gs[1] = 1.0f;
         J.j[q].out = w.out;
+        J.j[q].ks = w.nvfp4_splits;
     }
     return run_jobs(J, x, jobs[0].w.in, rows, s);
 }
@@ -904,6 +904,8 @@ cudaError_t nvfp4_gate_up_silu_rows(const DenseWeight& gate, const DenseWeight& 
     J.j[0].gs[0] = gate.gscale;
     J.j[0].gs[1] = up.gscale;
     J.j[0].out = gate.out;
+    if (gate.nvfp4_splits != up.nvfp4_splits) return cudaErrorInvalidValue;
+    J.j[0].ks = gate.nvfp4_splits;
     return run_jobs(J, x, gate.in, rows, s);
 }
 

@@ -64,6 +64,7 @@ parts = [body(big, "struct Table {") + ";", body(big, "struct BigCtx {") + ";",
          body(big, "cudaError_t get_table("), body(big, "void dense_big_release("),
          body(big, "BigCtx::~BigCtx()"), body(big, "BigCtx* dense_big_ctx_create()"),
          body(big, "void dense_big_ctx_destroy("), body(big, "bool dense_big_fast8_supported()"),
+         body(big, "bool dense_big_fast4_supported()"),
          body(big, "bool dense_big_supported(")]
 (out / "audit_big.inc").write_text("\n".join(parts))
 parts = [body(eng, "struct Slot {") + ";", body(eng, "struct Pf {") + " pf;",
@@ -116,11 +117,21 @@ for name, path, marker, stop, kernel in [("big", big, "cudaError_t launch(", "  
     text = re.sub(r"big_kernel(?:_f8)?<[^>]+>", str(kernel), text).replace("C::SMEM", "1")
     parts.append("cudaError_t attr_" + name + "() {" + text + "return cudaSuccess; }")
 text = body("src/cuda/core/attn_flash.cu", "cudaError_t attention_prefill_flash(")
+flash_sms = text[text.index("\n", text.index("if (!can_launch_prefill_flash")):text.index("    const FlashPlan pl")]
+parts.append("cudaError_t flash_sms(int& count, bool tail = true) {" +
+             flash_sms.replace("FlashTail::off", "false") + "count = sms; return cudaSuccess; }")
+shape = body("src/cuda/models/qwen/qwen_qsa.cu", "bool graph_shape(")
+qsa_sms = shape[shape.index("\n", shape.index("if (rows > ws.chunk_rows")):shape.index("    shape.rows = rows;")]
+parts.append("bool qsa_sms(std::uint32_t& result) {" + qsa_sms + "result = sms; return true; }")
 a = text.index("const dim3 grid(pl.jobs);") + len("const dim3 grid(pl.jobs);")
 text = re.sub(r"flash_kernel<\w+><<<.*?\);", "", text[a:text.index("    return cudaGetLastError();", a)], flags=re.S)
 text = re.sub(r"smem_bytes<\w+>\(\)", "1", re.sub(r"flash_kernel<\w+>", "3", text)).replace("FlashPipe::swz3", "1")
 parts.append("cudaError_t attr_flash(int pipe) {" + text + "return cudaSuccess; }")
 (out / "audit_attributes.inc").write_text("\n".join(parts))
+served = "apps/cuda_qwen_serve_main.cu"
+(out / "audit_draft.inc").write_text(
+    body(served, "void plan_draft(") + "\n" +
+    body(served, "void draft(std::span<const std::uint32_t>").replace(" override", ""))
 text = (root / "apps/hip_qwen35_spec_main.hip").read_text()
 a = text.index("    std::size_t bad =")
 b = text.index(";", a) + 1
@@ -146,8 +157,13 @@ parts = [engine_method(decode, "void CudaEngine::Impl::reset() {"),
          engine_method(decode, "RowsOut CudaEngine::Impl::run_rows("),
          engine_method(decode, "void CudaEngine::Impl::commit_rows("),
          body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "[[nodiscard]] bool q4_on()"),
-         body(eng, "[[nodiscard]] bool shadow_on()"),
+         body(eng, "[[nodiscard]] bool shadow_on()"), body(eng, "[[nodiscard]] std::uint32_t& decode_valid_end()"),
          engine_method(decode, "void CudaEngine::Impl::decode8_catch_up()")]
+# Exercise the same prefix selection and publication as a successful large prefill.
+parts += [body(eng, "[[nodiscard]] bool attn8_on()"),
+          "void prefill_big(std::uint32_t n) {\n" +
+          extract(prefill, "    if (attn8_on()) {\n        pf_shadow_init();", "    const std::uint32_t nslots") +
+          extract(prefill, "    committed += n;", "    RowsOut o;") + "}"]
 code = "\n".join(parts)
 for view in ("Linear", "Tree", "FedRows"):
     launch = f"si::enqueue(&d_step->step, si::{view}"

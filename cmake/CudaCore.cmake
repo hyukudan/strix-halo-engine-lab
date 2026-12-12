@@ -573,6 +573,8 @@ endif()
 # FAST8 needs a feature-specific image and must not select a generic SM120
 # image whose MMA helper traps. Other device generations are rejected at runtime.
 get_target_property(_cc_archs strix_cuda_core_kernels CUDA_ARCHITECTURES)
-if(_cc_archs MATCHES "(^|;)120a(-real)?(;|$)" AND NOT _cc_archs MATCHES "(^|;)120(-real|-virtual)?(;|$)")
-    target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_FAST8_SM120A=1)
-endif()
+foreach(_sm IN ITEMS 120 121)
+    if(_cc_archs MATCHES "(^|;)${_sm}a(-real)?(;|$)" AND NOT _cc_archs MATCHES "(^|;)${_sm}(-real|-virtual)?(;|$)")
+        target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_FAST8_SM${_sm}A=1)
+    endif()
+endforeach()

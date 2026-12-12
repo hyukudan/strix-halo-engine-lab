@@ -369,6 +369,11 @@ DeviceBuffer<T> upload_span(std::span<const T> s) {
     return b;
 }
 
+template<class... T>
+std::size_t owned_bytes(const DeviceBuffer<T>&... buffers) noexcept {
+    return ((buffers.size() * sizeof(T)) + ...);
+}
+
 struct DeviceQ8 {
     DeviceBuffer<std::uint8_t> bytes;
     std::uint32_t width = 0, outputs = 0;
@@ -387,6 +392,13 @@ struct DeviceStage {
     DeviceBuffer<std::uint8_t> shared_gate, shared_up, shared_down;
     float limit = swiglu_limit;
     DeviceBuffer<std::uint8_t> ring;
+
+    [[nodiscard]] std::size_t device_bytes() const noexcept {
+        return owned_bytes(hc_attn_fn, hc_ffn_fn, hc_attn_scale, hc_attn_base, hc_ffn_scale, hc_ffn_base,
+                           attn_norm, ffn_norm, sinks, q_norm, kv_norm, q_a.bytes, q_b.bytes, kv.bytes,
+                           out_a.bytes, out_b.bytes, router, bias, bias_image, routed_gate, routed_up, routed_down,
+                           remap, shared_gate, shared_up, shared_down, ring);
+    }
 };
 
 }  // namespace
@@ -449,7 +461,6 @@ struct CudaDrafter::Impl {
     std::uint32_t* ids_stage = nullptr;
     std::uint32_t ids_stage_capacity = 0;
     cudaEvent_t staged{}, ev_start{}, ev_end{}, producer_done{};
-    std::size_t device_bytes = 0;
     DeviceBuffer<DraftParams> params_dev{1};
     DraftParams* params_host = nullptr;
     // The draft step as one CUDA graph (STRIX_DS41_CUDA_DSPARK_GRAPH=0: eager launches), captured again when the
@@ -461,8 +472,22 @@ struct CudaDrafter::Impl {
     bool route_stats = false;
     DeviceBuffer<std::uint32_t> route_counts;  // [stage][expert] when route_stats
 
+    // Count the live owners, including member initializers and vocabulary growth.
+    // Borrowed target tensors and buffers owned by other drafters never contribute.
+    [[nodiscard]] std::size_t device_bytes() const noexcept {
+        auto bytes = owned_bytes(main_proj.bytes, output_own.bytes, output_tiled_own.codes, output_tiled_own.scales,
+                                 main_norm, final_norm, confidence, transition_token_embedding, markov_head, token_embd_own,
+                                 a8.codes, a8.deltas, a8.sums, x_main, proj, main_x, kv, kv_normed, rope_table,
+                                 tokens, streams, streams2, attn_mix, ffn_mix, pre_mix, identity, mix_scratch,
+                                 x, xn, qa, qan, q, o, low, y, block_entries, key_scratch, scores, route_weights,
+                                 ids, r_experts, r_begins, r_rows, r_slots, r_order, r_low, r_counts, gate_out, up_out,
+                                 act.codes, act.deltas, act.sums, raw, shared_out, shared_ws, extra_ids, extra_rows,
+                                 logits, logits_extra, markov, best_values, best_ids, confidence_out, params_dev, route_counts);
+        for (const auto& layer : stage) bytes += layer.device_bytes();
+        return bytes;
+    }
+
     Impl(const Weights& w, const CudaDrafterOptions& opt) : max_rows(opt.max_append_rows), st(stream.get()) {
-        const std::size_t before = device_buffer_bytes().load();
         main_proj = DeviceQ8(w.main_proj);
         if (opt.output_tiled.codes) {
             if (opt.output_tiled.rows != vocab || opt.output_tiled.width != hidden) throw std::invalid_argument("ds41 cuda dspark: tiled head geometry");
@@ -569,7 +594,6 @@ struct CudaDrafter::Impl {
         STRIX_CUDA_CHECK(cudaEventCreate(&ev_end));
         STRIX_CUDA_CHECK(cudaEventRecord(staged, st));
         STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
-        device_bytes = device_buffer_bytes().load() - before;
     }
     ~Impl() {
         (void)cudaStreamSynchronize(st);
@@ -782,7 +806,7 @@ struct CudaDrafter::Impl {
 CudaDrafter::CudaDrafter(const Weights& weights, const CudaDrafterOptions& options) : impl_(std::make_unique<Impl>(weights, options)) {}
 CudaDrafter::~CudaDrafter() = default;
 std::uint64_t CudaDrafter::next() const noexcept { return impl_->next; }
-std::size_t CudaDrafter::device_bytes() const noexcept { return impl_->device_bytes; }
+std::size_t CudaDrafter::device_bytes() const noexcept { return impl_->device_bytes(); }
 cudaStream_t CudaDrafter::stream() const noexcept { return impl_->st; }
 
 void CudaDrafter::set_vocabulary(const Vocab& vocabulary) {
