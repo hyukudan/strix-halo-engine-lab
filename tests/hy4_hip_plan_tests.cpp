@@ -7,6 +7,7 @@
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "attn_core/declared_order_reference.hpp"
+#include "attn_core/masks.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -121,6 +122,9 @@ void check_config(const strix::hy4::Config& c, const char* name) {
                 CHECK(k.latent.ring == 0U && k.latent_rows == 8192U);
                 CHECK(k.token_keys.width == c.index_dim && k.token_keys.ring == c.index_ratio - 1U + rows);
                 CHECK(k.group_rows == 8192U / c.index_ratio && k.group_keys.ring == 0U);
+                const auto tail = hb::layer_caches(c, l, 8193U, rows);
+                CHECK(tail.group_rows == k.group_rows + 1U);
+                CHECK(tail.bytes() == k.bytes() + 2ULL * (k.latent.width + k.group_keys.width));
             }
         }
     }
@@ -136,6 +140,74 @@ void check_config(const strix::hy4::Config& c, const char* name) {
 // a launch of `rows` positions reads.
 // Batched prompt plan: windows start 8-aligned, are multiples of 8 and >= 16 (grouped expert prefill admission), cover
 // every position exactly once with the lead / tail steps; the indexed dense / select split of a window.
+// Alternate owners using only the actual cache-row transfer ranges. Unwritten
+// slots are NaNs. A fresh owner has no other representation of earlier keys.
+void check_expanded_windows() {
+    strix::hy4::Config c;
+    c.layers = 2U;
+    c.indexed = {0U, 1U};
+    c.heads = {64U, 32U};
+    constexpr unsigned cols = 512U;
+    const auto both = hb::prompt_attention_layout(c, 0U, 2U, 4096U, true);
+    const auto indexed = hb::prompt_attention_layout(c, 1U, 2U, 4096U, true);
+    const auto sliding = hb::prompt_attention_layout(c, 0U, 1U, 4096U, true);
+    const auto absorbed = hb::prompt_attention_layout(c, 0U, 2U, 4096U, false);
+    CHECK(both.absorbed_heads == 32U && both.expanded_rows != 0U);
+    CHECK(indexed.absorbed_heads == 32U && indexed.expanded_rows == 0U);
+    CHECK(sliding.absorbed_heads == 0U && sliding.expanded_rows == both.expanded_rows);
+    CHECK(absorbed.absorbed_heads == 64U && absorbed.expanded_rows == 0U);
+    CHECK(both.a8_bytes >= strix::a8_codes_bytes(32U * cols, 4096U));
+    CHECK(absorbed.a8_bytes >= strix::a8_codes_bytes(64U * cols, 4096U));
+    CHECK(both.a8_bytes < absorbed.a8_bytes);
+    const auto run = [&](unsigned start, unsigned count, unsigned limit) {
+        const auto plan = hb::prompt_plan(start, count, limit);
+        const auto layout = hb::prompt_attention_layout(c, 0U, 2U, limit, true);
+        const auto ring = hb::layer_caches(c, 0U, start + count, limit).latent;
+        using Image = std::vector<std::uint16_t>;
+        Image owners[2];
+        for (auto& owner : owners) owner.assign(std::size_t{ring.ring} * ring.width, 0x7fc0U);
+        const auto bits = [](unsigned p, unsigned col) {
+            return static_cast<std::uint16_t>(0x3000U + (p * 73U + col) % 4093U);
+        };
+        const auto store = [&](Image& cache, unsigned p0, unsigned end) {
+            for (unsigned p = p0; p < end; ++p)
+                for (unsigned j = 0; j < ring.width; ++j) cache[cr::row_offset(ring, p) + j] = bits(p, j);
+        };
+        const auto first = start + plan.lead;
+        const auto restored = first - std::min(first, c.window - 1U);
+        for (auto& cache : owners) store(cache, restored, first);
+        unsigned rank = 0U;
+        CHECK(plan.windows.size() >= 2U);
+        for (const auto& w : plan.windows) {
+            const auto end = w.p0 + w.rows;
+            auto& cache = owners[rank];
+            store(cache, w.p0, end);
+            const auto keys = cr::aligned_window<hb::kMhaKeyTile>(strix::attn_core::mask::window_lo(w.p0, c.window), end);
+            const cr::WindowPrefix<cols> input{cache.data(), ring, keys};
+            CHECK(input.valid() && keys.rows() <= layout.expanded_rows);
+            CHECK(strix::a8_codes_bytes(cols, keys.rows()) <= layout.a8_bytes);
+            for (unsigned p = keys.begin; p < end; ++p) {
+                for (unsigned j : {0U, 31U, cols - 1U}) {
+                    const auto value = input(std::size_t{p - keys.begin} * cols + j);
+                    CHECK(cr::encode(value) == (p < keys.live ? 0U : bits(p, j)));
+                }
+                const unsigned key = keys.readable(p);
+                CHECK(cache[cr::row_offset(ring, key) + cols] == bits(key, cols));
+            }
+            rank ^= 1U;
+            const auto spans = cr::slot_spans(ring, w.p0, end);
+            for (unsigned i = 0; i < spans.count; ++i) {
+                const auto at = spans.span[i].slot * ring.width;
+                std::copy_n(cache.data() + at, spans.span[i].rows * ring.width, owners[rank].data() + at);
+            }
+        }
+    };
+    run(0U, 8192U, 4096U);
+    run(0U, 3U * 4096U + 24U, 4096U);
+    run(513U, 2080U, 24U);  // restored prefix, seven scalar lead rows, repeated ring wraps
+    run(8192U, 1032U, 16U);
+}
+
 void check_prompt_plan() {
     for (const std::uint32_t rmax : {16U, 24U, 512U, 2048U, 4096U}) {
         for (const std::uint32_t pos : {0U, 3U, 8U, 2045U}) {
@@ -447,7 +519,7 @@ void check_profile_pf_mha() {
         }
     std::string ex;
     CHECK(run(hp::Device::unknown, one, 17, nullptr, &ex) == "0/pending" && ex.empty());
-    // Slots (the server's --slots): pf_mha's halo rows are one sequence's, so above one slot the FAST cell is declined
+    // Slots (the server's --slots): above one slot the single-slot FAST cell is declined
     // by name and nothing is exported (Forward::configure_slots would refuse the forward); an explicit 1 is refused,
     // an explicit 0 and the other FAST cells are untouched, and EXACT does not see the field.
     const auto slots_run = [](std::uint32_t slots, const char* tier, const char* env, std::string* exported, std::string* reason,
@@ -536,6 +608,7 @@ int main(int argc, char** argv) {
         const auto tiny = strix::hy4::Config::tiny();
         check_config(tiny, "tiny");
         check_cache_images(tiny);
+        check_expanded_windows();
         check_indexer_binding();
         check_prompt_plan();
         check_stage_windows();

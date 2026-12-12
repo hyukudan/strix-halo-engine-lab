@@ -180,13 +180,10 @@ struct Forward::Impl {
     bool window_q8_f16 = false;
     bool pf_store_epilogue = true;  // STRIX_HY4_PF_STORE_EPILOGUE: prompt windows' bf16 epilogues in the producer's store (EXACT)
     bool q_image = false;           // pf_store_epilogue: K_b stores the bf16 query operand image in the GEMM (allocate_prompt)
-    // STRIX_HY4_PF_MHA (FAST, default off until gate v2): the sliding layers' prompt attention in the expanded-MHA form
-    // (attention_mha_rows). Buffers (allocate_prompt): attn_k_b^T Q8_0 [heads][192][512] and the FP32 latent rows of the
-    // positions before the window, per sliding layer; the expansion input rows and the bf16 K_nope / V images of a window.
+    // Expanded-MHA prompt attention (FAST): one transposed K_b per sliding layer and
+    // one window's BF16 K_nope / V images. The latent ring owns the entire history.
     bool pf_mha = false;
     std::vector<const std::uint8_t*> kb_t;
-    std::vector<float*> mha_halo;
-    float* mha_x = nullptr;
     std::uint16_t *mha_k = nullptr, *mha_v = nullptr;
     // STRIX_HY4_PF_A8_PRODUCER (EXACT, same bits): prompt windows' A8 operand rows stored by their producer (the site / q_a
     // norms, the sigmoid gate and SwiGLU in one quantiser pass) and reused by every Q8_0 consumer; kv latent norm on the
@@ -319,7 +316,7 @@ struct Forward::Impl {
     strix::hip_rot_lut::family::DecodeScratch rot_scratch{};
     std::uint32_t rot_rows = 0;
     bool head_q8_on = false;                // options.head_q8 (FAST row head_q8 of strix/profiles/hy4.hpp)
-    const std::uint8_t* head_q8 = nullptr;  // Q8_0 copy of output.weight read by linear("output.weight") (decode / drafter)
+    const std::uint8_t* head_q8 = nullptr;  // Q8_0 copy shared by the output.weight projection sites
     // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
     // pack beside each GGUF part (shared binding strix/hip_lowbit_iu4_copies.hpp), registered in the shared q6p::iu4
     // registry. The stock q8_rows sites of linear() (decode step, drafter) and of the verify rows read them
@@ -372,7 +369,7 @@ struct Forward::Impl {
               *shared = nullptr;
         std::uint32_t *ids = nullptr, *status = nullptr;
         std::int8_t *mcodes = nullptr, *dcodes = nullptr;
-        float *mdeltas = nullptr, *ddeltas = nullptr, *hout = nullptr, *clear = nullptr, *rawdots = nullptr;
+        float *mdeltas = nullptr, *ddeltas = nullptr, *hout = nullptr, *rawdots = nullptr;
         std::uint16_t* compact_dots = nullptr;
         std::int32_t *msums = nullptr, *dsums = nullptr;
         std::uint8_t* csr = nullptr;
@@ -611,7 +608,7 @@ struct Forward::Impl {
         tkeys.assign(c.layers, nullptr);
         gkeys.assign(c.layers, nullptr);
         tk_rows.assign(c.layers, {});
-        group_cap = (context + kIdxRatio - 1U) / kIdxRatio;
+        group_cap = strix::attn::group_indexer::group_cache_slots(preset::indexer, context);
         bool any_indexed = false;
         for (std::uint32_t l = first; l < last; ++l) {
             if (c.indexed[l] == 0U) continue;
@@ -650,37 +647,44 @@ struct Forward::Impl {
     void allocate_prompt(bool compact_dots) {
         const std::size_t R = rmax, h = c.hidden, H = 64U, row = c.kv_lora + c.qk_rope, K = c.top_k, I = c.expert_ff, L = c.latent;
         const std::size_t eh = std::size_t{c.engram_heads()} * c.engram_dim;
-        const std::size_t wide = std::max({H * c.qk_head(), H * c.kv_lora, std::size_t{c.dense_ff}, eh, 4U * h});
+        const auto layout = prompt_attention_layout(c, first, last, rmax, pf_mha);
+        const std::size_t absorbed = R * layout.absorbed_heads;
         pr.x0 = alloc<float>(R * 4U * h); pr.x1 = alloc<float>(R * 4U * h);
         if (first != 0U || last != c.layers) seam = alloc<float>(R * 4U * h);  // a stage of a layer split
         pr.u = alloc<float>(R * h); pr.xn = alloc<float>(R * h); pr.f = alloc<float>(R * h);
         pr.partial = alloc<float>(std::max(hcc::mix_partial_floats<kSub>(rmax, c.hidden), hcc::mix_partial_floats<kHead>(1, c.hidden)));
         pr.mix = alloc<hcc::MixRow<kSub>>(R);
-        const std::size_t a8w = wide + strix::kA8PitchPadBytes;  // any strix::a8_row_pitch(x_stride <= wide) fits
-        pr.codes = alloc<std::int8_t>(R * a8w); pr.deltas = alloc<float>(R * a8w / 32U); pr.sums = alloc<std::int32_t>(R * a8w / 32U);
+        pr.codes = alloc<std::int8_t>(layout.a8_bytes);
+        pr.deltas = alloc<float>(layout.a8_bytes / 32U);
+        pr.sums = alloc<std::int32_t>(layout.a8_bytes / 32U);
         pr.gate = alloc<float>(R * H * c.v_head); pr.qa = alloc<float>(R * c.q_lora); pr.qv = alloc<float>(R * H * c.qk_head());
-        pr.ckv = alloc<float>(R * row); pr.ckn = alloc<float>(R * c.kv_lora);
+        pr.ckv = alloc<float>(R * row);
+        if (!pf_a8_producer) pr.ckn = alloc<float>(R * c.kv_lora);
         // pf_store_epilogue: K_b stores the query operand image in its GEMM (no FP32 qfull); the rope tail of query row k
         // is row subrow(k) of pr.qt read as rope-wide rows (cache_rows contract), written by the shared row writer.
         namespace acr = strix::attn::cache_rows;
         q_image = pf_store_epilogue && acr::subrow_ok(c.kv_lora + c.qk_rope, c.qk_rope, c.kv_lora);
-        if (!q_image) pr.qfull = alloc<float>(R * H * row);
-        pr.qt = alloc<std::uint16_t>(R * H * row);
-        if (q_image) {
-            std::vector<std::uint32_t> tail(R * H);
+        if (absorbed) {
+            if (!q_image) pr.qfull = alloc<float>(absorbed * row);
+            pr.qt = alloc<std::uint16_t>(absorbed * row);
+            pr.olat = alloc<float>(absorbed * c.kv_lora);
+        }
+        if (absorbed && q_image) {
+            std::vector<std::uint32_t> tail(absorbed);
             for (std::size_t k = 0; k < tail.size(); ++k)
                 tail[k] = acr::subrow(static_cast<std::uint32_t>(k), c.kv_lora + c.qk_rope, c.qk_rope, c.kv_lora);
             pr.qtail = alloc<std::uint32_t>(tail.size());
             check(hipMemcpy(pr.qtail, tail.data(), tail.size() * 4U, hipMemcpyHostToDevice), "query tail rows upload");
         }
-        pr.olat = alloc<float>(R * H * c.kv_lora); pr.o = alloc<float>(R * H * c.v_head);
+        pr.o = alloc<float>(R * H * c.v_head);
         const std::size_t ff = std::max<std::size_t>(c.dense_ff, c.shared_ff);
         pr.g = alloc<float>(R * ff); pr.up = alloc<float>(R * ff); pr.act = alloc<float>(R * ff);
         pr.rlog = alloc<float>(R * c.experts); pr.ids = alloc<std::uint32_t>(R * K); pr.rw = alloc<float>(R * K);
         pr.z = alloc<float>(R * L); pr.zb = alloc<std::uint16_t>(R * L);
         pr.mcodes = alloc<std::int8_t>(R * L); pr.mdeltas = alloc<float>(R * L / 32U); pr.msums = alloc<std::int32_t>(R * L / 32U);
-        pr.status = alloc<std::uint32_t>(R * 64U);  // 256-byte row stride (the grouped core's per-row status word)
-        pr.hout = alloc<float>(R * K * 2U * I); pr.clear = alloc<float>(R * L);
+        pr.status = alloc<std::uint32_t>(R);
+        status_host.resize(R);
+        pr.hout = alloc<float>(R * K * 2U * I);
         pr.dcodes = alloc<std::int8_t>(R * K * I); pr.ddeltas = alloc<float>(R * K * I / 32U); pr.dsums = alloc<std::int32_t>(R * K * I / 32U);
         if (compact_dots) pr.compact_dots = alloc<std::uint16_t>(R * K * L);
         else pr.rawdots = alloc<float>(R * K * L);
@@ -712,29 +716,27 @@ struct Forward::Impl {
             const auto& kb = t(blk(l, "attn_k_b.weight"));
             const std::size_t rows = std::size_t{c.heads[l]} * c.kv_lora;
             if (kb.type != 8U || kb.bytes != rows * src) throw std::runtime_error("hy4 hip forward: attn_k_b is not Q8_0 [heads][kv_lora][192]");
+            if (pf_mha && !c.indexed[l]) continue;  // the transposed image is its only reader
             auto* p = alloc<std::uint8_t>(rows * dst);
             check(hipMemset(p, 0, rows * dst), "k_b image clear");
             check(hipMemcpy2D(p, dst, kb.p, src, src, rows, hipMemcpyDeviceToDevice), "k_b image");
             kb_pad[l] = p;
         }
-        if (pf_mha) allocate_mha();
+        if (layout.expanded_rows) allocate_mha(layout.expanded_rows);
         strix::moe_q4k_a8::known_rows::reserve_prefill_pools(((rmax * c.top_k + 9U) / 10U + 7U) / 8U * 8U,  // CSR pool: rows x 10
                                                              c.expert_ff);  // DA16 h image of the K-quant envelope
     }
     // pf_mha buffers. The transposed K_b image is the shared host transform core::q8_0::transpose (one re-quantisation, FAST).
-    // Halo: window + 16 rows (the flash reads keys from the 16-aligned first key of the window's first row).
-    void allocate_mha() {
+    void allocate_mha(std::size_t max_rows) {
         using MP = SwaMhaPolicy;
         if (c.qk_nope != MP::kNope || c.qk_rope != MP::kRope || c.kv_lora != MP::kLat || c.v_head != MP::kDim || c.window == 0U)
             throw std::runtime_error("hy4 hip forward: STRIX_HY4_PF_MHA outside the expanded-MHA geometry");
-        const std::size_t hmax = c.window + 16U, kl = c.kv_lora, H = MP::kHeads, rows = hmax + rmax + 16U;
-        mha_x = alloc<float>((hmax + rmax) * kl);
+        const std::size_t kl = c.kv_lora, H = MP::kHeads, rows = max_rows + kMhaKeyTile;
         mha_k = alloc<std::uint16_t>(rows * H * MP::kNope);
         mha_v = alloc<std::uint16_t>(rows * H * MP::kDim);
         check(hipMemset(mha_k, 0, rows * H * MP::kNope * 2U), "mha k image clear");
         check(hipMemset(mha_v, 0, rows * H * MP::kDim * 2U), "mha v image clear");  // keys past a window's last row read as zero
         kb_t.assign(c.layers, nullptr);
-        mha_halo.assign(c.layers, nullptr);
         std::vector<std::uint8_t> host;
         for (std::uint32_t l = first; l < last; ++l) {
             if (c.indexed[l] != 0U) continue;
@@ -749,7 +751,6 @@ struct Forward::Impl {
             auto* p = alloc<std::uint8_t>(img.size());
             check(hipMemcpy(p, img.data(), img.size(), hipMemcpyHostToDevice), "k_b^T image");
             kb_t[l] = p;
-            mha_halo[l] = alloc<float>(hmax * kl);
         }
     }
 
@@ -763,15 +764,7 @@ struct Forward::Impl {
     void linear(const std::uint8_t* weights, std::uint32_t type, const float* x, std::uint32_t width, std::uint32_t outputs, float* y,
                 bool round, const float* bias = nullptr) {
         if (type == 8U && width % 32U == 0U) {  // Q8_0: shared q8_rows direct form
-            strix::q8_rows::LinearF32 site{};
-            site.input[0] = x;
-            site.segments = strix::q8_rows::segments({{weights, outputs}});
-            site.width = width;
-            site.outputs = outputs;
-            site.out = y;
-            site.bias = bias;
-            site.round = round && store_epilogue;
-            strix::q8_rows::launch(site, false, s);
+            strix::q8_rows::launch_linear_rows_f32(weights, width, outputs, x, y, 1U, round && store_epilogue, bias, s);
             if (round && !store_epilogue) glu::launch_epilogue<glu::Round::bf16>(y, bias, outputs, outputs, y, s);
             check(hipGetLastError(), "q8 rows launch");
             return;
@@ -818,8 +811,8 @@ struct Forward::Impl {
         return true;
     }
     // FAST weights.head.q8_0@1: the BF16 output head gets a Q8_0 copy at load (shared transcode core::convert_bf16_q8_0,
-    // ggml quantize_row_q8_0_ref rule, host reference core/iu4_onfly.hpp) that linear("output.weight") reads through the
-    // q8 rows form: the decode head and the drafter head. The prompt windows and the verify rows keep the BF16 bytes.
+    // ggml quantize_row_q8_0_ref rule, host reference core/iu4_onfly.hpp). The last prompt row, step, verify rows
+    // and drafter calls through linear("output.weight") or its row forms use this same copy with FP32 inputs.
     void build_head_q8() {
         if (rot_head.rows != 0U) return;  // the rot-lut head replaces the decode head: no Q8_0 copy is made
         if (!head_q8_on || w.find("output.weight") == w.end()) return;
@@ -833,7 +826,8 @@ struct Forward::Impl {
         check(hipStreamSynchronize(s), "head q8 convert sync");
         head_q8 = d;
         report.queue_line += "decode head weights.head.q8_0@1 source_GiB=" + std::to_string(static_cast<double>(tw.bytes) / 1073741824.0) +
-                             " copy_GiB=" + std::to_string(static_cast<double>(bytes) / 1073741824.0) + "\n";
+                             " copy_GiB=" + std::to_string(static_cast<double>(bytes) / 1073741824.0) +
+                             " input=f32 sites=prompt_last,step,verify,shared_draft_head\n";
     }
     void build_iu4() {
         namespace hp = strix::hy4::profile;
@@ -1556,7 +1550,7 @@ struct Forward::Impl {
         const auto plain_ok = [&](const std::string& name, std::uint32_t outputs) {
             const auto& tw = t(name);
             if (tw.dims.at(0) != h || tw.bytes != row_bytes(tw.type, h) * outputs) throw std::runtime_error("hy4 hip forward: shape of " + name);
-            return tw.type == 8U;
+            return tw.type == 8U && strix::decode::original_q8_only(q6.sources, iu4.sources, {tw.p});
         };
         bool grouped = decode_fuse && store_epilogue && h % 32U == 0U && (plain_outputs % 2U) == 0U;
         if (plain) grouped = plain_ok(pn, plain_outputs) && grouped;
@@ -1727,24 +1721,31 @@ struct Forward::Impl {
     void q8a8_rows(const std::uint8_t* weights, std::uint32_t width, std::uint32_t outputs, std::uint32_t R, const float* x,
                    std::uint32_t x_stride, float* y, std::uint32_t y_stride, std::uint32_t batch = 1U, std::uint32_t batch_in = 0U,
                    std::uint32_t batch_out = 0U, bool round = false, const float* bias = nullptr, std::uint16_t* image = nullptr) {
-        namespace q8 = strix::core::f16_dense_tall::q8a8;
         // A8 rows at the shared operand pitch: a pitch that is a multiple of 8 KiB (K_b 16384, V_b 32768, o_proj 16384)
         // aliases the 128 rows a CTA stage reads (strix/a8_row_pitch.hpp); same values, same bits.
         // pf_a8_producer: rows whose producer already stored their A8 rows (a8_of) skip the quantiser; same codes, same bits.
-        const auto pre = a8_of(x, R, x_stride);
-        const std::uint32_t pitch = pre.codes != nullptr ? pre.pitch : strix::a8_row_pitch(x_stride);
-        if (pre.codes == nullptr) strix::ds41::enqueue_quantize_a8(x, x_stride, R, pitch, pr.codes, pr.deltas, pr.sums, s);
+        auto pre = a8_of(x, R, x_stride);
+        if (!pre.codes) {
+            pre = {pr.codes, pr.deltas, pr.sums, strix::a8_row_pitch(x_stride)};
+            strix::ds41::enqueue_quantize_a8(x, x_stride, R, pre.pitch, pre.codes, pre.deltas, pre.sums, s);
+        }
         a8_drop(y);
+        q8a8_packed(weights, width, outputs, R, pre, y, y_stride, batch, batch_in, batch_out, round, bias, image);
+    }
+    void q8a8_packed(const std::uint8_t* weights, std::uint32_t width, std::uint32_t outputs, std::uint32_t R,
+                     const strix::ops::a8::Rows& pre, float* y, std::uint32_t y_stride, std::uint32_t batch,
+                     std::uint32_t batch_in, std::uint32_t batch_out, bool round, const float* bias, std::uint16_t* image) {
+        namespace q8 = strix::core::f16_dense_tall::q8a8;
         q8::View v{};
         v.weight = weights;
-        v.codes = pre.codes != nullptr ? pre.codes : pr.codes;
-        v.deltas = pre.codes != nullptr ? pre.deltas : pr.deltas;
+        v.codes = pre.codes;
+        v.deltas = pre.deltas;
         v.out = y != nullptr ? y : reinterpret_cast<float*>(image);  // the image form never writes out (supported() wants one)
         v.row_bytes = static_cast<std::uint32_t>(row_bytes(8U, width));
         v.in = width;
         v.count = outputs;
         v.rows = R;
-        v.x_stride = pitch;
+        v.x_stride = pre.pitch;
         v.out_stride = y_stride;
         v.batch = batch;
         v.batch_in = batch_in;
@@ -1968,26 +1969,25 @@ struct Forward::Impl {
         check(hipGetLastError(), "group select rows launch");
     }
 
-    // Expanded-MHA prompt attention of sliding layer l (pf_mha, FAST): the FP32 latent rows of positions k0 .. p0 + R - 1
-    // (the halo kept from the previous window + this window's normalised latent) -> K_nope = A8(x) . K_b^T and V = A8(x) .
-    // V_b (shared q8a8 rows GEMM, bf16 image store) -> shared dense flash core (sink, row-major V, MLA rope key from the
-    // latent ring) -> pr.o [R][64][256] FP32. Every key's expansion reads the same FP32 row whatever the window cut.
+    // Expanded MHA (FAST). The norm already rounded each latent to BF16. Widening the committed
+    // ring restores its FP32 bits even after an owner change, prefix restore or scalar lead.
+    // The current rows' store and both consumers of this one A8 pack share the same stream.
     void attention_mha_rows(std::uint32_t l, std::uint32_t p0, std::uint32_t R) {
         using MP = SwaMhaPolicy;
-        const std::uint32_t kl = c.kv_lora, H = MP::kHeads, hmax = c.window + 16U;
-        const std::uint32_t k0 = (p0 >= c.window ? p0 - c.window + 1U : 0U) & ~15U, h = p0 - k0;  // the flash's first key tile
-        float* xw = mha_x + std::size_t{hmax} * kl;  // row of position p0
-        if (h) check(hipMemcpyAsync(xw - std::size_t{h} * kl, mha_halo[l] + std::size_t{hmax - h} * kl, std::size_t{h} * kl * 4U,
-                                    hipMemcpyDeviceToDevice, s), "mha halo rows");
-        check(hipMemcpy2DAsync(xw, kl * 4U, pr.ckv, (kl + c.qk_rope) * 4U, kl * 4U, R, hipMemcpyDeviceToDevice, s), "mha latent rows");
-        // the next window's halo: positions p0 + R - hmax .. p0 + R - 1 (rows below k0 are never read)
-        check(hipMemcpyAsync(mha_halo[l], mha_x + std::size_t{R} * kl, std::size_t{hmax} * kl * 4U, hipMemcpyDeviceToDevice, s),
-              "mha halo save");
-        const float* xk = xw - std::size_t{h} * kl;
-        q8a8_rows(kb_t[l], kl, H * MP::kNope, h + R, xk, kl, nullptr, H * MP::kNope, 1U, 0U, 0U, false, nullptr, mha_k);
-        q8a8_rows(t(blk(l, "attn_v_b.weight")).p, kl, H * MP::kDim, h + R, xk, kl, nullptr, H * MP::kDim, 1U, 0U, 0U, false, nullptr, mha_v);
-        const MP::Args a{pr.qv, mha_k, mha_v, latent[l], t(blk(l, "attn_sinks.weight")).f(), pr.o, flag, R, p0, k0, c.window,
-                         latent_rows[l].ring - 1U};
+        const auto keys = cr::aligned_window<kMhaKeyTile>(strix::attn_core::mask::window_lo(p0, c.window), p0 + R);
+        const cr::WindowPrefix<MP::kLat> input{latent[l], latent_rows[l], keys};
+        if (!input.valid()) throw std::logic_error("hy4 hip forward: expanded keys exceed the retained latent ring");
+        const std::uint32_t kl = MP::kLat, H = MP::kHeads;
+        const strix::ops::a8::Rows packed{pr.codes, pr.deltas, pr.sums, strix::a8_row_pitch(kl)};
+        strix::ops::a8::launch_quantize_rows(input, kl, keys.rows(), packed, s);
+        check(hipGetLastError(), "mha latent A8 pack");
+        const auto expand = [&](const std::uint8_t* weight, unsigned width, std::uint16_t* image) {
+            q8a8_packed(weight, kl, width, keys.rows(), packed, nullptr, width, 1U, 0U, 0U, false, nullptr, image);
+        };
+        expand(kb_t[l], H * MP::kNope, mha_k);
+        expand(t(blk(l, "attn_v_b.weight")).p, H * MP::kDim, mha_v);
+        const MP::Args a{pr.qv, mha_k, mha_v, latent[l], t(blk(l, "attn_sinks.weight")).f(), pr.o, flag, R, p0,
+                         c.window, latent_rows[l].ring - 1U, keys};
         strix::attn_core::dense::launch<MP>(a, H, s);
         check(hipGetLastError(), "mha flash rows launch");
     }
@@ -2090,9 +2090,11 @@ struct Forward::Impl {
         v.codes = {pr.mcodes, L};
         v.deltas = {pr.mdeltas, L / 32U * 4U};
         v.sums = {pr.msums, L / 32U * 4U};
-        v.status = {pr.status, 256U};
+        v.status = {pr.status, sizeof(*pr.status)};
         v.output = {pr.hout, K * 2U * I * 4U};
-        v.clear = {pr.clear, L * 4U};
+        // The ordered combine below overwrites every accumulator after the
+        // status check. Other forms can use this storage for their prologue.
+        v.clear = {pr.acc, L * 4U};
         v.down_codes = {pr.dcodes, K * I};
         v.down_deltas = {pr.ddeltas, K * I / 32U * 4U};
         v.down_sums = {pr.dsums, K * I / 32U * 4U};
@@ -2118,15 +2120,16 @@ struct Forward::Impl {
             }();
             (void)witness;
         }
-        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, use_a8 ? a8::kquant_gate_a8_form : 3, {}, w4a4);
+        const int form = use_a8 ? a8::kquant_gate_a8_form : 3;
+        const auto clear = a8::raw_slot_clear_words(c.latent, wg.type, wu.type, wd.type, form, w4a4 != nullptr);
+        kr::enqueue_prefill(rq, v, R, clear, wg.p, wu.p, wd.type, wd.p, s, form, {}, w4a4);
         check(hipGetLastError(), "grouped expert prefill launch");
-        status_host.assign(std::size_t{R} * 64U, 0U);
-        check(hipMemcpyAsync(status_host.data(), pr.status, status_host.size() * 4U, hipMemcpyDeviceToHost, s), "expert rows status read");
+        const std::span status{status_host.data(), R};
+        check(hipMemcpyAsync(status.data(), pr.status, status.size_bytes(), hipMemcpyDeviceToHost, s), "expert rows status read");
         check(hipStreamSynchronize(s), "expert rows status sync");
-        for (std::uint32_t r = 0; r < R; ++r)
-            if (status_host[std::size_t{r} * 64U])
-                throw std::runtime_error("hy4 hip forward: layer " + std::to_string(l) + " expert prefill status " +
-                                         std::to_string(status_host[std::size_t{r} * 64U]) + " at window row " + std::to_string(r));
+        if (const auto fault = a8::first_prefill_fault(status); fault.mask)
+            throw std::runtime_error("hy4 hip forward: layer " + std::to_string(l) + " expert prefill status " +
+                                     std::to_string(fault.mask) + " at window row " + std::to_string(fault.row));
     }
 
     void ffn_rows(std::uint32_t l, std::uint32_t R) {  // pr.xn -> pr.f
@@ -2685,7 +2688,6 @@ struct Forward::Impl {
                                  std::uint32_t outputs) {
         if (!nx.on) throw std::logic_error("hy4 hip forward: nextn_rows needs ForwardOptions::nextn");
         if (R == 0U || R > kNextnRows) throw std::invalid_argument("hy4 hip forward: next-token rows outside 1 .. 32");
-        outputs = std::min(outputs, R);
         if (want_top && outputs == 0U) throw std::invalid_argument("hy4 hip forward: want_top reads the last row's output");
         if (std::uint64_t{p0} + R > context) throw std::runtime_error("hy4 hip forward: next-token context full");
         for (std::uint32_t r = 0; r < R; ++r)
@@ -2696,20 +2698,20 @@ struct Forward::Impl {
         const std::uint32_t saved = pos;  // attention / indexer read the query position from pos (the oracle's form)
         Staging* const saved_stage = stage;
         const std::uint32_t saved_p0 = vr.p0;  // the rows form binds the verify workspace (committed: vr.rows == 0)
-        const bool rows_form = !nx.row_loop && nx.words != nullptr && vr.rows == 0U && R >= 2U;
+        const auto pass = strix::spec::mtp_row_plan(R, outputs, !nx.row_loop && nx.words != nullptr && vr.rows == 0U);
         nx.logits_ready = false;
         nx.logits_full = false;
         std::uint32_t bad = 0;
         try {
-            if (rows_form) {  // KV-only rows [0, R - outputs), then the output rows: each range in chunks of vr.max
-                const std::uint32_t kv_end = R - outputs;
+            if (pass.use_rows) {  // KV-only prefix, then the rows whose hidden or top will be consumed
+                const std::uint32_t kv_end = pass.kv_only;
                 const auto width = std::min(vr.max, rows::kMaxVerifyRows);
                 for (std::uint32_t off = 0, rows_n = 0; (rows_n = rows::nextn_chunk(off, kv_end, width)) != 0U; off += rows_n)
                     nextn_chunk_rows(toks, hid, off, rows_n, p0, true);
                 for (std::uint32_t off = kv_end, rows_n = 0; (rows_n = rows::nextn_chunk(off, R, width)) != 0U; off += rows_n)
                     nextn_chunk_rows(toks, hid, off, rows_n, p0, false);
             }
-            for (std::uint32_t r = 0; !rows_form && r < R; ++r) {
+            for (std::uint32_t r = 0; !pass.use_rows && r < R; ++r) {
                 const std::uint32_t p = p0 + r;
                 pos = p;
                 hpos = {p, p / kIdxRatio * kIdxRatio, p / kIdxRatio, 0U};
@@ -2915,7 +2917,7 @@ struct Forward::Impl {
         } else {
             throw std::logic_error("hy4 hip forward: range window out of prompt order");
         }
-        (void)range_seam();
+        if (!resident) (void)range_seam();
         struct Restore {
             Impl& m;
             std::uint32_t f, l;
@@ -3183,8 +3185,8 @@ void Forward::import_slot_state(std::uint32_t lane, std::uint32_t rows, std::spa
 
 bool Forward::supports_mtp_round() const { return impl_->supports_mtp_round(); }
 void Forward::mtp_slot_rows(std::span<const MtpSlotRow> input, bool post) {
-    for (std::size_t base = 0; base < input.size(); base += kMtpPassRows)
-        impl_->mtp_slot_rows(input.subspan(base, std::min<std::size_t>(kMtpPassRows, input.size() - base)), post);
+    session::for_each_slot_row_pass(input, std::min(impl_->vr.max, kMtpPassRows), rows::kMaxVerifyRows,
+                                    [&](auto pass) { impl_->mtp_slot_rows(pass, post); });
 }
 std::uint32_t* Forward::mtp_round_feed() { return impl_->nx.round_feed; }
 void Forward::mtp_round_read(std::uint32_t count, std::uint32_t* host) {

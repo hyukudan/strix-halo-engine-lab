@@ -66,7 +66,7 @@ public:
         const bool prompt = n == 1U && eager == 1U;
         if (n > 1U && eager == n) ++grouped_prompts;
         if (eager != 0U && eager < n) ++mixed_passes;
-        const auto& plan = book_.plan(g, n, prompt ? cap_ : 0U);
+        const auto& plan = book_.plan(std::span(g, n), prompt ? cap_ : 0U, prompt ? 0U : rows::kMaxVerifyRows);
         const auto R = book_.planned_rows();
         if (!prompt) {
             ++passes;
@@ -103,16 +103,31 @@ public:
         book_.commit(accept);
     }
     void bind_slot(std::uint32_t s) { bound = s; }
-    void mtp_slot_rows(std::span<const strix::hy4::hipbind::Forward::MtpSlotRow> rows, bool post) {
+    void mtp_slot_rows(std::span<const strix::hy4::hipbind::Forward::MtpSlotRow> input, bool post) {
         CHECK(post);
-        ++round_draft_passes;
-        for (const auto& row : rows) {
-            const auto token = row.dev_id ? *row.dev_id : row.host_id;
-            if (row.top_out) *row.top_out = (token * 7U + 3U) % kVocab;
-            if (row.hidden_out && row.hidden_out != row.hidden)
-                std::copy_n(row.hidden, kHidden, row.hidden_out);
-        }
+        const auto capacity = wide_ ? rows::serve_verify_rows(book_.slots()) : kVerifyRows;
+        const auto limit = std::min(capacity, strix::hy4::hipbind::Forward::kMtpPassRows);
+        ss::for_each_slot_row_pass(input, limit, rows::kMaxVerifyRows, [&](auto pass) {
+            ++round_draft_passes;
+            CHECK(pass.size() <= limit);
+            float tokens[strix::hy4::hipbind::Forward::kMtpPassRows]{};
+            float next[strix::hy4::hipbind::Forward::kMtpPassRows]{};
+            for (std::size_t i = 0; i < pass.size(); ++i)
+                tokens[i] = static_cast<float>(pass[i].dev_id ? *pass[i].dev_id : pass[i].host_id);
+            strix::decode::for_q8_windows(static_cast<std::uint32_t>(pass.size()), tokens, 1U, next, 1U,
+                []<unsigned R>(const float* x, float* y) {
+                    for (unsigned i = 0; i < R; ++i)
+                        y[i] = static_cast<float>((static_cast<std::uint32_t>(x[i]) * 7U + 3U) % kVocab);
+                });
+            for (std::size_t i = 0; i < pass.size(); ++i) {
+                const auto& row = pass[i];
+                if (row.top_out) *row.top_out = static_cast<std::uint32_t>(next[i]);
+                if (row.hidden_out && row.hidden_out != row.hidden)
+                    std::copy_n(row.hidden, kHidden, row.hidden_out);
+            }
+        });
     }
+    const auto& history(std::uint32_t slot) const { return hist_.at(slot); }
     std::uint32_t* mtp_round_feed() { return feed_; }
     void mtp_round_read(std::uint32_t count, std::uint32_t* host) {
         std::copy_n(feed_, count, host);
@@ -229,13 +244,57 @@ void grouped_prompt_and_continuous_admission() {
     CHECK(f.mixed_passes >= 2U && f.prompt_passes == 0U);
 }
 
+void packed_verify_boundaries() {
+    for (const unsigned total : {8U, 9U, 15U, 16U, 17U, 32U, 39U}) {
+        FakeForward f(true);
+        Engine engine(f, kPromptRows);
+        const unsigned lanes = total - 7U;
+        Backend backend(engine, lanes, total, kContext, Drafts::Declared{16U, kArms});
+        backend.drafts().set_drafting(false);
+        CHECK(backend.max_window(0U) == 8U && backend.max_batch_verify_rows() == total);
+        std::vector<sv::CohortGroup> groups;
+        std::vector<std::uint32_t> ids, keep, expected;
+        std::vector<std::vector<std::uint32_t>> committed(lanes);
+        // Reverse lane order. The last lane's eight rows can straddle two Q8 sites.
+        for (unsigned i = lanes; i > 0U; --i) {
+            const auto lane = i - 1U;
+            const auto n = lane ? 1U : 8U;
+            committed[lane] = {23U, lane + 1U};
+            backend.prefill(lane, committed[lane], true);
+            groups.push_back({lane, n});
+            keep.push_back(lane ? lane % 2U : 3U);
+            auto history = committed[lane];
+            for (unsigned r = 0; r < n; ++r) {
+                ids.push_back(30U + lane + r);
+                history.push_back(ids.back());
+                expected.push_back(model_next(history));
+                if (r < keep.back()) committed[lane].push_back(ids.back());
+            }
+        }
+        std::vector<std::uint32_t> top(total);
+        backend.verify(groups, ids, top);
+        CHECK(top == expected && f.passes == 1U);
+        backend.discard_verify();
+        for (unsigned lane = 0; lane < lanes; ++lane) CHECK(f.history(lane).size() == 2U);
+        backend.verify(groups, ids, top);
+        CHECK(top == expected && f.passes == 2U);
+        unsigned off = 0U;
+        for (const auto& group : groups)
+            for (unsigned r = 0; r < group.rows; ++r)
+                CHECK(backend.read_row_logits(group.lane, r)[expected[off++]] == 1.0F);
+        backend.commit(keep);
+        for (unsigned lane = 0; lane < lanes; ++lane) CHECK(f.history(lane) == committed[lane]);
+    }
+}
+
 void wide_native_round() {
-    for (const std::uint32_t width : {1U, 2U, 4U, 8U, 16U, 32U}) {
+    for (const std::uint32_t width : {1U, 2U, 4U, 7U, 8U, 9U, 16U, 32U}) {
         for (const bool draft : {false, true}) {
             FakeForward f(true);
             Engine engine(f, kPromptRows);
             const auto row_limit = rows::serve_verify_rows(width);
-            Backend backend(engine, width, row_limit, kContext, Drafts::Declared{FakeForward::kNextnRows, kArms});
+            const auto mtp_rows = std::min(row_limit, strix::hy4::hipbind::Forward::kMtpPassRows);
+            Backend backend(engine, width, row_limit, kContext, Drafts::Declared{mtp_rows, kArms});
             backend.set_prompt_passes({kPromptRows, 1U, false});
             backend.drafts().set_drafting(draft);
             backend.drafts().set_round_verify_rows(row_limit);
@@ -271,6 +330,7 @@ void wide_native_round() {
 int main() {
     prompt_passes_contract();
     grouped_prompt_and_continuous_admission();
+    packed_verify_boundaries();
     wide_native_round();
     FakeForward f;
     Engine engine(f, kPromptRows);
