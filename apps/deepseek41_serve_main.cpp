@@ -158,6 +158,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/session/cache_identity.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
@@ -167,6 +168,7 @@
 #include "strix/vision/gguf_weights.hpp"
 #include "deepseek41/vision_adapter.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/cache_retention.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cycle_receipt.hpp"
@@ -230,6 +232,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     strix::TokenSamplerOptions sampler_options{};
     std::string model, transport = "usb4auto", manifest, http_bind = "127.0.0.1", api_key_file, model_id = "deepseek-v4.1-flash";
     std::string group_id = "local";
+    strix::session::CacheIdentity assets;  // frozen for hello, disk admission and worker status
     bool http_bind_set = false, http_port_set = false;  // the user chose the listener address (else strix-serve's own applies)
     std::uint64_t epoch = 0;
     std::uint32_t rank = 0, layers = 40, context = 4096, slots = 4, prompt_rows = 8, http_port = 0, max_queue = 64, max_connections = 64;
@@ -407,7 +410,7 @@ constexpr std::uint32_t kPrefillTask = 4U, kPrefillAbort = 8U, kPrefillDone = 16
 constexpr std::uint32_t kPrefillEmbeds = 32U, kPrefillSample = 64U;
 // prefill command, pflags bits 8..31: the request's stable prefix (system prompt + tools) in cache blocks
 constexpr std::uint32_t kPrefillHintShift = 8U;
-// prefill_group command: pslot = member count n (2..kMaxGroupMembers), pflags bit 0 = insert (as in prefill). The control
+// prefill_group command: pslot = member count n (2..kMaxGroupMembers), pflags bit 0 plans capture, cache_writes permits publication per member. The control
 // block is followed by one exchange_host message of 2 x n u32 (slot, prompt length per member, in group order), then
 // each member's prompt via send_prompt in the same order. Pool operations, resets, snapshots and commits ride in the
 // block exactly as in a prefill command.
@@ -530,18 +533,36 @@ std::string hybrid_request_identity() {
     return "|hybrid " + content + " roles " + hy::roles_text(request.roles) + (request.wide == hy::WideRoute::f16 ? " wide f16" : "");
 }
 
-// `hybrid_head`: BatchForward::hybrid_head_identity() of the loaded forward ("none" | "declined" | the bound tag). A
-// worker that serves a pack's head publishes another identity than one on the model's own head, so a replica router
-// does not admit them as equal; "none" adds nothing (the identity of a launch without a pack is unchanged).
+// Use the loader's vocabulary order. Path names can differ across the two
+// hosts, while the contents of every contributing file must agree.
+std::string draft_vocabulary_identity(const std::string& spec) {
+    using strix::session::cache_asset_digest;
+    if (spec.starts_with("auto:")) return "auto:" + cache_asset_digest(spec.substr(5));
+    if (!spec.starts_with("files:")) return spec;
+    std::string id = "files:";
+    for (const auto& file : strix::ds41::dspark::vocabulary_asset_files(spec)) id += cache_asset_digest(file) + ",";
+    return id;
+}
+
+std::string serve_producer(const Args& a, bool expert_tp) {
+    const auto ns = strix::deepseek41::prefix_namespace_from_env(expert_tp);
+    const auto draft = a.dspark.empty() ? std::string{} : strix::session::cache_asset_digest(a.dspark);
+    const auto vocab = a.dspark.empty() ? std::string{} : draft_vocabulary_identity(a.dspark_vocab);
+    auto producer = strix::deepseek41::sched::serve_identity_text(
+        ns.text, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window,
+        vocab + dspark_markov_identity(a));
+    producer += "draft_sha256=" + draft + ";profile=" +
+        std::to_string(strix::deepseek41::pair_defaults::profile_resolution().fingerprint()) + ";" + hybrid_request_identity();
+    return producer;
+}
+
+// Include the actual loaded head as well as the request admitted by both ranks.
 std::string execution_identity(const Args& a, const std::string& hybrid_head) {
-    const auto ns = strix::deepseek41::prefix_namespace_from_env(strix::ds41::expert_tp::enabled_from_env()).text;
-    const auto route = fnv(strix::deepseek41::sched::serve_identity_text(
-        ns, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window,
-        a.dspark_vocab + dspark_markov_identity(a)) + hybrid_request_identity());
+    const auto route = fnv(a.assets.producer);
     const unsigned flags = (a.tp ? 1U : 0U) | (dspark_coop_on() ? 2U : 0U) | (a.cohort() ? 4U : 0U) |
         (a.cohort() && a.no_spec ? 8U : 0U) | (a.cohort_lane_spec ? 16U : 0U) |
         (a.decode_route == serve::DecodeRoute::automatic ? 32U : 0U) | (a.default_thinking ? 64U : 0U);
-    return strix::model_content_identity_hex(strix::sha256_file_content(a.model)) + "|" +
+    return strix::model_content_identity_hex(a.assets.model) + "|" +
         std::to_string(strix::deepseek41::pair_defaults::profile_resolution().fingerprint()) + "|r" + std::to_string(route) +
         "|L" + std::to_string(a.layers) + "|f" + std::to_string(flags) + "|req-a" +
         std::to_string(static_cast<unsigned>(a.sampler_options.acceptance)) + "-m" + std::to_string(a.default_max_tokens) +
@@ -549,14 +570,10 @@ std::string execution_identity(const Args& a, const std::string& hybrid_head) {
 }
 
 strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t capabilities, bool direct) {
-    auto c = strix::pair::native_hello(0x33535344U, rank);  // "DSS3": bilateral import commit
-    c.model_sha256 = strix::sha256_file_content(a.model).bytes;
-    if (!a.dspark.empty()) c.placement_reference = fnv(strix::model_content_identity_hex(strix::sha256_file_content(a.dspark)));
+    auto c = strix::pair::native_hello(0x34535344U, rank);  // DSS4: bilateral leases and per-member cache permissions
+    c.model_sha256 = a.assets.model.bytes;
     c.profile = strix::deepseek41::pair_defaults::profile_resolution().fingerprint();
-    const auto ns = strix::deepseek41::prefix_namespace_from_env(strix::ds41::expert_tp::enabled_from_env()).text;
-    c.route = fnv(strix::deepseek41::sched::serve_identity_text(
-        ns, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window,
-        a.dspark_vocab + dspark_markov_identity(a)) + hybrid_request_identity());
+    c.route = fnv(a.assets.producer);
     c.transport_capabilities = capabilities;
     // The requested --pair-mode (0 = omitted): both ranks must run the same startup selection.
     c.placement = a.pair_mode ? 1U + static_cast<std::uint32_t>(*a.pair_mode) : 0U;
@@ -731,7 +748,7 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     o.communicator = &comm;
     o.engram_direct_io = a.engram_direct;
     o.shared_weights = fwd.file_form_weights();
-    o.expert_tp = strix::ds41::expert_tp::enabled_from_env();  // the batch forward's expert TP (dup layout)
+    o.expert_tp = fwd.expert_tp();  // borrow the loaded layout, including its expert partition
     if (!a.dspark.empty()) o.draft_rows = a.dspark_seed_rows;  // the drafter's seed (both ranks hold it)
     // DAYAUDIT 6: no group storage (device states and their budget) when the options the prefill resolves (the FAST
     // profile, the one resolver strix/ds41_fast_profile.hpp) take no group pass: group_capacity() would refuse them.
@@ -832,11 +849,6 @@ public:
         const auto o = slot_prefill_options(a, fwd, comm, rank);
         prefill_ = std::make_unique<strix::deepseek41::DevicePrefill>(a.model, o);
         if (a.prefix_cache_mb != 0U) {
-            // Only KV sources retain compressed KV/index keys, amortized by ratio, plus the token ID.
-            // Disabled caching does not construct or validate an extra plan.
-            state_bytes_per_token_ = strix::deepseek41::build_decode_plan(fwd.model(), 0U, a.layers, false, false).state_bytes_per_token + 4U;
-            strix::deepseek41::PrefixCacheOptions co;
-            co.block = a.prefix_block;
             // The configured size or a startup error that names the holder: never a smaller or an empty cache
             // (a zero budget made every capture vote decline on both ranks with only a bypass line to show for it).
             host_lease_ = std::make_unique<strix::deepseek41::PrefixHostLease>(a.prefix_cache_mb, std::filesystem::path{}, a.prefix_ceiling_mb);
@@ -844,10 +856,20 @@ public:
                                  " (--prefix-cache-mb 0 or --no-prefix-cache runs without the cache)");
             host_budget_mb_ = host_lease_->budget_mb();
             std::fprintf(stderr, "rank %u: %s\n", rank, host_lease_->describe().c_str());
+        }
+        // The cohort's only store is its shared lane home. Both routes keep
+        // their host reservation for the lifetime of the prefill owner.
+        if (host_lease_ && !a.cohort()) {
+            state_bytes_per_token_ = strix::deepseek41::build_decode_plan(fwd.model(), 0U, a.layers, false, false).state_bytes_per_token + 4U;
+            strix::deepseek41::PrefixCacheOptions co;
+            co.block = a.prefix_block;
             co.budget_bytes = std::max<std::uint64_t>(1U, host_budget_mb_ << 20U);
             if (!a.prefix_dir.empty()) {
                 // one directory per namespace: states of another configuration (or of code without a namespace) are never read
-                const auto ns = strix::deepseek41::prefix_namespace_from_env(fwd.expert_tp());
+                a.assets.require_match(strix::session::CacheIdentity::from_loaded(a.model, strix::LoaderCapture::snapshot(),
+                    [&] { return serve_producer(a, fwd.expert_tp()); }));
+                const auto ns = strix::deepseek41::prefix_namespace(a.assets.producer + ";head=" + fwd.hybrid_head_identity() +
+                    ";attention_tp=" + std::to_string(a.tp) + ";layers=" + std::to_string(a.layers) + ";world=2;");
                 const std::filesystem::path base = std::filesystem::path(a.prefix_dir) / ns.tag;
                 co.dir = base / ("rank" + std::to_string(rank));
                 co.disk_budget_bytes = a.prefix_disk_mb << 20U;
@@ -860,7 +882,7 @@ public:
                     fwd_.exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)));
                     return local && peer[0] != 0U;
                 };
-                co.model_id = strix::deepseek41::prefix_model_id(a.model, a.layers, ns);
+                co.model_id = strix::session::CacheIdentity{a.assets.model, ns.text}.state_key("rank=" + std::to_string(rank)).bytes;
                 std::filesystem::create_directories(base);
                 std::ofstream(base / "NAMESPACE") << ns.text << '\n';  // each node's copy, for people
                 std::fprintf(stderr, "rank %u: prefix cache namespace %s: %s\n", rank, ns.tag.c_str(), ns.text.c_str());
@@ -1071,14 +1093,14 @@ public:
 
     // The prompt's state into `slot` (reserved and reset) as a task of units (deepseek41_serve_sched.hpp PrefillTask):
     // resumed from `hit` (a lookup of this cache), then the prefill pieces (DevicePrefill run / extend) up to the ends
-    // the scheduler gives; every end of the default piece plan on a block boundary is inserted when `insert`.
+    // the scheduler gives; every end of the default piece plan on a block boundary is inserted only when publication is allowed.
     // finish() imports the state into the slot. run() is the whole prefill in the default pieces.
     class Task final : public strix::deepseek41::sched::PrefillTask {
     public:
-        Task(SlotPrefill& sp, std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, bool insert,
+        Task(SlotPrefill& sp, std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, serve::CacheCapture capture,
              std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
              bool sample = false, strix::TokenSampler* sampler = nullptr)
-            : sp_(sp), slot_(slot), prompt_(prompt), hit_(hit), insert_(insert), embeds_(std::move(embeds)),
+            : sp_(sp), slot_(slot), prompt_(prompt), hit_(hit), capture_(capture), embeds_(std::move(embeds)),
               sample_(sample), sampler_(sampler), t0_(Clock::now()) {
             namespace ds = strix::deepseek41;
             const auto N = static_cast<std::uint32_t>(prompt_.size());
@@ -1088,7 +1110,7 @@ public:
             const std::uint32_t rows = strix::deepseek41::pair_defaults::served_piece_rows(
                 std::min(sp_.a_.piece_rows(), capacity), capacity, N,
                 strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution()), hit.resume,
-                embeds_ != nullptr, !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), sp_.cache_ && insert_);
+                embeds_ != nullptr, !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), sp_.cache_ && capture_.scheduled);
             out_.resume = hit.resume;
             at_ = hit.resume;
             if (hit.resume == N) {  // the whole prompt is a cached boundary (read by prepare())
@@ -1109,7 +1131,7 @@ public:
             sp_.prefill_->set_prompt_rows(N);
             out_.state_seconds = std::chrono::duration<double>(Clock::now() - t0_).count();
             auto plan = ds::select_prefix_prefill_plan(hit.resume, hit.shared, N, sp_.a_.prefix_block, rows, kMinRows,
-                                                       sp_.cache_ && insert_, sp_.a_.prefix_inrun, sp_.a_.prefix_before_tail,
+                                                       sp_.cache_ && capture_.scheduled, sp_.a_.prefix_inrun, sp_.a_.prefix_before_tail,
                                                        sp_.a_.prefix_inrun_reach, stable);
             ends_ = std::move(plan.ends);
             points_ = std::move(plan.points);
@@ -1153,14 +1175,14 @@ public:
                 if (end < N && inside.empty()) {
                     const auto it = std::upper_bound(ends_.begin(), ends_.end(), end);
                     const std::uint32_t next = it == ends_.end() ? N : *it;
-                    const bool insert_here = sp_.cache_ && insert_ && end % sp_.a_.prefix_block == 0U && std::binary_search(ends_.begin(), ends_.end(), end);
+                    const bool insert_here = sp_.cache_ && capture_.scheduled && end % sp_.a_.prefix_block == 0U && std::binary_search(ends_.begin(), ends_.end(), end);
                     const bool points_next = std::any_of(points_.begin(), points_.end(), [&](std::uint32_t p) { return p > end && p < next; });
                     if (!insert_here && !points_next) {
                         sp_.prefill_->set_decoder_deferral(next - end);
                         defer_next_ = next;
                     }
                 }
-                sp_.prefill_->set_snapshot_points(std::move(inside));
+                sp_.prefill_->set_snapshot_points(std::move(inside), capture_.publish);
                 // the next piece of the default plan: its Engram rows are read while this piece runs
                 if (end < N) {
                     const auto it = std::upper_bound(ends_.begin(), ends_.end(), end);
@@ -1183,7 +1205,7 @@ public:
                     r_ = sp_.prefill_->run_full_prompt(run_piece, snapshots_);
                     if (r_.deferred_snapshots != 0U) {
                         // The captured image would have different arithmetic from the cache plan.
-                        insert_ = false;
+                        capture_ = {};
                         std::fprintf(stderr, "prefill snapshots: deferred %zu after paired admission (%s)\n",
                                      r_.deferred_snapshots, r_.profile_route.c_str());
                     }
@@ -1214,7 +1236,7 @@ public:
             ++out_.pieces;
             pin_end_ = r_.decoder_deferred ? defer_next_ : 0U;
             if (sp_.diagnostics_) sp_.row_layers_ += r_.row_layers;
-            if (end != N && sp_.cache_ && insert_ && end % sp_.a_.prefix_block == 0U && std::binary_search(ends_.begin(), ends_.end(), end)) {
+            if (end != N && sp_.cache_ && capture_.publish && end % sp_.a_.prefix_block == 0U && std::binary_search(ends_.begin(), ends_.end(), end)) {
                 const auto ti = Clock::now();
                 auto s = sp_.prefill_->export_state();
                 s.tokens.assign(prompt_.begin(), prompt_.begin() + end);
@@ -1223,7 +1245,7 @@ public:
                 out_.inserted += sp_.store_lockstep(s, fnv_floats(r_.logits)) ? 1U : 0U;
                 out_.insert_seconds += std::chrono::duration<double>(Clock::now() - ti).count();
             }
-            if (sp_.cache_ && insert_)
+            if (sp_.cache_ && capture_.publish)
                 for (const auto p : points_) {
                     if (p <= from || p >= end) continue;
                     const auto ti = Clock::now();
@@ -1279,7 +1301,7 @@ public:
                 state_.tokens = embeds_ ? engram_prompt(prompt_, embeds_, sp_.fwd_.model().config.hidden_size) : prompt_;
                 state_.next_token = r_.next_token;
                 sp_.record_export(state_, 2);
-                if (sp_.cache_ && insert_ && total() % sp_.a_.prefix_block == 0U) {
+                if (sp_.cache_ && capture_.publish && total() % sp_.a_.prefix_block == 0U) {
                     const auto ti = Clock::now();
                     out_.inserted += sp_.store_lockstep(state_, out_.logits) ? 1U : 0U;
                     final_insert = std::chrono::duration<double>(Clock::now() - ti).count();
@@ -1309,7 +1331,7 @@ public:
         std::uint32_t slot_;
         std::vector<std::uint32_t> prompt_;
         strix::deepseek41::PrefixLookup hit_;
-        bool insert_;
+        serve::CacheCapture capture_;
         std::shared_ptr<const strix::session::EmbedTable> embeds_;  // null: a text prompt (nothing below runs)
         bool sample_;
         strix::TokenSampler* sampler_;
@@ -1327,10 +1349,10 @@ public:
         std::uint32_t piece_end_ = 0;
         double step_max_ms_ = 0.0, unit_max_ms_ = 0.0;
     };
-    std::unique_ptr<Task> begin(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, bool insert,
+    std::unique_ptr<Task> begin(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, serve::CacheCapture capture,
                                 std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
                                 bool sample = false, strix::TokenSampler* sampler = nullptr) {
-        return std::make_unique<Task>(*this, slot, prompt, hit, insert, stable, std::move(embeds), sample, sampler);
+        return std::make_unique<Task>(*this, slot, prompt, hit, capture, stable, std::move(embeds), sample, sampler);
     }
     // --serve-route cohort: the prompt rows `tokens` after the state `slot` holds (positions [0, history.size()), a
     // multiple of the window rows): the slot's state continues in the device prefill (import + extend, every row and the
@@ -1363,10 +1385,10 @@ public:
         if (band) (void)prefill_->run_full_prompt(dummy);
         else (void)prefill_->run(dummy);
     }
-    PrefillOutcome run(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, bool insert,
+    PrefillOutcome run(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, serve::CacheCapture capture,
                        std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
                        bool sample = false, strix::TokenSampler* sampler = nullptr, std::vector<float>* scores = nullptr) {
-        auto t = begin(slot, prompt, hit, insert, stable, std::move(embeds), sample, sampler);
+        auto t = begin(slot, prompt, hit, capture, stable, std::move(embeds), sample, sampler);
         while (!t->done()) (void)t->step(strix::deepseek41::sched::next_unit_end(t->rows(), t->default_ends(), 0U, kMinRows), 0U);
         return t->finish(scores);
     }
@@ -1784,12 +1806,13 @@ void agree_session_startup(Args& a, BatchForward& fwd, std::unique_ptr<Sessions>
 // Every command runs only between committed target steps. Restore writes an unused slot,
 // then the import barrier makes it eligible for rank 0's scheduler.
 std::optional<SessionCheckpoint> session_operation(const Args &a, BatchForward &fwd, Sessions &cache, const serve::Json &message, std::uint32_t slot,
-                                                   std::uint32_t rank) {
+                                                   std::uint32_t rank, serve::CacheWrites writes) {
     (void)a;
     const auto op = message.find("op")->as_string();
     const auto id = message.find("id")->as_string();
     const auto ex = session_exchange(fwd);
     if (op == "capture") {
+        if (!writes.allowed()) return {};
         SessionCheckpoint c;
         c.id = id;
         c.generation = message.find("generation")->as_string();
@@ -1815,10 +1838,8 @@ std::optional<SessionCheckpoint> session_operation(const Args &a, BatchForward &
         cache.erase(id, ex);
     else if (op == "resume" || op == "restore" || op == "lookup" || op == "lookup_disk") {
         const bool disk = op == "restore" || op == "lookup_disk";
-        auto c = cache.resume(id, disk, ex);
-        if (op == "lookup" || op == "lookup_disk") return c;
-        if (disk)
-            cache.capture(c, ex);
+        if (op == "lookup" || op == "lookup_disk") return cache.resume(id, disk, ex);
+        auto c = serve::restore_cached_session(cache, id, disk, ex, writes);
         bool ok = true;
         try {
             fwd.import_state(slot, c.attention);
@@ -1828,7 +1849,7 @@ std::optional<SessionCheckpoint> session_operation(const Args &a, BatchForward &
         Sessions::agree(ok, ex, "staged device import");
         return c;
     } else if (op == "host_restore") {
-        cache.capture(cache.resume(id, true, ex), ex);
+        (void)serve::restore_cached_session(cache, id, true, ex, writes);
     } else if (op == "park" || op == "ram_checkpoint") {
         (void)cache.resume(id, false, ex);
     } else
@@ -1952,7 +1973,8 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
             const auto message = serve::parse_json(std::string(bytes.begin(), bytes.end()));
             dog.pause(true);
             try {
-                const auto restored = session_operation(a, fwd, *sessions, message, c.pslot, 1U);
+                const auto restored = session_operation(a, fwd, *sessions, message, c.pslot, 1U,
+                                                        serve::CacheWrites::from_mask(c.cache_writes, 0U));
                 if (restored && prefill)
                     prefill->on_prefill(c.pslot, restored->attention.tokens);
                 reply.pkey = 1;
@@ -2074,7 +2096,8 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
                 if (hit.resume != 0U) throw std::runtime_error("prefill group: rank 1 holds a prefix for a member (resume " + std::to_string(hit.resume) + ")");
                 const auto plen = static_cast<std::uint32_t>(prompts[m].size());
                 const bool capture = prefill->has_cache() && plen >= a.prefix_block;
-                insert_flags[m] = capture && prefill->admit(plen, (c.pflags & 1U) != 0U);
+                insert_flags[m] = serve::CacheWrites::from_mask(c.cache_writes, m).capture(
+                    capture && prefill->admit(plen, (c.pflags & 1U) != 0U)).publish;
             }
             const auto outs = prefill->run_group(members, insert_flags);
             for (std::uint32_t m = 0; m < c.pslot; ++m) {
@@ -2123,7 +2146,8 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
                                          ") for a prompt this rank does not cache");
             }
             const bool capture = !image && prefill->has_cache() && hit.resume < c.plen && c.plen >= a.prefix_block;
-            const bool insert = capture && prefill->admit(c.plen, (c.pflags & 1U) != 0U);
+            const auto insert = serve::CacheWrites::from_mask(c.cache_writes, 0U).capture(
+                capture && prefill->admit(c.plen, (c.pflags & 1U) != 0U));
             if ((c.pflags & kPrefillTask) != 0U) {  // interleave: units follow (prefill_unit)
                 if (task) throw std::runtime_error("control channel: a prefill task is already running");
                 task = prefill->begin(c.pslot, prompt, hit, insert, (c.pflags >> kPrefillHintShift) * a.prefix_block, embeds, sample);
@@ -2164,6 +2188,8 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
 
 // ---- rank 0: HTTP + the scheduler ----
 struct Running {
+    explicit Running(serve::CacheRetention policy) : writes(policy) {}
+    const serve::CacheWrites writes;
     strix::session::KvHandle owner;
     serve::PendingSession pending; // only while this candidate awaits native admission
     BatchSequence seq;
@@ -3030,10 +3056,13 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     auto last_round = Clock::now();
     // Local call and rank-1 command share the same transaction. Completion is acknowledged
     // before a captured turn is reported complete or a restored slot becomes schedulable.
-    const auto session_call = [&](const serve::Json &message, std::uint32_t slot) -> std::optional<SessionCheckpoint> {
+    const auto session_call = [&](const serve::Json &message, std::uint32_t slot,
+                                  serve::CacheWrites writes = serve::CacheWrites{serve::CacheRetention::server_policy})
+                                  -> std::optional<SessionCheckpoint> {
         Control c;
         c.command = static_cast<std::uint32_t>(Command::session);
         c.pslot = slot;
+        c.cache_writes = writes.bit(0U);
         take_commits(c);
         c.snaps = pending_snaps;
         pending_snaps = 0;
@@ -3051,7 +3080,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         std::string error;
         dog.pause(true);
         try {
-            restored = session_operation(a, fwd, *sessions, message, slot, 0U);
+            restored = session_operation(a, fwd, *sessions, message, slot, 0U, writes);
         } catch (const std::exception &e) {
             error = e.what();
         }
@@ -3084,7 +3113,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             if (r.has_first) st.first_token_ms = std::chrono::duration<double, std::milli>(r.first_token - request(r).submitted).count();
         }
         std::string session_error = error;
-        if (sessions && !request(r).job.session_id.empty() && error.empty() && reason != "cancelled" && !r.seq.generated.empty()) {
+        if (sessions && r.writes.allowed() && !request(r).job.session_id.empty() && error.empty() && reason != "cancelled" && !r.seq.generated.empty()) {
             auto message = serve::Json::object();
             message.set("op", serve::Json("capture"));
             message.set("id", serve::Json(request(r).job.session_id));
@@ -3098,7 +3127,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
                 ids.push(serve::Json(static_cast<std::uint64_t>(t)));
             message.set("history", std::move(ids));
             try {
-                session_call(message, r.seq.slot);
+                session_call(message, r.seq.slot, r.writes);
             } catch (const std::exception &e) {
                 session_error = e.what();
             }
@@ -3365,7 +3394,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         const bool image = embeds != nullptr;
         const bool sample = r.sampler != nullptr;
         auto hit = image ? strix::deepseek41::PrefixLookup{} : prefill->lookup(prompt, sample);
-        bool insert = prefill->has_cache() && !image;
+        const bool plan_capture = prefill->has_cache() && !image;
         Control c;
         c.command = static_cast<std::uint32_t>(Command::prefill);
         c.resets = pending_resets;
@@ -3381,7 +3410,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         // the stable prefix in blocks (only the in-run snapshots use it); rank 1 plans the same snapshot points
         const std::uint32_t stable = a.prefix_inrun ? std::min<std::uint32_t>(request(r).job.stable_prefix, static_cast<std::uint32_t>(prompt.size())) : 0U;
         const std::uint32_t stable_blocks = std::min<std::uint32_t>(stable / a.prefix_block, 0xFFFFFFU);
-        c.pflags = (insert ? 1U : 0U) | (as_task ? kPrefillTask : 0U) | (image ? kPrefillEmbeds : 0U) |
+        c.cache_writes = r.writes.bit(0U);
+        c.pflags = (plan_capture ? 1U : 0U) | (as_task ? kPrefillTask : 0U) | (image ? kPrefillEmbeds : 0U) |
                    (sample ? kPrefillSample : 0U) | (stable_blocks << kPrefillHintShift);
         c.snaps = pending_snaps;
         pending_snaps = 0;
@@ -3419,7 +3449,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             hit = prefill->settle(prompt, hit, ack.pflags, answer.pflags);
         }
         const bool capture = !image && prefill->has_cache() && hit.resume < prompt.size() && prompt.size() >= a.prefix_block;
-        insert = capture && prefill->admit(static_cast<std::uint32_t>(prompt.size()), insert);
+        const auto insert = r.writes.capture(capture && prefill->admit(static_cast<std::uint32_t>(prompt.size()), plan_capture));
         if (as_task) {
             active.emplace();
             active->r = &r;
@@ -3446,7 +3476,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     const auto device_prefill_group = [&](const std::vector<Running*>& members) {
         const auto t0 = Clock::now();
         const auto n = static_cast<std::uint32_t>(members.size());
-        bool insert = prefill->has_cache();
+        const bool plan_capture = prefill->has_cache();
         Control c;
         c.command = static_cast<std::uint32_t>(Command::prefill_group);
         c.resets = pending_resets;
@@ -3455,9 +3485,11 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         std::copy(pool_ops.begin(), pool_ops.end(), c.op);
         pool_ops.clear();
         c.pslot = n;
-        c.pflags = insert ? 1U : 0U;
-        for (std::uint32_t m = 0; m < n; ++m)
+        c.pflags = plan_capture ? 1U : 0U;
+        for (std::uint32_t m = 0; m < n; ++m) {
+            c.cache_writes |= members[m]->writes.bit(m);
             if (members[m]->sampler) c.prefix_bytes |= std::uint64_t{1} << m;
+        }
         c.snaps = pending_snaps;
         pending_snaps = 0;
         take_commits(c);
@@ -3490,7 +3522,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             if (hits[m].resume != 0U) throw std::runtime_error("prefill group: a member has a cache resume");
             const auto plen = static_cast<std::uint32_t>(members[m]->seq.prompt.size());
             const bool capture = prefill->has_cache() && plen >= a.prefix_block;
-            insert_flags[m] = capture && prefill->admit(plen, insert);
+            insert_flags[m] = members[m]->writes.capture(capture && prefill->admit(plen, plan_capture)).publish;
         }
         const auto outs = prefill->run_group(gm, insert_flags);
         for (std::uint32_t m = 0; m < n; ++m) prefill->on_prefill(gm[m].slot, members[m]->seq.prompt);
@@ -3720,7 +3752,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         }
         if (prefill) {  // session snapshots: slots now at a block boundary, taken before any of them finishes
             // A snapshot's pending token can seed a subsequent greedy request.
-            const auto cand = prefill->on_step(kept_rows, kept_tokens) & ~sampled_slots;
+            std::uint32_t writable = 0;
+            for (const auto& r : running) writable |= static_cast<std::uint32_t>(r->writes.bit(r->seq.slot));
+            const auto cand = serve::CacheWrites::boundaries(prefill->on_step(kept_rows, kept_tokens), writable, sampled_slots);
             if (cand != 0U) {
                 Control snap;
                 snap.command = static_cast<std::uint32_t>(Command::heartbeat);
@@ -4055,7 +4089,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
                 if (!job) return false;
                 if (hetero_pipeline) hetero_flush();  // the new request may take a slot: the plans in flight first
                 if (from_queue) taken = Clock::now();
-                auto r = std::make_unique<Running>();
+                auto r = std::make_unique<Running>(runtime.inspect(*job).job.cache_retention);
                 r->pending = *job;
                 r->start = taken;
                 const auto& pending_job = request(*r).job;
@@ -4107,14 +4141,14 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
                             const auto info = sessions->inspect(id);
                             auto command = serve::Json::object(); command.set("id", serve::Json(id));
                             command.set("op", serve::Json(info.ram ? "lookup" : "lookup_disk"));
-                            const auto c = session_call(command, 0);
+                            const auto c = session_call(command, 0, r->writes);
                             if (strix::deepseek41::session_prompt_extends(*c, prompt) && !free_slots.empty()) {
                                 slot = free_slots.back();
                                 if (a.pool && !pool_reserve(slot, a.context)) throw std::runtime_error("session_budget");
                                 reserved = true;
                                 if (a.pool) pool_ops.push_back(kPoolReserve << 30U | slot << 24U | a.context);
                                 command.set("op", serve::Json(info.ram ? "resume" : "restore"));
-                                const auto restored = session_call(command, slot);
+                                const auto restored = session_call(command, slot, r->writes);
                                 free_slots.pop_back(); pending_resets &= ~(1U << slot);
                                 if (prefill) prefill->on_prefill(slot, restored->attention.tokens);
                                 Parked p; p.slot = slot; p.position = restored->attention.position;
@@ -4701,7 +4735,7 @@ struct CohortEngineOps {
         if (at == 0U) {  // a fresh prompt: the device prefill in its default pieces (no prefix cache on this route)
             const std::vector<std::uint32_t> prompt(tokens.begin(), tokens.end());
             prefill_logits.resize(1U);
-            const auto out = device.run(slot, prompt, strix::deepseek41::PrefixLookup{}, false, 0U, {}, false, nullptr,
+            const auto out = device.run(slot, prompt, strix::deepseek41::PrefixLookup{}, {}, 0U, {}, false, nullptr,
                                         &prefill_logits.front());
             h = prompt;
             seed(slot, out.seed);
@@ -4745,7 +4779,7 @@ struct CohortEngineOps {
         if (task) throw std::logic_error("cohort route: one stepped prefill task at a time");
         if (!hist.at(slot).empty()) throw std::logic_error("cohort route: a stepped prompt starts in a fresh slot");
         task_prompt.assign(prompt.begin(), prompt.end());
-        task = device.begin(slot, task_prompt, strix::deepseek41::PrefixLookup{}, false);
+        task = device.begin(slot, task_prompt, strix::deepseek41::PrefixLookup{}, {});
         task_slot = slot;
     }
     bool prefill_advance(std::uint32_t slot, std::uint64_t rows, std::uint32_t& next) {
@@ -4850,6 +4884,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     local->set_phase_program(phase);
     serve::print_co_forward_receipt(stderr, "deepseek41", phase, local->forward_prompt_rows().phase_programs);
     serve::ReplicaOptions replica;
+    replica.lane_state_budget_bytes = a.prefix_cache_mb << 20U;
     replica.local_ops = true;          // commit and release touch rank-local state only (positions, slot room)
     replica.collective_reads = true;  // sampling and split-owner DSpark proposals use both ranks
     replica.local_proposals = draft_ranks != 2U;
@@ -4887,9 +4922,17 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     const auto tokenizer = serve::BpeTokenizer::load_gguf(a.model);
     serve::GenerationQueue queue(a.max_queue);
     serve::CohortSessionHooks hooks;
-    hooks.prepare = [options = a.sampler_options, pooled = ops.pooled, context = a.context,
+    // Batch slot exports do not carry the full-prompt pin or the actual
+    // D1/replay cut. Decline both lookup and capture, including burst sharing,
+    // before scheduling a request that could produce either form.
+    const auto band = strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution());
+    const auto* replay = strix::envcfg::text("STRIX_DS41_DECODER_REPLAY");
+    const bool forced_replay = replay && *replay && std::string_view(replay) != "0";
+    const serve::PrefixCompatibility compatibility{forced_replay ? 1U : (band.max ? band.min : 0U)};
+    hooks.prepare = [options = a.sampler_options, pooled = ops.pooled, context = a.context, compatibility, &prefill,
                      largest = fwd.pool_free_positions()](const serve::GenerationJob&, serve::CohortRequest& request) {
         request.sampler_options = options;
+        compatibility.constrain(request, prefill->prompt_route(request.prompt));
         if (pooled) {
             const auto need = serve::reservation_positions(pool_rule(context), request.prompt.size(), request.max_tokens);
             if (need > largest) throw std::invalid_argument("prompt + max_tokens exceed the KV pool");
@@ -5058,6 +5101,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     try {
         if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
         a.pool = resolved_pool(a);
+        a.assets = {strix::sha256_file_content(a.model), serve_producer(a, strix::ds41::expert_tp::enabled_from_env())};
         constexpr std::array<std::string_view, 10> fields{
             "group or deployment", "epoch", "layers or KV pool", "execution or prefix flags", "prefix RAM budget",
             "prefix disk budget", "prefix block or reach", "step or prefill rows", "DSpark seed or inflight limit", "heterogeneous cut or groups"};
@@ -5462,13 +5506,19 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         throw std::invalid_argument("--vision is not supported with --pair-mode: vision peak footprint not implemented");
     if (!a.vision.empty() && a.prefill_rows_auto)
         throw std::invalid_argument("--vision is not supported with --prefill-rows auto: vision peak footprint not implemented; use an explicitly sized --prefill-rows N");
+    // A served device prefill borrows the batch forward's experts. Resolve the
+    // partition before footprint inspection, placement and either rank's load.
+    namespace tp = strix::ds41::expert_tp;
+    tp::set_decode_default(false);
+    if (a.device_prefill) {
+        const auto* forced = strix::envcfg::text("STRIX_DS41_PREFILL_EXPERT_TP");
+        if (tp::prefill_mode(tp::enabled_from_env(), forced ? forced : "", true, false)) tp::set_packed(0);
+    }
     if (!a.deploy.empty()) prepare_deployment(a);
     if (a.session_ram_bytes && a.session_ram_bytes < (16ULL << 20U) + std::uint64_t{a.context} * 2048ULL) {
         a.session_ram_bytes = 0; a.session_dir.clear();
         std::fprintf(stderr, "session cache: off (effective manifest context exceeds RAM budget)\n");
     }
-    // The device prefill runs the expert-TP identity too (d647d6d4) and the cache namespace records the decode identity
-    // (prefix_namespace_from_env), so the agent profile applies with STRIX_DS41_EXPERT_TP=1 as well.
     apply_cache_profile(a);
     {
         const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
@@ -5485,8 +5535,6 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         }
     }
     if (a.deploy_check && !print_pair) {
-        strix::ds41::expert_tp::set_decode_default(false);
-        if (a.device_prefill && strix::ds41::expert_tp::enabled_from_env()) strix::ds41::expert_tp::set_packed(0);
         // Pair inspection needs the orchestrator's measured peer entry; never invented.
         const auto plan = strix::deploy::resolve(*a.deploy_spec,
             strix::deploy::inspection_devices(*a.deploy_spec, a.rank, strix::deploy::probe_device()), Ds41FootprintProvider(a));
@@ -5536,14 +5584,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if ((!a.prefix_dir.empty() || a.prefix_disk_mb != 0U || a.prefix_before_tail || a.prefix_session) && a.prefix_cache_mb == 0U)
         throw std::invalid_argument("--prefix-cache-dir / --prefix-cache-disk-mb / --prefix-before-tail / --prefix-session-snapshots need --prefix-cache-mb");
     if (a.prefix_disk_mb != 0U && a.prefix_dir.empty()) throw std::invalid_argument("--prefix-cache-disk-mb needs --prefix-cache-dir");
+    if (a.cohort() && (!a.prefix_dir.empty() || a.prefix_disk_mb != 0U))
+        throw std::invalid_argument("--prefix-cache-dir and --prefix-cache-disk-mb require --serve-route native");
     if (!a.hetero_listen.empty() && a.hetero_token.empty()) throw std::invalid_argument("--hetero-listen needs --hetero-token-file");
     if (!a.hetero_listen.empty() && a.prefix_cache_mb != 0U)
         throw std::invalid_argument("--hetero-listen does not take the prefix cache (the pair does not keep layers [0, cut) of a split request)");
-    // Expert TP stays off here unless asked (STRIX_DS41_EXPERT_TP=1). With it and the device prefill, the experts load in
-    // the dup layout (whole Q2_K blocks) and the device prefill runs the expert-TP identity on the batch forward's own
-    // tensors (read in place, no second copy): prefill and decode give the same bits as the expert-TP decode alone.
-    strix::ds41::expert_tp::set_decode_default(false);
-    if (a.device_prefill && strix::ds41::expert_tp::enabled_from_env()) strix::ds41::expert_tp::set_packed(0);
     if (print_pair) {
         const auto local = strix::deploy::probe_device();
         const auto spec = a.deploy_spec ? *a.deploy_spec : strix::deploy::Spec{};
@@ -5569,7 +5614,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         describe(a);
         return 0;
     }
-    strix::LoaderCapture loader_capture(a.session_ram_bytes != 0);
+    strix::LoaderCapture loader_capture(a.session_ram_bytes != 0 || !a.prefix_dir.empty());
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     if (a.transport == "emulate") {  // both ranks in this process over the in-memory pair (one-node tests, few layers)

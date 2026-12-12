@@ -123,6 +123,32 @@ rules.
 
 ## Compatibility
 
+### Prefix reuse across requests
+
+The native prompt cache checks the full checkpoint digest, including its
+embedded tokenizer. The version 2 namespace binds both expert partitions,
+the effective numerical policy, overlay and selected pack contents, the
+drafter and vocabulary assets, the loaded head and the state layout. The
+rank owns its own disk entries. The loader snapshot must still match the
+admitted producer when the server opens the tier. Older sampled identities
+miss. A changed whole-prompt pin cannot match a stored prefix.
+
+`state_cache.retain=false` allows existing hits and keeps the ordinary
+prompt pieces, including stable-prefix boundaries. It vetoes publication
+by both ranks for that request, including grouped prefills, intermediate
+and final snapshots, decoded boundaries and session retirement. A named
+session can restore a disk checkpoint for this turn without promoting it
+to the RAM cache.
+
+The cohort route uses the shared RAM lane home with a byte limit on each
+rank. Disk prefix options require the native route. With speculation,
+only prompt checkpoints can serve later requests. A verification window
+needs a separate parity result before its reply rows can become a prompt.
+Untagged lane exports decline lookup, capture and burst sharing for a
+pinned prompt or a prompt that could cross a whole-prompt arithmetic band.
+
+### Rank sessions
+
 Trellis base/mix and native FP8 directories use the checkpoint loader's shared
 resolution: the index and every referenced shard, or every top-level
 `*.safetensors` without an index. Hidden shard names, external references and

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/deepseek41_attention_state.hpp"
+#include "strix/weight/borrowed_shard.hpp"
 #include "strix/deepseek41_batch_rows.hpp"
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
@@ -255,7 +256,7 @@ public:
     // The device tensors held in the model file's form (this rank's expert range and vocabulary slice), by name: a
     // device prefill in the same process reads them instead of loading a second copy (PrefillOptions::shared_weights).
     // Tensors held in another form (the F8 Engram KV, the BF16 routers, packed overlay sites) are left out.
-    [[nodiscard]] std::map<std::string, std::pair<const void*, std::uint64_t>> file_form_weights() const;
+    [[nodiscard]] weight::BorrowedShards file_form_weights() const;
     // Host-only, before load: names and bytes file_form_weights() can return for these options (tensors a load
     // may convert are left out). A deployment sizes the device prefill's own weights against it.
     [[nodiscard]] static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::filesystem::path& gguf,

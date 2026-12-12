@@ -19,11 +19,13 @@
 
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_moe.hpp"
-
 #include "strix/ds41_dense_geometry.hpp"
+#include "strix/weight/borrowed_shard.hpp"
 
 #include <cstdint>
 #include <span>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace strix::ds41::expert_tp {
@@ -38,11 +40,45 @@ inline constexpr std::uint64_t down_row_bytes = down_blocks * q2_k_block_bytes; 
 inline constexpr std::uint64_t half_block_bytes = 44;  // packed half block: scales 8, codes 32, d, dmin
 inline constexpr std::uint64_t down_row_bytes_packed = 4U * q2_k_block_bytes + half_block_bytes;  // 380
 
+[[nodiscard]] inline weight::ShardLayout shard_layout(std::string_view name, std::uint32_t world, std::uint32_t rank,
+                                                       bool tp, bool packed) {
+    using Axis = weight::ShardAxis;
+    if (name.ends_with("_exps.weight")) {
+        if (!tp) return {Axis::experts, world, rank, "contiguous"};
+        if (name.ends_with("ffn_down_exps.weight"))
+            return {Axis::columns, world, rank, packed ? "ds41-tp-packed" : identity};
+        return {Axis::rows, world, rank, identity};
+    }
+    if (name == "output.weight") return {Axis::rows, world, rank, "contiguous"};
+    return {};
+}
+
+// A standalone prefill can choose its own partition. A borrower must use
+// exactly the layout selected by its decode owner, even when sizes coincide.
+[[nodiscard]] inline bool prefill_mode(bool requested, std::string_view override_value, bool sharing, bool packed) {
+    if (!override_value.empty() && override_value != "0" && override_value != "1")
+        throw std::invalid_argument("STRIX_DS41_PREFILL_EXPERT_TP must be 0 or 1");
+    const bool tp = override_value.empty() ? requested : override_value == "1";
+    if (sharing && tp != requested)
+        throw std::invalid_argument("STRIX_DS41_PREFILL_EXPERT_TP conflicts with STRIX_DS41_EXPERT_TP for shared weights");
+    if (tp && packed) throw std::invalid_argument("deepseek41 prefill: expert TP reads the dup layout (STRIX_DS41_EXPERT_TP_LAYOUT=dup)");
+    return tp;
+}
+
+[[nodiscard]] inline bool prefill_partition(bool requested, std::string_view override_value, bool packed,
+                                             std::uint32_t world, std::uint32_t rank, const weight::BorrowedShards& borrowed) {
+    const bool tp = prefill_mode(requested, override_value, !borrowed.empty(), packed);
+    for (const auto& [name, shard] : borrowed)
+        if (shard.layout != shard_layout(name, world, rank, tp, false))
+            throw std::invalid_argument("deepseek41 prefill: incompatible shared weight partition for " + name);
+    return tp;
+}
+
 // STRIX_DS41_EXPERT_TP=1 (read once): the flag set explicitly (the CPU host forward and the tests follow only this).
 [[nodiscard]] bool enabled_from_env();
 // The decode forwards' choice (DeviceForward, BatchForward), default on since P16: STRIX_DS41_EXPERT_TP=1 on (the
 // caller rejects an unsuitable model or layout), =0 off, unset = the default when the layout allows it (two ranks,
-// resident experts, I = 2304). The prefill keeps the expert-parallel identity (ds41-prefill-ep+decode-tp).
+// resident experts, I = 2304). A shared device prefill inherits this partition.
 [[nodiscard]] bool decode_enabled(std::uint32_t world, std::uint32_t moe_inter, bool stream_experts);
 // The default for an unset STRIX_DS41_EXPERT_TP (true; serve sets false: its device prefill reads the decode weights in place).
 void set_decode_default(bool on);

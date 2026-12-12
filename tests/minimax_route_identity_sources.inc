@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x6406b26ee38c534cULL},
+{"CMakeLists.txt", 0x29038549fde95c5fULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x0fd0fc416943302fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -41,6 +41,7 @@
 {"include/strix/prefill_headless.hpp", 0xf242052dcb4a1b87ULL},
 {"include/strix/qwen35/mtp/mtp_draft_discovery.hpp", 0x304a214392656b12ULL},
 {"include/strix/serve/adaptive_cluster.hpp", 0x10e52e54591175eaULL},
+{"include/strix/serve/cache_retention.hpp", 0x1f02c304c0e2e91aULL},
 {"include/strix/serve/cluster_handoff.hpp", 0xe182b7e376e8265fULL},
 {"include/strix/serve/co_forward_policy.hpp", 0xcf19e0903de7a2d7ULL},
 {"include/strix/serve/cohort_budget_tail.hpp", 0xb678a943f8e229bbULL},
@@ -58,7 +59,7 @@
 {"include/strix/serve/cohort_weight_reuse.hpp", 0x515d0503435dee49ULL},
 {"include/strix/serve/cohort_window_plan.hpp", 0xd1e46116891645f2ULL},
 {"include/strix/serve/decode_route.hpp", 0x29be0ae034b0d35cULL},
-{"include/strix/serve/engine.hpp", 0xa240689808876653ULL},
+{"include/strix/serve/engine.hpp", 0x17a2a02d37bc5628ULL},
 {"include/strix/serve/fixed_kv_cohort.hpp", 0xf6ec08881cb0e10bULL},
 {"include/strix/serve/forward_graphs.hpp", 0x12304266c36a93a4ULL},
 {"include/strix/serve/logit_transform_selection.hpp", 0x4dea8fa33c9534daULL},
@@ -74,6 +75,7 @@
 {"include/strix/session/backend.hpp", 0xa802c8a1d276abbeULL},
 {"include/strix/session/backend_cpu.hpp", 0x63b404021f054803ULL},
 {"include/strix/session/backend_hip.hpp", 0x6a4edb2266b67d6cULL},
+{"include/strix/session/cache_identity.hpp", 0x6e9971ffba032601ULL},
 {"include/strix/session/checkpoint_io.hpp", 0xa31681adeaada8b1ULL},
 {"include/strix/session/cli_output.hpp", 0x9f3a87b2ad28cf27ULL},
 {"include/strix/session/cohort_arena.hpp", 0x65ac3284e920f45cULL},
@@ -390,7 +392,7 @@
 {"src/serve/cohort_decode.cpp", 0x28baaceb35587c91ULL},
 {"src/serve/cohort_lane_store.cpp", 0x64989a2b65e063fbULL},
 {"src/serve/cohort_passes.cpp", 0xa3835a5cd68821d5ULL},
-{"src/serve/cohort_session.cpp", 0xee5f630d6b304c69ULL},
+{"src/serve/cohort_session.cpp", 0x3043a505a8b36424ULL},
 {"src/serve/cohort_session_cli.cpp", 0x98242982ccdaafc5ULL},
 {"src/serve/engine.cpp", 0x42aed827a1750e73ULL},
 {"src/serve/replicated_cohort.cpp", 0x7c8d564ea246d10eULL},

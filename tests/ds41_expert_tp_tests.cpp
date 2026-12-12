@@ -40,6 +40,63 @@ std::vector<std::uint8_t> random_q2_row(std::mt19937& rng) {
     return row;
 }
 
+void test_shard_borrow() {
+    constexpr std::uint64_t row_bytes = 5120U / 256U * 66U;
+    constexpr std::uint64_t ep_bytes = 192U * tp::inter * row_bytes;
+    constexpr std::uint64_t tp_bytes = 384U * tp::half * row_bytes;
+    static_assert(ep_bytes == tp_bytes && tp_bytes == 583925760U);
+    for (unsigned rank : {0U, 1U}) {
+        // Encode (expert, row) rather than allocating a full model tensor.
+        const auto ep_row = [rank](unsigned row) { return rank * 192U * tp::inter + row; };
+        const auto tp_row = [rank](unsigned row) {
+            return row / tp::half * tp::inter + tp::inter_index(rank, row % tp::half);
+        };
+        expect(ep_row(tp::half) != tp_row(tp::half), "equal-sized EP and TP buffers disagree at row 1152");
+        if (rank == 1U)
+            expect(tp_row(0U) == 1280U && tp_row(1024U) == 1152U, "rank one permutes the boundary block");
+        const auto sentinel = ep_row(tp::half);
+        for (const auto* name : {"blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"}) {
+            for (const bool decode : {false, true}) {
+                const auto actual = tp::shard_layout(name, 2U, rank, decode, false);
+                const strix::weight::BorrowedShard shard{&sentinel, ep_bytes, actual};
+                for (const bool prefill : {false, true}) {
+                    const auto wanted = tp::shard_layout(name, 2U, rank, prefill, false);
+                    const bool match = prefill == decode;
+                    expect(shard.matches(tp_bytes, wanted) == match, "sizing checks the split axis, not only bytes");
+                    expect(shard.borrow(tp_bytes, wanted) == (match ? &sentinel : nullptr),
+                           "only a matching slice reuses the original pointer");
+                    bool refused = false;
+                    try {
+                        (void)tp::prefill_mode(decode, prefill ? "1" : "0", true, false);
+                    } catch (const std::invalid_argument&) { refused = true; }
+                    expect(refused == !match, "shared decode and prefill overrides must agree");
+                }
+                expect(!shard.matches(tp_bytes, tp::shard_layout(name, 2U, 1U - rank, decode, false)),
+                       "equal-sized opposite rank is not the same shard");
+                expect(!shard.matches(tp_bytes - 1U, actual), "matching geometry still requires the exact byte count");
+                expect(tp::prefill_mode(decode, "", true, false) == decode, "unset prefill inherits the owner");
+            }
+        }
+    }
+    bool refused = false;
+    try { (void)tp::prefill_mode(true, "1", true, true); } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "TP prefill refuses a packed owner");
+    const auto* name = "blk.0.ffn_gate_exps.weight";
+    const auto owner = tp::shard_layout(name, 2U, 0U, true, false);
+    const strix::weight::BorrowedShards plan{{name, {nullptr, tp_bytes, owner}}};
+    expect(tp::prefill_partition(true, "", false, 2U, 0U, plan), "planning accepts the owner's layout without a pointer");
+    for (const auto* forced : {"0", "1", "invalid"}) {
+        refused = false;
+        try { (void)tp::prefill_partition(false, forced, false, 2U, 0U, plan); }
+        catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "a stale EP plan cannot bind the TP owner's rows with any override");
+    }
+    const auto* down = "blk.0.ffn_down_exps.weight";
+    expect(tp::shard_layout(down, 2U, 0U, true, false) != tp::shard_layout(down, 2U, 0U, true, true),
+           "packed and duplicated boundary blocks have distinct identities");
+    expect(tp::prefill_mode(false, "1", false, false), "a standalone prefill can still own its TP weights");
+}
+
 void test_orders() {
     std::set<std::uint32_t> inter, groups;
     bool group_aligned = true;
@@ -147,6 +204,7 @@ void test_product(std::mt19937& rng) {
 
 int main() {
     std::mt19937 rng(1152);
+    test_shard_borrow();
     test_orders();
     test_pack(rng);
     test_product(rng);

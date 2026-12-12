@@ -89,6 +89,7 @@ constexpr ScopeRule scope_rules[] = {
 constexpr const char* exact_scope_files[] = {
     "include/strix/serve/adaptive_cluster.hpp", "src/serve/adaptive_cluster.cpp",
     "include/strix/serve/cluster_handoff.hpp", "src/serve/cluster_handoff.cpp",
+    "include/strix/serve/cache_retention.hpp",  // included by the shared engine contract
     "include/strix/serve/co_forward_policy.hpp",
     "include/strix/serve/decode_route.hpp",
     "include/strix/pair/control_channel.hpp",

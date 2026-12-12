@@ -3,6 +3,8 @@
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/deepseek41_prefix_lockstep.hpp"
 #include "strix/ds41_attention.hpp"
+#include "strix/serve/cache_retention.hpp"
+#include "strix/session/cache_identity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -724,6 +726,59 @@ void test_continuation_decline() {
     unsetenv("STRIX_DS41_PROMPT_Q8_F16");
 }
 
+// Same bytes through 16 MiB and the same length are insufficient for a disk hit.
+// The interior change is also invisible to a two-edge overlay fingerprint.
+void test_complete_asset_keys() {
+    const auto dir = fresh_dir("complete-keys");
+    fs::create_directories(dir);
+    const auto model = dir / "model.gguf", copy = dir / "copy.gguf";
+    constexpr std::streamoff middle = (std::streamoff{16} << 20) + 1;
+    {
+        std::ofstream out(model, std::ios::binary);
+        out.seekp(2 * middle);
+        out.put('x');
+        expect(static_cast<bool>(out), "created same-edge asset fixture");
+    }
+    const auto base = ds::prefix_namespace_from_env(false);
+    const auto old_id = ds::prefix_model_id(model, 40U, base);
+    fs::copy_file(model, copy);
+    expect(old_id == ds::prefix_model_id(copy, 40U, base), "unchanged model moved to another path");
+    setenv("STRIX_DS41_OVERLAY", model.c_str(), 1);
+    const auto old_overlay = ds::prefix_namespace_from_env(false);
+    setenv("STRIX_DS41_OVERLAY", copy.c_str(), 1);
+    expect(old_overlay.tag == ds::prefix_namespace_from_env(false).tag, "overlay identity follows content");
+    {
+        std::fstream out(copy, std::ios::in | std::ios::out | std::ios::binary);
+        out.seekp(middle);
+        out.put('y');
+        expect(static_cast<bool>(out), "modified only the interior byte");
+    }
+    const auto changed = ds::prefix_model_id(copy, 40U, base);
+    expect(changed != old_id, "a changed tensor beyond 16 MiB invalidates the persistent model key");
+    expect(old_overlay.tag != ds::prefix_namespace_from_env(false).tag, "a changed overlay interior invalidates the namespace");
+    unsetenv("STRIX_DS41_OVERLAY");
+    expect(ds::prefix_namespace_from_env(true).text.find("prefill=ds41-expert-tp2-i1152-v1;") != std::string::npos,
+           "the served namespace labels TP prefill with its actual layout");
+    std::mt19937 rng(31);
+    const auto tokens = random_tokens(600, rng);
+    auto options = disk_options(dir / "tier");
+    options.model_id = old_id;
+    {
+        ds::PrefixCache cache(options);
+        expect(cache.insert(synthetic(tokens, 512U), 1U), "write the original prefix");
+    }
+    {
+        ds::PrefixCache cache(options);
+        expect(cache.lookup(tokens).resume == 512U, "unchanged restart reuses the parent");
+    }
+    options.model_id = changed;
+    {
+        ds::PrefixCache cache(options);
+        expect(cache.lookup(tokens).resume == 0U, "changed same-length asset cannot load the prior prefix");
+    }
+    fs::remove_all(dir);
+}
+
 void test_namespace() {
     const auto dir = fresh_dir("namespace");
     fs::create_directories(dir);
@@ -792,6 +847,7 @@ void test_namespace() {
     expect(ov.tag != base.tag && ov_cb4.tag != ov.tag && ov2.tag != ov_cb4.tag, "namespace: overlay, CB4 and the overlay's content change it");
     unsetenv("STRIX_DS41_OVERLAY");
     unsetenv("STRIX_DS41_CB4");
+    std::ofstream(dir / "shard.safetensors", std::ios::binary) << "pack";
     setenv("STRIX_DS41_TRELLIS", dir.c_str(), 1);
     const auto pack_only = ds::prefix_namespace_from_env(false);
     expect(pack_only.tag == base.tag, "namespace: a trellis pack without sites selects nothing (same bits)");
@@ -803,6 +859,34 @@ void test_namespace() {
     unsetenv("STRIX_DS41_TRELLIS");
     unsetenv("STRIX_DS41_TRELLIS_SITES");
 
+    const auto pack = dir / "pack";
+    fs::create_directories(pack / "nested");
+    const auto member = pack / "nested" / ".shard.safetensors";
+    std::ofstream(pack / "model.safetensors.index.json")
+        << R"({"weight_map":{"head":"nested/.shard.safetensors"}})";
+    const auto manifest = dir / "mix.txt";
+    std::ofstream(member, std::ios::binary) << "aaa";
+    std::ofstream(manifest) << "head=" << pack.string() << '\n';
+    setenv("STRIX_DS41_TRELLIS_MIX", manifest.c_str(), 1);
+    setenv("STRIX_DS41_TRELLIS_SITES", "head", 1);
+    const auto mix = ds::prefix_namespace_from_env(false);
+    std::ofstream(member, std::ios::binary) << "aba";
+    expect(mix.tag != ds::prefix_namespace_from_env(false).tag, "changed referenced pack, unchanged mix manifest");
+    unsetenv("STRIX_DS41_TRELLIS_MIX");
+    unsetenv("STRIX_DS41_TRELLIS_SITES");
+    const auto target = strix::sha256_file_content(model);
+    const strix::session::CacheIdentity admitted{target, "draft=" + strix::session::cache_asset_digest(overlay)};
+    const strix::session::CacheIdentity peer{target, "draft=" + strix::session::cache_asset_digest(overlay2)};
+    expect(peer != admitted && peer.state_key("rank=0") != admitted.state_key("rank=0") &&
+           admitted.state_key("rank=0") != admitted.state_key("rank=1"), "drafter content and logical ownership enter the key");
+    bool missing = false;
+    try { (void)strix::session::CacheIdentity::from_loaded(model, {}, [&] { return admitted.producer; }); }
+    catch (const strix::ModelContentChanged&) { missing = true; }
+    admitted.require_match(admitted);
+    bool different = false;
+    try { admitted.require_match(peer); } catch (const strix::ModelContentChanged&) { different = true; }
+    expect(different, "an asymmetric producer replacement is refused before disk admission");
+    expect(missing, "a missing loader snapshot cannot authorize disk reuse");
     const auto id_base = ds::prefix_model_id(model, 40U, base), id_tp = ds::prefix_model_id(model, 40U, tp);
     expect(id_base == ds::prefix_model_id(model, 40U, base) && id_base != id_tp && id_base != ds::prefix_model_id(model, 4U, base),
            "model id: namespace and layer count are part of it");
@@ -881,7 +965,8 @@ struct RankOutcome {
 
 // One prefill of `prompt` on one rank, in the order the serving ranks run it: lookup, rank 0's announcement, the vote,
 // the settled hit, then the prompt's snapshot at its last full block inserted in lockstep.
-RankOutcome rank_prefill(unsigned rank, ds::PrefixCache& cache, PairLink& link, const std::vector<std::uint32_t>& prompt) {
+RankOutcome rank_prefill(unsigned rank, ds::PrefixCache& cache, PairLink& link, const std::vector<std::uint32_t>& prompt,
+                         strix::serve::CacheWrites writes) {
     RankOutcome out;
     auto hit = cache.lookup(prompt);
     const std::uint64_t announced[3] = {link.exchange(rank, hit.resume), link.exchange(rank, hit.shared), link.exchange(rank, hit.key)};
@@ -901,7 +986,7 @@ RankOutcome rank_prefill(unsigned rank, ds::PrefixCache& cache, PairLink& link, 
     out.resume = hit.resume;
     out.disk = hit.disk;
     const auto end = static_cast<std::uint32_t>(prompt.size() / 256U * 256U);
-    if (end > hit.resume) {
+    if (writes.capture(end > hit.resume).publish) {
         const auto state = synthetic(prompt, end);
         out.stored = ds::lockstep_insert(cache, state, cache.insert_tiers(state, 7U), [&](std::uint64_t word) { return link.exchange(rank, word); });
     }
@@ -909,14 +994,16 @@ RankOutcome rank_prefill(unsigned rank, ds::PrefixCache& cache, PairLink& link, 
 }
 
 // Both ranks prefill `prompt`; a throw on either is captured (and frees the peer), never left to hang the pair.
-std::array<RankOutcome, 2> pair_prefill(std::array<ds::PrefixCache*, 2> caches, const std::vector<std::uint32_t>& prompt) {
+std::array<RankOutcome, 2> pair_prefill(std::array<ds::PrefixCache*, 2> caches, const std::vector<std::uint32_t>& prompt,
+                                        strix::serve::CacheRetention policy = strix::serve::CacheRetention::server_policy) {
+    const auto mask = strix::serve::CacheWrites{policy}.bit(0U);
     PairLink link;
     std::array<RankOutcome, 2> out;
     std::array<std::thread, 2> ranks;
     for (unsigned r = 0; r < 2U; ++r)
         ranks[r] = std::thread([&, r] {
             try {
-                out[r] = rank_prefill(r, *caches[r], link, prompt);
+                out[r] = rank_prefill(r, *caches[r], link, prompt, strix::serve::CacheWrites::from_mask(mask, 0U));
             } catch (const std::exception& e) {
                 out[r].error = e.what();
                 link.poison();
@@ -963,6 +1050,37 @@ void test_two_rank_lockstep() {
                ds::prefix_lookup_verdict(ds::kPrefixVoteReadFailed, ds::kPrefixVoteDiffers) == V::drop, "lookup verdicts");
         expect(ds::prefix_lookup_vote(true, true) == 0U && ds::prefix_lookup_vote(false, true) == ds::kPrefixVoteReadFailed &&
                ds::prefix_lookup_vote(true, false) == ds::kPrefixVoteDiffers, "lookup votes");
+    }
+    {
+        using strix::serve::CacheRetention;
+        const auto d0 = fresh_dir("veto-0"), d1 = fresh_dir("veto-1");
+        auto o0 = disk_options(d0), o1 = disk_options(d1);
+        o0.promote = o1.promote = false;  // the server admits writes only in lockstep
+        {
+            ds::PrefixCache r0(o0), r1(o1);
+            const std::array<ds::PrefixCache*, 2> pair{&r0, &r1};
+            const auto prompt = random_tokens(1024, rng);
+            const std::vector<std::uint32_t> parent(prompt.begin(), prompt.begin() + 512);
+            auto first = pair_prefill(pair, prompt, CacheRetention::no_store);
+            in_step(first, "no-store cold aligned prefill");
+            for (auto* c : pair)
+                expect(c->stats().inserts == 0U && c->lookup(prompt).resume == 0U, "no-store leaves both tiers empty");
+            in_step(pair_prefill(pair, parent), "retaining job after a veto");
+            for (auto* c : pair) { c->flush(); c->clear_ram(); }
+            const auto warm = pair_prefill(pair, prompt, CacheRetention::no_store);
+            in_step(warm, "no-store may read a partial disk parent");
+            expect(warm[0].resume == 512U && warm[0].disk, "restored original disk snapshot");
+            for (auto* c : pair) {
+                c->flush();
+                const auto hit = c->lookup(prompt);
+                expect(hit.disk && hit.resume == 512U && hit.logits_fnv == 7U && c->stats().snapshots == 0U &&
+                       c->stats().disk_snapshots == 1U, "no promotion, replacement or longer snapshot on either rank");
+            }
+            in_step(pair_prefill(pair, prompt, CacheRetention::retain), "new owner can publish again");
+            for (auto* c : pair) expect(c->lookup(prompt).resume == 1024U, "new owner keeps its own permission");
+        }
+        fs::remove_all(d0);
+        fs::remove_all(d1);
     }
     {
         // RAM tier. Rank 1's allocator fails on demand.
@@ -1096,6 +1214,7 @@ int main() {
     test_forget_both_tiers();
     test_route_pin();
     test_continuation_decline();
+    test_complete_asset_keys();
     test_namespace();
     test_two_rank_lockstep();
     if (failures != 0) {

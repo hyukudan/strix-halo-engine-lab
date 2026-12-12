@@ -18,8 +18,8 @@
 //  - slot state (the shared KV home, CohortLaneStore) = Ops::capture (the slot's whole attention state at its position:
 //    rings, compressor carries, caches, Engram history) and Ops::restore (installed into a fresh slot whole or not at
 //    all). A capture is defined only at the slot's position (the compressor carries cannot be cut earlier), which is
-//    what the home asks (rows = the lane's committed rows). Verify rows are bitwise the prefill's rows (one forward
-//    family, batch invariant per row), so decode rows are reusable.
+//    what the home asks (rows = the lane's committed rows). A speculative verification window has no prefill
+//    equality proof. Retain the completed prompt separately and never promote those reply rows to a prompt.
 // Every engine call is collective on the pair (both ranks make it): rank 1 runs the same adapter behind follow_cohort
 // with ReplicaOptions{local_ops = true (commit and release touch only rank-local state: positions and slot room)}.
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
@@ -135,6 +135,7 @@ public:
             staged_top_.reserve(cfg_.row_limit);
         }
         usable_.assign(cfg_.slots, false);
+        prompt_only_.assign(cfg_.slots, false);
         stepped_rows_.assign(cfg_.slots, 0U);
     }
 
@@ -163,6 +164,7 @@ public:
         if (end >= cfg_.capacity) throw std::invalid_argument("DeepSeek cohort decoder: prompt exceeds the slot capacity");
         const std::uint32_t next = ops_.prefill(slot, tokens, pos_[slot]);
         pos_[slot] = static_cast<std::uint32_t>(end);
+        if (first) prompt_only_[slot] = true;
         if (device_drafts()) pending_[slot] = next;
         return next;
     }
@@ -187,6 +189,7 @@ public:
         check_slot(slot);
         if (!ops_.prefill_advance(slot, rows, next)) return false;
         pos_[slot] = stepped_rows_[slot];
+        prompt_only_[slot] = true;
         if (device_drafts()) pending_[slot] = next;
         return true;
     }
@@ -228,6 +231,7 @@ public:
         }
         for (std::size_t i = 0; i < slots.size(); ++i) {
             pos_[slots[i]] = static_cast<std::uint32_t>(prompts[i].size());
+            prompt_only_[slots[i]] = true;
             if (device_drafts()) pending_[slots[i]] = firsts[i];
         }
     }
@@ -259,6 +263,7 @@ public:
             top[k] = ids[k];
             keep_rows(rows_[k].slot, static_cast<std::uint32_t>(k), 1U, top[k]);
             ++pos_[rows_[k].slot];
+            prompt_only_[rows_[k].slot] = false;
         }
     }
 
@@ -301,6 +306,7 @@ public:
             if (keep[i] < lanes[i].rows) ops_.commit(slot, keep[i]);
             if (device_drafts()) keep_rows(slot, at, keep[i], staged_top_[at + keep[i] - 1U]);
             pos_[slot] += keep[i];
+            prompt_only_[slot] = false;
         }
     }
 
@@ -386,37 +392,50 @@ public:
 
     // ---- slot state (the shared KV home)
     [[nodiscard]] bool slot_state_supported() const { return true; }
-    [[nodiscard]] bool decode_rows_reusable() const { return true; }
+    [[nodiscard]] bool decode_rows_reusable() const { return !device_drafts() && cfg_.max_draft == 0U; }
     [[nodiscard]] session::RankState capture_slot_state(std::uint32_t slot, std::uint64_t rows,
-                                                        ::strix::serve::CohortBackend::LaneStatePurpose /*purpose*/) {
+                                                        ::strix::serve::CohortBackend::LaneStatePurpose purpose) {
         check_slot(slot);
         require_usable(slot);
         if (rows != pos_[slot])
             throw std::invalid_argument("DeepSeek cohort decoder: a slot state is captured at the slot's position only");
+        const bool compatible = decode_rows_reusable() || prompt_only_[slot];
+        if (purpose == ::strix::serve::CohortBackend::LaneStatePurpose::prompt && !compatible)
+            throw std::invalid_argument("DeepSeek cohort decoder: verification state cannot be a prompt checkpoint");
         auto state = ops_.capture(slot);
         if (!state.owner) throw std::runtime_error("DeepSeek cohort decoder: the engine captured no state");
-        return state;
+        const auto bytes = state.bytes + sizeof(SlotImage);
+        return {std::make_shared<const SlotImage>(SlotImage{std::move(state), compatible}), bytes};
     }
     [[nodiscard]] bool restore_slot_state(std::uint32_t slot, const session::RankState& state, std::uint64_t rows) {
         check_slot(slot);
-        if (rows == 0U || rows + 1U >= cfg_.capacity) return false;  // the request still needs its last prompt row
+        if (!state.owner || !rows || rows >= cfg_.capacity - 1U) return false;
+        const auto& image = *static_cast<const SlotImage*>(state.owner.get());
+        if (!image.prompt_compatible) return false;
         ops_.reserve(slot);
         pos_[slot] = 0U;
         usable_[slot] = true;
         bool ok = false;
         try {
-            ok = ops_.restore(slot, state, rows);
+            ok = ops_.restore(slot, image.state, rows);
         } catch (...) {
             usable_[slot] = false;  // unusable until release (the CohortBackend::restore_lane contract)
             throw;
         }
         if (ok) pos_[slot] = static_cast<std::uint32_t>(rows);
+        prompt_only_[slot] = true;  // the home installs prompt checkpoints, or starts a cold prompt
         return ok;  // refused: the slot is fresh (reserved, position 0), the request prefills cold
     }
 
     [[nodiscard]] std::uint32_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
+    // A view can outlive its originating slot. Keep its provenance on the
+    // immutable image so release and restore cannot turn a reply into a prompt.
+    struct SlotImage {
+        session::RankState state;
+        bool prompt_compatible;
+    };
     static constexpr bool kModelDraft = requires(Ops& ops, std::span<const std::byte> out, std::span<std::byte> in) {
         { ops.draft(0U, 0U, std::uint64_t{0}, 1U) } -> std::same_as<dspark::Draft>;
         ops.keep_rows(0U, 0U, 1U, 0U);
@@ -442,6 +461,7 @@ private:
     Ops& ops_;
     CohortDecoderConfig cfg_;
     std::vector<std::uint32_t> pos_;
+    std::vector<bool> prompt_only_;
     std::vector<bool> usable_;
     std::vector<std::uint32_t> stepped_rows_;  // prefill_slot_begin: the open task's prompt rows
     std::vector<CohortRow> rows_;

@@ -25,8 +25,18 @@ deployment's environment (pack paths), listed below.
 | `STRIX_DIST_STAGING` | `fused` (P17.4): the TP o_b product writes the pinned send buffer, the add reads the pinned receive buffer (host-path routes) | `=copy` | R1 -0.2..-0.4 ms/token, batch N=1..2 -0.25 ms/step, R6 / N=8 equal; bitwise in layouts 1 and 2bq |
 | `STRIX_DS41_EXPERT_TP`, `EXPERT_SLOTS`, `ROUTES_FAST`, `F16_PAIR` | on (P16) | `=0` | |
 
-Unchanged (off unless set): the tpserve prefill
-(`STRIX_DS41_PREFILL_EXPERT_TP`, slower than the EP prefill).
+The server's device prefill borrows the batch forward's expert partition.
+It defaults to EP. With `STRIX_DS41_EXPERT_TP=1` both phases use TP and
+the duplicated boundary block. A conflicting `STRIX_DS41_PREFILL_EXPERT_TP`
+value fails before placement. Shared tensors must match the rank, world,
+split axis, row order, packing and byte count. A standalone prefill can
+select its own partition.
+
+Every distributed prefill votes on `STRIX_DS41_PREFILL_LEASE` while the
+communicator owns the transport. If either side declines, both continue
+on the communicator. Reuse requires two persistent votes and matching
+resident generations. Each new pair uses a fresh generation. A stale
+round or invalid offer fails before the transport changes hands.
 
 Steps of 9–16 rows are compared per request with its lone run (tokens, rank-local
 logits digests, final state) in the two-node identity receipt of the integration.

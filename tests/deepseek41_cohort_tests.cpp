@@ -9,6 +9,8 @@
 #include "strix/serve/session_reservation.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cache_retention.hpp"
+#include "strix/deepseek41_prefill.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
@@ -596,7 +598,7 @@ CohortResult run_one(CohortDecoder& dec, CohortRequest r) {
 void test_home() {
     const std::string name = "shared KV home";
     FakeOps ops(2);
-    const auto cfg = config(2, 7);
+    const auto cfg = config(2, 0);
     auto backend = ds::make_ds41_cohort(ops, cfg);
     CohortLaneStore home(*backend, retention());
     auto sched = ds::ds41_cohort_scheduling(cfg);
@@ -727,6 +729,65 @@ void test_live_decode_route() {
                   result.native_steps == 0U, "short request used the cohort while the long request was live");
         }
     }
+}
+
+void test_prefix_producers() {
+    using Purpose = sv::CohortBackend::LaneStatePurpose;
+    FakeOps ops(2);
+    auto cfg = config(2U, 7U);
+    ds::Ds41CohortDecoder<FakeOps> d(ops, cfg);
+    check(!d.decode_rows_reusable(), "lookup windows lack prompt parity");
+    const auto p = prompt_of(32U, 9U);
+    const auto id = d.prefill_slot_first(0U, p, true);
+    check(d.capture_slot_state(0U, p.size(), Purpose::prompt).owner != nullptr, "prompt-only checkpoint");
+    Rows out(1);
+    d.decode_slots({0U}, Rows{id}, out);
+    bool refused = false;
+    try {
+        (void)d.capture_slot_state(0U, p.size() + 1U, Purpose::prompt);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused && ops.captures == 1U, "cannot relabel a consumed speculative reply as prefill");
+    const auto view = d.capture_slot_state(0U, p.size() + 1U, Purpose::view);
+    check(view.owner != nullptr, "producer-specific view survives");
+    d.release_slot(0U);
+    check(!d.restore_slot_state(1U, view, p.size() + 1U) && ops.restores == 0U,
+          "restoring a speculative view cannot turn it into a fresh prompt");
+    d.release_slot(1U);
+
+    strix::deepseek41::PrefillOptions prefill;
+    prefill.prompt_q8_f16 = true;
+    const sv::PrefixCompatibility fixed{};
+    for (const auto n : {255U, 256U, 257U}) {
+        auto r = request(n, prompt_of(n, 5U), 3U);
+        const auto pin = strix::deepseek41::DevicePrefill::prompt_route_of(prefill, n);
+        fixed.constrain(r, pin);
+        check(r.reuse == (n < 256U) && r.retain == r.reuse, "only the unpinned route may use an untagged home");
+    }
+    const sv::PrefixCompatibility band{4096U};
+    for (const auto n : {4095U, 4096U, 8128U, 8192U, 8193U, 32768U, 32769U}) {
+        auto r = request(n, prompt_of(n, 5U), 3U);
+        band.constrain(r, 0U);
+        check(r.reuse == (n < 4096U) && r.retain == r.reuse, "length-dependent producer or a cut through its band");
+    }
+    cfg.prefix_block = 64U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    scheduling.lane_home = &home;
+    CohortDecoder decoder(*backend, scheduling);
+    for (const auto n : {255U, 256U, 257U}) {
+        auto r = request(n, prompt_of(n, 5U), 3U);
+        fixed.constrain(r, strix::deepseek41::DevicePrefill::prompt_route_of(prefill, n));
+        decoder.submit(std::move(r));
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 3U && decoder.burst_prefix_checkpoints() == 0U, "no cross-pin burst checkpoint");
+    for (const auto& r : results)
+        check(r.error.empty() && r.restored == 0U && r.ids == solo(prompt_of(static_cast<std::uint32_t>(r.id), 5U), 3U),
+              "cross-pin extension runs cold with the same ids");
 }
 
 void test_capture_position() {
@@ -907,6 +968,31 @@ ds::CohortDecoderConfig draft_config(std::uint32_t ranks) {
     cfg.group.rows = 1024U;
     cfg.group.member_rows = 512U;
     return cfg;
+}
+
+void test_speculative_prefix_producer() {
+    // A verification pass can leave state different from prefill of the same
+    // consumed reply. A prompt checkpoint is still useful to the next turn.
+    DraftOps ops(8U, 0U, 1U);
+    const auto cfg = draft_config(1U);
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    check(!backend->decode_rows_reusable(), "DSpark verification rows are not prefill checkpoints");
+    CohortLaneStore home(*backend, retention());
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    scheduling.lane_home = &home;
+    if (scheduling.lane_speculation.enabled)
+        backend->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(*backend, scheduling));
+    CohortDecoder dec(*backend, scheduling);
+    const auto prompt = prompt_of(40, 3);
+    const auto a = run_one(dec, request(1U, prompt, 9U));
+    check(a.error.empty() && a.ids == solo(prompt, 9U) && ops.draft_calls > 0U, "verified cold continuation");
+    auto next = prompt;
+    next.insert(next.end(), a.ids.begin(), a.ids.end());
+    next.push_back(4U);
+    const auto b = run_one(dec, request(2U, next, 6U));
+    check(b.error.empty() && b.ids == solo(next, 6U), "restored prompt and recomputed reply agree with cold");
+    check(b.restored > 0U && b.restored <= prompt.size() && home.stats().terminal_kept == 0U,
+          "only prefill rows may be restored across speculative requests");
 }
 
 void test_dspark_binding() {
@@ -1134,7 +1220,9 @@ int main() {
     test_burst_prefix(false);
     test_group_preserves_prefix_checkpoint();
     test_capture_position();
+    test_prefix_producers();
     test_live_decode_route();
+    test_speculative_prefix_producer();
     test_dspark_binding();
     test_served_width_policy();
     test_mixed_sampling();

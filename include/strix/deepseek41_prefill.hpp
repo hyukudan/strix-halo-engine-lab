@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/deepseek41_attention_state.hpp"
+#include "strix/weight/borrowed_shard.hpp"
 #include "strix/session/embed_splice.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/prefill_snapshot_policy.hpp"
@@ -149,10 +150,10 @@ struct PrefillOptions {
     // loaded in its stored Q8_0 form: the overlay's bits, the base kernels. Empty: STRIX_DS41_OVERLAY, else none.
     std::filesystem::path weights_overlay;
     // Device tensors of another forward in this process (BatchForward::file_form_weights), by name: a tensor found here
-    // with the bytes this prefill would load (its expert range, its vocabulary slice) is read in place, not loaded nor
+    // with the same rank, partition, storage order and byte count is read in place, never loaded or
     // owned; the others are loaded as usual. Serving keeps one copy of the weights per node this way. The owner must
     // outlive the prefill.
-    std::map<std::string, std::pair<const void*, std::uint64_t>> shared_weights;
+    weight::BorrowedShards shared_weights;
     // Group pass (run_group): sequence states for up to group_members fresh short sequences of at most group_rows rows
     // each, beside the full-size one of run / extend. 0 = none (run_group throws; no memory). Serving sets them from its
     // prefill group policy (serve::PrefillGroupPolicy max_members / short_rows); the CLI never groups (one prompt).
@@ -370,7 +371,7 @@ public:
     // The whole prompt from position 0 (a fresh sequence).
     PrefillResult run(std::span<const std::uint32_t> tokens);
     // A fresh, complete request on both ranks, with no subsequent extend or cache reuse.
-    PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, serve::PrefillSnapshotPolicy snapshots = {});
+    PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, ::strix::serve::PrefillSnapshotPolicy snapshots = {});
     // The next piece of the same sequence: tokens at positions [rows so far, + tokens.size()), reading the attention
     // state (rings, compressed KV and index keys, ratio-2 carries) and the Engram history the earlier runs left. The rows
     // so far must be a multiple of window_rows. Every row and the final state equal those of one run of the whole prompt.
@@ -419,7 +420,8 @@ public:
     // at p is copied out of the run's ring before the next layer reuses it. After the run, export_state_at(p) gives the
     // state a run ending at p exports, bitwise (rings, the caches' first p / ratio entries, a ratio-2 carry: empty at an
     // even p), with topk_known false; tokens and next_token are the caller's. The points apply to one run only.
-    void set_snapshot_points(std::vector<std::uint32_t> positions);
+    // A write veto preserves the cone and scheduling boundaries but never materializes a snapshot.
+    void set_snapshot_points(std::vector<std::uint32_t> positions, bool capture = true);
     // The tokens of the sequence's next run (the piece after the next run / extend / begin; copied, one run only). Once
     // that run's own Engram rows are read, a thread reads this rank's Engram rows of `next` into the reader's payload
     // cache, so the next run's read is served from host memory (the same bytes; nothing else changes). A next run with
@@ -463,7 +465,7 @@ public:
     // descriptor of the group pass and the bounded decoder replay (strix/ds41_dense_plan.hpp).
     // Throws std::invalid_argument when rows exceeds a nonzero chunk_rows; multi-chunk runs are not represented.
     [[nodiscard]] prefill_plan::DensePlan dense_plan(std::uint32_t rows) const;
-    [[nodiscard]] serve::PrefillGroupCapacity group_capacity() const noexcept;
+    [[nodiscard]] ::strix::serve::PrefillGroupCapacity group_capacity() const noexcept;
     // Why options keep every prompt solo (nullptr: a group pass is supported). The FAST levers group (GRPFAST): flash
     // attention runs on per-member BF16 mirrors, FAST dense keeps each member's solo route per site (the route plan,
     // strix/ds41_dense_plan.hpp: a call's bits depend on its route and K split, never on its rows), the relaxed MoE's
@@ -544,6 +546,7 @@ public:
     // adds them to the prefill's scratch estimate (serve::sched::prefill_piece_bytes covers the one-sequence buffers only).
     [[nodiscard]] static std::uint64_t group_state_bytes(const PrefillOptions& options);
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept;         // loaded (owned) by this prefill
+    [[nodiscard]] bool expert_tp() const noexcept;
     [[nodiscard]] std::uint64_t shared_weight_bytes() const noexcept;  // read in place from shared_weights
     // The bytes of weights a prefill with these options would load itself (not found in options.shared_weights; streamed
     // experts: both layer slots), from the model's tensor inventory, before constructing it (memory admission).

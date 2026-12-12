@@ -5,7 +5,10 @@
 
 #include "strix/ds41_attention.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/model_content_hash.hpp"
+#include "strix/ds41_expert_tp.hpp"
+#include "strix/ds41_trellis.hpp"
+#include "strix/ds41_native_fp8.hpp"
+#include "strix/session/cache_identity.hpp"
 #include "strix/session/checkpoint_io.hpp"
 
 #include <algorithm>
@@ -19,6 +22,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -457,51 +461,6 @@ std::uint64_t prefix_key(std::span<const std::uint32_t> tokens, std::uint32_t bl
 
 namespace {
 
-std::string hex(const std::array<std::uint8_t, 32>& d) {
-    static const char* digits = "0123456789abcdef";
-    std::string out;
-    for (const auto v : d) {
-        out.push_back(digits[v >> 4U]);
-        out.push_back(digits[v & 15U]);
-    }
-    return out;
-}
-
-// size + SHA-256 of the first and last `edge` bytes of a file ("-" when it cannot be read)
-std::string file_digest(const fs::path& path, std::size_t edge) {
-    std::error_code ec;
-    const std::uint64_t size = fs::file_size(path, ec);
-    if (ec) return "-";
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return "-";
-    std::vector<std::byte> bytes(static_cast<std::size_t>(std::min<std::uint64_t>(size, edge)));
-    f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (size > edge) {
-        std::vector<std::byte> tail(static_cast<std::size_t>(std::min<std::uint64_t>(size - edge, edge)));
-        f.seekg(static_cast<std::streamoff>(size - tail.size()));
-        f.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tail.size()));
-        bytes.insert(bytes.end(), tail.begin(), tail.end());
-    }
-    return std::to_string(size) + ":" + hex(sha256_bytes(bytes).bytes);
-}
-
-// a file, or every regular file of a directory (sorted by name: name, size, digest of the first 1 MiB)
-std::string path_digest(const std::string& spec) {
-    std::error_code ec;
-    const fs::path p(spec);
-    if (fs::is_directory(p, ec)) {
-        std::vector<fs::path> files;
-        for (const auto& de : fs::directory_iterator(p, ec))
-            if (de.is_regular_file()) files.push_back(de.path());
-        std::sort(files.begin(), files.end());
-        std::string all;
-        for (const auto& f : files) all += f.filename().string() + "=" + file_digest(f, std::size_t{1} << 20U) + ",";
-        const auto* b = reinterpret_cast<const std::byte*>(all.data());
-        return "dir:" + std::to_string(files.size()) + ":" + hex(sha256_bytes(std::span<const std::byte>(b, all.size())).bytes);
-    }
-    return file_digest(p, std::size_t{16} << 20U);
-}
-
 std::string env_or(const char* name, const char* fallback = "") {
     const char* v = std::getenv(name);
     return v != nullptr && *v != 0 ? std::string(v) : std::string(fallback);
@@ -544,23 +503,45 @@ std::string session_continuation_decline() {
     return why;
 }
 
+PrefixNamespace prefix_namespace(std::string text) {
+    auto tag = model_content_identity_hex(session::cache_text_digest(text)).substr(0, 16);
+    return {std::move(text), std::move(tag)};
+}
+
 PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode) {
+    return prefix_namespace_from_env(expert_tp_decode, expert_tp_decode);
+}
+
+PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode, bool expert_tp_prefill) {
+    using session::cache_asset_digest;
     // bump the version when the meaning of a state changes without any of the inputs below changing
-    std::string t = "ds41-prefix-ns=1;";
+    std::string t = "ds41-prefix-ns=2;state=attention-v1;";
     const auto overlay = env_or("STRIX_DS41_OVERLAY");
-    t += "overlay=" + (overlay.empty() ? std::string("-") : path_digest(overlay)) + ";";
+    t += "overlay=" + (overlay.empty() ? std::string("-") : cache_asset_digest(overlay)) + ";";
     t += "cb4=" + std::string(!overlay.empty() && strix::env_flag_default_off("STRIX_DS41_CB4") ? "1" : "0") + ";";
-    const auto trellis = env_or("STRIX_DS41_TRELLIS");
     const auto sites = env_or("STRIX_DS41_TRELLIS_SITES");
-    const auto mix = env_or("STRIX_DS41_TRELLIS_MIX");
-    const bool trellis_on = !trellis.empty() && (!sites.empty() || !mix.empty());
-    t += "trellis=" + (trellis_on ? path_digest(trellis) : std::string("-")) + ";";
-    t += "trellis_sites=" + (trellis_on ? sites : std::string("-")) + ";";
-    t += "trellis_mix=" + (trellis_on && !mix.empty() ? (fs::exists(mix) ? path_digest(mix) : mix) : std::string("-")) + ";";
+    const auto spec = sites.empty() ? std::string{} : ds41::trellis_env_spec();
+    const bool trellis_on = !spec.empty();
+    // Resolve the same mix manifest, default and expanded roles as the loader.
+    // Rank-local paths in a manifest must not stand in for its referenced packs.
+    if (trellis_on) {
+        std::map<std::string, std::string> digests;
+        for (const auto& [role, pack] : ds41::parse_trellis_pack_spec(spec)) {
+            const auto [it, added] = digests.try_emplace(pack);
+            if (added) {
+                std::vector<ModelContentFile> files;
+                for (const auto& [name, path] : ds41::resolve_safetensors_checkpoint(pack).files)
+                    files.push_back({name, path});
+                it->second = model_content_identity_hex(build_model_content_identity(files));
+            }
+            t += "trellis." + role + "=" + it->second + ";";
+        }
+        t += "trellis_sites=" + sites + ";";
+    }
     t += "shexp_tp=" + std::string(trellis_on && strix::env_flag_default_off("STRIX_DS41_SHEXP_TP") ? "1" : "0") + ";";
     const auto ep_map = env_or("STRIX_DS41_EP_MAP");
-    t += "ep_map=" + (ep_map.empty() ? std::string("-") : path_digest(ep_map)) + ";";
-    t += "prefill=ep;";
+    t += "ep_map=" + (ep_map.empty() ? std::string("-") : cache_asset_digest(ep_map)) + ";";
+    t += std::string("prefill=") + (expert_tp_prefill ? ds41::expert_tp::identity : "ep") + ";";
     // Approximate prefill states must never alias the incumbent namespace.
     if (strix::env_flag_default_off("STRIX_DS41_PREFILL_BF16_ATTN")) t += "prefill_attention=bf16-hilo-v1;";
     else if (strix::ds41::fast_profile::attention_on())
@@ -591,7 +572,7 @@ PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode) {
         const auto picks = env_or("STRIX_DS41_FP16_CACHE");
         if (picks.empty() || !strix::env_flag_default_off("STRIX_DS41_FP16_CACHE_READONLY"))
             throw std::invalid_argument("FP16 prefill prefix cache requires a frozen solution cache (STRIX_DS41_FP16_CACHE_READONLY=1)");
-        t += "prefill_dense=fp16-lt-v1:" + path_digest(picks) + ";";
+        t += "prefill_dense=fp16-lt-v1:" + cache_asset_digest(picks) + ";";
     }
     // every knob that changes an approximate prefill's arithmetic (unset in the exact default: no change to its namespace)
     if (strix::env_flag_default_off("STRIX_DS41_PREFILL_BF16_ATTN") || strix::env_flag_default_off("STRIX_DS41_PREFILL_FP16_DENSE") || strix::ds41::fast_profile::attention_on())
@@ -603,32 +584,16 @@ PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode) {
     // FAST policy ds41-decoder-replay-bounded-v1: a bounded run's decoder state is not the full prefill's
     if (const auto replay = env_or("STRIX_DS41_DECODER_REPLAY"); !replay.empty() && replay != "0")
         t += "prefill_decoder=replay-bounded-v1:rows=" + replay + ";";
-    t += std::string("decode=") + (expert_tp_decode ? "ds41-expert-tp2-i1152-v1" : "ep") + ";";
+    t += std::string("decode=") + (expert_tp_decode ? ds41::expert_tp::identity : "ep") + ";";
     // TURBO (--profile turbo): versioned name + effective levers + weight identity, exported by the shared profile
-    // resolver (strix/turbo.hpp); absent outside turbo, so every legacy namespace keeps its text and tag.
+    // resolver (strix/turbo.hpp), absent outside turbo.
     if (const auto turbo = strix::profile::turbo::exported_namespace(); !turbo.empty())
         t += turbo + ";";
-    const auto* b = reinterpret_cast<const std::byte*>(t.data());
-    PrefixNamespace ns;
-    ns.text = t;
-    ns.tag = hex(sha256_bytes(std::span<const std::byte>(b, t.size())).bytes).substr(0, 16);
-    return ns;
+    return prefix_namespace(std::move(t));
 }
 
 std::array<std::uint8_t, 32> prefix_model_id(const std::filesystem::path& model, std::uint32_t layers, const PrefixNamespace& ns) {
-    std::vector<std::byte> bytes(std::size_t{16} << 20U);
-    std::ifstream f(model, std::ios::binary);
-    if (!f) throw std::invalid_argument("prefix cache: cannot read " + model.string());
-    f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    bytes.resize(static_cast<std::size_t>(f.gcount()));
-    const std::uint64_t size = fs::file_size(model);
-    const auto* s = reinterpret_cast<const std::byte*>(&size);
-    bytes.insert(bytes.end(), s, s + 8);
-    const auto* l = reinterpret_cast<const std::byte*>(&layers);
-    bytes.insert(bytes.end(), l, l + 4);
-    const auto* n = reinterpret_cast<const std::byte*>(ns.text.data());
-    bytes.insert(bytes.end(), n, n + ns.text.size());
-    return sha256_bytes(bytes).bytes;
+    return session::CacheIdentity{sha256_file_content(model), ns.text}.state_key("layers=" + std::to_string(layers)).bytes;
 }
 
 std::vector<std::uint32_t> plan_prefill_pieces(std::uint32_t resume, std::uint32_t shared, std::uint32_t total, std::uint32_t block,

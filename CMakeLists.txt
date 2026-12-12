@@ -494,6 +494,11 @@ if(NOT STRIX_CUDA_DS41_ONLY)
         set(_declaration "${CMAKE_CURRENT_SOURCE_DIR}/models/${_model}.toml")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_declaration}")
         file(READ "${_declaration}" _toml)
+        if(MSVC)
+            # Keep each raw literal below MSVC's 16 KiB limit. Adjacent literals
+            # preserve every line, including the original newline.
+            string(REPLACE "\n" "\n)strix_toml\"\n        R\"strix_toml(" _toml "${_toml}")
+        endif()
         string(APPEND STRIX_MTP_MODEL_DECLARATIONS "    {\"${_model}\", R\"strix_toml(\n${_toml}\n)strix_toml\"},\n")
     endforeach()
     configure_file(cmake/MtpProfileData.hpp.in generated/strix/profiles/mtp_data.hpp @ONLY)
@@ -8563,7 +8568,7 @@ endif()
 # deepseek41 trimmed-model host reference (integration): plan interpreter over the formats/MoE pieces.
 add_library(strix_ds41_runtime STATIC src/deepseek41_host_forward.cpp src/deepseek41_attention_host.cpp src/ds41_weight_overlay.cpp
     src/deepseek41_attention_state.cpp src/deepseek41_prefix_cache.cpp src/deepseek41_pair_defaults.cpp)
-target_link_libraries(strix_ds41_runtime PUBLIC strix_ds41_layer strix_ds41_formats strix_ds41_attention strix_family_deepseek41 strix_state_cache PRIVATE strix_device)
+target_link_libraries(strix_ds41_runtime PUBLIC strix_ds41_layer strix_ds41_formats strix_ds41_attention strix_family_deepseek41 strix_state_cache PRIVATE strix_device strix_ds41_trellis)
 strix_target_warnings(strix_ds41_runtime)
 if(NOT MSVC)
     target_compile_options(strix_ds41_runtime PRIVATE -ffp-contract=off)

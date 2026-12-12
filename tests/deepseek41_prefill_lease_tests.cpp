@@ -486,6 +486,82 @@ void test_two_ranks_one_sided_failure() {
     }
 }
 
+void test_one_sided_lease() {
+    for (const bool left : {false, true}) {
+        Rank a, b;
+        const auto disabled = lease::resolve({false, false, true, false});
+        const auto da = left ? persistent : disabled;
+        const auto db = left ? disabled : persistent;
+        const auto oa = a.ledger.offer(da, a.binding);
+        const auto ob = b.ledger.offer(db, b.binding);
+        // Both ranks vote while the communicator owns the link. Neither may enter
+        // the Channel protocol if its peer is about to send an ordinary message.
+        Communicator ca{a.t}, cb{b.t};
+        ca.exchange();
+        cb.exchange();
+        lease::Scope<Channel> sa(a.ledger), sb(b.ledger);
+        const auto* x = a.ledger.acquire(da, lease::Offer::from_wire(ob.wire()), [&] { ca.release_transport(); },
+                                         [&](std::uint64_t g) { return std::make_unique<Channel>(a.t, g); });
+        const auto* y = b.ledger.acquire(db, lease::Offer::from_wire(oa.wire()), [&] { cb.release_transport(); },
+                                         [&](std::uint64_t g) { return std::make_unique<Channel>(b.t, g); });
+        EXPECT(x == nullptr && y == nullptr);
+        EXPECT(!a.t.released && !b.t.released && a.t.made == 0 && b.t.made == 0);
+        ca.exchange();
+        cb.exchange();
+        EXPECT(a.t.violations == 0 && b.t.violations == 0);
+    }
+}
+
+void test_common_round() {
+    using Frame = lease::Offer::Frame;
+    for (const auto other : {lease::resolve({false, false, true, false}),
+                             lease::resolve({true, true, true, true}), per_run, persistent}) {
+        Rank a, b;
+        Communicator ca{a.t}, cb{b.t};
+        Frame sent{};
+        const auto offered_b = b.ledger.offer(other, b.binding);
+        const auto peer_a = a.ledger.negotiate(persistent, a.binding, [&](const Frame& mine, Frame& peer) {
+            ca.exchange();
+            sent = mine;
+            peer = offered_b.wire(1U);
+        });
+        const auto peer_b = b.ledger.negotiate(other, b.binding, [&](const Frame& mine, Frame& peer) {
+            cb.exchange();
+            EXPECT(mine == offered_b.wire(1U));
+            peer = sent;
+        });
+        EXPECT(a.t.communicator_exchanges == 1U && b.t.communicator_exchanges == 1U);
+        EXPECT(peer_a.enabled == other.effective && peer_b.enabled);
+        {
+            lease::Scope<Channel> sa(a.ledger), sb(b.ledger);
+            const auto* x = a.ledger.acquire(persistent, peer_a, [&] { ca.release_transport(); },
+                                             [&](std::uint64_t g) { return std::make_unique<Channel>(a.t, g); });
+            const auto* y = b.ledger.acquire(other, peer_b, [&] { cb.release_transport(); },
+                                             [&](std::uint64_t g) { return std::make_unique<Channel>(b.t, g); });
+            EXPECT((x != nullptr) == other.effective && (y != nullptr) == other.effective);
+            EXPECT(a.t.released == other.effective && b.t.released == other.effective);
+            sa.drained();
+            sb.drained();
+        }
+        // A replay of this rank's first offer is stale on the next run.
+        bool refused = false;
+        try {
+            (void)a.ledger.negotiate(persistent, a.binding, [&](const Frame&, Frame& peer) {
+                ca.exchange();
+                peer = sent;
+            });
+        } catch (const std::runtime_error&) { refused = true; }
+        EXPECT(refused && !a.ledger.resident() && !a.t.released);
+    }
+    for (const auto bad : {Frame{}, Frame{lease::Offer::version | 2U, 1U, 0U, 0U},
+                           Frame{lease::Offer::version | 3U, 1U, 2U, 1U},
+                           Frame{lease::Offer::version | 1U, 1U, 0U, UINT64_MAX}}) {
+        bool refused = false;
+        try { (void)lease::Offer::from_wire(bad, 1U); } catch (const std::runtime_error&) { refused = true; }
+        EXPECT(refused);
+    }
+}
+
 void test_two_ranks_asymmetric_forms() {
     // Only one rank persists: every run is a fresh pair of Channels; the persisting rank's resident one is never
     // offered against a peer that made a new one.
@@ -561,6 +637,8 @@ int main() {
     test_mixed_sequences();
     test_pair_rule();
     test_two_ranks_one_sided_failure();
+    test_one_sided_lease();
+    test_common_round();
     test_two_ranks_asymmetric_forms();
     test_two_ranks_release_and_rebind();
     test_two_ranks_random();
