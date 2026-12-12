@@ -375,14 +375,43 @@ struct DeviceTarget::Impl {
                 finite(output, std::size_t(rows) * matrix.outputs);
         });
     }
-    // EXL3 linears over one input share transform launches; bytes equal separate dots.
+    // A group has one input. Collect just the bound siblings, including a partially
+    // overlaid Q/K/V group. Plain projections retain their own arithmetic and checks.
     bool dot_group(const char* name, std::initializer_list<std::pair<LinearView, Buffer*>> members, const Buffer& input,
                    unsigned rows) {
+        if (!rot_matrices.empty()) {
+            const std::pair<LinearView, Buffer*>* primary = nullptr;
+            LinearEpilogue peers;
+            unsigned extra = 0;
+            for (const auto& member : members) {
+                if (!rotated(member.first)) continue;
+                if (!primary) {
+                    primary = &member;
+                    continue;
+                }
+                if (extra == 2U || member.first.inputs != primary->first.inputs) return false;
+                peers.extra[extra] = member.first;
+                peers.extra_out[extra++] = member.second->as<float>();
+            }
+            if (primary) {
+                if (!extra) return false;
+                // An unbound Q can still use the normalized A8 rows. Launch the
+                // group at the first bound member, since run() retires that cache.
+                for (const auto& member : members) {
+                    if (&member == primary) {
+                        if (!fused_dot(name, member.first, input, *member.second, rows, peers)) return false;
+                    } else if (!rotated(member.first)) {
+                        dot(name, member.first, input, *member.second, rows);
+                    }
+                }
+                return true;
+            }
+        }
         LinearView views[exl3::max_group];
         float* outputs[exl3::max_group];
         unsigned count = 0;
         for (const auto& [view, output] : members) {
-            if (rotated(view) || view.format != WeightFormat::exl3_mul1 || count == exl3::max_group)
+            if (view.format != WeightFormat::exl3_mul1 || count == exl3::max_group)
                 return false;
             views[count] = view;
             outputs[count++] = output->as<float>();
@@ -401,7 +430,30 @@ struct DeviceTarget::Impl {
     // A linear with its store/epilogue fused; false (nothing enqueued) selects the separate schedule.
     bool fused_dot(const char* name, LinearView matrix, const Buffer& input, Buffer& output, unsigned rows,
                    LinearEpilogue epilogue, bool quantize_output = false) {
-        if (rotated(matrix) || rotated(epilogue.extra[0]) || rotated(epilogue.extra[1])) return false;
+        if (rotated(matrix) || rotated(epilogue.extra[0]) || rotated(epilogue.extra[1])) {
+            // Only independent projections share this pack. Softcap, PLE and output
+            // quantization still need the separate store path when a matrix is bound.
+            if (epilogue.cap || epilogue.product || quantize_output || !epilogue.extra_out[0]) return false;
+            hip_rot_lut::IntegerTarget targets[3]{};
+            const unsigned count = epilogue.extra_out[1] ? 3U : 2U;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto view = i ? epilogue.extra[i - 1U] : matrix;
+                const auto it = rot_matrices.find(view.data);
+                if (it == rot_matrices.end() || it->second.columns != matrix.inputs) return false;
+                targets[i] = {&it->second, i ? epilogue.extra_out[i - 1U] : output.as<float>()};
+            }
+            run(name, [&] {
+                hip_checked(hip_rot_lut::project_integer_group(input.as<float>(), rows, matrix.inputs,
+                    rot_codes.as<std::uint32_t>(), rot_scales.as<float>(), rows, count,
+                    [&](std::size_t i) { return targets[i]; }, queue));
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto& [view, destination] = targets[i];
+                    stats.pass_weight_bytes += std::size_t{view->rows} * view->row_bytes();
+                    check_finite(destination, std::size_t{rows} * view->rows, failure.as<unsigned>(), queue);
+                }
+            });
+            return true;
+        }
         if (stats.a8 && a8::quantized(matrix.format))
             return a8_dot(name, matrix, input, output, rows, epilogue, quantize_output);
         if (!options.shared_weights)
@@ -959,7 +1011,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                 // Producer Q/K/V projections of one input share a launch when their formats match.
                 bool k_done = false, v_done = false;
                 LinearEpilogue projections;
-                // EXL3 producer projections share one group of transform-fused launches.
+                // A successful group already wrote Q as well as K and V.
                 if (a.producer == l && b.dot_group("qkv", {{y.q, &b.q}, {y.k, &b.k}, {y.v, &b.v}}, b.x, n)) {
                     k_done = v_done = true;
                 } else if (b.stats.multi_linear && a.producer == l && y.k.format == y.q.format) {
@@ -976,7 +1028,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     b.stats.pass_weight_bytes += std::size_t(y.k.outputs) * y.k.row_bytes;
                     if (v_done)
                         b.stats.pass_weight_bytes += std::size_t(y.v.outputs) * y.v.row_bytes;
-                } else {
+                } else if (!k_done) {
                     b.dot("q", y.q, b.x, b.q, n);
                 }
                 if (a.producer == l) {

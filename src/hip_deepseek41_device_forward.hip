@@ -2975,23 +2975,27 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             break;
         }
         case Op::head: {
+            const bool hybrid_head = !m.hybrid_head.empty();
             if (fuse_hc) {
-                enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p, m.site_codes.p,
-                             m.site_deltas.p, m.site_sums.p);
+                enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p,
+                             hybrid_head ? nullptr : m.site_codes.p, hybrid_head ? nullptr : m.site_deltas.p,
+                             hybrid_head ? nullptr : m.site_sums.p);
             } else {
                 ds41::enqueue_hc_collapse(stream_now(), m.identity_pre ? nullptr : m.mix_ffn.p, R, H, m.h.p, st);
                 ds41::enqueue_rms_norm(m.h.p, m.devf("output_norm.weight"), R, H, H, 1e-20F, m.h.p, st);
-                ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
+                if (!hybrid_head)
+                    ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
             }
-            if (!m.hybrid_head.empty()) {  // the overlay's head: integer evaluation of the final-normed FP32 rows
+            if (hybrid_head) {  // the overlay's head: integer evaluation of the final-normed FP32 rows
                 m.head_rows_valid = ds41::head_rows_form(true, false, R);
-                for (std::size_t k = 0; k < m.hybrid_head.size(); ++k) {
+                const auto target = [&](std::size_t k) {
                     const auto& [sl, slice_head] = m.hybrid_head[k];
                     float* y = m.head_rows_valid ? m.head_rows.p + ds41::head_rows_offset(k, max_window_rows, sl.count)
                                                  : m.logits.p + sl.first;
-                    if (!m.hybrid.launch(slice_head.view, slice_head.role, strix::weight::hybrid_rot_lut::Pass::decode, m.h.p, R, y, st))
-                        throw std::logic_error("deepseek41 device forward: the bound hybrid head declined a target pass");
-                }
+                    return ::strix::hip_rot_lut::IntegerTarget{&slice_head.view, y};
+                };
+                if (!m.hybrid.launch_head_rows(m.hybrid_head.front().second, m.h.p, R, m.hybrid_head.size(), target, st))
+                    throw std::logic_error("deepseek41 device forward: the bound hybrid head declined a target pass");
             } else if (!m.trellis_head.empty() && m.headout) {  // same rows and bits, no staging (R1 in place, R > 1 to head_rows)
                 m.head_rows_valid = R > 1U;
                 for (std::size_t k = 0; k < m.trellis_head.size(); ++k) {
