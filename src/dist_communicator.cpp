@@ -133,6 +133,7 @@ public:
         send(out);
         receive(in);
     }
+    [[nodiscard]] std::chrono::milliseconds control_timeout() const noexcept override { return std::chrono::seconds(30); }
     [[nodiscard]] std::string name() const override { return "memory"; }
     [[nodiscard]] bool verifies_delivery() const noexcept override { return true; }  // the bytes never leave the process
     [[nodiscard]] bool in_process() const noexcept override { return true; }
@@ -493,6 +494,7 @@ public:
             throw;
         }
     }
+    [[nodiscard]] std::chrono::milliseconds control_timeout() const noexcept override { return timeout_; }
     ~Usb4HostTransport() override {
         if (traffic_) std::fprintf(stderr, "%s\n", traffic().c_str());
         stop_servicer();
@@ -1940,6 +1942,7 @@ public:
             done += static_cast<std::size_t>(n);
         }
     }
+    [[nodiscard]] std::chrono::milliseconds control_timeout() const noexcept override { return timeout_; }
     [[nodiscard]] std::string name() const override { return "tcp"; }
     [[nodiscard]] bool supports_peer_abort() const noexcept override { return true; }
     void abort(const std::string&) override {

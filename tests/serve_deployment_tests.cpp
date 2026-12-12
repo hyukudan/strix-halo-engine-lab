@@ -152,6 +152,77 @@ void worker_identity_tests() {
     queue.shutdown();
 }
 
+void ownership_tests() {
+    GenerationQueue queue;
+    ApiConfig config;
+    config.status_slots = 2;
+    config.deployment.execution_identity = [] { return "fixture"; };
+    config.deployment.phase_prompt_rows = 512;
+    std::weak_ptr<void> held;
+    int calls = 0;
+    const ClusterWorker worker{"group", 0, 2, strix::profile::Name::fast, false, true};
+    config.deployment.cluster = ClusterBinding{worker, [&](bool joint, std::string_view peer, const HttpRequest&) {
+        ++calls;
+        if (!joint || peer != "peer") return ClusterLease{};
+        std::shared_ptr<void> guard = std::make_shared<int>(0);
+        held = guard;
+        return ClusterLease{guard};
+    }};
+    config.deployment.cluster->status = [] { return Json::Object{{"ownership", "joint"}, {"epoch", 0}}; };
+    auto follower = config.deployment;
+    follower.cluster->worker.rank = 1;
+    follower.capacity_provider = [] {
+        ServeCapacity capacity{2, 1, 64, 0};
+        capacity.shadow_slots = 1;
+        capacity.shadow_kv_bytes = 64;
+        return capacity;
+    };
+    Json snapshot = Json::object();
+    deployment_status(snapshot, follower, queue, 2);
+    const auto peer_state = replica_state_from_status(snapshot.dump(), true);
+    check(peer_state && peer_state->capacity.shadow_slots == 1 && peer_state->capacity.shadow_kv_bytes == 64 &&
+          peer_state->capacity.slots_busy == 1 && peer_state->capacity.kv_bytes_free == 64, "shadow capacity lost");
+    auto physical = *snapshot.find("cluster_status");
+    physical.set("epoch", 1);
+    snapshot.set("cluster_status", std::move(physical));
+    check(!replica_state_from_status(snapshot.dump(), true), "stale shadow accepted");
+    config.engine_routes = [&](const HttpRequest&, HttpResponseWriter& response) {
+        check(!held.expired(), "ownership released before execution");
+        response.send(200, "application/json", "{}");
+        return true;
+    };
+    ApiService api(config, {}, queue, 8192, false);
+    auto state = replica_state_from_status(get(api, "/api/status").body, true);
+    check(state && state->cluster.group == "group" && state->phase_prompt_rows == 512 && state->cluster.lockstep_slots == 2,
+          "ownership publication");
+    const auto post = [&](ApiService& service, const std::string& peer, bool pinned) {
+        HttpRequest request;
+        request.method = "POST";
+        request.path = "/v1/completions";
+        request.headers.emplace_back(kClusterOwnershipHeader, "joint");
+        request.headers.emplace_back(kClusterGroupHeader, "group");
+        request.headers.emplace_back(kClusterPeerHeader, peer);
+        if (pinned) {
+            request.headers.emplace_back(kExpectWorkerHeader, worker_instance_id());
+            request.headers.emplace_back(kExpectExecutionHeader, "fixture");
+        }
+        Writer response;
+        service.handle(request, response);
+        return response.status;
+    };
+    check(post(api, "peer", false) == 409 && !calls, "missing identity pins accepted");
+    check(post(api, "stale", true) == 409 && calls == 1, "stale peer accepted");
+    check(post(api, "peer", true) == 200 && calls == 2 && held.expired(), "lease release");
+    config.deployment.cluster->worker.tier = strix::profile::Name::standard;
+    ApiService exact(config, {}, queue, 8192, false);
+    check(post(exact, "peer", true) == 409 && calls == 2, "non-exact joint requested for exact");
+    config.deployment.cluster.reset();
+    ApiService plain(config, {}, queue, 8192, false);
+    check(post(plain, "peer", true) == 409 && !parse_json(get(plain, "/api/status").body).find("cluster"),
+          "unbound worker advertised cluster capability");
+    queue.shutdown();
+}
+
 // The worker publishes the layout of its KV store beside the free amount, and a router that reserves KV per token
 // (strix-router --kv-bytes-per-token worker) reads exactly what the worker wrote.
 void published_kv_layout_tests() {
@@ -215,7 +286,7 @@ void published_kv_layout_tests() {
 
 } // namespace
 int main() try {
-    kv_pool_tests(); deployment_tests(); worker_identity_tests(); published_kv_layout_tests();
+    kv_pool_tests(); deployment_tests(); worker_identity_tests(); published_kv_layout_tests(); ownership_tests();
     std::cout << "deployment failures: " << failures << '\n';
     return failures ? 1 : 0;
 } catch (const std::exception& error) {

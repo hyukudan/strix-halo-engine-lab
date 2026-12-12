@@ -1,4 +1,5 @@
 #include "strix/serve/replicated_cohort.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
@@ -21,6 +22,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace strix::serve {
 namespace {
@@ -68,7 +70,9 @@ enum Op : std::uint32_t {
     // prefill_request(arg, tokens, scope) of a stepping backend (CohortBackend::prompt_steps): flag = kReq* bits; body =
     // prompt_rows lo, hi, positions lo, hi, live_lanes, the piece's tokens, then (kReqAttached) the lane's whole prompt
     kOpPrefillRequest = 15,
-    kOpLast = kOpPrefillRequest,
+    kOpHandoff = 16,  // arg = ClusterOwnership, followed by its control votes
+    kOpDetachedPing = 17,
+    kOpLast = kOpDetachedPing,
 };
 // Variable records: [kind, n, n words]. Commit: accept[]. Capture: lane, committed[]. Restore: lane, rows, prompt[0, rows]
 // (prompt[0, rows) when the whole prompt was restored).
@@ -197,9 +201,60 @@ struct ReplicatedCohort::LaneShare {
     }
 };
 
+// Only this progress thread may exchange while detached. Pause takes the
+// same lock as the exchange, so stop and rejoin cannot overlap a heartbeat.
+// Pings borrow the next step header without consuming a backend round.
+struct ReplicatedCohort::DetachedControl {
+    dist::Transport& link;
+    ClusterHandoff& owner;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::uint64_t round = 0;
+    bool active = false, stopping = false;
+    std::thread thread;
+
+    DetachedControl(dist::Transport& transport, ClusterHandoff& handoff)
+        : link(transport), owner(handoff), thread([this] { progress(); }) {}
+    ~DetachedControl() {
+        {
+            const std::lock_guard lock(mutex);
+            stopping = true;
+            changed.notify_one();
+        }
+        thread.join();
+    }
+    void set(bool enabled, std::uint64_t next) {
+        const std::lock_guard lock(mutex);
+        active = enabled;
+        round = next;
+        changed.notify_one();
+    }
+    void progress() noexcept {
+        try {
+            std::unique_lock lock(mutex);
+            while (!stopping) {
+                changed.wait(lock, [&] { return active || stopping; });
+                if (stopping) break;
+                if (changed.wait_for(lock, owner.heartbeat_interval()) != std::cv_status::timeout || !active) continue;
+                Block out{}, in{};
+                const auto mine = header_for(round, 0U);
+                put_header(out, mine, kOpDetachedPing);
+                link.exchange(std::as_bytes(std::span(out)), std::as_writable_bytes(std::span(in)));
+                pair::check_pair(mine, get_header(in));
+            }
+        } catch (...) {
+            owner.fail();
+        }
+    }
+};
+
 ReplicatedCohort::ReplicatedCohort(CohortBackend& local, dist::Transport& link, ReplicaOptions options)
     : local_(local), lane_drops_(std::make_shared<LaneDrops>()), link_(link), options_(options) {
     check_replica_link(link_, options_.frame_words);
+    if (options_.handoff && (options_.handoff->rank() != 0 || !options_.handoff->bound_to(link_) ||
+                             options_.lane_state_budget_bytes))
+        throw std::invalid_argument("cohort replica: handoff requires rank 0 and no distributed lane home");
+    if (options_.handoff) detached_ = std::make_unique<DetachedControl>(link_, *options_.handoff);
     lane_stats_.budget_bytes = options_.lane_state_budget_bytes;
     if (options_.lane_state_budget_bytes != 0U) {  // leads the first message: rank 1 bounds its table from the start
         const std::uint32_t head[kLaneBudgetWords] = {lo(options_.lane_state_budget_bytes),
@@ -209,7 +264,7 @@ ReplicatedCohort::ReplicatedCohort(CohortBackend& local, dist::Transport& link, 
 }
 
 ReplicatedCohort::~ReplicatedCohort() {
-    if (!closed_) abort_link(link_, "cohort replica: rank 0 ended without close()");
+    if (!closed_) abort_replica("cohort replica: rank 0 ended without close()");
 }
 
 std::uint32_t ReplicatedCohort::lanes() const { return local_.lanes(); }
@@ -222,7 +277,7 @@ std::span<const float> ReplicatedCohort::read_final_logits(std::uint32_t lane) {
 }
 bool ReplicatedCohort::samples_on_device() const { return local_.samples_on_device(); }
 std::uint32_t ReplicatedCohort::sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) {
-    if (!options_.collective_reads || (options_.window_scores_on_lead && selected_commit_pending()))
+    if (!options_.collective_reads || local_only() || (options_.window_scores_on_lead && selected_commit_pending()))
         return local_.sample_final(lane, sampler, position);
     send(kOpSample, lane, 0U, sample_words(sampler, position));
     try {
@@ -255,12 +310,12 @@ std::span<const float> ReplicatedCohort::read_row_logits(std::uint32_t lane, std
 }
 std::uint32_t ReplicatedCohort::sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                                            std::uint64_t position) {
-    if (options_.collective_reads && !(options_.window_scores_on_lead && selected_commit_pending()))
+    if (options_.collective_reads && !local_only() && !(options_.window_scores_on_lead && selected_commit_pending()))
         send(kOpSampleRow, lane, row, sample_words(sampler, position));
     return local_.sample_row(lane, row, sampler, position);
 }
 void ReplicatedCohort::sample_round(std::span<CohortSample> lanes) {
-    if (options_.collective_reads) {
+    if (options_.collective_reads && !local_only()) {
         body_.clear();
         for (const auto& s : lanes) {
             if (s.sampler == nullptr) throw std::logic_error("cohort replica: a round sample without its sampler");
@@ -279,10 +334,12 @@ std::uint32_t ReplicatedCohort::max_window(std::uint32_t lane) const { return lo
 void ReplicatedCohort::abort_replica(const char* reason) noexcept {
     closed_ = true;
     aborted_ = true;
+    if (options_.handoff) options_.handoff->fail();
     abort_link(link_, reason);
 }
 
-void ReplicatedCohort::run_published(const std::function<void()>& local, const char* reason) {
+template<class Call>
+void ReplicatedCohort::run_published(Call&& local, const char* reason) {
     try {
         local();
     } catch (const std::exception& error) {
@@ -295,12 +352,45 @@ void ReplicatedCohort::run_published(const std::function<void()>& local, const c
 }
 
 void ReplicatedCohort::check_open() const {
-    if (aborted_) throw std::runtime_error("cohort replica: link aborted by an earlier failure");
+    if (aborted_ || (options_.handoff && options_.handoff->ownership() == ClusterOwnership::failed))
+        throw std::runtime_error("cohort replica: link aborted by an earlier failure");
     if (closed_) throw std::logic_error("cohort replica: call after close()");
+}
+
+bool ReplicatedCohort::local_only() const noexcept {
+    return options_.handoff && options_.handoff->ownership() == ClusterOwnership::local;
+}
+
+void ReplicatedCohort::bind_handoff(CohortSessionHooks& hooks, GenerationQueue& queue) {
+    if (!options_.handoff || hooks.ownership_pending || hooks.service_ownership)
+        throw std::invalid_argument("cohort replica: missing or duplicate ownership binding");
+    options_.handoff->set_owner_wake([&queue] { queue.wake_control(); });
+    hooks.ownership_pending = [this] { return options_.handoff->pending(); };
+    hooks.service_ownership = [this](std::uint32_t live) {
+        options_.handoff->service([&](ClusterOwnership target) { return handoff(target, live); });
+    };
+}
+
+bool ReplicatedCohort::handoff(ClusterOwnership target, std::uint32_t live) {
+    check_open();
+    if (!options_.handoff) throw std::logic_error("cohort replica: ownership change unbound");
+    if (target != ClusterOwnership::joint && target != ClusterOwnership::local)
+        throw std::invalid_argument("cohort replica: invalid ownership");
+    if (target == options_.handoff->ownership()) return true;
+    if (live > 1) return false;
+    detached_->set(false, round_);
+    send(kOpHandoff, static_cast<std::uint32_t>(target), 0U, {});
+    bool changed = false;
+    run_published([&] {
+        changed = options_.handoff->transition(target, [this](auto out, auto in) { link_.exchange(out, in); }, live);
+    }, "cohort replica: ownership transition failed");
+    if (local_only()) detached_->set(true, round_);
+    return changed;
 }
 
 void ReplicatedCohort::send(std::uint32_t op, std::uint32_t arg, std::uint32_t flag, std::span<const std::uint32_t> body) {
     check_open();
+    if (local_only() && op != kOpStop && op != kOpHandoff) return;
     defer_drops();
     try {
         const std::uint32_t deferred = words_of(deferred_.size(), "deferred records");
@@ -383,9 +473,12 @@ void ReplicatedCohort::prefill(std::uint32_t lane, std::span<const std::uint32_t
 // the same route on both ranks.
 void ReplicatedCohort::prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                                       std::uint64_t prompt_tokens) {
-    body_.assign({lo(prompt_tokens), hi(prompt_tokens)});
-    body_.insert(body_.end(), tokens.begin(), tokens.end());
-    send(kOpPrefillScoped, lane, first ? 1U : 0U, body_);
+    if (local_only()) check_open();
+    else {
+        body_.assign({lo(prompt_tokens), hi(prompt_tokens)});
+        body_.insert(body_.end(), tokens.begin(), tokens.end());
+        send(kOpPrefillScoped, lane, first ? 1U : 0U, body_);
+    }
     run_published([&] { local_.prefill_scoped(lane, tokens, first, prompt_tokens); },
                   "cohort replica: rank 0 prefill failed");
 }
@@ -399,6 +492,10 @@ std::uint32_t ReplicatedCohort::max_batch_verify_rows() const { return local_.ma
 
 void ReplicatedCohort::verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                               std::span<std::uint32_t> top) {
+    if (local_only()) {
+        check_open();
+        return run_published([&] { local_.verify(groups, tokens, top); }, "cohort replica: rank 0 verify failed");
+    }
     std::uint64_t rows = 0;
     body_.clear();
     body_.reserve(2U * groups.size() + tokens.size());
@@ -419,15 +516,7 @@ void ReplicatedCohort::verify(std::span<const CohortGroup> groups, std::span<con
     if (live != 0U && (live < groups.size() || live > local_.lanes()))
         throw std::invalid_argument("cohort replica: invalid verify live width");
     send(kOpVerify, words_of(groups.size(), "groups"), live, body_);
-    try {
-        local_.verify(read_groups_, tokens, top);
-    } catch (const std::exception& error) {
-        abort_replica(error.what());
-        throw;
-    } catch (...) {
-        abort_replica("cohort replica: rank 0 verify failed");
-        throw;
-    }
+    run_published([&] { local_.verify(read_groups_, tokens, top); }, "cohort replica: rank 0 verify failed");
 }
 
 ForwardPromptRows ReplicatedCohort::forward_prompt_rows() const { return local_.forward_prompt_rows(); }
@@ -437,6 +526,11 @@ void ReplicatedCohort::verify_with_prompts(std::span<const CohortPrompt> prompts
     if (prompts.empty()) {
         if (!groups.empty()) verify(groups, tokens, top);
         return;
+    }
+    if (local_only()) {
+        check_open();
+        return run_published([&] { local_.verify_with_prompts(prompts, groups, tokens, top); },
+                             "cohort replica: rank 0 verify failed");
     }
     if (local_.phase_program().enabled) {
         run_phase_programs(prompts, groups, tokens, top);  // replicated prefill_scoped calls, then a replicated verify
@@ -462,19 +556,13 @@ void ReplicatedCohort::verify_with_prompts(std::span<const CohortPrompt> prompts
     read_groups_.assign(groups.begin(), groups.end());  // as verify: both ranks run every group as read
     for (auto& g : read_groups_) g.reads_scores = true;
     send(kOpVerifyPrompts, words_of(groups.size(), "groups"), words_of(prompts.size(), "prompt members"), body_);
-    try {
-        local_.verify_with_prompts(prompts, read_groups_, tokens, top);
-    } catch (const std::exception& error) {
-        abort_replica(error.what());
-        throw;
-    } catch (...) {
-        abort_replica("cohort replica: rank 0 verify failed");
-        throw;
-    }
+    run_published([&] { local_.verify_with_prompts(prompts, read_groups_, tokens, top); },
+                  "cohort replica: rank 0 verify failed");
 }
 
 void ReplicatedCohort::commit(std::span<const std::uint32_t> accept) {
     check_open();
+    if (local_only()) return local_.commit(accept);
     if (options_.local_ops) local_.commit(accept);
     deferred_.push_back(kRecCommit);
     deferred_.push_back(words_of(accept.size(), "commit"));
@@ -491,6 +579,7 @@ void ReplicatedCohort::commit_selected(std::span<const std::uint32_t> keep,
     check_open();
     if (keep.empty() || keep.size() != terminal.size())
         throw std::invalid_argument("cohort replica: one selected token per kept count");
+    if (local_only()) return local_.commit_selected(keep, terminal);
     deferred_.reserve(deferred_.size() + 2U + keep.size() + terminal.size());
     if (options_.local_ops) local_.commit_selected(keep, terminal);
     defer(kRecSelectedCommit, keep, terminal);
@@ -514,6 +603,7 @@ void ReplicatedCohort::discard_verify() {
 }
 
 void ReplicatedCohort::defer(std::uint32_t kind, std::span<const std::uint32_t> head, std::span<const std::uint32_t> body) {
+    if (local_only()) return;
     deferred_.push_back(kind);
     deferred_.push_back(words_of(head.size() + body.size(), "record"));
     deferred_.insert(deferred_.end(), head.begin(), head.end());
@@ -535,7 +625,7 @@ void ReplicatedCohort::defer_drops() {
     }
 }
 
-bool ReplicatedCohort::lane_state_supported() const { return local_.lane_state_supported(); }
+bool ReplicatedCohort::lane_state_supported() const { return !options_.handoff && local_.lane_state_supported(); }
 
 namespace {
 std::vector<std::uint32_t> path_words(std::uint64_t handle, const std::string& path) {
@@ -557,10 +647,11 @@ std::string words_path(std::span<const std::uint32_t> r) {  // r = the record's 
 }
 } // namespace
 
-bool ReplicatedCohort::lane_state_files() const { return local_.lane_state_files(); }
+bool ReplicatedCohort::lane_state_files() const { return !options_.handoff && local_.lane_state_files(); }
 
 void ReplicatedCohort::save_lane_state(const session::RankState& state, const std::string& file) {
     check_open();
+    if (options_.handoff) throw std::logic_error("cohort replica: no dual-role lane home");
     const auto* share = static_cast<const LaneShare*>(state.owner.get());
     if (share == nullptr || share->drops != lane_drops_)
         throw std::logic_error("cohort replica: save_lane_state of a state this cohort did not capture");
@@ -574,6 +665,7 @@ void ReplicatedCohort::save_lane_state(const session::RankState& state, const st
 
 session::RankState ReplicatedCohort::load_lane_state(const std::string& file) {
     check_open();
+    if (options_.handoff) throw std::logic_error("cohort replica: no dual-role lane home");
     auto mine = local_.load_lane_state(file + ".r0");
     const std::uint64_t handle = ++next_lane_handle_;
     const auto words = path_words(handle, file);
@@ -587,6 +679,7 @@ bool ReplicatedCohort::decode_rows_reusable() const { return local_.decode_rows_
 
 session::RankState ReplicatedCohort::capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) {
     check_open();
+    if (options_.handoff) return {};
     const std::uint64_t handle = ++next_lane_handle_;
     const std::uint32_t head[kLaneCaptureWords] = {lane, lo(rows), hi(rows), static_cast<std::uint32_t>(purpose),
                                                    lo(handle), hi(handle)};
@@ -614,6 +707,7 @@ session::RankState ReplicatedCohort::capture_lane(std::uint32_t lane, std::uint6
 
 bool ReplicatedCohort::restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) {
     check_open();
+    if (options_.handoff) return false;
     // The home hands back only states this backend captured (CohortBackend::restore_lane contract).
     const auto* share = static_cast<const LaneShare*>(state.owner.get());
     if (share == nullptr || share->drops != lane_drops_)
@@ -652,6 +746,7 @@ bool ReplicatedCohort::restore_lane(std::uint32_t lane, const session::RankState
 
 std::uint64_t ReplicatedCohort::restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) {
     check_open();
+    if (options_.handoff) return 0;  // independent captures cannot certify both ranks after a split
     const std::uint64_t rows = local_.restore(lane, prompt);
     if (rows == 0) return 0;  // nothing restored: rank 1's lane starts with the same prefill(first = true)
     // rank 1 restores from the prompt cut after the restored rows plus the anchor, so it cannot restore more; a
@@ -665,6 +760,7 @@ std::uint64_t ReplicatedCohort::restore(std::uint32_t lane, std::span<const std:
 
 void ReplicatedCohort::capture(std::uint32_t lane, std::span<const std::uint32_t> committed) {
     check_open();
+    if (options_.handoff) return;
     if (options_.local_ops) local_.capture(lane, committed);
     const std::uint32_t head[1] = {lane};
     defer(kRecCapture, head, committed);
@@ -723,7 +819,7 @@ void ReplicatedCohort::propose(const CohortProposal& lane, std::vector<std::uint
         propose(lane.lane, lane.room, tokens, probability);
         return;
     }
-    if (options_.collective_reads && !local_.proposal_is_local(lane.lane, lane.room))
+    if (options_.collective_reads && !local_only() && !local_.proposal_is_local(lane.lane, lane.room))
         send(kOpPropose, lane.lane, lane.room, proposal_words(lane));
     local_.propose(lane, tokens, probability);
 }
@@ -748,7 +844,7 @@ void ReplicatedCohort::propose_round(std::span<const CohortProposal> lanes) {
     if (local_.proposal_round_is_local(lanes)) return;
     // a two-rank drafter runs the round's pass on both ranks; a rank 0 drafter is a query like propose; a backend
     // without a round (the default no-op) sends nothing
-    if (options_.collective_reads && !options_.local_proposals && local_.proposes_in_round() &&
+    if (options_.collective_reads && !local_only() && !options_.local_proposals && local_.proposes_in_round() &&
         !(options_.local_slot_proposal_rounds && lead_owns_proposal_round(lanes))) {
         body_.clear();
         for (const auto& p : lanes) {
@@ -765,6 +861,10 @@ PrefillGroupCapacity ReplicatedCohort::prompt_group_capacity() const { return lo
 std::uint32_t ReplicatedCohort::prompt_route_class(std::uint64_t rows) const { return local_.prompt_route_class(rows); }
 
 void ReplicatedCohort::prefill_group(std::span<const CohortPrompt> members) {
+    if (local_only()) {
+        check_open();
+        return run_published([&] { local_.prefill_group(members); }, "cohort replica: rank 0 prefill failed");
+    }
     body_.clear();
     for (const auto& m : members) {
         body_.push_back(m.lane);
@@ -781,6 +881,11 @@ void ReplicatedCohort::prefill_group(std::span<const CohortPrompt> members) {
 // backends keep prefill_scoped, so their calls and wire bytes are those of the incumbent.
 void ReplicatedCohort::prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                                        const CohortPrefillScope& scope) {
+    if (local_only()) {
+        check_open();
+        return run_published([&] { local_.prefill_request(lane, tokens, first, scope); },
+                             "cohort replica: rank 0 prefill failed");
+    }
     if (!local_.prompt_steps() || (first && scope.final && !scope.checkpoint)) {
         prefill_scoped(lane, tokens, first, scope.prompt_rows);
         return;
@@ -807,7 +912,7 @@ void ReplicatedCohort::release(std::uint32_t lane) {
         binds_[lane].bound = false;
         binds_[lane].sampler.reset();
     }
-    if (aborted_) {  // nothing to tell a dead peer; rank 0's lane is still freed
+    if (aborted_ || local_only()) {  // a dead or detached peer has no matching lane
         local_.release(lane);
         return;
     }
@@ -826,12 +931,17 @@ void ReplicatedCohort::keepalive() { send(kOpFlush, 0U, 1U, {}); }  // flag 1: a
 
 void ReplicatedCohort::close() {
     if (aborted_) return;  // the abort already ended rank 1
+    if (detached_) detached_->set(false, round_);
     send(kOpStop, 0U, 0U, {});
+    if (options_.handoff) options_.handoff->close();
     closed_ = true;
 }
 
 std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, ReplicaOptions options) {
     check_replica_link(link, options.frame_words);
+    if (options.handoff && (options.handoff->rank() != 1 || !options.handoff->bound_to(link) ||
+                            options.lane_state_budget_bytes))
+        throw std::invalid_argument("cohort replica: follower handoff requires rank 1");
     std::uint64_t round = 0;
     Block out{}, in{};
     std::vector<std::uint32_t> payload, top;
@@ -904,6 +1014,17 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             pair::check_pair(mine, get_header(in));
             const std::uint32_t op = in[kWOp], words = in[kWPayload], deferred = in[kWDeferred];
             if (op < kOpPrefill || op > kOpLast) throw pair::ProtocolError("cohort replica: unknown operation");
+            if (op == kOpDetachedPing) {
+                if (!options.handoff || options.handoff->ownership() != ClusterOwnership::local ||
+                    words || deferred || in[kWRecords] || in[kWArg] || in[kWFlag])
+                    throw pair::ProtocolError("cohort replica: invalid detached heartbeat");
+                continue;
+            }
+            if (op == kOpHandoff && (!options.handoff || in[kWArg] > 1 || in[kWFlag] || words != deferred))
+                throw pair::ProtocolError("cohort replica: invalid or unbound ownership change");
+            if (options.handoff && options.handoff->ownership() == ClusterOwnership::local &&
+                ((op != kOpHandoff && op != kOpStop) || words))
+                throw pair::ProtocolError("cohort replica: work sent to a detached peer");
             if ((op == kOpLogits || op == kOpPropose || op == kOpSample || op == kOpProposeRound ||
                  op == kOpSampleRound || op == kOpRowLogits || op == kOpSampleRow) && !options.collective_reads)
                 throw pair::ProtocolError("cohort replica: collective read on a follower without collective_reads");
@@ -1225,7 +1346,12 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 local.sample_round(samples);
                 break;
             }
+            case kOpHandoff:
+                options.handoff->transition(static_cast<ClusterOwnership>(in[kWArg]),
+                    [&link](auto out_bytes, auto in_bytes) { link.exchange(out_bytes, in_bytes); });
+                break;
             case kOpStop:
+                if (options.handoff) options.handoff->close();
                 return round;
             case kOpFlush:
                 if (in[kWFlag] != 0U && options.on_keepalive) options.on_keepalive();
@@ -1235,9 +1361,11 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             }
         }
     } catch (const std::exception& error) {
+        if (options.handoff) options.handoff->fail();
         abort_link(link, error.what());
         throw;
     } catch (...) {
+        if (options.handoff) options.handoff->fail();
         abort_link(link, "cohort replica: rank 1 failed");
         throw;
     }

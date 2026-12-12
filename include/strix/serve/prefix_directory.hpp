@@ -26,6 +26,12 @@ struct PrefixMatch {
     bool inflight = false;
 };
 
+// The caller needs a suffix row to resume decode. The router caps its
+// estimated credit at the same limit. Only the directory verifies a hit.
+[[nodiscard]] constexpr std::uint64_t prefix_reuse_limit(std::uint64_t prompt_tokens) noexcept {
+    return prompt_tokens ? prompt_tokens - 1 : 0;
+}
+
 enum class PrefixState : std::uint8_t { absent, inflight, sealed, withdrawn };
 
 struct PrefixStatus {

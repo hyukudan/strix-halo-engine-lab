@@ -2,7 +2,6 @@
 """Exercise the production MiniMax source census against disposable scoped trees."""
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,15 +10,19 @@ root = pathlib.Path(__file__).resolve().parents[1]
 scratch = pathlib.Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else pathlib.Path(tempfile.gettempdir())
 binary = pathlib.Path(sys.argv[1]).resolve()
 
+# Read the reviewed tree once, including on slow cross-filesystem mounts.
+# Every case gets independent files from the same immutable input bytes.
+receipt = (root / "tests/minimax_route_identity_sources.inc").read_text(encoding="utf-8")
+paths = re.findall(r'^\{"([^"]+)", 0x[0-9a-fA-F]+ULL\},$', receipt, re.M)
+snapshot = {path: (root / path).read_bytes() for path in paths if (root / path).is_file()}
+
+
 def copy_scope(dest):
-    # Build the reviewed snapshot from the same receipt the audit executable uses.
-    receipt = (root / "tests/minimax_route_identity_sources.inc").read_text(encoding="utf-8")
-    for relative in re.findall(r'^\{"([^\"]+)", 0x[0-9a-fA-F]+ULL\},$', receipt, re.M):
-        source = root / relative
+    for relative, data in snapshot.items():
         target = dest / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        if source.is_file():
-            shutil.copy2(source, target)
+        target.write_bytes(data)
+
 
 def audit(tree):
     return subprocess.run([str(binary), "--audit-sources", str(tree)], text=True,

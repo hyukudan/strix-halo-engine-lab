@@ -1,12 +1,28 @@
 #include "strix/serve/router_cli.hpp"
 
 #include <charconv>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 
 namespace strix::serve {
 namespace {
+
+ClusterPolicy read_cluster_policy(std::string_view path) {
+    std::ifstream input(std::string(path), std::ios::binary);
+    if (!input) throw std::invalid_argument("--adaptive-cluster: cannot open calibration");
+    constexpr std::size_t limit = 1U << 20;
+    std::string bytes(limit + 1U, '\0');
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (input.bad() || !input.eof()) throw std::invalid_argument("--adaptive-cluster: unreadable or oversized calibration");
+    bytes.resize(static_cast<std::size_t>(input.gcount()));
+    try {
+        return parse_cluster_policy(parse_json_unique(bytes, limit, 65536U));
+    } catch (const std::exception& e) {
+        throw std::invalid_argument(std::string("--adaptive-cluster: ") + e.what());
+    }
+}
 
 long long number(std::string_view name, std::string_view text, long long low, long long high) {
     long long value = 0;
@@ -69,6 +85,9 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
             if (!endpoint) throw std::invalid_argument("--listen: expected HOST:PORT");
             c.server.bind_address = endpoint->host;
             c.server.port = endpoint->port;
+        } else if (name == "--adaptive-cluster") {
+            if (proxy.cluster) throw std::invalid_argument("duplicate --adaptive-cluster");
+            proxy.cluster = read_cluster_policy(value);
         } else if (name == "--preset") {
             if (preset_given) throw std::invalid_argument("duplicate --preset");
             preset_given = true;
@@ -123,6 +142,16 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     if (work) proxy.work = *work;
     if (guard) proxy.idle_peer_guard = *guard;
     if (cap) proxy.slot_cap = *cap;
+    if (proxy.cluster) {
+        if (proxy.replicas.size() != (proxy.cluster->memory_fit_single_node ? 2U : 1U))
+            throw std::invalid_argument("--adaptive-cluster: need two whole workers or one sharded leader");
+        if (!proxy.slot_cap || proxy.work != WorkPolicy::priced || proxy.cohort_dilation != 0 ||
+            !(proxy.queue_aging_tokens_per_ms > 0))
+            throw std::invalid_argument("--adaptive-cluster: need priced work, slot cap, positive aging and no scalar dilation");
+        if (proxy.cluster->arrival_gather_ms && (proxy.max_queued < 2 ||
+            proxy.cluster->arrival_gather_ms > static_cast<unsigned>(proxy.queue_timeout_ms / 2)))
+            throw std::invalid_argument("--adaptive-cluster: gather needs two queue places and at most half the timeout");
+    }
     return c;
 }
 
@@ -130,6 +159,7 @@ Json router_policy_json(const RouterCommandLine& command) {
     const auto& p = command.proxy;
     Json out = Json::object();
     out.set("policy_preset", Json(p.policy_preset));
+    if (p.cluster) out.set("adaptive_cluster", cluster_policy_json(*p.cluster));
     out.set("work_policy", Json(std::string(work_policy_name(p.work))));
     out.set("idle_peer_guard", Json(p.idle_peer_guard));
     out.set("slot_cap", Json(p.slot_cap));
@@ -156,6 +186,7 @@ std::string_view router_usage() noexcept {
         "usage: strix-router --replica http://HOST:PORT [--replica ...] [options]\n"
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
         "  --pair                    route a model across exactly two running replicas\n"
+        "  --adaptive-cluster FILE   identity-pinned v1 JSON prices for two replicas or one sharded leader\n"
         "  --print-effective-config  print the resolved placement policy (and, with --description, the replica\n"
         "                            admission) without connecting to the workers\n"
         "  --preset optimal|incumbent  policy preset (default optimal). optimal = --work-aware=priced\n"

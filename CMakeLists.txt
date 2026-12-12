@@ -3114,6 +3114,13 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/rot_lut325_q4k.py" "$<TARGET_FILE:strix-rot-lut325-tests>")
         set_tests_properties(strix-rot-lut325-q4k PROPERTIES LABELS "cpu" SKIP_RETURN_CODE 77)
     endif()
+    # Exercise host dispatch and scratch reuse without a HIP runtime or a model.
+    add_executable(strix-rot-lut-group-host-tests tests/rot_lut_group_host_tests.cpp)
+    target_include_directories(strix-rot-lut-group-host-tests PRIVATE tests/stubs/hip_archguard src include)
+    target_compile_features(strix-rot-lut-group-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-rot-lut-group-host-tests)
+    add_test(NAME strix-rot-lut-group-host-tests COMMAND strix-rot-lut-group-host-tests)
+    set_tests_properties(strix-rot-lut-group-host-tests PROPERTIES LABELS "cpu")
     # rot-lut calibration: windowed (bounded-memory) routed-bank moments == the whole-bank moments, coder kernels.
     add_executable(strix-rot-lut-calib-stream-host-tests tests/rot_lut_calib_stream_host_tests.cpp)
     target_include_directories(strix-rot-lut-calib-stream-host-tests PRIVATE src include)

@@ -114,7 +114,9 @@ def router_status(router, a, b, *flags):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     cmd = [router, "--listen", f"127.0.0.1:{port}", "--replica", f"http://127.0.0.1:{a.server_port}",
-           "--replica", f"http://127.0.0.1:{b.server_port}", "--poll-ms", "20", *flags]
+           "--poll-ms", "20", *flags]
+    if b:
+        cmd.extend(["--replica", f"http://127.0.0.1:{b.server_port}"])
     with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as proc:
         try:
             deadline = time.monotonic() + 5
@@ -198,6 +200,33 @@ def policy_switches(router, a, b):
     refused(router, a, b, "--queue-aging-tokens-per-ms: expected a number", "--queue-aging-tokens-per-ms", "x")
 
 
+def adaptive_admission(router, a, b, description):
+    calibration = description.with_suffix(".json")
+    policy = dict(version=1, execution_identity=a.execution, profile="fast", memory_fit_single_node=True,
+                  local_ms=[10, 12], lockstep_ms=[7, 11], min_gain=0.03, prefix_credit=0.5,
+                  prefill_ms_per_ktok=100, pair_setup_ms=1, long_prefill_tokens=4096)
+    calibration.write_text(json.dumps(policy), encoding="utf-8")
+    flags = ["--adaptive-cluster", str(calibration)]
+    doc = router_status(router, a, b, *flags)
+    assert doc["execution_identity"] == policy["execution_identity"], doc
+    assert doc["adaptive_cluster"]["policy"]["local_ms"] == [10, 12], doc
+    assert sum(doc["adaptive_cluster"]["acknowledged"].values()) == 0, doc
+    # Offline inspection must succeed without touching either worker.
+    cmd = [router, "--replica", "127.0.0.1:1", "--replica", "127.0.0.1:2", "--description", str(description),
+           "--profile", "fast", "--print-effective-config", *flags]
+    shown = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=5)
+    assert json.loads(shown.stdout)["router"]["adaptive_cluster"]["profile"] == "fast", shown.stdout
+    refused(router, a, b, "profile differs", *flags, "--description", str(description), "--profile", "exact")
+    refused(router, a, b, "positive aging", *flags, "--queue-aging-tokens-per-ms", "0")
+    calibration.write_text(json.dumps(dict(policy, execution_identity="stale")), encoding="utf-8")
+    refused(router, a, b, "calibration does not match", *flags)
+    calibration.write_text(json.dumps(dict(policy, memory_fit_single_node=False, lockstep_ms=[])), encoding="utf-8")
+    refused(router, a, b, "one sharded leader", *flags)
+    pinned = router_status(router, a, None, *flags)
+    assert not pinned["adaptive_cluster"]["policy"]["memory_fit_single_node"], pinned
+    assert len(pinned["replicas"]) == 1, pinned
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp, worker("first") as a, worker("first") as b:
         description = Path(temp) / "model.toml"
@@ -214,5 +243,5 @@ if __name__ == "__main__":
         b.execution = a.execution
         run(sys.argv[1], description, a, b, pair=True)
         policy_switches(sys.argv[1], a, b)
-    print("replica router admission: duplicate and missing IDs and executions refused, equal executions served and rechecked; "
-          "policy switches default off")
+        adaptive_admission(sys.argv[1], a, b, description)
+    print("replica router admission passed for worker identity, replacement, presets and cluster calibration")

@@ -87,6 +87,9 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix", "bp_codec.", false, "header of bp_codec.cpp"},
 };
 constexpr const char* exact_scope_files[] = {
+    "include/strix/serve/adaptive_cluster.hpp", "src/serve/adaptive_cluster.cpp",
+    "include/strix/serve/cluster_handoff.hpp", "src/serve/cluster_handoff.cpp",
+    "include/strix/serve/co_forward_policy.hpp",
     "include/strix/serve/decode_route.hpp",
     "include/strix/pair/control_channel.hpp",
     "include/strix/pair/replicated_state.hpp",
@@ -654,6 +657,10 @@ void refreshed_selector_proofs() {
         {"serve-cohort", "src/minimax/serve/minimax_control.hpp", "(hello.pflags & peer.pflags & kHelloCohortVote) != 0"},
         {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", "cohort_route = refused == nullptr;"},
         {"serve-cohort-prefix", "src/minimax/serve/serve_runtime.cpp", "cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U"},
+        {"serve-cluster-ownership", "include/strix/serve/replicated_cohort.hpp", "std::shared_ptr<ClusterHandoff> handoff{}"},
+        {"serve-cluster-ownership", "src/serve/replicated_cohort.cpp", "op == kOpHandoff && (!options.handoff"},
+        {"serve-cluster-ownership", "src/serve/adaptive_cluster.cpp", "if (!p.memory_fit_single_node) return decide(Mode::sharded_required"},
+        {"serve-cluster-ownership", "src/serve/cohort_session.cpp", "if (owner_.ownership_pending && owner_.ownership_pending())"},
         {"serve-adaptive-draft-depth", "src/serve/cohort_decode.cpp", R"(envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth))"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "TokenMemo::enabled_by_default()"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "tokenizer->encode_marked(tail,true,marks)"},

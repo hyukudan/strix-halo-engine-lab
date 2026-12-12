@@ -28,7 +28,8 @@ function(strix_add_standalone_serve serve_target handoff_target)
         # Shared conversation keep: the RTX Qwen server keeps reply-end lane states through it (--reply-cache).
         ${_root}/src/serve/conversation_keep.cpp
         # Called by src/serve/api.cpp (deployment routes, preflight view of the status).
-        ${_root}/src/serve/deployment.cpp ${_root}/src/preflight.cpp ${_root}/src/linux_uma_observation.cpp
+        ${_root}/src/serve/deployment.cpp ${_root}/src/serve/adaptive_cluster.cpp
+        ${_root}/src/preflight.cpp ${_root}/src/linux_uma_observation.cpp
         ${_root}/src/uma_owner_inventory.cpp)
     # generated/: strix/build_info.hpp (cmake/StrixBuildInfo.cmake), read by src/preflight.cpp.
     target_include_directories(${serve_target} PUBLIC ${_root}/include PRIVATE ${_root}/src/serve "${CMAKE_BINARY_DIR}/generated")
