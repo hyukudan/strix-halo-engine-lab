@@ -15,11 +15,14 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "strix/levers.hpp"
 
 #include "cpu/core/routed_expert.hpp"
+#include "cpu/core/routed_expert_kernels.hpp"
 #include "strix/env_flags.hpp"
 
 namespace ex = strix::cpu::expert;
@@ -202,9 +205,11 @@ static u16 rand_half(Rng& r) {  // finite, moderate (exponent 6..14) fp16, eithe
 struct Layer {
     std::vector<u8> gate, up, down;
     ex::LayerWeights w;
+    u32 experts = 0;
 };
 static Layer make_layer(Rng& r, ex::Shape sh, ex::GateFormat gf, ex::DownFormat df, u32 experts) {
     Layer L;
+    L.experts = experts;
     const u32 gwb = gf == ex::GateFormat::q5_k ? 176 : 144, dwb = df == ex::DownFormat::q5_1 ? 24 : 34;
     const size_t gbytes = static_cast<size_t>(experts) * sh.ffn * (sh.hidden / 256) * gwb;
     const size_t dbytes = static_cast<size_t>(experts) * sh.hidden * (sh.ffn / 32) * dwb;
@@ -277,6 +282,7 @@ static ex::Job make_job(const Layer& L, Case& c, Out& o) {
     ex::Job j;
     j.weights = L.w; j.rows = c.rows.data(); j.assignments = c.as.data(); j.count = static_cast<u32>(c.as.size());
     j.rawdots = o.raw.data(); j.rawdot_row_stride = static_cast<std::uint64_t>(kSlots) * L.w.shape.hidden; j.status = o.status.data();
+    j.row_count = static_cast<u32>(c.rows.size()); j.expert_count = L.experts;
     return j;
 }
 
@@ -398,8 +404,104 @@ static bool oracle_rounds_products() {
     return r == 0.0F;
 }
 
-int main() {
+static void check_admission(const ex::Gfx1151Exp& exp) {
+    Rng rng(3417);
+    auto layer = make_layer(rng, {256, 128}, ex::GateFormat::q4_k, ex::DownFormat::q8_0, 3);
+    auto c = make_case(rng, 256, 3, 5, false);
+    auto output = blank(5, 256);
+    const auto pristine = output;
+    const auto valid = make_job(layer, c, output);
+    ex::Executor pool(3, exp);
+    pool.run({});
+    const auto reject = [&](ex::Job j, const char* message) {
+        bool reference = false, executor = false;
+        try { ex::reference_run(j, exp); } catch (const std::invalid_argument&) { reference = true; }
+        try { pool.run(j); } catch (const std::invalid_argument&) { executor = true; }
+        expect(reference && executor && same(output, pristine), message);
+    };
+    for (const ex::Shape s : {ex::Shape{0, 128}, {256, 0}, {128, 128}, {256, 160}}) {
+        auto j = valid;
+        j.weights.shape = s;
+        reject(j, "invalid expert shape");
+    }
+    auto j = valid;
+    j.rows = nullptr; reject(j, "null rows");
+    j = valid; j.weights.up = nullptr; reject(j, "null expert matrix");
+    j = valid; j.weights.down_format = ex::DownFormat::q4_k; reject(j, "bad down format");
+    j = valid; j.rawdot_row_stride = 255; reject(j, "short output stride");
+    j = valid; j.rawdot_row_stride = UINT64_MAX; reject(j, "overflowing output stride");
+    j = valid; j.expert_count = 0; reject(j, "expert out of range");
+    j = valid; j.row_count = 4; reject(j, "row out of range");
+    const auto last = c.as.back();
+    c.as.back() = c.as.front(); reject(valid, "duplicate output slot");
+    c.as.back() = last;
+    const auto* sums = c.rows.back().sums;
+    c.rows.back().sums = nullptr; reject(valid, "null row sums");
+    c.rows.back().sums = sums;
+    pool.run(valid);
+    expect(!same(output, pristine), "valid job after admission refusal");
+}
+
+static void check_reuse(const ex::Gfx1151Exp& exp) {
+    using ex::detail::claim_shape;
+    static_assert(claim_shape({2560, 640}, 1, 16).down_outputs == 64);
+    static_assert(claim_shape({2560, 640}, 10, 16).down_outputs == 128);
+    static_assert(claim_shape({256, 128}, 1, 16).down_outputs == 16);
+    for (const auto threads : {1U, 3U, 7U, 16U}) {
+        for (const auto shape : {ex::Shape{256, 128}, {512, 384}, {2560, 640}}) {
+            for (const auto experts : {1U, 2U, 7U, 10U}) {
+                const auto c = claim_shape(shape, experts, threads);
+                expect(shape.hidden % c.down_outputs == 0 && (shape.ffn / 32) % c.gate_groups == 0,
+                       "whole claims within one expert");
+            }
+        }
+    }
+
+    Rng rng(0x30212);
+    for (const auto kernel : {ex::Kernel::scalar, ex::Kernel::avx2, ex::Kernel::avx_vnni, ex::Kernel::avx512_vnni}) {
+        if (!ex::detail::select_kernels(kernel)) {
+            bool refused = false;
+            try { ex::Executor unused(2, exp, kernel); } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "explicit unavailable expert kernel must fail closed");
+            continue;
+        }
+        ex::Executor pool(3, exp, kernel);
+        for (const auto n : {17U, 1U, 4U, 16U, 2U, 7U, 3U}) {
+            const ex::Shape shape{256, n == 4 ? 384U : 128U};
+            const auto layer = make_layer(rng, shape, ex::GateFormat::q5_k, ex::DownFormat::q8_0, 3);
+            auto c = make_case(rng, shape.hidden, 3, n, false);
+            for (auto& a : c.as) a.expert = 1;  // 17 assignments exercise a full batch plus the tail
+            const auto rows = static_cast<u32>(c.rows.size());
+            const float scale = c.rowdata[0].deltas[0];
+            for (const bool bad : {false, true, false}) {
+                auto ref = blank(rows, shape.hidden), got = ref;
+                c.rowdata[0].deltas[0] = bad ? 3.0e38F : scale;
+                ex::reference_run(make_job(layer, c, ref), exp);
+                pool.run(make_job(layer, c, got));
+                expect(same(got, ref), std::string("alternating jobs on ") + pool.isa());
+                expect((got.status[0] != 0) == bad, "failure status cannot leak between jobs");
+                ++g_cases;
+            }
+        }
+    }
+}
+
+int main(int argc, char** argv) {
     expect(oracle_rounds_products(), "oracle TU fuses a * b - c into an FMA: build this test with -ffp-contract=off");
+    if (argc == 2 && std::string_view(argv[1]) == "--smoke") {
+        const auto dir = (std::filesystem::temp_directory_path() / "strix_expert_smoke_tables").string();
+        check_short_bitmap(dir);
+        const ex::Gfx1151Exp exp(dir);
+        check_admission(exp);
+        check_reuse(exp);
+        std::error_code ec;
+        std::filesystem::remove(dir + "/tbl_exp_pm.bin", ec);
+        std::filesystem::remove(dir + "/hard_v_exp_f32.bin", ec);
+        std::filesystem::remove(dir, ec);
+        std::printf("Routed expert pool %s (%u cases, %s)\n", g_fail ? "FAILED" : "PASS", g_cases,
+                    ex::detail::select_kernels()->name);
+        return g_fail ? 1 : 0;
+    }
     Rng rng(0x5eedULL);
     std::string dir;
     bool synthetic = false;
@@ -412,6 +514,8 @@ int main() {
     }
     const HostExp hx(dir);
     const ex::Gfx1151Exp exp(dir);
+    check_admission(exp);
+    check_reuse(exp);
 
     struct Sz { ex::Shape sh; std::vector<u32> counts; u32 experts; };
     const std::vector<Sz> sizes = {{{512, 256}, {1, 2, 3, 5, 8, 13, 16, 40}, 6}, {{2560, 640}, {1, 5, 16, 40}, 4}};

@@ -55,6 +55,19 @@ only single-rounding FP32 multiplies/adds in the card's order, the gfx1151 expf 
 `src/cpu/core/routed_expert.hpp`. Tiered output is therefore bitwise the fully resident output; MTP verification
 and rollback are unchanged and only emitted tokens are counted.
 
+The host executor checks the shape, row and expert bounds, strides and unique (row, slot) destinations
+before waking workers. It groups assignments by expert and divides consecutive output ranges between workers.
+All gate and up groups finish before any down row runs. A non-finite gate, up or hidden value marks the affected
+row and leaves every raw output in the job untouched.
+
+The x86 selector requires AVX2 and F16C, then selects AVX-512F/BW/VNNI, AVX-VNNI or plain AVX2 according to
+the usable CPU and OS state. Other hosts retain the scalar fallback. Integer dot products accept the full
+signed byte range. The VNNI kernels remove the signed Q8 bias in int32 before the FP32 scale.
+Use `strix-cpu-routed-kernel-tests` for direct bit comparisons on every available table. The synthetic
+`strix-cpu-expert-bench` accepts `--kernel auto|scalar|avx2|avx-vnni|avx512-vnni` and
+`--route random|shared`. The shared route gives each input row the same experts. The benchmark checks
+the first job against the scalar reference before timing subsequent jobs.
+
 Between steps the planner (`strix::residency::Planner`) keeps a decayed reuse score per (layer, expert) and
 promotes a candidate over the coldest resident expert only when its score beats the victim's by a margin of reuses.
 Because the CPU's miss time is proportional to the expert's bytes, saved time per resident byte is the reuse rate,

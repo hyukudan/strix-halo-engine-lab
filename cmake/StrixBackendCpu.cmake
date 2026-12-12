@@ -16,7 +16,9 @@ add_library(strix_backend_cpu STATIC
     ${_strix_cpu_root}/src/cpu/arch/avx2/rmsnorm.cpp
     ${_strix_cpu_root}/src/cpu/arch/avx512/q8.cpp
     ${_strix_cpu_root}/src/cpu/arch/avx512/rmsnorm.cpp
-    ${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp)
+    ${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp
+    ${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx_vnni.cpp
+    ${_strix_cpu_root}/src/cpu/arch/avx512/routed_expert_avx512.cpp)
 target_include_directories(strix_backend_cpu PUBLIC ${_strix_cpu_root}/src ${_strix_cpu_root}/include)
 target_link_libraries(strix_backend_cpu PUBLIC strix-weight strix_cpu_linear)
 target_compile_features(strix_backend_cpu PUBLIC cxx_std_20)
@@ -29,7 +31,7 @@ if(MSVC)
 else()
     target_compile_options(strix_backend_cpu PRIVATE -ffp-contract=off)
 endif()
-# Routed-expert AVX2/F16C intrinsics live in their own TU. AVX-VNNI is isolated to one helper.
+# Isolate ISA-specific row bodies from the dispatcher. MSVC emits explicit intrinsics even at baseline.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
     if(MSVC)
         target_compile_options(strix_backend_cpu PRIVATE /arch:SSE2)
@@ -40,6 +42,17 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
         set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx512/q8.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw")
         set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx512/rmsnorm.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
         set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c")
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-mavxvnni" STRIX_CPU_HAS_AVX_VNNI)
+        if(STRIX_CPU_HAS_AVX_VNNI)
+            set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx_vnni.cpp
+                PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c;-mavxvnni")
+        endif()
+        check_cxx_compiler_flag("-mavx512vnni" STRIX_CPU_HAS_AVX512_VNNI)
+        if(STRIX_CPU_HAS_AVX512_VNNI)
+            set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx512/routed_expert_avx512.cpp
+                PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c;-mavx512f;-mavx512bw;-mavx512vnni")
+        endif()
     endif()
 endif()
 if(BUILD_TESTING)
@@ -53,6 +66,11 @@ if(BUILD_TESTING)
     endif()
     strix_target_warnings(strix-cpu-backend-host-tests)
     add_test(NAME strix-cpu-backend-host-tests COMMAND strix-cpu-backend-host-tests)
+
+    add_executable(strix-cpu-routed-kernel-tests ${_strix_cpu_root}/tests/cpu/routed_expert_kernel_tests.cpp)
+    target_link_libraries(strix-cpu-routed-kernel-tests PRIVATE strix_backend_cpu Threads::Threads)
+    strix_target_warnings(strix-cpu-routed-kernel-tests)
+    add_test(NAME strix-cpu-routed-kernel-tests COMMAND strix-cpu-routed-kernel-tests)
 
     # Host routed expert executor: bitwise vs the scalar reference and the verbatim CUDA-test oracle.
     # STRIX_EXP_TABLES=<dir> selects the real gfx1151 probe tables; otherwise synthetic tables are generated.

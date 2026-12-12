@@ -46,9 +46,9 @@ struct LayerWeights {
 };
 
 struct RowA8 {
-    const std::int8_t* codes = nullptr;    // hidden codes
+    const std::int8_t* codes = nullptr;    // hidden signed bytes, including -128
     const float* deltas = nullptr;         // hidden / 32
-    const std::int32_t* sums = nullptr;    // hidden / 32
+    const std::int32_t* sums = nullptr;    // exact sums of the corresponding 32 codes
 };
 
 struct Assignment {
@@ -65,6 +65,10 @@ struct Job {
     float* rawdots = nullptr;               // rawdots[row * rawdot_row_stride + slot * hidden + o]
     std::uint64_t rawdot_row_stride = 0;    // in floats
     std::uint32_t* status = nullptr;        // per row, OR-ed
+    // Each (row, slot) is a unique destination. Adapters with checked extents should
+    // pass them here. Legacy callers guarantee their own row and expert array bounds.
+    std::uint32_t row_count = UINT32_MAX;
+    std::uint32_t expert_count = UINT32_MAX;
 };
 
 // Owns the probe table storage for the shared gfx1151 expf implementation.
@@ -80,12 +84,17 @@ private:
     std::unique_ptr<Data> d_;
 };
 
-// Persistent worker pool. run() splits a job into (expert, 32-output group) gate/up items and (expert, output
-// chunk) down items, with work stealing; the bits never depend on the thread count or the ISA table chosen.
+// Explicit choices are for identity checks and controlled comparisons. Forcing a kernel that
+// the build or the running OS/CPU cannot execute throws before any workers start.
+enum class Kernel : std::uint8_t { automatic, scalar, avx2, avx_vnni, avx512_vnni };
+
+// Persistent pool. Each claim owns consecutive groups from one expert. All gates
+// finish before any down row is written, independent of thread count and ISA.
 class Executor {
 public:
     // threads includes the calling thread (threads - 1 workers are created). allow_simd = false forces the scalar table.
     Executor(unsigned threads, const Gfx1151Exp& exp, bool allow_simd = true);
+    Executor(unsigned threads, const Gfx1151Exp& exp, Kernel kernel);
     ~Executor();
     Executor(const Executor&) = delete;
     Executor& operator=(const Executor&) = delete;
