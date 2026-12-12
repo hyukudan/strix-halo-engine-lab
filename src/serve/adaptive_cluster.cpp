@@ -89,7 +89,7 @@ void validate_cluster_policy(const ClusterPolicy& p) {
     if (!price_valid(p.prefill_ms_per_ktok)) invalid("prefill_ms_per_ktok");
     if (!price_valid(p.pair_setup_ms, true)) invalid("pair_setup_ms");
     if (!price_valid(p.pair_prefill_ms_per_ktok, true) ||
-        (!p.memory_fit_single_node && p.pair_prefill_ms_per_ktok)) invalid("pair_prefill_ms_per_ktok");
+        (!p.memory_fit_single_node && p.pair_prefill_ms_per_ktok > 0)) invalid("pair_prefill_ms_per_ktok");
     if (!(p.min_gain >= 0 && p.min_gain < 1)) invalid("min_gain");
     if (!(p.prefix_credit >= 0 && p.prefix_credit <= 1)) invalid("prefix_credit");
     if (!p.long_prefill_tokens) invalid("long_prefill_tokens");
@@ -199,7 +199,7 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
     const auto limit = std::min<std::uint64_t>(d.local_limits[0], p.curve.local_ms.size());
     for (std::uint64_t a = multiple ? 1 : 0; a <= limit && a < priced; ++a) {
         const auto b = priced - a;
-        if (b > d.local_limits[1] || !local(b)) continue;
+        if (b > d.local_limits[1] || local(b) <= 0) continue;
         const double throughput = rate(a) + rate(b);
         const double worst = std::max(local(a), local(b));
         if (throughput > result.dp_tokens_s || (throughput == result.dp_tokens_s && worst < result.dp_worst_ms)) {
@@ -208,7 +208,7 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
         }
     }
     const bool single_fits = priced <= std::max(d.local_limits[0], d.local_limits[1]);
-    if (!result.dp_tokens_s && single_fits) {
+    if (result.dp_tokens_s <= 0 && single_fits) {
         result.dp_tokens_s = rate(priced);
         result.dp_worst_ms = local(priced);
     }
@@ -220,14 +220,14 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
     if (!d.lockstep_capable) return decide(independent, "independent_workers");
     if (p.tier == profile::Name::standard && !d.lockstep_exact) return decide(independent, "exact_required");
     if (!d.can_split) return decide(independent, "unbound_split");
-    if (!result.dp_tokens_s || !result.pair_ms || !local(priced)) return decide(independent, "unpriced_width");
+    if (result.dp_tokens_s <= 0 || result.pair_ms <= 0 || local(priced) <= 0) return decide(independent, "unpriced_width");
     // A burst may reach the backend one admission at a time. Never use a
     // projected win to cross a missing or losing single-worker price.
     for (auto c = d.requests; c < priced; ++c) {
         const double joint = at(p.curve.lockstep_ms, c);
-        if (!joint || joint >= local(c)) return decide(independent, "unqualified_ramp");
+        if (joint <= 0 || joint >= local(c)) return decide(independent, "unqualified_ramp");
     }
-    if (d.prompt_tokens >= p.long_prefill_tokens && !p.pair_prefill_ms_per_ktok)
+    if (d.prompt_tokens >= p.long_prefill_tokens && p.pair_prefill_ms_per_ktok <= 0)
         return decide(independent, "unpriced_long_prefill");
 
     // Odd DP cohorts progress asynchronously. Compare against both their

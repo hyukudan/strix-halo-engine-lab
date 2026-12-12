@@ -415,7 +415,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
             auto price = cluster_admission_cost(*policy, {slots, prefilling, prefill_work(request), prompt * prefix_fraction,
                                                          output, prefill_cost[r], decode_cost[r]});
             // Count the prompt delay exposed to unprotected incumbent lanes.
-            const bool mixed = request.co_forward_eligible && !prefix_fraction && request.session_key.empty() &&
+            const bool mixed = request.co_forward_eligible && prefix_fraction <= 0 && request.session_key.empty() &&
                 co_forward_tier(policy->tier) && prefill_work(request) <= states[r].phase_prompt_rows;
             if (holds && slots && price.uncached_tokens >= policy->long_prefill_tokens && !mixed) {
                 if (policy->memory_fit_single_node && policy->defer_unprotected_prefill)
@@ -654,7 +654,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                 }
             }
             if (drain && drain->batch_size > 1 && !request.local_only && !demand.prefill_pressure &&
-                request.session_key.empty() && !request.media_parts && !price.prefix_saved_ms)
+                request.session_key.empty() && !request.media_parts && price.prefix_saved_ms <= 0)
                 demand.batch_size = drain->batch_size;
             // Account for joint lanes on the shadow without counting them a
             // second time in C. At split the old shadow may be retired in place.

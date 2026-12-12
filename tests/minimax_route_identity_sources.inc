@@ -384,7 +384,7 @@
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
 {"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
-{"src/serve/adaptive_cluster.cpp", 0x7e45e9c31ff0f154ULL},
+{"src/serve/adaptive_cluster.cpp", 0xcd56e84e0ae8b154ULL},
 {"src/serve/cluster_handoff.cpp", 0x8e3c783c11996b3fULL},
 {"src/serve/cohort_decode.cpp", 0x5c33b4d57e926b68ULL},
 {"src/serve/cohort_lane_store.cpp", 0x065fdaa78a1478e9ULL},
