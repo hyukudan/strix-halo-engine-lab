@@ -44,6 +44,17 @@ def response():
                           f"coverage=COMPLETE sha256={chain.hex()}\n")
 
 
+def burst(active):
+    b = dict(identity=ab.BURST_ID, calibrated=True, rounds=4, cuts=1, drafted=8, kept=6,
+             drafts_cut=2, route_block=8, model_block=16)
+    if active:
+        trial = dict(depth=1, reached=3, accepted=2, adjusted=2, prior_sum=1.5, forecast_sum=1.875,
+                     prior_squared_error=0.75, squared_error=0.60)
+        lane = dict(reached=3, accepted=2, passes=3, prior_squared_error=0.75, squared_error=0.60, by_depth=[trial])
+        b["survival_feedback"] = dict(identity=ab.MTP_FEEDBACK_ID, lanes=[lane])
+    return b
+
+
 def sample(arm, active):
     def item(cached):
         return dict(signature={"ids": [1, 2]}, cached=cached, wall_ms=40.0 - 4.0 * active,
@@ -51,6 +62,8 @@ def sample(arm, active):
     turns = {"cold": item(0), "warmup": item(0)}
     if arm == "replay":
         turns["edit"] = item(10240 if active else 8192)
+    if arm == "mtp-feedback":
+        return dict(turns=turns, route={"T": 2048}, **ab.check_burst(burst(active), active))
     counts = dict(launches=20, rows=100, bytes=400)
     if active and arm != "replay":
         counts.update(launches=10, rows=50, bytes=200)
@@ -97,6 +110,9 @@ class Checks(unittest.TestCase):
                     self.assertEqual(a[ab.SWITCH["tile"]], "2048")
                 if arm == "tile":
                     self.assertEqual(b[ab.SWITCH["tile"]], "8192")
+                if arm == "mtp-feedback":
+                    self.assertEqual(a["STRIX_MTP_BURST_DEPTH"], "1")
+                    self.assertFalse(any("DFLASH" in k for k in a))
         for active in (False, True):
             self.assertEqual(ab.settings("batch", active, False, [], 4096)[1][ab.SWITCH["tile"]], "4096")
 
@@ -177,6 +193,31 @@ class Checks(unittest.TestCase):
                     log.replace('"verified":7', '"verified":0'), log.replace('"reached": 3', '"reached": 0'),
                     log.replace('"batch": true', '"batch": false'), log.replace('"failed":false', '"failed":true')):
             self.assertRaises(ValueError, ab.check_head, bad, switches, True)
+
+    def test_mtp_receipts(self):
+        cfg = dict(identity=ab.BURST_ID, requested=True, admitted=True)
+        feedback = dict(identity=ab.MTP_FEEDBACK_ID, requested=True, eligible=True)
+        ab.check_burst_policy(cfg, False)
+        ab.check_burst_policy(dict(cfg, survival_feedback=feedback), True)
+        for bad in (cfg, dict(cfg, survival_feedback=dict(feedback, eligible=False)),
+                    dict(cfg, admitted=False, survival_feedback=feedback)):
+            self.assertRaises(ValueError, ab.check_burst_policy, bad, True)
+        for active in (False, True):
+            self.assertRaises(ValueError, ab.check_burst, burst(active), not active)
+            for change in (dict(calibrated=False), dict(identity="stale"), dict(rounds=0), dict(drafts_cut=3)):
+                self.assertRaises(ValueError, ab.check_burst, dict(burst(active), **change), active)
+        for change in (dict(lanes=[]), dict(identity="stale")):
+            data = burst(True)
+            data["survival_feedback"].update(change)
+            self.assertRaises(ValueError, ab.check_burst, data, True)
+        data = burst(True)
+        data["survival_feedback"]["lanes"][0]["by_depth"][0]["adjusted"] = 0
+        self.assertRaises(ValueError, ab.check_burst, data, True)
+        arm = "mtp-feedback"
+        left, right = sample(arm, False), sample(arm, True)
+        for change in (dict(cuts=0), dict(route_block=4)):
+            other = dict(right, burst=dict(right["burst"], **change))
+            self.assertRaises(ValueError, ab.check_pair, left, other, arm, False)
 
     def test_completed_stream(self):
         terminal, _ = response()

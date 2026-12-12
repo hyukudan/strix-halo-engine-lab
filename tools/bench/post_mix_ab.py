@@ -34,10 +34,13 @@ SWITCH = {
     "batch": "STRIX_DFLASH_TAP_BATCH",
     "tail": "STRIX_DFLASH_TAP_TAIL",
     "feedback": "STRIX_DFLASH_SURVIVAL_FEEDBACK",
+    "mtp-feedback": "STRIX_MTP_SURVIVAL_FEEDBACK",
     "replay": "STRIX_PREFIX_CACHE_REPLAY_TAIL",
     "tile": "STRIX_PROMPT_TILE_MAX",
 }
 DRAFT_ARMS = ("ring", "batch", "tail", "feedback")
+BURST_ID = "burst-depth-b4-b8-b16-dinkelbach-v1"
+MTP_FEEDBACK_ID = "mtp-burst-survival-feedback@1"
 PREFILL_ID = ("prefill_identity", "prefill_identity_hash", "prefill_options_active")
 LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DIAGNOSTICS = (
@@ -159,6 +162,8 @@ def settings(arm, candidate, diagnostic, base, tile_max=0):
                SWITCH["tile"]: "2048"}
     elif arm == "tile":
         env = {SWITCH[arm]: str(tile_max or 8192) if candidate else "0"}
+    elif arm == "mtp-feedback":
+        env = {"STRIX_MTP_BURST_DEPTH": "1", SWITCH[arm]: str(int(candidate))}
     else:
         env = {SWITCH[name]: str(int(switches[name])) for name in DRAFT_ARMS}
         if tile_max:
@@ -230,6 +235,33 @@ def survival_curve(feedback):
     return curve
 
 
+def check_burst_policy(policy, candidate):
+    require(policy.get("identity") == BURST_ID and policy.get("admitted") is True and
+            policy.get("requested") is True, "chained burst route declined")
+    require(("survival_feedback" in policy) == candidate, "wrong MTP feedback request")
+    if candidate:
+        feedback = policy["survival_feedback"]
+        require(feedback.get("identity") == MTP_FEEDBACK_ID and feedback.get("requested") is True and
+                feedback.get("eligible") is True, "ineligible MTP feedback")
+
+
+def check_burst(burst, candidate):
+    require(burst.get("identity") == BURST_ID and burst.get("calibrated") is True and
+            burst["rounds"] > 0 and burst["drafted"] > 0 and
+            0 <= burst["cuts"] <= burst["drafts_cut"] == burst["drafted"] - burst["kept"] and
+            burst["kept"] >= 0, "missing measured MTP burst decisions")
+    require(("survival_feedback" in burst) == candidate, "wrong live MTP feedback arm")
+    result = {"burst": burst}
+    if candidate:
+        evidence = burst["survival_feedback"]
+        require(evidence["identity"] == MTP_FEEDBACK_ID and len(evidence["lanes"]) == 1,
+                "expected one MTP feedback lane")
+        lane = evidence["lanes"][0]
+        require(0 < lane["reached"] <= burst["kept"], "no matched MTP observations")
+        result["survival"] = survival_curve(lane)
+    return result
+
+
 def check_head(log, switches, diagnostic):
     def record(label):
         lines = [s.split(label, 1)[1] for s in log.splitlines() if label in s]
@@ -277,6 +309,12 @@ def check_same_outputs(left, right, *, compare_tiles=False):
 def check_pair(left, right, arm, diagnostic):
     check_same_outputs(left, right, compare_tiles=arm == "tile")
     if arm == "tile":
+        return
+    if arm == "mtp-feedback":
+        require("survival" not in left and right.get("survival") and right["burst"]["cuts"] > 0,
+                "need a corrected MTP forecast and a live cut")
+        require(all(left["burst"][k] == right["burst"][k] for k in ("route_block", "model_block")),
+                "MTP block limits changed")
         return
     if arm == "replay":
         for run, expected in ((left, 8192), (right, 10240)):
@@ -390,6 +428,7 @@ def check_loaded(directory, route, profile):
     log = (directory / "server.log").read_text(errors="replace")
     loaded = re.findall(r"Qwen serve-prefill: automatic T(\d+) context=(\d+)", log)
     require(set(loaded) == {(str(route["T"]), str(route["context"]))}, "tile or context changed after inspection")
+    return caps
 
 
 def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
@@ -404,7 +443,7 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
             "--session-cache", "off"]
     if args.context > 8192:
         argv += ["--unqualified-context"]
-    if cache_off or args.arm == "tile":
+    if cache_off or args.arm in ("tile", "mtp-feedback"):
         argv += ["--prefix-cache", "off"]
     elif args.arm == "replay":
         argv += ["--prefix-cache-host-bytes", str(args.cache_bytes), "--prefix-cache-every", "4096",
@@ -427,6 +466,8 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
         require(p["enabled"] and p["budget"] == args.cache_bytes and config["T"] == 2048 and
                 p["replay_admission"] == "runtime-admission-required" and
                 int(p["replay_tail_requested"]) == (64 if candidate else 0), "need fixed cache budget and T=2048")
+    elif args.arm == "mtp-feedback":
+        check_burst_policy(config.get("mtp_burst_depth", {}), candidate)
     elif args.arm in DRAFT_ARMS:
         req = config["dflash_schedule_requests"]
         require(all(req[key] is enabled[k] for k, key in
@@ -435,7 +476,9 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
     data = {"turns": {}, "route": route}
     path = directory / "server.log"
     with path.open("wb") as stream, launch(args, argv, env, stream, directory) as base:
-        check_loaded(directory, route, profile)
+        caps = check_loaded(directory, route, profile)
+        if args.arm == "mtp-feedback":
+            require(caps.get("mtp_burst_depth") == config["mtp_burst_depth"], "live burst policy changed")
         with path.open("rb") as reader:
             reader.seek(0, 2)
             for name, prompt, size in turns:
@@ -447,6 +490,8 @@ def run(args, common, turns, candidate, diagnostic, label, *, cache_off=False):
                 cached = result["usage"]["prompt_tokens_details"]["cached_tokens"]
                 s = result["strix"]
                 require(s["profile"]["profile"] == profile, "profile changed after admission")
+                if args.arm == "mtp-feedback" and name == "cold":
+                    data.update(check_burst(s.get("mtp_burst_depth", {}), candidate))
                 require(not s.get("state_cache_capture_refusal"), "capture declined")
                 if cache_off or args.arm != "replay":
                     require(cached == 0, "unexpected cached prompt")
@@ -530,7 +575,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=5, help="timed no-model passes per shape")
     parser.add_argument("--power", help="operator-recorded power mode and limit, required for device runs")
     parser.add_argument("--model", type=Path, help="target GGUF with the pinned MTP sidecar beside it")
-    parser.add_argument("--draft", type=Path, help="post-mix draft directory, omit for replay and tile")
+    parser.add_argument("--draft", type=Path, help="post-mix draft directory, omit for mtp-feedback, replay and tile")
     parser.add_argument("--prompt", type=Path, help="private plain-text token IDs, whitespace separated")
     parser.add_argument("--arm", choices=SWITCH, help="single lever under test")
     parser.add_argument("--base", choices=DRAFT_ARMS, nargs="*", default=[],
@@ -552,6 +597,9 @@ def main():
         require(args.arm and args.model and args.prompt and bool(args.draft) == (args.arm in DRAFT_ARMS),
                 "supply --arm --model --prompt and --draft only for draft arms")
         require(args.arm not in args.base and (args.arm in DRAFT_ARMS or not args.base), "inconsistent switch set")
+        if args.arm == "mtp-feedback":
+            require(args.profile in ("fast", "turbo") and not args.tile_max,
+                    "mtp-feedback needs FAST or TURBO and the native automatic tile")
         if args.arm == "replay":
             require(args.tile_max in (0, 2048) and args.rows == 12351, "replay needs T2048 and 12351 prompt IDs")
             args.tile_max = 2048
@@ -602,8 +650,10 @@ def main():
                   route=diagnostic[True]["route"], control_route=diagnostic[False]["route"],
                   rows=args.rows, generated=args.generate,
                   identity="EXACT within selected profile", pairs=args.pairs, timing=metrics)
-    if args.arm == "feedback":
+    if args.arm in ("feedback", "mtp-feedback"):
         result["diagnostic_survival"] = diagnostic[True]["survival"]
+    if args.arm == "mtp-feedback":
+        result["diagnostic_burst"] = {name: diagnostic[flag]["burst"] for name, flag in (("off", False), ("on", True))}
     write(args.out / "comparison.json", result)
     print(json.dumps(result, indent=2, allow_nan=False))
 
