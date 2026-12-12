@@ -264,6 +264,7 @@
 {"src/minimax_msa.cpp", 0x48f0e6c69523e526ULL},
 {"src/moe_core/class_tree.hpp", 0x7dedbf0c116c430fULL},
 {"src/moe_core/compact_route_plan.hpp", 0xe5ee4c60cf083cd7ULL},
+{"src/moe_core/cooperative_ep_plan_hip.hpp", 0xe0f56f6064b3276dULL},
 {"src/moe_core/decode.hpp", 0x419cac5c29a213f4ULL},
 {"src/moe_core/decode_schedule.hpp", 0x9a6cc744ae8b20b5ULL},
 {"src/moe_core/dense_a8_small.inc", 0xa998b9fea75015dfULL},

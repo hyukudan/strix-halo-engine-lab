@@ -45,6 +45,7 @@ NATIVE_HEADERS = {
     "include/strix/serve/step_family_timer_device.hpp",  # CUDA/HIP stamp kernel of the step family timer.
     "include/strix/device/width_graphs.hpp",
     "include/strix/dist/communicator_hip.hpp",
+    "include/strix/dist/cooperative_channel_hip.hpp",  # HIP async cooperative channel and device frame publish helper.
     "include/strix/dist/gpu_direct.hpp",
     "include/strix/dist/gpu_direct_copy.hpp",
     "include/strix/dist/host_copy.hpp",
@@ -70,6 +71,7 @@ NATIVE_HEADERS = {
     "src/attn_core/chunk_exact_combine.hpp",
     "src/attn_core/decode_qkv_post_hip.hpp",
     "src/core/bf16_fixed_trace_hip.hpp",  # HIP body of the BF16 fixed WMMA determinism trace (rf_candet7).  # HIP body of the fused decode QKV post kernels.
+    "src/core/bf16_lm_head_greedy_hip.hpp",  # HIP fused BF16 softcap greedy LM-head slice launcher.
     "src/core/lds_barrier.hpp",  # HIP LDS-only workgroup barrier body (sdense3).
     "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prefill panels (kernel body included by HIP TUs).
     "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body.
@@ -112,6 +114,7 @@ NATIVE_HEADERS = {
     "src/attn_core/cohort_form_kernel_hip.hpp",  # HIP entry point of the shared cohort attention forms.
     "src/core/row_weight_activations.hpp",  # CUDA/HIP body of the W8A8 per-row activation quantizer.
     "src/moe_core/hip_microscaled_wmma.hpp",  # HIP register-fed wave32 WMMA body of grouped microscaled MoE.
+    "src/moe_core/cooperative_ep_plan_hip.hpp",  # HIP single-CTA cooperative EP2 expert partitioner and join kernels.
     "src/attn_core/select.hpp",
     "src/attn_core/select_radix3.hpp",
     "src/attn_core/select_threshold.hpp",
