@@ -2482,6 +2482,7 @@ void CohortDecoder::admit() {
         if (!l.request.cache_conversation.empty())
             backend_.bind_cache_conversation(index, l.request.cache_conversation, l.request.retain);
         if (l.sampler) backend_.bind_sampler(index, l.sampler);
+        if (l.request.selection && l.request.selection_reads_logits) backend_.bind_score_selection(index);
         l.round_draft_bound = false;
         if (!l.request.embeds && config_.lane_speculation.round_proposer && !config_.deterministic_mixed_rounds &&
             !config_.admission_first_drafts && !step_scratch_->startup_pricing && !step_scratch_->startup_trial && !l.request.selection &&

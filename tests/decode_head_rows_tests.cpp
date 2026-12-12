@@ -3,10 +3,12 @@
 // 64 heads) are admitted for every group width the q8_rows direct kernel uses (1, 2, 4, 8).
 #include "strix/decode_head_rows.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <set>
 
 namespace {
 int failures = 0;
@@ -41,9 +43,57 @@ void check_groups(const strix::decode::HeadRows& h, unsigned outs) {
                 return;
             }
 }
+
+void check_direct_pairs() {
+    using strix::decode::original_q8_only;
+    int weights[4]{};
+    for (unsigned q = 0; q < 8U; ++q) {
+        for (unsigned i = 0; i < 8U; ++i) {
+            std::set<const void*> q6{weights + 3}, iu4{weights + 3};
+            for (unsigned k = 0; k < 3U; ++k) {
+                if (q & (1U << k)) q6.insert(weights + k);
+                if (i & (1U << k)) iu4.insert(weights + k);
+            }
+            const auto* gate = weights + 1;
+            const auto* up = weights + 2;
+            const bool pair = original_q8_only(q6, iu4, {gate, up});
+            expect(pair == (((q | i) & 6U) == 0U), "verify pair respects each registered member");
+            expect((pair && original_q8_only(q6, iu4, {weights})) == ((q | i) == 0U),
+                   "scalar group also checks the latent projection");
+            expect(!original_q8_only(q6, iu4, {gate, nullptr}), "missing member cannot bind a direct pair");
+        }
+    }
+}
+
+void check_windows() {
+    // Include empty, scalar, every partial tail, MTP width 16 and up to 32
+    // independent anchors with seven extra verification rows.
+    constexpr unsigned in = 32U, out = 17U;
+    std::array<float, 39U * in> x{};
+    std::array<float, 39U * out + 1U> y{};
+    for (unsigned r = 0; r < 39U; ++r) x[r * in] = static_cast<float>(r + 1U);
+    for (std::uint32_t rows = 0; rows <= 39U; ++rows) {
+        std::uint32_t seen = 0U, launches = 0U;
+        y.fill(-1.0F);
+        strix::decode::for_q8_windows(rows, x.data(), in, y.data(), out, [&]<unsigned R>(const float* xr, float* yr) {
+            static_assert(R >= 1U && R <= 8U);
+            expect(xr == x.data() + seen * in && yr == y.data() + seen * out, "consecutive input and output windows");
+            expect(seen + R <= rows && (R == 8U || seen + R == rows), "only the tail may be short");
+            for (unsigned r = 0; r < R; ++r) yr[r * out + out - 1U] = xr[r * in];
+            seen += R;
+            ++launches;
+        });
+        expect(seen == rows && launches == (rows + 7U) / 8U, "all packed rows visited once");
+        for (unsigned r = 0; r < rows; ++r)
+            expect(y[(r + 1U) * out - 1U] == x[r * in], "row order survives unequal strides");
+        expect(y[rows * out] == -1.0F, "output guard");
+    }
+}
 }  // namespace
 
 int main() {
+    check_direct_pairs();
+    check_windows();
     using strix::decode::HeadRows;
     using strix::decode::head_rows_refusal;
     // model-B MLA: K_b absorb (q_nope 192 of a 256-wide head -> latent 512), V_b (latent 512 -> v 256).

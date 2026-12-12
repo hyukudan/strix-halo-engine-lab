@@ -452,6 +452,10 @@ struct PosRowsEngine : PosEngine {
     FakeMtpOut mtp_forward(const std::uint32_t* t, const float* hidden, unsigned rows, unsigned pos0,
                            bool want_top, unsigned outputs) {
         MC_CHECK(outputs == static_cast<unsigned>(want_top), "the narrowed MTP pass reads at most one row");
+        if (sp::mtp_row_plan(rows, outputs, true).kv_only == rows) {
+            log(t, hidden, rows, pos0);
+            return {};  // no top or hidden output to read
+        }
         return PosEngine::mtp_forward(t, hidden, rows, pos0, want_top);
     }
 };
@@ -822,11 +826,28 @@ void resident_window_default() {
 } // namespace
 
 int main() {
+    // The top flag alone is insufficient. A teacher can read just the hidden
+    // output, or it can leave the whole singleton to the cache writer.
+    static_assert(sp::mtp_row_plan(1, 0, true).use_rows && sp::mtp_row_plan(1, 0, true).kv_only == 1);
+    static_assert(!sp::mtp_row_plan(1, 1, true).use_rows && !sp::mtp_row_plan(1, ~0U, true).use_rows);
+    static_assert(!sp::mtp_row_plan(1, 0, false).use_rows && sp::mtp_row_plan(1, 0, false).kv_only == 0);
+    static_assert(sp::mtp_row_plan(8, 1, true).kv_only == 7 && sp::mtp_row_plan(8, ~0U, true).kv_only == 0);
+    static_assert(!sp::mtp_row_plan(8, 0, false).use_rows && sp::mtp_row_plan(8, 0, false).kv_only == 0);
     resident_window_schedule();
     resident_window_draft_collection();
     resident_window_default();
     resident_mtp_depth_policy();
     mtp_depth_policy_admission();
+    {
+        // The first eight teacher rows flush one at a time, including the
+        // closing positions of two groups of four. Keep the ninth for output.
+        const auto full = feed<PosEngine>(9U, 4U, false, 1U, 8U);
+        const auto cached = feed<PosRowsEngine>(9U, 4U, false, 1U, 8U);
+        MC_CHECK(cached.rows0 == 8U && !cached.full_calls.empty() && cached.full_calls.front().first == 8U,
+                 "singleton teacher ran an unused output or lost the output row");
+        MC_CHECK(full.writes == cached.writes && full.drafts == cached.drafts,
+                 "singleton teacher changed a cache write or draft");
+    }
     for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U}) {
         const auto full = feed<PosEngine>(rows, 64U, false, 16U, 512U);
         const auto kv = feed<PosKvEngine>(rows, 64U, true, 16U, 512U);

@@ -68,6 +68,18 @@ concept MtpKvRowsEngine = requires(E& e, const std::uint32_t* t, const float* x,
     e.mtp_forward(t, x, u, u, true, u);
 };
 
+// Backends with a scalar step and a shared rows workspace can use the rows
+// cache writer even for one teacher row. A singleton with a hidden or top
+// consumer stays on the scalar step. A busy workspace forces full steps.
+struct MtpRowPlan {
+    std::uint32_t kv_only;
+    bool use_rows;
+};
+[[nodiscard]] constexpr MtpRowPlan mtp_row_plan(std::uint32_t rows, std::uint32_t outputs, bool rows_ready) {
+    const auto prefix = rows_ready ? rows - std::min(rows, outputs) : 0U;
+    return {prefix, rows_ready && (rows > 1U || prefix != 0U)};
+}
+
 // K/V-ONLY CATCH-UP (optional backend hook, detected by MtpKvEngine): Engine::mtp_kv(next_tokens, hidden_dev, rows, pos0)
 // writes exactly the MTP K/V that mtp_forward of the same rows writes and nothing else. A single-layer MTP's K/V at a
 // position depend only on that row's layer input, so catch-up chunks whose block output and draft are never read skip the

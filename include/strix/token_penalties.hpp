@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -70,24 +71,30 @@ public:
     TokenPenaltyHistory() = default;
     TokenPenaltyHistory(const TokenPenalties& penalties, std::span<const std::uint32_t> prompt) : penalties_(penalties) {
         validate_token_penalties(penalties_);
-        if (penalties_.active()) prompt_.assign(prompt.begin(), prompt.end());
+        if (penalties_.active()) history_.emplace().prompt.assign(prompt.begin(), prompt.end());
     }
     [[nodiscard]] bool active() const noexcept { return penalties_.active(); }
     [[nodiscard]] const TokenPenalties& penalties() const noexcept { return penalties_; }
-    [[nodiscard]] const TokenCounts& reply_counts() const noexcept { return reply_; }
+    [[nodiscard]] const TokenCounts& reply_counts() const noexcept { return history_ ? history_->reply : empty_reply_; }
     [[nodiscard]] std::uint64_t reply_tokens() const noexcept { return accepted_; }
     void apply(std::span<float> row) const {
-        if (active()) apply_token_penalties(row, penalties_, prompt_, reply_);
+        if (history_) apply_token_penalties(row, penalties_, history_->prompt, history_->reply);
     }
     void accept(std::uint32_t token) {
         ++accepted_;
-        if (active()) ++reply_[token];
+        if (history_) ++history_->reply[token];
     }
 
 private:
+    // Even an empty unordered_map can allocate on construction. Keep neutral
+    // requests allocation-free and share the read-only empty view.
+    struct History {
+        std::vector<std::uint32_t> prompt;
+        TokenCounts reply;
+    };
+    inline static const TokenCounts empty_reply_{};
     TokenPenalties penalties_{};
-    std::vector<std::uint32_t> prompt_;
-    TokenCounts reply_;
+    std::optional<History> history_;
     std::uint64_t accepted_ = 0;
 };
 

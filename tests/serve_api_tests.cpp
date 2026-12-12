@@ -136,9 +136,12 @@ public:
         const bool progress = prompt.find("PROGRESS") != std::string::npos;
         if (progress) {
             const auto total = static_cast<std::uint64_t>(job.prompt.size());
-            for (std::uint64_t step = 0; step <= 4; ++step) {
-                if (job.on_progress) job.on_progress({GenerationPhase::prefill, (total - 1) * step / 4, 1, total});
-                std::this_thread::sleep_for(std::chrono::milliseconds(240));
+            // Progress is coalesced without a wakeup. Report faster than the
+            // 200 ms ticket poll, over more than two keepalive intervals.
+            constexpr std::uint64_t steps = 8;
+            for (std::uint64_t step = 0; step <= steps; ++step) {
+                if (job.on_progress) job.on_progress({GenerationPhase::prefill, (total - 1) * step / steps, 1, total});
+                std::this_thread::sleep_for(std::chrono::milliseconds(135));
             }
         }
         if (prompt.find("SLOW") != std::string::npos) std::this_thread::sleep_for(std::chrono::milliseconds(750));
@@ -1746,7 +1749,7 @@ int main(int argc, char** argv) try {
     };
     config.stop_tokens = {tokenizer->find("<|im_end|>"), tokenizer->find("<|endoftext|>")};
     config.api_key = "secret";
-    config.sse_keepalive_seconds = 0.3;
+    config.sse_keepalive_seconds = 0.5;  // allow two polls, still shorter than the idle SLOW fixture
     config.engine_progress = true;
     config.sse_progress_seconds = 0.15;
     auto mirror=std::make_shared<strix::decode_cli::StateCacheStatsMirror>();
@@ -2800,6 +2803,8 @@ int main(int argc, char** argv) try {
             }
             check(saw_prefill && saw_decode, "progress phases " + path);
             check(active.body.find(": keepalive") == std::string::npos, "progress resets keepalive " + path);
+            check(off.body.find(": keepalive") != std::string::npos && disabled.body.find(": keepalive") != std::string::npos,
+                  "the same prefill emits keepalives without progress " + path);
             const auto a = sse_data(active.body), b = sse_data(off.body), c = sse_data(disabled.body);
             const std::function<Json(const Json&)> payload = [&](const Json& value) -> Json {
                 if (value.is_array()) { Json out = Json::array(); for (const auto& v : value.as_array()) out.push(payload(v)); return out; }

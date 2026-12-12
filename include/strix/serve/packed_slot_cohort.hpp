@@ -58,6 +58,12 @@ struct NoSlotDrafts {
 template <class Engine, class Drafts = NoSlotDrafts>
 class PackedSlotCohort final : public CohortBackend {
     static constexpr bool kDrafts = !std::is_same_v<Drafts, NoSlotDrafts>;
+    static constexpr bool kBoundedWindow = requires { Engine::kMaxSlotWindow; };
+    static constexpr std::uint32_t kSlotWindow = [] {
+        if constexpr (kBoundedWindow) return Engine::kMaxSlotWindow;
+        else return std::numeric_limits<std::uint32_t>::max();
+    }();
+    static_assert(kSlotWindow != 0U);
     static constexpr bool kDeviceSamples = requires(Engine& engine, TokenSampler& sampler) {
         { engine.sample_slot_row(std::uint32_t{}, sampler, std::uint64_t{}) } -> std::convertible_to<std::uint32_t>;
     };
@@ -110,6 +116,12 @@ public:
     [[nodiscard]] std::uint32_t lanes() const override { return slots_; }
     [[nodiscard]] std::uint32_t rows_per_forward() const override { return row_limit_; }
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return row_limit_; }
+    // A packed projection may tile across slots even when each sequence's
+    // attention lists can describe only one narrow window.
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override {
+        if constexpr (kBoundedWindow) return std::min(row_limit_, kSlotWindow);
+        else return CohortBackend::max_window(lane);
+    }
     [[nodiscard]] std::uint32_t max_positions() const override { return context_; }
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
     [[nodiscard]] bool supports_final_logits() const override { return kLogits; }
@@ -157,13 +169,14 @@ public:
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
         if (phase_.enabled) return CohortBackend::forward_prompt_rows();
         if (!ride_) return {};
-        return {row_limit_, 0, 0, context_, chunked_ ? row_limit_ : 0U};
+        return {row_limit_, kSlotWindow < row_limit_ ? kSlotWindow : 0U, 0, context_, chunked_ ? row_limit_ : 0U};
     }
     [[nodiscard]] PromptPieceRule prompt_piece_rule() const override { return pieces_; }
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
         const auto rows = group_rows_ != 0U ? group_rows_ : prompt_rows_;
         const auto window = group_rows_ != 0U ? group_rows_ : row_limit_;
-        return {.members = prompt_members_, .rows = rows, .member_rows = rows, .windows = prompt_members_,
+        const auto member_rows = prompt_members_ > 1U ? std::min(rows, kSlotWindow) : rows;
+        return {.members = prompt_members_, .rows = rows, .member_rows = member_rows, .windows = prompt_members_,
                 .local_rows = rows, .window_rows = window, .reason = group_reason_, .burst_rows = group_rows_,
                 .max_rows_per_pass = rows, .max_members_per_pass = prompt_members_};
     }
@@ -200,6 +213,16 @@ private:
     void forward(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                  std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, std::uint32_t limit) {
         if (pending_groups_ != 0U) throw std::logic_error("packed cohort: unresolved verify window");
+        if constexpr (kBoundedWindow) {
+            // Validate before resetting a rider or replacing any previous row mappings.
+            if (prompts.size() != 1U || !groups.empty())
+                for (const auto& prompt : prompts)
+                    if (prompt.tokens.size() > kSlotWindow)
+                        throw std::invalid_argument("packed cohort prompt exceeds the slot window");
+            for (const auto& group : groups)
+                if (group.rows > kSlotWindow)
+                    throw std::invalid_argument("packed cohort verify exceeds the slot window");
+        }
         groups_.clear();
         ids_.clear();
         packed_rows_ = 0;

@@ -733,6 +733,10 @@ public:
     // sample_row with the ids it decided and does not count them again: the decision is recorded exactly once and the
     // sampler's stats and receipt stay the decoder's. Default: no-op (sampling stays sample_final / read logits).
     virtual void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler);
+    // A host selector may own sampling itself. Retain the final prompt scores for its first
+    // decision even when there is no separate sampler. Like bind_sampler, this is local to
+    // the deciding rank, before restore / prefill, and ends at release.
+    virtual void bind_score_selection(std::uint32_t /*lane*/) {}
     // The lane's output selection (requests with a selection that does not read logits). At admission, after
     // bind_sampler and before restore / prefill. Returning true: the backend selects inside its own forwards, as its
     // single-request route does (the prompt's final row through the engine's row selector, each verify window through

@@ -30,6 +30,24 @@ static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= m
 [[nodiscard]] constexpr bool kquant_f16_weights_supported(unsigned gate, unsigned up, unsigned down) noexcept {
     return (gate == 12U || gate == 13U) && up == gate && (down == 12U || down == 13U || down == 14U);
 }
+// For callers consuming raw slots with an overwriting combine. Only the plain
+// K-quant FP16 envelope can omit its accumulator clear under this contract.
+[[nodiscard]] constexpr unsigned raw_slot_clear_words(unsigned hidden, unsigned gate, unsigned up, unsigned down,
+                                                      int form, bool w4a4) noexcept {
+    return form == 3 && !w4a4 && kquant_f16_weights_supported(gate, up, down) ? 0U : hidden;
+}
+
+struct PrefillFault {
+    std::size_t row;
+    std::uint32_t mask;
+};
+// A dense status view has one full word per row, in prompt order.
+[[nodiscard]] constexpr PrefillFault first_prefill_fault(std::span<const std::uint32_t> status) noexcept {
+    for (std::size_t r = 0; r < status.size(); ++r)
+        if (status[r] != 0U) return {r, status[r]};
+    return {status.size(), 0U};
+}
+
 [[nodiscard]] constexpr bool kquant_f16_geometry_supported(const Geometry& g) noexcept {
     return fits_c1(g) && g.hidden > 0U && g.hidden % 256U == 0U && g.intermediate > 0U && g.intermediate % 256U == 0U &&
            g.experts > 0U && g.top_k > 0U && g.top_k <= g.experts;

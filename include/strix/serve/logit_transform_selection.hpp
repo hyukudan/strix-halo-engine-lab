@@ -48,27 +48,27 @@ public:
         validate_token_penalties(transform_.penalties());
     }
 
-    void reset() override { staged_.clear(); }
-    void discard() noexcept override { staged_.clear(); }
+    void reset() override { discard(); }
+    void discard() noexcept override { pending_.reset(); }
 
     std::uint32_t select(std::span<const float> row) override try {
         row_.assign(row.begin(), row.end());
-        const TokenCounts* counts = &state_->reply;
-        TokenCounts branch;
-        if (!staged_.empty()) {
-            branch = state_->reply;
-            for (const auto& decision : staged_) ++branch[decision.token];
-            counts = &branch;
+        auto& staged = pending().rows();
+        if (staged.empty() || !transform_.penalties().active()) {
+            apply_logit_transform(row_, transform_, prompt_, state_->reply);
+        } else {
+            auto branch = state_->reply;
+            for (const auto& decision : staged) ++branch[decision.token];
+            apply_logit_transform(row_, transform_, prompt_, branch);
         }
-        apply_logit_transform(row_, transform_, prompt_, *counts);
         TokenDecision decision;
         if (sampler_) {
-            const auto position = prompt_.size() + state_->selected + staged_.size();
+            const auto position = prompt_.size() + state_->selected + staged.size();
             decision = sampler_->decide_uncounted(row_, position, nullptr);
         } else {
             decision.token = select_greedy_row(static_cast<std::uint32_t>(row_.size()), row_);
         }
-        staged_.push_back(decision);
+        staged.push_back(decision);
         return decision.token;
     } catch (const MtpSelectionError&) {
         throw;
@@ -77,13 +77,15 @@ public:
         throw MtpSelectionError(error.what());
     }
 
-    // Seals the staged rows. Every allocation the publication needs is made here, before the backend commits the
-    // rows: an allocation failure is a refusal of this request (MtpSelectionError, nothing staged, nothing committed)
-    // and Receipt::publish() after the commit cannot fail. Only the newest sealed receipt may be published.
+    // Stage directly in the receipt. Moving a vector during seal can allocate
+    // an iterator proxy in a noexcept constructor on checked STL builds.
+    // Finish all fallible work before the backend commit, then transfer just
+    // the owning pointer. Only the newest sealed receipt may publish.
     std::unique_ptr<MtpSelectionReceipt> seal() override try {
-        return std::make_unique<Receipt>(state_, sampler_, std::exchange(staged_, {}));
+        pending().prepare();
+        return std::move(pending_);
     } catch (const std::bad_alloc&) {
-        staged_.clear();
+        discard();
         throw MtpSelectionError("logit transform selection: no host memory to seal the window");
     }
 
@@ -117,11 +119,13 @@ private:
     };
     class Receipt final : public MtpSelectionReceipt {
     public:
+        Receipt(std::shared_ptr<State> state, std::shared_ptr<TokenSampler> sampler)
+            : state_(std::move(state)), sampler_(std::move(sampler)) {}
+        std::vector<TokenDecision>& rows() noexcept { return rows_; }
         // Stages the publication: a pointer to the count of every row whose token the reply already holds, a
         // detached node for every new token, and the reply's buckets grown for them (unobservable when the receipt
         // is dropped: no entry is added). May throw std::bad_alloc; it changes nothing the selection reads.
-        Receipt(std::shared_ptr<State> state, std::shared_ptr<TokenSampler> sampler, std::vector<TokenDecision> rows)
-            : state_(std::move(state)), sampler_(std::move(sampler)), rows_(std::move(rows)) {
+        void prepare() {
             known_.reserve(rows_.size());
             for (const auto& decision : rows_) {
                 if (const auto held = state_->reply.find(decision.token); held != state_->reply.end())
@@ -156,11 +160,16 @@ private:
     };
     static_assert(noexcept(std::declval<Receipt&>().publish()));
 
+    Receipt& pending() {
+        if (!pending_) pending_ = std::make_unique<Receipt>(state_, sampler_);
+        return *pending_;
+    }
+
     LogitTransform transform_;
     std::vector<std::uint32_t> prompt_;
     std::shared_ptr<TokenSampler> sampler_;
     std::shared_ptr<State> state_;
-    std::vector<TokenDecision> staged_;
+    std::unique_ptr<Receipt> pending_;
     std::vector<float> row_;
 };
 

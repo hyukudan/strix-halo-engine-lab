@@ -18,6 +18,26 @@
 
 namespace strix::session {
 
+// Already ordered rows of a draft round, one contiguous interval per slot.
+// Unlike a target window, catch-up rows may be split within a slot. Preserve
+// their order and bound both the physical workspace and each slot's row list.
+template <class Row, class Run>
+void for_each_slot_row_pass(std::span<const Row> rows, std::uint32_t max_rows, std::uint32_t max_window, Run&& run) {
+    if (!max_rows || !max_window) throw std::invalid_argument("slot pass: empty row budget");
+    while (!rows.empty()) {
+        std::size_t n = 1U;
+        std::uint32_t consecutive = 1U;
+        while (n < rows.size() && n < max_rows) {
+            if (rows[n].slot != rows[n - 1U].slot) consecutive = 0U;
+            if (consecutive == max_window) break;
+            ++consecutive;
+            ++n;
+        }
+        run(rows.first(n));
+        rows = rows.subspan(n);
+    }
+}
+
 class SlotBook {
 public:
     struct Group {
@@ -48,7 +68,9 @@ public:
 
     // Validates a batch and lays it out (rows in group order). Throws before any device work. `row_limit` overrides
     // max_rows for one call (0 = max_rows), e.g. a lone prefill group that may run a wider window.
-    const std::vector<Group>& plan(std::span<const SlotRows> groups, std::uint32_t row_limit = 0) {
+    // A nonzero group_limit bounds each sequence independently of the aggregate row budget.
+    const std::vector<Group>& plan(std::span<const SlotRows> groups, std::uint32_t row_limit = 0,
+                                   std::uint32_t group_limit = 0) {
         const std::uint32_t limit = row_limit ? row_limit : max_rows_;
         if (len_.empty()) throw std::logic_error("slot book: configure first");
         if (groups.empty()) throw std::invalid_argument("slot book: empty batch");
@@ -60,6 +82,7 @@ public:
             if (seen_[s]) throw std::invalid_argument("slot book: a slot may appear once per batch");
             seen_[s] = 1;
             if (group.rows == 0 || group.rows > limit - rows) throw std::invalid_argument("slot book: rows exceed the batch");
+            if (group_limit && group.rows > group_limit) throw std::invalid_argument("slot book: rows exceed the slot window");
             if (std::uint64_t(len_[s]) + group.rows > cap_) throw std::length_error("slot book: slot capacity exceeded");
             next_.push_back({s, group.rows, rows, len_[s]});
             rows += group.rows;

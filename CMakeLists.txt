@@ -494,6 +494,11 @@ if(NOT STRIX_CUDA_DS41_ONLY)
         set(_declaration "${CMAKE_CURRENT_SOURCE_DIR}/models/${_model}.toml")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_declaration}")
         file(READ "${_declaration}" _toml)
+        # MSVC limits individual string literals to 16 KiB. Adjacent literals
+        # preserve every line of the embedded declaration without a runtime join.
+        if(MSVC)
+            string(REPLACE "\n" ")strix_toml\" \"\\n\"\n     R\"strix_toml(" _toml "${_toml}")
+        endif()
         string(APPEND STRIX_MTP_MODEL_DECLARATIONS "    {\"${_model}\", R\"strix_toml(\n${_toml}\n)strix_toml\"},\n")
     endforeach()
     configure_file(cmake/MtpProfileData.hpp.in generated/strix/profiles/mtp_data.hpp @ONLY)

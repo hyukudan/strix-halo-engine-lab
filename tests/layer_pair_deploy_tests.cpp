@@ -78,6 +78,23 @@ void hy4(const char* fixture) {
     for (const auto w : inv.layer_weights) trunk += w;
     check(trunk > (89ULL << 30) && trunk < (91ULL << 30), "hy4 trunk is the pack's ~89.7 GiB");
     check(inv.whole_model_weights > 0, "hy4 next-token block kept by whole-model ranks only");
+    for (const std::string mode : {"tp2", "pipeline"}) {
+        auto automatic = spec("auto", 8192);
+        const auto bound = dp::resolve_bound_layer_pair(automatic, pair(), inv, mode, 32768);
+        check(!bound.refused && bound.chosen.topology == mode && bound.chosen.context == 32768,
+              "automatic deployment follows the final " + mode + " executor and context");
+        automatic.pins["context"] = "8192";
+        check(dp::resolve_bound_layer_pair(automatic, pair(), inv, mode, 32768).refused, "context pin cannot be ignored");
+        const auto opposite = spec(mode == "tp2" ? "pipeline" : "tp2", 8192);
+        const auto mismatch = dp::resolve_bound_layer_pair(opposite, pair(), inv, mode, 8192);
+        check(mismatch.refused && mismatch.refusal.find("topology") != std::string::npos, "refuse conflicting executor pin");
+        check(!dp::resolve_bound_layer_pair(spec(mode, 8192), pair(), inv, mode, 8192).refused,
+              "matching topology pin admitted");
+        auto missing = spec("auto", 8192);
+        missing.nodes = 0;
+        check(dp::resolve_bound_layer_pair(missing, {pair().front()}, inv, mode, 8192).refused,
+              "a single observation cannot qualify a pair");
+    }
     for (const std::uint32_t context : {8192U, 32768U, 131072U}) {
         for (const char* mode : {"pipeline", "tp2"}) {
             const auto p = dp::resolve_layer_pair(spec(mode, context), pair(), inv);
