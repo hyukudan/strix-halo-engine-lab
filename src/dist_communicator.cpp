@@ -2919,6 +2919,9 @@ void Communicator::configure_routes() {
                                                                          std::to_string(max_bytes_) + ")");
     stats_ = CommunicatorStats{};
 }
+DeviceReplay* Communicator::device_replay(hipStream_t stream) {
+    return direct_ ? direct_->replay(stream) : nullptr;
+}
 void Communicator::enable_lockstep_gpu_routes() {
     if (direct_) set_routes("32768:gpu:1,262144:gpu:2,inf:gpu:" + std::to_string(direct_->rings()));
 }
@@ -3215,8 +3218,10 @@ bool Communicator::transfer(hipStream_t stream, bool sending, void* device, std:
 }
 
 void Communicator::start(hipStream_t stream, const void* local, std::size_t bytes, const Tag& tag) {
-    if (cancel_.load(std::memory_order_acquire)) throw std::runtime_error("dist exchange: the link was cancelled");
+    // stop() records the causal failure before publishing cancellation.
+    // Preserve that evidence on the next submission as the other entry points do.
     if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
+    if (cancel_.load(std::memory_order_acquire)) throw std::runtime_error("dist exchange: the link was cancelled");
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
     if (trace_pending_) flush_trace();

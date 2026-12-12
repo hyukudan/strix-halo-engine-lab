@@ -86,6 +86,20 @@ public:
         }
     }
 #if defined(__HIPCC__)
+    void head_slice(const float* rows, unsigned count, unsigned begin, unsigned size, float* logits) {
+        if (!size || begin >= vocab_out() || size > vocab_out() - begin || target_->has_tensor_head() ||
+            (target_->weights_.compact_head_bound() && !target_->weights_.bf16_bound()))
+            throw std::invalid_argument("parallel draft needs a native BF16 head");
+        const auto* base = Model::unembed(target_->weights_).data() + std::size_t{begin} * Model::hidden_width;
+        for (unsigned first = 0U; first < count;) {
+            const auto take = std::min(count - first, max_rows());
+            const std::array part{core::Bf16RowProjection{base, size, logits + std::size_t{first} * size}};
+            target_->backend_.check(Model::dense_rows_hip(rows + std::size_t{first} * Model::hidden_width,
+                                                        Model::hidden_width, take, part, stream()));
+            first += take;
+        }
+    }
+
     [[nodiscard]] q6p::Tensor prepare_selector_w6(bool tiled) {
         using Image = lowprec::hip_backend::w6::ResidentImage;
         auto& canonical = target_->selector_w6_head_;

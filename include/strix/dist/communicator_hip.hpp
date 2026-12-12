@@ -7,6 +7,8 @@
 
 namespace strix::dist {
 
+class DeviceReplay;
+
 // One per link. Both endpoints make exchange calls in the same order.
 class Communicator {
 public:
@@ -156,6 +158,7 @@ public:
     // The transport, for a module that borrows it between this communicator's exchanges (both ranks at the same point,
     // nothing in flight here: e.g. an in-process A/B of XferExchange against CommExchange).
     [[nodiscard]] Transport& transport() noexcept { return *transport_; }
+    [[nodiscard]] DeviceReplay* device_replay(hipStream_t stream);
     [[nodiscard]] const DeviceExchange* device_exchange() const noexcept { return direct_.get(); }
     // Whether exchange() of `bytes` takes the host path (no device exchange, or the route table puts this size on the
     // host transport): then exchange_host() moves the same message with no device copy. Both ranks the same answer.

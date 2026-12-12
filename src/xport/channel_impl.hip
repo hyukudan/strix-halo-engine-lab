@@ -66,10 +66,7 @@ __global__ void publish_kernel(ProducerTarget target) {
 // epoch count, so the recorded node is the same for every epoch and the host may already have published the bases
 // of later epochs in the other words.
 __global__ void load_replay_base(std::uint64_t* device_base, std::uint64_t* device_epoch, const std::uint64_t* mapped_ring) {
-    const std::uint64_t epoch = *device_epoch;
-    *device_epoch = epoch + 1U;
-    *device_base = __hip_atomic_load(mapped_ring + (epoch % dist::kReplayRingEpochs) * dist::kReplayRingStride,
-                                     __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    acquire_replay_base(device_base, device_epoch, mapped_ring);
 }
 
 __global__ void wait_replay_payload(RxView view) { wait_view(view); }

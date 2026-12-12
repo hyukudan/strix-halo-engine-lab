@@ -52,6 +52,7 @@
 #include "strix/moe_route_bf16.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "dist/lockstep_capture_hip.hpp"
 #include "strix/moe/routed_window_batch.hpp"
 #include "moe_core/hip_h32.hpp"
 #include "strix/moe_a8_down_contract.hpp"
@@ -1833,7 +1834,11 @@ Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51
         csr.address%256U||csr.bytes!=layout.bytes)throw std::invalid_argument("A8 CSR gate/up retained CSR owner differs");
     if(!stream||stream==hipStreamLegacy||stream==hipStreamPerThread)throw std::invalid_argument("A8 CSR gate/up admits explicit eager streams only");
     hipStreamCaptureStatus capture=hipStreamCaptureStatusNone;hip_check(hipStreamIsCapturing(stream,&capture),"A8 CSR gate/up capture query");
-    if(capture!=hipStreamCaptureStatusNone)throw std::invalid_argument("A8 CSR gate/up admits explicit eager streams only");
+    // Only the narrow table is passed by value. A wide union borrows a
+    // pinned staging slot that the graph cannot retain.
+    if (capture != hipStreamCaptureStatusNone && (rows.size() > 8U ||
+        capture != hipStreamCaptureStatusActive || !dist::lockstep::WindowRecording::owns(stream)))
+        throw std::invalid_argument("A8 CSR gate/up admits explicit eager streams only");
     Prepared out;std::array<DeviceBytes,5U*max_cohort_union_rows> writes{};std::array<DeviceBytes,4U*max_cohort_union_rows> reads{};
     for(unsigned r=0;r<rows.size();++r) {
         const auto& b=rows[r];validate(request,b);
@@ -1960,6 +1965,8 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     const auto active_rows = active ? active : count;
     const bool wmma = wmma_window_enabled() && (a8 || !wide) && wmma_window_supported(request.shape.hidden, request.shape.rows,
         active_rows, request.gate_type, request.up_type, window.down_type);
+    if(window.local_batches && (wide || wmma || a8 || window.single_read))
+        throw std::invalid_argument("local window batches require the narrow float down union");
     if(window.single_read && (!moe::routed_window_single_read_supported(count,!a8,wmma) ||
         request.gate_type!=12U || request.up_type!=12U))
         throw std::invalid_argument("single-read window requires narrow Q4_K gate/up and float down");
@@ -1989,6 +1996,12 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
         const auto batch_cap=step16?16U:8U;
         enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:a8?batch_cap:std::min(batch_cap,live_rows),
             window.single_read);
+        if(window.local_batches) {
+            const auto part=window.local_batches(csr_rows);
+            if(!part.summary || !part.rows || !part.slots || !part.experts || !part.begins)
+                throw std::invalid_argument("missing local window batch views");
+            p.csr={part.summary,part.offsets,part.touched,part.rows,part.slots,part.experts,part.begins};
+        }
     } else {
         // Wide cohort union: every row column into the workspace table region (q51_known_rows::ScratchLayout::tables),
         // then the narrow launches' kernels over the device columns.

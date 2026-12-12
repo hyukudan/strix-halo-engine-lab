@@ -68,6 +68,9 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/session_state_memory.hpp"
 #include "strix/hip_launch_context.hpp"
+#include "dist/lockstep_capture_hip.hpp"
+#include "dist/lockstep_position_hip.hpp"
+#include "dist/lockstep_columns_hip.hpp"
 #include "strix/graph_operator_control.hpp"
 #include "strix/q8_weight_projection_organization.hpp"
 #include "strix/hip_sparse_key_selection_diagnostic.hpp"
@@ -3079,7 +3082,8 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
         hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
         check_hip(hipStreamIsCapturing(hip_execution_stream(), &capture),
             "HIP wave8 QSA output capture query");
-        if (capture != hipStreamCaptureStatusNone)
+        if (capture != hipStreamCaptureStatusNone && !(capture == hipStreamCaptureStatusActive &&
+            dist::lockstep::WindowRecording::owns(hip_execution_stream())))
             throw std::invalid_argument("wave8 QSA output supports eager execution only");
     }
     if (config.qsa_hierarchical_selection || config.qsa_gqa_heads_per_block != 1) {
@@ -3574,6 +3578,9 @@ bool launch_decode_r1_value_v2(const float* q_gate, const std::uint16_t* kv, con
     std::uint32_t count, std::uint32_t maximum, std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim, float* output,
     const GraphSelectionArguments& selection, bool device_graph, hipStream_t stream);
 
+void launch_partitioned_indexed_step(const PreparedIndexedLaunch&, const HipIndexedAttentionLauncherConfig&,
+                                     dist::lockstep::Execution&);
+
 void launch_indexed_attention(const ExecutionDispatchContext& context, void* user_data) {
     const auto prepared = prepare_indexed_attention_launch(context,
         static_cast<const HipIndexedAttentionLauncherConfig*>(user_data));
@@ -3606,6 +3613,15 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         check_hip(hipGetLastError(), "HIP indexed-attention device control validation");
     }
 
+    if (auto* pair = dist::lockstep::column_execution(hip_execution_stream())) {
+        launch_partitioned_indexed_step(prepared, config, *pair);
+        if (device_graph) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_indexed_graph_control, dim3(1), dim3(kThreads), 0,
+                hip_execution_stream(), dynamic_position, reinterpret_cast<const std::uint16_t*>(output.address), hidden);
+            check_hip(hipGetLastError(), "partitioned indexed-attention finite output validation");
+        }
+        return;
+    }
     // Dense A8: every Q8_0 input matrix (indexer and main) in one launch up front; the
     // other formats keep their R1 kernels at their usual places.
     const bool dense = config.dense_a8_projections;
@@ -5847,7 +5863,9 @@ QsaKnownRows<Rows> prepare_qsa_known_rows(std::span<const ExecutionDispatchConte
     if (scope && scope->graph_capture) throw std::invalid_argument("QSA known-window rows are eager only");
     hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
     check_hip(hipStreamIsCapturing(hip_execution_stream(), &capture), "QSA known-window capture query");
-    if (capture != hipStreamCaptureStatusNone) throw std::invalid_argument("QSA known-window rows are eager only");
+    if (capture != hipStreamCaptureStatusNone && !(capture == hipStreamCaptureStatusActive &&
+        dist::lockstep::WindowRecording::owns(hip_execution_stream())))
+        throw std::invalid_argument("QSA known-window rows are eager only");
     const auto expected_id = kernel_id(ExecutionBindingRequest{}, config);
     QsaKnownRows<Rows> result;
     const auto& first = rows[0];
@@ -9008,10 +9026,17 @@ QsaPrefillPool* qsa_window_pool(const PreparedIndexedLaunch& a, std::uint32_t ra
     // gives the same block scores bitwise (see above).
     return config.window_pool ? config.window_pool->get(a, ratio, position) : nullptr;
 }
+#include "attn_core/lockstep_indexed_hip.inc"
+
 template <unsigned Rows>
 void enqueue_qsa_window_rows(std::span<const ExecutionDispatchContext> rows, const HipIndexedAttentionLauncherConfig& config,
     HipQsaIndexJournal journal) {
     const auto prepared = prepare_qsa_known_rows<Rows>(rows, config, journal);
+    if (auto* pair = dist::lockstep::column_execution(hip_execution_stream())) {
+        const auto* inputs = dist::lockstep::WindowFrontier::get();
+        if (!inputs) throw std::logic_error("indexed attention requires a retained position");
+        return retained_qsa::enqueue(prepared, config, *pair, &inputs->position);
+    }
     std::unique_ptr<HipQsaCommittedAccess> access;
     if (config.committed_pool) {
         const auto& a=prepared.row[0];

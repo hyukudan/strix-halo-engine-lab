@@ -4,6 +4,8 @@
 #include "strix/hip_check.hpp"
 #include "strix/dist/gpu_direct_copy.hpp"
 #include "strix/dist/gpu_direct_parts.hpp"
+#include "strix/dist/replay_ring.hpp"
+#include "xport/channel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -169,7 +171,8 @@ private:
     std::vector<std::thread> threads_;
 };
 
-// One job at a time on a persistent thread; the caller waits for completion by spinning.
+// One ordered worker owns every queue. Eager transfers allow one job at a
+// time. A replay job holds a whole epoch and can queue behind its predecessor.
 class Progress {
 public:
     Progress() : thread_([this] { run(); }) {}
@@ -179,10 +182,12 @@ public:
         wake_.notify_all();
         if (thread_.joinable()) thread_.join();
     }
-    void post(std::function<void()> job) {
-        if (finished_.load(std::memory_order_acquire) != posted_)
+    [[nodiscard]] std::uint64_t posted() const noexcept { return posted_; }
+    [[nodiscard]] std::uint64_t done() const noexcept { return finished_.load(std::memory_order_acquire); }
+    void post(std::function<void()> job, bool replay = false) {
+        if (posted_ - done() >= (replay ? kReplayRunAhead : 1U))
             throw std::logic_error("gpu-direct: previous job still running");
-        { std::lock_guard lock(mutex_); job_ = std::move(job); ++posted_; }
+        { std::lock_guard lock(mutex_); jobs_[posted_ % jobs_.size()] = std::move(job); ++posted_; }
         wake_.notify_one();
     }
     // On expiry the caller cancels the job. It must join before releasing the buffers.
@@ -204,26 +209,26 @@ private:
                     std::unique_lock lock(mutex_, std::try_to_lock);
                     if (lock.owns_lock()) {
                         if (stop_) return;
-                        if (posted_ != seen) { job = std::move(job_); break; }
+                        if (posted_ != seen) { job = std::move(jobs_[seen % jobs_.size()]); break; }
                     }
                 }
                 if (std::chrono::steady_clock::now() > spin_end) {
                     std::unique_lock lock(mutex_);
                     wake_.wait(lock, [&] { return stop_ || posted_ != seen; });
                     if (stop_) return;
-                    job = std::move(job_);
+                    job = std::move(jobs_[seen % jobs_.size()]);
                     break;
                 }
                 relax();
             }
             ++seen;
-            try { job(); } catch (...) { error_ = std::current_exception(); }
+            try { if (!error_) job(); } catch (...) { error_ = std::current_exception(); }
             finished_.store(seen, std::memory_order_release);
         }
     }
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::function<void()> job_;
+    std::array<std::function<void()>, kReplayRunAhead> jobs_;
     std::uint64_t posted_ = 0;
     std::atomic<std::uint64_t> finished_{0};
     std::exception_ptr error_;
@@ -244,7 +249,7 @@ void trace(const char* what, std::uint64_t sequence, std::size_t extra = 0) {
     if (debug()) std::fprintf(stderr, "gpu-direct seq %llu: %s %zu\n", static_cast<unsigned long long>(sequence), what, extra);
 }
 
-class GpuDirectExchange final : public GpuDirectLinks {
+class GpuDirectExchange final : public GpuDirectLinks, private DeviceReplay {
 public:
     GpuDirectExchange(std::vector<GpuDirectLink> links, GpuDirectOptions options) : options_(options) {
         if (links.empty() || links.size() > 8U) throw std::invalid_argument("gpu-direct: one to eight streams");
@@ -255,6 +260,7 @@ public:
             Link link;
             link.name = l.name;
             link.weight = l.weight;
+            replay_coherent_ &= l.arena.replay_coherent;
             link.tx = static_cast<std::byte*>(l.arena.tx);
             link.rx = static_cast<std::byte*>(l.arena.rx);
             link.queue = std::make_unique<LinuxGpuQueue>(std::move(l.io), l.expected);
@@ -342,6 +348,8 @@ public:
             (void)hipEventDestroy(recv_done_[s]);
         }
         if (boot_stream_) (void)hipStreamDestroy(boot_stream_);
+        if (replay_view_.gate) (void)hipFree(replay_view_.gate);
+        if (epoch_host_) (void)hipHostFree(epoch_host_);
         (void)hipFree(flag_);
         (void)hipFree(scratch_);
         (void)hipHostFree(error_);
@@ -363,7 +371,7 @@ public:
         if (code) {
             return "exchange " + std::to_string(error_->sequence) + " (tag " + std::to_string(error_->tag) + ", layer " + std::to_string(error_->layer) +
                    ") was refused by the receiving GPU: " + gpu_direct_error_text(code) +
-                   (code >= 6U && code <= 7U ? " (peer: tag " + std::to_string(error_->peer_tag) + ", layer " + std::to_string(error_->peer_layer) + ")" : "") +
+                   " (peer: tag " + std::to_string(error_->peer_tag) + ", layer " + std::to_string(error_->peer_layer) + ")" +
                    host_side();
         }
         if (auto h = host_side(); !h.empty()) return h.substr(2);
@@ -753,6 +761,7 @@ private:
         std::array<std::pair<std::size_t, std::size_t>, 8> wire{};  // bytes on the wire per stream (last + header)
         std::array<std::uint64_t, 8> ring_sequence{};                 // the operation sequence on each used ring
         GpuDirectIdentity identity{};
+        bool replay = false;
         bool preposted = false; // its RX were submitted by the previous exchange's job (STRIX_DIST_GPU_PREPOST)
         bool has_next = false;  // the next exchange's geometry is known: its RX is posted before this TX
         Geometry next{};
@@ -764,6 +773,8 @@ private:
         Geometry geometry;
         std::array<std::uint64_t, 8> ring_sequence{};
     };
+#include "dist/gpu_direct_replay.inc"
+
     // A failed exchange: say why, stop every queue (the peer's pending operations fail instead of waiting for
     // their deadline) and release the stream waiting on the flag with the failure value, which makes the gather
     // kernel trap before any later work can consume the data.
@@ -801,6 +812,12 @@ private:
     void collect() {
         const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
         try {
+            if (replaying_) {
+                if (!progress_.wait_until(deadline)) throw std::runtime_error("gpu-direct: replay deadline");
+                spin_event(recv_done_[0], "last graph consumer", deadline);
+                replaying_ = false;
+                check_failure();
+            }
             if (timed_pending_) {
                 timed_pending_ = false;
                 spin_event(t_gather1_, "timed gather", deadline);
@@ -872,6 +889,34 @@ private:
             rx_landed_[op.slot][static_cast<std::size_t>(&link - links_.data())] = true;
         }
     }
+    void retire_rx(Link& link, unsigned slot, bool replay, std::chrono::steady_clock::time_point deadline) {
+        if (auto& old = link.rx_ops[slot]) {
+            if (!replay) spin_event(recv_done_[slot], "the consumer copy of an RX slot", deadline);
+            link.queue->gpu_consumed(*old);
+            link.queue->retire(*old);
+            old.reset();
+        }
+    }
+    void prepost_next(const Exchange& x, std::chrono::steady_clock::time_point deadline) {
+        if (x.has_next) {
+            // The next exchange's RX before this TX. Its slot's previous RX (depth exchanges ago) is retired once its
+            // gather is done (enqueued before this exchange's scatter on the same stream, so normally complete here).
+            const std::uint32_t next_slot = static_cast<std::uint32_t>((x.index + 1U) % depth_);
+            Prepost p;
+            p.valid = true;
+            p.index = x.index + 1U;
+            p.geometry = x.next;
+            for (std::size_t j = 0; j < x.next.used; ++j) {
+                auto& link = links_[j];
+                retire_rx(link, next_slot, x.replay, deadline);
+                p.ring_sequence[j] = link.next_sequence++;
+                const auto op = link.queue->prepare(SGU_DIRECTION_RX, next_slot, p.ring_sequence[j], x.next.wire[j].second, terminal_);
+                link.rx_ops[next_slot] = op;
+                retry([&] { return link.queue->submit(op); }, link, "RX SUBMIT (next)", deadline);
+            }
+            prepost_ = p;
+        }
+    }
     void transfer(const Exchange& x) {
         const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
         trace("transfer: begin", x.sequence);
@@ -884,6 +929,11 @@ private:
                 link.rx_ops[x.slot] = op;
                 retry([&] { return link.queue->submit(op); }, link, "RX SUBMIT", deadline);
             }
+        // The worker has witnessed scatter k-1 on the same ordered stream.
+        // Gather k-2 has therefore retired, including k+1-depth for depth >= 3.
+        // Entry from eager retires all pending consumers once. Post the next RX
+        // during compute, before waiting for this producer, without a HIP call.
+        if (x.replay) prepost_next(x, deadline);
         trace("transfer: RX submitted", x.sequence);
         if (const auto lead = rx_lead_us(); lead > 0) {
             const auto start = std::chrono::steady_clock::now();
@@ -903,7 +953,16 @@ private:
         // form whose every wave releases its stores before the record: see event_witness().
         if (x.tx) {
             const auto produced = [&] { return __atomic_load_n(produced_, __ATOMIC_ACQUIRE) >= x.sequence; };
-            if (!dist::wait_until(deadline, produced, [&] { check_cancelled(); return false; }, [] { relax(); }))
+            const auto stopped = [&] {
+                check_cancelled();
+                if (x.replay) {
+                    if (__atomic_load_n(&error_->code, __ATOMIC_ACQUIRE)) throw std::runtime_error(failure());
+                    if (__atomic_load_n(epoch_host_ + kReplayRingEpochs * kReplayRingStride, __ATOMIC_ACQUIRE))
+                        throw std::runtime_error("gpu-direct: replay device deadline");
+                }
+                return false;
+            };
+            if (!dist::wait_until(deadline, produced, stopped, [] { relax(); }))
                 throw std::runtime_error("gpu-direct: the producer copy did not complete in time");
             if (trace_) times_.produced = trace_wall_ns();
             // One-way sends skip RX SUBMIT and prepost, so transfer() can submit TX before the AQL kernel-exit
@@ -911,29 +970,7 @@ private:
             if (event_witness() || !x.rx) spin_event(send_ready_[x.slot], "the producer copy", deadline);
             trace("transfer: producer copy complete", x.sequence);
         }
-        if (x.has_next) {
-            // The next exchange's RX before this TX. Its slot's previous RX (depth exchanges ago) is retired once its
-            // gather is done (enqueued before this exchange's scatter on the same stream, so normally complete here).
-            const std::uint32_t next_slot = static_cast<std::uint32_t>((x.index + 1U) % depth_);
-            Prepost p;
-            p.valid = true;
-            p.index = x.index + 1U;
-            p.geometry = x.next;
-            for (std::size_t j = 0; j < x.next.used; ++j) {
-                auto& link = links_[j];
-                if (auto& old = link.rx_ops[next_slot]) {
-                    spin_event(recv_done_[next_slot], "the consumer copy of an RX slot", deadline);
-                    link.queue->gpu_consumed(*old);
-                    link.queue->retire(*old);
-                    old.reset();
-                }
-                p.ring_sequence[j] = link.next_sequence++;
-                const auto op = link.queue->prepare(SGU_DIRECTION_RX, next_slot, p.ring_sequence[j], x.next.wire[j].second, terminal_);
-                link.rx_ops[next_slot] = op;
-                retry([&] { return link.queue->submit(op); }, link, "RX SUBMIT (next)", deadline);
-            }
-            prepost_ = p;
-        }
+        if (!x.replay) prepost_next(x, deadline);
         const auto t1 = std::chrono::steady_clock::now();
         stats_.producer_wait += std::chrono::duration<double>(t1 - t0).count();
         const auto t_witness = std::chrono::steady_clock::now();
@@ -944,6 +981,7 @@ private:
             link.tx_ops[x.slot] = op;
             link.queue->gpu_produced(op);
             retry([&] { return link.queue->submit(op); }, link, "TX SUBMIT", deadline);
+            stats_.ring_bytes[j] += x.wire[j].second;
         }
         trace("transfer: TX submitted", x.sequence);
         if (trace_) times_.submitted = trace_wall_ns();
@@ -961,6 +999,10 @@ private:
                 all_rx = all_rx && (!x.rx || rx_landed_[x.slot][j]);
                 all_tx = all_tx && (!x.tx || !link.tx_ops[x.slot]);
             }
+            // A replay can start scatter k+1 while TX k retires. It cannot
+            // reach the same slot (k+depth) until this single worker has
+            // retired TX k and published the receive for k+1. Keep TX in
+            // the job lifetime, off the device's critical path.
             if (all_rx && !flagged) {
                 // Every part is in device memory: release the stream waiting in finish().
                 publish(x.sequence);
@@ -971,7 +1013,7 @@ private:
                 trace("transfer: RX complete, flag written", x.sequence);
             }
             if (trace_ && all_tx && !times_.tx_done) times_.tx_done = trace_wall_ns();
-            if (all_rx && (all_tx || lazy_tx())) {
+            if (all_rx && (all_tx || (!x.replay && lazy_tx()))) {
                 for (std::size_t j = 0; j < x.used; ++j) rx_landed_[x.slot][j] = false;
                 break;
             }
@@ -983,7 +1025,7 @@ private:
         }
         const auto t_done = std::chrono::steady_clock::now();
         stats_.completion_wait += std::chrono::duration<double>(t_done - t1).count();
-        if (!lazy_tx()) stats_.tx_tail += std::chrono::duration<double>(t_done - t_flag).count();
+        if (x.replay || !lazy_tx()) stats_.tx_tail += std::chrono::duration<double>(t_done - t_flag).count();
     }
     // Consumes TX completions (on the calling thread; the progress thread is idle or is the caller) until TX slot
     // `slot` is free on every link, or every TX is complete when `slot` is empty.

@@ -17,7 +17,12 @@ if(BUILD_TESTING)
 endif()
 
 if(STRIX_ENABLE_HIP_RUNTIME)
-    add_library(strix_lockstep STATIC "${coop_root}/src/dist/lockstep_head_hip.cpp")
+    add_library(strix_lockstep STATIC "${coop_root}/src/dist/lockstep_head_hip.cpp"
+        "${coop_root}/src/dist/lockstep_hybrid_hip.cpp"
+        "${coop_root}/src/dist/lockstep_target_hip.cpp")
+    set_source_files_properties("${coop_root}/src/dist/lockstep_target_hip.cpp" PROPERTIES LANGUAGE HIP)
+    set_source_files_properties("${coop_root}/src/dist/lockstep_hybrid_hip.cpp" PROPERTIES LANGUAGE HIP)
+    target_include_directories(strix_lockstep PRIVATE "${coop_root}/src")
     set_source_files_properties("${coop_root}/src/dist/lockstep_head_hip.cpp" PROPERTIES LANGUAGE HIP)
     set_target_properties(strix_lockstep PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
         HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -47,4 +52,12 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix-dist-spaced-bench PRIVATE strix_lockstep_link strix_dist strix_device_hip)
     strix_target_warnings(strix-dist-spaced-bench)
+    if(BUILD_TESTING)
+        add_executable(strix-hip-lockstep-replay-tests "${coop_root}/tests/hip_lockstep_replay_tests.hip")
+        set_target_properties(strix-hip-lockstep-replay-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+            HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-lockstep-replay-tests PRIVATE "${coop_root}/src")
+        target_link_libraries(strix-hip-lockstep-replay-tests PRIVATE strix_lockstep strix_device_hip)
+        strix_target_warnings(strix-hip-lockstep-replay-tests)
+    endif()
 endif()

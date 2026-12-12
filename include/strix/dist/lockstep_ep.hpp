@@ -10,6 +10,15 @@ namespace strix::dist::lockstep {
 
 enum class WireMode : unsigned { exact_slots, fast_fp32_reduce, fast_bf16_reduce };
 
+// The per-row cut is a new numerical identity for the reduced wires.
+// EXACT reconstructs the native sum independent of physical slot order.
+constexpr const char* wire_identity(WireMode mode, bool row_cuts) noexcept {
+    if (mode == WireMode::exact_slots) return "exact_slots@1";
+    if (mode == WireMode::fast_fp32_reduce)
+        return row_cuts ? "fast_fp32_reduce@2" : "fast_fp32_reduce@1";
+    return row_cuts ? "fast_bf16_reduce@2" : "fast_bf16_reduce@1";
+}
+
 // A whole expert contributes at most one assignment per row. Rounding
 // the midpoint to the nearer boundary costs at most half that many slots.
 STRIX_LOCKSTEP_HD constexpr unsigned exact_slot_cap(unsigned rows, unsigned top_k,
@@ -19,8 +28,15 @@ STRIX_LOCKSTEP_HD constexpr unsigned exact_slot_cap(unsigned rows, unsigned top_
 STRIX_LOCKSTEP_HD constexpr std::size_t aligned_bytes(std::size_t bytes) noexcept {
     return (bytes + 63U) & ~std::size_t{63};
 }
+STRIX_LOCKSTEP_HD constexpr std::size_t rounded_slot_bytes(unsigned rows, unsigned width, unsigned top_k) noexcept {
+    return aligned_bytes(4U + std::size_t{exact_slot_cap(rows, top_k)} * width * sizeof(std::uint16_t));
+}
 STRIX_LOCKSTEP_HD constexpr std::size_t head_bytes(unsigned rows) noexcept {
     return aligned_bytes(rows * sizeof(coop::Candidate));
+}
+// Per proposal, one 64-bit ticket and K (logit, global token) pairs.
+STRIX_LOCKSTEP_HD constexpr std::size_t draft_bytes(unsigned rows, unsigned support) noexcept {
+    return aligned_bytes(std::size_t{rows} * (support + 1U) * sizeof(std::uint64_t));
 }
 STRIX_LOCKSTEP_HD constexpr std::size_t wire_bytes(WireMode mode, unsigned rows, std::size_t hidden,
                                                   unsigned top_k, unsigned delta_assign = 0) noexcept {
@@ -35,6 +51,23 @@ STRIX_LOCKSTEP_HD constexpr bool left_of_cut(unsigned base, unsigned count, unsi
                                              unsigned delta_assign) noexcept {
     return 2U * base + count + delta_assign < total;
 }
+// Alternative EXACT cut. Each tile reads a bank once, whether it serves
+// one row or several. Among whole-expert prefixes fitting both images,
+// minimize peak tiles, then peak assignments. Prefer the larger prefix
+// on a tie. A single block-wide max picks both offsets on both ranks.
+// At most 256 assignments and 16 rows. The capacity bound makes the
+// absolute assignment difference at most 16.
+struct TileCut {
+    STRIX_LOCKSTEP_HD static constexpr unsigned offer(unsigned end, unsigned tiles, unsigned total,
+                                                       unsigned touched, unsigned capacity) noexcept {
+        if (end > capacity || total - end > capacity) return 0U;
+        const auto score = tiles < touched - tiles ? tiles : touched - tiles;
+        const auto delta = end * 2U < total ? total - end * 2U : end * 2U - total;
+        return (score << 23U) | ((31U - delta) << 18U) | (tiles << 9U) | end;
+    }
+    STRIX_LOCKSTEP_HD static constexpr unsigned left(unsigned value) noexcept { return value & 511U; }
+    STRIX_LOCKSTEP_HD static constexpr unsigned cut(unsigned value) noexcept { return (value >> 9U) & 511U; }
+};
 STRIX_LOCKSTEP_HD constexpr unsigned owner_slot(unsigned flat, unsigned left) noexcept {
     return flat < left ? flat : 65536U + flat - left;
 }

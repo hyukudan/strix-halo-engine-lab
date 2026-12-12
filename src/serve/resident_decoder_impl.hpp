@@ -2788,7 +2788,8 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                                                  pick_next, multi_pick, need_scores);
     const unsigned slot0 = 0U;
     const bool device_only = decode_step && pick_next && verify_top.empty() && host_logits.empty() && !scores_read && !top2 &&
-        backend_.programs().step_graphs() && reserve_decode_advance(std::span<const unsigned>(&slot0, 1U), !lowbit);
+        backend_.programs().step_graphs() && !backend_.programs().pair_graphs() &&
+        reserve_decode_advance(std::span<const unsigned>(&slot0, 1U), !lowbit);
     if (decode_step && (screened != screened_graph_ || device_only != device_picks_graph_ ||
                         (top2 != nullptr) != top2_graph_)) {
         backend_.programs().abandon_step_capture();
@@ -2854,8 +2855,8 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                 bool rows_head = false;
 #if defined(__HIPCC__)
                 if (eager_head_ && !prefill && pick_next && !scores_read && !need_scores) {
-                    if (window || device_only || backend_.programs().step_graphs())
-                        throw std::logic_error("external head cannot replay a program");
+                    if (device_only || ((window || backend_.programs().step_graphs()) && !backend_.programs().pair_graphs()))
+                        throw std::logic_error("external head cannot replay a local program");
                     greedy.enqueue_produced_rows(head_rows, [&](HipGreedyRowsReply* replies) {
                         eager_head_(tail.data(), head_rows, replies, stream_.get());
                     });

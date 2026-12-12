@@ -171,7 +171,7 @@ OpenedLink open_link(const Usb4LayoutStream& stream, const Usb4AutoOptions& opti
     // STRIX_DIST_GPU_QUEUE_LEAN=0: every PREPARE/SUBMIT/EVENT/RETIRE re-checks the descriptor around the ioctl.
     static const bool lean = envcfg::flag("STRIX_DIST_GPU_QUEUE_LEAN", true);
     link.expected.lean = lean && transport_has(options.transport_capabilities, gpu_queue_lean);
-    link.arena = export_gpu_direct_arena(std::size_t{q.ring_frames} * SGU_FRAME_BYTES, generation);
+    link.arena = export_gpu_direct_arena(std::size_t{q.ring_frames} * SGU_FRAME_BYTES, generation, setup.replay_coherent);
     return out;
 }
 std::string hex16(const std::uint8_t* b) {
@@ -190,15 +190,23 @@ std::uint64_t random64() {
 
 } // namespace
 
-GpuDirectArena export_gpu_direct_arena(std::size_t window_bytes, std::uint64_t generation) {
+GpuDirectArena export_gpu_direct_arena(std::size_t window_bytes, std::uint64_t generation, bool replay_coherent) {
     auto owner = std::make_shared<ArenaOwner>();
-    check(hipMalloc(&owner->tx, window_bytes), "TX arena");
-    check(hipMalloc(&owner->rx, window_bytes), "RX arena");
+    // A native graph can keep both exported arenas cached across dispatches.
+    // The ordinary release/acquire on a *different* coherent sequence word
+    // does not invalidate RX lines or write back TX lines for external DMA.
+    const auto allocate = [&](void** data) {
+        return replay_coherent ? hipExtMallocWithFlags(data, window_bytes, hipDeviceMallocUncached)
+                               : hipMalloc(data, window_bytes);
+    };
+    check(allocate(&owner->tx), "TX arena");
+    check(allocate(&owner->rx), "RX arena");
     check(hipMemset(owner->tx, 0, window_bytes), "TX arena");
     check(hipMemset(owner->rx, 0, window_bytes), "RX arena");
     owner->tx_fd = export_dma_buf(owner->tx, window_bytes);
     owner->rx_fd = export_dma_buf(owner->rx, window_bytes);
     GpuDirectArena arena;
+    arena.replay_coherent = replay_coherent;
     arena.tx = owner->tx;
     arena.rx = owner->rx;
     arena.pool.tx = describe(owner->tx_fd, window_bytes, generation);
@@ -295,6 +303,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
     // 5. Open, check the endpoint identity, export arenas, then import and arm (inside gpu_direct_exchange).
     std::vector<GpuDirectLink> links;
     std::ostringstream text;
+    if (setup.replay_coherent) text << "uncached arenas, ";
     text << "gpu-direct: " << pairs.size() << " stream(s), epoch " << std::hex << epoch << std::dec;
     std::uint64_t generation = 1;
     for (std::size_t j = 0; j < pairs.size(); ++j) {

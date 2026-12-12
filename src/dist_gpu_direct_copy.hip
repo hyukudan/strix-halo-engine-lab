@@ -1,9 +1,11 @@
 // Scatter / gather of one GPU-direct exchange between the caller's device buffer and the per-stream arena slots,
 // one launch each, with the in-band header: identity of the exchange and a checksum of every 4-byte word.
 #include "strix/dist/gpu_direct_copy.hpp"
+#include "xport/channel_device.hpp"
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -26,14 +28,14 @@ __device__ __forceinline__ unsigned long long mix(unsigned w, unsigned long long
 // (STRIX_DIST_GPU_SCATTER_FENCE=seq_cst selects the other). Without it (the seq_cst form) only the wave of
 // thread 0 of each block fences (seq_cst, system scope); the other waves' stores are ordered by the end of the kernel,
 // which the caller's producer event observes.
-template <bool Scatter, bool Vector, bool WaveRelease>
-__global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts, unsigned* __restrict__ message, GpuDirectIdentity id,
+template <bool Scatter, bool Vector, bool WaveRelease, bool Acquired = false>
+__device__ __forceinline__ void exchange_body(const GpuDirectParts& parts, unsigned* __restrict__ message, GpuDirectIdentity id,
                                                            GpuDirectScratch* __restrict__ scratch, const unsigned long long* flag,
                                                            GpuDirectError* error, unsigned long long* produced) {
-    __shared__ unsigned long long block_sum[threads];
+    __shared__ unsigned long long block_sum[Acquired ? threads / 32U : threads];
     const unsigned j = blockIdx.y;
     unsigned long long sum = 0;
-    if constexpr (!Scatter) {
+    if constexpr (!Scatter && !Acquired) {
         // One load of the (fine-grained, uncached) flag per block, not per thread.
         __shared__ bool failed;
         if (threadIdx.x == 0) failed = *reinterpret_cast<const volatile unsigned long long*>(flag) == ~0ULL;
@@ -55,7 +57,7 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
         // Only the last part may end inside a word: its last word travels zero-padded, and only its real bytes are
         // read from / written to the message.
         const unsigned long long first = parts.offset[j] / 4U, words = (parts.bytes[j] + 3U) / 4U;
-        const unsigned tail = static_cast<unsigned>(parts.bytes[j] % 4U);
+        const unsigned tail = Acquired ? 0U : static_cast<unsigned>(parts.bytes[j] % 4U);
         // Whole 16-byte groups first (offsets are multiples of 64 B; the message is 16-byte aligned on this path),
         // then the last 0-3 words (the final one possibly partial) one by one.
         unsigned long long scalar_from = 0;
@@ -73,7 +75,7 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
                 sum += mix(v.x, i) + mix(v.y, i + 1U) + mix(v.z, i + 2U) + mix(v.w, i + 3U);
             }
         }
-        for (unsigned long long i = scalar_from + static_cast<unsigned long long>(blockIdx.x) * threads + threadIdx.x; i < words;
+        if constexpr (!Acquired) for (unsigned long long i = scalar_from + static_cast<unsigned long long>(blockIdx.x) * threads + threadIdx.x; i < words;
              i += static_cast<unsigned long long>(gridDim.x) * threads) {
             unsigned w;
             if (tail && i + 1U == words) {
@@ -91,16 +93,29 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
             sum += mix(w, first + i);
         }
     }
-    block_sum[threadIdx.x] = sum;
-    // No lane leaves before its wave's slot stores are complete (the early return below is after this fence).
-    if constexpr (Scatter && WaveRelease) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-    __syncthreads();
-    for (unsigned s = threads / 2U; s; s /= 2U) {
-        if (threadIdx.x < s) block_sum[threadIdx.x] += block_sum[threadIdx.x + s];
+    if constexpr (Acquired) {
+        // Replay parts cover whole vectors. Keep the 64-bit checksum
+        // arithmetic but use a single LDS handoff between subgroups.
+        for (int s = 16; s; s /= 2) sum += __shfl_xor(sum, s, 32);
+        if ((threadIdx.x & 31U) == 0U) block_sum[threadIdx.x / 32U] = sum;
+        if constexpr (Scatter) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
         __syncthreads();
+        if (threadIdx.x >= 32U) return;
+        sum = threadIdx.x < threads / 32U ? block_sum[threadIdx.x] : 0ULL;
+        for (int s = static_cast<int>(threads / 64U); s; s /= 2) sum += __shfl_xor(sum, s, 32);
+    } else {
+        block_sum[threadIdx.x] = sum;
+        // No lane leaves before its wave's slot stores are complete.
+        if constexpr (Scatter && WaveRelease) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        __syncthreads();
+        for (unsigned s = threads / 2U; s; s /= 2U) {
+            if (threadIdx.x < s) block_sum[threadIdx.x] += block_sum[threadIdx.x + s];
+            __syncthreads();
+        }
+        sum = block_sum[0];
     }
     if (threadIdx.x != 0) return;
-    atomicAdd(&scratch->sum, block_sum[0]);
+    atomicAdd(&scratch->sum, sum);
     // Incumbent scatter: a system-scope seq_cst fence on thread 0's wave of each block. Wave-release scatter: every
     // wave fenced above; this one orders thread 0's reduction behind them before the block is counted.
     if constexpr (Scatter && WaveRelease) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
@@ -152,6 +167,31 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
 }
 
 template <bool Scatter, bool Vector, bool WaveRelease>
+__global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts, unsigned* __restrict__ message, GpuDirectIdentity id,
+                                                           GpuDirectScratch* __restrict__ scratch, const unsigned long long* flag,
+                                                           GpuDirectError* error, unsigned long long* produced) {
+    exchange_body<Scatter, Vector, WaveRelease>(parts, message, id, scratch, flag, error, produced);
+}
+
+__global__ void direct_epoch_kernel(std::uint64_t* gate, const std::uint64_t* ring) {
+    xport::acquire_replay_base(gate + 1, gate + 2, ring);
+}
+
+// Replay uses aligned, complete words. The acquire is part of the gather, so
+// no host wait packet, event query or fixed sequence is baked into the graph.
+template <bool Scatter>
+__global__ __launch_bounds__(threads) void direct_replay_kernel(GpuDirectParts parts, unsigned* message, GpuDirectIdentity id,
+    GpuDirectScratch* scratch, const std::uint64_t* flag, GpuDirectError* error, std::uint64_t* produced, GpuReplayView replay) {
+    const auto base = replay.gate[1];
+    id.sequence += base;
+    id.request = base + 1U;
+    if constexpr (!Scatter)
+        xport::wait_view({nullptr, flag, id.sequence, replay.gate, replay.abort, replay.budget});
+    exchange_body<Scatter, true, true, true>(parts, message, id, scratch, nullptr, error,
+                                             reinterpret_cast<unsigned long long*>(produced));
+}
+
+template <bool Scatter, bool Vector, bool WaveRelease>
 void launch_kernel(const GpuDirectParts& parts, void* message, const GpuDirectIdentity& id, GpuDirectScratch* scratch, const std::uint64_t* flag,
                    GpuDirectError* error, std::uint64_t* produced, hipStream_t stream, unsigned blocks) {
     hipLaunchKernelGGL(HIP_KERNEL_NAME(exchange_kernel<Scatter, Vector, WaveRelease>), dim3(blocks, parts.count), dim3(threads), 0, stream, parts,
@@ -185,6 +225,35 @@ void launch(const GpuDirectParts& parts, void* message, const GpuDirectIdentity&
 }
 
 } // namespace
+
+void enqueue_direct_epoch(std::uint64_t* gate, const std::uint64_t* mapped_ring, hipStream_t stream) {
+    hipLaunchKernelGGL(direct_epoch_kernel, dim3(1), dim3(1), 0, stream, gate, mapped_ring);
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("gpu-direct: replay epoch launch");
+}
+
+void enqueue_direct_pair(const GpuDirectParts& tx, const GpuDirectParts& rx, const void* source, void* destination,
+                         GpuDirectIdentity relative, GpuDirectScratch* scratch, std::uint64_t* produced,
+                         const std::uint64_t* flag, GpuDirectError* error, GpuReplayView view, hipStream_t stream,
+                         const std::function<void()>& independent) {
+    if (!tx.count || tx.count > 8U || tx.count != rx.count || !source || !destination ||
+        reinterpret_cast<std::uintptr_t>(source) % 16U || reinterpret_cast<std::uintptr_t>(destination) % 16U)
+        throw std::invalid_argument("gpu-direct: unaligned replay pair");
+    std::size_t largest = 0;
+    for (unsigned j = 0; j < tx.count; ++j) {
+        if (tx.bytes[j] != rx.bytes[j] || tx.bytes[j] % 16U || tx.offset[j] != rx.offset[j] || tx.offset[j] % 16U)
+            throw std::invalid_argument("gpu-direct: replay requires symmetric vector parts");
+        largest = std::max(largest, tx.bytes[j]);
+    }
+    const auto blocks = std::clamp<std::size_t>((largest + 16 * threads - 1) / (16 * threads), 1U, max_blocks);
+    const dim3 grid(static_cast<unsigned>(blocks), tx.count);
+    hipLaunchKernelGGL(direct_replay_kernel<true>, grid, dim3(threads), 0, stream, tx,
+        static_cast<unsigned*>(const_cast<void*>(source)), relative, scratch, flag, error, produced, view);
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("gpu-direct: replay scatter launch");
+    if (independent) independent();
+    hipLaunchKernelGGL(direct_replay_kernel<false>, grid, dim3(threads), 0, stream, rx,
+        static_cast<unsigned*>(destination), relative, scratch + 1, flag, error, produced, view);
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("gpu-direct: replay gather launch");
+}
 
 void enqueue_scatter(const GpuDirectParts& parts, const void* message, const GpuDirectIdentity& identity, GpuDirectScratch* scratch,
                      std::uint64_t* produced, hipStream_t stream, GpuDirectScatterFence fence) {

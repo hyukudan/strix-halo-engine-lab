@@ -35,6 +35,7 @@
 #include "strix/hip_lane_chain_hyper_projection_tests.hpp"
 #include "strix/hip_hc_deferred_norm_tests.hpp"
 #include "strix/hip_launch_context.hpp"
+#include "dist/lockstep_capture_hip.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
 #include "strix/step_fold.hpp"
@@ -2112,6 +2113,9 @@ struct HyperRows {
     // Prefill: blockIdx.z selects an 8-row tile, each view blockIdx.z * its stride bytes on (0 in windows).
     std::uint64_t tile_input, tile_output, tile_normalized, tile_injection;
 };
+// A window can assign several waves to the same eight output chains.
+// Each wave owns disjoint rows and runs the existing ordered lane body.
+struct GroupedProjectionRows : HyperRows {};
 struct HyperCohortRows {
     const void* input[32];void* output[32];
     float* normalized[32];float* low[32];float* injection[32];
@@ -2489,9 +2493,28 @@ __global__ __launch_bounds__(LaneRows == 0U ? 1024 : LaneRows == kHcRowsTile ? k
         (void)inject; (void)lowrank_blocks;
         rows_tiled_typed_projection_role(rows, count, down, width, streams, lowrank);
     } else if constexpr (LaneRows != 0U) {
-        static_assert(std::is_same_v<Rows, HyperRows> && InjectKind == 8U);
+        static_assert(std::is_base_of_v<HyperRows, Rows> && InjectKind == 8U);
         (void)count;
-        rows_lane_chain_projection_body<LaneRows>(rows, down, inject, width, streams, lowrank, lowrank_blocks);
+        if constexpr (std::is_same_v<Rows, GroupedProjectionRows>) {
+            // Access every kernel-argument pointer at a constant index.
+            // A dynamically indexed private copy of HyperRows spills.
+            static_assert(kWindowRows % LaneRows == 0U);
+            HyperRows slice{};
+#pragma unroll
+            for (unsigned j = 0; j < kWindowRows; j += LaneRows) {
+                if (blockIdx.y == j / LaneRows) {
+#pragma unroll
+                    for (unsigned r = 0; r < LaneRows; ++r) {
+                        slice.normalized[r] = rows.normalized[j + r];
+                        slice.low[r] = rows.low[j + r];
+                        slice.injection[r] = rows.injection[j + r];
+                    }
+                }
+            }
+            rows_lane_chain_projection_body<LaneRows>(slice, down, inject, width, streams, lowrank, lowrank_blocks);
+        } else {
+            rows_lane_chain_projection_body<LaneRows>(rows, down, inject, width, streams, lowrank, lowrank_blocks);
+        }
     } else {
     __shared__ float values[hyper_staged_rows<Rows>][kStagedPitch];
     __shared__ float coefficients[kStagedOutputs][kStagedPitch];
@@ -5434,7 +5457,9 @@ PreparedHyperRows prepare_hyper_rows(std::span<const ExecutionDispatchContext> r
     }
     hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
     check_hip(hipStreamIsCapturing(hip_execution_stream(), &capture), "query known-window HC rows capture");
-    if (capture != hipStreamCaptureStatusNone || hip_graph_status() ||
+    const bool retained = capture == hipStreamCaptureStatusActive &&
+        dist::lockstep::WindowRecording::owns(hip_execution_stream());
+    if ((capture != hipStreamCaptureStatusNone && !retained) || hip_graph_status() ||
         (current_hip_launch_context() && current_hip_launch_context()->graph_capture))
         throw std::invalid_argument("known-window HC rows are eager only");
     return out;
@@ -5466,6 +5491,20 @@ struct PersistentHyperBarrier {
     unsigned queued = 0; // B work units handed out so far (queue at counter + 16)
 };
 PersistentHyperBarrier& persistent_hyper_barrier(hipStream_t stream) {
+    if (auto* epoch = dist::lockstep::WindowRecording::grid(stream)) {
+        // The recorded reset runs once per segment, before its first grid.
+        // Subsequent arrivals and queue bases are constants *within* that
+        // segment. The eager stream's monotonic bases remain untouched.
+        static thread_local PersistentHyperBarrier recorded;
+        if (!epoch->started) {
+            recorded = {};
+            recorded.counter = epoch->counters;
+            check_hip(hipMemsetAsync(recorded.counter, 0, dist::lockstep::WindowRecording::grid_bytes, stream),
+                "reset captured HC grid");
+            epoch->started = true;
+        }
+        return recorded;
+    }
     static std::mutex mutex;
     static std::map<hipStream_t, PersistentHyperBarrier> barriers;
     const std::lock_guard lock(mutex);
@@ -5718,6 +5757,11 @@ bool persistent_decline(const char* why) {
 bool persistent_hyper_rows_eligible(const PreparedHyperRows& prepared, const HipHyperMixLauncherConfig& config) {
     const auto& p = prepared.first;
     const auto count = prepared.count;
+    // Capture only the counter-based rows launch. Injection folds, trace
+    // buffers and the diagnostic static variants need other live storage.
+    if (dist::lockstep::WindowRecording::owns(hip_execution_stream()) &&
+        (!dist::lockstep::WindowRecording::grid(hip_execution_stream()) || persistent_static_variant() ||
+         ::strix::levers::raw("STRIX_HC_PERSISTENT_TRACE"))) return false;
     return persistent_hyper_rows_enabled() && !::strix::levers::raw("STRIX_HC_ROWS_FUSED_NORM") && config.splitk_projection &&
         config.lane_chain_output && ::strix::hc_geometries::fast(config.hidden_size,config.hc_count,config.lowrank) &&
         p.down_manifest->ggml_type == 8U && p.up_manifest->ggml_type == 8U &&
@@ -5761,6 +5805,28 @@ bool rows_tiled_projection_eligible(const Rows& rows, std::uint32_t count, std::
         return true;
     }
 }
+unsigned hc_rows_per_wave() {
+    static const unsigned group = [] {
+        const auto n = strix::envcfg::integer("STRIX_HC_ROWS_PER_WAVE", 0);
+        if (n != 0 && n != 1 && n != 2)
+            throw std::invalid_argument("STRIX_HC_ROWS_PER_WAVE expects 0, 1 or 2");
+        return static_cast<unsigned>(n);
+    }();
+    return group;
+}
+
+void grouped_hyper_projection(const HyperRows& rows, unsigned count, const void* down, unsigned width,
+    unsigned streams, unsigned lowrank, const void* inject, unsigned group, hipStream_t stream) {
+    const unsigned blocks = (lowrank + 7U) / 8U;
+    const dim3 grid(blocks + (inject ? (streams + 7U) / 8U : 0U), count / group);
+    const auto launch = [&]<unsigned R>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<GroupedProjectionRows, 8U, R>),
+            grid, dim3(32U), 0, stream, GroupedProjectionRows{rows}, count, down, width, streams, lowrank, inject, blocks);
+    };
+    if (group == 1U) launch.template operator()<1U>();
+    else launch.template operator()<2U>();
+}
+
 template <class Rows>
 bool rows_lane_chain_projection_eligible(const Rows& rows, std::uint32_t count, std::uint32_t tiles,
     const HipHyperMixLauncherConfig& config, const PreparedHyperMix& p, std::uint32_t width) {
@@ -5768,7 +5834,10 @@ bool rows_lane_chain_projection_eligible(const Rows& rows, std::uint32_t count, 
         (void)rows; (void)count; (void)tiles; (void)config; (void)p; (void)width;
         return false;
     } else {
-        if (!config.lane_chain_projection || tiles != 1U || count == 0U || count > kLaneChainWindowRows || width % 256U != 0U ||
+        const auto group = hc_rows_per_wave();
+        const bool grouped = group && count <= kWindowRows && count % group == 0U;
+        if (!config.lane_chain_projection || tiles != 1U || count == 0U || (!grouped && count > kLaneChainWindowRows) ||
+            width % 256U != 0U ||
             p.down_manifest->ggml_type != 8U || (p.inject_runtime && p.inject_manifest->ggml_type != 8U))
             return false;
         for (std::uint32_t r = 0; r < count; ++r)
@@ -5915,13 +5984,20 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
                         grid, dim3(32U), 0, hip_execution_stream(), rows, count,
                         reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
             };
-            switch (count) {
-            case 1U: launch.template operator()<1U>(); break;
-            case 2U: launch.template operator()<2U>(); break;
-            case 3U: launch.template operator()<3U>(); break;
-            case 4U: launch.template operator()<4U>(); break;
-            case 5U: launch.template operator()<5U>(); break;
-            default: launch.template operator()<6U>(); break;
+            const auto group = hc_rows_per_wave();
+            if (group && count > group && count % group == 0U) {
+                if constexpr (std::is_same_v<Rows, HyperRows>)
+                    grouped_hyper_projection(rows, count, reinterpret_cast<const void*>(p.down_runtime->address),
+                        width, config.hc_count, config.lowrank, inject, group, hip_execution_stream());
+            } else {
+                switch (count) {
+                case 1U: launch.template operator()<1U>(); break;
+                case 2U: launch.template operator()<2U>(); break;
+                case 3U: launch.template operator()<3U>(); break;
+                case 4U: launch.template operator()<4U>(); break;
+                case 5U: launch.template operator()<5U>(); break;
+                default: launch.template operator()<6U>(); break;
+                }
             }
         } else {
             // Tile trait of the down role (rows_tiled_typed_projection_role, same chains): prompt tiles with uniform views.
@@ -6082,7 +6158,8 @@ bool hyper_mix_known_window_rows_launch_injected(std::span<const ExecutionDispat
     const bool enabled = strix_hc_persistent_inject_enabled();
     if (!enabled || inject_rows.size() != rows.size()) return false;
     const auto prepared = prepare_hyper_rows(rows, config);
-    if (!persistent_hyper_rows_eligible(prepared, config) || inject_config.activation != config.activation ||
+    if (dist::lockstep::WindowRecording::owns(hip_execution_stream()) ||
+        !persistent_hyper_rows_eligible(prepared, config) || inject_config.activation != config.activation ||
         inject_config.hidden_size != config.hidden_size || inject_config.hc_count != config.hc_count)
         return persistent_decline("HC step or activation not eligible");
     const auto views = inject_known_window_rows_views(inject_rows, inject_config);
@@ -8454,6 +8531,44 @@ void hc_projection_diagnostic::enqueue(Shape shape,Span normalized,Span down,Spa
         else{if(prefetch==1U)launch.template operator()<32,1>();else launch.template operator()<32,2>();}
     }
     check_hip(hipGetLastError(),"HC projection diagnostic enqueue");
+}
+
+void hc_projection_diagnostic::enqueue_window(Shape s, Span normalized, Span down, Span low, Span injection,
+    unsigned group, hipStream_t stream) {
+    if (s.width == 0U || s.width > kHcWidth || s.width % 256U || s.streams < 2U || s.streams > 8U ||
+        s.rank < s.streams || s.rank > kMaxLowrank || !s.rows || s.rows > kWindowRows ||
+        (group && ((group != 1U && group != 2U) || s.rows % group)))
+        throw std::invalid_argument("invalid HC window projection geometry");
+    const auto valid = [](Span x, std::uint64_t bytes, unsigned alignment) {
+        return x.address && !(x.address % alignment) && x.bytes >= bytes &&
+            x.bytes <= std::numeric_limits<std::uintptr_t>::max() - x.address;
+    };
+    const auto overlap = [](Span a, Span b) {
+        return a.address < b.address + b.bytes && b.address < a.address + a.bytes;
+    };
+    const bool with_inject = injection.address != 0;
+    if (!valid(normalized, s.rows * s.width * 4U, 16U) || !valid(down, s.rank * (s.width / 32U) * 34U, 16U) ||
+        !valid(low, s.rows * s.rank * 4U, 4U) || overlap(low, normalized) || overlap(low, down) ||
+        (with_inject && (!valid(injection, s.rows * s.streams * 4U, 4U) || overlap(injection, normalized) ||
+            overlap(injection, low) || overlap(injection, down))) || (!with_inject && injection.bytes))
+        throw std::invalid_argument("invalid HC window projection view");
+    HyperRows rows{};
+    for (unsigned r = 0; r < s.rows; ++r) {
+        rows.normalized[r] = reinterpret_cast<float*>(normalized.address) + r * s.width;
+        rows.low[r] = reinterpret_cast<float*>(low.address) + r * s.rank;
+        if (with_inject) rows.injection[r] = reinterpret_cast<float*>(injection.address) + r * s.streams;
+    }
+    const auto* weight = reinterpret_cast<const void*>(down.address);
+    const auto* inject = with_inject ? weight : nullptr;
+    if (group) {
+        grouped_hyper_projection(rows, s.rows, weight, s.width, s.streams, s.rank, inject, group, stream);
+    } else {
+        const auto blocks = (s.rank + kStagedOutputs - 1U) / kStagedOutputs;
+        const auto extra = with_inject ? (s.streams + kStagedOutputs - 1U) / kStagedOutputs : 0U;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<HyperRows, 8U>),
+            dim3(blocks + extra), dim3(kStagedThreads), 0, stream, rows, s.rows, weight, s.width, s.streams, s.rank, inject, blocks);
+    }
+    check_hip(hipGetLastError(), "HC window projection diagnostic");
 }
 
 void hc_projection_diagnostic::enqueue_splitk(

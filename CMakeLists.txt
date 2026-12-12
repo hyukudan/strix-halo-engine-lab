@@ -7523,6 +7523,7 @@ int main() { return 0; }"
             target_compile_options(strix-hip-moe-known-rows-tests PRIVATE
                 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
             strix_target_warnings(strix-hip-moe-known-rows-tests)
+            add_test(NAME strix-hip-moe-known-rows-partition COMMAND strix-hip-moe-known-rows-tests partition)
             foreach(rows 2 4 8)
                 foreach(batched 0 1)
                     add_test(NAME strix-hip-moe-known-rows-${rows}-batched-${batched}
@@ -7574,6 +7575,8 @@ int main() { return 0; }"
         target_compile_options(strix-hip-token-sampling-device-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG})
         strix_target_warnings(strix-hip-token-sampling-device-tests)
         add_test(NAME strix-hip-token-sampling-device-tests COMMAND strix-hip-token-sampling-device-tests)
+        add_test(NAME strix-hip-known-window-hc-grid-replay COMMAND strix-hip-known-window-tests --hc-grids)
+        set_tests_properties(strix-hip-known-window-hc-grid-replay PROPERTIES ENVIRONMENT "STRIX_HC_PERSISTENT=1")
         add_test(NAME strix-hip-known-window-hc-persistent-tests COMMAND strix-hip-known-window-tests --hc-rows)
         set_tests_properties(strix-hip-known-window-hc-persistent-tests PROPERTIES ENVIRONMENT "STRIX_HC_PERSISTENT=1;STRIX_HC_PERSISTENT_INJECT=1")
         add_test(NAME strix-hip-known-window-fold-tests COMMAND strix-hip-known-window-tests --window-folds)
