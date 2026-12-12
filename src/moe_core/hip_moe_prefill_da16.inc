@@ -144,7 +144,7 @@ void launch_da16_q4k_hdr(const detail::PrefillTail& pass,dim3 grid,const uint4* 
                 hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&after,cached,Base::Threads,0),"MoE scale reuse occupancy");
                 const bool ok=Plan::resources(a.localSizeBytes,before,after);
                 std::fprintf(stderr,"moe-scale-reuse %s vgpr=%d lds=%zu local=%zu blocks=%d->%d\n",
-                    ok?"ADMIT":"DECLINE",a.numRegs,a.sharedSizeBytes,a.localSizeBytes,before,after);
+                    ok?"ADMIT":"SKIP",a.numRegs,a.sharedSizeBytes,a.localSizeBytes,before,after);
                 return ok;
             }();
             if(admitted) {
