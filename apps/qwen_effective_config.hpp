@@ -196,6 +196,18 @@ inline bool env_is(const Environment& env, const char* name, std::string_view va
 inline bool storage_location_environment(std::string_view name) {
     return name == "HOME" || name == "XDG_CACHE_HOME";
 }
+inline constexpr std::array<std::uint32_t, 7> prompt_route_ladder{8192U,4096U,2048U,1024U,256U,64U,16U};
+inline prefill::TileLimit env_tile_size(const char* name, const Environment& requested) {
+    const auto it = requested.find(name);
+    if (it == requested.end()) return {};
+    try {
+        const auto limit = prefill::TileLimit::parse(it->second);
+        if (!limit.allows(prompt_route_ladder.back())) throw std::invalid_argument("no supported tile fits");
+        return limit;
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument(std::string(name) + ": " + error.what());
+    }
+}
 template<class Get>
 inline Environment requested_prefill_environment(Get get) {
     Environment env;
@@ -236,6 +248,10 @@ inline Environment requested_prefill_environment(Get get) {
         if (const char* value = get(key.data()); value && std::string_view(value) == "1") env.emplace(key, value);
     for (const auto* key : {serve::kPrefixIntermediateEnv, "STRIX_PREFIX_CACHE_REPLAY_TAIL"})
         if (const char* value = get(key); value && *value) env.emplace(key, value);
+    if (const char* value = get("STRIX_PROMPT_TILE_MAX"); value && *value) {
+        env.emplace("STRIX_PROMPT_TILE_MAX", value);
+        if (!env_tile_size("STRIX_PROMPT_TILE_MAX", env).rows) env.erase("STRIX_PROMPT_TILE_MAX");
+    }
     if (const char* value = get("STRIX_PREFILL_HC_DOWN_I8"); value && std::string_view(value) == "1")
         env.emplace("STRIX_PREFILL_HC_DOWN_I8", value);
     return env;
@@ -1162,13 +1178,13 @@ struct PromptRouteShape {
 };
 struct PromptRoute {
     std::uint32_t primary_rows = 0;
+    prefill::TileLimit tile_limit;
     std::vector<std::uint32_t> faster_calls;
     std::optional<OptionSource> t16k_policy_source;
     bool t16k_single_pass = false;      // STRIX_QPF2K_T16K_SINGLE_PASS=1 selected the T16384 tile for this shape
     std::string t16k_declined;          // why T16384 is not the primary tile; empty when it is
     std::string arithmetic_fallback;    // why the automatic FP16 prefill arithmetic is not selected
 };
-inline constexpr std::array<std::uint32_t, 7> prompt_route_ladder{8192U,4096U,2048U,1024U,256U,64U,16U};
 inline constexpr std::array<std::uint32_t, 6> prompt_call_sweep{1024U, 2048U, 4096U, 8192U, 16384U, known_prefill_max_rows};
 inline std::vector<prefill::MeasuredCallCost> parse_prompt_call_costs(std::string_view contents) {
     const auto table = serve::parse_json(contents);
@@ -1239,8 +1255,16 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
         route.t16k_single_pass = single_pass_t16k;
     } else route.t16k_declined = requested.contains("STRIX_QPF2K_T16K") ? "STRIX_QPF2K_T16K-disabled" :
         "largest-request-below-threshold-" + std::to_string(t16k_prompt_threshold);
-    route.primary_rows = candidate.known_prefix_prefill_rows;
-    route.faster_calls = prefill::faster_measured_calls(call_costs, shape.prompt_rows, route.primary_rows);
+    if (!organization_off) route.tile_limit = env_tile_size("STRIX_PROMPT_TILE_MAX", requested);
+    route.primary_rows = route.tile_limit.primary(candidate.known_prefix_prefill_rows, shape.prompt_rows,
+                                                   prompt_route_ladder);
+    if (route.primary_rows != candidate.known_prefix_prefill_rows) {
+        route.t16k_policy_source.reset();
+        route.t16k_single_pass = false;
+        route.t16k_declined = "STRIX_PROMPT_TILE_MAX";
+        candidate.known_prefix_prefill_rows = route.primary_rows;
+    }
+    route.faster_calls = prefill::faster_measured_calls(call_costs, shape.prompt_rows, route.primary_rows, route.tile_limit);
     apply_measured_prompt_organization(candidate);
     if (candidate.lever_capability_applied) {
         // The dense-A8 and FP16 prompt arithmetics are admitted only at the qualified geometry (launcher catalog): the
@@ -1940,7 +1964,8 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
     }();
     auto trials = route.faster_calls;
     const auto add_trial = [&](std::uint32_t rows) {
-        if (std::find(trials.begin(), trials.end(), rows) == trials.end()) trials.push_back(rows);
+        if (route.tile_limit.allows(rows) && std::find(trials.begin(), trials.end(), rows) == trials.end())
+            trials.push_back(rows);
     };
     if (shared_route && route.primary_rows == 16384U) add_trial(16384U);
     else if (shared_route && shape.prompt_rows >= 16384U) attempts += "T16384:" + route.t16k_declined + "; ";
@@ -2236,6 +2261,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 if (!kept.empty()) arithmetic += "; single-request defaults not taken: " + kept;
             } else arithmetic += "; prefill organization startup items only";
             outcome = "automatic T" + std::to_string(rows) + " context=" + std::to_string(context) +
+                (route.tile_limit.rows ? " tile-max=" + std::to_string(route.tile_limit.rows) : "") +
                 (host_pressure ? "; host-available pressure retry; automatic headroom 1 GiB; file-backed warm skipped" : "") +
                 (measured ? "; measured-prefill-call-cost; " : "; ") + attempts + arithmetic;
             return true;
@@ -3181,6 +3207,8 @@ inline std::string effective_config_route_notice(const EffectiveConfig& config) 
         std::string line = "Qwen auto-prefill: automatic T" + std::to_string(config.options.known_prefix_prefill_rows) +
             " context=" + std::to_string(config.options.context_tokens);
         line += "; reason=" + config.reason;
+        if (const auto limit = env_tile_size("STRIX_PROMPT_TILE_MAX", config.environment); limit.rows)
+            line += "; tile-max=" + std::to_string(limit.rows);
         if (config.t16k_policy_source)
             line += "; T16384 policy=" + std::string(*config.t16k_policy_source == OptionSource::automatic ? "automatic" : "explicit") +
                 " threshold=" + std::to_string(t16k_prompt_threshold);
@@ -3601,6 +3629,9 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << ",\"effective\":\"" << (coop != config.environment.end() && !coop->second.empty() && coop->second[0] == '1' ? "cooperative" : "plain")
         << "\",\"read_once_per_process\":true}";
     out << ",\"qsa_decode_pool_key_bytes\":" << (pool_off ? 0U : qsa_decode_pool_key_bytes(o, config.gsq_owner));
+    if (const auto limit = env_tile_size("STRIX_PROMPT_TILE_MAX", config.environment); limit.rows)
+        out << ",\"prompt_tile_limit\":{\"identity\":\"prompt-tile-max@1\",\"rows\":" << limit.rows
+            << ",\"automatic\":" << (o.automatic_prefill ? "true" : "false") << '}';
     if (config.t16k_policy_source)
         out << ",\"t16k_policy\":{\"source\":\"" << (*config.t16k_policy_source == OptionSource::automatic ? "automatic" : "explicit")
             << "\",\"threshold_tokens\":" << t16k_prompt_threshold << '}';

@@ -1491,6 +1491,7 @@
 {"STRIX_PROMPT_BATCH_ROWS", "text", "site", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_PROMPT_BATCH_SHARED", "text", "site", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_PROMPT_STATE_DIGEST", "flag", "off", "unclassified", "docs/engine/prefill/prefill-state-receipts.md"},
+{"STRIX_PROMPT_TILE_MAX", "number", "site", "exact", "docs/engine/prefill/known-prefix-prefill.md"},
 {"STRIX_PROMPT_WINDOW", "flag", "on", "unclassified", "docs/engine/prefill/prompt-batch.md"},
 {"STRIX_PROMPT_WINDOW_COHORT", "flag", "on", "unclassified", "docs/engine/prefill/prompt-batch.md"},
 {"STRIX_Q35_GDN_ROLLBACK", "choice", "site", "unclassified", ""},

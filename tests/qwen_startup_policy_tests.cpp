@@ -18,6 +18,33 @@ int main() try {
         return initialize_prefill_config({options, env});
     };
     {
+        const auto snapshot = [](const char* value) {
+            return requested_prefill_environment([=](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_PROMPT_TILE_MAX" ? value : nullptr;
+            });
+        };
+        for (const auto* off : {"", "0", "00"})
+            check(snapshot(off).empty(), "tile cap off preserves the previous environment");
+        for (const auto* bad : {"-1", "4", "8192K"}) {
+            bool refused = false;
+            try { (void)snapshot(bad); } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "invalid tile cap refused at startup");
+        }
+        auto env = snapshot("2048");
+        env["STRIX_QPF2K_T16K_SINGLE_PASS"] = "1";
+        auto options = plain;
+        const auto route = resolve_prompt_route(options, env, {}, PromptRouteShape{11000U});
+        check(route.primary_rows == 2048U && !route.t16k_single_pass && !route.t16k_policy_source,
+              "cap removes the wider owner and its single-pass exemption");
+        env["STRIX_QPF2K_DEFAULTS"] = "0";
+        check(resolve_prompt_route(options, env, {}, PromptRouteShape{11000U}).primary_rows == 8192U,
+              "organization defaults off suppresses the cap");
+        env.erase("STRIX_QPF2K_DEFAULTS");
+        options.baseline = true;
+        check(resolve_prompt_route(options, env, {}, PromptRouteShape{11000U}).primary_rows == 8192U,
+              "baseline suppresses the cap");
+    }
+    {
         Environment requested{{"STRIX_DFLASH_TAP_RING", "1"}, {"STRIX_DFLASH_TAP_BATCH", "0"},
                               {"STRIX_DFLASH_TAP_TAIL", "1"}, {"STRIX_DFLASH_SURVIVAL_FEEDBACK", "1"},
                               {"STRIX_PREFIX_CACHE_INTERMEDIATE_LIMIT", "1"}, {"STRIX_PREFIX_CACHE_REPLAY_TAIL", "64"}};

@@ -3511,6 +3511,42 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
             http.serve_prefill_notice.find("measured-prefill-call-cost") != std::string::npos &&
             numerical_profile_pair(http.options).prefill == numerical_profile_pair(cli.options).prefill,
             "HTTP admits measured T32768 with the same prefill arithmetic");
+        // The automatic route keeps its memory checks. A cap applies to the measured trial, the
+        // default and the fallback ladder on both surfaces, even when a wider tile would fit.
+        for (const auto cap : {2048U, 3000U, 8192U, 16384U}) {
+            const auto tile = cap == 3000U ? 2048U : cap;
+            auto a = prompt, b = server;
+            a.environment["STRIX_PROMPT_TILE_MAX"] = b.environment["STRIX_PROMPT_TILE_MAX"] = std::to_string(cap);
+            const auto c = resolve(a, measured_memory);
+            const auto h = resolve(b, measured_memory);
+            expect(c.admitted && c.options.known_prefix_prefill_rows == tile && h.options.known_prefix_prefill_rows == tile &&
+                h.serve_prefill_notice.find("tile-max=" + std::to_string(cap)) != std::string::npos &&
+                h.options.context_tokens == server.options.context_tokens &&
+                numerical_profile_pair(h.options).prefill == numerical_profile_pair(http.options).prefill &&
+                numerical_profile_pair(c.options).prefill == numerical_profile_pair(cli.options).prefill,
+                "CLI and server automatic tile bound preserves capacity and arithmetic policy");
+            const auto json = serve::parse_json(effective_config_json(h));
+            const auto* receipt = json.find("prompt_tile_limit");
+            expect(receipt && receipt->find("rows")->as_int() == cap && receipt->find("automatic")->as_bool() &&
+                json.find("serve_automatic_prefill")->as_bool() && json.find("T")->as_int() == tile,
+                "server reports requested cap and admitted tile separately");
+        }
+        {
+            auto bounded = server;
+            bounded.environment["STRIX_PROMPT_TILE_MAX"] = "8192";
+            bounded.environment["STRIX_QPF2K_T16K"] = "1";
+            auto tight = measured_memory;
+            tight.estimate = [&](const Options& options) {
+                auto required = estimate(options);
+                if (options.known_prefix_prefill_rows >= 8192U) required.workspace = 128U * gib_bytes;
+                return required;
+            };
+            const auto fallback = resolve(bounded, tight);
+            expect(fallback.options.known_prefix_prefill_rows == 4096U && !fallback.t16k_policy_source &&
+                fallback.serve_prefill_notice.find("T8192:memory") != std::string::npos &&
+                fallback.serve_prefill_notice.find("T16384:STRIX_PROMPT_TILE_MAX") != std::string::npos,
+                "a limit cannot bypass the memory check or the smaller fallback");
+        }
         measured_memory.estimate = [&](const Options& options) {
             auto required = estimate(options);
             if (options.known_prefix_prefill_rows == 32768U) required.workspace = 128U * gib_bytes;
