@@ -410,6 +410,23 @@ void dry_arguments() {
         check(different == capture_token, "dry walk must find a baked token");
     }
 }
+void retained_widths() {
+    struct Pair { unsigned prefix = 0, suffix = 0; };
+    ex::WidthGraphLru<unsigned, Pair, 8> cache;
+    for (unsigned width = 1; width <= 8; ++width) cache.touch(width) = {width, width + 10};
+    auto* eight = cache.find(8);
+    auto* three = cache.find(3);
+    check(eight && three && cache.find(8) == eight && !cache.find(9), "installed replay across widths");
+    cache.resize_limit(2);
+    check(cache.size() == 2 && cache.find(3) == three && three->suffix == 13 && cache.find(8) == eight &&
+          !cache.find(7) && cache.stats().evictions == 6, "trim retains complete recent programs");
+    cache.resize_limit(8);
+    cache.touch(7).prefix = 17;
+    check(cache.find(8) == eight && cache.stats().recaptures == 1, "grow without recapturing a hot width");
+    cache.erase_if([](unsigned width) { return width == 3; });
+    check(!cache.find(3) && cache.find(8) == eight, "physical invalidation is selective");
+}
+
 void lru_pressure_counters() {
     // Telemetry observes the LRU without changing it: a recapture is a miss on a key evicted for room,
     // never a cold miss or a miss after invalidation, and it is charged to the route in scope.
@@ -480,6 +497,7 @@ int main() try {
     wide_descriptor();
     wide_round_replay();
     keyed_widths();
+    retained_widths();
     lru_pressure_counters();
     dry_arguments();
     return 0;

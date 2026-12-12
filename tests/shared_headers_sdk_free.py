@@ -49,6 +49,7 @@ NATIVE_HEADERS = {
     "include/strix/dist/gpu_direct.hpp",
     "include/strix/dist/gpu_direct_copy.hpp",
     "include/strix/dist/host_copy.hpp",
+    "include/strix/dist/lockstep_link_hip.hpp",  # Native HIP stream and transport binding.
     "include/strix/dist/staged_ready_hip.hpp",
     "include/strix/dist/staged_ready_kernels.hpp",
     "include/strix/gdn_recurrent_layout_diagnostic.hpp",

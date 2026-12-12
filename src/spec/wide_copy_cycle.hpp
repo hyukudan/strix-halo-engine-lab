@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/dispatch_resources.hpp"
+#include "strix/spec/verify/wide_prefix.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include "strix/host_phase_timing.hpp"
@@ -19,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace strix::spec {
@@ -42,12 +44,10 @@ namespace strix::spec {
 //  3. all rows accepted: rows 0..rows-1 stay committed, the last row is adopted as the pending ticket and the
 //     greedy runtime publishes the cycle (finish_wide_cycle: predictor teacher rows from the tapped hidden rows,
 //     the context drafter's finish_cycle);
-//  4. otherwise (k accepted rows, or an EOS before the last row) the wide cycle is ABANDONED: the snapshot and
-//     the host session are restored (the pre-cycle committed frontier exactly), the owners' pools invalidated,
-//     and the greedy runtime returns to its pre-proposal state (abandon_wide_cycle: nothing committed, the
-//     predictor untouched, the drafter scores the proposal against the target's rows 0..k). cycle() returns
-//     nullopt and the caller runs the ordinary cycle, whose copy-first windows re-cover the accepted prefix. No
-//     wide cycle is proposed again until the committed frontier passes the rejected row.
+//  4. on divergence restore the complete mutable checkpoint and invalidate pooled views.
+//     With prefix commit enabled, consume only the verified inputs on the serial target.
+//     The resulting ticket and teacher taps are authoritative. Otherwise the ordinary
+//     cycle starts at the restored base. A failed replay never publishes a prefix.
 // On HIP the tiled rows were measured to give full-vocabulary logits bit-identical to serial decode rows at the decode
 // frontier (tests/hip_mtp_wide_cost.hpp); STRIX_MTP_WIDE_GATE=1 (tests/hip_mtp_wide_gate.hpp) checks this path
 // against the serial oracle. Single requests only (not cohort/batched routes).
@@ -65,6 +65,7 @@ public:
     // and none committed (abandoned_rows_wasted); host wall ms of committed and of abandoned wide cycles.
     // abandon_rows: per abandoned forward, the rows accepted before the rejected one (n - 1 of the emitted rows).
     struct Stats {std::uint64_t cycles=0,rows_accepted=0,abandoned=0,abandoned_rows_wasted=0;double ms_committed=0.0,ms_abandoned=0.0;
+        std::uint64_t partial=0,replayed_rows=0;
         std::vector<std::uint32_t> abandon_rows;};
     // One configured wide size: its tiled owner and its own counters.
     struct Size {std::shared_ptr<Owner> owner;std::uint32_t rows=0;Stats stats;};
@@ -73,8 +74,9 @@ public:
     // owners: one tiled all-rows owner per wide size, strictly descending rows. They share one state snapshot and
     // one hidden-row buffer sized for the largest.
     MtpWideCopyCycle(std::vector<std::shared_ptr<Owner>> owners,Target& target,
-        const ExecutionRuntimeResources& resources)
-        :target_(target),resources_(resources) {
+        const ExecutionRuntimeResources& resources,
+        bool prefix_commit=envcfg::flag("STRIX_MTP_WIDE_PREFIX_COMMIT",false))
+        :target_(target),resources_(resources),prefix_commit_(prefix_commit) {
         if(owners.empty() || !resources_.session_state_layout || !resources_.session_state_memory)
             throw std::invalid_argument("MTP wide copy verify requires its tiled owners and the session state");
         for(auto& owner:owners) {
@@ -124,13 +126,15 @@ public:
         Stats t;
         for(const auto& size:sizes_) {
             t.cycles+=size.stats.cycles;t.rows_accepted+=size.stats.rows_accepted;t.abandoned+=size.stats.abandoned;
+            t.partial+=size.stats.partial;t.replayed_rows+=size.stats.replayed_rows;
             t.abandoned_rows_wasted+=size.stats.abandoned_rows_wasted;
             t.ms_committed+=size.stats.ms_committed;t.ms_abandoned+=size.stats.ms_abandoned;
         }
         return t;
     }
     void set_row_logits(RowLogits sink) {row_logits_=std::move(sink);}
-    // One committed wide cycle when the greedy runtime proposes one and the target accepts every row, else nullopt
+    [[nodiscard]] bool prefix_commit() const noexcept { return prefix_commit_; }
+    // One committed wide cycle on full acceptance or certified partial replay, else nullopt
     // with the committed state unchanged (the caller runs the ordinary cycle). Sizes are tried largest first: the
     // first whose rows-1 token proposal succeeds runs. forced (the gate's fixed proposal) selects the size of
     // forced.size() + 1 rows.
@@ -155,6 +159,15 @@ public:
         host_phase_mark("w0 wide start",true); // STRIX_CYCLE_TIMING: wide cycle phases
         auto& session=greedy.target_session();
         auto* verifier=greedy.window_verifier();
+        std::optional<std::remove_cvref_t<decltype(session)>> checkpoint;
+        bool dirty=false;
+        const auto restore_base=[&] {
+            dirty=false;  // never retry a failed restore on an uncertain stream
+            restore();
+            session=*checkpoint;
+            owner.discard_deferred();
+            verifier->flush_pending_window();
+        };
         try {
             if(proposal.size()+1U!=wide_rows || !verifier) throw std::logic_error("MTP wide proposal does not fill the wide owner");
             std::vector<std::uint32_t> inputs{initial.predicted_token()};
@@ -163,8 +176,9 @@ public:
             verifier->flush_pending_window();
             owner.discard_deferred();
             Backend::synchronize_device("MTP wide cycle start fence");
-            const auto base=session;
+            const auto& base=checkpoint.emplace(session);
             snapshot();
+            dirty=true;
             host_phase_mark("w1 flush+snapshot");
             const auto result=[&] {
                 owner.set_prefill_step_observer(observer(wide_rows));
@@ -202,17 +216,37 @@ public:
                         throw std::logic_error("MTP wide device greedy row differs from the host selection");
                     emitted.push_back((*device_tokens)[r]);
                 } else emitted.push_back(select_greedy_token(logits_,vocab_));
-                if(r+1U==wide_rows || is_eos(emitted.back()) || emitted.back()!=inputs[r+1U]) break;
+                if(r+1U==wide_rows || r+1U==budget || is_eos(emitted.back()) || emitted.back()!=inputs[r+1U]) break;
             }
             const auto n=static_cast<std::uint32_t>(emitted.size());
             host_phase_mark("w3 logits+select");
-            if(n<wide_rows) {
-                // Abandon: the pre-cycle committed frontier exactly; nothing of this cycle is committed.
-                restore();
-                session=base;
-                owner.discard_deferred();
-                // Restoring target bytes also requires unconditional QSA invalidation.
-                verifier->flush_pending_window();
+            Ticket final_target;
+            const auto rollback=[&] {
+                final_target={};
+                restore_base();
+            };
+            const auto replay=[&](std::size_t row,std::uint32_t token,std::uint32_t expected) {
+                dirty=true;
+                auto ticket=greedy.replay_wide_row(token);
+                if(!ticket.valid() || ticket.predicted_token()!=expected ||
+                   ticket.source_position()!=base.next_position+row ||
+                   session.next_position!=base.next_position+row+1U ||
+                   session.committed_tokens!=base.committed_tokens+row+1U ||
+                   session.health!=SerialSessionHealth::ready ||
+                   (digest && ticket.terminal_logits_digest()!=row_digests[row])) return false;
+                if(row+1U==n) {
+                    final_target=std::move(ticket);
+                } else {
+                    // Reuse the preallocated tap arena. Finish the copy before the
+                    // serial ticket releases its slot for the next target row.
+                    Backend::copy_device(hidden_+row*width_,reinterpret_cast<const void*>(ticket.view().address),
+                        static_cast<std::size_t>(width_),target_.stream(),"MTP wide prefix teacher row");
+                    Backend::synchronize_stream(target_.stream(),"MTP wide prefix teacher completion");
+                }
+                return true;
+            };
+            const auto committed=commit_wide_prefix(inputs,emitted,budget,eos,prefix_commit_,rollback,replay);
+            if(committed==WideCommit::restored) {
                 verifier->skip_cycle_sample();
                 host_phase_mark("w4 abandon restore");
                 greedy.abandon_wide_cycle(emitted);
@@ -227,17 +261,26 @@ public:
             }
             std::vector<DeviceView> views{initial.view()};
             for(std::uint32_t r=0;r+1U<n;++r) views.push_back(view(r));
-            auto final_target=target_.adopt_prefill_row(session,inputs.back(),view(wide_rows-1U),logits_,target_.model().rotary_identity());
+            if(committed==WideCommit::full)
+                final_target=target_.adopt_prefill_row(session,inputs.back(),view(wide_rows-1U),logits_,target_.model().rotary_identity());
             host_phase_mark("w4 adopt");
             verifier->skip_cycle_sample();
+            // From here a failed predictor publication poisons the runtime.
+            // A target-only rollback would leave the two frontiers inconsistent.
+            dirty=false;
             auto out=greedy.finish_wide_cycle(initial,std::move(final_target),views,
-                std::span<const std::uint32_t>(inputs).first(n),std::move(emitted),wide_rows-1U,wide_rows,budget,eos);
+                std::span<const std::uint32_t>(inputs).first(n),std::move(emitted),std::min(n,wide_rows-1U),wide_rows,budget,eos);
             out.output_logits_digests=std::move(row_digests);
             host_phase_mark("w5 predictor prime+finish");
+            if(committed==WideCommit::prefix) {++size_stats.partial;size_stats.replayed_rows+=n;}
             ++size_stats.cycles;size_stats.rows_accepted+=out.accepted_candidates;
             size_stats.ms_committed+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             return out;
-        } catch(...) {greedy.fail_cycle();throw;}
+        } catch(...) {
+            greedy.fail_cycle();
+            if(dirty) restore_base();
+            throw;
+        }
     }
 private:
     void release_allocations() noexcept {
@@ -314,5 +357,6 @@ private:
     std::uint64_t greedy_bytes_=0;
     GreedyReply* replies_=nullptr;
     RowLogits row_logits_;
+    bool prefix_commit_;
 };
 } // namespace strix::spec
