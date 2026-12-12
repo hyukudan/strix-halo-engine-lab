@@ -173,10 +173,16 @@ engine never fetches the drafter. It has two arms.
 
 ```sh
 # speculation (MTP route, drafter bundle beside the model)
-strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --dflash DIR
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --profile fast --dflash DIR --dflash-speculate
 # acceptance arm, for an A/B of the same proposals without a verify window
 strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --no-mtp --dflash DIR --dflash-score-only
 ```
+
+For a recognized target, omitting `--profile` selects EXACT. With MTP active, select the
+speculation arm explicitly to keep that tier. Use `--no-mtp` for the scoring arm.
+The [optional post-mix schedules](../engine/speculative/block-drafter-levers.md#post-mix-storage-copies-and-draft-width)
+remain off by default. Check `dflash_schedule_requests` in `--print-effective-config` and the
+live `strix-dflash-head/v1` receipt after shutdown.
 
 Status: implemented, compiled and host-tested. The tap row the checkpoint was trained on is
 **not established** (see [tap point](#tap-point)): no acceptance or speed number is published
