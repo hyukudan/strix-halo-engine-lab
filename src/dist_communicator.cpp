@@ -2919,6 +2919,13 @@ void Communicator::configure_routes() {
                                                                          std::to_string(max_bytes_) + ")");
     stats_ = CommunicatorStats{};
 }
+void Communicator::enable_lockstep_gpu_routes() {
+    if (direct_) set_routes("32768:gpu:1,262144:gpu:2,inf:gpu:" + std::to_string(direct_->rings()));
+}
+void Communicator::set_next_direct_hint(std::size_t next_bytes) noexcept {
+    hinted_ = true;
+    next_hint_ = next_bytes;
+}
 void Communicator::set_routes(const std::string& table) {
     if (!direct_) throw std::logic_error("dist routes: no device exchange");
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
@@ -3175,7 +3182,9 @@ void Communicator::start_direct_chunk(hipStream_t stream, std::size_t offset, st
     const auto n = std::min(chunk, direct_bytes_ - offset);
     // After the final chunk, predict the first chunk of another message of this size.
     const auto remaining = direct_bytes_ - offset - n;
-    const auto after = remaining ? std::min(chunk, remaining) : chunk;
+    const auto after = remaining ? std::min(chunk, remaining) :
+        hinted_ ? std::min(next_hint_, chunk) : chunk;
+    if (!remaining) hinted_ = false;
     direct_->use_rings(direct_offset_ ? mix_rings_ : route(n).rings);
     direct_hint(after, direct_offset_ ? mix_rings_ : route(after).rings);
     direct_->start(stream, direct_local_ ? static_cast<const std::byte*>(direct_local_) + offset : nullptr, n,
@@ -3211,6 +3220,7 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
     if (trace_pending_) flush_trace();
+    if (hinted_ && (!direct_ || !bytes || !route(bytes).direct)) hinted_ = false;
     if (direct_ && bytes > 0U && route(bytes).direct) {
         // Device to device. The kernel checks each operation's framing (epoch, sequence, size, slot); the identity
         // of the collective (plan, request, tag, layer) and a checksum of the payload travel in-band and are checked
@@ -3231,7 +3241,13 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
         if (host) start_host(stream, local, host);
         if (direct_bytes_ <= capacity) {
             direct_->use_rings(r.rings);
-            direct_hint(direct_bytes_, r.rings); // the next message on the rings is likely this size again
+            if (hinted_) {
+                const auto next = next_hint_ > capacity ? chunk : next_hint_;
+                direct_hint(next, next ? route(next).rings : r.rings);
+                hinted_ = false;
+            } else {
+                direct_hint(direct_bytes_, r.rings);
+            }
             direct_->start(stream, direct_local_, direct_bytes_, ExchangeIdentity{group_.plan, tag.request, tag.kind, tag.layer});
         } else if (direct_chunk_overlap_) {
             start_direct_chunk(stream, 0, chunk);

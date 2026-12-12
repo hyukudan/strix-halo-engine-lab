@@ -417,6 +417,16 @@ public:
                                                const session::EmbedSplice& splice);
     [[nodiscard]] static constexpr unsigned embed_width() noexcept { return Model::hidden_width; }
 
+#if defined(__HIPCC__)
+    // Eager greedy decode and verify only. A producer writes native replies
+    // on the decoder stream before the ordinary commit fence.
+    using EagerHead = std::function<void(const float*, unsigned, HipGreedyRowsReply*, hipStream_t)>;
+    void set_eager_head(EagerHead head) {
+        if (head && (backend_.programs().step_graphs() || window_programs()))
+            throw std::logic_error("external head requires eager programs");
+        eager_head_ = std::move(head);
+    }
+#endif
     // External stateless head on a dedicated eager session. The returned device
     // row remains valid until the next append. Never replay a graph with a bound head.
     [[nodiscard]] std::span<const float> decode_hidden(unsigned token) {
@@ -3249,6 +3259,9 @@ private:
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
     bool fixed_decode_weight_image_ = false;
+#if defined(__HIPCC__)
+    EagerHead eager_head_;
+#endif
     core::ResidentGreedy greedy_;
     std::optional<core::ResidentGreedyTop2> greedy_top2_;
     CohortVerifyWork decode_advance_work_{};

@@ -45,6 +45,10 @@ NATIVE_HEADERS = {
     "include/strix/serve/step_family_timer_device.hpp",  # CUDA/HIP stamp kernel of the step family timer.
     "include/strix/device/width_graphs.hpp",
     "include/strix/dist/communicator_hip.hpp",
+    "include/strix/dist/lockstep_link_hip.hpp",  # Stream-ordered HIP exchange.
+    "include/strix/dist/lockstep_head_hip.hpp",  # HIP split greedy projection.
+    "src/moe_core/expert_window_scan_hip.hpp",  # Shared HIP expert mask scan.
+    "src/moe_core/lockstep_ep_hip.hpp",  # HIP partition, wire packing and combine.
     "include/strix/dist/cooperative_channel_hip.hpp",  # HIP async cooperative channel and device frame publish helper.
     "include/strix/dist/gpu_direct.hpp",
     "include/strix/dist/gpu_direct_copy.hpp",

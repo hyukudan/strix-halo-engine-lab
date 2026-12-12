@@ -4,6 +4,7 @@
 #include "strix/dist/cooperative_channel_hip.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/link_layout.hpp"
+#include "strix/dist/lockstep_link_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/hip_check.hpp"
 
@@ -30,13 +31,13 @@ struct Buffers {
     hipEvent_t begin{}, computed{}, end{};
     void* send{};
     void* recv{};
-    void init() {
+    void init(std::size_t bytes = capacity) {
         hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         hip_check(hipEventCreate(&begin));
         hip_check(hipEventCreate(&end));
         hip_check(hipEventCreate(&computed));
-        hip_check(hipMalloc(&send, capacity));
-        hip_check(hipMalloc(&recv, capacity));
+        hip_check(hipMalloc(&send, bytes));
+        hip_check(hipMalloc(&recv, bytes));
     }
     ~Buffers() {
         if (computed) (void)hipEventDestroy(computed);
@@ -84,6 +85,71 @@ __global__ void echo_pattern(coop::Frame frame, const unsigned* input, strix::di
     for (unsigned j = threadIdx.x; j < frame.reply_bytes / 4U; j += blockDim.x)
         static_cast<unsigned*>(tx.data)[j] = input[j % (frame.bytes / 4U)];
     coop::publish_frame(tx);
+}
+
+// Measure a complete GPU pass. Subtract the programmed wall-clock work and
+// amortize the exposed remainder (including dispatch gaps) over 49 messages.
+int lockstep_ep2(unsigned rank, const std::string& transport, unsigned count, unsigned warmup) {
+    using namespace strix::dist;
+    constexpr std::array payloads{4608U, 16384U, 36864U, 65536U, 167936U, 331776U};
+    OpenTransportOptions opts;
+    opts.usb.rank = rank;
+    auto opened = open_transport(transport, opts);
+    const auto layout = classify_link(opened.usb4_topology.streams, bool(opened.direct)).key();
+    std::fprintf(stderr, "%s layout=%s\n", opened.receipt.c_str(), layout.c_str());
+    Buffers b;
+    b.init(payloads.back());
+    lockstep::LockstepLink link(std::move(opened), rank, payloads.back(), b.stream);
+    PairAbortOnUnwind guard(&link.transport(), rank);
+    const std::array config{count, warmup, unsigned(transport == "usb4gpu")};
+    auto peer = config;
+    link.exchange_host(std::as_bytes(std::span(config)), std::as_writable_bytes(std::span(peer)));
+    if (peer != config) throw std::runtime_error("lockstep benchmark configuration mismatch");
+    int device{}, khz{};
+    hip_check(hipGetDevice(&device));
+    hip_check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device));
+    if (khz <= 0) throw std::runtime_error("missing GPU wall clock rate");
+    for (const auto bytes : payloads) {
+        Samples samples(count);
+        for (unsigned i = 0; i < warmup + count; ++i) {
+            hip_check(hipMemsetAsync(b.send, int((i + rank) % 251U), bytes, b.stream));
+            hip_check(hipEventRecord(b.begin, b.stream));
+            std::uint64_t work = 0;
+            for (unsigned j = 0; j < 49U; ++j) {
+                const auto ticks = std::uint64_t(khz) * (150U + (j % 5U) * 50U) / 1000U;
+                work += ticks;
+                compute_delay<<<1, 64, 0, b.stream>>>(ticks);
+                hip_check(hipGetLastError());
+                const auto next = j == 47U ? 128U : j == 48U && i + 1U == warmup + count ? 0U : bytes;
+                link.exchange(b.stream, b.send, b.recv, j == 48U ? 128U : bytes, next,
+                              {j == 48U ? 3U : 2U, j, i});
+            }
+            hip_check(hipEventRecord(b.end, b.stream));
+            hip_check(hipEventSynchronize(b.end));
+            link.check();
+            if (i >= warmup) {
+                float ms{};
+                hip_check(hipEventElapsedTime(&ms, b.begin, b.end));
+                samples.gpu.push_back(double(ms) * 1000.);
+                samples.idle.push_back((samples.gpu.back() - double(work) * 1000. / khz) / 49.);
+            }
+        }
+        link.quiesce(b.stream);
+        std::vector<unsigned char> check(bytes);
+        hip_check(hipMemcpy(check.data(), b.recv, bytes, hipMemcpyDeviceToHost));
+        const auto expected = (count + warmup - rank) % 251U;
+        if (!std::all_of(check.begin(), check.end(), [expected](unsigned char v) { return v == expected; }))
+            throw std::runtime_error("lockstep payload mismatch");
+        std::printf("{\"rank\":%u,\"layout\":\"%s\",\"transport\":\"%s\",\"operation\":\"lockstep-ep2\","
+                    "\"bytes\":%u,\"samples\":%u,\"warmup\":%u,\"prepost_misses\":%llu",
+                    rank, layout.c_str(), transport.c_str(), bytes, count, warmup,
+                    static_cast<unsigned long long>(link.prepost_misses()));
+        Samples::report("gpu_total", samples.gpu);
+        Samples::report("exposed_wire", samples.idle);
+        std::puts("}");
+        std::fflush(stdout);
+    }
+    return 0;
 }
 
 int asymmetric(unsigned rank, const std::string& transport, unsigned count, unsigned warmup, unsigned spin) {
@@ -188,8 +254,9 @@ int main(int argc, char** argv) try {
     }
     if (rank > 1 || !count || (transport != "usb4auto" && transport != "usb4gpu"))
         throw std::invalid_argument("--rank 0|1 [--transport usb4auto|usb4gpu] [--samples N] [--warmup N]");
+    if (mode == "lockstep-ep2") return lockstep_ep2(rank, transport, count, warmup);
     if (mode == "asymmetric-overlap") return asymmetric(rank, transport, count, warmup, spin);
-    if (mode != "spaced") throw std::invalid_argument("--mode spaced|asymmetric-overlap");
+    if (mode != "spaced") throw std::invalid_argument("--mode spaced|asymmetric-overlap|lockstep-ep2");
     OpenTransportOptions opts;
     opts.usb.rank = rank;
     auto opened = open_transport(transport, opts);

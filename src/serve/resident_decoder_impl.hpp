@@ -2853,6 +2853,14 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                 // Batch scored verify windows on the single-row arithmetic. A single pick stays in the loop below.
                 bool rows_head = false;
 #if defined(__HIPCC__)
+                if (eager_head_ && !prefill && pick_next && !scores_read && !need_scores) {
+                    if (window || device_only || backend_.programs().step_graphs())
+                        throw std::logic_error("external head cannot replay a program");
+                    greedy.enqueue_produced_rows(head_rows, [&](HipGreedyRowsReply* replies) {
+                        eager_head_(tail.data(), head_rows, replies, stream_.get());
+                    });
+                    return;
+                }
                 if (lanes_screened) {
                     greedy.enqueue_produced_rows(static_cast<unsigned>(head_rows), [&](HipGreedyRowsReply* replies) {
                         return screen_->enqueue_lanes(tail.data(), static_cast<unsigned>(head_rows), Model::hidden_width,
