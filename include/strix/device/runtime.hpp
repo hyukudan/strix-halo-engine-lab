@@ -31,14 +31,23 @@
 #include "strix/serve/step_family_timer_device.hpp"
 #endif
 
+#include "strix/cuda/arch/native_images.hpp"
 #include "strix/device/declaration.hpp"
 #include "strix/session/step_replay.hpp"
+
+#include <optional>
+#include <string_view>
 
 namespace strix::device {
 
 struct Capabilities {
     int major = 0, minor = 0;  // compute capability; zero when unavailable
     bool pdl = false, clusters = false;
+    // Unspecified images describe a host catalogue inquiry. A runtime query always
+    // provides the module manifest, including an empty one for an unsupported build.
+    std::optional<cuda::arch::ModuleImages> module{};
+    std::string_view hip_arch{};
+    unsigned wave_size = 0;
 };
 
 // Non-owning runtime binding of an already resolved descriptor. No enumeration or device selection.

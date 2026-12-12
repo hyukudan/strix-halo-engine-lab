@@ -100,7 +100,7 @@ inline constexpr Row kTable[] = {
 
 [[nodiscard]] constexpr const Row* find(ExpertWeights weights, lowprec::DeviceCaps caps, Regime regime) noexcept {
     for (const Row& row : kTable) {
-        if (row.weights != weights || row.device != caps.device || row.regime != regime) continue;
+        if (row.weights != weights || !lowprec::matches_device(row.device, caps.device) || row.regime != regime) continue;
         if (row.body == Body::grouped_w4a4 && !caps.supports(lowprec::MatrixClass::nvfp4)) return nullptr;
         if (row.body == Body::grouped_mxfp8 && !caps.supports(lowprec::MatrixClass::fp8_e4m3)) return nullptr;
         if (row.body == Body::grouped_iu4a4 && !caps.supports(lowprec::MatrixClass::iu4)) return nullptr;

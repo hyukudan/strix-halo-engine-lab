@@ -36,7 +36,7 @@ inline constexpr PrefillGemmCapability kPrefillGemmCapabilities[]{
 
 [[nodiscard]] constexpr bool has_prefill_gemm(PrefillGemm body, DeviceCaps caps) noexcept {
     for (const auto& entry : kPrefillGemmCapabilities)
-        if (entry.body == body && entry.device == caps.device && caps.supports(entry.matrix)) return true;
+        if (entry.body == body && matches_device(entry.device, caps.device) && caps.supports(entry.matrix)) return true;
     return false;
 }
 

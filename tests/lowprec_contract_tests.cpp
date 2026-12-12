@@ -83,6 +83,19 @@ void devices() {
     check(kHip.instruction_tile(iu8) == InstructionTile{16, 16, 16} &&
               kCuda.instruction_tile(nvfp4) == InstructionTile{16, 8, 64} &&
               kHip.instruction_tile(fp8_e4m3) == InstructionTile{}, "instruction tile follows the admitted class");
+    check(device_for_sm(12, 0) == Device::sm_120 && device_for_sm(12, 1) == Device::sm_121 &&
+              device_for_sm(12, 2) == Device::unknown &&
+              capabilities(Device::sm_121).instruction_tile(nvfp4) == kCuda.instruction_tile(nvfp4),
+          "shared instruction shapes retain exact SM identities");
+    check(device_for_gfx("gfx1150") == Device::gfx1150 && device_for_gfx("gfx1151:xnack-") == Device::gfx1151 &&
+              device_for_gfx("gfx1152") == Device::gfx1152 && device_for_gfx("gfx1153") == Device::gfx1153 &&
+              device_for_gfx("gfx1159") == Device::unknown, "distinct and unknown RDNA 3.5 targets");
+    for (const auto target : {Device::gfx1150, Device::gfx1151, Device::gfx1152, Device::gfx1153}) {
+        const auto caps = capabilities(target);
+        check(caps.device == target && caps.supports(iu4) && !caps.supports(fp8_e4m3) &&
+                  matches_device(Device::rdna35, target) && has_prefill_gemm(PrefillGemm::grouped_iu4a4, caps),
+              "explicit family-wide IU4 bodies remain available on RDNA 3.5");
+    }
     check(device_for_gfx("gfx11510") == Device::unknown && device_for_sm(13, 0) == Device::unknown &&
               !kCuda.supports(none) && !kCuda.supports(static_cast<MatrixClass>(255)), "unknown classes fail closed");
 }

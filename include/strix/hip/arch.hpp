@@ -73,8 +73,21 @@ constexpr const ArchCaps& caps(Target t) {
     return kUnknown;
 }
 
+// A target ID can qualify its ISA with signed features. Refuse malformed or
+// conflicting qualifiers before using the base ISA to select a kernel.
 constexpr std::string_view base_name(std::string_view name) {
-    return name.substr(0, name.find(':'));
+    const auto base = name.substr(0, name.find(':'));
+    name.remove_prefix(base.size());
+    bool xnack = false, sramecc = false;
+    while (!name.empty()) {
+        name.remove_prefix(1);
+        const auto feature = name.substr(0, name.find(':'));
+        if (!xnack && (feature == "xnack+" || feature == "xnack-")) xnack = true;
+        else if (!sramecc && (feature == "sramecc+" || feature == "sramecc-")) sramecc = true;
+        else return {};
+        name.remove_prefix(feature.size());
+    }
+    return base;
 }
 
 constexpr Target target_from_name(std::string_view name) {

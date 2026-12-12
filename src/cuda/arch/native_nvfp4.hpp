@@ -11,18 +11,7 @@ namespace strix::cuda::arch {
 // The build can link portable and native libraries in the same process.
 [[maybe_unused]] static cudaError_t native_nvfp4_status() {
 #if defined(STRIX_CUDA_NATIVE_NVFP4)
-    constexpr NativeNvfp4Images images{
-#if defined(STRIX_CUDA_NVFP4_SM120)
-        true,
-#else
-        false,
-#endif
-#if defined(STRIX_CUDA_NVFP4_SM121)
-        true,
-#else
-        false,
-#endif
-    };
+    constexpr auto images = module_images().nvfp4;
     static std::atomic<int> cache[64]{};  // 0 unknown, 1 supported, 2 unsupported
     int device = 0;
     if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;

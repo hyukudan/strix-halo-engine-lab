@@ -52,17 +52,23 @@ std::vector<OperationCapability> operation_capabilities(OperationKey key) {
     ArchMask arch;
     switch (key.device) {
         case Device::gfx1151: backend = Backend::hip; arch = ArchMask::gfx1151; break;
+        case Device::sm_89: backend = Backend::cuda; arch = ArchMask::sm89; break;
         case Device::sm_120: backend = Backend::cuda; arch = ArchMask::sm120; break;
+        case Device::sm_121: backend = Backend::cuda; arch = ArchMask::sm121; break;
         default: return {};
     }
 
     std::vector<OperationCapability> result;
-    for (const auto& entry : exec::Catalog::builtin_entries(backend)) {
-        const auto& candidate = entry.key;
-        if ((entry.arch & arch) == ArchMask::none || candidate.op != key.operation ||
+    const auto& catalog = exec::Catalog::builtin(backend);
+    for (const auto& row : exec::Catalog::builtin_entries(backend)) {
+        const auto& candidate = row.key;
+        if (candidate.op != key.operation ||
             candidate.act != key.activation || candidate.weight.name != storage.name ||
             candidate.weight.revision != storage.revision) continue;
 
+        const auto variants = catalog.find(candidate, arch);
+        if (variants.empty()) continue;
+        const auto& entry = *variants.front();
         const bool gated = tiled_nvfp4 || entry.exact == lever::Exactness::bit_changing;
         if (gated && key.tier == Tier::exact) continue;
         if (tiled_nvfp4 && key.tier != Tier::turbo) continue;

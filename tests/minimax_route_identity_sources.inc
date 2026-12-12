@@ -282,7 +282,7 @@
 {"src/moe_core/exl3_trellis.hpp", 0x527b1af487b2a7c9ULL},
 {"src/moe_core/expert_activation.hpp", 0x9a19cd053ccd83fcULL},
 {"src/moe_core/expert_batch_decode_plan.hpp", 0x01d0477d5a640875ULL},
-{"src/moe_core/expert_gemm_select.hpp", 0x9704bc1f3074d102ULL},
+{"src/moe_core/expert_gemm_select.hpp", 0x665a38d9e4cb9a92ULL},
 {"src/moe_core/expert_major_plan.hpp", 0x80b777a004f8c7ceULL},
 {"src/moe_core/expert_rows_plan.hpp", 0x4b8d422cbb7d8dadULL},
 {"src/moe_core/expert_small_m.hpp", 0x50cf1b11af7cf7a1ULL},
