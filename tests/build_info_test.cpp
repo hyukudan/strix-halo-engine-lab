@@ -1,4 +1,5 @@
 #include "strix/build_info.hpp"
+#include "strix/preflight.hpp"
 #include "strix/serve/json.hpp"
 #include <iostream>
 #include <string>
@@ -14,7 +15,8 @@ int main() {
 #endif
     }
     catch(...) { std::cerr<<"Invalid build JSON\n";return 1; }
-    if(json!=strix::build_info() || json.find("\"format\":\"strix-build\"")==json.npos ||
+    if(json!=strix::build_info() || json!=strix::configured_build_info() ||
+        json.find("\"format\":\"strix-build\"")==json.npos ||
         json.find("\"revision\":1")==json.npos || json.find('/')!=json.npos ||
         json.find("C:")!=json.npos || json.find('\\')!=json.npos) return 1;
     // A cached HIP architecture is not an active target of a CPU-only build.

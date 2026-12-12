@@ -2,6 +2,7 @@
 #include "strix/linux_uma_observation.hpp"
 #include <functional>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace strix {
@@ -59,6 +60,9 @@ struct PreflightAssessment {
 [[nodiscard]] PreflightAssessment assess_preflight(const PreflightObservation&, const PreflightInput& = {},
     const PreflightObservation* previous = nullptr);
 [[nodiscard]] std::string render_preflight(const PreflightObservation&, const PreflightAssessment&);
+// Runtime readers share the configured literal owned by the startup diagnostics.
+// Keep the generated commit and dirty state out of the decoder translation unit.
+[[nodiscard]] std::string_view configured_build_info() noexcept;
 // Startup-only wrapper; disabled preflight performs no collection or provider calls.
 // Inspection runs (--print-effective-config) pass inspection=true: their combined
 // output carries exactly one configuration object, so nothing is emitted there.

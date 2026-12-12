@@ -4,7 +4,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     enable_testing()
 endif()
 get_filename_component(ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixPython.cmake")
+strix_find_python_interpreter(REQUIRED)
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ExtractFixture.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${ROOT}/src/hip_deepseek41_prefill.hip"

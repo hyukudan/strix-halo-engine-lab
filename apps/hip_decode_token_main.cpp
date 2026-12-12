@@ -43,7 +43,6 @@
 #include "qwen_deploy_provider.hpp"
 #include "qwen_model_description_hook.hpp"
 #include "strix/pair/stage_map_policy.hpp"
-#include "strix/build_info.hpp"
 #include "../src/model_graph/qwen_adapter.hpp"
 #include "qwen_yarn_registered_admission.hpp"
 #include "ple_resident_fallback.hpp"
@@ -5135,7 +5134,7 @@ static int run_decode_entry(
                   ? std::vector<std::uint32_t>{options.mtp.window_rows} : options.mtp.window_rows_set;
               std::vector<std::shared_ptr<strix::HipKnownPrefixWindow>> owners;
               strix::spec::MtpVerifyWidthProof width_identities;
-              const auto build = strix::build_info();
+              const auto build = strix::configured_build_info();
               const bool identified_build = build.find("\"git_sha\":\"") != std::string_view::npos &&
                   build.find("\"dirty\":true") == std::string_view::npos;
               const auto model_identity = strix::model_content_identity_hex(

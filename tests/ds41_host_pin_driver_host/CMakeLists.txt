@@ -4,7 +4,8 @@ project(strix_ds41_host_pin_driver_host LANGUAGES CXX)
 # ds41_prefill_driver.cu (no CUDA, no model) and the prefill matrix kit's failure handling.
 # Built from the top-level test tree; also configurable standalone.
 enable_testing()
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixPython.cmake")
+strix_find_python_interpreter(REQUIRED)
 find_program(STRIX_HOST_PIN_BASH bash)
 get_filename_component(STRIX_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS

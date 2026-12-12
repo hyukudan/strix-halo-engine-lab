@@ -41,8 +41,13 @@ string(SUBSTRING "${source}" ${start} ${length} binding)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/current_binding.inc" CONTENT "@binding@" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${QWEN_ROOT}/apps/hip_http_serve.hpp")
 
-add_executable(qwen_session_owner_tests replay_tests.cpp
-    "${QWEN_ROOT}/src/token_sampling.cpp" "${QWEN_ROOT}/src/spec/verify/speculation_rng.cpp")
+add_executable(qwen_session_owner_tests "${CMAKE_CURRENT_LIST_DIR}/replay_tests.cpp")
+if(TARGET strix_session_owner_sampling)
+    target_link_libraries(qwen_session_owner_tests PRIVATE strix_session_owner_sampling)
+else()
+    target_sources(qwen_session_owner_tests PRIVATE
+        "${QWEN_ROOT}/src/token_sampling.cpp" "${QWEN_ROOT}/src/spec/verify/speculation_rng.cpp")
+endif()
 target_include_directories(qwen_session_owner_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(qwen_session_owner_tests PRIVATE strix_native_batch_owner strix_serve)
 if(MSVC)

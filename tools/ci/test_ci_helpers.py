@@ -67,6 +67,46 @@ class Classify(unittest.TestCase):
             self.check([path], True, True)
 
 
+class Configure(unittest.TestCase):
+    def test_interpreter_reuse_is_local_to_a_successful_search(self):
+        helper = pathlib.Path(__file__).resolve().parents[2] / 'cmake/StrixPython.cmake'
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            # Count real module loads, including from a fresh configure of the same tree.
+            (src / 'FindPython3.cmake').write_text(
+                'file(APPEND "${CMAKE_BINARY_DIR}/loads" "x")\n'
+                'include("${CMAKE_ROOT}/Modules/FindPython3.cmake")\n')
+            (src / 'CMakeLists.txt').write_text('''\
+cmake_minimum_required(VERSION 3.20)
+project(interpreter NONE)
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}")
+include("${HELPER}")
+strix_find_python_interpreter(QUIET)
+strix_find_python_interpreter(REQUIRED)
+function(child)
+    strix_find_python_interpreter(QUIET)
+endfunction()
+child()
+set(Python3_ROOT_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+strix_find_python_interpreter(REQUIRED)
+set(Python3_Interpreter_FOUND FALSE)
+strix_find_python_interpreter(REQUIRED)
+if(NOT Python3_Interpreter_FOUND OR NOT TARGET Python3::Interpreter)
+    message(FATAL_ERROR "Interpreter results did not reach the caller")
+endif()
+''')
+            command = ['cmake', '-S', tmp, '-B', str(src / 'build'), '-G', 'Ninja',
+                       f'-DHELPER={helper.as_posix()}', f'-DPython3_EXECUTABLE={pathlib.Path(sys.executable).as_posix()}']
+            for attempt in (1, 2):
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((src / 'build/loads').read_text(), 'xxx' * attempt)
+            disabled = subprocess.run([*command, '-DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON'],
+                                      capture_output=True, text=True)
+            self.assertNotEqual(disabled.returncode, 0)
+            self.assertIn('CMAKE_DISABLE_FIND_PACKAGE_Python3', disabled.stderr)
+
+
 class Shard(unittest.TestCase):
     class Fake:
         def __init__(self, name):

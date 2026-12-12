@@ -19,7 +19,7 @@ if(BUILD_TESTING)
     set_tests_properties(strix-h3-image-pair-tests PROPERTIES LABELS "h3;cpu" TIMEOUT 120)
     add_executable(strix-h3-image-checkpoint-tests tests/h3/image/checkpoint_tests.cpp)
     target_link_libraries(strix-h3-image-checkpoint-tests PRIVATE strix_h3_block_ref)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
+    strix_find_python_interpreter(QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME strix-h3-image-pair-cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/h3/image/test_pair_cli.py" --binary $<TARGET_FILE:strix-h3-image>)
