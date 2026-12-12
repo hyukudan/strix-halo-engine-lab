@@ -20,7 +20,7 @@ inline std::uint64_t lookup_limit(std::uint64_t tokens) { return session::mark_l
 inline std::vector<std::uint64_t> capture_points(std::uint64_t tokens, std::uint32_t block,
     std::uint64_t restored, std::uint64_t stride, std::uint64_t root = 0,
     std::optional<std::uint64_t> max_intermediate = {},
-    std::span<const std::uint32_t> message_starts = {}, std::uint64_t replay_tail = 0U) {
+    std::span<const std::uint32_t> message_starts = {}, std::uint64_t replay_tail = 0U, bool mtp = true) {
     validate_block(block);
     if (stride && stride % block) throw std::invalid_argument("--prefix-cache-stride must be 0 or a multiple of --prefix-cache-block");
     session::MarkPlanRequest request;
@@ -36,6 +36,7 @@ inline std::vector<std::uint64_t> capture_points(std::uint64_t tokens, std::uint
     if (replay_tail && max_intermediate.value_or(0U)) {
         request.replay_tail = replay_tail;
         request.replay_grid = stride;
+        request.replay_lookahead = mtp;  // boundary_matches checks token p only with the predictor
         if (!stride) request.max_intermediate = 0U;
     }
     return session::plan_marks(request);

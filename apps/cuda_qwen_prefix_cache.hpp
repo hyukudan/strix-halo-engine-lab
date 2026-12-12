@@ -179,7 +179,7 @@ public:
             if (!p.stops.empty()) p.end = p.stops.back();
             p.selected = capture_points(n, settings_.block, restored, settings_.stride, root,
                                          settings_.max_intermediate, job.message_starts,
-                                         *settings_.max_intermediate ? serve::prefix_replay_tail() : 0U);
+                                         *settings_.max_intermediate ? serve::prefix_replay_tail() : 0U, mtp_);
         } else p.selected = p.stops;
         return p;
     }

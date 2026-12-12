@@ -367,6 +367,8 @@ void capture_schedule() {
                 }
     check(capture_points(64U, 4U, 0U, 8U, 0U, 1U, {}, 8U) == Marks{48U, 60U},
           "the latest existing stop strictly before the mutable suffix");
+    check(capture_points(64U, 4U, 0U, 8U, 0U, 1U, {}, 8U, false) == Marks{56U, 60U},
+          "the latest existing stop covering just the stable rows");
 }
 
 void option_parsing() {

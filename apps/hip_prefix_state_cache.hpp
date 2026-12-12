@@ -892,6 +892,8 @@ public:
         r.tail = 1;
         r.max_intermediate = limit;
         r.message_starts = message_starts;
+        // The shifted predictor segment ends before p. The store matches precisely [0, p).
+        r.replay_lookahead = false;
         if (*limit) r.replay_tail = serve::prefix_replay_tail();
         const std::array<std::uint64_t, 1> roots{prefix_root_capture(root, plan_n_, plan_.rows)};
         r.joiners = roots;
