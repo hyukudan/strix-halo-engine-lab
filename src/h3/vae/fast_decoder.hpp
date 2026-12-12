@@ -15,6 +15,9 @@
 // Image --fast-vae-fp16 uses vae::GpuDecoder(image=true) and the shared kernels;
 // this class retains the distilled video's windowed and temporal policy.
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -37,9 +40,37 @@ struct Geometry {
     } shift[2];
     int rows() const { return block_row0.back(); }
 };
+// Reject launch indices that cannot be represented, before multiplying a
+// user-supplied shape or allocating the attention lists. Each full temporal
+// block yields 17 frames. The last y grid index is a frame, not a row.
+constexpr bool admitted_shape(int t, int h, int w) {
+    constexpr auto max_index = std::numeric_limits<unsigned>::max();
+    constexpr auto max_frames = std::numeric_limits<std::uint16_t>::max();
+    if (t <= 0 || h <= 0 || w <= 0 || t > max_frames / 17 * 5) return false;
+    const auto hw = std::uint64_t(h) * std::uint64_t(w);
+    if (hw > max_index / (16U * 16U)) return false;  // 4 pixels/lane, 32-bit offset
+    const auto rows = std::uint64_t(t) * hw + std::uint64_t((t + 4) / 5) * kSuffix;
+    const auto padded = (rows + 63) / 64 * 64;
+    return padded * kHeads * 3 + 255 <= max_index;  // rms_rope grid numerator
+}
 Geometry build_geometry(int T, int H, int W);
 // rope table rows from ids: c, s FP16 values [rows][24]
 void rope_from_ids(const std::vector<float>& ids, int rows, std::vector<float>& c, std::vector<float>& s);
+
+// Indices in units of one 64-row-padded hidden plane. All launches use
+// one stream. Packed QKV (3 planes) must coexist with its RoPE outputs.
+// Attention retires Q/K/V before the next norm and gated FFN (4 planes).
+// At finalization the projection uses 1.5 planes and planar pixels at most 3.
+struct ScratchLayout {
+    unsigned x, a, qkv, o, gb, q, k, v, planes;
+    static constexpr ScratchLayout make(bool reuse) {
+        return reuse ? ScratchLayout{0, 6, 1, 1, 1, 4, 5, 6, 7}
+                     : ScratchLayout{0, 1, 2, 5, 6, 10, 11, 12, 13};
+    }
+    static constexpr std::size_t pitch(unsigned rows) {
+        return ((std::size_t(rows) + 63U) / 64U * 64U) * kDim;
+    }
+};
 
 class GpuDecoder {
 public:
@@ -49,9 +80,15 @@ public:
     GpuDecoder& operator=(const GpuDecoder&) = delete;
     // normalized FP16 latents [24][T][H][W] -> FP32 frames [3][4 T - 3 nb][16 H][16 W] in [0, 1]
     std::vector<float> decode(const H16& z_norm, int T, int H, int W, double* seconds = nullptr);
+    // Explicit device path for clip writers. Same clamp and truncation as
+    // conversion of the planar result, but only RGB24 crosses back to host.
+    std::vector<std::uint8_t> decode_rgb(const H16& z_norm, int T, int H, int W, double* seconds = nullptr);
+    bool device_finalize() const { return device_finalize_; }
     int frames(int T) const { return 4 * T - 3 * ((T + 4) / 5); }
 
 private:
+    std::vector<float> decode_impl(const H16&, int, int, int, double*, std::vector<std::uint8_t>*);
+    bool device_finalize_ = false, reuse_ = false;
     struct Dev;
     Dev* d_ = nullptr;
     HeadH head_;

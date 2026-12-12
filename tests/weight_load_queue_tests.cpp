@@ -1,4 +1,5 @@
 #include "core/weight_load_queue.hpp"
+#include "core/weight_upload_batch.hpp"
 #include "core/weight_slice_loader.hpp"
 
 #include <array>
@@ -195,6 +196,39 @@ private:
     Token next_ = 1;
     std::chrono::milliseconds delay_;
 };
+
+void batch_upload() {
+    HostUploader up(std::chrono::milliseconds(2));
+    std::array<std::array<std::uint32_t, 4>, 12> slabs{};
+    {
+        WeightLoadQueue queue(up, WeightLoadOptions{2, std::uint64_t{2} << 20});
+        for (unsigned i = 0; i < slabs.size(); ++i) {
+            std::uint32_t* first = nullptr;
+            std::uint32_t* second = nullptr;
+            WeightUploadBatch batch;
+            batch.append(first, 1, [i](std::uint8_t* p) { std::memcpy(p, &i, sizeof(i)); });
+            batch.append(second, 3, [i](std::uint8_t* p) { std::memset(p, static_cast<int>(i + 1), 12); });
+            require(batch.bytes() == 16, "batch footprint");
+            auto ticket = std::move(batch).bind(slabs[i].data());
+            require(first == slabs[i].data() && second == first + 1, "batch views set before submission");
+            queue.submit(std::move(ticket));
+        }
+        queue.publish();
+        require(queue.stats().upload_events == slabs.size(), "one event per batch");
+    }
+    for (unsigned i = 0; i < slabs.size(); ++i) {
+        require(slabs[i][0] == i, "batch first value");
+        for (unsigned j = 1; j < 4; ++j)
+            require(slabs[i][j] == (i + 1) * 0x01010101U, "batch captured values");
+    }
+    require(up.clean(), "batch released all staging");
+    WeightUploadBatch bad;
+    std::uint8_t* bytes = nullptr;
+    float* f = nullptr;
+    bad.append(bytes, 1, [](std::uint8_t*) {});
+    require(throws([&] { bad.append(f, 1, [](std::uint8_t*) {}); }), "batch misalignment");
+    require(throws([&] { bad.append(bytes, std::size_t(-1), [](std::uint8_t*) {}); }), "batch overflow");
+}
 
 void identical_bytes(std::uint64_t align, bool short_reads, unsigned workers, std::uint64_t budget) {
     MemorySource a(std::size_t{3} << 20, align, 1), b((std::size_t{2} << 20) + 777, align, 2);
@@ -606,6 +640,7 @@ int main() {
 #endif
     try {
         require(weight_hash64("abc", 3) != weight_hash64("abd", 3) && weight_hash64("abc", 3) == weight_hash64("abc", 3), "hash");
+        batch_upload();
         identical_bytes(1, false, 1, std::uint64_t{4} << 20);
         identical_bytes(1, true, 4, std::uint64_t{2} << 20);
         identical_bytes(512, false, 4, std::uint64_t{3} << 20);

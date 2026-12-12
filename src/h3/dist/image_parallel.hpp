@@ -54,7 +54,7 @@ public:
         std::vector<float> out(elements(), 0);
         for (auto i = first(rank); i < last(rank); ++i) {
             if (tiles[i].size() != offsets_[i+1] - offsets_[i]) throw std::invalid_argument("image: tile size");
-            std::copy(tiles[i].begin(), tiles[i].end(), out.begin() + (offsets_[i] - offsets_[first(rank)]));
+            std::copy(tiles[i].begin(), tiles[i].end(), out.data() + (offsets_[i] - offsets_[first(rank)]));
         }
         return out;
     }
@@ -65,7 +65,8 @@ public:
             const auto& message = rank ? rank1 : rank0;
             for (auto i = first(rank); i < last(rank); ++i) {
                 const auto offset = offsets_[i] - offsets_[first(rank)];
-                tiles[i].assign(message.begin() + offset, message.begin() + offset + offsets_[i+1] - offsets_[i]);
+                const auto* tile = message.data() + offset;
+                tiles[i].assign(tile, tile + (offsets_[i+1] - offsets_[i]));
             }
         }
         return tiles;

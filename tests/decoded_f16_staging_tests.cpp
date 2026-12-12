@@ -2,6 +2,8 @@
 // row images re-express the image's weights exactly (e4m3_b128: the real product e4m3(q) x s; mxfp4_b32: the row
 // sweep's FP32 decode bit for bit), and fits_decoded follows the image block rules.
 #include "core/decoded_f16_staging.hpp"
+#include "core/f16_tile_gemm_rows.hpp"
+#include "core/microscaled_f16_panel.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <vector>
 
 namespace {
 
@@ -93,9 +96,66 @@ void limits() {
     static_assert(df::Block<wd::Format::mxfp4_b32>::bytes * 64U == wd::row_bytes(wd::Format::mxfp4_b32, 2048U));
 }
 
+void panel_operands() {
+    namespace panel = strix::core::microscaled_f16::panel;
+    // The high nibble is element 2j. Exercise each packed byte in every position.
+    for (unsigned b = 0; b < 256; ++b) {
+        const unsigned exponent = (b >> 3U) & 15U, m = b & 7U;
+        const float v = exponent == 0 ? std::ldexp(float(m), -9) : std::ldexp(float(8U + m), int(exponent) - 10);
+        const float ref = b & 128U ? -v : v;
+        const std::uint16_t bits = panel::raw_e4m3_bits(b);
+        const float a = (bits & 32767U) ? std::ldexp(float(1024U + (bits & 1023U)), int((bits >> 10U) & 31U) - 25) : 0;
+        const float got = bits & 32768U ? -a : a;
+        expect(std::bit_cast<unsigned>(ref) == std::bit_cast<unsigned>(got), "raw signed E4M3", b);
+        for (unsigned j = 0; j < 4; ++j) {
+            const unsigned word = panel::high_first(b << (8U * j));
+            expect(word == (((b >> 4) | ((b & 15U) << 4U)) << (8U * j)), "nibble order", b, j);
+        }
+        for (unsigned c = 0; c < 16; ++c)
+            expect(exact_fp16(got * sf::e2m1(static_cast<std::uint8_t>(c))), "full FP16 product", b, c);
+    }
+    using strix::core::f16_tile_gemm::panel::lds_offset;
+    for (unsigned half = 0; half < 2; ++half) {
+        unsigned banks = 0;
+        for (unsigned row = 0; row < 256; ++row) {
+            const unsigned off = lds_offset<true>(row, half);
+            expect(off / 16 == row && off % 8 == 0 && off != lds_offset<true>(row, 1 - half), "LDS row", row, half);
+            const unsigned bank = (off / 8) % 8;
+            banks |= 1U << bank;
+            if (row % 8 == 7) {
+                expect(banks == 255, "LDS bank groups", row, half);
+                banks = 0;
+            }
+        }
+    }
+}
+
+void grouped_raster() {
+    using Raster = strix::core::f16_tile_gemm::rows::GroupedRaster;
+    for (unsigned rows : {1U, 1797U, 4096U, 4097U, 8192U, 149224U})
+        for (unsigned bm : {128U, 256U})
+            for (unsigned cols : {1U, 2U, 3U, 4U, 8U, 24U, 48U, 128U})
+                for (bool grouped : {false, true}) {
+                    const unsigned blocks = (rows + bm - 1) / bm;
+                    const auto grid = Raster::grid(blocks, cols, grouped && rows > 4096);
+                    std::vector<unsigned> counts(blocks * cols);
+                    for (unsigned y = 0; y < grid.y; ++y)
+                        for (unsigned x = 0; x < grid.x; ++x) {
+                            const unsigned m = grid.y == 1 ? x % blocks : Raster::row(x, y);
+                            const unsigned n = grid.y == 1 ? x / blocks : Raster::col(x);
+                            expect(n < cols, "raster column", n, cols);
+                            if (m < blocks && n < cols) ++counts[m * cols + n];
+                        }
+                    expect(std::all_of(counts.begin(), counts.end(), [](unsigned n) { return n == 1; }),
+                           "exactly one CTA per output tile", blocks, cols);
+                }
+}
+
 }  // namespace
 
 int main() {
+    grouped_raster();
+    panel_operands();
     e4m3_operands();
     mxfp4_operands();
     limits();

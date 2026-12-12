@@ -106,11 +106,11 @@ model-kernel src/h3/levers/fbc/fbc.hpp 3
 model-kernel src/h3/levers/lora/bypass.hpp 2
 model-kernel src/h3/levers/sparse/attn_sparse.hip 1
 model-kernel src/h3/levers/sparse/router.hpp 6
-model-kernel src/h3/te/te_gpu.hip 15
+model-kernel src/h3/te/te_gpu.hip 12
 model-kernel src/h3/vae/audio_decoder.hip 4
 model-kernel src/h3/vae/enc_gpu.hip 3
 model-kernel src/h3/vae/fast_decoder.hip 2
-model-kernel src/h3/vae/vae_kernels.hip 8
+model-kernel src/h3/vae/vae_kernels.hip 6
 model-kernel src/hip_deepseek41_batch_forward.hip 2
 model-kernel src/hip_deepseek41_device_forward.hip 2
 model-kernel src/hip_deepseek41_prefill.hip 5

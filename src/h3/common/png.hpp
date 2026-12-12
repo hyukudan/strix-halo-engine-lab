@@ -23,10 +23,12 @@ inline std::uint32_t crc32_png(const unsigned char* p, std::size_t n, std::uint3
 }
 inline void write_png(const std::filesystem::path& path, const std::uint8_t* rgb, int w, int h) {
     std::vector<unsigned char> raw;
-    raw.reserve(static_cast<std::size_t>(h) * (static_cast<std::size_t>(w) * 3 + 1));
+    const auto stride = static_cast<std::size_t>(w) * 3;
+    raw.reserve(static_cast<std::size_t>(h) * (stride + 1));
     for (int y = 0; y < h; ++y) {
         raw.push_back(0);
-        raw.insert(raw.end(), rgb + static_cast<std::size_t>(y) * w * 3, rgb + static_cast<std::size_t>(y + 1) * w * 3);
+        const auto* row = rgb + static_cast<std::size_t>(y) * stride;
+        raw.insert(raw.end(), row, row + stride);
     }
     std::vector<unsigned char> z = {0x78, 0x01};
     std::uint32_t a1 = 1, a2 = 0;

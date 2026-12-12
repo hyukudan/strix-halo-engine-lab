@@ -51,8 +51,12 @@ CallRange partition(const DecodePlan& p, int rank, int world);
 struct Pix16 {
     int C = 3, F = 0, Hh = 0, Ww = 0;
     std::vector<half_bits> v;
-    half_bits& at(int c, int f, int y, int x) { return v[((std::size_t(c) * F + f) * Hh + y) * Ww + x]; }
-    half_bits at(int c, int f, int y, int x) const { return v[((std::size_t(c) * F + f) * Hh + y) * Ww + x]; }
+    std::size_t index(int c, int f, int y, int x) const {
+        const auto frame = std::size_t(c) * std::size_t(F) + std::size_t(f);
+        return (frame * std::size_t(Hh) + std::size_t(y)) * std::size_t(Ww) + std::size_t(x);
+    }
+    half_bits& at(int c, int f, int y, int x) { return v[index(c, f, y, x)]; }
+    half_bits at(int c, int f, int y, int x) const { return v[index(c, f, y, x)]; }
 };
 
 // Reference blend along one axis (0 = frames, 1 = rows, 2 = columns): a's last `extent` slices against b's

@@ -1,6 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "h3/vae/vae_decoder.hpp"
-#include "h3/vae/precision.hpp"
+#include "h3/vae/image.hpp"
 #include "h3/vae/latent_stats.hpp"
 
 #include <hip/hip_runtime.h>
@@ -29,7 +29,61 @@ void ck(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("h3 vae decoder: ") + what + ": " + hipGetErrorString(e));
 }
 struct DevLinear { _Float16 *w = nullptr, *b = nullptr; int in = 0, out = 0; };
+
+// One image decoder owns its 98 matrices and both reusable tile buffers.
+// The host still applies the bias and every non-linear operator, in order.
+struct ImageProducts {
+    hipStream_t stream = nullptr;
+    float *storage = nullptr, *x = nullptr, *y = nullptr;
+    std::size_t used = 0;
+    ImageDecoderPlan plan;
+    std::mutex mutex;
+
+    explicit ImageProducts(ImageDecoderPlan p) : plan(p) {}
+    ~ImageProducts() {
+        if (stream) (void)hipStreamSynchronize(stream);
+        if (storage) (void)hipFree(storage);
+        if (stream) (void)hipStreamDestroy(stream);
+    }
+    void allocate() {
+        ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "image FP32 stream");
+        const auto size = plan.matrix_elements() + plan.input_elements() + plan.output_elements();
+        ck(hipMalloc(&storage, sizeof(float) * size), "image FP32 weights and tiles");
+        x = storage + plan.matrix_elements();
+        y = x + plan.input_elements();
+    }
+    const float* upload(const std::vector<float>& w) {
+        if (w.size() > plan.matrix_elements() - used) throw std::invalid_argument("image FP32 matrix capacity");
+        auto* dst = storage + used;
+        ck(hipMemcpyAsync(dst, w.data(), w.size() * sizeof(float), hipMemcpyHostToDevice, stream), "image FP32 weight");
+        ck(hipStreamSynchronize(stream), "image FP32 weight");
+        used += w.size();
+        return dst;
+    }
+    void apply(const float* weight, unsigned in, unsigned out, const float* src, float* dst, unsigned rows) {
+        if (!rows || rows > plan.rows || std::size_t(rows) * in > plan.input_elements() ||
+            std::size_t(rows) * out > plan.output_elements()) throw std::invalid_argument("image FP32 tile capacity");
+        const std::lock_guard lock(mutex);
+        ck(hipMemcpyAsync(x, src, std::size_t(rows) * in * sizeof(float), hipMemcpyHostToDevice, stream), "image FP32 input");
+        core::fma_rows::launch_interleaved8(x, weight, y, in, out, rows, stream);
+        ck(hipGetLastError(), "image FP32 product");
+        ck(hipMemcpyAsync(dst, y, std::size_t(rows) * out * sizeof(float), hipMemcpyDeviceToHost, stream), "image FP32 output");
+        ck(hipStreamSynchronize(stream), "image FP32 product");
+    }
+};
 }  // namespace
+
+void prepare_gpu_image(ImageVae& vae) {
+    auto owner = std::make_shared<ImageProducts>(vae.plan());
+    owner->allocate();
+    vae.prepare_decoder([owner](LinearT<float>& l) {
+        const auto* w = owner->upload(l.w);
+        l.product = [owner, w, in = unsigned(l.in), out = unsigned(l.out)](const float* x, float* y, unsigned rows) {
+            owner->apply(w, in, out, x, y, rows);
+        };
+        std::vector<float>().swap(l.w);
+    });
+}
 
 // Owns every device allocation, the stream and the events; the destructor releases all of them, so a failed
 // construction (exception after some allocations) and a destroyed decoder leave nothing behind.
@@ -89,27 +143,21 @@ GpuDecoder::GpuDecoder(const std::string& weights, int layers, bool fused_swiglu
     }
     auto dev = std::make_unique<Dev>();  // released on any exception below
     Dev& d = *dev;
-    ck(hipStreamCreate(&d.st), "stream");
+    d.layers.reserve(std::size_t(layers));
+    d.owned.reserve(std::size_t(layers) * 12 + 24);
+    // The image loader can run alongside sampling. Keep the 36-layer
+    // decoder's stream ordering contract for existing callers.
+    ck(image_ ? hipStreamCreateWithFlags(&d.st, hipStreamNonBlocking) : hipStreamCreate(&d.st), "stream");
     for (auto& e : d.ev) ck(hipEventCreate(&e), "event");
     for (int l = 0; l < layers; ++l) {
-        const LayerH w = load_layer(stf, l);
+        const LayerH w = load_layer(stf, l, "decoder.transformer_blocks.", fused_);
         if (w.norm1.size() != std::size_t(kDim) || w.norm2.size() != std::size_t(kDim) ||
             w.scale1.size() != std::size_t(kDim) || w.scale2.size() != std::size_t(kDim) ||
             w.qkv.in != kDim || w.qkv.out != kQkv || w.out.in != kDim || w.out.out != kDim ||
             w.w1.in != kDim || w.w1.out != kFf2 || w.w2.in != kFf || w.w2.out != kDim)
             throw std::invalid_argument("h3 vae decoder: unsupported block geometry");
-        LinearH w1 = w.w1;
-        if (fused_) {  // rows (and bias) in the fused epilogue's gate / up order
-            LinearH p = w1;
-            for (unsigned r = 0; r < unsigned(w1.out); ++r) {
-                const unsigned src = gpu::swiglu_source_row(r, unsigned(w1.out));
-                std::memcpy(p.w.data() + std::size_t(r) * w1.in, w1.w.data() + std::size_t(src) * w1.in, std::size_t(w1.in) * 2);
-                p.b[r] = w1.b[src];
-            }
-            w1 = std::move(p);
-        }
         Dev::Layer dl{d.upload(w.norm1), d.upload(w.norm2), d.upload(w.scale1), d.upload(w.scale2),
-                      d.upload(w.qkv), d.upload(w.out), d.upload(w1), d.upload(w.w2)};
+                      d.upload(w.qkv), d.upload(w.out), d.upload(w.w1), d.upload(w.w2)};
         d.layers.push_back(dl);
     }
     d.x_embed = d.upload(head_.x_embed);
@@ -120,7 +168,9 @@ GpuDecoder::GpuDecoder(const std::string& weights, int layers, bool fused_swiglu
     const std::size_t L = Dev::kMaxL, Lp = Dev::kMaxLp;
     d.x = d.alloc(L * kDim); d.a = d.alloc(L * kDim); d.qkv = d.alloc(L * kQkv);
     d.q = d.alloc(std::size_t(kDim) * Lp); d.k = d.alloc(std::size_t(kDim) * Lp); d.v = d.alloc(std::size_t(kDim) * Lp);
-    d.o = d.alloc(L * kDim); d.hb = d.alloc(L * kFf2); d.g = d.alloc(L * kFf);
+    d.o = d.alloc(L * kDim);
+    if (!fused_) d.hb = d.alloc(L * kFf2);
+    d.g = d.alloc(L * kFf);
     d.proj_out = d.alloc(std::size_t(Dev::kMaxP) * kProj); d.zin = d.alloc(std::size_t(kLatentC) * Dev::kMaxP);
     d.rc = d.alloc(L * kRotPairs); d.rs = d.alloc(L * kRotPairs);
     // Q/K/V padding rows [L, Lp) are rewritten with zeros by every call (rms_rope)

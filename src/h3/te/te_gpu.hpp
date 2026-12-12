@@ -84,6 +84,8 @@ public:
     // Numeric identity: "h3-te-lm-dense-split-v1" (hi + lo FP16 activations, the dense class) or
     // "h3-te-lm-fast-f16-v1" (STRIX_H3_TE_SPLIT=0, plain FP16 activations; fast class, gated vs dense).
     [[nodiscard]] std::string identity() const;
+    // Before loading, keep cached prompt rows tied to the selected arithmetic.
+    [[nodiscard]] static const char* requested_identity();
     [[nodiscard]] std::uint64_t device_bytes() const noexcept;
 
 private:
@@ -131,7 +133,8 @@ private:
 [[nodiscard]] std::vector<float> encode_presented(TextEncoder& te, VisionTower* vt, const Presented& pres,
                                                   const std::vector<Frames>& blocks,
                                                   const std::vector<float>& spliced = {},
-                                                  EncodeTimings* t = nullptr, double* vision_ms = nullptr);
+                                                  EncodeTimings* t = nullptr, double* vision_ms = nullptr,
+                                                  std::vector<std::int32_t>* tags = nullptr);
 
 // A prompt embedding file (safetensors, tensor `key` of [rows, 5120], bf16 or f32) as FP32 rows.
 struct PromptEmbedding {

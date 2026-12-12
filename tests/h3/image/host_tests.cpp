@@ -19,8 +19,70 @@ block::ImageConfig image() {
     return block::ImageConfig::parse(config(),fixture::JsonParser(R"({"num_inference_steps":6,
     "sigmas":[1,0.9675236940383911,0.8875485062599182,0.75,0.5327739119529724,0.23200887441635132,0]})").parse());
 }
+void decoder_admission() {
+    using Policy = block::ImageConfig;
+    using Decoder = vae::ImageDecoder;
+    constexpr std::uint64_t latent = 47232;
+    const auto base = Policy::conservative_bytes(4096);
+    for (unsigned width : {1024U, 2048U}) {
+        const vae::ImageDecoderPlan p{width};
+        const auto matrices = std::uint64_t(24) * (3 + 1 + 8 + 4) * width * width + (24 + 768) * width;
+        require(p.matrix_elements() == matrices);
+        const auto cpu = p.load_bytes(Decoder::fp32_host);
+        const auto gpu = p.load_bytes(Decoder::fp32_gpu);
+        const auto fast = p.load_bytes(Decoder::fp16);
+        require(cpu >= 4 * matrices && gpu > cpu && fast >= 2 * matrices && fast < cpu);
+        for (auto load : {cpu, gpu, fast}) {
+            const auto peak = base + load + latent;
+            require(Policy::conservative_bytes(4096, load) == peak - latent);
+            require(Policy::admit_overlap(4096, peak, latent, load, true));
+            require(!Policy::admit_overlap(4096, peak - 1, latent, load, true));
+            require(!Policy::admit_overlap(4096, peak, latent, load, false));
+            rejects([&] { (void)Policy::admit_overlap(4096, base + latent - 1, latent, load, false); });
+        }
+    }
+    require(!Policy::admit_overlap(4096, base, 0, 0, true));
+    rejects([] { (void)Policy::conservative_bytes(1, UINT64_MAX); });
+    rejects([] { (void)Policy::admit_overlap(1, 0, 1, 0, false); });
+    rejects([] { (void)Policy::admit_overlap((1U << 20) + 1, UINT64_MAX, 0, 0, false); });
+}
+void fp32_products() {
+    constexpr int count = 71;
+    for (int in : {7, 8, 24, 35, 1024, 2048}) {
+        vae::LinearT<float> l;
+        l.in = in;
+        l.out = 11;
+        std::vector<float> x(std::size_t(count) * in);
+        l.w.resize(std::size_t(l.out) * in);
+        l.b.resize(std::size_t(l.out));
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 43) - 25) / 47.0F;
+        for (std::size_t i = 0; i < l.w.size(); ++i) l.w[i] = float(int(i % 31) - 14) / 41.0F;
+        for (std::size_t i = 0; i < l.b.size(); ++i) l.b[i] = -float(i) / 27.0F;
+        std::vector<float> scratch;
+        require(vae::precision::float_view(l.w, scratch) == l.w.data() && scratch.empty());
+        const auto y = vae::precision::linear(x, count, l, true);
+        // A bound product no longer owns host matrix storage. Replay the
+        // reference reduction and let the shared operator add bias once.
+        l.product = [w = std::move(l.w), in, out = l.out](const float* a, float* dst, unsigned rows) {
+            for (unsigned r = 0; r < rows; ++r) for (int col = 0; col < out; ++col) {
+                const auto* u = a + std::size_t(r) * in;
+                const auto* v = w.data() + std::size_t(col) * in;
+                float part[8]{};
+                for (int k = 0; k < in - in % 8; ++k) part[k % 8] += u[k] * v[k];
+                float sum = ((part[0] + part[1]) + (part[2] + part[3])) +
+                            ((part[4] + part[5]) + (part[6] + part[7]));
+                for (int k = in - in % 8; k < in; ++k) sum += u[k] * v[k];
+                dst[std::size_t(r) * out + col] = sum;
+            }
+        };
+        const auto replay = vae::precision::linear(x, count, l);
+        require(y.size() == replay.size() && std::memcmp(y.data(), replay.data(), y.size() * sizeof(float)) == 0);
+    }
+}
 }
 int main(int argc,char** argv) try {
+    decoder_admission();
+    fp32_products();
     const auto c=image(); require(c.sigmas.size()==7); require(c.sigmas[3]==0.75F);
     rejects([&]{ block::ImageConfig::parse(config(),fixture::JsonParser(R"({"num_inference_steps":6,"sigmas":[1,0.9,0.9,0.7,0.5,0.2,0]})").parse()); });
     rejects([&]{ block::ImageConfig::parse(config(),fixture::JsonParser(R"({"num_inference_steps":5,"sigmas":[1,0]})").parse()); });

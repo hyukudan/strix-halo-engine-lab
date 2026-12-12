@@ -2,6 +2,7 @@
 // Shared exact FP32 row GEMM: y[r][o] = chain over k ascending from +0.0F of fmaf(x[r][k], w[o][k], acc), one chain per
 // (row, output), plain row-major weights (F16 / BF16 widened exactly, or F32). The chain is the contract: any engine
 // whose projection is defined this way gets the same bits from every tile and schedule in this file.
+// A separate interleaved8 reduction contract uses eight uncontracted sums and a fixed pair tree.
 //
 // Schedule (the only thing this core adds over a two-barrier staged kernel): the global loads of step t + 1 are issued
 // right after the barrier of step t and stay in registers, unconverted, while the wave runs the FMAs of step t out of
@@ -26,7 +27,7 @@
 
 namespace strix::core::fma_rows {
 
-enum class Reduce { chain, blocked16_tree };
+enum class Reduce { chain, blocked16_tree, interleaved8 };
 
 template <Reduce = Reduce::chain> struct Reduction;
 
@@ -38,6 +39,21 @@ template <> struct Reduction<Reduce::chain> {
 #else
     static inline float step(float x, float w, float acc) { return std::fma(x, w, acc); }
 #endif
+};
+
+// For FP32 row projections specified as eight independent sums of rounded products.
+// The caller supplies complete eight-element groups and preserves FP32 subnormals.
+template <> struct Reduction<Reduce::interleaved8> {
+    STRIX_FMA_ROWS_HD static inline float step(float x, float w, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        return __fadd_rn(acc, __fmul_rn(x, w));
+#else
+        return acc + x * w;  // compile the host reference with contraction off
+#endif
+    }
+    STRIX_FMA_ROWS_HD static inline float tree(const float (&a)[8]) {
+        return ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+    }
 };
 
 template <> struct Reduction<Reduce::blocked16_tree> : Reduction<Reduce::chain> {
@@ -127,7 +143,7 @@ template <Weight WT> __device__ __forceinline__ void widen(const Raw& r, float& 
 }  // namespace detail
 
 template <unsigned RT, unsigned C, Weight WT, unsigned NP, unsigned KS, bool DB, bool RoundBf16 = false,
-          RoundStore Round = RoundStore::incumbent>
+          RoundStore Round = RoundStore::incumbent, Reduce R = Reduce::chain>
 __global__ __launch_bounds__(C * 4) void pipe_kernel(const float* __restrict__ x, unsigned in, unsigned rows, Group g) {
     constexpr unsigned NT = C * 4, RI = RT / 16, XN = RT * KS / 4, WN = C * KS / 2;
     constexpr unsigned XL = (XN + NT - 1) / NT, WL = (WN + NT - 1) / NT;
@@ -141,6 +157,10 @@ __global__ __launch_bounds__(C * 4) void pipe_kernel(const float* __restrict__ x
     const unsigned tid = threadIdx.x, tr = tid / (C / 4), tc = tid % (C / 4);
     const unsigned r0 = blockIdx.x * RT, c0 = (NP == 1 ? blockIdx.y - g.first[first_p] : blockIdx.y) * C;
     const unsigned projections = NP == 1 ? 1U : g.count, stages = in / KS;
+    static_assert(R == Reduce::chain || (R == Reduce::interleaved8 && WT == Weight::F32 && !RoundBf16));
+    constexpr unsigned sums = R == Reduce::interleaved8 ? 8U : 1U;
+    constexpr unsigned unroll_k = sums == 8 ? 8U : 4U;
+    float parts[NP][RI][4][sums]{};
     float acc[NP][RI][4];
 #pragma unroll
     for (unsigned pp = 0; pp < NP; ++pp)
@@ -209,7 +229,7 @@ __global__ __launch_bounds__(C * 4) void pipe_kernel(const float* __restrict__ x
             else if (s + 1 < stages)
                 load_w(first_p, (s + 1) * KS);
             if (pp == 0 && s + 1 < stages) load_x((s + 1) * KS);
-#pragma unroll 4
+#pragma unroll unroll_k
             for (unsigned kk = 0; kk < KS; ++kk) {
                 float a[RI];
                 if constexpr (RI == 2) {
@@ -231,7 +251,14 @@ __global__ __launch_bounds__(C * 4) void pipe_kernel(const float* __restrict__ x
 #pragma unroll
                 for (unsigned i = 0; i < RI; ++i)
 #pragma unroll
-                    for (unsigned j = 0; j < 4; ++j) acc[pp][i][j] = Reduction<>::step(a[i], b[j], acc[pp][i][j]);
+                    for (unsigned j = 0; j < 4; ++j) {
+                        if constexpr (R == Reduce::chain) {
+                            acc[pp][i][j] = Reduction<>::step(a[i], b[j], acc[pp][i][j]);
+                        } else {
+                            auto& part = parts[pp][i][j][kk % sums];
+                            part = Reduction<R>::step(a[i], b[j], part);
+                        }
+                    }
             }
             if constexpr (!DB) __syncthreads();  // retire the weight tile before the next step overwrites it
         }
@@ -248,6 +275,7 @@ __global__ __launch_bounds__(C * 4) void pipe_kernel(const float* __restrict__ x
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 const unsigned o = c0 + tc * 4 + j;
+                if constexpr (R == Reduce::interleaved8) acc[pp][i][j] = Reduction<R>::tree(parts[pp][i][j]);
                 if (o < n) y[static_cast<std::size_t>(r) * n + o] = RoundBf16 ? round_stored<Round>(acc[pp][i][j]) : acc[pp][i][j];
             }
         }
@@ -384,6 +412,22 @@ inline void launch_xres(const float* x, Weight wt, unsigned in, unsigned rows, G
 
 // True when launch<..., KS, ...> can run the call: every chain is a whole number of KS stages.
 constexpr bool admits(unsigned in, unsigned rows, unsigned ks) { return rows != 0 && in != 0 && in % ks == 0; }
+
+// Separate entry point so the ascending FMA dispatch cannot select a different reduction by shape.
+template <unsigned RT = 64, unsigned C = 32>
+inline void launch_interleaved8(const float* x, const float* w, float* y, unsigned in, unsigned out,
+                                unsigned rows, hipStream_t stream) {
+    constexpr unsigned ks = 8;
+    if (!admits(in, rows, ks) || out == 0) throw std::invalid_argument("interleaved8 row geometry");
+    Group g{};
+    g.count = 1;
+    g.w[0] = w;
+    g.y[0] = y;
+    g.n[0] = out;
+    const dim3 grid(1 + (rows - 1) / RT, 1 + (out - 1) / C);
+    pipe_kernel<RT, C, Weight::F32, 1, ks, true, false, RoundStore::incumbent, Reduce::interleaved8>
+        <<<grid, C * 4, 0, stream>>>(x, in, rows, g);
+}
 
 // Enqueues the group (count 1..kGroupMax, every n > 0) on stream s. NP == 1: any count; NP > 1: count <= NP.
 template <unsigned RT, unsigned C, unsigned NP, unsigned KS, bool DB, bool RoundBf16 = false,

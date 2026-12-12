@@ -7,9 +7,10 @@
 //       [patches][3 * 2 * 16 * 16] FP32 in merge-block order. --hidden: the tower output after the merger norm,
 //       [patches][1152] FP32. --grid: two uint32 (patch grid height, width).
 //   strix-qwen4-vision expand IN.ids OUT.ids IMAGE.rows   (text ids; the image placeholder becomes one token per row)
-//   strix-qwen4-vision-{hip,cuda} gate MMPROJ.gguf IMAGE [--cos-min C] [--rel-max R]
+//   strix-qwen4-vision-{hip,cuda} gate MMPROJ.gguf IMAGE [--cos-min C] [--rel-max R] [--device-hidden FILE] [--device-rows FILE]
 //       device tower gate: the device encoder (HIP Encoder / CudaEncoder) and the host reference on the same patches;
 //       tower output and projected rows compared (per-row cosine minimum, relative L2). Exit 0 = PASS.
+//       The optional raw FP32 files allow a separate byte comparison between device schedules.
 #include "qwen/vision/qwen_vision.hpp"
 
 #include "strix/model_content_hash.hpp"
@@ -188,14 +189,18 @@ Agreement compare(const std::vector<float>& device, const std::vector<float>& ho
 }
 
 int gate(int argc, char** argv) {
-    if (argc < 4) throw std::invalid_argument("gate MMPROJ.gguf IMAGE [--cos-min C] [--rel-max R]");
+    if (argc < 4) throw std::invalid_argument("gate MMPROJ.gguf IMAGE [--cos-min C] [--rel-max R] [--device-hidden FILE] [--device-rows FILE]");
+    std::string hidden_out, rows_out;
     double cos_min = 0.999, rel_max = 0.02;
     for (int i = 4; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cos-min" && i + 1 < argc) cos_min = std::stod(argv[++i]);
         else if (a == "--rel-max" && i + 1 < argc) rel_max = std::stod(argv[++i]);
+        else if (a == "--device-hidden" && i + 1 < argc) hidden_out = argv[++i];
+        else if (a == "--device-rows" && i + 1 < argc) rows_out = argv[++i];
         else throw std::invalid_argument("unknown option " + a);
     }
+    if (!hidden_out.empty() && hidden_out == rows_out) throw std::invalid_argument("gate: device output paths must differ");
     Tower tower(argv[2]);
     qv::VisionAdapter adapter(tower.model, tower.sha, qv::qwen4_35b_a3b_binding());
     vis::EncoderWeights weights;
@@ -231,6 +236,8 @@ int gate(int argc, char** argv) {
     const auto t3 = clock::now();
     const Agreement h = compare(dev_hidden.hidden, host_hidden.hidden, tower.model.width);
     const Agreement r = compare(dev_rows, host_rows, tower.model.projection);
+    if (!hidden_out.empty()) write_values(hidden_out, dev_hidden.hidden);
+    if (!rows_out.empty()) write_values(rows_out, dev_rows);
     const bool pass = r.cos_min >= cos_min && r.rel_l2 <= rel_max;
     const auto ms = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     std::printf("qwen4 vision gate %s: image %dx%d, %ux%u patches, %zu rows | tower cos_min %.7f rel_l2 %.3e | rows cos_min %.7f rel_l2 %.3e"

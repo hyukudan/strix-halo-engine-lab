@@ -1,7 +1,8 @@
 # MiniMax H3 video VAE decoder (36-layer ViT3D, tiled + temporal chunks): host reference + plan/blending
 # (CPU, any host), GAN-vocoder audio decoder, and the HIP decoders (gfx1151). Data: H3_VAE_FIXTURES, H3_VAE_WEIGHTS,
 # H3_AUDIO_VAE_WEIGHTS; plain tests report SKIPPED without them, the "qualification" label tests fail.
-add_library(strix_h3_vae_host STATIC src/h3/vae/vae_io.cpp src/h3/vae/vae_plan.cpp src/h3/vae/vae_ref.cpp
+# Reuse the shared persistent worker pool without requiring the full engine.
+add_library(strix_h3_vae_host STATIC src/bp_codec.cpp src/h3/vae/vae_io.cpp src/h3/vae/vae_plan.cpp src/h3/vae/vae_ref.cpp
     src/h3/vae/vae_host_decode.cpp src/h3/vae/vae_shard.cpp src/h3/vae/audio_ref.cpp
     src/h3/vae/enc_ref.cpp src/h3/vae/image.cpp)
 target_link_libraries(strix_h3_vae_host PUBLIC strix_h3_common Threads::Threads)

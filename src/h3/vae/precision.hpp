@@ -3,34 +3,67 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <thread>
+#include <functional>
+#include <type_traits>
 #include "h3/vae/vae_ref.hpp"
 #include "h3/vae/enc_ref.hpp"
-#include "h3/vae/vae_threads.hpp"
+#include "core/fma_rows.hpp"
 namespace strix::h3::vae::precision {
+// Calls complete before return. Workers may only write their disjoint rows.
+void run_tasks(std::size_t tasks, const std::function<void(std::size_t)>& f);
+
 template<class F> void parallel_rows(int rows, F&& f) {
-    const int n=int(std::max(1U,std::min<unsigned>(std::thread::hardware_concurrency(),unsigned(std::max(1,rows)))));
-    Workers workers;
-    for(int i=0;i<n;++i) workers.run([&,i] { for(int r=i;r<rows;r+=n) f(r); });
-    workers.join();
+    if (rows <= 0) return;
+    run_tasks(static_cast<std::size_t>(rows), [&](std::size_t r) { f(static_cast<int>(r)); });
 }
+
+// Widen the operands before the product, including for whole tensor extents.
+constexpr std::size_t row_offset(int row, int width, int col = 0) {
+    return std::size_t(row) * std::size_t(width) + std::size_t(col);
+}
+
+// Borrow an FP32 operand directly. Only the half reference needs a widened image.
+template<class T>
+const float* float_view(const std::vector<T>& src, std::vector<float>& storage) {
+    if constexpr (std::is_same_v<T, float>) {
+        return src.data();
+    } else {
+        storage.resize(src.size());
+        constexpr std::size_t grain = 65536;
+        run_tasks((src.size() + grain - 1) / grain, [&](std::size_t part) {
+            const auto begin = part * grain, end = std::min(src.size(), begin + grain);
+            for (std::size_t i = begin; i < end; ++i) storage[i] = Scalar<T>::get(src[i]);
+        });
+        return storage.data();
+    }
+}
+
 template<class T>
 std::vector<T> linear(const std::vector<T>& x, int rows, const LinearT<T>& w, bool round_before_bias = false) {
-    std::vector<T> y(std::size_t(rows) * w.out);
-    std::vector<float> wf(w.w.size());
-    for (std::size_t i = 0; i < wf.size(); ++i) wf[i] = Scalar<T>::get(w.w[i]);
+    std::vector<T> y(row_offset(rows, w.out));
+    if constexpr (std::is_same_v<T, float>) {
+        if (w.product) {
+            w.product(x.data(), y.data(), static_cast<unsigned>(rows));
+            parallel_rows(rows, [&](int r) {
+                for (int n = 0; n < w.out; ++n) y[row_offset(r, w.out, n)] += w.b[std::size_t(n)];
+            });
+            return y;
+        }
+    }
+    std::vector<float> wx, xx;
+    const auto* wf = float_view(w.w, wx);
+    const auto* xf = float_view(x, xx);
     parallel_rows(rows, [&](int r) {
-        std::vector<float> xr(static_cast<std::size_t>(w.in));
-        for (int k = 0; k < w.in; ++k) xr[std::size_t(k)] = Scalar<T>::get(x[std::size_t(r) * w.in + k]);
+        const float* xr = xf + row_offset(r, w.in);
         for (int n = 0; n < w.out; ++n) {
-            const float* wr = wf.data() + std::size_t(n) * w.in;
+            const float* wr = wf + row_offset(n, w.in);
             float acc[8] = {};
             int k = 0;
             for (; k + 8 <= w.in; k += 8)
                 for (int u = 0; u < 8; ++u) acc[u] += xr[std::size_t(k + u)] * wr[k + u];
-            float s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+            float s = core::fma_rows::Reduction<core::fma_rows::Reduce::interleaved8>::tree(acc);
             for (; k < w.in; ++k) s += xr[std::size_t(k)] * wr[k];
-            y[std::size_t(r) * w.out + n] = round_before_bias ? Scalar<T>::set(Scalar<T>::round(s) + Scalar<T>::get(w.b[std::size_t(n)])) : Scalar<T>::set(s + Scalar<T>::get(w.b[std::size_t(n)]));
+            y[row_offset(r, w.out, n)] = round_before_bias ? Scalar<T>::set(Scalar<T>::round(s) + Scalar<T>::get(w.b[std::size_t(n)])) : Scalar<T>::set(s + Scalar<T>::get(w.b[std::size_t(n)]));
         }
     });
     return y;
@@ -39,35 +72,36 @@ std::vector<T> linear(const std::vector<T>& x, int rows, const LinearT<T>& w, bo
 template<class T>
 void linear_residual(std::vector<T>& x, const std::vector<T>& in, int rows, const LinearT<T>& w, const std::vector<T>& scale) {
     const std::vector<T> y = linear<T>(in, rows, w);
-    for (int r = 0; r < rows; ++r)
+    parallel_rows(rows, [&](int r) {
         for (int n = 0; n < w.out; ++n) {
-            const std::size_t i = std::size_t(r) * w.out + n;
+            const std::size_t i = row_offset(r, w.out, n);
             x[i] = Scalar<T>::set(Scalar<T>::get(x[i]) + Scalar<T>::get(y[i]) * Scalar<T>::get(scale[std::size_t(n)]));
         }
+    });
 }
 
 template<class T>
 std::vector<T> rms_norm(const std::vector<T>& x, int rows, int width, const std::vector<T>* weight, float eps) {
     std::vector<T> y(x.size());
-    for (int r = 0; r < rows; ++r) {
-        const T* xr = x.data() + std::size_t(r) * width;
+    parallel_rows(rows, [&](int r) {
+        const T* xr = x.data() + row_offset(r, width);
         double ss = 0;
         for (int k = 0; k < width; ++k) { const float v = Scalar<T>::get(xr[k]); ss += double(v) * v; }
         const float inv = 1.0F / std::sqrt(float(ss / width) + eps);
         for (int k = 0; k < width; ++k) {
             float v = Scalar<T>::get(xr[k]) * inv;
             if (weight) v *= Scalar<T>::get((*weight)[std::size_t(k)]);
-            y[std::size_t(r) * width + k] = Scalar<T>::set(v);
+            y[row_offset(r, width, k)] = Scalar<T>::set(v);
         }
-    }
+    });
     return y;
 }
 
 template<class T>
 std::vector<T> layer_norm(const std::vector<T>& x, int rows, int width, const std::vector<T>& w, const std::vector<T>& b, float eps) {
     std::vector<T> y(x.size());
-    for (int r = 0; r < rows; ++r) {
-        const T* xr = x.data() + std::size_t(r) * width;
+    parallel_rows(rows, [&](int r) {
+        const T* xr = x.data() + row_offset(r, width);
         double mu = 0;
         for (int k = 0; k < width; ++k) mu += Scalar<T>::get(xr[k]);
         mu /= width;
@@ -76,8 +110,8 @@ std::vector<T> layer_norm(const std::vector<T>& x, int rows, int width, const st
         var /= width;
         const float inv = float(1.0 / std::sqrt(var + eps));
         for (int k = 0; k < width; ++k)
-            y[std::size_t(r) * width + k] = Scalar<T>::set(float(Scalar<T>::get(xr[k]) - mu) * inv * Scalar<T>::get(w[std::size_t(k)]) + Scalar<T>::get(b[std::size_t(k)]));
-    }
+            y[row_offset(r, width, k)] = Scalar<T>::set(float(Scalar<T>::get(xr[k]) - mu) * inv * Scalar<T>::get(w[std::size_t(k)]) + Scalar<T>::get(b[std::size_t(k)]));
+    });
     return y;
 }
 
@@ -102,29 +136,32 @@ template<class T>
 std::vector<T> attention(const std::vector<T>& qkv, int L, const RopeTable& rope, std::vector<T>* q_out = nullptr, std::vector<T>* k_out = nullptr,
                          int kDim = vae::kDim) {  // width: 2048 (video, p-h3-image) or 1024 (MiniMax-H3-Image)
     const int kHeads = kDim / kHeadDim, kQkv = 3 * kDim, kRotPairs = rope.pairs;
-    std::vector<T> q(std::size_t(L) * kDim), k(std::size_t(L) * kDim), v(std::size_t(L) * kDim);
-    for (int r = 0; r < L; ++r)
+    std::vector<T> q(row_offset(L, kDim)), k(row_offset(L, kDim)), v(row_offset(L, kDim));
+    parallel_rows(L, [&](int r) {
         for (int h = 0; h < kHeads; ++h) {
-            const T* row = qkv.data() + std::size_t(r) * kQkv + h * 3 * kHeadDim;
-            const float* c = rope.c.data() + std::size_t(r) * kRotPairs;
-            const float* s = rope.s.data() + std::size_t(r) * kRotPairs;
-            rms_rope_head<T>(row, q.data() + std::size_t(r) * kDim + h * kHeadDim, c, s, kRotPairs);
-            rms_rope_head<T>(row + kHeadDim, k.data() + std::size_t(r) * kDim + h * kHeadDim, c, s, kRotPairs);
-            std::memcpy(v.data() + std::size_t(r) * kDim + h * kHeadDim, row + 2 * kHeadDim, kHeadDim * sizeof(T));
+            const T* row = qkv.data() + row_offset(r, kQkv, h * 3 * kHeadDim);
+            const float* c = rope.c.data() + row_offset(r, kRotPairs);
+            const float* s = rope.s.data() + row_offset(r, kRotPairs);
+            rms_rope_head<T>(row, q.data() + row_offset(r, kDim, h * kHeadDim), c, s, kRotPairs);
+            rms_rope_head<T>(row + kHeadDim, k.data() + row_offset(r, kDim, h * kHeadDim), c, s, kRotPairs);
+            std::memcpy(v.data() + row_offset(r, kDim, h * kHeadDim), row + 2 * kHeadDim, kHeadDim * sizeof(T));
         }
+    });
     if (q_out) *q_out = q;
     if (k_out) *k_out = k;
-    std::vector<T> o(std::size_t(L) * kDim);
-    std::vector<float> kf(k.size()), vf(v.size());
-    for (std::size_t i = 0; i < k.size(); ++i) { kf[i] = Scalar<T>::get(k[i]); vf[i] = Scalar<T>::get(v[i]); }
+    std::vector<T> o(row_offset(L, kDim));
+    std::vector<float> ks, vs;
+    const float* kf = float_view(k, ks);
+    const float* vf = float_view(v, vs);
     parallel_rows(L * kHeads, [&](int job) {
         const int r = job / kHeads, h = job % kHeads;
         float qr[kHeadDim];
-        for (int d = 0; d < kHeadDim; ++d) qr[d] = Scalar<T>::get(q[std::size_t(r) * kDim + h * kHeadDim + d]);
-        std::vector<double> sc(static_cast<std::size_t>(L));
+        for (int d = 0; d < kHeadDim; ++d) qr[d] = Scalar<T>::get(q[row_offset(r, kDim, h * kHeadDim + d)]);
+        thread_local std::vector<double> sc;
+        sc.resize(static_cast<std::size_t>(L));
         double mx = -1e300;
         for (int j = 0; j < L; ++j) {
-            const float* kr = kf.data() + std::size_t(j) * kDim + h * kHeadDim;
+            const float* kr = kf + row_offset(j, kDim, h * kHeadDim);
             double dot = 0;
             for (int d = 0; d < kHeadDim; ++d) dot += double(qr[d]) * kr[d];
             sc[std::size_t(j)] = dot * 0.125;
@@ -134,10 +171,10 @@ std::vector<T> attention(const std::vector<T>& qkv, int L, const RopeTable& rope
         for (int j = 0; j < L; ++j) { sc[std::size_t(j)] = std::exp(sc[std::size_t(j)] - mx); sum += sc[std::size_t(j)]; }
         double acc[kHeadDim] = {};
         for (int j = 0; j < L; ++j) {
-            const float* vr = vf.data() + std::size_t(j) * kDim + h * kHeadDim;
+            const float* vr = vf + row_offset(j, kDim, h * kHeadDim);
             for (int d = 0; d < kHeadDim; ++d) acc[d] += sc[std::size_t(j)] * vr[d];
         }
-        for (int d = 0; d < kHeadDim; ++d) o[std::size_t(r) * kDim + h * kHeadDim + d] = Scalar<T>::sanitize(Scalar<T>::set(float(acc[d] / sum)));
+        for (int d = 0; d < kHeadDim; ++d) o[row_offset(r, kDim, h * kHeadDim + d)] = Scalar<T>::sanitize(Scalar<T>::set(float(acc[d] / sum)));
     });
     return o;
 }
@@ -151,14 +188,15 @@ void layer_forward(const LayerT<T>& w, std::vector<T>& x, int L, const RopeTable
     linear_residual<T>(x, o, L, w.out, w.scale1);
     const std::vector<T> a2 = rms_norm<T>(x, L, kDim, &w.norm2, 1e-5F);
     const std::vector<T> h = linear<T>(a2, L, w.w1);
-    std::vector<T> g(std::size_t(L) * kFf);
-    for (int r = 0; r < L; ++r)
+    std::vector<T> g(row_offset(L, kFf));
+    parallel_rows(L, [&](int r) {
         for (int n = 0; n < kFf; ++n) {
-            const float gate = Scalar<T>::get(h[std::size_t(r) * kFf2 + n]);
-            const float up = Scalar<T>::get(h[std::size_t(r) * kFf2 + kFf + n]);
+            const float gate = Scalar<T>::get(h[row_offset(r, kFf2, n)]);
+            const float up = Scalar<T>::get(h[row_offset(r, kFf2, kFf + n)]);
             const float si = Scalar<T>::round(gate / (1.0F + std::exp(-gate)));
-            g[std::size_t(r) * kFf + n] = Scalar<T>::set(si * up);
+            g[row_offset(r, kFf, n)] = Scalar<T>::set(si * up);
         }
+    });
     linear_residual<T>(x, g, L, w.w2, w.scale2);
 }
 
@@ -168,8 +206,8 @@ std::vector<T> post_quant(const HeadT<T>& h, const std::vector<T>& z, int voxels
     for (int co = 0; co < kLatentC; ++co)
         for (int p = 0; p < voxels; ++p) {
             float s = 0;
-            for (int ci = 0; ci < kLatentC; ++ci) s += Scalar<T>::get(h.post_quant.w[std::size_t(co) * kLatentC + ci]) * Scalar<T>::get(z[std::size_t(ci) * voxels + p]);
-            out[std::size_t(co) * voxels + p] = Scalar<T>::set(s + Scalar<T>::get(h.post_quant.b[std::size_t(co)]));
+            for (int ci = 0; ci < kLatentC; ++ci) s += Scalar<T>::get(h.post_quant.w[row_offset(co, kLatentC, ci)]) * Scalar<T>::get(z[row_offset(ci, voxels, p)]);
+            out[row_offset(co, voxels, p)] = Scalar<T>::set(s + Scalar<T>::get(h.post_quant.b[std::size_t(co)]));
         }
     return out;
 }
@@ -177,30 +215,31 @@ std::vector<T> post_quant(const HeadT<T>& h, const std::vector<T>& z, int voxels
 template<class T>
 std::vector<T> embed(const HeadT<T>& h, const std::vector<T>& dec_in, int nt, int ny, int nx) {
     const int P = nt * ny * nx, L = P + kSuffix, kDim = h.x_embed.out;
-    std::vector<T> rows(std::size_t(P) * kLatentC);
+    std::vector<T> rows(row_offset(P, kLatentC));
     for (int p = 0; p < P; ++p)
-        for (int c = 0; c < kLatentC; ++c) rows[std::size_t(p) * kLatentC + c] = dec_in[std::size_t(c) * P + p];
+        for (int c = 0; c < kLatentC; ++c) rows[row_offset(p, kLatentC, c)] = dec_in[row_offset(c, P, p)];
     // The transposed view rounds matmul before bias; the scalar policy controls precision.
     const std::vector<T> e = linear<T>(rows, P, h.x_embed, true);
-    std::vector<T> x(std::size_t(L) * kDim, 0);
+    std::vector<T> x(row_offset(L, kDim), 0);
     std::memcpy(x.data(), e.data(), e.size() * sizeof(T));
-    std::memcpy(x.data() + std::size_t(P) * kDim, h.registers.data(), std::size_t(kRegisters) * kDim * sizeof(T));
+    std::memcpy(x.data() + row_offset(P, kDim), h.registers.data(), row_offset(kRegisters, kDim) * sizeof(T));
     return x;  // last row: zeros
 }
 
 template<class T>
 std::vector<T> unpatchify(const std::vector<T>& pr, int nt, int ny, int nx, int patch_t = 4) {
     const int F = patch_t * nt, Hh = 16 * ny, Ww = 16 * nx;
-    std::vector<T> out(std::size_t(3) * F * Hh * Ww);
+    const auto plane = row_offset(Hh, Ww);
+    std::vector<T> out(row_offset(3, F) * plane);
     for (int t = 0; t < nt; ++t)
         for (int y = 0; y < ny; ++y)
             for (int x = 0; x < nx; ++x) {
-                const T* row = pr.data() + std::size_t((t * ny + y) * nx + x) * (3 * patch_t * 256);
+                const T* row = pr.data() + row_offset((t * ny + y) * nx + x, 3 * patch_t * 256);
                 for (int c = 0; c < 3; ++c)
                     for (int pt = 0; pt < patch_t; ++pt)
                         for (int py = 0; py < 16; ++py)
                             for (int px = 0; px < 16; ++px)
-                                out[((std::size_t(c) * F + t * patch_t + pt) * Hh + y * 16 + py) * Ww + x * 16 + px] =
+                                out[row_offset(c, F, t * patch_t + pt) * plane + row_offset(y * 16 + py, Ww, x * 16 + px)] =
                                     row[((c * patch_t + pt) * 16 + py) * 16 + px];
             }
     return out;
@@ -209,7 +248,7 @@ std::vector<T> unpatchify(const std::vector<T>& pr, int nt, int ny, int nx, int 
 template<class T>
 std::vector<T> head_out(const HeadT<T>& h, const std::vector<T>& x, int nt, int ny, int nx, std::vector<T>* proj_rows = nullptr, int patch_t = 4) {
     const int P = nt * ny * nx, kDim = int(h.norm_out_w.size());
-    const std::vector<T> xs(x.begin(), x.begin() + std::ptrdiff_t(std::size_t(P) * kDim));
+    const std::vector<T> xs(x.begin(), x.begin() + std::ptrdiff_t(row_offset(P, kDim)));
     const std::vector<T> n = layer_norm<T>(xs, P, kDim, h.norm_out_w, h.norm_out_b, 1e-5F);
     const std::vector<T> pr = linear<T>(n, P, h.proj);
     if (proj_rows) *proj_rows = pr;
@@ -225,9 +264,9 @@ enc::MapT<T> conv(const enc::Conv2T<T>& c, const enc::MapT<T>& x, int stride, co
     y.H = (Hp - c.k) / stride + 1;
     y.W = (Wp - c.k) / stride + 1;
     y.v.resize(std::size_t(y.C) * y.H * y.W);
-    std::vector<float> xf(x.v.size()), wf(c.w.size());
-    for (std::size_t i = 0; i < xf.size(); ++i) xf[i] = Scalar<T>::get(x.v[i]);
-    for (std::size_t i = 0; i < wf.size(); ++i) wf[i] = Scalar<T>::get(c.w[i]);
+    std::vector<float> xs, ws;
+    const float* xf = float_view(x.v, xs);
+    const float* wf = float_view(c.w, ws);
     parallel_rows(c.cout, [&](int co) {
         std::vector<double> acc(std::size_t(y.H) * y.W, 0.0);
         for (int ci = 0; ci < c.cin; ++ci)
@@ -236,7 +275,7 @@ enc::MapT<T> conv(const enc::Conv2T<T>& c, const enc::MapT<T>& x, int stride, co
                     const double wv = wf[((std::size_t(co) * c.cin + ci) * c.k + ky) * c.k + kx];
                     for (int oy = 0; oy < y.H; ++oy) {
                         const int iy = reflect(oy * stride + ky - pad, x.H);
-                        const float* xr = xf.data() + (std::size_t(ci) * x.H + iy) * x.W;
+                        const float* xr = xf + (std::size_t(ci) * x.H + iy) * x.W;
                         double* ar = acc.data() + std::size_t(oy) * y.W;
                         for (int ox = 0; ox < y.W; ++ox) ar[ox] += wv * xr[reflect(ox * stride + kx - pad, x.W)];
                     }
@@ -288,9 +327,10 @@ enc::MapT<T> normalize_pixels(const std::vector<float>& x, int H, int W) {
     enc::MapT<T> m;
     m.C = 3; m.H = H; m.W = W;
     m.v.resize(x.size());
+    const auto plane = row_offset(H, W);
     for (int c = 0; c < 3; ++c)
-        for (std::size_t p = 0; p < std::size_t(H) * W; ++p) {
-            const std::size_t i = std::size_t(c) * H * W + p;
+        for (std::size_t p = 0; p < plane; ++p) {
+            const std::size_t i = std::size_t(c) * plane + p;
             float v = Scalar<T>::round(x[i]);
             v = Scalar<T>::round(v + 1.0F);
             v = Scalar<T>::round(v * 0.5F);

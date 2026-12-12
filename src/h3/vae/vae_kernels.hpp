@@ -2,6 +2,7 @@
 // Launchers of the H3 VAE decoder kernels (vae_kernels.hip). Buffers are device FP16 unless noted.
 
 #include <hip/hip_runtime.h>
+#include "h3/vae/precision_types.hpp"
 
 namespace strix::h3::vae::gpu {
 
@@ -32,11 +33,7 @@ void gemm_add(const _Float16* A, unsigned lda, const _Float16* W, const _Float16
 // Same bits as gemm (tiled) + swiglu on the unpermuted weights.
 void gemm_swiglu(const _Float16* A, unsigned lda, const _Float16* Wp, const _Float16* bp, _Float16* G, unsigned ldg,
                  unsigned M, unsigned N, unsigned K, hipStream_t st);
-// permuted row p of the fused w1 holds source row swiglu_source_row(p, N)
-inline unsigned swiglu_source_row(unsigned p, unsigned n) {
-    const unsigned tile = p / 256U, within = p % 256U, wn = within / 64U, u = (within % 64U) / 16U, c = within % 16U;
-    return (u % 2U ? n / 2U : 0U) + tile * 128U + wn * 32U + (u / 2U) * 16U + c;
-}
+using ::strix::h3::vae::swiglu_source_row;
 void swiglu(const _Float16* h, _Float16* g, unsigned rows, hipStream_t st, unsigned ff = 8192);
 void rms_rope(const _Float16* qkv, const _Float16* rope_c, const _Float16* rope_s, _Float16* Q, _Float16* K, _Float16* V,
               unsigned L, unsigned Lp, hipStream_t st, unsigned heads = 32, unsigned pairs = 24);

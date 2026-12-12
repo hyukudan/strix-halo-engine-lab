@@ -230,8 +230,8 @@ void splice_rows_host(float* dst, std::size_t dst_stride, const ProjectedRows& s
 // resolver of the default (every EncoderOptions starts from it: server, CLI, gate, memory plan).
 unsigned attention_terms_from_env();
 // Forms of the HIP runner next to the incumbent ones. Every default is off (the incumbent form) and comes from one
-// governed switch read once per process; a caller may also set a field per Encoder (tests, gates). The first three
-// and column_fast keep every bit of the incumbent form by construction (same operands, same chains, same order); two are
+// governed switch read once per process; a caller may also set a field per Encoder (tests, gates). The schedule forms
+// preserve operands, chains and order. The key_range and packed_project forms use
 // other arithmetic and carry their own suffix in Encoder::effective_arithmetic(). None of them has a device receipt
 // yet: each stays opt-in until the device self-test (tests/vision_encoder_hip_tests.cpp, which compares every form
 // with the incumbent) has run on a node.
@@ -257,6 +257,11 @@ struct EncoderForms {
     // device chain of the raster one (cells, linear1, activation kernel, linear2, one download) and reads resident
     // hidden rows. The activation is then the device's FP64 evaluation, not the host's: identity suffix "-packed-v1".
     bool packed_project = false;
+    // STRIX_VISION_PACK_TILED: transpose V in LDS and write eight consecutive slots at a time. Both key orders.
+    bool pack_tiled = false;
+    // STRIX_VISION_STAGE_F16: produce the tall core's FP16 input tiles at the norm, compaction and GELU-tanh
+    // stores. Only non-split GELU-tanh towers with the fused linear epilogue. Hidden rows stay FP32.
+    bool stage_f16 = false;
     static EncoderForms from_env();
 };
 struct EncoderOptions {

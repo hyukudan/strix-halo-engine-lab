@@ -55,6 +55,11 @@ bool check(const char* name, const Input& x, const Weights& w) {
 }  // namespace
 
 int main() {
+    using Rows = Reduction<Reduce::interleaved8>;
+    // The exact product has a residual that a fused step would retain.
+    if (bits(Rows::step(1.0F + 0x1p-22F, 1.0F - 0x1p-22F, -1.0F)) != bits(0.0F)) return 1;
+    const float parts[8] = {0x1p30F, 1, -0x1p30F, 1, 2, 4, 8, 16};
+    if (bits(Rows::tree(parts)) != bits(30.0F)) return 1;
     static_assert(Math::blocks == 16 && Math::inputs_per_block == 256);
     for (unsigned i = 0; i <= std::numeric_limits<std::uint16_t>::max(); ++i) {
         const auto h = static_cast<std::uint16_t>(i);

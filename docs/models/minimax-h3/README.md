@@ -4,6 +4,8 @@
 
 The separate image runner's [two-node execution candidate](image-pair.md) describes
 sequence and request parallelism, VAE tile ownership and pending qualification.
+The [decoder and conditioning schedules](decoder-schedules.md) describe the
+experimental controls and the byte comparisons required for admission.
 
 **A 5 s video clip with stereo audio in 405.5 s (6.8 min) on two Strix Halo nodes.**
 

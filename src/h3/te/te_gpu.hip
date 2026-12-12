@@ -12,6 +12,11 @@
 
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
+#include "core/hip_weight_uploader.hpp"
+#include "core/weight_upload_batch.hpp"
+#include "core/microscaled_f16_panel.hpp"
+#include "core/lowprec_hip/f16_panel_launch.hpp"
+#include "attn_core/dense_flash_prefill_panel.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -75,159 +80,14 @@ struct DeviceBuffer {
 };
 
 // ---------------------------------------------------------------------------------------------
-// weight expansion: codes [N][K/2] (element 2j in the high nibble) + e4m3 block scales [N][K/16]
-// -> FP16 panels [N/16][K/16][16 n][16 k], value e2m1 * e4m3 (exact in FP16).
-__device__ float e4m3_value(unsigned b) {
-    const unsigned e = (b >> 3U) & 15U, m = b & 7U;
-    const float v = e == 0U ? ldexpf(float(m), -9) : ldexpf(float(8U + m), int(e) - 10);
-    return (b & 0x80U) ? -v : v;
-}
-// Store a GEMM input value: FP16 hi part, and when plane != 0 the FP16 residual lo = f16(v - hi)
-// at idx + plane (split-A: hi + lo carries ~21 significant bits of the FP32 activation).
-// Split operands: lo = f16((v - hi) * 2^11), i.e. the residual is stored x 2^11 so that it stays in
-// the FP16 normal range (an unscaled residual of a value below ~0.06 is FP16-subnormal and loses
-// bits); the consumers accumulate lo terms in separate chains and scale them by 2^-11 in FP32.
-constexpr float kLoScale = 2048.0F;
-__device__ inline void put(_Float16* out, std::size_t idx, float v, std::size_t plane) {
-    const _Float16 hi = static_cast<_Float16>(v);
-    out[idx] = hi;
-    if (plane) out[idx + plane] = static_cast<_Float16>((v - static_cast<float>(hi)) * kLoScale);
-}
+namespace panel_gemm = core::f16_tile_gemm::panel;
+using core::f16_tile_gemm::panel::kLoScale;
+using core::f16_tile_gemm::panel::put;
+using core::microscaled_f16::panel::expand_kernel;
+using attn_core::dense::panel::attention_kernel;
+using attn_core::dense::panel::Probe;
 __device__ inline void put_att(_Float16* out, std::size_t idx, float v, std::size_t plane) { put(out, idx, v, plane); }
 
-__constant__ float kE2m1[16] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F,
-                                -0.0F, -0.5F, -1.0F, -1.5F, -2.0F, -3.0F, -4.0F, -6.0F};
-
-__global__ void expand_kernel(const unsigned char* codes, const unsigned char* bscale, unsigned n_rows, unsigned k,
-                              _Float16* panels) {
-    const unsigned kb_count = k / 16U;
-    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;  // one (row, k16 block)
-    if (i >= std::size_t(n_rows) * kb_count) return;
-    const unsigned n = unsigned(i / kb_count), kb = unsigned(i % kb_count);
-    const float s = e4m3_value(bscale[i]);
-    const unsigned char* c = codes + std::size_t(n) * (k / 2U) + kb * 8U;
-    _Float16 v[16];
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-        const unsigned b = c[j];
-        v[2 * j] = static_cast<_Float16>(kE2m1[b >> 4U] * s);
-        v[2 * j + 1] = static_cast<_Float16>(kE2m1[b & 15U] * s);
-    }
-    _Float16* dst = panels + ((std::size_t(n / 16U) * kb_count + kb) * 256U + (n % 16U) * 16U);
-#pragma unroll
-    for (unsigned j = 0; j < 16; ++j) dst[j] = v[j];
-}
-
-// ---------------------------------------------------------------------------------------------
-// GEMM: out[r][n] (=|+=) scale[n] * sum_k A[r][k] * W[n][k]. A: FP16 panels [K/16][rows][16];
-// W: FP16 panels [N/16][K/16][16][16]. 128 rows x 256 outputs per workgroup of 8 waves, K32 LDS
-// double buffering; every output is one increasing K16 WMMA chain from +0 (row-count invariant).
-// Requires K % 32 == 0. Epilogue: v = acc * scale[n] (+ bias[n]); out = v or out + v.
-// Split: A is hi + lo planes (lo at x + rows * stride); per K16 step the chain issues hi then lo.
-template <bool Accumulate, bool Split>
-__global__ __launch_bounds__(256) void gemm_kernel(const _Float16* weights, const _Float16* x, unsigned rows,
-                                                   unsigned outputs, unsigned stride, const float* scale,
-                                                   const float* bias, float* out) {
-    // per wave 64 rows x (16 * JN) outputs; the split form keeps a second (lo) accumulator set
-    constexpr unsigned JN = Split ? 2 : 4;
-    constexpr unsigned WavesN = 4, threads = 256, tile_m = 128, tile_n = 16 * JN * WavesN;
-    constexpr unsigned a_loads = tile_m * 32 / 8 / threads, b_loads = tile_n * 32 / 8 / threads;
-    constexpr unsigned planes = Split ? 2 : 1;
-    __shared__ _Float16 la[2][planes][2][tile_m * 16], lb[2][2][tile_n * 16];
-    const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
-    const unsigned m_tile = blockIdx.y * tile_m, n_tile = blockIdx.x * tile_n;
-    const unsigned wm = (wave / WavesN) * 64, wn = (wave % WavesN) * 16 * JN;
-    const unsigned k16s = stride / 16, n16s = (outputs + 15U) / 16U;
-    const std::size_t plane = std::size_t(rows) * stride;
-    Vec4 ra[planes][a_loads], rb[b_loads];
-    auto fetch = [&](unsigned k0) {
-#pragma unroll
-        for (unsigned i = 0; i < a_loads; ++i) {
-            const unsigned v = tid + i * threads, h = v / (tile_m * 2), row = (v / 2) % tile_m, part = v % 2;
-            const unsigned r = m_tile + row;
-#pragma unroll
-            for (unsigned pl = 0; pl < planes; ++pl)
-                ra[pl][i] = r < rows ? *reinterpret_cast<const Vec4*>(x + pl * plane + (std::size_t(k0 / 16 + h) * rows + r) * 16 + part * 8)
-                                     : Vec4{};
-        }
-#pragma unroll
-        for (unsigned i = 0; i < b_loads; ++i) {
-            const unsigned v = tid + i * threads, h = v / (tile_n * 2), n = (v / 2) % tile_n, part = v % 2;
-            const unsigned j = (n_tile + n) / 16;
-            rb[i] = j < n16s ? *reinterpret_cast<const Vec4*>(weights + (std::size_t(j) * k16s + k0 / 16 + h) * 256 + (n % 16) * 16 + part * 8)
-                             : Vec4{};
-        }
-    };
-    auto store = [&](unsigned slot) {
-#pragma unroll
-        for (unsigned i = 0; i < a_loads; ++i) {
-            const unsigned v = tid + i * threads, h = v / (tile_m * 2), row = (v / 2) % tile_m, part = v % 2;
-#pragma unroll
-            for (unsigned pl = 0; pl < planes; ++pl) *reinterpret_cast<Vec4*>(&la[slot][pl][h][row * 16 + part * 8]) = ra[pl][i];
-        }
-#pragma unroll
-        for (unsigned i = 0; i < b_loads; ++i) {
-            const unsigned v = tid + i * threads, h = v / (tile_n * 2), n = (v / 2) % tile_n, part = v % 2;
-            *reinterpret_cast<Vec4*>(&lb[slot][h][n * 16 + part * 8]) = rb[i];
-        }
-    };
-    Float8 c[4][JN]{};
-    Float8 cl[Split ? 4 : 1][Split ? JN : 1]{};
-    fetch(0);
-    store(0);
-    __syncthreads();
-    for (unsigned k0 = 0; k0 < stride; k0 += 32) {
-        const unsigned slot = (k0 / 32) % 2;
-        if (k0 + 32 < stride) fetch(k0 + 32);
-#pragma unroll
-        for (unsigned h = 0; h < 2; ++h) {
-            Half16 b[JN];
-#pragma unroll
-            for (unsigned j = 0; j < JN; ++j) b[j] = *reinterpret_cast<const Half16*>(&lb[slot][h][(wn + j * 16 + lane % 16) * 16]);
-            {
-                Half16 a[4];
-#pragma unroll
-                for (unsigned i = 0; i < 4; ++i) a[i] = *reinterpret_cast<const Half16*>(&la[slot][0][h][(wm + i * 16 + lane % 16) * 16]);
-#pragma unroll
-                for (unsigned i = 0; i < 4; ++i)
-#pragma unroll
-                    for (unsigned j = 0; j < JN; ++j)
-                        c[i][j] = STRIX_HIP_WMMA_F16(a[i], b[j], c[i][j]);
-            }
-            if constexpr (Split) {
-                Half16 a[4];
-#pragma unroll
-                for (unsigned i = 0; i < 4; ++i) a[i] = *reinterpret_cast<const Half16*>(&la[slot][planes - 1][h][(wm + i * 16 + lane % 16) * 16]);
-#pragma unroll
-                for (unsigned i = 0; i < 4; ++i)
-#pragma unroll
-                    for (unsigned j = 0; j < JN; ++j)
-                        cl[i][j] = STRIX_HIP_WMMA_F16(a[i], b[j], cl[i][j]);
-            }
-        }
-        if (k0 + 32 < stride) store(slot ^ 1U);
-        __syncthreads();
-    }
-#pragma unroll
-    for (unsigned i = 0; i < 4; ++i)
-#pragma unroll
-        for (unsigned j = 0; j < JN; ++j)
-#pragma unroll
-            for (unsigned e = 0; e < 8; ++e) {
-                const unsigned r = m_tile + wm + i * 16 + 2 * e + lane / 16, n = n_tile + wn + j * 16 + lane % 16;
-                if (r < rows && n < outputs) {
-                    float acc = c[i][j][e];
-                    if constexpr (Split) acc = acc + cl[i][j][e] * (1.0F / kLoScale);
-                    float v = acc * scale[n];
-                    if (bias) v = v + bias[n];
-                    float* o = out + std::size_t(r) * outputs + n;
-                    if (Accumulate) *o = *o + v;
-                    else *o = v;
-                }
-            }
-}
-
-// ---------------------------------------------------------------------------------------------
 // RMSNorm of one 5120 row (FP32, fixed-order reduction) -> FP16 GEMM input panels.
 __global__ __launch_bounds__(256) void rmsnorm_panels(const float* x, const float* w, unsigned rows, _Float16* out,
                                                      std::size_t plane) {
@@ -266,208 +126,6 @@ __global__ __launch_bounds__(128) void qk_norm_rope(const float* qkv, const floa
     const float o = y[d] * c + rot * s;
     if (h < kHeads) put_att(q, (std::size_t(h) * padded + r) * kHeadDim + d, o, qplane);
     else put_att(k, (std::size_t(h - kHeads) * padded + r) * kHeadDim + d, o, kvplane);
-}
-
-// Flash attention, head dim Dim (multiple of 16, zero-padded beyond the model's head dim), Group
-// query heads per KV head. One workgroup = 16 query rows x the Group query heads of one KV head (one
-// wave each); key blocks of 32 in increasing order from key 0 (a row's result does not depend on
-// the sequence length beyond its own key range). Causal: key <= query; otherwise key < rows.
-// Scores and online softmax in FP32, P rounded to FP16 (the row sum uses the rounded P).
-// Epilogue: o / l (* prescale) -> FP16 panels [K/16][rows][16] of the projection input, column
-// h * out_dim + d for d < out_dim. q/k/v: [head][padded rows][Dim] FP16.
-// Split: Q, K, V carry hi + lo FP16 planes (lo plane at +qplane / +kvplane elements, lo stored
-// x 2^11 so that it stays in the FP16 normal range), P is split the same way. The lo cross terms
-// are accumulated in their own chains, never in the hi chain:
-//   S  = chain_kd(qh.kh) + 2^-11 * chain_kd(qh.kl', ql'.kh)
-//   O += chain_kk(ph.vh) and, per block, 2^-11 * chain_kk(ph.vl', pl'.vh)      (lo.lo dropped)
-// in that fixed order; the row sum uses ph + 2^-11 pl'.
-// probe taps (tests only): when g_att_dbg != nullptr, head 0 / row g_att_dbg_row writes per key block kb at
-// dbg + kb * 512: [0,32) masked scaled scores, [32,64) hi scores before the lo add, [64,96) lo chain,
-// [96,128) P (hi + lo/2^11), [128] m, [129] l, [256,256+Dim) o after the block.
-__device__ float* g_att_dbg = nullptr;
-__device__ unsigned g_att_dbg_row = 0;
-template <unsigned Dim, unsigned Group, bool Causal, bool Split, bool SplitS = Split, bool SplitO = Split>
-__global__ __launch_bounds__(Group * 32) void attention_kernel(const _Float16* q, const _Float16* k, const _Float16* v,
-                                                              unsigned rows, unsigned padded, float scale,
-                                                              unsigned out_dim, const float* prescale, _Float16* out,
-                                                              std::size_t plane, std::size_t qplane, std::size_t kvplane) {
-    constexpr unsigned DT = Dim / 16, threads = Group * 32, NP = Split ? 2 : 1;
-    constexpr float kLoInv = 1.0F / kLoScale;
-    __shared__ _Float16 ks[NP][32][Dim];
-    __shared__ _Float16 vt[NP][Dim][32];
-    __shared__ _Float16 ps[NP][Group][16][32];
-    const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
-    const unsigned q0 = blockIdx.x * 16, g = blockIdx.y, h = g * Group + wave;
-    // Q hi stays in registers; Q lo (split) is re-read per key block (keeps the kernel free of spills)
-    const _Float16* qrow = q + (std::size_t(h) * padded + q0 + lane % 16) * Dim;
-    Half16 aq[DT];
-#pragma unroll
-    for (unsigned kd = 0; kd < DT; ++kd) aq[kd] = *reinterpret_cast<const Half16*>(qrow + kd * 16);
-    Float8 o[DT]{};
-    float m[8], l[8];
-#pragma unroll
-    for (unsigned e = 0; e < 8; ++e) { m[e] = -INFINITY; l[e] = 0.0F; }
-    const unsigned kend = Causal ? min(q0 + 16U, rows) : rows, blocks = (kend + 31U) / 32U;
-    for (unsigned kb = 0; kb < blocks; ++kb) {
-        __syncthreads();
-        for (unsigned i = tid; i < NP * 32 * Dim / 8; i += threads) {  // 8 halves per step
-            const unsigned pl = i / (32 * Dim / 8), j0 = i % (32 * Dim / 8);
-            const unsigned key = j0 / (Dim / 8), d0 = (j0 % (Dim / 8)) * 8;
-            const std::size_t src = pl * kvplane + (std::size_t(g) * padded + kb * 32 + key) * Dim + d0;
-            // causal: keys past the tile's last query are masked for every row; load them as zeros so
-            // that no WMMA ever sees their values (a zero P entry does not make the WMMA result
-            // independent of the matching V entry on this hardware, see the probe notes)
-            const bool dead = Causal && kb * 32 + key > q0 + 15U;
-            *reinterpret_cast<Vec4*>(&ks[pl][key][d0]) = dead ? Vec4{} : *reinterpret_cast<const Vec4*>(k + src);
-            const Vec4 vv = dead ? Vec4{} : *reinterpret_cast<const Vec4*>(v + src);
-            const _Float16* vh = reinterpret_cast<const _Float16*>(&vv);
-#pragma unroll
-            for (unsigned j = 0; j < 8; ++j) vt[pl][d0 + j][key] = vh[j];
-        }
-        __syncthreads();
-        Float8 s[2];
-#pragma unroll
-        for (unsigned t = 0; t < 2; ++t) {
-            s[t] = Float8{};
-#pragma unroll
-            for (unsigned kd = 0; kd < DT; ++kd) {
-                const Half16 bh = *reinterpret_cast<const Half16*>(&ks[0][t * 16 + lane % 16][kd * 16]);
-                s[t] = STRIX_HIP_WMMA_F16(aq[kd], bh, s[t]);
-            }
-            if (g_att_dbg && h == 0)
-#pragma unroll
-                for (unsigned e = 0; e < 8; ++e)
-                    if (q0 + 2 * e + lane / 16 == g_att_dbg_row) g_att_dbg[kb * 512 + 32 + t * 16 + lane % 16] = s[t][e];
-            if constexpr (SplitS) {
-                Float8 lo{};
-#pragma unroll
-                for (unsigned kd = 0; kd < DT; ++kd) {
-                    const Half16 bh = *reinterpret_cast<const Half16*>(&ks[0][t * 16 + lane % 16][kd * 16]);
-                    const Half16 bl = *reinterpret_cast<const Half16*>(&ks[NP - 1][t * 16 + lane % 16][kd * 16]);
-                    const Half16 ql = *reinterpret_cast<const Half16*>(qrow + qplane + kd * 16);
-                    lo = STRIX_HIP_WMMA_F16(aq[kd], bl, lo);
-                    lo = STRIX_HIP_WMMA_F16(ql, bh, lo);
-                }
-                if (g_att_dbg && h == 0)
-#pragma unroll
-                    for (unsigned e = 0; e < 8; ++e)
-                        if (q0 + 2 * e + lane / 16 == g_att_dbg_row) g_att_dbg[kb * 512 + 64 + t * 16 + lane % 16] = lo[e];
-#pragma unroll
-                for (unsigned e = 0; e < 8; ++e) s[t][e] = s[t][e] + lo[e] * kLoInv;
-            }
-        }
-#pragma unroll
-        for (unsigned e = 0; e < 8; ++e) {
-            const unsigned qi = q0 + 2 * e + lane / 16;
-            float bm = -INFINITY;
-#pragma unroll
-            for (unsigned t = 0; t < 2; ++t) {
-                const unsigned key = kb * 32 + t * 16 + lane % 16;
-                const bool ok = Causal ? key <= qi : key < rows;
-                const float val = ok ? s[t][e] * scale : -INFINITY;
-                s[t][e] = val;
-                bm = fmaxf(bm, val);
-            }
-            for (unsigned d = 1; d < 16; d <<= 1U) bm = fmaxf(bm, __shfl_xor(bm, d, 32));
-            const float mn = fmaxf(m[e], bm);
-            const float alpha = m[e] == -INFINITY ? 0.0F : expf(m[e] - mn);
-            float sum = 0.0F;
-#pragma unroll
-            for (unsigned t = 0; t < 2; ++t) {
-                const float p = s[t][e] == -INFINITY ? 0.0F : expf(s[t][e] - mn);
-                const _Float16 ph = static_cast<_Float16>(p);
-                ps[0][wave][2 * e + lane / 16][t * 16 + lane % 16] = ph;
-                float pv = static_cast<float>(ph);
-                if constexpr (SplitO) {
-                    const _Float16 plo = static_cast<_Float16>((p - pv) * kLoScale);
-                    ps[NP - 1][wave][2 * e + lane / 16][t * 16 + lane % 16] = plo;
-                    pv = pv + static_cast<float>(plo) * kLoInv;
-                }
-                if (g_att_dbg && h == 0 && qi == g_att_dbg_row) {
-                    g_att_dbg[kb * 512 + t * 16 + lane % 16] = s[t][e];
-                    g_att_dbg[kb * 512 + 96 + t * 16 + lane % 16] = pv;
-                }
-                sum += pv;
-            }
-            for (unsigned d = 1; d < 16; d <<= 1U) sum += __shfl_xor(sum, d, 32);
-            l[e] = l[e] * alpha + sum;
-            m[e] = mn;
-            if (g_att_dbg && h == 0 && qi == g_att_dbg_row && lane % 16 == 0) {
-                g_att_dbg[kb * 512 + 128] = mn;
-                g_att_dbg[kb * 512 + 129] = l[e];
-            }
-#pragma unroll
-            for (unsigned dt = 0; dt < DT; ++dt) o[dt][e] *= alpha;
-        }
-        __syncthreads();
-        Half16 aph[2], apl[2];
-#pragma unroll
-        for (unsigned kk = 0; kk < 2; ++kk) {
-            aph[kk] = *reinterpret_cast<const Half16*>(&ps[0][wave][lane % 16][kk * 16]);
-            if constexpr (SplitO) apl[kk] = *reinterpret_cast<const Half16*>(&ps[NP - 1][wave][lane % 16][kk * 16]);
-        }
-        // causal diagonal slice (keys q0..q0+15, masked per row above the diagonal): explicit FP32 sums
-        // over each row's own keys 0..row, ascending, so masked V entries are never touched
-        const unsigned diag_kk = Causal && kb * 32 <= q0 && q0 < kb * 32 + 32 ? (q0 - kb * 32) / 16 : 2U;
-#pragma unroll
-        for (unsigned dt = 0; dt < DT; ++dt) {
-            Float8 lo{};
-#pragma unroll
-            for (unsigned kk = 0; kk < 2; ++kk) {
-                if (kk == diag_kk) continue;
-                const Half16 bh = *reinterpret_cast<const Half16*>(&vt[0][dt * 16 + lane % 16][kk * 16]);
-                o[dt] = STRIX_HIP_WMMA_F16(aph[kk], bh, o[dt]);
-                if constexpr (SplitO) {
-                    const Half16 bl = *reinterpret_cast<const Half16*>(&vt[NP - 1][dt * 16 + lane % 16][kk * 16]);
-                    lo = STRIX_HIP_WMMA_F16(aph[kk], bl, lo);
-                    lo = STRIX_HIP_WMMA_F16(apl[kk], bh, lo);
-                }
-            }
-            if constexpr (SplitO) {
-#pragma unroll
-                for (unsigned e = 0; e < 8; ++e) o[dt][e] = o[dt][e] + lo[e] * kLoInv;
-            }
-            if (diag_kk < 2U) {
-                const unsigned d = dt * 16 + lane % 16;
-#pragma unroll
-                for (unsigned e = 0; e < 8; ++e) {
-                    const unsigned row = 2 * e + lane / 16;  // tile row; keys q0..q0+row are visible
-                    float acc = 0.0F;
-                    for (unsigned j = 0; j <= row; ++j) {
-                        const unsigned kc = diag_kk * 16 + j;
-                        float pj = static_cast<float>(ps[0][wave][row][kc]);
-                        float vj = static_cast<float>(vt[0][d][kc]);
-                        if constexpr (SplitO) {
-                            pj = pj + static_cast<float>(ps[NP - 1][wave][row][kc]) * kLoInv;
-                            vj = vj + static_cast<float>(vt[NP - 1][d][kc]) * kLoInv;
-                        }
-                        acc = acc + pj * vj;
-                    }
-                    o[dt][e] = o[dt][e] + acc;
-                }
-            }
-        }
-        if (g_att_dbg && h == 0)
-#pragma unroll
-            for (unsigned e = 0; e < 8; ++e)
-                if (q0 + 2 * e + lane / 16 == g_att_dbg_row)
-#pragma unroll
-                    for (unsigned dt = 0; dt < DT; ++dt) g_att_dbg[kb * 512 + 256 + dt * 16 + lane % 16] = o[dt][e];
-    }
-#pragma unroll
-    for (unsigned e = 0; e < 8; ++e) {
-        const unsigned r = q0 + 2 * e + lane / 16;
-        if (r >= rows) continue;
-#pragma unroll
-        for (unsigned dt = 0; dt < DT; ++dt) {
-            const unsigned d = dt * 16 + lane % 16;
-            if (d >= out_dim) continue;
-            const unsigned c = h * out_dim + d;
-            float val = o[dt][e] / l[e];
-            if (prescale) val = val * prescale[c];
-            put(out, (std::size_t(c / 16U) * rows + r) * 16U + c % 16U, val, plane);
-        }
-    }
 }
 
 // silu(gate) * up * prescale (FP32) -> FP16 panels of the down_proj input.
@@ -604,15 +262,16 @@ __global__ void gelu_panels(const float* x, unsigned rows, unsigned n, unsigned 
 
 // ---------------------------------------------------------------------------------------------
 struct Linear {
-    DeviceBuffer codes, bscale;
+    unsigned char *codes = nullptr, *bscale = nullptr;
     unsigned n = 0, k = 0;
     float tscale = 0;
 };
 
 struct Layer {
     Linear q, k, v, o, gate, up, down;
-    DeviceBuffer attn_norm, ffn_norm, q_norm, k_norm, o_prescale, down_prescale;
-    DeviceBuffer scale_qkv, scale_o, scale_gu, scale_down;  // per-output FP32 tensor scales
+    float *attn_norm{}, *ffn_norm{}, *q_norm{}, *k_norm{}, *o_prescale{}, *down_prescale{};
+    float *scale_qkv{}, *scale_o{}, *scale_gu{}, *scale_down{};
+    std::vector<DeviceBuffer> storage;  // one contiguous allocation with batched uploads
 };
 
 // float -> bf16 (round to nearest even) -> float; inputs are finite
@@ -637,24 +296,74 @@ DeviceBuffer upload_bf16_as_float(const SafetensorsFile& f, const std::string& n
     return upload(v.data(), v.size() * sizeof(float));
 }
 
-// Every tensor's dtype and full shape is checked before anything is allocated or uploaded.
-Linear load_linear(const SafetensorsFile& f, const std::string& name, unsigned n, unsigned k) {
-    Linear l;
-    l.n = n;
-    l.k = k;
-    const auto codes = f.read_vector<std::uint8_t>("blk." + name + ".codes", "U8", {n, k / 2});
-    const auto bscale = f.read_vector<std::uint8_t>("blk." + name + ".bscale", "U8", {n, k / 16});
-    l.tscale = f.read_f32_scalar("blk." + name + ".tscale");
-    if (!std::isfinite(l.tscale) || !(l.tscale > 0.0F)) throw PackError("te pack: blk." + name + ".tscale is not a positive finite value");
-    l.codes = upload(codes.data(), codes.size());
-    l.bscale = upload(bscale.data(), bscale.size());
-    return l;
-}
-
-DeviceBuffer scale_vector(std::initializer_list<const Linear*> parts) {
-    std::vector<float> s;
-    for (const auto* p : parts) s.insert(s.end(), p->n, p->tscale);
-    return upload(s.data(), s.size() * sizeof(float));
+// Only tensor roles and arithmetic live here. The queue owns pinned images,
+// nonblocking copies and completion events. A queued reader retains the same
+// admitted source as the metadata checks. There are no borrowed host vectors.
+void load_layer(Layer& layer, const std::string& path, core::WeightLoadQueue* queue) {
+    auto f = std::make_shared<SafetensorsFile>(path);
+    core::WeightUploadBatch batch;
+    const auto add = [&]<class T>(T*& view, std::size_t count, auto fill) {
+        if (queue) {
+            batch.append(view, count, std::move(fill));
+        } else {
+            std::vector<T> host(count);
+            fill(reinterpret_cast<std::uint8_t*>(host.data()));
+            layer.storage.push_back(upload(host.data(), count * sizeof(T)));
+            view = layer.storage.back().as<T>();
+        }
+    };
+    const auto linear = [&](Linear& l, const std::string& name, unsigned n, unsigned k) {
+        const auto key = "blk." + name;
+        l.n = n;
+        l.k = k;
+        const auto codes = f->expect(key + ".codes", "U8", {n, k / 2}).bytes();
+        const auto scales = f->expect(key + ".bscale", "U8", {n, k / 16}).bytes();
+        l.tscale = f->read_f32_scalar(key + ".tscale");
+        if (!std::isfinite(l.tscale) || !(l.tscale > 0.0F))
+            throw PackError("te pack: " + key + ".tscale is not a positive finite value");
+        add(l.codes, codes, [f, key, codes](std::uint8_t* dst) { f->read(key + ".codes", dst, codes); });
+        add(l.bscale, scales, [f, key, scales](std::uint8_t* dst) { f->read(key + ".bscale", dst, scales); });
+    };
+    const auto norm = [&](float*& view, const std::string& key, unsigned n) {
+        (void)f->expect(key, "BF16", {n});
+        add(view, n, [f, key, n](std::uint8_t* dst) {
+            const auto v = f->read_vector<std::uint16_t>(key, "BF16", {n});
+            std::transform(v.begin(), v.end(), reinterpret_cast<float*>(dst), bf16_to_float);
+        });
+    };
+    const auto scale = [&](float*& view, std::initializer_list<const Linear*> parts) {
+        std::vector<std::pair<unsigned, float>> runs;
+        std::size_t count = 0;
+        for (const auto* p : parts) {
+            runs.emplace_back(p->n, p->tscale);
+            count += p->n;
+        }
+        add(view, count, [runs = std::move(runs)](std::uint8_t* dst) {
+            auto* p = reinterpret_cast<float*>(dst);
+            for (const auto& [n, value] : runs) p = std::fill_n(p, n, value);
+        });
+    };
+    linear(layer.q, "q", kAttn, kHidden);
+    linear(layer.k, "k", kKvHeads * kHeadDim, kHidden);
+    linear(layer.v, "v", kKvHeads * kHeadDim, kHidden);
+    linear(layer.o, "o", kHidden, kAttn);
+    linear(layer.gate, "gate", kFfn, kHidden);
+    linear(layer.up, "up", kFfn, kHidden);
+    linear(layer.down, "down", kHidden, kFfn);
+    norm(layer.attn_norm, "blk.attn_norm", kHidden);
+    norm(layer.ffn_norm, "blk.ffn_norm", kHidden);
+    norm(layer.q_norm, "blk.q_norm", kHeadDim);
+    norm(layer.k_norm, "blk.k_norm", kHeadDim);
+    norm(layer.o_prescale, "blk.o.prescale", kAttn);
+    norm(layer.down_prescale, "blk.down.prescale", kFfn);
+    scale(layer.scale_qkv, {&layer.q, &layer.k, &layer.v});
+    scale(layer.scale_o, {&layer.o});
+    scale(layer.scale_gu, {&layer.gate, &layer.up});
+    scale(layer.scale_down, {&layer.down});
+    if (queue) {
+        layer.storage.emplace_back(batch.bytes());
+        queue->submit(std::move(batch).bind(layer.storage.back().p));
+    }
 }
 
 }  // namespace
@@ -675,10 +384,16 @@ struct TextEncoder::Impl {
     bool tap_sub = false;
     std::vector<float> taps;
 
+    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false);
+    bool expand_tiled = false;
     void expand(const Linear& l, _Float16* dst) const {
-        const std::size_t blocks = std::size_t(l.n) * (l.k / 16U);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, expand_kernel, dim3(unsigned((blocks + 255) / 256)), dim3(256), 0, stream,
-                           l.codes.as<unsigned char>(), l.bscale.as<unsigned char>(), l.n, l.k, dst);
+        const dim3 grid((l.k / 16U + 15U) / 16U, (l.n + 15U) / 16U);
+        if (expand_tiled)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (expand_kernel<true>), grid, dim3(256), 0, stream,
+                               l.codes, l.bscale, l.n, l.k, dst);
+        else
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (expand_kernel<false>), grid, dim3(256), 0, stream,
+                               l.codes, l.bscale, l.n, l.k, dst);
         launched("expand");
     }
     void expand_layer(const Layer& L) const {
@@ -695,12 +410,7 @@ struct TextEncoder::Impl {
     void gemm(const _Float16* w, const _Float16* x, unsigned rows, unsigned n, unsigned k, const float* scale,
               float* out, const float* bias = nullptr) const {
         if (k % 32U) throw std::invalid_argument("te gemm: K % 32");
-        if (split)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_kernel<Acc, true>), dim3((n + 127U) / 128U, (rows + 127U) / 128U), dim3(256), 0, stream,
-                               w, x, rows, n, k, scale, bias, out);
-        else
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_kernel<Acc, false>), dim3((n + 255U) / 256U, (rows + 127U) / 128U), dim3(256), 0, stream,
-                               w, x, rows, n, k, scale, bias, out);
+        panel_gemm::launch<Acc>(w, x, rows, n, k, scale, bias, out, split, pipeline, stream);
         launched("gemm");
     }
 };
@@ -742,6 +452,18 @@ TextEncoder::~TextEncoder() {
     if (impl_ && impl_->stream) (void)hipStreamDestroy(impl_->stream);
 }
 
+namespace {
+bool requested_split() {
+    const char* sp = ::strix::levers::raw("STRIX_H3_TE_SPLIT");
+    return !sp || sp[0] != '0';
+}
+const char* text_identity(bool split) {
+    return split ? "h3-te-lm-dense-split-v1" : "h3-te-lm-fast-f16-v1";
+}
+}  // namespace
+
+const char* TextEncoder::requested_identity() { return text_identity(requested_split()); }
+
 std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_layers) {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::string> names{"te-embed.safetensors"};
@@ -764,8 +486,8 @@ std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_lay
     auto& im = *te->impl_;
     im.pack_sha256 = check.manifest().json_sha256;
     ck(hipStreamCreateWithFlags(&im.stream, hipStreamNonBlocking), "stream");
-    im.split = true;  // dense class: split activations everywhere; STRIX_H3_TE_SPLIT=0 = plain FP16 (fast class)
-    if (const char* sp = ::strix::levers::raw("STRIX_H3_TE_SPLIT"); sp && sp[0] == '0') im.split = false;
+    im.expand_tiled = strix::envcfg::flag("STRIX_H3_TE_EXPAND_TILED", false);
+    im.split = requested_split();
     {
         SafetensorsFile e(dir + "/te-embed.safetensors");
         const auto& q = e.expect("tok_embd.q", "I8", {});
@@ -774,31 +496,24 @@ std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_lay
         im.embed_q = e.read_vector<std::int8_t>("tok_embd.q", "I8", {q.shape[0], kHidden});
         im.embed_scale = e.read_vector<float>("tok_embd.scale", "F32", {q.shape[0]});
     }
-    for (int L = 0; L < n_layers; ++L) {
-        char name[64];
-        std::snprintf(name, sizeof name, "/te-blk.%02d.safetensors", L);
-        SafetensorsFile f(dir + name);
-        Layer layer;
-        layer.q = load_linear(f, "q", kAttn, kHidden);
-        layer.k = load_linear(f, "k", kKvHeads * kHeadDim, kHidden);
-        layer.v = load_linear(f, "v", kKvHeads * kHeadDim, kHidden);
-        layer.o = load_linear(f, "o", kHidden, kAttn);
-        layer.gate = load_linear(f, "gate", kFfn, kHidden);
-        layer.up = load_linear(f, "up", kFfn, kHidden);
-        layer.down = load_linear(f, "down", kHidden, kFfn);
-        layer.attn_norm = upload_bf16_as_float(f, "blk.attn_norm", kHidden);
-        layer.ffn_norm = upload_bf16_as_float(f, "blk.ffn_norm", kHidden);
-        layer.q_norm = upload_bf16_as_float(f, "blk.q_norm", kHeadDim);
-        layer.k_norm = upload_bf16_as_float(f, "blk.k_norm", kHeadDim);
-        layer.o_prescale = upload_bf16_as_float(f, "blk.o.prescale", kAttn);
-        layer.down_prescale = upload_bf16_as_float(f, "blk.down.prescale", kFfn);
-        layer.scale_qkv = scale_vector({&layer.q, &layer.k, &layer.v});
-        layer.scale_o = scale_vector({&layer.o});
-        layer.scale_gu = scale_vector({&layer.gate, &layer.up});
-        layer.scale_down = scale_vector({&layer.down});
-        for (const auto* l : {&layer.q, &layer.k, &layer.v, &layer.o, &layer.gate, &layer.up, &layer.down})
-            im.bytes += l->codes.n + l->bscale.n;
-        im.layers.push_back(std::move(layer));
+    im.layers.reserve(static_cast<std::size_t>(n_layers));
+    {
+        // Destroy the queue before the uploader and before any layer storage,
+        // including the partially admitted last layer on an exception.
+        std::unique_ptr<core::HipWeightUploader> uploader;
+        std::unique_ptr<core::WeightLoadQueue> queue;
+        if (strix::envcfg::flag("STRIX_H3_TE_UPLOAD_BATCH", false)) {
+            uploader = std::make_unique<core::HipWeightUploader>();
+            queue = std::make_unique<core::WeightLoadQueue>(*uploader, core::WeightLoadOptions{});
+        }
+        for (int L = 0; L < n_layers; ++L) {
+            char name[64];
+            std::snprintf(name, sizeof name, "/te-blk.%02d.safetensors", L);
+            Layer& layer = im.layers.emplace_back();
+            load_layer(layer, dir + name, queue.get());
+            for (const auto& allocation : layer.storage) im.bytes += allocation.n;
+        }
+        if (queue) queue->publish();
     }
     im.w_qkv = DeviceBuffer(std::size_t(kQkv) * kHidden * 2);
     im.w_o = DeviceBuffer(std::size_t(kHidden) * kAttn * 2);
@@ -812,7 +527,7 @@ std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_lay
 
 double TextEncoder::load_seconds() const noexcept { return impl_->load_s; }
 std::string TextEncoder::pack_digest() const { return impl_->pack_sha256; }
-std::string TextEncoder::identity() const { return impl_->split ? "h3-te-lm-dense-split-v1" : "h3-te-lm-fast-f16-v1"; }
+std::string TextEncoder::identity() const { return text_identity(impl_->split); }
 void TextEncoder::set_debug_stop(int layer, int stage) { impl_->debug_layer = layer; impl_->debug_stage = stage; }
 void TextEncoder::set_replay(int first_layer, bool ffn_only) {
     if (first_layer < 0 || std::size_t(first_layer) >= impl_->layers.size()) throw std::invalid_argument("te replay: layer");
@@ -866,7 +581,6 @@ double TextEncoder::expand_all_ms() {
 
 std::vector<float> TextEncoder::encode(const std::vector<std::int32_t>& ids, EncodeTimings* timings,
                                        const std::vector<float>& spliced) {
-    auto& im = *impl_;
     const unsigned S = unsigned(ids.size());
     if (S == 0) throw std::invalid_argument("te encode: empty sequence");
 
@@ -978,14 +692,14 @@ std::vector<float> TextEncoder::encode(const EncodeInput& in, EncodeTimings* tim
         const bool dbg = lidx == im.debug_layer;
         im.expand_layer(L);
         if (!(im.replay_ffn && lidx == im.replay_first)) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_panels, dim3(S), dim3(256), 0, im.stream, dx.as<float>(), L.attn_norm.as<float>(), S, xa, plane(kHidden));
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_panels, dim3(S), dim3(256), 0, im.stream, dx.as<float>(), L.attn_norm, S, xa, plane(kHidden));
             launched("rmsnorm");
             if (sub) tap_panel(kHidden);  // attention norm output (qkv GEMM input)
             if (dbg && im.debug_stage == 1) return panels_rows(kHidden);
-            im.gemm<false>(im.w_qkv.as<_Float16>(), xa, S, kQkv, kHidden, L.scale_qkv.as<float>(), qkv.as<float>());
+            im.gemm<false>(im.w_qkv.as<_Float16>(), xa, S, kQkv, kHidden, L.scale_qkv, qkv.as<float>());
             if (dbg && im.debug_stage == 2) return f32_rows(qkv, std::size_t(S) * kQkv);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qk_norm_rope, dim3(S, kHeads + 2 * kKvHeads), dim3(kHeadDim), 0, im.stream, qkv.as<float>(),
-                               L.q_norm.as<float>(), L.k_norm.as<float>(), dcos.as<float>(), dsin.as<float>(), P,
+                               L.q_norm, L.k_norm, dcos.as<float>(), dsin.as<float>(), P,
                                q16.as<_Float16>(), k16.as<_Float16>(), v16.as<_Float16>(), qpl, kvpl);
             launched("qk_norm_rope");
             if (dbg && im.debug_stage == 3) {  // q rows [S][64*128]
@@ -1002,30 +716,30 @@ std::vector<float> TextEncoder::encode(const EncodeInput& in, EncodeTimings* tim
             if (im.split)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<kHeadDim, kHeads / kKvHeads, true, true>), dim3((S + 15U) / 16U, kKvHeads),
                                    dim3(32 * (kHeads / kKvHeads)), 0, im.stream, q16.as<_Float16>(), k16.as<_Float16>(),
-                                   v16.as<_Float16>(), S, P, 0.08838834764831845F, kHeadDim, L.o_prescale.as<float>(), xa,
-                                   plane(kAttn), qpl, kvpl);
+                                   v16.as<_Float16>(), S, P, 0.08838834764831845F, kHeadDim, L.o_prescale, xa,
+                                   plane(kAttn), qpl, kvpl, Probe{});
             else
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<kHeadDim, kHeads / kKvHeads, true, false>), dim3((S + 15U) / 16U, kKvHeads),
                                    dim3(32 * (kHeads / kKvHeads)), 0, im.stream, q16.as<_Float16>(), k16.as<_Float16>(),
-                                   v16.as<_Float16>(), S, P, 0.08838834764831845F, kHeadDim, L.o_prescale.as<float>(), xa,
-                                   plane(kAttn), qpl, kvpl);
+                                   v16.as<_Float16>(), S, P, 0.08838834764831845F, kHeadDim, L.o_prescale, xa,
+                                   plane(kAttn), qpl, kvpl, Probe{});
             launched("attention");
             if (dbg && im.debug_stage == 4) return panels_rows(kAttn);
             if (sub) tap_panel(kAttn);  // o_proj input (attention output x pre-scale)
-            im.gemm<true>(im.w_o.as<_Float16>(), xa, S, kHidden, kAttn, L.scale_o.as<float>(), dx.as<float>());
+            im.gemm<true>(im.w_o.as<_Float16>(), xa, S, kHidden, kAttn, L.scale_o, dx.as<float>());
             if (sub) tap_x();  // residual after the attention block
             if (dbg && im.debug_stage == 5) return f32_rows(dx, std::size_t(S) * kHidden);
         }  // attention block
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_panels, dim3(S), dim3(256), 0, im.stream, dx.as<float>(), L.ffn_norm.as<float>(), S, xa, plane(kHidden));
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_panels, dim3(S), dim3(256), 0, im.stream, dx.as<float>(), L.ffn_norm, S, xa, plane(kHidden));
         launched("rmsnorm");
         if (sub) tap_panel(kHidden);  // FFN norm output (gate/up GEMM input)
-        im.gemm<false>(im.w_gu.as<_Float16>(), xa, S, 2 * kFfn, kHidden, L.scale_gu.as<float>(), gu.as<float>());
+        im.gemm<false>(im.w_gu.as<_Float16>(), xa, S, 2 * kFfn, kHidden, L.scale_gu, gu.as<float>());
         const std::size_t n = std::size_t(S) * kFfn;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_panels, dim3(unsigned((n + 255) / 256)), dim3(256), 0, im.stream, gu.as<float>(),
-                           L.down_prescale.as<float>(), S, xa, plane(kFfn));
+                           L.down_prescale, S, xa, plane(kFfn));
         launched("swiglu");
         if (sub) tap_panel(kFfn);  // down_proj input (SwiGLU x pre-scale)
-        im.gemm<true>(im.w_down.as<_Float16>(), xa, S, kHidden, kFfn, L.scale_down.as<float>(), dx.as<float>());
+        im.gemm<true>(im.w_down.as<_Float16>(), xa, S, kHidden, kFfn, L.scale_down, dx.as<float>());
         const std::size_t li = std::size_t(&L - im.layers.data());
         if (li < deep.size()) {
             const std::size_t n = in.visual_rows.size() * kHidden;
@@ -1085,8 +799,8 @@ std::vector<float> wmma_rows(const std::vector<float>& a16x16, const std::vector
 
 // LM attention (head dim 128, group 8, causal) on q [64][rows][128], k/v [8][rows][128] FP32 values;
 // split or plain; returns hi + lo of the output panels as rows [rows][8192].
-std::vector<float> attention_rows(const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
-                                  unsigned rows, bool split, int variant) {
+static std::vector<float> run_attention(const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
+                                        unsigned rows, bool split, int variant, Probe probe) {
     const unsigned P = (rows + 31U) / 32U * 32U;
     const std::size_t qn = std::size_t(kHeads) * P * kHeadDim, kn = std::size_t(kKvHeads) * P * kHeadDim;
     const std::size_t np = split ? 2 : 1;
@@ -1110,22 +824,30 @@ std::vector<float> attention_rows(const std::vector<float>& q, const std::vector
     DeviceBuffer dout(np * on * 2);
     std::vector<float> pres(kAttn, 1.0F);
     DeviceBuffer dp = upload(pres.data(), pres.size() * 4);
-    if (split && variant == 1)  // scores split only
+    if (probe.data && split)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<kHeadDim, kHeads / kKvHeads, true, true, true, true, 1, true>),
+                            dim3((rows + 15U) / 16U, kKvHeads), dim3(256), 0, nullptr, dq.as<_Float16>(), dk.as<_Float16>(),
+                            dv.as<_Float16>(), rows, P, 0.08838834764831845F, kHeadDim, dp.as<float>(), dout.as<_Float16>(), on, qn, kn, probe);
+    else if (probe.data)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<kHeadDim, kHeads / kKvHeads, true, false, false, false, 1, true>),
+                            dim3((rows + 15U) / 16U, kKvHeads), dim3(256), 0, nullptr, dq.as<_Float16>(), dk.as<_Float16>(),
+                            dv.as<_Float16>(), rows, P, 0.08838834764831845F, kHeadDim, dp.as<float>(), dout.as<_Float16>(), std::size_t(0), qn, kn, probe);
+    else if (split && variant == 1)  // scores split only
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<kHeadDim, kHeads / kKvHeads, true, true, true, false>), dim3((rows + 15U) / 16U, kKvHeads),
                            dim3(256), 0, nullptr, dq.as<_Float16>(), dk.as<_Float16>(), dv.as<_Float16>(), rows, P, 0.08838834764831845F,
-                           kHeadDim, dp.as<float>(), dout.as<_Float16>(), on, qn, kn);
+                           kHeadDim, dp.as<float>(), dout.as<_Float16>(), on, qn, kn, Probe{});
     else if (split && variant == 2)  // P.V split only
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<kHeadDim, kHeads / kKvHeads, true, true, false, true>), dim3((rows + 15U) / 16U, kKvHeads),
                            dim3(256), 0, nullptr, dq.as<_Float16>(), dk.as<_Float16>(), dv.as<_Float16>(), rows, P, 0.08838834764831845F,
-                           kHeadDim, dp.as<float>(), dout.as<_Float16>(), on, qn, kn);
+                           kHeadDim, dp.as<float>(), dout.as<_Float16>(), on, qn, kn, Probe{});
     else if (split)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<kHeadDim, kHeads / kKvHeads, true, true>), dim3((rows + 15U) / 16U, kKvHeads), dim3(256), 0,
                            nullptr, dq.as<_Float16>(), dk.as<_Float16>(), dv.as<_Float16>(), rows, P, 0.08838834764831845F, kHeadDim,
-                           dp.as<float>(), dout.as<_Float16>(), on, qn, kn);
+                           dp.as<float>(), dout.as<_Float16>(), on, qn, kn, Probe{});
     else
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<kHeadDim, kHeads / kKvHeads, true, false>), dim3((rows + 15U) / 16U, kKvHeads), dim3(256), 0,
                            nullptr, dq.as<_Float16>(), dk.as<_Float16>(), dv.as<_Float16>(), rows, P, 0.08838834764831845F, kHeadDim,
-                           dp.as<float>(), dout.as<_Float16>(), std::size_t(0), qn, kn);
+                           dp.as<float>(), dout.as<_Float16>(), std::size_t(0), qn, kn, Probe{});
     launched("probe attention");
     std::vector<_Float16> oh(np * on);
     ck(hipMemcpy(oh.data(), dout.p, oh.size() * 2, hipMemcpyDeviceToHost), "download");
@@ -1138,30 +860,18 @@ std::vector<float> attention_rows(const std::vector<float>& q, const std::vector
     return o;
 }
 
+std::vector<float> attention_rows(const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
+                                  unsigned rows, bool split, int variant) {
+    return run_attention(q, k, v, rows, split, variant, {});
+}
+
 std::vector<float> attention_taps(const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
                                   unsigned rows, bool split, unsigned row) {
     if (row >= rows) throw std::runtime_error("te attention_taps: row out of range");
     // the kernel writes one 512-float record per key block it visits: at most ceil(rows / 32) blocks
     DeviceBuffer d(std::size_t((rows + 31U) / 32U) * 512 * 4);
     ck(hipMemset(d.p, 0xFF, d.n), "memset");
-    struct Reset {  // the device symbol never outlives the buffer, also on exceptions
-        bool armed = false;
-        ~Reset() {
-            if (!armed) return;
-            float* none = nullptr;
-            (void)hipDeviceSynchronize();
-            (void)hipMemcpyToSymbol(HIP_SYMBOL(g_att_dbg), &none, sizeof none);
-        }
-    } reset;
-    float* ptr = d.as<float>();
-    ck(hipMemcpyToSymbol(HIP_SYMBOL(g_att_dbg_row), &row, sizeof row), "symbol");
-    reset.armed = true;
-    ck(hipMemcpyToSymbol(HIP_SYMBOL(g_att_dbg), &ptr, sizeof ptr), "symbol");
-    (void)attention_rows(q, k, v, rows, split, 0);
-    float* none = nullptr;
-    ck(hipDeviceSynchronize(), "sync");
-    ck(hipMemcpyToSymbol(HIP_SYMBOL(g_att_dbg), &none, sizeof none), "symbol");
-    reset.armed = false;
+    (void)run_attention(q, k, v, rows, split, 0, {d.as<float>(), row});
     std::vector<float> out(d.n / 4);
     ck(hipMemcpy(out.data(), d.p, d.n, hipMemcpyDeviceToHost), "download");
     return out;
@@ -1186,13 +896,8 @@ std::vector<float> gemm_rows(const std::vector<float>& x, const std::vector<floa
     DeviceBuffer da = upload(ah.data(), ah.size() * 2), dw = upload(wh.data(), wh.size() * 2), dout(std::size_t(rows) * n * 4);
     std::vector<float> sc(n, 1.0F);
     DeviceBuffer ds = upload(sc.data(), sc.size() * 4);
-    const dim3 grid(split ? (n + 127U) / 128U : (n + 255U) / 256U, (rows + 127U) / 128U);
-    if (split)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_kernel<false, true>), grid, dim3(256), 0, nullptr, dw.as<_Float16>(), da.as<_Float16>(), rows, n, k,
-                           ds.as<float>(), static_cast<const float*>(nullptr), dout.as<float>());
-    else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_kernel<false, false>), grid, dim3(256), 0, nullptr, dw.as<_Float16>(), da.as<_Float16>(), rows, n, k,
-                           ds.as<float>(), static_cast<const float*>(nullptr), dout.as<float>());
+    panel_gemm::launch<false>(dw.as<_Float16>(), da.as<_Float16>(), rows, n, k, ds.as<float>(), nullptr, dout.as<float>(),
+                              split, strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false), nullptr);
     launched("probe gemm");
     std::vector<float> o(std::size_t(rows) * n);
     ck(hipMemcpy(o.data(), dout.p, o.size() * 4, hipMemcpyDeviceToHost), "download");
@@ -1262,15 +967,17 @@ struct VisionTower::Impl {
     std::vector<VMerger> deep;
     std::uint64_t bytes = 0;
 
+    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false);
+    bool query_group = false;
     bool split = true;  // vision tower: split-A by default (env STRIX_H3_TE_VSPLIT=0 disables)
     std::size_t plane(unsigned rows, unsigned stride) const { return split ? std::size_t(rows) * stride : 0; }
     void gemm(const VLinear& l, const _Float16* x, unsigned rows, float* out, bool acc) const {
-        const dim3 grid(split ? (l.n + 127U) / 128U : (l.n + 255U) / 256U, (rows + 127U) / 128U);
-        const auto* w = l.panels.as<_Float16>();
-        if (acc && split) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_kernel<true, true>), grid, dim3(256), 0, stream, w, x, rows, l.n, l.stride, l.scale.as<float>(), l.bias.as<float>(), out);
-        else if (acc) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_kernel<true, false>), grid, dim3(256), 0, stream, w, x, rows, l.n, l.stride, l.scale.as<float>(), l.bias.as<float>(), out);
-        else if (split) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_kernel<false, true>), grid, dim3(256), 0, stream, w, x, rows, l.n, l.stride, l.scale.as<float>(), l.bias.as<float>(), out);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_kernel<false, false>), grid, dim3(256), 0, stream, w, x, rows, l.n, l.stride, l.scale.as<float>(), l.bias.as<float>(), out);
+        const auto enqueue = [&]<bool Acc>() {
+            panel_gemm::launch<Acc>(l.panels.as<_Float16>(), x, rows, l.n, l.stride, l.scale.as<float>(),
+                                    l.bias.as<float>(), out, split, pipeline, stream);
+        };
+        if (acc) enqueue.template operator()<true>();
+        else enqueue.template operator()<false>();
         launched("vision gemm");
     }
     void layernorm(const float* x, unsigned rows, unsigned width, const DeviceBuffer& w, const DeviceBuffer& b,
@@ -1306,6 +1013,7 @@ std::unique_ptr<VisionTower> VisionTower::load(const std::string& dir) {
     std::unique_ptr<VisionTower> vt(new VisionTower());
     auto& im = *vt->impl_;
     ck(hipStreamCreateWithFlags(&im.stream, hipStreamNonBlocking), "stream");
+    im.query_group = strix::envcfg::flag("STRIX_H3_TE_VISION_GROUP", false);
     if (const char* sp = ::strix::levers::raw("STRIX_H3_TE_VSPLIT"); sp && sp[0] == '0') im.split = false;
     SafetensorsFile f(dir + "/te-vision.safetensors");
     im.patch = load_vlinear(f, "v.patch_embed.proj", im.stream, {1152, 3, 2, 16, 16});
@@ -1457,14 +1165,19 @@ VisionOutput VisionTower::run(const Patches& p, double* ms) {
                                vpl);
             launched("vision_qkv");
         }
-        if (im.split)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<80, 1, false, true>), dim3((N + 15U) / 16U, 16), dim3(32), 0, im.stream,
-                               q16.as<_Float16>(), k16.as<_Float16>(), v16.as<_Float16>(), N, NP, 0.11785113019775792F, 72U,
-                               static_cast<const float*>(nullptr), a, im.plane(N, 1152U), vpl, vpl);
-        else
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<80, 1, false, false>), dim3((N + 15U) / 16U, 16), dim3(32), 0, im.stream,
-                               q16.as<_Float16>(), k16.as<_Float16>(), v16.as<_Float16>(), N, NP, 0.11785113019775792F, 72U,
-                               static_cast<const float*>(nullptr), a, im.plane(N, 1152U), vpl, vpl);
+        const auto attend = [&]<bool Split, unsigned Waves>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_kernel<80, 1, false, Split, Split, Split, Waves>),
+                                dim3((N + 16U * Waves - 1U) / (16U * Waves), 16), dim3(32U * Waves), 0, im.stream,
+                                q16.as<_Float16>(), k16.as<_Float16>(), v16.as<_Float16>(), N, NP, 0.11785113019775792F, 72U,
+                                static_cast<const float*>(nullptr), a, im.plane(N, 1152U), vpl, vpl, Probe{});
+        };
+        if (im.query_group) {
+            if (im.split) attend.template operator()<true, 4>();
+            else attend.template operator()<false, 4>();
+        } else {
+            if (im.split) attend.template operator()<true, 1>();
+            else attend.template operator()<false, 1>();
+        }
         launched("vision attention");
         im.gemm(B.proj, a, N, x.as<float>(), true);
         im.layernorm(x.as<float>(), N, 1152U, B.n2w, B.n2b, 1U, a);
@@ -1491,13 +1204,13 @@ VisionOutput VisionTower::run(const Patches& p, double* ms) {
 
 std::vector<float> encode_presented(TextEncoder& te, VisionTower* vt, const Presented& pres,
                                     const std::vector<Frames>& blocks, const std::vector<float>& spliced, EncodeTimings* t,
-                                    double* vision_ms) {
+                                    double* vision_ms, std::vector<std::int32_t>* tags) {
     std::vector<Patches> patches;
     for (const auto& f : blocks) patches.push_back(make_patches(f));
-    const auto lay = expand_layout(pres.ids, patches);
+    auto lay = expand_layout(pres.ids, patches);
     EncodeInput in;
     in.embeds.resize(lay.ids.size() * kHidden);
-    in.positions = lay.positions;
+    in.positions = std::move(lay.positions);
     // text rows via the encoder's lookup; vision rows from the tower
     std::vector<std::int32_t> text_ids;
     for (const auto id : lay.ids) text_ids.push_back(id == kVisionSlot ? 0 : id);
@@ -1516,7 +1229,9 @@ std::vector<float> encode_presented(TextEncoder& te, VisionTower* vt, const Pres
     }
     if (patches.empty()) in.deepstack.clear();
     if (vision_ms) *vision_ms = vms;
-    return te.encode(in, t);
+    auto hidden = te.encode(in, t);
+    if (tags) *tags = std::move(lay.tags);
+    return hidden;
 }
 
 PromptEmbedding read_prompt_embedding(const std::string& path, const std::string& key) {
