@@ -43,6 +43,13 @@ public:
     // out[r * tail_rows + t] = logit of hidden row r against tail row t (an empty row scores an unspecified finite
     // or non-finite value the caller never reads).
     virtual void score_tail(const float* hidden, unsigned count, float* out, void* stream) = 0;
+    // Both planes consume the same rows on the same stream. A head with an input transform
+    // can keep that transform local to this call. Other images retain their individual calls.
+    virtual void score_shortlist(const float* hidden, unsigned count, std::uint32_t static_rows,
+                                 float* fixed, float* tail, void* stream) {
+        score(hidden, count, 0U, static_rows, fixed, stream);
+        score_tail(hidden, count, tail, stream);
+    }
 };
 
 }  // namespace strix::spec::dflash

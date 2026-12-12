@@ -4,11 +4,14 @@
 //   experts    BANK#EXPERT entries resolve by bank and index; a wrong row count or index has no view
 //   decode     project_rows == pack_a8 + integer of the shared launcher called directly, bit for bit (M = 1, 3, 17)
 //   prefill    project_prefill == pack_f16 + tile_f16 of the shared launcher called directly, bit for bit
-//   contract   an empty view, zero rows, more than 64 decode rows or a null pointer return hipErrorInvalidValue
+//   group      shared preparation for uneven output windows and successive input chunks matches the full projection
+//   shortlist  one pack scores the static and copied tail rows, bitwise the two individual score calls
+//   contract   invalid views, row counts, input widths and null pointers return hipErrorInvalidValue
 // The launcher's own arithmetic is qualified by its parity suite (hip_rot_lut_g32_parity_tests.hip); this fixture
 // checks that the family hook adds nothing to it. Prints one PASS / FAIL line; exit 0 only on PASS.
 #include "rot_lut_family_fixture.hpp"
 #include "strix/hip_check.hpp"
+#include "strix/hip_rot_lut_draft_head.hpp"
 #include "strix/hip_rot_lut_family.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/weight/rot_lut_family.hpp"
@@ -57,6 +60,24 @@ template <class T> struct Mirror {
     void down() { hip_check(hipMemcpy(host.data(), device, host.size() * sizeof(T), hipMemcpyDeviceToHost), "download"); }
 };
 
+void check_shortlist(const dev::MatrixView& view, const float* input, unsigned rows) {
+    dev::DraftHead head(view, {});
+    constexpr unsigned fixed = 5U, tail = 3U;
+    check(head.reserve_tail(tail, nullptr), "reserve the shortlist tail");
+    head.set_tail_row(0U, view.rows - 1U, nullptr);
+    head.set_tail_row(1U, fixed, nullptr);
+    head.set_tail_row(2U, 0U, nullptr);
+    rows = std::min(rows, head.max_rows());
+    Mirror<float> together(rows * (fixed + tail)), separate(rows * (fixed + tail));
+    head.score(input, rows, 0U, fixed, separate.device, nullptr);
+    head.score_tail(input, rows, separate.device + rows * fixed, nullptr);
+    head.score_shortlist(input, rows, fixed, together.device, together.device + rows * fixed, nullptr);
+    separate.down();
+    together.down();
+    check(std::memcmp(together.host.data(), separate.host.data(), together.host.size() * sizeof(float)) == 0,
+          "shared shortlist pack matches separate static and tail scores bit for bit");
+}
+
 // The decode and prefill calls of one matrix through the family hook against the shared launcher called directly.
 void check_matrix(const dev::MatrixView& view, const char* what) {
     check(view.rows != 0U, what);
@@ -68,6 +89,7 @@ void check_matrix(const dev::MatrixView& view, const char* what) {
         std::normal_distribution<float> dist(0.0F, 1.0F);
         for (auto& x : input.host) x = dist(rng);
         input.up();
+        check_shortlist(view, input.device, rows);
         Mirror<std::uint32_t> codes(dev::a8_code_words(rows, width)), codes_direct(dev::a8_code_words(rows, width));
         Mirror<float> scales(dev::a8_scales(rows, width)), scales_direct(dev::a8_scales(rows, width));
         Mirror<float> out(std::size_t{rows} * view.rows), direct(std::size_t{rows} * view.rows);
@@ -80,6 +102,27 @@ void check_matrix(const dev::MatrixView& view, const char* what) {
         direct.down();
         check(std::memcmp(out.host.data(), direct.host.data(), out.host.size() * sizeof(float)) == 0,
             "project_rows == pack_a8 + integer, bit for bit");
+
+        constexpr unsigned split = 5U;
+        const auto left = view.window(0U, split);
+        const auto right = view.window(split, view.rows - split);
+        Mirror<float> prefix(std::size_t{rows} * left.rows), suffix(std::size_t{rows} * right.rows);
+        const auto target = [&](std::size_t i) {
+            return i == 0U ? dev::IntegerTarget{&left, prefix.device} : dev::IntegerTarget{&right, suffix.device};
+        };
+        check(dev::project_integer_group(input.device, rows, width + 256U, codes.device, scales.device,
+                  4U, 2U, target, nullptr) == hipErrorInvalidValue, "group refuses the wrong input width");
+        hip_check(dev::project_integer_group(input.device, rows, width, codes.device, scales.device,
+            4U, 2U, target, nullptr), "project_integer_group");
+        hip_check(hipDeviceSynchronize(), "synchronize");
+        prefix.down();
+        suffix.down();
+        for (unsigned r = 0; r < rows; ++r) {
+            const auto* ref = direct.host.data() + std::size_t{r} * view.rows;
+            check(std::memcmp(prefix.host.data() + std::size_t{r} * left.rows, ref, left.rows * sizeof(float)) == 0 &&
+                  std::memcmp(suffix.host.data() + std::size_t{r} * right.rows, ref + split, right.rows * sizeof(float)) == 0,
+                "shared pack and chunked window outputs match the full matrix bit for bit");
+        }
 
         Mirror<std::uint16_t> packed(std::size_t{rows} * width), packed_direct(std::size_t{rows} * width);
         hip_check(dev::family::project_prefill(view, input.device, rows, packed.device, out.device, nullptr), "project_prefill");

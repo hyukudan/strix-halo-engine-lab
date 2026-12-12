@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -350,7 +351,56 @@ template <unsigned Bits> void schedule_identity(std::mt19937& rng) {
 // Weight error against uniform IU4 g64 (one FP16 scale per 64, 4.25 bit / weight) in the same rotated basis.
 // The stage maps of the tensor schedule: every stored word and every activation fragment of a phase is staged exactly
 // once, a lane reads back the two K8 words of its own K16 step, and the exact group float is the conversion.
+// One 128-byte transaction per 16 low pairs, 32 high words or eight activation fragments.
+// Also check the producer writes and the inverse permutation on every logical slot.
+void tile_plan_banks() {
+    bool padding = true;
+    for (unsigned count : {1U, 15U, 16U, 31U, 65U, 65535U, 65535U * 16U}) {
+        for (unsigned row = 0; row < count + plan::kOutputs; ++row)
+            padding &= plan::row_or_zero(row, count) == (row < count ? row : 0U);
+    }
+    check(padding, "tile padding selects row zero and preserves every live row");
+    const auto full = [](unsigned n, unsigned words, auto address) {
+        std::uint32_t banks = 0;
+        for (unsigned lane = 0; lane < n; ++lane) {
+            const unsigned start = address(lane);
+            if (start % words != 0U) return false;
+            for (unsigned w = 0; w < words; ++w) banks |= 1U << ((start + w) % 32U);
+        }
+        return banks == 0xffffffffU;
+    };
+    bool writes = true, reads = true;
+    for (unsigned i = 0; i < plan::kLowLoads; ++i)
+        writes &= full(32U, 1U, [i](unsigned lane) {
+            const auto [row, word] = plan::low_load(lane, i);
+            return row * plan::kPhaseLowWords + plan::low_slot(row, word);
+        });
+    for (unsigned i = 0; i < plan::kHighLoads; ++i)
+        writes &= full(32U, 1U, [i](unsigned lane) {
+            const auto [row, word] = plan::high_load(lane, i);
+            return row * plan::kPhaseHighWords + plan::high_slot(row, word);
+        });
+    for (unsigned g = 0; g < plan::kPhaseGroups; ++g) {
+        for (unsigned half : {0U, 16U})
+            reads &= full(16U, 2U, [=](unsigned row) {
+                return row * plan::kPhaseLowWords + plan::low_slot(row, plan::lane_low_word(row + half, g));
+            });
+        reads &= full(32U, 1U, [g](unsigned lane) {
+            const unsigned row = lane % 16U;
+            return row * plan::kPhaseHighWords + plan::high_slot(row, plan::lane_high_word(lane, g));
+        });
+    }
+    for (unsigned row = 0; row < 16U * plan::kMaxInputTiles; ++row) {
+        writes &= full(8U, 4U, [row](unsigned f) { return 4U * plan::fragment_slot(row, f); });
+        if (row % 8U == 0U)
+            for (unsigned f = 0; f < plan::kPhaseFragments; ++f)
+                reads &= full(8U, 4U, [=](unsigned i) { return 4U * plan::fragment_slot(row + i, f); });
+    }
+    check(writes && reads, "tile plan: all 32 banks used exactly once per stage transaction");
+}
+
 void tile_plan_maps() {
+    tile_plan_banks();
     bool low = true, high = true;
     std::array<unsigned, 16U * plan::kPhaseLowWords> low_hits{};
     std::array<unsigned, 16U * plan::kPhaseHighWords> high_hits{};
@@ -358,12 +408,17 @@ void tile_plan_maps() {
         for (unsigned i = 0; i < plan::kLowLoads; ++i) {
             const auto at = plan::low_load(lane, i);
             low = low && at.row < 16U && at.word < plan::kPhaseLowWords;
-            if (low) ++low_hits[at.row * plan::kPhaseLowWords + at.word];
+            const unsigned slot = plan::low_slot(at.row, at.word);
+            low = low && slot < plan::kPhaseLowWords && plan::low_slot(at.row, slot) == at.word &&
+                  (slot % 2U == at.word % 2U) && plan::low_slot(at.row, at.word ^ 1U) == (slot ^ 1U);
+            if (low) ++low_hits[at.row * plan::kPhaseLowWords + slot];
         }
         for (unsigned i = 0; i < plan::kHighLoads; ++i) {
             const auto at = plan::high_load(lane, i);
             high = high && at.row < 16U && at.word < plan::kPhaseHighWords;
-            if (high) ++high_hits[at.row * plan::kPhaseHighWords + at.word];
+            const unsigned slot = plan::high_slot(at.row, at.word);
+            high = high && slot < plan::kPhaseHighWords && plan::high_slot(at.row, slot) == at.word;
+            if (high) ++high_hits[at.row * plan::kPhaseHighWords + slot];
         }
     }
     for (const unsigned n : low_hits) low = low && n == 1U;
@@ -385,7 +440,9 @@ void tile_plan_maps() {
             for (unsigned i = 0; i < tm; ++i) {
                 const auto at = plan::fragment_load(thread, i);
                 ok = ok && at.row < 16U * tm && at.fragment < plan::kPhaseFragments;
-                if (ok) ++hits[at.row * plan::kPhaseFragments + at.fragment];
+                const unsigned slot = plan::fragment_slot(at.row, at.fragment);
+                ok = ok && slot < plan::kPhaseFragments && plan::fragment_slot(at.row, slot) == at.fragment;
+                if (ok) ++hits[at.row * plan::kPhaseFragments + slot];
             }
         for (const unsigned n : hits) ok = ok && n == 1U;
         check(ok, "tile plan: the group stages every activation fragment once per phase");
@@ -400,7 +457,9 @@ void tile_plan_maps() {
     check(read, "tile plan: lanes 0..15 read K16 step 0 of a group and lanes 16..31 step 1");
     bool exact = true;
     for (int d = -plan::kGroupDotBound; d <= plan::kGroupDotBound; ++d) {
-        const float magic = plan::group_dot_float(d), converted = static_cast<float>(d);
+        // Frozen previous conversion over all 1,032,257 reachable signed sums, including zero.
+        const float magic = std::bit_cast<float>(0x4b400000U + static_cast<std::uint32_t>(d)) - 12582912.0F;
+        const float converted = plan::group_dot_float(d);
         exact = exact && std::memcmp(&magic, &converted, sizeof(float)) == 0;
     }
     const float zero = plan::group_dot_float(0);
@@ -410,12 +469,14 @@ void tile_plan_maps() {
 
 // tile_iu8_multi's schedule (the host statement that fills and reads the stages through the plan maps) is the integer
 // identity for every number of input tiles per workgroup, ragged rows and outputs, and two workgroups along the rows.
-template <unsigned Bits> void tile_plan_identity(std::mt19937& rng) {
+template <unsigned Bits> void tile_plan_identity(std::mt19937& shared) {
+    std::mt19937 odd_k(0x2563U);  // Keep the calibration fixtures' stream independent of the odd-tile case.
     struct Shape {
         std::size_t outputs, k;
     };
     // 77 = one full workgroup and one with a 13-row wave and three waves outside the matrix; 19 = one ragged group.
-    for (const Shape shape : {Shape{77U, 512U}, Shape{19U, 256U}, Shape{64U, 256U}}) {
+    for (const Shape shape : {Shape{77U, 512U}, Shape{19U, 256U}, Shape{64U, 256U}, Shape{17U, 768U}}) {
+        auto& rng = shape.k == 768U ? odd_k : shared;
         constexpr std::size_t kMost = 96;
         rl::Image<Bits> image(ramp_header<Bits>(), shape.outputs, shape.k);
         std::uniform_real_distribution<float> scale(0.5e-3F, 4.0e-3F);

@@ -27,6 +27,10 @@ namespace rl = strix::weight::rot_lut;
 namespace kr = strix::core::rot_lut_g32;
 namespace a8 = strix::core::iu4r_a8;
 
+static_assert(kr::shape_admitted(65535U * 16U, 65535U, 256U));
+static_assert(!kr::shape_admitted(65535U * 16U + 1U, 1U, 256U));
+static_assert(!kr::shape_admitted(~0U, 1U, 256U));
+
 bool ok(hipError_t status, const char* what) {
     if (status == hipSuccess) return true;
     std::printf("FAIL %s: %s\n", what, hipGetErrorString(status));
@@ -447,6 +451,9 @@ int main() {
         all = run<6>(2048U, 125U, six, rng, tensor) && all;
         all = run<6>(512U, 501U, dense, rng, tensor) && all;
         all = run<6>(256U, 19U, six, rng, tensor) && all;
+        // A final unpaired K256 tile, a partial output wave and ragged activation rows.
+        all = run<4>(768U, 17U, fitted, rng, tensor) && all;
+        all = run<6>(768U, 17U, dense, rng, tensor) && all;
         return all ? 0 : 1;
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
