@@ -211,6 +211,32 @@ void contention() {
     direct.reset();
 }
 
+void bootstrap_and_diagnose() {
+    Script script;
+    auto direct = script.open(1);
+    bool rejected = false;
+    try { (void)direct->hello({std::string("ok\0no", 5)}, 1s); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && !script.tx_submits, "embedded NUL sent on HELLO");
+    script.arenas[1][0] = std::byte{'X'};
+    script.arenas[1][2] = std::byte{'Y'};
+    rejected = false;
+    try { (void)direct->hello({"ok"}, 1s); }
+    catch (const std::runtime_error& e) { rejected = std::string(e.what()).find("padding") != std::string::npos; }
+    require(rejected, "ignored bytes after HELLO terminator");
+    script.arenas[1][2] = std::byte{0};
+    require(direct->hello({"ok"}, 1s) == std::vector<std::string>{"X"}, "zero padded HELLO");
+    for (unsigned i = 1; i <= 2; ++i) {
+        script.fail_create = script.creations + i;
+        rejected = false;
+        try { (void)direct->diagnose(4096); }
+        catch (const std::runtime_error&) { rejected = true; }
+        require(rejected, "partial diagnostic creation");
+    }
+    script.fail_create = 0;
+    require(!direct->diagnose(4096).empty(), "diagnostics after partial setup failure");
+}
+
 void failures() {
     for (const auto* key : {"STRIX_DIST_GPU_AWAKE_CPUS", "STRIX_DIST_GPU_SPIN_US", "STRIX_DIST_GPU_BLOCK_WAIT",
                             "STRIX_DIST_GPU_RX_LEAD_US", "STRIX_DIST_GPU_EVENT_WITNESS"}) {
@@ -277,5 +303,6 @@ int main() {
     prepost(false);
     prepost(true);
     contention();
+    bootstrap_and_diagnose();
     failures();
 }

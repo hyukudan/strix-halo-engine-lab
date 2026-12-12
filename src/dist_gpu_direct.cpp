@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "dist/worker_affinity.hpp"
+#include "xport/stream_retirement.hpp"
 #include "strix/device/hip_completion_wait.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/deadline.hpp"
@@ -290,13 +291,7 @@ public:
         bool retired = !untracked_;
         for (std::uint32_t s = 0; s < depth_; ++s) {
             const auto complete = [deadline](hipEvent_t event) {
-                auto status = hipEventQuery(event);
-                return dist::wait_until(deadline, [&] { return status == hipSuccess; },
-                    [&] { return status != hipSuccess && status != hipErrorNotReady; },
-                    [&] {
-                        std::this_thread::sleep_for(std::chrono::microseconds(50));
-                        status = hipEventQuery(event);
-                    });
+                return xport::retired_by([&] { return hipEventQuery(event); }, deadline);
             };
             if (sent_[s]) retired &= complete(send_ready_[s]);
             if (received_[s]) retired &= complete(recv_done_[s]);
@@ -563,22 +558,42 @@ public:
     [[nodiscard]] unsigned rings() const noexcept override { return static_cast<unsigned>(links_.size()); }
     void use_rings(unsigned n) override { next_rings_ = n; }
     std::string diagnose(std::size_t bytes) override {
-        if (started_) throw std::logic_error("gpu-direct diagnose: an exchange is in flight");
+        check_failure();
+        if (started_ || untracked_) throw std::logic_error("gpu-direct diagnose: an exchange is in flight");
         collect();
         if (prepost_.valid) throw std::logic_error("gpu-direct diagnose: quiesce preposted RX first");
         drain_tx(std::nullopt, std::chrono::steady_clock::now() + options_.timeout);
         bytes = std::min<std::size_t>(bytes & ~std::size_t{15}, capacity_);
         if (!bytes) return {};
-        hipStream_t s{};
-        void *control = nullptr, *dst = nullptr, *sink = nullptr;
+        struct Probe {
+            GpuDirectExchange& owner;
+            hipStream_t stream{};
+            hipEvent_t begin{}, end{};
+            void *source{}, *destination{}, *checksum{};
+            bool pending{};
+            ~Probe() {
+                if (pending && !xport::stream_retired(stream, std::chrono::steady_clock::now() + owner.options_.timeout)) {
+                    owner.untracked_ = true;
+                    owner.cancel("diagnostic stream did not retire");
+                    return;  // the stream may still read either imported arena
+                }
+                if (begin) (void)hipEventDestroy(begin);
+                if (end) (void)hipEventDestroy(end);
+                if (source) (void)hipFree(source);
+                if (destination) (void)hipFree(destination);
+                if (checksum) (void)hipFree(checksum);
+                if (stream) (void)hipStreamDestroy(stream);
+            }
+        } probe{*this};
+        auto& [owner, s, e0, e1, control, dst, sink, pending] = probe;
         check(hipStreamCreateWithFlags(&s, hipStreamNonBlocking), "diagnose stream");
         check(hipMalloc(&control, bytes), "diagnose buffer");
         check(hipMalloc(&dst, bytes), "diagnose buffer");
         check(hipMalloc(&sink, 64), "diagnose buffer");
+        check(hipEventCreateWithFlags(&e0, hipEventReleaseToSystem), "diagnose event");
+        check(hipEventCreateWithFlags(&e1, hipEventReleaseToSystem), "diagnose event");
+        pending = true;
         check(hipMemsetAsync(control, 0x3C, bytes, s), "diagnose buffer");
-        hipEvent_t e0{}, e1{};
-        check(hipEventCreate(&e0), "diagnose event");
-        check(hipEventCreate(&e1), "diagnose event");
         std::ostringstream out;
         out << "read path, " << bytes << " B, us (p50 of 20):";
         const char* modes[] = {"copy", "sum", "copy+sum"};
@@ -588,10 +603,12 @@ public:
                 for (unsigned blocks : {16U, 64U, 256U, 1024U}) {
                     std::vector<float> t;
                     for (int k = 0; k < 22; ++k) {
+                        pending = true;
                         check(hipEventRecord(e0, s), "diagnose event");
                         enqueue_read_test(src, dst, bytes, mode, blocks, sink, s);
                         check(hipEventRecord(e1, s), "diagnose event");
-                        check(hipEventSynchronize(e1), "diagnose");
+                        spin_event(e1, "diagnose", std::chrono::steady_clock::now() + options_.timeout);
+                        pending = false;
                         float ms = 0;
                         check(hipEventElapsedTime(&ms, e0, e1), "diagnose event");
                         if (k >= 2) t.push_back(ms * 1000.0F);
@@ -601,12 +618,6 @@ public:
                     std::snprintf(line, sizeof line, " %s/%s/%u=%.1f", where, modes[mode], blocks, t[t.size() / 2U]);
                     out << line;
                 }
-        (void)hipEventDestroy(e0);
-        (void)hipEventDestroy(e1);
-        (void)hipFree(control);
-        (void)hipFree(dst);
-        (void)hipFree(sink);
-        (void)hipStreamDestroy(s);
         return out.str();
     }
     [[nodiscard]] std::string parameters() const override {
@@ -636,7 +647,8 @@ public:
         if (mine.size() != links_.size()) throw std::invalid_argument("gpu-direct hello: one message per link");
         std::vector<std::vector<std::byte>> out(links_.size(), std::vector<std::byte>(hello_bytes)), in(links_.size(), std::vector<std::byte>(hello_bytes));
         for (std::size_t j = 0; j < links_.size(); ++j) {
-            if (mine[j].size() >= hello_bytes) throw std::invalid_argument("gpu-direct hello: message too long");
+            if (mine[j].size() >= hello_bytes || mine[j].find('\0') != std::string::npos)
+                throw std::invalid_argument("gpu-direct hello: oversized or embedded NUL");
             std::memcpy(out[j].data(), mine[j].data(), mine[j].size());
         }
         std::vector<std::size_t> all(links_.size());
@@ -645,7 +657,10 @@ public:
         std::vector<std::string> got;
         for (const auto& m : in) {
             const auto* c = reinterpret_cast<const char*>(m.data());
-            got.emplace_back(c, strnlen(c, hello_bytes));
+            const auto length = strnlen(c, hello_bytes);
+            if (length == hello_bytes || !std::all_of(c + length, c + hello_bytes, [](char v) { return !v; }))
+                throw std::runtime_error("gpu-direct hello: invalid padding");
+            got.emplace_back(c, length);
         }
         return got;
     }
@@ -868,7 +883,7 @@ private:
         const auto& x = current_;
         float ms = 0.0F;
         std::uint64_t consumer = 0;
-        if (hipEventQuery(recv_done_[x.slot]) == hipSuccess &&
+        if (x.tx && x.rx && hipEventQuery(recv_done_[x.slot]) == hipSuccess &&
             hipEventElapsedTime(&ms, send_ready_[x.slot], recv_done_[x.slot]) == hipSuccess && times_.produced)
             consumer = times_.produced + static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
         std::fprintf(trace_, "G %llu %zu %u %u %zu %llu %llu %llu %llu %llu %llu\n", static_cast<unsigned long long>(x.sequence),
