@@ -129,10 +129,11 @@ void multi_stream() {
     set_env("STRIX_G4_DRAFT_MULTI",nullptr); set_env("STRIX_G4_DRAFT_MULTI_K",nullptr);
     set_env("STRIX_G4_DRAFT_MULTI_COST",nullptr); set_env("STRIX_G4_DRAFT_MULTI_GAIN",nullptr);
     set_env("STRIX_G4_LANE_SPEC",nullptr);
+    set_env("STRIX_SERVE_LANE_SPEC_MAX_LIVE",nullptr);
     // Legacy Coordinator route: the recorded k=1 cap stays the default.
     const auto defaults = e::MultiStreamConfig::from_environment();
     CHECK(defaults.enabled && !defaults.shared_rows && defaults.max_k == 1 && defaults.max_draft_share == 0.25 &&
-          defaults.min_gain == 1.05);
+          defaults.min_gain == 1.05 && defaults.max_streams == 4);
     CHECK(e::MultiStreamConfig().max_k == 1 && e::MultiStreamConfig::from_environment(false).max_k == 1);
     {   // Shared-row routes (wide lane speculation, the cohort serve route) raise the cap to 7; the env wins on both.
         const auto cohort = e::MultiStreamConfig::from_environment(true);
@@ -165,12 +166,22 @@ void multi_stream() {
         BatchModel cheap; cheap.per_row = 0.5; cheap.per_depth = 0.05; cheap.q = 0.99;
         const auto g = run_batch(greedy,cheap,400);
         CHECK(g.max_k == 1 && g.admitted > 300);
-        for (std::size_t c = 2; c <= 7; ++c) { // every C that has spare rows: still capped
-            e::MultiStreamPolicy each(defaults); cheap.streams = c;
+        // Check the default live-cohort limit separately from the native eight-row budget.
+        set_env("STRIX_SERVE_LANE_SPEC_MAX_LIVE","8");
+        const auto eight = e::MultiStreamConfig::from_environment();
+        set_env("STRIX_SERVE_LANE_SPEC_MAX_LIVE",nullptr);
+        CHECK(eight.max_streams == 8);
+        for (std::size_t c = 2; c <= 7; ++c) {
+            cheap.streams = c;
+            e::MultiStreamPolicy automatic(defaults);
+            const auto a = run_batch(automatic,cheap,200);
+            if (c <= defaults.max_streams) CHECK(a.max_k == 1);
+            else CHECK(a.max_k == 0 && a.probes == 0 && a.admitted == 0);
+            e::MultiStreamPolicy each(eight);
             CHECK(run_batch(each,cheap,200).max_k == 1);
         }
         // C8 has no spare row (8-row cap): plain, no probes.
-        e::MultiStreamPolicy full(defaults); cheap.streams = 8;
+        e::MultiStreamPolicy full(eight); cheap.streams = 8;
         const auto f = run_batch(full,cheap,200);
         CHECK(f.max_k == 0 && f.probes == 0 && f.admitted == 0);
         // Tunable: the same planner with cap 2 may use k=2 (not the default).

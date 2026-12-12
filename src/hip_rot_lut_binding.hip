@@ -104,7 +104,7 @@ hipError_t launch_routed_ahead(const BoundMatrix& bank, const std::uint32_t* rou
 hipError_t launch_routed(const BoundMatrix& bank, const std::uint32_t* routes, unsigned slots, const std::uint32_t* codes,
                          unsigned code_stride, const float* scales, unsigned scale_stride, float* out, std::size_t out_stride,
                          hipStream_t stream) {
-    return valu_ahead_enabled()
+    return valu_ahead_enabled() && (reinterpret_cast<std::uintptr_t>(bank.view.tiles) & 3U) == 0U
         ? launch_routed_ahead<kb::kValuAhead>(bank, routes, slots, codes, code_stride, scales, scale_stride, out, out_stride, stream)
         : launch_routed_ahead<1U>(bank, routes, slots, codes, code_stride, scales, scale_stride, out, out_stride, stream);
 }
@@ -306,7 +306,8 @@ hipError_t routed_gate_up_activation(const BoundMatrix& gate, const BoundMatrix&
                                  routes, reinterpret_cast<const ActivationWords*>(ws.codes), ws.scales, status, slot_base,
                                  slot_stride, gate.expert_rows, gate.experts, width};
     const dim3 grid(gate.expert_rows, slots);
-    if (valu_ahead_enabled()) {
+    if (valu_ahead_enabled() && (reinterpret_cast<std::uintptr_t>(gate.view.tiles) & 3U) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(up.view.tiles) & 3U) == 0U) {
         if (gate.view.bits == 4U) STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_glu_valu<4U, kb::kValuAhead>), grid, dim3(32U), 0U, stream, args);
         else STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_glu_valu<6U, kb::kValuAhead>), grid, dim3(32U), 0U, stream, args);
     } else {

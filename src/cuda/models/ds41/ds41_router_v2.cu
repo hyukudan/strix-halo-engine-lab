@@ -17,7 +17,9 @@
 #include "ds41_cuda_common.cuh"
 
 #include "strix/cuda/ds41_router_v2.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace strix::ds41::cuda {
@@ -29,41 +31,46 @@ using detail::require;
 constexpr std::uint32_t kWarpsPerBlock = 2, kMaxHidden = 8192;
 constexpr auto kMaxExpertsPerLane = ::strix::cuda::core::ordered_route_experts_per_lane;
 
+constexpr unsigned kTargetExperts = model_data::deepseek_v4_1_flash::moe::n_routed_experts;
+static_assert(kTargetExperts % 32U == 0U && kTargetExperts <= 32U * kMaxExpertsPerLane);
+
 using ::strix::cuda::core::ptx_mem::cp_async16;
 
 using ::strix::cuda::core::ordered_route_pick;
 
 // router_select_kernel's body for row r (one warp), scores read through L2 (written by other blocks). PRE: this
 // lane's bias values are already in bpre (the values the load below would give)
-template <bool PRE>
+template <bool PRE, unsigned PerLane>
 __device__ __forceinline__ void select_row(std::uint32_t r, const float* __restrict__ scores, std::uint32_t experts,
                                            const float* __restrict__ bias, const float* __restrict__ bias_image,
                                            const std::uint8_t* __restrict__ image_rows, std::uint32_t top_k, float route_scale,
                                            std::uint32_t* __restrict__ ids, float* __restrict__ weights,
-                                           const float (&bpre)[kMaxExpertsPerLane]) {
+                                           const float (&bpre)[PerLane], float* row_scores) {
     const std::uint32_t lane = threadIdx.x & 31U;
     const float* s = scores + std::size_t{r} * experts;
     const float* b = PRE ? nullptr : image_rows && image_rows[r] ? bias_image : bias;
-    float key[kMaxExpertsPerLane], sc[kMaxExpertsPerLane];
+    float key[PerLane];
     std::uint32_t taken = 0;
 #pragma unroll
-    for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t) {
+    for (std::uint32_t t = 0; t < PerLane; ++t) {
         const std::uint32_t e = lane + 32U * t;
-        sc[t] = e < experts ? __ldcg(s + e) : 0.0F;
-        key[t] = e < experts ? sc[t] + (PRE ? bpre[t] : b[e]) : 0.0F;
+        const float score = e < experts ? __ldcg(s + e) : 0.0F;
+        if (e < experts) row_scores[e] = score;
+        key[t] = e < experts ? score + (PRE ? bpre[t] : b[e]) : 0.0F;
     }
-    // lane k keeps pick k and its score (selection order), broadcast from the owner lane: no reloads
+    // Reuse the warp's retired weight tile for unbiased scores. Lane k keeps
+    // pick k and reads its score once, after all picks, in selection order.
+    __syncwarp();
     std::uint32_t my_id = 0;
-    float my_score = 0.0F;
     bool nan_here = false;
 #pragma unroll
-    for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t) nan_here |= lane + 32U * t < experts && key[t] != key[t];
+    for (std::uint32_t t = 0; t < PerLane; ++t) nan_here |= lane + 32U * t < experts && key[t] != key[t];
     if (!__any_sync(full_mask, nan_here)) {
         // no NaN key: the reference's pick is the largest untaken key, the lower id on ties (-0 == +0), so one warp
         // max over (order-preserving key bits, ~id) per pick
-        std::uint64_t packed[kMaxExpertsPerLane];
+        std::uint64_t packed[PerLane];
 #pragma unroll
-        for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t) {
+        for (std::uint32_t t = 0; t < PerLane; ++t) {
             const std::uint32_t e = lane + 32U * t;
             const std::uint32_t bits = __float_as_uint(key[t] + 0.0F);  // -0 -> +0: equal keys tie by id
             const std::uint32_t ord = (bits & 0x80000000U) ? ~bits : (bits | 0x80000000U);
@@ -72,7 +79,7 @@ __device__ __forceinline__ void select_row(std::uint32_t r, const float* __restr
         for (std::uint32_t k = 0; k < top_k; ++k) {
             std::uint64_t best = 0ULL;
 #pragma unroll
-            for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t)
+            for (std::uint32_t t = 0; t < PerLane; ++t)
                 if (!((taken >> t) & 1U) && packed[t] > best) best = packed[t];
 #pragma unroll
             for (unsigned d = 16U; d; d >>= 1U) {
@@ -80,25 +87,17 @@ __device__ __forceinline__ void select_row(std::uint32_t r, const float* __restr
                 best = o > best ? o : best;
             }
             const std::uint32_t pick = 0xffffffffU - static_cast<std::uint32_t>(best);
-            float own = 0.0F;
-#pragma unroll
-            for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t)
-                if (t == pick / 32U) own = sc[t];
-            const float picked = __shfl_sync(full_mask, own, pick % 32U);
-            if (lane == k) { my_id = pick; my_score = picked; }
+            if (lane == k) my_id = pick;
             if (pick % 32U == lane) taken |= 1U << (pick / 32U);
         }
     } else
     for (std::uint32_t k = 0; k < top_k; ++k) {
         const std::uint32_t pick = ordered_route_pick(key, experts, taken, lane);
-        float own = 0.0F;
-#pragma unroll
-        for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t)
-            if (t == pick / 32U) own = sc[t];
-        const float picked = __shfl_sync(full_mask, own, pick % 32U);
-        if (lane == k) { my_id = pick; my_score = picked; }
+        if (lane == k) my_id = pick;
         if (pick % 32U == lane) taken |= 1U << (pick / 32U);
     }
+    const float my_score = lane < top_k ? row_scores[my_id] : 0.0F;
+    __syncwarp();  // finish reading before this warp reuses its tile for the next row
     float sum = 0.0F;
     for (std::uint32_t k = 0; k < top_k; ++k) sum = sum + __shfl_sync(full_mask, my_score, k);
     const float denominator = sum + 1e-20F;
@@ -130,8 +129,10 @@ __device__ __forceinline__ unsigned long long gtime() {
     return t;
 }
 
-template <int RR, int FORM>
+template <int RR, int FORM, unsigned FixedExperts>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_v2_kernel(RouterArgs a) {
+    constexpr unsigned PerLane = FixedExperts ? FixedExperts / 32U : kMaxExpertsPerLane;
+    const unsigned experts = FixedExperts ? FixedExperts : a.experts;
     constexpr bool kPre = FORM == 2 && RR <= static_cast<int>(kWarpsPerBlock);
     extern __shared__ __align__(16) float rowbuf[];  // [kWarpsPerBlock][hidden]
     __shared__ bool last;
@@ -140,8 +141,8 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_v2_kernel(RouterAr
     // latency-bound kernel ~2x on the PRO; every CTA triggers implicitly when it exits
     float* row = rowbuf + std::size_t{warp} * a.hidden;
     if (a.stamps && threadIdx.x == 0) a.stamps[blockIdx.x * 8U] = gtime();
-    float bpre[kMaxExpertsPerLane];
-    if (e < a.experts) {
+    float bpre[PerLane];
+    if (e < experts) {
         const float* src = a.w + std::size_t{e} * a.hidden;
         for (std::uint32_t i = lane; i < a.hidden / 4U; i += 32U) cp_async16(row + 4U * i, src + 4U * i);
         asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -153,12 +154,12 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_v2_kernel(RouterAr
         const bool mine = static_cast<int>(warp) < RR;
         const float* b = mine && a.image_rows && a.image_rows[warp] ? a.bias_image : a.bias;
 #pragma unroll
-        for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t) {
+        for (std::uint32_t t = 0; t < PerLane; ++t) {
             const std::uint32_t x = lane + 32U * t;
-            bpre[t] = mine && x < a.experts ? __ldg(b + x) : 0.0F;
+            bpre[t] = mine && x < experts ? __ldg(b + x) : 0.0F;
         }
     }
-    if (e < a.experts) {
+    if (e < experts) {
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         __syncwarp();
         if (a.stamps && threadIdx.x == 0) a.stamps[blockIdx.x * 8U + 1U] = gtime();
@@ -183,7 +184,7 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_v2_kernel(RouterAr
 #pragma unroll
         for (int r = 0; r < RR; ++r) {
             const float z = detail::butterfly(acc[r]);
-            if (lane == 0) a.scores[std::size_t(r) * a.experts + e] = router_score(z);
+            if (lane == 0) a.scores[std::size_t(r) * experts + e] = router_score(z);
         }
     }
     if (a.stamps && threadIdx.x == 0) a.stamps[blockIdx.x * 8U + 2U] = gtime();
@@ -200,7 +201,8 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_v2_kernel(RouterAr
     __threadfence();
     if (a.stamps && threadIdx.x == 0) a.stamps[blockIdx.x * 8U + 4U] = gtime();
     for (std::uint32_t r = warp; r < static_cast<std::uint32_t>(RR); r += kWarpsPerBlock)
-        select_row<kPre>(r, a.scores, a.experts, a.bias, a.bias_image, a.image_rows, a.top_k, a.route_scale, a.ids, a.weights, bpre);
+        select_row<kPre>(r, a.scores, experts, a.bias, a.bias_image, a.image_rows, a.top_k, a.route_scale, a.ids, a.weights, bpre,
+                         rowbuf + warp * experts);
     __syncthreads();
     if (a.stamps && threadIdx.x == 0) a.stamps[blockIdx.x * 8U + 3U] = gtime();
 }
@@ -224,23 +226,29 @@ void enqueue_router_v2(const RouterView& v, std::uint32_t* counter, cudaStream_t
     const std::uint32_t experts = v.weight.rows, hidden = v.weight.width;
     const RouterArgs a{v.x, v.x_stride ? v.x_stride : hidden, v.rows, experts, hidden, v.weight.data, v.scores, v.bias, v.bias_image,
                        v.image_rows, v.top_k, v.route_scale, v.ids, v.weights, counter, g_router_v2_stamps};
-    const std::size_t smem = std::size_t{kWarpsPerBlock} * hidden * sizeof(float);
+    const std::size_t smem = std::size_t{kWarpsPerBlock} * std::max(hidden, experts) * sizeof(float);
     const unsigned blocks = (experts + kWarpsPerBlock - 1U) / kWarpsPerBlock;
     auto go = [&](auto kernel) {
         if (smem > 48U * 1024U) STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
         kernel<<<blocks, kWarpsPerBlock * 32U, smem, stream>>>(a);
     };
-    const bool f2 = g_router_v2_form == 2;
-    switch (v.rows) {
-    case 1: f2 ? go(router_v2_kernel<1, 2>) : go(router_v2_kernel<1, 0>); break;
-    case 2: f2 ? go(router_v2_kernel<2, 2>) : go(router_v2_kernel<2, 0>); break;
-    case 3: go(router_v2_kernel<3, 0>); break;
-    case 4: go(router_v2_kernel<4, 0>); break;
-    case 5: go(router_v2_kernel<5, 0>); break;
-    case 6: go(router_v2_kernel<6, 0>); break;
-    case 7: go(router_v2_kernel<7, 0>); break;
-    default: go(router_v2_kernel<8, 0>); break;
-    }
+    // Keep only the twelve live keys per lane for the released router.
+    // The dynamic form still admits smaller, wider and partial-warp tables.
+    auto dispatch = [&]<unsigned N>() {
+        const bool f2 = g_router_v2_form == 2;
+        switch (v.rows) {
+        case 1: f2 ? go(router_v2_kernel<1, 2, N>) : go(router_v2_kernel<1, 0, N>); break;
+        case 2: f2 ? go(router_v2_kernel<2, 2, N>) : go(router_v2_kernel<2, 0, N>); break;
+        case 3: go(router_v2_kernel<3, 0, N>); break;
+        case 4: go(router_v2_kernel<4, 0, N>); break;
+        case 5: go(router_v2_kernel<5, 0, N>); break;
+        case 6: go(router_v2_kernel<6, 0, N>); break;
+        case 7: go(router_v2_kernel<7, 0, N>); break;
+        default: go(router_v2_kernel<8, 0, N>); break;
+        }
+    };
+    if (experts == kTargetExperts) dispatch.template operator()<kTargetExperts>();
+    else dispatch.template operator()<0>();
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
 

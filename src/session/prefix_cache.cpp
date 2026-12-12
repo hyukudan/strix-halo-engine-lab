@@ -104,18 +104,32 @@ PrefixStateCache::Reservation PrefixCache::reserve_turn(const Identity& id, cons
 }
 
 bool PrefixCache::admit(std::shared_ptr<const PrefixSnapshot> snapshot, PrefixStateCache::Reservation* credit) {
-  if (!policy_.enabled || !policy_.store || !snapshot || !safe_checkpoint(*snapshot) || !policy_.max_entries)
+  return admit_impl(std::move(snapshot), credit, {});
+}
+
+bool PrefixCache::admit_leaf(std::shared_ptr<const PrefixSnapshot> snapshot, std::shared_ptr<const PromptLeaf> leaf) {
+  if (!snapshot || !leaf || snapshot->turn || !snapshot->state.sealed() ||
+      snapshot->state.purpose != SnapshotPurpose::prompt_reuse || leaf->frontier != snapshot->state.consumed ||
+      leaf->tokens != snapshot->state.tokens ||
+      std::ranges::any_of(snapshot->state.ranks, [](const auto& rank) { return !rank.bytes; })) return false;
+  return admit_impl(std::move(snapshot), nullptr, std::move(leaf));
+}
+
+bool PrefixCache::admit_impl(std::shared_ptr<const PrefixSnapshot> snapshot, PrefixStateCache::Reservation* credit,
+    std::shared_ptr<const PromptLeaf> leaf) {
+  if (!policy_.enabled || !policy_.store || !snapshot || snapshot->leaf || !safe_checkpoint(*snapshot) || !policy_.max_entries)
     return false;
   const auto* turn = snapshot->turn ? &*snapshot->turn : nullptr;
   if (turn && (!turns_enabled() || !turn->known() || !snapshot->state.sealed() ||
       snapshot->state.purpose != SnapshotPurpose::prompt_reuse)) return false;
   // A turn-enabled cache charges EVERY entry against the same strict RAM bound.
-  const bool strict = policy_.completed_turns;
+  const bool strict = policy_.completed_turns || leaf;
+  const auto extra = leaf ? leaf->bytes() : 0U;
   const auto charged = strict ? charge(snapshot->identity, turn, snapshot->state.tokens.size(), snapshot->state.bytes) :
       std::optional<std::uint64_t>(snapshot->state.bytes + (policy_.charge_token_bytes ?
           snapshot->state.tokens.size() * sizeof(std::uint32_t) : 0));
-  if (!charged) return false;
-  const auto total = *charged;
+  if (!charged || extra > UINT64_MAX - *charged) return false;
+  const auto total = *charged + extra;
   if (strict ? !room(total, turn) : (total > policy_.max_bytes && !policy_.retain_one_oversize)) return false;
 
   auto entry = std::make_shared<PrefixCacheCheckpoint>();
@@ -123,23 +137,38 @@ bool PrefixCache::admit(std::shared_ptr<const PrefixSnapshot> snapshot, PrefixSt
   entry->charge = total;
   const auto metadata_charge = charge(snapshot->identity, turn, snapshot->state.tokens.size(), 0);
   if (!metadata_charge) return false;
-  entry->declared_metadata = *metadata_charge;
+  entry->declared_metadata = *metadata_charge + extra;
   entry->legacy_index_exemption = !strict;
-  entry->snapshot = std::make_shared<const PrefixSnapshot>(*snapshot);
+  auto frozen = std::make_shared<PrefixSnapshot>(*snapshot);
+  frozen->leaf = std::move(leaf);
+  entry->snapshot = std::move(frozen);
   if (turn) { entry->replacement = "turn:" + turn->conversation; entry->keep = turn->keep; }
   else {
     // Separate namespace from turns/residency; exact tokens and identity are
     // still verified by the query facade before a restore can be attempted.
     std::vector<std::byte> key;
-    for (const auto* text : {&snapshot->identity.model, &snapshot->identity.profile, &snapshot->identity.state_format}) {
+    const auto append = [&](const std::string* text) {
       const auto n = static_cast<std::uint64_t>(text->size());
       const auto bytes = std::as_bytes(std::span(&n, 1)); key.insert(key.end(), bytes.begin(), bytes.end());
       const auto body = std::as_bytes(std::span(text->data(), text->size())); key.insert(key.end(), body.begin(), body.end());
+    };
+    for (const auto* text : {&snapshot->identity.model, &snapshot->identity.profile, &snapshot->identity.state_format})
+      append(text);
+    if (entry->snapshot->leaf) {
+      const auto& k = entry->snapshot->leaf->key;
+      for (const auto* text : {&k.scope, &k.template_id, &k.topology, &k.producer}) append(text);
+      const auto add_word = [&](auto word) {
+        const auto bytes = std::as_bytes(std::span(&word, 1));
+        key.insert(key.end(), bytes.begin(), bytes.end());
+      };
+      add_word(k.generation);
+      add_word(k.vocabulary);
+      add_word(k.route);
     }
     const auto ranks = std::as_bytes(std::span(&snapshot->identity.ranks, 1)); key.insert(key.end(), ranks.begin(), ranks.end());
     const auto tokens = std::as_bytes(std::span(snapshot->state.tokens)); key.insert(key.end(), tokens.begin(), tokens.end());
     ::strix::core::shared_byte_budget().acquire(key.size()); // cache hashing draws from the byte budget
-    entry->replacement = "prefix:" + model_content_identity_hex(sha256_bytes(key));
+    entry->replacement = (entry->snapshot->leaf ? "leaf:" : "prefix:") + model_content_identity_hex(sha256_bytes(key));
   }
   return owner_->retain(std::move(entry), turn || policy_.replace_duplicates, credit);
 }
@@ -223,8 +252,37 @@ std::size_t PrefixCache::purge_prefixes(std::span<const std::uint32_t> prompt, c
 bool PrefixCache::unpin(const std::string& keep) { return owner_->unpin(scope_, keep); }
 
 std::shared_ptr<const PrefixSnapshot> PrefixCache::lookup(
-    std::span<const std::uint32_t> prompt, const Identity& identity) const {
-  return find(prompt, identity, nullptr);
+    std::span<const std::uint32_t> prompt, const Identity& identity, const PromptLeafKey* key) const {
+  return find(prompt, identity, nullptr, key);
+}
+
+namespace {
+bool matches_leaf(const PrefixSnapshot& s, std::span<const std::uint32_t> prompt,
+                  const Identity& identity, const PromptLeafKey& key) {
+  return s.leaf && s.leaf->matches(key, prompt.size()) && s.identity == identity &&
+      s.state.purpose == SnapshotPurpose::prompt_reuse && safe_checkpoint(s) &&
+      std::ranges::equal(s.state.tokens, prompt) && s.state.sealed();
+}
+}
+
+std::shared_ptr<const PrefixSnapshot> PrefixCache::lookup_leaf(
+    std::span<const std::uint32_t> prompt, const Identity& identity, const PromptLeafKey& key) const {
+  if (!policy_.enabled || !identity.known() || !key.known() || prompt.empty()) return {};
+  auto lease = owner_->query(scope_, [&](const PrefixCacheCheckpoint& c) -> std::uint64_t {
+    return c.snapshot && matches_leaf(*c.snapshot, prompt, identity, key) ? 1U : 0U;
+  });
+  if (!lease) return {};
+  return std::shared_ptr<const PrefixSnapshot>(lease, lease->snapshot.get());
+}
+
+bool PrefixCache::leaf_current(const std::shared_ptr<const PrefixSnapshot>& lease,
+    std::span<const std::uint32_t> prompt, const Identity& identity, const PromptLeafKey& key) const {
+  if (!lease || !matches_leaf(*lease, prompt, identity, key)) return false;
+  // Each retain privately freezes a new snapshot. A lease pins its address,
+  // so even an identical replacement cannot satisfy this generation check.
+  return bool(owner_->query(scope_, [&](const PrefixCacheCheckpoint& c) -> std::uint64_t {
+    return c.snapshot.get() == lease.get() ? 1U : 0U;
+  }, false));
 }
 
 std::shared_ptr<const PrefixSnapshot> PrefixCache::lookup_turn(
@@ -265,13 +323,19 @@ std::shared_ptr<const PrefixSnapshot> PrefixCache::latest_turn(const Identity& i
 }
 
 std::shared_ptr<const PrefixSnapshot> PrefixCache::find(
-    std::span<const std::uint32_t> prompt, const Identity& identity, const TurnMetadata* turn) const {
+    std::span<const std::uint32_t> prompt, const Identity& identity, const TurnMetadata* turn,
+    const PromptLeafKey* key) const {
   if (!policy_.enabled || !identity.known()) return {};
   auto best = owner_->query(scope_, [&](const PrefixCacheCheckpoint& c) -> std::uint64_t {
     if (!c.snapshot) return 0;
     const auto& snapshot = *c.snapshot;
     if (!safe_checkpoint(snapshot) || snapshot.identity != identity ||
         (turn && (!snapshot.state.sealed() || snapshot.state.purpose != SnapshotPurpose::prompt_reuse)) || (turn ? (!snapshot.turn || !same_turn(*snapshot.turn, *turn)) : bool(snapshot.turn))) return 0;
+    // A leaf may also be a continuation cut, but only within its own scope
+    // and only with a real suffix. Equal-length replay uses lookup_leaf.
+    if (key && !snapshot.leaf) return 0;  // unscoped checkpoints cannot certify this producer
+    if (snapshot.leaf && (!key || snapshot.leaf->key != *key || snapshot.state.tokens.size() >= prompt.size()))
+      return 0;
     const auto n = snapshot.state.tokens.size();
     if (n > prompt.size() || (policy_.leave_one_token && n == prompt.size()) ||
         prefix_length(snapshot.state.tokens, prompt) != n) return 0;

@@ -330,7 +330,7 @@ public:
     // the output projection. If a later chunk fails after an earlier one
     // committed, retire the session so a retry cannot append the prefix twice.
     [[nodiscard]] unsigned prefill(std::span<const unsigned> prompt, std::span<float> logits = {}) {
-        backend_.programs().abandon_step_capture();  // the verify window programs stay (prewarm_window_programs)
+        backend_.programs().begin_prompt();
         return append_prefill(slots_.front()->state(), prompt, true, logits);
     }
 

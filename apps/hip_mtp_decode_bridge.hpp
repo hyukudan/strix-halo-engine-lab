@@ -1671,7 +1671,7 @@ struct MtpNativeCycleResult {
 [[nodiscard]] inline MtpNativeCycleResult mtp_native_cycle(HipMtpGreedyRuntime& greedy, MtpWideCopyCycle* wide,
     const HipMtpTargetHiddenTicket& pending, std::uint32_t depth, std::uint32_t budget,
     std::span<const std::uint32_t> stops, MtpSelectionTransaction* transaction) {
-    if (wide)
+    if (wide && !transaction)
         if (auto result = wide->cycle(greedy, pending, budget, stops)) return {std::move(*result), true};
     return {greedy.cycle(pending, depth, budget, stops, transaction), false};
 }
@@ -5072,6 +5072,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         ",\"chain_accepted_rows\":"+std::to_string(c->chain_accepted_rows)+",\"chain_established\":"+std::to_string(c->chain_established)+
                         ",\"wide_rows_accepted\":"+std::to_string(c->wide_rows_accepted)+",\"wide_abandoned\":"+std::to_string(c->wide_abandoned)+
                         ",\"wide_abandoned_rows_wasted\":"+std::to_string(wide_copy?wide_copy->stats().abandoned_rows_wasted:0U)+
+                        ",\"wide_partial_commits\":"+std::to_string(wide_copy?wide_copy->stats().partial:0U)+
+                        ",\"wide_replayed_rows\":"+std::to_string(wide_copy?wide_copy->stats().replayed_rows:0U)+
                         ",\"wide_ms_committed\":"+std::to_string(wide_copy?wide_copy->stats().ms_committed:0.0)+
                         ",\"wide_ms_abandoned\":"+std::to_string(wide_copy?wide_copy->stats().ms_abandoned:0.0)+
                         ",\"wide_sizes\":"+[&]{
@@ -5080,6 +5082,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             if(wide_copy) for(const auto& size:wide_copy->sizes())
                                 sizes+=std::string(sizes.size()>1U?",":"")+"{\"rows\":"+std::to_string(size.rows)+
                                     ",\"cycles\":"+std::to_string(size.stats.cycles)+",\"rows_accepted\":"+std::to_string(size.stats.rows_accepted)+
+                                    ",\"partial_commits\":"+std::to_string(size.stats.partial)+
+                                    ",\"replayed_rows\":"+std::to_string(size.stats.replayed_rows)+
                                     ",\"abandoned\":"+std::to_string(size.stats.abandoned)+
                                     ",\"abandoned_rows_wasted\":"+std::to_string(size.stats.abandoned_rows_wasted)+
                                     ",\"ms_committed\":"+std::to_string(size.stats.ms_committed)+

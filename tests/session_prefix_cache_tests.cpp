@@ -1,5 +1,7 @@
 #include "strix/session/prefix_cache.hpp"
 
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 
 using namespace strix::session;
@@ -16,8 +18,89 @@ std::shared_ptr<PrefixSnapshot> make(std::vector<std::uint32_t> tokens, int mark
   snapshot->recurrent_frontier = snapshot->state.consumed;
   return snapshot;
 }
+
+void test_complete_leaf() {
+  Hooks hooks;
+  hooks.initialize = hooks.reset = hooks.release = [](KvHandle) {};
+  hooks.view = hooks.capture = [](KvHandle, std::uint32_t) { return RankState{}; };
+  hooks.restore = [](KvHandle, std::uint32_t, const RankState&) {};
+  hooks.truncate = [](KvHandle, std::uint32_t, std::uint64_t) {};
+  KvStore store(1, 2, hooks);
+  auto snapshot = make({1, 2, 3, 4});
+  const auto id = snapshot->identity;
+  const auto ids = snapshot->state.tokens;
+  const PromptLeafKey key{"scope", "template", "r0,r1", "plan", 7, 4, 2};
+  float scores[]{1.0F, -0.0F, 2.0F, 2.0F};
+  auto leaf = PromptLeaf::seal(key, ids, scores);
+  Policy policy;
+  policy.max_bytes = 16384;
+  policy.max_entries = 1;
+  policy.leave_one_token = true;
+  policy.replace_duplicates = true;
+  PrefixCache cache(policy);
+  require(!cache.admit_leaf(snapshot, leaf), "unsealed state refused");
+  snapshot->state = store.adopt_prompt(ids, snapshot->state.ranks);
+  auto foreign_ids = ids;
+  foreign_ids[1] = 77;
+  require(!cache.admit_leaf(snapshot, PromptLeaf::seal(key, foreign_ids, scores)), "foreign row at same frontier refused");
+  require(!cache.admit_leaf(snapshot, PromptLeaf::seal(key, std::span(ids).first(3), scores)), "wrong logit frontier refused");
+  require(!PromptLeaf::seal(key, ids, std::span(scores).first(3)), "truncated score row refused");
+  auto unknown = key;
+  unknown.generation = 0;
+  require(!PromptLeaf::seal(unknown, ids, scores), "unknown generation refused");
+  scores[0] = std::numeric_limits<float>::infinity();
+  require(!PromptLeaf::seal(key, ids, scores), "infinite score refused");
+  scores[0] = std::numeric_limits<float>::quiet_NaN();
+  require(!PromptLeaf::seal(key, ids, scores), "NaN score refused");
+  require(cache.admit_leaf(snapshot, leaf), "sealed leaf admitted");
+  require(!cache.lookup(ids, id) && !cache.lookup(ids, id, &key), "ordinary lookup still leaves a suffix");
+  auto lease = cache.lookup_leaf(ids, id, key);
+  require(lease && cache.leaf_current(lease, ids, id, key), "complete leaf lease");
+  const float expected[]{1.0F, -0.0F, 2.0F, 2.0F};
+  require(std::memcmp(expected, lease->leaf->logits.data(), sizeof(expected)) == 0, "native bits frozen");
+  const auto charged = cache.bytes();
+  require(charged >= leaf->bytes() + snapshot->state.bytes, "full row and state charged");
+  auto tiny = policy;
+  tiny.max_bytes = charged - 1U;
+  tiny.retain_one_oversize = true;
+  require(!PrefixCache(tiny).admit_leaf(snapshot, leaf), "oversize bypass refused");
+  for (unsigned field = 0; field < 7; ++field) {
+    auto other = key;
+    switch (field) {
+      case 0: other.scope += 'x'; break;
+      case 1: other.template_id += 'x'; break;
+      case 2: other.topology += 'x'; break;
+      case 3: other.producer += 'x'; break;
+      case 4: ++other.generation; break;
+      case 5: ++other.vocabulary; break;
+      default: ++other.route;
+    }
+    require(!cache.lookup_leaf(ids, id, other) && !cache.leaf_current(lease, ids, id, other),
+            "mismatched leaf identity refused");
+  }
+  for (auto other : {Identity{"other", id.profile, id.state_format, 2},
+                     Identity{id.model, "different", id.state_format, 2},
+                     Identity{id.model, id.profile, "other-kv", 2},
+                     Identity{id.model, id.profile, id.state_format, 1}})
+    require(!cache.lookup_leaf(ids, other, key), "wrong snapshot identity refused");
+  auto altered = ids;
+  altered[2] ^= 1U;
+  require(!cache.lookup_leaf(altered, id, key), "middle token checked");
+  auto longer = ids;
+  longer.push_back(8);
+  require(!cache.lookup_leaf(longer, id, key) && cache.lookup(longer, id, &key), "longer prompt needs a suffix");
+  require(cache.admit_leaf(snapshot, leaf) && !cache.leaf_current(lease, ids, id, key),
+          "same-key replacement invalidates an outstanding lease");
+  lease = cache.lookup_leaf(ids, id, key);
+  require(cache.purge_prefixes(ids, id) == 1 && !cache.lookup_leaf(ids, id, key) &&
+          !cache.leaf_current(lease, ids, id, key), "purged leaf cannot be resurrected");
+  require(cache.admit_leaf(snapshot, leaf), "leaf re-admission");
+  lease = cache.lookup_leaf(ids, id, key);
+  require(cache.admit(make({9})) && !cache.leaf_current(lease, ids, id, key), "pressure invalidates a held lease");
+}
 }
 int main() {
+  test_complete_leaf();
   PrefixCache cache(Policy{true,true,false,4,1000,EvictionPolicy::lru});
   auto short_meta = make({1,2});
   auto long_meta = make({1,2,3,4});
