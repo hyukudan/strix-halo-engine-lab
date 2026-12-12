@@ -1,4 +1,5 @@
 #include "strix/core/rot_lut325.hpp"
+#include "strix/core/rot_lut325_launch.hpp"
 
 #include "core/iu4r.hpp"
 #include "strix/ggml_dequant.hpp"
@@ -265,6 +266,64 @@ void registry() {
     w.payload.source = wt::memory_source(std::as_bytes(rl::bytes(image)));
     check(!wt::decode_reference(wt::builtin_registry(), w, slice, out) && out.written == 0, "malformed bank");
 }
+
+void routed() {
+    constexpr rl::Shape shape{12, 512, 5};
+    constexpr unsigned top = 3;
+    static_assert(!rl::plan(shape, 1));
+    static_assert(!rl::plan(shape, 17, top));
+    static_assert(!rl::plan(shape, 1, shape.experts + 1));
+    static_assert(!rl::plan({1, 2048, 65536}, 16, 4096));
+    const auto image = rl::pack(shape, samples(shape.weights(), 965, true));
+    const auto bank = rl::View::open(rl::bytes(image));
+    for (unsigned r : {1U, 4U, 8U, 16U}) {
+        std::vector<std::uint32_t> ids(r * top);
+        Floats weights(ids.size());
+        for (unsigned i = 0; i < ids.size(); ++i) {
+            ids[i] = (i / top + (i % top == 2 ? 3U : 0U)) % shape.experts;  // repeated expert
+            weights[i] = i % top == 0 ? 0.F : i % top == 1 ? 0.3F : 0.7F;
+        }
+        for (bool slots : {false, true}) {
+            const rl::Routes routes{ids, weights, slots};
+            const auto p = rl::plan(shape, r, routes);
+            check(p && p.top_k == top && p.input_rows == (slots ? r * top : r) &&
+                  p.scratch_floats == p.x_floats + ids.size() * shape.rows, "route plan");
+            auto x = samples(p.x_floats, r, false);
+            Floats out(p.output_floats), raw(ids.size() * shape.rows);
+            rl::moe(bank, x, r, routes, out);
+            rl::moe(bank, x, r, {ids, {}, slots}, raw);
+            Floats reference(out.size()), single(shape.rows);
+            for (unsigned i = 0; i < ids.size(); ++i) {
+                const auto input = std::span(x).subspan((slots ? i : i/top) * shape.columns, shape.columns);
+                rl::gemv(bank, input, 1, single, ids[i]);
+                for (unsigned n = 0; n < shape.rows; ++n) {
+                    check(raw[i * shape.rows + n] == single[n], "expert gather");
+                    float& sum = reference[(i / top) * shape.rows + n];
+                    sum = std::fma(weights[i], single[n], sum);
+                }
+            }
+            check(reference == out, "expert ordered combination");
+            Floats scratch(p.scratch_floats + 4);
+            const auto offset = (4 - (reinterpret_cast<std::uintptr_t>(scratch.data()) / sizeof(float)) % 4) % 4;
+            rl::Launch args{shape, r, bank.bytes(), x, out, std::span(scratch).subspan(offset, p.scratch_floats), routes};
+            check(bool(args.checked_plan()), "valid launch refused");
+            auto bad = args;
+            bad.scratch = args.scratch.subspan(1);
+            check(!bad.checked_plan(), "undersized workspace");
+            bad = args;
+            bad.output = args.scratch.first(out.size());
+            check(!bad.checked_plan(), "workspace alias");
+            bad = args;
+            bad.routes.coefficients = std::span(weights).subspan(1);
+            check(!bad.checked_plan(), "missing routing weight");
+            const auto saved = ids.back();
+            ids.back() = shape.experts;
+            refuses<std::out_of_range>([&] { rl::moe(bank, x, r, routes, out); }, "invalid expert");
+            check(out == reference, "bad route partially committed");
+            ids.back() = saved;
+        }
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -285,6 +344,7 @@ int main(int argc, char** argv) try {
         codec();
         registry();
         dense();
+        routed();
         quality(nullptr);
     }
     return 0;

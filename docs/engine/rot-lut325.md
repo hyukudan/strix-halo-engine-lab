@@ -68,10 +68,69 @@ for a single row and for verification batches. A dot product after
 inverse rotation provides an independent mathematical check with a
 different floating-point order.
 
+## Device projections
+
+The [launch plan](../../include/strix/core/rot_lut325_launch.hpp)
+gives the exact lengths in floats for input, output and scratch. Use the
+bytes from a validated view unchanged, at a 64-byte-aligned device address.
+Pass nonoverlapping output and 16-byte-aligned scratch. All memory,
+including any route vectors, must stay live until the supplied stream
+finishes. Both launchers are asynchronous.
+
+* [HIP](../../include/strix/hip_rot_lut325_launcher.hpp) uses a Wave32
+  register table with two byte permutes per four decoded levels and DPP
+  exchange. [CUDA](../../include/strix/cuda/core/rot_lut325.hpp) keeps
+  one table per half warp and uses register shuffles. Neither lookup
+  indexes shared memory.
+* The first pass rotates each input group once. Each projection wave
+  then reads one tile per K step using contiguous 16-, 8- and 2-byte
+  planes per lane. Dense widths 1 through 16 use the smallest covering
+  kernel from 1, 2, 4, 8 and 16. Inactive rows reuse a valid input
+  address and do not write output. Larger windows require caller tiling.
+* For a bank, supply device expert IDs in `[R,top_k]` order. Each visit
+  uses an input from `[R,K]` or, for `slot_inputs`, `[R,top_k,K]`.
+  The raw output is `[R,top_k,N]`. Supplying FP32 coefficients of
+  shape `[R,top_k]` requests an ordered slot FMA reduction to `[R,N]`.
+  Repetitions are legal. The host rejects invalid IDs. A device ID
+  outside the bank writes NaN to its projection without reading weights.
+
+For a Wave32 device assembly audit, use the HIP compiler from the
+configured SDK and the same include paths and arithmetic flags as the
+library. For example, from the project root run
+
+```sh
+clang++ -std=c++20 -x hip --offload-arch=gfx1151 -mno-wavefrontsize64 \
+  -O3 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee \
+  -Iinclude -Isrc -S --offload-device-only src/hip_rot_lut325_launcher.hip -o rot325.s
+python3 tools/bench/rot_lut325_isa.py rot325.s
+```
+
+The audit counts issued instructions in one steady K step, including
+waits, delays and the loop back edge. A dual instruction counts once.
+The denominator is the tile's 832 weight bytes. These counts exclude
+activation preparation, final reductions and any routing epilogue.
+Instruction counts alone cannot determine sustained bandwidth.
+
+The optional `strix-hip-rot-lut325-bench` and
+`strix-cuda-rot-lut325-bench` targets accept `N K R TOP_K SAMPLES`.
+Use zero for dense TOP_K. The routed workload visits R × TOP_K distinct
+experts with an ordered combine. The probe generates synthetic pair
+codes, checks one complete output panel per input against the FP32
+reference, warms the device and reports the median event time of the
+whole projection. The numerator for effective GB/s is the unique image
+size. Choose an image larger than the last-level cache and report
+the power state, clock policy and hardware counters separately for
+any DRAM utilization claim.
+
+## Testing
+
 Run `ctest --test-dir build -R rot-lut325 --output-on-failure` for
 the configured tests. The CPU fixture checks basis vectors, wire
 format, malformed inputs, reconstruction and linear outputs. The
 Q4_K comparison uses the shared Python encoder and requires NumPy.
+For a device test expose one target GPU to the process. A skipped
+test supplies no parity evidence. Each backend compares raw FP32
+bits against the CPU projection and checks output and scratch guards.
 These are synthetic checks. Native parity, held-out model gates,
 routing fidelity and complete workload receipts are required before
 promotion.

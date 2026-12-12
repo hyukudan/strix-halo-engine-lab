@@ -1,0 +1,56 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+#include "strix/hip_wave32_dpp.hpp"
+#include "strix/weight/formats/rot_lut_g32.hpp"
+#include "core/rot_lut325_device.hpp"
+#include "core/wave_uniform.hpp"
+
+namespace strix::hip_rot_lut325 {
+namespace rl = strix::core::rot_lut325;
+namespace g32 = strix::weight::rot_lut;
+
+// Bias signed levels into bytes, then undo the bias in one exact FMA.
+// Decode four nibbles at a time with the shared register-only 16-way
+// byte permute. No LDS lookup, per-workgroup table or data-dependent load.
+constexpr g32::Codebook16 table(const std::array<std::int8_t, 16>& levels) {
+    std::array<std::uint8_t, 16> values{};
+    for (unsigned i = 0; i < 16; ++i) values[i] = static_cast<std::uint8_t>(128 + levels[i]);
+    return g32::codebook16(values);
+}
+inline constexpr auto kXTable = table(rl::kX);
+inline constexpr auto kYTable = table(rl::kY);
+
+struct Wave32 {
+    using Error = hipError_t;
+    using Stream = hipStream_t;
+    static constexpr Error invalid = hipErrorInvalidValue, success = hipSuccess;
+    static Error last_error() { return hipGetLastError(); }
+
+    __device__ explicit Wave32(unsigned) {}
+    // One panel per complete wave. Keeping this base scalar on the
+    // single-input schedule leaves room for independent activation loads.
+    __device__ static __forceinline__ unsigned uniform_panel(unsigned v) {
+        return core::wave_uniform(v);
+    }
+    template <unsigned D>
+    __device__ static __forceinline__ float peer(float x) {
+        return hip_wave32_dpp::xor32<D, hip_wave32_dpp::DppExchange>(x);
+    }
+    __device__ static __forceinline__ float widen(unsigned bits) {
+        return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(bits)));
+    }
+    template <bool Y>
+    __device__ __forceinline__ float4 lookup(unsigned codes, float scale) const {
+        constexpr auto lut = Y ? kYTable : kXTable;
+        const unsigned v = g32::codebook16_select(lut, codes & 0x0f0f0f0fU);
+        const float base = -128.0F * scale;
+        return make_float4(fmaf(static_cast<float>(v & 255U), scale, base),
+                           fmaf(static_cast<float>((v >> 8U) & 255U), scale, base),
+                           fmaf(static_cast<float>((v >> 16U) & 255U), scale, base),
+                           fmaf(static_cast<float>(v >> 24U), scale, base));
+    }
+};
+
+}  // namespace strix::hip_rot_lut325

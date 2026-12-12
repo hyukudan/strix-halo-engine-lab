@@ -5717,13 +5717,29 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     # wave32 / denormal options and the HIP platform macros apply to both sources.
     set_source_files_properties(src/hip_hybrid_rot_lut_overlay.cpp PROPERTIES LANGUAGE HIP)
     add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip src/hip_rot_lut_binding.hip
-        src/hip_hybrid_rot_lut_overlay.cpp)
+        src/hip_rot_lut325_launcher.hip src/hip_hybrid_rot_lut_overlay.cpp)
     target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hip_rot_lut PRIVATE
         -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
     set_target_properties(strix_hip_rot_lut PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix_hip_rot_lut PUBLIC strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
     strix_target_warnings(strix_hip_rot_lut)
+    add_executable(strix-hip-rot-lut325-bench EXCLUDE_FROM_ALL tools/bench/rot_lut325_bandwidth.cpp)
+    target_compile_definitions(strix-hip-rot-lut325-bench PRIVATE __HIP_PLATFORM_AMD__=1)
+    target_include_directories(strix-hip-rot-lut325-bench SYSTEM PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+    target_link_libraries(strix-hip-rot-lut325-bench PRIVATE strix_hip_rot_lut)
+    strix_target_warnings(strix-hip-rot-lut325-bench)
+    if(BUILD_TESTING)
+        add_executable(strix-hip-rot-lut325-tests tests/hip_rot_lut325_tests.hip)
+        set_target_properties(strix-hip-rot-lut325-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-rot-lut325-tests PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+        target_link_libraries(strix-hip-rot-lut325-tests PRIVATE strix_hip_rot_lut)
+        target_compile_options(strix-hip-rot-lut325-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off)
+        strix_target_warnings(strix-hip-rot-lut325-tests)
+        add_test(NAME strix-hip-rot-lut325-tests COMMAND strix-hip-rot-lut325-tests)
+        set_tests_properties(strix-hip-rot-lut325-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
+    endif()
     # Device qualification and timing of a rot-lut pack through that launcher (no model); --synthetic is its fixture.
     add_executable(strix-hip-rot-lut-pack-bench tools/bench/hip_rot_lut_pack_bench.hip)
     set_target_properties(strix-hip-rot-lut-pack-bench PROPERTIES
