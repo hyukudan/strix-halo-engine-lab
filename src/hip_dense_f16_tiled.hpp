@@ -22,6 +22,7 @@
 // the same operands in the same K16 order whatever block, launch or row count it lands in.
 
 #include "strix/env_flags.hpp"
+#include "strix/hip/arch.hpp"
 #include "strix/projection_role_policy.hpp"
 #include <atomic>
 #include <cstdio>
@@ -160,7 +161,7 @@ template <unsigned BN, unsigned BM = kBM> struct TileShape {
 // Probes 4 and 5 (fixture only): 4 = the full kernel without the epilogue stores (a guard that is never true keeps the
 // accumulators live), 5 = probe 3 without the epilogue stores.
 // Lean (form 4): the compute loop holds the B fragments of two output sub-tiles at a time (24 fragment VGPRs instead of
-// 40, fenced per group) so that the form-4 kernel fits 192 VGPRs and two 256 x 256 blocks share a WGP. Every accumulator still receives
+// 40, or 32 with paired A rows and split fetches). At 192 VGPRs, two 256 x 256 blocks share a WGP. Each accumulator receives
 // its WMMAs in the same K16 order; only the order between different accumulators changes. Occupancy: Lean requests 8
 // waves per SIMD (<= 192 VGPRs); the others request 1, below the minimum their work-group size implies, which the
 // backend ignores (the same as __launch_bounds__(threads) alone). The body stays in the kernel: passing the kernel's
@@ -237,6 +238,19 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     constexpr unsigned WM = BM * WavesN / (Threads / 32U), MT = WM / 16U;
     __shared__ __align__(16) _Float16 lds[2U * StageH];
     __shared__ float weight_scales[CodeScale ? 2U * BN : 1U];
+    // Pinned BF16 QSA input and output tiles stage two A rows per B pair. Keep the 192-VGPR budget
+    // by carrying the next stage's weight codes through the first K16 and its inputs through
+    // the second. Other sites and probes keep their existing load window.
+    constexpr bool PairRows = Lean && Pin && AMode == kBf16 && ProbeIn == 0U && MT == 4U &&
+        ::strix::hip::arch::kCompileTarget == ::strix::hip::arch::Target::Gfx1151 && [] {
+            if constexpr (requires { Site::dense_vector_store; })
+                return Site::dense_vector_store == 4U || Site::dense_vector_store == 8U;
+            else return false;
+        }();
+    if constexpr (PairRows) {
+        // supported() requires a nonempty group. Keep count-1 scalar through the K loop.
+        if (site.segments.count == 0U) return;
+    }
     const unsigned thread = threadIdx.x, lane = thread % 32U;
     const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(thread / 32U)));
     const unsigned wm = wave / WavesN, wn = wave % WavesN;
@@ -297,14 +311,17 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     // Stage s = Q8 block s (34 bytes at 34 s; the row start is dword aligned). Even s: scale = low half of the dword
     // at 34 s, codes 16 h .. at 34 s + 2 + 16 h (two bytes past a dword: five dwords + alignbyte). Odd s: scale = high
     // half of the dword at 34 s - 2, codes at 34 s + 2 + 16 h (dword aligned: four dwords).
-    const auto fetch = [&]<bool Odd>(std::uint32_t s) {
+    const auto fetch = [&]<bool Odd, bool WithA = true, bool WithB = true>(std::uint32_t s) {
         if constexpr (Probe == 3U) return;
         // Lean: an opaque (uniform) stage index keeps every load at a uniform base + one 32-bit offset VGPR (no 64-bit
         // pointer induction variables per load stream).
         if constexpr (Lean) asm volatile("" : "+s"(s));
         const unsigned char* const astage = abase + AStageBytes * s;
+        if constexpr (WithA) {
 #pragma unroll
-        for (unsigned i = 0; i < AChunks; ++i) areg[i] = g16(astage + aoff[i]);
+            for (unsigned i = 0; i < AChunks; ++i) areg[i] = g16(astage + aoff[i]);
+        }
+        if constexpr (!WithB) return;
         const unsigned char* const block = wbase + 34U * s;
         if constexpr (Odd) {
             bscale = g4(block - 2U + (boff - 16U * bh));
@@ -316,12 +333,12 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
             bq[0] = q.x; bq[1] = q.y; bq[2] = q.z; bq[3] = q.w; bq[4] = g4(block + boff + 16U);
         }
     };
-    const auto store = [&]<bool Odd>(unsigned buffer) {
+    const auto store = [&]<bool Odd, bool WithA = true, bool WithB = true>(unsigned buffer) {
         if constexpr (Probe == 3U) return;
         _Float16* as = lds + buffer * StageH;
         _Float16* bs = as + BM * TS::pitch;
 #pragma unroll
-        for (unsigned i = 0; i < (AMode == kF32 ? AChunks / 2U : AChunks); ++i) {
+        for (unsigned i = 0; i < (WithA ? ARows : 0U); ++i) {
             const auto pack = [](_Float16 a, _Float16 b) {
                 return static_cast<unsigned>(__builtin_bit_cast(unsigned short, a)) | static_cast<unsigned>(__builtin_bit_cast(unsigned short, b)) << 16U;
             };
@@ -359,6 +376,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
                 *reinterpret_cast<u32x4*>(as + TS::at(arow + ARowStep * i, 8U * apart)) = v;
             } else *reinterpret_cast<u32x4*>(as + TS::at(arow + ARowStep * i, 8U * apart)) = areg[i];
         }
+        if constexpr (!WithB) return;
         unsigned w[4];
         if constexpr (Odd) { w[0] = bq[0]; w[1] = bq[1]; w[2] = bq[2]; w[3] = bq[3]; }
         else {
@@ -397,7 +415,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     for (unsigned t = 0; t < MT; ++t)
 #pragma unroll
         for (unsigned u = 0; u < kNT; ++u) acc[t][u] = f8{};
-    const auto compute = [&](unsigned buffer) {
+    const auto compute = [&]<bool Odd>(unsigned buffer, unsigned next, bool more) {
         const _Float16* as = lds + buffer * StageH;
         const _Float16* bs = as + BM * TS::pitch;
         // Fragment of LDS row `row`, K halves 16 kt .. + 15 (two 16-byte chunks; contiguous in the padded layout).
@@ -447,28 +465,44 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
             return;
         }
         if constexpr (Lean) {
-            // Two B fragments per group, a scheduling fence after each group: without it the scheduler hoists the
+            // Two B fragments per group, a scheduling fence after each group or pair of rows. Without it LLVM hoists the
             // fragment reads of later groups and spills accumulators at 192 VGPRs.
-            constexpr unsigned NB = 2U;
+            constexpr unsigned NB = 2U, NA = PairRows ? 2U : 1U;
             static_assert(!Pin || NB == 2U, "wmma_pinned holds two B fragments");
 #pragma unroll
             for (unsigned kt = 0; kt < 2U; ++kt)
 #pragma unroll
                 for (unsigned up = 0; up < kNT; up += NB) {
+                    if constexpr (PairRows) {
+                        // Retire the next stage's B words and fetch its A rows into the freed registers.
+                        // Only the opposite buffer is written before the existing stage barrier.
+                        if (kt == 1U && up == 0U && more) {
+                            store.template operator()<Odd, false>(1U - buffer);
+                            fetch.template operator()<Odd, true, false>(next);
+                        }
+                    }
                     Frag b[NB];
 #pragma unroll
                     for (unsigned v = 0; v < NB; ++v) b[v] = frag(bs, wn * kWN + 16U * (up + v) + lane % 16U, kt);
 #pragma unroll
-                    for (unsigned t = 0; t < MT; ++t) {
-                        const Frag a = frag(as, wm * WM + 16U * t + lane % 16U, kt);
+                    for (unsigned t = 0; t < MT; t += NA) {
+                        Frag a[NA];
 #pragma unroll
-                        for (unsigned v = 0; v < NB; ++v) {
-                            if constexpr (Probe == 2U) acc[t][up + v][0] += __builtin_bit_cast(float, a[0] ^ b[v][1]);
-                            else if constexpr (Pin) acc[t][up + v] = v == 0U ? wmma_pinned<0U>(a, b[v], acc[t][up + v]) : wmma_pinned<1U>(a, b[v], acc[t][up + v]);
-                            else acc[t][up + v] = STRIX_HIP_WMMA_F16(__builtin_bit_cast(h16, a), __builtin_bit_cast(h16, b[v]), acc[t][up + v]);
-                        }
+                        for (unsigned i = 0; i < NA; ++i) a[i] = frag(as, wm * WM + 16U * (t + i) + lane % 16U, kt);
+                        // Issue the next LDS row before consuming the current pinned fragment.
+                        if constexpr (PairRows) __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                        for (unsigned i = 0; i < NA; ++i)
+#pragma unroll
+                            for (unsigned v = 0; v < NB; ++v) {
+                                auto& dst = acc[t + i][up + v];
+                                if constexpr (Probe == 2U) dst[0] += __builtin_bit_cast(float, a[i][0] ^ b[v][1]);
+                                else if constexpr (Pin) dst = v == 0U ? wmma_pinned<0U>(a[i], b[v], dst) : wmma_pinned<1U>(a[i], b[v], dst);
+                                else dst = STRIX_HIP_WMMA_F16(__builtin_bit_cast(h16, a[i]), __builtin_bit_cast(h16, b[v]), dst);
+                            }
+                        if constexpr (PairRows) __builtin_amdgcn_sched_barrier(0);
                     }
-                    __builtin_amdgcn_sched_barrier(0);
+                    if constexpr (!PairRows) __builtin_amdgcn_sched_barrier(0);
                 }
             return;
         }
@@ -499,16 +533,18 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     // stages = width / 32 is even (width % 64 == 0): even stages use buffer 0, odd stages buffer 1.
 #pragma unroll 1
     for (std::uint32_t s = 0; s < stages; s += 2U) {
-        fetch.template operator()<true>(s + 1U);
-        compute(0U);
-        store.template operator()<true>(1U);
+        fetch.template operator()<true, !PairRows>(s + 1U);
+        compute.template operator()<true>(0U, s + 1U, true);
+        store.template operator()<true, true, !PairRows>(1U);
         lds_barrier();
         const bool more = s + 2U < stages;
-        if (more) fetch.template operator()<false>(s + 2U);
-        compute(1U);
-        if (more) store.template operator()<false>(0U);
+        if (more) fetch.template operator()<false, !PairRows>(s + 2U);
+        compute.template operator()<false>(1U, s + 2U, more);
+        if (more) store.template operator()<false, true, !PairRows>(0U);
         lds_barrier();
     }
+    // Recompute the Wave32 lane after the last barrier to release the thread index during K.
+    const unsigned output_lane = PairRows ? __builtin_amdgcn_mbcnt_lo(~0U, 0U) : lane;
     if constexpr (TileEpilogue) {
         static_assert(ProbeIn == 0U && BM == Site::dense_epilogue_rows && BM * BN <= 2U * StageH);
         // The last stage barrier retires every A/B read before the epilogue reuses LDS.
@@ -517,10 +553,10 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
         for (unsigned t = 0; t < MT; ++t)
 #pragma unroll
             for (unsigned u = 0; u < kNT; ++u) {
-                const unsigned col = wn * kWN + 16U * u + lane % 16U;
+                const unsigned col = wn * kWN + 16U * u + output_lane % 16U;
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e) {
-                    const unsigned row = wm * WM + 16U * t + 2U * e + lane / 16U;
+                    const unsigned row = wm * WM + 16U * t + 2U * e + output_lane / 16U;
                     site.template stage<BN>(image, m0, n0, rows, row, col, acc[t][u][e]);
                 }
             }
@@ -545,11 +581,11 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
             for (unsigned u = 0; u < kNT; ++u)
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e)
-                    image[at(2U * e + lane / 16U, 16U * u + lane % 16U)] = acc[t][u][e];
+                    image[at(2U * e + output_lane / 16U, 16U * u + output_lane % 16U)] = acc[t][u][e];
             lds_barrier();
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
-                const unsigned linear = 4U * lane + 128U * j, rr = linear / 64U, cc = linear % 64U;
+                const unsigned linear = 4U * output_lane + 128U * j, rr = linear / 64U, cc = linear % 64U;
                 const auto r = m0 + wm * kWM + 16U * t + rr, out = n0 + wn * kWN + cc;
                 const f4 value = *reinterpret_cast<const f4*>(image + at(rr, cc));
                 if (r < rows && out + 3U < outputs) site.store4(out, r, value);
@@ -566,11 +602,11 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
         for (unsigned t = 0; t < kMT; ++t)
 #pragma unroll
             for (unsigned u = 0; u < kNT; u += 2U) {
-                const std::uint32_t out = n0 + wn * kWN + 16U * u + lane % 16U;
+                const std::uint32_t out = n0 + wn * kWN + 16U * u + output_lane % 16U;
                 const std::uint32_t feature = core::glu_pair::column(out);
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e) {
-                    const std::uint32_t r = m0 + wm * kWM + 16U * t + 2U * e + lane / 16U;
+                    const std::uint32_t r = m0 + wm * kWM + 16U * t + 2U * e + output_lane / 16U;
                     site.store_pair(feature, r, out < outputs && r < rows, acc[t][u][e], acc[t][u + 1U][e]);
                 }
             }
@@ -581,11 +617,11 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     for (unsigned t = 0; t < kMT; ++t)
 #pragma unroll
         for (unsigned u = 0; u < kNT; ++u) {
-            const std::uint32_t out = n0 + wn * kWN + 16U * u + lane % 16U;
+            const std::uint32_t out = n0 + wn * kWN + 16U * u + output_lane % 16U;
             if (out >= outputs) continue;
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) {
-                const std::uint32_t r = m0 + wm * kWM + 16U * t + 2U * e + lane / 16U;
+                const std::uint32_t r = m0 + wm * kWM + 16U * t + 2U * e + output_lane / 16U;
                 if constexpr (NoStores) {
                     if (__builtin_bit_cast(unsigned, acc[t][u][e]) == 0x7fc0deadU) site.store(out, r, acc[t][u][e]);
                 } else if (r < rows) site.store(out, r, acc[t][u][e]);

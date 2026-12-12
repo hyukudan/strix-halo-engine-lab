@@ -63,6 +63,8 @@ public:
         return state.size() == rows * 4U;
     }
 
+    bool whole = false;
+    bool prefill_emits_first() const override { return whole; }
     Fault fault = Fault::none;
     unsigned captures = 0;
 
@@ -114,6 +116,43 @@ void test_paged(Fault fault, const char* name) {
 }
 
 // An image that can never fit is refused before the capture and before any eviction.
+void test_prompt_leaf(bool paged) {
+    FakeBackend backend(paged);
+    backend.whole = true;
+    const auto storage = paged ? ConversationLaneCache::Storage::paged : ConversationLaneCache::Storage::lane;
+    const auto r = request(1U, kSlice);
+    const strix::session::PromptLeafKey plan{"private", "ids", "solo", "exact", 1, 3};
+    const float scores[]{1.0F, 2.0F, -0.0F};
+    auto row = strix::session::PromptLeaf::seal(plan, r.prompt, scores);
+    ConversationLaneCache home(backend, 16384U, kSlice, storage);
+    home.prompt_leaf(0, r, r.prompt, row);
+    check(home.entries() == 1 && home.retained_bytes() >= row->bytes() + std::span(r.prompt).size_bytes(),
+          "retained leaf accounts for scores");
+    std::shared_ptr<const strix::session::PromptLeaf> lease;
+    const auto lane = paged ? 1U : 0U;
+    check(home.admit_with_leaf(lane, r, plan, lease) == kSlice && lease && lease->logits[1] == scores[1],
+          "exact prompt restores complete state and row");
+    home.retire(lane, r, r.prompt, true);
+    auto stale = plan;
+    ++stale.generation;
+    check(!home.admit_with_leaf(lane, r, stale, lease) && !lease, "stale plans never reuse a leaf");
+    if (!paged) check(home.entries() == 0U, "lane reuse forgets borrowed history");
+    else {
+        const auto bytes = home.retained_bytes();
+        ConversationLaneCache bounded(backend, bytes, kSlice, storage);
+        bounded.prompt_leaf(0, r, r.prompt, row);
+        auto different = request(3, kSlice);
+        bounded.prompt_leaf(1, different, different.prompt, row);
+        check(!bounded.admit_with_leaf(lane, different, plan, lease), "refuse same-length foreign leaf");
+        bounded.prompt_leaf(1, different, different.prompt,
+                            strix::session::PromptLeaf::seal(plan, different.prompt, scores));
+        check(bounded.entries() == 1U && !bounded.admit_with_leaf(lane, r, plan, lease) && !lease,
+              "paged eviction drops the corresponding score");
+        check(bounded.admit_with_leaf(lane, different, plan, lease) == kSlice && lease,
+              "new generation owns both payloads");
+    }
+}
+
 void test_paged_oversize() {
     FakeBackend backend(true);
     const auto one = ConversationKeep::charged_bytes(16U * 4U + 64U, 16U);
@@ -160,6 +199,8 @@ void test_lane(Fault fault, const char* name) {
 }  // namespace
 
 int main() {
+    test_prompt_leaf(true);
+    test_prompt_leaf(false);
     test_paged(Fault::none, "ok");
     test_paged(Fault::empty, "null capture");
     test_paged(Fault::throws, "throwing capture");
