@@ -3156,12 +3156,14 @@ struct PrefillReplayResult {
 };
 
 PrefillReplayResult replay_prefill(std::span<const TimedPrompt> arrivals, const RollingPrefillCost& cost,
-        bool rolling, double gap_ms = 0.0, double gather_ms = 15.0, double first_boundary_idle_ms = 0.0) {
+        bool rolling, double gap_ms = 0.0, double gather_ms = 15.0, double first_boundary_idle_ms = 0.0,
+        double visible_age = -1.0) {
     const auto width = static_cast<std::uint32_t>(arrivals.size());
     RollingPrefillBackend backend(width, width, 23U, 8192U);
     backend.model = cost;
     CohortConfig cfg;
     cfg.rolling_prefill = rolling;
+    cfg.visible_prefill = visible_age >= 0.0;
     cfg.rolling_prefill_cost = cost;
     cfg.unified_token_budget = true;
     cfg.burst_admission = true;
@@ -3190,6 +3192,7 @@ PrefillReplayResult replay_prefill(std::span<const TimedPrompt> arrivals, const 
             const auto i = next++;
             const auto key = static_cast<std::uint32_t>(i) + 32U;
             CohortRequest request{key, std::vector<std::uint32_t>(arrivals[i].rows, key), 128U, {}};
+            request.visible_age_ms = [visible_age] { return visible_age; };
             request.publish = [&, i](auto) {
                 if (last_emit[i] < 0.0) stats.ttft_ms[i] = backend.wall_ms - arrivals[i].arrival_ms;
                 else stats.max_gap_ms = std::max(stats.max_gap_ms, backend.wall_ms - last_emit[i]);
@@ -3276,6 +3279,15 @@ void test_rolling_prefill_deadline() {
           priced.max_gap_ms <= 141.0 && priced.gap_overshoots == 0U,
           "explicit gap: price per-member work and keep active decode serviced");
     const TimedPrompt tight_arrivals[] = {{0.0, 398U}, {95.0, 3U}};
+    for (const auto width : {4U, 8U}) {
+        std::vector<TimedPrompt> staggered(width, {95.0, 64U});
+        staggered.front() = {0.0, 398U};
+        const auto together = replay_prefill(staggered, cost, true, 250.0, 0.0, 0.0, 0.0);
+        check(together.calls == std::vector<std::size_t>{398U, (width - 1U) * 64U} &&
+              together.gap_overshoots == 0U, "visible gap: one pass for a staggered short wave");
+        const auto buffered = replay_prefill(staggered, cost, true, 250.0, 0.0, 0.0, 162.0);
+        check(buffered.calls.size() > together.calls.size(), "buffered IDs cannot refresh visible slack");
+    }
     const auto tight = replay_prefill(tight_arrivals, cost, true, 60.0, 0.0);
     check(tight.calls == std::vector<std::size_t>{398U, 1U, 1U, 1U} && tight.gap_overshoots == 3U,
           "deadline: an infeasible target still allows the smallest legal piece to progress");

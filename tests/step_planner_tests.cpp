@@ -516,6 +516,12 @@ void debt_tests() {
 }  // namespace
 
 int main() {
+    check(StepPlanner::publication_age(1, 100, -1) == 1, "non-streaming falls back to ID age");
+    check(StepPlanner::publication_age(1, 100, INFINITY) == 100, "hidden rows do not refresh first visibility");
+    check(StepPlanner::publication_age(1, 100, 63) == 63, "visible deadline outranks buffered IDs");
+    check(StepPlanner::short_pass_rows(128, 256, 39, 5, 1, 2) == 32, "member overhead charged");
+    check(StepPlanner::short_pass_rows(16, 8, 39, 5, 0, 2) == 8, "one physical pass");
+    check(StepPlanner::short_pass_rows(16, 8, 6, 5, 0, 2) == 0, "mandatory decode leaves no company");
     time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); co_forward_equivalence_tests();
     longest_prompt_tests();
     adaptive_mixed_prefill_tests(); certified_phase_budget(); decode_gap_tests(); gap_simulation_tests(); debt_tests();

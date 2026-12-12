@@ -61,6 +61,22 @@ std::uint32_t clamp_rows(std::uint64_t rows) {
 
 }  // namespace
 
+double StepPlanner::publication_age(double since_last_id, double since_first_id, double visible_age) noexcept {
+    if (visible_age < 0.0) return std::max(0.0, since_last_id);
+    return std::max(0.0, std::isfinite(visible_age) ? visible_age : since_first_id);
+}
+
+std::uint32_t StepPlanner::short_pass_rows(std::uint64_t token_room, std::uint64_t physical_rows,
+        double slack_ms, double fixed_ms, double row_ms, double extra_member_ms) noexcept {
+    // At least two members. The group planner prices every additional
+    // member, checks route equivalence and charges bypasses to the age cap.
+    const auto cap = clamp_rows(std::min(token_room, physical_rows));
+    const auto base = fixed_ms + extra_member_ms;
+    if (cap < 2U || !std::isfinite(slack_ms) || !(base + row_ms * 2.0 <= slack_ms)) return 0U;
+    if (base + row_ms * cap <= slack_ms) return cap;
+    return clamp_rows(gap_bounded_rows(slack_ms, base, row_ms, 0.0, 0U, cap));
+}
+
 StepPlan StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits) {
     StepPlan out;
     plan(lanes, limits, out);
