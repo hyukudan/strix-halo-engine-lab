@@ -138,13 +138,14 @@ __global__ void __launch_bounds__(256) prep_kernel(const float* x, unsigned x_st
 // Top2 (runner-up trait) also tracks the second-largest lower bound per lane in key2: each warp folds its own top two,
 // then max(key1) and max(min(previous key1, own first), own second) give the global second-largest of the multiset.
 template <unsigned Bits, unsigned Lanes, bool Top2, bool Pdl, bool StreamWeights>
-// Two blocks per SM: a group of 8 lanes carries a 4-row tile (32 accumulators + 32 decoded weights per thread); the
-// register cap keeps 16 warps resident (one block of 8 warps cannot cover the memory latency).
+// Two blocks per SM. At eight lanes the four-row tile spills the per-lane
+// maxima across the K loop. Limit the live tile to 16 accumulators and 16
+// decoded weights. Each row still visits the same units in the same order.
 __global__ void __launch_bounds__(plan::kPass1Waves * 32U, 2) pass1_kernel(PlaneView plane, const float* x, unsigned lanes,
                                                                         unsigned groups, Strides strides, sh::Bound bound,
                                                                         State* state, float* upper, unsigned* key2) {
     enter_stage<Pdl>();
-    constexpr unsigned TileRows = plan::pass1_tile_rows(Lanes);
+    constexpr unsigned TileRows = plan::pass1_tile_rows(Lanes, 2U);
     extern __shared__ __align__(16) float xs[];
     __shared__ float nxs[Lanes];
     const auto map = plan::pass1_map(blockIdx.x, gridDim.x, groups);
