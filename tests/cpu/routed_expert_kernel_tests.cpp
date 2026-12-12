@@ -2,6 +2,11 @@
 #include "cpu/core/isa.hpp"
 #include "cpu/core/routed_expert_kernels.hpp"
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include "cpu/arch/neon/widen.hpp"
+#include "strix/weight/formats/ieee_half.hpp"
+#endif
+
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -100,16 +105,36 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) != automatic.name) return 1;
     const auto caps = strix::cpu::caps();
     const auto* expected = &ex::detail::scalar_kernels();
-    for (const auto kernel : {ex::Kernel::avx2, ex::Kernel::avx_vnni, ex::Kernel::avx512_vnni}) {
+    for (const auto kernel : {ex::Kernel::avx2, ex::Kernel::avx_vnni, ex::Kernel::avx512_vnni,
+                              ex::Kernel::neon, ex::Kernel::dotprod}) {
         const auto* body = ex::detail::select_kernels(kernel);
         if (!body) continue;
-        if (!caps.avx2 || !caps.f16c || (kernel == ex::Kernel::avx_vnni && !caps.avx_vnni) ||
+        const bool arm = kernel == ex::Kernel::neon || kernel == ex::Kernel::dotprod;
+        if ((arm ? !caps.neon : !caps.avx2 || !caps.f16c) ||
+            (kernel == ex::Kernel::dotprod && !caps.dotprod) || (kernel == ex::Kernel::avx_vnni && !caps.avx_vnni) ||
             (kernel == ex::Kernel::avx512_vnni && !(caps.avx512f && caps.avx512bw && caps.avx512vnni))) return 1;
         if (body == &ex::detail::scalar_kernels() || !compare(*body)) return 1;
         expected = body;
     }
 #if defined(_M_X64) || defined(__x86_64__)
     if (caps.avx2 && caps.f16c && expected == &ex::detail::scalar_kernels()) return 1;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (caps.neon && expected == &ex::detail::scalar_kernels()) return 1;
+    if (caps.neon) {
+        for (u32 base = 0; base < 65536; base += 4) {
+            std::uint16_t h[4];
+            float ref[4], got[4];
+            for (u32 i = 0; i < 4; ++i) {
+                h[i] = static_cast<std::uint16_t>(base + i);
+                ref[i] = strix::weight::ieee_half::decode(h[i]);
+            }
+            vst1q_f32(got, strix::cpu::arch::neon::half4(vld1_u16(h)));
+            if (std::memcmp(ref, got, sizeof(got)) != 0) {
+                std::fprintf(stderr, "half conversion mismatch from 0x%04x\n", base);
+                return 1;
+            }
+        }
+    }
 #endif
     return expected == &automatic ? 0 : 1;
 }

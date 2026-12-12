@@ -61,10 +61,11 @@ All gate and up groups finish before any down row runs. A non-finite gate, up or
 row and leaves every raw output in the job untouched.
 
 The x86 selector requires AVX2 and F16C, then selects AVX-512F/BW/VNNI, AVX-VNNI or plain AVX2 according to
-the usable CPU and OS state. Other hosts retain the scalar fallback. Integer dot products accept the full
-signed byte range. The VNNI kernels remove the signed Q8 bias in int32 before the FP32 scale.
+the usable CPU and OS state. Arm64 uses NEON with widening multiplies or SDOT when available.
+The scalar fallback remains available on every host. Integer dot products accept the full signed byte
+range. The VNNI kernels remove the signed Q8 bias in int32 before the FP32 scale.
 Use `strix-cpu-routed-kernel-tests` for direct bit comparisons on every available table. The synthetic
-`strix-cpu-expert-bench` accepts `--kernel auto|scalar|avx2|avx-vnni|avx512-vnni` and
+`strix-cpu-expert-bench` accepts `--kernel auto|scalar|avx2|avx-vnni|avx512-vnni|neon|dotprod` and
 `--route random|shared`. The shared route gives each input row the same experts. The benchmark checks
 the first job against the scalar reference before timing subsequent jobs.
 

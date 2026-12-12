@@ -95,7 +95,7 @@ bool cpu_cases(std::string_view directory) {
   const bool supported=isa==selected.q8_isa || (isa==::strix::cpu::Isa::avx2 && native.avx2);
   if(cpu::require_isa(isa).code!=(supported?Error::ok:Error::unavailable_isa)) return false;
  }
- std::cout << "CPU registered Q8 body=" << ::strix::cpu::isa_name(selected.q8_isa) << "\n";
+ std::cout << "CPU registered Q8 body=" << ::strix::cpu::isa_name(selected.q8_isa) << (selected.q8_dotprod?"+dotprod":"") << "\n";
  std::cout << "CPU Q8 tree32 cases=" << cases << " capture=" <<
 #if defined(STRIX_WFMT_CAPTURE)
  "partials+output\n";

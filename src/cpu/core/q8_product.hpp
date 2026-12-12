@@ -17,6 +17,15 @@ extern thread_local void* user;
 
 namespace detail {
 
+inline void publish_q8(const Q8a8View& v, std::size_t row, std::size_t output, float (&lanes)[product_lanes]) {
+#if defined(STRIX_WFMT_CAPTURE)
+    if (weight_capture::sink) weight_capture::sink(lanes, product_lanes, weight_capture::user);
+#endif
+    const auto product = core::integer_math::tree32(lanes);
+    auto& y = v.out[row * v.out_stride + output];
+    y = v.accumulate ? y + product : product;
+}
+
 // Independent output rows share a signed activation group. Only the integer dot changes
 // with ISA. Both byte operands may be -128, so pairwise saturation/sign tricks are unsafe.
 template<class Dot, unsigned Outputs>
@@ -35,14 +44,7 @@ inline void q8_tile(const Q8a8View& v, std::size_t row, std::size_t first) {
             lanes[j][g % product_lanes] += core::integer_math::product(dot, scale, delta);
         }
     }
-    for (unsigned j = 0; j < Outputs; ++j) {
-#if defined(STRIX_WFMT_CAPTURE)
-        if (weight_capture::sink) weight_capture::sink(lanes[j], product_lanes, weight_capture::user);
-#endif
-        const auto product = core::integer_math::tree32(lanes[j]);
-        auto& y = v.out[row * v.out_stride + first + j];
-        y = v.accumulate ? y + product : product;
-    }
+    for (unsigned j = 0; j < Outputs; ++j) publish_q8(v, row, first + j, lanes[j]);
 }
 
 template<class Dot>

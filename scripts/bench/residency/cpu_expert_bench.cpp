@@ -1,7 +1,7 @@
 // Microbench of the host routed-expert executor (src/cpu/core/routed_expert.cpp): Qwen shape 2560/640, Q4_K gate/up +
 // Q5_1 down = 3.072 MB per expert. The working set and route distribution determine cache reuse.
 // Usage: cpu_expert_bench [--experts-gib G=2] [--threads 16] [--rows 1,2,4,8] [--misses 1,3,5,10] [--reps 20] [--tables DIR]
-// [--kernel auto|scalar|avx2|avx-vnni|avx512-vnni] [--route random|shared]
+// [--kernel auto|scalar|avx2|avx-vnni|avx512-vnni|neon|dotprod] [--route random|shared]
 // shared gives every row the same experts. The first job is checked against the scalar reference.
 // misses = routed experts of each row that are computed on the host. Without --tables the exp tables are synthetic
 // (same code path, cheaper table lookups than the real probe tables).
@@ -82,6 +82,8 @@ int main(int argc, char** argv) {
             else if (name == "avx2") kernel = ex::Kernel::avx2;
             else if (name == "avx-vnni") kernel = ex::Kernel::avx_vnni;
             else if (name == "avx512-vnni") kernel = ex::Kernel::avx512_vnni;
+            else if (name == "neon") kernel = ex::Kernel::neon;
+            else if (name == "dotprod") kernel = ex::Kernel::dotprod;
             else return 2;
         } else if (a == "--route") {
             const std::string name = argv[i + 1];

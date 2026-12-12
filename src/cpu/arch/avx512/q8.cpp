@@ -7,11 +7,14 @@
 #pragma fp_contract(off)
 #endif
 
+#include "cpu/arch/x86/rot_lut.hpp"
+
 namespace strix::cpu::arch::avx512 {
 namespace {
 struct SignedDot {
+    static __m512i from_bytes(__m256i v) noexcept { return _mm512_cvtepi8_epi16(v); }
     static __m512i load(const std::int8_t* p) noexcept {
-        return _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
+        return from_bytes(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
     }
     static int product(__m512i w, __m512i x) noexcept {
         // MSVC's reduce_add_epi32 can introduce VEXTRACTI32X8 (DQ). Extract qwords
@@ -24,6 +27,10 @@ struct SignedDot {
     }
 };
 }  // namespace
+
+void rot_lut(const weight::rot_lut::PackMatrix& w, const weight::rot_lut::ActivationPack& a, std::span<float> out) {
+    detail::rot_lut_product<x86::RotLut<SignedDot>>(w, a, out);
+}
 
 void q8(const Q8a8View& v, const Stream&) { detail::q8_tree32<SignedDot>(v); }
 }  // namespace strix::cpu::arch::avx512

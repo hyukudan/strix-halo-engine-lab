@@ -34,13 +34,10 @@ double dot(const float* a, const float* b, std::size_t n) {
     return sum;
 }
 
-// y[rows][out] = x[rows][in] * w[out][in]^T
-std::vector<float> matmul(const std::vector<float>& w, const std::vector<float>& x, std::size_t in, std::size_t out) {
-    const std::size_t rows = x.size() / in;
-    std::vector<float> y(rows * out);
-    for (std::size_t r = 0; r < rows; ++r)
-        for (std::size_t o = 0; o < out; ++o) y[r * out + o] = static_cast<float>(dot(&w[o * in], &x[r * in], in));
-    return y;
+// Preserve the FP32 store at each projection boundary even when its row is
+// consumed immediately. Each accumulator still uses the four-way double dot.
+void project(const float* weights, const float* x, std::size_t in, float* y, std::size_t out) {
+    for (std::size_t o = 0; o < out; ++o) y[o] = static_cast<float>(dot(weights + o * in, x, in));
 }
 
 // In place over consecutive groups of `width`: x * weight / sqrt(mean(x^2) + eps).
@@ -66,50 +63,50 @@ void add_into(std::vector<float>& x, const std::vector<float>& delta) {
 std::vector<float> delta_block(const DrafterConfig& c, const DrafterBlock& block, const std::vector<float>& x) {
     const DeltaBlock& w = block.delta;
     const std::size_t hidden = c.hidden, heads = c.delta_heads, dim = c.delta_head_dim, taps = c.conv_kernel;
-    const std::size_t width = heads * dim, channels = 3 * width, tokens = x.size() / hidden;
+    const std::size_t width = heads * dim, tokens = x.size() / hidden, window = std::min(taps, tokens);
     const double eps = static_cast<double>(c.rms_eps);
-
-    std::vector<float> h = x;
-    rms_norm(h.data(), tokens, hidden, block.attn_norm.data(), eps);
-    const std::vector<float> qkv = matmul(w.qkv, h, hidden, channels);
-    const std::vector<float> gate = matmul(w.gate, h, hidden, width);
-    const std::vector<float> beta = matmul(w.beta, h, hidden, heads);
-    const std::vector<float> alpha = matmul(w.alpha, h, hidden, heads);
-
-    // Causal depthwise convolution, oldest tap first, then SiLU.
-    std::vector<float> mixed(tokens * channels);
-    for (std::size_t t = 0; t < tokens; ++t)
-        for (std::size_t ch = 0; ch < channels; ++ch) {
-            double sum = 0.0;
-            for (std::size_t i = 0; i < taps; ++i) {
-                if (t + i + 1 < taps) continue;
-                sum += static_cast<double>(w.conv[ch * taps + i]) *
-                       static_cast<double>(qkv[(t + i + 1 - taps) * channels + ch]);
-            }
-            mixed[t * channels + ch] = static_cast<float>(silu(sum));
-        }
-    // Unit-length queries and keys per head; queries also carry 1 / sqrt(dim).
     const double q_scale = 1.0 / std::sqrt(static_cast<double>(dim));
-    for (std::size_t t = 0; t < tokens; ++t)
-        for (std::size_t g = 0; g < 2 * heads; ++g) {
-            float* v = &mixed[t * channels + g * dim];
-            const double scale = (g < heads ? q_scale : 1.0) / std::sqrt(dot(v, v, dim) + eps);
-            for (std::size_t i = 0; i < dim; ++i) v[i] = static_cast<float>(static_cast<double>(v[i]) * scale);
-        }
 
-    std::vector<float> core(tokens * width);
-    std::vector<double> state(dim * dim), delta(dim), read(dim);
+    // Keep a single head's state and causal input history. The normalized
+    // input can hold the output projection after all heads have read it.
+    std::vector<float> h = x, core(tokens * width);
+    rms_norm(h.data(), tokens, hidden, block.attn_norm.data(), eps);
+    std::vector<float> history(window * 3 * dim), mixed(3 * dim);
+    std::vector<double> state(dim * dim), delta(dim), read(dim), conv(3 * dim);
     for (std::size_t head = 0; head < heads; ++head) {
         std::fill(state.begin(), state.end(), 0.0);  // [key][value]
         for (std::size_t t = 0; t < tokens; ++t) {
-            const float* row = &mixed[t * channels];
-            const float* query = row + head * dim;
-            const float* key = row + width + head * dim;
-            const float* value = row + 2 * width + head * dim;
+            const float* input = h.data() + t * hidden;
+            float* current = history.data() + (t % window) * 3 * dim;
+            for (std::size_t g = 0; g < 3; ++g)
+                project(w.qkv.data() + (g * width + head * dim) * hidden, input, hidden, current + g * dim, dim);
+
+            // Oldest tap first within every channel, including startup.
+            std::fill(conv.begin(), conv.end(), 0.0);
+            const std::size_t live = std::min(t + 1, taps);
+            for (std::size_t i = 0; i < live; ++i) {
+                const float* prior = history.data() + ((t + 1 - live + i) % window) * 3 * dim;
+                for (std::size_t g = 0; g < 3; ++g) {
+                    const auto channel = g * width + head * dim;
+                    for (std::size_t d = 0; d < dim; ++d)
+                        conv[g * dim + d] += static_cast<double>(w.conv[(channel + d) * taps + (taps - live + i)]) *
+                                             static_cast<double>(prior[g * dim + d]);
+                }
+            }
+            for (std::size_t i = 0; i < mixed.size(); ++i) mixed[i] = static_cast<float>(silu(conv[i]));
+            for (std::size_t g = 0; g < 2; ++g) {
+                float* v = mixed.data() + g * dim;
+                const double scale = (g == 0 ? q_scale : 1.0) / std::sqrt(dot(v, v, dim) + eps);
+                for (std::size_t i = 0; i < dim; ++i) v[i] = static_cast<float>(static_cast<double>(v[i]) * scale);
+            }
+            const float* query = mixed.data();
+            const float* key = query + dim;
+            const float* value = key + dim;
+            const float alpha = static_cast<float>(dot(w.alpha.data() + head * hidden, input, hidden));
+            const float beta = static_cast<float>(dot(w.beta.data() + head * hidden, input, hidden));
             const double decay = std::exp(static_cast<double>(w.a[head]) *
-                                          softplus(static_cast<double>(alpha[t * heads + head]) +
-                                                   static_cast<double>(w.dt_bias[head])));
-            const double strength = sigmoid(static_cast<double>(beta[t * heads + head]));
+                                          softplus(static_cast<double>(alpha) + static_cast<double>(w.dt_bias[head])));
+            const double strength = sigmoid(static_cast<double>(beta));
             std::fill(delta.begin(), delta.end(), 0.0);
             for (std::size_t k = 0; k < dim; ++k) {
                 double* s = &state[k * dim];
@@ -129,31 +126,34 @@ std::vector<float> delta_block(const DrafterConfig& c, const DrafterBlock& block
                     read[v] += s[v] * qq;
                 }
             }
-            for (std::size_t v = 0; v < dim; ++v) core[t * width + head * dim + v] = static_cast<float>(read[v]);
+            float* result = core.data() + t * width + head * dim;
+            for (std::size_t v = 0; v < dim; ++v) result[v] = static_cast<float>(read[v]);
+            rms_norm(result, 1, dim, w.norm.data(), eps);
+            for (std::size_t d = 0; d < dim; ++d) {
+                const float gate = static_cast<float>(dot(w.gate.data() + (head * dim + d) * hidden, input, hidden));
+                result[d] = static_cast<float>(static_cast<double>(result[d]) * silu(static_cast<double>(gate)));
+            }
         }
     }
-    rms_norm(core.data(), tokens * heads, dim, w.norm.data(), eps);
-    for (std::size_t i = 0; i < core.size(); ++i)
-        core[i] = static_cast<float>(static_cast<double>(core[i]) * silu(static_cast<double>(gate[i])));
-    return matmul(w.out, core, width, hidden);
+    for (std::size_t t = 0; t < tokens; ++t)
+        project(w.out.data(), core.data() + t * width, width, h.data() + t * hidden, hidden);
+    return h;
 }
 
 // Rotates the leading rope_dims of each head: pair (i, i + rope_dims / 2), angle = position * base^(-i / half).
-void rotate(const DrafterConfig& c, std::vector<float>& x, std::size_t tokens, std::size_t heads,
-            std::size_t stride) {
+void rotate(const DrafterConfig& c, float* row, std::size_t t, std::size_t heads, std::size_t stride) {
     const std::size_t half = c.rope_dims / 2;
-    for (std::size_t t = 0; t < tokens; ++t)
-        for (std::size_t i = 0; i < half; ++i) {
-            const double angle = static_cast<double>(t) * std::pow(static_cast<double>(c.rope_base),
-                                                                   -static_cast<double>(i) / static_cast<double>(half));
-            const double cs = std::cos(angle), sn = std::sin(angle);
-            for (std::size_t head = 0; head < heads; ++head) {
-                float* v = &x[(t * heads + head) * stride];
-                const double a = static_cast<double>(v[i]), b = static_cast<double>(v[half + i]);
-                v[i] = static_cast<float>(a * cs - b * sn);
-                v[half + i] = static_cast<float>(b * cs + a * sn);
-            }
+    for (std::size_t i = 0; i < half; ++i) {
+        const double angle = static_cast<double>(t) * std::pow(static_cast<double>(c.rope_base),
+                                                               -static_cast<double>(i) / static_cast<double>(half));
+        const double cs = std::cos(angle), sn = std::sin(angle);
+        for (std::size_t head = 0; head < heads; ++head) {
+            float* v = row + head * stride;
+            const double a = static_cast<double>(v[i]), b = static_cast<double>(v[half + i]);
+            v[i] = static_cast<float>(a * cs - b * sn);
+            v[half + i] = static_cast<float>(b * cs + a * sn);
         }
+    }
 }
 
 std::vector<float> attention_block(const DrafterConfig& c, const DrafterBlock& block, const std::vector<float>& x) {
@@ -162,23 +162,25 @@ std::vector<float> attention_block(const DrafterConfig& c, const DrafterBlock& b
     const std::size_t tokens = x.size() / hidden, share = heads / kv;
     const double eps = static_cast<double>(c.rms_eps);
 
-    std::vector<float> h = x;
-    rms_norm(h.data(), tokens, hidden, block.attn_norm.data(), eps);
-    std::vector<float> q = matmul(w.wq, h, hidden, heads * 2 * dim);  // per head: query, gate
-    std::vector<float> k = matmul(w.wk, h, hidden, kv * dim);
-    const std::vector<float> v = matmul(w.wv, h, hidden, kv * dim);
-    for (std::size_t g = 0; g < tokens * heads; ++g) rms_norm(&q[g * 2 * dim], 1, dim, w.q_norm.data(), eps);
-    rms_norm(k.data(), tokens * kv, dim, w.k_norm.data(), eps);
-    rotate(c, q, tokens, heads, 2 * dim);
-    rotate(c, k, tokens, kv, dim);
-
+    // Only keys and values are revisited by subsequent queries.
+    std::vector<float> out(x.size()), h(hidden), q(heads * 2 * dim), mixed(heads * dim);
+    std::vector<float> k(tokens * kv * dim), v(tokens * kv * dim);
     const double scale = 1.0 / std::sqrt(static_cast<double>(dim));
-    std::vector<float> mixed(tokens * heads * dim);
     std::vector<double> p(tokens), acc(dim);
-    for (std::size_t t = 0; t < tokens; ++t)
+    for (std::size_t t = 0; t < tokens; ++t) {
+        std::copy_n(x.data() + t * hidden, hidden, h.data());
+        rms_norm(h.data(), 1, hidden, block.attn_norm.data(), eps);
+        float* keys = k.data() + t * kv * dim;
+        project(w.wq.data(), h.data(), hidden, q.data(), heads * 2 * dim);
+        project(w.wk.data(), h.data(), hidden, keys, kv * dim);
+        project(w.wv.data(), h.data(), hidden, v.data() + t * kv * dim, kv * dim);
+        for (std::size_t g = 0; g < heads; ++g) rms_norm(q.data() + g * 2 * dim, 1, dim, w.q_norm.data(), eps);
+        rms_norm(keys, kv, dim, w.k_norm.data(), eps);
+        rotate(c, q.data(), t, heads, 2 * dim);
+        rotate(c, keys, t, kv, dim);
         for (std::size_t head = 0; head < heads; ++head) {
             const std::size_t group = head / share;
-            const float* query = &q[(t * heads + head) * 2 * dim];
+            const float* query = q.data() + head * 2 * dim;
             double top = 0.0;
             for (std::size_t j = 0; j <= t; ++j) {
                 p[j] = dot(query, &k[(j * kv + group) * dim], dim) * scale;
@@ -196,21 +198,27 @@ std::vector<float> attention_block(const DrafterConfig& c, const DrafterBlock& b
                 for (std::size_t d = 0; d < dim; ++d) acc[d] += weight * static_cast<double>(value[d]);
             }
             for (std::size_t d = 0; d < dim; ++d)
-                mixed[(t * heads + head) * dim + d] =
-                    static_cast<float>(acc[d] * sigmoid(static_cast<double>(query[dim + d])));
+                mixed[head * dim + d] = static_cast<float>(acc[d] * sigmoid(static_cast<double>(query[dim + d])));
         }
-    return matmul(w.wo, mixed, heads * dim, hidden);
+        project(w.wo.data(), mixed.data(), heads * dim, out.data() + t * hidden, hidden);
+    }
+    return out;
 }
 
 std::vector<float> feed_forward(const DrafterConfig& c, const DrafterBlock& block, const std::vector<float>& x) {
     const std::size_t hidden = c.hidden, wide = c.feed_forward, tokens = x.size() / hidden;
-    std::vector<float> h = x;
+    std::vector<float> h = x, gate(wide);
     rms_norm(h.data(), tokens, hidden, block.ffn_norm.data(), static_cast<double>(c.rms_eps));
-    std::vector<float> gate = matmul(block.ffn_gate, h, hidden, wide);
-    const std::vector<float> up = matmul(block.ffn_up, h, hidden, wide);
-    for (std::size_t i = 0; i < gate.size(); ++i)
-        gate[i] = static_cast<float>(silu(static_cast<double>(gate[i])) * static_cast<double>(up[i]));
-    return matmul(block.ffn_down, gate, wide, hidden);
+    for (std::size_t t = 0; t < tokens; ++t) {
+        float* row = h.data() + t * hidden;
+        project(block.ffn_gate.data(), row, hidden, gate.data(), wide);
+        for (std::size_t i = 0; i < wide; ++i) {
+            const float up = static_cast<float>(dot(block.ffn_up.data() + i * hidden, row, hidden));
+            gate[i] = static_cast<float>(silu(static_cast<double>(gate[i])) * static_cast<double>(up));
+        }
+        project(block.ffn_down.data(), gate.data(), wide, row, hidden);
+    }
+    return h;
 }
 
 // ---- checks --------------------------------------------------------------------------------------
@@ -476,6 +484,7 @@ std::vector<float> forward(const DrafterWeights& weights, std::span<const float>
     const DrafterConfig& c = weights.config;
     expect(embedded.size() % c.hidden == 0, "embedded prompt size");
     std::vector<float> x(embedded.begin(), embedded.end());
+    if (x.empty()) return x;
     for (const DrafterBlock& block : weights.blocks) {
         add_into(x, block.full_attention ? attention_block(c, block, x) : delta_block(c, block, x));
         add_into(x, feed_forward(c, block, x));

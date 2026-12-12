@@ -129,7 +129,8 @@ int main(int argc, char** argv) {
             b.update(rnd.data(), len);
             check(a.finish_hex() == b.finish_hex(), "sha256 accelerated == portable, len " + std::to_string(len));
         }
-        std::printf("sha256 provider: %s\n", sha256_uses_sha_ni() ? "x86 SHA extensions" : "portable");
+        std::printf("sha256 provider: %s\n", sha256_uses_sha_ni() ? "x86 SHA extensions" :
+                    strix::core::sha256_uses_arm_sha2() ? "Arm SHA2" : "portable");
     }
 
     // te-pack.json: manifest parsing, byte counts, hashes, duplicate keys

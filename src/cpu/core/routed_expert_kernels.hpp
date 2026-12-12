@@ -87,4 +87,9 @@ const expert::detail::Kernels* vnni_kernels() noexcept;
 namespace strix::cpu::arch::avx512 {
 const expert::detail::Kernels* vnni_kernels() noexcept;
 }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+namespace strix::cpu::arch::neon {
+const expert::detail::Kernels* expert_kernels() noexcept;
+const expert::detail::Kernels* dotprod_kernels() noexcept;
+}
 #endif

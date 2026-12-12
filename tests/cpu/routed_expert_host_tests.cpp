@@ -458,7 +458,8 @@ static void check_reuse(const ex::Gfx1151Exp& exp) {
     }
 
     Rng rng(0x30212);
-    for (const auto kernel : {ex::Kernel::scalar, ex::Kernel::avx2, ex::Kernel::avx_vnni, ex::Kernel::avx512_vnni}) {
+    for (const auto kernel : {ex::Kernel::scalar, ex::Kernel::avx2, ex::Kernel::avx_vnni,
+                              ex::Kernel::avx512_vnni, ex::Kernel::neon, ex::Kernel::dotprod}) {
         if (!ex::detail::select_kernels(kernel)) {
             bool refused = false;
             try { ex::Executor unused(2, exp, kernel); } catch (const std::invalid_argument&) { refused = true; }

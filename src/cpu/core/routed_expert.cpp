@@ -35,6 +35,11 @@
 #define STRIX_PAUSE() _mm_pause()
 #elif defined(__x86_64__) || defined(__i386__)
 #define STRIX_PAUSE() __builtin_ia32_pause()
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#define STRIX_PAUSE() __yield()
+#elif defined(__aarch64__)
+#define STRIX_PAUSE() __asm__ volatile("yield")
 #else
 #define STRIX_PAUSE() std::this_thread::yield()
 #endif
@@ -261,6 +266,14 @@ const Kernels* select_kernels(Kernel kernel) noexcept {
         if ((automatic || kernel == Kernel::avx_vnni) && c.avx_vnni)
             if (const auto* k = arch::avx2::vnni_kernels()) return k;
         if (automatic || kernel == Kernel::avx2) return arch::avx2::expert_kernels();
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const auto c = caps();
+    if (c.neon) {
+#if defined(STRIX_CPU_ARM_DOTPROD)
+        if ((automatic || kernel == Kernel::dotprod) && c.dotprod) return arch::neon::dotprod_kernels();
+#endif
+        if (automatic || kernel == Kernel::neon) return arch::neon::expert_kernels();
     }
 #endif
     return automatic ? &scalar_kernels() : nullptr;

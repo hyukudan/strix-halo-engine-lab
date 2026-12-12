@@ -86,7 +86,7 @@ private:
 
 // Explicit choices are for identity checks and controlled comparisons. Forcing a kernel that
 // the build or the running OS/CPU cannot execute throws before any workers start.
-enum class Kernel : std::uint8_t { automatic, scalar, avx2, avx_vnni, avx512_vnni };
+enum class Kernel : std::uint8_t { automatic, scalar, avx2, avx_vnni, avx512_vnni, neon, dotprod };
 
 // Persistent pool. Each claim owns consecutive groups from one expert. All gates
 // finish before any down row is written, independent of thread count and ISA.
