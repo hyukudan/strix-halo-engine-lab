@@ -1,4 +1,5 @@
 #include "moe_core/launch_bounds.hpp"
+#include "strix/pair/prefill_group.hpp"
 
 #include <algorithm>
 #include <array>
@@ -91,6 +92,29 @@ void prefill() {
     }
 }
 
+void workspaces() {
+    namespace group = strix::pair::prefill_group;
+    for (unsigned width = 2; width <= 8; ++width)
+        for (unsigned requested = 0; requested <= 8; ++requested)
+            for (unsigned slots : {1U, 2U, 4U, 8U})
+                for (unsigned cap : {0U, 512U, 4096U, 8192U}) {
+                    const auto plan = group::moe_workspaces(true, slots, width, requested, cap, 4096U);
+                    const auto chunk_width = group::moe_width(requested, width);
+                    const auto rows = slots == 1U ? 0U : width * std::min(cap, 4096U);
+                    check(plan.prompt_width == chunk_width, "preserve long-prompt width");
+                    check(plan.slot_rows == rows, "reserve only reachable multi-slot rows");
+                    check(plan.separate_routes() == (chunk_width > 1U || rows > 0U), "route table liveness");
+                }
+    static_assert(!group::moe_workspaces(true, 1, 4, 0, 512, 4096).separate_routes());
+    static_assert(group::moe_workspaces(true, 1, 8, 0, 512, 4096).prompt_width == 4U);
+    static_assert(!group::moe_workspaces(false, 8, 8, 4, 512, 4096).separate_routes());
+    static_assert(group::moe_workspaces(true, 2, 4, 0, 512, 4096).slot_rows == 2048U);
+    bool refused = false;
+    try { (void)group::moe_workspaces(true, 2, 8, 0, UINT32_MAX, UINT32_MAX); }
+    catch (const std::overflow_error&) { refused = true; }
+    check(refused, "workspace row count cannot wrap");
+}
+
 void decode() {
     for (unsigned rows = 1; rows <= 8U; ++rows) {
         for (bool shared_done : {false, true}) {
@@ -115,6 +139,7 @@ void decode() {
 int main() try {
     decode();
     prefill();
+    workspaces();
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

@@ -212,6 +212,7 @@ public:
                                                   LaneStatePurpose purpose) override;
     [[nodiscard]] bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override;
     [[nodiscard]] bool decode_rows_reusable() const override;
+    [[nodiscard]] std::uint64_t lane_prefill_rows(const session::RankState& state) const override;
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override { return local_.lane_restore_alignment(); }
     // Lane state files: rank 0 writes / reads its share at file + ".r0" now; the same record makes rank 1 write / read
     // its share of the same handle at file + ".r1" (on its own disk) before the next call. A rank 1 file that cannot be

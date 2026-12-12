@@ -104,6 +104,9 @@ public:
   PrefixCache(const PrefixCache&) = delete;
   PrefixCache& operator=(const PrefixCache&) = delete;
   [[nodiscard]] const std::shared_ptr<PrefixStateCache>& owner() const noexcept { return owner_; }
+  // Cheap size preflight for a known payload. Admission still checks the
+  // actual snapshot, its identity and available credits after capture.
+  [[nodiscard]] bool can_admit_prompt(const Identity&, std::uint64_t tokens, std::uint64_t state_bytes) const;
   bool admit(std::shared_ptr<const PrefixSnapshot>, PrefixStateCache::Reservation* = nullptr);
   // A family with a validated native snapshot supplies its known allocation
   // size and match function. Equal match scores use the oldest eligible entry.

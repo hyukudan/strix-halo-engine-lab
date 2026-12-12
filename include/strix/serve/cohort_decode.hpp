@@ -825,18 +825,21 @@ public:
     // capture_lane freezes the lane's committed rows [0, rows) and every recurrent / conv / draft piece the next row
     // reads, as an immutable owner that outlives the lane (a later restore into ANY lane of this backend). `purpose`
     // view = a borrowed read of the live lane (no copy required); resume / prompt = a frozen copy. The decoder calls
-    // it only at a step boundary (no window in flight), where the lane holds exactly `rows` committed rows.
+    // it only at a step boundary (no window in flight). Fixed-size positional backends can also capture an
+    // aligned leading prefix of the committed rows.
     // restore_lane installs such a state into a FRESH lane (released or never used) as one transaction: true = the
     // lane now equals prefill(tokens[0, rows), first = true); false = declined, the lane is untouched; a throw leaves
     // the lane unusable until release(lane). decode_rows_reusable: whether rows that decode / verify windows committed
-    // equal the rows a prefill of the same tokens writes (bitwise); false = only prompt-boundary checkpoints are kept,
-    // never a state holding reply rows (complete-turn snapshots need true).
+    // equal the rows a prefill of the same tokens writes (bitwise). A fixed-size positional backend may keep a
+    // complete turn with non-reusable reply rows only if it certifies the leading prefill rows separately.
     enum class LaneStatePurpose : std::uint32_t { view = 0, resume = 1, prompt = 2 };
     [[nodiscard]] virtual bool lane_state_supported() const { return false; }
     [[nodiscard]] virtual session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows,
                                                           LaneStatePurpose purpose);
     [[nodiscard]] virtual bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows);
     [[nodiscard]] virtual bool decode_rows_reusable() const { return false; }
+    // A read-only upper bound for fixed_prefill_row_bytes. Unknown provenance is a miss.
+    [[nodiscard]] virtual std::uint64_t lane_prefill_rows(const session::RankState&) const { return 0U; }
     // Rows a lane-state restore may end at so the lane's next prefill tiles like the cold one (ids equal the cold
     // run): the home cuts a restored prefix to a multiple of it. 1 = any row.
     [[nodiscard]] virtual std::uint64_t lane_restore_alignment() const { return 1U; }

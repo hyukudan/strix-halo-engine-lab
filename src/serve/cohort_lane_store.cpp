@@ -16,6 +16,14 @@ session::Policy home_policy(session::Policy policy) {
     return policy;
 }
 
+// Fixed positional images charge exactly the rows in the image. Never exceed
+// the declared cap, including for a corrupt on-disk token count.
+std::uint64_t turn_bound(const CohortRetention& retention, const CohortTurn& turn, std::uint64_t rows) {
+    const auto width = retention.fixed_prefill_row_bytes;
+    if (!width) return turn.max_state_bytes;
+    return rows <= turn.max_state_bytes / width ? rows * width : 0U;
+}
+
 CohortRetention checked(CohortBackend& backend, CohortRetention retention) {
     if (!retention.identity.known()) throw std::invalid_argument("cohort retention: the state identity is unknown");
     if (retention.identity.ranks != 1U) throw std::invalid_argument("cohort retention: one rank set per cohort");
@@ -149,42 +157,30 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
         return rows;
     }
     std::shared_ptr<const session::PrefixSnapshot> hit;
-    bool turn = false;
-    if (request.turn && turn_mode() && request.turn->metadata.known()) {
-        hit = cache_.lookup_turn(prompt, retention_.identity, request.turn->metadata);
-        turn = static_cast<bool>(hit);
-        const std::uint64_t align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
-        if (hit && hit->state.tokens.size() % align != 0U) hit = {};  // an unaligned end: the shared-rows path cuts it
-        if (!hit && backend_.decode_rows_reusable()) {
-            // the follow-up does not extend the whole turn (its template re-rendered the reply), or the turn ends off
-            // the backend's restore alignment: restore the rows it shares with the turn, cut to that alignment
-            // (positional lane state: a leading part of the captured rows; ids equal the cold run)
-            auto [partial, shared] = cache_.lookup_turn_prefix(prompt, retention_.identity, request.turn->metadata);
-            shared -= shared % align;
-            if (partial && shared != 0U) {
-                restore_rows_ = shared;
-                bool restored = false;
-                try {
-                    restored = store_.restore_prompt_prefix(handle, partial->state, shared);
-                } catch (const std::exception& ex) {
-                    ++stats_.restore_failed;
-                    throw std::runtime_error(std::string("cohort lane restore failed: ") + ex.what());
-                }
-                if (restored) {
-                    ++stats_.hits;
-                    ++stats_.turn_hits;
-                    stats_.restored_rows += shared;
-                    return shared;
-                }
-                ++stats_.restore_declined;
-            }
+    const bool turn = static_cast<bool>(request.turn);
+    std::uint64_t rows = 0;
+    if (turn && turn_mode() && request.turn->metadata.known()) {
+        const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+        if (!retention_.fixed_prefill_row_bytes) {
+            hit = cache_.lookup_turn(prompt, retention_.identity, request.turn->metadata);
+            if (hit && hit->state.tokens.size() % align != 0U) hit = {};
+            if (hit) rows = hit->state.tokens.size();
         }
-    } else if (!request.turn && prompt_mode()) {
+        if (!hit && (retention_.fixed_prefill_row_bytes || backend_.decode_rows_reusable())) {
+            // A re-rendered turn can share only a prefix. A fixed positional
+            // image may include a matching reply that was never prefilled.
+            auto [partial, shared] = cache_.lookup_turn_prefix(prompt, retention_.identity, request.turn->metadata);
+            if (partial && retention_.fixed_prefill_row_bytes)
+                shared = std::min(shared, backend_.lane_prefill_rows(partial->state.ranks.front()));
+            rows = CohortPrefillPrefix::aligned(shared, align);
+            hit = std::move(partial);
+        }
+    } else if (!turn && prompt_mode()) {
         hit = cache_.lookup(prompt, retention_.identity);
+        if (hit) rows = hit->state.tokens.size();
     } else {
-        return 0;  // nothing this request may restore: neither a hit nor a miss
+        return 0;  // neither a hit nor a miss
     }
-    const std::uint64_t rows = hit ? hit->state.tokens.size() : 0U;
     if (!hit || rows == 0U || rows > prompt.size() - 1U) {
         ++stats_.misses;
         return 0;
@@ -192,7 +188,7 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
     restore_rows_ = rows;
     bool restored = false;
     try {
-        restored = store_.restore_prompt(handle, hit->state);
+        restored = store_.restore_prompt_prefix(handle, hit->state, rows);
     } catch (const std::exception& ex) {
         // the lease is poisoned and the backend lane unusable: the request fails, retire releases both
         ++stats_.restore_failed;
@@ -229,6 +225,9 @@ std::shared_ptr<session::PrefixSnapshot> CohortLaneStore::capture(std::uint32_t 
     auto snap = std::make_shared<session::PrefixSnapshot>();
     snap->identity = retention_.identity;
     snap->state = store_.capture_prompt(handle);
+    if (const auto width = retention_.fixed_prefill_row_bytes; width &&
+        (capture_rows_ > UINT64_MAX / width || snap->state.bytes != capture_rows_ * width))
+        throw std::runtime_error("cohort capture: fixed-size state differs from its declared size");
     snap->attention_frontier = snap->recurrent_frontier = snap->state.consumed;
     return snap;
 }
@@ -237,6 +236,12 @@ void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& reque
                                   std::span<const std::uint32_t> committed) noexcept {
     if (!request.retain || request.turn || !prompt_mode() || !retention_.policy.store || committed.empty()) return;
     try {
+        if (const auto width = retention_.fixed_prefill_row_bytes) {
+            const auto rows = CohortPrefillPrefix::aligned(committed.size(), backend_.lane_restore_alignment());
+            if (!rows || rows > UINT64_MAX / width ||
+                !cache_.can_admit_prompt(retention_.identity, rows, rows * width)) return;
+            committed = committed.first(static_cast<std::size_t>(rows));
+        }
         if (cache_.admit(capture(lane, committed))) ++stats_.checkpoints;
     } catch (...) {
         ++stats_.capture_failed;
@@ -252,25 +257,29 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
                 const auto prompt_rows = std::min(request.prompt.size(), committed.size());
                 const bool keep_reply = retention_.resident == CohortRetention::Resident::conversation &&
                                         request.retain_resident_reply;
-                backend_.capture(lane, keep_reply ? committed : committed.first(prompt_rows));
-                resident_[lane].prompt_rows = prompt_rows;
-                ++stats_.terminal_kept;
-            } else if (backend_.decode_rows_reusable() && request.turn && turn_mode()) {
+                const auto rows = retention_.fixed_prefill_row_bytes
+                    ? CohortPrefillPrefix::aligned(prompt_rows, backend_.lane_restore_alignment())
+                    : (keep_reply ? committed.size() : prompt_rows);
+                if (rows) {
+                    backend_.capture(lane, committed.first(static_cast<std::size_t>(rows)));
+                    resident_[lane].prompt_rows = std::min<std::uint64_t>(prompt_rows, rows);
+                    ++stats_.terminal_kept;
+                }
+            } else if (request.turn && turn_mode() &&
+                       (retention_.fixed_prefill_row_bytes || backend_.decode_rows_reusable())) {
                 const auto& turn = *request.turn;
-                if (!turn.metadata.known() || turn.max_state_bytes == 0U ||
-                    !cache_.can_admit_turn(retention_.identity, turn.metadata, committed.size(), turn.max_state_bytes)) {
-                    ++stats_.turn_refused;
-                } else if (auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, committed.size(),
-                                                             turn.max_state_bytes)) {
+                const auto bound = turn_bound(retention_, turn, committed.size());
+                if (auto credit = bound ? cache_.reserve_turn(retention_.identity, turn.metadata, committed.size(), bound)
+                                        : PrefixStateCache::Reservation{}) {
                     auto snap = capture(lane, committed);
-                    if (snap->state.bytes > turn.max_state_bytes) throw std::runtime_error("turn exceeds its bound");
+                    if (snap->state.bytes > bound) throw std::runtime_error("turn exceeds its bound");
                     snap->turn = turn.metadata;
                     if (cache_.admit(std::move(snap), &credit)) ++stats_.turn_admitted;
                     else ++stats_.turn_refused;
                 } else {
                     ++stats_.turn_refused;
                 }
-            } else if (backend_.decode_rows_reusable() && !request.turn && prompt_mode()) {
+            } else if (!retention_.fixed_prefill_row_bytes && backend_.decode_rows_reusable() && !request.turn && prompt_mode()) {
                 if (cache_.admit(capture(lane, committed))) ++stats_.terminal_kept;
             }
         }
@@ -322,19 +331,20 @@ bool CohortLaneStore::load_turn(const CohortTurn& turn, const std::string& direc
     auto image = session::state_image::decode(std::as_bytes(std::span(raw)), turn_layout(retention_.identity, turn.metadata));
     if (image.position != image.tokens.size() || image.tokens.empty() || !image.regions.empty())
         throw std::runtime_error("cohort lane store: saved turn frontier and tokens disagree");
-    if (turn.max_state_bytes == 0U ||
-        !cache_.can_admit_turn(retention_.identity, turn.metadata, image.tokens.size(), turn.max_state_bytes)) {
+    const auto bound = turn_bound(retention_, turn, image.tokens.size());
+    if (!bound) {
         ++stats_.turn_refused;
         return false;
     }
-    auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, image.tokens.size(), turn.max_state_bytes);
+    auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, image.tokens.size(), bound);
     if (!credit) {
         ++stats_.turn_refused;
         return false;
     }
     std::vector<session::RankState> ranks;
     ranks.push_back(backend_.load_lane_state(directory + "/lane"));
-    if (ranks.front().bytes > turn.max_state_bytes) throw std::runtime_error("cohort lane store: saved turn exceeds its bound");
+    if (ranks.front().bytes > bound || (retention_.fixed_prefill_row_bytes && ranks.front().bytes != bound))
+        throw std::runtime_error("cohort lane store: saved turn exceeds its bound or has the wrong row count");
     auto snap = std::make_shared<session::PrefixSnapshot>();
     snap->identity = retention_.identity;
     snap->state = store_.adopt_prompt(std::move(image.tokens), std::move(ranks));

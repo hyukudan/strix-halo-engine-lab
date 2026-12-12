@@ -1222,6 +1222,7 @@ DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lan
     cfg.prior = {13.3, 0.113, 0.13, 0.0};  // the RTX C8 decode prior; host timings would make the plan noisy
     cfg.learn_cost = false;
     CohortDecoder dec(be, cfg);
+    dec.set_fake_clock(1e-6);  // Draft pricing still samples elapsed time with the prior frozen.
     std::vector<CohortRequest> reqs;
     for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest r;

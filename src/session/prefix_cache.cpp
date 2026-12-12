@@ -59,6 +59,21 @@ std::optional<std::uint64_t> charge(const Identity& id, const TurnMetadata* turn
     if (!add(str->size()) || !add(1)) return {};
   return n;
 }
+
+std::optional<std::uint64_t> entry_charge(const Policy& policy, const Identity& id, const TurnMetadata* turn,
+    std::uint64_t tokens, std::uint64_t payload) {
+  // A turn-enabled cache charges EVERY entry against the same strict RAM bound.
+  if (policy.completed_turns) return charge(id, turn, tokens, payload);
+  if (tokens > (UINT64_MAX - payload) / sizeof(std::uint32_t)) return {};
+  return payload + (policy.charge_token_bytes ? tokens * sizeof(std::uint32_t) : 0U);
+}
+}
+
+bool PrefixCache::can_admit_prompt(const Identity& id, std::uint64_t tokens, std::uint64_t payload) const {
+  if (!policy_.enabled || !policy_.store || !policy_.max_entries || !id.known() || !tokens) return false;
+  const auto total = entry_charge(policy_, id, nullptr, tokens, payload);
+  return total && (policy_.completed_turns ? room(*total, nullptr) :
+      policy_.retain_one_oversize || *total <= policy_.max_bytes);
 }
 
 bool PrefixCache::turns_enabled() const noexcept {
@@ -109,11 +124,8 @@ bool PrefixCache::admit(std::shared_ptr<const PrefixSnapshot> snapshot, PrefixSt
   const auto* turn = snapshot->turn ? &*snapshot->turn : nullptr;
   if (turn && (!turns_enabled() || !turn->known() || !snapshot->state.sealed() ||
       snapshot->state.purpose != SnapshotPurpose::prompt_reuse)) return false;
-  // A turn-enabled cache charges EVERY entry against the same strict RAM bound.
   const bool strict = policy_.completed_turns;
-  const auto charged = strict ? charge(snapshot->identity, turn, snapshot->state.tokens.size(), snapshot->state.bytes) :
-      std::optional<std::uint64_t>(snapshot->state.bytes + (policy_.charge_token_bytes ?
-          snapshot->state.tokens.size() * sizeof(std::uint32_t) : 0));
+  const auto charged = entry_charge(policy_, snapshot->identity, turn, snapshot->state.tokens.size(), snapshot->state.bytes);
   if (!charged) return false;
   const auto total = *charged;
   if (strict ? !room(total, turn) : (total > policy_.max_bytes && !policy_.retain_one_oversize)) return false;
