@@ -169,9 +169,9 @@ trailing tokens. It requires a positive intermediate checkpoint budget
 The default `0` restores the existing selection. An unset budget still uses the full grid and a zero
 budget still keeps required marks only. This hint never enables a cache or increases its memory budget.
 
-With `n` prompt tokens and `N > 0`, prefer the deepest eligible capture point strictly below `n - N`
-because the draft checkpoint can also match the token at that point. Snap verified message seams
-back to eligible boundaries. Try at most as many partial history renders as the intermediate budget
+With `n` prompt tokens and `N > 0`, prefer the deepest eligible capture point at or below `n - N`.
+When the checkpoint also matches the token at that point, stay strictly below it. Snap verified
+message seams back by the same rule. Try at most as many partial history renders as the intermediate budget
 and skip media prompts. Keep the existing root, joiner and final points. The existing ladder fills
 unused slots. The HIP owner can select only certified full prompt blocks. The CUDA owner keeps the
 same chunk stops and publishes a subset. Restore still validates the original identity, token prefix

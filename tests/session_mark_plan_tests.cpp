@@ -309,25 +309,27 @@ void guarded_replay() {
     r.replay_tail = 64U;
     check(plan_marks(r) == Marks{UINT64_MAX - 65U, UINT64_MAX - 2U}, "overflow at the last frontier");
 
-    // Compare the guard with a direct search for the deepest legal block whose lookahead precedes the suffix.
+    // Compare with a direct search over the two match contracts, with and without a lookahead token.
     for (unsigned n = 0U; n <= 63U; ++n)
         for (unsigned tail = 1U; tail <= 68U; ++tail)
             for (const unsigned step : {4U, 8U, 12U})
-                for (const unsigned restored : {0U, 4U, 20U}) {
-                    r = request(n, restored, 4U, 0U, 0U);
-                    r.max_intermediate = 1U;
-                    r.replay_tail = tail;
-                    r.replay_grid = step;
-                    Marks want;
-                    const auto end = n > 2U ? (n - 2U) / 4U * 4U : 0U;
-                    unsigned best = 0U;
-                    for (auto p = step; p < n; p += step)
-                        if (p > restored && p < end && p + tail < n) best = p;
-                    // A coincident guard and endpoint require just the endpoint.
-                    if (best && !(end % step == 0U && end + tail < n)) want.push_back(best);
-                    if (end > restored) want.push_back(end);
-                    check(plan_marks(r) == want, "guard differs from exhaustive search");
-                }
+                for (const unsigned restored : {0U, 4U, 20U})
+                    for (const unsigned lookahead : {0U, 1U}) {
+                        r = request(n, restored, 4U, 0U, 0U);
+                        r.max_intermediate = 1U;
+                        r.replay_tail = tail;
+                        r.replay_grid = step;
+                        r.replay_lookahead = lookahead != 0U;
+                        Marks want;
+                        const auto end = n > 2U ? (n - 2U) / 4U * 4U : 0U;
+                        unsigned best = 0U;
+                        for (auto p = step; p < n; p += step)
+                            if (p > restored && p < end && p + tail + lookahead <= n) best = p;
+                        // A coincident guard and endpoint require just the endpoint.
+                        if (best && !(end % step == 0U && end + tail + lookahead <= n)) want.push_back(best);
+                        if (end > restored) want.push_back(end);
+                        check(plan_marks(r) == want, "guard differs from exhaustive search");
+                    }
 }
 
 void rendering_budget() {

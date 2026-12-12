@@ -13,7 +13,7 @@
 //   records and matches on restore) is part of the repeated prefix;
 // - end: the deepest block boundary a restore of this same prompt may use (tokens - tail);
 // - requested joiner cuts and previously verified message cuts at aligned frontiers;
-// - optionally, intermediate marks strictly inside the part before a mutable suffix or verified message seam.
+// - optionally, intermediate marks covering only the stable part before a mutable suffix or verified message seam.
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -35,10 +35,11 @@ struct MarkPlanRequest {
     std::optional<std::uint64_t> max_intermediate = {}; // unset: full grid; set: bounded publication
     std::span<const std::uint64_t> joiners = {};       // already certified by the producer
     std::span<const std::uint32_t> message_starts = {}; // verified token offsets at message seams
-    // Bounded publication only. The final replay_tail tokens may change on the next request. The checkpoint's
-    // lookahead token must also precede that suffix. A narrower capture schedule can supply its existing grid.
+    // Bounded publication only. The final replay_tail tokens may change on the next request.
+    // A narrower capture schedule can supply its existing grid.
     std::uint64_t replay_tail = 0;
     std::uint64_t replay_grid = 0; // 0: any block boundary, otherwise a multiple of block
+    bool replay_lookahead = true; // a checkpoint at p matches [0, p] instead of [0, p)
 };
 
 // Deepest row a restore of a prompt of `tokens` may resume at (0 when the prompt is not longer than `tail`).
@@ -86,9 +87,11 @@ struct MarkPlanRequest {
         if (r.replay_tail) {
             const auto grid = r.replay_grid ? r.replay_grid : r.block;
             const auto stable = mark_limit(r.tokens, r.replay_tail);
-            // A seam can fall inside a block. Snap strictly back, never ahead or onto its first changed token.
+            // A seam can fall inside a block. No token matched by a checkpoint may enter the mutable suffix.
             const auto inside = [&](std::uint64_t seam) {
-                if (seam && seam <= stable) prefer((seam - 1U) / grid * grid);
+                if (!seam || seam > stable) return;
+                const auto safe = std::min(last, seam - (r.replay_lookahead ? 1U : 0U));
+                prefer(safe / grid * grid);
             };
             inside(stable);
             for (const auto seam : r.message_starts) inside(seam);

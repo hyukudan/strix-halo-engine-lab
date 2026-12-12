@@ -96,7 +96,7 @@
 {"include/strix/session/kv_precision.hpp", 0x06d028b9283a4244ULL},
 {"include/strix/session/kv_row_append.hpp", 0x8aa7df3ab733a9d9ULL},
 {"include/strix/session/kv_row_codec.hpp", 0x3d426674d87994d6ULL},
-{"include/strix/session/mark_plan.hpp", 0xe9c9f6161d94e2d5ULL},
+{"include/strix/session/mark_plan.hpp", 0x0e12c7d73a2e69e1ULL},
 {"include/strix/session/paged_kv_hybrid_pool.hpp", 0xe4368310880fec4cULL},
 {"include/strix/session/paged_kv_mode.hpp", 0x10662a31f58ca547ULL},
 {"include/strix/session/paged_kv_pool.hpp", 0x759a50cf94c3950bULL},
