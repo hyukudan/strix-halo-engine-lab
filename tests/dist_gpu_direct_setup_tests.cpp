@@ -6,10 +6,14 @@
 #include "strix/dist/gpu_direct.hpp"
 
 #include <algorithm>
+#include <array>
+#include <barrier>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -30,7 +34,7 @@ std::string bad_hello;
 std::uint64_t last_epoch = 0;
 unsigned hello_count = 0;
 
-struct Control final : Transport {
+struct Control : Transport {
     std::string corrupt, response;
     std::string name() const override { return "script"; }
     void send(std::span<const std::byte>) override { throw std::logic_error("unexpected send"); }
@@ -52,7 +56,7 @@ struct Control final : Transport {
     }
 };
 
-struct Links final : GpuDirectLinks {
+struct Links : GpuDirectLinks {
     std::vector<GpuDirectLink> links;
     std::size_t capacity() const noexcept override { return 1U << 18U; }
     void start(hipStream_t, const void*, std::size_t, const ExchangeIdentity&) override { throw std::logic_error("unexpected start"); }
@@ -69,7 +73,11 @@ struct Links final : GpuDirectLinks {
         for (auto k : order) links.push_back(std::move(prior.at(k)));
     }
     void keep(std::size_t n) override { links.resize(n); }
-    std::vector<double> round_trip_us(std::size_t, std::size_t) override { return {1, 2, 3, 4}; }
+    std::vector<double> round_trip_us(std::size_t, std::size_t) override {
+        std::vector<double> times(links.size());
+        std::iota(times.begin(), times.end(), 1.0);
+        return times;
+    }
     std::vector<std::string> hello(const std::vector<std::string>& mine, std::chrono::milliseconds) override {
         ++hello_count;
         std::vector<std::string> reply;
@@ -87,6 +95,80 @@ struct Links final : GpuDirectLinks {
         return reply;
     }
 };
+
+// Both ranks run the real bootstrap. Control records cross unchanged,
+// while each HELLO travels on its physical wire, in both directions.
+struct PeerControl final : Control {
+    std::barrier<>* both{};
+    PeerControl* peer{};
+    std::vector<std::byte> record;
+    std::string binding;
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
+        record.assign(out.begin(), out.end());
+        const std::string text(reinterpret_cast<const char*>(record.data()));
+        if (text.starts_with("binding ")) binding = text;
+        both->arrive_and_wait();
+        require(peer->record.size() == in.size(), "peer record size");
+        std::copy(peer->record.begin(), peer->record.end(), in.begin());
+        both->arrive_and_wait();
+    }
+};
+
+struct CrossedLinks final : Links {
+    std::barrier<>* both{};
+    CrossedLinks* peer{};
+    std::vector<std::size_t> remote;
+    std::vector<std::string> sent;
+    std::vector<std::string> hello(const std::vector<std::string>& mine, std::chrono::milliseconds) override {
+        sent = mine;
+        both->arrive_and_wait();
+        std::vector<std::string> got;
+        for (auto j : remote) got.push_back(peer->sent.at(j));
+        return got;
+    }
+};
+
+void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch) {
+    std::barrier both(2);
+    std::array<PeerControl, 2> control;
+    std::array<CrossedLinks, 2> links;
+    std::array<std::string, 2> errors;
+    links[1].remote = crossed;
+    links[0].remote.resize(crossed.size());
+    for (std::size_t j = 0; j < crossed.size(); ++j) links[0].remote.at(crossed[j]) = j;
+    // Each side still sees a permutation, but the mappings disagree.
+    if (mismatch) std::swap(links[1].remote[0], links[1].remote[1]);
+    const auto run = [&](unsigned rank) {
+        auto& local = links[rank];
+        local.both = control[rank].both = &both;
+        local.peer = &links[1U - rank];
+        control[rank].peer = &control[1U - rank];
+        std::vector<GpuDirectRing> rings;
+        for (std::size_t j = 0; j < crossed.size(); ++j) {
+            const auto wire = std::to_string(rank ? crossed[j] : j);
+            local.links.emplace_back().name = wire;
+            rings.push_back({wire, "data" + std::to_string(j), rank ? "B" : "A", rank ? "A" : "B"});
+        }
+        try { (void)gpu_direct_bootstrap(local, rank, control[rank], rings, 42); }
+        catch (const std::exception& e) { errors[rank] = e.what(); }
+        both.arrive_and_drop();
+    };
+    std::thread peer(run, 1U);
+    run(0U);
+    peer.join();
+    if (mismatch) {
+        for (const auto& error : errors)
+            require(error.find("peer disagreed on binding") != std::string::npos, "accepted inconsistent physical mappings");
+        return;
+    }
+    std::string expected = "binding 42";
+    for (auto j : links[0].remote) expected += " " + std::to_string(j);
+    for (unsigned rank : {0U, 1U}) {
+        require(errors[rank].empty() && control[rank].binding == expected, "crossed binding must be rank 0 to rank 1");
+        for (std::size_t j = 0; j < crossed.size(); ++j)
+            require(links[rank].link_name(j) == std::to_string(j), "crossed physical wire reordered incorrectly");
+    }
+}
 
 void driver_state() {
     const std::string mod = "/sys/module/thunderbolt_stream/parameters/";
@@ -229,6 +311,9 @@ std::unique_ptr<GpuDirectLinks> gpu_direct_exchange(std::vector<GpuDirectLink> l
 }
 } // namespace strix::dist
 int main() {
+    crossed_rings({2, 0, 3, 1}, false);
+    crossed_rings({1, 2, 0}, false);
+    crossed_rings({2, 0, 3, 1}, true);
     driver_state();
     descriptor();
     setup();

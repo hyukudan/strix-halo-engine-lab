@@ -315,7 +315,10 @@ Binding bind_rings(GpuDirectLinks& exchange, std::uint32_t rank, Transport& cont
     Binding result;
     result.order.assign(count, count);
     result.peer_keys.resize(count);
-    std::vector<std::size_t> inverse(count, count);
+    // Both peers describe the same map, rank-0 position -> rank-1
+    // position. Only rank 1 needs that permutation for its local reorder.
+    std::array<bool, gpu_direct_max_links> seen{};
+    std::vector<std::size_t> rank1_position(count);
     for (std::size_t j = 0; j < count; ++j) {
         const auto& r = rings[j];
         std::istringstream h(got[j]);
@@ -326,14 +329,16 @@ Binding bind_rings(GpuDirectLinks& exchange, std::uint32_t rank, Transport& cont
         const auto stream = word(h), key = word(h);
         end_record(h);
         if (mapped && (index != j || stream != r.stream)) fail(r.name + ": unexpected mapped ring in HELLO");
-        if (inverse[index] != count) fail("duplicated peer ring in HELLO");
-        inverse[index] = j;
-        result.order[rank ? index : j] = j;
+        if (seen[index]) fail("duplicated peer ring in HELLO");
+        seen[index] = true;
+        const auto rank0_position = rank ? index : j;
+        rank1_position[rank0_position] = rank ? j : index;
+        result.order[rank0_position] = j;
         result.peer_keys[j] = key + (stream != r.stream ? " (named " + stream + " there)" : "");
     }
     std::ostringstream mapping;
     mapping << "binding " << nonce;
-    for (std::size_t j = 0; j < count; ++j) mapping << ' ' << (rank ? result.order[j] : inverse[j]);
+    for (auto position : rank1_position) mapping << ' ' << position;
     agree(control, mapping.str());
     exchange.reorder(result.order);
     // Compare canonical cable groups only after putting both ranks into the
