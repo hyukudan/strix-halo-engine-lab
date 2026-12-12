@@ -17,6 +17,28 @@ No model names appear under `src/intel`. A model binds a shared core by filling 
 `dense::Q8A8View`, corresponding data fields to `f16_dense_tall::q8a8::View`, without its launch-only `tile0`).
 The portable view and oracle still need extraction into `src/core` and adoption by both launches.
 
+## Synchronous scalar references
+
+`open_reference` and `open_routed_reference` accept shared
+[`ReferenceOptions`](../../include/strix/intel/reference_options.hpp). The
+default completes each command. Set `batch_submissions = true` to submit the
+uploads, kernels and readbacks of one operator to its in-order queue and wait
+once. A cold Q8 upload participates in that first submission. The low-level
+`copy` and `enqueue_dense_q8a8` entry points remain asynchronous.
+
+Both schedules stage borrowed spans in owned host memory. They publish results
+only after successful completion, including both route outputs and in-place
+normalization and rotation. An execution error poisons the queue. A successful
+drain permits retirement even after an asynchronous error. If completion stays
+unknown, the reference quarantines potentially active device and host storage
+for the rest of the process. Discard the failed reference.
+
+Supply a fresh `ReferenceStats` through `options.stats` to count accepted
+commands, payload bytes, waits, device allocations and live bytes. Wait time
+uses the host clock. The deferred CPU tests compare output bits between
+schedules and inject submission and completion errors. Native arithmetic,
+generated code and complete workload timing still require device qualification.
+
 ## 1. Interface mapping
 
 | Shared interface (HIP today) | SYCL form |

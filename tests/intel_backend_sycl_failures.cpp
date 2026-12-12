@@ -2,8 +2,10 @@
 #include "intel/core/backend.hpp"
 #include "intel/core/reference.hpp"
 #include <sycl/sycl.hpp>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #ifdef _MSC_VER
@@ -101,9 +103,43 @@ void missing_reference_device() {
     check([] { (void)open_reference(); });
     check([] { (void)open_routed_reference(LinearPolicy::xmx_fp16_f32_v1); });
 }
+
+void failed_completion() {
+    inject::execute = true;
+    for (const bool unknown : {false, true}) {
+        ReferenceOptions options;
+        options.stats = std::make_shared<ReferenceStats>();
+        auto reference = open_reference(options);
+        const auto work = inject::queues.back();
+        std::array<std::uint8_t, 34> packed{};
+        std::array<float, 32> output{};
+        if (unknown) inject::fault = inject::Fault::wait;
+        else inject::async_wait = true;
+        bool failed = false;
+        try { reference->gather({packed.data(), 1, 32, 34}, 0, output); }
+        catch (const std::runtime_error& error) {
+            failed = std::string_view(error.what()).starts_with("Intel reference completion: device_error");
+        }
+        reference.reset();
+        inject::fault = inject::Fault::none;
+        require(failed && work->waits == 2 && work->copies == 1 && work->kernels == 0, "cold upload failure");
+        if (unknown) {
+            require(work->pending.size() == 1 && work->completed == 0, "wait failed before progress");
+            require(work->releases + 1 == work->allocations && options.stats->quarantined_bytes == packed.size(),
+                    "only the pending cold image must be quarantined");
+            require(options.stats->failed_waits == 2 && options.stats->async_errors == 0, "thrown wait accounting");
+        } else {
+            require(work->pending.empty() && work->completed == 1, "async failure after progress");
+            require(work->releases == work->allocations, "completed allocations must retire");
+            require(options.stats->failed_waits == 0 && options.stats->async_errors == 1, "async error accounting");
+        }
+    }
+}
 } // namespace
 
 void wfmt_intel_queue_test();
+void intel_reference_submission_test();
+void intel_reference_drain_test();
 int main(int argc, char** argv) {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -116,8 +152,11 @@ int main(int argc, char** argv) {
         else if (name == "sync") sync_failures();
         else if (name == "open") open_failures();
         else if (name == "reference") missing_reference_device();
+        else if (name == "completion") failed_completion();
+        else if (name == "submission") intel_reference_submission_test();
+        else if (name == "drain") intel_reference_drain_test();
         else if (name == "queues") wfmt_intel_queue_test();
-        else throw std::runtime_error("expected async, sync or open");
+        else throw std::runtime_error("unknown SYCL boundary test");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "SYCL boundary host test: %s\n", e.what());
         return 1;

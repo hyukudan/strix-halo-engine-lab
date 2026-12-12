@@ -116,13 +116,17 @@ Status copy(Queue queue, void* dst, const void* src, std::size_t bytes) {
     });
 }
 
-Status synchronize(Queue queue) {
-    if (!q(queue)) return Status::invalid;
-    return status_boundary([&] {
+detail::Completion detail::wait_queue(Queue queue) noexcept {
+    if (!q(queue)) return {Status::invalid, false};
+    try {
         q(queue)->queue.wait_and_throw();
-        return q(queue)->failed->load(std::memory_order_relaxed) ? Status::device_error : Status::ok;
-    });
+        return {q(queue)->failed->load(std::memory_order_relaxed) ? Status::device_error : Status::ok, true};
+    } catch (...) {
+        return {Status::device_error, false};
+    }
 }
+
+Status synchronize(Queue queue) { return detail::wait_queue(queue).status; }
 
 Status enqueue_dense_q8a8(Queue queue, const dense::Q8A8View& view) {
     if (!q(queue)) return Status::invalid;

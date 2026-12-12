@@ -12,6 +12,7 @@
 #include <vector>
 #include <deque>
 #include <memory>
+#include <new>
 #include <cstring>
 #include <cmath>
 
@@ -29,6 +30,9 @@ inline void fail(Fault at) { if (fault == at) throw exception{}; }
 struct Work {
     std::deque<std::function<void()>> pending;
     std::size_t submitted=0,completed=0;
+    std::size_t waits=0, copies=0, kernels=0, allocations=0, releases=0;
+    std::size_t copy_bytes=0, largest_allocation=0;
+    std::size_t fail_copy=0, fail_kernel=0, fail_wait=0;
 };
 inline bool execute=false, have_device=true;
 inline std::vector<std::shared_ptr<Work>> queues;
@@ -73,10 +77,12 @@ struct device {
     }
 };
 template<int N> struct range {
-    explicit range(std::size_t, std::size_t = 0) {}
+    std::size_t rows, columns;
+    explicit range(std::size_t x, std::size_t y = 1) : rows(x), columns(y) {}
 };
 template<int N> struct id {
-    std::size_t operator[](std::size_t) const { return 0; }
+    std::size_t row, column;
+    std::size_t operator[](std::size_t axis) const { return axis == 0 ? row : column; }
 };
 class queue {
     std::shared_ptr<test::Work> work_=std::make_shared<test::Work>();
@@ -87,6 +93,7 @@ class queue {
         handler_({std::make_exception_ptr(exception{})});
     }
 public:
+    test::Work& work() const { return *work_; }
     queue(const device&, property::queue::in_order) { test::fail(test::Fault::construct); ++test::live; test::queues.push_back(work_); }
     template<class H> queue(const device&, H handler, property::queue::in_order)
         : handler_(std::move(handler)) { test::fail(test::Fault::construct); ++test::live; test::queues.push_back(work_); }
@@ -97,17 +104,27 @@ public:
         --test::live;
     }
     void wait_and_throw() {
+        if (++work_->waits == work_->fail_wait) throw exception{};
         test::fail(test::Fault::wait);
         if(test::execute) test::drain(work_,work_->submitted);
         if (test::async_wait) { test::async_wait = false; deliver(); }
     }
     void memcpy(void* dst, const void* src, std::size_t bytes) {
         test::fail(test::Fault::copy);
+        if (work_->copies + 1 == work_->fail_copy) throw exception{};
+        ++work_->copies;
+        work_->copy_bytes += bytes;
         if(test::execute) test::submit(work_,[=] { std::memcpy(dst,src,bytes); });
     }
-    template<int N, class F> void parallel_for(range<N>, F action) {
+    template<int N, class F> void parallel_for(range<N> extent, F action) {
         test::fail(test::Fault::submit);
-        if(test::execute) test::submit(work_,[=] { action(id<N>{}); });
+        if (work_->kernels + 1 == work_->fail_kernel) throw exception{};
+        ++work_->kernels;
+        if (test::execute) test::submit(work_, [=] {
+            for (std::size_t x = 0; x < extent.rows; ++x)
+                for (std::size_t y = 0; y < extent.columns; ++y)
+                    action(id<N>{x, y});
+        });
     }
 };
 inline void* allocation(test::Fault kind) {
@@ -115,10 +132,24 @@ inline void* allocation(test::Fault kind) {
     return test::null_alloc ? nullptr : &test::storage;
 }
 inline void* malloc_device(std::size_t, queue&) { return allocation(test::Fault::device_alloc); }
-inline void* aligned_alloc_device(std::size_t, std::size_t, queue&) { return allocation(test::Fault::device_alloc); }
+inline void* aligned_alloc_device(std::size_t alignment, std::size_t bytes, queue& q) {
+    auto* dummy = allocation(test::Fault::device_alloc);
+    if (!dummy || !test::execute) return dummy;
+    if (alignment != 64) throw exception{};
+    auto* result = ::operator new(bytes, std::align_val_t{64});
+    ++q.work().allocations;
+    if (bytes > q.work().largest_allocation) q.work().largest_allocation = bytes;
+    return result;
+}
 inline void* malloc_shared(std::size_t, queue&) { return allocation(test::Fault::shared_alloc); }
 inline void* malloc_host(std::size_t, queue&) { return allocation(test::Fault::host_alloc); }
-inline void free(void*, queue&) { test::fail(test::Fault::release); }
+inline void free(void* data, queue& q) {
+    test::fail(test::Fault::release);
+    if (data && data != &test::storage) {
+        ++q.work().releases;
+        ::operator delete(data, std::align_val_t{64});
+    }
+}
 using std::exp;
 using std::isfinite;
 using std::sqrt;
