@@ -1,9 +1,9 @@
 // Host plans for the sparse exchange and in-process K/V pair.
 #include "h3/dist/kv_exchange.hpp"
 #include "h3/dist/sparse_wire.hpp"
+#include "xport/crc32c_fold.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstring>
 #include <deque>
@@ -71,25 +71,21 @@ void Request::plan(const Geometry& g, unsigned own, std::span<const unsigned> lo
 
 }  // namespace sparse_wire
 
-namespace {
-const std::array<std::uint32_t, 256>& crc_table() {
-    static const std::array<std::uint32_t, 256> t = [] {
-        std::array<std::uint32_t, 256> a{};
-        for (std::uint32_t i = 0; i < 256; ++i) {
-            std::uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1U) ? (c >> 1) ^ 0x82F63B78U : c >> 1;
-            a[i] = c;
-        }
-        return a;
-    }();
-    return t;
-}
-}  // namespace
-
 std::uint32_t crc32c_sw(const void* data, std::size_t n, std::uint32_t crc) {
-    const auto& t = crc_table();
+    // Same slicing tables as the transport, including the byte tail.
+    // The host reference accepts an arbitrary alignment and a running CRC.
+    static constexpr auto t = xport::crc32c_slice_tables();
     const auto* p = static_cast<const unsigned char*>(data);
     crc = ~crc;
+    if constexpr (std::endian::native == std::endian::little) {
+        while (n >= sizeof(std::uint32_t)) {
+            std::uint32_t word;
+            std::memcpy(&word, p, sizeof(word));
+            crc = xport::crc32c_word(t, crc, word);
+            p += sizeof(word);
+            n -= sizeof(word);
+        }
+    }
     for (std::size_t i = 0; i < n; ++i) crc = t[(crc ^ p[i]) & 0xFFU] ^ (crc >> 8);
     return ~crc;
 }

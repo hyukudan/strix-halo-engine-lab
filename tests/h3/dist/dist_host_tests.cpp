@@ -634,6 +634,13 @@ void unit_tests() {
     forward_tables_tests();
     check(crc32c_sw("123456789", 9) == 0xE3069283U, "crc32c check value");
     {
+        constexpr char bytes[] = "123456789";
+        bool ok = true;
+        for (std::size_t i = 0; i <= 9; ++i)
+            ok &= crc32c_sw(bytes + i, 9 - i, crc32c_sw(bytes, i)) == 0xE3069283U;
+        check(ok, "crc32c: unaligned words, byte tails and continuation across every split");
+    }
+    {
         const Split a = Split::of(400), b = Split::of(37910);
         check(a.cut == 192 && a.rows(1) == 208 && a.vt_pitch() == 256 && a.message_bytes() % 64 == 0, "split S=400: cut 192, 208 rows, pitch 256");
         check(b.cut == 18944 && b.rows(1) == 18966 && b.message_bytes() % 64 == 0, "split S=37910: cut 18944 / 18966 (the attention bench shape)");
