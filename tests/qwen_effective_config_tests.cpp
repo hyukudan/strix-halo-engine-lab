@@ -3236,11 +3236,12 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         auto candidate = mtp;
         candidate.environment["STRIX_MTP_CONTROLLER"] = "depth";
         candidate.environment["STRIX_SERVE_RECEIPT"] = "1";
+        candidate.environment["STRIX_SERVE_TOOL_DELTAS"] = "1";
         candidate.environment["STRIX_MTP_VERIFY_LOG"] = "1";
         const auto measured = resolve(candidate, memory);
         expect(measured.admitted && measured.error.empty() &&
             numerical_profile_pair(measured.options) == numerical_profile_pair(ym.options),
-            "YaRN admits adaptive MTP and verify diagnostics with the same numerical profiles");
+            "YaRN admits adaptive MTP, tool events and verify diagnostics with the same numerical profiles");
         candidate.options.product_profile = parse({"decoder","MODEL","1","--profile","exact"}).product_profile;
         expect(!resolve(candidate, memory).admitted, "YaRN EXACT keeps its original MTP controller");
     }
