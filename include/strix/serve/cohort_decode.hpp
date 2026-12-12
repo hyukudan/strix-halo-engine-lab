@@ -15,6 +15,7 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/session/prompt_leaf.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/serve/step_planner.hpp"
@@ -368,6 +369,16 @@ public:
     // Completed target round, including any independently verified lanes.
     virtual void trace_decode_round(std::uint64_t, const CohortVerifyWork&, std::size_t, unsigned) const {}
     [[nodiscard]] virtual bool supports_final_logits() const { return false; }
+    // A nonzero plan certifies complete, synchronous pre-policy FP32 scores
+    // and a restorable prompt image including every continuation and draft
+    // plane. The cache belongs to one backend instance. Change generation
+    // before replacing assets, topology, layout, arithmetic or replay state.
+    struct PromptLeafPlan {
+        std::uint64_t generation = 0;
+        std::uint32_t vocabulary = 0;
+        const char* topology = "single";
+    };
+    [[nodiscard]] virtual PromptLeafPlan prompt_leaf_plan() const { return {}; }
     // Between verify and commit, reads the final row of a sampled lane from the pending window.
     // The returned span is valid until the next backend call.
     virtual std::span<const float> read_final_logits(std::uint32_t lane);
@@ -889,6 +900,16 @@ public:
     // Before the lane's first prompt row (after bind_lane): rows of `request.prompt` restored into `lane`, at most
     // prompt.size() - 1 (0 = none: the lane prefills from row 0). Throws = the request fails at admission.
     virtual std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) = 0;
+    // The full-prompt exception returns the leased row together with P. A
+    // miss follows the ordinary admission path with its P-1 ceiling.
+    virtual std::uint64_t admit_with_leaf(std::uint32_t lane, const CohortRequest& request,
+            const session::PromptLeafKey&, std::shared_ptr<const session::PromptLeaf>&) {
+        return admit(lane, request);
+    }
+    virtual void prompt_leaf(std::uint32_t lane, const CohortRequest& request,
+            std::span<const std::uint32_t> committed, std::shared_ptr<const session::PromptLeaf>) noexcept {
+        prompt_read(lane, request, committed);
+    }
     // The lane's prompt rows were all read and no decode row is committed yet: `committed` = prompt[0, rows) the lane
     // holds. A progress checkpoint may capture it. Never throws (a failed checkpoint is the home's own accounting).
     virtual void prompt_read(std::uint32_t lane, const CohortRequest& request,
@@ -939,6 +960,9 @@ struct CohortRequest {
     bool retain_resident_reply = true;
     std::string cache_conversation = {}; // label for backend prefix retention of a full-history request
     std::shared_ptr<const session::EmbedTable> embeds = {};
+    std::string cache_template = "rendered-ids-v1";
+    bool prompt_scores = false;  // a final row cannot satisfy prompt logprobs
+    std::function<double()> visible_age_ms{};  // negative for non-streaming consumers
 };
 
 struct CohortResult {
@@ -968,6 +992,7 @@ struct CohortResult {
     // memory. The owner ends such a request with the failure reserved at its admission, never as a success without
     // its receipt (CohortSession: serve::deliver_completion).
     bool receipt_incomplete = false;
+    bool leaf_replayed = false;
 };
 
 struct CohortTimelineEvent {
@@ -1327,6 +1352,8 @@ struct CohortConfig {
     // resident device at startup. Zero leaves the clock-free default.
     std::uint32_t round_calibration_vocabulary = 0U;
     std::shared_ptr<const LaneDepthCalibration> wide_verify_calibration{};
+    bool visible_prefill = false;
+    bool prompt_leaf_replay = false;  // STRIX_SERVE_PROMPT_LEAF, explicit pending device qualification
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
@@ -1498,6 +1525,7 @@ public:
     [[nodiscard]] std::uint64_t burst_retries() const noexcept { return burst_retries_; }
     // Gap-bounded pieces whose predicted pass + decode round exceeded prompt_gap_ms (the floor or an indivisible piece
     // was the only choice), and the largest predicted excess (ms).
+    [[nodiscard]] bool visible_prefill() const noexcept { return config_.visible_prefill; }
     [[nodiscard]] std::uint64_t gap_overshoots() const noexcept { return gap_overshoots_; }
     [[nodiscard]] double gap_overshoot_ms() const noexcept { return gap_overshoot_ms_; }
     // Lone-lane speculation (CohortConfig::lane_speculation): speculator steps run, hand-overs to the round

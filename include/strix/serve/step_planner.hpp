@@ -136,6 +136,13 @@ struct StepPlan {
 
 class StepPlanner {
 public:
+    // Age of the oldest unserved publication. Before the first visible
+    // delta, charge from the first generated token even as more IDs arrive.
+    static double publication_age(double since_last_id, double since_first_id, double visible_age) noexcept;
+    // One certified pass beside live anchors. A member must fit in full.
+    static std::uint32_t short_pass_rows(std::uint64_t token_room, std::uint64_t physical_rows,
+        double slack_ms, double fixed_ms, double row_ms, double extra_member_ms) noexcept;
+
     // Plans one step. Clears the debt when no prompt lane is present.
     StepPlan plan(std::span<const StepLane> lanes, const StepLimits& limits);
     // Overwrites the plan and reuses its vector capacity.

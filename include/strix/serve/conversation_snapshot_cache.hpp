@@ -35,9 +35,10 @@ public:
     void touch(std::uint64_t id) { keep_.touch(id); }
     bool acquire(std::uint64_t id) { return keep_.acquire(id); }
     void release(std::uint64_t id) { keep_.release(id); }
-    bool prepare(KeepCandidate c, std::vector<std::uint8_t> state) {
+    bool prepare(KeepCandidate c, std::vector<std::uint8_t> state, std::uint64_t extra = 0U) {
         commit(false);
-        c.payload_bytes = state.size();
+        if (extra > UINT64_MAX - state.size()) { note_refused(); return false; }
+        c.payload_bytes = state.size() + extra;
         if (!keep_.can_stage(c.payload_bytes, c.ids.size())) { note_refused(); return false; }
         try {
             const auto charge = ConversationKeep::charged_bytes(c.payload_bytes, c.ids.size());

@@ -3,6 +3,7 @@
 #include "strix/profile/decline.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/group_member_outcomes.hpp"
+#include "strix/serve/greedy_row_selection.hpp"
 #include "strix/device_allocation_error.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
@@ -547,6 +548,22 @@ struct CohortDecoder::Lane {
     bool decoded = false;             // a decode pass ran since the prompt finished (burst follow-up group rule)
     bool whole = false;               // the backend's prefill reads the whole prompt and emits the first id
     bool first_due = false;           // whole prompt restored: the first id is due from the restored last row
+    // The row is leased through this lane's first decision. Another lane can
+    // restore or prefill in between, overwriting the backend's score scratch.
+    std::shared_ptr<const session::PromptLeaf> replay;
+    std::unique_ptr<session::PromptLeafKey> leaf_key;
+    void bind_leaf(const CohortBackend& backend) {
+        if (!whole || pass_selects || request.turn || request.embeds || !request.traits.empty() ||
+            (sampler && backend.samples_policy_on_device(request.sampling)) ||
+            request.prompt_scores || request.cache_template.empty() || !backend.supports_final_logits() ||
+            (backend.live_decode_weight_routes() && !backend.supports_decode_independent_prompt_kv())) return;
+        const auto plan = backend.prompt_leaf_plan();
+        if (!plan.generation || !plan.vocabulary || !plan.topology) return;
+        leaf_key = std::make_unique<session::PromptLeafKey>(session::PromptLeafKey{
+            request.cache_conversation, request.cache_template, plan.topology,
+            result.weight_route ? result.weight_route : "fixed-prompt-v1", plan.generation, plan.vocabulary,
+            backend.prompt_route_class_scoped(request.prompt.size(), result.weight_extent)});
+    }
     bool prefill_deferred_for_gap = false;
     bool riding = false;              // the prompt is served inside decode forwards (CohortConfig::forward_prompts)
     bool wide_warm = false;           // the last decode turn left a prepared wide block (no foreground draft next)
@@ -969,6 +986,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     lag_gate_ = LaggedCommitGate(config_.lagged_commit);
     // Draft premium gate: on by default (CohortConfig::draft_premium, the incumbent); =0 switches it off, =1 forces it on.
     config_.draft_premium = envcfg::flag("STRIX_SERVE_DRAFT_PREMIUM", config_.draft_premium);
+    config_.prompt_leaf_replay = envcfg::flag("STRIX_SERVE_PROMPT_LEAF", config_.prompt_leaf_replay,
+                                              EnvFlagMatch::exact);
     if (config_.lane_speculation.adaptive_draft.enabled()) {
         bind_adaptive_verify_table(config_);
         std::fprintf(stderr, "%s\n", config_.lane_speculation.adaptive_draft.table_receipt().c_str());
@@ -1006,6 +1025,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         }
         envcfg::record(rolling_option, requested, config_.rolling_prefill ? "1" : "0");
     } else config_.rolling_prefill = false;
+    config_.visible_prefill = envcfg::flag("STRIX_SERVE_VISIBLE_PREFILL", config_.visible_prefill,
+                                           EnvFlagMatch::exact) && config_.rolling_prefill && config_.rolling_prefill_cost;
     if (config_.rolling_prefill && config_.max_num_batched_tokens == 0U)
         config_.max_num_batched_tokens = 8192U;
     {
@@ -2496,19 +2517,25 @@ void CohortDecoder::admit() {
         if (!backend_.live_decode_weight_routes())
             l.result.weight_route =
                 backend_.request_weight_route_scoped(index, {l.request.prompt.size(), l.result.weight_extent});
+        auto* home = config_.lane_home ? config_.lane_home : paged_prefix_home_.get();
+        if (config_.prompt_leaf_replay && home && !resumed && !step_scratch_->startup_trial &&
+            (l.request.reuse || l.request.retain))
+            l.bind_leaf(backend_);
         // With a shared KV home every admitted lane opens there (it decides reuse); without one, the round-1 calls.
         if (resumed) {
             recompute_lane(index, l);
         } else if (config_.lane_home != nullptr || l.request.reuse) {
-            // A retained prefix replaces the first prompt rows; the last prompt token stays the first decode row.
             const auto& p = l.request.prompt;
             std::uint64_t restored = 0U;
-            if (config_.lane_home) {
-                restored = config_.lane_home->admit(index, l.request);
-            } else {
-                if (paged_prefix_home_) restored = paged_prefix_home_->admit(index, l.request);
-                if (restored == 0U) restored = backend_.restore(index, p);
+            if (home) {
+                restored = l.leaf_key ? home->admit_with_leaf(index, l.request, *l.leaf_key, l.replay)
+                                      : home->admit(index, l.request);
+                if (l.leaf_key && ((restored == p.size()) != bool(l.replay) ||
+                    (l.replay && !l.replay->matches(*l.leaf_key, restored))))
+                    throw std::logic_error("cohort decoder: mismatched prompt leaf");
+                l.result.leaf_replayed = bool(l.replay);
             }
+            if (!config_.lane_home && restored == 0U && !l.request.prompt_scores) restored = backend_.restore(index, p);
             // a whole-prompt backend may restore the whole prompt: its first id then comes from the restored last row
             if (restored > p.size() - (l.whole ? 0U : 1U))
                 throw std::logic_error("cohort decoder: restore returned more rows than the lane may restore");
@@ -3083,15 +3110,35 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // The shared KV home's prompt boundary (CohortLaneHome::prompt_read): every prompt row read, no decode row committed
     // (position == prompt_read), once per request and only when rows beyond the restored ones were read. Asked right
     // after a prompt pass and, for prompts that rode a decode forward, at the next step's start (after its commit).
-    const auto home_boundary = [&](std::size_t index) {
-        if (config_.lane_home == nullptr) return;
+    const auto home_boundary = [&](std::size_t index, bool fresh_scores = false) {
+        auto* home = config_.lane_home ? config_.lane_home : paged_prefix_home_.get();
+        if (!home) return;
         Lane* l = lanes_[index].get();
         if (l == nullptr || l->home_read || l->prompt_left() != 0 || l->position != l->prompt_read) return;
         l->home_read = true;
         if (l->prompt_read == l->prompt_start) return;
-        config_.lane_home->prompt_read(
-            static_cast<std::uint32_t>(index), l->request,
-            std::span<const std::uint32_t>(l->request.prompt.data(), static_cast<std::size_t>(l->prompt_read)));
+        const auto slot = static_cast<std::uint32_t>(index);
+        const auto committed = std::span(l->request.prompt).first(static_cast<std::size_t>(l->prompt_read));
+        // Deferred/mixed boundaries have no live score guarantee. Read the
+        // immediate prefill row before any state capture can recycle scratch.
+        if (fresh_scores && l->leaf_key && l->request.retain &&
+            (!l->request.cancelled || !l->request.cancelled())) {
+            const auto plan = backend_.prompt_leaf_plan();
+            if (plan.generation == l->leaf_key->generation && plan.vocabulary == l->leaf_key->vocabulary) {
+                try {
+                    const auto top = backend_.prefill_top(slot);
+                    const auto scores = backend_.read_final_logits(slot);
+                    if (auto leaf = session::PromptLeaf::seal(*l->leaf_key, committed, scores);
+                        leaf && select_greedy_row(plan.vocabulary, leaf->logits) == top) {
+                        home->prompt_leaf(slot, l->request, committed, std::move(leaf));
+                        return;
+                    }
+                } catch (const std::bad_alloc&) {
+                    // Optional retention must not reduce working capacity.
+                }
+            }
+        }
+        home->prompt_read(slot, l->request, committed);
     };
     for (std::size_t i = 0; i < lanes_.size(); ++i) home_boundary(i);
     // CohortConfig::burst_prefix_rows: a lane at its shared boundary (every row before it read, none after) hands the
@@ -3173,7 +3220,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 return;
             }
         } else if (l.sampler) {
-            id = sample_lane(backend_, index, *l.sampler, l.position);
+            id = l.replay ? l.sampler->decide(l.replay->logits, l.position, nullptr).token
+                          : sample_lane(backend_, index, *l.sampler, l.position);
         } else {
             id = known ? *known : backend_.prefill_top(index);  // a window route's first id is its last row's pick
         }
@@ -3185,8 +3233,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // ends on its first id never reaches the decode round).
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         if (!lanes_[i] || !lanes_[i]->first_due) continue;
-        lanes_[i]->first_due = false;
-        emit_first(static_cast<std::uint32_t>(i));
+        auto& lane = *lanes_[i];
+        lane.first_due = false;
+        if (lane.replay) {
+            emit_first(static_cast<std::uint32_t>(i),
+                       select_greedy_row(lane.replay->key.vocabulary, lane.replay->logits), lane.replay->logits);
+            lane.replay.reset();
+        } else {
+            emit_first(static_cast<std::uint32_t>(i));
+        }
     }
     for (auto& [l, error] : first_done) finish(*l, std::move(error));
     first_done.clear();
@@ -3347,15 +3402,23 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (frozen && std::ranges::any_of(step_lanes, &StepLane::prompt)) {
         std::size_t decoders = 0U;
         double oldest_emit = std::numeric_limits<double>::infinity();
+        const auto boundary = config_.visible_prefill ? now_ms() : 0.0;
         for (const auto& entry : step_lanes) {
             if (entry.prompt) continue;
             ++decoders;
             const auto last = lanes_[entry.lane]->last_emit_ms;
-            if (last >= 0.0) oldest_emit = std::min(oldest_emit, last);
+            if (last < 0.0) continue;
+            const auto& lane = *lanes_[entry.lane];
+            if (config_.visible_prefill && lane.request.visible_age_ms) {
+                const double age = StepPlanner::publication_age(boundary - last, boundary - lane.result.first_ms,
+                                                                lane.request.visible_age_ms());
+                oldest_emit = std::min(oldest_emit, boundary - age);
+            } else oldest_emit = std::min(oldest_emit, last);
         }
         decode_price = frozen->decode_ms(decoders);
+        if (config_.visible_prefill) decode_price = std::max(decode_price, last_decode_ms_);
         if (std::isfinite(oldest_emit)) {
-            elapsed_since_emit = now_ms() - oldest_emit;
+            elapsed_since_emit = (config_.visible_prefill ? boundary : now_ms()) - oldest_emit;
             // The target stays fixed across arrivals. Reserve the cost of the
             // round planned at this boundary.
             gap_target = gap_bounded ? config_.prompt_gap_ms : rolling_prefill_gap_ms_;
@@ -3582,7 +3645,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             !gap_bounded && gap_target == 0.0 && !startup_trial;
         const bool prefill_burst = !lane_decoding || burst_follow || decoding_group;
         const bool wide = !rolling && capacity.passes > 1U && prefill_burst;
-        const auto group_window = rolling ? (can_widen ? arena_rows : 0U)
+        const auto short_rows = config_.visible_prefill && lane_decoding && gap_target > 0.0
+            ? StepPlanner::short_pass_rows(prompt_room, capacity.rows, prefill_ms_left,
+                frozen->prefill.a_ms, frozen->prefill.b_ms, frozen->prefill.member_ms) : 0U;
+        const auto group_window = short_rows ? short_rows : rolling ? (can_widen ? arena_rows : 0U)
             : burst_window && (!lane_decoding || (burst_follow && config_.burst_admission)) ? capacity.burst_rows : 0U;
         const auto unit = plan.prompt.front().rows ? plan.prompt.front().rows : units[0];
         const std::uint64_t head_rows = group_window != 0U ? group_window : burst_follow && wide ? full_slice : unit;
@@ -3629,6 +3695,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 const std::uint64_t rows = lanes_[i]->prompt_left();
                 GroupCandidate c;
                 c.id = i;
+                c.image_rows = bool(lanes_[i]->request.embeds);
                 c.rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, std::numeric_limits<std::uint32_t>::max()));
                 c.arrival_seq = head_first ? offered++ : lanes_[i]->order;  // the head first, then oldest first
                 c.route_class = backend_.prompt_route_class_scoped(rows, lanes_[i]->result.weight_extent);
@@ -3659,14 +3726,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 });
             }
             PrefillGroupPolicy policy =
-                one_pass_burst ? config_.prompt_group.widened_for_burst(capacity) : config_.prompt_group;
+                (one_pass_burst || short_rows) ? config_.prompt_group.widened_for_burst(capacity) : config_.prompt_group;
             if (decoding_group && wide) {
                 if (!policy.explicit_members)
                     policy.max_members = std::max(policy.max_members, static_cast<std::uint32_t>(
                         std::min<std::uint64_t>(capacity.members, PrefillGroupPolicy::kBurstMaxMembers)));
                 policy.route_lookahead = std::max(policy.route_lookahead, PrefillGroupPolicy::kBurstRouteLookahead);
             }
-            const auto group_room = rolling && !rolling_wide ? std::min<std::uint64_t>(want, units[0]) : want;
+            const auto group_room = rolling && !rolling_wide && !short_rows ? std::min<std::uint64_t>(want, units[0]) : want;
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, group_room));
             constexpr std::uint32_t kPackingLookahead = 4U;
             if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},
@@ -3782,7 +3849,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             m.prompt_read += rows;
             m.position += rows;
             if (m.request.prefilled) m.request.prefilled(m.prompt_read);
-            home_boundary(member.lane);
+            home_boundary(member.lane, true);
             share_boundary(member.lane);
         }
         for (const auto& member : members)
@@ -3889,7 +3956,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 config_.lane_home->prefill_checkpoint(plan.prompt.front().lane, l.request,
                     std::span(l.request.prompt).first(static_cast<std::size_t>(l.prompt_read)));
             if (l.request.prefilled) l.request.prefilled(l.prompt_read);
-            home_boundary(plan.prompt.front().lane);
+            home_boundary(plan.prompt.front().lane, true);
             share_boundary(plan.prompt.front().lane);
             emit_first(plan.prompt.front().lane);
         }

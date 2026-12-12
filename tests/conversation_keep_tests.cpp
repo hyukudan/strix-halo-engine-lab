@@ -50,6 +50,8 @@ void test_find_longest_strict() {
     expect(k.find(id, cat(p, seq(900, 3))) && k.find(id, cat(p, seq(900, 3)))->id == 1, "falls back to the shorter key");
     expect(k.find(id, reply) && k.find(id, reply)->id == 1, "key equal to the prompt is not a strict prefix: the shorter key serves");
     expect(!k.find(id, p), "prompt equal to key refused");
+    expect(k.find_prompt(id, p) && k.find_prompt(id, p)->id == 1, "separate exact prompt lookup");
+    expect(!k.find_prompt(id, reply), "reply-end is not a prompt leaf");
     expect(!k.find(id, seq(700, 20)), "unrelated prompt misses");
     expect(!k.find({2, 0}, cat(p, seq(900, 3))), "model mismatch");
     expect(!k.find({1, 1}, cat(p, seq(900, 3))), "variant mismatch");

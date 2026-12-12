@@ -92,6 +92,11 @@ private:
     return enabled;
 }
 
+[[nodiscard]] inline bool retain_forward_graphs() {
+    static const bool retain = envcfg::flag("STRIX_SERVE_RETAIN_GRAPHS", false, EnvFlagMatch::exact);
+    return retain && forward_graphs_enabled();
+}
+
 [[nodiscard]] inline bool resolve_forward_graph_opt_in(const char* setting, bool production_default = true) {
     return envcfg::flag(setting, production_default && forward_graphs_enabled(), EnvFlagMatch::exact);
 }
@@ -360,6 +365,7 @@ public:
     explicit ForwardGraphs(std::size_t stages, bool allow_events = false, std::size_t limit = Capacity)
         : cache_(limit), stages_(stages), allow_events_(allow_events) {}
     void reset_limit(std::size_t limit) noexcept { cache_.reset_limit(limit); }
+    void resize_limit(std::size_t limit) noexcept { cache_.resize_limit(limit); }
     ForwardGraphs(const ForwardGraphs&) = delete;
     ForwardGraphs& operator=(const ForwardGraphs&) = delete;
     ForwardGraphs(ForwardGraphs&&) noexcept = default;
@@ -435,7 +441,7 @@ public:
     }
 
     bool replay_cached(const Key& key, Stream stream) {
-        const auto* programs = cache_.most_recent_if([&](const Key& candidate) { return candidate == key; });
+        const auto* programs = cache_.find(key);
         if (!programs || !programs->stages || !programs->stages[0].graph.installed()) return false;
         programs->stages[0].graph.launch(stream);
         ++runs_;

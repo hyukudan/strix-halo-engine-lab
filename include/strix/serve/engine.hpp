@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -323,6 +324,20 @@ public:
 // A request in flight: the engine thread publishes tokens into it and the HTTP thread drains them.
 class GenerationTicket {
 public:
+    // Streaming drains opt in after binding their callbacks. Negative means
+    // no streaming consumer. Zero means no complete visible delta yet.
+    void track_visibility() noexcept { visible_at_.store(0); }
+    void request_visibility() noexcept { visibility_requested_.store(true); }
+    void visible_delta() noexcept {
+        if (visibility_requested_.load()) visible_at_.store(visible_clock());
+    }
+    [[nodiscard]] double visible_age_ms() const noexcept {
+        const auto stamp = visible_at_.load();
+        if (stamp < 0) return -1.0;
+        if (stamp == 0) return std::numeric_limits<double>::infinity();
+        return static_cast<double>(visible_clock() - stamp) / 1000.0;
+    }
+
     // HTTP side.
     void cancel() noexcept { cancelled_.store(true); notify(); }
     [[nodiscard]] bool cancelled() const noexcept { return cancelled_.load(); }
@@ -372,6 +387,12 @@ private:
     bool admitted_ = false;
     bool done_ = false;
     bool woken_ = false;
+    static std::int64_t visible_clock() noexcept {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    std::atomic<std::int64_t> visible_at_{-1};
+    std::atomic<bool> visibility_requested_{false};
     std::atomic<bool> cancelled_{false};
     bool observed_ = false;
     std::uint64_t submitted_queue_position_ = 0;

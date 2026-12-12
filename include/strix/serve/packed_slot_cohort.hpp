@@ -113,6 +113,11 @@ public:
     [[nodiscard]] std::uint32_t max_positions() const override { return context_; }
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
     [[nodiscard]] bool supports_final_logits() const override { return kLogits; }
+    [[nodiscard]] PromptLeafPlan prompt_leaf_plan() const override {
+        if constexpr (kLogits && kLaneState)
+            if (emits_first_) return {1U, static_cast<std::uint32_t>(logits_.size())};
+        return {};
+    }
     [[nodiscard]] bool reads_window_rows() const override { return kLogits; }
     [[nodiscard]] bool samples_on_device() const override { return kDeviceSamples; }
     [[nodiscard]] bool samples_windows_in_round() const override {

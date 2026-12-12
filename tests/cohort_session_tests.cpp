@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -1703,6 +1704,17 @@ int main(int argc, char** argv) {
         exercise_completion_allocation_failures();
         exercise_admission_allocation_failures();
         exercise_retirement_drain_allocation_failures();
+        {
+            strix::serve::GenerationTicket ticket;
+            ticket.request_visibility();
+            check(ticket.visible_age_ms() < 0, "non-streaming tickets have no visible deadline");
+            ticket.track_visibility();
+            check(ticket.visible_age_ms() == std::numeric_limits<double>::infinity(),
+                  "buffered output waits for a successful delta");
+            ticket.visible_delta();
+            const auto age = ticket.visible_age_ms();
+            check(age >= 0 && age < std::numeric_limits<double>::infinity(), "streaming delta opens deadline");
+        }
         exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();
