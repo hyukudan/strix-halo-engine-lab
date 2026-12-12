@@ -1,6 +1,7 @@
 #include "../src/qwen35/cuda/cohort_backend.hpp"
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/qwen35/serve_policy.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_session.hpp"
@@ -86,12 +87,7 @@ sv::CohortConfig schedule(q::CudaCohortBackend& backend, const Options& options)
 
 sv::CohortSessionHooks session_hooks(std::uint32_t vocab, bool trace) {
     sv::CohortSessionHooks hooks;
-    hooks.validate = [vocab](const sv::GenerationJob& job) {
-        if (job.copy_rows || job.window_rows)
-            throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
-        if (job.prompt.size() < 2U || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
-            throw std::invalid_argument("invalid dense prompt token IDs");
-    };
+    hooks.validate = [vocab](const sv::GenerationJob& job) { q::cuda_packed.validate(job, vocab); };
     if (trace) hooks.annotate = [](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats& stats) {
         auto ids = sv::Json::array();
         for (auto id : result.ids) ids.push(std::uint64_t(id));
@@ -124,9 +120,8 @@ private:
         session_.configure_api(config);
         config.model_id = "qwen3.8-27b";
         config.engine_description = "CUDA dense packed CohortDecoder";
-        config.default_temperature = 0.0;
+        q::cuda_packed.bind(config, *tokenizer_);
         config.request_timings = true;
-        config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = options.mixed,
                                      draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity(),
                                      row_limit = backend_.rows_per_forward(),

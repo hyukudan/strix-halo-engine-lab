@@ -3,6 +3,7 @@
 // SSE), tool calls, stop strings, Anthropic messages (plain and events), errors and API keys,
 // two concurrent clients through the FIFO queue, and cancellation when a client disconnects.
 #include "strix/power/sampler.hpp"
+#include "strix/qwen35/serve_policy.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/constraint_selection.hpp"
 
@@ -329,6 +330,7 @@ struct Reply { int status = 0; std::string headers, body; bool aborted = false; 
 Reply http(std::uint16_t port, const std::string& method, const std::string& path, const std::string& body,
     const std::string& extra = {}, std::size_t abort_after = 0, std::atomic<bool>* headers_seen = nullptr) {
     const TestSocket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == invalid_socket) return {};
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
@@ -1199,6 +1201,64 @@ void test_ollama_contract(std::uint16_t port, const std::string& auth, ScriptedE
     check(bytes > 0 && us < 200.0, "ollama re-encode cost per token frame");
 }
 
+void test_dense_routes(const std::shared_ptr<const BpeTokenizer>& tokenizer, GenerationQueue& queue,
+                       ScriptedEngine& engine, const auto& post) {
+    namespace q = strix::qwen35;
+    struct Markers {
+        std::uint32_t turn;
+        std::uint32_t eos_token() const { return 7U; }
+        std::uint32_t find(std::string_view text) const { return text == "<|im_end|>" ? turn : eos_token(); }
+        std::uint32_t vocab_size() const { return 16U; }
+    };
+    using Ids = std::vector<std::uint32_t>;
+    struct Case { GenerationPolicy policy; bool infer, cuda; };
+    for (const auto& [policy, infer, cuda] : std::array{
+            Case{q::hip_packed, true, false}, Case{q::hip_loop, true, false},
+            Case{q::hip_layer_pair, false, false}, Case{q::hip_tensor_pair, false, false},
+            Case{q::cuda_packed, false, true}}) {
+        check(policy.stops(Markers{7U}) == Ids{7U} && policy.stops(Markers{UINT32_MAX}) == Ids{7U},
+              "dense aliased and absent markers");
+        check(policy.stops(Markers{3U}) == (cuda ? Ids{7U} : Ids{3U, 7U}), "dense distinct turn end");
+        const auto accepts = [&](Ids prompt) {
+            GenerationJob job;
+            job.prompt = std::move(prompt);
+            try { policy.validate(job, 16U); } catch (const std::invalid_argument&) { return false; }
+            return true;
+        };
+        check(!accepts({}) && accepts({1U}) == !cuda && accepts({1U, 15U}) && !accepts({1U, 16U}),
+              "dense prompt minimum and vocabulary bound");
+        ApiConfig config;
+        policy.bind(config, *tokenizer);
+        ApiService api(config, tokenizer, queue, engine.context_tokens(), true);
+        for (const auto* filter : {R"("top_p":0.9)", R"("top_k":5)", R"("min_p":0.1)"}) {
+            auto request = parse_json(std::string(R"({"prompt":"Hi","max_tokens":3,"return_token_ids":true,"seed":37,)") +
+                                      filter + "}");
+            std::string first;
+            for (const bool explicit_zero : {false, true}) {
+                if (explicit_zero) request.set("temperature", 0);
+                const auto reply = post("/v1/completions", request, api);
+                check(reply.status == 200, "dense filter request: " + reply.body);
+                const auto response = parse_json(reply.body);
+                const auto& receipt = at(response, "strix");
+                const auto& temperature = at(at(receipt, "filters"), "temperature");
+                const bool sample = infer && !explicit_zero;
+                check(at(temperature, "value").as_double() == (sample ? 1.0 : 0.0) &&
+                      at(temperature, "source").as_string() == (explicit_zero ? "request" : infer ? "builtin" : "server"),
+                      "dense omitted and explicit temperature precedence");
+                check(at(receipt, "sampling_requested").as_string() == (sample ? "sample" : "greedy") &&
+                      at(receipt, "sampling_effective").as_string() == (sample ? "sample" : "greedy"),
+                      "dense requested and effective policy");
+                check(sample ? at(receipt, "seed").as_int() == 37 && !receipt.find("note")
+                             : !receipt.find("seed") && at(receipt, "note").as_string() == "filters ignored at temperature 0 (greedy)",
+                      "dense seed and filter warning");
+                const auto ids = at(receipt, "token_ids").dump();
+                if (!explicit_zero) first = ids;
+                else check(ids == first, "dense scripted rows agree through both policies");
+            }
+        }
+    }
+}
+
 void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     ScriptedEngine engine(tokenizer);
     GenerationQueue queue;
@@ -1249,6 +1309,7 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     const auto post = [&](const char* path, const Json& request, ApiService& api) {
         return call(api, "POST", path, request.dump());
     };
+    test_dense_routes(tokenizer, queue, engine, post);
     const auto error_is = [](const Reply& reply, std::string_view field, std::string_view message) {
         if (reply.status != 400) return false;
         const auto doc = parse_json(reply.body);

@@ -414,6 +414,10 @@ struct Api::Impl {
         // The serial session runtime runs one request at a time; the status capacity says so (a replica router
         // treats a worker without slots as unhealthy). Metadata only: no slot response headers.
         else c.status_slots = 1U;
+        // This API's validator refuses non-neutral selection fields even when
+        // the packed backend exports logits. The explicit cohort service has
+        // its own validator and retains its shared transform support.
+        c.engine_logit_transforms = c.engine_sampled_transforms = false;
         c.deployment=deployment;c.model_id=model;c.default_thinking=false;
         c.chat_extension_fields={"dflash","thinking_budget","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);

@@ -7,6 +7,7 @@
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/hip_loop_cli.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
+#include "strix/qwen35/serve_policy.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
@@ -18,7 +19,6 @@
 #include "strix/serve/serial_slot.hpp"
 #include "strix/serve/serial_tp.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
-#include "strix/serve/stop_tokens.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -171,22 +171,9 @@ Options parse(int argc, char** argv) {
 
 using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
 
-// A chat turn of the family ends on <|im_end|>, the pack's tokenizer EOS is <|endoftext|>: every route stops on both
-// (strix/serve/stop_tokens.hpp), so neither marker is decoded past or leaks into a reply.
-std::vector<std::uint32_t> dense_stop_tokens(const sv::BpeTokenizer& tokenizer) {
-    auto stops = sv::chatml_stop_tokens(tokenizer);
-    if (stops.empty()) throw std::invalid_argument("the model's tokenizer names no end token");
-    return stops;
-}
-
-sv::CohortSessionHooks dense_job_hooks(std::uint32_t vocab) {
+sv::CohortSessionHooks dense_job_hooks(std::uint32_t vocab, sv::GenerationPolicy policy) {
     sv::CohortSessionHooks hooks;
-    hooks.validate = [vocab](const sv::GenerationJob& job) {
-        if (job.copy_rows || job.window_rows)
-            throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
-        if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
-            throw std::invalid_argument("invalid dense prompt token IDs");
-    };
+    hooks.validate = [vocab, policy](const sv::GenerationJob& job) { policy.validate(job, vocab); };
     return hooks;
 }
 
@@ -225,7 +212,7 @@ public:
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
           session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), [vocab = engine_->vocab()] {
-              auto hooks = dense_job_hooks(vocab);
+              auto hooks = dense_job_hooks(vocab, q::hip_packed);
               hooks.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) {
                   request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
               };
@@ -243,7 +230,7 @@ public:
         api_.handle(request, response);
     }
     [[nodiscard]] sv::Json generate_tokens(const Options& o) {
-        return sv::run_token_cli(runtime(), queue_, o.prompt_u32, o.max_tokens, dense_stop_tokens(*tokenizer_));
+        return sv::run_token_cli(runtime(), queue_, o.prompt_u32, o.max_tokens, q::hip_packed.stops(*tokenizer_));
     }
 
 private:
@@ -259,10 +246,9 @@ private:
         session_.configure_api(config);
         config.model_id = "qwen3.8-27b";
         config.engine_description = "HIP dense packed CohortDecoder";
-        config.infer_filter_temperature = true;
+        q::hip_packed.bind(config, *tokenizer_);
         config.default_max_tokens = o.max_tokens;
         config.request_timings = true;
-        config.stop_tokens = dense_stop_tokens(*tokenizer_);
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = !spec_.speculation_off,
                                      mtp = engine_->has_mtp(), paged = o.engine.packed_paged_kv,
                                      lane_spec = !spec_.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false),
@@ -343,10 +329,9 @@ void serve_pair(const Options& options) {
     sv::ApiConfig api;
     api.model_id = "qwen3.8-27b";
     api.engine_description = "HIP exact packed layer pair";
-    api.default_temperature = 0.0;
+    q::hip_layer_pair.bind(api, *tokenizer);
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
-    api.stop_tokens = dense_stop_tokens(*tokenizer);
     api.capabilities_extra = [cut = options.pair_cut, group_rows, draft = config.context_draft,
                               lane_spec = config.price_mixed_rows](sv::Json& out) {
         out.set("layer_cut", sv::Json(std::uint64_t{cut}));
@@ -356,7 +341,7 @@ void serve_pair(const Options& options) {
         out.set("lane_speculation", lane_spec);
     };
 
-    auto hooks = dense_job_hooks(engine->vocab());
+    auto hooks = dense_job_hooks(engine->vocab(), q::hip_layer_pair);
     if (group_rows != 0U) hooks.arrival_gather = std::chrono::milliseconds(2);
     if (options.prefix_cache_mb != 0U) {
         const auto topology = "layers:" + std::to_string(options.pair_cut);
@@ -369,7 +354,7 @@ void serve_pair(const Options& options) {
     sv::PairCohortService service(backend, *link, config, std::move(hooks), replica, std::move(api), tokenizer, 64,
                                   [] { return stopping.load(std::memory_order_relaxed); });
     if (!options.prompt_u32.empty()) {
-        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, dense_stop_tokens(*tokenizer)).dump() << '\n';
+        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, q::hip_layer_pair.stops(*tokenizer)).dump() << '\n';
         return;
     }
     auto http = options.http;
@@ -430,19 +415,18 @@ void serve_tensor_pair(const Options& options) {
     sv::ApiConfig api;
     api.model_id = "qwen3.8-27b";
     api.engine_description = "HIP dense serial tensor pair";
-    api.default_temperature = 0.0;
+    q::hip_tensor_pair.bind(api, *tokenizer);
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
-    api.stop_tokens = dense_stop_tokens(*tokenizer);
     api.capabilities_extra = [](sv::Json& out) {
         out.set("placement", "tensor");
         out.set("kv_layout", "linear");
         out.set("drafter", "off");
     };
-    sv::PairCohortService service(backend, link, config, dense_job_hooks(engine->vocab()), replica, std::move(api),
+    sv::PairCohortService service(backend, link, config, dense_job_hooks(engine->vocab(), q::hip_tensor_pair), replica, std::move(api),
                                   tokenizer, 64, [] { return stopping.load(std::memory_order_relaxed); });
     if (!options.prompt_u32.empty()) {
-        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, dense_stop_tokens(*tokenizer)).dump() << '\n';
+        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, q::hip_tensor_pair.stops(*tokenizer)).dump() << '\n';
         return;
     }
     auto http = options.http;
@@ -488,7 +472,7 @@ void serve_looped(const Options& options, const sv::LoopCliSetup& loop, const q:
     config.trace_steps = options.trace;
 
     if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
-    auto hooks = dense_job_hooks(engine->vocab());
+    auto hooks = dense_job_hooks(engine->vocab(), q::hip_loop);
     // Each request states the rows its extrapolation ran on; a prompt that closes the thinking block leaves none.
     // The prompt rows are the ones the engine ran: the lane is reset only by the next request, so at this point the
     // engine's committed positions are this request's prompt frontier plus the ids it was fed. A request cancelled
@@ -508,10 +492,9 @@ void serve_looped(const Options& options, const sv::LoopCliSetup& loop, const q:
     session.configure_api(api);
     api.model_id = "qwen3.8-27b";
     api.engine_description = "HIP dense looped depth (serial lane)";
-    api.infer_filter_temperature = true;
+    q::hip_loop.bind(api, *tokenizer);
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
-    api.stop_tokens = dense_stop_tokens(*tokenizer);
     api.capabilities_extra = [cohort = std::move(api.capabilities_extra), plan = loop.receipt("exact")](sv::Json& out) {
         if (cohort) cohort(out);
         out.set("scheduler", "cohort");
@@ -523,7 +506,7 @@ void serve_looped(const Options& options, const sv::LoopCliSetup& loop, const q:
                                backend.supports_final_logits());
     if (!options.prompt_u32.empty()) {
         std::cout << sv::run_token_cli(session.runtime(), queue, options.prompt_u32, options.max_tokens,
-                                       dense_stop_tokens(*tokenizer)).dump() << '\n';
+                                       q::hip_loop.stops(*tokenizer)).dump() << '\n';
         return;
     }
     sv::NativeLoopService::Bindings bindings;

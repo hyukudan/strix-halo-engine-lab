@@ -3276,7 +3276,8 @@ inline std::vector<std::string> effective_prefill_argv(const Options& o) {
 inline std::string yarn_json_error(std::string_view value) {
     std::ostringstream out;
     constexpr char hex[] = "0123456789abcdef";
-    for (const unsigned char ch : value) {
+    for (const char byte : value) {
+        const auto ch = static_cast<unsigned char>(byte);
         if (ch == '"' || ch == '\\') out << '\\' << static_cast<char>(ch);
         else if (ch < 32U) out << "\\u00" << hex[ch >> 4U] << hex[ch & 15U];
         else out << static_cast<char>(ch);

@@ -110,7 +110,57 @@ static void dequantized_matrix_test() {
     catch (const std::invalid_argument&) { refused = true; }
     check(refused, "mismatched MXFP4 geometry is refused");
 }
+// Read the actual GGUF index so the binder sees the raw spellings, before
+// any family loader renames them. The generic maps are first-match ordered.
+static void ordered_roles() {
+    struct Case { const char* name; Role role; };
+    constexpr Case cases[] = {
+        {"blk.0.attn_output.weight", Role::attention_o},
+        {"output.weight", Role::head},
+        {"lm_head.weight", Role::head},
+        {"token_embd.weight", Role::embedding},
+        {"blk.2.attn_q_norm.weight", Role::norm},
+        {"draft.1.attn_output.weight", Role::attention_o},
+        {"blk.0.ffn_gate_inp.weight", Role::router},
+        {"blk.0.ffn_gate_exps.weight", Role::expert_gate},
+        {"unknown.weight", Role::dense_up},  // legacy fallback
+    };
+    std::vector<Byte> gg;
+    for (const char c : std::string_view("GGUF")) gg.push_back(Byte(c));
+    u64(gg, 3, 4);
+    u64(gg, std::size(cases));
+    u64(gg, 0);
+    std::uint64_t offset = 0;
+    for (const auto& item : cases) {
+        const bool expert = item.role == Role::expert_gate;
+        text(gg, item.name);
+        u64(gg, expert ? 3U : 2U, 4);
+        u64(gg, 8);
+        u64(gg, 2);
+        if (expert) u64(gg, 3);
+        u64(gg, 0, 4); // F32
+        u64(gg, offset);
+        offset += expert ? 192U : 64U;
+    }
+    while (gg.size() % 32U) gg.push_back(Byte{0});
+    gg.resize(gg.size() + static_cast<std::size_t>(offset));
+    TensorIndex index;
+    check(bool(index_gguf(memory_source(gg), index)), "ordered role GGUF");
+    const auto verify = [&](auto bind) {
+        WeightMap map;
+        check(bool(bind(index, map)) && map.size() == std::size(cases), "ordered role admission");
+        for (std::size_t i = 0; i < map.size(); ++i) {
+            const auto& binding = map[i].binding;
+            check(binding.tensor == index.tensors[i].id && binding.role == cases[i].role &&
+                  binding.expert_axis == (cases[i].role == Role::expert_gate ? 0U : UINT32_MAX), cases[i].name);
+        }
+    };
+    for (auto bind : {bind_ds41, bind_gemma4, bind_glm, bind_minimax, bind_h3, bind_vision}) verify(bind);
+    verify([](const TensorIndex& tensors, WeightMap& map) { return bind_qwen(tensors, map); });
+}
+
 bool wfmt_readers_test() try {
+    ordered_roles();
     tensor_access_test();
     dequantized_matrix_test();
     std::vector<Byte> gg;for(char c:std::string("GGUF"))gg.push_back(Byte(c));u64(gg,3,4);u64(gg,2);u64(gg,0);
@@ -121,7 +171,7 @@ bool wfmt_readers_test() try {
     check(index.tensors[0].shape.rank==2 && index.tensors[0].shape.dims[0]==2 && index.tensors[0].shape.dims[1]==32,"canonical logical axes");
     check(index.tensors[1].payload.range.offset==payload+128 && index.tensors[1].payload.range.bytes==68,"GGUF exact byte range");
     auto retained=index.tensors[1].payload;index={};source.reset();std::array<Byte,68> bytes{};check(bool(read_slice(retained,bytes)),"source survives index destruction");
-    check(std::equal(bytes.begin(),bytes.end(),gg.begin()+payload+128),"GGUF payload unchanged");
+    check(std::equal(bytes.begin(),bytes.end(),gg.data()+payload+128),"GGUF payload unchanged");
     WeightMap vision_owned;
     {
         auto vision_source=memory_source(gg);auto vision_stream=source_stream(vision_source);auto info=strix::gguf::read(*vision_stream,gg.size());
@@ -210,10 +260,10 @@ bool wfmt_readers_test() try {
     strix::ds41::SafetensorsCheckpoint checkpoint(directory);
     const auto* old=checkpoint.find("a.weight");check(old!=nullptr,"DS41 wrapper indexes existing tensor name");
     std::array<std::uint8_t,8> legacy_bytes{};checkpoint.read(*old,legacy_bytes.data());
-    check(std::equal(legacy_bytes.begin(),legacy_bytes.end(),wire.begin()+old->offset,[](auto a,auto b){return a==std::to_integer<std::uint8_t>(b);}),"legacy DS41 wrapper bytes unchanged");
+    check(std::equal(legacy_bytes.begin(),legacy_bytes.end(),wire.data()+old->offset,[](auto a,auto b){return a==std::to_integer<std::uint8_t>(b);}),"legacy DS41 wrapper bytes unchanged");
     // Positioned read through the source has the same bytes as the prior offset-based read API.
     std::array<Byte,8> observed{};check(bool(read_slice(legacy.source,observed)),"legacy slice read");
-    check(std::equal(observed.begin(),observed.end(),wire.begin()+legacy.offset),"legacy payload byte identity");
+    check(std::equal(observed.begin(),observed.end(),wire.data()+legacy.offset),"legacy payload byte identity");
     {std::ofstream f(path,std::ios::binary|std::ios::app);f.put('x');}
     check(!file->read({0,1},{observed.data(),1}),"retained source mutation is stale");
     bool stale=false;try{(void)file->identity();}catch(const std::exception&){stale=true;}check(stale,"cached identity cannot mask source mutation");

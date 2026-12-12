@@ -316,7 +316,7 @@ struct QwenBatchConfig {
     std::vector<std::uint64_t> frame() const {
         std::vector<std::uint64_t> result{groups,group_rows,group_owner,small,windows,cohort,service,cancel,nest_rows,
             std::bit_cast<std::uint64_t>(service_ms),lookahead,std::bit_cast<std::uint64_t>(prompt_share),short_rows,interleave,shared.size()};
-        for(const unsigned char c:shared) result.push_back(c);
+        for (const char c : shared) result.push_back(static_cast<unsigned char>(c));
         return result;
     }
 };

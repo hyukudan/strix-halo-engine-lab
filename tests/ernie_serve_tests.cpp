@@ -395,12 +395,14 @@ public:
     void read_slot_logits(std::uint32_t, std::span<float> out) const {
         if (!scores) throw std::logic_error("read without scores");
         std::ranges::fill(out, -1.0F);
-        out[score_id] = 100.0F;
+        out[score_id] = peak;
+        ++score_reads;
     }
     void bind_slot(std::uint32_t, std::uint64_t, std::span<const std::uint32_t> traits) {
         check(traits.size() == 1U, "resident request score trait");
         scores = traits.front() != 0U;
         score_bindings.push_back(scores);
+        score_traits.push_back(traits.front());
     }
     std::uint32_t prefill_slot_first(std::uint32_t, std::span<const std::uint32_t> prompt, bool first) {
         if (!first) throw std::logic_error("prompt in one call");
@@ -429,6 +431,9 @@ public:
     void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>& out) { out.clear(); }
     std::vector<std::uint32_t> context;
     std::vector<bool> score_bindings;
+    std::vector<std::uint32_t> score_traits;
+    mutable unsigned score_reads = 0;
+    float peak = 100.0F;
     bool scores = false;
     std::uint32_t score_id = 0;
     unsigned prefills = 0, windows = 0;
@@ -492,6 +497,53 @@ std::vector<std::uint32_t> served_ids(const std::vector<std::uint32_t>& prompt, 
     check(slot->score_bindings == std::vector<bool>{false, true, false}, "greedy, sampled, greedy score requests");
     windows = slot->windows;
     return all.empty() ? std::vector<std::uint32_t>{} : all[0];
+}
+
+void served_score_demand() {
+    FakeSlot* slot = nullptr;
+    e::LeaderAssets assets;
+    assets.backend = fake_backend(slot, "off", 64U);
+    assets.config = pr::cohort_config(64U, "off");
+    slot->peak = 0.0F;
+    e::CohortOwner owner(assets);
+    const auto run = [&](sv::LogitTransform transform, double temperature = 0.0) {
+        sv::GenerationJob job;
+        job.prompt = {1U, 2U};
+        job.max_tokens = 3U;
+        job.sampling.temperature = temperature;
+        job.sampling.seed = 17U;
+        if (transform.active()) {
+            auto spec = std::make_shared<sv::ConstraintSpec>();
+            spec->transform = std::move(transform);
+            spec->prompt_ids = job.prompt;
+            job.constraint = std::move(spec);
+        }
+        auto ticket = owner.queue().submit(job);
+        if (!ticket) throw std::runtime_error("score policy request refused");
+        for (unsigned step = 0; step < 100U; ++step) {
+            const auto state = owner.queue().snapshot();
+            if (!state.running && !state.queued) break;
+            owner.session().runtime().step(false);
+        }
+        bool done = false;
+        auto ids = ticket->wait(std::chrono::milliseconds(0), done, false);
+        check(done && ticket->error().empty(), "score policy request: " + ticket->error());
+        return ids;
+    };
+    const auto neutral = run({});
+    check(neutral == std::vector<std::uint32_t>{6, 5, 6} && slot->score_reads == 0U,
+          "neutral greedy uses only the follower's IDs");
+    sv::LogitTransform bias;
+    bias.bias = {{9U, 100.0}};
+    const std::vector<std::uint32_t> forced{9U, 9U, 9U};
+    check(run(bias) == forced && slot->score_reads == 3U, "greedy bias reads prompt and decode scores");
+    sv::LogitTransform penalty;
+    penalty.presence = 2.0;
+    check(run(penalty) == std::vector<std::uint32_t>{6, 5, 0} && slot->score_reads == 6U,
+          "presence changes the first repeated ID on the third row");
+    check(run(bias, 0.5) == forced && slot->score_reads == 9U, "sampled transform keeps its score policy");
+    check(run({}) == neutral && slot->score_reads == 9U, "the next request returns to ID-only traffic");
+    check(slot->score_traits == std::vector<std::uint32_t>{0, 1, 1, 2, 0}, "ERNIE score demand before lane binding");
 }
 
 void prefill_identity_binding() {
@@ -585,6 +637,7 @@ int main() {
         std::filesystem::remove_all(root, ignored);
         shell_tests(root);
         parity_tests();
+        served_score_demand();
         prefill_identity_binding();
         mixed_round_binding();
         std::filesystem::remove_all(root, ignored);

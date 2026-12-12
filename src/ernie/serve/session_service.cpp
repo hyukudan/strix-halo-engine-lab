@@ -142,8 +142,11 @@ sv::CohortSessionHooks CohortOwner::hooks(LeaderAssets& assets) {
         if (job.copy_rows) throw std::invalid_argument("ERNIE serving does not support copy_rows");
         if (job.window_rows) throw std::invalid_argument("ERNIE serving does not support window_rows");
     };
-    h.prepare = [ids_only = assets.greedy_id_only](const sv::GenerationJob&, sv::CohortRequest& request) {
-        request.traits = {token_sampling_enabled(request.sampling) ? 2U : ids_only ? 0U : 1U};
+    h.prepare = [ids_only = assets.greedy_id_only](const sv::GenerationJob& job, sv::CohortRequest& request) {
+        // CohortSession installs the transform after prepare. The follower's
+        // score wire must already cover the prompt and every selected row.
+        const bool transform = job.constraint && job.constraint->transform.active();
+        request.traits = {token_sampling_enabled(request.sampling) ? 2U : (transform || !ids_only) ? 1U : 0U};
         request.sampler_options.acceptance = SampledAcceptance::coupled;
     };
     if (assets.abort)

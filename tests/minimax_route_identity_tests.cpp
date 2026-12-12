@@ -129,6 +129,9 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/mixed_prompt_windows.hpp",  // included by cohort_decode.hpp
 
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
+    // PackReader exposes the queue interface. Its file-backed implementation
+    // still owns direct I/O and worker/staging defaults in the native build.
+    "src/core/weight_file_source.hpp", "src/core/weight_load_queue.hpp",
     "src/core/trellis_tile_policy.hpp",
     "src/core/trellis_wmma_tile.hpp", "src/core/trellis_wmma_tile_scope.hpp",
     "include/strix/prefill_headless.hpp",
@@ -140,6 +143,8 @@ constexpr const char* exact_scope_files[] = {
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
     "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
     "include/strix/dist/block_partials.hpp", "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
+    "include/strix/weight/admission.hpp", "src/weight/model_binding.cpp",
+    "src/weight/adapters/minimax.cpp", "src/weight/adapters/schema.hpp",
     "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
     "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",

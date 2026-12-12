@@ -494,6 +494,9 @@ if(NOT STRIX_CUDA_DS41_ONLY)
         set(_declaration "${CMAKE_CURRENT_SOURCE_DIR}/models/${_model}.toml")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_declaration}")
         file(READ "${_declaration}" _toml)
+        # MSVC limits the length of one literal. Adjacent raw literals keep
+        # the original newlines and concatenate to the same declaration.
+        string(REPLACE "\n" "\n)strix_toml\"\nR\"strix_toml(" _toml "${_toml}")
         string(APPEND STRIX_MTP_MODEL_DECLARATIONS "    {\"${_model}\", R\"strix_toml(\n${_toml}\n)strix_toml\"},\n")
     endforeach()
     configure_file(cmake/MtpProfileData.hpp.in generated/strix/profiles/mtp_data.hpp @ONLY)
@@ -1773,14 +1776,14 @@ if(BUILD_TESTING)
     add_executable(strix-grouped-iu4-g64-host-test tests/moe_core/grouped_iu4_g64_host_test.cpp)
     target_include_directories(strix-grouped-iu4-g64-host-test PRIVATE src)
     target_link_libraries(strix-grouped-iu4-g64-host-test PRIVATE strix_core)
-    target_compile_options(strix-grouped-iu4-g64-host-test PRIVATE -ffp-contract=off)
+    target_compile_options(strix-grouped-iu4-g64-host-test PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     strix_target_warnings(strix-grouped-iu4-g64-host-test)
     add_test(NAME strix-grouped-iu4-g64-host-test COMMAND strix-grouped-iu4-g64-host-test)
     set_tests_properties(strix-grouped-iu4-g64-host-test PROPERTIES LABELS "cpu;moe")
     # H32 IQ4_NL host encoder and the load-time image of a stored expert matrix: converter bytes, error bound, row repack.
     add_executable(strix-h32-encode-host-test tests/moe_core/h32_encode_host_test.cpp)
     target_link_libraries(strix-h32-encode-host-test PRIVATE strix_core)
-    target_compile_options(strix-h32-encode-host-test PRIVATE -ffp-contract=off)
+    target_compile_options(strix-h32-encode-host-test PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     strix_target_warnings(strix-h32-encode-host-test)
     add_test(NAME strix-h32-encode-host-test COMMAND strix-h32-encode-host-test)
     set_tests_properties(strix-h32-encode-host-test PROPERTIES LABELS "cpu;moe")
@@ -5776,6 +5779,26 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix-inkling2-mini-pair PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 
+    # ERNIE pair rank runner: native device forward on shared families (src/ernie/hip), seam over the pair link
+    add_executable(strix-ernie-rank apps/ernie_rank_main.hip)
+    target_link_libraries(strix-ernie-rank PRIVATE strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve
+        strix_hip_runtime)  # shared device argmax (core::ResidentGreedy) of the verify rows and the DSpark pick
+    target_include_directories(strix-ernie-rank PRIVATE include src)
+    strix_target_warnings(strix-ernie-rank)
+    target_compile_options(strix-ernie-rank PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+    set_target_properties(strix-ernie-rank PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    # ERNIE serve device binding: the pair session protocol over the same HipRank as the native rank; linked into the
+    # serve shell by cmake/StrixErnieServe.cmake
+    add_library(strix_ernie_hip_session STATIC src/ernie/serve/hip_session.hip)
+    target_link_libraries(strix_ernie_hip_session PUBLIC strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core
+        strix_dist strix_serve strix_hip_runtime)  # strix_tp_xport: the pair gather of --pair-layout tensor
+    target_include_directories(strix_ernie_hip_session PUBLIC include src)
+    strix_target_warnings(strix_ernie_hip_session)
+    target_compile_options(strix_ernie_hip_session PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+    set_target_properties(strix_ernie_hip_session PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+
     if(BUILD_TESTING)
         add_executable(strix-hip-resident-q8-tile-tests tests/hip_resident_q8_tile_tests.hip)
         set_target_properties(strix-hip-resident-q8-tile-tests PROPERTIES
@@ -6097,25 +6120,6 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         strix_target_warnings(strix-hip-ernie-ffn-fixture)
         target_compile_options(strix-hip-ernie-ffn-fixture PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
         set_target_properties(strix-hip-ernie-ffn-fixture PROPERTIES
-            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        # ERNIE pair rank runner: native device forward on shared families (src/ernie/hip), seam over the pair link
-        add_executable(strix-ernie-rank apps/ernie_rank_main.hip)
-        target_link_libraries(strix-ernie-rank PRIVATE strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve
-            strix_hip_runtime)  # shared device argmax (core::ResidentGreedy) of the verify rows and the DSpark pick
-        target_include_directories(strix-ernie-rank PRIVATE include src)
-        strix_target_warnings(strix-ernie-rank)
-        target_compile_options(strix-ernie-rank PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
-        set_target_properties(strix-ernie-rank PROPERTIES
-            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        # ERNIE serve device binding: the pair session protocol over the same HipRank as the native rank; linked into the
-        # serve shell by cmake/StrixErnieServe.cmake
-        add_library(strix_ernie_hip_session STATIC src/ernie/serve/hip_session.hip)
-        target_link_libraries(strix_ernie_hip_session PUBLIC strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core
-            strix_dist strix_serve strix_hip_runtime)  # strix_tp_xport: the pair gather of --pair-layout tensor
-        target_include_directories(strix_ernie_hip_session PUBLIC include src)
-        strix_target_warnings(strix_ernie_hip_session)
-        target_compile_options(strix_ernie_hip_session PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
-        set_target_properties(strix_ernie_hip_session PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # resident picker over a reply the screened head produced (enqueue_produced)
         target_link_libraries(strix-hip-screened-head-test PRIVATE strix_hip_runtime)

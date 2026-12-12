@@ -1,5 +1,6 @@
 // MiniMax engine: safetensors pack index and O_DIRECT reads (see mm_common.hpp).
 #include "mm_common.hpp"
+#include "core/weight_file_source.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/minimax/model_description.hpp"
 #include "strix/numeric/bf16_bits.hpp"
