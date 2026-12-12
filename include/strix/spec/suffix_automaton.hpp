@@ -44,10 +44,12 @@ using SamPromptPtr = std::shared_ptr<const SamPrompt>;
 [[nodiscard]] SamPromptPtr make_sam_prompt(std::span<const std::uint32_t> prompt,
                                            std::uint32_t max_states = SamLimits{}.prompt_states);
 
-// Reuse only when the retained token range agrees at its original positions.
+// Reuse only when the retained token range agrees at its original positions
+// and the index fits the caller's budget.
 // Returns the first unindexed position, or zero on a miss.
 [[nodiscard]] std::size_t sam_prefix_size(const SamPromptPtr& prefix,
-                                          std::span<const std::uint32_t> tokens) noexcept;
+                                          std::span<const std::uint32_t> tokens,
+                                          std::uint32_t max_states = SamLimits{}.prompt_states);
 
 class DualSam final : public lookup::Index {
 public:
@@ -66,6 +68,8 @@ public:
     [[nodiscard]] bool rewind(std::uint64_t length) noexcept;
     [[nodiscard]] std::uint64_t oldest_generation() const noexcept;
     [[nodiscard]] std::uint64_t generated() const noexcept;
+    // Constant-time confidence check, without visiting any occurrence set.
+    [[nodiscard]] std::uint32_t match_length() const noexcept;
     // Longest suffix, then latest source end. Copies never read uncommitted
     // tokens. A generation overlap can repeat the observed period.
     [[nodiscard]] SamProposal propose(std::uint32_t gamma = kSamMaxDraft,

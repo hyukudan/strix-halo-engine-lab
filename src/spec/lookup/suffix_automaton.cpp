@@ -195,8 +195,8 @@ SamPromptPtr make_sam_prompt(std::span<const Id> prompt, Id max_states) {
     return std::make_shared<const SamPrompt>(prompt.last(kept), prompt.size() - kept);
 }
 
-std::size_t sam_prefix_size(const SamPromptPtr& prefix, std::span<const Id> tokens) noexcept {
-    if (!prefix) return 0;
+std::size_t sam_prefix_size(const SamPromptPtr& prefix, std::span<const Id> tokens, Id max_states) {
+    if (!prefix || prefix->tokens.size() > token_budget(max_states)) return 0;
     const auto size = prefix->offset + prefix->tokens.size();
     if (tokens.size() < size) return 0;
     return std::ranges::equal(prefix->tokens, tokens.subspan(prefix->offset, prefix->tokens.size())) ? size : 0U;
@@ -210,7 +210,11 @@ struct DualSam::Impl {
     };
     // Inverse suffix links. No occurrence update walks all suffixes of a
     // committed token. Only a winning match needs its end-position set.
-    struct Family { Id child = 0, prev = 0, next = 0; };
+    struct Family {
+        Id child = 0, prev = 0, next = 0;
+        Id queried = 0;
+        Occurrences prior{};
+    };
 
     SamPromptPtr prompt;
     Id capacity;
@@ -255,9 +259,12 @@ struct DualSam::Impl {
     }
 
     void pop() noexcept {
-        const auto& entry = frames[built--];
+        const auto& entry = frames[built];
         const auto& edit = entry.edit;
-        auto& head = family[edit.repeated].child;
+        auto& parent = family[edit.repeated];
+        if (parent.queried == built) parent.queried = 0;
+        --built;
+        auto& head = parent.child;
         head = family[edit.last].next;
         if (head) family[head].prev = 0;
         if (edit.split) replace_child(graph.link(edit.repeated), edit.repeated, edit.split);
@@ -304,6 +311,30 @@ struct DualSam::Impl {
         }
     }
 
+    // A frequent field separator may have thousands of earlier ends.
+    // Cache the exact result for the last prefix that queried this state.
+    // That prefix itself is a known hit. Check only the intervening ends
+    // when comparing their tokens costs less than visiting the old hits.
+    // A split preserves old ends and pop() invalidates abandoned prefixes.
+    [[nodiscard]] Occurrences current_ends(Id state) noexcept {
+        auto& memo = family[state];
+        if (memo.queried == cursor) return memo.prior;
+        const auto length = graph.length(state);
+        if (memo.queried && memo.queried < cursor &&
+            std::uint64_t{cursor - memo.queried - 1U} * length <= memo.prior.hits) {
+            memo.prior.merge({1U, memo.queried - 1U});
+            for (Id i = memo.queried + 1U; i < cursor; ++i) {
+                Id j = 0;
+                while (j < length && frames[i - j].token == frames[cursor - j].token) ++j;
+                if (j == length) memo.prior.merge({1U, i - 1U});
+            }
+        } else {
+            memo.prior = earlier(state, cursor);
+        }
+        memo.queried = cursor;
+        return memo.prior;
+    }
+
     [[nodiscard]] SamProposal best(std::span<const Id> extra, bool include_prompt) noexcept {
         const auto& frame = frames[cursor];
         auto stat = frame.prompt;
@@ -320,7 +351,7 @@ struct DualSam::Impl {
         }
         SamProposal out;
         if (gen.length && (!include_prompt || gen.length >= stat.length)) {
-            const auto prior = earlier(gen.state, cursor + (extra.empty() ? 0U : 1U));
+            const auto prior = extra.empty() ? current_ends(gen.state) : earlier(gen.state, cursor + 1U);
             out.source = SamSource::gen;
             out.match_len = gen.length;
             out.hit_count = prior.hits;
@@ -356,6 +387,10 @@ bool DualSam::rewind(std::uint64_t length) noexcept {
 }
 std::uint64_t DualSam::oldest_generation() const noexcept { return impl_->base; }
 std::uint64_t DualSam::generated() const noexcept { return oldest_generation() + impl_->cursor; }
+Id DualSam::match_length() const noexcept {
+    const auto& frame = impl_->frames[impl_->cursor];
+    return std::max(frame.prompt.length, impl_->graph.length(frame.edit.repeated));
+}
 std::size_t DualSam::prompt_bytes() const noexcept {
     return sizeof(SamPrompt) + storage(prompt()->tokens) + prompt()->graph.bytes() + storage(prompt()->occurrences);
 }
