@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -420,9 +421,34 @@ void test_disk() {
         expect(cache.lookup(x).resume == 512U && cache.lookup(y).resume == 0U && cache.lookup(z).resume == 512U, "disk LRU evicted y");
         expect(cache.stats().disk_bytes <= one * 2U + one / 2U, "disk within its budget");
         cache.flush();
-        std::size_t files = 0;
-        for (const auto& e : fs::directory_iterator(cache.options().dir)) files += e.is_regular_file() ? 1U : 0U;
-        expect(files == 6U, "evicted files deleted");
+        std::set<fs::path> expected;
+        for (const auto* tokens : {&x, &z}) {
+            expected.insert(file_name("b", ds::prefix_key(*tokens, 256U, 1U), "blk"));
+            const auto leaf = ds::prefix_key(*tokens, 256U, 2U);
+            expected.insert(file_name("b", leaf, "blk"));
+            expected.insert(file_name("s", leaf, "snp"));
+        }
+        const auto settled = [&] {
+            std::set<fs::path> files;
+            bool temporary = false;
+            for (const auto& e : fs::directory_iterator(cache.options().dir)) {
+                if (!e.is_regular_file()) continue;
+                if (e.path().extension() == ".tmp") temporary = true;
+                else files.insert(e.path().filename());
+            }
+            expect(files == expected && files.size() == 6U, "only both retained chains exist after eviction");
+            return !temporary;
+        };
+        bool clean = settled();
+#ifdef _WIN32
+        // Windows can briefly list a delete-pending temporary name after
+        // the writer drains. Committed filenames must match on every scan.
+        for (int i = 0; !clean && i < 5; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            clean = settled();
+        }
+#endif
+        expect(clean, "no temporary files after eviction");
     }
     {  // two ranks after a restart, one lost a file: retain() leaves both with the same entries
         const auto d0 = fresh_dir("r0"), d1 = fresh_dir("r1");

@@ -1018,7 +1018,8 @@ window stream shared by all slots. The calibration replay runs once.
   messages `thinking.type` other than `enabled` / `disabled` and non-null `output_config` members. Neutral values are accepted.
   Enabled `thinking.budget_tokens` is accepted and stated in `strix.note` as not enforced, unless the server runs
   with `--http-anthropic-thinking-budget enforce`, which maps it to `thinking-budget-v1` ([thinking budget](#thinking-budget)).
-  `GET /v1/capabilities` lists these features as unavailable. Logprobs and transforms are available only on executing Qwen routes ([below](#logprobs-and-logit-transforms)); other engines refuse them.
+  Check `GET /v1/capabilities` for the executing route's [logprobs and logit transforms](#logprobs-and-logit-transforms).
+  An unsupported active policy returns HTTP 400 with the field name.
 
 Streaming sends `reasoning_content` and `content` deltas as they are decoded (holding back only
 bytes that may belong to a stop string, a `</think>` or `<tool_call>` marker, an incomplete UTF-8
@@ -1119,10 +1120,8 @@ exactly one of `response.completed`, `response.incomplete`, `response.failed`. T
 
 Qwen chat, completions and Responses execute these greedy-only policies on the same
 resolved host selection route as constrained JSON and thinking budgets. Other slots retain their
-selected routes. Effective temperature greater than zero is refused with 400; the
-capabilities document advertises availability and execution. DeepSeek and MiniMax
-continue to refuse these requests. The two feature switches above default to on;
-disabling a feature refuses requests requiring it.
+selected routes. Effective temperature greater than zero is refused with 400 on these Qwen routes.
+The two Qwen feature switches above default to on. Disabling a feature refuses requests requiring it.
 
 Chat accepts `logprobs:true` and integer `top_logprobs` in [0,20]. Completions accepts
 integer `logprobs` in [0,5], including zero to request the chosen-token score only.
@@ -1160,6 +1159,13 @@ sampling `greedy-logit-transform-v1`, set `unconstrained_greedy_equal:false` and
 untransformed greedy output. Neutral values (0, 0, 1, empty bias) without a scoring
 request retain the ordinary route. JSON constraints compose as transform, mask,
 greedy; scoring uses the resulting eligible row.
+
+The DeepSeek V4.1 pair's text cohort route binds the shared final-logit reader.
+Both ranks gather the requested vocabulary row in the same order. Grouped and
+stepped prompts, resumed prompts, and prompts served alongside decode keep
+their own first-token scores. A plain greedy lane keeps split-head selection.
+The native compatibility route still refuses active penalties and bias.
+Neither pair route exposes HTTP logprobs through this binding.
 
 A cohort session whose backend reads final logits executes a request whose only
 selection policy is its transform (penalties or `logit_bias`, without JSON, scoring

@@ -46,6 +46,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strix::deepseek41::serve {
@@ -90,6 +92,25 @@ struct CohortDecoderConfig {
     bool native_calibration = true;
 };
 
+// A regular DS41 pair owns complementary expert and head slices. Neither
+// --pair-mode replica (two local ranks per worker) nor extra slots proves
+// that either one of these ranks can continue independently.
+[[nodiscard]] inline ::strix::serve::ReplicaOptions ds41_cohort_replica(
+    const CohortDecoderConfig& cfg, std::uint64_t cache_bytes, dist::Transport& link, std::string_view execution,
+    std::optional<::strix::serve::CohortReplicaOwner> owner = std::nullopt) {
+    ::strix::serve::ReplicaOptions options;
+    options.lane_state_budget_bytes = cache_bytes;
+    options.collective_reads = true;  // split head and split-owner proposals
+    options.local_proposals = cfg.draft_ranks != 2U;
+    options.local_slot_proposal_rounds = cfg.local_slot_proposal_rounds;
+    if (owner) {
+        const bool drafting = cfg.draft_ranks != 0U || (cfg.context_draft && cfg.max_draft != 0U);
+        ::strix::serve::bind_cohort_ownership(options, link, std::move(*owner), cfg.rank,
+                                              std::min(cfg.slots, cfg.row_limit), drafting, execution);
+    }
+    return options;
+}
+
 template <class Ops>
 class Ds41CohortDecoder {
 public:
@@ -103,6 +124,20 @@ public:
         return ops_.sample(row, sampler, position);
     }
 
+    static constexpr bool reads_logits = requires(Ops& ops, std::span<float> out) {
+        { ops.logits.width() } -> std::convertible_to<std::uint32_t>;
+        ops.logits.read(0U, out);
+        ops.logits.read_window(0U, out);
+    };
+    [[nodiscard]] bool final_logits_supported() const noexcept { return reads_logits; }
+    [[nodiscard]] std::uint32_t logit_width() const requires(reads_logits) { return ops_.logits.width(); }
+    void read_slot_logits(std::uint32_t row, std::span<float> out) requires(reads_logits) {
+        ops_.logits.read(row, out);
+    }
+    void read_slot_window_logits(std::uint32_t slot, std::uint32_t offset, std::span<float> out) requires(reads_logits) {
+        ops_.logits.read_window(window_row(slot, offset), out);
+    }
+
     static constexpr bool stage_window_scores = requires(Ops& ops, TokenSampler& sampler) {
         ops.sample_window_row(0U, sampler, 0U);
     };
@@ -111,12 +146,8 @@ public:
     std::uint32_t sample_slot_window_row(std::uint32_t slot, std::uint32_t offset,
                                         TokenSampler& sampler, std::uint64_t position)
         requires(stage_window_scores) {
-        if (!staged_) throw std::logic_error("DeepSeek cohort decoder: no sampled verify pass");
-        const auto first = std::ranges::find(rows_, slot, &CohortRow::slot);
-        const auto at = static_cast<std::size_t>(first - rows_.begin()) + offset;
-        if (at >= rows_.size() || rows_[at].slot != slot)
-            throw std::invalid_argument("DeepSeek cohort decoder: sampled row outside its window");
-        const auto token = ops_.sample_window_row(static_cast<std::uint32_t>(at), sampler, position);
+        const auto at = window_row(slot, offset);
+        const auto token = ops_.sample_window_row(at, sampler, position);
         if (device_drafts()) staged_top_[at] = token;
         return token;
     }
@@ -436,6 +467,15 @@ private:
         session::RankState state;
         bool prompt_compatible;
     };
+    [[nodiscard]] std::uint32_t window_row(std::uint32_t slot, std::uint32_t offset) const {
+        if (!staged_) throw std::logic_error("DeepSeek cohort decoder: no scored verify pass");
+        const auto first = std::ranges::find(rows_, slot, &CohortRow::slot);
+        const auto at = static_cast<std::size_t>(first - rows_.begin()) + offset;
+        if (at >= rows_.size() || rows_[at].slot != slot)
+            throw std::invalid_argument("DeepSeek cohort decoder: scored row outside its window");
+        return static_cast<std::uint32_t>(at);
+    }
+
     static constexpr bool kModelDraft = requires(Ops& ops, std::span<const std::byte> out, std::span<std::byte> in) {
         { ops.draft(0U, 0U, std::uint64_t{0}, 1U) } -> std::same_as<dspark::Draft>;
         ops.keep_rows(0U, 0U, 1U, 0U);

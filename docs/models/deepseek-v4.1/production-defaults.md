@@ -318,6 +318,26 @@ gives the same bits. Serve: `--prefill-path device --dspark <DSpark.gguf> --dspa
 
 ## HTTP service boundaries
 
+The default text cohort route supports repetition, presence and frequency
+penalties and `logit_bias` for greedy and seeded requests through the
+[shared transform selection](../../engine/serving/serving.md#logprobs-and-logit-transforms).
+The native compatibility route rejects active transforms. Neutral fields keep
+the ordinary selection path. Check `/v1/capabilities` for support on the selected route.
+
+Device prefill reports `prefill_admission` with the requested rows, admitted
+capacity and normal piece width. Automatic sizing reports both votes in
+`rank_rows` and both host memory readings in `rank_mem_available_gib`, in rank
+order. Missing readings are `null`. A capacity decline identifies the limiting
+rank. A wide whole-prompt buffer can still serve smaller pieces beside
+decoding requests.
+
+Both routes publish the resolved tier and a worker identity that includes
+the target and drafter digests.
+Pooled workers report free KV bytes from the allocator and the pool's layout.
+Dedicated slots publish unknown KV credit. Point a router at the leader of a
+sharded pair. The [ownership hooks](../../engine/serving/adaptive-cluster.md#ownership-and-observation)
+require a separate complete worker on each rank and remain inactive on this launch.
+
 Device serving now defaults to a 250 ms soft service target and stable short-first
 admission/waiting-prefill selection. These additions still require both-rank GPU and
 mixed-load qualification; the P17.1 figures above do not qualify them. See the

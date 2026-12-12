@@ -1,5 +1,6 @@
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/deployment.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
@@ -247,6 +248,25 @@ struct ReplicatedCohort::DetachedControl {
         }
     }
 };
+
+void bind_cohort_ownership(ReplicaOptions& options, dist::Transport& link, CohortReplicaOwner owner,
+                           std::uint32_t rank, std::uint32_t slots, bool drafting, std::string_view execution) {
+    if (options.handoff || options.lane_state_budget_bytes)
+        throw std::invalid_argument("cohort ownership: already bound or distributed lane home enabled");
+    if (owner.worker.rank != rank || owner.worker.lockstep_slots > slots ||
+        (owner.worker.tier == profile::Name::standard && !owner.worker.exact) ||
+        (drafting && !owner.whole_drafter))
+        throw std::invalid_argument("cohort ownership: incompatible rank, width, arithmetic or local draft state");
+    if (execution.empty() || !owner.endpoint.execution_identity || owner.endpoint.execution_identity() != execution ||
+        !owner.endpoint.capacity_provider)
+        throw std::invalid_argument("cohort ownership: worker identity and independent capacity required");
+
+    // Validate the plan, peer failure notification and both votes' callbacks
+    // before installing the endpoint. A refusal leaves the replica unbound.
+    auto handoff = std::make_shared<ClusterHandoff>(rank, owner.generation, owner.resident, link, std::move(owner.hooks));
+    bind_cluster_admission(owner.endpoint, std::move(owner.worker), handoff, std::move(owner.admission));
+    options.handoff = std::move(handoff);
+}
 
 ReplicatedCohort::ReplicatedCohort(CohortBackend& local, dist::Transport& link, ReplicaOptions options)
     : local_(local), lane_drops_(std::make_shared<LaneDrops>()), link_(link), options_(options) {

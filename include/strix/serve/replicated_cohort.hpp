@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <string_view>
 #include <vector>
 
 // Two-rank serving over the shared multi-request decoder: rank 0 owns the scheduler, rank 1 replays its steps.
@@ -74,6 +75,22 @@ struct ReplicaOptions {
     // sharded pair never accepts ownership changes.
     std::shared_ptr<ClusterHandoff> handoff{};
 };
+
+// An independently serving worker supplies its own endpoint, local reservation
+// and device hooks. A sharded pair supplies none of these. Worker admission
+// and the pair control loop must use the very same ownership epoch.
+struct CohortReplicaOwner {
+    DeploymentCallbacks& endpoint;
+    ClusterWorker worker;
+    std::uint64_t generation;
+    ClusterReplicaPlan resident;
+    ClusterHandoffHooks hooks;
+    ClusterAdmission admission;
+    bool whole_drafter = false;  // including the local draft cursor and taps
+};
+
+void bind_cohort_ownership(ReplicaOptions& options, dist::Transport& link, CohortReplicaOwner owner,
+                           std::uint32_t rank, std::uint32_t slots, bool drafting, std::string_view execution);
 
 // Rank 0's view of the pair's lane states (ReplicatedCohort::lane_state_stats): the announced budget, what rank 1
 // reported holding in its last block, the shares rank 1 gave up to stay within the budget, the restores rank 0

@@ -5,6 +5,7 @@
 #include "strix/deepseek41_batch_rows.hpp"
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
+#include "strix/execution_memory.hpp"
 #include "strix/logprob_partials.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/levers.hpp"
@@ -196,6 +197,9 @@ public:
     const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows);
     const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
                                           std::span<TokenSampler* const> samplers = {});
+    // Collective FP32 read with no token selection or sampler updates. A nonempty prompt
+    // supplies the local vocabulary slice. Otherwise index selects a resident decode row.
+    void read_target_logits(std::uint32_t index, std::span<const float> prompt, std::span<float> out);
     // Both ranks call after prefill with their local slice in vocabulary order. Only rank 0 owns the sampler.
     std::uint32_t sample_prefill_token(std::span<const float> logits, std::uint64_t position, TokenSampler* sampler);
     // Both ranks sample the named row of the latest step. The leader owns the sampler.
@@ -285,7 +289,9 @@ public:
     struct Impl;
 
 private:
-    std::uint32_t sample_resident_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler);
+    [[nodiscard]] ExecutionBufferAddress gather_target_row(std::uint32_t index, std::span<const float> prompt);
+    std::uint32_t sample_resident_token(std::uint32_t index, std::span<const float> prompt,
+                                        std::uint64_t position, TokenSampler* sampler);
     const std::vector<std::uint32_t>& run_step(std::span<const BatchRow> rows, std::uint32_t first_layer,
                                                std::span<const ds41::pipe::Boundary> boundaries, std::uint32_t front_cut,
                                                std::vector<ds41::pipe::Boundary>* front_out, std::uint32_t sampled_rows = 0,

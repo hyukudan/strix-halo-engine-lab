@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <map>
 #include "strix/serve/engine.hpp"
+#include "strix/serve/prefill_admission.hpp"
 #include <string>
 #include <vector>
 
@@ -297,6 +298,24 @@ void modes() {
 // The hello's serve identity (sched::serve_identity_text): different decode identities or DSpark setups never compare
 // equal; the same configuration always does.
 void identities() {
+    const auto model = strix::session::cache_text_digest("model");
+    const auto weights = strix::model_content_identity_hex(model);
+    const auto producer = [&](const std::string& draft) {
+        return strix::session::CacheIdentity{model, "draft_sha256=" +
+            strix::model_content_identity_hex(strix::session::cache_text_digest(draft))};
+    };
+    for (const auto tier : {strix::profile::Name::standard, strix::profile::Name::fast, strix::profile::Name::turbo}) {
+        const auto id = sc::worker_identity(producer("abc"), tier, "head=split|slots=8");
+        const auto* word = tier == strix::profile::Name::standard ? "exact" :
+                           tier == strix::profile::Name::fast ? "fast" : "turbo";
+        expect(id.starts_with("strix-worker-v1|deepseek41|" + weights + "|" + word + "|route="),
+               "adaptive worker exposes target and tier");
+        expect(id != sc::worker_identity(producer("axc"), tier, "head=split|slots=8"),
+               "same-size drafter edits cannot alias the worker identity");
+        expect(id != sc::worker_identity(producer("abc"), tier, "head=other|slots=8") &&
+               id != sc::worker_identity(producer("abc"), tier, "head=split|slots=4"),
+               "loaded head and serving geometry affect the worker identity");
+    }
     const auto ep = ds::prefix_namespace_from_env(false).text, tp = ds::prefix_namespace_from_env(true).text;
     expect(ep != tp, "namespace: EP and expert-TP decode differ");
     expect(sc::serve_identity_text(ep, 0, 2, "controller", "full") != sc::serve_identity_text(tp, 0, 2, "controller", "full"), "identity: EP vs expert TP differ");
@@ -383,7 +402,36 @@ void auto_rows() {
         }
 }
 
+void paired_admission() {
+    using strix::serve::PrefillAdmission;
+    using strix::serve::PrefillRowVote;
+    const PrefillRowVote wide{32768U, 96ULL << 30U}, limited{8192U, 0U};
+    const auto normal = sc::kAutoPrefillRows[0];
+    const auto lead = PrefillAdmission::paired(0U, wide, limited, 32768U, normal);
+    const auto follow = PrefillAdmission::paired(1U, limited, wide, 32768U, normal);
+    for (const auto& vote : {lead, follow}) {
+        expect(vote.admitted == 8192U && vote.piece_rows == 8192U, "peer limits both capacity and piece width");
+        expect(vote.ranks[0].value == 32768U && vote.ranks[1].value == 8192U, "both ranks record the votes in rank order");
+        auto info = strix::serve::Json::object();
+        vote.record(info, "whole_prompt_prefill");
+        const auto* plan = info.find("prefill_admission");
+        const auto* declined = info.find("declined_levers");
+        expect(plan && plan->find("piece_rows")->as_int() == 8192 && declined &&
+               declined->as_array().front().find("limiting_ranks")->as_array().front().find("rank")->as_int() == 1,
+               "capabilities report the admitted piece and the limiting rank");
+        const auto* memory = plan ? plan->find("rank_mem_available_gib") : nullptr;
+        expect(memory && memory->as_array().size() == 2U && memory->as_array()[0].as_double() == 96.0 &&
+               memory->as_array()[1].is_null(), "rank memory retains order and marks unknown readings");
+    }
+    const auto both = PrefillAdmission::paired(0U, wide, wide, 32768U, normal);
+    expect(both.admitted == 32768U && both.piece_rows == 16384U, "whole capacity leaves normal interleaving boundaries");
+    const auto manual = PrefillAdmission::fixed(32768U);
+    expect(!manual.automatic && manual.piece_rows == manual.admitted, "explicit pieces keep their requested size");
+    expect(PrefillAdmission::paired(1U, {}, wide, 32768U, normal).admitted == 0U, "zero peer capacity cannot be raised");
+}
+
 int main() {
+    paired_admission();
     service_options();
     auto_rows();
     admit_first_policy();

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -70,24 +71,31 @@ public:
     TokenPenaltyHistory() = default;
     TokenPenaltyHistory(const TokenPenalties& penalties, std::span<const std::uint32_t> prompt) : penalties_(penalties) {
         validate_token_penalties(penalties_);
-        if (penalties_.active()) prompt_.assign(prompt.begin(), prompt.end());
+        if (penalties_.active()) {
+            prompt_.assign(prompt.begin(), prompt.end());
+            reply_.emplace();  // some standard libraries allocate even for an empty map
+        }
     }
     [[nodiscard]] bool active() const noexcept { return penalties_.active(); }
     [[nodiscard]] const TokenPenalties& penalties() const noexcept { return penalties_; }
-    [[nodiscard]] const TokenCounts& reply_counts() const noexcept { return reply_; }
+    [[nodiscard]] const TokenCounts& reply_counts() const {
+        if (reply_) return *reply_;
+        static const TokenCounts empty;
+        return empty;
+    }
     [[nodiscard]] std::uint64_t reply_tokens() const noexcept { return accepted_; }
     void apply(std::span<float> row) const {
-        if (active()) apply_token_penalties(row, penalties_, prompt_, reply_);
+        if (reply_) apply_token_penalties(row, penalties_, prompt_, *reply_);
     }
     void accept(std::uint32_t token) {
+        if (reply_) ++(*reply_)[token];
         ++accepted_;
-        if (active()) ++reply_[token];
     }
 
 private:
     TokenPenalties penalties_{};
     std::vector<std::uint32_t> prompt_;
-    TokenCounts reply_;
+    std::optional<TokenCounts> reply_;
     std::uint64_t accepted_ = 0;
 };
 
