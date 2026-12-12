@@ -59,8 +59,6 @@ constexpr unsigned kMaxBlocksPerLaunch = 4;
 
 // Work-group size of the flash kernel: 16 waves (256 query rows, default) or 8 (128 rows); 0 = environment
 // (STRIX_H3_ATTN_WAVES). Identical bits either way (each row's arithmetic is independent of the tile).
-// Default 16 because a paired per-block bench (2-node per-block shape, alternating 5-s windows) measured a +4 % median
-// over 8 waves; its 6 waves/SIMD is the register-derived occupancy ceiling (226 VGPRs), not a measured residency.
 void set_waves_per_wg(unsigned waves);
 // The work-group size the next launch uses (setter, else STRIX_H3_ATTN_WAVES, else the default 16).
 unsigned waves_per_wg_resolved();
