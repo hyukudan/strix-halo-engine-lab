@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#include "core/lds_barrier.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/gemm/operand.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -91,6 +92,7 @@ __global__ __launch_bounds__(quant_threads_max<Fast>()) void quantize_kernel(con
     std::uint32_t k, std::int8_t* __restrict__ q, float* __restrict__ scale, unsigned* __restrict__ flushed) {
 #pragma clang fp contract(off)
     __shared__ float red[32];
+    __shared__ unsigned flush[32];
     const unsigned t = threadIdx.x, lane = t % 32U, l = t % 16U, team = t / 16U, teams = blockDim.x / 16U;
     const std::uint32_t row = blockIdx.x, groups = k / 256U;
     const std::uint16_t* xr = x + row * x_ld;
@@ -166,20 +168,32 @@ __global__ __launch_bounds__(quant_threads_max<Fast>()) void quantize_kernel(con
         any |= xor_lane<1>(any); any |= xor_lane<2>(any); any |= xor_lane<4>(any); any |= xor_lane<8>(any);
         if (any && l == 0U) ++nflush;
     }
-    // row absmax (max is exact, order-free)
+    // Max and flush count share the same LDS publication. Fast can end
+    // with a single 16-lane team. Never read its absent partner.
 #pragma unroll
-    for (int m = 16; m >= 1; m /= 2) amax = fmaxf(amax, __shfl_xor(amax, m));
-    if (lane == 0U) red[t / 32U] = amax;
-    __syncthreads();
+    for (int mask = 8; mask; mask >>= 1) amax = fmaxf(amax, __shfl_xor(amax, mask, 16));
+    if ((t & ~31U) + 16U < blockDim.x) {
+        amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+        nflush += __shfl_xor(nflush, 16, 32);
+    }
+    if (lane == 0U) {
+        red[t / 32U] = amax;
+        flush[t / 32U] = nflush;
+    }
+    core::lds_barrier();
     const unsigned waves = (blockDim.x + 31U) / 32U;
     amax = red[0];
     for (unsigned w = 1; w < waves; ++w) amax = fmaxf(amax, red[w]);
+    if (flushed && t == 0U) {
+        unsigned count = 0;
+        for (unsigned w = 0; w < waves; ++w) count += flush[w];
+        if (count) atomicAdd(flushed, count);
+    }
     float s = __fdiv_rn(amax, 127.0F);
     if (!(s >= 1e-30F)) s = 1e-30F;
     float sb = bf16_to_f32(f32_to_bf16(s));
     if (sb == 0.0F) sb = 0x1p-126F;
     if (t == 0U) scale[row] = s;
-    if (flushed && nflush) atomicAdd(flushed, nflush);
 #pragma unroll
     for (unsigned it = 0; it < Iters; ++it) {
         const std::uint32_t g = team + teams * it;
@@ -246,6 +260,7 @@ template <Operand O> struct BOperand {
                 }
                 return out;
             }
+#pragma unroll 2
             for (unsigned i=0;i<16;++i) {
                 const auto at=offset+i, group=at/g.group_size;
                 const float scale=g.group_fp8?e4m3fn(g.group_fp8[group]):g.group_f32[group];
@@ -259,7 +274,7 @@ template <Operand O> struct BOperand {
 
 constexpr unsigned kBM = 256U, kWM = 64U, kWN = 64U, kStageK = 64U;
 __device__ __forceinline__ unsigned lds_at(unsigned row, unsigned chunk) { return row * 64U + ((chunk ^ ((row / 2U) % 4U)) * 16U); }
-__device__ __forceinline__ void lds_barrier() { __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
+using ::strix::core::lds_barrier;
 
 template <unsigned BN, Epi E, Operand O = Operand::int8_convrot>
 __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
@@ -324,6 +339,13 @@ __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
 #pragma unroll
                 for (unsigned u = 0; u < NT; ++u) acc[t][u] = STRIX_HIP_WMMA_IU8(true, a, true, b[u], acc[t][u], false);
             }
+            // Bound the live LDS fragments. Each K16 quartet must contribute
+            // to its accumulators before the compiler hoists more loads.
+            // These are compiler dependencies, no waits or device barriers.
+#pragma unroll
+            for (unsigned t = 0; t < MT; ++t)
+#pragma unroll
+                for (unsigned u = 0; u < NT; ++u) asm volatile("" : "+v"(acc[t][u]) : : "memory");
         }
     };
     fetch(0U);
@@ -427,6 +449,8 @@ inline void launch_quantize(const std::uint16_t* x, std::uint64_t x_ld, std::uin
     if (variant < 0) variant = quantizer_variant(k);
     if (variant == 1)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::quantize_kernel<true, 1U>), dim3(m), dim3(16U * (k / 256U)), 0, stream, x, x_ld, k, q, scale, flushed);
+    else if (k <= 2U * dev::kQTeams * 256U)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::quantize_kernel<false, 2U>), dim3(m), dim3(dev::kQThreads), 0, stream, x, x_ld, k, q, scale, flushed);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::quantize_kernel<false, dev::kQMaxIters>), dim3(m), dim3(dev::kQThreads), 0, stream, x, x_ld, k, q, scale, flushed);
 }
 template <unsigned BN, dev::Epi E> inline void launch_gemm(const dev::GemmArgs& args, hipStream_t stream) {
