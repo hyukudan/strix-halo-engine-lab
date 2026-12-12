@@ -696,13 +696,14 @@ struct DeviceDistRank::Impl {
     }
     // One part of the split K/V message: the bytes [off, off + bytes) of TX[j] / RX[j]. The exchange runs on sx after
     // the producer (everything enqueued on s so far): s keeps computing while the message is staged and sent.
-    void start_part(int j, int part, std::size_t off, std::size_t bytes, std::uint32_t layer) {
+    bool start_part(int j, int part, std::size_t off, std::size_t bytes, std::uint32_t layer) {
         ck(hipEventRecord(ev_produced, s), "produced");
         ck(hipStreamWaitEvent(sx, ev_produced, 0), "producer wait");
         in_flight = true;
         last_started = layer;
         part_pending[j][part] = comm->start_async(sx, tx[j].as<std::byte>() + off, rx[j].as<std::byte>() + off, bytes,
             tag(layer | (part ? 0x80000000U : 0U)), last_use[j], part_free[j][part]);
+        return part_pending[j][part];
     }
     void finish_part(int j, std::size_t off) {
         comm->finish(sx, rx[j].as<std::byte>() + off);
@@ -991,6 +992,9 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         const std::uint32_t a = split_a, np = sp.rows(role.peer_block());
         const unsigned own = role.block(), peer = role.peer_block();
         const std::size_t head_bytes = std::size_t{2U * a} * kInner * 2U, tail_bytes = std::size_t{2U * (mx - a)} * kInner * 2U;
+        // start_async reports the host chunk pipeline actually taken.
+        // A direct route or a message at/below the chunk size returns false.
+        unsigned pipeline_heads = 0, pipeline_tails = 0;
         std::uint16_t* vto = I.vt_own.as<std::uint16_t>();
         std::uint16_t* vtp = I.vt_peer.as<std::uint16_t>();
         auto& d_mod_next = I.mod[1];
@@ -1091,12 +1095,12 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             const auto f0 = std::chrono::steady_clock::now();
             I.finish_part(j, 0);  // the tail rows were computing meanwhile
             res.timing[i].finish_host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
-            I.start_part(j, 1, head_bytes, tail_bytes, i);
+            if (I.start_part(j, 1, head_bytes, tail_bytes, i)) ++pipeline_tails;
             attention(i);
         };
         adaln(0);
         pre(0, 0, a, 0);
-        I.start_part(0, 0, 0, head_bytes, 0);
+        if (I.start_part(0, 0, 0, head_bytes, 0)) ++pipeline_heads;
         pre(0, a, n - a, 1);
         exchange_and_attend(0);
         for (std::uint32_t i = 0; i < nblocks; ++i) {
@@ -1105,7 +1109,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             post(i, 0, a);
             if (next) {
                 pre(i + 1U, 0, a, 0);
-                I.start_part(static_cast<int>((i + 1U) & 1U), 0, 0, head_bytes, i + 1U);
+                if (I.start_part(static_cast<int>((i + 1U) & 1U), 0, 0, head_bytes, i + 1U)) ++pipeline_heads;
             }
             post(i, a, n - a);
             launch_digest(x, std::size_t{n} * kHidden, std::uint64_t{sp.first(own)} * kHidden,
@@ -1117,6 +1121,9 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 exchange_and_attend(i + 1U);
             }
         }
+        res.comm_stats = "split_bytes=" + std::to_string(head_bytes) + "/" + std::to_string(tail_bytes) +
+            " host_pipeline=" + std::to_string(pipeline_heads) + "/" + std::to_string(pipeline_tails) +
+            " blocks=" + std::to_string(nblocks) + " ";
     };
     bool reused = false, commit = false;
     try {
@@ -1551,7 +1558,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             "exchanges %llu bytes %.1f MB stage %.3f s wire %.3f s check %.3f s overlap %.3f s finish_wait %.3f s pipeline_reuse_wait %.3f s",
             static_cast<unsigned long long>(st.exchanges), static_cast<double>(st.bytes_sent) / 1e6, st.stage, st.wire, st.check, st.overlap, st.finish_wait,
             st.pipeline_reuse_wait);
-        res.comm_stats = b;
+        res.comm_stats += b;
     }
     return res;
 }
