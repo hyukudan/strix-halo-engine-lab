@@ -87,7 +87,7 @@ public:
     std::uint32_t model_call() const { return call_; }
 
     void run(const std::uint16_t* q, const std::uint16_t* k, const std::uint16_t* vt, std::uint64_t vt_pitch, std::uint32_t rows, std::uint32_t keys,
-        std::uint16_t* out, hipStream_t s) {
+        std::uint16_t* out, hipStream_t s, unsigned* bound_rows = nullptr) {
         if (!in_forward_) throw std::logic_error("h3 sparse: run outside begin_forward / end_forward");
         if (rows != keys) throw std::invalid_argument("h3 sparse: one node only (rows == keys)");
         const Geometry g = geometry(keys, P_);
@@ -109,6 +109,7 @@ public:
             c.nblocks = cut ? 2U : 1U;
             c.scratch = part_.as<float>();
             c.out = out;
+            c.bound_rows = bound_rows;
             attn::attention(c, s);
             ++tele_.dense_calls;
             tele_.layer_density.push_back(-1.0);
@@ -136,7 +137,7 @@ public:
         const BlockLut luts[2] = {BlockLut{l0.entries_n ? l0.entries.as<std::int32_t>() : dummy_, l0.offsets.as<std::uint32_t>(), 0},
                                   BlockLut{l1.entries_n ? l1.entries.as<std::int32_t>() : dummy_, l1.offsets.as<std::uint32_t>(), jc}};
         float* o = part_.as<float>();
-        const attn::Partials parts{o, o + static_cast<std::size_t>(2) * kHeads * rows * kDim, rows, kHeads, kDim, nullptr};
+        const attn::Partials parts{o, o + static_cast<std::size_t>(2) * kHeads * rows * kDim, rows, kHeads, kDim, bound_rows};
         const attn::Queries qq{q, kDim, W, rows, kHeads, kDim};
         const attn::KeyBlock blocks[2] = {attn::KeyBlock{k, vt, kDim, W, kDim * vt_pitch, vt_pitch, g.cut},
                                           attn::KeyBlock{k + static_cast<std::size_t>(g.cut) * W, vt + g.cut, kDim, W, kDim * vt_pitch, vt_pitch, keys - g.cut}};

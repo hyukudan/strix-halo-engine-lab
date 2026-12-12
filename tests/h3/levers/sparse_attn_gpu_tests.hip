@@ -386,6 +386,27 @@ void test_engine() {
     std::printf("engine: dense-window call vs K1 at the lever cut %zu differ; sparse call (call 3, layer 2) vs manual path %zu differ; density %.3f; "
                 "telemetry ok %d; %d of 3 misuse rejected\n", bd, bs, t.mean_density(), tele_ok ? 1 : 0, rej);
     CHECK(bd == 0 && bs == 0 && tele_ok && rej == 3, "engine");
+    // Both the dense window and sparse K1 must count a score violation
+    // once per row/head/key block. Every tile is mandatory in this case.
+    levers::sparse::Params guard;
+    guard.dense_calls = 1U;
+    guard.dense_layers = 0U;
+    guard.band = g.KT;
+    levers::sparse::SparseAttention guarded(guard);
+    guarded.begin_run();
+    HIP(hipMemsetD16(P.q, 0x4280U, static_cast<std::size_t>(P.S) * W));  // BF16 64
+    HIP(hipMemsetD16(P.k, 0x4280U, static_cast<std::size_t>(P.S) * W));
+    unsigned* violations = nullptr;
+    HIP(hipMalloc(&violations, sizeof(unsigned)));
+    for (unsigned call = 0; call < 2; ++call) {
+        HIP(hipMemset(violations, 0, sizeof(unsigned)));
+        guarded.begin_forward(prefix);
+        guarded.run(P.q, P.k, P.vt, P.pitch, P.S, P.S, o_eng, nullptr, violations);
+        guarded.end_forward(nullptr);
+        const auto count = down(violations, 1);
+        CHECK(count[0] == 2U * P.S * H, "bound guard call %u counted %u", call, count[0]);
+    }
+    HIP(hipFree(violations));
     for (void* p : {static_cast<void*>(o_eng), static_cast<void*>(o_ref), static_cast<void*>(big), static_cast<void*>(kc), static_cast<void*>(qb),
              static_cast<void*>(st), static_cast<void*>(mv), static_cast<void*>(thr)})
         HIP(hipFree(p));

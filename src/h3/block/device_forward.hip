@@ -276,12 +276,15 @@ void FlashDeviceAttention::run(const std::uint16_t* d_q, const std::uint16_t* d_
     c.scratch = impl_->scratch.as<float>();
     c.out = d_out;
     c.out_rs = kInner;
+    c.bound_rows = bound_counter(stream);
+    attn::attention(c, stream);
+}
+unsigned* FlashDeviceAttention::bound_counter(void* stream) {
     if (!impl_->counter.as<void>()) {
         impl_->counter.alloc(16);
         hip_check(hipMemsetAsync(impl_->counter.as<void>(), 0, 16, static_cast<hipStream_t>(stream)), "bound_rows");
     }
-    c.bound_rows = impl_->counter.as<unsigned>();
-    attn::attention(c, stream);
+    return impl_->counter.as<unsigned>();
 }
 std::uint64_t FlashDeviceAttention::bound_rows(void* stream) {
     if (!impl_->counter.as<void>()) return 0;
