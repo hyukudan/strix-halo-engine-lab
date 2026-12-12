@@ -49,6 +49,7 @@
 #include <new>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace strix::dist {
 namespace {
@@ -402,6 +403,15 @@ link::Options usb4_link_options(std::chrono::milliseconds timeout) {
     return o;
 }
 
+// Ownership starts in the factory, before copying names or allocating the
+// transport. Moving the whole set leaves the previous owner empty.
+struct Usb4Streams {
+    explicit Usb4Streams(std::vector<int>&& fds) noexcept : values(std::move(fds)) {}
+    Usb4Streams(Usb4Streams&& other) noexcept { values.swap(other.values); }
+    ~Usb4Streams() { for (int fd : values) if (fd >= 0) (void)::close(fd); }
+    std::vector<int> values;
+};
+
 // Host path of USB4 streams. Each stream has a persistent writer and a persistent reader, so a stream's
 // part of a message is written and read at the same time and messages of any size go through (a writer
 // that ran ahead of its reader blocked once a part exceeded what the two rings buffer). Every transfer
@@ -412,7 +422,7 @@ link::Options usb4_link_options(std::chrono::milliseconds timeout) {
 // `min_part` bytes per stream use fewer streams (the first k of the order, which alternates cables).
 class Usb4HostTransport final : public Transport, public link::VerifiedExchange {
 public:
-    Usb4HostTransport(std::vector<int> fds, std::vector<std::string> names, std::vector<std::uint32_t> weights,
+    Usb4HostTransport(Usb4Streams fds, std::vector<std::string> names, std::vector<std::uint32_t> weights,
                       std::size_t min_part = 0, std::chrono::milliseconds timeout = std::chrono::milliseconds(120000),
                       bool integrity = usb4_integrity_wanted(), std::vector<std::unique_ptr<link::Link>> links = {})
         : names_(std::move(names)), streams_{std::move(fds)}, weights_(std::move(weights)), min_part_(min_part), timeout_(timeout),
@@ -1203,12 +1213,8 @@ private:
         }
     }
     std::vector<std::string> names_;
-    // Own the FDs even when an option, link or worker constructor throws.
     // close_all() marks every closed descriptor -1, including on abort.
-    struct Streams {
-        std::vector<int> values;
-        ~Streams() { for (int fd : values) if (fd >= 0) (void)::close(fd); }
-    } streams_;
+    Usb4Streams streams_;
     std::span<int> fds_{streams_.values};
     std::vector<std::uint32_t> weights_;
     std::size_t min_part_ = 0, eager_ = 0;
@@ -1985,23 +1991,20 @@ std::pair<std::unique_ptr<Transport>, std::unique_ptr<Transport>> memory_pair() 
 std::unique_ptr<Transport> usb4_host(const std::vector<std::string>& devices, const std::vector<std::uint32_t>& weights) {
     if (devices.empty() || devices.size() > max_streams) fail("usb4 host transport takes one to eight stream devices");
     if (!weights.empty() && weights.size() != devices.size()) fail("usb4 host transport: one weight per device");
-    std::vector<int> fds;
-    for (const auto& path : devices) {
+    Usb4Streams streams{std::vector<int>(devices.size(), -1)};
+    for (std::size_t k = 0; k < devices.size(); ++k) {
         // Non-blocking open: a stream whose link is down fails at once (ENXIO) instead of waiting for it.
-        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) {
-            for (const int open_fd : fds) ::close(open_fd);
-            fail("cannot open " + path + ": " + std::strerror(errno));
-        }
-        fds.push_back(fd); // stays non-blocking: poll() bounds every wait (deadline, abort)
+        streams.values[k] = ::open(devices[k].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+        if (streams.values[k] < 0) fail("cannot open " + devices[k] + ": " + std::strerror(errno));
     }
-    return std::make_unique<Usb4HostTransport>(std::move(fds), devices,
+    return std::make_unique<Usb4HostTransport>(std::move(streams), devices,
                                                weights.empty() ? std::vector<std::uint32_t>(devices.size(), 1U) : weights);
 }
 
 std::unique_ptr<Transport> usb4_host_descriptors(std::vector<int> fds, std::vector<std::string> names, std::vector<std::uint32_t> weights,
                                                  std::size_t min_part, std::chrono::milliseconds timeout) {
-    return std::make_unique<Usb4HostTransport>(std::move(fds), std::move(names), std::move(weights), min_part, timeout);
+    Usb4Streams streams{std::move(fds)};
+    return std::make_unique<Usb4HostTransport>(std::move(streams), std::move(names), std::move(weights), min_part, timeout);
 }
 
 std::vector<Usb4LayoutStream> usb4_layout_streams(const Usb4AutoOptions& options) {
@@ -2063,7 +2066,13 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     if (options.rank == unspecified_peer || options.peer_rank() == options.rank) fail("usb4 pairing: invalid link ranks");
     Usb4Topology topo;
     topo.local_host = host_name();
-    auto candidates = layout_candidates(options, topo.rejected);
+    // Cover open/reopen, the handshake and all fallible plan construction.
+    // Each accepted descriptor moves to the transport's owner exactly once.
+    struct Pairing {
+        std::vector<Candidate> streams;
+        ~Pairing() { for (const auto& c : streams) if (c.fd >= 0) (void)::close(c.fd); }
+    } pairing{layout_candidates(options, topo.rejected)};
+    auto& candidates = pairing.streams;
     std::random_device random;
     Handshake hs;
     hs.rank = options.rank;
@@ -2074,7 +2083,6 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     hs.nonce = (static_cast<std::uint64_t>(random()) << 32U) ^ random() ^
         static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ static_cast<std::uint64_t>(::getpid());
     for (auto& c : candidates) open_stream(c);
-    const auto close_all = [&] { for (auto& c : candidates) if (c.fd >= 0) { ::close(c.fd); c.fd = -1; } };
     const auto start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point first_done{};
     while (true) {
@@ -2082,10 +2090,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         for (std::size_t i = 0; i < candidates.size(); ++i) {
             auto& c = candidates[i];
             if (c.dead) continue;
-            if (!handshake_done(c, hs.role)) {
-                try { moved = handshake_step(c, static_cast<std::uint32_t>(i), hs) || moved; }
-                catch (...) { close_all(); throw; }
-            }
+            if (!handshake_done(c, hs.role)) moved = handshake_step(c, static_cast<std::uint32_t>(i), hs) || moved;
             if (c.dead) continue;
             if (handshake_done(c, hs.role)) { if (first_done == std::chrono::steady_clock::time_point{}) first_done = std::chrono::steady_clock::now(); }
             else all = false;
@@ -2119,7 +2124,6 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                   : "the peer's hello arrived but the handshake did not complete (one direction only?)");
     }
     const auto fail_all = [&](const std::string& what) {
-        close_all();
         std::string all = "usb4 pairing: " + what;
         for (const auto& r : topo.rejected) all += "; " + r;
         fail(all);
@@ -2144,7 +2148,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     std::sort(accepted.begin(), accepted.end(), [&](std::size_t a, std::size_t b) {
         return candidates[a].info.rank0_index < candidates[b].info.rank0_index;
     });
-    try {
+    {
         // Rank 0's accepted streams are a subset of rank 1's (rank 0 completes only on rank 1's
         // acknowledgement, which rank 1 writes when it completes). Rank 0 sends its set on its first
         // stream; rank 1 looks for it on all of its streams, keeps that set and echoes it.
@@ -2368,8 +2372,9 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
             stream_weights.push_back(weights.weight[k]);
             topo.streams.push_back(c.info);
         }
-        for (const auto i : accepted) candidates[i].fd = -1; // owned by the transport from here on
-        auto transport = std::make_unique<Usb4HostTransport>(std::move(fds), std::move(names), std::move(stream_weights), weights.min_part,
+        Usb4Streams streams{std::move(fds)};
+        for (const auto i : accepted) candidates[i].fd = -1;
+        auto transport = std::make_unique<Usb4HostTransport>(std::move(streams), std::move(names), std::move(stream_weights), weights.min_part,
                                                              options.io_timeout, integrity, std::move(links));
         std::array<std::pair<std::size_t, std::size_t>, 4> table{};
         for (std::size_t i = 0; i < 4U && weights.streams_count[i]; ++i)
@@ -2378,9 +2383,6 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         topo.min_part_bytes = weights.min_part;
         if (topology) *topology = std::move(topo);
         return transport;
-    } catch (...) {
-        close_all();
-        throw;
     }
 }
 
