@@ -4,6 +4,7 @@
 #include "core/iu4r.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/weight/host_rot_lut_calib.hpp"
+#include "strix/weight/dual_resident.hpp"
 #include "strix/weight/registry.hpp"
 #include "strix/weight/source.hpp"
 
@@ -267,6 +268,141 @@ void registry() {
     check(!wt::decode_reference(wt::builtin_registry(), w, slice, out) && out.written == 0, "malformed bank");
 }
 
+void dual_resident() {
+    namespace wt = strix::weight;
+    using strix::exec::Phase;
+    using wt::Error;
+    constexpr rl::Shape shape{1, 2048};
+    const auto image = rl::pack(shape, Floats(shape.weights()));
+    const auto source = std::as_bytes(rl::bytes(image));
+    const auto checkpoint = wt::digest_bytes(source);
+    const wt::Shape logical{{1, 2048, 0, 0}, 2};
+    const wt::TensorBinding binding{42, wt::Role::dense_up, logical, UINT32_MAX,
+        {wt::kRotLut325WeightStorage, wt::kQ8WeightStorage, {"plain.f16", 1}, {"nvidia.nvfp4", 1}}, 0};
+    const auto entry = [&](wt::Id storage, std::span<const wt::Byte> payload) {
+        wt::WeightMapEntry e{binding, {}};
+        e.weight.tensor = binding.tensor;
+        e.weight.storage = storage;
+        e.weight.shape = logical;
+        e.weight.payload = {wt::memory_source(payload), {0, payload.size()}};
+        check(bool(wt::format_geometry(storage, {}, e.weight.geometry)), "dual geometry");
+        return e;
+    };
+    auto decode = entry(wt::kRotLut325WeightStorage, source);
+    auto prefill = entry(wt::kQ8WeightStorage, std::vector<wt::Byte>(64 * 34));
+    const auto native = [](const wt::WeightMapEntry& e, unsigned kernel) {
+        wt::Plan p{};
+        p.selected.kernel = kernel;
+        p.selected.storage = e.weight.storage;
+        p.selected.image = e.weight.storage;
+        p.selected.arithmetic = {"test.f32", 1};
+        p.selected.backend = wt::Backend::cpu;
+        p.selected.strategy = wt::Strategy::native;
+        p.selected.exactness = wt::Exactness::fast;
+        p.selected.resources.image_bytes = e.weight.payload.range.bytes;
+        p.selected.resources.workspace_bytes = p.workspace_bytes = 16;
+        return p;
+    };
+    auto compact = native(decode, 1);
+    auto wide = native(prefill, 2);
+    wt::ResidentSpec a{decode, compact, checkpoint, "decode-v1"};
+    wt::ResidentSpec b{prefill, wide, checkpoint, "prefill-v1"};
+    wt::Hardware hw{};
+    hw.backend = wt::Backend::cpu;
+    hw.arch = "fixture";
+    auto context = wt::cpu_execution_context();
+    wt::ImageCache cache(65536);
+    wt::DualResident pair;
+    wt::DualResidentPolicy policy{};
+    const auto bind = [&] { return pair.bind(policy, a, b, hw, context, cache); };
+    check(bool(bind()) && !pair.receipt() && !pair.select(Phase::decode, 1, context) &&
+          !cache.bytes_reserved(), "dual default changed incumbent");
+    policy.enabled = true;
+    check(bind().code == Error::unsupported_shape, "missing threshold");
+    policy.prefill_min_rows = 8;
+    check(bind().code == Error::unqualified, "missing fidelity tag");
+    policy.fidelity_tag = "synthetic-gate-not-run";
+    policy.reserve_bytes = 512;
+    const auto bytes = source.size() + prefill.weight.payload.range.bytes;
+    hw.free_bytes = bytes + 32 + policy.reserve_bytes;
+    hw.cache_budget_bytes = bytes + 32;
+    --hw.free_bytes;
+    check(bind().code == Error::memory_budget, "reserve ignored");
+    ++hw.free_bytes;
+    --hw.cache_budget_bytes;
+    check(bind().code == Error::memory_budget, "workspace ignored");
+    ++hw.cache_budget_bytes;
+    wide.workspace_bytes = UINT64_MAX;
+    check(bind().code == Error::memory_budget, "workspace overflow");
+    wide.workspace_bytes = 16;
+    b.checkpoint = {};
+    check(bind().code == Error::stale_source, "missing checkpoint");
+    b.checkpoint = checkpoint;
+    b.checkpoint.bytes[0] ^= 1U;
+    check(bind().code == Error::stale_source, "different checkpoint");
+    b.checkpoint = checkpoint;
+    prefill.binding.role = wt::Role::dense_down;
+    check(bind().code == Error::malformed, "different role");
+    prefill.binding = binding;
+    prefill.weight.shape.dims[1] = 4096;
+    check(bind().code == Error::unsupported_shape, "different shape");
+    prefill.weight.shape = logical;
+    wide.selected.backend = wt::Backend::cuda;
+    check(bind().code == Error::unsupported_backend, "different device backend");
+    wide.selected.backend = hw.backend;
+    wide.selected.required_isa = 1;
+    check(bind().code == Error::unavailable_isa, "missing ISA");
+    wide.selected.required_isa = 0;
+    check(!pair.receipt() && !cache.bytes_reserved(), "refusal allocated an image");
+
+    check(bool(bind()), "dual exact budget");
+    const auto* receipt = pair.receipt();
+    check(receipt && receipt->image_bytes == bytes && receipt->workspace_bytes == 32 &&
+          receipt->policy.fidelity_tag == policy.fidelity_tag && receipt->policy.fidelity_receipt == wt::Digest256{} &&
+          receipt->decode.key.storage == wt::kRotLut325WeightStorage && receipt->prefill.key.storage == wt::kQ8WeightStorage &&
+          receipt->decode.data != receipt->prefill.data && cache.bytes_reserved() == bytes, "dual receipt");
+    const auto* packed = static_cast<const std::uint8_t*>(receipt->decode.data);
+    check(std::equal(rl::bytes(image).begin(), rl::bytes(image).end(), packed), "resident bytes differ");
+    for (auto phase : {Phase::decode, Phase::verify, Phase::draft})
+        for (auto r : {1U, 4U, 8U, 16U})
+            check(pair.select(phase, r, context) == &receipt->decode, "compact path changed");
+    check(pair.select(Phase::prefill, 7, context) == &receipt->decode &&
+          pair.select(Phase::prefill, 8, context) == &receipt->prefill &&
+          pair.select(Phase::prefill, 4096, context) == &receipt->prefill &&
+          !pair.select(Phase::prefill, 0, context) && !pair.select(Phase::restore, 1, context), "prefill threshold");
+    auto other = context;
+    other.stream = &other;
+    check(!pair.select(Phase::decode, 1, other), "different stream");
+    check(!cache.evict_completed(UINT64_MAX), "active lease evicted");
+    policy.enabled = false;
+    check(bool(bind()) && !pair.receipt() && cache.evict_completed(UINT64_MAX) == bytes, "off did not release leases");
+    policy.enabled = true;
+    wt::ImageCache short_cache(source.size() + 16);
+    check(pair.bind(policy, a, b, hw, context, short_cache).code == Error::memory_budget &&
+          !pair.receipt() && short_cache.evict_completed(UINT64_MAX) == source.size(), "partial pin on failure");
+
+    prefill = entry({"plain.f16", 1}, std::vector<wt::Byte>(4096));
+    wide = native(prefill, 3);
+    hw.free_bytes = hw.cache_budget_bytes = 65536;
+    check(bool(bind()) && pair.select(Phase::prefill, 8, context)->kernel == 3, "FP16 prefill");
+    prefill = entry({"nvidia.nvfp4", 1}, std::vector<wt::Byte>(1024));
+    const std::vector<wt::Byte> scales(128, wt::Byte{0x38});
+    const std::array<wt::Byte, 4> one{wt::Byte{}, wt::Byte{}, wt::Byte{0x80}, wt::Byte{0x3f}};
+    prefill.weight.sidecars = {
+        {"block_scales", wt::Scalar::e4m3fn, {{1,128,0,0},2}, {wt::memory_source(scales), {0,128}}},
+        {"tensor_scale", wt::Scalar::f32, {{1,0,0,0},1}, {wt::memory_source(one), {0,4}}}};
+    wide = native(prefill, 4);
+    hw.cache_budget_bytes = source.size() + 1024 + 128 + 4 + 32;
+    --hw.cache_budget_bytes;
+    check(bind().code == Error::memory_budget && !pair.receipt(), "sidecars omitted from budget");
+    ++hw.cache_budget_bytes;
+    check(bool(bind()), "NVFP4 pin");
+    const auto& parts = pair.receipt()->prefill.sidecars;
+    check(parts.size() == 2 && parts[0].bytes == scales.size() && parts[1].bytes == one.size() &&
+          std::equal(scales.begin(), scales.end(), static_cast<const wt::Byte*>(parts[0].data)) &&
+          std::equal(one.begin(), one.end(), static_cast<const wt::Byte*>(parts[1].data)), "scale images");
+}
+
 void routed() {
     constexpr rl::Shape shape{12, 512, 5};
     constexpr unsigned top = 3;
@@ -345,6 +481,7 @@ int main(int argc, char** argv) try {
         registry();
         dense();
         routed();
+        dual_resident();
         quality(nullptr);
     }
     return 0;

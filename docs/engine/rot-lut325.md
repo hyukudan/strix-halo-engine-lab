@@ -122,6 +122,45 @@ size. Choose an image larger than the last-level cache and report
 the power state, clock policy and hardware counters separately for
 any DRAM utilization claim.
 
+## Dual-resident weights
+
+The shared [weight binding](../../include/strix/weight/dual_resident.hpp)
+is off by default. It takes two previously admitted plans for the same
+logical tensor, role, expert axis and checkpoint digest. A loader must
+establish that digest from the original checkpoint, even when the two
+source packs have distinct content hashes. Each image keeps its own
+source, sidecars, storage, arithmetic, architecture and kernel ABI in the
+shared image cache. An available decoder does not authorize a model to
+change its declared arithmetic.
+
+1. Supply the available bytes from the device and an explicit image-cache
+   budget in `Hardware`. Set `reserve_bytes` for pending allocations such as
+   KV and execution arenas. Use the same device cache across tensors and
+   update the available memory estimate as allocations are committed.
+2. Set `enabled`, a positive `prefill_min_rows` and an explicit
+   `fidelity_tag`. The two images and both workspace charges must fit the
+   smaller of the cache budget and free memory after the reserve. Native
+   images also charge each scale or other sidecar. A conversion callback
+   must include all resident planes in its declared image size. The
+   binding checks capacity and does not allocate caller execution scratch.
+3. Check `bind` before using the pair. Failure publishes no route. Unpinned
+   entries from a partial build remain eligible for ordinary cache eviction.
+   OFF releases both leases and leaves selection to the incumbent binding.
+4. Call `select` with the original execution context, phase and row count.
+   Only prefill at or above the threshold selects the wide representation.
+   Smaller prefill, decode, verify and draft use the compact representation.
+   An unrelated phase, a zero row count or a different device, stream or
+   runtime returns no selection. The caller must enforce kernel shape
+   admission and retain the binding through the last enqueue.
+
+Record the selected image key, phase and rows alongside the binding
+receipt. The receipt carries capacity, threshold, checkpoint, per-plan
+qualification and the caller's paired fidelity tag and digest. A zero
+paired digest denotes an untested combination. A nonzero digest identifies
+external evidence for the loader to verify. Binding does not certify
+quality or promote any model default. Prefix and state identities must
+distinguish the actual prefill arithmetic.
+
 ## Testing
 
 Run `ctest --test-dir build -R rot-lut325 --output-on-failure` for

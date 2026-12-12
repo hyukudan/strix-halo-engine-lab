@@ -34,6 +34,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/tensor_map.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/resolve.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/cache.cpp
+    ${STRIX_WEIGHT_ROOT}/src/weight/dual_resident.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/image_identity.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/decision_table.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/runtime.cpp
