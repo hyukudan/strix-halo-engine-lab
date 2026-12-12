@@ -63,7 +63,7 @@ model-kernel src/cuda/models/glm/dsa.cu 7
 model-kernel src/cuda/models/glm/producer/runtime.cu 8
 model-kernel src/cuda/models/qwen/qwen_dense.cu 2
 model-kernel src/cuda/models/qwen/qwen_hc.cu 6
-model-kernel src/cuda/models/qwen/qwen_moe.cu 4
+model-kernel src/cuda/models/qwen/qwen_moe.cu 2
 model-kernel src/cuda/models/qwen/qwen_mtp_draft.cu 8
 model-kernel src/cuda/models/qwen/qwen_plemtp.cu 21
 model-kernel src/cuda/models/qwen/qwen_prefill_driver.cu 2
