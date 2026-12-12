@@ -12,6 +12,7 @@
 // the caller's cleared workspace and are returned to zero by the launch itself.
 #include <cstdint>
 
+#include "strix/moe/slot_capacity.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -24,8 +25,8 @@ namespace strix::moe_slot_merge {
 
 // Output rows owned by one down block (one row tile of the ticket).
 inline constexpr std::uint32_t tile_rows = 64U;
-// Most slots one merge stages in registers (the runtime admits top_k <= 10).
-inline constexpr std::uint32_t max_slots = 16U;
+// Individual producers may impose a narrower limit.
+inline constexpr std::uint32_t max_slots = moe::kMaxExpandedTopK;
 // Status bit the incumbent tail ORs in when any output fails the commit threshold.
 inline constexpr std::uint32_t nonfinite_status = 8U;
 

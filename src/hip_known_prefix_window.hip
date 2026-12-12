@@ -345,6 +345,8 @@ struct HipKnownPrefixWindow::Impl {
           allowed_folds(known_window_folds_for_route(serial_rows_required,{true,true,true})),
           config(std::move(config_source)), resources(serial_resources),
           scratch(memory), scope(native_scope), routed_workspace(std::move(union_workspace)) {
+        if (serial.moe_expansion.active() || config.moe_expansion.active())
+            throw std::invalid_argument("MoE expansion does not support known-prefix windows");
         require_qwen_rotary_device_payload(model.rotary_identity(),model.qwen_rotary_table.get());
         if(model.qwen_rotary_table) validate_qwen_rotary_reader(*model.qwen_rotary_table,scope.stream);
         scope.gsq_model = resources.model_manifest && qpf2k::has_gsq_gate(*resources.model_manifest);

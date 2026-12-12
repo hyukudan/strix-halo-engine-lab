@@ -937,6 +937,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
         model.gdn_value_heads % model.gdn_key_heads == 0 && model.head_dim == 256 &&
         model.bytes_bf16 == 2 && model.bytes_fp32 == 4,
         "known window requires a Qwen contract inside the row-kernel envelope");
+    window_require(!serial.moe_expansion.active(), "MoE expansion does not support known-prefix windows");
     // The serial limit follows the resolved rotary identity, independently of
     // the checkpoint's native maximum and the allocated session context.
     window_require(serial.execution_identity && serial.kernel_plan_identity && serial.logical_rows == 1 &&
@@ -1131,6 +1132,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
 
 void validate_compiled_known_prefix_window(
     const CompiledKnownPrefixWindow& window, const CompiledSerialExecution& serial) {
+    window_require(!serial.moe_expansion.active(), "MoE expansion does not support known-prefix windows");
     window_require(serial.logical_rows == 1 && serial.request_concurrency == 1 && !serial.device_graph_inputs &&
         serial.execution_identity != 0 && serial.kernel_plan_identity != 0 &&
         serial.bindings.bindings.size() == serial.execution.steps.size(), "known window source is not a complete serial plan");

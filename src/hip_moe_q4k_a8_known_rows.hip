@@ -53,6 +53,7 @@
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "strix/moe/routed_window_batch.hpp"
+#include "moe_core/slot_sum.hpp"
 #include "moe_core/hip_h32.hpp"
 #include "strix/moe_a8_down_contract.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -245,7 +246,7 @@ __device__ __forceinline__ float paired(Coefficient q,int4 a0,int4 a1,int s0,int
 // already have set it, and skipping on it would make the written bytes depend on CTA order.
 constexpr unsigned projection_nonfinite=8U;
 // The public component does not trust caller-provided device CSR contents.
-// Admit the complete <=80 assignment permutation before any projection CTA.
+// Admit the complete assignment permutation before any projection CTA.
 #if STRIX_KR_PART(0)  // launched by enqueue
 __global__ void admit_csr(DeviceRows view,DeviceCsr csr,unsigned rows,unsigned experts,unsigned top_k) {
     if(threadIdx.x) return;
@@ -264,21 +265,25 @@ __global__ void admit_csr(DeviceRows view,DeviceCsr csr,unsigned rows,unsigned e
             if(e<experts)bad|=csr.offsets[e]==csr.offsets[e+1U];
         }
     }
-    bool seen[80]={};
+    // The row table can describe a union of windows. Each batch must fit
+    // the staged projections below, and the permutation covers the whole union.
+    unsigned seen[(max_assignments + 31U) / 32U]={};
+    bad |= count > max_assignments;
     if(!bad) for(unsigned b=0;b<batches;++b) {
         const auto begin=csr.begins[b],end=csr.begins[b+1U],e=csr.experts[b];
-        if(e>=experts||begin>=end||end>count||end-begin>rows||(b&&e<csr.experts[b-1U])){bad=true;break;}
+        if(e>=experts||begin>=end||end>count||end-begin>rows||end-begin>8U||(b&&e<csr.experts[b-1U])){bad=true;break;}
         if(begin<csr.offsets[e]||end>csr.offsets[e+1U]){bad=true;break;}
         for(unsigned a=begin;a<end;++a) {
             const auto r=csr.rows[a],slot=csr.slots[a];
             if(r>=rows||slot>=top_k){bad=true;break;}
             const auto key=r*top_k+slot;
-            if(seen[key]||view.routes[r][slot]!=e){bad=true;break;}
-            seen[key]=true;
+            const auto bit=1U<<(key%32U);
+            if((seen[key/32U]&bit)||view.routes[r][slot]!=e){bad=true;break;}
+            seen[key/32U]|=bit;
         }
         if(bad)break;
     }
-    if(!bad)for(unsigned a=0;a<count;++a)bad|=!seen[a];
+    if(!bad)for(unsigned a=0;a<count;++a)bad|=(seen[a/32U]&(1U<<(a%32U)))==0U;
     if(bad) {
         atomicOr(csr.summary,invalid_route);
         for(unsigned r=0;r<rows;++r)atomicOr(view.status[r],invalid_route);
@@ -1821,7 +1826,7 @@ Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51
     if(rows.size()!=2U&&!moe_core::decode_cohort_union_rows(rows.size(),max_cohort_union_rows))
         throw std::invalid_argument("A8 CSR gate/up requires R2/R4/R8 or a cohort union of 4..128 rows");
     // validate() admits the C1 envelope (I <= 1536, K <= 16); the multi-row forms keep the Qwen bounds: LDS [Rows][max_rows]
-    // and admit_csr's 8 x max_top_k assignment table. Widening them is the window/prefill geometry lift, not this guard.
+    // and the ten-slot device plan. Exact unions use a separate launch contract.
     if(request.shape.rows>max_rows||request.shape.top_k>max_top_k)
         throw std::invalid_argument("A8 multi-row forms admit I <= 640 and K <= 10 only");
     // The bound of the all-rows staging form (project_csr); cohort unions run the window kernels only.
@@ -2358,7 +2363,7 @@ static bool w4a4_rot(const ::strix::moe_core::grouped_iu4_g64::LayerImage& im) {
 // Slots per row the W4A4 pass admits: the CSR plan packs assignments at PrefillCsrPolicy::kTopK (10) per pool row, so a call
 // of `count` rows x top_k needs ceil(count * top_k / 10) pool rows (checked per call against csr_mw_blocks_max, as for the
 // K-quant envelope which already runs top-16); the callers reserve those rows (reserve_prefill_pools(ceil(rows*top_k/10))).
-static constexpr unsigned w4a4_max_top_k=16U;
+static constexpr unsigned w4a4_max_top_k=moe::kMaxExpandedTopK;
 // Geometry: the chain forms are bound for the class list (i4::supported); the rot form takes any pair of widths the shared
 // binding supports (grouped_iu4a4_csr::supported: multiples of 128). A call outside the list needs a rot image (checked at
 // the enqueue, w4a4_geometry_ok).
@@ -2381,7 +2386,7 @@ bool prefill_w4a4_route(const Request& request,unsigned count,unsigned down_type
     if(!prefill_w4a4_supported(request,count))return false;
     if(down_a4)return true;
     const auto& shape=request.shape;
-    return form==3&&(down_type==12U||down_type==13U||down_type==14U||shape.top_k>10U||shape.rows>max_rows||
+    return form==3&&(down_type==12U||down_type==13U||down_type==14U||shape.top_k>max_top_k||shape.rows>max_rows||
         std::isfinite(request.swiglu_limit))&&kquant_f16_weights_supported(request.gate_type,request.up_type,down_type)&&
         kquant_f16_geometry_supported({shape.hidden,shape.rows,shape.experts,shape.top_k});
 }
@@ -2907,7 +2912,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     // The caller selected the integer W4A4 body for this layer (expert_gemm_select) and bound its image.
     if(w4a4&&w4a4->down_a4){detail::enqueue_prefill_w4a4(request,rows,count,clear_words,*w4a4,stream);return;}
     // K-quant down, top_k > 10, expert rows > 640 or a SwiGLU clamp: the K-quant envelope (plain f16x schedule).
-    if(form==kquant_gate_a8_form||form==kquant_bf16_code_form||form==kquant_bf16_activation_form||down_type==12U||down_type==13U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
+    if(form==kquant_gate_a8_form||form==kquant_bf16_code_form||form==kquant_bf16_activation_form||down_type==12U||down_type==13U||down_type==14U||request.shape.top_k>max_top_k||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
         detail::enqueue_prefill_kquant(request,rows,count,clear_words,gate,up,down_type,down_weights,stream,form,w4a4);
         return;
     }
@@ -2918,7 +2923,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                   (request.gate_type!=12U&&!q5k&&!q20)||(gsq_a8::down_type(down_type)&&!q20)))||
        (h32 && (form!=3 || rows.route_bf16 || rows.route_i8))||
        !gate||!up||!down_weights||
-       count<16U||count%8U||count>q51_known_rows::prefill_max_rows||request.shape.top_k>10U||request.shape.experts>512U||
+       count<16U||count%8U||count>q51_known_rows::prefill_max_rows||request.shape.top_k>max_top_k||request.shape.experts>512U||
        request.shape.hidden>max_hidden||request.shape.hidden%256U||request.shape.rows>max_rows||request.shape.rows%128U||
        request.shape.hidden%64U)
         throw std::invalid_argument("A8 prefill geometry/format is invalid");
@@ -3736,21 +3741,15 @@ __global__ void prefill_merge_check_kernel(PrefillRows v,unsigned* header,unsign
         // Some fused value was non-finite: run the merge kernel's chain itself (same dots, order, instruction), so the
         // header/status race outcome follows the serial merge.
         const float* raw=at(v.rawdots,row);const float* w=at(v.route_weights,row);
-        float dots[10];
-#pragma unroll
-        for(unsigned slot=0;slot<10U;++slot)if(slot<top_k)dots[slot]=raw[static_cast<std::uint64_t>(slot)*hidden+out];
-        current=0.0F;
-#pragma unroll
-        for(unsigned slot=0;slot<10U;++slot)if(slot<top_k) {
-            const float weight=w[slot];
-            asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
-        }
+        current=moe_core::ordered_slot_sum(raw,w,hidden,out,top_k);
         acc_row[out]=current;
     } else current=acc_row[out];
     if((__float_as_uint(current)&0x7fffffffU)>=0x7f7f8000U){atomicOr(status,8U);atomicOr(header,8U);}
 }
 } // namespace
 void enqueue_prefill_merge_check(const PrefillRows& rows,unsigned count,unsigned hidden,unsigned experts,unsigned top_k,hipStream_t stream) {
+    if (!top_k || top_k > moe::kMaxExpandedTopK || top_k > experts)
+        throw std::invalid_argument("MoE prefill merge exceeds the routed slot capacity");
     const unsigned* flag=fuse_counter_pool()+static_cast<std::size_t>(count)*(hidden/256U);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_merge_check_kernel,dim3((hidden+255U)/256U,count),dim3(256),0,stream,rows,rows.csr.summary,hidden,experts,top_k,flag);
     hip_check(hipGetLastError(),"fused merge check");
@@ -4089,7 +4088,7 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
 static bool kquant_prompt_w4a4_ready(const KQuantPromptRows& p) noexcept {
     namespace i4=::strix::moe_core::grouped_iu4_g64;
     if(!p.w4a4)return true;
-    if(!i4::supported(p.hidden,p.intermediate)||p.top_k>10U||p.experts>512U)return false;
+    if(!i4::supported(p.hidden,p.intermediate)||p.top_k>max_top_k||p.experts>512U)return false;
     const unsigned chunk=std::min(p.rows,moe_prompt_pass::reserved_rows(p.rows,kquant_prompt_pass_rows())),assignments=chunk*p.top_k;
     const auto& w=w4a4_scratch();
     return w.base&&std::max(i4::workspace(chunk,assignments,w4a4_max_tiles(assignments,p.experts,i4::tile_rows(1)),p.hidden,

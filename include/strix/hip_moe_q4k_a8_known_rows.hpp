@@ -13,12 +13,12 @@ namespace strix::moe_q4k_a8::known_rows {
 // Rows of one window union: verify windows of 2/4/8 rows, cohort unions of several sessions' windows
 // (16 or 32 rows; down batches of at most 8 assignments, or opt-in 16 at R16). The kernels take these
 // per-row tables by value.
-inline constexpr unsigned max_union_rows = 32U, max_assignments = max_union_rows * 10U;
+inline constexpr unsigned max_union_rows = 32U, max_assignments = max_union_rows * max_top_k;
 // Wide cohort unions (33..128 rows): the same kernels and batches (the expert weights still stream once
 // for every row of the union), the per-row tables as pointer columns in the union workspace
 // (q51_known_rows::ScratchLayout::tables, `rows` entries per column).
 inline constexpr unsigned max_cohort_union_rows = q51_known_rows::decode_max_rows,
-    max_cohort_assignments = max_cohort_union_rows * 10U;
+    max_cohort_assignments = max_cohort_union_rows * max_top_k;
 // Workspace table columns: the window prologue and gate/up/down rows [0, 16), the routed rows launcher [16, 32).
 enum RowTableColumn : unsigned {
     column_input = 0U, column_routes, column_route_weights, column_codes, column_deltas, column_sums, column_status,
@@ -48,7 +48,7 @@ inline constexpr std::string_view organization_identity =
 void preflight(const Request&, std::span<const Bindings>,
     const q51_known_rows::Workspace&, hipStream_t);
 // One bounded device CSR admission, then packed gate/up loads shared across
-// each <=R assignment tile. Both output chains retain the incumbent FP order.
+// each assignment tile (at most eight rows). Both output chains retain the incumbent FP order.
 // No quantization, clear, allocation, synchronization, SiLU or publication.
 // Every owner/descriptor and the explicit eager stream remain retained and
 // exclusively leased until quiescence, including after any enqueue exception.

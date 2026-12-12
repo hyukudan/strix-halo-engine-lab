@@ -2,6 +2,7 @@
 
 #include "strix/known_prefill_limits.hpp"
 #include "strix/moe/activation_policy.hpp"
+#include "strix/moe/slot_capacity.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -12,13 +13,13 @@
 #include "strix/levers.hpp"
 
 namespace strix::moe_q4k_a8 {
-inline constexpr std::uint32_t max_hidden = 2560, max_rows = 640, max_experts = 512, max_top_k = 10;
-// max_rows / max_top_k bound the multi-row forms (window, prefill): LDS [Rows][max_rows] and admit_csr's 8 x 10
-// assignment table. The C1 forms (project, down_activation_quantize, down_rawdots*) take their grid from the shape and
+inline constexpr std::uint32_t max_hidden = 2560, max_rows = 640, max_experts = 512, max_top_k = moe::kMaxA8WindowTopK;
+// max_rows / max_top_k bound the packed multi-row forms (LDS staging and assignment tables).
+// The C1 forms (project, down_activation_quantize, down_rawdots*) take their grid from the shape and
 // size LDS by max_hidden (gate/up) or c1_max_rows (K-quant down), so their envelope is the geometry presets below.
 struct Geometry { std::uint32_t hidden, intermediate, experts, top_k; };
 inline constexpr Geometry qwen_geometry{2560, 640, 512, 10};  // Qwen MoE canonical H/I/E/K
-inline constexpr std::uint32_t c1_max_rows = 1536, c1_max_top_k = 16;
+inline constexpr std::uint32_t c1_max_rows = 1536, c1_max_top_k = moe::kMaxExpandedTopK;
 static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= max_top_k);
 // A geometry fits the C1 envelope when this holds (a model package static-asserts its own geometry with it).
 [[nodiscard]] constexpr bool fits_c1(const Geometry& g) {

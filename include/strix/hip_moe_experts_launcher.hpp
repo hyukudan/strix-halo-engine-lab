@@ -72,6 +72,7 @@ struct HipMoeExpertsLauncherConfig {
     bool prompt_moe_h32 = false;
     // RoutePrune (FAST, default off): the lowest-weight route assignments leave the prefill route plan (moe_route_prune.hpp).
     moe_core::RoutePrune prefill_moe_route_prune{};
+    moe::Expansion expansion{};
 };
 
 // q4mtp-moe / q4pf-moe: the known-window routed rows profile without A8 (moe_experts_known_window_rows_*), bitwise the

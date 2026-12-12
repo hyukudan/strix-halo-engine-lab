@@ -5,6 +5,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +31,43 @@ public:
     Device& operator=(const Device&) = delete;
     T* data = nullptr;
 };
+
+void validate_expanded_routes() {
+    constexpr auto capacity = strix::moe::kMaxExpandedTopK + 1U;
+    Device<float> live(experts), weights(capacity);
+    Device<std::uint32_t> ids(capacity), status(1);
+    std::array<float, experts> logits{};
+    std::array<float, capacity> out{};
+    std::array<std::uint32_t, capacity> selected{};
+    for (const auto k : {10U, 12U, 16U}) {
+        for (const auto scale : {strix::moe::NormScale::none, strix::moe::NormScale::eq4}) {
+            const auto plan = strix::moe::resolve_expansion(top_k, k, experts, scale);
+            for (const bool invalid : {false, true}) {
+                // -inf in the tail must invalidate even an otherwise uniform selection.
+                logits.back() = invalid ? -std::numeric_limits<float>::infinity() : 0.0F;
+                out.fill(-17.0F);
+                selected.fill(0xdeadbeefU);
+                check(hipMemcpy(live.data, logits.data(), sizeof(logits), hipMemcpyHostToDevice));
+                check(hipMemcpy(weights.data, out.data(), sizeof(out), hipMemcpyHostToDevice));
+                check(hipMemcpy(ids.data, selected.data(), sizeof(selected), hipMemcpyHostToDevice));
+                strix::router_validation_fixture_select(live.data, experts, k, ids.data, weights.data,
+                                                        status.data, nullptr, nullptr, plan);
+                std::uint32_t result = 2U;
+                check(hipMemcpy(&result, status.data, sizeof(result), hipMemcpyDeviceToHost));
+                check(hipMemcpy(out.data(), weights.data, sizeof(out), hipMemcpyDeviceToHost));
+                check(hipMemcpy(selected.data(), ids.data, sizeof(selected), hipMemcpyDeviceToHost));
+                if (result != static_cast<std::uint32_t>(invalid) || out[k] != -17.0F || selected[k] != 0xdeadbeefU)
+                    throw std::runtime_error("expanded status or shared-gate boundary changed");
+                const float expected = scale == strix::moe::NormScale::eq4 ? 0.125F : 1.0F / static_cast<float>(k);
+                for (std::uint32_t i = 0; i < k; ++i) {
+                    if (invalid ? (selected[i] != experts || out[i] != 0.0F)
+                                : (selected[i] != i || !(std::abs(out[i] - expected) < 1e-7F)))
+                        throw std::runtime_error("expanded FP32 route or invalid-row sentinel differs");
+                }
+            }
+        }
+    }
+}
 
 void validate_routes() {
     strix::moe_route_known_window_rows_launch({}, {});
@@ -247,6 +285,7 @@ int main(int argc, char** argv) try {
     const std::string_view arm = argc > 1 ? argv[1] : "compare";
     if (argc == 2 && arm == "--route-validation") {
         validate_routes();
+        validate_expanded_routes();
         return 0;
     }
     const std::string_view format = argc > 2 ? argv[2] : "both";

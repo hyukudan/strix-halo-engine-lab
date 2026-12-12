@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x664ccab8340f4f97ULL},
+{"CMakeLists.txt", 0x0248e05985364504ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x0fd0fc416943302fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -334,7 +334,7 @@
 {"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0x6a5cba8d6ececab2ULL},
 {"src/moe_core/hip_moe_gsq_weights.inc", 0xd960fad228155111ULL},
 {"src/moe_core/hip_moe_gsq_wmma_prefill.inc", 0xd7cc6706983edc5dULL},
-{"src/moe_core/hip_moe_prefill_core2.inc", 0x9c50870499d859e6ULL},
+{"src/moe_core/hip_moe_prefill_core2.inc", 0xf712a113feeaac96ULL},
 {"src/moe_core/hip_moe_prefill_da16.inc", 0xb4668041305b4fa4ULL},
 {"src/moe_core/hip_moe_prefill_g3.inc", 0xd907dfa8b0d46c6bULL},
 {"src/moe_core/hip_moe_prefill_p1.inc", 0xa7428979e4d58c7dULL},
@@ -366,7 +366,7 @@
 {"src/moe_core/r1_route.hpp", 0xdeeb6fc69b6df138ULL},
 {"src/moe_core/r1_tail.hpp", 0x9055496ce35bb0acULL},
 {"src/moe_core/reference.hpp", 0xa461f2c508545b2cULL},
-{"src/moe_core/route.hpp", 0xfdb11185a5967655ULL},
+{"src/moe_core/route.hpp", 0xce91d56869641196ULL},
 {"src/moe_core/route_block_scores.hpp", 0x18c5f8e5b58d6d85ULL},
 {"src/moe_core/route_plan_r1.hpp", 0xe84fb0b8387a6ff7ULL},
 {"src/moe_core/route_prune.hpp", 0x4e1157b191c2f93bULL},
@@ -382,6 +382,7 @@
 {"src/moe_core/shared_router_gate.hpp", 0xa9aa624f71c8bd59ULL},
 {"src/moe_core/short_persistent_plan.hpp", 0x6eaf82c14078e04dULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
+{"src/moe_core/slot_sum.hpp", 0x264a844039b8c775ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
 {"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
 {"src/serve/adaptive_cluster.cpp", 0xcd56e84e0ae8b154ULL},
