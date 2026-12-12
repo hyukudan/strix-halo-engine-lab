@@ -40,7 +40,8 @@ struct Args {
     std::string decode_latent,model,prompt,te_pack,output="image.png",vae,dit,tokenizer,pdd;
     std::string transport="usb4gpu";
     std::uint32_t width=1024,height=1024,seed=42,world=1,rank=0,requests=1;
-    bool inspect=false,fast_vae=false,fast_sparse=false,dist=false,attn_2p15=false,latent_only=false;
+    v::ImageDecoder decoder = v::ImageDecoder::fp32_host;
+    bool inspect=false,fast_sparse=false,dist=false,attn_2p15=false,latent_only=false;
     bool eager_prepare=true,vae_parallel=true;
     // sequence pair: tail row share of the split K/V schedule (0: one message per block), per-block exposure
     // receipts; TE before (not alongside) DiT residency; VAE loaded after (not during) sampling
@@ -57,6 +58,7 @@ std::uint32_t integer(const std::string& s) {
 }
 Args parse(int argc,char** argv) {
     Args a;
+    bool decoder_selected = false;
     for(int i=1;i<argc;++i) {
         const std::string k=argv[i];
         auto val=[&]() { if(i+1>=argc) throw std::invalid_argument("missing option value"); return std::string(argv[++i]); };
@@ -77,9 +79,15 @@ Args parse(int argc,char** argv) {
         else if(k=="--pair-timing") a.pair_timing=true; else if(k=="--serial-te") a.serial_te=true; else if(k=="--serial-vae") a.serial_vae=true;
         else if(k=="--transport") { a.transport=val(); if(a.transport!="usb4auto" && a.transport!="usb4gpu" && a.transport!="usb4-host") throw std::invalid_argument("image transport must be usb4auto, usb4gpu or usb4-host"); }
         else if(k=="--print-config") a.inspect=true; else if(k=="--decode-latent") a.decode_latent=val(); else if(k=="--latent-only") a.latent_only=true;
-        else if(k=="--fast-vae-fp16") a.fast_vae=true; else if(k=="--fast-sparse") a.fast_sparse=true;
+        else if(k=="--fast-vae-fp16" || k=="--vae-fp32-gpu" || k=="--vae-fp32-host") {
+            const auto decoder = k=="--fast-vae-fp16" ? v::ImageDecoder::fp16 :
+                                 k=="--vae-fp32-gpu" ? v::ImageDecoder::fp32_gpu : v::ImageDecoder::fp32_host;
+            if (decoder_selected && decoder != a.decoder) throw std::invalid_argument("select one image VAE path");
+            a.decoder = decoder;
+            decoder_selected = true;
+        } else if(k=="--fast-sparse") a.fast_sparse=true;
         else if(k=="--dist") a.dist=true; else if(k=="--attn-score-2p15") a.attn_2p15=true;
-        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--vae-parallel auto|off] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dist] [--fast-vae-fp16] [--fast-sparse] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32 (host VAE only)]\n"; std::exit(0); }
+        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--vae-parallel auto|off] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
         else throw std::invalid_argument("unknown image option");
     }
     a.work=d::image_work(a.parallel,a.requests,a.seed,a.world,a.rank);
@@ -106,8 +114,49 @@ Args parse(int argc,char** argv) {
     }
     return a;
 }
+const char* decoder_name(v::ImageDecoder decoder) {
+    if (decoder == v::ImageDecoder::fp16) return "FAST-image-vae-fp16-v1";
+    if (decoder == v::ImageDecoder::fp32_gpu) return "image-vae-fp32-gpu-products-v1";
+    return "image-vae-fp32-host-v1";
+}
+
+// One checkpoint inventory per request group. The optional encoder is
+// released after the references. Only the selected decoder becomes resident.
+struct ImagePipeline {
+    explicit ImagePipeline(const std::string& path) : vae(path) {}
+    v::ImageVae vae;
+#ifdef STRIX_H3_IMAGE_HIP
+    std::unique_ptr<v::GpuDecoder> fast;
+#endif
+    void prepare(const Args& a) {
+        if (a.decoder == v::ImageDecoder::fp32_host) {
+            vae.prepare_decoder();
+            return;
+        }
+#ifdef STRIX_H3_IMAGE_HIP
+        if (a.decoder == v::ImageDecoder::fp16) fast = std::make_unique<v::GpuDecoder>(a.vae, 24, true, true);
+        else v::prepare_gpu_image(vae);
+#else
+        throw std::invalid_argument("selected image VAE requires an H3 HIP build");
+#endif
+    }
+    v::ImageVae::TileFn tile_fn() {
+#ifdef STRIX_H3_IMAGE_HIP
+        if (fast) return [this](const auto& pq, int h, int w) {
+            v::H16 x(pq.size());
+            for (std::size_t i = 0; i < x.size(); ++i) x[i] = v::f2h(pq[i]);
+            const auto p = fast->decode_call(x, 1, h, w);
+            std::vector<float> f(p.size());
+            for (std::size_t i = 0; i < f.size(); ++i) f[i] = v::h2f(p[i]);
+            return f;
+        };
+#endif
+        return {};
+    }
+};
+
 struct Pixels { int h=0,w=0; std::vector<float> rgb,chw; };
-Pixels read_png(const std::string& file) {
+[[maybe_unused]] Pixels read_png(const std::string& file) {
 #ifdef STRIX_H3_IMAGE_PNG
     png_image image{}; image.version=PNG_IMAGE_VERSION;
     if(!png_image_begin_read_from_file(&image,file.c_str())) throw std::runtime_error("reference PNG header failed");
@@ -118,7 +167,7 @@ Pixels read_png(const std::string& file) {
     std::vector<png_byte> raw(PNG_IMAGE_SIZE(image));
     if(!png_image_finish_read(&image,nullptr,raw.data(),0,nullptr)) throw std::runtime_error("reference PNG decode failed");
     Pixels p; p.h=int(image.height);p.w=int(image.width);p.rgb.resize(raw.size());p.chw.resize(raw.size());
-    for(std::size_t i=0;i<raw.size();++i) { p.rgb[i]=float(raw[i])/255; p.chw[(i%3)*std::size_t(p.h)*p.w+i/3]=p.rgb[i]; }
+    for(std::size_t i=0;i<raw.size();++i) { p.rgb[i]=float(raw[i])/255; p.chw[(i%3)*std::size_t(p.h)*std::size_t(p.w)+i/3]=p.rgb[i]; }
     return p;
 #else
     (void)file; throw std::runtime_error("PNG reference input requires a build with libpng");
@@ -133,7 +182,7 @@ void write_f32(const std::string& name,const std::vector<float>& values) {
     std::ofstream f(name,std::ios::binary); f.write(reinterpret_cast<const char*>(values.data()),std::streamsize(values.size()*4));
     if(!f) throw std::runtime_error("image receipt write failed");
 }
-std::string request_output(const Args& a,std::uint32_t index) {
+[[maybe_unused]] std::string request_output(const Args& a,std::uint32_t index) {
     if(a.requests==1) return a.output;
     const std::filesystem::path p(a.output);
     return (p.parent_path()/(p.stem().string()+".request-"+std::to_string(index)+p.extension().string())).string();
@@ -162,19 +211,22 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     std::vector<Pixels> refs; std::vector<b::RefBlock> shapes;
     for(const auto& file:a.refs) { refs.push_back(read_png(file)); const auto& p=refs.back();shapes.push_back({b::RefBlock::image,1,unsigned(p.h/16),unsigned(p.w/16),0}); }
     std::vector<float> conditions;
+    std::unique_ptr<ImagePipeline> image;
+    if (!refs.empty() || !a.latent_only) image = std::make_unique<ImagePipeline>(a.vae);
     if(!refs.empty()) {
-        v::ImageVae vae(a.vae);
+        auto& vae = image->vae;
         std::unique_ptr<v::enc::GpuEncoder> fast;
-        if(a.fast_vae) fast=std::make_unique<v::enc::GpuEncoder>(a.vae);
+        if(a.decoder==v::ImageDecoder::fp16) fast=std::make_unique<v::enc::GpuEncoder>(a.vae);
         v::ImageVae::TileFn fn;
         if(fast) fn=[&](const auto& tile,int h,int w) { const auto m=fast->moments(v::enc::normalize_pixels(tile,h,w)); std::vector<float> f(m.v.size());for(std::size_t i=0;i<f.size();++i)f[i]=v::h2f(m.v[i]);return f; };
         for(const auto& p:refs) {
             const auto z=vae.encode(p.chw,p.h,p.w,fn);
             // Each reference restarts the conditioning augmentation RNG, as the shared payload policy specifies.
-            b::TorchCpuGenerator rng(0); const auto noise=rng.randn(std::size_t(p.h/32)*(p.w/32)*96);
+            b::TorchCpuGenerator rng(0); const auto noise=rng.randn(std::size_t(p.h/32)*std::size_t(p.w/32)*96);
             const auto rows=b::cond_video_rows(z.data(),1,unsigned(p.h/16),unsigned(p.w/16),b::kVisualCondT,noise.data());
             conditions.insert(conditions.end(),rows.begin(),rows.end());
         }
+        vae.release_encoder();
     }
     stage("reference_vae",stage_start);stage_start=std::chrono::steady_clock::now();
     std::vector<std::uint16_t> text; std::vector<std::int64_t> tags;
@@ -185,7 +237,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         const auto pres=te::present(*tok,prompt,0,items);
         auto encoder=te::TextEncoder::load(a.te_pack,50);
         std::unique_ptr<te::VisionTower> vision;
-        std::vector<te::Frames> frames;std::vector<te::Patches> patches;
+        std::vector<te::Frames> frames;
         if(!refs.empty()) vision=te::VisionTower::load(a.te_pack);
         const auto processor_path=a.model+"/processor/preprocessor_config.json";
         const auto processor=std::filesystem::exists(processor_path)?b::read_json_file(processor_path):
@@ -201,11 +253,11 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             if(values.size()!=3 || std::any_of(values.begin(),values.end(),[](const auto& value){return value.num()!=0.5;}))
                 throw std::invalid_argument("image: unsupported vision normalization");
         }
-        for(const auto& p:refs) { frames.push_back({1,p.h,p.w,p.rgb,int(min_pixels),int(max_pixels)});patches.push_back(te::make_patches(frames.back())); }
-        const auto hidden=te::encode_presented(*encoder,vision.get(),pres,frames);
-        text=narrow(hidden);
-        const auto layout=te::expand_layout(pres.ids,patches);
-        tags.assign(layout.tags.begin(),layout.tags.end());
+        for (auto& p : refs) frames.push_back({1, p.h, p.w, std::move(p.rgb), int(min_pixels), int(max_pixels)});
+        std::vector<std::int32_t> presented_tags;
+        const auto hidden = te::encode_presented(*encoder, vision.get(), pres, frames, {}, nullptr, nullptr, &presented_tags);
+        text = narrow(hidden);
+        tags.assign(presented_tags.begin(), presented_tags.end());
     }; // TE and vision residency end inside run_te.
     // Sequence pair and eager single node: TE runs on its own thread while the DiT checkpoint is read and made resident
     // (the same TE and DiT arithmetic; peak memory holds both). The admission check keeps the free memory seen before
@@ -270,16 +322,14 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     std::size_t free_bytes=free_before,total_bytes=total_before;
     if(!te_alongside && hipMemGetInfo(&free_bytes,&total_bytes)!=hipSuccess) throw std::runtime_error("image: memory inspection failed");
     const std::uint64_t latent_hold=a.latent_only?0:std::uint64_t(a.work.requests.size())*24*(a.height/16)*(a.width/16)*sizeof(float);
-    if(L.seq_len>(1U<<20) || b::ImageConfig::conservative_bytes(L.seq_len)+latent_hold>free_bytes)
-        throw std::runtime_error("image: packed sequence exceeds conservative memory/attention admission; reduce reference area explicitly");
-    // VAE (host head + FAST decoder) loads on a thread during sampling; decoding waits for it (--serial-vae: after
-    // the DiT is released, as before). Off in the sequence pair until measured there.
-    struct VaeSet { std::unique_ptr<v::ImageVae> host; std::unique_ptr<v::GpuDecoder> fast; };
-    auto load_vae=[&a] { VaeSet s;s.host=std::make_unique<v::ImageVae>(a.vae);
-        if(a.fast_vae) s.fast=std::make_unique<v::GpuDecoder>(a.vae,24,true,true);
-        return s; };
-    const bool vae_alongside=!a.latent_only && !a.work.sequence && !a.serial_vae;
-    std::future<strix::h3::Timed<VaeSet>> vae_job;
+    const auto vae_load = a.latent_only ? 0 : image->vae.plan().load_bytes(a.decoder);
+    const bool want_overlap = !a.latent_only && !a.work.sequence && !a.serial_vae;
+    const bool vae_alongside = b::ImageConfig::admit_overlap(L.seq_len, free_bytes, latent_hold, vae_load, want_overlap);
+    std::cout << "{\"image_vae\":\"" << decoder_name(a.decoder) << "\",\"load_bytes\":" << vae_load
+              << ",\"alongside_dit\":" << (vae_alongside ? "true" : "false")
+              << ",\"overlap_declined\":" << (want_overlap && !vae_alongside ? "true" : "false") << "}\n";
+    auto load_vae = [&] { image->prepare(a); };
+    std::future<strix::h3::Timed<void>> vae_job;
     {
         if(!forward_owner) forward_owner=std::make_unique<b::DeviceForward>(g);
         auto& forward=*forward_owner;
@@ -307,7 +357,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                 // Agree BEFORE direct setup or size-dependent collectives. usb4auto is the
                 // GPU-preferred alias; usb4-host is an explicit diagnostic off switch.
                 const std::array<std::uint64_t,21> setup={0x4833495331370002ULL,split_tail,a.width,a.height,a.seed,L.seq_len,
-                    hash(text),hash(conditions),hash(cfg.sigmas),std::uint64_t(a.fast_vae),std::uint64_t(a.attn_2p15),
+                    hash(text),hash(conditions),hash(cfg.sigmas),std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),
                     a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),hash(g.inv_freq),
                     hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags),
                     std::uint64_t(a.transport!="usb4-host"),sizeof(float)};
@@ -328,13 +378,13 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                 std::cerr<<"image transport: "<<receipt<<'\n';
                 const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
                 std::vector<std::size_t> sizes;
-                for(auto h:ty.len) for(auto w:tx.len) sizes.push_back(std::size_t(3)*h*w);
+                for(auto h:ty.len) for(auto w:tx.len) sizes.push_back(3U*std::size_t(h)*std::size_t(w));
                 const auto vae_bytes=d::ImageTileExchange(sizes).elements()*sizeof(float);
                 comm=std::make_unique<strix::dist::Communicator>(strix::dist::Group{a.rank,2,0x483349U,0x4833494d47ULL},std::move(transport),std::move(direct),std::max({split.message_bytes(),vae_bytes,std::size_t(1024)}));
                 comm->enable_direct_chunk_overlap();
                 std::cerr<<"image effective transport: "<<comm->transport_name()<<"; first direct chunk overlap on\n";
                 agree(std::array<std::uint64_t,17>{a.width,a.height,a.seed,L.seq_len,hash(text),hash(conditions),hash(cfg.sigmas),
-                    std::uint64_t(a.fast_vae),std::uint64_t(a.attn_2p15),a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),
+                    std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),
                     hash(g.inv_freq),hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags)},0x49U);
             }
             rank=std::make_unique<d::DeviceDistRank>(*model,split,d::Role{a.work.sequence?a.rank:0U,a.work.sequence?2U:1U,false},comm.get());
@@ -395,15 +445,13 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     stage("dit_load_prepare_refiner_sample",stage_start);stage_start=std::chrono::steady_clock::now();
     if(a.latent_only) { std::cout<<"{\"image_complete\":\"latent-only\",\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<"}"<<std::endl; return 0; }
     auto vae_set=(vae_job.valid()?std::move(vae_job):strix::h3::start_alongside(load_vae)).get();
-    v::ImageVae& vae=*vae_set.value.host;
-    std::unique_ptr<v::GpuDecoder> fast=std::move(vae_set.value.fast);
+    auto& vae = image->vae;
     // nested in vae_and_png (same start); decode+PNG = vae_and_png - vae_load. Alongside sampling: vae_load is the
     // load itself (hidden) and vae_load_wait the part left on the critical path.
     if(vae_alongside) { std::cout<<"{\"image_stage\":\"vae_load\",\"rank\":"<<a.rank<<",\"seconds\":"<<vae_set.seconds<<",\"alongside_dit\":true}\n";
         stage("vae_load_wait",stage_start); }
     else stage("vae_load",stage_start);
-    v::ImageVae::TileFn fn;
-    if(fast) fn=[&](const auto& pq,int h,int w) { v::H16 x(pq.size());for(std::size_t i=0;i<x.size();++i)x[i]=v::f2h(pq[i]);const auto p=fast->decode_call(x,1,h,w);std::vector<float> f(p.size());for(std::size_t i=0;i<f.size();++i)f[i]=v::h2f(p[i]);return f; };
+    const auto fn = image->tile_fn();
     v::ImageVae::TileDispatch dispatch;
     if(comm && a.vae_parallel) dispatch=[&](const auto& sizes,const auto& eval) {
         const d::ImageTileExchange layout(sizes);
@@ -446,20 +494,24 @@ int main(int argc,char** argv) try {
                  <<",\"transport\":\""<<(a.work.sequence?a.transport:"none")<<"\",\"transport_effective\":\""<<(a.work.sequence?"pending-pairing":"none")<<"\",\"dist_reference\":"<<(a.dist && !a.work.sequence?"true":"false")
                  <<",\"vae_parallel\":"<<(a.work.sequence && a.vae_parallel && !a.latent_only?"true":"false")
                  <<",\"dit\":\""<<operand<<"\",\"timestep\":\""<<timestep<<"\",\"attention\":\""<<(a.fast_sparse?"FAST-h3-attn-sparse-thr-v1":"h3-flash-dense")
-                 <<"\",\"attn_score_limit\":"<<(a.attn_2p15?"\"2^15-extended\"":"\"2^14\"")<<",\"vae\":\""<<(a.fast_vae?"FAST-image-vae-fp16-v1":"image-vae-fp32-host-v1")
+                 <<"\",\"attn_score_limit\":"<<(a.attn_2p15?"\"2^15-extended\"":"\"2^14\"")<<",\"vae\":\""<<decoder_name(a.decoder)
                  <<"\",\"qualification\":\"pending-native-and-fidelity\"}\n";
         return 0;
     }
-    if(!a.decode_latent.empty()) {  // host-only diagnostic: decode a saved normalized latent with the FP32 host VAE
+    if(!a.decode_latent.empty()) {  // Decode the same normalized latent with any selected path.
         std::ifstream f(a.decode_latent,std::ios::binary); if(!f) throw std::runtime_error("missing latent file");
         std::vector<float> z(std::size_t(24)*(a.height/16)*(a.width/16));
         f.read(reinterpret_cast<char*>(z.data()),std::streamsize(z.size()*4)); if(!f || f.peek()!=EOF) throw std::runtime_error("latent size mismatch");
         const auto t0=std::chrono::steady_clock::now();
-        v::ImageVae vae(a.vae); const auto pixels=vae.decode(z,int(a.height),int(a.width));write_f32(a.output+".rgb.f32",pixels);
+        ImagePipeline image(a.vae);
+        image.prepare(a);
+        const auto pixels = image.vae.decode(z, int(a.height), int(a.width), image.tile_fn());
+        write_f32(a.output+".rgb.f32",pixels);
         std::vector<std::uint8_t> rgb(pixels.size());const auto plane=std::size_t(a.height)*a.width;
         for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));
         strix::h3::io::write_png(a.output,rgb.data(),int(a.width),int(a.height));
-        std::cout<<"{\"image_stage\":\"host_vae_decode\",\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count()<<"}"<<std::endl;
+        std::cout<<"{\"image_stage\":\""<<(a.decoder==v::ImageDecoder::fp32_host?"host_vae_decode":"gpu_vae_decode")
+                 <<"\",\"vae\":\""<<decoder_name(a.decoder)<<"\",\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count()<<"}"<<std::endl;
         return 0;
     }
 #ifdef STRIX_H3_IMAGE_HIP

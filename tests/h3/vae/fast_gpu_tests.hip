@@ -30,20 +30,27 @@ void check(bool ok, const std::string& what) {
 
 // This mode uses the pre-existing decoder API so the identical test source can
 // also link against the parent revision for a byte-for-byte 2048 regression.
-int dump_2048(const std::string& weights, const std::string& output, bool distilled) {
+int dump_2048(const std::string& weights, const std::string& output, bool distilled, bool grouped) {
     std::ofstream file(output, std::ios::binary);
     const auto write = [&](const auto& v) {
         file.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * sizeof(v[0])));
     };
     if (distilled) {
         fast::GpuDecoder dec(weights);
-        H16 z(std::size_t(24) * 7 * 16 * 16);
+        // The small legacy case has 1802 rows. Exercise the large-M
+        // raster and partial spatial, temporal and 64-row groups as well.
+        const int h = grouped ? 25 : 16, w = grouped ? 27 : 16;
+        H16 z(24U * 7 * std::size_t(h) * std::size_t(w));
         for (std::size_t i = 0; i < z.size(); ++i) z[i] = f2h(float(int(i % 29) - 14) / 32);
-        write(dec.decode(z, 7, 16, 16));
+        const auto frames = dec.decode(z, 7, h, w);
+        if (frames.size() != 3U * std::size_t(dec.frames(7)) * std::size_t(h) * std::size_t(w) * 256 ||
+            !std::all_of(frames.begin(), frames.end(), [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("invalid FAST24 frames");
+        write(frames);
     } else {
         GpuDecoder dec(weights);
-        for (const auto [ny, nx] : {std::pair{2, 2}, std::pair{6, 10}, std::pair{8, 8}}) {
-            H16 in(std::size_t(24) * ny * nx);
+        for (const auto& [ny, nx] : {std::pair{2, 2}, std::pair{6, 10}, std::pair{8, 8}}) {
+            H16 in(24U * std::size_t(ny) * std::size_t(nx));
             for (std::size_t i = 0; i < in.size(); ++i) in[i] = f2h(float(int(i % 29) - 14) / 32);
             for (int stop : {0, 1, 36}) {
                 H16 residual;
@@ -60,7 +67,8 @@ int dump_2048(const std::string& weights, const std::string& output, bool distil
 // distilled video's windowed/temporal policy. No video fixture is needed.
 int image_case(const std::string& weights) {
     ImageVae host(weights);
-    const int width = host.head().x_embed.out, axes = width == 1024 ? 2 : 3;
+    const int width = host.decoder_width(), axes = width == 1024 ? 2 : 3;
+    check(!host.decoder_ready(), "validated image inventory has no resident host decoder");
     GpuDecoder dec(weights, 24, true, true);
     GpuDecoder plain(weights, 24, false, true);
     SafeTensors st(weights);
@@ -69,8 +77,8 @@ int image_case(const std::string& weights) {
     for (int i = 0; i < 24; ++i) layers.push_back(load_layer(st, i));
     check(width == 1024 || width == 2048, "image weight width admitted");
     // Square, rectangular, and Lp padding boundary (P=60 then P=64).
-    for (const auto [ny, nx] : {std::pair{2, 2}, std::pair{2, 4}, std::pair{6, 10}, std::pair{8, 8}}) {
-        std::vector<float> z(std::size_t(24) * ny * nx);
+    for (const auto& [ny, nx] : {std::pair{2, 2}, std::pair{2, 4}, std::pair{6, 10}, std::pair{8, 8}}) {
+        std::vector<float> z(24U * std::size_t(ny) * std::size_t(nx));
         for (std::size_t i = 0; i < z.size(); ++i) z[i] = float(int(i % 29) - 14) / 32.0F;
         const auto ref = host.decode(z, ny * 16, nx * 16);
         const auto got = host.decode(z, ny * 16, nx * 16, [&](const auto& pq, int h, int w) {
@@ -101,8 +109,9 @@ int image_case(const std::string& weights) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 4 && (!std::strcmp(argv[1], "--bytes-video") || !std::strcmp(argv[1], "--bytes-fast"))) {
-        try { return dump_2048(argv[2], argv[3], !std::strcmp(argv[1], "--bytes-fast")); }
+    const bool grouped = argc == 4 && !std::strcmp(argv[1], "--bytes-fast-grouped");
+    if (argc == 4 && (!std::strcmp(argv[1], "--bytes-video") || !std::strcmp(argv[1], "--bytes-fast") || grouped)) {
+        try { return dump_2048(argv[2], argv[3], grouped || !std::strcmp(argv[1], "--bytes-fast"), grouped); }
         catch (const std::exception& e) { std::printf("FAIL 2048 byte dump: %s\n", e.what()); return 1; }
     }
     if (argc == 3 && !std::strcmp(argv[1], "--image")) {
@@ -135,6 +144,16 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < zf.size(); ++i) z[i] = f2h(zf[i]);
     double sec = 0;
     const auto frames = dec.decode(z, 7, 16, 16, &sec);
+    const auto rgb = dec.decode_rgb(z, 7, 16, 16);
+    bool same = rgb.size() == frames.size();
+    const auto pixels = frames.size() / 3;
+    for (std::size_t i = 0; same && i < pixels; ++i)
+        for (std::size_t c = 0; c < 3; ++c) {
+            const float v = frames[c * pixels + i];
+            if (!std::isfinite(v) || rgb[i * 3 + c] != static_cast<std::uint8_t>(std::clamp(v * 255.0F, 0.0F, 255.0F)))
+                same = false;
+        }
+    check(same, "device RGB24 identical to planar conversion including the partial block");
     const Diff d = diff_f32(frames, fx.f32("frames_f32"));
     std::printf("  fast frames vs python fast: n=%zu max_abs=%.4g psnr=%.2f dB (%.2f s)\n", d.n, d.max_abs, d.psnr(1.0), sec);
     check(d.valid() && d.psnr(1.0) >= 60.0, "fast decoder frames PSNR >= 60 dB vs the python fast decoder, finite");
@@ -152,7 +171,7 @@ int main(int argc, char** argv) {
         for (auto& v : zr) v = f2h(nd(rng));
         double s = 0;
         const auto fr = dec.decode(zr, 37, 48, 84, &s);
-        bool finite = fr.size() == std::size_t(3) * dec.frames(37) * 768 * 1344;
+        bool finite = fr.size() == 3U * std::size_t(dec.frames(37)) * 768 * 1344;
         for (float f : fr) finite &= std::isfinite(f);
         std::printf("  real 37x48x84 fast decode: %d frames, %.1f s (one node)\n", dec.frames(37), s);
         check(finite, "real shape: finite frames");

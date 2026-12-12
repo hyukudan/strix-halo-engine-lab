@@ -15,6 +15,11 @@
 
 namespace strix::h3::vae {
 
+class ImageVae;
+// Keep host normalization, exponentials and blending. Only the eight-chain
+// FP32 matrix products move to the shared row GEMM.
+void prepare_gpu_image(ImageVae& vae);
+
 struct CallTiming { double embed_ms = 0, layers_ms = 0, head_ms = 0, total_ms = 0; };
 
 struct ChunkRange { int first = 0, last = 0; };  // temporal chunks [first, last)

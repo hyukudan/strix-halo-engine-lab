@@ -12,6 +12,14 @@ def run(binary):
         return json.loads(p.stdout) if valid else None
 
     assert invoke()["parallel"] == "request"
+    assert invoke()["vae"] == invoke("--vae-fp32-host")["vae"] == "image-vae-fp32-host-v1"
+    assert invoke("--vae-fp32-gpu")["vae"] == "image-vae-fp32-gpu-products-v1"
+    assert invoke("--fast-vae-fp16")["vae"] == "FAST-image-vae-fp16-v1"
+    assert invoke("--decode-latent", "x", "--vae-fp32-gpu")["vae"] == "image-vae-fp32-gpu-products-v1"
+    for first, second in [("--fast-vae-fp16", "--vae-fp32-gpu"), ("--vae-fp32-host", "--vae-fp32-gpu"),
+                          ("--fast-vae-fp16", "--vae-fp32-host")]:
+        invoke(first, second, valid=False)
+        invoke(second, first, valid=False)
     pair = invoke("--world", "2", "--rank", "1", "--attn-score-2p15")
     assert pair["parallel"] == "sequence" and pair["attn_score_limit"] == "2^15-extended"
     assert pair["transport"] == "usb4gpu" and pair["transport_effective"] == "pending-pairing"

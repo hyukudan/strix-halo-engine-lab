@@ -17,7 +17,7 @@ inline Vid tap_vid(const Fixture& fx, const std::string& name) {  // [1][C][T][H
     return m;
 }
 
-inline void encv_host_checks(const Weights& w, const std::string& root, bool require, int& failures,
+inline void encv_host_checks(const Weights& w, const std::string& root, bool require, int& failure_count,
                              void (*check)(bool, const std::string&), void (*report)(const char*, const Diff&)) {
     {
         bool r = false;
@@ -50,12 +50,12 @@ inline void encv_host_checks(const Weights& w, const std::string& root, bool req
         check(dz.bitwise(), "video latent assembly (5 per clip, last 3 dropped) of the reference moments bitwise");
     } else {
         std::printf("SKIPPED encv_small (no fixture)\n");
-        if (require) ++failures;
+        if (require) ++failure_count;
     }
     for (const char* fcase : {"encv", "encv_tiles"}) {
         if (!file_exists(root + "/" + fcase + "/manifest.json")) {
             std::printf("SKIPPED %s (no fixture)\n", fcase);
-            if (require) ++failures;
+            if (require) ++failure_count;
             continue;
         }
         const Fixture fx(root + "/" + fcase);
