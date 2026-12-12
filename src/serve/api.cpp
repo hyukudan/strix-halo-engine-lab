@@ -1491,11 +1491,20 @@ struct ApiService::Impl {
         out.constraint = spec;
         out.family = ticket->output();
         bool reasoning = spec && spec->starts_in_reasoning;
+        if (on_delta || on_text) ticket->track_visibility();
+        const auto publish_text = [&](const std::string& text) {
+            if (!on_text || text.empty()) return true;
+            if (!on_text(text)) return false;
+            ticket->visible_delta();
+            return true;
+        };
         // One named vector per delta: no temporary list outlives its use.
         const auto emit_delta = [&](ChatSplitter::Delta delta) {
             std::vector<ChatSplitter::Delta> one;
             one.push_back(std::move(delta));
-            return on_delta(one);
+            if (!on_delta(one)) return false;
+            ticket->visible_delta();
+            return true;
         };
         const auto emit = [&](const std::string& text) {
             if (reasoning) out.reasoning += text; else out.text += text;
@@ -1514,7 +1523,7 @@ struct ApiService::Impl {
         const auto family_content = [&](const std::string& text) {
             if (text.empty()) return;
             out.text += text;
-            const bool ok = on_delta ? emit_delta({false, text}) : !on_text || on_text(text);
+            const bool ok = on_delta ? emit_delta({false, text}) : publish_text(text);
             if (!ok) { ticket->cancel(); stopped = true; }
         };
         const auto family_deltas = [&] {
@@ -1556,7 +1565,7 @@ struct ApiService::Impl {
                     out.token_ids.push_back(id);
                     if ((on_text || on_delta) && !is_stop_token(id) && !stopped) {
                         const auto text = filter.push(utf8.push(tokenizer->token_bytes(id)));
-                        if (!text.empty()) { out.text += text; if (on_text && !on_text(text)) { ticket->cancel(); stopped = true; } }
+                        if (!text.empty()) { out.text += text; if (!publish_text(text)) { ticket->cancel(); stopped = true; } }
                     }
                     continue;
                 }
@@ -1582,7 +1591,7 @@ struct ApiService::Impl {
                 const auto text = filter.push(utf8.push(tokenizer->token_bytes(id)));
                 if (!text.empty()) {
                     out.text += text;
-                    if (on_text && !on_text(text)) { ticket->cancel(); stopped = true; }
+                    if (!publish_text(text)) { ticket->cancel(); stopped = true; }
                 }
                 if (filter.matched()) { out.matched = filter.match(); ticket->cancel(); stopped = true; }
             }
@@ -1598,7 +1607,7 @@ struct ApiService::Impl {
         } else if (spec && (spec->program || spec->thinking)) { if (!emit(utf8.flush())) ticket->cancel(); }
         else if (!out.matched.size()) {
             const auto tail = filter.push(utf8.flush()) + filter.finish();
-            if (!tail.empty()) { out.text += tail; if (on_text) on_text(tail); }
+            if (!tail.empty()) { out.text += tail; (void)publish_text(tail); }
         }
         if (config.timed_completion_envelope && !on_text && !on_delta) {
             auto visible = out.token_ids;
