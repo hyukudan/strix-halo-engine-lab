@@ -69,7 +69,7 @@ public:
     }
 
     void reset() override { discard(); }
-    void discard() noexcept override { staged_.clear(); trial_.reset(); }
+    void discard() noexcept override { staged_.clear(); trial_live_ = false; }
 
     std::uint32_t select(std::span<const float> row) override try {
         if (transform_.active()) {
@@ -89,9 +89,9 @@ public:
         }
         std::optional<std::uint32_t> forced;
         if (thinking_) {
-            if (!trial_) trial_ = state_->thinking;
-            if (trial_->terminal) throw MtpSelectionError("selection after constraint termination");
-            forced = trial_->forced_token(*thinking_);
+            if (!trial_live_) { trial_ = state_->thinking; trial_live_ = true; }
+            if (trial_.terminal) throw MtpSelectionError("selection after constraint termination");
+            forced = trial_.forced_token(*thinking_);
         }
         TokenDecision decision;
         if (forced) {
@@ -105,7 +105,7 @@ public:
         } else {
             decision.token = select_greedy_row(static_cast<std::uint32_t>(row.size()), row);
         }
-        if (thinking_) trial_->advance(*thinking_, decision.token, forced.has_value());
+        if (thinking_) trial_.advance(*thinking_, decision.token, forced.has_value());
         staged_.push_back({decision, forced.has_value()});
         return decision.token;
     } catch (const MtpSelectionError&) {
@@ -119,7 +119,8 @@ public:
     // rows: an allocation failure is a refusal of this request (MtpSelectionError, nothing staged, nothing committed)
     // and Receipt::publish() after the commit cannot fail. Only the newest sealed receipt may be published.
     std::unique_ptr<MtpSelectionReceipt> seal() override try {
-        return std::make_unique<Receipt>(state_, sampler_, std::exchange(staged_, {}), std::exchange(trial_, {}));
+        return std::make_unique<Receipt>(state_, sampler_, std::exchange(staged_, {}), std::move(trial_),
+                                         std::exchange(trial_live_, false));
     } catch (const std::bad_alloc&) {
         discard();
         throw MtpSelectionError("logit transform selection: no host memory to seal the window");
@@ -168,8 +169,9 @@ private:
         // detached node for every new token, and the reply's buckets grown for them (unobservable when the receipt
         // is dropped: no entry is added). May throw std::bad_alloc; it changes nothing the selection reads.
         Receipt(std::shared_ptr<State> state, std::shared_ptr<TokenSampler> sampler, std::vector<Pick> rows,
-                std::optional<ThinkingState> thinking)
-            : state_(std::move(state)), sampler_(std::move(sampler)), rows_(std::move(rows)), thinking_(std::move(thinking)) {
+                ThinkingState thinking, bool has_thinking)
+            : state_(std::move(state)), sampler_(std::move(sampler)), rows_(std::move(rows)), thinking_(std::move(thinking)),
+              has_thinking_(has_thinking) {
             known_.reserve(rows_.size());
             for (const auto& pick : rows_) {
                 const auto id = pick.decision.token;
@@ -189,7 +191,7 @@ private:
             for (auto* count : known_) ++*count;
             state_->reply.merge(fresh_);  // splices the staged nodes into the reserved buckets
             state_->selected += rows_.size();
-            if (thinking_) state_->thinking = std::move(*thinking_);
+            if (has_thinking_) state_->thinking = std::move(thinking_);
             if (sampler_)
                 for (const auto& pick : rows_) if (!pick.forced_control) sampler_->count(pick.decision);
         }
@@ -199,7 +201,9 @@ private:
         std::shared_ptr<State> state_;
         std::shared_ptr<TokenSampler> sampler_;
         std::vector<Pick> rows_;
-        std::optional<ThinkingState> thinking_;
+        // A plain state + flag (not std::optional): GCC 15 flags an optional<ThinkingState> as maybe-uninitialized.
+        ThinkingState thinking_;
+        bool has_thinking_;
         std::vector<std::uint64_t*> known_;  // one per row whose token the reply held at seal
         TokenCounts fresh_;                  // the window's counts of tokens new to the reply
         std::uint64_t epoch_ = 0;
@@ -214,7 +218,8 @@ private:
     std::shared_ptr<TokenSampler> sampler_;
     std::shared_ptr<State> state_;
     std::shared_ptr<const ConstraintSpec> thinking_;
-    std::optional<ThinkingState> trial_;
+    ThinkingState trial_;      // the window's reasoning frontier, live since the first select() after reset()
+    bool trial_live_ = false;  // a flag, not std::optional: GCC 15 -O2 flags optional<ThinkingState> maybe-uninitialized
     std::vector<Pick> staged_;
     std::vector<float> row_;
 };

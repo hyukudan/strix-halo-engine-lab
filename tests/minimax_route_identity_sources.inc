@@ -61,7 +61,7 @@
 {"include/strix/serve/engine.hpp", 0xa240689808876653ULL},
 {"include/strix/serve/fixed_kv_cohort.hpp", 0xf6ec08881cb0e10bULL},
 {"include/strix/serve/forward_graphs.hpp", 0x12304266c36a93a4ULL},
-{"include/strix/serve/logit_transform_selection.hpp", 0x66227fabb64296d5ULL},
+{"include/strix/serve/logit_transform_selection.hpp", 0x0d61e977cae48bdbULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x4cdb4dca71e14207ULL},
 {"include/strix/serve/prefill_group.hpp", 0x239cfd1d8f8bdce4ULL},

@@ -70,7 +70,10 @@ struct ConstraintMaskAhead {
 ConstraintSelection::ConstraintSelection(std::shared_ptr<const ConstraintSpec> spec,
     std::shared_ptr<const TokenByteTrie> trie, std::shared_ptr<const BpeTokenizer> tokenizer)
     : spec_(std::move(spec)), trie_(std::move(trie)), tokenizer_(std::move(tokenizer)),
-      state_{{spec_->starts_in_reasoning}, {}, ConstraintCursor(spec_->program ? *spec_->program : compile_json_object())} {}
+      state_{{}, {}, ConstraintCursor(spec_->program ? *spec_->program : compile_json_object())} {
+    // Set after construction: a partially braced ThinkingState base trips GCC 15 -O3 maybe-uninitialized.
+    state_.reasoning = spec_->starts_in_reasoning;
+}
 
 ConstraintSelectionPolicy constraint_selection_policy_from_environment() {
     ConstraintSelectionPolicy policy;
