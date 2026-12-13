@@ -150,8 +150,20 @@ private:
         }
         if (layer == static_cast<unsigned>(dspark_taps.back())) state.write += rows;
     }
+    // The tap cursors around a recorded rank step (HipRank step graphs): a refused capture ran write_taps on the host
+    // only, so its eager rerun must start from the same cursors.
+    void save_cursors() {
+        saved_writes_.resize(lanes_.size());
+        for (std::size_t i = 0; i < lanes_.size(); ++i) saved_writes_[i] = lanes_[i].write;
+    }
+    void restore_cursors() {
+        if (saved_writes_.size() != lanes_.size()) return;
+        for (std::size_t i = 0; i < lanes_.size(); ++i) lanes_[i].write = saved_writes_[i];
+    }
     void attach() {
         if (observing_) return;
+        if constexpr (requires { rank_.checkpoint_drafts(RankForward::DraftCheckpoint{}); })
+            rank_.checkpoint_drafts({[this] { save_cursors(); }, [this] { restore_cursors(); }});
         if constexpr (requires { rank_.observe_slot_drafts(RankForward::SlotObserver{}); }) {
             if (lanes_.size() > 1U) {
                 rank_.observe_slot_drafts([this](unsigned lane, unsigned layer, const float*, const float* block,
@@ -167,6 +179,8 @@ private:
     }
     void clear_observer() {
         if (!observing_) return;
+        if constexpr (requires { rank_.checkpoint_drafts(RankForward::DraftCheckpoint{}); })
+            rank_.checkpoint_drafts({});
         if constexpr (requires { rank_.observe_slot_drafts(RankForward::SlotObserver{}); })
             rank_.observe_slot_drafts({});
         rank_.observe_draft({});
@@ -183,6 +197,7 @@ private:
     bool observing_ = false;
     std::span<const float> embedding_;
     std::vector<float> noise_, streams_, host_;
+    std::vector<unsigned> saved_writes_;  // save_cursors()
     bool host_taps_ = ::strix::envcfg::flag("STRIX_ERNIE_DSPARK_HOST_TAPS", false);
 };
 using DsparkBinding = RankDsparkBinding<HipRank>;

@@ -115,6 +115,21 @@ Both options, and the exact-KV requirement (no `--decoded-tile`), apply to `--wo
 active, a prefill tile admitted as a provisional tier cell is declined on that node by name.
 An explicit `--decoded-tile 1` keeps its effect and reports reuse off.
 
+### Step graphs
+
+On both ranks of the layer pair and on one node, the layers of each decode and verify step (the region between the
+embed or seam upload and the seam download or head, so no host or link call) are stream-captured and run as one HIP
+graph (`src/ernie/hip/step_graph_cache.hpp`, plan `step_graph_plan.hpp`). Executables are cached under the step's
+launch topology (64 keys). The positions and slot pointers of each step reach a cached executable through
+`hipGraphExecUpdate`. When the runtime refuses an update, the executable is discarded and the new capture is
+instantiated, so stale arguments are never launched. EXACT keeps every bit: the same kernels run with the same arguments
+in the same order. A key runs eagerly the first time it is seen. When a capture is refused, the host frontiers and
+drafter tap cursors are rewound and the step runs eagerly. Prompt windows, step clocks, native-rank probes and
+`STRIX_ERNIE_DSPARK_HOST_TAPS` steps are not recorded. `STRIX_SERVE_FORWARD_GRAPHS=0` turns the graphs off.
+Rank 0 counts in `strix-route-counters/v1` (`graphs.plain` one-lane decode, `graphs.cohort` decode rounds,
+`graphs.resident_verify` verify windows). Each rank prints `strix-ernie-step-graphs/v1` at exit. The tensor-parallel
+pair is not recorded: its layers exchange over the link.
+
 ## Tensor-parallel pair over HTTP (`--pair-layout tensor`)
 
 `strix-serve --model ernie-5.5-flash-preview --asset MODEL_DIR -- --rank R --pair-layout tensor` serves the

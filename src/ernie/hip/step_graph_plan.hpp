@@ -10,7 +10,8 @@
 //   2. The kernel sequence itself depends on the position (the launch topology below): an HCA layer pools a compressor
 //      group in the step that closes it (pos + n crosses a multiple of kPoolRows), and an MLA layer takes the dense list
 //      below idx::kDenseRows, splits a step that crosses it, and adds the indexer scan above it.
-//   3. Nothing in RankForward / HipRank owns a graph cache or a recorded stream region.
+//   3. Nothing in RankForward / HipRank owned a graph cache or a recorded stream region. Now bound: HipRank runs every
+//      step through StepGraphCache (step_graph_cache.hpp, HIP backend step_graph_hip.hpp) on both pair ranks and one node.
 // The plan: record every eligible step (stream capture of RankForward::layers / grouped_layers on the rank's stream; the
 // embed upload, the seam copy and the head stay outside, the head synchronises for its screened ids) and update the
 // executable cached under the step's topology key in place (hipGraphExecUpdate), then launch it once. The per-step
@@ -72,10 +73,11 @@ enum class Decline : std::uint8_t {
     host_taps,     // STRIX_ERNIE_DSPARK_HOST_TAPS downloads and synchronises inside the step
     debug,         // attention snapshots (STRIX_ERNIE_ATT debug) read rows back
     groups,        // more attention groups than the key holds
+    taps_state,    // the drafter's tap observer gave no checkpoint of its host cursors (a refused capture could not rewind)
     count
 };
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(Decline::count)> decline_names{
-    "none", "disabled", "prompt", "clock", "probe", "host_taps", "debug", "groups"};
+    "none", "disabled", "prompt", "clock", "probe", "host_taps", "debug", "groups", "taps_state"};
 
 // One attention group of the step: rows at consecutive positions from pos0 on one slot (session::SlotBook::Group).
 struct GroupRows {
@@ -88,6 +90,7 @@ struct StepInput {
     bool separate_ffn = false;
     bool taps = false;
     bool host_taps = false;
+    bool taps_checkpoint = true;   // the tap observer can save / restore its host cursors (RankForward::DraftCheckpoint)
     bool clock = false;
     bool probe = false;
     bool debug = false;
@@ -137,6 +140,7 @@ static_assert(idx::kDenseRows % pair::kPoolRows == 0U);
     if (in.probe) return decline(Decline::probe);
     if (in.debug) return decline(Decline::debug);
     if (in.taps && in.host_taps) return decline(Decline::host_taps);
+    if (in.taps && !in.taps_checkpoint) return decline(Decline::taps_state);
     if (in.groups.empty()) return decline(Decline::prompt);
     if (in.groups.size() > kMaxGroups) return decline(Decline::groups);
     const bool pools = pools_in(in.first_layer, in.last_layer), mla = mla_in(in.first_layer, in.last_layer);
