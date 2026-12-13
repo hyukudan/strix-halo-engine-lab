@@ -4548,6 +4548,11 @@ the tile-ordered kernel); rows the device plan rejects get only their shared-exp
 operations in the same order, so the operand rows and every downstream output are bitwise equal (test:
 `strix-hip-glm5-pf-exact-moe-tests`, device-plan arm). OFF: `STRIX_GLM_PF_IN_TOKEN=0` restores the tile-ordered
 kernel; baseline sets `0`. The switch accepts only `0` or `1`.
+The same switch covers the `fast_i4` routed layers (`glm_pf_iu4.inc`, `launch_i4_input`): their pre-pass writes the
+routed rows as the gate/up A4 image (`I4TokenQuantSchedule`, the tile-ordered kernel's quantiser and rows) and the
+shared rows as FP16. Before, those layers always took the tile-ordered kernel (rocprofv3, 32.5K FAST_I4 TP2:
+`I4ReferenceSchedule` 1,570 ms over 136 calls, 11.5 ms per 4096-row call, versus the FP16 token-ordered form at
+3.8 ms per call on the EXL3 layers). Row-set equality, drop rule and destination kind: `strix-glm-pf-input-rows-host-tests`.
 - **Measured gain (TP2, GLM-5.3-Flash EXL3 4.05 bpw, one binary, unprofiled):** FAST identity 8K warm prefill ABAB,
   4 pairs in both orders: 10.55 -> 10.21 s (pair deltas -0.32, -0.31, -0.20 s and one -1.46 s outlier pair; median
   -0.31 s). Exact identity 8K: 13.195 -> 12.868 s with identical full logits files on both ranks. FAST 32K:
