@@ -6,13 +6,13 @@
 namespace strix::cuda::core::nvfp4 {
 
 inline cudaError_t enqueue_bound_nvfp4_rows(const View& v,const Plan& p,void* workspace,std::size_t bytes,cudaStream_t stream) {
+    auto err=arch::native_nvfp4_status(); if(err!=cudaSuccess) return err;
     Plan expected;
     try { expected=resolve(v); } catch(...) { return cudaErrorInvalidValue; }
     if(p.m!=expected.m || p.n!=expected.n || p.k!=expected.k || p.splits!=expected.splits ||
        p.route!=expected.route || p.workspace_bytes!=expected.workspace_bytes ||
        bytes<p.workspace_bytes || (p.workspace_bytes && (!workspace || reinterpret_cast<std::uintptr_t>(workspace)%256)))
         return cudaErrorInvalidValue;
-    auto err=arch::native_nvfp4_status(); if(err!=cudaSuccess) return err;
     // Explicit grid limits; reject rather than silently dropping tail tiles.
     if(v.m>65535u*64u) return cudaErrorInvalidValue;
     auto* scratch=static_cast<float*>(workspace);

@@ -478,9 +478,13 @@ cudaError_t cached_operand(BigCtx& S, const DenseWeight& w, operand_cache::Kind 
     return cudaSuccess;
 }
 
-cudaError_t get_table(BigCtx& ctx, Mode mode, std::uint32_t out, std::uint32_t in, int bkb, const Table*& table) {
+cudaError_t get_table(BigCtx& ctx, Mode mode, std::uint32_t out, std::uint32_t in, int bkb, const Table*& table,
+                      std::uint32_t splits = 0) {
     std::uint32_t key2 = 0;
-    if (mode == kSplit) key2 = nvfp4_split_k(out, in);
+    if (mode == kSplit) {
+        key2 = splits ? splits : nvfp4_split_k(out, in);
+        if (!key2 || key2 > in / 128U) return cudaErrorInvalidValue;
+    }
     const auto key = std::make_tuple(static_cast<int>(mode), in, mode == kSplit ? key2 : 0u, static_cast<std::uint32_t>(bkb));
     if (const auto it = ctx.tables.find(key); it != ctx.tables.end()) {
         table = it->second.get();
@@ -536,12 +540,19 @@ cudaError_t launch(const BigArgs& a, std::uint32_t out, std::uint32_t rows, cuda
 }  // namespace
 
 bool dense_big_fast8_supported() {
-#if defined(STRIX_CUDA_FAST8_SM120A)
+#if defined(STRIX_CUDA_FAST8_SM120A) || defined(STRIX_CUDA_FAST8_SM121A)
     int device = -1;
     cudaDeviceProp prop{};
     if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
     const auto arch = lowprec::device_for_sm(static_cast<unsigned>(prop.major), static_cast<unsigned>(prop.minor));
-    return prop.minor == 0 && lowprec::has_prefill_gemm(lowprec::PrefillGemm::row_e4m3, lowprec::capabilities(arch));
+    bool image = false;
+#if defined(STRIX_CUDA_FAST8_SM120A)
+    image = prop.minor == 0;
+#endif
+#if defined(STRIX_CUDA_FAST8_SM121A)
+    image = image || prop.minor == 1;
+#endif
+    return prop.major == 12 && image && lowprec::has_prefill_gemm(lowprec::PrefillGemm::row_e4m3, lowprec::capabilities(arch));
 #else
     return false;
 #endif
@@ -865,11 +876,8 @@ cudaError_t dense_big_split(const float* x, std::uint32_t rows, std::uint32_t in
 }
 
 bool dense_big_fast4_supported() {
-#if defined(STRIX_CUDA_FAST8_SM120A)
+    // The independently linked tile object checks its own native images.
     return ftile::supported();
-#else
-    return false;
-#endif
 }
 
 namespace {
@@ -1275,7 +1283,7 @@ static cudaError_t dense_big_gemm_impl(const DenseWeight& w, const BigAct& a, fl
     }
     const int bkb = (w.in % 128 == 0 && a.terms <= 2 && g_bkb2) ? 2 : 1;
     const Table* tb = nullptr;
-    if (const auto status = get_table(S, mode, w.out, w.in, bkb, tb); status != cudaSuccess) return status;
+    if (const auto status = get_table(S, mode, w.out, w.in, bkb, tb, w.nvfp4_splits); status != cudaSuccess) return status;
     ba.kbs = tb->kbs;
     ba.seg_end = tb->seg_end;
     ba.nseg = tb->nseg;

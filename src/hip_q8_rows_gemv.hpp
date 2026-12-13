@@ -514,16 +514,24 @@ __global__ __launch_bounds__(rows_threads_of<Site>()) void project_rows_kernel(S
             }
         } else if constexpr (requires { Site::planes4; }) {
             Format::rows(site.segments, g, site.outputs, width, w, site.packed_segments);
+        } else if constexpr (requires { site.feature_offset(0U); }) {
+            // A subset of whole 256-feature chunks of a wider resident row.
+            static_assert(!Staged && !Q6);
+            Format::rows(site.segments, g, site.outputs, site.resident_width, w);
         } else Format::rows(site.segments, g, site.outputs, width, w);
+        const auto feature = [&](unsigned at) {
+            if constexpr (requires { site.feature_offset(at); }) return site.feature_offset(at);
+            else return at;
+        };
         float v[N]{};
         typename Format::template Fetch<Outs> next[Depth];
 #pragma unroll
-        for (unsigned d = 0; d < Depth; ++d) if (8U * lane + 256U * d < width) next[d].load(w, 8U * lane + 256U * d);
+        for (unsigned d = 0; d < Depth; ++d) if (8U * lane + 256U * d < width) next[d].load(w, feature(8U * lane + 256U * d));
         for (std::uint32_t base = 8U * lane; base < width; base += 256U) {
             const auto current = next[0];
 #pragma unroll
             for (unsigned d = 1; d < Depth; ++d) next[d - 1U] = next[d];
-            if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
+            if (base + 256U * Depth < width) next[Depth - 1U].load(w, feature(base + 256U * Depth));
             float coefficient[Outs][8];
 #pragma unroll
             for (unsigned o = 0; o < Outs; ++o) {
@@ -536,7 +544,7 @@ __global__ __launch_bounds__(rows_threads_of<Site>()) void project_rows_kernel(S
             for (unsigned r = 0; r < Rows; ++r) {
                 float x[8];
                 if constexpr (Staged) load8(reinterpret_cast<const Input*>(q8_rows_lds) + r * width + base, x);
-                else load8(direct_input(site, r, g * Outs) + base, x);
+                else load8(direct_input(site, r, g * Outs) + feature(base), x);
 #pragma unroll
                 for (unsigned o = 0; o < Outs; ++o)
 #pragma unroll

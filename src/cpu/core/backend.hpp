@@ -39,7 +39,8 @@ float half_to_float(std::uint16_t bits) noexcept;
 
 // Related layout to src/core/f16_dense_q8a8.hpp, without its k_bytes/tile0 fields.
 // That HIP core uses FAST FP16-rounded operands, not this integer-dot arithmetic contract.
-// Caller supplies sufficient buffers and strides; x_stride is a multiple of 32.
+// Caller supplies sufficient buffers and strides. x_stride is a multiple of 32.
+// Both signed byte planes accept the full [-128, 127] range.
 struct Q8a8View {
     const std::uint8_t* weight;  // output o at weight + o * row_bytes
     const std::int8_t* codes;    // A8 codes, row r at codes + r * x_stride
@@ -49,23 +50,33 @@ struct Q8a8View {
     std::uint32_t accumulate;    // out += product
 };
 
+using Q8Function = void (*)(const Q8a8View& v, const Stream& s);
+
 // --------------------------------------------------------------------------- kernel table
-// A selected table is complete. isa describes the runtime capability level, while each entry
-// uses the portable reference until a specialised body has been qualified at that level.
+// isa is the requested capability ceiling. q8_isa and norm_isa identify the actual bodies.
+// Quantization uses the shared portable A8 contract.
 // All quantize_a8 / gemv_q8_0_a8 entries throw std::invalid_argument for width / in
 // not divisible by 32, before writing any output. Zero width is allowed.
 struct Kernels {
     Isa isa;
     void (*quantize_a8)(const float* x, std::size_t width, std::int8_t* codes, float* deltas,
                         std::int32_t* sums);
-    void (*gemv_q8_0_a8)(const Q8a8View& v, const Stream& s);
+    Q8Function gemv_q8_0_a8;
     void (*rmsnorm_f32)(const float* x, const float* w, unsigned n, float eps, float* y,
                         unsigned rows, const Stream& s);
+    Isa q8_isa = Isa::scalar;
+    Isa norm_isa = Isa::scalar;
+    bool q8_dotprod = false;  // optional Arm integer-dot body
 };
 const Kernels& reference_kernels() noexcept;
-// Best capability level for the host, populated from the portable reference.
+// A capability mask can disable a native body, never authorize one missing on this host.
 // Returned by value: subsequent selections and selecting-thread exit cannot invalidate it.
 Kernels select(const Caps& c) noexcept;
+
+// Explicit comparisons only, pending native workload qualification. No
+// substitution on an unsupported host, and no effect on registry defaults.
+enum class Q8Variant : std::uint8_t { i8mm, sve };
+[[nodiscard]] Q8Function q8_variant(const Caps& mask, Q8Variant variant) noexcept;
 
 // ------------------------------------------------------------------- shared-norm binding
 // Binds strix::ops::norm::Norm<> (the shared, backend-neutral norm interface) to this backend.

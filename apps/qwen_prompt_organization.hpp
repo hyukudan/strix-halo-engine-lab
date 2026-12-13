@@ -53,8 +53,11 @@ inline void bind_prompt_capability(HipLauncherCatalogConfig& catalog, const Opti
 }
 
 // Host plan construction only: no launcher objects, registration or HIP calls.
+// A graph request builds the separate device-input decode plan. The prompt
+// itself always uses the ordinary eager plan.
 inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     const ModelContract& model, const ModelManifest& manifest) {
+    const bool graph_mode = options.execution.mode == DecodeExecutionMode::graph;
     const auto hc_splitk_f32 = numerical_profile_hc_splitk(options.numerical_profile);
     const auto hc_deferred_norm = numerical_profile_hc_deferred_norm(options.numerical_profile);
     const auto a8_down_q51 = numerical_profile_q51_a8_down(options.numerical_profile);
@@ -71,6 +74,11 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     const auto wave_router_admission = WaveRouterManifestAdmission::create(manifest);
     HipModelResidencyPolicy policy;
     policy.mode = options.residency;
+    if (graph_mode) {
+        policy.promote_file_backed_candidates = true;
+        policy.coalesce_gap_bytes = options.coalesce_gap_bytes;
+        policy.keep_q8_planes4 = qwen::profile::q8_layout(options.product_profile) == q8_decode::Layout::planes4;
+    }
     const auto lane_chain_steps = options.lane_chain_hyper_output ?
         lane_chain_hyper_output_steps(model, manifest, policy) : std::vector<std::uint32_t>{};
     strix::ExecutionBindingRequest
@@ -82,7 +90,6 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
             QualificationStatus::
                 experimental;
 
-    constexpr bool graph_mode = false;
     binding_request.require_graph_safe = graph_mode;
     binding_request.device_graph_inputs = graph_mode;
     strix::HipLauncherCatalogConfig catalog_config;

@@ -510,7 +510,7 @@ void shared_port_tests() {
                                      {"fast", "halo-a", "rtx", "usb4", 24, 60, "port-b"}};
     striped.model = t.model;
     const auto combined = striped.plan();
-    const auto& handoff = option(combined, "handoff:");
+    const auto handoff = option(combined, "handoff:");
     require(handoff.selectable && handoff.transfers.size() == 1, "striped handoff refused: " + handoff.reason);
     require(handoff.transfers[0].rate == "predicted" &&
             handoff.transfers[0].edges == std::vector<std::string>{"link:slow", "link:fast"} &&
@@ -527,13 +527,13 @@ void shared_port_tests() {
                                      {"fast", "rtx", "halo-b", "usb4", 24, 60, "port-b"},
                                      {"last", "halo-b", "halo-a", "usb4", 40, 10, "port-b"}};
     const auto contended = striped.plan();
-    const auto& shared = option(contended, "handoff:");
+    const auto shared = option(contended, "handoff:");
     require(shared.selectable && shared.transfers.size() == 1 && shared.transfers.front().edges.size() == 3 &&
             std::abs(shared.transfers.front().ms - 407.0) < 1e-9,
             "the same secondary port is busy for both 200 ms hops plus 7 ms of round trips");
     striped.inv.declaration.links.back().port = "port-c";
     const auto independent = striped.plan();
-    const auto& separate = option(independent, "handoff:");
+    const auto separate = option(independent, "handoff:");
     require(separate.selectable && separate.transfers.size() == 1 &&
             std::abs(separate.transfers.front().ms - 207.0) < 1e-9,
             "independent hops keep the same RTT and overlap their serialization");

@@ -42,6 +42,20 @@ target_compile_options(strix_cuda_core_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--
 if(MSVC)
     target_compile_options(strix_cuda_core_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
+add_library(strix_cuda_rot_lut325 STATIC ${_cc_root}/src/cuda/core/rot_lut325_cuda.cu)
+target_include_directories(strix_cuda_rot_lut325 PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
+target_compile_options(strix_cuda_rot_lut325 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+add_executable(strix-cuda-rot-lut325-bench EXCLUDE_FROM_ALL ${_cc_root}/tools/bench/rot_lut325_bandwidth.cpp)
+target_compile_definitions(strix-cuda-rot-lut325-bench PRIVATE STRIX_ROT325_BENCH_CUDA=1)
+target_link_libraries(strix-cuda-rot-lut325-bench PRIVATE strix_cuda_rot_lut325 strix-weight CUDA::cudart)
+if(BUILD_TESTING)
+    add_executable(strix-cuda-rot-lut325-tests ${_cc_root}/tests/cuda_core/rot_lut325_tests.cu)
+    target_link_libraries(strix-cuda-rot-lut325-tests PRIVATE strix_cuda_rot_lut325 strix-weight)
+    add_test(NAME strix-cuda-rot-lut325-tests COMMAND strix-cuda-rot-lut325-tests)
+    set_tests_properties(strix-cuda-rot-lut325-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;cuda")
+endif()
+
 add_library(strix_cuda_core_kernels STATIC
     $<TARGET_OBJECTS:strix_cuda_core_fp4>
     ${_cc_root}/src/cuda/core/dense/dense.cu
@@ -72,7 +86,7 @@ option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights befo
 if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
     target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
 endif()
-target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan)
+target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan strix_cuda_rot_lut325)
 target_include_directories(strix_cuda_core_kernels PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
 # Identity: no FMA contraction, IEEE division and sqrt, no flush-to-zero (as the existing Qwen CUDA build).
 target_compile_options(strix_cuda_core_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
@@ -575,6 +589,8 @@ strix_cuda_module_images(strix_cuda_core_kernels strix_cuda_core_fp4)
 # FAST8 needs a feature-specific image and must not select a generic SM120
 # image whose MMA helper traps. Other device generations are rejected at runtime.
 get_target_property(_cc_archs strix_cuda_core_kernels CUDA_ARCHITECTURES)
-if(_cc_archs MATCHES "(^|;)120a(-real)?(;|$)" AND NOT _cc_archs MATCHES "(^|;)120(-real|-virtual)?(;|$)")
-    target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_FAST8_SM120A=1)
-endif()
+foreach(_sm IN ITEMS 120 121)
+    if(_cc_archs MATCHES "(^|;)${_sm}a(-real)?(;|$)" AND NOT _cc_archs MATCHES "(^|;)${_sm}(-real|-virtual)?(;|$)")
+        target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_FAST8_SM${_sm}A=1)
+    endif()
+endforeach()

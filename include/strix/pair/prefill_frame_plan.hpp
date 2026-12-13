@@ -53,6 +53,24 @@ struct PrefillFramePlan {
             throw std::logic_error("pair prefill: execution left the agreed frame plan");
     }
 
+    // The cursor ran the frame schedule the route chose: a first frame of `first` rows (0: none), then `frame`-row
+    // frames, then at most the remainder's units (each shorter than a frame). Both ranks check their own cold plan.
+    void check_frame_schedule(std::uint32_t frame, std::uint32_t first) const {
+        if (frame == 0U || serial_rows || !starts_at_zero_ || unit_rows.empty())
+            throw std::invalid_argument("pair prefill cursor left the frame schedule");
+        std::size_t at = 0;
+        if (first != 0U && first < frame && rows > first) {
+            if (unit_rows[0] != first) throw std::invalid_argument("pair prefill cursor changed the short first frame");
+            at = 1;
+        }
+        bool remainder = false;
+        for (; at < unit_rows.size(); ++at) {
+            if (unit_rows[at] > frame || (remainder && unit_rows[at] == frame))
+                throw std::invalid_argument("pair prefill cursor changed the frame schedule");
+            remainder |= unit_rows[at] < frame;
+        }
+    }
+
     void check_fixed_tiles(std::uint64_t prompt, std::uint32_t tile) const {
         if (units != fixed_prefill_windows(prompt, tile) || serial_rows || !starts_at_zero_ ||
             next_ != prompt || partial_owner_ ||

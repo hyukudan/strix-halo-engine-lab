@@ -1070,7 +1070,7 @@ void enqueue_index_scores_bf16(const IndexView& v, cudaStream_t stream) {
 void enqueue_select(const SelectView& v, cudaStream_t stream) {
     if (v.rows == 0U || v.ratio == 0U || v.topk == 0U || v.block_size == 0U) throw std::invalid_argument("ds41 cuda select geometry");
     const auto slices_wide = (std::size_t{v.max_count} + kSelSlice - 1U) / kSelSlice;
-    const auto limit = v.long_context ? kSelMaxSlices : 128U;
+    const auto limit = v.long_context ? kSelMaxSlices : kSelDecodeSlices;
     if (v.max_count > kSelDirect && (v.survivors == nullptr || slices_wide > limit))
         throw std::invalid_argument("ds41 cuda select: survivors scratch or entry limit (long_context required above 512K)");
     const auto slices = static_cast<unsigned>(slices_wide);
@@ -1079,8 +1079,8 @@ void enqueue_select(const SelectView& v, cudaStream_t stream) {
     if (v.max_count > kSelDirect) {
         select_slice_kernel<<<dim3(slices, v.rows), kSelThreads, 0, stream>>>(v, slices);
         STRIX_CUDA_CHECK(cudaGetLastError());
-        if (slices > 128U) select_merge_kernel<kSelMaxSlices><<<v.rows, kSelThreads, 0, stream>>>(v, slices);
-        else select_merge_kernel<128><<<v.rows, kSelThreads, 0, stream>>>(v, slices);
+        if (slices > kSelDecodeSlices) select_merge_kernel<kSelMaxSlices><<<v.rows, kSelThreads, 0, stream>>>(v, slices);
+        else select_merge_kernel<kSelDecodeSlices><<<v.rows, kSelThreads, 0, stream>>>(v, slices);
         STRIX_CUDA_CHECK(cudaGetLastError());
     }
 }

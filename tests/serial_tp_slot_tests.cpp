@@ -162,7 +162,7 @@ void serial_lane() {
           "second request settles independently");
 }
 
-// An engine that commits every decode row when it runs (a looped depth): no deferred window, nothing to drop.
+// A target-only lane can commit each decode row eagerly without a deferred window.
 struct CommittedNative {
     enum class LogitRows { last, all };
     struct Rows {
@@ -268,6 +268,10 @@ void policy() {
     const auto schedule = serve::serial_tp_schedule(64U);
     check(schedule.prompt_slice == 64U && !schedule.forward_prompts && schedule.max_draft == 0 &&
           !schedule.context_draft && !schedule.sampled_drafts, "serial target-only schedule");
+
+    const auto speculative = serve::serial_tp_schedule(64U, true);
+    check(speculative.prompt_slice == 64U && !speculative.forward_prompts && speculative.max_draft > 0U &&
+          speculative.context_draft && speculative.sampled_drafts, "serial leader drafts, replicated prompt stays separate");
 
     CalibrationWire wire;
     FakeGather gather;
