@@ -930,6 +930,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-dist-gpu-direct-parts-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-dist-gpu-direct-parts-tests)
     add_test(NAME strix-dist-gpu-direct-parts-tests COMMAND strix-dist-gpu-direct-parts-tests)
+    # Fused replay pair plan (one launch for a scatter + gather with nothing between them) and a host model of its
+    # bit identity with the two-launch form: header-only, no stream and no device.
+    add_executable(strix-dist-gpu-direct-pair-plan-tests tests/dist_gpu_direct_pair_plan_tests.cpp)
+    target_include_directories(strix-dist-gpu-direct-pair-plan-tests PRIVATE include)
+    target_compile_features(strix-dist-gpu-direct-pair-plan-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-dist-gpu-direct-pair-plan-tests)
+    add_test(NAME strix-dist-gpu-direct-pair-plan-tests COMMAND strix-dist-gpu-direct-pair-plan-tests)
     add_executable(strix-dist-pairing-rules-tests tests/dist_pairing_rules_tests.cpp)
     target_include_directories(strix-dist-pairing-rules-tests PRIVATE src)
     target_compile_features(strix-dist-pairing-rules-tests PRIVATE cxx_std_20)

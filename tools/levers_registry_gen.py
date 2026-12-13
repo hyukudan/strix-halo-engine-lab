@@ -143,6 +143,8 @@ SITE_TIERS = {
     "STRIX_DIST_GPU_WEIGHTED": "exact",
     "STRIX_DIST_GPU_SPREAD_CABLES": "exact",
     "STRIX_DIST_GPU_CABLE_SHARES": "exact",
+    # Replay launch structure only: one fused scatter+gather launch, same words, checksums and headers.
+    "STRIX_DIST_GPU_FUSED_PAIR": "exact",
     "STRIX_DIST_LOCKSTEP_CHANNEL_BYTES": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
