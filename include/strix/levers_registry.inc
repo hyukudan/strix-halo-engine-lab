@@ -437,6 +437,7 @@
 {"STRIX_ENGRAM_WINDOW_READ", "flag", "off", "unclassified", ""},
 {"STRIX_ERNIE_DRAFT_DEPTH", "text", "site", "profile", ""},
 {"STRIX_ERNIE_DSPARK_HOST_TAPS", "flag", "off", "unclassified", "docs/models/ernie-5.5-flash-preview/engine-bind.md"},
+{"STRIX_ERNIE_DSPARK_LANES", "flag", "on", "unclassified", "docs/models/ernie-5.5-flash-preview/engine-bind.md"},
 {"STRIX_ERNIE_EXPERT_GROUPING", "text", "site", "profile", ""},
 {"STRIX_ERNIE_GREEDY_ID_ONLY", "text", "site", "profile", "docs/models/ernie-5.5-flash-preview/device-pair.md"},
 {"STRIX_ERNIE_HIP_INDEX_BF16", "flag", "off", "profile", "docs/models/ernie-5.5-flash-preview/device-pair.md"},
