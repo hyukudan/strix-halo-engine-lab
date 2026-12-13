@@ -92,6 +92,7 @@
 {"STRIX_CUDA_MOE_NATIVE_MXFP8", "flag", "off", "unclassified", "docs/optimizations.md"},
 {"STRIX_CUDA_MOE_NVFP4_ROWS64", "flag", "off", "unclassified", "docs/optimizations.md"},
 {"STRIX_CUDA_MOE_WIDE_NATIVE_TILE", "flag", "off", "unclassified", "docs/optimizations.md"},
+{"STRIX_CUDA_NVFP4_NORM_TAIL", "text", "site", "profile", ""},
 {"STRIX_CUDA_NVFP4_PACK_ROWS", "flag", "off", "unclassified", ""},
 {"STRIX_CUDA_NVFP4_SKIP_PADDING", "flag", "off", "unclassified", ""},
 {"STRIX_CUDA_PACKED_DECODE_ATTENTION", "flag", "on", "unclassified", ""},
