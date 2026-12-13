@@ -65,7 +65,7 @@
                         [&] {
                             auto staging = tpp::make_hip_pipe_staging(
                                 static_cast<std::size_t>(request.logical_rows) * pair_geometry_of_model.seam.row_bytes());
-                            staging->route_device([&](std::size_t bytes) { return tiled_wire.device_checked(bytes); });
+                            tiled_wire.bind_staging(*staging);
                             return staging;
                         }, [](auto bytes) { return strix::dist::crc32c(bytes); },
                         [&](bool sending, auto& staging, std::size_t offset, std::size_t bytes) {

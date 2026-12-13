@@ -178,6 +178,12 @@ inline constexpr Lever table[] = {
      .source = "explicit TURBO candidate for wide long-context QSA; identity and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-threshold-v1"}, {"2", "qsa-threshold-mixed-v1"}}},
      .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
+    {.name = "qsa_kv_f16v", .env = "STRIX_PREFILL_QSA_KV_F16V", .option = "",
+     .value = {}, .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, true, false, true}, .target = "block-tiled attend KV image with FP16 V", .off = "0",
+     .source = "explicit FAST/TURBO candidate on the batched four-row attend; identity and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-kvf16v-v1"}}},
+     .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
     // Explicit draft outside READY (strix/prefill_identity.hpp qsa_union_cap_active): N > 0 caps the selected union of the
     // FAST QSA prefill route and changes attention; 0 keeps the exact selection. Every N shares one implementation
     // identity (the cap enters the prefill identity name); "1" stands for that class in the enumerated admission.

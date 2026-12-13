@@ -19,6 +19,7 @@
 #include "../src/attn_core/qsa_rows_input_hip.hpp"
 #include "../src/attn_core/index_score_band.hpp"
 #include "../src/attn_core/index_score_decode_hip.hpp"
+#include "../src/attn_core/selected_flash_kv_tiled.hpp"
 #include <hip/hip_fp16.h>
 #include "../src/hip_rounded_stage_image.hpp"
 #include "../src/attn_core/selected_flash_prefill.hpp"
@@ -203,6 +204,7 @@ __global__ __launch_bounds__(kSelectThreads) void select_rows_kernel(QsaRowsSele
 // ---- end verbatim ----
 #include "../src/hip_qsa_fast_prefill.inc"
 #include "../src/attn_core/selected_flash_prefill_kv_pair.hpp"
+#include "../src/attn_core/selected_flash_prefill_kv_tiled.hpp"
 #include "../src/hip_qsa_fast_prefill_pipe.inc"
 #include "../src/hip_qsa_fast_prefill_share.inc"
 #include "../src/hip_qsa_fast_prefill_shadow.inc"

@@ -108,6 +108,75 @@ struct PipelineChoice {
     const double total = cost.fixed_ms * chunks + work(0U, rows);
     return (total + cost.fixed_ms + std::max(last_full, last_tail)) / 2.0 + overhead;
 }
+// Wall of an explicit frame schedule (frames of any length, in order) on the two-stage pipeline. Stage A of a frame
+// costs share_a x P(frame) and stage B the rest, P(c) = fixed_ms + ms_per_row x c. Stage B starts a frame when stage A
+// finished it and stage B finished the previous one, so
+//   wall = max over i of (stage A of frames 0..i) + (stage B of frames i..last)  + seam + hand-off.
+// With share_a = 0.5 and equal frames this is pipeline_wall_ms: (N + 1) / 2 x P(n / N). Two consequences the frame
+// plan uses:
+//   - balanced stages: the idle time is one stage of the LARGEST frame, wherever it sits, so a shorter first frame
+//     buys nothing (it only adds a frame's fixed cost);
+//   - stage B critical (share_a < 0.5): stage B idles while stage A runs the first frame, and again whenever a frame's
+//     stage A outlasts the previous frame's stage B (share_a x P(next) > (1 - share_a) x P(previous)). A first frame
+//     with P(first) = share_a / (1 - share_a) x P(chunk) is the best one: it saves share_a x (P(chunk) - P(first)) and
+//     costs (1 - share_a) x fixed_ms. A shorter one saves less (stage B then waits for the second frame) and can lose;
+//   - stage A critical (share_a > 0.5): the mirror image on the LAST frame. The rows the first frame gives up leave
+//     a remainder frame of chunk - first rows at the end, and that shorter last frame is what saves time.
+// The causal term is not priced here (frames of one schedule share it); callers compare schedules of one prompt.
+[[nodiscard]] inline double frame_schedule_wall_ms(std::span<const std::uint64_t> frames, const PipelineCost& cost,
+                                                   double share_a = 0.5) {
+    if (frames.empty() || !(share_a > 0.0) || !(share_a < 1.0)) return 0.0;
+    double total_b = 0.0, rows = 0.0;
+    for (const auto frame : frames) {
+        total_b += (1.0 - share_a) * (cost.fixed_ms + cost.ms_per_row * static_cast<double>(frame));
+        rows += static_cast<double>(frame);
+    }
+    double done_a = 0.0, left_b = total_b, critical = 0.0;
+    for (const auto frame : frames) {
+        const double p = cost.fixed_ms + cost.ms_per_row * static_cast<double>(frame);
+        done_a += share_a * p;
+        critical = std::max(critical, done_a + left_b);
+        left_b -= (1.0 - share_a) * p;
+    }
+    return critical + cost.seam_ms + cost.handoff_fixed_ms + cost.handoff_ms_per_row * rows;
+}
+// The frames of `rows` rows in chunks of `chunk`, the first one cut to `first` rows when 0 < first < chunk (the rows
+// it gives up move to the following frames; a remainder is the last frame).
+[[nodiscard]] inline std::vector<std::uint64_t> frame_schedule(std::uint64_t rows, std::uint32_t chunk, std::uint32_t first = 0U) {
+    std::vector<std::uint64_t> frames;
+    if (rows == 0U || chunk == 0U) return frames;
+    std::uint64_t left = rows;
+    if (first != 0U && first < chunk && first < rows) {
+        frames.push_back(first);
+        left -= first;
+    }
+    for (; left >= chunk; left -= chunk) frames.push_back(chunk);
+    if (left != 0U) frames.push_back(left);
+    return frames;
+}
+struct FirstFrameChoice {
+    std::uint32_t first = 0;     // rows of the short first frame (0: every frame is a full chunk)
+    double uniform_ms = 0.0;     // predicted wall of the uniform schedule
+    double wall_ms = 0.0;        // predicted wall of the chosen schedule
+};
+// The first frame of a `chunk`-row pipeline: the candidate (ascending, each below the chunk) with the smallest
+// predicted wall, kept only when it beats the uniform schedule by more than cost.min_gain. Balanced stages never
+// choose one (see frame_schedule_wall_ms). `legal(first)` is the engine's block rule.
+template <class Legal>
+[[nodiscard]] FirstFrameChoice choose_first_frame(std::uint64_t rows, std::uint32_t chunk, const PipelineCost& cost,
+    double share_a, std::span<const std::uint32_t> candidates, Legal&& legal) {
+    FirstFrameChoice best;
+    best.uniform_ms = best.wall_ms = frame_schedule_wall_ms(frame_schedule(rows, chunk), cost, share_a);
+    for (const auto first : candidates) {
+        if (first == 0U || first >= chunk || first >= rows || !legal(first)) continue;
+        const auto wall = frame_schedule_wall_ms(frame_schedule(rows, chunk, first), cost, share_a);
+        if (wall + cost.min_gain < best.uniform_ms && wall < best.wall_ms) {
+            best.first = first;
+            best.wall_ms = wall;
+        }
+    }
+    return best;
+}
 // `candidates` in ascending order (ties keep the smaller chunk); `legal(chunk)` is the engine's tile rule.
 // A chunk covering the whole prompt has nothing to overlap and is never a pipeline.
 template <class Legal>

@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
@@ -30,6 +31,10 @@ struct HipMtpWindowVerificationPolicy {
     spec::MtpVerifyWidthProof width_proof, width_identities;
     bool price_draft_steps=false;
     bool seed_short_prompt_costs=false;
+    // Paired adaptive owners compare the final position, physical width and
+    // active prefix before either rank starts a variable-size target replay.
+    using WindowAgreement=std::function<void(std::uint64_t,std::uint32_t,std::uint32_t)>;
+    WindowAgreement agree_window;
 };
 struct HipMtpVerifiedTargetRows {
     std::vector<HipMtpTargetHiddenTicket> committed_rows;

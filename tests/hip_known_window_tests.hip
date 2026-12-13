@@ -12,6 +12,9 @@
 #include "strix/hip_hyper_mix_launcher.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
+#include "strix/dist/lockstep_execution_hip.hpp"
+#include "../src/dist/lockstep_capture_hip.hpp"
+#include "../src/dist/lockstep_position_hip.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/indexed_attention_state.hpp"
 #include "strix/indexed_attention_workspace.hpp"
@@ -1003,6 +1006,76 @@ struct QsaFixture {
     }
 };
 
+// Share the native planes between the two head ranges. The second launch
+// sees the first range just as it would after a bitwise gather. Change the
+// live position without re-recording to catch captured scalar frontiers.
+void partitioned_indexed_rows() {
+    namespace ls = strix::dist::lockstep;
+    QsaFixture f(true, true, true, 512U, false, true);
+    const auto device = f.owner.allocate(sizeof(ls::WindowInputs));
+    const auto stream = f.owner.stream;
+    for (const unsigned count : {2U, 4U, 8U}) {
+        f.place(1U);
+        ls::Execution binding;
+        binding.stream = stream;
+        binding.columns = [](std::size_t) -> float* { throw std::runtime_error("unexpected staging"); };
+        unsigned joins = 0;
+        binding.gather = [&](const ls::ColumnGroup& group, const auto& independent) {
+            require(group.resident && group.count == count &&
+                group.words == count * f.model.attention_heads * f.model.head_dim / 2U,
+                "invalid indexed head exchange");
+            ++joins;
+            if (independent) independent();
+        };
+        hipGraph_t graph{};
+        {
+            const HipLaunchScope active(f.scope());
+            const ls::WindowFrontier frontier(reinterpret_cast<const ls::WindowInputs*>(device.address));
+            const ls::ExecutionScope bound(binding);
+            indexed_attention_known_window_rows_preflight(f.group(count), f.config);
+            check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture indexed rows");
+            try {
+                const ls::WindowRecording recording(stream);
+                for (unsigned rank : {0U, 1U}) {
+                    binding.routed.rank = rank;
+                    indexed_attention_known_window_rows_launch(f.group(count), f.config);
+                }
+            } catch (...) {
+                (void)hipStreamEndCapture(stream, &graph);
+                if (graph) (void)hipGraphDestroy(graph);
+                throw;
+            }
+            check(hipStreamEndCapture(stream, &graph), "end indexed head capture");
+        }
+        f.owner.graphs.push_back(graph);
+        require(joins == 2U, "missing indexed head exchange");
+        hipGraphExec_t exec{};
+        check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate indexed rows");
+        try {
+            for (const auto position : {1U, 37U, 512U - count}) {
+                const auto expected = f.run(count, position, false);
+                f.reset();
+                const ls::WindowInputs inputs{position, {}};
+                check(hipMemcpy(reinterpret_cast<void*>(device.address), &inputs, sizeof(inputs),
+                    hipMemcpyHostToDevice), "set indexed frontier");
+                check(hipGraphLaunch(exec, stream), "replay indexed heads");
+                f.owner.finish();
+                require(read(f.state) == expected.state, "split indexed KV or raw index cells differ");
+                const auto actual = read(f.scratch);
+                for (unsigned r = 0; r < count; ++r) {
+                    const auto out = resolve_dispatch_write(f.rows[r], 0);
+                    const auto at = out.address - f.scratch.address;
+                    require(!std::memcmp(actual.data() + at, expected.arena.data() + at, out.bytes),
+                        "split indexed output differs");
+                }
+            }
+        } catch (...) { (void)hipGraphExecDestroy(exec); throw; }
+        check(hipGraphExecDestroy(exec), "destroy indexed graph");
+        guards(f.scratch); guards(f.state); guards(device);
+    }
+    std::cout << "9 split indexed attention cases bit-exact (output, KV, raw index)\n";
+}
+
 void qsa_rows_family(bool prefetch, bool wave8, bool bf16_indexer) {
     QsaFixture f(prefetch, wave8, bf16_indexer, 2304U);
     f.config.window_pool = make_hip_qsa_window_pool();
@@ -1854,6 +1927,59 @@ void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count,
     reject([&] { hyper_mix_known_window_rows_launch(bad, f.config); }, "late HC row without resources was admitted");
     auto fp64 = f.config; fp64.splitk_projection = true; fp64.splitk_projection_fp64 = true;
     reject([&] { hyper_mix_known_window_rows_preflight(f.rows, fp64); }, "FP64 HC oracle was admitted as a window entry");
+}
+
+// A recorded grid may replay after another phase or after an eager launch.
+void persistent_grid_replay() {
+    using Recording = dist::lockstep::WindowRecording;
+    unsigned launches = 0;
+    for (unsigned count : {2U, 4U, 8U}) {
+        HyperFixture f(SerialOp::attn_hyper_mix, true, true, count, true, ModelContract::qwen4_35b_a3b());
+        const auto queue = f.owner.allocate(Recording::grid_bytes);
+        const auto stream = f.owner.stream;
+        f.prepare(0U);
+        const auto expected = f.run(false);
+        require(expected == f.run(true), "persistent HC priming differs");
+        const auto before = hip_hyper_mix_testing_persistent_launches();
+        hipGraph_t graph{};
+        {
+            HipLaunchScope active(f.scope());
+            check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture HC grids");
+            try {
+                const Recording recording(stream, reinterpret_cast<unsigned*>(queue.address));
+                f.candidate_rows();
+                f.candidate_rows();
+            } catch (...) {
+                (void)hipStreamEndCapture(stream, &graph);
+                if (graph) (void)hipGraphDestroy(graph);
+                throw;
+            }
+            check(hipStreamEndCapture(stream, &graph), "end HC grids");
+        }
+        f.owner.graphs.push_back(graph);
+        launches += static_cast<unsigned>(hip_hyper_mix_testing_persistent_launches() - before);
+        hipGraphExec_t exec{};
+        check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate HC grids");
+        try {
+            for (unsigned flavor = 0; flavor < 4U; ++flavor) {
+                f.prepare(flavor);
+                const auto reference = f.run(false);
+                require(f.run(true) == reference, "persistent HC eager counter changed");
+                write(f.scratch, f.seed);
+                check(hipMemsetAsync(reinterpret_cast<void*>(queue.address), 0x55, queue.bytes, stream), "poison HC grid");
+                check(hipGraphLaunch(exec, stream), "replay HC grids");
+                f.owner.finish();
+                require(reference == read(f.scratch), "HC grid replay changed rows");
+                guards(queue);
+            }
+        } catch (...) {
+            (void)hipGraphExecDestroy(exec);
+            throw;
+        }
+        check(hipGraphExecDestroy(exec), "destroy HC grids");
+    }
+    require(launches > 0U, "no persistent HC grid captured");
+    std::cout << "persistent HC replay passed 12 cases, captured grids " << launches << '\n';
 }
 
 // Q8_0 HC injection (split-K keeps the F32 injection): attn/mlp mixers, serial = decode's lane-chain projection.
@@ -3240,6 +3366,7 @@ int main(int argc, char** argv) try {
         mtp_resident_graph_fixture();
         return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--qsa-partition") { partitioned_indexed_rows(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-cohort") {
         // Optional family index 0..3 (dense * 2 + !bf16_indexer): one family per run keeps each run short.
         const int only = argc > 2 ? std::atoi(argv[2]) : -1;
@@ -3377,6 +3504,10 @@ int main(int argc, char** argv) try {
         for (std::uint32_t rows : {2U, 4U, 8U}) bench_hyper_rows_uc(rows, sets);
         return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--hc-grids") {
+        persistent_grid_replay();
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--hc-rows-q8-inject") {
         std::cout << "known-window HC rows, Q8_0 injection: differing_bytes 0 in " << family_hyper_rows_q8_inject() << " cases\n";
         return 0;
@@ -3458,6 +3589,7 @@ int main(int argc, char** argv) try {
     if (::strix::levers::raw("STRIX_HC_ROWS_BENCH"))
         for (bool cold : {false, true}) for (bool splitk : {false, true}) for (bool lane : {false, true})
             for (std::uint32_t rows : {2U, 4U, 8U}) bench_hyper_rows(splitk, lane, rows, cold);
+    partitioned_indexed_rows();
     qsa_rows_family(true, true, true); // real checkpoint formats
     qsa_rows_family(true, true, false);
     qsa_rows_family(false, false, true);

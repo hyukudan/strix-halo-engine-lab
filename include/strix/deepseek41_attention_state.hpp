@@ -38,7 +38,8 @@ struct AttentionState {
     // The whole-prompt route pin of the prefill rows of this state (strix/prefill_dense_plan.hpp PromptRoutePin: 0 off,
     // 1 the explicit prompt tile on every call of the prompt). Kept in memory beside the state (not in its bytes): the
     // prefix cache files it under the pin's own chain, and a prefill continues an imported state with it. 0 for a state
-    // whose producer pins nothing (the decode forward, a file).
+    // whose producer pins nothing (the decode forward, a file). The prefix cache alone may tag a
+    // D1 checkpoint with kPrefixD1. The server verifies that tag and restores pin 0 before import.
     std::uint8_t prompt_route = 0;
 
     // FNV of each layer's pieces, labelled and ordered as DeviceForward::state_hashes (ring@l, kv@l, idx_keys@l, carry@l,

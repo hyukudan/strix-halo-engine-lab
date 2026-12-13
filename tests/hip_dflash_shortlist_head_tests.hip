@@ -183,12 +183,15 @@ Lists host_pass(std::integer_sequence<unsigned, I...>, unsigned k, const Fixture
 
 struct DevicePass {
     float *hidden = nullptr, *part_values = nullptr, *values = nullptr;
+    float* plane = nullptr;
     std::uint32_t *part_ids = nullptr, *ids = nullptr;
     unsigned* failure = nullptr;
     unsigned rows, segments, k;
-    DevicePass(const std::vector<float>& h, unsigned row_count, unsigned segment_count, unsigned top_k)
+    DevicePass(const std::vector<float>& h, unsigned row_count, unsigned segment_count, unsigned top_k,
+               unsigned columns = 0U)
         : rows(row_count), segments(segment_count), k(top_k) {
         hidden = upload(h);
+        if (columns) plane = upload(std::vector<float>(std::size_t{rows} * columns));
         part_values = upload(std::vector<float>(std::size_t{rows} * segments * k));
         part_ids = upload(std::vector<std::uint32_t>(std::size_t{rows} * segments * k));
         values = upload(std::vector<float>(std::size_t{rows} * k));
@@ -196,6 +199,7 @@ struct DevicePass {
         failure = upload(std::vector<unsigned>(1U, 0U));
     }
     ~DevicePass() {
+        if (plane) (void)hipFree(plane);
         for (void* p : {static_cast<void*>(hidden), static_cast<void*>(part_values), static_cast<void*>(values),
                         static_cast<void*>(part_ids), static_cast<void*>(ids), static_cast<void*>(failure)})
             (void)hipFree(p);
@@ -205,7 +209,8 @@ struct DevicePass {
 
     void launch(const Fixture& f) const {
         const sl::FusedTop top = sl::fused_top(f.device_image(), hidden, segments, part_values, part_ids, failure);
-        hip_ok(sl::launch_fused_top(k, rows, top, nullptr), "fused top");
+        if (plane) hip_ok(sl::launch_ordered_top(k, rows, top, plane, nullptr), "ordered top");
+        else hip_ok(sl::launch_fused_top(k, rows, top, nullptr), "fused top");
         run(rows, top.merge(k, values, ids));
     }
     [[nodiscard]] Lists collect() const {
@@ -228,6 +233,11 @@ void compare(const Fixture& f, const std::vector<float>& h, unsigned rows, unsig
     const DevicePass device(h, rows, segments, k);
     device.launch(f);
     expect(same(host, device.collect()), what, k, segments);
+    if (k == 16U) {
+        const DevicePass ordered(h, rows, segments, k, f.g.candidates());
+        ordered.launch(f);
+        expect(same(host, ordered.collect()), "ordered row reuse", k, segments);
+    }
 }
 
 void cases() {
@@ -280,8 +290,8 @@ int bench(unsigned vocab, unsigned hidden, unsigned rows, unsigned k) {
     for (std::uint32_t id = static_rows; id < static_rows + 4096U && f.g.is_rare(id); ++id) (void)hot.observe(id);
     f.gather(hot);
     const auto h = proposal_rows(rows, hidden, 2U);
-    for (const unsigned segments : {1U, 4U, 16U}) {
-        const DevicePass device(h, rows, segments, k);
+    for (const unsigned segments : {1U, 8U, 32U, 128U}) {
+        const DevicePass device(h, rows, segments, k, f.g.candidates());
         device.launch(f);
         hip_ok(hipDeviceSynchronize(), "warm");
         constexpr unsigned reps = 50U;
@@ -289,7 +299,7 @@ int bench(unsigned vocab, unsigned hidden, unsigned rows, unsigned k) {
         for (unsigned i = 0U; i < reps; ++i) device.launch(f);
         hip_ok(hipDeviceSynchronize(), "bench");
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-        std::printf("shortlist head (scalar reference form) candidates=%u hidden=%u rows=%u k=%u segments=%u: %.1f us\n",
+        std::printf("shortlist head (ordered rows) candidates=%u hidden=%u rows=%u k=%u segments=%u: %.1f us\n",
                     f.g.candidates(), hidden, rows, k, segments, us);
     }
     return 0;
