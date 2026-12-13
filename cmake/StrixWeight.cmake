@@ -4,6 +4,8 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/block_draft.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/host_q8.cpp
     ${STRIX_WEIGHT_ROOT}/src/core/strixpack_cpu.cpp
+    ${STRIX_WEIGHT_ROOT}/src/core/rot_lut325.cpp
+    ${STRIX_WEIGHT_ROOT}/src/moe_core/rot_lut325.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/lowbit_pack.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/rot_lut_pack.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/rot_lut_binding.cpp
@@ -32,6 +34,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/tensor_map.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/resolve.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/cache.cpp
+    ${STRIX_WEIGHT_ROOT}/src/weight/dual_resident.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/image_identity.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/decision_table.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/runtime.cpp

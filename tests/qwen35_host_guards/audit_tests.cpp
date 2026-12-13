@@ -22,6 +22,10 @@ namespace q = strix::qwen35;
 namespace core = strix::core;
 namespace ops = strix::ops;
 #define CK(expr) do { if ((expr) != cudaSuccess) throw std::runtime_error("mock CUDA failure"); } while (0)
+namespace strix::cuda::core::nvfp4::tile {
+inline bool available = false;
+bool supported() { return available; }
+}
 namespace strix::cuda_core {
 DenseArith process_policy = DenseArith::mma3, head_policy = DenseArith::mma3;
 DenseArith dense_arith() { return process_policy; }
@@ -47,7 +51,6 @@ template <class Dims> std::size_t gdn_chunk_workspace_floats(const Dims&, std::u
 void dense_big_cache_destroy(BigOperandCache*) {}
 void dense_big_ctx_attach_cache(BigCtx*, BigOperandCache*) {}
 void dense_big_ctx_set_tile_feed(BigCtx* ctx, ftile::Feed feed) { if (ctx) ctx->feed = feed; }
-bool dense_big_fast4_supported() { return false; }  // FAST4 is not audited here (generic-build answer); fast8 is, extracted
 // get_table reports the CUDA status and publishes the table only on success; nullptr stands for any failure here.
 const Table* plan_table(BigCtx& ctx, std::uint32_t in = 128) {
     const Table* table = nullptr;
@@ -160,6 +163,11 @@ namespace flash_smem {
 template <int Bytes>
 int reserve(int kernel) { return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes); }
 }  // namespace flash_smem
+constexpr int cudaDevAttrMultiProcessorCount = 1;
+int cudaDeviceGetAttribute(int* out, int, int device) {
+    *out = 17 + device;
+    return cudaSuccess;
+}
 #include "audit_attributes.inc"
 struct OtherEngine {
     enum class LogitRows { all };
@@ -184,7 +192,33 @@ struct Bench {
 int failures = 0;
 void check(bool ok, const char* name) { if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", name); } }
 template<class F> bool rejects(F&& f) { try { f(); } catch (const std::exception&) { return true; } return false; }
+struct DraftProbe {
+    struct Engine {
+        bool deferred = false;
+        bool mtp_deferred(unsigned) const { return deferred; }
+        struct Reply { std::vector<std::uint32_t> tokens; };
+        Reply draft(unsigned, unsigned, unsigned n, float p) const {
+            return {std::vector<std::uint32_t>(n, p == 0.5F ? 1U : 0U)};
+        }
+    } engine_;
+    std::optional<unsigned> slot_;
+    unsigned pending_ = 1, depth_ = 6, draft_limit_ = 6, drafted_ = 0;
+    float min_p_ = 0;
+#include "audit_draft.inc"
+};
 int main() {
+    DraftProbe lane;
+    std::vector<std::uint32_t> drafted;
+    for (const auto depth : {2U, 5U, 7U, 1U}) {
+        lane.plan_draft(depth, 0.5F);
+        lane.draft({}, 7, drafted);
+        check(drafted == std::vector<std::uint32_t>(std::min(depth, 6U), 1U) && lane.drafted_ == drafted.size(),
+              "lone lane updates planned MTP depth and probability on every reuse");
+    }
+    lane.plan_draft(5, 0.5F);
+    lane.engine_.deferred = true;
+    lane.draft({}, 2, drafted);
+    check(drafted.empty() && lane.drafted_ == 0, "deferred step cannot feed back the previous draft count");
     Engine e;
     e.opt.quiet = true;
     std::vector<std::uint32_t> ids(160, 1);
@@ -238,6 +272,11 @@ int main() {
     for (int device = 0; device < 2; ++device) {
         current_device = device;
         CK(attr_big()); CK(attr_big8()); CK(attr_flash(0)); CK(attr_flash(1));
+        int flash = 0;
+        std::uint32_t qsa = 0;
+        CK(flash_sms(flash));
+        check(flash == 17 + device, "flash grid follows the active device");
+        check(qsa_sms(qsa) && qsa == 17U + static_cast<unsigned>(device), "QSA grid follows the active device");
         for (int kernel = 1; kernel <= 3; ++kernel)
             check(attributes[{device, kernel}] != 0, "686-4 attributes initialized on each device");
     }
@@ -259,9 +298,18 @@ int main() {
         check(e.pf_terms() == (policy == cc::DenseArith::mma3 ? 3 : policy == cc::DenseArith::mma2 ? 2 : 1), "686-5 per-engine terms");
         e.final_head(); check(cc::head_policy == policy, "686-5 per-engine final head");
     }
+    cc::ftile::available = true;
+    check(cc::dense_big_fast4_supported(), "native FP4 tile independent of FAST8 image");
+    cc::ftile::available = false;
+    check(!cc::dense_big_fast4_supported(), "missing FP4 tile");
 #if defined(STRIX_CUDA_FAST8_SM120A)
     check(cc::dense_big_fast8_supported(), "686-6 specific implementation available");
+    device_prop.minor = 1; check(!cc::dense_big_fast8_supported(), "SM120a image cannot serve SM121");
     device_prop.major = 8; check(!cc::dense_big_fast8_supported(), "686-6 unsupported device");
+#elif defined(STRIX_CUDA_FAST8_SM121A)
+    check(!cc::dense_big_fast8_supported(), "SM121a image cannot serve SM120");
+    device_prop.minor = 1; check(cc::dense_big_fast8_supported(), "SM121a implementation available");
+    device_prop.major = 8; check(!cc::dense_big_fast8_supported(), "SM121a image cannot serve SM8x");
 #else
     check(!cc::dense_big_fast8_supported(), "686-6 generic build unavailable");
 #endif

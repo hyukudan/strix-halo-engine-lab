@@ -557,6 +557,14 @@ public:
         const auto* entry=find(id);require(entry,"cannot activate missing session");
         active_=id;active_generation_=entry->generation;
     }
+    // The device has already advanced. A declined turn must re-import its last
+    // committed snapshot on retry, even if it is still the most recent session.
+    void finish_turn(const std::string& id,Snapshot next,bool accepted) {
+        clear_active();
+        if(!accepted)return;
+        put(id,std::move(next));
+        activate(id);
+    }
     const Snapshot& get(const std::string& id) {
         const auto* entry=find(id);require(entry,"unknown/evicted session (explicit restore required)");
         cache_.touch(id);return entry->snapshot;

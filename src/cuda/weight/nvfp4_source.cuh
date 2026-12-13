@@ -14,8 +14,6 @@ struct Nvfp4Tag {};
 struct Sm120Nvfp4 {};
 struct Nvfp4MmaF32 {};
 using Nvfp4Matrix = core::nvfp4::Matrix;
-inline constexpr bool supports_native_nvfp4(unsigned major,unsigned minor) noexcept {return major==12 && minor==0;}
-static_assert(supports_native_nvfp4(12,0) && !supports_native_nvfp4(12,1) && !supports_native_nvfp4(9,0));
 
 // The native core already consumes this matrix fragment. In particular there
 // is no scalar decode fallback or hidden activation conversion in this source.
@@ -78,17 +76,13 @@ static_assert(std::is_standard_layout_v<Nvfp4Arguments> && std::is_trivially_cop
 inline strix::weight::Status enqueue_nvfp4(const Nvfp4Arguments& args,void* workspace,
     std::size_t bytes,strix::weight::ExecutionContext& context) {
     using namespace strix::weight;
-    if(context.backend!=Backend::cuda)return {Error::unsupported_backend,"native FP4 source requires CUDA SM120; no qualified CPU, HIP or Intel source"};
+    if(context.backend!=Backend::cuda)return {Error::unsupported_backend,"native FP4 source requires CUDA"};
     int device=-1;auto error=cudaGetDevice(&device);
     if(error!=cudaSuccess || device<0 || std::uint32_t(device)!=context.device_index)
         return {Error::device_failure,"native FP4 execution device differs from context"};
-    int major=0,minor=0;
-    error=cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device);
-    if(error==cudaSuccess)error=cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,device);
-    if(error!=cudaSuccess)return {Error::device_failure,cudaGetErrorString(error)};
-    if(!supports_native_nvfp4(unsigned(major),unsigned(minor)))return {Error::unavailable_isa,"native FP4 source requires SM120"};
+    // Only the linked kernel knows which native images it contains. Its admission runs before launch.
     error=core::nvfp4::enqueue(args.view,args.plan,workspace,bytes,static_cast<cudaStream_t>(context.stream));
-    if(error==cudaErrorNotSupported)return {Error::unavailable_isa,"native FP4 source requires SM120"};
+    if(error==cudaErrorNotSupported)return {Error::unavailable_isa,"native FP4 source requires a matching SM120a or SM121a image"};
     if(error!=cudaSuccess)return {Error::device_failure,cudaGetErrorString(error)};
     return {Error::ok,{}};
 }

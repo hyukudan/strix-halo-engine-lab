@@ -59,6 +59,10 @@ using namespace strix::ds41::cuda;
 
 namespace {
 
+bool same_floats(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+}
+
 std::uint64_t fnv(const std::vector<float>& v) {
     std::uint64_t h = 14695981039346656037ULL;
     for (const float f : v) {
@@ -292,7 +296,7 @@ int main(int argc, char** argv) {
                     const auto state = p.export_state(k);
                     const auto bytes = strix::deepseek41::serialize_attention_state(state);
                     const bool se = batch_solo && bytes == solo_state[k];
-                    const bool le = batch_solo && rs[k].logits == solo_logits[k] && rs[k].stream_hashes == solo_hashes[k];
+                    const bool le = batch_solo && same_floats(rs[k].logits, solo_logits[k]) && rs[k].stream_hashes == solo_hashes[k];
                     all_equal = all_equal && se && le;
                     s << (k ? "," : "") << "{\"tokens\":" << batch[k] << ",\"fast_attention\":" << (fa_of(k) ? "true" : "false")
                       << ",\"seconds\":" << rs[k].seconds << ",\"solo_seconds\":" << solo_s[k] << ",\"next_token\":" << rs[k].next_token
@@ -318,6 +322,7 @@ int main(int argc, char** argv) {
                 std::printf("%s\n", s.str().c_str());
                 std::fflush(stdout);
                 if (js) js << s.str() << "\n";
+                if (batch_solo && !all_equal) return 1;
             }
             }
             return 0;
@@ -343,9 +348,6 @@ int main(int argc, char** argv) {
                     strix::deepseek41::serialize_attention_state(p.export_state()));
                 p.import_state(checkpoint);
                 const auto continued = p.extend(std::span<const std::uint32_t>(tokens).subspan(check_extend));
-                const auto same_floats = [](const std::vector<float>& a, const std::vector<float>& b) {
-                    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
-                };
                 if (expected != strix::deepseek41::serialize_attention_state(p.export_state()) ||
                     !same_floats(res.logits, continued.logits) || !same_floats(res.head_logits, continued.head_logits) ||
                     res.next_token != continued.next_token || res.stream_hashes != continued.stream_hashes)

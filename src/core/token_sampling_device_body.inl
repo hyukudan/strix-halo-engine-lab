@@ -507,9 +507,12 @@ __global__ __launch_bounds__(kThreads) void sample_small_count_kernel(RowSet row
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     __shared__ std::uint32_t ranks[kThreads];
     const auto topk = st.topk;
-    const float max = st.max;
     auto rank = equal_rank_base(s, topk, a, begin, end, row, ranks);
+    const float max = st.max;
     std::uint32_t n = 0;
+#if defined(__CUDA_ARCH__)
+#pragma unroll 1
+#endif
     for (auto i = begin; i < end; ++i) {
         const float l = logit_at(a, i);
         n += z_of(l, max, policy.temperature) >= policy.cutoff && selected(topk, order_key(l), rank) ? 1U : 0U;
@@ -1294,6 +1297,12 @@ struct Engine {
                 }
                 quantile();
                 STRIX_SAMPLE_LAUNCH(topp_finish_kernel<RowSet>, dim3(count), dim3(1), 0, stream, r, scratch, results);
+                // A zero-mass rejection reactivates the target quantile.
+                // All other rows are inactive and keep their completed result.
+                if (drafts) {
+                    quantile();
+                    STRIX_SAMPLE_LAUNCH(topp_finish_kernel<RowSet>, dim3(count), dim3(1), 0, stream, r, scratch, results);
+                }
             } else {
                 if (drafts) { STRIX_SAMPLE_LAUNCH(sample_q_out_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch); }
                 STRIX_SAMPLE_LAUNCH(sample_decide_kernel<RowSet>, dim3(count), dim3(kThreads), 0, stream, r, p, scratch, results);
