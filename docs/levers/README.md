@@ -1822,6 +1822,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_MOE_DIRECT_B` | flag | off | profile | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_DOWN_LDS_EPI` | text | site | profile | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_FUSED_INJECT` | flag | on | exact | `docs/optimizations.md` |
+| `STRIX_QPF2K_MOE_H_FP16` | flag | off | fast | `docs/engine/prefill/moe-swiglu-h.md` |
 | `STRIX_QPF2K_MOE_HDR` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_LAG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_MC` | text | site | unclassified | `docs/engine/optimization-table.md` |

@@ -48,6 +48,7 @@
 #include "moe_core/kquant_block_reads.hpp"
 #include "moe_core/kquant_code_operand.hpp"
 #include "moe_core/kquant_header_scales.hpp"
+#include "moe_core/swiglu_h_tiles.hpp"
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -138,7 +139,8 @@ void prefill_tail_f16_tunes(const PrefillTail&);
 void prefill_tail_f16_production(const PrefillTail&);
 void prefill_route_i8_admit(unsigned tune,unsigned down_type);
 void launch_f16x_da16_mg(bool q5k,unsigned tune,dim3 project_grid,hipStream_t stream,const unsigned char* gate,
-    const unsigned char* up,const PrefillRows& rows,unsigned hidden,unsigned outputs,uint4* a16,unsigned* arrive,uint4* image);
+    const unsigned char* up,const PrefillRows& rows,unsigned hidden,unsigned outputs,uint4* a16,unsigned* arrive,uint4* image,
+    bool h16=false);
 // part 5
 void enqueue_prefill_w4a4(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
     const ::strix::moe_core::grouped_iu4_g64::LayerImage& image,hipStream_t stream);
@@ -2799,7 +2801,8 @@ void detail::enqueue_prefill_kquant(const Request& request,const PrefillRows& ro
                 if(da16) {
                     // project_quantized_prefill_f16x_da16_mg: the base body with the header reuse (= the plain envelope's) + the image.
                     // The instantiation is part 4's (the DA16 schedules of tunes 80 / 82): its launcher, same resources line.
-                    detail::launch_f16x_da16_mg(Q5K,Tune,project_grid,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image);
+                    detail::launch_f16x_da16_mg(Q5K,Tune,project_grid,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image,
+                        prefill_h_fp16(shape.rows));
                     return;
                 }
                 // Header reuse (template flag HdrReuse): the same body and bytes as the clamped entry's.
@@ -3723,9 +3726,18 @@ void detail::prefill_route_i8_admit(unsigned tune,unsigned down_type) {
 }
 // Gate / up DA16 with header reuse for the K-quant envelope (enqueue_prefill_kquant, part 2).
 void detail::launch_f16x_da16_mg(bool q5k,unsigned tune,dim3 project_grid,hipStream_t stream,const unsigned char* gate,
-    const unsigned char* up,const PrefillRows& rows,unsigned hidden,unsigned outputs,uint4* a16,unsigned* arrive,uint4* image) {
+    const unsigned char* up,const PrefillRows& rows,unsigned hidden,unsigned outputs,uint4* a16,unsigned* arrive,uint4* image,
+    bool h16) {
     const auto launch=[&]<bool Q5K,unsigned Tune>() {
         constexpr unsigned Threads=F16Tile<Tune>::Threads;
+        if(h16) {
+            // FAST (STRIX_QPF2K_MOE_H_FP16): the same body storing FP16 h with a tile exponent; the image writer rescales.
+            prefill_resources<project_quantized_prefill_f16x_da16_mg<Q5K,Tune,F16TileX<Tune,0U>,true>,Threads>(
+                Q5K?"gate_up_q5k_da16_h16":"gate_up_q4k_da16_h16",Tune);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<Q5K,Tune,F16TileX<Tune,0U>,true>),
+                project_grid,dim3(Threads),0,stream,gate,up,rows,hidden,outputs,a16,arrive,image);
+            return;
+        }
         prefill_resources<project_quantized_prefill_f16x_da16_mg<Q5K,Tune>,Threads>(Q5K?"gate_up_q5k_da16":"gate_up_q4k_da16",Tune);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<Q5K,Tune>),project_grid,dim3(Threads),0,stream,
             gate,up,rows,hidden,outputs,a16,arrive,image);

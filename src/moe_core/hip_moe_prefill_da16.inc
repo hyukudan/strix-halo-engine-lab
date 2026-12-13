@@ -66,6 +66,19 @@ inline bool prefill_da16_kquant() {
     const int o=prefill_da16_override();
     return (o<0?env:o)!=0;
 }
+// FAST lever STRIX_QPF2K_MOE_H_FP16 (default off; EXACT never sets it): the K-quant envelope's DA16 gate/up (tunes 80 / 82,
+// 128 h columns per tile) stores FP16 h with a per-(row, slot, tile) power-of-two exponent instead of FP32 h, and the
+// image writer rescales it (moe_core/swiglu_h_tiles.hpp): half the h bytes written and read. Image words can differ from
+// the EXACT image only below the FP16 normal range (one subnormal step).
+inline bool prefill_h_fp16(unsigned outputs) {
+    static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_H_FP16", false, strix::EnvFlagMatch::exact);
+    const bool on=env&&!::strix::qpf2k::baseline&&strix::moe_core::swiglu_h::h16_fits(outputs,F16Tile<80U>::Columns/2U);
+    if(on) {
+        static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE K-quant envelope: FP16 h active (FAST)\n");return true;}();
+        (void)witness;
+    }
+    return on;
+}
 // Test hook state: the last enqueue_prefill of this thread took the DA16 path.
 STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_da16_flag(){static thread_local bool v=false;return v;})
 // Per-batch arrival counters (cleared by one hipMemsetAsync per call); sized as the P1 pool for the largest batch bound.
@@ -81,7 +94,9 @@ STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned* da16_counters(bool setup = false
 // Reuse (MoE header reuse, STRIX_QPF2K_MOE_HDR): the body skips reloading the superblock header / Q5_K qh words that the
 // register stage already holds (hip_moe_f16x_project_body.inc); the base kernel instantiates Reuse = false.
 // Clamp (K-quant envelope, clamped routed experts): project_quantized_prefill_f16x_clamped's body (project_f16x_body_clamped, Q4_K).
-template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U,bool Clamp=false,class Tile=F16TileX<Tune,0U>>
+// H16 (FAST, STRIX_QPF2K_MOE_H_FP16): the body stores FP16 h with a per-(row, slot, tile) exponent and the image writer
+// rescales it (moe_core/swiglu_h_tiles.hpp); the FP32 h words are not written.
+template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U,bool Clamp=false,class Tile=F16TileX<Tune,0U>,bool H16=false>
 __device__ __forceinline__ void project_quantized_prefill_f16x_da16_entry(const unsigned char* gate,const unsigned char* up,
     const PrefillRows& view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image,const unsigned* list=nullptr,
     float swiglu_limit=0.0F) {
@@ -93,19 +108,20 @@ __device__ __forceinline__ void project_quantized_prefill_f16x_da16_entry(const 
     if constexpr(Listed)if(blockIdx.y>=list[0])return;
     const unsigned batch=Listed?list[1U+blockIdx.y]:blockIdx.y;
     if constexpr(Clamp)project_f16x_body_clamped<Tune,Reuse,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows,swiglu_limit);
-    else{(void)swiglu_limit;project_f16x_body<Q5K,Tune,0U,Reuse,Tag,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);}
+    else{(void)swiglu_limit;project_f16x_body<Q5K,Tune,0U,Reuse,Tag,Tile,H16>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);}
+    static_assert(!H16||!Clamp);
     // rows.row / rows.slot: the body's table of this batch (written before its K loop, never overwritten).
-    da16_write_batch_image<Tile::Batch>(view,batch,rows,outputs,arrive,image,last,scale_of);
+    da16_write_batch_image<Tile::Batch,H16?Tile::Columns/2U:0U>(view,batch,rows,outputs,arrive,image,last,scale_of);
 }
 template<bool Q5K,unsigned Tune>
 __global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_quantized_prefill_f16x_da16(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
     project_quantized_prefill_f16x_da16_entry<Q5K,Tune,false>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
-template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>>
+template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>,bool H16=false>
 __global__ __launch_bounds__((Tile::Threads)) void project_quantized_prefill_f16x_da16_mg(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
-    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile>(gate,up,view,hidden,outputs,a16,arrive,image);
+    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile,H16>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
 // K-quant envelope, clamped routed experts: project_quantized_prefill_f16x_clamped (header reuse on, same launch bounds) + the image.
 template<unsigned Tune,class Tile=F16TileX<Tune,0U>>
