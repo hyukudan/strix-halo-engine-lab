@@ -137,7 +137,7 @@
 {"include/strix/spec/verify/draft_verify_runner.hpp", 0x44207000964ea718ULL},
 {"include/strix/spec/verify/greedy_prefix.hpp", 0x38e6be011c9db480ULL},
 {"include/strix/spec/verify/linear_verify_step.hpp", 0xc21d57177066446fULL},
-{"include/strix/spec/verify/pair_round.hpp", 0x18ae38acd967b0e9ULL},
+{"include/strix/spec/verify/pair_round.hpp", 0x4d141173e8a8f0ddULL},
 {"include/strix/token_penalties.hpp", 0xaa487e33a4ad5b8eULL},
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},
 {"models/minimax-m3.1-flash.toml", 0xc03c593ac2ac7c5eULL},

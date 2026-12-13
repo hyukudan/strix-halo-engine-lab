@@ -10,6 +10,7 @@
 // Home: shared (serve). A family declares its data only: chain device glue (Dev), widest MTP pass, declared arms.
 
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/serial_slot.hpp"
 #include "strix/spec/selector/declared_arms.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"
 
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -43,6 +45,13 @@ public:
     SlotMtpDrafts(Engine& engine, std::uint32_t lanes, Declared declared)
         : e_(engine), lanes_(lanes), d_(declared), drafts_(lanes) {}
 
+    template <class Phases>
+    SlotMtpDrafts(SerialSlot<Engine, Phases>& slot, std::uint32_t lanes, Declared declared)
+        : SlotMtpDrafts(slot.serial_engine(), lanes, declared) {
+        if (lanes != 1U) throw std::invalid_argument("serial MTP requires one lane");
+        serial_ = true;  // the engine already addresses its one cache, no packed selection
+    }
+
     void set_drafting(bool enabled) { drafting_ = enabled; }
     void set_round_drafts(bool enabled, bool trace = false) {
         round_drafts_ = enabled;  // false = each lane drafts on its own
@@ -65,7 +74,7 @@ public:
     void prompt(std::uint32_t lane, bool first, const Rows& out, std::span<const std::uint32_t> tokens) {
         if (!on() || tokens.empty()) return;
         auto& slot = drafts_.at(lane);
-        if (!slot) slot = std::make_unique<SlotDraft>(e_, lane, d_.mtp_rows);
+        if (!slot) slot = std::make_unique<SlotDraft>(e_, serial_ ? std::nullopt : std::optional{lane}, d_.mtp_rows);
         if (first) slot->reset();
         slot->prefill(out, tokens);
     }
@@ -88,7 +97,11 @@ public:
             auto* const draft = drafts_.at(group.lane).get();
             if (!draft || accept[i] == 0U) continue;
             const auto ids = std::span<const std::uint32_t>(ids_).subspan(group.row0, accept[i]);
-            draft->observe(at(pending_, group.row0), ids, top_.at(group.row0 + accept[i] - 1U));
+            const auto rows = at(pending_, group.row0);
+            // Serial sampling may select a successor other than the greedy pick.
+            // Hold the final hidden row until accept or the next real anchor.
+            if (serial_) draft->prefill(rows, ids);
+            else draft->observe(rows, ids, top_.at(group.row0 + accept[i] - 1U));
         }
         staged_.clear();
     }
@@ -172,7 +185,7 @@ private:
     // piece or anchor: its hidden row waits in tail_.
     class SlotDraft final : public spec::ChainDrafter {
     public:
-        SlotDraft(Engine& engine, std::uint32_t slot, std::uint32_t mtp_rows)
+        SlotDraft(Engine& engine, std::optional<std::uint32_t> slot, std::uint32_t mtp_rows)
             : engine_(engine), slot_(slot), chain_(engine, false, mtp_rows),
               tail_(Dev::alloc(engine, engine.config().hidden)) {}
         ~SlotDraft() override { Dev::release(engine_, tail_); }
@@ -185,7 +198,7 @@ private:
         [[nodiscard]] bool ready() const { return !tail_pending_; }
         void finish_prompt(std::uint32_t successor) {
             if (!tail_pending_) return;
-            engine_.select_mtp_slot(slot_);
+            if (slot_) engine_.select_mtp_slot(*slot_);
             Rows out{};
             out.hidden_post = tail_;
             chain_.observe_prefill(out, 1, &successor, successor);
@@ -200,20 +213,21 @@ private:
         }
         void observe(const Rows& out, std::span<const std::uint32_t> tokens, std::uint32_t successor) {
             finish_prompt(tokens.front());
-            engine_.select_mtp_slot(slot_);
+            if (slot_) engine_.select_mtp_slot(*slot_);
             chain_.observe_prefill(out, static_cast<std::uint32_t>(tokens.size()), tokens.data(), successor);
         }
         void draft(std::span<const std::uint32_t> prefix, std::uint32_t depth, std::vector<std::uint32_t>& tokens) override {
-            engine_.select_mtp_slot(slot_);
+            if (slot_) engine_.select_mtp_slot(*slot_);
             chain_.draft(prefix, depth, tokens);
         }
         [[nodiscard]] Chain& chain() { return chain_; }
-        // The cohort's commit feeds the chain (observe); a lone-lane speculator's accept adds nothing.
-        void accept(std::span<const std::uint32_t>) override {}
+        void accept(std::span<const std::uint32_t> emitted) override {
+            if (!slot_ && !emitted.empty()) finish_prompt(emitted.back());
+        }
 
     private:
         Engine& engine_;
-        std::uint32_t slot_;
+        std::optional<std::uint32_t> slot_;
         Chain chain_;
         float* tail_;
         bool tail_pending_ = false;
@@ -230,6 +244,7 @@ private:
     Rows pending_{};
     std::vector<Staged> staged_;
     std::vector<std::uint32_t> ids_, top_;
+    bool serial_ = false;
     bool drafting_ = true, round_drafts_ = true, trace_round_drafts_ = false;
     std::uint32_t round_verify_rows_ = 0U;
     std::vector<Held> round_;

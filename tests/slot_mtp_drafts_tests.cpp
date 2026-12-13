@@ -87,6 +87,7 @@ struct FakeRows {
     const std::uint32_t* top = nullptr;
     const float* hidden_post = nullptr;
     const float* hidden_pre = nullptr;
+    const float* logits = nullptr;
 };
 
 // MTP layer of the fake model: a pure function of (slot cache, input id, position, input hidden).
@@ -214,6 +215,75 @@ std::vector<std::uint32_t> lone_drafts(std::uint32_t slot, const Lane& lane, std
     std::vector<std::uint32_t> out;
     chain.draft({}, k, out);
     return out;
+}
+
+// A single cache with no packed slot table. The draft observer must see just the
+// accepted prefix, including after a zero commit and reuse of the lane.
+struct SerialEngine : MtpPart {
+    enum class LogitRows { last, all };
+    std::array<std::uint32_t, 16> tops{};
+    std::array<float, 16 * kH> hidden{};
+    std::uint32_t committed = 0;
+    std::uint32_t vocab() const { return kV; }
+    void select_mtp_slot(std::uint32_t) { throw std::logic_error("serial engine has no packed slots"); }
+    void read_logits(const FakeRows&, unsigned, float*) const { throw std::logic_error("unexpected logits"); }
+    FakeRows forward_rows(const std::uint32_t* ids, unsigned n, LogitRows want) {
+        for (unsigned r = 0; r < n; ++r) {
+            tops[r] = trunk_pick(ids[r], committed + r);
+            hidden[r * kH] = trunk_hid(ids[r], committed + r);
+        }
+        return {tops.data() + (want == LogitRows::last ? n - 1U : 0U), hidden.data(), hidden.data()};
+    }
+    FakeRows forward_prefill(const std::uint32_t* ids, unsigned n, LogitRows want) {
+        auto result = forward_rows(ids, n, want);
+        committed += n;
+        return result;
+    }
+    void commit(std::uint32_t keep) { committed += keep; }
+};
+struct SerialPhases {
+    void begin_prompt(SerialEngine& e) const { e.committed = 0; }
+    void begin_decode(SerialEngine&) const {}
+    void finish_decode() const {}
+};
+void serial_cohort_drafts_equal_lone() {
+    SerialEngine engine;
+    sv::SerialSlot slot(engine, SerialPhases{});
+    using SerialDrafts = sv::SlotMtpDrafts<SerialEngine, Dev>;
+    sv::PackedSlotCohort<decltype(slot), SerialDrafts> cohort(slot, 1, 16, 512,
+        SerialDrafts::Declared{16, kArms});
+    SB_CHECK(cohort.device_drafts(), "serial cache eligible");
+    for (unsigned run = 0; run < 2; ++run) {
+        Lane lane{{20U + run, 21U, 22U, 23U, 24U}, 0U};
+        cohort.prefill(0U, std::span(lane.ids).first(3), true);
+        cohort.prefill(0U, std::span(lane.ids).subspan(3), false);
+        lane.pending = (cohort.prefill_top(0U) + run) % kV;
+        auto* draft = cohort.lane_chain_drafter(0U, lane.pending, lane.ids.size());
+        for (const std::uint32_t keep : {0U, 1U, 2U, 3U, 1U}) {
+            std::vector<std::uint32_t> result;
+            draft->draft({}, 3U, result);
+            SB_CHECK(result == lone_drafts(0U, lane, 3U), "serial chain equals the accepted prefix");
+            const sv::CohortGroup group{0U, 3U};
+            const std::uint32_t input[] = {lane.pending, 10U, 11U};
+            std::uint32_t top[3]{};
+            cohort.verify(std::span(&group, 1), input, top);
+            cohort.commit(std::span(&keep, 1));
+            lane.ids.insert(lane.ids.end(), input, input + keep);
+            if (keep) {
+                lane.pending = (top[keep - 1U] + run) % kV;
+                if (keep == 2U) {
+                    // The next proposal supplies the successor when no chain was selected.
+                    draft = cohort.lane_chain_drafter(0U, lane.pending, lane.ids.size());
+                } else {
+                    std::vector<std::uint32_t> emitted(input + 1U, input + keep);
+                    emitted.push_back(lane.pending);
+                    draft->accept(emitted);
+                }
+            }
+            SB_CHECK(engine.committed == lane.ids.size(), "serial target prefix");
+        }
+        cohort.release(0U);
+    }
 }
 
 void packed_cohort_drafts_equal_lone() {
@@ -442,6 +512,7 @@ void wide_packed_ids_equal_solo(bool price_mixed_rows) {
 int main() {
     slot_book_contract();
     packed_cohort_drafts_equal_lone();
+    serial_cohort_drafts_equal_lone();
     wide_lone_prompt_window();
     grouped_wide_prompt_window();
     wide_draft_round(false);

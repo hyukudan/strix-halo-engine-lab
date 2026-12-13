@@ -269,6 +269,10 @@ void policy() {
     check(schedule.prompt_slice == 64U && !schedule.forward_prompts && schedule.max_draft == 0 &&
           !schedule.context_draft && !schedule.sampled_drafts, "serial target-only schedule");
 
+    const auto speculative = serve::serial_tp_schedule(64U, true);
+    check(speculative.prompt_slice == 64U && !speculative.forward_prompts && speculative.max_draft > 0U &&
+          speculative.context_draft && speculative.sampled_drafts, "serial leader drafts, replicated prompt stays separate");
+
     CalibrationWire wire;
     FakeGather gather;
     bool split = false;
