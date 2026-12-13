@@ -49,19 +49,10 @@ build and freed after the attend. It never lives into decode, and the BF16 cache
 It is taken only while 2 GiB of device memory stay free beside it. At 262,144 tokens and two KV
 heads the image is 516 MiB.
 
-Without a capped union, the build reads and writes the whole prefix once per batch and layer.
-A capped union (`STRIX_QPF2K_QSA_UNION_CAP`) flushes the batch once per score-ring slice, which is 64
-flushes per 16384-row window at 256 ring rows. The image then stays across the slice flushes of
-one layer call and each flush re-tiles only from the last partial block of the previous prefix
-(`retile_first_block`). Pages are token-major with a fixed page size, so every block the attend
-can address is byte for byte the image built from scratch (host test: `incremental_image` in
-`tests/selected_flash_kv_tiled_tests.cpp`, with a control that skips the partial block and
-mismatches). A new image reserves room for twice its prefix when that still leaves the 2 GiB free,
-so the following slices extend it in place. Any flush that does not keep the image releases it:
-the end of the layer call, a change of batch geometry, another stream, other rows or another
-form. So an image never outlives the call whose rows it holds, and no writer of the contiguous KV
-needs an invalidation hook. Whether the attend saves more than the build costs at each length is
-still the open measurement.
+The build reads and writes the whole prefix once per batch and layer. Whether the attend saves
+more than the build costs at each length is the open measurement; a persistent image appended
+per chunk needs an invalidation hook on every writer of the contiguous KV and is not part of
+this change.
 
 ## Switches
 
