@@ -19,7 +19,7 @@
 #include "strix/serve/serial_slot.hpp"
 #include "strix/serve/serial_tp.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
-#include "strix/serve/stop_tokens.hpp"
+#include "hip_qwen35_serve_policy.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -179,24 +179,8 @@ Options parse(int argc, char** argv) {
 
 using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
 
-// A chat turn of the family ends on <|im_end|>, the pack's tokenizer EOS is <|endoftext|>: every route stops on both
-// (strix/serve/stop_tokens.hpp), so neither marker is decoded past or leaks into a reply.
-std::vector<std::uint32_t> dense_stop_tokens(const sv::BpeTokenizer& tokenizer) {
-    auto stops = sv::chatml_stop_tokens(tokenizer);
-    if (stops.empty()) throw std::invalid_argument("the model's tokenizer names no end token");
-    return stops;
-}
-
-sv::CohortSessionHooks dense_job_hooks(std::uint32_t vocab) {
-    sv::CohortSessionHooks hooks;
-    hooks.validate = [vocab](const sv::GenerationJob& job) {
-        if (job.copy_rows || job.window_rows)
-            throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
-        if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
-            throw std::invalid_argument("invalid dense prompt token IDs");
-    };
-    return hooks;
-}
+using q::dense_job_hooks;
+using q::dense_stop_tokens;
 
 sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Options& o, const q::HipDenseSpecPlan& spec) {
     const auto solo = engine.slot_prompt_rows();
@@ -232,13 +216,7 @@ public:
           backend_(*engine_, o.slots, o.engine.packed_rows, o.engine.max_positions,
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
-          session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), [vocab = engine_->vocab()] {
-              auto hooks = dense_job_hooks(vocab);
-              hooks.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) {
-                  request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
-              };
-              return hooks;
-          }()),
+          session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), q::dense_packed_job_hooks(engine_->vocab())),
           api_(api_config(o), tokenizer_, queue_, o.engine.max_positions, backend_.supports_final_logits()) {}
 
     sv::SessionRuntime& runtime() override { return session_.runtime(); }

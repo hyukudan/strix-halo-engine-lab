@@ -61,6 +61,7 @@ enum class PrefillOption : unsigned {
     qsa_attend_tr8,     // Candidate eight-head QSA with eight prompt rows per tile
     prompt_packet,      // FAST off-grid prompt remainder as one partial T-owner block (gate v2 FAST/TURBO PASS); the profile applies it
     qsa_threshold,      // Sampled threshold selection for staged BF16 panel index scores
+    qsa_kv_f16v,        // Candidate block-tiled attend image with FP16 V (attn_core/selected_flash_kv_tiled.hpp); explicit opt-in
     count
 };
 
@@ -80,6 +81,7 @@ inline constexpr std::array<PrefillOptionInfo, static_cast<unsigned>(PrefillOpti
     {"qsa_attend_tr8", "STRIX_PREFILL_QSA_ATTEND_TR8", "qsa-tr8-v1"},
     {"prompt_packet", "STRIX_PREFILL_PROMPT_PACKET", "pkt-v1"},
     {"qsa_threshold", "STRIX_PREFILL_QSA_THRESHOLD", "qsa-threshold-v1"},
+    {"qsa_kv_f16v", "STRIX_PREFILL_QSA_KV_F16V", "qsa-kvf16v-v1"},
 }};
 
 // Bit 6 is part of the existing GDN rev 3 identity and must stay reserved.
@@ -114,7 +116,8 @@ inline constexpr unsigned kPrefillOptionsCandidates = prefill_option_bit(Prefill
     prefill_option_bit(PrefillOption::gdn_gates_f16) |
     prefill_option_bit(PrefillOption::qsa_attend_tr8) |
     prefill_option_bit(PrefillOption::prompt_packet) |
-    prefill_option_bit(PrefillOption::qsa_threshold);
+    prefill_option_bit(PrefillOption::qsa_threshold) |
+    prefill_option_bit(PrefillOption::qsa_kv_f16v);
 
 // Candidate index arithmetic is not qualified for MTP or nested scheduling.
 inline constexpr bool index_wmma_unqualified_route(unsigned mask, unsigned fast_components) {

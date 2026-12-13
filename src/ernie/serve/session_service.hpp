@@ -33,6 +33,17 @@ inline constexpr const char* kFamily = "ernie";   // registry family and Service
 
 inline constexpr std::uint32_t kCohortSlots = 8U;
 
+// Resident KV rows of the default launch (kCohortSlots lanes of pair::kContextLimit positions): the per-rank cache
+// budget the served default runs with. Without --slots, a longer --ctx keeps this budget with fewer lanes instead of
+// collapsing to one serialized lane: lanes = budget / ctx, clamped to 1..kCohortSlots (32K: 4, 64K: 2, 128K+: 1).
+// Both ranks resolve the same value from the same options (agree_cohort refuses a mismatch). --slots N overrides it.
+inline constexpr std::uint64_t kResidentRowBudget = std::uint64_t{kCohortSlots} * pair::kContextLimit;
+[[nodiscard]] constexpr std::uint32_t auto_slots(std::uint32_t context) noexcept {
+    if (context == 0U) return kCohortSlots;
+    const auto lanes = kResidentRowBudget / context;
+    return lanes == 0U ? 1U : lanes > kCohortSlots ? kCohortSlots : static_cast<std::uint32_t>(lanes);
+}
+
 struct Options {
     std::uint32_t world = 2U;                // --world 1|2: one node (the whole model) or the layer pair
     bool prefix_reuse = true;                // --prefix-cache on|off (--world 1 only)

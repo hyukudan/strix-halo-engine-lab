@@ -88,6 +88,17 @@ public:
         ids_.assign(ids.begin(), ids.end());
         top_.assign(top.begin(), top.end());
     }
+    // The verified inputs already contain all successors except the last. Replace that raw pick
+    // with the actual next anchor before feeding the committed hidden rows to the chain.
+    void select_successors(std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal) {
+        if (keep.size() != staged_.size() || terminal.size() != keep.size())
+            throw std::invalid_argument("slot drafts: one successor per staged group");
+        for (std::size_t i = 0; i < keep.size(); ++i) {
+            const auto& group = staged_[i];
+            if (keep[i] > group.rows) throw std::invalid_argument("slot drafts: keep exceeds staged rows");
+            if (keep[i]) top_.at(group.row0 + keep[i] - 1U) = terminal[i];
+        }
+    }
     // After the engine committed accept[g] leading rows of staged group g.
     void commit(std::span<const std::uint32_t> accept) {
         if (staged_.empty()) return;

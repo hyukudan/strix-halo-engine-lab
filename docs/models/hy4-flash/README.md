@@ -170,6 +170,14 @@ the other shard beside it.
 requests on one device. With more than one slot the FAST expanded-MHA prompt attention (`pf_mha`) is
 declined in the resolver, because its halo rows belong to one sequence: the exact prompt attention runs and
 the effective configuration states the reason; an explicit `STRIX_HY4_PF_MHA=1` is refused at startup.
+
+On one node, DFly2 discovery and `--dfly FILE|beside|off` also apply with multiple slots.
+While one request is active the selector can use that slot's DFly2 arm. Each slot shares its own
+target KV with its draft layers and retains its last committed hidden row and sparse key selections.
+With a second active request the service records `hy4-dfly-requires-one-active-lane` and uses the
+ordinary packed policy. DFly2 becomes eligible again when the other requests drain. Inspect
+`speculation.block_source`, `speculation.block_max_live` and `profile_declines` for the policy.
+
 On a layer pair, pass the same `--pair-cut L --profile exact --prompt-rows 0 --slots 2`
 on both ranks for the reference route, with `--rank 0|1 --transport usb4auto`.
 Native options go after the shell's `--` separator. An explicit

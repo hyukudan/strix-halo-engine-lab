@@ -202,6 +202,28 @@ inline Message decode(std::span<const std::uint8_t> b) {
 // The symmetric swap of one message: send `mine` (kMessageBytes), receive the peer's into `peer` (kMessageBytes).
 using Exchange = std::function<void(const std::uint8_t* mine, std::uint8_t* peer)>;
 
+// Leader-only draft exchange. Keep the existing checked header and commit.
+// The end position replaces the unused token array when rows == 0.
+using LockstepRoundCmd = std::array<std::byte, 64>;
+template<class Swap>
+Exchange compact_verify_exchange(Swap exchange) {
+    return [exchange](const std::uint8_t* mine, std::uint8_t* peer) {
+        const auto m = decode({mine, kMessageBytes});
+        if (m.kind != kVerify || m.draft_k || m.emitted_n != kNoAccept || m.draft_hash)
+            throw pair::ProtocolError("compact verify requires a leader-only drafter");
+        LockstepRoundCmd out{}, in{};
+        std::memcpy(out.data(), mine, 32U);
+        std::memcpy(out.data() + 32U, mine + (m.rows ? 40U : 32U), m.rows ? 32U : 8U);
+        exchange(std::span<const std::byte>(out), std::span<std::byte>(in));
+        auto expanded = encode(Message{});
+        std::memcpy(expanded.data(), in.data(), 32U);
+        const auto header = decode(expanded);
+        if (header.kind != kVerify) throw pair::ProtocolError("invalid compact verify kind");
+        std::memcpy(expanded.data() + (header.rows ? 40U : 32U), in.data() + 32U, header.rows ? 32U : 8U);
+        std::copy(expanded.begin(), expanded.end(), peer);
+    };
+}
+
 namespace detail {
 inline Message swap(pair::Lockstep& ls, Exchange& ex, Message mine) {
     mine.header = ls.header();
@@ -337,7 +359,8 @@ struct FollowResult {
 // until the end message; `position` = this rank's target position after the last commit, checked against the leader's.
 // The follower's chain must have seen the same prompt and anchor as the leader's (its own prefill observation).
 inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const std::function<std::uint64_t()>& position,
-                                ChainDrafter* chain = nullptr, std::vector<std::uint32_t>* continuation = nullptr) {
+                                ChainDrafter* chain = nullptr, std::vector<std::uint32_t>* continuation = nullptr,
+                                std::vector<std::uint32_t>* committed_picks = nullptr) {
     pair::Lockstep ls(1U);
     Message previous;
     if (continuation) continuation->clear();
@@ -356,7 +379,11 @@ inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const s
                 continuation->insert(continuation->end(), previous.tokens.begin(), previous.tokens.begin() + m.commit);
                 previous.rows = 0;
             }
+            if (committed_picks && m.commit > greedy.size())
+                throw pair::ProtocolError("spec pair round: commit exceeds verified rows");
             target.commit(m.commit);
+            if (committed_picks)
+                committed_picks->insert(committed_picks->end(), greedy.begin(), greedy.begin() + m.commit);
             res.committed += m.commit;
         }
         if (m.emitted_n != kNoAccept) {

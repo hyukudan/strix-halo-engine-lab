@@ -67,6 +67,12 @@ struct KnownPromptChunkRequest {
     // The configured tail ladder (descending) for the S3 eligibility check; empty: the set tail backends' sizes.
     std::vector<std::uint32_t> ladder_tail_rows{};
     GreedyEmissionHook emission_hook{};
+    // Frame schedule (0: off, the incumbent T blocks and ladder): the rows on the 128-row grid run as blocks of
+    // frame_rows rows of the T owner, the first block of first_frame_rows rows when set (known_prefill_limits.hpp
+    // known_prefill_frames_eligible). The pair pipeline uses it to keep its seam frames shorter than its tile owner.
+    // Needs schedule_extensions; a prompt the rule does not admit keeps the incumbent schedule (reported once).
+    std::uint32_t frame_rows = 0;
+    std::uint32_t first_frame_rows = 0;
     bool score_prompt_schedule = false; // Observe every head without changing the served block boundaries.
     // Set by the cursor at the first unit: S3 balanced blocks apply to this prompt (bitwise equal to the ladder).
 };
@@ -173,6 +179,7 @@ private:
     bool planning_only_ = false;
     KnownPromptChunkUnit last_unit_;
     bool deferred_ = false;
+    int frames_ = -1;       // frame schedule: -1 undecided, 0/1 eligibility of this prompt
     int balanced_ = -1;     // STRIX_QPF2K_SCHED bit 4: -1 undecided, 0/1 eligibility of this prompt // STRIX_QPF2K_SCHED bit 2: the last block of windows_ awaits its completion checks
     std::vector<float> logits_;
     std::optional<std::uint32_t> selection_;

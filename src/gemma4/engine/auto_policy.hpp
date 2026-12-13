@@ -6,7 +6,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <span>
+#include <tuple>
 
 namespace strix::gemma4::engine {
 
@@ -192,16 +194,18 @@ struct BatchPlan {
     double tokens = 0, cost_ms = 0, gain = 0;
 };
 // Whole-batch policy for steps where every live stream decodes (C = 2..8). Evidence is the measured step time
-// (drafting + target + context + commit of all streams) per (C, extra draft rows); never extrapolated from C1 or
-// across C. Admission: (sum of per-stream expected tokens) / step upper bound > min_gain x C / plain lower bound,
+// (drafting + target + context + commit of all streams) per (C, forced rows, automatic draft rows). A mixed
+// baseline keeps the same forced work. Admission: expected tokens / step upper bound > min_gain x C / plain lower bound,
 // so it declines k>0 whenever its measured estimate loses. Probes: at most six bootstrap probes per C, then
 // two-sample refreshes every 16 (32 when admitted) steps, plus a plain refresh every 16th step - the C1 bounds.
 class MultiStreamPolicy {
 public:
     explicit MultiStreamPolicy(MultiStreamConfig config = MultiStreamConfig::from_environment());
     [[nodiscard]] const MultiStreamConfig& config() const { return config_; }
-    [[nodiscard]] BatchPlan choose(std::span<const StreamCandidate> streams) const;
-    void observe(std::size_t streams, std::uint32_t extra_rows, double step_ms, bool probe);
+    [[nodiscard]] BatchPlan choose(std::span<const StreamCandidate> streams, std::uint32_t forced_rows = 0,
+                                   std::size_t mixed_pass = 0) const;
+    void observe(std::size_t streams, std::uint32_t extra_rows, double step_ms, bool probe,
+                 std::uint32_t forced_rows = 0, std::size_t mixed_pass = 0);
     [[nodiscard]] strix::serve::Json receipt() const;
 private:
     struct Row {
@@ -209,11 +213,14 @@ private:
         std::uint64_t cycles = 0, probes = 0;
         std::uint32_t pending_probe = 0;
     };
-    [[nodiscard]] BatchPlan plan(std::span<const StreamCandidate> streams, double plain_ms, bool include_unmeasured) const;
+    [[nodiscard]] BatchPlan plan(std::span<const StreamCandidate> streams, double plain_ms, bool include_unmeasured,
+                                std::uint32_t row_limit) const;
     [[nodiscard]] BatchPlan plan_shared(std::span<const StreamCandidate> streams, const Row& evidence,
-                                       double plain_ms, bool probe) const;
+                                       double plain_ms, bool probe, std::uint32_t row_limit) const;
     MultiStreamConfig config_;
-    std::array<Row,8> rows_{};
+    // Equal-width passes in a split round must each get their own periodic
+    // probes. A shared every-other-step counter can starve the second pass.
+    std::map<std::tuple<std::size_t, std::uint32_t, std::size_t>, Row> rows_;
 };
 
 } // namespace strix::gemma4::engine

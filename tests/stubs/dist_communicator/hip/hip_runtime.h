@@ -11,7 +11,8 @@ struct StubEvent { bool recorded = false; unsigned flags = 0; };
 using hipStream_t = StubStream*;
 using hipEvent_t = StubEvent*;
 enum hipMemcpyKind { hipMemcpyHostToHost, hipMemcpyHostToDevice, hipMemcpyDeviceToHost, hipMemcpyDeviceToDevice, hipMemcpyDefault };
-enum hipDeviceAttribute_t { hipDeviceAttributeHostNativeAtomicSupported = 1, hipDeviceAttributeIntegrated = 2 };
+enum hipDeviceAttribute_t { hipDeviceAttributeHostNativeAtomicSupported = 1, hipDeviceAttributeIntegrated = 2,
+                            hipDeviceAttributeClockRate = 3 };
 using hipDeviceptr_t = void*;
 inline constexpr unsigned hipMemRangeHandleTypeDmaBufFd = 1U;
 hipError_t hipMemGetHandleForAddressRange(int*, hipDeviceptr_t, std::size_t, unsigned, unsigned);
@@ -21,6 +22,7 @@ inline constexpr unsigned hipHostRegisterDefault = 0U, hipHostRegisterMapped = 2
 inline constexpr unsigned hipEventDefault = 0U, hipEventDisableTiming = 2U, hipEventReleaseToSystem = 4U;
 inline constexpr unsigned hipEventReleaseToDevice = 8U, hipEventDisableSystemFence = 16U;
 inline constexpr unsigned hipMallocSignalMemory = 16U, hipStreamWaitValueGte = 0U;
+inline constexpr unsigned hipDeviceMallocUncached = 32U;
 inline constexpr unsigned hipStreamDefault = 0U, hipStreamNonBlocking = 1U;
 
 inline const char* hipGetErrorString(hipError_t) { return "hip stub error"; }
@@ -59,13 +61,15 @@ inline hipError_t hipHostGetDevicePointer(void** p, void* host, unsigned) { *p =
 inline hipError_t hipGetDevice(int* d) { *d = 0; return hipSuccess; }
 inline hipError_t hipSetDevice(int) { return hipSuccess; }
 inline hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attribute, int) {
-    *value = attribute == hipDeviceAttributeHostNativeAtomicSupported ? 1 : 0;
+    *value = attribute == hipDeviceAttributeHostNativeAtomicSupported ? 1 : attribute == hipDeviceAttributeClockRate ? 1000000 : 0;
     return hipSuccess;
 }
 inline hipError_t hipMemset(void* p, int v, std::size_t n) { std::memset(p, v, n); return hipSuccess; }
 inline hipError_t hipMemsetAsync(void* p, int v, std::size_t n, hipStream_t) { return hipMemset(p, v, n); }
 inline hipError_t hipMemcpy(void* d, const void* s, std::size_t n, hipMemcpyKind) { std::memcpy(d, s, n); return hipSuccess; }
-inline hipError_t hipMemcpyAsync(void* d, const void* s, std::size_t n, hipMemcpyKind, hipStream_t) {
+inline thread_local unsigned stub_d2h_copies = 0;
+inline hipError_t hipMemcpyAsync(void* d, const void* s, std::size_t n, hipMemcpyKind kind, hipStream_t) {
+    if (kind == hipMemcpyDeviceToHost) ++stub_d2h_copies;
     std::memcpy(d, s, n);
     return hipSuccess;
 }
@@ -85,8 +89,10 @@ inline hipError_t hipEventCreateWithFlags(hipEvent_t* e, unsigned flags) {
 }
 inline hipError_t hipEventCreate(hipEvent_t* e) { return hipEventCreateWithFlags(e, 0U); }
 inline thread_local unsigned stub_event_records = 0;
+inline thread_local unsigned stub_system_releases = 0;
 inline hipError_t hipEventRecord(hipEvent_t e, hipStream_t = nullptr) {
     ++stub_event_records;
+    if (e->flags & hipEventReleaseToSystem) ++stub_system_releases;
     e->recorded = true;
     return hipSuccess;
 }

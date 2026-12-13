@@ -26,6 +26,9 @@
 
 #include "dflash_rows.hpp"
 #include "shortlist_top_epilogue.hpp"
+#if defined(__HIPCC__)
+#include "core/bf16_lm_head_ordered_hip.hpp"
+#endif
 #include "strix/spec/dflash/shortlist_head.hpp"
 
 #include <cmath>
@@ -88,15 +91,18 @@ struct ScalarReferenceScore {
     Image image;
     const float* hidden;  // [rows][image.hidden] proposal rows
 
-    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD std::uint32_t candidates() const { return image.geometry.candidates(); }
-    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD std::uint32_t id(std::uint32_t index) const { return image.id(index); }
+    std::uint32_t begin = 0, count = 0;
+    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD std::uint32_t candidates() const {
+        return count ? count : image.geometry.candidates();
+    }
+    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD std::uint32_t id(std::uint32_t index) const { return image.id(begin + index); }
     STRIX_SHORTLIST_KERNEL_HD void score_tile(unsigned row, std::uint32_t first, float* values) const {
         const float* h = hidden + std::size_t{row} * image.hidden;
         const std::uint32_t total = candidates();
         for (unsigned c = 0U; c < tile; ++c) {
             const std::uint32_t index = first + c;
             // An empty slot's row is never read: its bytes are whatever the buffer held.
-            values[c] = index < total && image.id(index) != kNoToken ? fma_dot(h, image.row(index), image.hidden)
+            values[c] = index < total && id(index) != kNoToken ? fma_dot(h, image.row(begin + index), image.hidden)
                                                                     : 0.0F;
         }
     }
@@ -145,7 +151,44 @@ struct GatherTailRows {
 // over `rows` elements afterwards.
 inline hipError_t launch_fused_top(unsigned k, unsigned rows, const FusedTop& top, hipStream_t stream) {
     if (!top.score.image.geometry.valid() || top.score.image.hidden == 0U) return hipErrorInvalidValue;
+    const auto size = top.score.image.geometry.candidates();
+    if (top.score.begin > size || top.score.candidates() > size - top.score.begin) return hipErrorInvalidValue;
     return launch_top_epilogue(k, rows, top, stream);
+}
+
+struct CandidateWeights {
+    Image image;
+    unsigned first;
+    __device__ const std::uint16_t* operator()(unsigned column) const {
+        return image.id(first + column) == kNoToken ? nullptr : image.row(first + column);
+    }
+};
+
+struct PlaneScore : ScalarReferenceScore {
+    static constexpr unsigned tile = 1U;
+    const float* logits;
+    STRIX_SHORTLIST_KERNEL_HD void score_tile(unsigned row, std::uint32_t column, float* values) const {
+        values[0] = id(column) == kNoToken ? 0.0F : logits[std::size_t{row} * candidates() + column];
+    }
+};
+
+// The caller owns the ordinary head plane, also large enough for an indexed
+// pass. Only live candidates are materialized. Keep the existing top-k and
+// segment merge, including padding, failures and the total order on ties.
+inline hipError_t launch_ordered_top(unsigned k, unsigned rows, const FusedTop& top, float* logits, hipStream_t stream) {
+    const auto& score = top.score;
+    const auto width = score.image.hidden;
+    if (k != 16U || width % 8U || !rows) return launch_fused_top(k, rows, top, stream);
+    const auto size = score.image.geometry.candidates();
+    if (!score.image.geometry.valid() || !top.segments || score.begin > size || score.candidates() > size - score.begin)
+        return hipErrorInvalidValue;
+    const auto result = core::head::ordered_bf16_rows(CandidateWeights{score.image, score.begin},
+        score.candidates(), width, score.hidden, rows, logits, stream);
+    if (result != hipSuccess) return result;
+    const TopEpilogue<PlaneScore> plane{{score, logits}, top.segments, top.out_values, top.out_ids, top.failure};
+    hipLaunchKernelGGL((top_epilogue_kernel<16U, PlaneScore>), dim3(rows, top.segments), dim3(kEpilogueThreads),
+                       0, stream, plane);
+    return hipGetLastError();
 }
 #endif
 

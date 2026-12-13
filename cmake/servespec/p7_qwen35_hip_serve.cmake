@@ -1,3 +1,9 @@
+if(TARGET strix_cohort_session)
+    strix_servespec_host_test(NAME strix-qwen35-hip-serve-policy-tests
+        SOURCES tests/qwen35_hip_serve_policy_tests.cpp
+        LIBS strix_cohort_session)
+endif()
+
 if(TARGET strix_cohort_session AND TARGET strix_qwen35_hip_engine)
     add_executable(strix-hip-qwen35-serve apps/hip_qwen35_serve_main.cpp src/xport/hip_tp_serve_gather.hip)
     set_target_properties(strix-hip-qwen35-serve PROPERTIES
