@@ -3,6 +3,7 @@
 #include "strix/hip_serial_graph.hpp"
 #include "strix/hip_model_residency.hpp"
 #include "strix/hip_runtime_allocator.hpp"
+#include <optional>
 
 // This diagnostic scheduler owns all allocations referenced by a graph or an
 // integer projection pin. Metadata is copied and rebound to these strong owners;
@@ -19,6 +20,8 @@ struct HipDecodeExperimentResources final : strix::HipSerialGraphResources {
     strix::ModelManifest manifest;
     strix::ExecutionTensorAccessPlan tensor_access;
     strix::SerialSessionStateLayout layout;
+    std::optional<strix::ExecutionMemoryBinding> graph_scratch;
+    std::optional<strix::ModelRuntimeBinding> prompt_weights;
     strix::ExecutionRuntimeResources resources;
     HipDecodeExperimentResources(std::shared_ptr<const strix::MappedModelFile> file,
         std::shared_ptr<strix::HipModelResidency> weights,

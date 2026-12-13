@@ -23,6 +23,7 @@
 // waiting on the flag (with a value that marks the failure) and makes every later call throw.
 
 #include "strix/dist/exchange_direction.hpp"
+#include "strix/dist/gpu_direct_parts.hpp"
 #include "strix/linux_gpu_queue.hpp"
 
 #include <hip/hip_runtime.h>
@@ -43,6 +44,7 @@ class Transport;
 
 struct DeviceExchangeStats {
     std::uint64_t exchanges = 0;
+    std::array<std::uint64_t, gpu_direct_max_links> ring_bytes{};  // TX bytes submitted, including headers
     std::uint64_t bytes = 0;
     // Payload bytes this rank put on / took off the rings (a symmetric exchange counts in both, a one-way
     // transfer in one), and the one-way transfers among `exchanges`.
@@ -66,6 +68,29 @@ struct ExchangeIdentity {
     std::uint32_t tag = 0, layer = 0;
 };
 
+// A recording holds the fixed wire shapes. Its device nodes use relative sequence
+// numbers. The worker borrows the shapes through the last job, independently of
+// the executable's cache residency. Only symmetric, single-stream messages fit.
+class DeviceReplay {
+public:
+    using Shapes = std::vector<GpuDirectGeometry>;
+    struct Round {
+        const DeviceReplay* owner = nullptr;
+        unsigned phase = 0;
+        std::shared_ptr<Shapes> shapes;
+    };
+    virtual ~DeviceReplay() = default;
+    [[nodiscard]] virtual unsigned replay_phase() = 0;
+    virtual void begin_replay(Round& round, std::size_t messages) = 0;
+    virtual void record_exchange(Round& round, const void* tx, void* rx, std::size_t bytes,
+                                 unsigned rings, ExchangeIdentity identity,
+                                 const std::function<void()>& independent) = 0;
+    virtual bool prepare_replay(const Round& round, std::size_t messages) = 0;
+    virtual void submit_replay(const Round& round) = 0;
+    virtual void fail_replay() noexcept = 0;
+    [[nodiscard]] virtual const std::uint64_t* sequence_base() const noexcept = 0;
+};
+
 // Optional two-phase cancellation, independent of the DeviceExchange vtable.
 // Signalling must only wake waiters. Retirement joins the worker and stops
 // the queues without releasing storage still referenced by an exchange.
@@ -81,6 +106,7 @@ public:
 class DeviceExchange {
 public:
     virtual ~DeviceExchange() = default;
+    [[nodiscard]] virtual DeviceReplay* replay(hipStream_t) { return nullptr; }
     void signal_cancel(const char* reason) noexcept {
         if (auto* impl = dynamic_cast<DeviceCancellation*>(this)) impl->signal_cancel(reason);
     }
@@ -130,6 +156,7 @@ struct GpuDirectArena {
     void* tx = nullptr;          // device pointer of the TX window
     void* rx = nullptr;          // device pointer of the RX window
     transport::GpuQueuePool pool; // the DMA-BUF descriptors and their owners
+    bool replay_coherent = false; // both directions are visible within a single native graph
 };
 struct GpuDirectLink {
     std::string name;
@@ -182,7 +209,8 @@ public:
 [[nodiscard]] std::unique_ptr<GpuDirectLinks> gpu_direct_exchange(std::vector<GpuDirectLink> links, GpuDirectOptions options);
 
 // Device arena of `window_bytes` per direction exported as DMA-BUF (hipMemGetHandleForAddressRange).
-[[nodiscard]] GpuDirectArena export_gpu_direct_arena(std::size_t window_bytes, std::uint64_t generation);
+[[nodiscard]] GpuDirectArena export_gpu_direct_arena(std::size_t window_bytes, std::uint64_t generation,
+                                                      bool replay_coherent = false);
 
 // Setup over real streams: the layout's streams whose configfs `gpu_direct` is 1 (never touched here), paired
 // cable by cable through the host-path streams of `control` (which must be a usb4_host_auto transport of the
@@ -194,6 +222,7 @@ struct GpuDirectSetup {
     std::uint32_t depth = 4;
     std::uint32_t max_streams = 8; // use at most this many paired gpu_direct streams
     std::chrono::milliseconds timeout{30000};
+    bool replay_coherent = false;
 };
 [[nodiscard]] std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, const Usb4Topology& topology,
                                                               Transport& control, GpuDirectSetup setup, std::string* receipt = nullptr);

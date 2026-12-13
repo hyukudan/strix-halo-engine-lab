@@ -378,7 +378,10 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
         OutputRow out{nullptr, denominator, 1.0F, partition.splits > 1U};
         if (write) {
             if (out.partial) {
-                const unsigned heads = args.kv_heads * G;
+                // The partial plane follows the local launch grid, just
+                // like flash_lanes and combine_lanes. The cache keeps
+                // its full row stride for a subrange of KV groups.
+                const unsigned heads = gridDim.y * G;
                 auto* scratch = workspace + std::size_t(first + row) * lane_ws;
                 out.output = scratch + (std::size_t(split) * heads + head) * D;
                 auto* st = scratch + std::size_t(partition.splits) * heads * D + (std::size_t(split) * heads + head) * 2U;

@@ -14,7 +14,12 @@
 //    by default on every tier, each OFF control keeps the arithmetic, and the admission runs once or falls back.
 // 8. STRIX_PREFILL_TAIL_MASK32: the masked 32-row prompt tail (tail-mask32-v1), TURBO only, same on every entry point.
 #include "../apps/qwen_prompt_organization.hpp"
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+#include "../apps/qwen_prefill_plan.hpp"
+#include "strix/session_executor_handoff.hpp"
+#endif
 #include "strix/decode_numerical_profile.hpp"
+#include "strix/dist/lockstep_options.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/known_prefix_prefill.hpp"
 #include "strix/known_window_geometry.hpp"
@@ -164,6 +169,68 @@ struct Builder {
     void q8m(const std::string& name, std::uint64_t width, std::uint64_t rows) { add(name, {width, rows}, 8U, q8(width, rows)); }
 };
 
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+// Complete the capability fixture with the embedding, state and norm operands
+// required by the real tensor-access planner. No payloads or device calls.
+void check_lockstep_plans(Builder file, const ModelContract& model, const Options& single,
+    const Options& paired, const Options& graph) {
+    file.m.architecture = model.gguf_architecture;
+    for (auto& t : file.m.tensors) {
+        if (t.name.find("shexp") != std::string::npos) {
+            t.layer = static_cast<std::uint32_t>(std::stoul(t.name.substr(4)));
+            t.role = TensorRole::dense_projection;
+        }
+        if (t.name.find("indexer.") != std::string::npos) t.role = TensorRole::sparse_index;
+    }
+    const auto add = [&](std::optional<std::uint32_t> layer, const std::string& name, TensorRole role,
+                         std::vector<std::uint64_t> shape, std::uint32_t type = 0U) {
+        std::uint64_t n = 1;
+        for (auto dim : shape) n *= dim;
+        file.add((layer ? "blk." + std::to_string(*layer) + "." : "") + name + ".weight", std::move(shape),
+            type, type == 8U ? n / 32U * 34U : type == 2U ? n / 32U * 18U : n * 4U);
+        file.m.tensors.back().layer = layer;
+        file.m.tensors.back().role = role;
+    };
+    const auto h = model.hidden_size, width = h * model.hc_count;
+    const auto hash = build_ple_history_hash_contract(model);
+    add({}, "token_embd", TensorRole::embedding, {h, model.vocab_size}, 8U);
+    add({}, "per_layer_token_embd", TensorRole::ngram_table, {hash.head_dim, hash.minimum_table_rows}, 2U);
+    for (std::uint32_t l = 0; l < model.hidden_layers; ++l) {
+        if (l + 1U == model.ple_layer_1based) {
+            add(l, "ple_key", TensorRole::ple_parameter, {h, width}, 8U);
+            add(l, "ple_value", TensorRole::ple_parameter, {h, h}, 8U);
+            for (const auto* n : {"ple_norm_key", "ple_norm_query", "ple_norm_conv"})
+                add(l, n, TensorRole::ple_parameter, {width});
+            add(l, "ple_conv1d", TensorRole::ple_parameter, {model.ple_conv_kernel_size, width});
+        }
+        for (const auto* n : {"hc_attn_norm", "hc_ffn_norm"}) add(l, n, TensorRole::normalization, {width});
+        if ((l + 1U) % model.full_attention_interval == 0U) {
+            add(l, "attn_q_norm", TensorRole::normalization, {model.head_dim});
+            add(l, "attn_k_norm", TensorRole::normalization, {model.head_dim});
+        }
+    }
+    add({}, "output_hc_norm", TensorRole::normalization, {width});
+    for (const auto& t : file.m.tensors) file.m.total_tensor_bytes += t.byte_size;
+    file.m.layout_identity = model_manifest_layout_identity(file.m);
+    const auto solo = compile_prompt_requirements(single, model, file.m, file.offset);
+    const auto prompt = compile_prompt_requirements(paired, model, file.m, file.offset);
+    for (const auto* field : {"serial_execution_identity", "serial_kernel_plan_identity", "prefill_execution_identity",
+             "prefill_kernel_plan_identity", "prefill_arena_bytes", "prefill_metadata_bytes"})
+        expect(solo.organization.at(field) == prompt.organization.at(field), std::string("lockstep matches solo ") + field);
+
+    const auto compile = [&](const Options& o) {
+        const auto cfg = prompt_compiler_requests(o, model, file.m);
+        kernels::KernelRegistry registry;
+        register_complete_hip_kernel_catalog(model, cfg.binding, cfg.catalog, registry);
+        return compile_serial_execution(model, registry, cfg.binding, cfg.buffers, 256);
+    };
+    const auto producer = compile(paired), consumer = compile(graph);
+    const ExecutionMemoryBinding scratch{producer.execution_identity, 0x1000000U, producer.arena.total_bytes, 42U};
+    const auto rebound = graph_scratch_after_prompt(producer, consumer, scratch);
+    expect(rebound.execution_identity == consumer.execution_identity, "graph reuses the admitted prompt scratch");
+}
+#endif
+
 // Prompt-route operands of a contract laid out like the converter's output (beta/alpha F32 like the q4_k pack).
 // hc: also the typed Q8 hyper-connection chain (Q8_0 up/down, F32 inject; tests/qwen_lever_capability_tests.cpp layout),
 // so the capability prompt route admits the HC family.
@@ -259,9 +326,35 @@ qwen_lever::Capability full_decode() {
     c.qsa_input_prefetch = c.qsa_output_wave8 = c.shared_expert_prefetch = true;
     return c;
 }
+
+void check_lockstep_schedule() {
+    Options window;
+    window.mtp.enabled = window.mtp.window_expert_union = window.mtp.window_prefix = true;
+    window.known_prefix_prefill_rows = 1024U;
+    window.mtp.window_rows = 8U;
+    window.mtp.window_rows_set = {2U, 4U, 8U};
+    window.mtp.spec_min_p = 0.7;
+    const auto fingerprint = [](const Options& o) { return lockstep_schedule(o, 10U, 20U, 30U); };
+    const auto plan = fingerprint(window);
+    auto other = window;
+    other.mtp.window_rows_set = {8U};
+    expect(plan != fingerprint(other), "equal maximum widths can have different verify owners");
+    other = window;
+    other.mtp.spec_min_p = 0.5;
+    expect(plan != fingerprint(other), "different confidence cuts can select different widths");
+    other = window;
+    other.known_prefix_tail_rows.push_back(16U);
+    expect(plan != fingerprint(other) && plan != lockstep_schedule(window, 10U, 20U, 31U) &&
+        plan != lockstep_schedule(window, 10U, 21U, 30U) && plan == fingerprint(window),
+        "the agreement covers prompt tails, arithmetic and schedule");
+    other = window;
+    other.known_prefix_prefill_rows = 0;
+    expect(plan != fingerprint(other), "independent prompt fallback cannot silently change one rank");
+}
 } // namespace
 
 int main() try {
+    check_lockstep_schedule();
     const auto fn = ModelContract::qwen38_flash_next();
     // The shipped Qwen4 receipt governs the prompt members of the explicit FAST column.
     const auto q4_gated = ModelContract::qwen4_35b_a3b();
@@ -1065,6 +1158,111 @@ int main() try {
             }
             b.m.layout_identity = model_manifest_layout_identity(b.m);
             const auto a8_file = b.m;
+            for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+                const auto parse_run = [&](bool graph, std::size_t rows = 1031U, std::size_t generate = 32U) {
+                    std::vector<std::string> args{"decoder", "MODEL.gguf"};
+                    args.insert(args.end(), rows, "1");
+                    args.insert(args.end(), {"--profile", std::string(tier), "--generate", std::to_string(generate), "--no-mtp"});
+                    if (graph) args.insert(args.end(), {"--lockstep-rank", "0", "--execution-mode", "graph",
+                        "--residency", "copy", "--graph-workspace-bytes", "1073741824",
+                        "--graph-executable-bytes", "1073741824", "--graph-capture-peak-bytes", "1073741824",
+                        "--graph-budget-bytes", "3221225472"});
+                    std::vector<char*> argv;
+                    for (auto& arg : args) argv.push_back(arg.data());
+                    int argc = static_cast<int>(argv.size());
+                    argv.push_back(nullptr);
+                    const auto lockstep = dist::lockstep::Options::take(argc, argv.data());
+                    expect(lockstep.paired() == graph, "lockstep controls are removed before prompt parsing");
+                    return parse_options(argc, argv.data(), true, {}, DecodeAssets::defer, "gfx1151");
+                };
+                auto observed = memory;
+                observed.estimate = [&](const Options& candidate) {
+                    auto required = memory.estimate(candidate);
+                    required.serial_scratch = required.device_base = 1U << 20U;
+                    return required;
+                };
+                const auto resolve = [&](const Options& o, bool lockstep, const Environment& env = {}) {
+                    return resolve_effective_config({o, env, true, false, lockstep}, q4_gated, info, a8_file,
+                        "qwen4-content", caps, observed);
+                };
+                const auto single = resolve(parse_run(false), false);
+                auto cli = parse_run(true);
+                const auto graph_only = resolve(cli, false);
+                expect(!graph_only.admitted && !graph_only.graph_decode && graph_only.reason == "explicit-route",
+                    "ordinary graph commands keep their explicit route");
+                const auto paired = resolve(cli, true);
+                const auto what = std::string(tier) + " " + paired.reason + " " + paired.tile_fallback + " " + paired.error;
+                expect(single.admitted && paired.admitted && paired.graph_decode && paired.error.empty() &&
+                    paired.options.known_prefix_prefill_rows == single.options.known_prefix_prefill_rows &&
+                    paired.options.known_prefix_tail_rows == single.options.known_prefix_tail_rows &&
+                    paired.options.known_prefix_ladder_tail_rows == single.options.known_prefix_ladder_tail_rows &&
+                    paired.options.known_prefix_output_policy == single.options.known_prefix_output_policy &&
+                    paired.options.q4k_a8g32_gate_up == single.options.q4k_a8g32_gate_up &&
+                    numerical_profile_pair(paired.options).fast_components == numerical_profile_pair(single.options).fast_components,
+                    "lockstep graph shares the 1031-row prompt route and arithmetic with one device: " + what);
+                if (!paired.graph_decode) continue;
+                const auto& decode = *paired.graph_decode;
+                validate_lockstep_decode(decode, true, false);
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+                check_lockstep_plans(b, q4_gated, single.options, paired.options, decode);
+#endif
+                const auto eager_plan = prompt_compiler_requests(paired.options, q4_gated, a8_file);
+                const auto graph_plan = prompt_compiler_requests(decode, q4_gated, a8_file);
+                expect(!eager_plan.binding.device_graph_inputs && eager_plan.binding.deferred_moe_status &&
+                    graph_plan.binding.require_graph_safe && graph_plan.binding.device_graph_inputs &&
+                    !graph_plan.binding.deferred_moe_status && !graph_plan.binding.q4k_a8g32_gate_up &&
+                    decode.product_profile.profile == cli.product_profile.profile &&
+                    paired.host_compilation.at("lockstep_graph_peak_bytes") == 3U * gib &&
+                    paired.host_compilation.at("lockstep_graph_growth_bytes") == 3U * gib - (1U << 20U) &&
+                    decode.execution.graph_budget_bytes == cli.execution.graph_budget_bytes,
+                    "separate eager and graph plans preserve safety and declared memory: " + what);
+                auto window = paired.options;
+                window.mtp.enabled = window.mtp.window_expert_union = window.mtp.window_prefix = true;
+                validate_lockstep_decode(window, true, false);
+                const auto refused = [&](const Options& o, bool replay, bool split_down) {
+                    try { validate_lockstep_decode(o, replay, split_down); }
+                    catch (const std::invalid_argument&) { return true; }
+                    return false;
+                };
+                expect(refused(decode, false, false) && refused(paired.options, true, false) &&
+                    refused(window, true, true) == window.q4k_a8g32_gate_up, "lockstep retains graph and down guards");
+                for (const auto profile : {DecodeNumericalProfile::q51_a8_down_v1,
+                         DecodeNumericalProfile::q51_q80_a8_down_v1,
+                         DecodeNumericalProfile::hc_splitk_f32_q51_q80_a8_down_q5k_a8_gateup_v1}) {
+                    auto unsupported = window;
+                    unsupported.numerical_profile = profile;
+                    expect(refused(unsupported, true, false), "both MTP union forms require float down: " + what);
+                }
+                window.mtp.window_prefix = false;
+                expect(refused(window, true, false), "partial MTP window is never admitted");
+                auto bad = decode;
+                bad.execution.graph_budget_bytes = gib;
+                expect(refused(bad, true, false), "insufficient graph memory cannot pass admission");
+                bad = decode;
+                bad.attention_kv_storage = AttentionKvStorage::int8_token;
+                expect(refused(bad, true, false), "unsupported graph KV precision is refused");
+                const auto short_solo = resolve(parse_run(false, 43U, 512U), false);
+                const auto short_graph = resolve(parse_run(true, 43U, 512U), true);
+                expect(short_solo.admitted && short_graph.admitted && short_graph.graph_decode &&
+                    short_graph.options.known_prefix_prefill_rows == short_solo.options.known_prefix_prefill_rows &&
+                    short_graph.options.known_prefix_tail_rows == short_solo.options.known_prefix_tail_rows,
+                    "short prompt and long continuation use the one-device schedule: " + what);
+                const auto tiny = resolve(parse_run(true, 8U, 512U), true);
+                expect(!tiny.graph_decode && tiny.reason == "prompt-not-eligible" && !tiny.options.known_prefix_window,
+                    "sub-tile prompts retain the serial graph: " + what);
+                validate_lockstep_decode(tiny.options, true, false);
+                const auto off = resolve(cli, true, {{"STRIX_KNOWN_PREFIX_WINDOW", "0"}});
+                expect(!off.graph_decode && !off.options.known_prefix_window && off.reason == "feature-disabled",
+                    "explicit tiled off keeps the graph-only route");
+                observed.gtt_limit = 3U * gib;
+                const auto constrained = resolve(cli, true);
+                expect(!constrained.graph_decode && !constrained.options.known_prefix_window &&
+                    constrained.options.execution.mode == DecodeExecutionMode::graph &&
+                    !constrained.tile_fallback.empty(), "graph and prompt must fit together before admitting a tile");
+                validate_lockstep_decode(constrained.options, true, false);
+                cli.graph_budget_only = false;
+                expect(resolve(cli, true).reason == "explicit-route", "other graph controls still own their route");
+            }
             const Environment pending_env{{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
             for (const std::string_view tier : {"exact", "fast", "turbo"})
             for (const bool gate_receipt : {false, true})

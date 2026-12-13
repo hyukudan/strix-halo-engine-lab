@@ -33,6 +33,7 @@
 #include "strix/raw_baseline_recording.hpp"
 #include "strix/final_generation_state_export.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/wave_router_contract.hpp"
 #include <algorithm>
 #include <array>
@@ -496,6 +497,9 @@ struct Options {
     std::optional<std::uint32_t> resolved_qsa_prefill_budget;
     bool automatic_prefill = false;
     bool route_owned = false;
+    // Graph memory ceilings constrain the decode owner only. Any other
+    // route-owning option still excludes an automatic lockstep prompt.
+    bool graph_budget_only = false;
     bool route_owned_beyond_mtp = false; // route_owned by an option outside mtp_window_organization_option (or by export)
     // route_owned_beyond_mtp without the --http-* serving options (transport, limits, defaults, slot cap): the served
     // single route owns only the MTP route plus its HTTP front end (qwen_decode_q4_cli onfly_iu4 admission).
@@ -3696,7 +3700,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
 inline OptimizationProfileResolution resolve_optimization_profile(
     Options& options, const ModelContract& model, const gguf::FileInfo& info,
     const ModelManifest& manifest, std::string_view content_identity,
-    bool has_q4k_a8_runtime, bool permit_generation_defaults = true) {
+    bool has_q4k_a8_runtime, bool permit_generation_defaults = true, bool resident_graph_prompt = false) {
     OptimizationProfileResolution result;
     const auto fallback = [&](std::string reason) {
         result.reason = std::move(reason);
@@ -3712,7 +3716,9 @@ inline OptimizationProfileResolution resolve_optimization_profile(
         return fallback("execution-mode-not-qualified");
     if (options.execution.integer_head != DecodeIntegerHead::none)
         return fallback("integer-head-explicit");
-    if (options.residency != HipModelResidencyMode::registered_file_mapping)
+    if (options.residency != HipModelResidencyMode::registered_file_mapping &&
+        !(resident_graph_prompt && options.residency == HipModelResidencyMode::resident_copy &&
+          model.name == model_data::qwen4_35b_a3b::name && !options.mtp.enabled && !permit_generation_defaults))
         return fallback("residency-not-qualified");
     if (!options.reference_path.empty())
         return fallback("explicit-replay-reference");

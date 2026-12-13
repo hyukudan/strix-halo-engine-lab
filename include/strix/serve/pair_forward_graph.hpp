@@ -208,6 +208,10 @@ class PairForwardGraph {
 public:
     using KeyType = Key;
 
+    PairForwardGraph() = default;
+    explicit PairForwardGraph(bool allow_events) : programs_(1U, allow_events) {}
+    [[nodiscard]] const ForwardGraphRefusal& refusal() const noexcept { return programs_.capture_refusal(); }
+
     template <class Record, class Prepare, class Submit>
     bool try_run(const Key& key, device::native::Stream stream, Record&& record, Prepare&& prepare, Submit&& submit) {
         auto* programs = programs_.programs(key);

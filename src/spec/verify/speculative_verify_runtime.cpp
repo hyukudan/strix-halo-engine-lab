@@ -867,6 +867,27 @@ void KnownWindowRun::replay_launch_receipt(const KnownWindowResult& receipt) {
     st.result.execution.state=generations;
 }
 
+void KnownWindowRun::record_replayed_step(std::size_t i) {
+    auto& st = *state_;
+    if (st.admission_only || st.completed || st.failed || i >= st.steps || st.result.omitted_lm_heads ||
+        st.post_position > st.serial.max_position_embeddings ||
+        st.post_position > st.serial_resources.session_state_layout->context_tokens)
+        throw std::logic_error("known window replay outside an admitted all-head window");
+    if (st.selected_rows[i] || st.selected[i]) return record_external_step(i);
+    const auto& step = st.serial.execution.steps[i];
+    if (!st.result.execution.state.contains(step.reads_state))
+        throw std::logic_error("known window replay lost a persistent dependency");
+    for (unsigned r = 0; r < st.rows; ++r) {
+        if (st.window.row_plan[r].bindings.bindings[i].host_or_runtime_step)
+            throw std::logic_error("host step cannot be replayed as a kernel");
+        ++st.result.execution.kernel_steps;
+        ++st.result.row_loop_dispatches;
+        ++st.result.execution.completed_steps;
+        st.result.execution.completion_order.push_back(step.id);
+        st.result.execution.state.publish_write(step.writes_state);
+    }
+}
+
 void KnownWindowRun::record_external_step(std::size_t i) {
     auto& st = *state_;
     if (st.admission_only || st.completed || st.failed || i >= st.steps || (!st.selected_rows[i] && !st.selected[i]))

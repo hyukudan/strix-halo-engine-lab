@@ -422,6 +422,7 @@ struct MtpDecodeTargetParents final {
         HipMtpTargetStepObserver serial;
         std::function<void(HipMtpWindowVerifier&)> windows;
     } block_draft;
+    spec::MtpSelectorExchange* draft_selector = nullptr;
     // Set: serve requests after the calibration replay instead of the command-line request.
     MtpDecodeServe serve;
     // Set: batched decoding after the calibration replay. This request's state is slot 0; batch_slots are
@@ -3961,6 +3962,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;draft.projections=mtp_draft_projections(m);
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
+            if (parents->draft_selector && draft_sampler)
+                throw std::invalid_argument("the split MTP selector requires greedy generation");
+            draft.selector=parents->draft_selector;
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
             if(draft_sampler && m.sample_speculation)draft_runtime.set_draft_sampler(draft_sampler);
         };
