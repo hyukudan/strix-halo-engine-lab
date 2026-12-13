@@ -198,6 +198,7 @@ NATIVE_HEADERS = {
     "src/moe_core/grouped_iu4a4.hpp",  # Native launch binding; grouped_iu4a4_contract.hpp and plan remain checked.
     "src/moe_core/grouped_microscaled.hpp",
     "src/moe_core/grouped_row_iu4.hpp",  # HIP launch of the grouped rotated IU4 expert rows.
+    "src/moe_core/grouped_rot_lut_f16.hpp",  # HIP fetch / convert body of the rot-lut decoder of the grouped FP16 tile.
     "src/moe_core/grouped_rows.hpp",
     "src/moe_core/grouped_row_image.hpp",  # HIP launch of the grouped row-image expert tile.
     "src/moe_core/microscaled_r1.hpp",
