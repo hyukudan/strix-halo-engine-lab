@@ -28,6 +28,16 @@ template <unsigned Rows> struct Geometry {
     STRIX_GDN_CHUNK_HD static constexpr unsigned chunks(std::uint32_t count) {
         return count / Rows + (count % Rows != 0U);
     }
+
+    // The scan's FP32 output scratch starts at the first chunk of this span,
+    // even when the input rows and the state belong to a much longer call.
+    STRIX_GDN_CHUNK_HD static constexpr std::uint64_t span_offset(
+        std::uint32_t first_row, std::uint32_t first_chunk, std::uint64_t stride) {
+        return std::uint64_t{first_row - first_chunk * Rows} * stride;
+    }
+    STRIX_GDN_CHUNK_HD static constexpr unsigned output_row(unsigned panel_row, unsigned element, unsigned half_wave) {
+        return 16U * panel_row + 2U * element + half_wave;
+    }
 };
 
 STRIX_GDN_CHUNK_HD constexpr std::uint64_t padded_rows(std::uint32_t count, unsigned rows) {

@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include "strix/env_flags.hpp"
 #include "attn_core/rowgroup_plan.hpp"
 #include "attention_rowgroup.cuh"
 
@@ -24,6 +25,11 @@ __global__ __launch_bounds__(kUnionThreads) void rowgroup_union_kernel(P p, Unio
 template <LaunchPolicy P>
 __global__ __launch_bounds__(Shape<P>::Threads, 2) void rowgroup_flash_kernel(P p, Union u) { flash_body(p, u); }
 
+template <LaunchPolicy P>
+__global__ __launch_bounds__(Shape<P>::Threads, 2) void rowgroup_paired_flash_kernel(P p, Union u) {
+    flash_body<P, true>(p, u);
+}
+
 inline void check_launch(cudaError_t status, const char* stage) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("rowgroup ") + stage + ": " + cudaGetErrorString(status));
@@ -38,6 +44,16 @@ void enqueue_union(const P& p, const LaunchPlan& plan, Union u, cudaStream_t str
 template <LaunchPolicy P>
 void enqueue_flash(const P& p, const LaunchPlan& plan, Union u, cudaStream_t stream) {
     using S = Shape<P>;
+    if constexpr (RowPair<P>::supported) {
+        // Explicit schedule of the existing BF16 MMA identity. Keep single-row
+        // launches and the default on the one-warp-per-row implementation.
+        static const bool paired = strix::envcfg::flag("STRIX_CUDA_ROWGROUP_PAIRED", false, strix::EnvFlagMatch::exact);
+        if (paired && p.rows >= 2U) {
+            rowgroup_paired_flash_kernel<P><<<dim3(plan.kv_heads, plan.tiles), S::Threads, S::FlashSmem, stream>>>(p, u);
+            check_launch(cudaGetLastError(), "paired flash launch");
+            return;
+        }
+    }
     rowgroup_flash_kernel<P><<<dim3(plan.kv_heads, plan.tiles), S::Threads, S::FlashSmem, stream>>>(p, u);
     check_launch(cudaGetLastError(), "flash launch");
 }

@@ -23,7 +23,7 @@ struct RawRowBase { float* row; std::uint64_t stride; };  // the chunk's first r
 template <class E, unsigned C> __device__ __forceinline__ RawRowBase raw_row_base(const E& epilogue, const GdnPrefillRows& rows,
     std::uint32_t first) {
     if constexpr (requires { epilogue.raw; })
-        return {epilogue.raw + static_cast<std::uint64_t>(first - epilogue.chunk_first * C) * epilogue.raw_stride, epilogue.raw_stride};
+        return {epilogue.raw + chunk_plan::Geometry<C>::span_offset(first, epilogue.chunk_first, epilogue.raw_stride), epilogue.raw_stride};
     else return {rows.core + static_cast<std::uint64_t>(first) * rows.stride, rows.stride};
 }
 template <GdnRecurrentStorage Storage, bool B16, class Epilogue = RawCore,
@@ -34,6 +34,11 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
     using Codec = strix::attn_core::rstate::Codec<State>;
     using Tile = chunk_plan::Geometry<C>;
     constexpr bool Wide = C == kWideC;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__) && __clang_major__ >= 23
+    constexpr bool ScheduleSpan = B16 && State == strix::RecurrentStateType::f32 && std::is_same_v<Epilogue, RawCoreSpan>;
+#else
+    constexpr bool ScheduleSpan = false;
+#endif
     constexpr unsigned ST = C + 8U, EpilogueRows = C / 8U;
     constexpr unsigned PanelStride = 24U, PackedPlane = Tile::causal_panels * 16U * PanelStride;
     __shared__ __attribute__((aligned(16))) unsigned char qk_raw[2U * C * kSQ * 2U];
@@ -116,7 +121,11 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
             // Avoid keeping a second chunk's fragments live beside the FP32 state tiles.
 #pragma unroll
             for (unsigned j = 0; j < C / 8U; ++j) {
-                const unsigned idx = tid + 256U * j, r = idx / 32U, i = (idx % 32U) * 4U;
+                // In the span scan, make the constant row displacement explicit.
+                // This lets all eight Q/K loads share a single wave address.
+                const unsigned idx = tid + 256U * j;
+                const unsigned r = ScheduleSpan ? w + 8U * j : idx / 32U;
+                const unsigned i = ScheduleSpan ? lane * 4U : (idx % 32U) * 4U;
                 const auto offset = static_cast<std::uint64_t>(first + r) * kD + i;
                 const auto k = *reinterpret_cast<const u32x2*>(k16 + offset);
                 *reinterpret_cast<u32x2*>(Qs + r * kSQ + i) = *reinterpret_cast<const u32x2*>(q16 + offset);
@@ -180,6 +189,8 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
                 y[e] = fmaf(-Gs[r].x, ks[rt][e], bf16_to_float(v));
             }
             yb[rt] = acc_frag(y);
+            // Finish packing this panel before scheduling the next panel's Y temporaries.
+            if constexpr (ScheduleSpan) __builtin_amdgcn_sched_barrier(0);
         }
         if constexpr (Wide) {
             __syncthreads();  // Every wave has finished reading Q/K before their LDS is reused.
@@ -224,6 +235,15 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
         }
         // O = W(P16, U16, seed e QS).
         if constexpr (Epilogue::kRows && !Wide) __syncthreads();   // O aliases Q/K
+        unsigned output_half = rh;
+        RawRowBase raw{};
+        if constexpr (!Epilogue::kRows) {
+            raw = raw_row_base<Epilogue, C>(epilogue, rows, first);
+            // Materialize the row offsets here. C32 pins the uniform stride;
+            // the wider scan keeps the stride available and pins its lane term.
+            if constexpr (ScheduleSpan && Wide) asm volatile("" : "+v"(output_half));
+            else if constexpr (ScheduleSpan) asm volatile("" : "+s"(raw.stride));
+        }
 #pragma unroll
         for (unsigned rt = 0; rt < Tile::panels; ++rt) {
             f32x8 o;
@@ -238,11 +258,10 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
                     for (unsigned e = 0; e < 8U; ++e) Os[(16U * rt + 2U * e + rh) * kSQ + col] = o[e];
                 }
             } else {
-                const RawRowBase raw = raw_row_base<Epilogue, C>(epilogue, rows, first);
                 float* core = raw.row + head * kD + col;
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e) {
-                    const unsigned r = 16U * rt + 2U * e + rh;
+                    const unsigned r = Tile::output_row(rt, e, output_half);
                     if (r < m) core[static_cast<std::uint64_t>(r) * raw.stride] = o[e];
                 }
             }
@@ -278,11 +297,16 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
     // state (128 VGPRs): for 16-bit state elements they spilled to scratch (allin56 g31: 436-476 B, 108-118 spills).
     // store_select == Codec::store without a per-element NaN branch next to the loop-carried tile.
     auto* out = state;
-    asm volatile("" : "+s"(out));
+    unsigned out_col = col, out_half = rh;
+    // The strided state layout can also carry lane byte offsets around the
+    // loop. Rebuild them from the two indices already used by the scan.
+    if constexpr (ScheduleSpan && Wide && Storage == GdnRecurrentStorage::key_value)
+        asm volatile("" : "+s"(out), "+v"(out_col), "+v"(out_half));
+    else asm volatile("" : "+s"(out));
 #pragma unroll
     for (unsigned kt = 0; kt < 8U; ++kt)
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e)
-            out[gwin::state_index<Storage>(head, 16U * kt + 2U * e + rh, col, kD)] =
+            out[gwin::state_index<Storage>(head, 16U * kt + 2U * e + out_half, out_col, kD)] =
                 strix::attn_core::rstate::store_select<State>(st[kt][e]);
 }

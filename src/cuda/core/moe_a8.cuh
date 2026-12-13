@@ -224,7 +224,7 @@ template <class Source> struct DownLayout {
 
 template <class Source, class Binding, bool RouteBF16 = false>
 __global__ __launch_bounds__(kDownThreads) void down_kernel(const std::uint8_t* weights, typename Binding::Rows v) {
-    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn, projection_nonfinite=Binding::projection_nonfinite;
+    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn;
     using Csr=typename Binding::Csr;
     using L = DownLayout<Source>;
     const Csr& csr = v.csr;
@@ -525,7 +525,7 @@ template <class Source, unsigned MT, unsigned NW> struct FastDownLayout {
 
 template <class Source, class Binding, bool RouteBF16, unsigned MT, unsigned NW>
 __global__ __launch_bounds__(FastDownLayout<Source, MT, NW>::THREADS) void down_fast_kernel(const std::uint8_t* weights, typename Binding::Rows v) {
-    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn, projection_nonfinite=Binding::projection_nonfinite;
+    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn;
     using Csr=typename Binding::Csr;
     using L = FastDownLayout<Source, MT, NW>;
     constexpr unsigned OUTS = L::OUTS, THREADS = L::THREADS, WR = L::WR;
@@ -742,7 +742,7 @@ __global__ __launch_bounds__(1024) void project_rows_kernel(const std::uint8_t* 
 // combined, acc_j += contribution; then (acc0 + acc1) + (acc2 + acc3) into rawdots.
 template <class Source, class Binding, bool RouteBF16 = false>
 __global__ __launch_bounds__(256) void down_rows_kernel(const std::uint8_t* weights, typename Binding::Rows v) {
-    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn, projection_nonfinite=Binding::projection_nonfinite;
+    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn;
     using Csr=typename Binding::Csr;
     using L = DownLayout<Source>;
     const Csr& csr = v.csr;

@@ -314,6 +314,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_MOE_ADAPTIVE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_CUDA_MOE_COMMIT_INJECT` | flag | off | exact | `docs/engine/prefill/routed-moe-organizations.md` |
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_NVFP4_ROWS64` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_WIDE_NATIVE_TILE` | flag | off | unclassified | `docs/optimizations.md` |
@@ -325,6 +326,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_PROGRAM_PDL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_Q8_TMA` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_ROUTE_TOPK` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_ROWGROUP_PAIRED` | flag | off | exact | `docs/engine/kernels/qsa-rowgroup.md` |
 | `STRIX_CUDA_ROW_SPLIT_COMPACT` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_CUDA_ROW_SPLIT_PIPELINE` | flag | on | exact | `docs/optimizations.json` |
 | `STRIX_CUDA_ROW_WEIGHT_FUSE_A16` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1788,8 +1790,8 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_GDN_GATES_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_GDN_KR_G` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_KR_OPT` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_QPF2K_GDN_OUT_PROLOGUE` | flag | off | exact | `docs/getting-started/engine-reference.md` |
-| `STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES` | bytes | site | exact | `docs/getting-started/engine-reference.md` |
+| `STRIX_QPF2K_GDN_OUT_PROLOGUE` | flag | off | exact | `docs/engine/kernels/gdn-fp16-chunk.md` |
+| `STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES` | bytes | site | exact | `docs/engine/kernels/gdn-fp16-chunk.md` |
 | `STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK` | flag | off | diagnostic | `docs/getting-started/engine-reference.md` |
 | `STRIX_QPF2K_GDN_OUT_TILED_PREFIX` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_GDN_PARTS` | text | site | unclassified | `docs/optimizations.json` |
@@ -1827,6 +1829,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_MOE_LAG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_MC` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_P1STATS` | flag | off | unclassified | `docs/reference/qwen-yarn-host-table.md` |
+| `STRIX_QPF2K_MOE_REUSE_SCALES` | flag | off | exact | `docs/engine/prefill/routed-moe-organizations.md` |
 | `STRIX_QPF2K_MOE_ROUTE` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_ROUTE_BF16` | text | site | profile | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_ROUTE_CTRL` | text | site | profile | `docs/engine/prefill/moe-tiers.md` |

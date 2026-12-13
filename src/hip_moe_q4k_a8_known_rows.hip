@@ -2949,6 +2949,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4) {
     const bool q5k=request.gate_type==13U,q20=gsq_a8::gate_type(request.gate_type);  // every GSQ gate type: dot4 form
     const bool h32=moe_core::h32::paired(request.gate_type,request.up_type,down_type);
+    prefill_scale_reuse_state().ran=false;
     direct_b_ran()=false;direct_b_reason()=direct_b_requested()?"not-selected":"off";
     prefill_certificate_flag()=false;prefill_tiers_flag()=0;prefill_down_lds_flag()=false;
     prefill_fused_flag()=false;prefill_da16_flag()=false;prefill_tile64_flag()=false;prefill_small_flag()=false;prefill_clear_skipped_flag()=false;
@@ -3576,8 +3577,8 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                         static const bool hdr_witness=[]{std::fprintf(stderr,"qpf2k moe gate/up header reuse active\n");return true;}();(void)hdr_witness;
                         if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<true,Tune>),project_grid,dim3(Threads),0,stream,
                             gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
-                        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune>),project_grid,dim3(Threads),0,stream,
-                            gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
+                        else launch_da16_q4k_hdr<Tune>(kr_tail,project_grid,a16,arrive,image,
+                            tile64!=0U||direct_b_requested()||prefill_small()!=0U||prefill_core2()!=0U);
                     } else
                     if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16<true,Tune>),project_grid,dim3(Threads),0,stream,
                         gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
@@ -3959,15 +3960,11 @@ void enqueue(const Request& request,std::span<const Bindings> rows,const q51_kno
 
 void set_prefill_direct_b(int on){direct_b_override()=on;}
 bool prefill_direct_b_ran(){return direct_b_ran();}
+void suppress_prefill_scale_reuse(bool suppress){prefill_scale_reuse_state().suppressed=suppress;}
+bool prefill_scale_reuse_ran(){return prefill_scale_reuse_state().ran;}
 const char* prefill_direct_b_reason(){return direct_b_reason();}
 #endif
 #if STRIX_KR_PART(4)
-namespace {
-struct ReuseDecodedScalesTile : F16TileX<82U,0U> {
-    static constexpr bool ReuseDecodedScales=true;
-};
-} // namespace
-
 void prefill_project_test(const PrefillRows& rows,unsigned hidden,unsigned outputs,const unsigned char* gate,
     const unsigned char* up,unsigned batches,unsigned tune,bool direct,hipStream_t stream,DirectBOperands direct_assets,
     unsigned* arrive,uint4* image,bool reuse_decoded_scales) {
