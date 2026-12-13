@@ -113,7 +113,14 @@ void prefill(std::uint32_t p) {
     }
 }
 void bounds() {
+    check(at::capture_payload_bytes(0) == 0 && at::capture_payload_bytes(1) == 65536 &&
+          at::capture_payload_bytes(65536) == 65536 && at::capture_payload_bytes(65537) == 131072,
+          "capture reserve must round up to a whole 64 KiB buffer");
     const auto plan = at::released_plan();
+    check(at::decode_selection_fits(plan, 0, 40, 524288), "last short selection position");
+    check(!at::decode_selection_fits(plan, 0, 40, 524289), "first unsupported ratio-one selection");
+    check(at::decode_selection_fits(plan, 0, 20, 1048576), "ratio-two owners fit twice the context");
+    check(!at::decode_selection_fits(plan, 0, 20, 1048578), "ratio-two selector capacity");
     at::LayerAttentionOptions tiny;
     tiny.max_rows = 4;
     check(at::prefill_attention_options(tiny, 8192, 8).ring_rows == 144, "prefill Dmax larger than F");

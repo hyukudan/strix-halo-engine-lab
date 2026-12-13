@@ -176,6 +176,9 @@ struct BlockConfig {
     double sibling_gap_kappa = 4.0;
     std::function<double()> clock_ms; // wall clock in ms (default steady_clock); tests inject a virtual clock
     bool force_lookup = false;  // exercise copy proposals independent of learned acceptance and prices
+    // A matched-workload comparison can pin the model proposal depth per request.
+    // Zero retains the process policy and ordinary price-based selection.
+    std::uint32_t fixed_model_depth = 0;
 };
 
 struct StepParams {

@@ -294,7 +294,8 @@ void decode_plane(const std::uint8_t* streams, const std::array<std::uint32_t, 4
     }
 }
 
-void build_table(const std::uint8_t* packed, std::array<std::uint8_t, 256>& lens, std::vector<std::uint16_t>& table) {
+using DecodeTable = std::array<std::uint16_t, kTable>;
+void build_table(const std::uint8_t* packed, std::array<std::uint8_t, 256>& lens, DecodeTable& table) {
     std::uint64_t kraft = 0;
     for (unsigned k = 0; k < 128U; ++k) {
         lens[2U * k] = static_cast<std::uint8_t>(packed[k] & 15U);
@@ -308,7 +309,7 @@ void build_table(const std::uint8_t* packed, std::array<std::uint8_t, 256>& lens
     if (used < 2U || kraft != kTable) bad("huffman code is not complete");
     std::array<std::uint16_t, 256> codes{};
     canonical_codes(lens, codes);
-    table.assign(kTable, 0);
+    // The complete canonical prefix code above covers every entry exactly once.
     for (unsigned s = 0; s < 256U; ++s) {
         const unsigned l = lens[s];
         if (!l) continue;
@@ -358,7 +359,9 @@ void decode_block(std::span<const std::uint8_t> frame, const DirEntry& d, std::u
     std::array<std::uint8_t, 4> modes{};
     for (std::size_t j = 0; j < w; ++j) modes[j] = *p++;
     std::array<std::uint8_t, 256> lens{};
-    std::vector<std::uint16_t> table;
+    // One 4 KiB table per active block, shared by its successive planes. Keeping
+    // this local also isolates concurrent and nested callers of the worker pool.
+    DecodeTable table;
     for (std::size_t j = 0; j < w; ++j) {
         std::uint8_t* dst = out + j;
         const auto avail = static_cast<std::size_t>(end - p);

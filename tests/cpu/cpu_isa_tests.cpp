@@ -87,11 +87,18 @@ void native_bodies() {
         }
     }
     input[513] = -0.0F;
-    for (const auto ceiling : {Isa::avx2, Isa::avx512}) {
+    const auto host = caps();
+    check(chunk16_kernel(Isa::neon).isa == (host.neon ? Isa::neon : Isa::scalar), "NEON capability and cap");
+    if (host.neon) {
+        check(chunk16_kernel().isa == Isa::neon && ordered_fma_kernel(true).isa == Isa::neon, "native Arm dense bodies");
+        check(ordered_fma_kernel(false).isa == Isa::scalar, "Arm scalar ordered control");
+    }
+    for (const auto ceiling : {Isa::avx2, Isa::avx512, Isa::neon}) {
         const auto kernel = chunk16_kernel(ceiling);
 #if defined(_M_X64) || defined(__x86_64__)
         const auto usable = caps();
-        const auto expected = usable.avx2 ? (usable.avx512f && ceiling == Isa::avx512 ? Isa::avx512 : Isa::avx2) : Isa::scalar;
+        const auto expected = usable.avx2 && ceiling != Isa::neon
+            ? (usable.avx512f && ceiling == Isa::avx512 ? Isa::avx512 : Isa::avx2) : Isa::scalar;
         check(kernel.isa == expected, "native selector obeys capability and cap");
 #endif
         std::printf("chunk16 cap %s executes %s\n", isa_name(ceiling), isa_name(kernel.isa));

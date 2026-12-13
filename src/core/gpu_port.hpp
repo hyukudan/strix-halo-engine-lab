@@ -3,7 +3,10 @@
 #include "strix/core/dense_reference.hpp"
 #include "strix/session/backend.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <type_traits>
 
 namespace strix::core::gpu_port {
 
@@ -33,7 +36,9 @@ struct RmsNormParameters {
     std::uint32_t use_scale;
     float epsilon;
 };
-static_assert(sizeof(RmsNormParameters) == 16);
+static_assert(std::is_standard_layout_v<RmsNormParameters> && sizeof(RmsNormParameters) == 16);
+static_assert(offsetof(RmsNormParameters, width) == 0 && offsetof(RmsNormParameters, rows) == 4 &&
+              offsetof(RmsNormParameters, use_scale) == 8 && offsetof(RmsNormParameters, epsilon) == 12);
 
 RmsNormParameters rms_norm_parameters(std::size_t input, std::size_t scale, std::size_t output,
                                      std::uint32_t width, float epsilon);
@@ -63,7 +68,7 @@ private:
     void finish(session::detail::QueueState&) final;
     void transfer(session::detail::QueueState&, const BoundBuffer*, const BoundBuffer*,
                   void*, const void*, std::size_t) final;
-    void execute_plan(session::ExecutionPlan&) final;
+    void execute_plan(session::ExecutionPlan&) override;
 };
 
 } // namespace strix::core::gpu_port

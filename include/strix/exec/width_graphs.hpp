@@ -225,6 +225,18 @@ public:
     explicit KeyedWidthStepGraphs(GraphRows layout = GraphRows::cohort, std::size_t limit = Capacity)
         : layout_(layout), graphs_(1U, false, limit) {}
 
+    // A transport-aware outer graph owns the program key and launch.
+    // Share this cache's fixed input and the ordinary live-prefix upload.
+    template <class Submit, class Work>
+    void submit_external(Stream stream, const StepBlock& input, Submit&& submit, Work&& work) {
+        validate_graph_rows(input, layout_);
+        this->stage(input);
+        submit([&] {
+            this->enqueue_upload(stream, input);
+            work();
+        });
+    }
+
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable, const StepBlock& input,
                     Work&& work, const Binding& binding, bool allow_capture = true) {

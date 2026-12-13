@@ -168,7 +168,8 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
     StepInput in;
     in.lookup = config_.copy ? &proposal_ : nullptr;
     const bool suffix_first = sam && proposer_->sam_route() != SamRoute::model;
-    const bool use_chain = !suffix_first && chain_ && config_.chain && (price_draft_arm || !chain_->defer_draft());
+    const bool use_chain = !suffix_first && chain_ && config_.chain &&
+        (config_.fixed_model_depth || price_draft_arm || !chain_->defer_draft());
     in.model_max_k = use_chain ? std::min(config_.chain_max_k, config_.max_block - 1) : 0;
     if (in.model_max_k > 0) {
         model_ms_.resize(in.model_max_k);
@@ -183,7 +184,8 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
     in.content = params.content;
     in.price_draft_arm = price_draft_arm;
     b.decision = arbiter_.decide(in);
-    if (const auto fixed = draft::forced_fixed_depth(); fixed != 0U && use_chain) {
+    const auto fixed = config_.fixed_model_depth ? config_.fixed_model_depth : draft::forced_fixed_depth();
+    if (fixed != 0U && use_chain) {
         // Priced fixed depth: decide() above already priced every model depth up to its widest window, K included.
         // Fixed-K round: the model drafts K rows every round (no arbiter depth, no lookup preference).
         const auto k = draft::fixed_depth_k(fixed, {.max_block = config_.max_block, .max_rows = max_rows,
@@ -245,7 +247,7 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
 }
 
 ChainDrafter& BlockDrafter::prepare_chain(const Plan& plan, const StepParams& params) {
-    chain_->price_verify(arbiter_, params.context, chain_ms(plan.chain_depth));
+    if (!config_.fixed_model_depth) chain_->price_verify(arbiter_, params.context, chain_ms(plan.chain_depth));
     return *chain_;
 }
 

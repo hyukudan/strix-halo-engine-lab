@@ -512,7 +512,7 @@ __global__ void __launch_bounds__(256, 2) attn_values_kernel(AttentionDims d, co
     constexpr std::uint32_t WR = kValueWalk<GT>;
     __shared__ std::uint32_t s_len[kMaxShortRows], s_walk[kMaxShortRows + 1];
     __shared__ float mg[kValuePairs];
-    __shared__ float red[kValuePairs][8];
+    __shared__ float red[kValuePairs][9];  // odd stride for conflict-free column reads
     __shared__ std::uint32_t lim[WR];
     __shared__ __align__(16) float es[CH][kValuePairs];
     __shared__ __nv_bfloat16 vst[kValueBatch][CH];
@@ -566,7 +566,16 @@ __global__ void __launch_bounds__(256, 2) attn_values_kernel(AttentionDims d, co
 #pragma unroll
             for (int g = 0; g < GT; ++g) {
                 if (static_cast<std::uint32_t>(g) < G && p < len) e[g] = cc_expf(__fsub_rn(e[g], mg[j * GT + static_cast<std::uint32_t>(g)]));
-                es[t][j * GT + static_cast<std::uint32_t>(g)] = e[g];
+            }
+            if constexpr (GT % 4 == 0) {
+                static_assert(kValuePairs % 4 == 0);
+#pragma unroll
+                for (int g = 0; g < GT; g += 4)
+                    *reinterpret_cast<float4*>(&es[t][j * GT + static_cast<std::uint32_t>(g)]) =
+                        make_float4(e[g], e[g + 1], e[g + 2], e[g + 3]);
+            } else {
+#pragma unroll
+                for (int g = 0; g < GT; ++g) es[t][j * GT + static_cast<std::uint32_t>(g)] = e[g];
             }
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1)

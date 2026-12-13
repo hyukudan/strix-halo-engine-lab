@@ -336,9 +336,49 @@ int shared_tiles(unsigned first, unsigned rows, unsigned window, unsigned page_r
     const auto actual = download(out_shared, out_size);
     const auto actual_pages = download(out_paged, out_size);
     const auto actual_step = download(out_step, out_size);
+    // Both head ranges see the full ring pitch. A lane still appends
+    // every KV cell. A split must not change its own-row key partition.
+    constexpr auto band = kHeads * kDim / 2U;
+    bool ranges = true;
+    for (unsigned rank = 0; rank < 2U; ++rank) {
+        const dense::PreparedHeadRange part{rank * kKvHeads / 2U, kKvHeads / 2U};
+        HIP_OK(dense::append_prepared_bf16_step_lanes<Policy>(kKvHeads, window, kExtent, step_image, step, zero,
+            flags + 3, nullptr, ws, dense::lane_key_splits(end - 1U, window), {}, true, part));
+        const auto half = download(out_step, out_size);
+        for (unsigned row = 0; row < rows; ++row) {
+            const auto begin = (2U * row + rank) * band;
+            ranges &= std::memcmp(half.data() + begin, expected.data() + begin, band * sizeof(float)) == 0;
+        }
+    }
+
+    // Repeat the final position with a real device cursor, using the
+    // gated one-row flash and its in-flash split counters.
+    const auto position = put(std::vector<unsigned>{end - 1U});
+    auto* tickets = put(std::vector<unsigned>(kKvHeads));
+    auto last = step_image;
+    last.first_position = end - 1U;
+    last.count = 1U;
+    last.queries += (rows - 1U) * kHeads * kDim;
+    last.relative_logits += (rows - 1U) * kHeads * kExtent;
+    last.sinks += (rows - 1U) * kHeads;
+    const auto gated = [&](dense::PreparedHeadRange groups) {
+        HIP_OK(hipMemset(out_shared, 0xff, kHeads * kDim * sizeof(float)));
+        dense::PreparedBf16StepEpilogue epilogue{last.queries, out_shared, tickets};
+        epilogue.groups = groups;
+        HIP_OK((dense::append_prepared_bf16<Policy, true>(kKvHeads, window, kExtent, last, serial_cache,
+            flags, nullptr, ws, dense::lane_key_splits(end - 1U, window), position, true, {}, &epilogue)));
+        ranges &= epilogue.gated_written;
+        return download(out_shared, kHeads * kDim);
+    };
+    const auto full = gated({});
+    for (unsigned rank = 0; rank < 2U; ++rank) {
+        const auto half = gated({rank * kKvHeads / 2U, kKvHeads / 2U});
+        const auto begin = rank * band;
+        ranges &= std::memcmp(half.data() + begin, full.data() + begin, band * sizeof(float)) == 0;
+    }
     const auto result_flags = download(flags, 4U);
     const std::size_t bytes = out_size * sizeof(float);
-    bool same = std::memcmp(expected.data(), actual.data(), bytes) == 0 &&
+    bool same = ranges && std::memcmp(expected.data(), actual.data(), bytes) == 0 &&
                 std::memcmp(expected.data(), actual_pages.data(), bytes) == 0 &&
                 std::memcmp(expected.data(), actual_step.data(), bytes) == 0 &&
                 result_flags == std::vector<unsigned>(4U, 0U);

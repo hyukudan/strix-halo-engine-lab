@@ -51,8 +51,8 @@ BF16 pack ~51.2 GB per decode pass; Q8_0 pack ~27.2 GB (34/32 bytes per weight).
 ## Tier defaults
 
 Compatible MTP weights are used automatically on eligible HIP and CUDA CLI routes,
-including HIP tensor-parallel decode. CUDA cohort serving can combine in-model MTP
-with context proposals. The dense HIP cohort runs context proposals by default.
+including HIP tensor-parallel decode. CUDA and single-device dense HIP cohort
+serving can combine in-model MTP with context proposals.
 Use `--no-mtp` on the CLI or `--no-draft` on the HIP cohort server to disable drafting.
 EXACT keeps the route's reference arithmetic. FAST (the model preset) adds the
 admitted 512-row single-node HIP prefill window on the IU4 pack. HIP TURBO inherits
@@ -100,6 +100,16 @@ to admit a 16-request cohort with room for verification rows. For a layer split,
 drafts and honours `--no-mtp`, `--mtp off`, and `STRIX_MTP=0`. Single-device serving can use the MTP weights
 in the model. To run the same route without a listener, add `--prompt-u32 FILE --max-tokens N`
 on rank 0 (or on the single device). It prints a JSON receipt with the full generated IDs.
+
+The packed cohort can verify proposals with `presence_penalty`, `frequency_penalty`
+and `repetition_penalty` enabled. Each decision uses only earlier selected IDs.
+The dense HIP server also accepts [thinking budgets](../../engine/serving/serving.md#thinking-budget)
+with greedy or sampled selection and penalties when the tokenizer has a usable
+`</think>` control. For example, with thinking enabled and `max_tokens` set to 4096,
+`"strix":{"thinking_policy":"thinking-budget-v1","max_thinking_tokens":2048,"answer_room_tokens":1024}`
+reserves at least 1024 output positions for the answer. Check `strix.thinking` for the
+committed reasoning count and closure IDs, and `strix.selection_execution` for
+`mtp-host` or `serial-host`. Native-depth `--tp-pair` serving still requires `--no-draft`.
 
 ## Performance measurements
 

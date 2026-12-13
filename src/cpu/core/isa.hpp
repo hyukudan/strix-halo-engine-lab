@@ -14,6 +14,10 @@ struct Caps {
     bool os_avx = false, os_avx512 = false;
     bool sha_ni = false;  // SHA instructions and the SSE prerequisites of the digest kernel.
     bool sse2 = false;
+    bool avx512dq = false, avx512cd = false, avx512vl = false;
+    bool sha2 = false, crc32 = false, fp16 = false, bf16 = false, i8mm = false;
+    bool sve2 = false, sve_i8mm = false, sve_bf16 = false;
+    unsigned cache_line_bytes = 0;
 };
 
 Caps caps() noexcept;
@@ -60,6 +64,9 @@ constexpr Caps x86_caps(const X86Features& features) noexcept {
     usable.avx_vnni = usable.avx2 && (features.leaf7_1_eax & (1U << 4));
     usable.avx512f = zmm && (features.leaf7_ebx & (1U << 16));
     usable.avx512bw = usable.avx512f && (features.leaf7_ebx & (1U << 30));
+    usable.avx512dq = usable.avx512f && (features.leaf7_ebx & (1U << 17));
+    usable.avx512cd = usable.avx512f && (features.leaf7_ebx & (1U << 28));
+    usable.avx512vl = usable.avx512f && (features.leaf7_ebx & (1U << 31));
     usable.avx512vnni = usable.avx512f && (features.leaf7_ecx & (1U << 11));
     usable.amx_int8 = (features.leaf7_edx & (1U << 25)) != 0;  // Hardware bit. No AMX body is selected here.
     return usable;

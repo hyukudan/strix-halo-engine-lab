@@ -116,7 +116,7 @@ void launch_index_score_threshold(const ScoreGroup<Rows>* groups, const void* ke
     unsigned max_blocks, ThresholdScoreState* states, const ThresholdScoreOutput* outputs, unsigned ratio,
     unsigned topk, hipStream_t stream, score_form::Form form = {}) {
     using Tile = QsaPanelScoreTile;
-    const unsigned sample = threshold_plan::sample_count(max_blocks), strips = Tile::strips(max_blocks);
+    const unsigned sample = threshold_plan::sample_count(max_blocks), strips = Tile::strips(max_blocks, packed);
     const auto score = [&]<PanelScoreOutput Output>(unsigned count_strips, unsigned strips_per_cta) {
         with_index_score_form(form, packed, [&]<bool Packed, score_form::Schedule S, score_form::Accumulate A>() {
             const auto chunks = (count_strips + strips_per_cta - 1U) / strips_per_cta;

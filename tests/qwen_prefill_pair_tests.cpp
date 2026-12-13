@@ -353,6 +353,177 @@ void route_checks() {
     require(strix::pair::choose_pipeline(8192, pipeline_cost, pipeline_chunk_candidates, [](std::uint32_t) { return false; })
         .chunk == 0U);
 }
+// The length model's costs belong to the geometry they were measured on: Flash Next keeps the calibration bit for
+// bit, another model gets it scaled from the two contracts, and a measured "pipeline" object replaces both.
+void pipeline_cost_checks() {
+    using namespace strix::qwen_pp;
+    namespace pr = strix::pair;
+    const CutPrediction balanced{};
+    const auto flash = PairGeometry::flash_next();
+    const auto q4 = PairGeometry::of(40U, 2048U, 4U);
+    const auto same = pipeline_cost_for(flash);
+    require(std::string_view(same.source) == "calibrated" && same.cost.fixed_ms == pipeline_cost.fixed_ms &&
+        same.cost.ms_per_row == pipeline_cost.ms_per_row && same.cost.seam_ms == pipeline_cost.seam_ms &&
+        same.cost.handoff_fixed_ms == pipeline_cost.handoff_fixed_ms &&
+        same.cost.handoff_ms_per_row == pipeline_cost.handoff_ms_per_row &&
+        same.cost.single_ms_per_row == pipeline_cost.single_ms_per_row && same.cost.causal_ms_per_pair == 0.0);
+    // Qwen4: 40 / 48 layers, (2048 / 2560)^2 of the row work.
+    const auto scaled = pipeline_cost_for(q4);
+    const double work = 40.0 / 48.0 * 0.8 * 0.8;
+    const auto near = [](double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)); };
+    require(std::string_view(scaled.source) == "geometry-scaled" && near(scaled.cost.ms_per_row, 0.5474 * work) &&
+        near(scaled.cost.single_ms_per_row, 0.536 * work) && near(scaled.cost.fixed_ms, 140.0) &&
+        near(scaled.cost.seam_ms, 35.0 * static_cast<double>(q4.seam.row_bytes()) / static_cast<double>(flash.seam.row_bytes())) &&
+        scaled.cost.handoff_fixed_ms == 28.0 && near(scaled.cost.handoff_ms_per_row, 0.0028 * 40.0 / 48.0 * 0.8));
+    require(scaled.cost.ms_per_row > 0.29 && scaled.cost.ms_per_row < 0.295);
+    // The default arguments are Flash Next: every existing caller keeps its route and its predicted walls.
+    for (const auto prompt : {2048U, 4096U, 8192U, 16384U, 32768U, 43008U, 131072U}) {
+        const auto old = resolve_pair_route(prompt, 16384U, nullptr, nullptr, balanced, true, true);
+        const auto now = resolve_pair_route(prompt, 16384U, nullptr, nullptr, balanced, true, true,
+            PairExecution::handoff, false, false, flash, {});
+        require(old.route.prefix == now.route.prefix && old.chunk.rows == now.chunk.rows && old.tile_rows == now.tile_rows &&
+            old.chunks == now.chunks && old.model.pipeline_ms == now.model.pipeline_ms &&
+            old.model.single_ms == now.model.single_ms && now.frame_rows == 0U && now.first_frame_rows == 0U &&
+            std::string_view(now.cost_source) == "calibrated");
+        require(now.model.chunk == 0U || now.model.pipeline_ms == pr::pipeline_wall_ms(prompt, now.model.chunk, pipeline_cost));
+    }
+    // Qwen4 at 32K: the same 8 x 4,096 plan, priced at its own work (about 6.1 s; the Flash Next row cost said 11.0 s).
+    const auto q32 = resolve_pair_route(32768U, 16384U, nullptr, nullptr, balanced, true, true,
+        PairExecution::handoff, false, false, q4);
+    const auto f32 = resolve_pair_route(32768U, 16384U, nullptr, nullptr, balanced, true, true);
+    require(std::string_view(q32.cost_source) == "geometry-scaled" && q32.route.prefix == 32768U &&
+        q32.chunk.rows == 4096U && q32.chunks == 8U && q32.tile_rows == 4096U);
+    require(f32.model.pipeline_ms > 10900.0 && f32.model.pipeline_ms < 11100.0);
+    require(q32.model.pipeline_ms > 6000.0 && q32.model.pipeline_ms < 6250.0 && q32.model.single_ms > q32.model.pipeline_ms);
+    require(near(q32.model.pipeline_ms, pr::pipeline_wall_ms(32768U, 4096U, scaled.cost)));
+    // The fixed chunk cost scales with layers only, so the crossover moves: every decision of the scaled model is
+    // the cheapest candidate under its own costs and never a pipeline it predicts slower than one node.
+    for (const auto prompt : {2048U, 4096U, 8192U, 16384U, 32768U, 65536U, 131072U}) {
+        const auto r = resolve_pair_route(prompt, 16384U, nullptr, nullptr, balanced, true, true,
+            PairExecution::handoff, false, false, q4);
+        require((r.route.prefix != 0U) == (r.model.mode == pr::Mode::pipeline));
+        require(r.route.prefix == 0U || r.model.pipeline_ms < r.model.single_ms);
+        for (const auto chunk : pipeline_chunk_candidates)
+            require(r.model.chunk == 0U || chunk >= prompt || chunk > 16384U ||
+                r.model.pipeline_ms <= pr::pipeline_wall_ms(prompt, chunk, scaled.cost));
+    }
+    // A measured "pipeline" object is the pair's own receipt: it replaces the calibration for any geometry.
+    std::string json = "{\"buckets\":[{\"context\":32768,\"lm_head\":1,\"layers\":{";
+    for (int layer = 0; layer < 48; ++layer) json += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":2";
+    const std::string measured_text = "\"pipeline\":{\"fixed_ms\":120,\"ms_per_row\":0.3,\"seam_ms\":30,"
+        "\"handoff_fixed_ms\":25,\"handoff_ms_per_row\":0.002,\"single_ms_per_row\":0.29}";
+    const auto parsed = parse_costs(json + "}," + measured_text + "}]}", 32768);
+    require(parsed.pipeline && parsed.pipeline->fixed_ms == 120.0 && parsed.pipeline->ms_per_row == 0.3 &&
+        parsed.pipeline->single_ms_per_row == 0.29 && !parse_costs(json + "}}]}", 32768).pipeline);
+    for (const auto& geometry : {flash, q4}) {
+        const auto measured = pipeline_cost_for(geometry, &parsed);
+        require(std::string_view(measured.source) == "measured" && measured.cost.ms_per_row == 0.3 &&
+            measured.cost.fixed_ms == 120.0 && measured.cost.handoff_ms_per_row == 0.002);
+    }
+    const auto measured_route = resolve_pair_route(32768U, 16384U, nullptr, &parsed, balanced, true, true);
+    require(std::string_view(measured_route.cost_source) == "measured" &&
+        near(measured_route.model.pipeline_ms, pr::pipeline_wall_ms(32768U, measured_route.model.chunk, *parsed.pipeline)));
+    const auto rejects = [&](const std::string& object) {
+        try { (void)parse_costs(json + "}," + object + "}]}", 32768); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    require(rejects("\"pipeline\":{\"fixed_ms\":120,\"ms_per_row\":0.3}"));                       // all six fields
+    require(rejects("\"pipeline\":{\"fixed_ms\":120,\"ms_per_row\":0,\"seam_ms\":30,\"handoff_fixed_ms\":25,"
+                    "\"handoff_ms_per_row\":0.002,\"single_ms_per_row\":0.29}"));                 // positive row cost
+    require(rejects("\"pipeline\":3"));
+}
+// Frame schedule switches (STRIX_QWEN_PAIR_OWNER_TILE, STRIX_QWEN_PAIR_FIRST_FRAME): off keeps the incumbent route.
+void frame_schedule_checks() {
+    using namespace strix::qwen_pp;
+    namespace pr = strix::pair;
+    const auto q4 = PairGeometry::of(40U, 2048U, 4U);
+    const CutPrediction balanced{};
+    const auto route = [&](const PairFrameRequest& frames, const CutPrediction& cut = {}, const char* chunk = nullptr,
+                           std::uint64_t prompt = 32768U) {
+        return resolve_pair_route(prompt, 16384U, chunk, nullptr, cut, true, true, PairExecution::handoff, false, false,
+            q4, frames);
+    };
+    const auto rejects = [](auto&& call) {
+        try { call(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    // Parsing: unset is the incumbent; "frame" names it; rows sit on the cursor's 128-row grid.
+    require(!parse_pair_frame_request(nullptr, nullptr).any() && !parse_pair_frame_request("", "").any() &&
+        !parse_pair_frame_request("frame", "0").any());
+    require(parse_pair_frame_request("native", nullptr).owner_native && parse_pair_frame_request(nullptr, "auto").first_auto &&
+        parse_pair_frame_request(nullptr, "1024").first_rows == 1024U);
+    require(rejects([] { (void)parse_pair_frame_request("big", nullptr); }) &&
+        rejects([] { (void)parse_pair_frame_request(nullptr, "1000"); }) &&
+        rejects([] { (void)parse_pair_frame_request(nullptr, "12x"); }));
+    const auto incumbent = route({});
+    require(incumbent.frame_rows == 0U && incumbent.first_frame_rows == 0U && incumbent.tile_rows == 4096U);
+    // Owner tile: the seam frames keep the model's rows, the rank keeps the one-node owner.
+    PairFrameRequest native; native.owner_native = true;
+    const auto owner = route(native);
+    require(owner.tile_rows == 16384U && owner.frame_rows == 4096U && owner.first_frame_rows == 0U &&
+        owner.chunk.rows == incumbent.chunk.rows && owner.chunks == incumbent.chunks &&
+        owner.route.prefix == incumbent.route.prefix && owner.model.pipeline_ms == incumbent.model.pipeline_ms);
+    // No larger owner to keep (the chunk is the admitted tile): nothing changes.
+    const auto same_owner = resolve_pair_route(32768U, 4096U, nullptr, nullptr, balanced, true, true,
+        PairExecution::handoff, false, false, q4, native);
+    require(same_owner.frame_rows == 0U && same_owner.tile_rows == 4096U);
+    // First frame, auto: balanced stages never take one (the idle time is one stage of the largest frame).
+    PairFrameRequest automatic; automatic.first_auto = true;
+    const auto even = route(automatic);
+    require(even.first_frame.first == 0U && even.first_frame_rows == 0U && even.frame_rows == 0U &&
+        even.tile_rows == incumbent.tile_rows && even.chunks == incumbent.chunks);
+    require(stage_a_share(balanced) == 0.5 && stage_a_share(CutPrediction{24U, 3.0, 5.0}) == 0.375);
+    // Stage B critical (a measured 3:5 split): the first frame nearest 3/5 of a chunk's cost keeps stage B busy from
+    // its first frame on; shorter ones leave it waiting for the second frame (pair::frame_schedule_wall_ms).
+    const CutPrediction b_critical{24U, 3.0, 5.0};
+    const auto shorter = route(automatic, b_critical);
+    require(shorter.first_frame.first == 2048U && shorter.first_frame_rows == 2048U && shorter.frame_rows == 4096U &&
+        shorter.tile_rows == 4096U && shorter.first_frame.wall_ms < shorter.first_frame.uniform_ms &&
+        shorter.chunks == pr::frame_schedule(32768U, 4096U, 2048U).size() && shorter.chunks == 9U);
+    // The model's own estimate of that gain is small: under 2% of the 32K wall.
+    require(shorter.first_frame.uniform_ms - shorter.first_frame.wall_ms < 0.02 * shorter.first_frame.uniform_ms);
+    // Stage A critical: the rows the first frame gives up shorten the last frame, which is what stage B ends on.
+    require(route(automatic, CutPrediction{24U, 5.0, 3.0}).first_frame_rows == 2048U);
+    // Explicit rows are taken as given (and priced), below the chunk only.
+    PairFrameRequest fixed; fixed.first_rows = 1024U;
+    const auto explicit_first = route(fixed);
+    require(explicit_first.first_frame_rows == 1024U && explicit_first.frame_rows == 4096U &&
+        explicit_first.first_frame.wall_ms >= explicit_first.first_frame.uniform_ms);   // balanced: it cannot win
+    PairFrameRequest too_long; too_long.first_rows = 4096U;
+    require(rejects([&] { (void)route(too_long); }));
+    PairFrameRequest both = native; both.first_rows = 2048U;
+    const auto combined = route(both, b_critical);
+    require(combined.tile_rows == 16384U && combined.frame_rows == 4096U && combined.first_frame_rows == 2048U);
+    // A single route has no frames; a forced native-tile pipeline has a fixed schedule and refuses the switches.
+    require(route(both, balanced, nullptr, 1024U).frame_rows == 0U);
+    require(rejects([&] { (void)resolve_pair_route(8192U, 2048U, "2048", nullptr, balanced, false, true,
+        PairExecution::handoff, true, false, q4, native); }));
+    // The cursor's cold plan is checked against the agreed schedule on both ranks.
+    const auto plan_of = [](std::initializer_list<std::uint64_t> units, std::uint32_t owner_rows) {
+        pr::PrefillFramePlan plan;
+        std::uint64_t at = 0;
+        for (const auto unit : units) { plan.append(at, at + unit, owner_rows, unit != owner_rows); at += unit; }
+        return plan;
+    };
+    plan_of({512U, 4096U, 4096U, 3584U}, 16384U).check_frame_schedule(4096U, 512U);
+    plan_of({4096U, 4096U, 4096U}, 16384U).check_frame_schedule(4096U, 0U);
+    plan_of({4096U, 4096U, 1024U, 512U}, 16384U).check_frame_schedule(4096U, 0U);   // remainder: the ladder's units
+    require(rejects([&] { plan_of({4096U, 4096U}, 16384U).check_frame_schedule(4096U, 512U); }));       // no short frame
+    require(rejects([&] { plan_of({8192U, 4096U}, 16384U).check_frame_schedule(4096U, 0U); }));         // oversized frame
+    require(rejects([&] { plan_of({4096U, 1024U, 4096U}, 16384U).check_frame_schedule(4096U, 0U); }));  // frame after tail
+    require(rejects([&] { plan_of({4096U}, 16384U).check_frame_schedule(0U, 0U); }));
+    pr::PrefillFramePlan serial;
+    serial.append(0U, 4096U, 16384U, true); serial.append(4096U, 4097U, 1U, false);
+    require(rejects([&] { serial.check_frame_schedule(4096U, 0U); }));
+    // The inspection names the switches only when one is set.
+    PairPolicy policy;
+    const auto plain = inspect_pair_policy("{}", policy);
+    require(plain.find(owner_tile_env) == std::string::npos && plain.find(first_frame_env) == std::string::npos);
+    policy.frames = both;
+    const auto shown = inspect_pair_policy("{}", policy);
+    require(shown.find("\"STRIX_QWEN_PAIR_OWNER_TILE\":\"native\"") != std::string::npos &&
+        shown.find("\"STRIX_QWEN_PAIR_FIRST_FRAME\":2048") != std::string::npos);
+}
 void chunk_checks() {
     using namespace strix::qwen_pp;
     LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 0.001); costs.has_transfer = true;
@@ -1135,7 +1306,7 @@ int main(int argc, char** argv) {
             device_checked_piece_checks(); return 0;
         }
         route_mode_checks(); policy_inspection_checks();
-        stage_driver_checks(); balance_checks(); fixed_tile_route_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
+        stage_driver_checks(); balance_checks(); fixed_tile_route_checks(); geometry_checks(); half_cut_checks(); route_checks(); pipeline_cost_checks(); frame_schedule_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
         Wire forward, backward;
         std::mutex received_mutex; std::condition_variable received_cv; std::uint64_t received_chunks = 0;
         const auto abort = [&] { forward.stop(); backward.stop(); };

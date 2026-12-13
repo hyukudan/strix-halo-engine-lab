@@ -104,17 +104,21 @@ one-way/byte counters.
 `STRIX_PAIR_LINK_ONE_WAY=0` restores the symmetric exchange (a full-size scratch payload in
 the unused direction). The ranks agree the mode before any piece (`agree_wire_mode`, or
 `agree_link` for a session without a wire descriptor): one-way only when both allow it, so a
-one-sided `=0` makes both ranks exchange symmetrically. `STRIX_PAIR_LINK_DEVICE_CRC=0`
-restores the host CRC with its copies on the rank that sets it (the wire does not change, so
-the ranks may differ). The run prints one `qwen-pair link:` line. `pieces`, `one-way` and
-`device-tx-bytes` / `device-rx-bytes` count the device exchange's own operations; the
+one-sided `=0` makes both ranks exchange symmetrically. Setting `STRIX_PAIR_LINK_DEVICE_CRC=0`
+on either rank selects host CRC on both ranks for routed pieces.
+
+On a one-way host route with host CRC and no sender recheck, the communicator copies
+the device snapshot into pinned memory once. It uses the same CRC32C for the piece
+prefix and the transport trailer. The receiver still checks the delivered bytes.
+Sender rechecks, mixed routes and symmetric exchanges retain separate staging.
+The host-only `usb4auto` link sends directly from the pipe's staging.
+
+The run prints one `qwen-pair link:` line. `pieces`, `one-way` and
+`device-tx-bytes` / `device-rx-bytes` count the device exchange's own operations. The
 `host-route-*`, `gpu-route-*` and `mix-route-*` fields count every routed piece by the path its
-size took in the route table (`strix/pair/piece_routes.hpp`). Zero device bytes next to
-host-route pieces is the table's choice for that size, not a link that failed to open; the
-`transport routes:` line at startup states the table and the route of a full seam piece. A
-host-route piece is staged by the communicator, and unless its CRC is computed on the device
-the pipe's own staging copies it as well; `--transport usb4auto` sends the same bytes from
-the pipe's staging alone.
+size took in the route table (`strix/pair/piece_routes.hpp`). Host-route pieces can account
+for all traffic even when the device link is open. The `transport routes:` line at startup
+states the table and the route of a full seam piece.
 
 The link is shared (`pair::DeviceLink`, `src/xport/pair_device_link.hpp`). The Gemma 4 pair
 uses it too: its default transport stays `usb4auto` (host path, unchanged), and
@@ -178,7 +182,25 @@ explicit cut or a costs file `qwen.pair_half_cut` (`STRIX_QWEN_PAIR_HALF_CUT`, a
 65,537 context tokens; `0` keeps 23, `1` forces 23.5) picks it per prompt (`cut-source=
 measured-default-half`). Measured exact / FAST ms, 23 vs 23.5: 8K 3,320 / 3,051 vs 3,285 / 3,003;
 32K 11,176 / 10,111 vs 11,105 / 10,023; 64K 21,604 / 19,634 vs 21,512 / 19,369; 128K 42,489 /
-38,123 vs 42,714 / 38,404; logits identical. A costs file
+38,123 vs 42,714 / 38,404; logits identical.
+
+The length policy prices frames with the calibration of the pair it was measured on (48 layers,
+hidden 2,560). For another model geometry each term is scaled from the two model contracts: row
+work by layers x hidden^2, the per-chunk fixed cost by layers, the seam latency by seam row bytes
+and the per-row hand-off by layers x hidden. The startup line `qwen-pair cost-model source=...`
+names the source: `calibrated`, `geometry-scaled` (a prediction until that pair has its own
+receipt) or `measured`, when the costs file carries a `pipeline` object with `fixed_ms`,
+`ms_per_row`, `seam_ms`, `handoff_fixed_ms`, `handoff_ms_per_row` and `single_ms_per_row`.
+
+Two opt-in switches change the frame schedule, not the arithmetic; both ranks must set the same
+values. `STRIX_QWEN_PAIR_OWNER_TILE=native` keeps the one-node tile owner on each rank and runs
+every seam frame as a partial block of it instead of compiling a frame-sized owner (default
+`frame`). `STRIX_QWEN_PAIR_FIRST_FRAME=<rows>` (a multiple of 128 below the chunk) or `auto`
+runs a shorter first frame; `auto` takes the cost model's choice, which is none while the stage
+split is balanced or unmeasured, because the idle time of a balanced pipeline is one stage of its
+largest frame wherever that frame sits. Both need a prompt whose pipelined rows sit on the
+128-row block grid, are refused with `STRIX_QWEN_PAIR_FORCE_PIPELINE`, and are ignored under the
+baseline. Neither has a device receipt yet. A costs file
 (`STRIX_QWEN_PF_PIPE_COSTS`) may add an `attention` object next to `layers` (per-layer cost
 of the attention sub-block, same units); only then does the cost model also offer half-layer
 cuts. The cut type and the half-layer balance are shared code (`strix/pair/pipe.hpp`,
