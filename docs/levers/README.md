@@ -353,7 +353,7 @@ Removal candidates, not proven dead.
 | `STRIX_DENSE_A8_TILE` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DENSE_A8_WMMA_SMALL` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DENSE_F16_TILE` | number | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DENSE_FAST4_EMU` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DENSE_FAST4_EMU` | choice | site | unclassified | `docs/engine/loop-and-quality.md` |
 | `STRIX_DENSE_FMA_ROWS_SPLIT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DENSE_GLU_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DENSE_GLU_X16` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -408,7 +408,7 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_HOST_D2H_KERNEL_BYTES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_HOST_PIPELINED` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_LATENCY_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
-| `STRIX_DIST_LOCKSTEP_CHANNEL_BYTES` | number | site | exact | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_LOCKSTEP_CHANNEL_BYTES` | number | site | exact | `docs/engine/lockstep-replay.md` |
 | `STRIX_DIST_PROGRESS_CPU` | number | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_PROGRESS_SPIN_US` | number | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_ROUTE` | text | site | unclassified | `docs/coord/transport-routing.md` |
@@ -663,6 +663,7 @@ Removal candidates, not proven dead.
 | `STRIX_ENGRAM_WINDOW_READ` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_DRAFT_DEPTH` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_ERNIE_DSPARK_HOST_TAPS` | flag | off | unclassified | `docs/models/ernie-5.5-flash-preview/engine-bind.md` |
+| `STRIX_ERNIE_DSPARK_LANES` | flag | on | unclassified | `docs/models/ernie-5.5-flash-preview/engine-bind.md` |
 | `STRIX_ERNIE_EXPERT_GROUPING` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_ERNIE_GREEDY_ID_ONLY` | text | site | profile | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
 | `STRIX_ERNIE_HIP_INDEX_BF16` | flag | off | profile | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
@@ -1564,7 +1565,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_PRIME_BATCH` | integer | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_MTP_PRIME_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_MTP_PRIME_TAIL_STASH` | flag | on | unclassified | `docs/toggles.md` |
+| `STRIX_MTP_PRIME_TAIL_STASH` | flag | on | unclassified | `docs/toggles.es.md` |
 | `STRIX_MTP_PRIME_VALIDATE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_PROFILE_DRAFT_Q4` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_PROFILE_DRAFT_VOCAB` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1727,7 +1728,7 @@ Removal candidates, not proven dead.
 | `STRIX_PROMPT_STATE_DIGEST` | flag | off | unclassified | `docs/engine/prefill/prefill-state-receipts.md` |
 | `STRIX_PROMPT_WINDOW` | flag | on | unclassified | `docs/engine/prefill/prompt-batch.md` |
 | `STRIX_PROMPT_WINDOW_COHORT` | flag | on | unclassified | `docs/engine/prefill/prompt-batch.md` |
-| `STRIX_Q35_GDN_ROLLBACK` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_Q35_GDN_ROLLBACK` | choice | site | unclassified | `docs/engine/loop-and-quality.md` |
 | `STRIX_Q35_WIDE_ATTN` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q6P` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_Q8_C1_HC` | flag | on | exact | `docs/architecture/06-quantization-and-numerics.md` |
@@ -1843,6 +1844,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_QSA_TRACE` | flag | off | diagnostic | `docs/engine/prefill/hc-output-wmma-qualification.md` |
 | `STRIX_QPF2K_QSA_UNION_CAP` | text | site | profile | `docs/models/qwen3.8/allon.md` |
 | `STRIX_QPF2K_QSA_UNION_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_QPF2K_ROUTER_OVERLAP` | flag | off | exact | `docs/optimizations.md` |
 | `STRIX_QPF2K_SCHED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SCORE_ROWS` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SHADOW_MAX_TOKENS` | text | site | unclassified | **UNDOCUMENTED** |

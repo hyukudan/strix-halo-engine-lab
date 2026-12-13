@@ -6567,12 +6567,23 @@ void dispatch_small_kind(std::uint32_t type, Launch&& launch) {
 // 4-row tiles, one slice) while active, and qsa_fast_batch_flush launches them in one union and one attend
 // launch (block x = group * 16 + tile), the same per-tile work as the per-group launches. Views go through a
 // ring of pinned host slots read in place; a slot is reused only after its kernels completed (event).
+// A capped union (STRIX_QPF2K_QSA_UNION_CAP) ranks indexer scores that live only while the score-ring slice is leased:
+// qsa_fast_batch_flush_unions launches the union of the groups queued since the last union launch (each group once,
+// QsaUnionAttendPlan) and keeps them queued, so the call still ends in one attend launch over all its groups. The
+// batch holds one slot from its first launch to its attend; later groups are appended behind the views in use.
+struct QsaFastBatchSlot { qsa_fast::Views<64U>* views = nullptr; std::size_t capacity = 0; hipEvent_t done = nullptr; bool pending = false; };
 struct QsaFastBatch {
     std::vector<qsa_fast::Views<64U>> groups;
     const std::uint16_t* kv = nullptr;
     std::uint32_t kv_heads = 0, heads = 0, union_at = 0;
     unsigned tile_rows = 4U;
     bool active = false;
+    QsaUnionAttendPlan plan;
+    QsaFastBatchSlot* slot = nullptr;
+    std::size_t staged = 0;          // groups already copied into the slot
+    std::size_t expected_groups = 0; // the call's group count (slot capacity hint, set per call), 0 = unknown
+    // No launch of this batch is outstanding in the plan: after its attend, or when the call drops its queue.
+    void release() noexcept { plan = {}; slot = nullptr; staged = 0; }
 };
 QsaFastBatch& qsa_fast_batch() { static QsaFastBatch batch; return batch; }
 bool qsa_union_stats_enabled() {
@@ -6631,12 +6642,15 @@ bool qsa_union_merge_enabled() { return qpf2k::long_context_item_enabled("STRIX_
 // STRIX_QSA_FAST_STATS=1 (diagnostic): counts of the fast prefill / fused tail launch kinds, printed on stderr at exit
 // ("qsa launch stats ..."), so gates can show which path ran (e.g. kv-int8 fast attend, no int8 group in the attend batch).
 struct QsaLaunchStats {
-    std::atomic<std::uint64_t> fast_f16{0}, fast_int8{0}, batch_groups{0}, batch_launches{0}, tail_bf16{0}, tail_int8{0};
+    // batch_launches: attend launches of the attend batch (one per flushed batch). batch_unions: its union launches
+    // (one per batch, or one per score-ring slice under the union cap).
+    std::atomic<std::uint64_t> fast_f16{0}, fast_int8{0}, batch_groups{0}, batch_launches{0}, tail_bf16{0}, tail_int8{0}, batch_unions{0};
     ~QsaLaunchStats() {
-        std::fprintf(stderr, "qsa launch stats fast_f16 %llu fast_int8 %llu batch_groups %llu batch_launches %llu tail_bf16 %llu tail_int8 %llu\n",
+        std::fprintf(stderr, "qsa launch stats fast_f16 %llu fast_int8 %llu batch_groups %llu batch_launches %llu tail_bf16 %llu tail_int8 %llu batch_unions %llu\n",
             static_cast<unsigned long long>(fast_f16.load()), static_cast<unsigned long long>(fast_int8.load()),
             static_cast<unsigned long long>(batch_groups.load()), static_cast<unsigned long long>(batch_launches.load()),
-            static_cast<unsigned long long>(tail_bf16.load()), static_cast<unsigned long long>(tail_int8.load()));
+            static_cast<unsigned long long>(tail_bf16.load()), static_cast<unsigned long long>(tail_int8.load()),
+            static_cast<unsigned long long>(batch_unions.load()));
     }
 };
 QsaLaunchStats* qsa_launch_stats() {
@@ -6721,41 +6735,101 @@ bool qsa_fast_kv_pair_admitted(bool occ, bool compact_query) {
     if (!admitted) note("paired loader spills, exceeds 48 KiB LDS or lowers the resident capacity");
     return admitted;
 }
-void qsa_fast_batch_flush(hipStream_t stream) {
-    auto& b = qsa_fast_batch();
-    if (b.groups.empty()) return;
-    const bool compact_query = b.groups.front().compact_query;
-    struct Slot { qsa_fast::Views<64U>* views = nullptr; std::size_t capacity = 0; hipEvent_t done = nullptr; bool pending = false; };
+// The batch's slot with every queued group staged. Views that a launched union may still read are not rewritten.
+QsaFastBatchSlot& qsa_fast_batch_stage(QsaFastBatch& b, hipStream_t stream) {
     constexpr unsigned kSlots = 16U;
-    static std::array<Slot, kSlots> ring;
+    static std::array<QsaFastBatchSlot, kSlots> ring;
     static unsigned next = 0;
-    auto& slot = ring[next];
-    next = (next + 1U) % kSlots;
-    if (slot.pending) check_hip(hipEventSynchronize(slot.done), "QSA attend batch slot wait");
-    if (!slot.done) check_hip(hipEventCreateWithFlags(&slot.done, hipEventDisableTiming), "QSA attend batch event");
+    if (!b.slot) {
+        auto& taken = ring[next];
+        next = (next + 1U) % kSlots;
+        if (taken.pending) check_hip(hipEventSynchronize(taken.done), "QSA attend batch slot wait");
+        if (!taken.done) check_hip(hipEventCreateWithFlags(&taken.done, hipEventDisableTiming), "QSA attend batch event");
+        b.slot = &taken;
+        b.staged = 0;
+    }
+    auto& slot = *b.slot;
     if (b.groups.size() > slot.capacity) {
+        if (b.staged) { // unions of this batch read the views in place: they complete before the buffer moves
+            check_hip(hipEventRecord(slot.done, stream), "QSA attend batch slot growth record");
+            check_hip(hipEventSynchronize(slot.done), "QSA attend batch slot growth wait");
+        }
         if (slot.views) check_hip(hipHostFree(slot.views), "QSA attend batch slot free");
         slot.views = nullptr;
-        const auto capacity = std::max<std::size_t>(b.groups.size(), 128U);
+        slot.capacity = 0;
+        b.staged = 0;
+        const auto capacity = std::max<std::size_t>({b.groups.size(), b.expected_groups, std::size_t{128}});
         check_hip(hipHostMalloc(reinterpret_cast<void**>(&slot.views), capacity * sizeof(qsa_fast::Views<64U>), hipHostMallocDefault),
             "QSA attend batch slot allocation");
         slot.capacity = capacity;
     }
-    std::copy(b.groups.begin(), b.groups.end(), slot.views);
+    std::copy(b.groups.begin() + static_cast<std::ptrdiff_t>(b.staged), b.groups.end(), slot.views + b.staged);
+    b.staged = b.groups.size();
+    return slot;
+}
+// The union launch of the staged groups that have none yet (QsaUnionAttendPlan: once per group). False: none pending.
+bool qsa_fast_batch_union(QsaFastBatch& b, const QsaFastBatchSlot& slot, hipStream_t stream) {
+    const auto pending = b.plan.unions(static_cast<std::uint32_t>(b.groups.size()));
+    if (!pending.count) return false;
+    const qsa_fast::Views<64U>* views = slot.views + pending.first;
+    const auto n = pending.count;
+    count_qsa_launch(&QsaLaunchStats::batch_unions);
+    using EightRow = QsaAttendEightRowTile;
+    if (b.tile_rows == EightRow::rows) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, EightRow::rows, false, false>),
+            dim3(n * (64U / EightRow::rows)), dim3(256), 0, stream, views, b.union_at, 0U, qsa_union_stats_target());
+        return true;
+    }
+    constexpr unsigned TR = 4U;
+    // The merge-capable kernel only where some tile can reach the merge threshold: below it that kernel runs the range
+    // form with the merge form's larger LDS footprint (lower occupancy).
+    const bool merge_reachable = [&] {
+        for (std::uint32_t g = pending.first; g < pending.first + n; ++g)
+            for (const auto visible : b.groups[g].visible) if ((visible + 3U) / 4U > qsa_fast::kMergeMinBlocks) return true;
+        return false;
+    }();
+    const auto union_cap = qsa_union_cap_for_launch();
+    if (union_cap && merge_reachable && qsa_union_merge_enabled())
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, TR, true, true>), dim3(n * (64U / TR)), dim3(256), 0, stream,
+            views, b.union_at, union_cap, qsa_union_stats_target());
+    else if (union_cap)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, TR, false, true>), dim3(n * (64U / TR)), dim3(256), 0, stream,
+            views, b.union_at, union_cap, qsa_union_stats_target());
+    else if (merge_reachable && qsa_union_merge_enabled())
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, TR, true>), dim3(n * (64U / TR)), dim3(256), 0, stream,
+            views, b.union_at, 0U, qsa_union_stats_target());
+    else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, TR, false>), dim3(n * (64U / TR)), dim3(256), 0, stream,
+            views, b.union_at, 0U, qsa_union_stats_target());
+    return true;
+}
+// Union phase alone, for the groups queued since the last union launch; they stay queued for the batch's attend.
+void qsa_fast_batch_flush_unions(hipStream_t stream) {
+    auto& b = qsa_fast_batch();
+    if (b.groups.size() == b.plan.unioned) return;
+    if (qsa_fast_batch_union(b, qsa_fast_batch_stage(b, stream), stream))
+        check_hip(hipGetLastError(), "QSA attend batch union launch");
+}
+// The union of every queued group that has none yet, then the batch's one attend launch.
+void qsa_fast_batch_flush(hipStream_t stream) {
+    auto& b = qsa_fast_batch();
+    if (b.groups.empty()) return;
+    const bool compact_query = b.groups.front().compact_query;
+    auto& slot = qsa_fast_batch_stage(b, stream);
+    qsa_fast_batch_union(b, slot, stream);
     count_qsa_launch(&QsaLaunchStats::batch_launches);
     if (auto* stats = qsa_launch_stats()) stats->batch_groups.fetch_add(b.groups.size(), std::memory_order_relaxed);
-    const auto n = static_cast<std::uint32_t>(b.groups.size());
+    const auto n = b.plan.attend(static_cast<std::uint32_t>(b.groups.size()));
     const auto finish = [&] {
         check_hip(hipGetLastError(), "QSA attend batch launch");
         check_hip(hipEventRecord(slot.done, stream), "QSA attend batch slot record");
         slot.pending = true;
         b.groups.clear();
+        b.release();
     };
     using EightRow = QsaAttendEightRowTile;
     if (b.tile_rows == EightRow::rows) {
         constexpr unsigned tiles = 64U / EightRow::rows;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, EightRow::rows, false, false>),
-            dim3(n * tiles), dim3(256), 0, stream, slot.views, b.union_at, 0U, qsa_union_stats_target());
         STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_order_kernel,
             (64U, EightRow::rows, EightRow::wave_groups), dim3(n * tiles * b.kv_heads), dim3(EightRow::threads),
             0, stream, slot.views, b.kv, b.kv_heads, b.heads, b.union_at, b.kv_heads);
@@ -6772,26 +6846,6 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     }
     constexpr unsigned TR = 4U, G = 3U, HG = G * (16U / TR);
     const bool eight_heads = qsa_shape::prefill_eight_heads(b.heads, b.kv_heads, qsa_fast::kDim);
-    // The merge-capable kernel only where some tile can reach the merge threshold: below it that kernel runs the range
-    // form with the merge form's larger LDS footprint (lower occupancy).
-    const bool merge_reachable = [&] {
-        for (const auto& g : b.groups)
-            for (const auto visible : g.visible) if ((visible + 3U) / 4U > qsa_fast::kMergeMinBlocks) return true;
-        return false;
-    }();
-    const auto union_cap = qsa_union_cap_for_launch();
-    if (union_cap && merge_reachable && qsa_union_merge_enabled())
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, TR, true, true>), dim3(n * (64U / TR)), dim3(256), 0, stream,
-            slot.views, b.union_at, union_cap, qsa_union_stats_target());
-    else if (union_cap)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, TR, false, true>), dim3(n * (64U / TR)), dim3(256), 0, stream,
-            slot.views, b.union_at, union_cap, qsa_union_stats_target());
-    else if (merge_reachable && qsa_union_merge_enabled())
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, TR, true>), dim3(n * (64U / TR)), dim3(256), 0, stream,
-            slot.views, b.union_at, 0U, qsa_union_stats_target());
-    else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<64U, TR, false>), dim3(n * (64U / TR)), dim3(256), 0, stream,
-            slot.views, b.union_at, 0U, qsa_union_stats_target());
     // STRIX_QPF2K_QSA bit 5 (declined by qpf2k_qsa_mask, so not reached; kept for investigation): the batch's KV prefix (tokens [0, max visible)) converted once to FP16 with the loaders'
     // bf16x2_to_f16x2 (same bits), then the attend without per-chunk conversion (qsa_fast::attend_shadow_multi_kernel).
     // Memory: one layer's prefix, 4 x kv_heads x 256 bytes per token (2 KiB with 2 KV heads: 64 MiB at 32K, 256 MiB at
@@ -8493,6 +8547,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
     }, [] {
         qpf2k_select_batch().bands.clear();
         clear_qsa_pending(qsa_fast_batch(),qpf2k_select_batch(),qpf2k_index_batch(),qsa_exact_maxima,qsa_exact_maxima_stride);
+        qsa_fast_batch().release();
     });
     static const unsigned mode = [] {
         if (const char* v = ::strix::levers::raw("STRIX_QSA_PREFILL_SELFCHECK"); v && v[0] == '1') return 2U;
@@ -8631,6 +8686,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         Qpf2kIndexScoreScope score_policy(mode, config.fast_prefill_attention());
         auto& b = qsa_fast_batch();
         b.active = mode == 0U && qsa_attend_batch_enabled();
+        b.expected_groups = tiles.size() / 8U;
         auto& sb = qpf2k_select_batch();
         sb.active = b.active && (qpf2k_qsa_mask() & 16U) && (qpf2k_qsa_mask() & 3U) == 3U;
         const bool compact=!tiles.front().row[0].workspace_layout.block_scores_bytes;
@@ -8686,10 +8742,11 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
                     if(first<count) enqueue_qsa_known_rows<8U>(group[first],config,2U);
                 }
                 qpf2k_select_flush(hip_execution_stream());
-                // Capped unions rank live indexer scores; do not retain them past this ring lease.
-                if (qsa_union_cap_active()) qsa_fast_batch_flush(hip_execution_stream());
-                // The lease event follows selection/hashes, and capped attention if enabled.
-                // Uncapped whole-call descriptors retain only selected lists/KV.
+                // Capped unions rank live indexer scores: launch them inside this ring lease. Their groups stay
+                // queued (the capped union persists in each tile's scratch), so the call keeps its one attend launch.
+                if (qsa_union_cap_active()) qsa_fast_batch_flush_unions(hip_execution_stream());
+                // The lease event follows selection/hashes, and the capped unions if enabled.
+                // Whole-call descriptors retain only selected lists, unions and KV.
             }
             sb.active = false;
             qsa_fast_batch_flush(hip_execution_stream());b.active=false;

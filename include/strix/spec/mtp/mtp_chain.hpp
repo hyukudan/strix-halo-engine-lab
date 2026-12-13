@@ -329,8 +329,8 @@ public:
                     row.pos = c.mtp_pos_ + j - 1U;
                     if (j == 1 && !flushed[i]) row.host_id = c.d1_;
                     else row.dev_id = feed + i * stride + (j - 1U);
-                    row.hidden = c.carry_;
-                    row.hidden_out = c.carry_;
+                    row.hidden = c.draft_hidden(row.pos);
+                    row.hidden_out = c.ring_;
                     row.top_out = feed + i * stride + j;
                     rows.push_back(row);
                     ++c.calls_;
@@ -472,12 +472,19 @@ public:
     [[nodiscard]] std::span<const float> runner_up_gaps() const override { return gap_; }
 
 private:
+    // A discarded verify may retry at the same position. Preserve the committed
+    // hidden row alongside d1_. After catch-up the ring is empty, so its first row
+    // is scratch until accept() or the next committed observation refills it.
+    [[nodiscard]] float* draft_hidden(std::uint32_t pos) const {
+        return pos == mtp_pos_ ? carry_ : ring_;
+    }
+
     void fed_step(const std::uint32_t* in_host, std::uint32_t in_slot, std::uint32_t out_slot, std::uint32_t pos, bool want_top) {
         if constexpr (MtpFeedEngine<Engine>) {
-            const auto m = e_.mtp_step_fed(in_host, in_slot, out_slot, carry_, pos, want_top);
+            const auto m = e_.mtp_step_fed(in_host, in_slot, out_slot, draft_hidden(pos), pos, want_top);
             ++calls_;
             ++rows_;
-            Dev::copy(e_, carry_, pre_ ? m.hidden_pre : m.hidden_post, hid_);
+            Dev::copy(e_, ring_, pre_ ? m.hidden_pre : m.hidden_post, hid_);
         }
     }
     void push_hidden(const Rows& o, std::uint32_t rows, const std::uint32_t* next_tokens, std::uint32_t first = 0) {
@@ -543,12 +550,12 @@ private:
         else return e_.mtp_forward(next, hidden, n, pos0, produce_output);
     }
     std::uint32_t step(std::uint32_t input_token, std::uint32_t pos, bool want_top) {
-        const auto m = e_.mtp_forward(&input_token, carry_, 1, pos, want_top);
+        const auto m = e_.mtp_forward(&input_token, draft_hidden(pos), 1, pos, want_top);
         ++calls_;
         ++rows_;
         std::uint32_t t = 0;
         if (want_top) t = read_draft(m, 1, std::uint64_t(pos) + 2);
-        Dev::copy(e_, carry_, pre_ ? m.hidden_pre : m.hidden_post, hid_);
+        Dev::copy(e_, ring_, pre_ ? m.hidden_pre : m.hidden_post, hid_);
         return t;
     }
 
