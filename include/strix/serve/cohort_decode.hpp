@@ -14,6 +14,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/serve/solo_prefill.hpp"
 #include "strix/session/slot_rows.hpp"
 #include "strix/session/prompt_leaf.hpp"
 #include "strix/session/embed_rows.hpp"
@@ -1417,6 +1418,11 @@ void bind_lane_spec_regime(CohortConfig& config, std::uint32_t measured_max_live
 // (a number >= 0) replaces the share (the off switch of a policy's share), STRIX_SERVE_STEP_TRACE=1 sets trace_steps.
 // STRIX_SERVE_PROMPT_PIECES=0 binds no pieces (whole prompt calls beside decoding lanes, the off switch of every binder).
 void bind_mixed_service(CohortConfig& config, MixedServicePieces pieces, PromptPieceRule rule, std::uint64_t chunk);
+// Solo-prefill parity (strix/serve/solo_prefill.hpp): while the policy binds, the unbounded slice is the whole slot (a
+// prompt read with no other lane decoding runs in the CLI geometry) and a prompt read beside decoding lanes runs in
+// pieces of policy.interleave_rows (bind_mixed_service, its STRIX_SERVE_PROMPT_PIECES=0 off switch included); else the
+// incumbent: every slice is policy.interleave_rows rows (the whole slot when 0). Sets prompt_slice and the pieces.
+void bind_solo_prefill(CohortConfig& config, const SoloPrefill& policy);
 
 // Rows of the next prompt slice of a lane with `left` prompt rows unread. `want` is the planner's grant, `unit` the
 // configured slice. A full grant on the final slice absorbs a remainder of up to `tail` rows (the backend's

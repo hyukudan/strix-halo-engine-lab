@@ -165,6 +165,21 @@ loaded weights.
   retained row outside the generation loop. Compare every ordinal and
   digest, including padded verification rows. This diagnostic is separate
   from throughput measurement.
+* A paired target always splits its greedy LM head: rank 0 projects the
+  lower `floor(V/2)` vocabulary ids, rank 1 the rest, for the serial step
+  and every R2/R4/R8 verify window. Each row exchanges one candidate and
+  ticket; both ranks select by score, then by the lower global id.
+  `--lockstep-head` states this explicitly (the Inkling2 spelling) and does
+  not change the plan or the handshake. `--print-effective-config` reports
+  `lockstep_head` (`split_greedy@1`) and `lockstep_wire_identity`.
+* `--lockstep-wire exact_slots` is the default on every tier.
+  `--profile exact` refuses `fast_fp32_reduce` and `fast_bf16_reduce`,
+  because they reorder the routed expert sum. FAST and TURBO admit them
+  explicitly. At the Qwen4 geometry (width 2048, top-8) one routed
+  exchange carries 32,832 bytes (R1) or 294,976 bytes (R8) with exact slots,
+  8,192 or 65,536 with `fast_fp32_reduce`, and 4,096 or 32,768 with
+  `fast_bf16_reduce`. A reduced wire stays opt-in until it passes the FAST
+  quality gate against the exact path and shows a measured pair gain.
 * The decoder also accepts the paired-drafter spellings. `--pair-graph`
   confirms replay, which is the default, and conflicts with `--lockstep-eager`.
   `--attention-tp heads` equals `--lockstep-tp`. `--attention-tp sum`
@@ -174,6 +189,4 @@ loaded weights.
   refuses exact slots and unpaired ranks. `q` and `qkv` projection splits
   are not bound. `lockstep_wire_identity` in `--print-effective-config`
   and `wire_identity` in the receipt report the resolved identity.
-* Read the cumulative `lockstep-target-v1` counters on both ranks. A
-  reduced wire changes the numerical contract even with an exact base
-  profile. It remains experimental pending held-out quality qualification.
+* Read the cumulative `lockstep-target-v1` counters on both ranks.
