@@ -5,6 +5,7 @@
 // resolver.
 #include "strix/ernie/pair_speculation.hpp"
 #include "strix/ernie/serve_slots.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/pair/lane_overlap.hpp"
 #include "strix/serve/logit_transform_selection.hpp"
 
@@ -18,6 +19,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <thread>
 #include <tuple>
@@ -341,13 +343,17 @@ struct Pair {
     std::uint64_t served = 0;
     std::exception_ptr peer_error;
     explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U, std::uint32_t slots = 0U, bool grouped = false,
-                  std::vector<pr::FollowerDraft> slot_drafts = {}, bool verified = false)
-        : lead(a, b, verified), follower(b, a, verified), follow_device(period), thread([this, draft = std::move(draft), slots, grouped, each = std::move(slot_drafts)] {
+                  std::vector<pr::FollowerDraft> slot_drafts = {}, bool verified = false,
+                  pr::FollowerDraftLanes draft_lanes = {})
+        : lead(a, b, verified), follower(b, a, verified), follow_device(period),
+          thread([this, draft = std::move(draft), slots, grouped, each = std::move(slot_drafts),
+                  lanes = std::move(draft_lanes)] {
               try {
                   if (slots) {
-                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit, grouped, !each.empty());
+                      const bool together = static_cast<bool>(lanes);
+                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit, grouped, !each.empty(), 0U, together);
                       served = pr::follow_cohort(follow_device, follower, slots, draft, pr::kContextLimit,
-                                                 grouped, !each.empty(), each);
+                                                 grouped, !each.empty(), each, lanes);
                   } else {
                       served = pr::follow(follow_device, follower, draft);
                   }
@@ -677,6 +683,201 @@ void round_offer_budget() {
             check(ids == std::vector<std::uint32_t>(count, lane * 10U + lanes[lane].pending),
                   "fixed-block draft budget rotates without borrowing another lane's candidates");
         }
+    }
+}
+
+template <class Refusal, class Lead, class Follow>
+bool pair_refuses(Lead lead, Follow follow);
+
+// draft_lanes on the lead's binding: with a slot that drafts its lanes together, PairDraft::propose_round offers every lane
+// the ids of the lane-by-lane round (same rotation, same depths), calls the slot once per round with two or more drafting
+// lanes, and counts one launch of the draft_lanes route per such round (no capture, no replay); a lone drafting lane keeps
+// its own chain call and counts nothing.
+void round_offer_lanes() {
+    struct Slots {
+        bool together = false;
+        std::uint32_t lone = 0U, rounds = 0U;
+        std::vector<std::uint32_t> widths;
+        bool model_ready(std::uint32_t) const { return true; }
+        void propose(std::uint32_t lane, std::uint32_t anchor, std::uint32_t depth, std::vector<std::uint32_t>& ids) {
+            ++lone;
+            ids.resize(depth);
+            for (std::uint32_t d = 0; d < depth; ++d) ids[d] = lane * 1000U + anchor * 10U + d;
+        }
+        [[nodiscard]] bool lanes_draft() const { return together; }
+        void propose_lanes(std::span<const pr::LaneProposal> lanes) {
+            ++rounds;
+            widths.push_back(static_cast<std::uint32_t>(lanes.size()));
+            for (const auto& lane : lanes) {
+                lane.out->resize(lane.depth);
+                for (std::uint32_t d = 0; d < lane.depth; ++d) (*lane.out)[d] = lane.lane * 1000U + lane.anchor * 10U + d;
+            }
+        }
+    };
+    namespace ex = strix::exec;
+    for (const auto concurrency : {1U, 2U, 4U, 8U}) {
+        const auto budget = pr::serve_verify_rows(concurrency) - concurrency;
+        Slots solo, joint;
+        joint.together = true;
+        pr::PairDraft<Slots> one(solo, strix::ernie::dspark_declaration.id, concurrency, budget);
+        pr::PairDraft<Slots> many(joint, strix::ernie::dspark_declaration.id, concurrency, budget);
+        check(!one.lanes_draft() && many.lanes_draft(), "lanes_draft follows the slot");
+        ex::RouteCounters counters;
+        std::uint64_t multi = 0;
+        for (std::uint32_t round = 0; round < 6U; ++round) {
+            std::vector<strix::serve::CohortProposal> lanes;
+            for (std::uint32_t lane = 0; lane < concurrency; ++lane)
+                lanes.push_back({.lane = lane, .room = 1U + (lane + round) % 7U, .position = 40U + lane,
+                                 .pending = 3U + lane + round});
+            if (concurrency > 2U) lanes[1].room = 0U;  // a lane without room drafts in neither form
+            {
+                const ex::RouteCounterScope count(&counters);
+                one.propose_round(lanes);
+                const auto before = joint.rounds;
+                many.propose_round(lanes);
+                multi += joint.rounds - before;
+            }
+            for (std::uint32_t lane = 0; lane < concurrency; ++lane) {
+                std::vector<std::uint32_t> a, b;
+                std::vector<double> pa, pb;
+                one.propose(lane, 7U, a, pa);
+                many.propose(lane, 7U, b, pb);
+                check(a == b, "draft_lanes offers the lane-by-lane ids at C" + std::to_string(concurrency));
+            }
+        }
+        const auto& lane_route = counters.graphs[static_cast<std::size_t>(ex::GraphRoute::draft_lanes)];
+        check(many.lane_rounds() == multi && one.lane_rounds() == 0U, "lane rounds count the multi-lane passes");
+        check(lane_route.launches == multi && lane_route.captures == 0U && lane_route.replays == 0U,
+              "draft_lanes route: one launch per multi-lane pass, no capture or replay");
+        check(std::ranges::all_of(joint.widths, [](std::uint32_t w) { return w >= 2U; }), "a multi-lane pass has two lanes");
+        if (concurrency == 1U) check(multi == 0U && joint.lone == 6U, "C1 keeps the one-lane chain call");
+        else check(multi == 6U, "every round at C" + std::to_string(concurrency) + " drafts its lanes together");
+    }
+}
+
+// The propose_round wire (draft_lanes negotiated on both ranks): one message carries the proposals of a round's lanes
+// and the follower's lane hook sees exactly the lane, embedding rows (the noise row on the lane's first proposal only),
+// anchor and position each WindowOp::propose would have handed that lane's hook, with the same ids back.
+void propose_round_wire() {
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    constexpr std::uint32_t period = 113U;
+    const auto hidden = static_cast<std::size_t>(strix::ernie::draft_data::dims::hidden);
+    struct Seen {
+        std::uint32_t lane, anchor, position;
+        std::size_t floats;
+        float row, noise;
+        bool operator==(const Seen&) const = default;
+    };
+    const auto fake = [hidden](std::vector<Seen>& seen, std::uint32_t lane, std::span<const float> embedding,
+                               std::uint32_t anchor, std::uint32_t position, std::span<std::uint32_t> ids) {
+        const float noise = embedding.size() > hidden ? embedding[hidden] : -1.0F;
+        seen.push_back({lane, anchor, position, embedding.size(), embedding[0], noise});
+        for (std::size_t d = 0; d < ids.size(); ++d)
+            ids[d] = static_cast<std::uint32_t>((anchor * 13U + position * 7U + lane + d + (noise >= 0.0F ? 500U : 0U)) %
+                                                period);
+    };
+    for (const auto width : {2U, 4U, 8U}) {
+        const auto run = [&](bool together, std::vector<Seen>& seen, std::uint32_t& hook_calls) {
+            std::vector<pr::FollowerDraft> drafts(width);
+            for (std::uint32_t lane = 0; lane < width; ++lane) {
+                drafts[lane].start = [](std::uint32_t prompt) { return prompt != 0U; };
+                drafts[lane].keep = [](std::uint32_t, std::uint32_t) {};
+                drafts[lane].propose = [&, lane](std::span<const float> e, std::uint32_t anchor, std::uint32_t position,
+                                                 std::span<std::uint32_t> ids) { fake(seen, lane, e, anchor, position, ids); };
+            }
+            pr::FollowerDraftLanes hook;
+            if (together)
+                hook = [&](std::span<const pr::DraftLane> lanes) {
+                    ++hook_calls;
+                    for (const auto& lane : lanes) fake(seen, lane.lane, lane.embedding, lane.anchor, lane.position, lane.ids);
+                };
+            Pair pair({}, period, width, true, std::move(drafts), false, hook);
+            pr::agree_cohort(pair.lead, 0U, width, pr::kContextLimit, true, true, 0U, together);
+            std::vector<pr::LeadRequest> requests(width);
+            std::vector<std::optional<Slot>> slots(width);
+            std::vector<std::uint32_t> first(width);
+            for (std::uint32_t lane = 0; lane < width; ++lane) {
+                requests[lane].chat = lane;
+                requests[lane].max_tokens = 40U;
+                slots[lane].emplace(pair.lead_device, pair.lead, requests[lane], true, lane);
+                const std::vector<std::uint32_t> prompt(2U + lane % 3U, 11U + lane);
+                first[lane] = slots[lane]->prefill_slot_first(lane, prompt, true);
+            }
+            std::vector<std::vector<std::uint32_t>> out;
+            for (std::uint32_t round = 0; round < 3U; ++round) {
+                std::vector<pr::ProposeLane> wire;
+                std::vector<float> embeddings;
+                std::vector<std::uint32_t> depths;
+                for (std::uint32_t lane = round % 2U; lane < width; ++lane) {  // round 1 leaves lane 0 out
+                    depths.push_back(1U + (lane + round) % 7U);
+                    if (together) wire.push_back(slots[lane]->stage_proposal(first[lane] + round, depths.back(), embeddings));
+                    else slots[lane]->propose(first[lane] + round, depths.back(), out.emplace_back());
+                }
+                if (together) {
+                    std::vector<std::uint32_t> ids(std::accumulate(depths.begin(), depths.end(), std::size_t{0}));
+                    pr::lead_propose_round(pair.lead, wire, embeddings, ids);
+                    std::size_t at = 0;
+                    for (const auto depth : depths) {
+                        out.emplace_back(ids.begin() + static_cast<std::ptrdiff_t>(at),
+                                         ids.begin() + static_cast<std::ptrdiff_t>(at + depth));
+                        at += depth;
+                    }
+                }
+            }
+            for (std::uint32_t lane = 0; lane < width; ++lane) slots[lane]->release_slot(lane);
+            pair.finish(true);
+            return out;
+        };
+        std::vector<Seen> seen_one, seen_many;
+        std::uint32_t calls_one = 0, calls_many = 0;
+        const auto one = run(false, seen_one, calls_one);
+        const auto many = run(true, seen_many, calls_many);
+        check(one == many, "propose_round returns the WindowOp::propose ids at width " + std::to_string(width));
+        check(seen_one == seen_many, "the lane hook sees each lane's WindowOp::propose inputs");
+        check(calls_one == 0U && calls_many == 3U, "one hook call per propose_round");
+        check(static_cast<std::size_t>(std::ranges::count_if(seen_many, [&](const Seen& s) { return s.floats == 2U * hidden; })) ==
+                  width,
+              "the noise row travels once per lane");
+    }
+    // The hello carries draft_lanes: a pair with it on one rank only refuses before any request.
+    check(pair_refuses<std::runtime_error>(
+              [&](MemLink& link) { pr::agree_cohort(link, 0U, 4U, pr::kContextLimit, true, true, 0U, true); },
+              [&](MemLink& link) { pr::agree_cohort(link, 1U, 4U, pr::kContextLimit, true, true, 0U, false); }),
+          "both ranks refuse draft_lanes on one rank only");
+    check(!pair_refuses<std::runtime_error>(
+              [&](MemLink& link) { pr::agree_cohort(link, 0U, 4U, pr::kContextLimit, true, true, 0U, true); },
+              [&](MemLink& link) { pr::agree_cohort(link, 1U, 4U, pr::kContextLimit, true, true, 0U, true); }),
+          "draft_lanes on both ranks agrees");
+    // A propose_round that does not match the lane's state (no noise row on its first proposal) is refused by rank 1.
+    {
+        std::vector<pr::FollowerDraft> drafts(2U);
+        std::vector<Seen> seen;
+        for (std::uint32_t lane = 0; lane < 2U; ++lane) {
+            drafts[lane].start = [](std::uint32_t prompt) { return prompt != 0U; };
+            drafts[lane].keep = [](std::uint32_t, std::uint32_t) {};
+            drafts[lane].propose = [&, lane](std::span<const float> e, std::uint32_t anchor, std::uint32_t position,
+                                             std::span<std::uint32_t> ids) { fake(seen, lane, e, anchor, position, ids); };
+        }
+        std::uint32_t calls = 0;
+        Pair pair({}, period, 2U, true, std::move(drafts), false, [&](std::span<const pr::DraftLane>) { ++calls; });
+        pr::agree_cohort(pair.lead, 0U, 2U, pr::kContextLimit, true, true, 0U, true);
+        pr::LeadRequest request;
+        request.max_tokens = 8U;
+        Slot slot(pair.lead_device, pair.lead, request, true, 0U);
+        const std::vector<std::uint32_t> prompt{11U, 12U};
+        const auto anchor = slot.prefill_slot_first(0U, prompt, true);
+        const std::array<pr::ProposeLane, 1> wire{{{0U, 2U, anchor, 0U}}};
+        const std::vector<float> row(hidden, 1.0F);
+        std::vector<std::uint32_t> ids(2U);
+        bool refused = false;
+        try {
+            pr::lead_propose_round(pair.lead, wire, row, ids);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        pair.thread.join();
+        check(refused && pair.peer_error && calls == 0U, "rank 1 refuses a propose_round without the lane's noise row");
+        pair.peer_error = nullptr;
     }
 }
 
@@ -1543,8 +1744,12 @@ void served_concurrency() {
     namespace sv = strix::serve;
     using Slots = pr::LocalSlots<CohortDevice>;
     constexpr std::uint32_t context = 128U;
+    struct LaneRun {
+        bool hook = false;
+        std::uint64_t hook_calls = 0, lane_rounds = 0, launches = 0, captures = 0;
+    };
     const auto run = [&](const pr::Settings& settings, std::uint32_t concurrency, std::uint32_t first,
-                         std::uint32_t count, bool sampled = true) {
+                         std::uint32_t count, bool sampled = true, LaneRun* lanes = nullptr) {
         CohortDevice device(concurrency);
         const bool model = settings.draft == strix::ernie::dspark_declaration.id;
         const auto row_limit = pr::serve_verify_rows(concurrency);
@@ -1564,13 +1769,26 @@ void served_concurrency() {
                 }
             };
         }
-        auto adapter = std::make_unique<Slots>(device, settings, concurrency, pr::FollowerDraft{}, false, std::move(drafts));
+        pr::FollowerDraftLanes lane_hook;
+        if (lanes && lanes->hook) {
+            // the shared pass of a draft_lanes follower: every lane's ids from its own committed slot
+            lane_hook = [&, hooks = drafts](std::span<const pr::DraftLane> drafting) {
+                ++lanes->hook_calls;
+                check(drafting.size() >= 2U, "a lane pass carries two or more lanes");
+                for (const auto& lane : drafting) hooks.at(lane.lane).propose(lane.embedding, lane.anchor, lane.position, lane.ids);
+            };
+        }
+        auto adapter = std::make_unique<Slots>(device, settings, concurrency, pr::FollowerDraft{}, false, std::move(drafts),
+                                               false, std::move(lane_hook));
         auto& slots = *adapter;
+        pr::PairDraft<Slots>* binding = nullptr;
         sv::FixedKvCohort<Slots> backend(std::move(adapter), context, row_limit, concurrency);
         auto config = pr::cohort_config(context, settings.draft, settings.draft_depth, concurrency, model);
         if (model) {
-            backend.bind_lanes(std::make_unique<pr::PairDraft<Slots>>(slots, settings.draft, concurrency,
-                                                                     row_limit - concurrency));
+            auto lanes_binding = std::make_unique<pr::PairDraft<Slots>>(slots, settings.draft, concurrency,
+                                                                       row_limit - concurrency);
+            binding = lanes_binding.get();
+            backend.bind_lanes(std::move(lanes_binding));
             config.prior = {.fixed_ms = 100.0, .row_ms = 0.0};  // fake device pricing
             config.learn_cost = false;
             config.round_arms.enabled = false;
@@ -1590,7 +1808,17 @@ void served_concurrency() {
             }
             decoder.submit(std::move(request));
         }
-        decoder.run();
+        strix::exec::RouteCounters counters;
+        {
+            const strix::exec::RouteCounterScope count_routes(&counters);
+            decoder.run();
+        }
+        if (lanes) {
+            const auto& route = counters.graphs[static_cast<std::size_t>(strix::exec::GraphRoute::draft_lanes)];
+            lanes->lane_rounds = binding ? binding->lane_rounds() : 0U;
+            lanes->launches = route.launches;
+            lanes->captures = route.captures + route.replays;
+        }
         auto results = decoder.take_finished();
         std::ranges::sort(results, {}, &sv::CohortResult::id);
         check(results.size() == count, "scheduler completes the requested concurrency");
@@ -1631,6 +1859,28 @@ void served_concurrency() {
         if (result.drafted != 0U) ++draft_lanes;
     }
     check(draft_lanes > 1U, "local grouped DSpark rotates proposals beyond the first slot");
+    // draft_lanes (STRIX_ERNIE_LANE_SPEC=1 with the lane hook): the same ids as solo and as the lane-by-lane drafter,
+    // every multi-lane round through the hook, counted on the draft_lanes route; C1 never takes it.
+    for (const auto concurrency : {1U, 2U, 4U, 8U}) {
+        LaneRun off, on;
+        on.hook = true;
+        const auto by_lane = run(model, concurrency, 1U, concurrency, false, &off);
+        const auto together = run(model, concurrency, 1U, concurrency, false, &on);
+        const auto at = "C" + std::to_string(concurrency);
+        check(by_lane.size() == together.size(), "draft_lanes completes every request at " + at);
+        for (std::size_t i = 0; i < std::min(by_lane.size(), together.size()); ++i) {
+            const auto solo = run(plain, 1U, static_cast<std::uint32_t>(together[i].id), 1U, false);
+            check(together[i].error.empty() && together[i].ids == solo.at(0U).ids &&
+                      together[i].ids == by_lane[i].ids && together[i].drafted == by_lane[i].drafted,
+                  "draft_lanes equals solo and the lane-by-lane drafter at " + at);
+        }
+        check(off.hook_calls == 0U && off.lane_rounds == 0U && off.launches == 0U,
+              "without the lane hook no round drafts its lanes together at " + at);
+        check(on.captures == 0U && on.launches == on.lane_rounds && on.hook_calls == on.lane_rounds,
+              "draft_lanes counts one launch per lane pass at " + at);
+        if (concurrency == 1U) check(on.lane_rounds == 0U, "C1 never takes the lane pass");
+        else check(on.lane_rounds > 0U, "draft_lanes is exercised at " + at);
+    }
 }
 
 void native_rank_layout() {
@@ -2096,6 +2346,8 @@ int main() {
         interleaved_cohort(false, true);
         rotated_cohorts();
         round_offer_budget();
+        round_offer_lanes();
+        propose_round_wire();
         grouped_verify_identity();
         stop_context_cancel();
         windowed_prompt();

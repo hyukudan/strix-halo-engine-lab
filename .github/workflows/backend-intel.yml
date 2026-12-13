@@ -31,6 +31,9 @@ on:
       - 'src/intel/**'
       - 'src/vulkan/**'
       - 'src/metal/**'
+      - 'src/device/**'
+      - 'src/weight/**'
+      - 'data/catalog/**'
       - 'src/gemma4/**'
       - 'src/hy4/**'
       - 'tests/intel_*'
@@ -38,6 +41,7 @@ on:
       - 'tests/vulkan*'
       - 'tests/vulkan/**'
       - 'tests/metal*'
+      - 'tests/metal/**'
 
 permissions:
   contents: read
@@ -124,12 +128,25 @@ jobs:
 
   metal:
     runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@v4
-      - name: Compile Metal reference and host tests
+      - name: Compile Metal operators, shader library and tests
         run: |
+          sw_vers
+          xcodebuild -version
+          xcrun -sdk macosx --show-sdk-version
           cmake -S . -B build/backend-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTRIX_BACKEND_METAL=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF \
+            -DSTRIX_BACKEND_METAL=ON -DSTRIX_METAL_BUILD_METALLIB=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF \
             -DSTRIX_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=ON
-          cmake --build build/backend-metal --target strix_metal_core strix-gpu-port-host-tests
-          xcrun -sdk macosx metal -c src/metal/core/rms_norm.metal -o build/backend-metal/rms_norm.air
+          cmake --build build/backend-metal --target strix_metal_core strix-gpu-port-host-tests \
+            strix-metal-host-tests strix-metal-native-tests
+          cmake --install build/backend-metal --prefix "$RUNNER_TEMP/metal" --component metal
+          cmp build/backend-metal/strix-metal-v1.metallib "$RUNNER_TEMP/metal/share/strix/metal/strix-metal-v1.metallib"
+          (cd "$RUNNER_TEMP/metal/share/strix/metal" && shasum -a 256 -c strix-metal-v1.metallib.sha256)
+      - name: Test portable contracts and native dispatch when a device is available
+        run: |
+          ctest --test-dir build/backend-metal --no-tests=error --output-on-failure \
+            -R '^strix-(gpu-port-|metal-host-|metal-shader-)'
+          ctest --test-dir build/backend-metal --no-tests=error -V -R '^strix-metal-native$'

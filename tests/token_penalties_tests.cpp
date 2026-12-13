@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -166,6 +168,11 @@ void penalty_arithmetic() {
     row = {-1.5F, 3.0F, 4.0F, 0.0F, -2.0F, 1.0F};
     strix::apply_token_penalties(row, {.frequency = 0.5}, prompt, counts);
     expect(row == std::array<float, 6>{-1.5F, 1.5F, 4.0F, 0.0F, -2.5F, 1.0F}, "frequency arithmetic");
+
+    // Narrow the additive operand before subtracting. An FP64 subtraction flips the winner.
+    std::array<float, 2> close{1.0F, std::nextafter(0.1F, 1.0F)};
+    strix::apply_token_penalties(close, {.presence = 0.9}, {}, {{0U, 1U}});
+    expect(std::bit_cast<std::uint32_t>(close[0]) == 0x3dccccd0U && close[0] > close[1], "presence rounding");
 
     // All three: repetition first, then the additive terms.
     row = {-1.5F, 3.0F, 4.0F, 0.0F, -2.0F, 1.0F};
@@ -356,6 +363,36 @@ void indexed_penalties() {
         ++counts[want];
     }
     expect(sampled.reply_counts() == counts, "indexed publication lost committed counts");
+}
+
+// Compare the FP32 bits before selection for every split between committed and speculative IDs.
+// The same ID can occur in the prompt, committed history and tentative prefix at once.
+void window_penalty_bits() {
+    const std::uint32_t prompt[] = {4, 2, 4, 0, 1};
+    const std::uint32_t reply[] = {2, 2, 4, 1, 4, 3, 5, 2, 5, 0};
+    const sv::LogitTransform transform{1.5, 0.37, 1.17, {{1, -0.75}, {4, 0.1}}};
+    for (std::size_t split = 0; split <= std::size(reply); ++split) {
+        strix::TokenCounts committed;
+        strix::TokenPenaltyHistory serial(transform.penalties(), prompt);
+        for (std::size_t i = 0; i < split; ++i) {
+            ++committed[reply[i]];
+            serial.accept(reply[i]);
+        }
+        std::vector<strix::penalty_detail::Counts> staged;
+        for (std::size_t i = split; i <= std::size(reply); ++i) {
+            std::array<float, 6> row{-0.0F, 0.1F, 3.125F, -0.7F, -11.2F, 0.33F};
+            auto expected = row;
+            serial.apply(expected);
+            for (const auto& [id, bias] : transform.bias) expected[id] += static_cast<float>(bias);
+            sv::apply_logit_transform(row, transform, prompt, committed, staged);
+            expect(same_bits(row, expected), "window penalty logits differ bitwise from the serial history");
+            if (i == std::size(reply)) break;
+            serial.accept(reply[i]);
+            const auto found = std::find_if(staged.begin(), staged.end(), [&](auto item) { return item.first == reply[i]; });
+            if (found == staged.end()) staged.emplace_back(reply[i], 1U);
+            else ++found->second;
+        }
+    }
 }
 
 void transform_selection() {
@@ -585,6 +622,46 @@ void allocation_free_publication() {
         expect(row[3] == kAttractor[3] / 1.5F, "an active history lost its prompt");
     }
     expect(neutral_allocations == 0U && active_allocations != 0U, "a neutral penalty history copied the prompt");
+}
+
+void warm_selection_allocations() {
+    // The full vocabulary is validated even for a tiny support. Neither a flat row nor a
+    // repeating ramp should need any ordinary heap allocation on a warmed worker.
+    std::vector<float> logits(248320U);
+    for (const float top_p : {1.0F, 0.9F}) {
+        for (const bool ramp : {false, true}) {
+            for (std::size_t i = 0; i < logits.size(); ++i)
+                logits[i] = ramp ? -static_cast<float>(i % 101U) : 0.0F;
+            const strix::TokenSamplingPolicy p{1.0F, 40U, top_p, 0.0F, 17U};
+            strix::TokenSampler sampler(p, {.acceptance = strix::SampledAcceptance::coupled});
+            (void)sampler.decide_uncounted(logits, 1, nullptr);
+            std::uint32_t token = UINT32_MAX;
+            const auto allocations = allocations_of([&] { token = sampler.decide_uncounted(logits, 2, nullptr).token; });
+            expect(!allocations && token < 40U * (ramp ? 101U : 1U), "warmed top-k allocates or loses an ID tie");
+        }
+    }
+
+    sv::LogitTransform t;
+    t.repetition = 1.2;
+    t.presence = 0.1;
+    t.frequency = 0.2;
+    sv::LogitTransformSelection selection(t, std::vector<std::uint32_t>(32768U, 0U));
+    std::array<float, 256> row{};
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        row[i] = 100.0F;
+        (void)selection.select(row);
+        row[i] = 0.0F;
+    }
+    selection.seal()->publish();
+    const auto window = [&] {
+        selection.reset();
+        for (unsigned i = 0; i < 4U; ++i) (void)selection.select(row);
+        selection.discard();
+    };
+    window();
+    const auto allocations = allocations_of(window);
+    expect(!allocations && selection.reply_counts().size() == 256U && selection.selected() == 256U,
+           "staged selection copied the reply map, allocated a bitmap or leaked uncommitted IDs");
 }
 
 void sampled_transform_selection() {
@@ -926,12 +1003,14 @@ int main() {
     gguf_stops_without_encoder();
     neutral_penalties_keep_the_bits();
     penalty_arithmetic();
+    window_penalty_bits();
     penalties_break_the_greedy_attractor();
     sampling_cli_flags();
     indexed_penalties();
     transform_selection();
     allocation_free_publication();
     sampled_transform_selection();
+    warm_selection_allocations();
     stop_tokens();
     thinking_rows();
     if (failures != 0) {

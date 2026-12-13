@@ -145,6 +145,7 @@ public:
     // with collective_reads read_row_logits and sample_row are calls (rank 1 makes the same read or decision and
     // discards it), else rank 0 queries.
     [[nodiscard]] bool reads_window_rows() const override;
+    [[nodiscard]] bool reads_host_window_rows() const override { return local_.reads_host_window_rows(); }
     [[nodiscard]] bool reads_mixed_window_rows() const override;
     [[nodiscard]] std::uint32_t max_scored_verify_rows() const override;
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override;

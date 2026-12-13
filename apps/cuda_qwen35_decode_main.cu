@@ -201,6 +201,7 @@ int main(int argc, char** argv) {
             else if (a == "--decode-rows") decode_rows = strix::core::parse_u32(next());
             else if (a == "--max-pos") max_pos = strix::core::parse_u32(next());
             else if (a == "--profile") profile = strix::qwen35::profile::parse(next());  // one tier word; exact = default
+            else if (a == "--preset-kv") strix::session::kv_precision::set(kv_request, next(), a);
             else if (strix::session::kv_precision::take(argc, argv, i, kv_request)) {}  // --kv X / --kv=X
             else if (a == "--prefill-arith") lever_cli.emplace_back("prefill_arith", next());
             else if (a == "--prefill-gdn") lever_cli.emplace_back("prefill_gdn", next());  // serial|chunk16|chunk16tc (FAST, -gdnc16|-gdnc16t2)
@@ -364,8 +365,11 @@ int main(int argc, char** argv) {
         if (step_program && (opt.dense_arithmetic != strix::cuda_core::DenseArith::mma3 || opt.decode_attn8 || opt.decode_nvfp4 || opt.decode_int4 || opt.dense_activation || opt.qual_null_order ||
                              opt.turbo_weights != q::TurboWeights::off))
             throw std::invalid_argument("--step-program requires MMA3, BF16 KV, and Q8_0 or BF16 weights");
+        const bool speculate = !slots && !no_mtp && !strix::session::speculation_environment_requested_off() && !model.empty() && n_gen > 1 && decode_rows == 1 && !step_program && !opt.qual_null_order &&
+                               dump.empty() && dump_cont.empty() && dump_mtp.empty() && pf_dump.empty() && force_file.empty();
         if (print_cfg) {
             q::print_effective_config(opt, arith_name.c_str(), stdout);
+            std::printf("  route_key=%s\n", q::effective_route_key(opt, speculate ? "pending" : "off").c_str());
             std::fputs(profile_text.c_str(), stdout);
             return 0;
         }
@@ -402,6 +406,7 @@ int main(int argc, char** argv) {
             return static_cast<std::uint32_t>((lcg >> 33) % cfg.vocab);
         };
         if (slots) {
+            std::fprintf(stderr, "  route_key=%s\n", q::effective_route_key(E->options(), "off").c_str());
             // prefill slot 0 with ctx_fill random tokens (rows_cap rows per forward), clone it to the other slots, then ABAB:
             // A = all slots batched, B = slot 0 alone (the sequential-serving rate; N sequential requests aggregate at B).
             E->configure_slots(slots + (slots_verify ? 1 : 0));
@@ -482,10 +487,10 @@ int main(int argc, char** argv) {
             if (prompt.empty()) throw std::runtime_error("give --prompt-ids or --prompt-len");
         }
 
-        const bool speculate = !no_mtp && !strix::session::speculation_environment_requested_off() && !model.empty() && n_gen > 1 && decode_rows == 1 && !step_program && !opt.qual_null_order &&
-                               dump.empty() && dump_cont.empty() && dump_mtp.empty() && pf_dump.empty() && force_file.empty();
         std::optional<q::SpecEngine> spec_engine;
         if (speculate) spec_engine.emplace(*E, mtp_pre);
+        std::fprintf(stderr, "  route_key=%s\n", q::effective_route_key(E->options(),
+                     !spec_engine ? "off" : spec_engine->has_chain() ? "mtp+context" : "context").c_str());
 
         std::FILE* df = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
         if (!dump.empty() && !df) throw std::runtime_error("cannot open " + dump);

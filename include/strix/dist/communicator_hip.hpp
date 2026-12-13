@@ -7,6 +7,8 @@
 
 namespace strix::dist {
 
+class DeviceReplay;
+
 // One per link. Both endpoints make exchange calls in the same order.
 class Communicator {
 public:
@@ -53,6 +55,11 @@ public:
     // nothing sent, only when the route uses a device engine without a one-way form (the caller then uses exchange()).
     // Both ranks get the same answer (same route table and engine).
     [[nodiscard]] bool transfer(hipStream_t stream, bool sending, void* device, std::size_t bytes, const Tag& tag);
+    // One-way host route only. Emit the CRC32C control word immediately
+    // before the usual tagged message and return it for the frame checksum.
+    // The peer receives the word separately, then calls transfer() as usual.
+    [[nodiscard]] std::uint32_t send_crc_prefixed(hipStream_t stream, const void* device,
+        std::size_t bytes, const Tag& tag);
     // The same exchange in two halves, so that work enqueued in between overlaps the transfer. start()
     // enqueues the copy of `local` on `stream` and returns; the progress thread waits on the CPU for that
     // copy, then sends and receives. finish() waits for the peer's message, checks it, and enqueues its
@@ -161,6 +168,7 @@ public:
     // The transport, for a module that borrows it between this communicator's exchanges (both ranks at the same point,
     // nothing in flight here: e.g. an in-process A/B of XferExchange against CommExchange).
     [[nodiscard]] Transport& transport() noexcept { return *transport_; }
+    [[nodiscard]] DeviceReplay* device_replay(hipStream_t stream);
     [[nodiscard]] const DeviceExchange* device_exchange() const noexcept { return direct_.get(); }
     // Whether exchange() of `bytes` takes the host path (no device exchange, or the route table puts this size on the
     // host transport): then exchange_host() moves the same message with no device copy. Both ranks the same answer.
@@ -216,6 +224,7 @@ private:
     std::uint64_t sequence_ = 0;
     hipEvent_t receive_done_ = nullptr;
     hipEvent_t send_ready_ = nullptr;
+    hipEvent_t crc_prefix_ready_ = nullptr;
     bool receive_pending_ = false;
     std::atomic<bool> started_{false};  // read by in-flight callers while a cancellation retires
     std::size_t bytes_ = 0;
@@ -296,7 +305,8 @@ private:
     void configure_routes();
     void enable_lockstep_gpu_routes();
     [[nodiscard]] const Route& route(std::size_t bytes) const;
-    void start_host(hipStream_t stream, const void* local, std::size_t bytes);
+    void start_message(hipStream_t stream, const void* local, std::size_t bytes, const Tag& tag, bool crc_prefix);
+    void start_host(hipStream_t stream, const void* local, std::size_t bytes, bool crc_prefix = false);
     void finish_host(hipStream_t stream, void* remote);
     bool staged_ = false;  // the exchange in flight is a fused-staging one (start_staged)
     bool fused_ = true;    // fused staging (STRIX_DIST_STAGING=copy: off): staging buffers coherent, send_staging() available

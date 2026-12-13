@@ -30,6 +30,8 @@ inline constexpr FormatId kSP4TWeightStorage{"strix.sp4t", 1};
 // level table travels in the entry header.
 inline constexpr FormatId kRotLut4G32WeightStorage{"strix.rot_lut4_g32", 1};
 inline constexpr FormatId kRotLut6G32WeightStorage{"strix.rot_lut6_g32", 1};
+// Self-describing H64 pair tiles. Distinct from the G32 row-scale pack ABI.
+inline constexpr FormatId kRotLut325WeightStorage{"strix.rot_lut325_h64", 1};
 [[nodiscard]] inline unsigned rot_lut_bits(FormatId id) noexcept {
     if (id.revision != 1U) return 0U;
     return id.name == kRotLut4G32WeightStorage.name ? 4U : id.name == kRotLut6G32WeightStorage.name ? 6U : 0U;

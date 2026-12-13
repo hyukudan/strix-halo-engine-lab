@@ -77,7 +77,7 @@ struct CohortSessionHooks {
     // only when set; default false: such jobs are refused before prepare, as before.
     // Logit transforms (penalties, logit_bias) are the exception: with logit_transforms unset, a backend that reads
     // final logits serves a request whose only selection policy is its transform through the shared
-    // LogitTransformSelection (one row per step on the transformed row; greedy, or the request's sampler). Set
+    // LogitTransformSelection (greedy or sampled, row by row over the reachable prefix of each window). Set
     // logit_transforms only for an owner that builds the transform's selection itself in prepare.
     bool constraints = false;
     bool thinking_budget = false;
@@ -98,6 +98,9 @@ struct CohortSessionHooks {
     // Translate the resolved consumer into engine words after owner and shared
     // selections are built, before activation, prefix lookup or lane binding.
     std::function<void(CohortOutput, std::vector<std::uint32_t>& traits)> finalize_scores{};
+    // Opt into the session's greedy and sampled thinking-budget-v1 selection, including transforms.
+    // The API checks the loaded tokenizer and stop tokens before advertising or accepting it.
+    bool shared_thinking_budget = false;
 };
 
 // The quiet window of a one-pass burst gather after `admitted` requests (the reference V1 scheduler takes every
@@ -180,10 +183,11 @@ private:
     struct Admitted {
         session::KvHandle handle;
         ReservedCompletion<GenerationStats> reserve;
-        std::shared_ptr<LogitTransformSelection> transform{};  // the shared transform selection of this request, if any
+        std::shared_ptr<LogitTransformSelection> selection{};  // shared row selection, if any
     };
-    // The session itself executes transform-only selections (the owner does not, the backend reads final logits).
+    // The session itself executes these policies when the backend reads final logits.
     [[nodiscard]] bool shared_logit_transforms() const;
+    [[nodiscard]] bool shared_thinking_budget() const;
     std::map<std::uint64_t, Admitted> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};

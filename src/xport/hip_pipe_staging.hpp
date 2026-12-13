@@ -64,6 +64,9 @@ public:
             const auto length = std::min(seam_piece_bytes, bytes - offset);
             // A device-checked piece stays on the device: digests and the sub-span tail are all the host reads.
             if (device_routed(offset, length)) enqueue_device_crc(offset, length);
+            // The snapshot fence above completed the D2D pack. The link's
+            // host send will stage and checksum it once in its own slot.
+            else if (sends_crc_prefix(length)) continue;
             else pipe_hip_check(hipMemcpyAsync(host_bytes_ + offset, device_bytes_ + offset, length,
                 hipMemcpyDeviceToHost, stream_), "pair prefill asynchronous D2H");
             pipe_hip_check(hipEventRecord(pieces_[offset / seam_piece_bytes], stream_), "pair prefill D2H piece fence");

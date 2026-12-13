@@ -159,6 +159,13 @@ struct PostMixStreamMeanLaunch;
 // launch that would wrap its ring.
 template <class Source>
 struct CopyPostMixStream0 {
+    // Rebase a validated single-row launch on a live, bounded frontier.
+    STRIX_TARGET_TAP_HD void at(std::size_t i, std::uint64_t position, std::uint64_t capacity) const {
+        if (position >= capacity) { raise(failure); return; }
+        auto task = *this;
+        task.first_position = position;
+        task(i);
+    }
     STRIX_TARGET_TAP_HD void operator()(std::size_t i) const {
         const auto row = i / hidden, column = i % hidden;
         const attn::cache_rows::Rows layout{tap_count * hidden, ring};
@@ -223,6 +230,13 @@ template <class Source>
 // fails stores_finite raises the failure word. Built only by copy_post_mix_stream_mean below.
 template <class Source>
 struct CopyPostMixStreamMean {
+    // Rebase a validated single-row launch on a live, bounded frontier.
+    STRIX_TARGET_TAP_HD void at(std::size_t i, std::uint64_t position, std::uint64_t capacity) const {
+        if (position >= capacity) { raise(failure); return; }
+        auto task = *this;
+        task.first_position = position;
+        task(i);
+    }
     STRIX_TARGET_TAP_HD void operator()(std::size_t i) const {
         const auto row = i / hidden, column = i % hidden;
         const attn::cache_rows::Rows layout{tap_count * hidden, ring};

@@ -77,6 +77,19 @@ void graph_off_contract() {
     const auto graph_on = parse(graph_command);
     require(graph_on.execution.mode == strix::DecodeExecutionMode::graph && graph_on.execution.graph_budget_bytes == 3U,
         "the graph command with its four ceilings is admitted without the switch");
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        auto args = graph_command;
+        args.insert(args.end(), {"--profile", tier, "--no-mtp", "--generate", "32"});
+        const auto plain = parse(args);
+        require(plain.route_owned && plain.graph_budget_only && !plain.mtp.enabled && !plain.mtp.supplied,
+            "only graph memory controls own the target-only route");
+        for (const bool first : {false, true}) {
+            auto controlled = args;
+            controlled.insert(first ? controlled.begin() + 3 : controlled.end(), "--execution-inventory");
+            require(!parse(controlled).graph_budget_only,
+                "an extra diagnostic owns the route in either argument order");
+        }
+    }
     for (const bool first : {false, true}) {
         auto args = graph_command;
         args.insert(first ? args.begin() + 3 : args.end(), "--no-graph");

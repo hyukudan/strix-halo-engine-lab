@@ -1,4 +1,5 @@
 #include "strix/serial_request.hpp"
+#include "strix/dist/lockstep_generation.hpp"
 #include "../apps/bitcalc_measurement.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <limits>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -441,6 +443,13 @@ void chunk_cursor_tests() {
             backend.calls==scalar.calls && backend.captures==scalar.captures && backend.captured==prefix,
             "chunk/scalar tails preserve consumed inputs, pending outputs, EOS, cache capture and actual row accounting");
         expect(backend.chunk_calls>0U,"explicit complete known-input chunks actually use the capability");
+        ChunkBackend paired;
+        paired.width = width;
+        strix::dist::lockstep::GreedyContinuation continuation(paired, {});
+        std::ostringstream receipt;
+        continuation.run(request, 1, {}, receipt);
+        expect(paired.known_chunks == backend.known_chunks && paired.calls == scalar.calls,
+            "lockstep forwards complete chunks and preserves the exact scalar suffix and decode inputs");
         std::size_t offset=0;for(const auto& chunk:backend.known_chunks) {
             expect(offset+chunk.size()<=prefix.size() && std::equal(chunk.begin(),chunk.end(),prefix.begin()+offset),
                 "chunk capability never consumes an unknown generated input");offset+=chunk.size();

@@ -48,7 +48,7 @@ struct LocalAssets {
     LocalAssets(const Options& options, const rot_lut_family::Binding& pack)
         : rank(options.pair, {}, options.slots, true), rot_lut(rank, pack, std::cerr),
           draft(rank, options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair)),
-                options.lane_speculation ? options.slots : 1U),
+                options.lane_speculation ? options.slots : 1U, options.draft_lanes),
           settings(options.pair) {
         settings.draft = options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair));
     }
@@ -61,7 +61,7 @@ public:
         : LocalAssets(options, pack),
           pair::LocalSlots<device::HipRank>(rank, settings, options.slots, {},
                                             options.prefix_reuse && !options.session_cli, draft.slot_hooks(),
-                                            opt_in_burst) {}
+                                            opt_in_burst, draft.lane_hook()) {}
     [[nodiscard]] const std::string& mode() const { return settings.draft; }
     [[nodiscard]] double device_gib() { return double(rank.weights().device_bytes()) / 1073741824.0; }
 };
@@ -125,10 +125,11 @@ public:
           mode_(settings_.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(settings_))),
           lanes_(options.slots), payload_(*link_), round_(options.slots, settings_.context),
           grouped_(options.pair_decode_batch), drafted_rounds_(options.lane_speculation),
+          draft_lanes_(options.lane_speculation && options.draft_lanes),
           shapes_(pair::parse_decode_shape(options.pair_decode_shape).value(), kDecodeRowsInvariant) {
         if (drafted_rounds_) windows_.configure(options.slots, settings_.context, max_mixed_rows());
         pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_, drafted_rounds_,
-                           pair::pair_arithmetic(settings_, rot_lut_tag(pack)));
+                           pair::pair_arithmetic(settings_, rot_lut_tag(pack)), draft_lanes_);
     }
     ~ResidentSlots() {
         if (shapes_.mode() != pair::DecodeShapeMode::grouped)
@@ -289,6 +290,33 @@ public:
     void propose(std::uint32_t lane, std::uint32_t anchor, std::uint32_t depth, std::vector<std::uint32_t>& out) {
         lanes_.at(lane).slot.value().propose(anchor, depth, out);
     }
+    // draft_lanes: the round's lanes in one propose_round (rank 1 drafts them in shared passes).
+    [[nodiscard]] bool lanes_draft() const { return draft_lanes_; }
+    void propose_lanes(std::span<const pair::LaneProposal> lanes) {
+        if (failed_) throw std::runtime_error("ernie serve: pair link aborted");
+        if (!draft_lanes_) throw std::logic_error("ernie pair: draft_lanes was not negotiated");
+        wire_.clear();
+        embeddings_.clear();
+        std::size_t rows = 0;
+        for (const auto& lane : lanes) {
+            wire_.push_back(lanes_.at(lane.lane).slot.value().stage_proposal(lane.anchor, lane.depth, embeddings_));
+            rows += lane.depth;
+        }
+        proposed_.resize(rows);
+        try {
+            pair::lead_propose_round(*link_, std::span<const pair::ProposeLane>(wire_), std::span<const float>(embeddings_),
+                                     std::span(proposed_));
+        } catch (...) {
+            abort();
+            throw;
+        }
+        rows = 0;
+        for (const auto& lane : lanes) {
+            lane.out->assign(proposed_.begin() + static_cast<std::ptrdiff_t>(rows),
+                             proposed_.begin() + static_cast<std::ptrdiff_t>(rows + lane.depth));
+            rows += lane.depth;
+        }
+    }
     void abort() {
         if (failed_.exchange(true, std::memory_order_acq_rel)) return;
         link_->abort("ernie serve cohort stopped");
@@ -312,7 +340,10 @@ private:
     ::strix::pair::layers::LayerDecodeRound round_;
     session::SlotBook windows_;
     sv::CohortVerifyWork decode_work_;
-    bool grouped_, drafted_rounds_;
+    bool grouped_, drafted_rounds_, draft_lanes_;
+    std::vector<pair::ProposeLane> wire_;
+    std::vector<float> embeddings_;
+    std::vector<std::uint32_t> proposed_;
     bool lane_overlap_ = envcfg::flag("STRIX_PAIR_LANE_OVERLAP", true);
     // Binder contract for the cohort rotation: the rank's decode rows are batch invariant (a row's bits depend neither
     // on the other rows of the pass nor on their count; the device EXACT contract of the ERNIE rank). The ids
@@ -438,21 +469,31 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
         assets.follow = [options, pack] {
             device::HipRank rank(options.pair, {}, options.slots);
             const device::RankRotLut rot_lut(rank, *pack, std::cerr);
+            const bool draft_lanes = options.lane_speculation && options.draft_lanes;
             device::DsparkBinding draft(rank, options.pair.draft_depth == 0U ? std::string("off")
                                                                              : std::string(pair::draft_mode(options.pair)),
-                                        options.lane_speculation ? options.slots : 1U);
+                                        options.lane_speculation ? options.slots : 1U, draft_lanes);
             auto link = ::strix::pair::open_link(1U, "ERNIE", options.pair.port);
             pair::agree_cohort(*link, 1U, options.slots, options.pair.context,
                                options.pair_decode_batch, options.lane_speculation,
-                               pair::pair_arithmetic(options.pair, rot_lut_tag(*pack)));
+                               pair::pair_arithmetic(options.pair, rot_lut_tag(*pack)), draft_lanes);
             std::printf("ernie rank 1 ready layers [%u, %u) device GiB=%.2f\n", rank.first(), rank.last(),
                         double(rank.weights().device_bytes()) / 1073741824.0);
             std::fflush(stdout);
             std::uint64_t steps = 0;
             try {
                 const auto slot_drafts = draft.slot_hooks();
+                // The lane hook is empty when the drafter has no lane pass (no DSpark weights): a propose_round is
+                // then served lane by lane through the slot hooks, with the same ids.
+                auto lane_hook = draft.lane_hook();
+                if (draft_lanes && !lane_hook)
+                    lane_hook = [&slot_drafts](std::span<const pair::DraftLane> lanes) {
+                        for (const auto& lane : lanes)
+                            slot_drafts.at(lane.lane).propose(lane.embedding, lane.anchor, lane.position, lane.ids);
+                    };
                 steps = pair::follow_cohort(rank, *link, options.slots, {}, options.pair.context,
-                                            options.pair_decode_batch, options.lane_speculation, slot_drafts);
+                                            options.pair_decode_batch, options.lane_speculation, slot_drafts,
+                                            draft_lanes ? lane_hook : pair::FollowerDraftLanes{});
             } catch (...) {
                 link->abort("ernie follower cohort stopped");
                 throw;
