@@ -142,6 +142,7 @@ SITE_TIERS = {
     "STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS": "fast",
     # docs/engine/prefill/teacher-forced-tiled-prefill.md: which DS41 layers take the explicit W4A4 body (FAST MoE only).
     "STRIX_DS41_W4A4_MIN_ROWS": "fast",
+    "STRIX_DS41_W4A4_A8_LAYERS": "fast",
     # Same document: resident codes of that body's layers between prompts (bitwise within the route; FAST MoE only).
     "STRIX_DS41_W4A4_CACHE_LAYERS": "fast",
     # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).

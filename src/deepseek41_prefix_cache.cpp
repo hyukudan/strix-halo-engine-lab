@@ -61,7 +61,7 @@ std::uint64_t prefix_root(std::uint8_t route) {
     const std::array<std::uint32_t, 2> tag{0x70696E52U /* "Rnip" */, route};
     return chain(0U, tag);
 }
-bool is_prefix_root(std::uint64_t parent) { return parent == 0U || parent == prefix_root(1U); }
+bool is_prefix_root(std::uint64_t parent) { return parent == 0U || parent == prefix_root(1U) || parent == prefix_root(kPrefixD1); }
 
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
@@ -544,7 +544,7 @@ std::string session_continuation_decline() {
     return why;
 }
 
-PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode) {
+PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode, bool d1_prefix) {
     // bump the version when the meaning of a state changes without any of the inputs below changing
     std::string t = "ds41-prefix-ns=1;";
     const auto overlay = env_or("STRIX_DS41_OVERLAY");
@@ -562,6 +562,8 @@ PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode) {
     t += "ep_map=" + (ep_map.empty() ? std::string("-") : path_digest(ep_map)) + ";";
     t += "prefill=ep;";
     // Approximate prefill states must never alias the incumbent namespace.
+    if (d1_prefix)
+        t += "prefill_d1=ds41-d1-prefix-v1;dense_min_rows=" + std::to_string(strix::ds41::fast_profile::dense_min_rows()) + ";";
     if (strix::env_flag_default_off("STRIX_DS41_PREFILL_BF16_ATTN")) t += "prefill_attention=bf16-hilo-v1;";
     else if (strix::ds41::fast_profile::attention_on())
         t += strix::ds41::fast_profile::attention_flash() ? "prefill_attention=bf16flash-v1;" : "prefill_attention=f16wmma-v1;";
@@ -820,6 +822,7 @@ const PrefixCache::DiskEntry* PrefixCache::disk_entry(std::uint64_t key, std::ui
 PrefixLookup PrefixCache::lookup(std::span<const std::uint32_t> tokens, std::uint32_t min_rows, bool require_logits,
                                  std::uint8_t route) {
     PrefixLookup out;
+    out.route = route;
     ++stats_.lookups;
     const std::uint32_t B = options_.block;
     std::uint64_t key = prefix_root(route), disk_bytes = 0;
@@ -1097,6 +1100,17 @@ bool PrefixCache::insert(const AttentionState& s, std::uint64_t logits_fnv, std:
     return insert_tiers(s, logits_fnv, kv_from).any();
 }
 
+// The same compressed entries, in cache payload order, for RAM, disk and the D1 overlap check.
+template<class Emit>
+static void emit_block(const AttentionState& s, std::size_t offset, std::uint32_t rows, Emit emit) {
+    for (const auto& layer : s.layers) {
+        if (!layer.owns_kv) continue;
+        const std::size_t first = offset / layer.ratio, count = rows / layer.ratio;
+        emit(layer.kv.data() + first * ds41::attn::kKvEntryBytes, count * ds41::attn::kKvEntryBytes);
+        emit(layer.idx_keys.data() + first * ds41::attn::kIdxEntryBytes, count * ds41::attn::kIdxEntryBytes);
+    }
+}
+
 PrefixInsertResult PrefixCache::insert_tiers(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from) {
     namespace attn = ds41::attn;
     const std::uint32_t B = options_.block;
@@ -1115,6 +1129,42 @@ PrefixInsertResult PrefixCache::insert_tiers(const AttentionState& s, std::uint6
     {
         std::uint64_t key = prefix_root(s.prompt_route);
         for (std::uint32_t k = 0; k < blocks; ++k) keys[k] = key = chain(key, std::span<const std::uint32_t>(s.tokens).subspan(std::size_t{k} * B, B));
+    }
+    if (s.prompt_route == kPrefixD1) {
+        // A different suffix length can change a FAST kernel selection. Never attach a new
+        // ring/carry to a shared token block with different KV or index bytes, even across tiers.
+        bool matches = kv_from == 0U;
+        try {
+            const auto table = has_disk() ? layout_table(layout_) : std::vector<std::uint8_t>{};
+            std::vector<std::uint8_t> payload;
+            for (std::uint32_t k = 0; matches && k < blocks; ++k) {
+                const auto part = std::span(s.tokens).subspan(std::size_t{k} * B, B);
+                const auto ram = ram_node(keys[k], k + 1U, part);
+                const auto* disk = has_disk() ? disk_entry(keys[k], k ? keys[k - 1U] : prefix_root(s.prompt_route), k + 1U, part) : nullptr;
+                if (!ram && !disk) break;
+                if (disk) {
+                    payload = table;
+                    put_raw(payload, part.data(), part.size_bytes());
+                }
+                std::size_t at = 0;
+                emit_block(s, k * B, B, [&](const std::uint8_t* data, std::size_t size) {
+                    if (ram && (at + size > ram->payload.bytes || std::memcmp(ram->payload.data.get() + at, data, size) != 0)) matches = false;
+                    if (disk) put_raw(payload, data, size);
+                    at += size;
+                });
+                if (ram && at != ram->payload.bytes) matches = false;
+                if (disk && checksum(payload.data(), payload.size()) != disk->block_digest) matches = false;
+            }
+        } catch (const std::bad_alloc&) {
+            matches = false;
+        }
+        // Both ranks must either enter the disk reservation exchange below or skip it.
+        if (has_disk() && options_.disk_admission) matches = options_.disk_admission(matches) && matches;
+        if (!matches) {
+            ++stats_.refused;
+            if (has_disk()) ++stats_.disk_refused;
+            return {};
+        }
     }
     const bool ram = insert_ram(s, logits_fnv, kv_from, keys);
     const bool disk = has_disk() && insert_disk(s, logits_fnv, kv_from, keys);
@@ -1196,12 +1246,10 @@ bool PrefixCache::insert_ram(const AttentionState& s, std::uint64_t logits_fnv, 
         for(auto& n:fresh) {
             n->payload=allocate(block_payload);
             auto* out=n->payload.data.get();
-            for(const auto& l:s.layers) if(l.owns_kv) {
-                const auto first=(n->block_index*B-kv_from)/l.ratio;
-                const auto kvb=std::size_t{B/l.ratio}*attn::kKvEntryBytes, ixb=std::size_t{B/l.ratio}*attn::kIdxEntryBytes;
-                std::memcpy(out,l.kv.data()+first*attn::kKvEntryBytes,kvb); out+=kvb;
-                std::memcpy(out,l.idx_keys.data()+first*attn::kIdxEntryBytes,ixb); out+=ixb;
-            }
+            emit_block(s, n->block_index * B - kv_from, B, [&](const std::uint8_t* data, std::size_t size) {
+                std::memcpy(out, data, size);
+                out += size;
+            });
         }
         target.fixed=allocate(fixed_payload);
         auto* out=target.fixed.data.get();
@@ -1226,7 +1274,7 @@ bool PrefixCache::insert_disk(const AttentionState& s, std::uint64_t logits_fnv,
     const std::size_t layers = layout_.size();
     std::uint32_t have = 0;
     for (std::uint32_t k = 0; k < blocks; ++k) {
-        if (disk_entry(keys[k], k > 0U ? keys[k - 1U] : 0U, k + 1U, tokens.subspan(std::size_t{k} * B, B)) == nullptr) break;
+        if (disk_entry(keys[k], k > 0U ? keys[k - 1U] : prefix_root(s.prompt_route), k + 1U, tokens.subspan(std::size_t{k} * B, B)) == nullptr) break;
         have = k + 1U;
     }
     for (std::uint32_t k = have; k < blocks; ++k)
@@ -1310,18 +1358,12 @@ bool PrefixCache::insert_disk(const AttentionState& s, std::uint64_t logits_fnv,
         put_raw(*file, table.data(), table.size());
         put_raw(*file, tokens.data() + std::size_t{k} * B, std::size_t{B} * 4U);
         const auto rn = k * B < kv_from ? ram_node(keys[k], k + 1U, tokens.subspan(std::size_t{k} * B, B)) : nullptr;
-        for (std::size_t l = 0; l < layers; ++l) {
-            const auto& L = s.layers[l];
-            if (!L.owns_kv) continue;
-            const std::size_t per = B / L.ratio;
-            if (rn != nullptr) {
-                put_raw(*file, ram_layer(*rn,l,false), per*attn::kKvEntryBytes);
-                put_raw(*file, ram_layer(*rn,l,true), per*attn::kIdxEntryBytes);
-            } else {
-                const std::size_t first = (std::size_t{k} * B - kv_from) / L.ratio;
-                put_raw(*file, L.kv.data() + first * attn::kKvEntryBytes, per * attn::kKvEntryBytes);
-                put_raw(*file, L.idx_keys.data() + first * attn::kIdxEntryBytes, per * attn::kIdxEntryBytes);
-            }
+        if (rn) {
+            put_raw(*file, rn->payload.data.get(), rn->payload.bytes);
+        } else {
+            emit_block(s, k * B - kv_from, B, [&](const std::uint8_t* data, std::size_t size) {
+                put_raw(*file, data, size);
+            });
         }
         const std::uint64_t parent = k > 0U ? keys[k - 1U] : prefix_root(s.prompt_route);
         seal(*file, kMagicBlock, options_.model_id, layout_hash, B, static_cast<std::uint32_t>(layers), keys[k], parent, k + 1U, kKindBlock, seq);
