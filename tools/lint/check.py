@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 
 ROOTS = ("src", "include/strix", "apps")
-SUFFIXES = {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hip", ".hpp", ".inc", ".inl", ".ipp", ".mm"}
+SUFFIXES = {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hip", ".hpp", ".inc", ".inl", ".ipp", ".metal", ".mm"}
 MODELS = r"deepseek(?:[._-]?v?4(?:[._-]?1)?)?|ds41|dspark|gemma(?:4)?|glm(?:5(?:[._-]?3)?)?|h3|hy4|inkling2|mmflash|minimax|nemotron|pflash|qwen(?:27|35|3(?:[._-]?[58])?)?"
 MODEL_PATH = re.compile(rf"(?:{MODELS})(?:[._-]|$)", re.IGNORECASE)
 MODEL_LITERAL = re.compile(rf"(?<![\w])(?:{MODELS})(?=$|[^a-zA-Z0-9])", re.IGNORECASE)
@@ -26,7 +26,7 @@ MODEL_NAMESPACE = re.compile(rf"\b(?:{MODELS})(?:::|_\w*::)")
 BACKENDS = {"cpu", "cuda", "hip", "intel", "metal", "vulkan"}
 HOMES = {
     0: {"device/runtime.hpp", "hip/arch.hpp", "cuda/arch/capability.hpp", "xport/backend.hpp"},
-    1: {"src/core", "src/moe_core", "src/attn_core", "src/ops", "cuda/core", "cpu/core", "cuda_core",
+    1: {"src/core", "src/moe_core", "src/attn_core", "src/ops", "cuda/core", "cpu/core", "metal/core", "cuda_core",
         "cuda/arch", "hip/arch", "hip/weight", "cuda/weight", "cpu/weight"},
     2: {"include/strix/core", "attn", "moe", "hc", "ops", "weight", "state/decl.hpp", "device", "dist",
         "envelope.hpp", "lever.hpp", "engine_profile.hpp", "profiles", "session/engine.hpp", "session/backend.hpp"},
@@ -37,13 +37,13 @@ HOMES = {
     7: {"cli"},
 }
 SDK = re.compile(r"^(?:hip/|hipblas|roc(?:blas|wmma|m/)|(?:cuda|cu(?:blas|dnn|fft|rand|solver|sparse))(?:[_.]|/)|"
-                 r"cub/|thrust/|vulkan/|level_zero/|sycl/|Metal/|driver_types\.h$|mma\.h$)")
-INCLUDE = re.compile(r"^\s*#\s*include\s*[<\"]([^>\"\n]+)[>\"]", re.MULTILINE)
+                 r"cub/|thrust/|vulkan/|level_zero/|sycl/|Metal/|metal_stdlib$|driver_types\.h$|mma\.h$)")
+INCLUDE = re.compile(r"^\s*#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]", re.MULTILINE)
 TOKENS = re.compile(r'R"(?P<delimiter>[^()\\\s]{0,16})\(.*?\)(?P=delimiter)"|'
                     r'"(?:\\.|[^"\\])*"|(?P<char>(?<!\w)(?:u8|u|U|L)?\'(?:\\.|[^\'\\\n]){1,4}\')|'
                     r'(?P<comment>//[^\n]*|/\*.*?\*/)', re.DOTALL)
-SDK_TYPE = re.compile(r"\b(?:hip|cuda)(?:Stream|Event)_t\b|\bCU(?:stream|event)\b")
-PRIVATE = re.compile(r"\b(?P<kernel>__global__)\b|\b(?P<name>(?:resolve|plan|load)(?:_[a-zA-Z]\w*)?)\s*"
+SDK_TYPE = re.compile(r"\b(?:hip|cuda)(?:Stream|Event)_t\b|\bCU(?:stream|event)\b|\bid\s*<\s*MTL\w+\s*>")
+PRIVATE = re.compile(r"\b(?P<kernel>__global__|kernel\s+void)\b|\b(?P<name>(?:resolve|plan|load)(?:_[a-zA-Z]\w*)?)\s*"
                      r"\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->[^;{}]+)?\{")
 LAB_NUMBER = re.compile(
     r"\b(?P<name>(?:k_?(?:nodes|ranks|devices)|(?:k_?)?(?:(?:num|n)_?(?:nodes|ranks|devices)|"

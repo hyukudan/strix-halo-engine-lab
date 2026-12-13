@@ -21,6 +21,12 @@ STRIX_MSVC_BUILTIN_HD float __builtin_rintf(float x) { return ::rintf(x); }
 #ifndef __builtin_fmaf
 STRIX_MSVC_BUILTIN_HD float __builtin_fmaf(float a, float b, float c) { return ::fmaf(a, b, c); }
 #endif
+#ifndef __builtin_fminf
+STRIX_MSVC_BUILTIN_HD float __builtin_fminf(float x, float y) { return ::fminf(x, y); }
+#endif
+#ifndef __builtin_fmaxf
+STRIX_MSVC_BUILTIN_HD float __builtin_fmaxf(float x, float y) { return ::fmaxf(x, y); }
+#endif
 #ifndef __builtin_sqrtf
 STRIX_MSVC_BUILTIN_HD float __builtin_sqrtf(float x) { return ::sqrtf(x); }
 #endif

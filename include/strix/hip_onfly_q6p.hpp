@@ -53,7 +53,8 @@ inline bool qwen_onfly_q6p_dense_candidate(const ManifestTensor& t) noexcept {
 struct OnflyQ6pPlan {
     std::uint64_t tensors = 0, source_bytes = 0, device_bytes = 0, setup_host_bytes = 0;
 };
-// Device bytes of the copies and the host staging peak (one tensor at a time: requantised Q8_0 + Q6P32 rows).
+// Preserve the admitted host staging budget (one Q8_0 tensor plus its Q6P32 copy).
+// Conversion now uses only chunk scratch and the packed rows. No capacity credit is assumed.
 inline OnflyQ6pPlan plan_onfly_q6p(const ModelManifest& manifest, OnflyQ6pSelect select) noexcept {
     OnflyQ6pPlan plan;
     if (!select) return plan;

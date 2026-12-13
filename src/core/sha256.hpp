@@ -11,7 +11,7 @@ namespace strix::core {
 
 class Sha256 {
 public:
-    // portable = true forces the portable rounds (tests); otherwise x86 SHA extensions when the CPU has them.
+    // portable = true forces the portable rounds. Otherwise use host SHA extensions when available.
     explicit Sha256(bool portable = false);
     void update(const void* data, std::size_t n);
     // Digest of everything passed to update(); the object must not be updated afterwards.
@@ -21,7 +21,7 @@ public:
 private:
     void block(const std::uint8_t* p);
     void blocks(const std::uint8_t* p, std::size_t n);
-    bool ni_ = false;
+    bool accelerated_ = false;
     std::uint32_t h_[8];
     std::uint8_t buf_[64];
     std::size_t fill_ = 0;
@@ -30,6 +30,7 @@ private:
 
 // True when Sha256 uses the x86 SHA extensions on this CPU.
 [[nodiscard]] bool sha256_uses_sha_ni();
+[[nodiscard]] bool sha256_uses_arm_sha2();
 
 // Lowercase hex digest of a byte string / of a whole file (throws std::runtime_error on read errors).
 [[nodiscard]] std::string sha256_hex(const void* data, std::size_t n);
