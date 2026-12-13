@@ -295,6 +295,36 @@ std::vector<std::uint32_t> reference_reply(const sv::LogitTransform& transform, 
     return reply;
 }
 
+// Compare the FP32 bits before selection for every split between committed and speculative IDs.
+// The same ID can occur in the prompt, committed history and tentative prefix at once.
+void window_penalty_bits() {
+    const std::uint32_t prompt[] = {4, 2, 4, 0, 1};
+    const std::uint32_t reply[] = {2, 2, 4, 1, 4, 3, 5, 2, 5, 0};
+    const sv::LogitTransform transform{1.5, 0.37, 1.17, {{1, -0.75}, {4, 0.1}}};
+    for (std::size_t split = 0; split <= std::size(reply); ++split) {
+        strix::TokenCounts committed;
+        strix::TokenPenaltyHistory serial(transform.penalties(), prompt);
+        for (std::size_t i = 0; i < split; ++i) {
+            ++committed[reply[i]];
+            serial.accept(reply[i]);
+        }
+        std::vector<strix::penalty_detail::Counts> staged;
+        for (std::size_t i = split; i <= std::size(reply); ++i) {
+            std::array<float, 6> row{-0.0F, 0.1F, 3.125F, -0.7F, -11.2F, 0.33F};
+            auto expected = row;
+            serial.apply(expected);
+            for (const auto& [id, bias] : transform.bias) expected[id] += static_cast<float>(bias);
+            sv::apply_logit_transform(row, transform, prompt, committed, staged);
+            expect(same_bits(row, expected), "window penalty logits differ bitwise from the serial history");
+            if (i == std::size(reply)) break;
+            serial.accept(reply[i]);
+            const auto found = std::find_if(staged.begin(), staged.end(), [&](auto item) { return item.first == reply[i]; });
+            if (found == staged.end()) staged.emplace_back(reply[i], 1U);
+            else ++found->second;
+        }
+    }
+}
+
 void transform_selection() {
     const std::vector<std::uint32_t> prompt{0U, 5U};
     sv::LogitTransform transform;
@@ -903,6 +933,7 @@ int main() {
     gguf_stops_without_encoder();
     neutral_penalties_keep_the_bits();
     penalty_arithmetic();
+    window_penalty_bits();
     penalties_break_the_greedy_attractor();
     sampling_cli_flags();
     transform_selection();

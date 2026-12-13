@@ -179,6 +179,7 @@ LayerW CudaEngine::Impl::resolve(std::uint32_t l, bool attn) {
             CK(cc::nvfp4_quantize_bf16(dense.data, dense.out, dense.in, data, &compact.gscale, s));
             compact.data = data;
             compact.format = cc::WeightFormat::nvfp4;
+            compact.nvfp4_splits = W.split_plan.splits(compact.out, compact.in);
         }
         if (compact.format == cc::WeightFormat::nvfp4)
             allocated_prefill.emplace(dense.data, compact);
@@ -232,8 +233,8 @@ void CudaEngine::Impl::prepare_narrow_rows() {
 
 void CudaEngine::Impl::init() {
     cc::set_programmatic_launch(opt.pdl);
-    // split-K policy before the workspace bound below, graphs and prefill tables (all follow nvfp4_split_k)
-    CK(cc::nvfp4_set_split_profile(opt.nvfp4_split == split_k::Profile::fast));
+    W.split_plan.profile = opt.nvfp4_split;
+    CK(cc::nvfp4_device_key(&W.split_plan.device));
     gd = {c.gdn_key_heads, c.gdn_key_dim, c.gdn_value_heads, c.gdn_value_dim, c.gdn_conv_kernel};
     ad.heads = c.heads;
     ad.kv_heads = c.kv_heads;
@@ -245,7 +246,7 @@ void CudaEngine::Impl::init() {
         std::size_t need = 0, layer_sum = 0;
         for (const auto& [name, t] : W.spec) {
             if (!t.fp4) continue;
-            const std::size_t ks = cc::nvfp4_split_k(static_cast<std::uint32_t>(t.out), static_cast<std::uint32_t>(t.in));
+            const std::size_t ks = W.split_plan.splits(static_cast<std::uint32_t>(t.out), static_cast<std::uint32_t>(t.in));
             const std::size_t b = 2 * ks * cc::kNvfp4MaxRows * t.out * 4;
             layer_sum += b;
             need = std::max(need, b);
@@ -577,11 +578,8 @@ std::unique_ptr<CudaEngine> CudaEngine::synthetic(const Config& cfg, PackFormat 
 }
 
 void print_split_policy(const EngineOptions& o, std::FILE* f) {
-    // The device key of the process policy once an engine init() set it, else of the current device (the key init()
-    // records). The effective identity is split_k::identity(option, key) == nvfp4_split_identity() after init(o).
-    split_k::Device d = cc::nvfp4_split_device();
-    const bool set = d.units != 0;
-    const bool known = set || cc::nvfp4_device_key(&d) == cudaSuccess;
+    split_k::Device d{};
+    const bool known = cc::nvfp4_device_key(&d) == cudaSuccess;
     if (!known) d = {};
     char key[64] = "";
     if (known) std::snprintf(key, sizeof key, "%u SMs cc %u.%u", d.units, d.arch / 10, d.arch % 10);
@@ -589,8 +587,6 @@ void print_split_policy(const EngineOptions& o, std::FILE* f) {
     if (o.nvfp4_split == split_k::Profile::fast)
         line += split_k::fast_applies(d) ? "; identity -skf1; --split-k exact = off"
                                          : "; identity -skf1 names the request: ids and caches must not cross devices";
-    if (set && split_k::identity(o.nvfp4_split, d) != std::string_view(cc::nvfp4_split_identity()))
-        line += std::string("; process policy ") + cc::nvfp4_split_identity() + " (another engine's init(); last init() wins)";
     std::fprintf(f, "%s\n", line.c_str());
 }
 

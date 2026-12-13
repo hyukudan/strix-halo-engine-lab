@@ -14,7 +14,8 @@ namespace strix::dist::coop {
 
 // The caller retains the opened link through the engine hello and channel teardown.
 [[nodiscard]] OpenedTransport open_cooperative_channel(const device::Topology* topology, unsigned rank,
-                                                      const std::string& transport, bool allow_local = true);
+                                                      const std::string& transport, bool allow_local = true,
+                                                      bool replay_coherent = false);
 
 // Startup only. Fits dispatch plus return against total wire bytes.
 [[nodiscard]] LinkCost measure_roundtrip(OpenedTransport& link, unsigned rank, hipStream_t stream);

@@ -228,6 +228,7 @@ public:
     [[nodiscard]] const KnownWindowResult& launch_receipt() const noexcept;
     void restore_launch_receipt(KnownWindowResult);
     void replay_launch_receipt(const KnownWindowResult&);
+    void record_replayed_step(std::size_t i);
     void record_external_step(std::size_t i);
     void complete();
     void fail();

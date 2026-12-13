@@ -15,7 +15,7 @@
 namespace strix::dist::coop {
 
 OpenedTransport open_cooperative_channel(const device::Topology* topology, unsigned rank,
-                                         const std::string& transport, bool allow_local) {
+                                         const std::string& transport, bool allow_local, bool replay_coherent) {
     if (rank > 1 || (transport != "usb4auto" && transport != "usb4gpu"))
         throw std::invalid_argument("cooperative channel needs rank 0|1 and usb4auto|usb4gpu");
     if (topology) {
@@ -28,7 +28,9 @@ OpenedTransport open_cooperative_channel(const device::Topology* topology, unsig
     }
     OpenedTransport opened;
     try {
-        opened = open_pair(transport, rank);
+        PairOptions options;
+        options.replay_coherent = replay_coherent;
+        opened = open_pair(transport, rank, options);
     } catch (const std::runtime_error& error) {
         if (rank || !allow_local) throw;
         std::fprintf(stderr, "cooperative peer unavailable, owner runs locally: %s\n", error.what());

@@ -2,6 +2,7 @@
 // EXACT invariant: the policy's factor at the EXACT target equals the pre-policy NVFP4 formula on every shape, so the EXACT
 // identity keeps its bits. FAST: the table's split factors are the measured ones, keyed by device, never by rows.
 #include "strix/split_k_policy.hpp"
+#include "strix/cuda_core/packed_rows.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -33,6 +34,41 @@ constexpr sk::Device kPro{188, 120};
 }  // namespace
 
 int main() {
+    using strix::cuda_core::PackedRows;
+    for (unsigned count = 1; count <= PackedRows::capacity; ++count) {
+        for (unsigned mask = 0; mask < (1U << count); ++mask) {
+            PackedRows gemv{}, reduce{};
+            for (unsigned j = 0; j < count; ++j) {
+                const bool split = (mask & (1U << j)) != 0;
+                check(gemv.append(j + 2U, split ? 3U : 1U), "pack GEMV");
+                check(reduce.append(j + 1U, split ? 1U : 0U), "pack reduction");
+            }
+            unsigned x = 0, y = 0;
+            for (unsigned j = 0; j < count; ++j) {
+                const bool split = (mask & (1U << j)) != 0;
+                for (unsigned k = 0; k < (split ? 3U : 1U); ++k)
+                    for (unsigned g = 0; g < j + 2U; ++g) {
+                        const auto b = gemv.locate(x++);
+                        check(b.job == j && b.local / (j + 2U) == k && b.local % (j + 2U) == g, "GEMV bijection");
+                    }
+                if (split)
+                    for (unsigned g = 0; g <= j; ++g) {
+                        const auto b = reduce.locate(y++);
+                        check(b.job == j && b.local == g, "skip direct writers");
+                    }
+            }
+            check(x == gemv.blocks() && y == reduce.blocks(), "packed extent");
+        }
+    }
+    PackedRows limit{};
+    check(limit.append(0x7fffffffU, 1U) && !limit.append(1U, 1U), "grid overflow");
+
+    const sk::Plan fast{sk::Profile::fast, kPro};
+    const auto captured = fast.splits(5120, 6144);
+    const sk::Plan exact{sk::Profile::exact, kPro};
+    const sk::Plan other{sk::Profile::fast, {128, 89}};
+    check(captured != exact.splits(5120, 6144) && other.splits(5120, 6144) == exact.splits(5120, 6144) &&
+          fast.splits(5120, 6144) == captured, "cold launch changed another owner's captured split");
     // 1. EXACT bits: identical factor on every shape (in = 128 .. 65536, out = 1 .. 262144 and the model shapes) and target.
     std::uint64_t n = 0, bad = 0;
     for (std::uint32_t in = 128; in <= 65536; in += 128)

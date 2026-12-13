@@ -261,10 +261,13 @@ __global__ void __launch_bounds__(256) value_splits(Work job, bool overlap) {
         float acc[kMaxGroup]{};
         for (unsigned p = max(lo, begin); p < end; ++p) {
             const float value = __bfloat162float(job.in.v[job.key_offset(row, pos, kv_head, p, d)]);
-            for (unsigned g = 0; g < job.plan.group; ++g)
-                acc[g] = __fadd_rn(acc[g], __fmul_rn(weights[p - begin][g], value));
+#pragma unroll
+            for (unsigned g = 0; g < kMaxGroup; ++g)
+                if (g < job.plan.group) acc[g] = __fadd_rn(acc[g], __fmul_rn(weights[p - begin][g], value));
         }
-        for (unsigned g = 0; g < job.plan.group; ++g) job.partial(rh + g, split)[d] = acc[g];
+#pragma unroll
+        for (unsigned g = 0; g < kMaxGroup; ++g)
+            if (g < job.plan.group) job.partial(rh + g, split)[d] = acc[g];
     }
 }
 
@@ -358,12 +361,16 @@ __global__ void __launch_bounds__(128) online_flash(Job job, bool overlap) {
     const float scale = spec.scale * log2e;
     const attn_core::RelativeBiasRows bias{job.in.relative_bias, spec.heads, spec.relative_extent};
     const unsigned lane = threadIdx.x & 31U, g = lane >> 2, q4 = lane & 3U;
-    const bool active = threadIdx.x < 32U;
+    // Wide heads share the staged tile. Each warp repeats the same score
+    // reduction and owns disjoint V columns in the original MMA order.
+    constexpr unsigned width = Dim == 512U ? 128U : Dim;
+    const unsigned col0 = (threadIdx.x >> 5U) * width;
+    const bool active = col0 < Dim;
     // Retain the fixed MMA row and lane indices from the reference. Only
     // low row zero is live, so the two high-row probabilities stay zero.
     float m = excluded, denom = 0.0F;
     unsigned q[Dim / 16U][2];
-    float acc[Dim / 8U][2]{};
+    float acc[width / 8U][2]{};
     if (active) {
         if (g == 0 && spec.sinks) {
             m = job.in.sinks[job.row_head(row, head)] * log2e;
@@ -430,7 +437,7 @@ __global__ void __launch_bounds__(128) online_flash(Job job, bool overlap) {
             m = next;
             denom *= alpha;
 #pragma unroll
-            for (unsigned i = 0; i < Dim / 8U; ++i) {
+            for (unsigned i = 0; i < width / 8U; ++i) {
                 acc[i][0] *= alpha;
                 acc[i][1] *= alpha;
             }
@@ -445,9 +452,9 @@ __global__ void __launch_bounds__(128) online_flash(Job job, bool overlap) {
             for (unsigned j = 0; j < 2U; ++j) {
                 const unsigned key = 16U * j + ((lane >> 3) & 1U) * 8U + (lane & 7U);
 #pragma unroll
-                for (unsigned d = 0; d < Dim / 16U; ++d) {
+                for (unsigned d = 0; d < width / 16U; ++d) {
                     unsigned b[4];
-                    const unsigned col = 8U * (2U * d + (lane >> 4));
+                    const unsigned col = col0 + 8U * (2U * d + (lane >> 4));
                     ptx::ldsm_x4_trans(b, stage + Tile::vOffset + key * Tile::vStride + 2U * col);
 #pragma unroll
                     for (unsigned half = 0; half < 2U; ++half) {
@@ -469,8 +476,8 @@ __global__ void __launch_bounds__(128) online_flash(Job job, bool overlap) {
         if (g == 0) {
             const float inv = 1.0F / denom;
 #pragma unroll
-            for (unsigned i = 0; i < Dim / 8U; ++i) {
-                const unsigned d = 8U * i + 2U * q4;
+            for (unsigned i = 0; i < width / 8U; ++i) {
+                const unsigned d = col0 + 8U * i + 2U * q4;
                 job.store(row, head, d, acc[i][0] * inv);
                 job.store(row, head, d + 1U, acc[i][1] * inv);
             }

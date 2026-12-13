@@ -21,7 +21,9 @@
     }
     const auto tile_count = head_dim / kStepValueTile;
     const auto block = static_cast<std::uint32_t>(blockIdx.x);
-    const auto value_head = block / tile_count;
+    auto value_head = block / tile_count;
+    if constexpr (requires { policy.local_head(value_head, key_heads); })
+        value_head = policy.local_head(value_head, key_heads);
     const auto tile = block % tile_count;
     const auto thread = static_cast<std::uint32_t>(threadIdx.x);
     if (value_head >= value_heads || thread >= head_dim) return;

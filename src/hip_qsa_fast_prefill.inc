@@ -22,6 +22,10 @@ typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
 constexpr unsigned kDim = qsa_shape::kHeadDim, kPitch = kDim + 8U, kChunk = 16U, kRangeBlocks = 8192U, kPartial = kDim + 2U;
+// KV source of the attend loaders (attn_core/selected_flash_kv_tiled.hpp): the token-major BF16 rows (incumbent) or the
+// block-tiled image of the same rows.
+namespace kv_source = ::strix::attn_core::selected_flash_kv;
+static_assert(kv_source::kChunkSlots == kChunk);
 
 template <unsigned Rows> struct Views {
     const float* q_gate[Rows];
@@ -466,9 +470,16 @@ struct SelectedFlashPolicy {
     __device__ static __forceinline__ unsigned value_row(unsigned d) { return v_row(d); }
 };
 
-template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8, bool Capture = false>
+// Kv (kv_source::Source): rows_bf16 reads `kv`, the token-major rows; a tiled source reads `image` (kv is unused):
+// the K words of a slot and the V pair groups of a block come from the block-tiled image, the V task is staged without
+// the transposition, and tiled_f16v stages the stored FP16 V without conversion. tiled_bf16 stages the bits rows_bf16
+// stages (tests/selected_flash_kv_tiled_tests.cpp), so every later statement and the output are the same.
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8, bool Capture = false,
+    kv_source::Source Kv = kv_source::Source::rows_bf16>
 __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uint16_t* kv, std::uint32_t kv_heads,
-    std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug, unsigned tile, unsigned yb) {
+    std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug, unsigned tile, unsigned yb,
+    [[maybe_unused]] kv_source::Image image = {}) {
+    static_assert(!(Int8 && kv_source::tiled(Kv)), "the block-tiled image of the attend is a BF16 / FP16 source");
     constexpr unsigned HPW = 16U / TR, HG = G * HPW, Loaders = 128U, Compute = 2U * G;
     constexpr unsigned KT = kChunk * 32U / Loaders; // V: one task per loader thread
     __shared__ __align__(16) _Float16 k_lds[2][kChunk][kPitch];
@@ -519,6 +530,9 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
                 g.valid |= (token < tile_visible ? 1U : 0U) << i;
                 const unsigned at = token < tile_visible ? token : tile_visible - 1U;
                 if constexpr (Int8) g.k[i] = load8(bytes + at * row_bytes + static_cast<std::uint64_t>(kvh) * kDim + 8U * (task % 32U));
+                else if constexpr (kv_source::tiled(Kv))
+                    g.k[i] = load16(image.base + kv_source::k_task_offset(image, kv_source::loader_block(token / 4U, tile_visible),
+                        task / 32U % 4U, kvh, task % 32U));
                 else g.k[i] = load16(k_base + at * row_elements + 8U * (task % 32U));
             }
 #pragma unroll
@@ -527,6 +541,9 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
                 g.valid |= (token < tile_visible ? 1U : 0U) << (KT + h);
                 const unsigned at = token < tile_visible ? token : tile_visible - 1U;
                 if constexpr (Int8) g.v[h] = load8(bytes + at * row_bytes + kv_width + static_cast<std::uint64_t>(kvh) * kDim + 8U * (lt / 4U));
+                else if constexpr (kv_source::tiled(Kv)) // v[h]: the pair group of features 8 (lt / 4) + 2 h, + 1 (4 tokens each)
+                    g.v[h] = load16(image.base + kv_source::v_pair_offset(image, kv_source::loader_block(token / 4U, tile_visible),
+                        kvh, 8U * (lt / 4U) + 2U * h));
                 else g.v[h] = load16(v_base + at * row_elements + 8U * (lt / 4U));
             }
             if constexpr (Int8) { // lane lt % 32: K scale of slot lt % 16 (lt % 32 < 16) or V scale of slot lt % 16
@@ -574,6 +591,21 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
                 *reinterpret_cast<uint4*>(&k_lds[buf][task / 32U][8U * (task % 32U)]) =
                     uint4{bf16x2_to_f16x2(x.x), bf16x2_to_f16x2(x.y), bf16x2_to_f16x2(x.z), bf16x2_to_f16x2(x.w)};
             }
+            const unsigned feature = 8U * (lt / 4U), slot = 4U * (lt % 4U);
+            if constexpr (kv_source::tiled(Kv)) {
+            // The image word group of a feature pair is already [feature][token]: convert (BF16 V), zero the tokens past
+            // the visible prefix, store. Valid bit KT + t is token t of the block.
+            const unsigned live = (g.valid >> KT) & 15U;
+            const unsigned m01 = kv_source::pair_mask(live, 0U), m23 = kv_source::pair_mask(live, 2U);
+#pragma unroll
+            for (unsigned k = 0; k < 4U; ++k) {
+                u32x4 x = g.v[k];
+                if constexpr (Kv != kv_source::Source::tiled_f16v)
+                    x = u32x4{bf16x2_to_f16x2(x.x), bf16x2_to_f16x2(x.y), bf16x2_to_f16x2(x.z), bf16x2_to_f16x2(x.w)};
+                *reinterpret_cast<uint2*>(&v_lds[buf][v_row(feature + 2U * k)][slot]) = make_uint2(x.x & m01, x.y & m23);
+                *reinterpret_cast<uint2*>(&v_lds[buf][v_row(feature + 2U * k + 1U)][slot]) = make_uint2(x.z & m01, x.w & m23);
+            }
+            } else {
             unsigned f[4][4]; // token h, FP16 pair k = features 8p + 2k, + 1
 #pragma unroll
             for (unsigned h = 0; h < 4U; ++h) {
@@ -581,13 +613,13 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
                 f[h][0] = bf16x2_to_f16x2(x.x); f[h][1] = bf16x2_to_f16x2(x.y);
                 f[h][2] = bf16x2_to_f16x2(x.z); f[h][3] = bf16x2_to_f16x2(x.w);
             }
-            const unsigned feature = 8U * (lt / 4U), slot = 4U * (lt % 4U);
 #pragma unroll
             for (unsigned k = 0; k < 4U; ++k) {
                 *reinterpret_cast<uint2*>(&v_lds[buf][v_row(feature + 2U * k)][slot]) =
                     make_uint2((f[0][k] & 0xffffU) | (f[1][k] << 16U), (f[2][k] & 0xffffU) | (f[3][k] << 16U));
                 *reinterpret_cast<uint2*>(&v_lds[buf][v_row(feature + 2U * k + 1U)][slot]) =
                     make_uint2((f[0][k] >> 16U) | (f[1][k] & 0xffff0000U), (f[2][k] >> 16U) | (f[3][k] & 0xffff0000U));
+            }
             }
             if (lt < 4U) meta_lds[buf][lt] = m;
           }

@@ -69,7 +69,9 @@ inline TierPlan tier_plan(const TierPlanIn& in) {
     p.cap_units = cap;
     const std::uint64_t want = nonres + in.host_spares;
     if (want <= cap || !in.file_tier) {
-        p.pinned = nonres;  // the two-tier placement (without the file tier the budget checks refuse as before)
+        p.pinned = nonres;
+        if (!p.ram_auto && want > cap)
+            p.refuse = "--ram-expert-gib cannot hold the non-resident experts and host spares without a file tier";
     } else {
         p.three_tier = true;
         p.staging = in.staging;

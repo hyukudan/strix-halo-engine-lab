@@ -16,7 +16,7 @@ __device__ __forceinline__ void mma_fp8(float (&acc)[4], const std::uint32_t (&a
                  : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]) \
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1))
     if constexpr (UseSm120Kind) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
         static_assert(!AIsE5M2 && !BIsE5M2);
         STRIX_FP8_MMA("kind::f8f6f4.", "e4m3", "e4m3");
 #else

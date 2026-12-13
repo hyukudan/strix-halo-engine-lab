@@ -171,7 +171,11 @@ void option_tests() {
     check(o.slots == 1U && !o.slots_given, "one slot is the default");
     check(refused({"--slots", "0"}), "zero slots refused");
     check(refused({"--slots", "9"}), "resident slots cannot exceed the physical forward width");
-    check(refused({"--slots", "4", "--dfly", "beside"}), "DFly2 requires a serial slot");
+    check(h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "beside"}).dfly == "beside" &&
+              h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "shard"}).dfly == "shard",
+          "DFly2 depends on active lanes, not reserved slots");
+    check(refused({"--slots", "4", "--pair-cut", "12", "--rank", "0", "--dfly", "beside"}),
+          "a layer split still has no whole-model drafter");
     const auto multi = h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "off"});
     check(multi.slots == 4U && multi.slots_given, "explicit slots with DFly2 off");
     const auto pair = h::parse_options(std::vector<std::string>{
@@ -347,6 +351,22 @@ void shell_tests(const std::filesystem::path& root) {
     check(hy::resolve_block_drafter("off", checkpoint, true).source == DrafterSource::off, "DFly2 off");
     check(hy::resolve_block_drafter("named", checkpoint, true).path == "named", "DFly2 explicit file wins");
     check(!hy::resolve_block_drafter({}, checkpoint, false).enabled(), "master opt-out skips discovery");
+    {
+        const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
+        auto slots = h::parse_options(std::vector<std::string>{"--gguf", checkpoint.string(), "--slots", "4", "--profile", "fast"});
+        const auto mixed = h::effective_config(slots, facts);
+        const auto& spec = *mixed.find("speculation");
+        check(spec.find("block_source")->as_string() == "beside-model" && spec.find("block_max_live")->as_int() == 1 &&
+                  mixed.find("profile_declines")->size() == 2 && mixed.dump().find(hy::dfly_live_decline) != std::string::npos,
+              "discovered block and conditional multi-lane decline coexist with the prefill decline");
+        slots.dfly = "off";
+        check(h::effective_config(slots, facts).dump().find(hy::dfly_live_decline) == std::string::npos,
+              "explicit block opt-out is not a live-width decline");
+        slots.dfly.clear();
+        slots.no_mtp = true;
+        check(h::effective_config(slots, facts).dump().find("block_max_live") == std::string::npos,
+              "master opt-out disables multi-slot discovery");
+    }
     std::filesystem::create_directories(root / "models");
     write(root / "models" / "registry.toml",
           "schema = \"strix-registry/v1\"\n\n[models.hy4_flash]\nname = \"hy4-flash\"\ndescription = \"models/hy4-flash.toml\"\n"
