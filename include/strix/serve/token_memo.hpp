@@ -6,7 +6,7 @@
 #include <functional>
 #include <list>
 #include <memory>
-#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -77,7 +77,7 @@ private:
                                                     const Encode& encode);
 
     Limits limits_;
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
     std::list<EntryPtr> entries_; // most recently used first
     std::size_t bytes_ = 0;
     Stats stats_;

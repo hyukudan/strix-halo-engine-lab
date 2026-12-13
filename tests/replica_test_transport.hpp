@@ -11,13 +11,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
-namespace strix::serve::test {
+namespace strix::test {
 
 // In-memory two-rank transport: whole messages, in order, per direction.
 struct Wire {
@@ -72,4 +71,9 @@ private:
     std::uint64_t sent_ = 0;
 };
 
-}  // namespace strix::serve::test
+struct Pair {
+    std::shared_ptr<Wire> wire = std::make_shared<Wire>();
+    QueueTransport t0{wire, 0}, t1{wire, 1};
+};
+
+}  // namespace strix::test

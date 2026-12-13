@@ -34,10 +34,12 @@ void service_options() {
     expect(sc::unit_budget(o, [](double) { return 0U; }) == 1U, "cold service makes progress");
     expect(o.resumable() && o.target_ms() == 250.0 && o.short_first, "default fine service, including idle");
     const auto two = [](double) { return 2U; };
+    expect(sc::whole_idle_tick(o, 30975U), "idle task permits one D1 suffix");
     expect(o.idle_whole && sc::tick_budget(o, false, false, two) == 0U, "idle tick: the rest of the piece at once");
     expect(sc::tick_budget(o, true, false, two) == 2U, "decoders: service units");
     expect(sc::tick_budget(o, false, true, two) == 2U, "another prompt waits: service units");
     env["STRIX_DS41_SERVE_IDLE_WHOLE"] = "0";
+    expect(!sc::whole_idle_tick(options(), 30975U), "bounded idle tick excludes D1 prefixes");
     expect(!options().idle_whole && sc::tick_budget(options(), false, false, two) == 2U, "IDLE_WHOLE=0: service units while idle");
     env["STRIX_DS41_SERVE_IDLE_WHOLE"] = "2";
     {
@@ -56,6 +58,7 @@ void service_options() {
     env["STRIX_DS41_SERVE_SCHED_UNIT_BUDGET"] = "3";
     expect(options().unit_budget == 3 && options().resumable(), "fixed budget overrides rows");
     expect(sc::unit_budget(options(), [](double) { return 99U; }) == 3U, "fixed units bypass prediction");
+    expect(!sc::whole_idle_tick(options(), 30975U), "fixed units exclude D1 prefixes");
     expect(sc::tick_budget(options(), false, false, [](double) { return 99U; }) == 3U, "legacy units keep their budget while idle");
     env["STRIX_DS41_SERVE_SCHED_UNIT_MS"] = "12";
     expect(options().target_ms() == 12.0 && options().unit_budget == 0, "legacy ms overrides fixed budget");

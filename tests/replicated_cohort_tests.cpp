@@ -3,13 +3,13 @@
 // in-memory transport. Invariants: rank 1 makes exactly rank 0's backend calls (same arguments, same order) and ends
 // with the same per-lane state; every request's ids equal its solo run; one control message per forward when commit
 // and release are rank-local; a dropped / altered control message stops rank 1 before its backend sees it.
+#include "replica_test_transport.hpp"
 #include "strix/pair/cohort_layers.hpp"
 #include "strix/pair/lockstep.hpp"
 #include "strix/serve/packed_layer_stage.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/dist/exchange_transport.hpp"
 #include "strix/serve/replicated_cohort.hpp"
-#include "cohort_pair_transport.hpp"
 #include "strix/serve/cohort_session.hpp"
 #ifdef STRIX_TEST_LANE_HOME
 #include "strix/serve/cohort_lane_store.hpp"
@@ -90,8 +90,8 @@ void check(bool value, const std::string& label) {
     if (!value) { ++failures; std::cerr << "FAIL: " << label << '\n'; }
 }
 
-using strix::serve::test::QueueTransport;
-using strix::serve::test::Wire;
+using strix::test::QueueTransport;
+using strix::test::Pair;
 
 // Deterministic "model" of tests/cohort_decode_tests.cpp: the next id depends only on the lane's own context.
 std::uint32_t next_id(const std::vector<std::uint32_t>& ctx, std::uint32_t vocab) {
@@ -358,11 +358,6 @@ std::vector<CohortRequest> requests(std::uint32_t count, std::uint32_t vocab) {
     }
     return out;
 }
-
-struct Pair {
-    std::shared_ptr<Wire> wire = std::make_shared<Wire>();
-    QueueTransport t0{wire, 0}, t1{wire, 1};
-};
 
 strix::dist::ExchangeTransport exchange_adapter(QueueTransport& link) {
     return strix::dist::ExchangeTransport(

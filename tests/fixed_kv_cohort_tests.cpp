@@ -1878,7 +1878,8 @@ MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_dr
     config.prior = {40.0, 1.0, 1.0, 0.0};  // a draft row is cheap against the pass: the planner drafts every lane
     config.learn_cost = false;
     CohortDecoder scheduler(cohort, config);
-    if (priced) scheduler.set_fake_clock(0.001);
+    // Round arms and the draft premium gate read round walls: a fixed clock keeps this run off the host's scheduling.
+    scheduler.set_fake_clock(0.001);
     std::vector<CohortRequest> requests;
     for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest r;

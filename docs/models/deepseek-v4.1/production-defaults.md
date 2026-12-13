@@ -162,7 +162,7 @@ serve C1 43.58 -> 48.00 tok/s; every run exact):
 | trellis mix-B at every dense site: `STRIX_DS41_TRELLIS=<packs>/ours-K4 STRIX_DS41_TRELLIS_MIX=head=<packs>/ours-K5 STRIX_DS41_TRELLIS_SITES=all STRIX_DS41_TRELLIS_DENSE_FULL=1 STRIX_DS41_TRELLIS_HEADOUT=1` (not the EP prefill app) | on when both packs are found and the build links the dense_r1 trellis library | `STRIX_DS41_TRELLIS=0` |
 | rank / batch `--tp-attention --engram-direct` | on (TP attention with two ranks) | `--no-tp-attention`, `--engram-mapped` |
 | prefill `STRIX_DS41_EXPERT_TP=0` (EP prefill) | on | an explicit value |
-| serve `--peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto` (largest piece of 16384 / 8192 / 4096 rows both ranks admit after the weights and the drafter load (32768-row pieces measured slower than 16384: 8.01 / 28.30 / 39.94 vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same logits and tokens); FAST / TURBO: a 32,768-row capacity first when it fits, so a fresh in-band prompt without cache capture can run as one D1 piece with the same replay admission as the pair CLI (default pieces stay 16384), else 2048 when it fits; when no piece fits both ranks refuse before READY with the numbers (pass `--prefill-rows N` to override); Pair, context 49152, fresh prompts: 8,399 tokens 14.57 -> 10.34 s, 32,499 tokens 60.8 -> 39.1 s (16384 vs 2048 rows), same logits and tokens) | on | the explicit flag (`--prefill-rows N`) |
+| serve `--peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto` (largest piece of 16384 / 8192 / 4096 rows both ranks admit after the weights and the drafter load (32768-row pieces measured slower than 16384: 8.01 / 28.30 / 39.94 vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same logits and tokens); FAST / TURBO: a 32,768-row capacity first when it fits, so an in-band text prompt or its aligned prefix continuation can run as one D1 piece (default pieces stay 16384), else 2048 when it fits; when no piece fits both ranks refuse before READY with the numbers (pass `--prefill-rows N` to override); Pair, context 49152, fresh prompts: 8,399 tokens 14.57 -> 10.34 s, 32,499 tokens 60.8 -> 39.1 s (16384 vs 2048 rows), same logits and tokens) | on | the explicit flag (`--prefill-rows N`) |
 | serve `--dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab` | on when the draft is found; the restricted vocabulary also requires `core48k.bin` and `core32k.bin`; explicit prefix session snapshots use the plain target | `--no-dspark`, `--dspark-vocab full` |
 
 `<packs>` is `STRIX_DS41_PACKS` when set, else `<model dir>/packs`, else the model's directory (`STRIX_DS41_PACKS=0`:
@@ -242,17 +242,38 @@ tokens, the bounded decoder replay R=512. Held-out gate v2 passed for D1 in the 
 32K classes and for D1 + R512 in the 8K class (R=256 failed FAST and stays explicit
 only; the 32K replay row waits for its gate); the timing receipts are pair prefill CLI runs at 8,128 / 8,192 and 32,768 tokens
 (details in [optimizations.md](../../optimizations.md#ds41-fast-d1-band)). The pair
-prefill CLI and the HTTP server enter the same admission: the server sends a fresh whole
-text prompt run as one piece to it whatever its slot count. Pieces cut for prefix-cache
-snapshots, continuations, image rows, group passes and a server with a disk tier
-(prefix cache or session directory) keep the previous route. For a fresh text prompt
-already planned as one piece, the native server defers optional agent checkpoints by
-default. It defers capture only when both ranks admit the whole-prompt profile and the
-prompt has neither an observed shared prefix nor a declared stable prefix of at least one
-cache block. Explicit capture settings keep their checkpoints. Deferral skips that prompt's
-cache writes, trading cache population for first-request latency.
-`STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=0` on both ranks (or `STRIX_DS41_BASELINE=1`)
-keeps the checkpoints; served qualification of the default is pending.
+prefill CLI and the HTTP server resolve the same band on the full prompt length.
+In FAST and TURBO a single text run can take D1 with in-run checkpoints or
+a D1 prefix hit. The full prompt must fit the admitted capacity. The default
+idle tick can run the entire suffix even when it is shorter than the band.
+Both ranks agree on the resume position and checkpoint plan before dispatch.
+A declined D1 vote restarts a resumed request from position zero and reports
+zero reused rows.
+
+The cohort server keeps the D1 marker with each in-memory slot checkpoint.
+After restoring that slot, it steps up to the next attention window before
+offering the remaining rows to D1. Slot resets clear the marker.
+
+The prefix cache uses a separate D1 chain in RAM and a versioned disk namespace
+(`ds41-d1-prefix-v1`). Checkpoints fall on complete cache blocks and attention
+windows. A hit restores the ring, compressed keys, index, carries and token
+history. Flash attention rebuilds its BF16 mirrors from the canonical state.
+An extension with different compressed KV or index bytes for a shared block
+cannot replace or extend that chain. The server keeps decoded session snapshots,
+bounded replay and opt-in W4A4 results out of the D1 prefix chain. Resumes and
+retained interior checkpoints run without the bounded decoder replay.
+Image rows, group passes, bounded scheduling units, explicit piece cuts,
+a session directory and native prefix hits keep their previous paths.
+
+Optional agent checkpoints still defer after paired admission when there is
+neither an observed shared prefix nor a stable prefix of at least one block.
+`STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=0` on both ranks retains those
+checkpoints for ordinary D1. Explicit capture settings also retain them.
+`--profile exact` selects native arithmetic. The D1 cache path needs separate
+two-rank checks of logits, state, generated tokens and timing. A suffix can
+select different dense kernels by row count, so the existing CLI measurements
+do not establish cold versus warm bit equality or served throughput.
+
 The bitwise schedules `STRIX_DS41_ATTN_A8` (attention A8 hand-off in decode) and
 `STRIX_DS41_PREFILL_JOINT_LAYER` (joint routed-MoE pass of layers with at most 1,024 rows) are
 on by default with `=0` and the baseline as off switches; their pair identity run is pending.

@@ -6,7 +6,7 @@
 // refused install runs cold with the same ids; a capture away from the slot's position is refused; a burst of short
 // prompts runs as grouped device passes (fresh slots, one pass per group) with every request's ids == solo.
 #include "deepseek41/serve/ds41_cohort.hpp"
-#include "cohort_pair_transport.hpp"
+#include "replica_test_transport.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/deployment.hpp"
@@ -1090,8 +1090,8 @@ auto host_pair() {
 #ifdef STRIX_DS41_TEST_PAIR
     return strix::dist::memory_pair();
 #else
-    auto wire = std::make_shared<sv::test::Wire>();
-    return std::pair{std::make_unique<sv::test::QueueTransport>(wire, 0), std::make_unique<sv::test::QueueTransport>(wire, 1)};
+    auto wire = std::make_shared<strix::test::Wire>();
+    return std::pair{std::make_unique<strix::test::QueueTransport>(wire, 0), std::make_unique<strix::test::QueueTransport>(wire, 1)};
 #endif
 }
 
@@ -1184,7 +1184,7 @@ struct HostOwner {
         endpoint.capacity_provider = [] { return sv::fixed_slot_capacity(8, 0, 0, std::nullopt); };
     }
 
-    sv::CohortReplicaOwner binding(sv::test::QueueTransport& wire, std::uint32_t rank) {
+    sv::CohortReplicaOwner binding(strix::test::QueueTransport& wire, std::uint32_t rank) {
         sv::ClusterHandoffHooks hooks;
         hooks.quiesce = [this](sv::ClusterOwnership) -> std::optional<sv::ClusterCheckpoint> {
             const auto& ctx = ops.ctx.front();
@@ -1214,8 +1214,8 @@ void test_cohort_ownership() {
     using namespace std::chrono_literals;
     using Role = sv::ClusterOwnership;
     using Mode = sv::ClusterExecutionMode;
-    auto wire = std::make_shared<sv::test::Wire>();
-    sv::test::QueueTransport left(wire, 0), right(wire, 1);
+    auto wire = std::make_shared<strix::test::Wire>();
+    strix::test::QueueTransport left(wire, 0), right(wire, 1);
     auto cfg = config(8, 0);
     auto other = cfg;
     other.rank = 1;

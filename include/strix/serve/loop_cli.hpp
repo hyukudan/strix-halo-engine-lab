@@ -23,6 +23,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <span>
@@ -85,7 +86,6 @@ struct LoopCliSetup {
         out.set("think_close", think.enabled() ? Json(std::uint64_t{think.close}) : Json(nullptr));
         out.set("think_source", Json(think_source));
         out.set("extrapolation_active", extrapolates());
-        if (looped()) out.set("speculation", "off: depth adapter");
         return out;
     }
 
@@ -219,16 +219,25 @@ struct LoopCliSetup {
     return out;
 }
 
-// A looped depth runs target-only: the drafter is calibrated per depth, so no draft asset is bound. `mtp` is the
-// --mtp word as read: "auto" (or empty), "off" and "none" are what the depth runs; an asset path is refused by name on every
-// entry point, never accepted and dropped. Throws std::invalid_argument.
-[[nodiscard]] constexpr bool loop_cli_drafter_word(std::string_view mtp) noexcept {
-    return mtp.empty() || mtp == "auto" || mtp == "off" || mtp == "none";
-}
-inline void require_loop_cli_no_drafter(const LoopCliSetup& setup, std::string_view mtp) {
-    if (setup.looped() && !loop_cli_drafter_word(mtp))
-        throw std::invalid_argument("--loop runs without drafts: it cannot honor --mtp FILE (the drafter is calibrated "
-                                    "per depth; use --mtp off or omit it)");
+// The route resolver handles master opt-outs before asking for a sidecar. An explicit
+// path is checked even during inspection. Auto never falls back to the embedded drafter.
+struct LoopDrafter {
+    std::string path, reason;
+};
+template <class Exists>
+[[nodiscard]] LoopDrafter resolve_loop_drafter(const LoopCliSetup& setup, const std::string& model,
+                                               std::string_view mtp, Exists&& exists) {
+    if (!setup.looped()) throw std::logic_error("loop drafter requested for a native schedule");
+    if (mtp == "off" || mtp == "none") return {{}, "off"};
+    const auto passes = setup.decision.passes;
+    if (!mtp.empty() && mtp != "auto") {
+        setup.spec.require_drafter(passes, std::filesystem::path(mtp).filename().string());
+        return {std::string(mtp), "loop-file"};
+    }
+    if (setup.spec.drafter.empty() || !setup.spec.drafter_covers(passes)) return {{}, "loop-depth-uncovered"};
+    const auto file = std::filesystem::path(model).parent_path() / setup.spec.drafter;
+    if (model.empty() || !exists(file)) return {{}, "loop-sidecar-absent"};
+    return {file.string(), "loop-sidecar"};
 }
 
 }  // namespace strix::serve

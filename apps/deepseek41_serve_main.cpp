@@ -409,7 +409,7 @@ using ds_control::Command;
 using ds_control::Control;
 constexpr std::uint32_t kPrefillTask = 4U, kPrefillAbort = 8U, kPrefillDone = 16U;
 // prefill command: the prompt holds virtual ids (an embed frame follows) or needs to sample its first output.
-constexpr std::uint32_t kPrefillEmbeds = 32U, kPrefillSample = 64U;
+constexpr std::uint32_t kPrefillEmbeds = 32U, kPrefillSample = 64U, kPrefillIdleWhole = 128U;
 // prefill command, pflags bits 8..31: the request's stable prefix (system prompt + tools) in cache blocks
 constexpr std::uint32_t kPrefillHintShift = 8U;
 // prefill_group command: pslot = member count n (2..kMaxGroupMembers), pflags bit 0 plans capture, cache_writes permits publication per member. The control
@@ -535,6 +535,12 @@ std::string hybrid_request_identity() {
     return "|hybrid " + content + " roles " + hy::roles_text(request.roles) + (request.wide == hy::WideRoute::f16 ? " wide f16" : "");
 }
 
+// Use the same namespace in the pair hello, execution identity and both persistent tiers.
+auto serve_prefix_namespace(bool expert_tp) {
+    namespace pd = strix::deepseek41::pair_defaults;
+    return strix::deepseek41::prefix_namespace_from_env(expert_tp, pd::whole_prompt_band(pd::profile_resolution()).max != 0U);
+}
+
 // Use the loader's vocabulary order. Path names can differ across the two
 // hosts, while the contents of every contributing file must agree.
 std::string draft_vocabulary_identity(const std::string& spec) {
@@ -551,7 +557,7 @@ std::string draft_identity(const Args& a) {
 }
 
 std::string serve_producer(const Args& a, bool expert_tp, const std::string& draft) {
-    const auto ns = strix::deepseek41::prefix_namespace_from_env(expert_tp);
+    const auto ns = serve_prefix_namespace(expert_tp);
     const auto vocab = a.dspark.empty() ? std::string{} : draft_vocabulary_identity(a.dspark_vocab);
     auto producer = strix::deepseek41::sched::serve_identity_text(
         ns.text, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window,
@@ -675,6 +681,8 @@ std::uint64_t mem_available_mb() {
 
 struct PrefillOutcome {
     std::uint32_t next_token = 0, resume = 0, pieces = 0, inserted = 0;
+    bool d1 = false;  // never place subsequent decoded rows under the native prefill root
+    bool reusable_d1 = false;  // ordinary D1, without bounded replay or W4A4
     strix::deepseek41::DevicePrefill::DraftSeed seed;  // the last piece's seed rows (none for a whole-prompt cache hit)
     std::uint64_t logits = 0;
     double state_seconds = 0.0, prefill_seconds = 0.0, handoff_seconds = 0.0, seconds = 0.0;
@@ -952,10 +960,23 @@ public:
     [[nodiscard]] bool has_cache() const noexcept { return cache_ != nullptr; }
     void set_moe_chunk_rows(std::uint32_t r) noexcept { moe_chunk_rows_ = r; }
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept { return prefill_->weight_bytes(); }  // loaded (owned) by the prefill
-    // the prompt tile's whole-prompt route pin of `prompt` (0 without the lever): the cache chain its states live in
-    [[nodiscard]] std::uint8_t prompt_route(std::span<const std::uint32_t> prompt) const { return prefill_->prompt_route(prompt.size()); }
-    strix::deepseek41::PrefixLookup lookup(std::span<const std::uint32_t> prompt, bool sample = false) {
-        return cache_ ? cache_->lookup(prompt, kMinRows, sample, prompt_route(prompt)) : strix::deepseek41::PrefixLookup{};
+    [[nodiscard]] bool aligned_prefix(std::uint32_t rows) const {
+        namespace pd = strix::deepseek41::pair_defaults;
+        return cache_ && pd::served_d1_prefix(pd::whole_prompt_band(pd::profile_resolution()), rows,
+            std::min(a_.prefill_rows, a_.context), a_.prefix_block, a_.prefix_inrun, a_.prefix_inrun_reach, !a_.session_dir.empty());
+    }
+    strix::deepseek41::PrefixLookup lookup(std::span<const std::uint32_t> prompt, bool sample = false, bool task = false) {
+        namespace ds = strix::deepseek41;
+        if (!cache_) return {};
+        auto route = prefill_->prompt_route(prompt.size());
+        const auto rows = static_cast<std::uint32_t>(prompt.size());
+        if (!task && aligned_prefix(rows)) {
+            using Route = ds::DevicePrefill::PrefixRoute;
+            const auto candidate = prefill_->prefix_route(rows);
+            if (candidate == Route::fresh_only) return {};
+            if (candidate == Route::d1) route = ds::kPrefixD1;
+        }
+        return cache_->lookup(prompt, kMinRows, sample, route);
     }
     [[nodiscard]] strix::deepseek41::PrefixCacheStats cache_stats() const {
         auto st = cache_ ? cache_->stats() : strix::deepseek41::PrefixCacheStats{};
@@ -1002,7 +1023,7 @@ public:
         disk_seconds_ = 0.0;
         if (!cache_ || hit.resume == 0U) return true;
         try {
-            loaded_ = cache_->load(prompt, hit.resume, hit.key, prompt_route(prompt));
+            loaded_ = cache_->load(prompt, hit.resume, hit.key, hit.route);
             disk_bytes_ = cache_->last_load().disk_bytes;
             disk_seconds_ = cache_->last_load().disk_seconds;
             return true;
@@ -1013,7 +1034,7 @@ public:
     }
     void forget(std::span<const std::uint32_t> prompt, const strix::deepseek41::PrefixLookup& hit) {
         loaded_ = {};
-        cache_->forget(prompt, hit.resume, prompt_route(prompt));
+        cache_->forget(prompt, hit.resume, hit.route);
     }
     // After both ranks' lookups of `prompt` and their vote words (strix/deepseek41_prefix_lockstep.hpp): the hit both
     // continue with. Other entries on the two ranks, or a file one rank cannot read: the same repair on both ranks and
@@ -1030,7 +1051,7 @@ public:
                                      "its snapshots dropped on both ranks, run as a miss\n", prompt.size(), hit.resume);
             }
         }
-        return ds::settle_prefix_lookup(*cache_, prompt, prompt_route(prompt), hit, mine, peer);
+        return ds::settle_prefix_lookup(*cache_, prompt, hit.route, hit, mine, peer);
     }
     // Every insert of a prefill or session state: both ranks send what their tiers stored and a tier keeps the
     // snapshot only when both stored it (a host allocation one rank did not get no longer leaves the caches apart).
@@ -1054,10 +1075,9 @@ public:
 
     // ---- session snapshots: each slot's tokens, tracked the same way on both ranks ----
     void on_reset(std::uint32_t slot) { hist_.at(slot).clear(); }
-    // image = the prompt held virtual ids: no token history (an empty one never reaches a block boundary, so no
-    // session snapshot of the slot is ever inserted into the prefix cache)
-    void on_prefill(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, bool image = false) {
-        if (image) hist_.at(slot).clear();
+    // Virtual rows and D1 histories cannot become decoded snapshots under the native root.
+    void on_prefill(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, bool skip_history = false) {
+        if (skip_history) hist_.at(slot).clear();
         else hist_.at(slot) = prompt;
     }
     // After a step: the rows' tokens appended; returns the slots now exactly at a block boundary (candidates).
@@ -1108,22 +1128,31 @@ public:
     public:
         Task(SlotPrefill& sp, std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, serve::CacheCapture capture,
              std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
-             bool sample = false, strix::TokenSampler* sampler = nullptr)
+             bool sample = false, strix::TokenSampler* sampler = nullptr, bool whole_tick = true)
             : sp_(sp), slot_(slot), prompt_(prompt), hit_(hit), capture_(capture), embeds_(std::move(embeds)),
               sample_(sample), sampler_(sampler), t0_(Clock::now()) {
             namespace ds = strix::deepseek41;
             const auto N = static_cast<std::uint32_t>(prompt_.size());
-            // the default pieces; a fresh whole prompt in the tier's band stays one piece (the CLI's execution, so
-            // run_full_prompt can admit it): pair_defaults::served_piece_rows, one rule with served_full_prompt below
+            // Only a D1 hit may rejoin D1. A native hit keeps its native continuation, even in the band.
+            pinned_ = whole_tick && !embeds_ && sp_.aligned_prefix(N) && (!hit.resume || hit.route == ds::kPrefixD1);
             const std::uint32_t capacity = std::min(sp_.a_.prefill_rows, sp_.a_.context);
             const std::uint32_t rows = strix::deepseek41::pair_defaults::served_piece_rows(
                 std::min(sp_.a_.piece_rows(), capacity), capacity, N,
                 strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution()), hit.resume,
-                embeds_ != nullptr, !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), sp_.cache_ && capture_.scheduled);
+                embeds_ != nullptr, !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), sp_.cache_ && capture_.scheduled, pinned_);
             out_.resume = hit.resume;
             at_ = hit.resume;
-            if (hit.resume == N) {  // the whole prompt is a cached boundary (read by prepare())
+            if (hit.resume > 0U) {
                 sp_.cache_->use(sp_.loaded_, hit.key);
+                if (hit.route == ds::kPrefixD1) {
+                    if (!pinned_ || sp_.loaded_.prompt_route != ds::kPrefixD1)
+                        throw std::logic_error("prefill task: D1 cache route mismatch");
+                    sp_.loaded_.prompt_route = 0U;  // the native dense pin inside D1 is untiled
+                }
+            }
+            if (hit.resume == N) {  // the whole prompt is a cached boundary (read by prepare())
+                out_.d1 = out_.reusable_d1 = pinned_;
+                if (pinned_) out_.route = "d1 (cache hit)";
                 state_ = std::move(sp_.loaded_);
                 sp_.loaded_ = {};
                 out_.next_token = hit.next_token;
@@ -1132,7 +1161,6 @@ public:
                 return;
             }
             if (hit.resume > 0U) {
-                sp_.cache_->use(sp_.loaded_, hit.key);
                 sp_.prefill_->import_state(sp_.loaded_);
                 sp_.loaded_ = {};
             }
@@ -1165,13 +1193,19 @@ public:
             if (!ptask_ && pin_end_ > at_ && end < pin_end_) end = pin_end_;
             if (ptask_ ? end != piece_end_ : (end <= at_ || end > N || (end != N && end % 8U != 0U)))
                 throw std::runtime_error("prefill task: bad unit end " + std::to_string(end));
+            // Once any scheduled unit cuts this run, later units cannot reclassify its native state as D1.
+            if (budget != 0U || end != N) {
+                if (hit_.route == strix::deepseek41::kPrefixD1 && hit_.resume)
+                    throw std::logic_error("prefill task: D1 prefix requested outside a whole tick");
+                pinned_ = false;
+            }
             const auto t1 = Clock::now();
             const std::uint32_t from = at_;
             // the first unit of a request in the tier's band names why it skips the whole-prompt admission (never silent)
             if (!ptask_ && out_.route.empty())
                 if (const char* why = strix::deepseek41::pair_defaults::served_route_decline(at_, end, N,
                         strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution()),
-                        embeds_ != nullptr, !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), budget != 0U))
+                        embeds_ != nullptr, !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), budget != 0U, pinned_))
                     out_.route = std::string("previous: ") + why;
             // in-run snapshot points of this run (both ranks: they widen the cone, so the ranks must agree)
             if (!ptask_) {
@@ -1209,9 +1243,14 @@ public:
                 const std::span<const std::uint32_t> piece(prompt_.data() + at_, end - at_);
                 const auto run_piece = embeds_ ? resolve_piece(piece) : piece;
                 const bool whole = strix::deepseek41::pair_defaults::served_full_prompt(at_, end, N, embeds_ != nullptr,
-                    !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty());
+                    !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), pinned_);
                 if (whole) {
-                    r_ = sp_.prefill_->run_full_prompt(run_piece, snapshots_);
+                    const strix::deepseek41::PrefillPrefix prefix{pinned_ ? sp_.a_.prefix_block : 0U, at_};
+                    r_ = sp_.prefill_->run_full_prompt(prompt_, snapshots_, prefix);
+                    out_.d1 = r_.d1_admitted;
+                    out_.reusable_d1 = r_.reusable_d1();
+                    if (!out_.d1) out_.resume = 0U;  // a declined prefix restarted cold
+                    if (out_.d1 && (!pinned_ || !out_.reusable_d1)) capture_ = {};
                     if (r_.deferred_snapshots != 0U) {
                         // The captured image would have different arithmetic from the cache plan.
                         capture_ = {};
@@ -1259,6 +1298,7 @@ public:
                     if (p <= from || p >= end) continue;
                     const auto ti = Clock::now();
                     auto s = sp_.prefill_->export_state_at(p);
+                    if (out_.d1) s.prompt_route = strix::deepseek41::kPrefixD1;
                     s.tokens.assign(prompt_.begin(), prompt_.begin() + p);
                     s.next_token = strix::deepseek41::kPrefixUnknownNextToken;
                     sp_.record_export(s, 0);
@@ -1312,7 +1352,10 @@ public:
                 sp_.record_export(state_, 2);
                 if (sp_.cache_ && capture_.publish && total() % sp_.a_.prefix_block == 0U) {
                     const auto ti = Clock::now();
+                    const auto pin = state_.prompt_route;
+                    if (out_.d1) state_.prompt_route = strix::deepseek41::kPrefixD1;
                     out_.inserted += sp_.store_lockstep(state_, out_.logits) ? 1U : 0U;
+                    state_.prompt_route = pin;
                     final_insert = std::chrono::duration<double>(Clock::now() - ti).count();
                     out_.insert_seconds += final_insert;
                     out_.prefill_seconds += final_insert;
@@ -1341,6 +1384,7 @@ public:
         std::vector<std::uint32_t> prompt_;
         strix::deepseek41::PrefixLookup hit_;
         serve::CacheCapture capture_;
+        bool pinned_ = false;
         std::shared_ptr<const strix::session::EmbedTable> embeds_;  // null: a text prompt (nothing below runs)
         bool sample_;
         strix::TokenSampler* sampler_;
@@ -1360,26 +1404,35 @@ public:
     };
     std::unique_ptr<Task> begin(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, serve::CacheCapture capture,
                                 std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
-                                bool sample = false, strix::TokenSampler* sampler = nullptr) {
-        return std::make_unique<Task>(*this, slot, prompt, hit, capture, stable, std::move(embeds), sample, sampler);
+                                bool sample = false, strix::TokenSampler* sampler = nullptr, bool whole_tick = true) {
+        return std::make_unique<Task>(*this, slot, prompt, hit, capture, stable, std::move(embeds), sample, sampler, whole_tick);
     }
-    // --serve-route cohort: the prompt rows `tokens` after the state `slot` holds (positions [0, history.size()), a
-    // multiple of the window rows): the slot's state continues in the device prefill (import + extend, every row and the
-    // final state those of one run of the whole prompt) and goes back into the slot. Returns the greedy id of the last row.
+    // Cohort retention owns a complete lane, including any subsequently decoded rows.
+    // Its caller advances to the next attention window before handing the suffix back.
     PrefillOutcome continue_slot(std::uint32_t slot, const std::vector<std::uint32_t>& history,
-                                 std::span<const std::uint32_t> tokens, std::vector<float>& scores) {
+                                 std::span<const std::uint32_t> tokens, std::vector<float>& scores, bool reusable_d1) {
+        namespace ds = strix::deepseek41;
+        namespace pd = ds::pair_defaults;
         auto st = fwd_.export_state(slot);
         if (st.position != history.size()) throw std::logic_error("cohort prefill: slot history out of step");
         st.tokens = history;
         prefill_->import_state(st);
-        auto r = prefill_->extend(tokens);
+        auto prompt = std::move(st.tokens);
+        prompt.insert(prompt.end(), tokens.begin(), tokens.end());
+        const auto total = static_cast<std::uint32_t>(prompt.size());
+        const bool pinned = reusable_d1 && pd::served_d1_prefix(pd::whole_prompt_band(pd::profile_resolution()),
+            total, std::min(a_.prefill_rows, a_.context), BatchForward::max_rows, true, 0U, !a_.session_dir.empty());
+        auto r = pinned ? prefill_->run_full_prompt(prompt, {}, {BatchForward::max_rows, st.position}) : prefill_->extend(tokens);
         auto out = prefill_->export_state();
-        out.tokens = history;
-        out.tokens.insert(out.tokens.end(), tokens.begin(), tokens.end());
+        out.tokens = std::move(prompt);
         out.next_token = r.next_token;
         fwd_.import_state(slot, out);
         PrefillOutcome result;
         result.next_token = r.next_token;
+        result.d1 = r.d1_admitted;
+        result.reusable_d1 = r.reusable_d1();
+        result.resume = pinned && !result.d1 ? 0U : st.position;
+        result.route = std::move(r.profile_route);
         result.seed = prefill_->draft_seed();
         scores = std::move(r.logits);
         return result;
@@ -2050,7 +2103,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
             check_unit(fwd, 1U, {done, task->rows(), task->unit_position()});
             if (done) {
                 const auto o = task->finish();
-                prefill->on_prefill(task->slot(), task->vocab_prompt(), task->image());
+                prefill->on_prefill(task->slot(), task->vocab_prompt(), task->image() || o.d1);
                 if (spec) spec->imported(task->slot(), task->vocab_prompt(), task->total(), o.next_token, o.seed.streams, o.seed.rows, fwd.stream());
                 log_outcome(task->slot(), task->total(), o);
                 task.reset();
@@ -2138,7 +2191,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
             }
             // image prompts skip the prefix cache on both ranks (no hit, no insert)
             const bool sample = (c.pflags & kPrefillSample) != 0U;
-            auto hit = image ? strix::deepseek41::PrefixLookup{} : prefill->lookup(prompt, sample);
+            auto hit = image ? strix::deepseek41::PrefixLookup{} : prefill->lookup(prompt, sample, (c.pflags & (kPrefillTask | kPrefillIdleWhole)) == kPrefillTask);
             // Another entry than rank 0 announced is not an error of this rank: both ranks are told, both drop the
             // prompt's snapshots and both run it as a miss (this rank threw here while rank 0 waited for it).
             const bool same = strix::deepseek41::prefix_lookup_same(hit, c.presume, c.pshared, c.pkey);
@@ -2159,10 +2212,11 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
                 capture && prefill->admit(c.plen, (c.pflags & 1U) != 0U));
             if ((c.pflags & kPrefillTask) != 0U) {  // interleave: units follow (prefill_unit)
                 if (task) throw std::runtime_error("control channel: a prefill task is already running");
-                task = prefill->begin(c.pslot, prompt, hit, insert, (c.pflags >> kPrefillHintShift) * a.prefix_block, embeds, sample);
+                task = prefill->begin(c.pslot, prompt, hit, insert, (c.pflags >> kPrefillHintShift) * a.prefix_block,
+                                      embeds, sample, nullptr, (c.pflags & kPrefillIdleWhole) != 0U);
                 if (task->done()) {  // the whole prompt was cached: no unit (rank 0 does the same)
                     const auto o = task->finish();
-                    prefill->on_prefill(c.pslot, image ? real : prompt, image);
+                    prefill->on_prefill(c.pslot, image ? real : prompt, image || o.d1);
                     if (spec) spec->imported(c.pslot, image ? real : prompt, c.plen, o.next_token, o.seed.streams, o.seed.rows, fwd.stream());
                     log_outcome(c.pslot, c.plen, o);
                     task.reset();
@@ -2171,7 +2225,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
                 continue;
             }
             const auto o = prefill->run(c.pslot, prompt, hit, insert, (c.pflags >> kPrefillHintShift) * a.prefix_block, embeds, sample);
-            prefill->on_prefill(c.pslot, image ? real : prompt, image);
+            prefill->on_prefill(c.pslot, image ? real : prompt, image || o.d1);
             if (spec) spec->imported(c.pslot, image ? real : prompt, c.plen, o.next_token, o.seed.streams, o.seed.rows, fwd.stream());
             log_outcome(c.pslot, c.plen, o);
             dog.pause(false);
@@ -3361,11 +3415,11 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             std::fprintf(stderr, "vision: slot %u rows %llu spans %u frame_bytes %llu frame_ms %.3f prefill_s %.3f\n", r.seq.slot,
                          static_cast<unsigned long long>(rows), il.spans, static_cast<unsigned long long>(il.bytes), il.ms, o.prefill_seconds);
         }
-        r.account.resumed(hit.resume);
+        r.account.resumed(o.resume);
         const double total = std::chrono::duration<double>(Clock::now() - t0).count();
         std::fprintf(stderr, "prefill slot %u: %u tokens, resume %u (shared %u%s), %u pieces, %u inserted; token %u logits_fnv %016llx; %.3f s (state %.3f, "
                      "prefill %.3f [inserts %.3f], slot import %.3f, control + prompt %.3f)",
-                     r.seq.slot, plen, hit.resume, hit.shared, hit.disk ? ", from disk" : "", o.pieces, o.inserted, o.next_token,
+                     r.seq.slot, plen, o.resume, hit.shared, o.resume && hit.disk ? ", from disk" : "", o.pieces, o.inserted, o.next_token,
                      static_cast<unsigned long long>(o.logits), total, o.state_seconds, o.prefill_seconds, o.insert_seconds, o.handoff_seconds, total - o.seconds);
         if (prefill->disk_bytes() != 0U)
             std::fprintf(stderr, " disk read %.1f MB in %.3f s (%.2f GB/s)", static_cast<double>(prefill->disk_bytes()) / 1e6, prefill->disk_seconds(),
@@ -3378,7 +3432,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         const std::lock_guard lock(state.mutex);
         ++state.prefills;
         state.prefill_tokens += plen;
-        state.cached_tokens += hit.resume;
+        state.cached_tokens += o.resume;
         state.prefill_seconds += total;
         state.cache = prefill->cache_stats();
     };
@@ -3395,7 +3449,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     const auto finish_task = [&] {
         auto& at = *active;
         const auto o = at.task->finish();
-        prefill->on_prefill(at.r->seq.slot, at.task->vocab_prompt(), at.task->image());
+        prefill->on_prefill(at.r->seq.slot, at.task->vocab_prompt(), at.task->image() || o.d1);
         last_round = Clock::now();
         prefill_done(*at.r, o, at.hit, at.disk_failed, at.t0);
         if (sched.log)
@@ -3409,7 +3463,12 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         const auto& embeds = request(r).job.embeds;  // null: a text prompt (everything image below is skipped)
         const bool image = embeds != nullptr;
         const bool sample = r.sampler != nullptr;
-        auto hit = image ? strix::deepseek41::PrefixLookup{} : prefill->lookup(prompt, sample);
+        // The default scheduler issues a task even when this tick will drain the whole piece.
+        // No other request can be admitted between this lookup and its first run_unit below.
+        const bool idle_whole = as_task && !image && running.size() == 1U &&
+            prefill->aligned_prefix(static_cast<std::uint32_t>(prompt.size())) &&
+            strix::deepseek41::sched::whole_idle_tick(sched, prompt.size());
+        auto hit = image ? strix::deepseek41::PrefixLookup{} : prefill->lookup(prompt, sample, as_task && !idle_whole);
         const bool plan_capture = prefill->has_cache() && !image;
         Control c;
         c.command = static_cast<std::uint32_t>(Command::prefill);
@@ -3428,7 +3487,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         const std::uint32_t stable_blocks = std::min<std::uint32_t>(stable / a.prefix_block, 0xFFFFFFU);
         c.cache_writes = r.writes.bit(0U);
         c.pflags = (plan_capture ? 1U : 0U) | (as_task ? kPrefillTask : 0U) | (image ? kPrefillEmbeds : 0U) |
-                   (sample ? kPrefillSample : 0U) | (stable_blocks << kPrefillHintShift);
+                   (sample ? kPrefillSample : 0U) | (idle_whole ? kPrefillIdleWhole : 0U) | (stable_blocks << kPrefillHintShift);
         c.snaps = pending_snaps;
         pending_snaps = 0;
         take_commits(c);
@@ -3469,7 +3528,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         if (as_task) {
             active.emplace();
             active->r = &r;
-            active->task = prefill->begin(r.seq.slot, prompt, hit, insert, stable_blocks * a.prefix_block, embeds, sample, r.sampler.get());
+            active->task = prefill->begin(r.seq.slot, prompt, hit, insert, stable_blocks * a.prefix_block, embeds,
+                                          sample, r.sampler.get(), idle_whole);
             active->hit = hit;
             active->disk_failed = disk_failed;
             active->t0 = t0;
@@ -3479,7 +3539,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             return;
         }
         const auto o = prefill->run(r.seq.slot, prompt, hit, insert, stable_blocks * a.prefix_block, embeds, sample, r.sampler.get());
-        prefill->on_prefill(r.seq.slot, image ? real_prompt(prompt, embeds, fwd.model().config.hidden_size) : prompt, image);
+        prefill->on_prefill(r.seq.slot, image ? real_prompt(prompt, embeds, fwd.model().config.hidden_size) : prompt, image || o.d1);
         dog.pause(false);
         last_round = Clock::now();
         prefill_done(r, o, hit, disk_failed, t0);
@@ -4573,7 +4633,7 @@ struct CohortEngineOps {
     CohortEngineOps(BatchForward& forward, SlotPrefill& prefill, Watchdog& watchdog, const Args& a,
                     CohortDspark* local_drafter, std::uint32_t rank_id, std::uint32_t ranks)
         : fwd(forward), device(prefill), dog(watchdog), context(a.context),
-          pooled(a.pool != 0U && a.slots > forward.row_limit()), pool_bytes(a.pool ? forward.pool_bytes() : 0U), hist(a.slots),
+          pooled(a.pool != 0U && a.slots > forward.row_limit()), pool_bytes(a.pool ? forward.pool_bytes() : 0U), hist(a.slots), d1_prefix(a.slots),
           logits(forward, forward.model().config.vocab_size, a.slots), drafter(local_drafter), rank(rank_id), draft_ranks(ranks) {
         step_rows.reserve(fwd.row_limit());
         refresh_pool();
@@ -4590,6 +4650,7 @@ struct CohortEngineOps {
     const std::uint64_t pool_bytes;
     std::atomic<std::uint64_t> pool_free_bytes{0};
     std::vector<std::vector<std::uint32_t>> hist;  // the ids each slot's state holds, positions [0, position)
+    std::vector<bool> d1_prefix;  // only the paired ordinary D1 route may re-enter D1 on a continuation
     std::vector<BatchRow> step_rows;
     StepProfile profile{};  // the native route's per-row-count step profile (printed at stop)
     // time between consecutive steps: busy gaps split into DSpark drafting, prompt prefill and the host residual (the
@@ -4684,6 +4745,7 @@ struct CohortEngineOps {
             refresh_pool();
         }
         hist.at(slot).clear();
+        d1_prefix.at(slot) = false;
         if (active.size() <= slot) active.resize(static_cast<std::size_t>(slot) + 1U, false);
         if (!active[slot]) active[slot] = true, ++active_n;
     }
@@ -4691,6 +4753,7 @@ struct CohortEngineOps {
         fwd.release(slot);
         refresh_pool();
         hist.at(slot).clear();
+        d1_prefix.at(slot) = false;
         if (slot < active.size() && active[slot]) {
             active[slot] = false;
             if (--active_n == 0U) gaps.mark_idle();
@@ -4753,6 +4816,7 @@ struct CohortEngineOps {
             const auto out = device.run(slot, prompt, strix::deepseek41::PrefixLookup{}, {}, 0U, {}, false, nullptr,
                                         &logits.prompt());
             h = prompt;
+            d1_prefix.at(slot) = out.reusable_d1;
             seed(slot, out.seed);
             dog.progress();
             return out.next_token;
@@ -4776,7 +4840,10 @@ struct CohortEngineOps {
         }
         if (used < tokens.size()) {
             const auto rest = tokens.subspan(used);
-            const auto out = device.continue_slot(slot, h, rest, logits.prompt());
+            const auto out = device.continue_slot(slot, h, rest, logits.prompt(), d1_prefix.at(slot));
+            d1_prefix.at(slot) = out.reusable_d1;
+            if (!out.route.empty())
+                std::fprintf(stderr, "cohort prefill slot %u: resume %u, route %s\n", slot, out.resume, out.route.c_str());
             next = out.next_token;
             tail = out.seed;
             h.insert(h.end(), rest.begin(), rest.end());
@@ -4806,6 +4873,7 @@ struct CohortEngineOps {
         const auto out = task->finish(&logits.prompt());
         task.reset();
         hist.at(slot) = task_prompt;
+        d1_prefix.at(slot) = out.reusable_d1;
         seed(slot, out.seed);
         dog.progress();
         next = out.next_token;
@@ -4814,18 +4882,25 @@ struct CohortEngineOps {
     void prefill_cancel(std::uint32_t slot) {
         if (task && task_slot == slot) task.reset();
     }
-    // The slot's whole attention state at its position (the shared KV home's lane state on this rank).
+    // The cohort checkpoint stays in the rank's KV owner. Keep its origin beside
+    // canonical attention bytes, independent of the native prefix cache's block keys.
+    struct Checkpoint {
+        strix::deepseek41::AttentionState state;
+        bool d1;
+    };
     strix::session::RankState capture(std::uint32_t slot) {
         auto st = fwd.export_state(slot);
         st.tokens = hist.at(slot);
         const std::uint64_t bytes = st.bytes() + st.tokens.size() * 4U;
-        return {std::make_shared<const strix::deepseek41::AttentionState>(std::move(st)), bytes};
+        return {std::make_shared<const Checkpoint>(std::move(st), d1_prefix.at(slot)), bytes + sizeof(bool)};
     }
     bool restore(std::uint32_t slot, const strix::session::RankState& state, std::uint64_t rows) {
-        const auto& st = *static_cast<const strix::deepseek41::AttentionState*>(state.owner.get());
+        const auto& saved = *static_cast<const Checkpoint*>(state.owner.get());
+        const auto& st = saved.state;
         if (st.position != rows || st.tokens.size() != rows || fwd.capacity(slot) <= st.position) return false;
         fwd.import_state(slot, st);
         hist.at(slot) = st.tokens;
+        d1_prefix.at(slot) = saved.d1;
         return true;
     }
 };
@@ -5190,7 +5265,9 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
                 strix::deepseek41::pair_defaults::profile_resolution(), o, top, strix::device::hip_cost_device_identity(), true);
             if (why.empty() && admitted.prefill_rows < top)
                 why = "capacity " + std::to_string(admitted.prefill_rows) + " rows below the band's " + std::to_string(top) + ": longer prompts are cut";
-            if (why.empty() && (!admitted.prefix_dir.empty() || !admitted.session_dir.empty())) why = "disk tier: band prompts keep the previous route";
+            if (why.empty() && !admitted.session_dir.empty()) why = "session directory: band prompts keep the previous route";
+            if (why.empty() && !admitted.prefix_dir.empty() && (!admitted.prefix_inrun || admitted.prefix_inrun_reach))
+                why = "prefix directory requires aligned in-run snapshots for D1";
             std::fprintf(stderr, "rank %u: served prefill band %u..%u tokens: %s%s\n", rank, band.min, top,
                          why.empty() ? "geometry admitted" : "DECLINED: ", why.c_str());
             if (!why.empty())

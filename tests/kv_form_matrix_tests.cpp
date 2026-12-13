@@ -795,10 +795,10 @@ void paged_inkling_policy() {
     using strix::inkling2::mini_kv_paged;
     using strix::kv::Form;
     using strix::serve::resident_draft_graph_kv_supported;
-    check(resident_draft_graph_kv_supported(Form::bf16, false, false, true), "CUDA linear BF16 admits draft/verify");
-    check(!resident_draft_graph_kv_supported(Form::int8_token, true, false, true),
+    check(resident_draft_graph_kv_supported(Form::bf16, false, false, true, false), "CUDA linear BF16 admits draft/verify");
+    check(!resident_draft_graph_kv_supported(Form::int8_token, true, false, true, true),
           "CUDA quantized paged KV declines the chained draft/verify graph");
-    check(!resident_draft_graph_kv_supported(Form::bf16, false, true, true),
+    check(!resident_draft_graph_kv_supported(Form::bf16, false, true, true, false),
           "mapped host KV declines the chained draft/verify graph");
     using strix::serve::resident_draft_graph_kv_admits;
     const bool chain_probe = strix::serve::cuda_paged_quantized_kv_probe();
@@ -810,6 +810,7 @@ void paged_inkling_policy() {
               "CUDA compressed draft/verify requires a paged row-split probe");
         check(resident_draft_graph_kv_supported(form, true, false, true, true) ==
                   (chain_probe && strix::serve::resident_kv_windows_supported(form, true, false)) &&
+              !resident_draft_graph_kv_supported(form, true, false, true, false) &&
               !resident_draft_graph_kv_supported(form, true, true, true, true),
               "CUDA compressed graph resolves the explicit probe and respects the host-tail veto");
     }

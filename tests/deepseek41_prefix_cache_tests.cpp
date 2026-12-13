@@ -710,6 +710,58 @@ void test_route_pin() {
     fs::remove_all(dir);
 }
 
+void test_d1_prefix() {
+    std::mt19937 rng(44);
+    const auto dir = fresh_dir("d1-prefix");
+    const auto tokens = random_tokens(1100, rng);
+    auto a = synthetic(tokens, 512U), b = synthetic(tokens, 768U), c = synthetic(tokens, 1024U);
+    a.prompt_route = b.prompt_route = c.prompt_route = ds::kPrefixD1;
+    a.next_token = ds::kPrefixUnknownNextToken;
+    const auto layer = std::find_if(c.layers.begin(), c.layers.end(), [](const auto& l) { return l.owns_kv; });
+    expect(layer != c.layers.end(), "D1 fixture owns compressed entries");
+    if (layer == c.layers.end()) return;
+    {
+        auto opts = disk_options(dir);
+        bool peer = true;
+        opts.disk_admission = [&](bool local) { return peer && local; };
+        ds::PrefixCache cache(opts);
+        const auto first = cache.insert_tiers(a, 0U);
+        expect(first.ram && first.disk, "D1 checkpoint stored in both tiers");
+        expect(cache.lookup(tokens).resume == 0U && cache.lookup(tokens, 9U, false, 1U).resume == 0U,
+               "neither native nor prompt-tile prefixes alias D1");
+        const auto hit = cache.lookup(tokens, 9U, false, ds::kPrefixD1);
+        expect(hit.route == ds::kPrefixD1 && hit.resume == 512U && !hit.disk, "D1 suffix finds an in-run checkpoint");
+        expect(cache.lookup(a.tokens, 9U, false, ds::kPrefixD1).resume == 0U, "in-run checkpoint lacks a whole-hit token");
+        expect(cache.state(tokens, hit.resume, hit.key, hit.route).digest(true) == a.digest(true), "D1 RAM state round trip");
+        layer->kv[0] ^= 1U;
+        expect(!cache.insert(c, 9U), "different compressed bytes cannot extend the same token prefix");
+        layer->kv[0] ^= 1U;
+        peer = false;
+        expect(!cache.insert(b, 7U), "a peer declining shared blocks also vetoes local retention");
+        peer = true;
+        const auto extension = cache.insert_tiers(b, 7U);
+        expect(extension.ram && extension.disk, "a nonzero root can extend an existing disk chain");
+        expect(cache.lookup(b.tokens, 9U, false, ds::kPrefixD1).resume == 768U &&
+               cache.lookup(b.tokens, 9U, true, ds::kPrefixD1).resume == 512U, "sampling still needs a nonempty suffix");
+        cache.flush();
+    }
+    {
+        ds::PrefixCache cache(disk_options(dir));
+        const auto hit = cache.lookup(tokens, 9U, false, ds::kPrefixD1);
+        expect(hit.resume == 768U && hit.disk && hit.logits_fnv == 7U && cache.stats().disk_dropped == 0U,
+               "D1 chain survives restart");
+        layer->idx_keys[0] ^= 1U;
+        expect(!cache.insert(c, 9U), "disk-only overlap checks index bytes before RAM or disk acceptance");
+        layer->idx_keys[0] ^= 1U;
+        const auto restored = cache.load(tokens, hit.resume, hit.key, hit.route);
+        expect(restored.prompt_route == ds::kPrefixD1 && restored.digest(true) == b.digest(true),
+               "failed overlap leaves the entire previously cached state intact");
+        expect(cache.insert(c, 9U), "consistent extension after disk-only restore");
+        cache.flush();
+    }
+    fs::remove_all(dir);
+}
+
 // The namespace covers the bit-relevant configuration: overlay file content, CB4, trellis pack/sites, decode identity;
 // a disk tier written under one namespace is not reused under another (nor by code without a namespace).
 // DAYAUDIT 1 (P0): a stored state is only reusable when the continuation from it computes what a cold run computes.
@@ -817,6 +869,13 @@ void test_namespace() {
                           "STRIX_DS41_FP16_CACHE", "STRIX_DS41_FP16_CACHE_READONLY", "STRIX_DS41_FAST_ATTN", "STRIX_DS41_FAST_MOE", "STRIX_DS41_FAST_I4", "STRIX_DS41_FAST_I4_SCOPE"})
         unsetenv(v);
     const auto base = ds::prefix_namespace_from_env(false);
+    const auto d1 = ds::prefix_namespace_from_env(false, true);
+    const auto tp_prefill = ds::prefix_namespace_for_layout(false, true);
+    const auto tp_d1 = ds::prefix_namespace_for_layout(false, true, true);
+    expect(tp_prefill.tag != base.tag && tp_prefill.tag != d1.tag && tp_d1.tag != tp_prefill.tag && tp_d1.tag != d1.tag,
+           "independent expert TP and D1 prefill have distinct cache identities");
+    expect(d1.tag != base.tag && d1.text.find("ds41-d1-prefix-v1") != std::string::npos &&
+           d1.tag == ds::prefix_namespace_from_env(false, true).tag, "D1 cache namespace is deterministic and versioned");
     expect(base.text == ds::prefix_namespace_from_env(false).text && base.tag.size() == 16U, "namespace: deterministic, 16-digit tag");
     setenv("STRIX_DS41_PREFILL_BF16_ATTN", "1", 1);
     const auto bf16 = ds::prefix_namespace_from_env(false);
@@ -1239,6 +1298,7 @@ int main() {
     test_disk();
     test_forget_both_tiers();
     test_route_pin();
+    test_d1_prefix();
     test_continuation_decline();
     test_complete_asset_keys();
     test_namespace();

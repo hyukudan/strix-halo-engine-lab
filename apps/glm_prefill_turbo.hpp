@@ -68,7 +68,7 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
     const char* why = selected && row && row->status == strix::profile::Status::explicit_env
         ? "explicit opt-in; wider qualification not implied"
         : selected && row && row->status == strix::profile::Status::unqualified
-        ? "provisional long band: unqualified benchmark opt-in (--allow-pending)"
+        ? "unqualified benchmark opt-in (--allow-pending)"
         : selected ? "matched 8060S USB4 TP2 ladder row"
         : !work.pair_ready && work.prompt > kPrefillBandMaxPrompt ? "outside measured execution: prompt above the FAST band"
         : !work.pair_ready ? "outside measured execution: pair device / link / layout / prompt route"
@@ -76,8 +76,8 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
         : !measured_prefill_switches(e, env) ? "outside measured execution: prefill composition"
         : work.rows != kTurboPrefillRows ? "outside measured execution: chunk"
         : work.lanes != 1 ? "outside measured execution: lanes" : "no ladder row applies";
-    std::fprintf(stderr, "rank %u glm-pf-wmma-x profile=%s prompt=%llu chunk=%u scratch=%s effective=%s (%s)\n",
-                 rank, profile, static_cast<unsigned long long>(work.prompt), work.rows,
+    std::fprintf(stderr, "rank %u glm-pf-wmma-x profile=%s prompt=%llu chunk=%u lanes=%u scratch=%s effective=%s (%s)\n",
+                 rank, profile, static_cast<unsigned long long>(work.prompt), work.rows, work.lanes,
                  work.routed_scratch ? "routed" : "full", selected ? "wmma" : "exact-cores", why);
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e)) return;
     if (row != nullptr && !row->ladder.empty()) std::fprintf(stderr, "rank %u %s\n", rank, row->ladder.c_str());

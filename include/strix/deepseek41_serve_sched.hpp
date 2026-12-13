@@ -217,6 +217,11 @@ template <class Predict>
     if (o.idle_whole && !o.legacy_units && o.service_ms > 0.0 && !decoding && !others_waiting) return 0U;
     return o.target_ms() > 0.0 ? std::max(1U, predict(o.target_ms())) : o.unit_budget;
 }
+// A solitary prompt's first tick. A positive prediction stands for any bounded-unit
+// budget. Both the row limit and the unit budget must permit a whole run.
+[[nodiscard]] inline bool whole_idle_tick(const Options& o, std::size_t rows) {
+    return row_budget(o, true) >= rows && tick_budget(o, false, false, [](double) { return 1U; }) == 0U;
+}
 template <class Predict>
 [[nodiscard]] std::uint32_t unit_budget(const Options& o, Predict predict) {
     return o.target_ms() > 0.0 ? std::max(1U, predict(o.target_ms())) : o.unit_budget;

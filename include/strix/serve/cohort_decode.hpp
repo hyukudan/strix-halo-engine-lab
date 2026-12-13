@@ -580,6 +580,9 @@ public:
     // them was kept. Default false: never called.
     [[nodiscard]] virtual bool reads_window_rows() const { return false; }
     [[nodiscard]] virtual bool reads_mixed_window_rows() const { return reads_window_rows(); }
+    // A device sampler may decide a whole window without exposing its logits. Host policies require
+    // read_row_logits for every reachable row, with the same FP32 scores as a one-row verify.
+    [[nodiscard]] virtual bool reads_host_window_rows() const { return false; }
     // Zero means the route retains every scored row in its ordinary round.
     // A nonzero limit permits sampled windows when the round fits one score image.
     [[nodiscard]] virtual std::uint32_t max_scored_verify_rows() const { return 0U; }
@@ -939,11 +942,10 @@ struct CohortRequest {
     // Retained prefixes: reuse = may start from the backend's retained prefix (restore); retain = the finished
     // request's committed tokens are offered to the backend (capture).
     bool reuse = true, retain = true;
-    // Output selection (JSON constraint, thinking budget): a shared selection transaction (null = plain greedy or
-    // sampling). selection_reads_logits = false: the policy is decided from the rows' greedy ids
-    // (select_greedy_window), the lane keeps its drafts. true: it reads the lane's final logits, so the lane runs one
-    // row per step and the backend must read final logits. Greedy requests only. A policy refusal
-    // (MtpSelectionError) ends the request with that error.
+    // Output selection (JSON constraint, thinking budget, logit transform). The transaction owns any sampling.
+    // With selection_reads_logits the policy reads each reached row's scores on a reads_host_window_rows
+    // backend, or runs one row per step with read_final_logits. Otherwise it selects from greedy ids.
+    // A policy refusal (MtpSelectionError) ends the request with that error.
     std::shared_ptr<MtpSelectionTransaction> selection = {};
     bool selection_reads_logits = false;
     // (Appended last, so positional initialisers of the leading fields stay valid.)
@@ -1526,6 +1528,10 @@ public:
     // Gap-bounded pieces whose predicted pass + decode round exceeded prompt_gap_ms (the floor or an indivisible piece
     // was the only choice), and the largest predicted excess (ms).
     [[nodiscard]] bool visible_prefill() const noexcept { return config_.visible_prefill; }
+    [[nodiscard]] bool host_selection_windows() const {
+        return config_.max_draft != 0U && backend_.rows_per_round() > 1U &&
+            backend_.reads_host_window_rows() && (config_.context_draft || backend_.device_drafts());
+    }
     [[nodiscard]] std::uint64_t gap_overshoots() const noexcept { return gap_overshoots_; }
     [[nodiscard]] double gap_overshoot_ms() const noexcept { return gap_overshoot_ms_; }
     // Lone-lane speculation (CohortConfig::lane_speculation): speculator steps run, hand-overs to the round

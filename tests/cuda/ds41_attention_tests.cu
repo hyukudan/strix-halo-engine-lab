@@ -857,6 +857,11 @@ void state_handoff(unsigned end, unsigned H, unsigned QA, unsigned max_positions
     ok = ok && same_state(back, exported, true, tag + " round trip") && sd::serialize_attention_state(back) == bytes;
     {  // the capture into the serialized bytes: whole range and a sub-range, last row known or not, 1 or default threads
         ca::ExportCapture cap;
+        const auto metadata = cap.pinned_bytes();
+        cap.reserve(65537);
+        ok = ok && metadata > 0 && cap.capacity() == 131072 &&
+             cap.pinned_bytes() == metadata + 131072 &&
+             cap.pinned_bytes() == ca::ExportCapture::reservation_bytes(65537);
         ok = ok && capture_matches(run_a, cap, 0, end, p0, last - 1, tokens, 0, tag);
         ok = ok && capture_matches(run_a, cap, 1, end, p0, ca::AttentionState::kNoLastRow, tokens, 1, tag);
         ok = ok && capture_matches(run_a, cap, 0, 3, p0, last - 1, tokens, 2, tag);

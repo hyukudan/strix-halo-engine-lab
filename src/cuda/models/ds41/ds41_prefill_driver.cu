@@ -778,9 +778,12 @@ struct CudaPrefill::Impl {
     std::size_t run_buffer_bytes = 0;  // the run-only row / chunk buffers (released between a run and the next)
     std::string last_residency;        // JSON of the last decode_residency()
     // CUDA graphs of the layer segments (options.graphs): A and B per layer, captured for one T
+    struct Seq;
     struct Graphs {
         std::uint32_t T = 0;
+        const Seq* context = nullptr;
         const void* engram = nullptr;
+        bool fast_attention = false;
         std::vector<cudaGraphExec_t> a, b;
         std::vector<ExpertWeights> b_weights;
         void clear() {
@@ -790,6 +793,8 @@ struct CudaPrefill::Impl {
             b.clear();
             b_weights.clear();
             T = 0;
+            context = nullptr;
+            engram = nullptr;
         }
         ~Graphs() { clear(); }
     } graphs;
@@ -1217,8 +1222,11 @@ struct CudaPrefill::Impl::Decode {
     std::unique_ptr<std::ifstream> check_file;
     bool pf_pending = false;
     std::uint32_t pf_position = 0, pf_token = 0;
-    void drain_engram() {
+    void cancel_pending_engram(Impl& m) {
         if (engram_io) engram_io->wait_idle();
+        // Both R1 lookahead and explicit prefetch push one predicted token.
+        // Retire that push while the selected slot still owns its hasher.
+        if (pf_pending) m.hasher->truncate(m.seq0().last_T);
         pf_pending = false;
         check_offsets.clear();  // a dropped job's records are never re-read against the next job's rows
         check_outs.clear();
@@ -1465,6 +1473,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     m.engram_reader = std::make_unique<FileReader>(gguf, o.engram_direct, o.engram_threads, o.weight_read);
     m.model = std::make_unique<deepseek41::TargetModel>(deepseek41::validate_target(m.file->info()));
     m.plan = ds41::attn::plan_from_contract(m.model->layers);
+    require(o.pass_rows != 0U || at::decode_selection_fits(m.plan, o.first_layer, o.end_layer, o.max_positions),
+            "context exceeds the short index selector capacity (512K entries per source); use bounded prefill for long contexts");
     m.split = c.n_routed_experts / 2U;
     m.moe_shape = {c.hidden_size, c.moe_intermediate_size, c.n_routed_experts, c.num_experts_per_tok, static_cast<float>(c.swiglu_limit)};
 
@@ -2388,7 +2398,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
     auto& m = *impl_;
     require(!m.o.decode_only, "run() on a decode_only object (it has no prefill buffers)");
     require(m.sequence == 0U, "run() on sequence slot 0 only (its prefill graphs read slot 0's attention state)");
-    if (m.dec) m.dec->drain_engram();  // a prefetch of the previous sequence's next token
+    if (m.dec) m.dec->cancel_pending_engram(m);
     if (m.decode_mode) {  // undo decode_residency(): the run's tiers and buffers (the decode graphs held their addresses)
         STRIX_CUDA_CHECK(cudaDeviceSynchronize());
         m.graphs.clear();
@@ -2633,10 +2643,13 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
     auto& G = m.graphs;
     if (use_graphs) {
         const void* ebase = Q->engram_host.get();
-        if (G.T != T || G.engram != ebase) {
+        // A one-item batch chooses its own context and effective attention arithmetic.
+        if (G.T != T || G.context != Q || G.engram != ebase || G.fast_attention != fa) {
             G.clear();
             G.T = T;
+            G.context = Q;
             G.engram = ebase;
+            G.fast_attention = fa;
             G.a.assign(c.num_hidden_layers, nullptr);
             G.b.assign(c.num_hidden_layers, nullptr);
             G.b_weights.assign(c.num_hidden_layers, {});
@@ -3753,7 +3766,7 @@ void CudaPrefill::set_sequences(std::uint32_t count) {
     require(count >= 1U, "at least one sequence slot");
     require(m.sequence == 0U, "set_sequences with slot 0 selected");
     if (m.dec) {
-        m.dec->drain_engram();
+        m.dec->cancel_pending_engram(m);
         const auto slots = std::max<std::size_t>(1, m.sequences.size());
         if (count != slots) {
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
@@ -3779,7 +3792,7 @@ void CudaPrefill::select_sequence(std::uint32_t slot) {
     auto& m = *impl_;
     require(slot < std::max<std::size_t>(m.sequences.size(), 1U), "no such sequence slot");
     if (slot == m.sequence) return;
-    if (m.dec) m.dec->drain_engram();                   // a prefetch belongs to the selected sequence's next token
+    if (m.dec) m.dec->cancel_pending_engram(m);
     STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));      // nothing still reads the selected slot's buffers
     m.swap_sequence(m.sequences[m.sequence]);           // the selected slot back into its entry
     m.swap_sequence(m.sequences[slot]);                 // the new one into the fields
@@ -3790,7 +3803,7 @@ std::uint32_t CudaPrefill::sequence() const noexcept { return impl_->sequence; }
 
 void CudaPrefill::reset_sequence() {
     auto& m = *impl_;
-    if (m.dec) m.dec->drain_engram();
+    if (m.dec) m.dec->cancel_pending_engram(m);
     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
     m.seq0().attn->reset(m.st);
     STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
@@ -3815,7 +3828,7 @@ void import_state_long(CudaPrefill::Impl& m, const deepseek41::AttentionState& s
     for (const auto token : state.tokens) require(token < m.cfg.vocab_size, "import_state token outside vocabulary");
     for (auto l = m.o.first_layer; l < m.o.end_layer; ++l)
         require(!m.plan[l].owns_index || state.layers[l].topk_known, "import_state needs known producer selections");
-    if (m.dec) m.dec->drain_engram();
+    if (m.dec) m.dec->cancel_pending_engram(m);
     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
     if (m.o.cone) q.attn->set_decoder_row0(0U);
     q.attn->import_state(state, m.st);
@@ -3850,7 +3863,7 @@ void CudaPrefill::import_state(const deepseek41::AttentionState& state) {
     if (m.o.pass_rows != 0U) return import_state_long(m, state);  // a long-context object: continued by extend()
     require(state.position >= 1U && state.position < m.o.max_positions, "imported position 1..max_positions - 1");
     require(state.tokens.size() == state.position, "imported state: tokens of every position");
-    if (m.dec) m.dec->drain_engram();
+    if (m.dec) m.dec->cancel_pending_engram(m);
     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
     m.seq0().attn->import_state(state, m.st);
     // the index sources' last selection is not imported: the next step selects again

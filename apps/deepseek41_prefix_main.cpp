@@ -170,7 +170,7 @@ public:
             co.dir = rank_dir(a, rank);
             co.disk_budget_bytes = a.disk_mb << 20U;
             const auto identity = strix::session::CacheIdentity::from_loaded(a.model, strix::LoaderCapture::snapshot(), [&] {
-                return ds::prefix_namespace_from_env(batch_ && batch_->expert_tp(), prefill_->expert_tp()).text;
+                return ds::prefix_namespace_for_layout(batch_ && batch_->expert_tp(), prefill_->expert_tp()).text;
             });
             co.model_id = identity.state_key("layers=" + std::to_string(a.layers) + ";world=" + std::to_string(o.world) +
                                              ";rank=" + std::to_string(rank)).bytes;

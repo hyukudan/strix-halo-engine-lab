@@ -291,12 +291,13 @@ public:
         unsigned slot,at=0,units=0;std::vector<unsigned> prompt,ends;
     };
     bool has_cache()const{return retention.active;}
-    strix::deepseek41::PrefixLookup lookup(const std::vector<unsigned>&,bool=false){return {};}
+    bool aligned_prefix(unsigned)const{return false;}
+    strix::deepseek41::PrefixLookup lookup(const std::vector<unsigned>&,bool=false,bool=false){return {};}
     bool prepare(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){return true;}
     void forget(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){}
     strix::deepseek41::PrefixLookup settle(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup& hit,std::uint32_t,std::uint32_t){return hit;}
     bool admit(unsigned,bool=true){return retention.active;}
-    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){
+    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,bool=true){
         retention.capture(s,p,insert);
         witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
     PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){

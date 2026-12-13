@@ -1634,15 +1634,14 @@ PlannedPleEmbeddingLookupBackend::start(
     auto* source =
         source_;
     const auto helper_threads = policy_.cpu_helper_threads;
-    std::future<SparseLookupIoExecution> future;
+    std::future<ReadResult> future;
     if (missing_count) future = std::async(
             std::launch::async,
-            [plan, source, helper_threads]() mutable {
-                if (helper_threads)
-                    return execute_sparse_lookup_io_plan(plan, *source, helper_threads);
-                return execute_sparse_lookup_io_plan(
-                    plan,
-                    *source);
+            [work = std::move(plan), source, helper_threads]() mutable {
+                auto execution = helper_threads
+                    ? execute_sparse_lookup_io_plan(work, *source, helper_threads)
+                    : execute_sparse_lookup_io_plan(work, *source);
+                return ReadResult{std::move(work.io_plan), std::move(execution)};
             });
 
     pending_.cached_slots = cached_slots;
@@ -1658,8 +1657,6 @@ PlannedPleEmbeddingLookupBackend::start(
         request.row_ids.begin(),
         request.row_ids.end(),
         pending_.row_ids.begin());
-    pending_.io_plan =
-        std::move(plan.io_plan);
     pending_.future =
         std::move(future);
     pending_.active = true;
@@ -1690,9 +1687,9 @@ void PlannedPleEmbeddingLookupBackend::finish(
         std::move(pending_);
     pending_ = {};
 
-    const auto execution = current.future.valid() ? current.future.get() : SparseLookupIoExecution{};
-    if (execution.operation_payloads.size() !=
-        current.io_plan.size()) {
+    const auto result = current.future.valid() ? current.future.get() : ReadResult{};
+    const auto& execution = result.execution;
+    if (execution.operation_payloads.size() != result.io_plan.size()) {
         throw std::logic_error(
             "planned PLE execution payload count mismatch");
     }
@@ -1708,12 +1705,9 @@ void PlannedPleEmbeddingLookupBackend::finish(
             source_row = cache_bytes_.data() + cached * static_cast<std::size_t>(current.row_bytes);
 
         for (std::size_t operation_index = 0;
-             source_row == nullptr && operation_index <
-                current.io_plan.size();
+             source_row == nullptr && operation_index < result.io_plan.size();
              ++operation_index) {
-            const auto& operation =
-                current.io_plan[
-                    operation_index];
+            const auto& operation = result.io_plan[operation_index];
             if (row <
                     operation.first_row ||
                 row >=

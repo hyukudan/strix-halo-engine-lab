@@ -12,7 +12,7 @@ void CudaEngine::Impl::reset() {
     CK(cudaStreamSynchronize(s));
     committed = 0;
     last_rows = 0;
-    d8_end = 0;
+    e4m3_valid_end = q4_valid_end = 0;
 }
 
 void CudaEngine::Impl::upload_step(StepUpload* dst, const StepUpload& in, std::size_t bytes) {
@@ -246,7 +246,7 @@ RowsOut CudaEngine::Impl::forward_step_program(std::uint32_t token) {
 
 // The window after its inputs are on the device (d_pos, d_ids): replay (or capture) the trunk graph of (rows, want).
 RowsOut CudaEngine::Impl::run_rows(std::uint32_t rows, LogitRows want) {
-    if (shadow_on() && d8_end != committed) throw std::logic_error("forward_rows: decode shadow (decode_attn8 / decode_nvfp4) behind the committed prefix (window_prologue not run)");
+    if (shadow_on() && decode_valid_end() != committed) throw std::logic_error("forward_rows: decode shadow behind the committed prefix (window_prologue not run)");
     const std::uint32_t key = rows * 4 + static_cast<std::uint32_t>(want) + (tree_mode ? 1u << 16 : 0u);  // tree graphs keyed apart
     const auto enqueue = [&] { trunk(rows, want); };
     const bool replay = graphs_on &&
@@ -268,9 +268,9 @@ void CudaEngine::Impl::commit_rows(std::uint32_t kk) {
     if (kk > 0) {
         CK(cc::gdn_commit(gd, commit_layers.data(), static_cast<std::uint32_t>(commit_layers.size()), last_rows, kk, d_parity, s));
     }
-    // decode_attn8: the window's rows were quantised into the shadow right after kv_store (attn_mixer), so the committed
+    // The window's rows were quantised into the decode shadow right after kv_store (attn_mixer), so the committed
     // prefix stays mirrored when the shadow was current at the window start (window_prologue catches up first).
-    if (shadow_on() && d8_end == committed) d8_end += kk;
+    if (shadow_on() && decode_valid_end() == committed) decode_valid_end() += kk;
     committed += kk;
     last_rows = 0;
 }
@@ -293,7 +293,7 @@ void CudaEngine::Impl::commit_path(const strix::spec::PathCommit& pc) {
             for (std::uint32_t l = 0; l < c.layers; ++l)
                 if (L[l].attn) CK(cc::kv_shadow_e4m3(ad, kc[l], vc[l], pf.sh[l], to, 1, s));
     }
-    if (decode8_on() && d8_end == committed) d8_end += pc.accepted;
+    if (decode8_on() && e4m3_valid_end == committed) e4m3_valid_end += pc.accepted;
     committed += pc.accepted;
     last_rows = 0;
     last_tree = false;
@@ -508,13 +508,14 @@ void CudaEngine::Impl::commit_slots(const std::uint32_t* accept) {
 void CudaEngine::Impl::decode8_catch_up() {
     if (q4_on()) q4_init();
     else pf_shadow_init();
-    if (d8_end >= committed) return;
+    auto& valid_end = decode_valid_end();
+    if (valid_end >= committed) return;
     for (std::uint32_t l = 0; l < c.layers; ++l) {
         if (!L[l].attn) continue;
-        if (q4_on()) CK(cc::kv_shadow_nvfp4(ad, kc[l], vc[l], q4[l], d8_end, committed - d8_end, s));
-        else CK(cc::kv_shadow_e4m3(ad, kc[l], vc[l], pf.sh[l], d8_end, committed - d8_end, s));
+        if (q4_on()) CK(cc::kv_shadow_nvfp4(ad, kc[l], vc[l], q4[l], valid_end, committed - valid_end, s));
+        else CK(cc::kv_shadow_e4m3(ad, kc[l], vc[l], pf.sh[l], valid_end, committed - valid_end, s));
     }
-    d8_end = committed;
+    valid_end = committed;
 }
 
 const Config& CudaEngine::config() const { return p_->c; }

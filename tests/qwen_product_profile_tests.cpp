@@ -209,7 +209,7 @@ void product() {
                 lever.name == "decode_f32_residual" || lever.name == "qsa_decode_split_k" ||
                 lever.name == "q8_bf16" || lever.name == "moe_bf16_code" || lever.name == "hc_inject_norm" ||
                 lever.name == "hc_down_i8" || lever.name == "q8_decode_layout" || lever.name == "decode_iu4" ||
-                lever.name == "index_score_wmma" || lever.name == "qsa_attend_tr8" || lever.name == "qsa_union_cap" ||
+                lever.name == "index_score_wmma" || lever.name == "qsa_attend_tr8" || lever.name == "qsa_kv_f16v" || lever.name == "qsa_union_cap" ||
                 lever.name == "integer_lm_head" || lever.name == "moe_h32_image" || lever.name == "moe_expert_gemm" ||
                 lever.name == "moe_wmma_bf16" || lever.name == "prompt_packet" || exact_off),
             "FAST table lists runnable prefill and decode candidates: " + std::string(lever.name));
@@ -984,6 +984,20 @@ void rot_lut_pack_opt_in() {
           "the environment names a pack; two packs never share a fingerprint");
     const auto both = dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, fast), env_b});
     check(both.options.rot_lut_pack == pack_a, "the command line wins over the environment");
+    // The pack evaluation of prompt rows (STRIX_ROT_LUT_PREFILL, strix/moe_rot_lut_prompt_plan.hpp): opt-in, its own
+    // identity in the fingerprint, refused without a pack.
+    const Env prompt_on{{"STRIX_ROT_LUT_PREFILL", "1"}}, prompt_off{{"STRIX_ROT_LUT_PREFILL", "0"}};
+    const auto pack_prompt = dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, fast), prompt_on});
+    check(cli.options.product_profile.rot_lut_prompt_identity.empty() &&
+              pack_prompt.options.product_profile.rot_lut_prompt_identity == "moe-rotlut-f16-prompt-v1" &&
+              pack_prompt.options.product_profile.rot_lut_pack_identity == cli.options.product_profile.rot_lut_pack_identity &&
+              pack_prompt.options.product_profile.fingerprint() != cli.options.product_profile.fingerprint(),
+          "pack prompt rows are opt-in and never share a fingerprint with stored-weight prompt rows");
+    const auto pack_prompt_off = dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, fast), prompt_off});
+    check(pack_prompt_off.options.product_profile.rot_lut_prompt_identity.empty() &&
+              pack_prompt_off.options.product_profile.fingerprint() == cli.options.product_profile.fingerprint(),
+          "the switch off is the pack's own fingerprint");
+    refuses([&] { (void)dc::initialize_prefill_config({with({}, fast), prompt_on}); }, "requires a rot-lut pack");
     const auto turbo = pr::resolve(pr::Name::turbo, {{}, lookup(none)});
     check(dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, turbo), {}}).options.rot_lut_pack == pack_a,
           "TURBO admits the switch");

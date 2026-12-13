@@ -252,14 +252,15 @@ ernie::ReferenceRows project_oracle_head(const ernie::ReferenceRows& rows, const
         [&](std::span<float> matrix, std::size_t offset) { read("lm_head.weight", matrix, offset); },
         [&](std::span<const float> weight, ernie::ReferenceRows& logits, std::size_t col) {
             if (batch) {
-                batch->column(weight, logits, col);
+                batch->columns(weight, logits, col);
             } else if (opts.row_sweep) {
                 for (std::size_t row = 0; row < rows.size(); ++row)
-                    logits[row][col] = sweep.run(weight.data(), rows[row].data(), static_cast<std::uint32_t>(weight.size()));
+                    sweep.matvec(weight.data(), rows[row].data(), shape.hidden, logits[row].data() + col,
+                                 weight.size() / shape.hidden);
             } else {
                 for (std::size_t row = 0; row < rows.size(); ++row) logits[row][col] = core::dot_f32(weight, rows[row]);
             }
-        });
+        }, batch ? batch->block_size() : (opts.row_sweep ? sweep.tile_rows : 1U));
 }
 
 void run_oracle(std::vector<std::uint32_t> ids, const Options& opts, const fs::path& folder,
@@ -400,7 +401,8 @@ void run_oracle(std::vector<std::uint32_t> ids, const Options& opts, const fs::p
         {"bos", opts.bos}, {"first_layer", std::uint64_t{opts.start_layer}}, {"end_layer", std::uint64_t{opts.end_layer}},
         {"cache_prefix", opts.resume.generic_string()}, {"threads", std::uint64_t{opts.threads}},
         {"cache_mib", std::uint64_t{opts.cache_mib}}, {"positions", std::uint64_t{targets.size()}},
-        {"linear_isa", strix::cpu::isa_name(kernel.isa)}, {"order", opts.row_sweep ? "row-sweep" : "ordered-fma"}, {"parallel_mla", opts.parallel_mla},
+        {"linear_isa", strix::cpu::isa_name(opts.row_sweep ? strix::cpu::chunk16_kernel().isa : kernel.isa)},
+        {"order", opts.row_sweep ? "row-sweep" : "ordered-fma"}, {"parallel_mla", opts.parallel_mla},
         {"table_mxfp4", opts.decode.table_mxfp4},
         {"mean_nll", loss / count}, {"perplexity", std::exp(loss / count)}, {"top1_hit_rate", hits / count},
         {"unigram_nll", unigram / count}, {"uniform_nll", std::log(static_cast<double>(shape.vocab))},

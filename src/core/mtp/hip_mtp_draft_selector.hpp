@@ -54,7 +54,7 @@ __device__ __forceinline__ Partial choose_second(Partial a,const Partial b) {
 template<bool Second> __device__ __forceinline__ Partial combine(Partial a,const Partial b) {
     if constexpr(Second) return choose_second(a,b); else return choose(a,b);
 }
-template<bool Second> __device__ __forceinline__ void draft_argmax_finish_body(const Partial* partials,std::uint32_t count,
+template<bool Second, class Parts> __device__ __forceinline__ void draft_argmax_finish_body(Parts partials,std::uint32_t count,
     std::uint32_t step,std::uint32_t* slots,Reply* reply,std::uint32_t* halt,const spec::MtpDraftCut& cut,const spec::MtpDraftSchedule* schedule) {
     __shared__ Partial values[threads];
     const auto lane=static_cast<unsigned>(threadIdx.x);
@@ -89,19 +89,13 @@ template<bool Second> __device__ __forceinline__ void draft_argmax_finish_body(c
         __hip_atomic_store(&reply->completed,step+1U,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
-// One launch per depth for the argmax (R2-10): every block writes its partial and takes a ticket on `done`;
-// the block holding the last ticket folds the partials exactly as the former separate finish kernel did
-// (same array, same lane/stride order, same tree), so ids and probabilities are unchanged. It then rearms
-// `done` for the next depth (stream order separates launches).
-template<bool Second> __device__ __forceinline__ void reduce(float logit,const std::uint32_t* ids,
-    std::uint32_t rows,Partial* partials,std::uint32_t* done,std::uint32_t step,std::uint32_t* slots,Reply* reply,
-    std::uint32_t* halt,const spec::MtpDraftCut& cut,const spec::MtpDraftSchedule* schedule) {
+// One complete block, with the same reduction tree for local and distributed heads.
+template<bool Second> __device__ __forceinline__ Partial selector_block(float logit,const std::uint32_t* ids,
+    std::uint32_t rows) {
     __shared__ Partial values[threads];
     __shared__ float sums[threads];
-    __shared__ bool last;
     const auto lane=static_cast<unsigned>(threadIdx.x);
     const auto index=static_cast<std::uint64_t>(blockIdx.x)*threads+lane;
-    const std::uint32_t count=(rows-1U)/threads+1U;
     Partial value{0.0F,0,0,0,0.0F,-INFINITY};
     if(index<rows) {
         const auto loaded=strix::argmax::load(logit,ids?ids[index]:static_cast<std::uint32_t>(index));
@@ -109,6 +103,17 @@ template<bool Second> __device__ __forceinline__ void reduce(float logit,const s
     }
     auto best=strix::argmax::block_reduce<threads>(values,lane,value,[](const Partial& a,const Partial& b){return combine<Second>(a,b);});
     best.sum=block_sum(sums,value.valid && best.valid?expf(value.value-best.value):0.0F);
+    return best;
+}
+// One launch per depth for the argmax (R2-10). The last block to take
+// a ticket folds the partials in order and rearms done for the next depth.
+template<bool Second> __device__ __forceinline__ void reduce(float logit,const std::uint32_t* ids,
+    std::uint32_t rows,Partial* partials,std::uint32_t* done,std::uint32_t step,std::uint32_t* slots,Reply* reply,
+    std::uint32_t* halt,const spec::MtpDraftCut& cut,const spec::MtpDraftSchedule* schedule) {
+    __shared__ bool last;
+    const auto lane=static_cast<unsigned>(threadIdx.x);
+    const std::uint32_t count=(rows-1U)/threads+1U;
+    const auto best=selector_block<Second>(logit,ids,rows);
     if(!lane) {
         partials[blockIdx.x]=best;
         last=__hip_atomic_fetch_add(done,1U,__ATOMIC_ACQ_REL,__HIP_MEMORY_SCOPE_AGENT)==count-1U;

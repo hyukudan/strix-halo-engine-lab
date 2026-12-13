@@ -71,6 +71,7 @@
 #include "inkling2_mini_moe_cuda.hpp"
 #endif
 #include "strix/exec/step_lanes.hpp"
+#include "strix/dist/lockstep_hybrid.hpp"
 #include "strix/exec/width_graphs.hpp"
 
 namespace strix::inkling2 {
@@ -93,8 +94,16 @@ public:
         return sparse_pretile_ ? sparse_pretile_->view(layer) : mini_grouped::SparsePretile{};
     }
     void set_cooperative_slots(dist::coop::SlotHook* hook) {
-        if (hook && programs_.step_graphs()) throw std::logic_error("cooperative slots require eager execution");
+        if (hook && programs_.step_graphs() && !programs_.pair_graphs())
+            throw std::logic_error("cooperative slots require eager or paired execution");
+        if (programs_.pair_graphs() && hook != cooperative_slots_) programs_.invalidate_step_graph();
         cooperative_slots_ = hook;
+    }
+    void set_attention_columns(dist::lockstep::Bf16Columns* join, bool split_kv) {
+        if (join && !programs_.pair_graphs()) throw std::logic_error("column split requires paired replay");
+        if (programs_.pair_graphs()) programs_.invalidate_step_graph();
+        attention_columns_ = join;
+        split_kv_ = split_kv;
     }
 #else
     using Projection = MiniCudaDenseProjection;
@@ -2515,6 +2524,8 @@ private:
     lowprec::ExpertBatchDecodeCapability wide_expert_batch_decode_{};
 #if defined(__HIPCC__)
     dist::coop::SlotHook* cooperative_slots_ = nullptr;
+    dist::lockstep::Bf16Columns* attention_columns_ = nullptr;
+    bool split_kv_ = false;
     moe_core::HipGroupedWidthReceipt wide_grouped_width_receipt_;
 #endif
     bool gate_order_null_{};

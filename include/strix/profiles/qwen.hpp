@@ -103,6 +103,9 @@ struct Resolution {
     std::string decode_iu4_pack_identity{};
     // Content identity of a bound rot-lut pack (STRIX_ROT_LUT_PACK; empty = none).
     std::string rot_lut_pack_identity{};
+    // Identity of the pack evaluation of prompt rows (STRIX_ROT_LUT_PREFILL with a bound pack:
+    // strix::moe_rot_lut_prompt::kIdentity; empty = prompt rows read the stored experts).
+    std::string rot_lut_prompt_identity{};
     bool projected_quality = false;
     bool is_turbo() const { return profile == Name::turbo; }
     std::string versioned() const { return is_turbo() ? std::string(kTurboVersion) : std::string(name(profile)); }
@@ -114,6 +117,7 @@ struct Resolution {
         if (!decode_q4_pack_identity.empty()) h = ::strix::host_fnv::field(h, decode_q4_pack_identity);
         if (!decode_iu4_pack_identity.empty()) h = ::strix::host_fnv::field(h, "decode_iu4_pack:" + decode_iu4_pack_identity);
         if (!rot_lut_pack_identity.empty()) h = ::strix::host_fnv::field(h, "rot_lut_pack:" + rot_lut_pack_identity);
+        if (!rot_lut_prompt_identity.empty()) h = ::strix::host_fnv::field(h, "rot_lut_prompt:" + rot_lut_prompt_identity);
         if (onfly.rotated_a8) h = ::strix::host_fnv::field(h, ::strix::core::iu4r_a8::kIdentity);
         for (const auto& entry : entries) {
             if (entry.lever->omit_builtin_ladder && entry.value == entry.lever->builtin) continue;
