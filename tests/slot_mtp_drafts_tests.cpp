@@ -3,9 +3,10 @@
 // Invariant: whatever shares a packed forward (prompt pieces of other lanes, staged decode windows, partial accepts),
 // each lane's MTP chain sees exactly the lane's committed rows (id, position, trunk hidden, successor) on the lane's
 // own slot, so its drafts (alone or in the round) equal those of a lone chain fed the lane's committed sequence.
-#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
+#include "strix/serve/job_sampling.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/session/slot_book.hpp"
 
 #include <array>
@@ -350,7 +351,10 @@ void packed_policy_windows() {
             request.prompt = {id, id, id, id};
             request.max_tokens = 40;
             sv::LogitTransform policy{1.5, 0, 1, {{id, 3.0}, {id + 1U, 2.0}}};
-            request.selection = std::make_shared<sv::LogitTransformSelection>(policy, request.prompt);
+            // Mix greedy and seeded top-1 selections in the same round. Both must see only their own IDs.
+            const sv::SamplingParameters sampling{id == 7U ? 0.0 : 0.7, 1.0, 1, 0.0, 181U, true};
+            const auto sampler = sv::make_job_sampler(sampling, strix::SampledAcceptance::coupled);
+            request.selection = std::make_shared<sv::LogitTransformSelection>(policy, request.prompt, sampler);
             request.selection_reads_logits = true;
             decoder.submit(std::move(request));
         }
@@ -500,12 +504,12 @@ void wide_packed_ids_equal_solo(bool price_mixed_rows) {
 int main() {
     slot_book_contract();
     packed_cohort_drafts_equal_lone();
-    packed_policy_windows();
     wide_lone_prompt_window();
     grouped_wide_prompt_window();
     wide_draft_round(false);
     wide_draft_round(true);
     wide_packed_ids_equal_solo(false);
     wide_packed_ids_equal_solo(true);
+    packed_policy_windows();
     return 0;
 }
