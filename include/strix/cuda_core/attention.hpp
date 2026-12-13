@@ -56,6 +56,21 @@ private:
 cudaError_t kv_store(const AttentionDims& d, const float* k, const float* v, __nv_bfloat16* k_cache,
                      __nv_bfloat16* v_cache, const std::uint32_t* pos0_dev, std::uint32_t rows, cudaStream_t stream, const RowMap& rm = {});
 
+// The decode attention prologue in one launch: rmsnorm(q_src -> q, q_gain) when q_src != null, rmsnorm(k -> k, k_gain) in
+// place, rope_apply on q and k, then kv_store(k, v). Block (head, row) runs the norm_kernel<rms, NREG = 1> schedule (thread
+// t holds element t, the same square sum, block_sum256 tree and inverse), the rope_kernel pair rotation and the kv_store
+// RNE rounding, so q, k and both caches are bitwise those of the five launches. Views: q_src / q as rmsnorm's (rows x
+// d.heads x d.head_dim), k and v contiguous [rows][d.kv_heads][d.head_dim]. cudaErrorNotSupported, nothing launched, when
+// d.head_dim > 256 (the five launches still serve it) or the lever STRIX_CUDA_QK_ROPE_STORE=0.
+cudaError_t qk_norm_rope_kv_store(const AttentionDims& d, const float* q_src, const GroupedView& q_src_view,
+                                  const float* q_gain, float* q, const GroupedView& q_view, float* k, const float* k_gain,
+                                  const float* v, std::uint32_t rotary_dim, const float* cos_table, const float* sin_table,
+                                  float eps, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, const std::uint32_t* pos0_dev,
+                                  std::uint32_t rows, cudaStream_t stream, const RowMap& rm = {});
+// Lever state of qk_norm_rope_kv_store; test hook: -1 = follow the lever (default on), 0 = off, 1 = on.
+bool qk_rope_store_enabled();
+void qk_rope_store_set(int mode);
+
 // Token-tree commit (strix/spec/tree_window.hpp): copies the K and V row at index `from` to index `to` (every KV head) in each of
 // the `layers` single-session caches (bits copied, no conversion). One launch for all layers.
 constexpr std::uint32_t kMaxKvMoveLayers = 64;

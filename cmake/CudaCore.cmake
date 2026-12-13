@@ -162,6 +162,20 @@ if(MSVC)
     target_compile_options(cuda_core_nvfp4_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
 
+# Fused attention decode prologue (q/k rmsnorm + rope + K/V store): bitwise vs the five launches, eager and graph replays.
+add_executable(cuda_core_qk_rope_store_test ${_cc_root}/tests/cuda_core/qk_rope_store_test.cu)
+target_link_libraries(cuda_core_qk_rope_store_test PRIVATE strix_cuda_core_kernels)
+if(MSVC)
+    target_compile_options(cuda_core_qk_rope_store_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+endif()
+
+# One-row GDN window with the conv folded into the delta window: bitwise vs conv_pre + delta_window, eager and graph replays.
+add_executable(cuda_core_gdn_conv_fold_test ${_cc_root}/tests/cuda_core/gdn_conv_fold_test.cu)
+target_link_libraries(cuda_core_gdn_conv_fold_test PRIVATE strix_cuda_core_kernels)
+if(MSVC)
+    target_compile_options(cuda_core_gdn_conv_fold_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+endif()
+
 # Shared R1 MoE decode kernels over launch geometries (columns per warp, runs in flight): bits vs the one-column one-run
 # geometry + us per launch on synthetic top-8 experts (--check-only is the identity form).
 add_executable(cuda_core_moe_r1_geometry_bench ${_cc_root}/tests/cuda_core/moe_r1_geometry_bench.cu)
@@ -585,7 +599,8 @@ if(BUILD_TESTING)
     target_include_directories(cuda_core_kv_decode_dispatch_host_test SYSTEM PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     add_test(NAME cuda_core_kv_decode_dispatch_host_test COMMAND cuda_core_kv_decode_dispatch_host_test)
     set_tests_properties(cuda_core_kv_decode_dispatch_host_test PROPERTIES LABELS "cpu;cuda")
-    foreach(t cuda_core_test qwen35_cuda_engine_test cuda_core_dense_big_test cuda_core_bf16_plane_report_test)
+    foreach(t cuda_core_test qwen35_cuda_engine_test cuda_core_dense_big_test cuda_core_bf16_plane_report_test
+              cuda_core_qk_rope_store_test cuda_core_gdn_conv_fold_test)
         add_test(NAME ${t} COMMAND ${t})
         set_tests_properties(${t} PROPERTIES LABELS "gpu;cuda")
     endforeach()
