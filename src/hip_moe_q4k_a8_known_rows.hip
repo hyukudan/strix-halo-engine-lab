@@ -3576,8 +3576,8 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                         Tune==82U&&strix::moe_route_organizations(rows.route_i8,prefill_tiers()!=0,false,false).tiers,
                         false,prefill_down_lds_admitted(rows)});
                     if(plain_bf16) {
-                        static const bool witness=[]{std::fprintf(stderr,"qpf2k-moe-mi da16 BF16 slots active (packed BF16 slot image, "
-                            "no certificate; K-quant prompt envelope Q5_1 down, FAST/TURBO unqualified)\n");return true;}();(void)witness;
+                        static const bool bf16_witness=[]{std::fprintf(stderr,"qpf2k-moe-mi da16 BF16 slots active (packed BF16 slot image, "
+                            "no certificate; K-quant prompt envelope Q5_1 down, FAST/TURBO unqualified)\n");return true;}();(void)bf16_witness;
                     }
                     // Tunes 80/88 already have 64-row CTAs; retain their launch path.
                     if constexpr(Tune==82U) if(orgs.tiers) {
@@ -3647,8 +3647,8 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                             strix::profile::record_decline({"STRIX_QPF2K_MOE_H_FP16","1","FP32 h",strix::profile::DeclineOrigin::backend,{},
                                 std::string("phase=prefill qpf2k-moe-mi da16 gate/up: ")+why},std::cerr);
                         if(h16) {
-                            static const bool witness=[]{std::fprintf(stderr,"qpf2k-moe-mi da16 FP16 h active (FAST, tune=%u): gate/up stores "
-                                "FP16 h + tile exponent, image writer rescales\n",Tune);return true;}();(void)witness;
+                            static const bool h16_witness=[]{std::fprintf(stderr,"qpf2k-moe-mi da16 FP16 h active (FAST, tune=%u): gate/up stores "
+                                "FP16 h + tile exponent, image writer rescales\n",Tune);return true;}();(void)h16_witness;
                         }
                     }
                     if(direct_b_ran()) {} else
