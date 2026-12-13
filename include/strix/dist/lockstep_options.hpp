@@ -40,6 +40,10 @@ struct Options {
     unsigned repeats = 1U, pulse_us = 0U;
     bool down_columns = false, output_columns = false;
     bool graph = true, columns = false, output_sum = false, mtp_head = false, balance_tiles = false, logit_witness = false;
+    // A paired target always splits its greedy head by vocabulary halves.
+    // --lockstep-head states that explicitly, the same spelling as the
+    // Inkling2 pair route. It never changes the plan or the handshake.
+    bool head = false;
     // The routed union of the Qwen target cuts every reduced wire by row
     // (@2). The explicit switch states that identity, as the paired
     // drafter binding spells it, and refuses an exact or unpaired wire.
@@ -49,6 +53,16 @@ struct Options {
     [[nodiscard]] const char* identity() const noexcept { return wire_identity(wire, row_cut_wire()); }
 
     [[nodiscard]] bool paired() const noexcept { return rank && *rank < 2U; }
+    [[nodiscard]] std::string_view head_identity() const noexcept {
+        return paired() ? "split_greedy@1" : "single";
+    }
+    // EXACT admits only bit-exact levers. The reduced wires reorder the
+    // routed expert sum, so they need --profile fast or turbo.
+    void admit_tier(bool exact) const {
+        if (exact && paired() && wire != WireMode::exact_slots)
+            throw std::invalid_argument("--profile exact admits only --lockstep-wire exact_slots; " +
+                std::string(wire_name(wire)) + " changes the routed reduction (use --profile fast or turbo)");
+    }
     [[nodiscard]] static Options take(int& argc, char** argv) {
         Options o;
         bool transport_set = false, wire_set = false, repeat_set = false, pulse_set = false, trunk_set = false;
@@ -106,6 +120,7 @@ struct Options {
             else if (arg == "--lockstep-output-columns") o.output_columns = true;
             else if (arg == "--lockstep-down-tp") o.down_columns = true;
             else if (arg == "--lockstep-logits") o.logit_witness = true;
+            else if (arg == "--lockstep-head") o.head = true;
             else if (arg == "--lockstep-balance") o.balance_tiles = true;
             else if (arg == "--lockstep-mtp-head") o.mtp_head = true;
             else if (arg == "--lockstep-output-sum") o.output_sum = true;
@@ -122,7 +137,7 @@ struct Options {
         }
         if (o.row_cuts && (!o.paired() || !o.row_cut_wire()))
             throw std::invalid_argument("--lockstep-row-cuts requires a paired reduced lockstep wire");
-        if ((!o.paired() && (transport_set || wire_set || !o.graph || o.columns)) || (repeat_set && !o.rank))
+        if ((!o.paired() && (transport_set || wire_set || !o.graph || o.columns || o.head)) || (repeat_set && !o.rank))
             throw std::invalid_argument("lockstep options require a compatible --lockstep-rank");
         if (o.logit_witness && (!o.rank || o.repeats != 1U))
             throw std::invalid_argument("--lockstep-logits requires one local or paired pass");
