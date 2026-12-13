@@ -128,7 +128,8 @@ float* HybridJoin::local(std::size_t bytes) const {
     if (!bytes || bytes > state_->tx.span().size_bytes()) throw std::invalid_argument("lockstep join exceeds arena");
     return state_->tx.data();
 }
-void HybridJoin::gather(const ColumnGroup& group, const std::function<void()>& independent) {
+void HybridJoin::gather(const ColumnGroup& group, const std::function<void()>& independent,
+                        LockstepGraph* draft_replay) {
     auto& s = *state_;
     auto* tx = reinterpret_cast<unsigned*>(local(group.bytes()));
     if (group.resident) {
@@ -136,7 +137,14 @@ void HybridJoin::gather(const ColumnGroup& group, const std::function<void()>& i
         hip_check(hipGetLastError());
     }
     const auto* rx = reinterpret_cast<const unsigned*>(s.rx.data());
-    s.exchange(group.bytes(), TagKind::raw_slots, independent);
+    if (draft_replay) {
+        // Only the stable transport buffers enter replay. The proposal owner
+        // and its projection workspaces may change between requests.
+        if (independent) throw std::invalid_argument("draft replay needs a dedicated exchange");
+        draft_replay->run(group.bytes(), 1U, 1U, [&] {
+            s.exchange(group.bytes(), TagKind::raw_slots, {}, Payload::trunk);
+        });
+    } else s.exchange(group.bytes(), TagKind::raw_slots, independent);
     hybrid_join_columns<false><<<(group.words + 255U) / 256U, 256, 0, s.link.stream()>>>(
         group, rank_part(0, rank(), tx, rx), rank_part(1, rank(), tx, rx));
     hip_check(hipGetLastError());

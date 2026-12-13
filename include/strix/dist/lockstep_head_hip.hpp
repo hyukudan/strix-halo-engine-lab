@@ -27,9 +27,12 @@ private:
 // ordered array of softmax partials per depth, without a host token hop.
 class LockstepSelector final : public spec::MtpSelectorExchange {
 public:
-    LockstepSelector(LockstepLink& link, unsigned vocabulary);
+    LockstepSelector(LockstepLink& link, unsigned vocabulary, spec::DraftTrunk trunk = spec::DraftTrunk::replicated);
     ~LockstepSelector() override;
     [[nodiscard]] unsigned rank() const noexcept override;
+    [[nodiscard]] spec::DraftTrunk trunk() const noexcept override;
+    void agree(std::span<const std::byte> contract) override;
+    void gather(std::initializer_list<spec::DraftPlane> planes, void* stream) override;
     [[nodiscard]] Views views(std::size_t bytes) override;
     void exchange(const std::uint16_t* hidden, unsigned width, unsigned count, unsigned step,
                   unsigned id_hash, void* stream) override;

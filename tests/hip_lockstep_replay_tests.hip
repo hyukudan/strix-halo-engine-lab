@@ -10,6 +10,7 @@
 #include "strix/hip_launch_context.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/hip_check.hpp"
 #include "moe_core/lockstep_ep_hip.hpp"
 #include <cstring>
@@ -351,7 +352,8 @@ void selector(LockstepLink& link) {
     hip_check(hipMemcpyAsync(bank.data(), weights.data(), weights.size(), hipMemcpyHostToDevice, queue));
     HipMtpDraftHeadConfig config{h, vocab, 3U, false, {}, 40U, true};
     for (unsigned i = 0; i < 4087U; ++i) config.base_tokens.push_back(vocab - 1U - i);
-    for (bool second : {false, true}) {
+    for (bool q4 : {false, true}) for (bool second : {false, true}) {
+        config.q4 = q4;
         config.runner_up = second;
         config.selector = nullptr;
         HipMtpDraftHead native(bank.data(), config, queue);
@@ -387,8 +389,89 @@ void selector(LockstepLink& link) {
         }
         link.quiesce(link.stream());
     }
-    require(!exchange.divergence_traps() && exchange.launches() == 48U && !link.prepost_misses(),
+    require(!exchange.divergence_traps() && exchange.launches() == 96U && !link.prepost_misses(),
             "MTP selector receipt");
+}
+
+// Exercise the actual one-token FFN kernels without model assets. Only
+// experts 0..7 are addressed. The same Q8 bytes serve all three matrices.
+void draft_projections(LockstepLink& link) {
+    constexpr HipMtpFfnGeometry g{2048U, 512U, 256U, 8U};
+    constexpr unsigned attention = 4096U, q = 2U * attention, kv = 512U, total = q + 2U * kv;
+    constexpr unsigned size = total * (g.hidden / 32U) * 34U;
+    static_assert(total >= g.top_k * g.intermediate);
+    device::native::StreamOwner owner;
+    const auto queue = link.transport().in_process() ? link.stream() : owner.get();
+    LockstepSelector exchange(link, 1024U, spec::DraftTrunk::all);
+    Buffer<float> projected(total), joined(total);
+    Buffer<std::uint8_t> bank(size);
+    Buffer<std::uint16_t> input(g.hidden), reference(g.hidden), actual(g.hidden);
+    Buffer<float> scalar(g.hidden), weights(g.top_k), work(hip_mtp_fast_moe_workspace_floats_for(g));
+    Buffer<unsigned> routes(g.top_k), status(1U);
+    std::vector<std::uint8_t> bytes(size);
+    for (unsigned i = 0; i < size; i += 34U) {
+        bytes[i + 1U] = 0x18U;
+        for (unsigned j = 2; j < 34U; ++j) bytes[i + j] = static_cast<std::uint8_t>((i / 17U + j * 13U) % 251U);
+    }
+    const std::array<unsigned, g.top_k> ids{7, 0, 5, 6, 2, 1, 4, 3};
+    const std::array<float, g.top_k> mix{0.25F, 0.125F, 0.125F, 0.125F, 0.125F, 0.125F, 0.0625F, 0.0625F};
+    upload(routes, ids, queue);
+    upload(weights, mix, queue);
+    hip_check(hipMemcpyAsync(bank.data(), bytes.data(), size, hipMemcpyHostToDevice, queue));
+    hip_check(hipMemsetAsync(status.data(), 0, sizeof(unsigned), queue));
+    hip_check(hipMemsetAsync(scalar.data(), 0, g.hidden * sizeof(float), queue));
+    const auto before = link.traffic().trunk;
+    for (unsigned pass = 0; pass < 6U; ++pass) {
+        std::array<std::uint16_t, g.hidden> x{}, expected{}, result{};
+        for (unsigned i = 0; i < g.hidden; ++i)
+            x[i] = static_cast<std::uint16_t>(0x3e00U + (i * 47U + pass * 137U) % 512U);
+        upload(input, x, queue);
+        HipMtpFastMoeViews v{input.data(), routes.data(), weights.data(), bank.data(), bank.data(), bank.data(),
+            bank.data(), bank.data(), bank.data(), scalar.data(), work.data(), reference.data(), status.data(), g};
+        launch_hip_mtp_fast_moe(v, queue);
+        hip_check(hipMemsetAsync(work.data(), 0xff, work.span().size_bytes(), queue));
+        hip_check(hipMemsetAsync(actual.data(), 0xff, actual.span().size_bytes(), queue));
+        ready(link, 700U + pass);
+        v.output = actual.data();
+        launch_hip_mtp_fast_moe(v, queue, &exchange);
+        download(expected, reference, queue);
+        download(result, actual, queue);
+        std::array<unsigned, 1> error{};
+        download(error, status, queue);
+        hip_check(hipStreamSynchronize(queue));
+        require(!error[0] && expected == result, "MTP FFN projection bits");
+
+        // Use three adjacent test matrices to exercise the grouped FP32
+        // join and row offsets, then project the joined row to BF16.
+        ready(link, 710U + pass);
+        hip_check(hipMemsetAsync(joined.data(), 0xff, joined.span().size_bytes(), queue));
+        const auto project = [&](unsigned start, unsigned count) {
+            const auto part = spec::draft_slice(count, link.rank());
+            const auto* matrix = bank.data() + start * (g.hidden / 32U) * 34U;
+            launch_hip_mtp_draft_q8_gemv(input.data(), true, matrix, g.hidden, count, projected.data() + start, false, queue);
+            launch_hip_mtp_draft_q8_gemv(input.data(), true, matrix, g.hidden, part.count,
+                joined.data() + start + part.first, false, queue, false, nullptr, part.first);
+        };
+        project(0, q);
+        project(q, kv);
+        project(q + kv, kv);
+        exchange.gather({spec::DraftPlane::split(joined.data(), q), spec::DraftPlane::split(joined.data() + q, kv),
+            spec::DraftPlane::split(joined.data() + q + kv, kv)}, queue);
+        const auto part = spec::draft_slice(g.hidden, link.rank());
+        launch_hip_mtp_draft_q8_gemv(projected.data(), false, bank.data(), attention, g.hidden, reference.data(), true, queue);
+        launch_hip_mtp_draft_q8_gemv(joined.data(), false, bank.data(), attention, part.count, actual.data() + part.first,
+            true, queue, false, nullptr, part.first);
+        exchange.gather({spec::DraftPlane::split(actual.data(), g.hidden)}, queue);
+        std::array<float, total> full{}, split{};
+        download(full, projected, queue);
+        download(split, joined, queue);
+        download(expected, reference, queue);
+        download(result, actual, queue);
+        hip_check(hipStreamSynchronize(queue));
+        require(std::memcmp(full.data(), split.data(), sizeof(full)) == 0 && expected == result, "MTP attention projection bits");
+    }
+    link.quiesce(link.stream());
+    require(link.traffic().trunk - before == 24U && !link.prepost_misses(), "MTP draft exchange receipt");
 }
 
 void run(unsigned rank, OpenedTransport transport) {
@@ -655,6 +738,7 @@ void run(unsigned rank, OpenedTransport transport) {
     routed(link);
     output_sums(link);
     selector(link);
+    draft_projections(link);
     witness(stream);
     std::printf("rank=%u MTP normalized selectors, routed R1/4/8, hybrid output sums, eager/graph, variable sizes, four phases, greedy, top-16 and injected drift PASS\n", rank);
 }

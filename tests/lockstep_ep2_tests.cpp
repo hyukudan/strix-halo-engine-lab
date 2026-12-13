@@ -4,8 +4,11 @@
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 #include "strix/spec/block/parallel_drafter.hpp"
-#include <algorithm>
+#include "strix/spec/mtp/selector_exchange.hpp"
+#include "strix/head_argmax.hpp"
 #include <array>
+#include <cstring>
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -198,6 +201,102 @@ void qwen4_wire() {
     require(std::string_view(wire_identity(WireMode::fast_bf16_reduce, true)) == "fast_bf16_reduce@2");
     require(std::string_view(wire_identity(WireMode::exact_slots, true)) == "exact_slots@1");
 }
+// Emulate the two raw resident halves. Include low FP32 bits that a
+// rounded block-drafter exchange would discard, and paired BF16 stores.
+template<class T> void draft_plane(unsigned elements) {
+    std::vector<T> reference(elements);
+    std::vector<T> replica[2]{std::vector<T>(elements), std::vector<T>(elements)};
+    for (unsigned i = 0; i < elements; ++i) {
+        if constexpr (sizeof(T) == 4U) reference[i] = std::bit_cast<float>(0x3f800001U + i);
+        else reference[i] = static_cast<T>(i + 1U);
+    }
+    for (unsigned rank : {0U, 1U}) {
+        const auto slice = strix::spec::draft_slice(elements, rank);
+        std::copy_n(reference.data() + slice.first, slice.count, replica[rank].data() + slice.first);
+    }
+    for (unsigned rank : {0U, 1U}) {
+        const auto plane = strix::spec::DraftPlane::split(replica[rank].data(), elements);
+        const auto bytes = plane.half_words * sizeof(unsigned);
+        require(bytes * 2U == elements * sizeof(T));
+        const auto offset = (1U - rank) * bytes;
+        std::memcpy(static_cast<std::byte*>(plane.output) + offset,
+            reinterpret_cast<const std::byte*>(replica[1U - rank].data()) + offset, bytes);
+        require(std::memcmp(plane.output, reference.data(), 2U * bytes) == 0);
+    }
+}
+void native_draft() {
+    namespace dims = strix::model_data::qwen4_35b_a3b::dims;
+    using namespace strix::spec;
+    draft_plane<float>(2U * dims::n_heads * dims::head_dim);
+    draft_plane<float>(dims::n_kv_heads * dims::head_dim);
+    draft_plane<std::uint16_t>(dims::hidden);
+    draft_plane<float>(8U * 512U);
+    std::array<unsigned, 9> visits{};
+    for (unsigned rank : {0U, 1U})
+        for (unsigned local = 0; local <= 4U; ++local) {
+            const auto slot = mtp_draft_slot(8U, rank, local);
+            require(slot == (local == 4U ? 8U : rank * 4U + local));
+            ++visits.at(slot);
+        }
+    for (unsigned slot = 0; slot < visits.size(); ++slot) require(visits[slot] == (slot == 8U ? 2U : 1U));
+
+    namespace head = strix::head_argmax;
+    struct Part { head::Pick2 pick; unsigned bad, ordinal; };
+    struct Stamp { unsigned x, y, z, w; };
+    constexpr unsigned tile = mtp_draft_selector_threads;
+    for (unsigned count : {tile + 1U, 2U * tile, 2U * tile + 1U, 32768U, 98337U, 248320U}) {
+        const auto a = MtpSelectorSplit::make(count, 0), b = MtpSelectorSplit::make(count, 1);
+        require(!a.first && a.rows == b.first && a.rows + b.rows == count && a.rows % tile == 0U);
+        require(a.bytes() == b.bytes() && a.bytes() % 64U == 0U && a.blocks == b.blocks);
+        require(a.bytes() >= a.stamp_bytes + a.left_blocks * mtp_draft_selector_partial_bytes);
+        unsigned previous = 17U;
+        for (unsigned step = 0; step < 7U; ++step) {
+            // Compact vocabulary in descending global-ID order. A tie across
+            // the cut must select the lower global ID on the second rank.
+            const auto left = previous % a.rows, right = b.first + previous % b.rows;
+            const auto score = [&](unsigned i) { return i == left || i == right ? 2.0F : -1.0F; };
+            head::Pick2 serial;
+            for (unsigned i = 0; i < count; ++i) head::push2(serial, score(i), count - 1U - i, head::KeyOrder{});
+            std::vector<Part> packet[2];
+            for (unsigned rank : {0U, 1U}) {
+                const auto slice = MtpSelectorSplit::make(count, rank);
+                for (unsigned first = slice.first; first < slice.first + slice.rows; first += tile) {
+                    Part p{{}, 0U, first / tile};
+                    for (unsigned i = first; i < std::min(first + tile, count); ++i)
+                        head::push2(p.pick, score(i), count - 1U - i, head::KeyOrder{});
+                    packet[rank].push_back(p);
+                }
+            }
+            const Stamp stamp{previous, count, step, 0x1234U};
+            for (unsigned rank : {0U, 1U}) {
+                const auto* local = packet[rank].data();
+                const auto* peer = packet[1U - rank].data();
+                MtpOrderedParts<Part> parts{rank ? peer : local, rank ? local : peer, a.left_blocks,
+                    mtp_selector_drift(stamp, stamp)};
+                head::Pick2 merged;
+                for (unsigned i = 0; i < a.blocks; ++i) {
+                    require(parts[i].ordinal == i && !parts[i].bad);
+                    merged = head::merge2(merged, parts[i].pick, head::KeyOrder{});
+                }
+                require(merged.first.index == serial.first.index && merged.index2 == serial.index2 &&
+                    merged.first.index == count - 1U - right);
+                for (auto changed : {Stamp{previous + 1U, count, step, stamp.w}, Stamp{previous, count + 1U, step, stamp.w},
+                        Stamp{previous, count, step + 1U, stamp.w}, Stamp{previous, count, step, stamp.w ^ 1U}}) {
+                    parts.drift = mtp_selector_drift(stamp, changed);
+                    require(parts[0].bad && parts[a.blocks - 1U].bad);
+                }
+            }
+            previous = serial.first.index;
+        }
+    }
+    for (auto count : {0U, 1U, tile, tile + 1U}) {
+        bool refused = false;
+        try { (void)MtpSelectorSplit::make(count, count > tile ? 2U : 0U); }
+        catch (const std::invalid_argument&) { refused = true; }
+        require(refused);
+    }
+}
+
 // The Qwen4 target splits whole QSA heads with their KV group and whole GDN
 // key heads with the value bands that read them. The two ranks cover every
 // head once, and no head reads a KV or key head of the other rank.
@@ -275,6 +374,31 @@ void options() {
         try { (void)parse(std::move(tokens)); } catch (const std::invalid_argument&) { return true; }
         return false;
     };
+    require(refuses({"test", "model", "--parallel-draft"}));
+    require(refuses({"test", "model", "--lockstep-rank", "local", "--parallel-draft"}));
+    require(refuses({"test", "model", "--lockstep-rank", "1", "--parallel-draft", "--lockstep-eager"}));
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--parallel-draft", "--parallel-draft"}));
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--lockstep-draft-tp", "bad"}));
+    for (const auto* mode : {"off", "ffn", "all"}) {
+        auto split = parse({"test", "model", "--lockstep-rank", "0", "--parallel-draft", "--lockstep-draft-tp", mode});
+        auto block = split;
+        block.bind_draft(true, false, false);
+        require(!block.mtp_head && block.trunk == draft_trunk(mode));
+        split.bind_draft(false, true, false);
+        require(split.mtp_head && split.trunk == draft_trunk(mode));
+    }
+    auto native = parse({"test", "model", "--lockstep-rank", "1"});
+    native.bind_draft(false, true, false);
+    require(!native.mtp_head);
+    auto implicit = pair;
+    implicit.bind_draft(false, true, false);
+    require(implicit.mtp_head);
+    for (bool teacher : {false, true}) {
+        auto invalid = pair;
+        bool refused = false;
+        try { invalid.bind_draft(false, teacher, teacher); } catch (const std::invalid_argument&) { refused = true; }
+        require(refused);
+    }
     const auto columns = parse({"test", "model", "--lockstep-rank", "0", "--lockstep-tp", "--lockstep-down-tp"});
     require(columns.down_columns);
     require(parse({"test", "model", "--lockstep-rank", "1", "--lockstep-tp",
@@ -371,6 +495,7 @@ int main() {
     candidates();
     split_head();
     qwen4_wire();
+    native_draft();
     head_tp();
     commands();
     options();

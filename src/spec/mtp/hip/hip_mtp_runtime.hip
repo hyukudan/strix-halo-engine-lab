@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/mtp_draft_projections.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/host_phase_timing.hpp"
@@ -115,6 +116,7 @@ struct HipMtpRuntime::Impl {
     const std::span<const MtpDraftPlanStep,11U> native_steps=head_spec.steps;
     std::unique_ptr<HipGreedyOutput> selector;
     std::unique_ptr<HipMtpDraftHead> draft;
+    spec::MtpSelectorExchange* draft_trunk = nullptr;
     std::unique_ptr<float,void(*)(float*)> fast_workspace{nullptr,[](float* p){(void)hipFree(p);}};
     // F32 copies of the attention/MLP HC injection matrices for the split-K draft mix.
     std::unique_ptr<float,void(*)(float*)> hc_inject{nullptr,[](float* p){(void)hipFree(p);}};
@@ -518,7 +520,10 @@ struct HipMtpRuntime::Impl {
                 depth<=spec::MtpDraftSchedule::max_depth;
             cs.cut=spec::make_mtp_draft_cut(confidence_depth.enabled(),confidence_depth.threshold(),min_probability,depth);
             if(cost_cut) cs.cut.flags|=spec::MtpDraftCut::schedule;
-            cs.device_cut=device_cut && (confidence_depth.enabled() || explicit_cut) &&
+            // The paired chain must issue exactly the same number of transfers on both
+            // ranks. Use the existing host decision on the merged probability, never
+            // speculative submissions past a device cut with timing-dependent lookahead.
+            cs.device_cut=!draft->paired_selector() && device_cut && (confidence_depth.enabled() || explicit_cut) &&
                 cs.cut.armed() && !sampler && !policy.fixed() &&
                 !draft->records_runner_up() && (!keep_drafting || cost_cut);
             cs.cut_ahead=spec::mtp_device_cut_ahead(cut_ahead_setting,depth);
@@ -560,14 +565,16 @@ struct HipMtpRuntime::Impl {
                 stage_mark(0);
                 hyper(c,MtpHyperRole::attention,stream);stage_mark(1);
                 launch_hip_mtp_indexer(c,stream);stage_mark(2);
-                if(!forms.attention) launch_hip_mtp_sparse_attention(c,stream); else launch_hip_mtp_sparse_attention_draft(c,stream);
+                if(!forms.attention) launch_hip_mtp_sparse_attention(c,stream);
+                else launch_hip_mtp_sparse_attention_draft(c,stream,
+                    draft_trunk && draft_trunk->trunk()==spec::DraftTrunk::all ? draft_trunk : nullptr);
                 stage_mark(3);
                 launch_hip_mtp_inject(c,MtpInjectRole::attention,stream);stage_mark(4);
                 hyper(c,MtpHyperRole::mlp,stream);stage_mark(5);
                 launch_hip_mtp_route(c,stream);stage_mark(6);
                 if(!forms.moe) {
                     launch_hip_mtp_shared_expert(c,stream);launch_hip_mtp_routed_experts(c,stream);launch_hip_mtp_moe_combine(c,stream);
-                } else {auto moe=fast_moe();moe.halt=c.halt;launch_hip_mtp_fast_moe(moe,stream);}
+                } else {auto moe=fast_moe();moe.halt=c.halt;launch_hip_mtp_fast_moe(moe,stream,draft_trunk);}
                 stage_mark(7);
                 const std::span<const MtpNativeContext> row(&c,1);
                 if(c.halt && !stage_hook) {
@@ -1091,6 +1098,11 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
         }
         if(!forms.any()) exact=true;
     }
+    if (config.selector && config.selector->trunk() != spec::DraftTrunk::replicated) {
+        require(forms.moe && (config.selector->trunk() != spec::DraftTrunk::all || forms.attention),
+            "MTP draft partition needs the corresponding one-token draft kernels");
+        p.draft_trunk = config.selector;
+    }
     p.forms=forms;
     p.draft_exact=exact;
     if(!exact) {
@@ -1218,6 +1230,7 @@ MtpDraftBatchDecline HipMtpRuntime::draft_batch_decline() const noexcept {
     const auto& p=*impl_;
     using D=MtpDraftBatchDecline;
     if(!p.active || !p.draft) return D::inactive;
+    if(p.draft->paired_selector()) return D::unsupported_branch;
     if(!p.forms.all()) return D::exact;
     if(p.sampler) return D::sampled;
     if(p.cs.device_draft) return D::device_draft;
@@ -1622,7 +1635,7 @@ HipMtpResidentDraft HipMtpRuntime::propose_chain_resident() {return impl_->chain
 std::vector<std::uint32_t> HipMtpRuntime::propose_chain_finish_joined() {return impl_->chain_finish(true);}
 std::span<const float> HipMtpRuntime::draft_probabilities() const noexcept {return impl_->probabilities;}
 void HipMtpRuntime::set_draft_sampler(std::shared_ptr<TokenSampler> sampler) {
-    auto& p=*impl_;require(p.draft && sampler && !p.sampler && !p.checkpoint.live() && !p.active && !p.broken,
+    auto& p=*impl_;require(p.draft && !p.draft->paired_selector() && sampler && !p.sampler && !p.checkpoint.live() && !p.active && !p.broken,
         "MTP sampled drafts need an enabled idle draft chain, once before cycles");
     require(p.draft_exact || p.cache_profile==DraftCacheProfile::mixed,
         "uniform generation cache profiles currently require greedy drafts");
