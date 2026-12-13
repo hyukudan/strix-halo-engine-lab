@@ -163,6 +163,25 @@ STRIX_SFKT_HD inline void tile_task(Source source, const Image& image, std::uint
     return blocks * image.kv_heads * (image.head_dim / kTaskFeatures);
 }
 
+// ---- image reuse across the flushes of one layer call --------------------------------------------------------------------
+// Pages are token-major with a fixed page size, so the bytes of token block b do not depend on the image's token count,
+// except in the last partial block (its tokens at or past the count read the clamped row tokens - 1). An image built
+// for `built` tokens therefore equals, on every block below min(built, tokens) / 4, the image of any other count
+// `tokens` of the same rows: a later flush of the same layer call (the same rows, a longer visible prefix) re-tiles
+// only from that block, and every block below ceil(tokens / 4) is then byte for byte the image built from scratch.
+[[nodiscard]] STRIX_SFKT_HD constexpr std::uint64_t retile_first_block(std::uint64_t built, std::uint64_t tokens) noexcept {
+    return (built < tokens ? built : tokens) / pkv::kBlockTokens;
+}
+[[nodiscard]] STRIX_SFKT_HD constexpr std::uint64_t tasks_per_block(const Image& image) noexcept {
+    return std::uint64_t{image.kv_heads} * (image.head_dim / kTaskFeatures);
+}
+// Tasks of the blocks [first_block, ceil(tokens / 4)) (the kv_tile_kernel grid of a re-tile).
+[[nodiscard]] STRIX_SFKT_HD constexpr std::uint64_t retile_tasks(const Image& image, std::uint64_t first_block,
+    std::uint64_t tokens) noexcept {
+    const std::uint64_t all = tile_tasks(image, tokens), skip = first_block * tasks_per_block(image);
+    return all > skip ? all - skip : 0U;
+}
+
 // ---- loader plan ------------------------------------------------------------------------------------------------------
 // Block a loader addresses for a selected block: clamped to the last block of the tile's visible prefix, as the
 // incumbent clamps its token (the padding entries of a union's last chunk may name any block; their slots are staged as
@@ -281,7 +300,7 @@ struct AttendPlan {
 
 // Build the image of rows [0, tokens) with tile_task (the device kernel's statement).
 inline void build_image_reference(Source source, const Image& image, std::uint8_t* bytes, const std::uint16_t* rows,
-    std::uint64_t tokens) {
+    std::uint64_t tokens, std::uint64_t first_block = 0U) {
     const auto load = [&](std::uint64_t byte) {
         std::uint32_t word;
         __builtin_memcpy(&word, reinterpret_cast<const std::uint8_t*>(rows) + byte, 4U);
@@ -289,7 +308,7 @@ inline void build_image_reference(Source source, const Image& image, std::uint8_
     };
     const auto store = [&](std::uint64_t byte, std::uint32_t word) { __builtin_memcpy(bytes + byte, &word, 4U); };
     const std::uint32_t blocks = static_cast<std::uint32_t>((tokens + pkv::kBlockTokens - 1U) / pkv::kBlockTokens);
-    for (std::uint32_t block = 0; block < blocks; ++block)
+    for (auto block = static_cast<std::uint32_t>(first_block); block < blocks; ++block)
         for (std::uint32_t h = 0; h < image.kv_heads; ++h)
             for (std::uint32_t j = 0; j < image.head_dim / kTaskFeatures; ++j)
                 tile_task(source, image, block, h, j, tokens, load, store);

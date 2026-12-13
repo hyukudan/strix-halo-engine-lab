@@ -330,9 +330,61 @@ void dispatch() {
 }
 }  // namespace
 
+// Image reuse across the flushes of one layer call (retile_first_block): after each flush the incrementally extended
+// image equals the image built from scratch for that flush's prefix on every word of every block the attend can address
+// (all blocks below ceil(tokens / 4), the clamped tail of the last partial block included). The flush sequence grows,
+// repeats and shrinks the prefix. Negative control: skipping the last partial block of the previous flush (first block
+// one too far) leaves its clamped tail words and must mismatch.
+std::uint64_t incremental_mismatches(Source source, std::uint32_t heads, bool skip_partial_block) {
+    const std::uint32_t flushes[] = {37U, 64U, 65U, 130U, 129U, 129U, 197U, 256U, 300U};
+    const Fixture f(heads, 300U, false);
+    const auto layout = kv::image_layout(source, heads, 256U);
+    std::vector<std::uint8_t> kept(kv::image_bytes(layout, f.tokens), std::uint8_t{0xa5});
+    const auto image = kv::make_image(kept.data(), layout);
+    const auto load = [&](std::uint64_t byte) {
+        std::uint32_t word;
+        std::memcpy(&word, reinterpret_cast<const std::uint8_t*>(f.rows.data()) + byte, 4U);
+        return word;
+    };
+    std::uint64_t built = 0U, mismatches = 0U;
+    for (const std::uint32_t tokens : flushes) {
+        std::uint64_t first = kv::retile_first_block(built, tokens);
+        if (skip_partial_block && built % pkv::kBlockTokens != 0U && built < tokens) ++first;
+        kv::build_image_reference(source, image, kept.data(), f.rows.data(), tokens, first);
+        built = tokens;
+        std::vector<std::uint8_t> fresh(kv::image_bytes(layout, tokens), std::uint8_t{0x5a});
+        kv::build_image_reference(source, image, fresh.data(), f.rows.data(), tokens);
+        const auto blocks = static_cast<std::uint32_t>((tokens + pkv::kBlockTokens - 1U) / pkv::kBlockTokens);
+        for (std::uint32_t block = 0; block < blocks; ++block)
+            for (std::uint32_t h = 0; h < heads; ++h)
+                for (std::uint32_t j = 0; j < 256U / kv::kTaskFeatures; ++j)
+                    kv::tile_task(source, image, block, h, j, tokens, load, [&](std::uint64_t byte, std::uint32_t) {
+                        if (std::memcmp(kept.data() + byte, fresh.data() + byte, 4U) != 0) ++mismatches;
+                    });
+        check(kv::retile_tasks(image, kv::retile_first_block(0U, tokens), tokens) == kv::tile_tasks(image, tokens),
+              "a first build covers every task");
+    }
+    return mismatches;
+}
+void incremental_image() {
+    for (const Source source : {Source::tiled_bf16, Source::tiled_f16v})
+        for (const std::uint32_t heads : {1U, 2U}) {
+            check(incremental_mismatches(source, heads, false) == 0U, "an extended image equals the image built from scratch");
+            check(incremental_mismatches(source, heads, true) != 0U, "control: skipping the partial block mismatches");
+        }
+    check(kv::retile_first_block(37U, 64U) == 9U && kv::retile_first_block(64U, 65U) == 16U &&
+              kv::retile_first_block(130U, 129U) == 32U && kv::retile_first_block(0U, 300U) == 0U,
+          "re-tile starts at the partial block of the shorter prefix");
+    const auto image = kv::make_image(nullptr, kv::image_layout(Source::tiled_bf16, 2U, 256U));
+    check(kv::tasks_per_block(image) == 64U && kv::retile_tasks(image, 16U, 65U) == 64U &&
+              kv::retile_tasks(image, 17U, 65U) == 0U && kv::retile_tasks(image, 20U, 65U) == 0U,
+          "re-tile task counts");
+}
+
 int main() {
     statements();
     dispatch();
+    incremental_image();
     for (const Source source : {Source::tiled_bf16, Source::tiled_f16v}) {
         image_is_a_paged_layer(source, 2U, 256U);
         image_is_a_paged_layer(source, 2U, 197U);

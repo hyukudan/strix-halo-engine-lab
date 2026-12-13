@@ -6721,8 +6721,34 @@ bool qsa_fast_kv_pair_admitted(bool occ, bool compact_query) {
     if (!admitted) note("paired loader spills, exceeds 48 KiB LDS or lowers the resident capacity");
     return admitted;
 }
-void qsa_fast_batch_flush(hipStream_t stream) {
+// The block-tiled KV image of the flushes of one layer call. A capped union flushes once per score-ring slice
+// (enqueue below: 64 flushes per 16384-row window at 256 ring rows), and each flush used to allocate and build the image
+// of the whole visible prefix again. The image now stays across the flushes that keep it (keep_kv_image) and each
+// flush re-tiles only the blocks its longer prefix adds (kv_source::retile_first_block: byte for byte the image built
+// from scratch on every block the attend can address). Any flush that does not keep it (the end of the call, a change
+// of batch geometry, the non-capped paths) releases it after its own attend, so an image never outlives the call whose
+// rows it holds. The image belongs to the stream that built it: it is freed there, and a flush on another stream never
+// reads it.
+struct QsaKvTiledImage {
+    void* base = nullptr;
+    hipStream_t owner = nullptr;
+    std::uint64_t bytes = 0, built = 0;
+    const std::uint16_t* kv = nullptr;
+    std::uint32_t kv_heads = 0;
+    strix::attn_core::selected_flash_kv::Source source = strix::attn_core::selected_flash_kv::Source::rows_bf16;
+};
+QsaKvTiledImage& qsa_kv_tiled_image() { static QsaKvTiledImage image; return image; }
+void qsa_kv_tiled_image_release() noexcept {
+    auto& image = qsa_kv_tiled_image();
+    if (image.base && hipFreeAsync(image.base, image.owner) != hipSuccess) (void)hipGetLastError();
+    image = QsaKvTiledImage{};
+}
+void qsa_fast_batch_flush(hipStream_t stream, bool keep_kv_image = false) {
     auto& b = qsa_fast_batch();
+    struct ReleaseImage {
+        bool keep;
+        ~ReleaseImage() { if (!keep) qsa_kv_tiled_image_release(); }
+    } release_image{keep_kv_image};
     if (b.groups.empty()) return;
     const bool compact_query = b.groups.front().compact_query;
     struct Slot { qsa_fast::Views<64U>* views = nullptr; std::size_t capacity = 0; hipEvent_t done = nullptr; bool pending = false; };
@@ -6849,33 +6875,52 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     if (kvs::tiled(kv_request) && !kv_plan.tiled()) qsa_attend_kv_declined(kv_request, kv_plan.decline);
     void* tiled = nullptr;
     kvs::Image tiled_image{};
-    if (kv_plan.tiled()) {
+    if (!kv_plan.tiled()) qsa_kv_tiled_image_release();
+    else {
         std::uint64_t tokens = 0;
         for (const auto& g : b.groups) for (unsigned r = 0; r < 64U; ++r) tokens = std::max<std::uint64_t>(tokens, g.visible[r]);
         const auto layout = kvs::image_layout(kv_request, b.kv_heads, qsa_fast::kDim);
         const std::uint64_t bytes = kvs::image_bytes(layout, tokens);
         // Earlier launches are checked first: only this block's own recoverable probe / allocation failure is cleared.
         check_hip(hipGetLastError(), "QSA attend batch union launch");
-        bool fits = false;
-        if (tokens) {
+        auto& kept = qsa_kv_tiled_image();
+        if (kept.base && (kept.owner != stream || kept.kv != b.kv || kept.kv_heads != b.kv_heads || kept.source != kv_request))
+            qsa_kv_tiled_image_release();  // another stream, another layer's rows or another form: never reused
+        if (tokens && kept.bytes < bytes) {
+            // A new or larger image: room for twice the prefix when that fits (the following slices of the call extend
+            // it in place), else exactly this prefix. A new image is built from block 0.
+            qsa_kv_tiled_image_release();
             std::size_t free_bytes = 0, total_bytes = 0;
-            if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) fits = kvs::image_fits(bytes, free_bytes);
-            else (void)hipGetLastError(); // the memory query failed: no image
+            if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+                const std::uint64_t roomy = kvs::image_bytes(layout, 2U * tokens);
+                const std::uint64_t want = kvs::image_fits(roomy, free_bytes) ? roomy : bytes;
+                if (kvs::image_fits(want, free_bytes)) {
+                    if (hipMallocAsync(&kept.base, want, stream) == hipSuccess) {
+                        kept.owner = stream; kept.bytes = want; kept.built = 0U; kept.kv = b.kv; kept.kv_heads = b.kv_heads;
+                        kept.source = kv_request;
+                    } else { (void)hipGetLastError(); kept = QsaKvTiledImage{}; }
+                }
+            } else (void)hipGetLastError(); // the memory query failed: no image
         }
-        if (fits && hipMallocAsync(&tiled, bytes, stream) != hipSuccess) { (void)hipGetLastError(); tiled = nullptr; }
+        if (tokens && kept.base) tiled = kept.base;
         if (!tiled && !kvs::falls_back_to_rows(kv_request))
             throw std::runtime_error("STRIX_PREFILL_QSA_KV_F16V=1 refused: the block-tiled FP16-V attend image of " +
                 std::to_string(bytes) + " bytes does not fit device memory; use --prefill-disable qsa_kv_f16v");
         if (tiled) {
             tiled_image = kvs::make_image(static_cast<const std::uint8_t*>(tiled), layout);
-            const auto grid = static_cast<std::uint32_t>((kvs::tile_tasks(tiled_image, tokens) + 255U) / 256U);
-            if (kv_request == kvs::Source::tiled_f16v)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_f16v>), dim3(grid), dim3(256), 0, stream,
-                    b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens);
-            else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_bf16>), dim3(grid), dim3(256), 0, stream,
-                    b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens);
-            qpf2k_kv_tiled_peak_bytes.store(std::max<std::uint64_t>(qpf2k_kv_tiled_peak_bytes.load(), bytes));
+            const std::uint64_t first_block = kvs::retile_first_block(kept.built, tokens);
+            const std::uint64_t tasks = kvs::retile_tasks(tiled_image, first_block, tokens);
+            const auto grid = static_cast<std::uint32_t>((tasks + 255U) / 256U);
+            if (grid != 0U) {
+                if (kv_request == kvs::Source::tiled_f16v)
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_f16v>), dim3(grid), dim3(256), 0, stream,
+                        b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens, first_block);
+                else
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_bf16>), dim3(grid), dim3(256), 0, stream,
+                        b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens, first_block);
+            }
+            kept.built = tokens;
+            qpf2k_kv_tiled_peak_bytes.store(std::max<std::uint64_t>(qpf2k_kv_tiled_peak_bytes.load(), kept.bytes));
         } else {
             qpf2k_kv_tiled_skipped.fetch_add(1U, std::memory_order_relaxed);
         }
@@ -6901,7 +6946,6 @@ void qsa_fast_batch_flush(hipStream_t stream) {
             if (f16v) attend.template operator()<G, kvs::Source::tiled_f16v>();
             else attend.template operator()<G, kvs::Source::tiled_bf16>();
         }
-        check_hip(hipFreeAsync(tiled, stream), "QSA attend block-tiled KV image free");
         qpf2k_launch_kv_tiled.fetch_add(1U, std::memory_order_relaxed);
         if (ordered) qpf2k_launch_order.fetch_add(1U, std::memory_order_relaxed);
         static const bool witnessed = [&] {
@@ -8687,7 +8731,7 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
                 }
                 qpf2k_select_flush(hip_execution_stream());
                 // Capped unions rank live indexer scores; do not retain them past this ring lease.
-                if (qsa_union_cap_active()) qsa_fast_batch_flush(hip_execution_stream());
+                if (qsa_union_cap_active()) qsa_fast_batch_flush(hip_execution_stream(), true);
                 // The lease event follows selection/hashes, and capped attention if enabled.
                 // Uncapped whole-call descriptors retain only selected lists/KV.
             }

@@ -6,11 +6,13 @@ namespace qsa_fast {
 // Block-tiled KV source (STRIX_QSA_ATTEND_KV_TILED, qsa_kv_f16v): attend_body with Kv over the per-call image of the
 // KV prefix of the batch. kv_tile_kernel builds the image from the token-major rows, one thread per (block, kv head, 8
 // features): kv_source::tile_task, the statement the host reference runs. The attend kernels are attend_multi_kernel
-// and attend_order_kernel with the image in place of the rows (same grids, same compute waves).
+// and attend_order_kernel with the image in place of the rows (same grids, same compute waves). first_block: the
+// blocks below it are already the image of these rows (kv_source::retile_first_block); the grid covers the rest.
 template <kv_source::Source Kv>
 __global__ __launch_bounds__(256) void kv_tile_kernel(const std::uint16_t* rows, std::uint8_t* out, kv_source::Image image,
-    std::uint64_t tokens) {
-    const std::uint64_t task = static_cast<std::uint64_t>(blockIdx.x) * 256U + threadIdx.x;
+    std::uint64_t tokens, std::uint64_t first_block) {
+    const std::uint64_t task = first_block * kv_source::tasks_per_block(image) +
+        static_cast<std::uint64_t>(blockIdx.x) * 256U + threadIdx.x;
     if (task >= kv_source::tile_tasks(image, tokens)) return;
     const std::uint32_t js = image.head_dim / kv_source::kTaskFeatures, per_block = image.kv_heads * js;
     const auto rest = static_cast<std::uint32_t>(task % per_block);
