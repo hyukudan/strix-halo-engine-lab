@@ -404,16 +404,6 @@ void test_replicated_state_digest() {
     }
 }
 
-void test_clean() {
-    std::array<bool, 2> bad{};
-    std::string state;
-    const auto errors = run_pair(2, {}, [&](dist::Transport& t, int r) { traffic(t, r, 2, &bad[static_cast<std::size_t>(r)]); }, &state);
-    require(errors[0].empty() && errors[1].empty(), "clean run: " + errors[0] + " / " + errors[1]);
-    require(!bad[0] && !bad[1], "clean run: bytes equal");
-    require(state.find("usb4 integrity: clean") != std::string::npos && state.find("REPAIRED") == std::string::npos,
-            "clean run reports clean: " + state);
-}
-
 // One fault in one direction of one stream at a byte offset of that direction's stream; the traffic must still match.
 void test_repaired(const char* what, Fault fault) {
     std::array<bool, 2> bad{};
@@ -587,6 +577,45 @@ struct EnvScope {
     EnvScope(const EnvScope&) = delete;
     EnvScope& operator=(const EnvScope&) = delete;
 };
+
+void test_clean() {
+    // The fault cases accelerate recovery. A descheduled relay can cross
+    // those deadlines on a clean socket, so check clean traffic with the
+    // production clocks and restore the short clocks for fault injection.
+    const EnvScope loss("STRIX_DIST_USB4_LOSS_MS", nullptr);
+    const EnvScope ack("STRIX_DIST_USB4_ACK_MS", nullptr);
+    std::array<bool, 2> bad{};
+    std::string state;
+    const auto errors = run_pair(2, {}, [&](dist::Transport& t, int r) { traffic(t, r, 2, &bad[static_cast<std::size_t>(r)]); }, &state);
+    require(errors[0].empty() && errors[1].empty(), "clean run: " + errors[0] + " / " + errors[1]);
+    require(!bad[0] && !bad[1], "clean run: bytes equal");
+    require(state.find("usb4 integrity: clean") != std::string::npos && state.find("REPAIRED") == std::string::npos,
+            "clean run reports clean: " + state);
+}
+
+void test_setup_exceptions() {
+    const EnvScope integrity("STRIX_DIST_USB4_INTEGRITY", "1");
+    const auto attempt = [](const char* name, const char* value, bool valid) {
+        const EnvScope setting(name, value);
+        int fds[2]{};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) throw std::runtime_error("socketpair");
+        bool opened = false;
+        try {
+            auto transport = dist::usb4_host_descriptors({fds[0]}, {"local"}, {1U}, 0, std::chrono::milliseconds(200));
+            opened = transport->verifies_delivery();
+        } catch (const std::exception&) {}
+        require(opened == valid, std::string("setup option ") + name + "=" + value);
+        require(::fcntl(fds[0], F_GETFD) < 0 && errno == EBADF, "setup must close owned FD");
+        ::close(fds[1]);
+    };
+    for (const char* bad : {"-1", "x", "32z", "9999999999999999999999999"})
+        attempt("STRIX_DIST_USB4_EAGER", bad, false);
+    for (const char* bad : {"-1", "1,", "0,1", "999999", "1x"})
+        attempt("STRIX_DIST_USB4_READ_CPUS", bad, false);
+    attempt("STRIX_DIST_USB4_TIMEOUT_MS", "-1", false);
+    attempt("STRIX_XPORT_SMALL_SPIN", "bogus", false);
+    attempt("STRIX_XPORT_SMALL_SPIN", "auto", true);
+}
 
 // STRIX_DIST_USB4_SMALL_RESEND=0 (the default; `value` null runs it unset): damage in a small message sent without a
 // copy is detected and named, not delivered.
@@ -837,6 +866,111 @@ struct LinkPair {
 bool has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
 std::uint64_t retained(const dist::link::Link& l) { return l.counters().retained.load(std::memory_order_relaxed); }
 
+void acknowledge(LinkPair& pair, dist::link::Link& sender, std::uint64_t through) {
+    using namespace dist::link;
+    Unit ack;
+    ack.kind = kind_ack;
+    ack.seq = through;
+    ack = sealed(ack);
+    require(::write(pair.sv[1], &ack, sizeof(ack)) == static_cast<ssize_t>(sizeof(ack)), "write cumulative ACK");
+    (void)sender.progress(false);
+}
+
+// Neither queue insertion nor a partial first write grants the peer credit.
+// Even after backpressure clears, the rejected ACK must not release the copy.
+void test_ack_before_first_write() {
+    using namespace dist::link;
+    for (bool partial : {false, true}) {
+        LinkPair pair;
+        const int small = 4096;
+        if (::setsockopt(pair.sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small))) throw std::runtime_error("SO_SNDBUF");
+        Link a(pair.sv[0], "backpressure", {});
+        const auto first = pattern(64, 13U), second = pattern(65536, 14U);
+        std::array<std::byte, 8192> buf{};
+        const auto drain = [&] {
+            while (::read(pair.sv[1], buf.data(), buf.size()) > 0) {}
+            require(errno == EAGAIN, "drain backpressure socket");
+        };
+        a.begin_send(first, true, true);
+        (void)a.progress(false);
+        require(a.send_written(), "first piece was not written");
+        drain();
+        if (!partial) {
+            while (::write(pair.sv[0], buf.data(), buf.size()) > 0) {}
+            require(errno == EAGAIN, "fill backpressure socket");
+        }
+        a.begin_send(second, true, true);
+        const bool moved = a.progress(false);
+        require(moved == partial && !a.send_written(), "expected a blocked or partial first write");
+        acknowledge(pair, a, 1);
+        bool refused = false;
+        try { acknowledge(pair, a, 2); }
+        catch (const Error& e) { refused = has(e.what(), "beyond the last written piece"); }
+        require(refused && has(a.state(), "acked 1 "), "credited an unwritten piece");
+        for (unsigned i = 0; i < 128 && !a.send_written(); ++i) {
+            drain();
+            (void)a.progress(false);
+        }
+        require(a.send_written() && a.retaining(), "premature ACK discarded the resend copy");
+        acknowledge(pair, a, 2);
+        a.settle();
+        require(!a.retaining(), "valid ACK failed to release the written piece");
+    }
+}
+
+// Arm a real ACK timeout, then deliver the cumulative ACK before the
+// retransmission can finish. At a unit boundary the prefix may be released
+// while an earlier RESYNC is still in flight. The suffix must stay readable.
+void test_late_ack_during_replay() {
+    using namespace dist::link;
+    for (const bool blocked : {false, true}) {
+        LinkPair pair;
+        Options options;
+        options.ack = std::chrono::milliseconds(0);
+        Link a(pair.sv[0], "late ACK", options);
+        const auto first = pattern(512, 81U), second = pattern(512, 82U);
+        a.begin_send(first, true);
+        (void)a.progress(false);
+        a.begin_send(second, true);
+        (void)a.progress(false);
+        require(a.send_written(), "both retained messages written before the timeout");
+        std::array<std::byte, 4096> buf{};
+        const auto drain_socket = [&] {
+            while (::read(pair.sv[1], buf.data(), buf.size()) > 0) {}
+            require(errno == EAGAIN, "drain late ACK test socket");
+        };
+        drain_socket();
+        (void)a.progress_eager(false);
+        require(a.counters().ack_timeouts == 1, "ACK timeout must be pending");
+        if (blocked) {
+            // Complete the rewind, but force EAGAIN on RESYNC itself.
+            while (::write(pair.sv[0], buf.data(), buf.size()) > 0) {}
+            require(errno == EAGAIN, "fill late ACK test socket");
+            (void)a.progress(false);
+            require(a.counters().resends == 2, "replay selected before late ACK");
+            drain_socket();
+        }
+        acknowledge(pair, a, 1);
+        Unit resync{}, data{};
+        const auto read_header = [&](Unit& u) {
+            return ::read(pair.sv[1], &u, sizeof(u)) == static_cast<ssize_t>(sizeof(u)) && valid(u);
+        };
+        require(read_header(resync) && resync.kind == kind_resync && resync.seq == (blocked ? 0U : 1U),
+                "replay must respect ACKs received before RESYNC");
+        require(read_header(data) && data.kind == kind_data && data.seq == 1 && data.size == second.size(),
+                "replay must skip only the acknowledged prefix");
+        require(::read(pair.sv[1], buf.data(), buf.size()) == static_cast<ssize_t>(second.size()) &&
+                std::equal(second.begin(), second.end(), buf.begin()), "unacknowledged suffix changed");
+        acknowledge(pair, a, 2);
+        a.settle();
+        require(!a.retaining() && retained(a) == 0, "late ACK left retained pieces");
+        bool refused = false;
+        try { acknowledge(pair, a, 3); }
+        catch (const Error& e) { refused = has(e.what(), "beyond the last written piece"); }
+        require(refused, "accepted an ACK for a future message");
+    }
+}
+
 // Pipelined chunks stay in the caller's slab (never copied) and are all acknowledged at the settle. A small message
 // sent the way the eager loop does (not asked to be retained) while a chunk is still unacknowledged is kept with a
 // copy of its own, so everything behind a resendable chunk is resendable; once the chunks are acknowledged it goes
@@ -1038,7 +1172,10 @@ int main() {
     ::setenv("STRIX_DIST_USB4_LOSS_MS", "100", 1);
     ::setenv("STRIX_DIST_USB4_ACK_MS", "300", 1);
     ::setenv("STRIX_DIST_USB4_RESENDS", "3", 1);
+    test_setup_exceptions();
     test_unit_format();
+    test_ack_before_first_write();
+    test_late_ack_during_replay();
     // The defaults (nothing set): small messages go without a copy (STRIX_DIST_USB4_SMALL_RESEND=0) and an exchange
     // owns its links (STRIX_DIST_USB4_EAGER_OWN=1). Bulk damage is repaired, small damage is named, pipelined chunks
     // and their seal stay repairable.

@@ -26,7 +26,7 @@ struct PackMatrixSource {
     enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0, gguf_expert };
     Encoding encoding{};
     std::size_t rows{}, columns{};
-    Slice codes, scales;
+    Slice codes{}, scales{};
     Slice amax{}, denominator{};
     microscaled::RowOrder row_order{};
     // Row window of a larger microscaled matrix: `rows` logical rows starting at `first_row`

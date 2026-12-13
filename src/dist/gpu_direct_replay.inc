@@ -2,8 +2,10 @@
 // the ordinary queue worker. Only that worker touches ring sequence numbers,
 // driver slots and preposts between prepare and retirement.
     DeviceReplay* replay(hipStream_t stream) override {
-        if (!stream || !replay_coherent_ || depth_ != kReplayRingEpochs || timing_ || trace_ || event_witness() ||
-            scatter_fence() != GpuDirectScatterFence::wave_release) return nullptr;
+        // Uncached arenas only: a recorded scatter has no queryable producer
+        // event, and nothing else orders a cached TX arena before DMA.
+        if (!stream || !replay_coherent_ || depth_ != kReplayRingEpochs || timing_ || trace_ ||
+            policy_.fence != GpuDirectScatterFence::wave_release) return nullptr;
         if (replay_stream_) return replay_stream_ == stream ? this : nullptr;
         int device = 0, khz = 0;
         check(hipGetDevice(&device), "replay device");
@@ -27,11 +29,15 @@
         check_failure();
         if (started_) throw std::logic_error("gpu-direct: replay during an eager exchange");
         if (pending_job_) {
-            quiesce(replay_stream_);
+            quiesce(replay_stream_);  // joins the worker and drains every TX
             const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
-            drain_tx(std::nullopt, deadline);
-            for (unsigned s = 0; s < depth_; ++s)
-                if (recv_pending_[s]) spin_event(recv_done_[s], "consumer before replay", deadline);
+            try {
+                for (unsigned s = 0; s < depth_; ++s)
+                    if (recv_pending_[s]) spin_event(recv_done_[s], "consumer before replay", deadline);
+            } catch (const std::exception& e) {
+                cancel(e.what());
+                throw;
+            }
         }
         return static_cast<unsigned>(next_ % depth_);
     }
@@ -71,6 +77,10 @@
         check_failure();
         const auto epoch = epochs_.prepare(next_, messages, progress_.done());
         __atomic_store_n(epoch_host_ + replay_ring_word(0, epoch.id), next_, __ATOMIC_RELEASE);
+        // The graph launch follows. Its kernels use both arenas until the
+        // retirement event of submit_replay() is recorded and complete.
+        *gpu_retired_ = false;
+        untracked_ = true;
         prepared_ = &round;
         return true;
     }
@@ -79,7 +89,12 @@
         // A single event protects the final consumer at shutdown and on
         // transition back to eager. The progress worker never queries it.
         check(hipEventRecord(recv_done_[0], replay_stream_), "graph retirement");
+        received_[0] = true;
+        untracked_ = false;
         awake_.touch();
+        // Serialize the handoff with phase-two cancellation, as begin() does.
+        const std::lock_guard owner(queue_owner_);
+        check_cancelled();
         progress_.post([this, base = next_, shapes = round.shapes] {
             try {
                 for (std::size_t i = 0; i < shapes->size(); ++i)
@@ -106,7 +121,7 @@
         const auto slot = static_cast<unsigned>(k % depth_);
         Exchange x{k, k + 1U, slot, g.used, g.bytes, g.parts, g.wire, {}};
         x.replay = true;
-        if (prepost_rx() && next) {
+        if (policy_.prepost && next) {
             x.has_next = true;
             x.next = *next;
         }
@@ -116,15 +131,14 @@
             x.preposted = true;
             x.ring_sequence = prepost_.ring_sequence;
             prepost_.valid = false;
+            const std::lock_guard lock(stats_mutex_);
             ++stats_.preposted;
         } else {
-            for (std::size_t j = 0; j < g.used; ++j) {
-                auto& link = links_[j];
-                retire_rx(link, slot, true, {});
-                x.ring_sequence[j] = link.next_sequence++;
-            }
+            retire_rx(slot, {}, true);
+            for (std::size_t j = 0; j < g.used; ++j) x.ring_sequence[j] = links_[j].take_sequence();
         }
         transfer(x);
+        const std::lock_guard lock(stats_mutex_);
         ++stats_.exchanges;
         stats_.bytes += g.bytes;
         stats_.bytes_rx += g.bytes;

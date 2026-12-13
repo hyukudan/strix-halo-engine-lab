@@ -52,7 +52,10 @@ output parser (`strix/serve/ernie_chat.hpp`); `/v1/completions` takes a
 token-id prompt and `return_token_ids` for exactness checks.
 
 The shared cohort scheduler admits up to eight resident requests at contexts
-through 16,384 positions. At longer contexts the automatic limit is one slot.
+through 16,384 positions. At longer contexts the automatic limit keeps the same
+resident row budget (8 x 16,384 rows per rank) with fewer slots: 4 at 32,768,
+2 at 65,536 and 1 from 131,072 positions (`http_slots_rule` and
+`limits.resident_row_budget` in the effective config). `--slots N` overrides it.
 Set `--slots 1` on both ranks to serve requests serially. Both ranks must use
 the same `--ctx` and `--slots` values and run the same build.
 

@@ -8,7 +8,7 @@
 namespace strix::cuda_core::vision {
 namespace {
 
-constexpr unsigned kBm = 64, kBn = 64, kBk = 16, kPad = 4;
+constexpr unsigned kBm = 64, kBn = 64, kBk = 16, kPad = 2;  // 16 K indices x two adjacent rows fill 32 banks
 
 // 64 x 64 x 16 tile, 256 threads, 4 x 4 outputs per thread, fixed ascending k order.
 __global__ __launch_bounds__(256) void gemm_nt_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,

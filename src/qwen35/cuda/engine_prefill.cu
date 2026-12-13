@@ -391,7 +391,7 @@ RowsOut CudaEngine::Impl::prefill(const std::uint32_t* tokens, std::uint32_t n, 
     if (attn8_on()) {
         pf_shadow_init();
         pf.start = committed;
-        pf.sh_from = std::min(pf.sh_end, committed);
+        pf.sh_from = std::min(e4m3_valid_end, committed);
     }
     const std::uint32_t nslots = static_cast<std::uint32_t>(pf.sl.size());
     if (!opt.quiet)
@@ -452,7 +452,7 @@ RowsOut CudaEngine::Impl::prefill(const std::uint32_t* tokens, std::uint32_t n, 
     CK(cudaMemcpyAsync(d_parity, &par_end, 4, cudaMemcpyHostToDevice, s));
     CK(cudaStreamSynchronize(s));  // the staging copy above and the event pool are released after this point
     committed += n;
-    if (attn8_on()) pf.sh_end = committed;
+    if (attn8_on()) e4m3_valid_end = committed;
     RowsOut o;
     o.logits = want == LogitRows::none ? nullptr : logits;
     o.top = want == LogitRows::none ? nullptr : d_top;

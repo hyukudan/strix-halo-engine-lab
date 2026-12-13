@@ -75,6 +75,7 @@ struct FillSpec {
 
 
 struct WeightStore {
+    split_k::Plan split_plan{};
     cc::UniqueHandle<void*, cudaFree> owner;
     unsigned char* base = nullptr;
     std::uint64_t total = 0, trunk_bytes = 0;
@@ -90,6 +91,7 @@ struct WeightStore {
         w.out = static_cast<std::uint32_t>(t.out);
         if (t.fp4) {
             w.format = cc::WeightFormat::nvfp4;
+            w.nvfp4_splits = split_plan.splits(w.out, w.in);
             w.gscale = t.gscale;
             return w;
         }
@@ -470,22 +472,21 @@ struct CudaEngine::Impl {
         std::unique_ptr<cc::BigOperandCache, CacheDel> cache;
         bool cache_tried = false;
         std::vector<std::unique_ptr<Slot>> sl;
-        // e4m3 KV shadow (opt.prefill_attn8): per attention layer, allocated on first use; positions < sh_end mirror the BF16 cache.
+        // E4M3 KV storage is shared by prefill and decode, allocated on first use.
         std::vector<cc::KvShadowE4m3> sh;
-        std::uint32_t sh_end = 0, sh_from = 0, start = 0;
+        std::uint32_t sh_from = 0, start = 0;
         // admit_prefill: slots the budget admitted (no call: unbounded, the old behaviour); declined: prefill() runs windows
         std::uint32_t slot_cap = UINT32_MAX;
         bool declined = false;
     } pf;
     [[nodiscard]] bool attn8_on() const { return opt.prefill_attn8 && opt.prefill_arith != PrefillArith::exact; }
-    // decode_attn8 (FAST8 decode / verify attention over the same e4m3 shadow, identity -d8): positions < d8_end mirror the
-    // BF16 cache for decode. Main-session trunk only: slot batches (rm.slot) and the MTP block keep BF16 attention_decode.
-    std::uint32_t d8_end = 0;
+    // Each physical shadow mirrors the committed BF16 prefix up to its own cursor.
+    // Slot batches (rm.slot) and the MTP block keep BF16 attention_decode.
+    std::uint32_t e4m3_valid_end = 0, q4_valid_end = 0;
     [[nodiscard]] bool decode8_on() const { return opt.decode_attn8; }
-    // decode_nvfp4 (--kv nvfp4) / decode_int4 (--kv int4): the same bookkeeping over the 4-bit K/V shadow (NVFP4 or the Int4G16
-    // trait of the same writer / reader; d8_end counts the mirrored prefix of either shadow).
     [[nodiscard]] bool q4_on() const { return opt.decode_nvfp4 || opt.decode_int4; }
     [[nodiscard]] bool shadow_on() const { return decode8_on() || q4_on(); }
+    [[nodiscard]] std::uint32_t& decode_valid_end() { return q4_on() ? q4_valid_end : e4m3_valid_end; }
     std::vector<cc::KvShadowNvfp4> q4;
     void q4_init() {
         if (!q4.empty()) return;

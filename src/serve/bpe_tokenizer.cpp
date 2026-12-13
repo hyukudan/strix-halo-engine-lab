@@ -2,6 +2,7 @@
 #include "strix/serve/json.hpp"
 #include "strix/serve/stop_tokens.hpp"
 #include "strix/serve/tokenizer_limits.hpp"
+#include "bpe_merge.hpp"
 #include "o200k_pretokenizer.hpp"
 #include "tokenizer_utf8.hpp"
 
@@ -530,11 +531,12 @@ struct BpeTokenizer::Impl {
     std::vector<std::string> tokens;
     std::vector<std::int32_t> types;
     std::unordered_map<std::string, std::uint32_t> ids;
-    std::unordered_map<std::string, std::uint32_t> ranks;
+    detail::BpeMerges merges;
     std::vector<std::uint32_t> specials; // control and user-defined, longest text first
     // first bytes at which a special token may start: '<' and '[' (qwen35), every special's first byte (DeepSeek,
     // whose added tokens such as the DSML markers also start inside text)
     std::array<bool, 256> special_start{};
+    std::array<std::vector<std::uint32_t>, 256> specials_by_byte;
     std::array<std::string, 256> byte_unicode = tokenizer_utf8::byte_bpe_alphabet();
     std::unordered_map<std::uint32_t, unsigned char> unicode_byte;
     std::string pre;
@@ -592,7 +594,19 @@ struct BpeTokenizer::Impl {
         const std::lock_guard lock(cache_mutex);
         return cache;
     }
-    void bpe(std::string_view piece, std::vector<std::uint32_t>& out, std::shared_ptr<PieceTable>& pieces) const {
+    std::uint32_t special_at(std::string_view text, std::size_t offset, bool parse_special) const {
+        const auto start = static_cast<unsigned char>(text[offset]);
+        if (special_start[start]) {
+            for (const auto id : specials_by_byte[start]) {
+                if (!parse_special && static_cast<TokenType>(types[id]) != TokenType::user_defined) continue;
+                if (text.compare(offset, tokens[id].size(), tokens[id]) == 0) return id;
+            }
+        }
+        return UINT32_MAX;
+    }
+
+    void bpe(std::string_view piece, std::vector<std::uint32_t>& out, std::shared_ptr<PieceTable>& pieces,
+             detail::BpeMerges::Scratch& scratch) const {
         const std::size_t hash = std::hash<std::string_view>{}(piece);
         if (const auto* hit = pieces->find(hash, piece)) {
             out.insert(out.end(), hit->ids.begin(), hit->ids.end());
@@ -601,50 +615,18 @@ struct BpeTokenizer::Impl {
 #ifdef STRIX_BPE_CACHE_TEST_MISS
         STRIX_BPE_CACHE_TEST_MISS(pieces); // standalone host regression observer; absent in production
 #endif
-        std::vector<std::string> symbols;
-        symbols.reserve(piece.size());
-        for (const char ch : piece) symbols.push_back(byte_unicode[static_cast<unsigned char>(ch)]);
-        if (ignore_merges && symbols.size() > 1U) {
-            std::string whole;
-            for (const auto& symbol : symbols) whole += symbol;
-            if (const auto id = ids.find(whole); id != ids.end()) symbols.assign(1U, std::move(whole));
+        auto& result = scratch.symbols;
+        result.clear();
+        if (ignore_merges && piece.size() > 1U) {
+            scratch.whole.clear();
+            for (const char ch : piece) scratch.whole += byte_unicode[static_cast<unsigned char>(ch)];
+            if (const auto id = ids.find(scratch.whole); id != ids.end()) result.push_back(id->second);
         }
-        std::string key;
-        while (symbols.size() > 1U) {
-            std::uint32_t best = UINT32_MAX;
-            for (std::size_t k = 0; k + 1U < symbols.size(); ++k) {
-                key.assign(symbols[k]); key.push_back(' '); key += symbols[k + 1U];
-                if (const auto r = ranks.find(key); r != ranks.end() && r->second < best) best = r->second;
-            }
-            if (best == UINT32_MAX) break;
-            std::vector<std::string> merged;
-            merged.reserve(symbols.size());
-            for (std::size_t k = 0; k < symbols.size();) {
-                if (k + 1U < symbols.size()) {
-                    key.assign(symbols[k]); key.push_back(' '); key += symbols[k + 1U];
-                    if (const auto r = ranks.find(key); r != ranks.end() && r->second == best) {
-                        merged.push_back(symbols[k] + symbols[k + 1U]);
-                        k += 2U;
-                        continue;
-                    }
-                }
-                merged.push_back(std::move(symbols[k]));
-                ++k;
-            }
-            symbols = std::move(merged);
-        }
-        std::vector<std::uint32_t> result;
-        result.reserve(symbols.size());
-        for (const auto& symbol : symbols) {
-            const auto id = ids.find(symbol);
-            if (id != ids.end()) {
-                if (rule->scheme == SplitScheme::right_aligned_decimal &&
-                    static_cast<TokenType>(types[id->second]) != TokenType::normal)
-                    throw std::runtime_error("tokenizer: ordinary BPE reached an added token");
-                result.push_back(id->second);
-                continue;
-            }
-            throw std::runtime_error("tokenizer: BPE symbol is not in the vocabulary");
+        if (result.empty()) merges.apply(piece, scratch);
+        for (const auto id : result) {
+            if (id >= tokens.size()) throw std::runtime_error("tokenizer: BPE symbol is not in the vocabulary");
+            if (rule->scheme == SplitScheme::right_aligned_decimal && static_cast<TokenType>(types[id]) != TokenType::normal)
+                throw std::runtime_error("tokenizer: ordinary BPE reached an added token");
         }
         while (!pieces->insert(hash, piece, result)) {
             const std::lock_guard lock(cache_mutex);
@@ -656,8 +638,9 @@ struct BpeTokenizer::Impl {
     void encode_plain(std::string_view text, std::vector<std::uint32_t>& out) const {
         const auto points = decode_utf8(text, rule->opaque_invalid_bytes);
         std::shared_ptr<PieceTable> pieces = piece_table();
+        detail::BpeMerges::Scratch scratch;
         for (const auto& [begin, end] : pre_ranges(points, *rule))
-            bpe(text.substr(begin, end - begin), out, pieces);
+            bpe(text.substr(begin, end - begin), out, pieces, scratch);
     }
 };
 
@@ -696,8 +679,10 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::from_parts(std::vector<std::st
     }
     std::stable_sort(impl.specials.begin(), impl.specials.end(),
         [&](auto a, auto b) { return impl.tokens[a].size() > impl.tokens[b].size(); });
-    impl.ranks.reserve(merges.size());
-    for (std::size_t r = 0; r < merges.size(); ++r) impl.ranks.emplace(merges[r], static_cast<std::uint32_t>(r));
+    impl.merges.compile(impl.byte_unicode, impl.ids, impl.tokens.size(), merges);
+    for (const auto id : impl.specials)
+        if (!impl.tokens[id].empty())
+            impl.specials_by_byte[static_cast<unsigned char>(impl.tokens[id][0])].push_back(id);
     impl.special_start['<'] = impl.special_start['['] = true;
     if (rule->retype_added_block || rule->whole_added_tokens)
         for (const auto id : impl.specials)
@@ -868,9 +853,7 @@ std::vector<std::uint32_t> BpeTokenizer::encode_marked(std::string_view text, bo
 }
 
 std::size_t BpeTokenizer::mark_lookahead() const noexcept {
-    std::size_t longest = 0;
-    for (const auto id : impl_->specials) longest = std::max(longest, impl_->tokens[id].size());
-    return longest;
+    return impl_->specials.empty() ? 0U : impl_->tokens[impl_->specials.front()].size();
 }
 
 std::vector<std::uint32_t> BpeTokenizer::encode_marks(std::string_view text, bool parse_special,
@@ -881,23 +864,16 @@ std::vector<std::uint32_t> BpeTokenizer::encode_marks(std::string_view text, boo
         impl_->rule->scheme != SplitScheme::right_aligned_decimal) { impl_->encode_plain(text, out); return out; }
     std::size_t start = 0, i = 0;
     while (i < text.size()) {
-        bool matched = false;
-        if (impl_->special_start[static_cast<unsigned char>(text[i])]) {
-            for (const auto id : impl_->specials) {
-                if (!parse_special && static_cast<TokenType>(impl_->types[id]) != TokenType::user_defined) continue;
-                const auto& s = impl_->tokens[id];
-                if (!s.empty() && text.compare(i, s.size(), s) == 0) {
-                    if (i > start) impl_->encode_plain(text.substr(start, i - start), out);
-                    out.push_back(id);
-                    i += s.size();
-                    start = i;
-                    if (marks) marks->push_back({i, out.size()});
-                    matched = true;
-                    break;
-                }
-            }
+        const auto id = impl_->special_at(text, i, parse_special);
+        if (id == UINT32_MAX) {
+            ++i;
+            continue;
         }
-        if (!matched) ++i;
+        if (i > start) impl_->encode_plain(text.substr(start, i - start), out);
+        out.push_back(id);
+        i += impl_->tokens[id].size();
+        start = i;
+        if (marks) marks->push_back({i, out.size()});
     }
     if (start < text.size()) impl_->encode_plain(text.substr(start), out);
     return out;
@@ -920,16 +896,13 @@ bool BpeTokenizer::encode_some(std::string_view text, bool parse_special, Encode
     for (;;) {
         while (cursor.scanned < target) {
             const std::size_t i = cursor.scanned;
-            if (scan_specials && impl_->special_start[static_cast<unsigned char>(text[i])]) {
-                for (const auto id : impl_->specials) {
-                    if (!parse_special && static_cast<TokenType>(impl_->types[id]) != TokenType::user_defined) continue;
-                    const auto& s = impl_->tokens[id];
-                    if (!s.empty() && text.compare(i, s.size(), s) == 0) {
-                        if (i > cursor.encoded) impl_->encode_plain(text.substr(cursor.encoded, i - cursor.encoded), out);
-                        out.push_back(id);
-                        cursor.encoded = cursor.scanned = cursor.searched = i + s.size();
-                        return true;
-                    }
+            if (scan_specials) {
+                const auto id = impl_->special_at(text, i, parse_special);
+                if (id != UINT32_MAX) {
+                    if (i > cursor.encoded) impl_->encode_plain(text.substr(cursor.encoded, i - cursor.encoded), out);
+                    out.push_back(id);
+                    cursor.encoded = cursor.scanned = cursor.searched = i + impl_->tokens[id].size();
+                    return true;
                 }
             }
             ++cursor.scanned;

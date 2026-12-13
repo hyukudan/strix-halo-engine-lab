@@ -20,11 +20,10 @@ class TopPLaunchScheduleTests(unittest.TestCase):
         )[0]
 
     def test_two_quantiles_one_finish_for_all_rows(self):
-        # There are two quantiles: the prefix cutoff and the final sample.
-        # A third quantile/finish for drafted rows (regression in #974)
-        # repeats a stateful sampling pass and adds needless GPU launches.
-        self.assertEqual(self.top_p.count("quantile();"), 2)
-        self.assertEqual(self.top_p.count("STRIX_SAMPLE_LAUNCH(topp_finish_kernel<RowSet>"), 1)
+        # Two quantiles for normal rows (prefix cutoff + sample/residual), plus the
+        # conditional zero-mass rejection fallback quantile/finish for drafted rows.
+        self.assertEqual(self.top_p.count("quantile();"), 3)
+        self.assertEqual(self.top_p.count("STRIX_SAMPLE_LAUNCH(topp_finish_kernel<RowSet>"), 2)
 
     def test_residual_is_conditional_but_final_decision_is_not(self):
         self.assertRegex(

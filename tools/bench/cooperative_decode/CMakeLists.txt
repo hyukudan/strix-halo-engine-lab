@@ -50,7 +50,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     add_executable(strix-dist-spaced-bench dist_spaced.cpp)
     set_target_properties(strix-dist-spaced-bench PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
         HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-    target_link_libraries(strix-dist-spaced-bench PRIVATE strix_lockstep_link strix_dist strix_device_hip)
+    target_link_libraries(strix-dist-spaced-bench PRIVATE strix_dist strix_device_hip strix_lockstep_link)
     strix_target_warnings(strix-dist-spaced-bench)
     if(BUILD_TESTING)
         add_executable(strix-hip-lockstep-replay-tests "${coop_root}/tests/hip_lockstep_replay_tests.hip")

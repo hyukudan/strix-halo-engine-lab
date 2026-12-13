@@ -210,20 +210,50 @@ PrefixCacheBuffer encode_session_checkpoint(const SessionCheckpoint& c,const Pre
     w.u64(f.pending?*f.pending:std::uint64_t{UINT32_MAX}+1); w.str(f.sampling);
     w.u64(f.tokens.size()); for(auto t:f.tokens) w.u64(t);
     w.u64(c.sections.size());
-    std::set<std::string> names;
-    for(const auto& s:c.sections) {
-        require(s.bytes.empty() && s.replicated && (!s.rank || *s.rank==0),"session unsupported rank geometry");
-        require(!s.name.empty() && names.insert(s.name).second,"session duplicate/empty section");
-        require(s.payload.bytes<=std::numeric_limits<std::size_t>::max() &&
-            (!s.payload.bytes || s.payload.data!=nullptr),"session null or oversized section");
+    // Keep only metadata in the writer. Account for the entire envelope before
+    // touching any payload, including the offset word and the final SHA-256.
+    constexpr std::size_t digest_bytes = 32;
+    std::size_t total = w.b.size();
+    const auto charge = [&](std::size_t bytes) {
+        require(bytes <= SIZE_MAX - total, "session envelope size overflow");
+        total += bytes;
+    };
+    charge(digest_bytes);
+    for (const auto& s : c.sections) {
+        require(s.bytes.empty() && s.replicated && (!s.rank || *s.rank == 0), "session unsupported rank geometry");
+        // Name length, rank, replication, payload length, absolute offset and digest.
+        charge(5U * sizeof(std::uint64_t) + digest_bytes);
+        charge(s.name.size());
+        charge(static_cast<std::size_t>(s.payload.bytes));
+    }
+    auto out = alloc(total);
+    require(out.bytes >= total && out.data, "session allocation failed");
+    out.bytes = total;
+    auto remaining = out.span();
+    Sha256Fast root;
+    const auto append = [&](std::span<const std::byte> bytes) {
+        require(bytes.size() <= remaining.size(), "session envelope size mismatch");
+        while (!bytes.empty()) {
+            const auto part = bytes.first(std::min<std::size_t>(bytes.size(), 64U * 1024U));
+            std::memcpy(remaining.data(), part.data(), part.size());
+            root.update(part);
+            remaining = remaining.subspan(part.size());
+            bytes = bytes.subspan(part.size());
+        }
+    };
+    append(w.b);
+    for (const auto& s : c.sections) {
+        w.b.clear();
         w.str(s.name); w.u64(0); w.u64(0); // rank 0 / replicated
         w.u64(s.payload.bytes); w.hash(sha256_bytes_fast(s.payload.span()));
-        w.u64(w.b.size() + 8U); // explicit canonical payload offset from file start
-        w.raw(s.payload.span());
+        w.u64(total - remaining.size() + w.b.size() + sizeof(std::uint64_t));
+        append(w.b);
+        append(s.payload.span());
     }
-    w.hash(sha256_bytes_fast(w.b)); // manifest root commits all metadata, section order and bytes
-    auto out=alloc(w.b.size()); require(out.bytes>=w.b.size() && out.data,"session allocation failed");
-    out.bytes=w.b.size(); std::memcpy(out.data.get(),w.b.data(),w.b.size()); return out;
+    require(remaining.size() == digest_bytes, "session envelope size mismatch");
+    const auto digest = root.finalize();
+    std::memcpy(remaining.data(), digest.bytes.data(), digest_bytes);
+    return out;
 }
 namespace {
 // streamed_root: SHA-256 of the body computed while the bytes were read into this blob.

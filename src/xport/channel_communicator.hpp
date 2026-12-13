@@ -29,19 +29,23 @@ class ChannelCommunicator {
     std::size_t bytes_ = 0;
     Tag tag_{};
     std::uint64_t held_ = 0;
+    bool external_pending_ = false;
     bool submitted_ = false;
     bool drained_ = false;
     Stats accounted_{};
 
     void before_send(Stream producer) {
+        if (external_pending_) throw std::logic_error("xport: external consumer has no last-use fence");
         drained_ = false;
         runtime_.order(producer, channel_->options().stream);
         const auto i = static_cast<std::size_t>(channel_->sent() % consumers_.size());
         if (armed_[i]) runtime_.wait(consumers_[i], channel_->options().stream);
     }
-    const void* receive(Stream consumer) {
+    const void* receive(Stream consumer, void* dst = nullptr, std::size_t bytes = 0) {
         const auto view = channel_->recv_view();
-        runtime_.acquire(view, consumer);
+        external_pending_ = consumer != channel_->options().stream;
+        if (dst) runtime_.copy(dst, view, bytes, consumer);
+        else runtime_.acquire(view, consumer);
         held_ = view.sequence;
         return view.payload;
     }
@@ -56,8 +60,9 @@ public:
         // frees its slots. Failed progress releases RX waits in Channel itself.
         if (channel_) {
             if (!drained_) try { channel_->drain(); } catch (...) {}
-            runtime_.synchronize(channel_->options().stream);
-            for (auto event : consumers_) if (event) runtime_.synchronize_event(event);
+            const auto& options = channel_->options();
+            const bool retired = runtime_.retire(options.stream, consumers_, options.timeout);
+            channel_->consumers_retired(retired && !external_pending_);
         }
         for (auto event : consumers_) runtime_.destroy(event);
     }
@@ -96,7 +101,11 @@ public:
         const auto i = static_cast<std::size_t>((held_ - 1U) % consumers_.size());
         // Same stream as the posting stream: stream order already retires the consumer before the next producer.
         armed_[i] = static_cast<unsigned char>(stream != channel_->options().stream);
-        if (armed_[i]) runtime_.record(consumers_[i], stream);
+        if (armed_[i]) {
+            external_pending_ = true;
+            runtime_.record(consumers_[i], stream);
+        }
+        external_pending_ = false;
     }
     // Device-local producer output (e.g. a GEMV plan that cannot write host-coherent memory): one Channel kernel copies
     // it into the TX slot and publishes; the consumer then takes the zero-copy view of finish_staged() and retires it
@@ -144,8 +153,7 @@ public:
                 before_send(stream);
                 channel_->send_copy(local_ + at, n, Runtime::tag(tag_));
             }
-            const auto* peer = receive(stream);
-            if (remote) runtime_.copy(static_cast<std::byte*>(remote) + at, peer, n, stream);
+            receive(stream, remote ? static_cast<std::byte*>(remote) + at : nullptr, n);
             release_staged(stream);
             submitted_ = false;
             at += n;

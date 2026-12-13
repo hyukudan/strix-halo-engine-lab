@@ -1,6 +1,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include "strix/dist/open_transport.hpp"
+#include "strix/dist/lockstep_schedule.hpp"
 #include <functional>
 #include <memory>
 #include <span>
@@ -8,9 +9,10 @@
 
 namespace strix::dist::lockstep {
 // Counts reflect issued messages, including graph launches. Recording has no
-// side effects on the live cursor.
+// side effects on the live cursor. `direct` counts the messages the schedule
+// puts on the Direct rings.
 struct Traffic {
-    std::uint64_t exchanges = 0, experts = 0, heads = 0, drafts = 0, joins = 0, trunk = 0;
+    std::uint64_t exchanges = 0, experts = 0, heads = 0, drafts = 0, joins = 0, trunk = 0, direct = 0;
     void add(const Traffic& other) noexcept;
 };
 enum class Payload { other, experts, head, draft, join, trunk };
@@ -25,6 +27,8 @@ class LockstepLink {
 public:
     LockstepLink(OpenedTransport opened, unsigned rank, std::size_t capacity, hipStream_t stream);
     ~LockstepLink();
+    // Only hint an immediately adjacent Direct payload in this pass.
+    // Schedule::next_direct returns zero at route and pass boundaries.
     // Independent launches may use the same stream between the producer and
     // consumer. They must touch neither the wire buffers nor the link.
     void exchange(hipStream_t stream, const void* tx, void* rx, std::size_t bytes,
@@ -39,12 +43,14 @@ public:
     void check() const;
     void quiesce(hipStream_t stream);
     [[nodiscard]] std::uint64_t exchanges() const noexcept { return traffic_.exchanges; }
+    [[nodiscard]] std::uint64_t direct_exchanges() const noexcept { return traffic_.direct; }
     [[nodiscard]] const Traffic& traffic() const noexcept { return traffic_; }
+    [[nodiscard]] const Schedule& schedule() const noexcept;
     [[nodiscard]] Ticket ticket(std::uint64_t eager) const;
     [[nodiscard]] DeviceExchangeStats direct_stats() const;
     [[nodiscard]] std::size_t capacity() const noexcept;
     [[nodiscard]] hipStream_t stream() const noexcept;
-    [[nodiscard]] std::uint64_t prepost_misses() const;
+    [[nodiscard]] std::uint64_t prepost_misses() const { return direct_stats().prepost_misses; }
     [[nodiscard]] Transport& transport();
     [[nodiscard]] unsigned rank() const noexcept { return rank_; }
 private:
@@ -60,6 +66,8 @@ private:
 // before run(), and changes the program key or clears the cache whenever an
 // address or launch policy changes. A refusal is terminal for a symmetric
 // round: the peer may already have launched. No implicit one-sided fallback.
+// A recorded round uses one route: a link whose schedule splits messages
+// between Channel and the Direct rings is refused at construction.
 class LockstepGraph {
 public:
     using Work = std::function<void()>;

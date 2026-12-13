@@ -57,11 +57,11 @@ bool cuda_nvfp4_case() try {
     int current=-1;check(cudaGetDevice(&current));require(current==0,"native FP4 fixture requires device index zero");
     int major=0,minor=0;check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,0));
     check(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,0));
-    if(major!=12 || minor!=0) {
+    if(major!=12 || (minor!=0 && minor!=1)) {
         source::Nvfp4Arguments args{};strix::weight::ExecutionContext context{};context.backend=strix::weight::Backend::cuda;
         require(source::enqueue_nvfp4(args,nullptr,0,context).code==strix::weight::Error::unavailable_isa,
-            "non-SM120 launch must return unavailable_isa");
-        std::cerr<<"non-SM120 rejection PASS; positive SM120 qualification is mandatory separately\n";return false;
+            "unsupported launch must return unavailable_isa");
+        std::cerr<<"unsupported device rejection PASS; positive native qualification is mandatory separately\n";return false;
     }
     fixture(1,7,64);fixture(3,65,128);fixture(9,33,64);fixture(65,65,128);
     std::cout<<"native FP4 shared source: legacy_bitwise forwarding and FAST scalar tolerance PASS\n";return true;

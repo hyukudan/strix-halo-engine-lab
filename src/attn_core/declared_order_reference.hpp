@@ -80,10 +80,22 @@ void sink_head(std::span<float> out, std::size_t keys, float sink, float scale, 
     const auto exp = [](float x) { return numeric::declared_exp(x); };
     const std::size_t width = out.size();
     std::array<float, kWaves> m_w{}, l_w{};
-    std::vector<float> acc(std::size_t{kWaves} * width, 0.0F);
+    // Common head widths use bounded local scratch. Wider heads retain
+    // the same wave partition and are never truncated to the local capacity.
+    constexpr std::size_t local_width = 128;
+    std::array<float, kWaves * local_width> local;
+    std::vector<float> wide;
+    float* acc = local.data();
+    if (width <= local_width) {
+        std::fill_n(acc, kWaves * width, 0.0F);
+    } else {
+        if (width > wide.max_size() / kWaves) throw std::length_error("attention head scratch overflow");
+        wide.resize(kWaves * width);
+        acc = wide.data();
+    }
     for (unsigned w = 0; w < kWaves; ++w) {
         float m = ninf, l = 0.0F;
-        float* a = acc.data() + std::size_t{w} * width;
+        float* a = acc + std::size_t{w} * width;
         for (std::size_t key = w; key < keys; key += kWaves) {
             float s = score_at(key);
             s *= scale;
@@ -103,16 +115,22 @@ void sink_head(std::span<float> out, std::size_t keys, float sink, float scale, 
     float big = ninf;
     for (unsigned w = 0; w < kWaves; ++w) big = std::max(big, m_w[w]);
     big = std::max(big, sink);
-    for (std::size_t d = 0; d < width; ++d) {
-        float denominator = exp(sink - big), numerator = 0.0F;
-        for (unsigned w = 0; w < kWaves; ++w) {
-            const float f = m_w[w] == ninf ? 0.0F : exp(m_w[w] - big);
-            const float lf = l_w[w] * f, af = acc[std::size_t{w} * width + d] * f;
-            denominator = denominator + lf;
-            numerator = numerator + af;
+    if (out.empty()) return;
+    // The correction and denominator are common to every value channel.
+    // Keep the wave order for each numerator and round before the add.
+    std::fill(out.begin(), out.end(), 0.0F);
+    float denominator = exp(sink - big);
+    for (unsigned w = 0; w < kWaves; ++w) {
+        const float f = m_w[w] == ninf ? 0.0F : exp(m_w[w] - big);
+        const float lf = l_w[w] * f;
+        denominator = denominator + lf;
+        const float* a = acc + std::size_t{w} * width;
+        for (std::size_t d = 0; d < width; ++d) {
+            const float af = a[d] * f;
+            out[d] = out[d] + af;
         }
-        out[d] = numerator / denominator;
     }
+    for (auto& value : out) value = value / denominator;
 }
 
 // 1 / sqrt(sum of squares / n + eps) in the lane-strided halving order of the device row norms.

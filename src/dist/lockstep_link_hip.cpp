@@ -1,5 +1,7 @@
 #include "strix/dist/lockstep_link_hip.hpp"
+#include "strix/dist/transport_spec.hpp"
 #include "../xport/tp_gather_hip.hpp"
+#include "../xport/wire.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
 #include "../xport/channel_device.hpp"
 #include <array>
@@ -102,11 +104,13 @@ void Traffic::add(const Traffic& other) noexcept {
     drafts += other.drafts;
     joins += other.joins;
     trunk += other.trunk;
+    direct += other.direct;
 }
 
 struct LockstepLink::State {
     hipStream_t stream;
     Communicator comm;
+    Schedule schedule;
     tp::Runtime runtime;
     std::unique_ptr<tp::Exchange> channel;
     std::unique_ptr<tp::ChannelComm> fast;
@@ -116,11 +120,17 @@ struct LockstepLink::State {
 
     State(OpenedTransport opened, unsigned rank, std::size_t capacity, hipStream_t queue)
         : stream(queue), comm(Group{rank, 2U, 1U, 0x4c535031U}, std::move(opened.host),
-                             std::move(opened.direct), capacity) {
-        if (comm.device_exchange()) {
-            comm.enable_lockstep_gpu_routes();
-        } else {
-            tp::Exchange::Options options;
+                             std::move(opened.direct), capacity, Communicator::DeviceRouting::lockstep),
+          schedule{capacity, comm.device_exchange() ? comm.device_exchange()->capacity() : 0U, 0} {
+        PairAbortOnUnwind guard(&comm.transport(), rank);
+        schedule.channel_bytes = envcfg::number<std::size_t>("STRIX_DIST_LOCKSTEP_CHANNEL_BYTES", 0);
+        Schedule::Policy policy;
+        if (const auto* direct_rings = comm.device_exchange()) {
+            policy.rings = direct_rings->rings();
+            policy.routes = device_route_identity(comm.route_text());
+        }
+        tp::Exchange::Options options;
+        if (schedule.has_channel()) {
             options.rank = rank;
             options.capacity = capacity;
             options.stream = stream;
@@ -128,6 +138,19 @@ struct LockstepLink::State {
             options.run_ahead_jobs = replay_job_capacity(options.depth);
             options.eager_bytes = 65536;
             options.from_env();
+            policy.epoch = options.epoch;
+            policy.plan = options.plan;
+            policy.crc = options.crc;
+            policy.deferred = xport::payload_crc_after_publish(options.crc, options.crc_deferred,
+                                                               comm.transport().verifies_delivery());
+            policy.depth = options.depth;
+            policy.publish = static_cast<std::uint64_t>(options.publish);
+            policy.eager = options.eager_bytes;
+            policy.busy = options.busy_telemetry;
+            policy.jobs = options.run_ahead_jobs;
+        }
+        schedule.agree(comm.transport(), rank, policy);
+        if (schedule.has_channel()) {
             channel = std::make_unique<tp::Exchange>(comm.transport(), options);
             fast = std::make_unique<tp::ChannelComm>(&comm, channel.get(), runtime);
         }
@@ -137,17 +160,20 @@ struct LockstepLink::State {
 LockstepLink::LockstepLink(OpenedTransport opened, unsigned rank, std::size_t capacity, hipStream_t stream)
     : state_(std::make_unique<State>(std::move(opened), rank, capacity, stream)), rank_(rank) {}
 LockstepLink::~LockstepLink() = default;
+const Schedule& LockstepLink::schedule() const noexcept { return state_->schedule; }
 Transport& LockstepLink::transport() { return state_->comm.transport(); }
 
 void LockstepLink::exchange(hipStream_t stream, const void* tx, void* rx, std::size_t bytes,
                             std::size_t next_hint, Tag tag, Payload payload, const std::function<void()>& independent) {
     auto& s = *state_;
-    if (stream != s.stream || !tx || !rx || !bytes)
-        throw std::invalid_argument("invalid lockstep exchange");
+    if (stream != s.stream) throw std::invalid_argument("wrong lockstep stream");
+    const auto& plan = s.schedule;
+    if (!tx || !rx || !bytes || bytes > plan.capacity || next_hint > plan.capacity)
+        throw std::invalid_argument("lockstep: invalid buffers or message size");
     const bool aligned = !(bytes % 64U) && !(reinterpret_cast<std::uintptr_t>(rx) % 16U);
-    if (bytes > s.comm.max_bytes() || (s.recording && !aligned))
-        throw std::invalid_argument("invalid lockstep payload");
-    if (s.channel && (s.recording || (aligned && s.comm.transport().in_process()))) {
+    if (s.recording && !aligned) throw std::invalid_argument("invalid lockstep payload");
+    const bool direct = plan.direct(bytes);
+    if (!direct && s.channel && (s.recording || (aligned && s.comm.transport().in_process()))) {
         // A wait-value packet on a co-resident rank can prevent the peer's
         // producer from running. Keep the bounded GPU acquire on both sides
         // of a replay boundary when the streams share a device.
@@ -159,23 +185,30 @@ void LockstepLink::exchange(hipStream_t stream, const void* tx, void* rx, std::s
         receive_payload<<<blocks, 256, 0, stream>>>(view, static_cast<uint4*>(rx), n);
         hip_check(hipGetLastError());
     } else if (s.recording) {
+        // LockstepGraph admits one route per link, so a recording without
+        // its Channel has the Direct replay binding.
+        if (!direct || !s.direct) throw std::logic_error("lockstep replay needs a device route");
         const auto& routes = s.comm.routes();
         const auto& route = routes[route_index(routes, bytes)];
         if (route_path(route) != RoutePath::device) throw std::logic_error("lockstep replay needs a device route");
         s.direct->record_exchange(s.recording->direct, tx, rx, bytes, route.rings,
                                   {s.comm.group().plan, tag.request, tag.kind, tag.layer}, independent);
-    } else if (s.fast) {
-        s.fast->start(stream, tx, bytes, tag);
-        if (independent) independent();
-        s.fast->finish(stream, rx);
-    } else {
-        s.comm.set_next_direct_hint(next_hint);
+    } else if (!independent) {
+        plan.exchange(s.comm, s.fast.get(), stream, tx, rx, bytes, next_hint, tag);
+    } else if (direct) {
+        s.comm.set_next_direct_hint(plan.direct(next_hint) ? next_hint : 0U);
         s.comm.start(stream, tx, bytes, tag);
-        if (independent) independent();
+        independent();
         s.comm.finish(stream, rx);
+    } else {
+        if (!s.fast) throw std::logic_error("lockstep: missing Channel");
+        s.fast->start(stream, tx, bytes, tag);
+        independent();
+        s.fast->finish(stream, rx);
     }
     auto& count = s.recording ? s.recording->traffic : traffic_;
     ++count.exchanges;
+    count.direct += direct;
     count.experts += payload == Payload::experts;
     count.heads += payload == Payload::head;
     count.drafts += payload == Payload::draft;
@@ -204,6 +237,9 @@ void LockstepLink::agree(std::span<const std::byte> local, std::string_view what
 
 void LockstepLink::configure_pulse(unsigned interval_us) {
     agree(std::as_bytes(std::span(&interval_us, 1)), "control pulse");
+    // Channel owns the host wire for the whole pass on a split schedule.
+    if (interval_us && state_->channel)
+        throw std::invalid_argument("control pulses need an idle GPU-direct link");
     state_->pulse.configure(interval_us);
 }
 
@@ -218,12 +254,8 @@ void LockstepLink::quiesce(hipStream_t stream) {
     hip_check(hipStreamSynchronize(stream));
     state_->pulse.stop();
     if (state_->fast) state_->fast->drain();
-    else state_->comm.quiesce(stream);
+    if (state_->comm.device_exchange()) state_->comm.release_transport(stream);
     check();
-}
-std::uint64_t LockstepLink::prepost_misses() const {
-    const auto* direct = state_->comm.device_exchange();
-    return direct ? direct->stats().prepost_misses : 0U;
 }
 hipStream_t LockstepLink::stream() const noexcept { return state_->stream; }
 
@@ -252,12 +284,15 @@ LockstepGraph::LockstepGraph(LockstepLink& link, bool allow_events)
     : state_(std::make_unique<State>(link, allow_events)) {
     auto& s = *link.state_;
     if (!s.stream) throw std::invalid_argument("lockstep replay needs a non-default stream");
+    // One epoch ring and one ordered worker per recorded round.
+    if (s.channel && s.schedule.direct_capacity)
+        throw std::invalid_argument("lockstep replay needs a single route: unset STRIX_DIST_LOCKSTEP_CHANNEL_BYTES");
     if (s.channel) {
         if (!s.channel->supports_replay() || s.channel->options().depth != kReplayRingEpochs)
             throw std::invalid_argument("lockstep replay needs a four-slot coherent channel");
     } else {
         s.direct = s.comm.device_replay(s.stream);
-        if (!s.direct) throw std::invalid_argument("lockstep replay needs four-slot release DMA without event queries or traces");
+        if (!s.direct) throw std::invalid_argument("lockstep replay needs four-slot release DMA on uncached arenas without traces");
     }
 }
 LockstepGraph::~LockstepGraph() = default;

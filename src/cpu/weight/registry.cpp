@@ -1,4 +1,5 @@
 #include "cpu/weight/source.hpp"
+#include "cpu/weight/packed_a8.hpp"
 #include <exception>
 namespace strix::weight::cpu {
 namespace {
@@ -9,7 +10,9 @@ Status eligible(const WeightView& weight,const Workload& work,const Hardware& ha
  return validate_q8_shape(weight,work.n,work.k);
 }
 Status dispatch(const Plan& plan,const WeightView& weight,const KernelArguments& envelope,void* output) {
- if(plan.selected.kernel!=q8_tree32_kernel || !(plan.selected.arithmetic==ArithmeticId{"cpu-q8a8-tree32",1}) ||
+ if(plan.selected.kernel!=q8_tree32_kernel)
+  return detail::dispatch_packed_a8(plan,weight,envelope,output);
+ if(!(plan.selected.arithmetic==ArithmeticId{"cpu-q8a8-tree32",1}) ||
     plan.selected.strategy!=Strategy::native) return {Error::unsupported_arithmetic,"CPU registry only provides raw Q8_0 tree32 incumbent"};
  if(envelope.schema!=q8_tree32_kernel || envelope.abi_revision!=2 || envelope.bytes!=sizeof(DenseArguments) || !envelope.data)
   return {Error::malformed,"CPU Q8 typed launch schema/ABI"};
@@ -21,13 +24,15 @@ Status dispatch(const Plan& plan,const WeightView& weight,const KernelArguments&
  view.weight=binding.data(); view.row_bytes=binding.row_bytes();
  status=validate_view(view); if(!status) return status;
  status=validate_q8_shape(weight,view.count,view.in); if(!status) return status;
- try { ::strix::cpu::reference_kernels().gemv_q8_0_a8(view,args.stream); return {Error::ok,{}}; }
+ try { native_kernels().gemv_q8_0_a8(view,args.stream); return {Error::ok,{}}; }
  catch(const std::exception& error) { return {Error::device_failure,error.what()}; }
 }
 }
 std::span<const Candidate> candidates() noexcept {
  static const Candidate entries[] = {{q8_tree32_kernel,{"gguf.q8_0",1},{"cpu-q8a8-tree32",1},{"cpu.q8-raw",1},
-  Backend::cpu,Strategy::native,Exactness::legacy_bitwise,0,{}, {},eligible}};
+  Backend::cpu,Strategy::native,Exactness::legacy_bitwise,0,{}, {},eligible},
+  detail::packed_a8_candidate(q4k_a8_kernel),detail::packed_a8_candidate(q5k_a8_kernel),
+  detail::packed_a8_candidate(q51_a8_kernel)};
  return entries;
 }
 Status validate_view(const ::strix::cpu::Q8a8View& view) {
@@ -59,8 +64,14 @@ Status enqueue_dense(const WeightView& weight,const DenseArguments& args) {
  auto launch=args;
  return enqueue(plan,weight,arguments(launch),args.view.out,nullptr,0,context);
 }
+const ::strix::cpu::Kernels& native_kernels() noexcept {
+ static const auto table=::strix::cpu::select(::strix::cpu::caps());
+ return table;
+}
 Status require_isa(::strix::cpu::Isa isa) {
- if(isa==::strix::cpu::reference_kernels().isa) return {Error::ok,{}};
- return {Error::unavailable_isa,"CPU architecture weight source is a scaffold; dependency=qualified ISA kernel; fixture=CPU backend exactness; removal=register validated implementation"};
+ auto mask=::strix::cpu::caps();
+ if(isa==::strix::cpu::Isa::avx2) mask.avx512f=false;
+ if(isa==::strix::cpu::Isa::scalar || isa==::strix::cpu::select(mask).q8_isa) return {Error::ok,{}};
+ return {Error::unavailable_isa,"CPU Q8 tree32 kernel unavailable for requested ISA"};
 }
 }

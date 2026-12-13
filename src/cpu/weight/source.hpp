@@ -25,6 +25,7 @@ Status validate_view(const ::strix::cpu::Q8a8View&);
 Status from_legacy(const ::strix::cpu::Q8a8View&,std::span<const Byte>,std::shared_ptr<const void>,TensorId,WeightView&);
 Status enqueue_dense(const WeightView&,const DenseArguments&);
 ExecutionContext execution_context();
+const ::strix::cpu::Kernels& native_kernels() noexcept;
 Status require_isa(::strix::cpu::Isa);
 #if defined(STRIX_WFMT_CAPTURE)
 using PartialSink=void(*)(const float*,std::size_t,void*);

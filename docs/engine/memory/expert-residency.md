@@ -25,7 +25,11 @@ reason (`expert_residency`, `reason`, `vram_budget_bytes`, `vram_cap_bytes`, `vr
 
 Card budget (memory owner): the budget pays, in order, the dense core (attention, GDN, router, shared expert, LM
 head, MTP head), scratch, the session bytes of the requested context, one zero expert per layer and the margin; the
-rest is the expert pool (the same number of slots in every layer). If the requested context does not fit next to
+rest is the expert pool (the same number of slots in every layer). In the Qwen tiered binding the zero slot
+uses an expert ID, so a layer with 512 experts admits at most 511 usable slots. The resolver applies the binding
+limit before checking cold storage, promotion buffers and draft capacity. Full mode has no zero-slot remap.
+The receipt reports `exchange_ms` as null when the exchange has no timer.
+If the requested context does not fit next to
 the core, it is reduced in steps of 1,024 positions and the reason says so. The host must hold the experts that
 are not on the card plus the host tables (PLE 28.8 GB) plus 4 GiB: the resolver refuses tiered mode, with the
 numbers, when the available host memory is smaller (`STRIX_TIER_HOST_CHECK=0` turns the refusal into a warning; the
@@ -50,6 +54,20 @@ expert ids, and the CPU executor implements the decode chains operation for oper
 only single-rounding FP32 multiplies/adds in the card's order, the gfx1151 expf twin, the same h quantizer):
 `src/cpu/core/routed_expert.hpp`. Tiered output is therefore bitwise the fully resident output; MTP verification
 and rollback are unchanged and only emitted tokens are counted.
+
+The host executor checks the shape, row and expert bounds, strides and unique (row, slot) destinations
+before waking workers. It groups assignments by expert and divides consecutive output ranges between workers.
+All gate and up groups finish before any down row runs. A non-finite gate, up or hidden value marks the affected
+row and leaves every raw output in the job untouched.
+
+The x86 selector requires AVX2 and F16C, then selects AVX-512F/BW/VNNI, AVX-VNNI or plain AVX2 according to
+the usable CPU and OS state. Arm64 uses NEON with widening multiplies or SDOT when available.
+The scalar fallback remains available on every host. Integer dot products accept the full signed byte
+range. The VNNI kernels remove the signed Q8 bias in int32 before the FP32 scale.
+Use `strix-cpu-routed-kernel-tests` for direct bit comparisons on every available table. The synthetic
+`strix-cpu-expert-bench` accepts `--kernel auto|scalar|avx2|avx-vnni|avx512-vnni|neon|dotprod` and
+`--route random|shared`. The shared route gives each input row the same experts. The benchmark checks
+the first job against the scalar reference before timing subsequent jobs.
 
 Between steps the planner (`strix::residency::Planner`) keeps a decayed reuse score per (layer, expert) and
 promotes a candidate over the coldest resident expert only when its score beats the victim's by a margin of reuses.

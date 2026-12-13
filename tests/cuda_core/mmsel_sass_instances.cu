@@ -26,9 +26,9 @@ struct MmselWaveMath {
 };
 using MmselWaveTraits = moe::RouteWaveTraits<true, true>;
 
-template __global__ void route_wave_policy_entry<MmselWavePolicy, MmselWaveMath, MmselWaveTraits>(
+template __global__ void route_wave_policy_entry<MmselWavePolicy, MmselWaveMath, MmselWaveTraits, false>(
     const float*, const float*, std::uint32_t*, float*, unsigned*, unsigned);
 template __global__ void route_wave_step_entry<17U, MmselWavePolicy, MmselWaveMath, MmselWaveTraits>(
-    const float*, const float*, std::uint32_t*, float*, unsigned*, const exec::StepBlock*);
+    const float*, const float*, std::uint32_t*, float*, unsigned*, const exec::StepBlock*, bool);
 
 }  // namespace strix::moe_core
