@@ -69,6 +69,7 @@
 #include <cstdint>
 #include <map>
 #include <numeric>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -292,7 +293,10 @@ public:
     // Block-drafter forms (HCA only; neither moves position()). context_rows: the key/value rows of `f` [n][4096] stored
     // at slots [position, position + n). block_rows: the n rows of x as one bidirectional block at slots
     // [position, position + n): every row attends all slots [0, position + n) (context + the whole block), the block's own
-    // key/value rows overwrite the slots after the context.
+    // key/value rows overwrite the slots after the context. block_lanes: the blocks of several slots in one call, x = the
+    // segments' rows in order; the row-wise projections run once over every row, the rope, the cache store and the
+    // attend of a segment run on its own slot's history at its own position (the launches block_rows makes for it), so
+    // a segment's rows carry the bits of its own block_rows call. The selected slot is unchanged on return.
     hipError_t context_rows(const float* f, unsigned n, unsigned position, hipStream_t stream) {
         constexpr unsigned kWidth = 512U;
         if (mla_ || n == 0U || n > rows_cap_ || position + n > max_positions_) return hipErrorNotSupported;
@@ -303,9 +307,27 @@ public:
             e = store_cache(kv_buf_, n, position, kWidth, stream);
         return e;
     }
+    struct BlockSegment {
+        unsigned slot = 0, rows = 0, position = 0;
+    };
     hipError_t block_rows(const float* x, unsigned n, unsigned position, float* out, hipStream_t stream) {
-        if (mla_ || n == 0U || n > rows_cap_ || position + n > max_positions_) return hipErrorNotSupported;
-        return hca(x, n, position, out, stream, true);
+        const BlockSegment segment{active_slot_, n, position};
+        return block_lanes(x, std::span(&segment, 1U), out, stream);
+    }
+    hipError_t block_lanes(const float* x, std::span<const BlockSegment> segments, float* out, hipStream_t stream) {
+        if (mla_ || segments.empty() || (keep_compressor_ && segments.size() > 1U)) return hipErrorNotSupported;
+        unsigned n = 0;
+        for (const auto& segment : segments) {
+            if (segment.rows == 0U || segment.slot >= histories_.size() ||
+                std::uint64_t{segment.position} + segment.rows > max_positions_)
+                return hipErrorNotSupported;
+            n += segment.rows;
+        }
+        if (n > rows_cap_) return hipErrorNotSupported;
+        const unsigned selected = active_slot_;
+        const auto status = hca(x, n, segments.front().position, out, stream, true, segments);
+        select_slot(selected);
+        return status;
     }
     // MLA indexer head-weight form: true = prefill (the 8 heads of largest gate), false = decode (all 64 heads).
     void set_index_prefill(bool prefill) { index_prefill_ = prefill; }
@@ -686,7 +708,9 @@ private:
         return hipSuccess;
     }
 
-    hipError_t hca(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream, bool block = false) {
+    // block: the drafter's bidirectional blocks, one per segment (block_lanes); otherwise the target rows [pos, pos + n).
+    hipError_t hca(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream, bool block = false,
+                   std::span<const BlockSegment> segments = {}) {
         if (tp_ && !block) return hca_tp(x, n, pos, out, stream);
         constexpr unsigned kWidth = 512U, kQ = 64U * 512U, kGroups = 8U, kGroupIn = 4096U, kGroupOut = 1024U;
         namespace dd = attn_core::dense_decode;
@@ -696,9 +720,20 @@ private:
         STRIX_ERNIE_ATT(snap("in:q_up", qlora_, std::size_t{n} * kQRank, stream));
         STRIX_ERNIE_ATT(project(std::array{Projection{q_up_, qlora_, q_}, Projection{gate_proj_, qlora_, gate_}}, n, stream));
         STRIX_ERNIE_ATT(snap("linear_q_up_proj.weight", q_, std::size_t{n} * kQ, stream));
-        STRIX_ERNIE_ATT(qkv_post(n, pos, {q_, 64U, kWidth, kWidth, nullptr, 448U, true},
-                                {kv_buf_, 1U, kWidth, kWidth, kv_norm_, 448U, false},
-                                "linear_kv_proj.weight", stream));
+        if (!block) {
+            STRIX_ERNIE_ATT(qkv_post(n, pos, {q_, 64U, kWidth, kWidth, nullptr, 448U, true},
+                                    {kv_buf_, 1U, kWidth, kWidth, kv_norm_, 448U, false},
+                                    "linear_kv_proj.weight", stream));
+        } else {
+            for (unsigned row0 = 0; const auto& segment : segments) {  // each block's rope and cache rows in its own slot
+                select_slot(segment.slot);
+                STRIX_ERNIE_ATT(qkv_post(segment.rows, segment.position,
+                                        {q_ + std::size_t{row0} * kQ, 64U, kWidth, kWidth, nullptr, 448U, true},
+                                        {kv_buf_ + std::size_t{row0} * kWidth, 1U, kWidth, kWidth, kv_norm_, 448U, false},
+                                        "linear_kv_proj.weight", stream));
+                row0 += segment.rows;
+            }
+        }
         if (keep_compressor_) STRIX_ERNIE_ATT(compress(x, n, pos, stream));
         STRIX_ERNIE_ATT(snap("q_attn", q_, std::size_t{n} * kQ, stream));
         if (!block) step_next(clock_, Step::hca_attend, stream);
@@ -714,11 +749,17 @@ private:
             dd::attend_sink_keys<kWidth, dd::DeclaredExpMath>(p, q_, q_, cache_, cache_, ctx_, sinks_, keys, stream);
         } else {  // bidirectional drafter block: every row attends the key list of the block's last row (pos + n - 1),
                   // i.e. the window rows ending there (inside the first window: rows [0, pos + n), the dense prefix)
-            const dd::Params p{1U, 64U, 1U, kWidth, 0U, pos + n - 1U, eps_, 1.0F / std::sqrt(static_cast<float>(kWidth)), 0.0, false};
             const attn_core::window_pool::Keys keys{kWindow, ratio_, pool_base_};
-            for (unsigned r = 0; r < n; ++r)
-                dd::attend_sink_keys<kWidth, dd::DeclaredExpMath>(p, q_ + std::size_t{r} * kQ, q_ + std::size_t{r} * kQ, cache_,
-                                                                   cache_, ctx_ + std::size_t{r} * kQ, sinks_, keys, stream);
+            for (unsigned row0 = 0; const auto& segment : segments) {
+                select_slot(segment.slot);
+                const dd::Params p{1U, 64U, 1U, kWidth, 0U, segment.position + segment.rows - 1U, eps_,
+                                   1.0F / std::sqrt(static_cast<float>(kWidth)), 0.0, false};
+                for (unsigned r = row0; r < row0 + segment.rows; ++r)
+                    dd::attend_sink_keys<kWidth, dd::DeclaredExpMath>(p, q_ + std::size_t{r} * kQ, q_ + std::size_t{r} * kQ,
+                                                                       cache_, cache_, ctx_ + std::size_t{r} * kQ, sinks_,
+                                                                       keys, stream);
+                row0 += segment.rows;
+            }
         }
         STRIX_ERNIE_ATT(hipGetLastError());
         STRIX_ERNIE_ATT(snap("ctx", ctx_, std::size_t{n} * kQ, stream));
@@ -727,7 +768,15 @@ private:
         // columns the rope leaves alone ([0, 448) of each head); the rope rounds the 64 it rotates: the same bits, two
         // elementwise passes over [rows][32768] fewer.
         STRIX_ERNIE_ATT(head_mix(ctx_, mix_, n, kWidth, {true, 448U}, stream));
-        STRIX_ERNIE_ATT(rope(mix_, n, pos, 64U, kQ, kWidth, 448U, true, stream));
+        if (!block) {
+            STRIX_ERNIE_ATT(rope(mix_, n, pos, 64U, kQ, kWidth, 448U, true, stream));
+        } else {
+            for (unsigned row0 = 0; const auto& segment : segments) {  // the inverse rope at each block's own positions
+                STRIX_ERNIE_ATT(rope(mix_ + std::size_t{row0} * kQ, segment.rows, segment.position, 64U, kQ, kWidth, 448U,
+                                     true, stream));
+                row0 += segment.rows;
+            }
+        }
         STRIX_ERNIE_ATT(snap("in:o_group", mix_, std::size_t{n} * kQ, stream));
         // grouped O: 8 groups of 8 heads (4096 columns each) -> 1024 each
         STRIX_ERNIE_ATT(copy(mix_, hg_, kGroupIn, kGroups, n, kQ, kGroupIn, kGroupIn, std::size_t{n} * kGroupIn, stream));

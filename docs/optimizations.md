@@ -1090,6 +1090,29 @@ without its host fence; that next block runs its completion checks before it pub
 - **Measured gain:** -
 - **Public evidence:** [Qwen results](performance.md#qwen-prefill-and-defaults), [chunk cursor](../src/known_prompt_chunks.cpp)
 
+#### Router overlap
+
+`STRIX_QPF2K_ROUTER_OVERLAP=1` (default 0; tiled prefill only; EXACT schedule) enqueues a routed layer's full-row router
+step on the block owner's side stream and the layer's shared-expert step on the owner's stream, so the two run at the
+same time; the routed experts, the first reader of the routes, wait for the router's join event. The router's kernels,
+launch arguments and buffers are the serial schedule's (only the stream of its launches differs), so routes, logits and
+state are the serial bytes. Host policy in `include/strix/prefill_router_overlap.hpp` keeps the serial order whenever a
+step observer or the route tap reads the router's output, the router writes the shared expert's gate, the step touches
+persistent state, the block has fewer than 16 rows, or the two steps' buffers are not proven disjoint as strided row
+families; every other step, and the end of the block, joins the router first. With `STRIX_QPF2K_SCHED` bits 1 / 64 the
+shared expert is detached after the router's join instead (no overlap with the router). Each block prints
+`qpf2k router overlap block rows=R forked=F overlapped=O serial=S declined=D`. Host checks:
+`tests/prefill_router_overlap_tests.cpp`. No device receipt yet: the lever stays off until an identity run (tokens,
+logits and state digests against `=0`) and an interleaved timing exist. YaRN refuses the variable by name until its
+classification is recorded.
+
+| Item | Detail |
+|---|---|
+| Default | Off |
+| Off switch | `STRIX_QPF2K_ROUTER_OVERLAP=0` (or unset); `--baseline` |
+| Measured gain | - (device timing pending) |
+| Exactness | Same kernels, operands and buffers; stream ordering only. Device identity receipt pending. |
+
 #### SCHED bit 2: deferred block completion
 
 | Item | Detail |
@@ -1226,7 +1249,7 @@ Produces the FP16 down operand image once; reduces CSR/prologue work and moves t
 
 On the K-quant grouped prefill envelope, the opt-in `STRIX_PREFILL_MOE_BF16_CODE=1` operand writes the DA16 image directly from the gate/up epilogue in BF16. Down reads the CSR-ordered image and can write compact BF16 slots for the ordered merge. FAST and TURBO can select this operand. With DA16 off or unavailable, the code operand reads the per-row activation buffer and `STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION` selects its storage precision.
 
-On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0 after Qwen4 TURBO prefill took 3.7% longer at 8K and 4.1% longer at 32K on gfx1151. Gate v2 is pending. While it is pending the request resolves only with `--allow-pending` (`STRIX_QWEN_PROFILE_ALLOW_PENDING=1`); otherwise the lever is reported pending and the route keeps its incumbent arithmetic.
+On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0 after Qwen4 TURBO prefill took 3.7% longer at 8K and 4.1% longer at 32K on gfx1151. The generated gfx1151 code shows why: the code-scale down issues 48 BF16 WMMA per wave and 64-column K step where the incumbent FP16 product down issues 32 (the affine-bias products of the code-scale form), decodes its weight codes with more scalar work per step, and gathers the packed rows again in every column tile instead of staging them from the DA16 image; the bytes it saves are 2 of the 4 written once per SwiGLU value. Value `2` selects `moe-kquant-bf16-activation-da16-v2` instead: the same packed BF16 SwiGLU rows and the slot maximum of the stored values, converted by the last gate/up tile of each batch into the incumbent's DA16 FP16 image (one 16-byte load per image word instead of two), with the incumbent FP16 product down unchanged. It differs from the incumbent by one BF16 rounding of the SwiGLU value, halves the bytes written and read back for it, and adds no WMMA, LDS or register use (the gate/up epilogue gains the BF16 rounding, outside its K loop); the plan and its host checks are `include/strix/moe_kquant_activation_plan.hpp` and `tests/moe_kquant_activation_plan_tests.cpp`. A call whose passes cannot all take the DA16 schedule (`STRIX_QPF2K_MOE_DA16=0`, no reserved image, an H32 or W4A4 layer, the calibration tap) runs the incumbent envelope and records one `strix-decline/v1 lever=moe_kquant_bf16_activation requested=2 effective=0` line. Value `2` has no device timing or gate receipt yet and also defaults off. Gate v2 is pending. While it is pending the request resolves only with `--allow-pending` (`STRIX_QWEN_PROFILE_ALLOW_PENDING=1`); otherwise the lever is reported pending and the route keeps its incumbent arithmetic.
 
 The compact BF16 slot dots of the same envelope (`STRIX_PREFILL_MOE_KQUANT_BF16=1` / `STRIX_QWEN_PROMPT_MOE_WMMA_BF16=1`, identity `moe-kquant-bf16-v1`, pending) are a separate lever from the BF16 activation above: the 3.7% / 4.1% figures belong to the activation candidate. Their writers (f16x K-quant down, GSQ and rot-lut FP16 downs) store one packed BF16 pair per lane after an `l ^ 1` lane exchange (`strix::moe_route_bf16_store_pair`): one 64-byte row segment per store instruction instead of two 16-bit stores per lane, and the ordered merges read each column pair with one 32-bit load (`moe_route_bf16_load_pair`). The slot image bits are unchanged (`tests/moe_route_bf16_pair_tests.cpp`); the FP32 default is untouched. Device timing is pending.
 
