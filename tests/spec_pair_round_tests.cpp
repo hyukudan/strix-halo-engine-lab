@@ -1,5 +1,6 @@
 // strix/spec/pair_round.hpp: the follower replays exactly the leader's target calls (verify rows, then the commit before
 // the next round), the end message checks positions, the wire form round-trips and the lockstep refuses a bad peer.
+#include "strix/core/loop_adapter.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
 #include <condition_variable>
@@ -70,7 +71,15 @@ struct LogTarget final : strix::spec::VerifyTarget {
     std::vector<std::string> log;
     std::uint64_t position = 100;
     std::uint32_t last_rows = 0;
+    bool bound = false;
+    strix::core::ThinkingRows thinking{10U, 11U};
+    std::uint64_t mask = 0, active = 0;
+    std::uint64_t first_position = 0;
+    void set_row_rule(const strix::spec::RowRule&) override { bound = true; }
+    [[nodiscard]] bool supports_row_rule(bool) const override { return true; }
+    void set_first_position(std::uint64_t value) override { first_position = value; }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
+        (void)thinking.mark_mask(tokens.data(), tokens.size(), mask);
         std::string s = "V";
         for (const auto t : tokens) s += " " + std::to_string(t);
         log.push_back(s);
@@ -80,6 +89,8 @@ struct LogTarget final : strix::spec::VerifyTarget {
     }
     void commit(std::uint32_t k) override {
         if (k > last_rows) throw std::logic_error("commit beyond the pass");
+        thinking.commit_mask(mask, k);
+        for (unsigned r = 0; r < k; ++r) active += (mask >> r) & 1U;
         log.push_back("C " + std::to_string(k));
         position += k;
     }
@@ -121,6 +132,48 @@ void test_replay() {
     expect(fr.passes == passes.size() && fr.rounds == passes.size() + 1U && fr.committed == kept, "follow counts");
     expect(fr.rows == 1U + 4U + 2U + 8U + 1U, "follow rows");
     expect(lead.rounds() == passes.size() + 1U, "leader rounds");
+}
+
+void test_continuation(bool truncated, bool mismatch) {
+    Wire wire;
+    LogTarget leader, follower;
+    std::string error;
+    std::vector<std::uint32_t> peer;
+    std::thread thread([&] {
+        try {
+            (void)pr::pair_follow(follower, [&](const auto* a, auto* b) { wire.swap(1U, a, b); },
+                                  [&] { return follower.position; }, nullptr, &peer);
+        } catch (const std::exception& e) { error = e.what(); }
+    });
+    pr::PairVerifyLeader target(leader, [&](const auto* a, auto* b) { wire.swap(0U, a, b); },
+                                [&] { return leader.position; });
+    target.set_row_rule({});
+    target.set_first_position(101U);
+    expect(target.supports_row_rule(true) && leader.bound && leader.first_position == 101U, "forward sampled row rule");
+    std::vector<std::uint32_t> picks;
+    std::vector<std::uint32_t> ids{7U};
+    if (!truncated) {
+        const std::uint32_t discarded[] = {7U, 10U};
+        target.verify(discarded, picks);
+        target.commit(0U);
+        const std::uint32_t first[] = {7U, 8U, 11U, 10U};
+        target.verify(first, picks);
+        target.commit(2U);  // the rejected suffix contains both thinking delimiters
+        const std::uint32_t second[] = {9U, 10U, 11U};
+        target.verify(second, picks);
+        target.commit(2U);  // stop token 11 is emitted but never fed
+        ids = {7U, 8U, 9U, 10U, 11U};
+        if (mismatch) ids[1] = 100U;
+    }
+    target.finish(ids);
+    thread.join();
+    const auto account = strix::core::account_thinking_rows({10U, 11U}, {}, peer);
+    expect(leader.active == follower.active && follower.active == account.generated &&
+           leader.thinking.inside == follower.thinking.inside && follower.thinking.inside == !truncated,
+           "both cursors agree with the serial feed after discard, partial accept and unfed close");
+    if (mismatch) expect(error.find("continuation mismatch") != std::string::npos, "detect changed leader prefix");
+    else expect(error.empty() && ids == peer && leader.position == follower.position &&
+                peer.size() == follower.position - 100U + 1U, "follower reconstructs exactly the committed ids and final token");
 }
 
 // A drafter that logs into its target's log (one call order for both); drafts = state + j + bias, state advanced by
@@ -361,6 +414,9 @@ int main() {
     test_wide_slot_owner();
     test_packed_chain();
     test_replay();
+    test_continuation(false, false);
+    test_continuation(true, false);
+    test_continuation(false, true);
     test_chain_replay();
     test_position_mismatch();
     if (failures != 0) {

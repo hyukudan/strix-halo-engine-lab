@@ -609,9 +609,18 @@ void round_drafts_equal_lane_drafts() {
         const unsigned passes0 = round_e.passes;
         MC_CHECK(Chain::draft_round(round_e, chains, slots, k, out), "the round drafts");
         MC_CHECK(round_e.passes - passes0 <= 1 + 4 + 3, "one pass per chunk and per depth step (%u)", round_e.passes - passes0);
+        // Retry before any verify rows are committed. The depth steps must
+        // never replace the catch-up hidden row in either draft path.
+        auto retry = out;
+        MC_CHECK(Chain::draft_round(round_e, chains, slots, k, retry) && retry == out,
+                 "round %u: a discarded draft retries at the committed hidden row", round);
         for (unsigned i = 0; i < kLanes; ++i) {
-            std::vector<std::uint32_t> ref;
-            if (k[i] != 0) lc[i]->draft({}, k[i], ref);
+            std::vector<std::uint32_t> ref, again;
+            if (k[i] != 0) {
+                lc[i]->draft({}, k[i], ref);
+                lc[i]->draft({}, k[i], again);
+                MC_CHECK(again == ref, "round %u lane %u: host retry changed proposals", round, i);
+            }
             MC_CHECK(out[i] == ref, "round %u lane %u: round drafts == lane drafts", round, i);
             // the verify keeps the first draft and a target id: both chains see the same commit
             if (k[i] == 0) continue;
@@ -627,7 +636,7 @@ void round_drafts_equal_lane_drafts() {
             lc[i]->accept(emitted);
         }
     }
-    MC_CHECK(round_e.round_reads == 4 && round_e.max_rows <= 4, "one id read per round, chunks within rows_max");
+    MC_CHECK(round_e.round_reads == 8 && round_e.max_rows <= 4, "one id read per round, chunks within rows_max");
     std::printf("mtp round: drafts equal per lane over 4 rounds, %u passes\n", round_e.passes);
 }
 namespace {
@@ -942,6 +951,11 @@ int main() {
         c2.draft({}, 6, out);
         fed_small = c2.host_reads();
         MC_CHECK(f2.feed_reads == 1 && fed_small == 1, "a fed draft of 6 reads once (%u)", f2.feed_reads);
+        const auto input = f2.calls[f2.calls.size() - 5U];
+        const auto retry_step = f2.calls.size();
+        c2.draft({}, 3, out);
+        MC_CHECK(f2.calls[retry_step].pos0 == input.pos0 && f2.calls[retry_step].tokens == input.tokens &&
+                     f2.calls[retry_step].hidden0 == input.hidden0, "device retry restores both id and hidden row");
         c2.set_device_feed(false);
         const auto before_off = c2.host_reads();
         c2.draft({}, 3, out);
