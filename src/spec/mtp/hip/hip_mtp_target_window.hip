@@ -237,7 +237,16 @@ void HipMtpTargetWindowCapture::completed_before_publish(){
         // The window stream already completed (its synchronize precedes this call).
         for(std::uint32_t row=0;row<i.rows;++row) {
             const auto reply=i.device_greedy[row];
-            require(reply.status==0U && reply.token<i.vocab,"GPU greedy rows logits must all be finite and selection valid");
+            if(reply.status!=0U || reply.token>=i.vocab) {
+                // Keep the stable prefix; name the row and the merged status bits (lockstep: 1 rank0 non-finite,
+                // 2 rank1 non-finite, 4 ticket drift) so padding rows, one-rank NaNs and drift are distinguishable.
+                char detail[192];
+                std::snprintf(detail,sizeof(detail),
+                    "GPU greedy rows logits must all be finite and selection valid (row %u of %u, status 0x%x, token %u, position %llu)",
+                    unsigned(row),unsigned(i.rows),unsigned(reply.status),unsigned(reply.token),
+                    static_cast<unsigned long long>(i.active->base.next_position+row));
+                throw std::invalid_argument(detail);
+            }
             i.active->predictions[row]=reply.token;
         }
     } else {

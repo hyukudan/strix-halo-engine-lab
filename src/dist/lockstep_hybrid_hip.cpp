@@ -11,9 +11,7 @@
 namespace strix::dist::lockstep {
 namespace {
 __device__ __forceinline__ ColumnGroup::Segment locate(const ColumnGroup& group, unsigned i) {
-    unsigned member = 0;
-    while (member + 1U < group.count && i >= group.segment[member + 1U].begin) ++member;
-    return group.segment[member];
+    return locate_column_segment(group, i);
 }
 
 template <bool Rounded>
@@ -23,7 +21,7 @@ __global__ void hybrid_pack_columns(ColumnGroup group, unsigned rank, unsigned* 
     const auto segment = locate(group, i);
     const unsigned at = i - segment.begin;
     if constexpr (Rounded) {
-        const auto offset = group.resident ? at + (at / segment.columns + rank) * segment.columns : at;
+        const auto offset = group.resident ? resident_column_offset(at, segment.columns, rank) : at;
         const auto pair = static_cast<const float2*>(segment.output)[offset];
         if (group.encode_status) {
             const unsigned lo = weight::scalar_float::bf16_encode(pair.x);
@@ -31,7 +29,7 @@ __global__ void hybrid_pack_columns(ColumnGroup group, unsigned rank, unsigned* 
             part[i] = lo | (hi << 16U);
         } else part[i] = (__float_as_uint(pair.x) >> 16U) | (__float_as_uint(pair.y) & 0xffff0000U);
     } else {
-        const auto offset = at + (at / segment.columns + rank) * segment.columns;
+        const auto offset = resident_column_offset(at, segment.columns, rank);
         part[i] = static_cast<const unsigned*>(segment.output)[offset];
     }
 }
@@ -46,7 +44,7 @@ __global__ void hybrid_join_columns(ColumnGroup group, const unsigned* part0, co
     if (i >= group.words) return;
     const auto segment = locate(group, i);
     const unsigned at = i - segment.begin;
-    const auto offset = at + at / segment.columns * segment.columns;
+    const auto offset = joined_column_offset(at, segment.columns);
     if constexpr (Rounded) {
         auto* out = static_cast<float2*>(segment.output) + offset;
         const auto a = expand_pair(part0[i]), b = expand_pair(part1[i]);
