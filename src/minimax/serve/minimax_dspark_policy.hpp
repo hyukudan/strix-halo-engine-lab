@@ -33,8 +33,10 @@ template <class Env>
     return envcfg::parse_flag(setting, !baseline, EnvFlagMatch::exact);
 }
 
-[[nodiscard]] inline bool serve_long_prompt_contexts(const char* setting, bool baseline) {
-    return envcfg::parse_flag(setting, !baseline, EnvFlagMatch::exact);
+// A streaming tap sink forces chunk-serial prefill. Keep one-slot requests on the
+// interleaved schedule beyond one chunk unless long contexts are explicitly requested.
+[[nodiscard]] inline bool serve_long_prompt_contexts(const char* setting, bool baseline, std::uint32_t slots) {
+    return envcfg::parse_flag(setting, !baseline && slots > 1U, EnvFlagMatch::exact);
 }
 
 [[nodiscard]] inline bool serve_append_sync(const char* setting, bool baseline) {

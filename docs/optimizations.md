@@ -3637,8 +3637,9 @@ of at least 6551 tokens into the legacy automatic controller. Other prose stays 
 neural probes. The server's default prior is `probe-v1`: the same structural cells, and prose also
 gets a context on a route whose rounds are chosen from observed acceptance (the shared lane
 speculation regime, the default where the pair can draft); elsewhere it equals `structural-v1`.
-Prompts above one prefill chunk keep a context (the prefill streams each chunk's taps;
-`STRIX_MM_SERVE_DSPARK_LONG=0` restores the one-chunk limit). `STRIX_MM_DSPARK_PRIOR=structural-v1`
+With one slot, prompts above one prefill chunk default to interleaved prefill without a drafter
+context. `STRIX_MM_SERVE_DSPARK_LONG=1` allows chunk-serial tap streaming, the multi-slot
+default outside baseline mode. `0` sets the one-chunk limit. `STRIX_MM_DSPARK_PRIOR=structural-v1`
 restores the frozen prior. `STRIX_MM_DSPARK_PRIOR=unqualified-v1` or `--dspark-prior unqualified-v1`
 restores conservative plain admission. Thresholds and route reasons are documented in the
 qualification contract. Serve node qualification under the pre-registered not-slower rule

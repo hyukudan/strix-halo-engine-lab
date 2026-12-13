@@ -239,6 +239,9 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args);  //
 
 // Explicit organization options carried by the USB4 startup negotiation.
 std::uint16_t transport_capabilities(const std::string& transport, const Lookup& env);
+// HTTP startup default before STRIX_MM_PFX=on|load|off is applied by pfx::open.
+// Inspection supplies a lookup. Startup records the resolved flag in the process registry.
+bool serve_pfx_default(const Cli& cli, const Lookup& inspection = {});
 
 // Canonical text, one key=value per line: CLI shape, route/build switches, every item and resolved serve policy.
 // Serve configuration validates scheduler and DSpark policy, independently of process environment export.

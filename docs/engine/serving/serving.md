@@ -1389,8 +1389,9 @@ report cold load time, rings, nested tap banks and peak memory separately from g
 The frozen prior is **structural-v1**: eligible C1 prompts with JSON/code markers
 or at least 6551 tokens enter the legacy automatic controller. Ordinary prose of every
 language stays plain without neural probes. The server defaults to **probe-v1**, which adds
-prose on routes that gate drafts on observed acceptance and keeps contexts for prompts above
-one prefill chunk ([defaults and switches](dspark-auto-qualification.md)). Select `STRIX_MM_DSPARK_PRIOR=unqualified-v1`
+prose on routes that gate drafts on observed acceptance. With one slot, prompts above one
+prefill chunk keep interleaved prefill by default. Set `STRIX_MM_SERVE_DSPARK_LONG=1` to admit
+streamed contexts for them ([defaults and switches](dspark-auto-qualification.md)). Select `STRIX_MM_DSPARK_PRIOR=unqualified-v1`
 or `--dspark-prior unqualified-v1` for conservative plain admission; CLI overrides env.
 The [frozen feature definitions and thresholds](dspark-auto-qualification.md#frozen-structural-v1-features)
 are host-only and evaluated on rank 0. Context-bearing prompts use chunk-serial tap
@@ -1411,9 +1412,13 @@ Target calls, original row shapes and split policies stay fixed. Runtime mode, p
 context count and concurrency eligibility are reported by `/admin/sched`; request timings report
 `dspark_mode`, `dspark_reason`, `dspark_context`. Status snapshots can lag one returned boundary.
 
-MiniMax HTTP loads and enables its prefill exchange module by default on USB4, matching
-the rank route. `STRIX_MM_SERVE_PFX=0` restores the communicator route; `STRIX_MM_PFX`
-retains its explicit on/load/off control. Baseline mode keeps the previous default.
+MiniMax HTTP with one slot uses the communicator for FP32 prefill. USB4 with multiple slots
+or an admitted packed wire defaults to the prefill exchange module (PFX). Outside baseline
+mode, `STRIX_MM_SERVE_PFX=1` requests PFX and `0` requests the communicator. The rank-level
+`STRIX_MM_PFX=on|load|off` override and packed wire requirements still apply.
+`--print-effective-config` reports `serve.pfx_default` before the rank override and
+`serve.dspark_long` before request admission. For multi-chunk prompts the rank log records
+the actual exchange, first unit width and whether a tap sink requires serial execution.
 The cohort route orders tap appends on the target/drafter null stream;
 `STRIX_MM_SERVE_APPEND_SYNC=1` restores the extra device-wide append fence.
 Long-context and append-fence native qualification remains pending.

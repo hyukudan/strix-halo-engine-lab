@@ -716,6 +716,18 @@ std::uint16_t transport_capabilities(const std::string& transport, const Lookup&
     return bits;
 }
 
+bool serve_pfx_default(const Cli& cli, const Lookup& inspection) {
+    const Lookup env = inspection ? inspection : process_env;
+    if (baseline(env) || envcfg::parse_flag(env("STRIX_BASELINE"), false, EnvFlagMatch::exact)) return false;
+    // The single-slot USB4 HTTP schedule interleaves FP32 partials through the communicator.
+    // Explicit packed wires still need the module. Keep the multi-slot USB4 default.
+    const bool usb = std::string_view(cli.transport).starts_with("usb4");
+    const bool packed = xport::parse_exchange_format(prefill_wire_request(env)) != xport::ExchangeFormat::f32;
+    const bool fallback = usb && (cli.slots > 1 || packed);
+    return inspection ? envcfg::parse_flag(env("STRIX_MM_SERVE_PFX"), fallback, EnvFlagMatch::exact)
+                      : envcfg::flag("STRIX_MM_SERVE_PFX", fallback, EnvFlagMatch::exact);
+}
+
 namespace {
 struct ServePolicy {
     serve::Sched sched;
@@ -956,7 +968,8 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
                                         requested == dspark::Mode::off ? "plain:off" : "legacy") << "\n"
           << "serve.dspark_inflight=" << (plain_lane_spec ? 0U : draft.inflight) << "\n"
           << "serve.dspark_prior=" << dspark::prior_name(prior) << "\n"
-          << "serve.dspark_long=" << serve::serve_long_prompt_contexts(env("STRIX_MM_SERVE_DSPARK_LONG"), serve::serve_baseline(env)) << "\n"
+          << "serve.dspark_long=" << serve::serve_long_prompt_contexts(env("STRIX_MM_SERVE_DSPARK_LONG"), serve::serve_baseline(env), cli.slots) << "\n"
+          << "serve.pfx_default=" << serve_pfx_default(cli, env) << "\n"
           << "serve.append_sync=" << serve::serve_append_sync(env("STRIX_MM_SERVE_APPEND_SYNC"), serve::serve_baseline(env)) << "\n";
         if (!legacy_lane_spec) o << "serve.lane_spec=" << sv::pair_lane_spec_name(lane_spec) << "\n";
         if (draft.lanes.regime) o << "serve.lane_spec_policy=regime\n";
