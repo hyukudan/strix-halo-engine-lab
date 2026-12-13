@@ -14,6 +14,10 @@
 //    by default on every tier, each OFF control keeps the arithmetic, and the admission runs once or falls back.
 // 8. STRIX_PREFILL_TAIL_MASK32: the masked 32-row prompt tail (tail-mask32-v1), TURBO only, same on every entry point.
 #include "../apps/qwen_prompt_organization.hpp"
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+#include "../apps/qwen_prefill_plan.hpp"
+#include "strix/session_executor_handoff.hpp"
+#endif
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/dist/lockstep_options.hpp"
 #include "strix/env_arms.hpp"
@@ -163,6 +167,68 @@ struct Builder {
     }
     void q8m(const std::string& name, std::uint64_t width, std::uint64_t rows) { add(name, {width, rows}, 8U, q8(width, rows)); }
 };
+
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+// Complete the capability fixture with the embedding, state and norm operands
+// required by the real tensor-access planner. No payloads or device calls.
+void check_lockstep_plans(Builder file, const ModelContract& model, const Options& single,
+    const Options& paired, const Options& graph) {
+    file.m.architecture = model.gguf_architecture;
+    for (auto& t : file.m.tensors) {
+        if (t.name.find("shexp") != std::string::npos) {
+            t.layer = static_cast<std::uint32_t>(std::stoul(t.name.substr(4)));
+            t.role = TensorRole::dense_projection;
+        }
+        if (t.name.find("indexer.") != std::string::npos) t.role = TensorRole::sparse_index;
+    }
+    const auto add = [&](std::optional<std::uint32_t> layer, const std::string& name, TensorRole role,
+                         std::vector<std::uint64_t> shape, std::uint32_t type = 0U) {
+        std::uint64_t n = 1;
+        for (auto dim : shape) n *= dim;
+        file.add((layer ? "blk." + std::to_string(*layer) + "." : "") + name + ".weight", std::move(shape),
+            type, type == 8U ? n / 32U * 34U : type == 2U ? n / 32U * 18U : n * 4U);
+        file.m.tensors.back().layer = layer;
+        file.m.tensors.back().role = role;
+    };
+    const auto h = model.hidden_size, width = h * model.hc_count;
+    const auto hash = build_ple_history_hash_contract(model);
+    add({}, "token_embd", TensorRole::embedding, {h, model.vocab_size}, 8U);
+    add({}, "per_layer_token_embd", TensorRole::ngram_table, {hash.head_dim, hash.minimum_table_rows}, 2U);
+    for (std::uint32_t l = 0; l < model.hidden_layers; ++l) {
+        if (l + 1U == model.ple_layer_1based) {
+            add(l, "ple_key", TensorRole::ple_parameter, {h, width}, 8U);
+            add(l, "ple_value", TensorRole::ple_parameter, {h, h}, 8U);
+            for (const auto* n : {"ple_norm_key", "ple_norm_query", "ple_norm_conv"})
+                add(l, n, TensorRole::ple_parameter, {width});
+            add(l, "ple_conv1d", TensorRole::ple_parameter, {model.ple_conv_kernel_size, width});
+        }
+        for (const auto* n : {"hc_attn_norm", "hc_ffn_norm"}) add(l, n, TensorRole::normalization, {width});
+        if ((l + 1U) % model.full_attention_interval == 0U) {
+            add(l, "attn_q_norm", TensorRole::normalization, {model.head_dim});
+            add(l, "attn_k_norm", TensorRole::normalization, {model.head_dim});
+        }
+    }
+    add({}, "output_hc_norm", TensorRole::normalization, {width});
+    for (const auto& t : file.m.tensors) file.m.total_tensor_bytes += t.byte_size;
+    file.m.layout_identity = model_manifest_layout_identity(file.m);
+    const auto solo = compile_prompt_requirements(single, model, file.m, file.offset);
+    const auto prompt = compile_prompt_requirements(paired, model, file.m, file.offset);
+    for (const auto* field : {"serial_execution_identity", "serial_kernel_plan_identity", "prefill_execution_identity",
+             "prefill_kernel_plan_identity", "prefill_arena_bytes", "prefill_metadata_bytes"})
+        expect(solo.organization.at(field) == prompt.organization.at(field), std::string("lockstep matches solo ") + field);
+
+    const auto compile = [&](const Options& o) {
+        const auto cfg = prompt_compiler_requests(o, model, file.m);
+        kernels::KernelRegistry registry;
+        register_complete_hip_kernel_catalog(model, cfg.binding, cfg.catalog, registry);
+        return compile_serial_execution(model, registry, cfg.binding, cfg.buffers, 256);
+    };
+    const auto producer = compile(paired), consumer = compile(graph);
+    const ExecutionMemoryBinding scratch{producer.execution_identity, 0x1000000U, producer.arena.total_bytes, 42U};
+    const auto rebound = graph_scratch_after_prompt(producer, consumer, scratch);
+    expect(rebound.execution_identity == consumer.execution_identity, "graph reuses the admitted prompt scratch");
+}
+#endif
 
 // Prompt-route operands of a contract laid out like the converter's output (beta/alpha F32 like the q4_k pack).
 // hc: also the typed Q8 hyper-connection chain (Q8_0 up/down, F32 inject; tests/qwen_lever_capability_tests.cpp layout),
@@ -1054,10 +1120,10 @@ int main() try {
             b.m.layout_identity = model_manifest_layout_identity(b.m);
             const auto a8_file = b.m;
             for (const std::string_view tier : {"exact", "fast", "turbo"}) {
-                const auto parse_run = [&](bool graph) {
+                const auto parse_run = [&](bool graph, std::size_t rows = 1031U, std::size_t generate = 32U) {
                     std::vector<std::string> args{"decoder", "MODEL.gguf"};
-                    args.insert(args.end(), 1031U, "1");
-                    args.insert(args.end(), {"--profile", std::string(tier), "--generate", "32", "--no-mtp"});
+                    args.insert(args.end(), rows, "1");
+                    args.insert(args.end(), {"--profile", std::string(tier), "--generate", std::to_string(generate), "--no-mtp"});
                     if (graph) args.insert(args.end(), {"--lockstep-rank", "0", "--execution-mode", "graph",
                         "--residency", "copy", "--graph-workspace-bytes", "1073741824",
                         "--graph-executable-bytes", "1073741824", "--graph-capture-peak-bytes", "1073741824",
@@ -1098,6 +1164,9 @@ int main() try {
                 if (!paired.graph_decode) continue;
                 const auto& decode = *paired.graph_decode;
                 validate_lockstep_decode(decode, true, false);
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+                check_lockstep_plans(b, q4_gated, single.options, paired.options, decode);
+#endif
                 const auto eager_plan = prompt_compiler_requests(paired.options, q4_gated, a8_file);
                 const auto graph_plan = prompt_compiler_requests(decode, q4_gated, a8_file);
                 expect(!eager_plan.binding.device_graph_inputs && eager_plan.binding.deferred_moe_status &&
@@ -1133,6 +1202,16 @@ int main() try {
                 bad = decode;
                 bad.attention_kv_storage = AttentionKvStorage::int8_token;
                 expect(refused(bad, true, false), "unsupported graph KV precision is refused");
+                const auto short_solo = resolve(parse_run(false, 43U, 512U), false);
+                const auto short_graph = resolve(parse_run(true, 43U, 512U), true);
+                expect(short_solo.admitted && short_graph.admitted && short_graph.graph_decode &&
+                    short_graph.options.known_prefix_prefill_rows == short_solo.options.known_prefix_prefill_rows &&
+                    short_graph.options.known_prefix_tail_rows == short_solo.options.known_prefix_tail_rows,
+                    "short prompt and long continuation use the one-device schedule: " + what);
+                const auto tiny = resolve(parse_run(true, 8U, 512U), true);
+                expect(!tiny.graph_decode && tiny.reason == "prompt-not-eligible" && !tiny.options.known_prefix_window,
+                    "sub-tile prompts retain the serial graph: " + what);
+                validate_lockstep_decode(tiny.options, true, false);
                 const auto off = resolve(cli, true, {{"STRIX_KNOWN_PREFIX_WINDOW", "0"}});
                 expect(!off.graph_decode && !off.options.known_prefix_window && off.reason == "feature-disabled",
                     "explicit tiled off keeps the graph-only route");
