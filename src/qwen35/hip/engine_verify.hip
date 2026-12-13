@@ -268,9 +268,9 @@ void HipEngine::Impl::set_draft_rows(strix::spec::DraftRows* r) {
 // every slot is gathered again (iu4_draft_head.hpp).
 void HipEngine::Impl::draft_rows_sync() {
     const auto& g = drows->groups();
-    const std::uint32_t slots = drows->slots();
+    const std::uint32_t draft_slots = drows->slots();
     std::uint32_t from = drows->materialised();
-    if (dcols == 0 || std::size_t(slots) * kIu4DraftGroup > dcols) {
+    if (dcols == 0 || std::size_t(draft_slots) * kIu4DraftGroup > dcols) {
         dcols = iu4_draft_columns(drows->rows(), head.outputs);
         const std::size_t bytes = iu4_head_bytes(dcols, head.inputs);
         if (bytes > dhead_cap) {
@@ -280,11 +280,11 @@ void HipEngine::Impl::draft_rows_sync() {
         }
         from = 0;
     }
-    if (from < slots) {
-        for (const Iu4Copy& c : iu4_group_gather(head.inputs, head.outputs, dcols, g, from, slots))
+    if (from < draft_slots) {
+        for (const Iu4Copy& c : iu4_group_gather(head.inputs, head.outputs, dcols, g, from, draft_slots))
             HK(hipMemcpy2DAsync(dhead + c.dst, c.height > 1U ? c.dpitch : c.width, head.data + c.src, c.height > 1U ? c.spitch : c.width,
                                 c.width, c.height, hipMemcpyDeviceToDevice, stream));
-        HK(hipMemcpyAsync(d_dmap + from, g.data() + from, std::size_t(slots - from) * 4U, hipMemcpyHostToDevice, stream));
+        HK(hipMemcpyAsync(d_dmap + from, g.data() + from, std::size_t(draft_slots - from) * 4U, hipMemcpyHostToDevice, stream));
     }
     drows->mark_materialised();
 }

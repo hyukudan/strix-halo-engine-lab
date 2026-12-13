@@ -27,8 +27,9 @@
 namespace strix::serve { struct CohortSampleWindow; }
 
 namespace strix::pair { struct PairHello; }
+namespace strix::pair::tp { struct LoopTraffic; }
 namespace strix::spec { class DraftRows; }
-namespace strix::core { struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
+namespace strix::core { struct LoopSpec; struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
 
 namespace strix::qwen35 {
 
@@ -51,6 +52,11 @@ enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2, kv4 = 3, fp4
 // Whether the decode walk reads a shadow of the BF16 cache.
 [[nodiscard]] constexpr bool decode_kv_shadow(DecodeKv k) noexcept {
     return k == DecodeKv::kv8 || k == DecodeKv::kv4 || k == DecodeKv::fp4 || k == DecodeKv::fp4_rne || k == DecodeKv::k8v4;
+}
+
+// Shared by the state allocator and the replicated loop contract.
+[[nodiscard]] inline unsigned hip_gdn_rollback() {
+    return static_cast<unsigned>(envcfg::choice("STRIX_Q35_GDN_ROLLBACK", {"legacy", "replay", "tape"}, 0));
 }
 
 struct HipEngineOptions {
@@ -176,12 +182,9 @@ public:
     [[nodiscard]] std::uint32_t kv_bytes_per_position() const;
     void reset();  // committed length 0, recurrent state zero, window discarded
 
-    // Looped depth (strix/core/loop_plan.hpp, adapter strix/core/loop_adapter.hpp): after from_gguf, on a one-rank
-    // whole-model engine with exact decode KV, empty sequence, no slots, MTP or TP. Passes 1..T-1 of [plan.first, plan.end) get
-    // their own KV and GDN state; every forward_commit then runs the plan (pass 0 stock, entry + mixer + conditioned LoRA
-    // on later passes, extrapolation after the last pass on thinking rows, coda LoRA). forward_rows (speculation),
-    // slots, layer ranges and tensor parallel refuse while it is on. Returns one receipt line. Without this call the
-    // engine is unchanged (the off path never reads the adapter).
+    // Bind on each full-model rank with exact KV and an empty sequence, before MTP / TP.
+    // Every visit owns its KV, GDN state and rollback operands. A deferred window commits
+    // the same prefix of every visit and of the thinking mask. No packed slots or layer ranges.
     std::string load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack,
                                   const core::ThinkingRows& thinking);
     [[nodiscard]] bool looped() const;
@@ -294,6 +297,8 @@ public:
     // Call once after from_gguf; afterwards forward_rows / forward_commit also return hidden_pre / hidden_post (one extra final
     // norm launch per pass; the logits path is unchanged). Without load_mtp nothing changes.
     void load_mtp(const std::string& path);
+    // Changed depth requires the named, calibrated predictor (GGUF or BF16 safetensors).
+    void load_loop_mtp(const std::string& path, const core::LoopSpec& spec);
     [[nodiscard]] bool has_mtp() const;
     // True when the GGUF at `path` carries the next-token-prediction layer itself (blk.<last>.nextn.eh_proj; the IU4 pack
     // keeps it as Q8_0), so load_mtp(path) needs no side file. Header read only.
@@ -304,6 +309,7 @@ public:
     // HipMtpOut::top stays a token id; HipMtpOut::logits then hold the compact rows. nullptr = the full head (default).
     // Requires an IU4 lm_head; the caller keeps `rows` alive while set. Drafts only steer acceptance: verify emits the
     // target's own greedy tokens either way.
+    [[nodiscard]] bool supports_draft_rows() const;
     void set_draft_rows(strix::spec::DraftRows* rows);
     [[nodiscard]] static constexpr std::uint32_t mtp_max_rows() { return 16U; }
     // Row r runs at position pos0 + r with input token next_tokens[r] (the token FOLLOWING the hidden's position) and
@@ -341,9 +347,10 @@ public:
     // one-rank ids bit for bit; logits rows are gathered (and bitwise) only with `full_logits`, otherwise logits stay
     // null and read_top carries the split argmax. The committed state is sliced to this rank's heads (one way).
     using TpGather = strix::pair::GatherFn;
+    [[nodiscard]] pair::tp::LoopTraffic loop_tp_traffic(bool full_logits) const;
     void enable_tp(std::uint32_t rank, const std::vector<double>& rates, TpGather gather, bool full_logits = false);
-    // Reuse the installed TP weights and buffers across independent target-only
-    // requests. Start at an empty replica, then slice its newly committed prompt.
+    // Reuse TP weights across requests, including a looped leader's unsplit drafter.
+    // Start at an empty replica, then slice every visit of the newly committed prompt.
     void begin_tp_prompt();
     void begin_tp_decode();
     [[nodiscard]] bool tp_on() const;

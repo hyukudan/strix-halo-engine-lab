@@ -665,7 +665,9 @@ explicit switch of the [profile table](../include/strix/qwen_profile_table.hpp) 
 `--prefill-numerical-profile` recipe: EXACT admits `exact-v5`, and the dense-A8 recipe only on the routes that run it
 as their reference (automatic tiled prompt route, MTP windows, known-prefix full-row windows; refused on plain serial
 decode). The QSA union cap draft (`STRIX_QPF2K_QSA_UNION_CAP=N`, N > 0) has a profile row of its own: EXACT refuses it
-and FAST / TURBO run it only with `--allow-pending`; 0 keeps the exact selection.
+and FAST / TURBO run it only with `--allow-pending`; 0 keeps the exact selection. The capped union ranks the indexer
+scores of its score-ring slice, so it is launched once per slice; the call keeps the uncapped schedule's single attend
+launch over all its groups (`STRIX_QSA_FAST_STATS=1` reports `batch_unions` and `batch_launches`).
 
 Use `--prefill-exact-fp16`, `prefill_exact_fp16 = true`, or `STRIX_PREFILL_EXACT_FP16=1`
 to switch all arithmetic options in this registry off. `--prefill-disable` accepts comma-separated names and can be repeated;
