@@ -2051,11 +2051,12 @@ struct HipKnownPrefixWindow::Impl {
         // (HipLauncherCatalogConfig::product_tier_fast, from the shared profile resolver) may admit it, and only with
         // STRIX_LM_HEAD_COHORT_A8_WMMA=1. A cohort admits the wide head only when every member agrees (cohort_wide_step).
         head_config.cohort_rows_a8_wmma=config.product_tier_fast;
-        if(!screened_head && config.product_tier_fast && config.prefetch_q8_lm_head &&
+        const bool tiered = core::tiered_head::resolve().enabled;
+        if(!screened_head && (config.product_tier_fast || tiered) && config.prefetch_q8_lm_head &&
             config.activation==HipActivationStorage::bf16) {
             static const bool screen_on=core::screened_head_plan::enabled() &&
                 strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",false);
-            if(screen_on && resources.model_manifest && resources.model_weights) {
+            if((tiered || screen_on) && resources.model_manifest && resources.model_weights) {
                 for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
                     const auto& mt=resources.model_manifest->tensors[ti];
                     if(mt.role!=TensorRole::output_head || mt.ggml_type!=8) continue;
@@ -2064,11 +2065,15 @@ struct HipKnownPrefixWindow::Impl {
                     if(!runtime_tensor_gpu_visible(rt.storage) || rt.address==0) continue;
                     const auto q8_row_bytes=mt.byte_size/model.vocab_size;
                     const unsigned max_lanes=window.logical_rows;
+                    if (tiered && (max_lanes > core::tiered_head::max_lanes ||
+                        !core::hip_screened_head::tiered_prefetch_supported(reinterpret_cast<const void*>(rt.address),
+                            mt.byte_size, u32(model.hidden_size), u32(model.vocab_size)))) break;
                     try {
                         auto screen=std::make_unique<core::hip_screened_head::ResidentScreen>(
                             reinterpret_cast<const std::uint8_t*>(rt.address),
                             q8_row_bytes,u32(model.vocab_size),u32(model.hidden_size),
-                            0.0F,scope.stream,core::screened_head_plan::kQ8PlaneBits,max_lanes);
+                            0.0F,scope.stream,core::screened_head_plan::kQ8PlaneBits,max_lanes,
+                            tiered ? core::tiered_head::Order::q8_prefetch8 : core::tiered_head::Order::dense16);
                         if(screen && screen->usable()) {
                             const auto fp32_bytes=std::size_t{max_lanes}*model.hidden_size*sizeof(float);
                             void* fp32_mem=nullptr;
@@ -2121,6 +2126,7 @@ struct HipKnownPrefixWindow::Impl {
                         static_cast<const float*>(self.screened_fp32_scratch.get()),
                         n,self.screened_fp32_stride,self.greedy_replies,stream);
                     if(rc==hipSuccess) return;
+                    if (self.screened_head->tiered()) hip_check(rc, "tiered head enqueue");
                 }
                 static const bool fused=strix::envcfg::flag("STRIX_LM_HEAD_ROWS_GREEDY", true);
                 if(self.greedy_replies && self.head_config.rows_lean && fused) {

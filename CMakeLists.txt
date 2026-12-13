@@ -72,6 +72,8 @@ option(STRIX_LEGACY_MAINS "Build legacy Gemma4 and MiniMax serve executables by 
 find_package(Threads REQUIRED)
 include(cmake/StrixTokenSampling.cmake)
 
+include(cmake/CoreTieredHead.cmake)
+
 # Standalone CUDA Qwen prefill and host-only scheduling/codec checks.
 option(STRIX_CUDA_CORE "Build the shared CUDA core and strix-cuda-qwen35-decode" OFF)
 option(STRIX_CUDA_CORE_ONLY "Build only the shared CUDA core (CUDA language, no HIP tree)" OFF)
@@ -484,7 +486,7 @@ target_sources(strix_core PRIVATE src/exec/run_ahead.cpp)
 target_include_directories(strix_core PUBLIC include src)
 target_link_libraries(strix_core PUBLIC strix_arithmetic_lineage)
 target_compile_features(strix_core PUBLIC cxx_std_20)
-target_link_libraries(strix_core PUBLIC Threads::Threads strix_state_cache strix_token_sampling)
+target_link_libraries(strix_core PUBLIC Threads::Threads strix_state_cache strix_token_sampling strix_tiered_head_plan)
 # strix::levers::registry() / find(): the generated switch table, compiled once (src/levers_registry.cpp).
 include(cmake/StrixLeversRegistry.cmake)
 target_link_libraries(strix_core PUBLIC strix_levers_registry)
@@ -1883,6 +1885,24 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-screened-head-tests)
     add_test(NAME strix-screened-head-tests COMMAND strix-screened-head-tests)
     set_tests_properties(strix-screened-head-tests PROPERTIES LABELS "cpu;exactness" TIMEOUT 600)
+    add_executable(strix-tiered-head-tests tests/tiered_head_tests.cpp)
+    target_include_directories(strix-tiered-head-tests PRIVATE src)
+    target_link_libraries(strix-tiered-head-tests PRIVATE strix_tiered_head_plan)
+    strix_target_warnings(strix-tiered-head-tests)
+    add_test(NAME strix-tiered-head-tests COMMAND strix-tiered-head-tests)
+    set_tests_properties(strix-tiered-head-tests PROPERTIES LABELS "cpu;exactness" TIMEOUT 600)
+    foreach(mode IN ITEMS off on master-off)
+        if(mode STREQUAL "on")
+            set(expect --expect-enabled)
+        else()
+            set(expect --expect-disabled)
+        endif()
+        add_test(NAME strix-tiered-head-${mode} COMMAND strix-tiered-head-tests ${expect})
+        set_tests_properties(strix-tiered-head-${mode} PROPERTIES LABELS "cpu;exactness")
+    endforeach()
+    set_tests_properties(strix-tiered-head-off PROPERTIES ENVIRONMENT "STRIX_TIERED_HEAD=0;STRIX_SCREENED_HEAD=1")
+    set_tests_properties(strix-tiered-head-on PROPERTIES ENVIRONMENT "STRIX_TIERED_HEAD=1;STRIX_SCREENED_HEAD=1")
+    set_tests_properties(strix-tiered-head-master-off PROPERTIES ENVIRONMENT "STRIX_TIERED_HEAD=1;STRIX_SCREENED_HEAD=0")
     # Q8_0 identity-transform screened head: the screened argmax equals the full Q8_0 argmax.
     add_executable(strix-screened-head-q8-identity-tests tests/screened_head_q8_identity_tests.cpp)
     target_include_directories(strix-screened-head-q8-identity-tests PRIVATE src include)
@@ -5794,12 +5814,21 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         PATH_SUFFIXES lib lib64
         REQUIRED
     )
+    add_library(strix_hip_tiered_head STATIC src/hip_tiered_head_launcher.hip)
+    target_include_directories(strix_hip_tiered_head PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+    target_compile_options(strix_hip_tiered_head PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math
+        -ffp-contract=off -fdenormal-fp-math=ieee)
+    set_target_properties(strix_hip_tiered_head PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+        HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    strix_target_warnings(strix_hip_tiered_head)
+    target_link_libraries(strix_hip_tiered_head PUBLIC strix_tiered_head_plan "${STRIX_HIP_RUNTIME_LIBRARY}")
+
     add_library(strix_tiled_core STATIC src/core/wmma_tiled.hip src/core/hip_prompt_projection.hip)
     target_include_directories(strix_tiled_core PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_tiled_core PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
         -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix_tiled_core PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-    target_link_libraries(strix_tiled_core PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}")
+    target_link_libraries(strix_tiled_core PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}" strix_hip_tiered_head)
     # Compiled launches of rot-lut4-g32-v1 / rot-lut6-g32-v1 matrices (row decode, batch decode, prefill), the upload
     # of a pack entry, and the binding registry the shared families consult (strix/hip_rot_lut_binding.hpp). Its own
     # library, model-agnostic: an engine links it and offers its matrices; with no pack bound every family keeps its
@@ -6243,6 +6272,16 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # resident picker over a reply the screened head produced (enqueue_produced)
         target_link_libraries(strix-hip-screened-head-test PRIVATE strix_hip_runtime)
         # lanes form of the screened head: several activation rows against one head (verify rows, cohort lanes)
+        add_executable(strix-hip-tiered-head-test tests/core/tiered_head_hip.hip)
+        target_link_libraries(strix-hip-tiered-head-test PRIVATE strix_hip_tiered_head)
+        strix_target_warnings(strix-hip-tiered-head-test)
+        target_compile_options(strix-hip-tiered-head-test PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG}
+            -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+        set_target_properties(strix-hip-tiered-head-test PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+            HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        add_test(NAME strix-hip-tiered-head-test COMMAND strix-hip-tiered-head-test)
+        set_tests_properties(strix-hip-tiered-head-test PROPERTIES LABELS "hip;core;exactness" TIMEOUT 600)
+
         add_executable(strix-hip-screened-head-lanes-test tests/core/screened_head_lanes_hip.hip)
         target_link_libraries(strix-hip-screened-head-lanes-test PRIVATE strix_tiled_core strix_hip_runtime)
         strix_target_warnings(strix-hip-screened-head-lanes-test)
@@ -6716,7 +6755,7 @@ int main() { return 0; }"
     )
     # rot-lut pack binding (--rot-lut-pack, opt-in): the head, routed-expert and q8_rows launchers of this runtime ask
     # the shared registry before their incumbent launch (STRIX_Q8_ROWS_ROT_LUT compiles the q8_rows hook into them).
-    target_link_libraries(strix_hip_runtime PUBLIC strix_hip_rot_lut)
+    target_link_libraries(strix_hip_runtime PUBLIC strix_hip_rot_lut strix_hip_tiered_head)
     target_compile_definitions(strix_hip_runtime PRIVATE STRIX_Q8_ROWS_ROT_LUT=1)
     # HIP backend core, model-agnostic: logprob partials of device rows (strix/logprob_partials.hpp); its own small
     # library so any engine binds it without the whole runtime (DS41 batch forward, the runtime's own users).

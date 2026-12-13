@@ -151,13 +151,13 @@ void run(const Scenario& sc, unsigned bits, unsigned seed, Stats& stats) {
     }
     if (sc.duplicates) {
         for (unsigned i = 0; i < 6U && 20U + 3U * i < n; ++i) {
-            std::copy_n(w.begin() + std::size_t{7U} * k, k, w.begin() + std::size_t{20U + 3U * i} * k);       // exact ties
-            std::copy_n(w.begin() + std::size_t{7U} * k, k, w.begin() + std::size_t{21U + 3U * i} * k);
+            std::copy_n(w.data() + std::size_t{7U} * k, k, w.data() + std::size_t{20U + 3U * i} * k);       // exact ties
+            std::copy_n(w.data() + std::size_t{7U} * k, k, w.data() + std::size_t{21U + 3U * i} * k);
             w[std::size_t{21U + 3U * i} * k + (13U * i) % k] ^= 1U;                                              // near tie
         }
     }
     if (sc.zero_rows)
-        for (unsigned i = 40U; i < 44U && i < n; ++i) std::fill_n(w.begin() + std::size_t{i} * k, k, std::uint16_t{0});
+        for (unsigned i = 40U; i < 44U && i < n; ++i) std::fill_n(w.data() + std::size_t{i} * k, k, std::uint16_t{0});
 
     const auto plane = sh::build_plane(w, k, n, bits);
     expect(plane.usable, "plane usable");
@@ -440,6 +440,9 @@ void builder_tests() {
 // count, including clipped tail tiles. The device bodies walk exactly this loop.
 void pass1_schedule_tests() {
     namespace plan = strix::core::screened_head_plan;
+    expect(plan::pass1_tile_rows(1U, 2U) == 1U && plan::pass1_tile_rows(2U, 2U) == 1U &&
+               plan::pass1_tile_rows(4U, 2U) == 2U && plan::pass1_tile_rows(8U, 2U) == 2U,
+           "register-limited row tile preserves smaller groups");
     expect(plan::pass1_tile_rows(1U) == 1U && plan::pass1_tile_rows(2U) == 1U && plan::pass1_tile_rows(4U) == 2U &&
                plan::pass1_tile_rows(8U) == 4U,
            "tile rows 1, 1, 2, 4 for 1, 2, 4, 8 lanes per group");
