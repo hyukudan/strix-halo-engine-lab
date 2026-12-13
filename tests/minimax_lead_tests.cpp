@@ -403,23 +403,6 @@ int main() {
         check(prompts == std::vector<unsigned>({10, 10, 2000, 1}) && whole(r, 3),
               "pending reservation survives admin switch ahead of later short");
     }
-    for (const char* setting : {static_cast<const char*>(nullptr), "0", "1"}) {
-        Scenario s(ms::Sched::interleave);
-        s.engine.slot_count = 1;
-        s.engine.dd = &s.engine;
-        s.shared.policy.dspark_mode = ml::ds::Mode::automatic;
-        s.shared.policy.dspark_prior = ml::ds::Prior::probe_v1;
-        s.shared.policy.inflight = 1;
-        s.shared.policy.context_rows = ms::serve_long_prompt_contexts(setting, false, s.engine.slots()) ? s.engine.capacity() : 0U;
-        s.submit(0, 1, 7791, 8);
-        const auto result = s.run(60000);
-        const auto prefill = std::ranges::find_if(result.controls, [](const auto& c) {
-            return c.command == static_cast<unsigned>(ms::Command::prefill);
-        });
-        const bool streaming = setting && *setting == '1';
-        check(prefill != result.controls.end() && prefill->plen == 7791U && (prefill->pflags & 1U) == unsigned(streaming),
-              "one-slot lead only attaches the serial tap sink to long prompts on opt-in");
-    }
     for (unsigned n : {1U, 2U, 4U}) {
         const auto run = [&](ml::ds::Mode mode) {
             Scenario s(ms::Sched::interleave); s.engine.dd = &s.engine; s.shared.policy.dspark_mode = mode;
@@ -806,6 +789,24 @@ int main() {
         const auto r = s.run(200000);
         check(count(r, ms::Command::cancel) > 0 && s.tickets.at(2)->stats().cached_tokens == 0,
               "cancelled cold prefill cannot publish reusable rows");
+    }
+    // Appended last: the replay suite maps frozen archive inputs by trace index (replay_tests.cpp).
+    for (const char* setting : {static_cast<const char*>(nullptr), "0", "1"}) {
+        Scenario s(ms::Sched::interleave);
+        s.engine.slot_count = 1;
+        s.engine.dd = &s.engine;
+        s.shared.policy.dspark_mode = ml::ds::Mode::automatic;
+        s.shared.policy.dspark_prior = ml::ds::Prior::probe_v1;
+        s.shared.policy.inflight = 1;
+        s.shared.policy.context_rows = ms::serve_long_prompt_contexts(setting, false, s.engine.slots()) ? s.engine.capacity() : 0U;
+        s.submit(0, 1, 7791, 8);
+        const auto result = s.run(60000);
+        const auto prefill = std::ranges::find_if(result.controls, [](const auto& c) {
+            return c.command == static_cast<unsigned>(ms::Command::prefill);
+        });
+        const bool streaming = setting && *setting == '1';
+        check(prefill != result.controls.end() && prefill->plen == 7791U && (prefill->pflags & 1U) == unsigned(streaming),
+              "one-slot lead only attaches the serial tap sink to long prompts on opt-in");
     }
     std::cout << "production Lead traces: " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
