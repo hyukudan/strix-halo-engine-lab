@@ -749,7 +749,14 @@ struct ApiService::Impl {
         scoring.set("precision", Json(config.scoring_precision)); scoring.set("values", Json(config.engine_logit_transforms ? "raw, or transformed when logit transforms are active" : "raw"));
         scoring.set("prompt_logprobs", Json(config.engine_prompt_logprobs));
         if (config.engine_logprobs) out.set("scoring", std::move(scoring));
-        if (config.engine_logit_transforms) { Json t = Json::object(); t.set("identity", Json("logit-transform-v1")); t.set("execution", Json("serial-host")); t.set("sampling", Json(sampled_transforms())); out.set("logit_transforms", std::move(t)); }
+        if (config.engine_logit_transforms) {
+            Json t = Json::object();
+            t.set("identity", Json("logit-transform-v1"));
+            const auto& routes = config.constraint_execution_routes;
+            t.set("execution", routes.empty() ? Json("serial-host") : Json(routes.front()));
+            t.set("sampling", Json(sampled_transforms()));
+            out.set("logit_transforms", std::move(t));
+        }
         out.set("json_object", Json(config.engine_constraints));
         out.set("json_schema", Json(config.engine_constraints));
         Json constraints = Json::object(), identities = Json::array(), routes = Json::array(), limits = Json::object();

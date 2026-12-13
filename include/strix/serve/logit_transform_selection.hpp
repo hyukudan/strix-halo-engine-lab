@@ -95,14 +95,14 @@ public:
         throw MtpSelectionError("logit transform selection: no host memory to seal the window");
     }
 
-    [[nodiscard]] bool sampled() const noexcept { return sampler_ != nullptr; }
+    [[nodiscard]] bool sampled() const noexcept override { return sampler_ != nullptr; }
     [[nodiscard]] std::uint64_t selected() const noexcept { return state_->selected; }
     [[nodiscard]] const TokenCounts& reply_counts() const noexcept { return state_->reply; }
 
     // The terminal verdict of the request (`finish`: the request's finish reason; `failed`: it ended with an error).
-    [[nodiscard]] ConstraintVerdict verdict(const std::string& finish, bool failed) const {
+    [[nodiscard]] ConstraintVerdict verdict(const std::string& finish, bool failed, bool drafted = false) const {
         ConstraintVerdict v;
-        v.execution = "serial-host";
+        v.execution = drafted ? "mtp-host" : "serial-host";
         v.accepting = true;
         v.profile_rows = state_->selected;
         if (failed) {

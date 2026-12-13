@@ -201,7 +201,13 @@ bool CohortSession::shared_logit_transforms() const {
 void CohortSession::configure_api(ApiConfig& config) const {
     runtime_.configure_api(config);
     // The shared transform selection samples from the transformed row itself (LogitTransformSelection).
-    if (shared_logit_transforms()) config.engine_sampled_transforms = true;
+    if (shared_logit_transforms()) {
+        config.engine_sampled_transforms = true;
+        if (config.constraint_execution_routes.empty()) {
+            if (cohort_.host_selection_windows()) config.constraint_execution_routes.emplace_back("mtp-host");
+            config.constraint_execution_routes.emplace_back("serial-host");
+        }
+    }
     config.http_slots = slots_;
     config.deployment.phase_prompt_rows =
         !config.deployment.cluster || co_forward_tier(config.deployment.cluster->worker.tier)
@@ -496,7 +502,7 @@ void CohortSession::turn(SessionRuntime& owner) {
                         spec.transform, spec.prompt_ids, make_job_sampler(job.sampling, request.sampler_options));
                     request.selection = transform;
                     request.selection_reads_logits = true;
-                    request.sampling = {};  // the selection owns the draw: the lane runs one target row per step
+                    request.sampling = {};  // the selection owns every draw, including on a drafted window
                     entry.mapped().transform = std::move(transform);
                 }
                 handle = owner.activate(0, true).state;
@@ -672,7 +678,7 @@ void CohortSession::turn(SessionRuntime& owner) {
         if (const auto admitted = requests_.find(result.id); admitted != requests_.end() && admitted->second.transform) {
             const auto& transform = *admitted->second.transform;
             if (transform.sampled()) stats.sampling = "sampling-v1";
-            stats.constraint = transform.verdict(stats.finish, !result.error.empty());
+            stats.constraint = transform.verdict(stats.finish, !result.error.empty(), result.drafted != 0U);
         }
         if (owner_.annotate) owner_.annotate(job, result, stats);
     };
