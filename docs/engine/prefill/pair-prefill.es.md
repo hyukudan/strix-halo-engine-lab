@@ -166,7 +166,27 @@ mayor a 128K), así que sin corte explícito ni archivo de costes `qwen.pair_hal
 23, `1` fuerza 23.5) lo elige por prompt (`cut-source=measured-default-half`). Medido exacto /
 FAST ms, 23 frente a 23.5: 8K 3,320 / 3,051 frente a 3,285 / 3,003; 32K 11,176 / 10,111 frente a
 11,105 / 10,023; 64K 21,604 / 19,634 frente a 21,512 / 19,369; 128K 42,489 / 38,123 frente a
-42,714 / 38,404; logits idénticos. Un
+42,714 / 38,404; logits idénticos.
+
+La política de longitud valora los frames con la calibración del par en el que se midió (48 capas,
+hidden 2,560). Para otra geometría de modelo cada término se escala desde los dos contratos de
+modelo: el trabajo por fila con capas x hidden^2, el coste fijo por chunk con las capas, la
+latencia del seam con los bytes por fila del seam y el hand-off por fila con capas x hidden. La
+línea de arranque `qwen-pair cost-model source=...` indica el origen: `calibrated`,
+`geometry-scaled` (una predicción hasta que ese par tenga su propio recibo) o `measured`, cuando
+el archivo de costes lleva un objeto `pipeline` con `fixed_ms`, `ms_per_row`, `seam_ms`,
+`handoff_fixed_ms`, `handoff_ms_per_row` y `single_ms_per_row`.
+
+Dos interruptores opcionales cambian el plan de frames, no la aritmética; ambos rangos deben usar
+los mismos valores. `STRIX_QWEN_PAIR_OWNER_TILE=native` mantiene en cada rango el owner de tile
+de un nodo y ejecuta cada frame del seam como bloque parcial de ese owner, en lugar de compilar
+un owner del tamaño del frame (por defecto `frame`). `STRIX_QWEN_PAIR_FIRST_FRAME=<filas>`
+(múltiplo de 128 menor que el chunk) o `auto` ejecuta un primer frame más corto; `auto` toma la
+elección del modelo de costes, que es ninguna mientras el reparto entre etapas esté equilibrado o
+sin medir, porque el tiempo ocioso de un pipeline equilibrado es una etapa de su frame más
+grande, esté donde esté. Ambos necesitan un prompt cuyas filas en pipeline estén en la rejilla
+de bloques de 128 filas, se rechazan con `STRIX_QWEN_PAIR_FORCE_PIPELINE` y se ignoran en la
+línea base. Ninguno tiene todavía recibo en dispositivo. Un
 archivo de costes (`STRIX_QWEN_PF_PIPE_COSTS`) puede añadir un objeto `attention` junto a
 `layers` (coste por capa del subbloque de atención, mismas unidades); solo entonces el modelo
 de costes ofrece también cortes de media capa. El tipo de corte y el equilibrio de media capa

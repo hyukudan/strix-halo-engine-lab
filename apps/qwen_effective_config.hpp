@@ -38,6 +38,7 @@
 #include "strix/ctx_exact_memory.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/moe_prompt_pass_plan.hpp"
+#include "strix/core/hc_weight_cache_plan.hpp"
 #include "strix/linux_uma_observation.hpp"
 #include "strix/uma_owner_inventory.hpp"
 #include <map>
@@ -163,6 +164,9 @@ struct EffectiveConfig {
     bool gsq_owner = false;
     std::map<std::string, std::uint64_t> host_compilation;
     std::map<std::string, std::uint64_t> admission;
+    // Optional image granted by the capacity plan after the admitted tile's required reservations
+    // (strix/core/hc_weight_cache_plan.hpp); zero bytes when nothing was left for it.
+    strix::core::hc::WeightCacheGrant hc_weight_cache{};
     QwenRouterBf16Reservation router_bf16_reservation;
     RotaryIdentity rotary_identity;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
@@ -1376,6 +1380,16 @@ inline unsigned apply_prefill_organization(EffectiveConfig& result, const Enviro
 }
 // Prompt and generation share the native position limit. Round the state
 // extent like the CLI so HTTP can reserve capacity for a complete request.
+// The capacity plan's grant for the residency HC prefill weight cache: the model's HC sites priced from its own
+// dimensions, admitted against the smaller of the device and UMA room left after the required reservations.
+inline strix::core::hc::WeightCacheGrant hc_weight_cache_plan_grant(const ModelContract& model,
+    std::uint64_t device_left, std::uint64_t uma_left, std::uint64_t available) {
+    namespace hc = strix::core::hc;
+    const auto sites = hc::weight_cache_sites(model.hidden_layers);
+    return hc::plan_weight_cache_grant(
+        hc::weight_cache_demand(model.hidden_size, model.hc_count, model.hc_lowrank, sites, sites),
+        std::min(device_left, uma_left), available);
+}
 inline std::uint64_t prompt_context_capacity(const ModelContract& model, std::uint64_t prompt,
                                              std::uint64_t generation) {
     const auto needed = prefill_checked_add(prompt, std::max(generation, UINT64_C(512)));
@@ -1742,6 +1756,13 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 if (add(add(live.reservation_upper_bound_bytes, growth), required.runtime_payload) > uma)
                     throw std::runtime_error("insufficient-memory");
                 (void)plan_uma_reservation_growth(live, growth, required.runtime_payload, {uma, uma});
+                // Optional image, funded last: the HC prefill weight cache takes only what the required reservations
+                // above left on both the device and the UMA budget, so this tile's admission (and the T16384 -> T8192
+                // fallback) does not depend on it. The launcher still checks the device's own free report.
+                result.hc_weight_cache = hc_weight_cache_plan_grant(model,
+                    *memory.gtt_limit - *memory.gtt_used -
+                        add(required.device_base, add(add(required.workspace, required.tails), native_gtt)),
+                    uma - add(add(live.reservation_upper_bound_bytes, growth), required.runtime_payload), *memory.available);
                 result.ple_reclaim_credit = credit;
                 result.ple_rolling_h = rolling_h;
                 result.ple_rolling_bound = rolling_bound;

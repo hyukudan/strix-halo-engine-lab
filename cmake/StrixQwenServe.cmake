@@ -111,7 +111,7 @@ function(strix_link_qwen_serve)
         # detected default).
         if(DEFINED STRIX_HIP_ARCHS)
             foreach(t strix_qwen_serve_options strix_qwen_hip_decode strix-qwen-serve-adapter-link-tests
-                    strix-qwen-serve-factory-tests strix_qwen_cli_options_hip)
+                    strix-qwen-serve-factory-tests strix_qwen_cli_options_hip strix-qwen-prompt-capability-tests)
                 if(TARGET ${t})
                     set_target_properties(${t} PROPERTIES HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 endif()

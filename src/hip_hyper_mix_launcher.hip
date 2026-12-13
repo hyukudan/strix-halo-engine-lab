@@ -47,7 +47,9 @@
 #include "core/row_layout.hpp"
 #include "core/hc_prefill_down.hpp"
 #include "core/hc_recompute.hpp"
+#include "core/hc_out16_form.hpp"
 #include "core/hc_weight_cache.hpp"
+#include "core/lds_barrier.hpp"
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/hc_prefill_fold.hpp"
 #include "hip_hc_geometries.hpp"
@@ -107,6 +109,8 @@ public:
     std::shared_ptr<void> allocation;
     std::vector<::strix::core::hc::WeightBankEntry> down_entries;
     std::vector<::strix::core::hc::WeightBankEntry> up_entries;
+    // Optional tier: hcw_pack_up_kernel's FP16 image per up tensor (the out16 kernel's packed operand).
+    std::vector<::strix::core::hc::WeightBankEntry> up16_entries;
     bool q8_bf16 = false;
 };
 
@@ -6927,6 +6931,38 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                 std::uint64_t{4U} * config.hidden_size * H::up_row_bytes, wide.count, stream) : up);
             const dim3 grid((wide.count + 31U) / 32U, config.hidden_size / 128U);
             const bool vec8 = qpf2k_hc_out16_vec8();
+            // Schedule form (STRIX_QPF2K_HC_OUT16_FORM, default the incumbent kernel). The packed operand is the bank's
+            // FP16 image of this up tensor; without it the form keeps the Q8 decode. Inverse reuse and the vec8
+            // epilogue stage through the incumbent's 32-row buffers and keep it.
+            const void* packed_up = (weight_bank && !q8_bf16) ? ::strix::core::hc::find_weight_entry(
+                weight_bank->up16_entries, reinterpret_cast<std::uintptr_t>(up), up_generation) : nullptr;
+            const auto form = ::strix::core::hc::out16_selection(qpf2k_hc_out16_form(), packed_up != nullptr,
+                inverse_reuse || (Recompute && vec8));
+            if (!form.incumbent()) {
+                static std::atomic<unsigned> form_witnessed{0U};
+                const unsigned form_bit = 1U << ((form.row_tiles == 4U ? 2U : 0U) + (form.packed_up ? 1U : 0U));
+                if (!(form_witnessed.fetch_or(form_bit) & form_bit))
+                    std::fprintf(stderr, "qpf2k HC out16 form: rows=%u up=%s barrier=lds (rows %u)\n", 16U * form.row_tiles,
+                        form.packed_up ? "packed-fp16" : "q8", wide.count);
+                const auto launch_form = [&]<typename Storage, class Form>() {
+                    const dim3 form_grid(Form::row_groups(wide.count), config.hidden_size / Form::features);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_kernel<Storage, Recompute, G, false, Form>),
+                        form_grid, dim3(Form::threads), 0, stream, wide,
+                        static_cast<const unsigned char*>(Form::packed_up ? packed_up : up16), scratch.low16, config.hidden_size);
+                };
+                const auto form_by_storage = [&]<class Form>() {
+                    if (config.activation == HipActivationStorage::bf16) launch_form.template operator()<std::uint16_t, Form>();
+                    else launch_form.template operator()<float, Form>();
+                };
+                namespace hcf = ::strix::core::hc;
+                if (form.row_tiles == 4U) {
+                    if (form.packed_up) form_by_storage.template operator()<hcf::Out16Form<4U, true, true>>();
+                    else form_by_storage.template operator()<hcf::Out16Form<4U, false, true>>();
+                } else if (form.packed_up) form_by_storage.template operator()<hcf::Out16Form<2U, true, true>>();
+                else form_by_storage.template operator()<hcf::Out16Form<2U, false, true>>();
+                check_hip(hipGetLastError(), "qpf2k HC out16 form launch");
+                return;
+            }
             if (inverse_reuse) {
                 if constexpr (kFastPath) {
                     static std::atomic<bool> reuse_witnessed{false};
@@ -7811,16 +7847,19 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
     namespace hc = ::strix::core::hc;
     // STRIX_QPF2K_HC_WEIGHT_CACHE is the individual switch; the baseline, STRIX_QPF2K_DEFAULTS=0 and a GSQ
     // owner turn the cache off like every other exact organisation item (long_context_item_enabled).
-    // STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES declares the byte budget (suffix K/M/G/T); unset or 0 grants none and
-    // the cache is not built. No budget is compiled in: the bank is an allocation beside the capacity plan,
-    // so the operator states what it may take.
+    // The byte budget is the capacity plan's grant (hc::weight_cache_grant: the owner of the plan writes it from the
+    // memory left after every required reservation) or the operator's STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES (suffix
+    // K/M/G/T), which wins; a declared 0 grants none. Without either the cache is not built. No budget is compiled in.
     static const bool cache_switch = strix::envcfg::flag("STRIX_QPF2K_HC_WEIGHT_CACHE", true);
-    static const std::uint64_t budget_bytes = [] {
+    static const std::optional<std::uint64_t> declared_bytes = [] {
+        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES");
         const auto bytes = strix::env_bytes("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES", 0U);
-        strix::envcfg::record("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES",
-            strix::envcfg::lookup_unrecorded("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES"), std::to_string(bytes));
-        return bytes;
+        strix::envcfg::record("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES", raw, std::to_string(bytes));
+        return raw && raw[0] != '\0' ? std::optional<std::uint64_t>(bytes) : std::nullopt;
     }();
+    const auto budget = hc::weight_cache_budget(declared_bytes.has_value(), declared_bytes.value_or(0U),
+        hc::weight_cache_grant().load(std::memory_order_relaxed));
+    const std::uint64_t budget_bytes = budget.bytes;
     if (!cache_switch || budget_bytes == 0U || !qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_WEIGHT_CACHE") ||
         qpf2k::suppressed(qpf2k::Item::hc) || !config.fast_prefill_wmma || rows < 16U ||
         !resources.model_weights || !resources.tensor_access || !resources.model_manifest ||
@@ -7828,12 +7867,16 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
         return {};
     const bool q8_bf16 = config.prefill_q8_bf16;
     const bool cache_up = qpf2k_hc_upcopy();
+    // The packed FP16 up operand of the out16 schedule forms 2 and 3 (the Q8 x BF16 output form does not read it).
+    const bool cache_up16 = qpf2k_hc_out16_form() >= 2U && !q8_bf16;
     const int device = hip_prefill_device();
     struct Cached {
         const ModelRuntimeBinding* weights;
         int device;
         bool q8_bf16;
         bool cache_up;
+        bool cache_up16;
+        std::uint64_t budget_bytes;
         std::weak_ptr<const HipHcPrefillWeightBank> bank;
     };
     static std::mutex mutex;
@@ -7842,7 +7885,8 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
     std::erase_if(cache, [](const auto& entry) { return entry.bank.expired(); });
     const auto hit = std::find_if(cache.begin(), cache.end(), [&](const auto& entry) {
         return entry.device == device && entry.weights == resources.model_weights &&
-            entry.q8_bf16 == q8_bf16 && entry.cache_up == cache_up;
+            entry.q8_bf16 == q8_bf16 && entry.cache_up == cache_up && entry.cache_up16 == cache_up16 &&
+            entry.budget_bytes == budget_bytes;
     });
     if (hit != cache.end()) {
         if (auto existing = hit->bank.lock()) return existing;
@@ -7853,7 +7897,7 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
         using H = HcwShape<G>;
         using Layout = hc::PrefillWeightPackLayout<G>;
         std::set<std::uint32_t> seen_down, seen_up;
-        std::vector<const RuntimeTensorBinding*> down_sources, up_sources;
+        std::vector<const RuntimeTensorBinding*> down_sources, up_sources, up16_sources;
         for (const auto& access : resources.tensor_access->accesses) {
             if ((access.op != SerialOp::attn_hyper_mix && access.op != SerialOp::mlp_hyper_mix &&
                  access.op != SerialOp::final_hyper_mix) || access.tensor_indices.size() != 1U)
@@ -7869,28 +7913,38 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
                 source.dimensions[0] == G::width && source.dimensions[1] == G::rank &&
                 source.byte_size == Layout::down_raw_bytes) {
                 down_sources.push_back(binding);
-            } else if (cache_up && access.binding_slot == 2U && seen_up.insert(index).second &&
+            } else if (access.binding_slot == 2U && seen_up.insert(index).second &&
                 source.ggml_type == 8U && source.dimensions.size() == 2U &&
                 source.dimensions[0] == G::rank && source.dimensions[1] == G::width &&
-                source.byte_size == Layout::up_raw_bytes &&
-                binding->address % 16U == 0U && Layout::up_raw_bytes % 16U == 0U) {
-                up_sources.push_back(binding);
+                source.byte_size == Layout::up_raw_bytes) {
+                if (cache_up && binding->address % 16U == 0U && Layout::up_raw_bytes % 16U == 0U)
+                    up_sources.push_back(binding);
+                if (cache_up16) up16_sources.push_back(binding);
             }
         }
-        if (down_sources.empty() && up_sources.empty()) return;
+        if (down_sources.empty() && up_sources.empty() && up16_sources.empty()) return;
         const std::uint64_t payload_bytes = Layout::slab_bytes(down_sources.size(), up_sources.size());
-        const std::uint64_t total_bytes = payload_bytes + 256U;
+        const hc::WeightCacheDemand demand{payload_bytes + hc::kWeightCacheGuardBytes,
+            up16_sources.size() * Layout::up_pack_slot_bytes};
         std::size_t device_free = 0, device_total = 0;
         check_hip(hipMemGetInfo(&device_free, &device_total), "HC prefill weight cache: device memory");
-        const auto admission = hc::weight_cache_admission(total_bytes, budget_bytes, device_free);
+        const auto admission = hc::weight_cache_admission(demand.base, budget_bytes, device_free);
         if (admission != hc::WeightCacheAdmission::admitted) {
             strix::profile::record_decline({"STRIX_QPF2K_HC_WEIGHT_CACHE", "1", "0", strix::profile::DeclineOrigin::memory, {},
-                                            "HC prefill weight cache of " + std::to_string(total_bytes) + " bytes " +
+                                            "HC prefill weight cache of " + std::to_string(demand.base) + " bytes " +
                                                 hc::weight_cache_admission_reason(admission) + " (budget " +
-                                                std::to_string(budget_bytes) + ", device free " + std::to_string(device_free) + ")"},
+                                                std::to_string(budget_bytes) + " from " +
+                                                hc::weight_cache_budget_source_name(budget.source) + ", device free " +
+                                                std::to_string(device_free) + ")"},
                                            std::cerr);
             return;
         }
+        // The packed up tier is built only when the same budget and free memory also hold it; else the forms that
+        // ask for it keep the Q8 decode.
+        const auto tiers = hc::weight_cache_tiers(demand, cache_up16, budget_bytes, device_free);
+        if (!tiers.packed_up) up16_sources.clear();
+        const std::uint64_t packed_offset = payload_bytes + hc::kWeightCacheGuardBytes;
+        const std::uint64_t total_bytes = tiers.bytes;
         const auto start = std::chrono::steady_clock::now();
         void* allocation = nullptr;
         const auto status = hipMalloc(&allocation, total_bytes);
@@ -7934,12 +7988,26 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
             bank->up_entries.push_back({binding->address, binding->allocation_generation, dst});
             cursor += Layout::up_slot_bytes;
         }
+        // Packed FP16 up operands, after the guard word: the image hcw_pack_up_kernel writes for the WMMA output,
+        // i.e. the rounding the out16 kernel's in-loop Q8 decode applies.
+        cursor = static_cast<unsigned char*>(allocation) + packed_offset;
+        bank->up16_entries.reserve(up16_sources.size());
+        const dim3 up16_grid((4U * config.hidden_size * H::rank_blocks + 255U) / 256U);
+        for (const auto* binding : up16_sources) {
+            auto* dst = reinterpret_cast<_Float16*>(cursor);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_up_kernel<G>, up16_grid, dim3(256U), 0, stream,
+                reinterpret_cast<const unsigned char*>(binding->address), dst, config.hidden_size, overflow);
+            check_hip(hipGetLastError(), "pack HC prefill up weight cache");
+            bank->up16_entries.push_back({binding->address, binding->allocation_generation, dst});
+            cursor += Layout::up_pack_slot_bytes;
+        }
         check_hip(hipStreamSynchronize(stream), "finish HC prefill weight cache");
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        std::fprintf(stderr, "qpf2k HC weight cache: down=%zu up=%zu bytes=%llu setup_ms=%.3f\n",
-            down_sources.size(), up_sources.size(), static_cast<unsigned long long>(total_bytes), ms);
+        std::fprintf(stderr, "qpf2k HC weight cache: down=%zu up=%zu up16=%zu bytes=%llu budget=%llu source=%s setup_ms=%.3f\n",
+            down_sources.size(), up_sources.size(), up16_sources.size(), static_cast<unsigned long long>(total_bytes),
+            static_cast<unsigned long long>(budget_bytes), hc::weight_cache_budget_source_name(budget.source), ms);
         ready = std::move(bank);
-        cache.push_back({resources.model_weights, device, q8_bf16, cache_up, ready});
+        cache.push_back({resources.model_weights, device, q8_bf16, cache_up, cache_up16, budget_bytes, ready});
     });
     return ready;
 }
