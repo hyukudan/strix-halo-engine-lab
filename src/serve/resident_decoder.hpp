@@ -759,10 +759,17 @@ public:
 
     void set_sampling_profile(profile::Name tier) {
         device_cdf_rows_ = Backend::kBackendHip || resident_device_cdf_candidate(tier);
-        device_cdf_windows_ = device_sampled_windows_candidate(tier);
+        // HIP decides one-row sampled turns with the device CDF in every tier, so its coupled windows keep each
+        // request's sampled tokens and are admitted by default under FAST and TURBO (sampled_windows_admission).
+        const auto windows = sampled_windows_admission(tier, Backend::kBackendHip);
+        device_cdf_windows_ = windows.enabled();
+        device_rejection_windows_ = windows.rejection();
+        std::fprintf(stderr, "strix-sampled-windows/v1 engine=%s mode=%s reason=%s
+", Model::short_name,
+                     windows.name(), windows.reason);
     }
     [[nodiscard]] bool samples_windows_in_round() const noexcept { return device_cdf_windows_; }
-    [[nodiscard]] bool samples_rejection_windows() const noexcept { return samples_windows_in_round(); }
+    [[nodiscard]] bool samples_rejection_windows() const noexcept { return device_rejection_windows_; }
     [[nodiscard]] bool mixed_window_sampling_enabled() const noexcept { return samples_windows_in_round(); }
     [[nodiscard]] std::uint32_t max_mixed_score_rows() const noexcept {
         return mixed_window_scores_ ? mixed_window_score_rows_ : max_mixed_rows();
@@ -786,7 +793,7 @@ public:
         const auto rows = mixed ? last_logit_rows_ : staged_window_score_rows_;
         window_sampler_.template sample<std::logic_error>(windows, rows, [&](std::uint32_t row) {
             return scores + ::strix::head::logit_row_offset(row, kLogitPitch);
-        }, kLogitPitch, Model::output_vocabulary, spec::sampled_window_max_rows, true, stream_.get(),
+        }, kLogitPitch, Model::output_vocabulary, spec::sampled_window_max_rows, device_rejection_windows_, stream_.get(),
            "invalid resident sampled window score row");
     }
 
@@ -3272,6 +3279,7 @@ private:
     unsigned staged_window_score_rows_ = 0U;
     bool device_cdf_rows_ = Backend::kBackendHip;
     bool device_cdf_windows_ = false;
+    bool device_rejection_windows_ = false;
     bool batch_sample_rows_declined_ = false;
     DeviceWindowSampler<resident_detail::NativeSampler> window_sampler_;
     std::optional<device::native::Buffer<float>> mixed_window_scores_;

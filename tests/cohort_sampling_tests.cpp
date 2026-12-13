@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -154,6 +155,42 @@ int main() {
     using strix::profile::Name;
     check(!resident_device_cdf_candidate(Name::standard) && !device_sampled_windows_candidate(Name::standard),
           "the experimental device CDF stays off in EXACT");
+    // Sampled window admission. Explicit switches keep their meaning; unset admits coupled windows only where the
+    // one-row sampled turns of the backend already use the device CDF, and never under EXACT.
+    using strix::serve::resolve_sampled_windows;
+    using Mode = strix::serve::SampledWindowMode;
+    constexpr std::optional<bool> unset, on = true, off = false;
+    static_assert(resolve_sampled_windows(Name::fast, true, unset, unset).mode == Mode::coupled);
+    static_assert(resolve_sampled_windows(Name::turbo, false, unset, unset).mode == Mode::off);
+    static_assert(resolve_sampled_windows(Name::standard, true, on, on).mode == Mode::off);
+    for (const bool rows_on_device : {false, true})
+        for (const auto windows : {unset, on, off})
+            for (const auto rows : {unset, on, off})
+                check(!resolve_sampled_windows(Name::standard, rows_on_device, windows, rows).enabled(),
+                      "no device window under EXACT");
+    for (const auto tier : {Name::fast, Name::turbo}) {
+        const auto host_rows = resolve_sampled_windows(tier, false, unset, unset);
+        check(!host_rows.enabled() && std::string_view(host_rows.reason) == "host-row-cdf-gate-pending",
+              "a host row CDF keeps device windows opt-in until their gate has run");
+        const auto device_rows = resolve_sampled_windows(tier, true, unset, unset);
+        check(device_rows.mode == Mode::coupled && !device_rows.rejection() &&
+              std::string_view(device_rows.reason) == "device-row-cdf",
+              "a device row CDF admits coupled windows and no rejection window");
+        for (const bool rows_on_device : {false, true}) {
+            check(resolve_sampled_windows(tier, rows_on_device, on, unset).mode == Mode::all &&
+                  resolve_sampled_windows(tier, rows_on_device, on, off).mode == Mode::all,
+                  "the window opt-in admits every window");
+            check(!resolve_sampled_windows(tier, rows_on_device, off, unset).enabled() &&
+                  !resolve_sampled_windows(tier, rows_on_device, off, on).enabled(), "the window switch turns windows off");
+            check(resolve_sampled_windows(tier, rows_on_device, unset, on).mode == Mode::all,
+                  "the row opt-in still enables windows");
+            check(!resolve_sampled_windows(tier, rows_on_device, unset, off).enabled(),
+                  "an explicit host row CDF declines windows");
+        }
+        // With host rows the admission is the legacy candidate (the GLM binding still reads it).
+        check(strix::serve::sampled_windows_admission(tier, false).enabled() == device_sampled_windows_candidate(tier),
+              "admission matches the legacy candidate on a host row CDF");
+    }
     if (strix::env_flag_default_off("STRIX_SERVE_DEVICE_SAMPLED_WINDOWS", strix::EnvFlagMatch::first_character)) {
         const auto rows = strix::env_flag_default_on("STRIX_SERVE_DEVICE_SAMPLING", strix::EnvFlagMatch::first_character);
         for (auto tier : {Name::fast, Name::turbo}) {

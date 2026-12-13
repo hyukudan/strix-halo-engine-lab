@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -21,6 +22,50 @@ namespace strix::serve {
     return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
         envcfg::flag("STRIX_SERVE_DEVICE_SAMPLING",
                      env_flag_default_off("STRIX_SERVE_DEVICE_SAMPLED_WINDOWS", EnvFlagMatch::first_character));
+}
+
+// Which sampled speculative windows a resident decoder decides on the device.
+//   off:     none. A sampled lane of a shared round holds one row and takes no draft.
+//   coupled: windows of coupled samplers. Each row is decided as without a draft, by the row kernels that decide the
+//            lane's one-row turns, with the same uniforms: drafts change the rows per turn, not the sampled tokens.
+//   all:     also rejection windows. The realised stream of a seed differs from the one-row stream.
+enum class SampledWindowMode : std::uint8_t { off, coupled, all };
+struct SampledWindowAdmission {
+    SampledWindowMode mode = SampledWindowMode::off;
+    const char* reason = "exact-host-cdf";
+    [[nodiscard]] constexpr bool enabled() const noexcept { return mode != SampledWindowMode::off; }
+    [[nodiscard]] constexpr bool rejection() const noexcept { return mode == SampledWindowMode::all; }
+    [[nodiscard]] constexpr const char* name() const noexcept {
+        return mode == SampledWindowMode::all ? "all" : mode == SampledWindowMode::coupled ? "coupled" : "off";
+    }
+};
+
+// `windows` and `rows` are the explicit values of STRIX_SERVE_DEVICE_SAMPLED_WINDOWS and STRIX_SERVE_DEVICE_SAMPLING
+// (unset: no value). `device_row_cdf`: the backend already decides one-row sampled turns with the device CDF in this
+// tier (HIP), so a device window adds no sampling arithmetic. Where rows use the host CDF (CUDA), the device window
+// moves the CDF from the host to the device: that stays an explicit FAST/TURBO opt-in until its gate has run.
+[[nodiscard]] constexpr SampledWindowAdmission resolve_sampled_windows(profile::Name tier, bool device_row_cdf,
+    std::optional<bool> windows, std::optional<bool> rows) noexcept {
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return {SampledWindowMode::off, "exact-host-cdf"};
+    if (windows) return *windows ? SampledWindowAdmission{SampledWindowMode::all, "explicit"}
+                                 : SampledWindowAdmission{SampledWindowMode::off, "explicit-off"};
+    if (rows) return *rows ? SampledWindowAdmission{SampledWindowMode::all, "explicit-row-cdf"}
+                           : SampledWindowAdmission{SampledWindowMode::off, "row-cdf-off"};
+    if (!device_row_cdf) return {SampledWindowMode::off, "host-row-cdf-gate-pending"};
+    return {SampledWindowMode::coupled, "device-row-cdf"};
+}
+
+// Byte 0 decides, as the two switches always read: '1' on, '0' off, anything else unset.
+[[nodiscard]] inline std::optional<bool> sampled_window_switch(const char* name) {
+    const char* raw = envcfg::lookup_unrecorded(name);
+    if (raw && raw[0] == '1') return true;
+    if (raw && raw[0] == '0') return false;
+    return std::nullopt;
+}
+
+[[nodiscard]] inline SampledWindowAdmission sampled_windows_admission(profile::Name tier, bool device_row_cdf) {
+    return resolve_sampled_windows(tier, device_row_cdf, sampled_window_switch("STRIX_SERVE_DEVICE_SAMPLED_WINDOWS"),
+                                   sampled_window_switch("STRIX_SERVE_DEVICE_SAMPLING"));
 }
 
 [[nodiscard]] inline bool device_sampled_windows_candidate(profile::Name tier) {
