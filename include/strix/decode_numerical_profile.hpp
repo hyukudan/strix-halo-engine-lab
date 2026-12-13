@@ -156,11 +156,14 @@ inline constexpr std::uint32_t kFastPrefillMoeKQuant = 128U;
 inline constexpr std::uint32_t kFastPrefillMoeBf16Code = 8192U;
 // FP16 gate/up with compact BF16 SwiGLU rows and BF16 code-scale down.
 inline constexpr std::uint32_t kFastPrefillMoeKQuantBf16Activation = 1U << 25U;
+// With the bit above (STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=2): the compact BF16 SwiGLU rows feed the DA16 FP16 image
+// and the FP16 product down instead of the BF16 code-scale down. Its own numerical identity.
+inline constexpr std::uint32_t kFastPrefillMoeKQuantBf16ActivationDa16 = 1U << 26U;
 // Compact BF16 raw slot dots for the K-quant prompt envelope (STRIX_QWEN_PROMPT_MOE_WMMA_BF16). Carries a separate
 // numerical identity.
 inline constexpr std::uint32_t kFastPrefillMoeKQuantBF16 = 1U << 17U;
 inline constexpr std::uint32_t kFastPrefillCapabilityMoe = kFastPrefillMoeKQuant | kFastPrefillMoeBf16Code |
-    kFastPrefillMoeKQuantBF16 | kFastPrefillMoeKQuantBf16Activation;
+    kFastPrefillMoeKQuantBF16 | kFastPrefillMoeKQuantBf16Activation | kFastPrefillMoeKQuantBf16ActivationDa16;
 // The same BF16 slot image requested through the moe_route_bf16 spelling (apps/qwen_moe_route_bf16.hpp): one bit, one identity.
 inline constexpr std::uint32_t kFastPrefillMoeKQuantRoute16 = kFastPrefillMoeKQuantBF16;
 inline constexpr std::uint32_t kFastPrefillPromptMoe = kFastPrefillCapabilityMoe;
@@ -207,6 +210,7 @@ inline constexpr bool moe_kquant_prefill_components_admitted(std::uint32_t compo
     constexpr auto activation = kFastPrefillMoeKQuantBf16Activation;
     return (!(components & (kFastPrefillMoeKQuantBF16 | activation)) ||
             (components & kFastPrefillMoeKQuant)) &&
+           (!(components & kFastPrefillMoeKQuantBf16ActivationDa16) || (components & activation)) &&
            (!(components & activation) ||
             !(components & (kFastPrefillMoeBf16Code | kFastPrefillMoeW4a4 | kFastPrefillMoeH32Image)));
 }
@@ -315,7 +319,8 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
             hash *= 0x100000001b3ULL;
         }
     if (pair.fast_components & kFastPrefillMoeKQuantBf16Activation)
-        for (const char c : std::string_view{"moe-kquant-bf16-activation-v1"}) {
+        for (const char c : (pair.fast_components & kFastPrefillMoeKQuantBf16ActivationDa16)
+                 ? std::string_view{"moe-kquant-bf16-activation-da16-v2"} : std::string_view{"moe-kquant-bf16-activation-v1"}) {
             hash ^= static_cast<unsigned char>(c);
             hash *= 0x100000001b3ULL;
         }
