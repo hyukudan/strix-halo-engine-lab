@@ -11,6 +11,13 @@
         check(hipGetDevice(&device), "replay device");
         check(hipDeviceGetAttribute(&khz, hipDeviceAttributeClockRate, device), "replay clock");
         if (khz <= 0) return nullptr;
+        // STRIX_DIST_GPU_FUSED_PAIR=1: a pair with nothing between its scatter and gather records one launch when
+        // its grid fits the compute-unit count (co-resident). Same words, checksums and headers; off = two launches.
+        if (strix::envcfg::flag("STRIX_DIST_GPU_FUSED_PAIR", false)) {
+            int units = 0;
+            check(hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device), "replay compute units");
+            fused_limit_ = units > 0 ? static_cast<unsigned>(units) : 0U;
+        }
         replay_view_.budget = xport::wait_budget_ticks(options_.timeout, static_cast<std::uint64_t>(khz));
         if (!replay_view_.budget) return nullptr;
         constexpr auto bytes = (kReplayRingEpochs + 1U) * kReplayRingStride * sizeof(std::uint64_t);
@@ -63,7 +70,8 @@
             send.bytes[j] = receive.bytes[j] = g.parts[j].second;
         }
         enqueue_direct_pair(send, receive, tx, rx, {shapes.size(), identity.plan, 0U, bytes, identity.tag, identity.layer},
-                            scratch_, produced_device_, flag_device_, error_device_, replay_view_, replay_stream_, independent);
+                            scratch_, produced_device_, flag_device_, error_device_, replay_view_, replay_stream_, independent,
+                            fused_limit_);
     }
     bool prepare_replay(const Round& round, std::size_t messages) override {
         if (round.owner != this || prepared_ || !messages || round.shapes->size() != messages ||
@@ -151,3 +159,4 @@
     const Round* prepared_ = nullptr;
     bool replaying_ = false;
     bool replay_coherent_ = true;
+    unsigned fused_limit_ = 0;  // STRIX_DIST_GPU_FUSED_PAIR: compute units when on, else 0 (two launches)

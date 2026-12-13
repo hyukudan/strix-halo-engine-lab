@@ -167,6 +167,7 @@
 {"STRIX_DIST_GPU_CHUNK_OVERLAP", "flag", "on", "unclassified", ""},
 {"STRIX_DIST_GPU_DEBUG", "flag", "off", "diagnostic", ""},
 {"STRIX_DIST_GPU_EVENT_WITNESS", "number", "site", "unclassified", "docs/engine/transport/communicator.md"},
+{"STRIX_DIST_GPU_FUSED_PAIR", "flag", "off", "exact", "docs/engine/transport/communicator.md"},
 {"STRIX_DIST_GPU_GAP_PREPOST", "number", "site", "exact", "docs/engine/transport/communicator.md"},
 {"STRIX_DIST_GPU_LAZY_TX", "flag", "on", "unclassified", "docs/engine/transport/communicator.md"},
 {"STRIX_DIST_GPU_PREPOST", "flag", "on", "unclassified", "docs/engine/transport/communicator.md"},

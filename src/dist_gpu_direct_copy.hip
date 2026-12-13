@@ -1,6 +1,7 @@
 // Scatter / gather of one GPU-direct exchange between the caller's device buffer and the per-stream arena slots,
 // one launch each, with the in-band header: identity of the exchange and a checksum of every 4-byte word.
 #include "strix/dist/gpu_direct_copy.hpp"
+#include "strix/dist/gpu_direct_pair_plan.hpp"
 #include "xport/channel_device.hpp"
 
 #include <hip/hip_runtime.h>
@@ -14,12 +15,10 @@ namespace {
 
 // The RX arena is read through a DMA-BUF mapping that is slow per access (the gather ran at ~1.2 GB/s with one
 // 4-byte load per thread in 64 blocks): 16-byte accesses, about one per thread, up to 256 blocks per part.
-constexpr unsigned threads = 256, max_blocks = 256;
+constexpr unsigned threads = gpu_direct_copy_threads, max_blocks = gpu_direct_copy_max_blocks;
 
 // Word i of the message contributes (w ^ golden(i)) * (2i + 1): order independent, sensitive to shifts.
-__device__ __forceinline__ unsigned long long mix(unsigned w, unsigned long long i) {
-    return static_cast<unsigned long long>(w ^ static_cast<unsigned>(i * 0x9E3779B1ULL)) * (2ULL * i + 1ULL);
-}
+__device__ __forceinline__ unsigned long long mix(unsigned w, unsigned long long i) { return gpu_direct_mix(w, i); }
 
 // Blocks x parts; the last block to finish (over the whole grid) handles the header.
 // WaveRelease (scatter only, GpuDirectScatterFence::wave_release): every wave of every block completes its slot stores
@@ -189,6 +188,21 @@ __global__ __launch_bounds__(threads) void direct_replay_kernel(GpuDirectParts p
                                              reinterpret_cast<unsigned long long*>(produced));
 }
 
+// The fused form of one replay pair (gpu_direct_pair_plan.hpp): each workgroup runs the replay scatter on its share
+// of the TX parts, then the replay gather's bounded acquire and its share of the RX parts. Same bodies, scratch words,
+// identity and header as the two launches of direct_replay_kernel; one launch. The host admits it only with no work
+// between the two directions, disjoint message and destination, and a co-resident grid.
+__global__ __launch_bounds__(threads) void direct_replay_fused_kernel(GpuDirectParts tx, GpuDirectParts rx, unsigned* source,
+    unsigned* destination, GpuDirectIdentity id, GpuDirectScratch* scratch, const std::uint64_t* flag, GpuDirectError* error,
+    std::uint64_t* produced, GpuReplayView replay) {
+    const auto base = replay.gate[1];
+    id.sequence += base;
+    id.request = base + 1U;
+    exchange_body<true, true, true, true>(tx, source, id, scratch, nullptr, error, reinterpret_cast<unsigned long long*>(produced));
+    xport::wait_view({nullptr, flag, id.sequence, replay.gate, replay.abort, replay.budget});
+    exchange_body<false, true, true, true>(rx, destination, id, scratch + 1, nullptr, error, nullptr);
+}
+
 template <bool Scatter, bool Vector, bool WaveRelease>
 void launch_kernel(const GpuDirectParts& parts, void* message, const GpuDirectIdentity& id, GpuDirectScratch* scratch, const std::uint64_t* flag,
                    GpuDirectError* error, std::uint64_t* produced, hipStream_t stream, unsigned blocks) {
@@ -233,7 +247,7 @@ void enqueue_direct_epoch(std::uint64_t* gate, const std::uint64_t* mapped_ring,
 void enqueue_direct_pair(const GpuDirectParts& tx, const GpuDirectParts& rx, const void* source, void* destination,
                          GpuDirectIdentity relative, GpuDirectScratch* scratch, std::uint64_t* produced,
                          const std::uint64_t* flag, GpuDirectError* error, GpuReplayView view, hipStream_t stream,
-                         const std::function<void()>& independent) {
+                         const std::function<void()>& independent, unsigned fused_limit) {
     if (!tx.count || tx.count > 8U || tx.count != rx.count || !source || !destination ||
         reinterpret_cast<std::uintptr_t>(source) % 16U || reinterpret_cast<std::uintptr_t>(destination) % 16U)
         throw std::invalid_argument("gpu-direct: unaligned replay pair");
@@ -243,8 +257,16 @@ void enqueue_direct_pair(const GpuDirectParts& tx, const GpuDirectParts& rx, con
             throw std::invalid_argument("gpu-direct: replay requires symmetric vector parts");
         largest = std::max(largest, tx.bytes[j]);
     }
-    const auto blocks = std::clamp<std::size_t>((largest + 16 * threads - 1) / (16 * threads), 1U, max_blocks);
-    const dim3 grid(static_cast<unsigned>(blocks), tx.count);
+    const auto plan = gpu_direct_pair_plan(largest, tx.count, static_cast<bool>(independent),
+                                           gpu_direct_ranges_overlap(source, destination, relative.bytes), fused_limit);
+    const dim3 grid(plan.blocks, tx.count);
+    if (plan.fused()) {
+        hipLaunchKernelGGL(direct_replay_fused_kernel, grid, dim3(threads), 0, stream, tx, rx,
+            static_cast<unsigned*>(const_cast<void*>(source)), static_cast<unsigned*>(destination), relative, scratch, flag,
+            error, produced, view);
+        if (hipGetLastError() != hipSuccess) throw std::runtime_error("gpu-direct: fused replay pair launch");
+        return;
+    }
     hipLaunchKernelGGL(direct_replay_kernel<true>, grid, dim3(threads), 0, stream, tx,
         static_cast<unsigned*>(const_cast<void*>(source)), relative, scratch, flag, error, produced, view);
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("gpu-direct: replay scatter launch");
