@@ -748,6 +748,13 @@ struct ThinkingRows {
             if (active) mask |= std::uint64_t{1} << r;
         });
     }
+    // Each bit records the state *after* consuming that row's delimiter. A rejected
+    // suffix must not open or close the next window, including when all rows are discarded.
+    void commit_mask(std::uint64_t mask, std::size_t keep) {
+        if (keep > mask_rows) throw std::invalid_argument("thinking prefix requires at most 64 rows");
+        if (keep) inside = enabled() && ((mask >> (keep - 1U)) & 1U) != 0U;
+    }
+
     // flags[r] = 1 for thinking rows of the window `tokens` (n rows) from the current state; returns the state after it.
     bool mark(const std::uint32_t* tokens, std::size_t n, std::uint8_t* flags) const {
         return scan(tokens, n, [&](std::size_t r, bool active) { flags[r] = active ? 1U : 0U; });

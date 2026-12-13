@@ -130,6 +130,131 @@ void slice_planning() {
     rejects([]{QsaPrefillStagePlan plan(65U,16U);},"non-tile tail refuses");
     rejects([]{QsaPrefillStagePlan plan(64U,8U);},"unsupported score shape refuses");
 }
+// Attend batch of one prefill call: the capped union is launched per score-ring slice, the attend once per call.
+void union_attend_dispatch() {
+    using strix::QsaPrefillStagePlan;
+    using strix::QsaUnionAttendPlan;
+    struct Launches { unsigned unions=0, attends=0; };
+    const auto call=[](std::uint32_t rows,std::uint32_t ring_rows,bool capped) {
+        const QsaPrefillStagePlan slices(rows,16U,ring_rows);
+        QsaUnionAttendPlan plan;
+        Launches launches;
+        std::uint32_t queued=0;
+        std::vector<unsigned> unions_of_group(rows/64U,0U);
+        const auto launch_unions=[&] {
+            const auto range=plan.unions(queued);
+            expect(range.first+range.count==queued,"a union launch ends at the last queued group");
+            for(std::uint32_t g=range.first;g<range.first+range.count;++g) ++unions_of_group[g];
+            if(range.count) ++launches.unions;
+            return range;
+        };
+        for(std::uint32_t slice=0;slice<slices.slices();++slice) {
+            const auto first=queued;
+            queued+=slices.count(slice)/64U;
+            if(!capped) continue;
+            const auto range=launch_unions(); // inside the slice's ring lease
+            expect(range.first==first && range.count==queued-first,"a capped union launch covers exactly its slice's groups");
+            expect(launch_unions().count==0U,"a slice's groups are not unioned twice");
+        }
+        const auto tail=launch_unions(); // the call's flush: pending unions, then the attend
+        expect(capped ? tail.count==0U : tail.first==0U && tail.count==queued,"the uncapped call keeps one whole-call union launch");
+        expect(plan.attend(queued)==rows/64U,"one attend launch covers every group of the call");
+        ++launches.attends;
+        for(const auto count : unions_of_group) expect(count==1U,"every group is unioned exactly once before the attend");
+        expect(plan.unioned==0U && plan.unions(0U).count==0U,"the plan is empty after the attend");
+        return launches;
+    };
+    for(const std::uint32_t rows : {64U,2048U,8192U,16384U}) for(const std::uint32_t ring : {64U,256U,512U,1024U}) {
+        const auto base=call(rows,ring,false), capped=call(rows,ring,true);
+        expect(base.unions==1U && base.attends==1U,"uncapped: one union and one attend launch per call");
+        expect(capped.attends==1U,"capped: still one attend launch per call");
+        expect(capped.unions==QsaPrefillStagePlan(rows,16U,ring).slices(),"capped: one union launch per score-ring slice");
+    }
+    // T16384 calls on the 256-row ring, nine QSA layers: 2 calls at 32K, 8 at 131K.
+    const auto capped=call(16384U,256U,true);
+    expect(capped.unions==64U && capped.attends==1U,"T16384 capped call: 64 union launches, one attend");
+    expect(2U*9U*capped.attends==18U && 8U*9U*capped.attends==72U,"capped attend launches match the uncapped 18 at 32K and 72 at 131K");
+    // A batch flushed early (changed KV or shape) unions what is pending, attends once and starts over.
+    QsaUnionAttendPlan plan;
+    expect(plan.unions(4U).count==4U,"first slice unioned");
+    const auto pending=plan.unions(6U);
+    expect(pending.first==4U && pending.count==2U && plan.attend(6U)==6U,"an early flush unions only the pending groups");
+    const auto next=plan.unions(3U);
+    expect(next.first==0U && next.count==3U && plan.attend(3U)==3U,"the next batch starts from its first group");
+    rejects([]{QsaUnionAttendPlan p;(void)p.attend(1U);},"an attend before the union of a queued group is refused");
+    rejects([]{QsaUnionAttendPlan p;(void)p.unions(2U);(void)p.unions(1U);},"a shrinking queue is refused");
+}
+// The capped union's radix selection with qsa_union_cap_cut ending the passes early keeps the set of the full nine
+// passes, which is the first `keep` entries of the total order (memberships, score, block ID).
+void union_cap_selection() {
+    struct Entry { unsigned memberships, block, score; };
+    constexpr unsigned rows=4U;
+    const auto select=[&](const std::vector<Entry>& entries,unsigned keep,bool early,unsigned& passes) {
+        std::vector<unsigned char> state(entries.size(),1U); // 1 candidate, 2 kept, 0 dropped
+        unsigned remaining=keep;
+        passes=0U;
+        for(unsigned pass=0;pass<strix::qsa_union_cap_passes && remaining;++pass) {
+            unsigned histogram[256]{};
+            const auto byte=[&](const Entry& e) { return strix::qsa_union_cap_rank_byte(e.memberships,e.block,e.score,pass,rows); };
+            for(std::size_t i=0;i<entries.size();++i) if(state[i]==1U) ++histogram[byte(entries[i])];
+            const auto cut=strix::qsa_union_cap_cut(histogram,remaining,pass);
+            remaining=cut.remaining;
+            const bool last=early ? cut.last : pass+1U==strix::qsa_union_cap_passes;
+            expect(!last || early || cut.last,"the ninth pass is always final");
+            for(std::size_t i=0;i<entries.size();++i) if(state[i]==1U) {
+                const auto b=byte(entries[i]);
+                if(b<cut.bucket || (last && b==cut.bucket)) state[i]=2U;
+                else if(b>cut.bucket) state[i]=0U;
+            }
+            ++passes;
+            if(early && cut.last) break;
+        }
+        std::vector<bool> kept(entries.size());
+        for(std::size_t i=0;i<entries.size();++i) kept[i]=state[i]==2U;
+        return kept;
+    };
+    std::uint64_t seed=0x9e3779b97f4a7c15ULL;
+    const auto next=[&] { seed=seed*6364136223846793005ULL+1442695040888963407ULL;return static_cast<unsigned>(seed>>33U); };
+    unsigned saved=0U, cases=0U;
+    for(unsigned mode=0;mode<4U;++mode) for(const unsigned n : {1U,2U,7U,256U,641U,1536U,2052U}) for(unsigned trial=0;trial<6U;++trial) {
+        std::vector<Entry> entries(n);
+        unsigned block=next()%3U;
+        for(auto& e : entries) {
+            e.memberships=mode==3U ? 1U : 1U+next()%rows;
+            e.block=block; block+=1U+(mode==2U ? next()%70000U : next()%5U); // ascending distinct IDs, beyond one byte
+            // mode 0: distinct scores; 1: all tied (dense rows rank at -inf); 2 and 3: few values, so ties cross the cut
+            e.score=mode==0U ? next()|0x800000U : mode==1U ? 0x007fffffU : 0x80000000U+(next()%5U)*0x01010101U;
+        }
+        std::vector<std::size_t> order(n);
+        for(std::size_t i=0;i<n;++i) order[i]=i;
+        std::sort(order.begin(),order.end(),[&](std::size_t x,std::size_t y) {
+            const auto& a=entries[x]; const auto& b=entries[y];
+            if(a.memberships!=b.memberships) return a.memberships>b.memberships;
+            if(a.score!=b.score) return a.score>b.score;
+            return a.block<b.block;
+        });
+        for(const unsigned keep : {0U,1U,n/3U,n/2U,n-1U,n}) {
+            if(keep>n) continue;
+            std::vector<bool> oracle(n);
+            for(unsigned i=0;i<keep;++i) oracle[order[i]]=true;
+            unsigned full_passes=0U, early_passes=0U;
+            const auto full=select(entries,keep,false,full_passes);
+            const auto early=select(entries,keep,true,early_passes);
+            expect(full==oracle,"nine radix passes keep the first entries of the total order");
+            expect(early==oracle,"ending at a whole cut bucket keeps the same entries");
+            expect(early_passes<=full_passes && (!keep || early_passes>=1U),"the early end never adds a pass");
+            saved+=full_passes-early_passes; ++cases;
+        }
+    }
+    expect(cases && saved,"the early end removes passes on some unions");
+    constexpr unsigned exact[256]{3U,2U,5U};
+    constexpr auto whole=strix::qsa_union_cap_cut(exact,5U,0U), split=strix::qsa_union_cap_cut(exact,4U,0U), ninth=strix::qsa_union_cap_cut(exact,4U,8U);
+    static_assert(whole.bucket==1U && whole.remaining==2U && whole.last);
+    static_assert(split.bucket==1U && split.remaining==1U && !split.last && ninth.last);
+    static_assert(strix::qsa_union_cap_rank_byte(4U,0x04030201U,0x80000000U,0U,4U)==0U && strix::qsa_union_cap_rank_byte(1U,0U,0U,0U,4U)==3U);
+    static_assert(strix::qsa_union_cap_rank_byte(1U,0x04030201U,0x12345678U,1U,4U)==0xedU && strix::qsa_union_cap_rank_byte(1U,0x04030201U,0U,5U,4U)==4U &&
+        strix::qsa_union_cap_rank_byte(1U,0x04030201U,0U,8U,4U)==1U);
+}
 void geometry() {
     using strix::QsaScoreRingGeometry;
     const std::uint64_t capacities[]{262144U,524288U,1048576U};
@@ -227,7 +352,7 @@ void pending_and_serialization() {
 }
 int main() {
     try {
-        geometry();setup_and_lifetime();slice_planning();exceptional_lease();pending_and_serialization();
+        geometry();setup_and_lifetime();slice_planning();union_attend_dispatch();union_cap_selection();exceptional_lease();pending_and_serialization();
         float embedded_storage=0,ring_storage=0;
         for(unsigned mask=0;mask<1024;++mask) {
             auto* embedded=strix::qsa_selector_maxima(mask,&embedded_storage);

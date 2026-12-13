@@ -1352,6 +1352,7 @@ static int run_decode_entry(
             "  --prefetch-q8-shared-expert (opt-in exact-tree Q8 gate/up/down)\n"
             "  --lockstep-rank 0|1|local [--lockstep-transport usb4gpu|usb4auto] [--lockstep-repeat N]\n"
             "  --lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce [--lockstep-eager] [--lockstep-tp] [--lockstep-output-sum] [--lockstep-pulse-us N] [--lockstep-draft-tp off|ffn|all] [--lockstep-mtp-head]\n"
+            "  [--pair-graph] [--lockstep-row-cuts] [--attention-tp heads|sum [--attention-output]] (paired-drafter spellings)\n"
             "  --execution-mode eager|graph (default eager); --no-graph disables serial/MTP/DFlash replay\n"
             "  --deferred-moe-status (owned eager C1 completion before token publication)\n"
             "  --graph-workspace-bytes BYTES --graph-executable-bytes BYTES\n"
@@ -2149,6 +2150,7 @@ static int run_decode_entry(
             auto json = strix::serve::parse_json(config);
             json.set("lockstep_rank", lockstep.paired() ? std::to_string(*lockstep.rank) : "\"local\"");
             json.set("lockstep_wire", "\"" + std::string(strix::dist::lockstep::wire_name(lockstep.wire)) + "\"");
+            json.set("lockstep_wire_identity", "\"" + std::string(lockstep.identity()) + "\"");
             json.set("lockstep_graph", lockstep.graph ? "true" : "false");
             json.set("lockstep_prompt", options.known_prefix_prefill_rows ? "\"tiled\"" :
                 resident_graph ? "\"serial-graph\"" : "\"serial\"");
