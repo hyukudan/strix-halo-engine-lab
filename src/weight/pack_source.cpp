@@ -2,6 +2,7 @@
 
 #include "core/iu4_onfly.hpp"
 #include "core/sha256.hpp"
+#include "cpu/core/widen.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/confined_file.hpp"
@@ -435,9 +436,7 @@ Status PackMatrixSource::decode(std::vector<float>& out, Digest256* digest_out) 
         if (const auto s = read_slice(scales, std::as_writable_bytes(std::span(scale))); !s) return s;
     std::vector<float> matrix(count);
     if (encoding == Encoding::bf16) {
-        for (std::size_t i = 0; i < matrix.size(); ++i)
-            matrix[i] = scalar_float::u2f((std::uint32_t{raw[2U * i]} << 16U) |
-                                         (std::uint32_t{raw[2U * i + 1U]} << 24U));
+        ::strix::cpu::widen_bf16(raw.data(), matrix.data(), matrix.size());
     } else if (encoding == Encoding::q8_0) {
         for (std::size_t b = 0; b < count / 32U; ++b) {
             const auto* block = raw.data() + b * 34U;

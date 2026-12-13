@@ -4,6 +4,8 @@
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include <atomic>
 #include <chrono>
+#include <memory>
+#include <mutex>
 
 namespace strix::decode_cli {
 inline serve::Json state_cache_json(const StateCacheSnapshotV1& s) {
@@ -65,7 +67,14 @@ inline serve::Json state_cache_json(const StateCacheSnapshotV1& s) {
 // Immutable publication: HTTP readers never enter the runner or store, walk payloads or touch HIP.
 class StateCacheStatsMirror {
     struct Sample { StateCacheSnapshotV1 snapshot; serve::Json top; };
+#if defined(__cpp_lib_atomic_shared_ptr)
     std::atomic<std::shared_ptr<const Sample>> sample_;
+#else
+    // Some libc++ targets lack the C++20 atomic shared_ptr specialization.
+    // Only the handle is protected. Readers never wait on JSON construction.
+    mutable std::mutex sample_mutex_;
+    std::shared_ptr<const Sample> sample_;
+#endif
     std::mutex publish_mutex_;
     std::uint64_t sequence_ = 0;
 public:
@@ -82,10 +91,22 @@ public:
         }
         Json engine=top.find("engine") ? *top.find("engine") : Json::object();
         engine.set("state_cache",state_cache_json(s)); top.set("engine",std::move(engine));
-        sample_.store(std::make_shared<const Sample>(Sample{s,std::move(top)}));
+        auto next = std::make_shared<const Sample>(Sample{s,std::move(top)});
+#if defined(__cpp_lib_atomic_shared_ptr)
+        sample_.store(std::move(next));
+#else
+        std::lock_guard swap_lock(sample_mutex_);
+        sample_.swap(next);
+#endif
     }
     std::string read() const {
-        auto p=sample_.load(); if (!p) return "{}";
+#if defined(__cpp_lib_atomic_shared_ptr)
+        auto p = sample_.load();
+#else
+        std::shared_ptr<const Sample> p;
+        { std::lock_guard lock(sample_mutex_); p = sample_; }
+#endif
+        if (!p) return "{}";
         auto top=p->top;
         auto engine=*top.find("engine"); engine.set("state_cache",state_cache_json(p->snapshot));
         top.set("engine",std::move(engine)); return top.dump();

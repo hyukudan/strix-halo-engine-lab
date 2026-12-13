@@ -203,12 +203,16 @@ inline wei::Status project(const ExpertMajorPlan& plan, std::span<const MatrixVi
 
     for (const auto& tile : plan.tiles) {
         const auto& matrix = experts[tile.expert];
-        const auto project_rows = detail::project_for(matrix.storage);
-        for (std::size_t row = 0; row < tile.rows; ++row) {
+        const auto batch = sp::cpu_project_batch(matrix.header.bits);
+        for (std::size_t row = 0; row < tile.rows; row += 4) {
             const std::size_t assignment = std::size_t{tile.first_assignment} + row;
-            const auto input_row = layout == InputRows::token ? assignments[assignment] : assignment;
-            const auto input = x.subspan(input_row * inputs, inputs);
-            project_rows(matrix, input, y.data() + assignment * outputs);
+            const auto count = std::min<std::size_t>(4, tile.rows - row);
+            const float* pointers[4];
+            for (std::size_t a = 0; a < count; ++a) {
+                const auto input_row = layout == InputRows::token ? assignments[assignment + a] : assignment + a;
+                pointers[a] = x.data() + input_row * inputs;
+            }
+            batch(matrix.header, matrix.bytes.data(), outputs, inputs, {pointers, count}, y.data() + assignment * outputs);
         }
     }
     return {wei::Error::ok, {}};

@@ -6,6 +6,7 @@
 #include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/token_sampling.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -22,8 +23,9 @@ namespace strix::serve {
 // (strix/token_penalties.hpp: repetition over prompt and reply ids, presence and frequency over the reply), then
 // logit_bias. Throws ConstraintError when the transformed row is not finite.
 inline void apply_logit_transform(std::span<float> row, const LogitTransform& t,
-                                  std::span<const std::uint32_t> prompt_ids, const TokenCounts& reply_counts) {
-    apply_token_penalties(row, t.penalties(), prompt_ids, reply_counts);
+                                  std::span<const std::uint32_t> prompt_ids, const TokenCounts& reply_counts,
+                                  std::span<const penalty_detail::Counts> staged = {}) {
+    apply_token_penalties(row, t.penalties(), prompt_ids, reply_counts, staged);
     for (const auto& [token, bias] : t.bias) {
         if (token >= row.size()) throw std::out_of_range("logit transform token outside vocabulary");
         row[token] += static_cast<float>(bias);
@@ -43,9 +45,13 @@ class LogitTransformSelection final : public MtpSelectionTransaction {
 public:
     LogitTransformSelection(LogitTransform transform, std::vector<std::uint32_t> prompt,
                             std::shared_ptr<TokenSampler> sampler = {})
-        : transform_(std::move(transform)), prompt_(std::move(prompt)), sampler_(std::move(sampler)),
+        : transform_(std::move(transform)), prompt_size_(prompt.size()), sampler_(std::move(sampler)),
           state_(std::make_shared<State>()) {
         validate_token_penalties(transform_.penalties());
+        if (transform_.repetition != 1.0) {
+            prompt_ = std::move(prompt);
+            penalty_detail::deduplicate(prompt_);
+        }
     }
 
     void reset() override { staged_.clear(); }
@@ -53,17 +59,19 @@ public:
 
     std::uint32_t select(std::span<const float> row) override try {
         row_.assign(row.begin(), row.end());
-        const TokenCounts* counts = &state_->reply;
-        TokenCounts branch;
-        if (!staged_.empty()) {
-            branch = state_->reply;
-            for (const auto& decision : staged_) ++branch[decision.token];
-            counts = &branch;
+        // A staged window is small. Fold only those decisions, without cloning the committed reply.
+        overlay_.clear();
+        if (transform_.penalties().active()) {
+            for (const auto& d : staged_) {
+                const auto it = std::find_if(overlay_.begin(), overlay_.end(), [&](auto entry) { return entry.first == d.token; });
+                if (it == overlay_.end()) overlay_.emplace_back(d.token, 1U);
+                else ++it->second;
+            }
         }
-        apply_logit_transform(row_, transform_, prompt_, *counts);
+        apply_logit_transform(row_, transform_, prompt_, state_->reply, overlay_);
         TokenDecision decision;
         if (sampler_) {
-            const auto position = prompt_.size() + state_->selected + staged_.size();
+            const auto position = prompt_size_ + state_->selected + staged_.size();
             decision = sampler_->decide_uncounted(row_, position, nullptr);
         } else {
             decision.token = select_greedy_row(static_cast<std::uint32_t>(row_.size()), row_);
@@ -157,7 +165,9 @@ private:
     static_assert(noexcept(std::declval<Receipt&>().publish()));
 
     LogitTransform transform_;
+    std::size_t prompt_size_;  // absolute draw positions include every original prompt ID
     std::vector<std::uint32_t> prompt_;
+    std::vector<penalty_detail::Counts> overlay_;
     std::shared_ptr<TokenSampler> sampler_;
     std::shared_ptr<State> state_;
     std::vector<TokenDecision> staged_;

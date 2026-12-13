@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 
 namespace strix::serve {
 namespace {
@@ -58,17 +59,15 @@ std::vector<std::uint32_t> TokenMemo::encode(Key key, std::size_t lookahead, std
     std::size_t base_marks = 0; // restart points of `base` that are reused
     std::size_t base_common = 0;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++stats_.calls;
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            const Entry& entry = **it;
+        // Histories are immutable. Let different requests compare long
+        // prefixes concurrently, pinning just the selected entry.
+        std::shared_lock lock(mutex_);
+        for (const auto& candidate : entries_) {
+            const Entry& entry = *candidate;
             if (entry.key != key) continue;
             const std::size_t common = common_prefix(entry.text, text);
             if (common == text.size() && common == entry.text.size()) {
-                ++stats_.whole;
-                stats_.reused_bytes += text.size();
-                entries_.splice(entries_.begin(), entries_, it);
-                whole = entries_.front();
+                whole = candidate;
                 break;
             }
             if (common < lookahead) continue;
@@ -78,14 +77,26 @@ std::vector<std::uint32_t> TokenMemo::encode(Key key, std::size_t lookahead, std
             const auto usable = static_cast<std::size_t>(end - entry.marks.begin());
             if (usable == 0U) continue;
             if (!base || entry.marks[usable - 1U].bytes > base->marks[base_marks - 1U].bytes) {
-                base = *it;
+                base = candidate;
                 base_marks = usable;
                 base_common = common;
             }
         }
     }
 
-    if (whole) return whole->ids; // pin under the lock; copy outside it
+    {
+        std::lock_guard lock(mutex_);
+        ++stats_.calls;
+        if (whole) {
+            ++stats_.whole;
+            stats_.reused_bytes += text.size();
+            // The pin is valid even after clear or eviction. Promote by
+            // identity only if the very same entry is still resident.
+            const auto it = std::find(entries_.begin(), entries_.end(), whole);
+            if (it != entries_.end()) entries_.splice(entries_.begin(), entries_, it);
+        }
+    }
+    if (whole) return whole->ids;
     auto made = std::make_shared<Entry>();
     made->key = std::move(key);
     std::size_t reused = 0;
@@ -104,7 +115,7 @@ std::vector<std::uint32_t> TokenMemo::encode(Key key, std::size_t lookahead, std
     made->text.assign(text);
     std::vector<std::uint32_t> ids = made->ids;
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (base) ++stats_.partial; else ++stats_.missed;
     stats_.reused_bytes += reused;
     stats_.encoded_bytes += text.size() - reused;
@@ -134,7 +145,7 @@ std::vector<std::uint32_t> TokenMemo::encode(Key key, std::size_t lookahead, std
 }
 
 TokenMemo::Stats TokenMemo::stats() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock lock(mutex_);
     Stats out = stats_;
     out.entries = entries_.size();
     out.bytes = bytes_;
@@ -142,7 +153,7 @@ TokenMemo::Stats TokenMemo::stats() const {
 }
 
 void TokenMemo::clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     entries_.clear();
     bytes_ = 0;
 }

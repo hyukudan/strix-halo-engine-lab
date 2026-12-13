@@ -259,13 +259,18 @@ public:
         PleEmbeddingLookupHandle handle) noexcept override;
 
 private:
+    // The coordinator owns the plan until the last read completes. Transfer the
+    // ranges with their payloads so publication needs no second copy of the plan.
+    struct ReadResult {
+        std::vector<SparseLookupIoOperation> io_plan;
+        SparseLookupIoExecution execution;
+    };
     struct Pending {
         PleEmbeddingLookupHandle handle = 0;
         std::uint64_t row_bytes = 0;
         std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> row_ids{};
         std::uint32_t row_count = 0;
-        std::vector<SparseLookupIoOperation> io_plan;
-        std::future<SparseLookupIoExecution> future;
+        std::future<ReadResult> future;
         std::array<std::size_t, PleHistoryHashContract::maximum_heads> cached_slots{};
         bool cache_enabled = false;
         bool active = false;

@@ -17,6 +17,18 @@ STRIX_GGML_EXACT_HD inline std::uint16_t load16(const std::uint8_t* p) {
 }
 
 // Original packed blocks, little endian: Q8_0=34/32, Q5_1=24/32, Q4_K=144/256, Q6_K=210/256 bytes/values.
+// For each complete block below, bounded integer coefficients times finite
+// binary16 scales fit FP32. Every nonfinite scale yields nonfinite products
+// even for a zero coefficient. Validate the fields once at image admission.
+STRIX_GGML_EXACT_HD inline bool q8_0_finite(const std::uint8_t* b) {
+    return (load16(b) & 0x7c00U) != 0x7c00U;
+}
+STRIX_GGML_EXACT_HD inline bool q4_k_finite(const std::uint8_t* b) {
+    return (load16(b) & 0x7c00U) != 0x7c00U && (load16(b + 2) & 0x7c00U) != 0x7c00U;
+}
+STRIX_GGML_EXACT_HD inline bool q6_k_finite(const std::uint8_t* b) {
+    return (load16(b + 208) & 0x7c00U) != 0x7c00U;
+}
 STRIX_GGML_EXACT_HD inline float q8_0_value(const std::uint8_t* b, std::uint32_t i) {
     const int q = b[2U + i] < 128U ? b[2U + i] : int(b[2U + i]) - 256;
     return ieee_half::decode(load16(b)) * float(q);
