@@ -1697,12 +1697,17 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prompt_kquant_wmma_bf16=(config.fast_prefill_components & kFastPrefillMoeKQuantBF16) != 0U;
         routed_config.prompt_moe_h32=routed_config.prompt_kquant_wmma &&
             (config.fast_prefill_components & kFastPrefillMoeH32Image) != 0U;
+        // The pack prompt binding (strix/moe_rot_lut_prompt_plan.hpp; opt-in, default off): a layer of a bound rot-lut
+        // pack runs its full-T prompt step from the pack on the envelope's tile, whatever the K-quant selection.
+        static const bool rot_lut_prompt=strix::envcfg::flag("STRIX_ROT_LUT_PREFILL", false, strix::EnvFlagMatch::exact);
+        routed_config.prompt_rot_lut=rot_lut_prompt;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
         // A scoped A8 envelope plan whose T is below the scope never runs the envelope: nothing to reserve.
-        if(routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
-           (!prefill->a8_envelope_union || known_prefill_a8_envelope_runs(*prefill)) &&
-           kquant_prompt_runtime_admitted(window.h32_routed_union, strix::q4k_a8_runtime_enabled()) &&
+        if((routed_config.prompt_kquant_wmma || routed_config.prompt_rot_lut) && prefill && prefill->logical_rows>=16U &&
+           (routed_config.prompt_rot_lut || !prefill->a8_envelope_union || known_prefill_a8_envelope_runs(*prefill)) &&
+           (routed_config.prompt_rot_lut ||
+            kquant_prompt_runtime_admitted(window.h32_routed_union, strix::q4k_a8_runtime_enabled())) &&
            moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,

@@ -3107,6 +3107,24 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-g32-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-g32-host-tests COMMAND strix-rot-lut-g32-host-tests)
     set_tests_properties(strix-rot-lut-g32-host-tests PROPERTIES LABELS "cpu")
+    # rot-lut g32 FP16 operand formed in registers (byte-select decode, tier product, RNE) == the LDS (tier, code) table:
+    # every entry of both widths (256 / 1,024), every element position, whole tiles, negative controls.
+    add_executable(strix-rot-lut-fp16-register-tests tests/rot_lut_fp16_register_tests.cpp)
+    target_include_directories(strix-rot-lut-fp16-register-tests PRIVATE src include)
+    target_compile_features(strix-rot-lut-fp16-register-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-rot-lut-fp16-register-tests)
+    target_compile_options(strix-rot-lut-fp16-register-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-rot-lut-fp16-register-tests COMMAND strix-rot-lut-fp16-register-tests)
+    set_tests_properties(strix-rot-lut-fp16-register-tests PROPERTIES LABELS "cpu")
+    # Routed-expert prompt rows on a bound rot-lut pack (strix/moe_rot_lut_prompt_plan.hpp): the K64-step weight staging
+    # against the format's FP16 table, the rotation headroom of the activation scale, admission, grids, release rule.
+    add_executable(strix-moe-rot-lut-prompt-plan-tests tests/moe_rot_lut_prompt_plan_tests.cpp)
+    target_include_directories(strix-moe-rot-lut-prompt-plan-tests PRIVATE src include)
+    target_compile_features(strix-moe-rot-lut-prompt-plan-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-moe-rot-lut-prompt-plan-tests)
+    target_compile_options(strix-moe-rot-lut-prompt-plan-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-moe-rot-lut-prompt-plan-tests COMMAND strix-moe-rot-lut-prompt-plan-tests)
+    set_tests_properties(strix-moe-rot-lut-prompt-plan-tests PROPERTIES LABELS "cpu")
     # Exercise host dispatch and scratch reuse without a HIP runtime or a model.
     add_executable(strix-rot-lut-group-host-tests tests/rot_lut_group_host_tests.cpp)
     target_include_directories(strix-rot-lut-group-host-tests PRIVATE tests/stubs/hip_archguard src include)

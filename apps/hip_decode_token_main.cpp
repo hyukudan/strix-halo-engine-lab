@@ -2030,7 +2030,9 @@ static int run_decode_entry(
         "|" + std::to_string(effective.prefill_option_mask) + "|" + options.product_profile.decode_q4_pack_identity +
         "|kv" + std::to_string(static_cast<unsigned>(options.attention_kv_storage)) +
         (options.product_profile.rot_lut_pack_identity.empty() ? std::string() :
-            "|rot-lut" + options.product_profile.rot_lut_pack_identity);
+            "|rot-lut" + options.product_profile.rot_lut_pack_identity) +
+        (options.product_profile.rot_lut_prompt_identity.empty() ? std::string() :
+            "|" + options.product_profile.rot_lut_prompt_identity);
     std::optional<strix::pair::ModeDecision> pair_decision;
     if (options.pair_mode) {
         // One admitted plan for inspection and execution: with --deploy the plan resolves first (inspection devices
@@ -3261,8 +3263,17 @@ static int run_decode_entry(
         shared_model_inventory = strix::build_uma_owner_inventory(views);
         optimization_profile_receipt += rot_lut_owner->receipt_json();
         // The prefix cache key folds the loaded pack as a third owner role (after the overlay and the decode Q4 pack).
+        // With the pack evaluation of prompt rows (STRIX_ROT_LUT_PREFILL) the role is the digest of the pack identity
+        // and the prompt form's identity: prefix state computed from the pack never matches state computed from the
+        // stored experts under the same pack.
         strix::ModelContentIdentity loaded;
         loaded.bytes = plan.pack->identity().bytes;
+        if (const auto& form = options.product_profile.rot_lut_prompt_identity; !form.empty()) {
+            std::vector<std::byte> key(loaded.bytes.size() + form.size());
+            std::memcpy(key.data(), loaded.bytes.data(), loaded.bytes.size());
+            std::memcpy(key.data() + loaded.bytes.size(), form.data(), form.size());
+            loaded = strix::sha256_bytes(key);
+        }
         if (loaded_owner_content.empty()) loaded_owner_content.resize(2U);
         loaded_owner_content.push_back(loaded);
         std::cerr << "rot-lut pack " << rot_lut_owner->tag << " (" << strix::weight::rot_lut::tier_name(plan.tier) << "): "

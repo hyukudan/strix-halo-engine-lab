@@ -18,6 +18,7 @@
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/weight/rot_lut_family.hpp"
+#include "strix/moe_rot_lut_prompt_plan.hpp"
 #include "strix/residual_precision_route.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
@@ -926,8 +927,13 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         };
         const auto pack = pick(request.options.rot_lut_request.pack, strix::rot_lut_manifest::kPackEnv);
         const auto source = pick(request.options.rot_lut_request.source, strix::rot_lut_manifest::kSourceEnv);
+        // The pack evaluation of prompt rows (strix/moe_rot_lut_prompt_plan.hpp; opt-in, unqualified): its own identity
+        // in the fingerprint and the execution identity, so its prefix and session state never meets the stored-weight
+        // prompt step's.
+        const bool pack_prompt = env_is(request.environment, std::string(strix::moe_rot_lut_prompt::kSwitch).c_str(), "1");
         if (pack.empty()) {
             if (!source.empty()) throw std::invalid_argument("--rot-lut-source / STRIX_ROT_LUT_SOURCE requires a rot-lut pack");
+            if (pack_prompt) throw std::invalid_argument("STRIX_ROT_LUT_PREFILL=1 requires a rot-lut pack");
         } else {
             if (strix::rot_lut_manifest::tier_of(strix::profile::name(o.product_profile.profile)) == strix::weight::rot_lut::Tier::exact)
                 throw std::invalid_argument("a rot-lut pack changes bits: it binds only under --profile fast or turbo "
@@ -951,6 +957,7 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             o.rot_lut_pack = pack;
             o.rot_lut_source = source.empty() ? o.model_path : source;
             o.product_profile.rot_lut_pack_identity = model_content_identity_hex(pack_content_identity(pack));
+            if (pack_prompt) o.product_profile.rot_lut_prompt_identity = std::string(strix::moe_rot_lut_prompt::kIdentity);
             if (o.product_profile.is_turbo())
                 result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
         }
@@ -3333,7 +3340,10 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         out << "\"hc_q4_pack_identity\":\"" << o.product_profile.decode_q4_pack_identity << "\",";
     if (!o.rot_lut_pack.empty())
         out << "\"rot_lut_pack\":{\"identity\":\"" << o.product_profile.rot_lut_pack_identity << "\",\"source\":\""
-            << (o.rot_lut_source == o.model_path ? "model" : "checkpoint") << "\"},";
+            << (o.rot_lut_source == o.model_path ? "model" : "checkpoint") << "\""
+            << (o.product_profile.rot_lut_prompt_identity.empty() ? std::string() :
+                ",\"prefill\":\"" + o.product_profile.rot_lut_prompt_identity + "\"")
+            << "},";
     if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";
     if (o.mtp.decode_policy.proposal_vocabulary_rows || o.mtp.decode_policy.confidence_cut) {
         out << "\"mtp_decode_policy\":{\"vocabulary_rows\":" << o.mtp.decode_policy.proposal_vocabulary_rows

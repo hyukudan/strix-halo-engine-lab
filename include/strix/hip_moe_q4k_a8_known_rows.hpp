@@ -263,6 +263,17 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 | 16384 | 32768; unset: 16384). Reserve and enqueue use it.
 unsigned kquant_prompt_pass_rows();
 enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation };
+// The three routed banks of a layer in a bound rot-lut pack (strix/hip_rot_lut_binding.hpp BoundMatrix; device
+// pointers): tiles of experts x outputs rows, one FP32 scale per row, eight level-table words per expert.
+struct RotLutPromptBank {
+    const unsigned char* tiles = nullptr;
+    const float* row_scale = nullptr;
+    const std::uint32_t* tables = nullptr;
+    unsigned bits = 0;
+};
+struct RotLutPromptBanks {
+    RotLutPromptBank gate, up, down;
+};
 
 struct KQuantPromptRows {
     unsigned rows = 0, hidden = 0, intermediate = 0, experts = 0, top_k = 0;
@@ -280,6 +291,10 @@ struct KQuantPromptRows {
     // PF-2 (STRIX_QPF2K_MOE_FUSED_INJECT=1, strix/moe_routed_merge.hpp): the owner armed this step, so a one-pass call
     // may leave its merge to the folded HC inject + norm step (kquant_prompt_deferred_merge). Ignored otherwise.
     bool defer_merge = false;
+    // Non-null: the routed experts are evaluated from these pack banks (moe-rotlut-f16-prompt-v1,
+    // strix/moe_rot_lut_prompt_plan.hpp) on the envelope's FP16 tile; no stored weight is read and gate / up / down and
+    // their types are not consulted. F16Product operand only, no W4A4 image.
+    const RotLutPromptBanks* rot_lut = nullptr;
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).

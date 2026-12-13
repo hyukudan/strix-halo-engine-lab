@@ -65,6 +65,8 @@ void record_site_decline(std::string_view site, std::string_view reason);
 
 // Launch counters (printed by the Residency at exit and quoted in receipts).
 inline std::atomic<std::uint64_t> head_launches{0}, routed_launches{0}, rows_launches{0};
+// Full-T prompt steps a layer of the pack ran on the envelope's FP16 tile (strix/moe_rot_lut_prompt_plan.hpp).
+inline std::atomic<std::uint64_t> prompt_launches{0};
 
 // Device scratch of one launch on `stream`: A8 codes (32-bit words), A8 scales and FP32 results. Valid until the
 // Residency is destroyed; a later, larger request on the same stream never frees a block a queued kernel may read.
@@ -203,7 +205,7 @@ public:
     [[nodiscard]] const std::vector<Copy>& copies() const noexcept { return copies_; }
     [[nodiscard]] std::uint64_t device_bytes() const noexcept { return bytes_; }
     [[nodiscard]] const std::string& tag() const noexcept { return tag_; }
-    // "head":N,"routed":N,"rows":N launches so far (JSON members, no braces).
+    // "head":N,"routed":N,"rows":N,"prompt":N launches so far (JSON members, no braces).
     [[nodiscard]] static std::string launch_counts_json();
 
 private:

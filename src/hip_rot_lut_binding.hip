@@ -444,15 +444,17 @@ void Residency::bind(std::span<const void* const> originals) {
 std::string Residency::launch_counts_json() {
     return "\"head\":" + std::to_string(head_launches.load(std::memory_order_relaxed)) + ",\"routed\":" +
            std::to_string(routed_launches.load(std::memory_order_relaxed)) + ",\"rows\":" +
-           std::to_string(rows_launches.load(std::memory_order_relaxed));
+           std::to_string(rows_launches.load(std::memory_order_relaxed)) + ",\"prompt\":" +
+           std::to_string(prompt_launches.load(std::memory_order_relaxed));
 }
 
 Residency::~Residency() {
     if (copies_.empty()) return;
-    std::fprintf(stderr, "rot-lut pack %s dispatch: head=%llu routed=%llu rows=%llu\n", tag_.c_str(),
+    std::fprintf(stderr, "rot-lut pack %s dispatch: head=%llu routed=%llu rows=%llu prompt=%llu\n", tag_.c_str(),
                  static_cast<unsigned long long>(head_launches.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(routed_launches.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(rows_launches.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(rows_launches.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(prompt_launches.load(std::memory_order_relaxed)));
     {
         auto& r = registry();
         const std::lock_guard lock(r.mutex);
