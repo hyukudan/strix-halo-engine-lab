@@ -201,38 +201,48 @@ inline LayerCosts load_costs(const char* path, std::uint64_t context,
 }
 struct CutPrediction {
     std::uint32_t cut = 24; double a = 0; double b = 0; bool half = false;
+    std::array<double, 2> scale{1.0, 1.0};
     pair::StageCut stage() const noexcept { return {cut, half}; }
+    // The fallback runs both stages on rank 0. Stage B already includes
+    // rank 1's scale, including its head.
+    double single_ms_per_row() const noexcept { return a + b * (scale[0] / scale[1]); }
 };
+inline std::array<double, 2> pair_cost_scale(std::span<const double> scale) {
+    if (std::all_of(scale.begin(), scale.end(), [](double v) { return v == 1.0; })) return {1.0, 1.0};
+    if (scale.size() != 2U || !std::all_of(scale.begin(), scale.end(), [](double v) { return v > 0 && std::isfinite(v); }))
+        throw std::invalid_argument("pair prefill cut needs a positive finite cost scale per rank (2)");
+    return {scale[0], scale[1]};
+}
 inline std::vector<double> attention_costs(const LayerCosts& costs) {
     if (costs.has_attention) return costs.attention;
     auto front = costs.layers;
     for (auto& value : front) value *= 0.5;
     return front;
 }
-inline CutPrediction predict_cut(const LayerCosts& costs, pair::StageCut cut) {
+inline CutPrediction predict_cut(const LayerCosts& costs, pair::StageCut cut, std::span<const double> rank_scale = {}) {
+    const auto scale = pair_cost_scale(rank_scale);
     const auto split = pair::predict_split(costs.layers, attention_costs(costs), costs.lm_head, cut.layer, cut.half);
-    return {split.cut, split.a, split.b, split.half};
+    return {split.cut, split.a * scale[0], split.b * scale[1], split.half, scale};
 }
 // Half-layer cuts compete only when the costs carry the attention sub-block times. `rank_scale` (pair route: two
 // entries, pair/chain_topology.hpp stage_cost_scale of the declared topology) multiplies the costs of the rank running
 // each stage; empty or all 1.0 (equal or undeclared nodes) is the equal-rank balance, bit for bit.
 inline CutPrediction choose_cut(const LayerCosts& costs, const LegalCuts& legal, const LegalCuts& legal_half = {},
                                 std::span<const double> rank_scale = {}) {
-    const bool scaled = std::any_of(rank_scale.begin(), rank_scale.end(), [](double v) { return v != 1.0; });
-    if (scaled && rank_scale.size() != 2U) throw std::invalid_argument("pair prefill cut needs one cost scale per rank (2)");
+    const auto scale = pair_cost_scale(rank_scale);
     try {
-        if (scaled) {
+        if (scale[0] != 1.0 || scale[1] != 1.0) {
             const auto front = attention_costs(costs);
             std::array<std::vector<double>, 2> layer{costs.layers, costs.layers}, attention{front, front};
             for (std::size_t r = 0; r < 2U; ++r)
-                for (std::size_t l = 0; l < costs.layers.size(); ++l) { layer[r][l] = costs.layers[l] * rank_scale[r]; attention[r][l] = front[l] * rank_scale[r]; }
+                for (std::size_t l = 0; l < costs.layers.size(); ++l) { layer[r][l] = costs.layers[l] * scale[r]; attention[r][l] = front[l] * scale[r]; }
             const std::span<const double> stage[2] = {layer[0], layer[1]};
             const std::span<const double> fronts[2] = {attention[0], attention[1]};
             const auto chain = pair::balance_chain(std::span<const std::span<const double>>(stage),
-                std::span<const std::span<const double>>(fronts), costs.lm_head * rank_scale[1],
+                std::span<const std::span<const double>>(fronts), costs.lm_head * scale[1],
                 [&](std::uint32_t cut) { return legal[cut]; },
                 [&](std::uint32_t cut) { return costs.has_attention && legal_half[cut]; });
-            return {chain.cuts.at(0), chain.work.at(0), chain.work.at(1), chain.half.at(0)};
+            return {chain.cuts.at(0), chain.work.at(0), chain.work.at(1), chain.half.at(0), scale};
         }
         const auto split = pair::balance_split(costs.layers, attention_costs(costs), costs.lm_head,
             [&](std::uint32_t cut) { return legal[cut]; },
@@ -270,7 +280,7 @@ inline PromptRoute choose_prompt_route(std::uint64_t prompt, std::uint32_t rows,
     const auto handoff_ms = 266.6666667 + n * (5200.0 / 98304.0);
     const auto pipe_ms = (prediction.a + prediction.b) * tile + transfer +
         (chunks - 1.0) * stage + handoff_ms;
-    return pipe_ms < (prediction.a + prediction.b) * n ?
+    return pipe_ms < prediction.single_ms_per_row() * n ?
         PromptRoute{prefix, "pipeline-cost-model"} : PromptRoute{0U, "single-cost-model"};
 }
 struct ChunkChoice {
@@ -306,7 +316,7 @@ inline ChunkChoice choose_chunk(const char* value, std::uint32_t legacy, std::ui
     // Both stages must cover the seam, including an unbalanced cut's faster stage.
     for (const auto rows : {1024U, 2048U, 4096U, 8192U, 16384U}) {
         if (rows > legacy || rows > prompt || !valid_chunk(rows, prompt)) continue;
-        const auto b = prediction.b - (prompt > rows ? costs->lm_head : 0.0);
+        const auto b = prediction.b - (prompt > rows ? costs->lm_head * prediction.scale[1] : 0.0);
         const auto compute = std::min(prediction.a, b);
         if (compute * rows > costs->transfer_ms_per_row * rows + costs->fixed_ms)
             return {rows, "auto-cost-model"};

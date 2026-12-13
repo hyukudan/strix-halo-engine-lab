@@ -4347,9 +4347,10 @@ static int run_decode_entry(
             const auto pair_costs = strix::qwen_pp::load_costs(pair_cost_env, options.tokens.size(), pair_geometry.layers);
             pair_bucket = pair_costs.context;
             pair_cost_bucket = pair_costs;
+            const auto rank_scale = strix::pair::chain::process_stage_cost_scale();
             pair_prediction = pair_cut_env ? strix::qwen_pp::predict_cut(pair_costs,
-                strix::qwen_pp::parse_stage_cut(pair_cut_env, pair_legal, pair_legal_half, pair_geometry)) :
-                strix::qwen_pp::choose_cut(pair_costs, pair_legal, pair_legal_half, strix::pair::chain::process_stage_cost_scale());
+                strix::qwen_pp::parse_stage_cut(pair_cut_env, pair_legal, pair_legal_half, pair_geometry), rank_scale) :
+                strix::qwen_pp::choose_cut(pair_costs, pair_legal, pair_legal_half, rank_scale);
         } else {
             const auto pair_cut = strix::qwen_pp::resolve_stage_cut(pair_cut_env, pair_legal, pair_legal_half,
                 pair_policy->half_cut.on && (!options.mtp.enabled || pair_policy->force_pipeline), pair_geometry);
