@@ -1094,15 +1094,19 @@ without its host fence; that next block runs its completion checks before it pub
 step on the block owner's side stream and the layer's shared-expert step on the owner's stream, so the two run at the
 same time; the routed experts, the first reader of the routes, wait for the router's join event. The router's kernels,
 launch arguments and buffers are the serial schedule's (only the stream of its launches differs), so routes, logits and
-state are the serial bytes. Host policy in `include/strix/prefill_router_overlap.hpp` keeps the serial order whenever a
-step observer or the route tap reads the router's output, the router writes the shared expert's gate, the step touches
-persistent state, the block has fewer than 16 rows, or the two steps' buffers are not proven disjoint as strided row
-families; every other step, and the end of the block, joins the router first. With `STRIX_QPF2K_SCHED` bits 1 / 64 the
-shared expert is detached after the router's join instead (no overlap with the router). Each block prints
-`qpf2k router overlap block rows=R forked=F overlapped=O serial=S declined=D`. Host checks:
-`tests/prefill_router_overlap_tests.cpp`. No device receipt yet: the lever stays off until an identity run (tokens,
-logits and state digests against `=0`) and an interleaved timing exist. YaRN refuses the variable by name until its
-classification is recorded.
+state are the serial bytes. Host policy in `include/strix/prefill_router_overlap.hpp` keeps the serial order whenever
+the step observer reads that router step or the route tap reads the router's output, a router handoff record (shared
+gate, validated routes) is live, the step touches persistent state, the block has fewer than 16 rows, or the two steps'
+buffers are not proven disjoint as strided row families; every other step, and the end of the block, joins the router
+first. The observer rule is per step: the MTP tap observer of the default route names the tap step alone and does not
+decline a router, while an observer without a step predicate (step dumps) declines every router. The first device run
+(gfx1151, default MTP route) declined all 40 routers of every block because the rule then was per block; the per-step
+rule has host checks only. With `STRIX_QPF2K_SCHED` bits 1 / 64 the shared expert is detached after the router's join
+instead (no overlap with the router). Each block prints
+`qpf2k router overlap block rows=R forked=F overlapped=O serial=S declined=D` followed by the declines by reason
+(for example ` step-observer=40`). Host checks: `tests/prefill_router_overlap_tests.cpp`. No device receipt of an
+engaged run yet: the lever stays off until an identity run (tokens, logits and state digests against `=0`) and an
+interleaved timing exist. YaRN refuses the variable by name until its classification is recorded.
 
 | Item | Detail |
 |---|---|
