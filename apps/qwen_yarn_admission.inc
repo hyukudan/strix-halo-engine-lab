@@ -47,6 +47,9 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_INDEX_SCORE_WMMA", YarnEnvironmentClass::nonrotary, ""},
     // Paired index-score schedule: same score bits as the single schedule (docs/engine/prefill/index-score-wmma.md).
     YarnEnvironmentRule{"STRIX_QSA_INDEX_PAIRED", YarnEnvironmentClass::nonrotary, "0|1"},
+    // Block-tiled attend KV image with BF16 V: the staged K and V tiles of the row source
+    // (docs/engine/prefill/qsa-attend-kv-tiled.md). The stored keys are read after rotation, as the row source reads them.
+    YarnEnvironmentRule{"STRIX_QSA_ATTEND_KV_TILED", YarnEnvironmentClass::nonrotary, "0|1"},
     // Candidate ON paths have not been audited for YaRN; OFF preserves existing arithmetic.
     YarnEnvironmentRule{"STRIX_PREFILL_PLE_ROWS_F16", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_PREFILL_GDN_GATES_F16", YarnEnvironmentClass::off_switch, "0"},
@@ -145,6 +148,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_Q8_BF16", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_Q8_BF16_EPOCH", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PREFILL_QSA_ATTEND_TR8", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_PREFILL_QSA_KV_F16V", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_PREFILL_QSA_EIGHT_HEADS", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_PREFILL_GDN_SCAN_HISTORY", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PREFILL_HC_NEXT_INJECT", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -292,6 +296,8 @@ inline constexpr std::array yarn_environment_rules{
     // Opt-in (code default OFF, "1" requests) until a device receipt: coalesced vec8 HC recompute loads and the GDN
     // output/core16 tiled prefix. Load width and launch routing only, no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::nonrotary, "0|1"},
+    // Opt-in schedule forms of the HC out16 kernel (barrier kind, packed up operand, 64-row block): no rotary site.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_FORM", YarnEnvironmentClass::nonrotary, "0|1|2|3"},
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::nonrotary, "0|1"},
     // Opt-in grid admission of the fused GDN core (how many value heads run at once); recurrence only, no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_CORE_PAIRWISE", YarnEnvironmentClass::nonrotary, "0|1"},

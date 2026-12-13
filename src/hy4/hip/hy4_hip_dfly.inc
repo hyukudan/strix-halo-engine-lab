@@ -9,13 +9,20 @@
 // tokens are proposed, never an emitted id (the target verifies greedily).
 struct Dfly {
     bool on = false, sparse = false, device_chain = false, confidence = false;
-    std::uint32_t first = 0, layers = 0, ff = 0, fill = 0, cand = 256, budget = 0, predecessor = ~0U, selection_slots = 0;
-    std::uint32_t *lists = nullptr, *counts = nullptr;
-    std::array<std::array<std::uint32_t, strix::attn::mla::shared_prefix_slots(rows::kMaxVerifyRows)>, spec::max_draft_layers> selected{};
+    std::uint32_t first = 0, layers = 0, ff = 0, fill = 0, cand = 256, budget = 0, selection_slots = 0;
+    // Only the predecessor and the selection ring survive between calls. Scratch
+    // and weights are shared even when the singleton moves to another slot.
+    struct History {
+        float* hidden = nullptr;
+        std::uint32_t predecessor = ~0U;
+        std::uint32_t *lists = nullptr, *counts = nullptr;
+        std::vector<std::uint32_t> selected;
+    };
+    std::vector<History> history;
     std::array<std::uint32_t, spec::max_draft_layers> share{};
     float *x = nullptr, *y = nullptr, *cat = nullptr, *eh = nullptr;  // [rows][h] residual, [rows][h] final rows, [2h], [h]
     float *g = nullptr, *up = nullptr, *act = nullptr;                // [rows][ff] (ff >= hidden: the correction reuses them)
-    float *hid = nullptr, *e = nullptr, *hc = nullptr;                // [h] target hidden of p - 1, E(prev), corrected row
+    float *e = nullptr, *hc = nullptr;                                // [h] E(prev), corrected row
     std::uint16_t* cand_rows = nullptr;                               // [cand][h] BF16 head rows of the candidates
     const std::uint8_t* rank_head = nullptr;                          // Q8_0 head the uncorrected ranking reads
     float* scores = nullptr;                                          // [cand]
@@ -30,6 +37,26 @@ struct Dfly {
     std::uint64_t bytes = 0, blocks = 0;
     double ms = 0.0;
 } df;
+
+void allocate_dfly_slot() {
+    auto& history = df.history.emplace_back();
+    history.hidden = alloc<float>(c.hidden);
+    const auto count = std::size_t{df.selection_slots} * df.layers;
+    if (count) {
+        history.lists = alloc<std::uint32_t>(count * kIndexListStride);
+        history.counts = alloc<std::uint32_t>(count);
+        history.selected.assign(count, ~0U);
+    }
+    if (df.history.size() > 1U)
+        slot_cache_bytes += c.hidden * sizeof(float) + count * (kIndexListStride + 1U) * sizeof(std::uint32_t);
+}
+
+void dfly_hidden(const float* device_row, std::uint32_t position) {
+    auto& history = df.history[bound];
+    check(hipMemcpyAsync(history.hidden, device_row, c.hidden * sizeof(float), hipMemcpyDeviceToDevice, s),
+          "dfly retain predecessor");
+    history.predecessor = position;
+}
 
 // Load (after allocate_verify): the shard packed as blocks df.first + i (hy4/ref/hy4_dfly_pack.hpp), uploaded once.
 void allocate_dfly(const std::filesystem::path& shard, const std::string& format) {
@@ -84,17 +111,12 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         tkeys.push_back(nullptr);
         gkeys.push_back(nullptr);
     }
-    const std::size_t R = vr.max, h = c.hidden, ffw = std::max<std::size_t>(df.ff, h);
-    if (df.sparse) {
-        df.selection_slots = strix::attn::mla::shared_prefix_slots(vr.max);
-        const auto selection_rows = std::size_t{df.selection_slots} * df.layers;
-        df.lists = alloc<std::uint32_t>(selection_rows * kIndexListStride);
-        df.counts = alloc<std::uint32_t>(selection_rows);
-        for (auto& positions : df.selected) positions.fill(~0U);
-    }
+    const std::size_t R = std::min(vr.max, rows::kMaxVerifyRows), h = c.hidden, ffw = std::max<std::size_t>(df.ff, h);
+    if (df.sparse) df.selection_slots = strix::attn::mla::shared_prefix_slots(vr.max);
+    allocate_dfly_slot();
     df.x = alloc<float>(R * h); df.y = alloc<float>(R * h); df.cat = alloc<float>(2U * h); df.eh = alloc<float>(h);
     df.g = alloc<float>(R * ffw); df.up = alloc<float>(R * ffw); df.act = alloc<float>(R * ffw);
-    df.hid = alloc<float>(h); df.e = alloc<float>(h); df.hc = alloc<float>(h);
+    df.e = alloc<float>(h); df.hc = alloc<float>(h);
     df.cand_rows = alloc<std::uint16_t>(std::size_t{df.cand} * h);
     df.scores = alloc<float>(df.cand);
     if (df.confidence) {
@@ -146,8 +168,9 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     const auto i = static_cast<std::size_t>(it - df.share.begin());
     const auto slot = position % df.selection_slots;
     const auto row = i * df.selection_slots + slot;
-    df.selected[i][slot] = position;
-    return {df.lists + row * kIndexListStride, df.counts + row};
+    auto& history = df.history[bound];
+    history.selected[row] = position;
+    return {history.lists + row * kIndexListStride, history.counts + row};
 }
 
 void dfly_capture_prompt_tail(std::uint32_t layer, std::uint32_t position, std::uint32_t tail) {
@@ -160,8 +183,9 @@ void dfly_capture_prompt_tail(std::uint32_t layer, std::uint32_t position, std::
 
 [[nodiscard]] std::size_t dfly_selection(std::uint32_t layer, std::uint32_t position) const {
     const auto slot = position % df.selection_slots;
-    if (df.selected[layer][slot] != position) throw std::logic_error("hy4 dfly: missing predecessor selection");
-    return std::size_t{layer} * df.selection_slots + slot;
+    const auto row = std::size_t{layer} * df.selection_slots + slot;
+    if (df.history[bound].selected[row] != position) throw std::logic_error("hy4 dfly: missing predecessor selection");
+    return row;
 }
 
 // The candidates of one uncorrected row: the df.cand best ids (value desc., the lower id on ties), canonical order.
@@ -180,24 +204,28 @@ void dfly_candidates(const float* row) {
         }
 }
 
-// One block: rows r = 0 .. k at positions p .. p + k (row 0 = the anchor, the others = the fill id); df.hid = the target
+// One block: rows r = 0 .. k at positions p .. p + k (row 0 = the anchor, the others = the fill id), using the target
 // hidden (output_norm) of position p - 1. Writes the k proposals (tokens p + 1 .. p + k). Synchronises.
 // dfly_block's position guards as a query for the shared arm selector.
 bool dfly_room(std::uint64_t p, std::uint32_t R) const noexcept {
-    if (!df.on || R < 2U || R > vr.max || p == 0U || R > context || p > context - R) return false;
+    if (!df.on || R < 2U || R > std::min(vr.max, rows::kMaxVerifyRows) || p == 0U || R > context || p > context - R)
+        return false;
+    const auto& history = df.history[bound];
+    if (!seqs.empty() && history.predecessor != p - 1U) return false;
     if (!df.sparse) return p + R <= df.budget && index_dense_rows(static_cast<std::uint32_t>(p), R) == R;
     const auto prev = static_cast<std::uint32_t>(p - 1U);
     if (gi::dense(preset::indexer, prev)) return true;
     const auto slot = prev % df.selection_slots;
-    return std::all_of(df.selected.begin(), df.selected.begin() + df.layers,
-                       [=](const auto& positions) { return positions[slot] == prev; });
+    for (std::size_t i = 0; i < df.layers; ++i)
+        if (history.selected[i * df.selection_slots + slot] != prev) return false;
+    return true;
 }
 void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out, float* confidence) {
     if (!df.on) throw std::logic_error("hy4 hip forward: dfly_block needs ForwardOptions::dfly");
     if (confidence && !df.confidence) throw std::logic_error("hy4 dfly: confidence head not loaded");
     const std::uint32_t R = k + 1U, h = c.hidden;
     if (k == 0U || R > vr.max) throw std::invalid_argument("hy4 hip forward: DFly2 block rows outside 2 .. verify rows");
-    if (!dfly_room(p, R) || df.predecessor != p - 1U)
+    if (!dfly_room(p, R) || df.history[bound].predecessor != p - 1U)
         throw std::invalid_argument("hy4 hip forward: DFly2 block position or predecessor");
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t nh = std::size_t{R} * h;
@@ -211,7 +239,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     glu::launch_epilogue<glu::Round::bf16>(df.x, nullptr, nh, nh, df.x, s);  // e: BF16 values
     // slot-0 fusion: x0 = e0 + gate * eh_proj(cat(enorm(e0), hnorm(h))) (the gate folded into eh_proj's rows at pack time)
     norm(df.x, t("dfly.enorm").f(), h, c.rms_eps, df.cat);
-    norm(df.hid, t("dfly.hnorm").f(), h, c.rms_eps, df.cat + h);
+    norm(df.history[bound].hidden, t("dfly.hnorm").f(), h, c.rms_eps, df.cat + h);
     linear("dfly.eh_proj", df.cat, 2U * h, h, df.eh);
     glu::launch_epilogue<glu::Round::bf16>(df.x, df.eh, h, h, df.x, s);
     for (std::uint32_t i = 0; i < df.layers; ++i) {

@@ -31,12 +31,14 @@ static_assert(contract::kTileRows == kRows && contract::kTileOutputs == kOutputs
 // same rule and row scale into code bytes width / 2 + 8 q and scale byte width / 16 + q.
 // The body is one warp of 256-thread block `block` (8 rows per block); the small-M prologue
 // (grouped_w4a4.cu small_m_prologue) runs the same body from a block range of its own grid.
-template <class T, bool Mse = false, unsigned Terms = 1U>
+template <class T, bool Mse = false, unsigned Terms = 1U, bool Scatter = false>
 __device__ __forceinline__ void quantize_rows_block(const contract::QuantizeArgs<T>& a, unsigned block) {
     if (a.failure && *a.failure != 0U) return;
     const unsigned lane = threadIdx.x & 31U, row = block * 8U + (threadIdx.x >> 5U);
     if (row >= a.rows) return;
     const std::size_t source_row = a.index ? a.index[row] : row;
+    // A compact launch can address the same sorted row in both images.
+    const std::size_t dst = Scatter ? source_row : row;
     const T* src = a.source + source_row * a.source_row;
     constexpr unsigned kPerVec = 16U / sizeof(T);
     float amax = 0.f;
@@ -44,9 +46,9 @@ __device__ __forceinline__ void quantize_rows_block(const contract::QuantizeArgs
 #pragma unroll
     for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
     const float ts = __fdiv_rn(amax, contract::kRowScaleDiv);
-    std::uint8_t* codes = a.output.codes + std::size_t{row} * a.output.code_row;
-    std::uint8_t* scales = a.output.scales + std::size_t{row} * a.output.scale_row;
-    if (lane == 0U) a.output.row_scale[row] = ts;
+    std::uint8_t* codes = a.output.codes + dst * a.output.code_row;
+    std::uint8_t* scales = a.output.scales + dst * a.output.scale_row;
+    if (lane == 0U) a.output.row_scale[dst] = ts;
     for (unsigned q = lane; q < a.width / contract::kGroup; q += 32U) {
         float v[16];
         quant::load_row_group(src, q, v);
@@ -69,10 +71,10 @@ __device__ __forceinline__ void quantize_rows_block(const contract::QuantizeArgs
     }
 }
 
-template <class T, bool Mse = false, unsigned Terms = 1U>
+template <class T, bool Mse = false, unsigned Terms = 1U, bool Scatter = false>
 __global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArgs<T> a, bool overlap) {
     ::strix::cuda_core::resident_tail::enter_if(overlap);
-    quantize_rows_block<T, Mse, Terms>(a, blockIdx.x);
+    quantize_rows_block<T, Mse, Terms, Scatter>(a, blockIdx.x);
 }
 
 __device__ __forceinline__ std::uint16_t bf16_bits(float value) {
@@ -497,9 +499,9 @@ __global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) 
 // ---- Small-M expert tile launch. See src/core/NOTICE.md for the tile table and grid attribution.
 // A TilePolicy (grouped_w4a4_layout.hpp) is a trait of `projection`: no second body.
 // Activate: the gate-up epilogue of the incumbent decode tile (SiLU*up softcapped, BF16 rows at tiles.rebase_to in sorted order).
-template <class Policy, bool Bf16Out = false, bool Activate = false, class ProjArgs = contract::Args>
+template <class Policy, bool Bf16Out = false, bool Activate = false, class ProjArgs = contract::Args, bool EvictFirst = false>
 constexpr auto small_m_projection() {
-    return &projection<1U, Policy::kBN, Policy::kBM, Policy::kStages, false, Activate, false, Policy::kPanels, Bf16Out, ProjArgs>;
+    return &projection<1U, Policy::kBN, Policy::kBM, Policy::kStages, false, Activate, EvictFirst, Policy::kPanels, Bf16Out, ProjArgs>;
 }
 
 // Plan -> tile descriptors (one thread per plan tile): plan tile i < live = TileRows{weights of expert plan[i], rows
@@ -536,7 +538,7 @@ __device__ __forceinline__ void plan_descriptor(const PlanDescriptorArgs& a, uns
 // Grid (cdiv(N, BN), cdiv(tile_rows, BM), max_ctas), the reference grid with x and z swapped (z bounded by the live count).
 // args.tiles: descriptors from plan_descriptor (the small-M prologue), count = max_ctas, tile_count = the live word they wrote.
 template <class Policy, bool Bf16Out = false, bool Activate = false, class ProjArgs = contract::Args>
-cudaError_t launch_small_m(const ProjArgs& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream) {
+cudaError_t launch_small_m(const ProjArgs& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream, bool evict_first = false) {
     static_assert(!Activate || Policy::kBN >= 64U, "the gate-up epilogue pairs 64-output tiles");
     // K: whole 128-input panels; a BK 256 policy runs a trailing single panel (projection: stage * Panels + panel < panels).
     if (args.tiles.outputs % Policy::kBN != 0U || args.tiles.inputs % kStageInputs != 0U || args.terms != 1U ||
@@ -548,7 +550,8 @@ cudaError_t launch_small_m(const ProjArgs& args, unsigned max_ctas, unsigned til
     if constexpr (Activate && !std::is_same_v<ProjArgs, FusedGateArgs>) {
         if (args.tiles.rebase_to == nullptr) return cudaErrorInvalidValue;
     }
-    const auto kernel = small_m_projection<Policy, Bf16Out, Activate, ProjArgs>();
+    const auto kernel = evict_first ? small_m_projection<Policy, Bf16Out, Activate, ProjArgs, true>()
+                                    : small_m_projection<Policy, Bf16Out, Activate, ProjArgs>();
     if constexpr (Policy::kSmemBytes > kDefaultSharedBytes) {
         const auto attr = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                static_cast<int>(Policy::kSmemBytes));

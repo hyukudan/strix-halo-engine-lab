@@ -665,7 +665,9 @@ explicit switch of the [profile table](../include/strix/qwen_profile_table.hpp) 
 `--prefill-numerical-profile` recipe: EXACT admits `exact-v5`, and the dense-A8 recipe only on the routes that run it
 as their reference (automatic tiled prompt route, MTP windows, known-prefix full-row windows; refused on plain serial
 decode). The QSA union cap draft (`STRIX_QPF2K_QSA_UNION_CAP=N`, N > 0) has a profile row of its own: EXACT refuses it
-and FAST / TURBO run it only with `--allow-pending`; 0 keeps the exact selection.
+and FAST / TURBO run it only with `--allow-pending`; 0 keeps the exact selection. The capped union ranks the indexer
+scores of its score-ring slice, so it is launched once per slice; the call keeps the uncapped schedule's single attend
+launch over all its groups (`STRIX_QSA_FAST_STATS=1` reports `batch_unions` and `batch_launches`).
 
 Use `--prefill-exact-fp16`, `prefill_exact_fp16 = true`, or `STRIX_PREFILL_EXACT_FP16=1`
 to switch all arithmetic options in this registry off. `--prefill-disable` accepts comma-separated names and can be repeated;
@@ -1088,6 +1090,29 @@ without its host fence; that next block runs its completion checks before it pub
 - **Measured gain:** -
 - **Public evidence:** [Qwen results](performance.md#qwen-prefill-and-defaults), [chunk cursor](../src/known_prompt_chunks.cpp)
 
+#### Router overlap
+
+`STRIX_QPF2K_ROUTER_OVERLAP=1` (default 0; tiled prefill only; EXACT schedule) enqueues a routed layer's full-row router
+step on the block owner's side stream and the layer's shared-expert step on the owner's stream, so the two run at the
+same time; the routed experts, the first reader of the routes, wait for the router's join event. The router's kernels,
+launch arguments and buffers are the serial schedule's (only the stream of its launches differs), so routes, logits and
+state are the serial bytes. Host policy in `include/strix/prefill_router_overlap.hpp` keeps the serial order whenever a
+step observer or the route tap reads the router's output, the router writes the shared expert's gate, the step touches
+persistent state, the block has fewer than 16 rows, or the two steps' buffers are not proven disjoint as strided row
+families; every other step, and the end of the block, joins the router first. With `STRIX_QPF2K_SCHED` bits 1 / 64 the
+shared expert is detached after the router's join instead (no overlap with the router). Each block prints
+`qpf2k router overlap block rows=R forked=F overlapped=O serial=S declined=D`. Host checks:
+`tests/prefill_router_overlap_tests.cpp`. No device receipt yet: the lever stays off until an identity run (tokens,
+logits and state digests against `=0`) and an interleaved timing exist. YaRN refuses the variable by name until its
+classification is recorded.
+
+| Item | Detail |
+|---|---|
+| Default | Off |
+| Off switch | `STRIX_QPF2K_ROUTER_OVERLAP=0` (or unset); `--baseline` |
+| Measured gain | - (device timing pending) |
+| Exactness | Same kernels, operands and buffers; stream ordering only. Device identity receipt pending. |
+
 #### SCHED bit 2: deferred block completion
 
 | Item | Detail |
@@ -1224,7 +1249,7 @@ Produces the FP16 down operand image once; reduces CSR/prologue work and moves t
 
 On the K-quant grouped prefill envelope, the opt-in `STRIX_PREFILL_MOE_BF16_CODE=1` operand writes the DA16 image directly from the gate/up epilogue in BF16. Down reads the CSR-ordered image and can write compact BF16 slots for the ordered merge. FAST and TURBO can select this operand. With DA16 off or unavailable, the code operand reads the per-row activation buffer and `STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION` selects its storage precision.
 
-On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0 after Qwen4 TURBO prefill took 3.7% longer at 8K and 4.1% longer at 32K on gfx1151. Gate v2 is pending. While it is pending the request resolves only with `--allow-pending` (`STRIX_QWEN_PROFILE_ALLOW_PENDING=1`); otherwise the lever is reported pending and the route keeps its incumbent arithmetic.
+On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0 after Qwen4 TURBO prefill took 3.7% longer at 8K and 4.1% longer at 32K on gfx1151. The generated gfx1151 code shows why: the code-scale down issues 48 BF16 WMMA per wave and 64-column K step where the incumbent FP16 product down issues 32 (the affine-bias products of the code-scale form), decodes its weight codes with more scalar work per step, and gathers the packed rows again in every column tile instead of staging them from the DA16 image; the bytes it saves are 2 of the 4 written once per SwiGLU value. Value `2` selects `moe-kquant-bf16-activation-da16-v2` instead: the same packed BF16 SwiGLU rows and the slot maximum of the stored values, converted by the last gate/up tile of each batch into the incumbent's DA16 FP16 image (one 16-byte load per image word instead of two), with the incumbent FP16 product down unchanged. It differs from the incumbent by one BF16 rounding of the SwiGLU value, halves the bytes written and read back for it, and adds no WMMA, LDS or register use (the gate/up epilogue gains the BF16 rounding, outside its K loop); the plan and its host checks are `include/strix/moe_kquant_activation_plan.hpp` and `tests/moe_kquant_activation_plan_tests.cpp`. A call whose passes cannot all take the DA16 schedule (`STRIX_QPF2K_MOE_DA16=0`, no reserved image, an H32 or W4A4 layer, the calibration tap) runs the incumbent envelope and records one `strix-decline/v1 lever=moe_kquant_bf16_activation requested=2 effective=0` line. Value `2` has no device timing or gate receipt yet and also defaults off. Gate v2 is pending. While it is pending the request resolves only with `--allow-pending` (`STRIX_QWEN_PROFILE_ALLOW_PENDING=1`); otherwise the lever is reported pending and the route keeps its incumbent arithmetic.
 
 - **Preconditions:** Production Q4_K/Q5_K gate/up, supported down type and fast FP16 prefill tunes 80/82; DA16 uses the admitted gate/up output image.
 - **Automatic selection:** Injected defaults are filtered per GSQ owner for all controlled readers, including DA16/ROUTE; explicit environment values are preserved. Explicit ROUTE is rejected until separately qualified; explicit `STRIX_QPF2K_MOE_DA16=1` runs the GSQ form on the GSQ FP16 prefill (the last gate/up tile writes the same FP16 halves the down would convert, the down stages them as a copy: same bytes; diagnostic tunes 256/512/1024 keep the base down).
@@ -5436,23 +5461,16 @@ inherit it).
   8,192 (x1.50) and at the lower edge, pair CLI ABBA cold: 2,049 EXACT 3.83 / 3.82 s vs FAST 2.79 / 2.79 s x1.37,
   4,096 6.70 / 6.67 s vs 4.57 / 4.55 s x1.47; the row takes the lower ratio). A second band row covers 1,024..2,048 tokens with its own gate and timing: pair CLI, one load per arm, product route, 1,024 tokens EXACT 2.17 / 2.17 s vs FAST 1.66 / 1.67 s (x1.31), 2,048 tokens 3.52 / 3.54 s vs 2.62 / 2.64 s (x1.34), same argmax ids; the row takes x1.31. TURBO runs the FAST cell inside that
   band and its own literal receipt at 31,258 tokens. Each prompt prints
-  `glm-pf-wmma-x profile=<p> prompt=<n> chunk=<rows> scratch=<routed|full> effective=wmma|exact-cores (reason)` and the `strix-ladder/v1 pf_wmma`
+  `glm-pf-wmma-x profile=<p> prompt=<n> chunk=<rows> lanes=<n> scratch=<routed|full> effective=wmma|exact-cores (reason)` and the `strix-ladder/v1 pf_wmma`
   route that decided it.
-- **Fallback notice:** prompts of fewer than 1,024 tokens, above 8,192 tokens (32K is TURBO only, and only on the rank CLI: the server prefills in chunks of at most 8,192 rows), other devices, links,
-  chunks or compositions, and two-rank native modes without configuration agreement keep the exact cores. Two-rank
-  execution still requires configuration agreement for an explicit arithmetic switch.
-- **Provisional long band:** prompts of 8,193..131,072 tokens on the same pair execution (8,192-row chunk, one lane)
-  are declared in `include/strix/glm_pair_profile_table.hpp` (`kLongPrefill*`) and are not qualified: no gate v2
-  replay windows and no band timing exist above 8,192 tokens (the TURBO receipt is one timed prompt of 31,258 tokens
-  in a 36,864-position slot, and its literal key decides that execution only). `--allow-pending` under
-  `--profile fast` (or `--profile turbo`, which nests the FAST cell) runs
-  the bundle there per prompt as the shared benchmark arm, on the CLI and for a fresh served prompt; the receipt says
-  `provisional long band: unqualified benchmark opt-in` and the profile line lists `pf_wmma` as unqualified. Plain
-  `--profile fast` and `--profile turbo` keep the exact cores in that band, `--profile exact`, `--baseline` and
-  `STRIX_GLM_PF_WMMA=0` always do. The slot capacity is not a coordinate of the band: the FAST band
-  rows never read it, and the promotion key of the long band spells it `context=request`, so the row sealed as
-  `glm-pair-pf-wmma-long-fast` decides every `--capacity` that holds the prompt. Seal it from the key a plain
-  `--profile fast` capture reports; TURBO then nests the sealed FAST row.
+- **Automatic fallback** keeps the exact prefill cores outside matching pair, prompt, chunk and lane
+  receipts. The 31,258-token TURBO point covers only its recorded CLI execution.
+- **Benchmark coverage** includes fresh 1,024..131,072-token prompts on the admitted pair.
+  `--allow-pending` under FAST or TURBO opens the bundle for long prompts, smaller chunks and
+  multiple workload lanes. Unsealed shapes report `unqualified benchmark opt-in`. Both ranks
+  must agree. EXACT, baseline and `STRIX_GLM_PF_WMMA=0` exclude this benchmark arm.
+  The promotion key retains the chunk and lanes and spells capacity as `context=request`.
+  The long band requires its own gate and timing before sealing `glm-pair-pf-wmma-long-fast`.
 - **Exactness evidence (1,024..2,048 band):** gate v2 with MoE route replay, pair, 8 windows (six of 2,048 and two of 1,024 tokens: prose, JSON, two 32K-document slices), 2,040 held-out rows: pooled KL 0.00001 (one-ulp null 0.00001), top-1 0.9995, dNLL -0.00038 (se 0.00016), free route-flip ratio 1.07; every window passes; TURBO limits pass too.
 - **Exactness evidence:** FAST identity (new FP32 summation order). FAST gate v2 with MoE route replay, pair, 5 windows
   of 8,192 tokens (prose, JSON, two 32K-document slices), 1,275 held-out rows: pooled KL 0.00018 (one-ulp null
@@ -5689,7 +5707,7 @@ Startup exports the previous prefill route. Each request resolves the profile ag
 - **Exactness evidence:** Bit-changing. Held-out gate v2 re-score (window set `tools/strix-gate/heldout/v1`: prose en / es, code, chat; reference-only pre-filter dropped 2 of 15 windows at 8,128 and 2 at 32,768; no null floor; 13 windows / 819 rows per class): D1 final PASS at 8,128 (KL 0.0105, top-1 0.961, dNLL +0.0003 se 0.0064, route flips 1.07 x null) and 32,768 (KL 0.0142, top-1 0.965, dNLL -0.0024 se 0.0090, flips 1.06 x null); pooled 1,638 rows PASS. R=256 (explicit only): FAST FAIL at 8,128 (KL 0.0122, top-1 0.961, dNLL +0.0122 se 0.0080 > +0.01) and 32,768 (KL 0.0200, top-1 0.961, dNLL +0.0225 se 0.0111; windows en32-a +0.117 and chat32-b +0.126 fail); Original TURBO bar: PASS at 8,128, FAIL at 32,768 (the same two windows). The former 28-window receipt (D1 KL 0.0093, D1R KL 0.0101, both PASS) is superseded: 7 of its windows were greedy (rule R3). D1 + R=512 (ds_replay 2026-11-27, same windows, binary and gate; exact / null hashes equal to gate_r's): FAST PASS at 8,128 (KL 0.0104, top-1 0.970, dNLL +0.0010 se 0.0067, flips 0.42 x null); 32,768 not yet scored (11 of 13 windows: mean dNLL +0.0104, null +0.0026), so no replay row there. R=256 fails by design, not by a bug: the key floor truncates the window of the first 127 rows above the cut in each of the 20 decoder layers and the error grows layer by layer (pieces, pair seam, drafter seed and the tail start were checked; bad windows en32-a / chat32-b: R256 +0.117 / +0.126, R512 +0.067 / +0.043, R1024 +0.0085 / +0.032, damage on rows the null also moves: not detectable before the pass). R=1,024 passes at 8,128 (dNLL -0.0043) but its speed over D1 is within the ladder noise (20,480 flat decoder row-layers against the 24,150-row exact cone); R=2,048 flat is slower than D1. The bounded run computes every decoder row from the cut: the exact cone clamped to the cut is not bit-equal under the FAST set (last head rows differ, KL 5e-5). Deferred serve pieces, snapshot points and group passes take the exact plan.
 - **Off switch:** `--profile exact`, or any explicit `STRIX_DS41_FAST_PREFILL` / `STRIX_DS41_DECODER_REPLAY` value.
 - **Measured gain:** Pair CLI, 8,192 tokens: EXACT 1,128.5, D1 1,614 / 1,647, D1 + R512 (FAST) 1,773.4 tok/s (warm run; D1 + R256 the same hour 1,832.9, earlier 1,855). 32,768 tokens: EXACT 1,257.2, D1 (FAST, TURBO) 1,808.6, D1 + R256 (explicit only) 1,981 tok/s. FAST keeps x1.077 over D1 at 8K and gives up 4.4 % against R256's receipt (8.7 % at 32K until a replay row binds there). Measured before integration; the integrated build needs its device check.
-- **Served scope:** the HTTP server and `strix run` (the same binary) enter the same admission (`DevicePrefill::run_full_prompt`) for a fresh whole text prompt run as one piece, at any slot count (`served_full_prompt`), and resolve the CLI's cells: the idle group-pass storage of a multi-slot server is not a lane, a DSpark seed of at most R rows rides on the replay (`plan_bounded_replay` computes the same rows for any seed <= R; without the replay the seed declines, so a seeded request above 8,192, where no replay row binds, keeps the previous prefill route while the CLI runs D1), and in FAST / TURBO `--prefill-rows auto` holds the band's 32,768 rows when they fit under the same memory rule (`whole_prompt_band`, `served_piece_rows`; the default pieces stay 16,384, EXACT is unchanged). Serving-only routes keep the previous route and the decline line names the condition: in-run prefix-cache capture (the default `--cache-profile agent`; the bounded replay cannot write mid-run states), continuations, image rows, phase-B units while another request decodes, and servers with a disk tier. The receipts are pair-CLI runs; timed points are 8,128 / 8,192 and 32,768 tokens, the lower band edges (4,096, 8,193) are covered by the gate classes but untimed.
+- The HTTP server and `strix run` use the same paired admission as the pair CLI. Automatic capacity tries the full band when memory permits. With a single live text prompt, ordinary D1 can capture aligned checkpoints and restore a matching D1 prefix from RAM or disk. The complete prompt length selects the band. The DSpark seed widens the decoder cone when replay is absent. Bounded replay is restricted to fresh runs without retained interior checkpoints. See [production defaults](models/deepseek-v4.1/production-defaults.md) for exclusions, restore semantics and the pending serving checks. The existing timing receipts cover the pair CLI.
 - **Band edges:** the receipts are pair-CLI runs; timed points are 8,128 / 8,192 and 32,768 tokens. D1 alone at the lower edges (quality runner, no row split, no cone, head 64, two runs with equal hashes): 4,096 EXACT 9.84 / 9.01 s, D1 7.55 / 7.56 s (x1.19-1.30); 8,193 EXACT 17.81 / 17.68 s, D1 14.61 / 14.58 s (x1.21); D1 + R=256 at 4,096: 4.24 / 4.23 s. D1 + R=512 was timed at 8,128 (quality runner) and 8,192 (pair CLI). Its nominal 4,096 edge is untimed (EDGE-TIMING PENDING), so the default starts at 8,128. Earlier pair-CLI ABBA of D1 + R=256 vs EXACT: 4,096 x1.60 (4,089 -> 2,557 ms), 6,000 x1.57, 8,193 x1.58 (7,172 -> 4,537 ms), 16,384 x1.55.
 - **Engines:** DeepSeek V4.1 Flash bound. Qwen3.8 Flash Next, Qwen3.8-27B and Hy4 Flash use the same band mechanism for their own rows. Inkling 2 Mini, GLM-5.3 Flash, MiniMax M3.1 Flash and Nemotron 3.5 Bolt E4B have no DeepSeek prefill composition. Same class of serve-vs-CLI gap (a serve-only option or piece plan that leaves the CLI's measured route), to check per engine: Qwen HIP serve (1024-row cache checkpoints and T8192 pieces against the CLI's whole-prompt FAST rows), Hy4 Flash (served `prompt_rows` against the FAST row qualified at <= 4K), GLM-5.3 Flash pair (band rows that need MemAvailable for auto max-rows 8192; a server holding more memory can fall out of them), MiniMax M3.1 Flash pair (serve default transport usb4gpu vs CLI usb4-auto, a parity exception never measured on the same transport), Gemma 4 (server sizes the EXL3 core for 8 streams, CLI for 1). Inkling 2 Mini served chunks were aligned with the CLI earlier (shared served chunk ladder).
 - **Implementation / evidence:** [rows](../include/strix/deepseek41_pair_profile_table.hpp), [execution key](../src/deepseek41_pair_defaults.cpp), [paired admission](../src/hip_deepseek41_prefill.hip), [tests](../tests/deepseek41_pair_defaults_tests.cpp)

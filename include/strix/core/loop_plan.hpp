@@ -120,6 +120,14 @@ struct LoopPlan {
         return layer < first ? layer : layer + (passes - 1U) * core_width();
     }
 
+    // Per-pass storage that keeps an existing physical trunk in place. The coda retains its
+    // physical slots and the additional core visits are appended in execution order.
+    [[nodiscard]] constexpr unsigned trunk_first_slot(LayerVisit v) const {
+        if (!valid_visit(v)) throw std::out_of_range("invalid loop visit");
+        if (!v.pass || kv == LoopKv::shared_first) return v.physical_layer;
+        return layers + (v.logical_layer - end);
+    }
+
     // A family-supplied physical/pass/logical tuple names a visit of this plan.
     [[nodiscard]] constexpr bool valid_visit(LayerVisit v) const {
         if (v.logical_layer >= visits()) return false;
@@ -216,6 +224,15 @@ struct LoopSpec {
     [[nodiscard]] bool drafter_covers(unsigned passes) const {
         for (const unsigned p : drafter_passes) if (p == passes) return true;
         return false;
+    }
+    // A changed-depth drafter is a named asset of this specification. A caller may
+    // relocate that sidecar, but may not substitute the stock model's prediction head.
+    void require_drafter(unsigned passes, std::string_view filename) const {
+        if (drafter.empty() || !drafter_covers(passes))
+            throw std::invalid_argument("--loop: --mtp FILE needs [loop.drafter] calibration for " +
+                                        std::to_string(passes) + " passes");
+        if (filename != drafter)
+            throw std::invalid_argument("--loop: --mtp FILE must name the calibrated [loop.drafter] file " + drafter);
     }
 };
 

@@ -27,8 +27,12 @@ struct Mirror {
 };
 int mirror_stream = -1;
 void enqueue_attention_flash_mirror(Mirror v, int stream) {
-    require(v.window, "window mirror");
     mirror_stream = stream;
+    if (!v.window) {
+        require(!v.pos && !v.capacity, "compressed mirrors use contiguous absolute entries");
+        std::copy_n(v.src, v.count, v.dst);
+        return;
+    }
     for (unsigned i = 0; i < v.count; ++i) {
         const auto slot = v.pos[i] % v.capacity;
         v.dst[slot] = v.src[slot];
@@ -49,6 +53,10 @@ template<class T> struct Dev {
         p = owner.get();
     }
     void zero(int) { std::fill_n(p, n, T{}); }
+    template<class Host> void upload(const Host& h, int) {
+        require(h.size() <= n, "upload overrun");
+        std::copy(h.begin(), h.end(), p);
+    }
 };
 struct DevicePrefill {
     struct Impl {
@@ -129,6 +137,38 @@ void ring_test() {
                     "ownership boundary reads a stale peer mirror");
     }
 }
+int hipStreamSynchronize(int) { return 0; }
+void restore_test() {
+    for (const auto P0 : {64U, 256U, 30720U}) for (const bool d1_resume : {false, true}) {
+        constexpr unsigned T = 255U, layer = 0U, nseg = 1U;
+        struct Fixture {
+            unsigned prefill_capacity = 32768U + 8U + attn::kWindow;
+            Dev<std::uint16_t> prefill_ring{prefill_capacity}, ring16{prefill_capacity};
+            Dev<std::uint64_t> restore_pos{attn::kWindow};
+            int stream = 7;
+            bool flash_run = false;
+            bool flash_attn_at(unsigned) const { return flash_run; }
+            struct Role { unsigned ratio, kv_source; } roles[1]{{2U, 0U}};
+        } m;
+        const auto& r = m.roles[0];
+        const unsigned entries_total = (P0 + T) / r.ratio;
+        struct Layer { Dev<std::uint16_t> kv_cache; } source[1]{{Dev<std::uint16_t>(entries_total)}};
+        Dev<std::uint16_t> compressed(entries_total + 1U);
+        std::fill_n(source[0].kv_cache.p, entries_total, std::uint16_t{123});
+        std::fill_n(m.prefill_ring.p, m.prefill_capacity, std::uint16_t{456});
+        const auto seq_attn = [&](unsigned) { return source; };
+        const auto seq_kv16 = [&](unsigned) { return compressed.p; };
+        struct Group { unsigned seg_rows[1]; };
+        const Group* grp = nullptr;
+        const int st = m.stream;
+        const unsigned first = P0 - std::min(P0, attn::kWindow);
+#include "restore.inc"
+        for (unsigned i = 0; i < m.prefill_capacity; ++i)
+            require(m.ring16.p[i] == (d1_resume && i >= first && i < P0 ? 456U : 0U), "stale or overrun imported ring");
+        for (unsigned i = 0; i <= entries_total; ++i)
+            require(compressed.p[i] == (d1_resume && i < entries_total ? 123U : 0U), "incomplete or overrun compressed prefix");
+    }
+}
 void precision_test() {
     DevicePrefill pre;
     auto& m = *pre.impl_;
@@ -190,6 +230,7 @@ int main(int argc, char** argv) {
         require(argc == 2, "test name required");
         const std::string name = argv[1];
         if (name == "ring") ring_test();
+        else if (name == "restore") restore_test();
         else if (name == "precision") precision_test();
         else if (name == "cancellation") cancellation_test();
         else throw std::runtime_error("unknown test");

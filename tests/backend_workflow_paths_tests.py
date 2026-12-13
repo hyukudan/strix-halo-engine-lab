@@ -55,12 +55,16 @@ REQUIRED = {
         "src/intel/**",
         "src/vulkan/**",
         "src/metal/**",
+        "src/device/**",
+        "src/weight/**",
+        "data/catalog/**",
         "src/gemma4/**",
         "src/hy4/**",
         "tests/intel_*",
         "tests/gpu_port_host_tests.cpp",
         "tests/vulkan*",
-        "tests/metal*"
+        "tests/metal*",
+        "tests/metal/**"
     ]
 }
 

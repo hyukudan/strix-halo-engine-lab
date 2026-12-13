@@ -29,6 +29,7 @@
 #include "ops/rope/split_half_device.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/spec/draft/draft_runner.hpp"
+#include "strix/spec/block/parallel_drafter.hpp"
 #include "serve/speculative_round.hpp"
 #include "strix/serve/speculative_replay.hpp"
 #include "strix/spec/lane/block_batch.hpp"
@@ -1033,6 +1034,33 @@ private:
     }
 
 public:
+#if defined(__HIPCC__)
+    // Same eight-chain dot and top-k, with proposal rows sharing each weight.
+    // Bind before capture. The existing full head plane covers every indexed pass.
+    void bind_ordered_draft_head() {
+        if (passes_ || !shortlist_ || !shortlist_->table || plan_.top_k != 16U || c_.hidden % 8U ||
+            shortlist_->head.table().geometry().candidates() > vocab_out_)
+            throw std::invalid_argument("ordered draft head requires a native BF16 shortlist with support 16");
+        ordered_head_ = true;
+    }
+
+    // A binding belongs to a single, synchronous greedy lane. The image
+    // and tap plane have to outlive every recorded draft program.
+    void bind_parallel_drafter(ParallelDrafter& executor) {
+        if (passes_ || parallel_ || lane_slots_ != 1U || w6_head_.base || (shortlist_ && !shortlist_->table))
+            throw std::invalid_argument("parallel draft requires a fresh native single lane with a sliceable head");
+        if (executor.trunk() != DraftTrunk::replicated) {
+            if (!executor.graphs() || !graph_enabled_ || weights_.tensor_bound() || weights_.w6_bound())
+                throw std::invalid_argument("split draft trunk requires native BF16 graph projections");
+            if constexpr (requires(Target& t) { { t.draft_projector() } -> std::convertible_to<PackedProjector*>; })
+                if (target_.draft_projector())
+                    throw std::invalid_argument("split draft trunk cannot slice packed projection images");
+        }
+        executor.prepare({executor.trunk(), c_.block, c_.layers, c_.hidden, c_.intermediate,
+                          plan_.query_width, plan_.kv_width});
+        parallel_ = &executor;
+    }
+#endif
     ~Resident() override {
         if (replay_directory_ || (round_drafts_ && (round_drafts_->pending || round_drafts_->foreground))) {
             try { device_ops::gpu::synchronize(stream_); } catch (...) {
@@ -2436,6 +2464,30 @@ private:
             const auto& p = projections[i];
             bf16[i] = {weights_.get(layer_linear_name(layer, p.role)), p.outputs, p.output, true};
         }
+#if defined(__HIPCC__)
+        if (parallel_) {
+            const auto mode = parallel_->trunk();
+            const auto role = projections.front().role;
+            const bool gate = role == LayerLinear::gate;
+            const bool attention = role == LayerLinear::q || role == LayerLinear::o;
+            // Context K/V rows are independent of the live block and use
+            // the replicated rings. Only the block's QKV and O are sliced.
+            if (mode != DraftTrunk::replicated && (gate || role == LayerLinear::down ||
+                (attention && mode == DraftTrunk::all))) {
+                std::array<DraftColumns, Count> columns{};
+                for (std::size_t i = 0; i < Count; ++i) {
+                    auto& p = bf16[i];
+                    const auto slice = draft_slice(p.outputs, parallel_->rank());
+                    p.weights += std::size_t{slice.first} * width;
+                    p.outputs = slice.count;
+                    columns[i] = {p.output, slice.count};
+                }
+                dense(input, width, rows, bf16);
+                if (!gate) parallel_->gather(rows, columns);
+                return;
+            }
+        }
+#endif
         dense(input, width, rows, bf16);
     }
 
@@ -2773,7 +2825,10 @@ private:
         const std::array gate_up{LayerProjection{LayerLinear::gate, c_.intermediate, gate_.data()},
                                  LayerProjection{LayerLinear::up, c_.intermediate, up_.data()}};
         layer_dense(n_.data(), c_.hidden, R, l, gate_up);
-        device_ops::transform(std::size_t{R} * c_.intermediate, ops::glu::Bf16SwiGluProduct{gate_.data(), up_.data()}, stream_, "DFlash SwiGLU");
+        const bool split_ffn = parallel_ && parallel_->trunk() != DraftTrunk::replicated;
+        const auto gate_width = split_ffn ? c_.intermediate / 2U : c_.intermediate;
+        device_ops::transform(std::size_t{R} * gate_width, ops::glu::Bf16SwiGluProduct{gate_.data(), up_.data()}, stream_, "DFlash SwiGLU");
+        if (split_ffn) parallel_->gather(R, std::array{DraftColumns{gate_.data(), gate_width}});
         const std::array down{LayerProjection{LayerLinear::down, c_.hidden, branch_.data()}};
         layer_dense(gate_.data(), c_.intermediate, R, l, down);
         if (c_.conv_taps) conv(l, "mlp_conv.", 1U, branch_.data(), blocks);
@@ -2786,10 +2841,10 @@ private:
     }
 
     // Top-k of each proposal row's target logits (canonical order) -> cand_ / unary_.
-    void top_k(unsigned k, [[maybe_unused]] bool fuse_tail) {
+    void top_k(unsigned k, [[maybe_unused]] bool fuse_tail, unsigned vocabulary) {
         using namespace device_ops;
         const auto K = plan_.top_k;
-        const TopChunks chunks{logits_.data(), vocab_out_, K, top_values_.data(), top_ids_.data(), failure_.data()};
+        const TopChunks chunks{logits_.data(), vocabulary, K, top_values_.data(), top_ids_.data(), failure_.data()};
 #if !defined(__HIPCC__)
         if (radix_top16_ && cuda::core::dflash_top16::admits(k, chunks))
             device::native::check(cuda::core::dflash_top16::enqueue(k, chunks, stream_), "DFlash radix top-16 chunks");
@@ -2798,7 +2853,7 @@ private:
 #if defined(__HIPCC__)
         if (one_pass_top_k_) {
             check(row_ops::launch_top_k_onepass(K, k,
-                      row_ops::TopOnePass{logits_.data(), vocab_out_, unary_.data(), cand_.data(), failure_.data()},
+                      row_ops::TopOnePass{logits_.data(), vocabulary, unary_.data(), cand_.data(), failure_.data()},
                       stream_), "DFlash one-pass top-k");
             return;
         }
@@ -2938,10 +2993,17 @@ private:
         serve::step_family(serve::StepFamily::drafter_head, stream_);
         // A shortlist pass (submit_draft decided it) scores and ranks in one launch: no logit plane, no top-k pass.
         bool ranked = false;
+        DraftSlice slice{0U, vocab_out_};
 #if defined(__HIPCC__)
         if (shortlist_pass_) {
             // Plane form: the adapter's own head over the candidates, ranked below like a full pass.
             ranked = score_shortlist_rows(rows, k);
+        } else if (parallel_) {
+            slice = draft_slice(vocab_out_, parallel_->rank());
+            if constexpr (requires { target_.head_slice(rows, k, slice.first, slice.count, logits_.data()); })
+                target_.head_slice(rows, k, slice.first, slice.count, logits_.data());
+            else
+                throw std::logic_error("parallel draft target has no vocabulary slice");
         } else if (w6_head_.base) {
             const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
             project_w6(rows, k, c_.hidden, head);
@@ -2951,7 +3013,11 @@ private:
             target_.head(rows, k, logits_.data());
         }
         serve::step_family(serve::StepFamily::drafter, stream_);
-        if (!ranked) top_k(k, fuse_tail);
+        if (!ranked) top_k(k, fuse_tail, slice.count);
+#if defined(__HIPCC__)
+        if (parallel_) parallel_->merge({rows, c_.hidden, k, plan_.top_k, vocab_out_, slice.first,
+                                         unary_.data(), cand_.data(), failure_.data(), stream_});
+#endif
         if (!c_.selector_rank) {
             // With one candidate the unary and edge rows have the same layout.
             if (!serve::resident_tail_overlap_enabled())
@@ -3585,7 +3651,7 @@ private:
     // width-specific weight image also keys the actual context tail width.
     bool try_graph(unsigned token, unsigned anchor, unsigned proposals, bool fuse_tail) {
         if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
-            if (!graph_enabled_ || proposals >= exec::kResidentDraftVerifyRows) return false;
+            if (!graph_enabled_ || (parallel_ && !parallel_->graphs()) || proposals >= exec::kResidentDraftVerifyRows) return false;
             bool exact_width = false;
             std::uint64_t row_weights = 0U;
 #if !defined(__HIPCC__)
@@ -3604,6 +3670,11 @@ private:
                 forward_block(0U, 0U, proposals, fuse_tail, input);
                 enqueue_greedy_path(proposals);
             };
+            if (parallel_) {
+                parallel_->run(key.shape, shortlist_pass_, fuse_tail, metadata, capture);
+                publish_captured_context(metadata);
+                return true;
+            }
             auto& graphs = solo_graphs(fuse_tail);
             const auto refused = graphs.capture_refusal().count;
             const bool launched = graphs.try_launch(stream_, key, metadata, proposals, capture);
@@ -3854,10 +3925,16 @@ private:
         const auto K = plan_.top_k;
         const shortlist::Image image{state.head.table().geometry(), state.table, state.tail_rows.data(),
                                      state.tail_ids.data(), c_.hidden};
-        const shortlist::FusedTop top = shortlist::fused_top(image, rows, ShortlistState::segments,
+        auto top = shortlist::fused_top(image, rows, ShortlistState::segments,
                                                              state.part_values.data(), state.part_ids.data(),
                                                              failure_.data());
-        device_ops::check(shortlist::launch_fused_top(K, k, top, stream_), "DFlash shortlist head");
+        if (parallel_) {
+            const auto part = draft_slice(image.geometry.candidates(), parallel_->rank());
+            top.score.begin = part.first;
+            top.score.count = part.count;
+        }
+        device_ops::check(ordered_head_ ? shortlist::launch_ordered_top(K, k, top, logits_.data(), stream_)
+                                       : shortlist::launch_fused_top(K, k, top, stream_), "DFlash shortlist head");
         device_ops::transform<true>(k, top.merge(K, unary_.data(), cand_.data()), stream_,
                                     "DFlash shortlist top-k merge");
         return true;
@@ -3884,16 +3961,16 @@ private:
         if (step.h.rows != c_.block || anchor.token >= c_.vocab || k == 0U || k > max_drafts())
             throw std::invalid_argument("invalid resident DFlash block");
         const bool fuse_tail = fused_top_k_ && device_ops::TopMergeTail::admits(ChainDraftWidthScope::live_lanes(), k);
-        // A shortlist pass is eager: the captured graphs hold the full head only.
+        // A parallel graph distinguishes full and indexed projections.
+        // The ordinary solo cache holds the full head only.
         note_chain_frontier(anchor.position);
-        const bool shortlist_pass = shortlist_solo_pass(anchor.token);
-        if (shortlist_pass || !try_graph(anchor.token, anchor.position, k, fuse_tail)) {
+        struct ShortlistScope {
+            bool& flag;
+            ~ShortlistScope() { flag = false; }
+        } scope{shortlist_pass_};
+        shortlist_pass_ = shortlist_solo_pass(anchor.token);
+        if ((shortlist_pass_ && !parallel_) || !try_graph(anchor.token, anchor.position, k, fuse_tail)) {
             prepare_context(anchor.position);
-            struct ShortlistScope {
-                bool& flag;
-                ~ShortlistScope() { flag = false; }
-            } scope{shortlist_pass_};
-            shortlist_pass_ = shortlist_pass;
             forward_block(anchor.token, anchor.position, k, fuse_tail);
             enqueue_greedy_path(k);
         }
@@ -4072,6 +4149,8 @@ private:
     // bind_shortlist_head).
     bool split_half_ = false;
     bool ragged_head_ = false;
+    ParallelDrafter* parallel_ = nullptr;
+    bool ordered_head_ = false;
     bool shortlist_pass_ = false;  // the pass being enqueued runs the shortlist head (HIP)
 #if defined(__HIPCC__)
     struct ShortlistState {

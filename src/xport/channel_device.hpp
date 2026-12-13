@@ -6,7 +6,17 @@
 #include <hip/hip_runtime.h>
 #include "strix/pair/producer_publish_hip.hpp"
 #include "channel_wait.hpp"
+#include "strix/dist/replay_ring.hpp"
 namespace strix::xport {
+
+// The first node of a channel or DMA round advances the same four-word ring.
+__device__ __forceinline__ void acquire_replay_base(std::uint64_t* device_base, std::uint64_t* device_epoch,
+                                                    const std::uint64_t* mapped_ring) {
+    const std::uint64_t epoch = *device_epoch;
+    *device_epoch = epoch + 1U;
+    *device_base = __hip_atomic_load(mapped_ring + (epoch % dist::kReplayRingEpochs) * dist::kReplayRingStride,
+                                     __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
 
 __device__ __forceinline__ void publish(const ProducerTarget& t, unsigned blocks) {
     pair::producer_publish(t, blocks);

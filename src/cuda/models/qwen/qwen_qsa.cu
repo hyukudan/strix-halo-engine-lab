@@ -674,11 +674,10 @@ bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace
     }
     const bool head_all = max_rows <= core::decode_rows_max() && decode_rows_enabled(), rows_all = !decode_rows_enabled() || min_rows > core::decode_rows_max();
     if (rows > ws.chunk_rows || score_wave || !(head_all || rows_all)) return false;
-    static const std::uint32_t sms = [] {
-        int dev = 0, count = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 64U;
-        return static_cast<std::uint32_t>(std::max(count, 1));
-    }();
+    int dev = 0, count = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        count <= 0) return false;
+    const auto sms = static_cast<std::uint32_t>(count);
     shape.rows = rows;
     shape.head_all = head_all;
     shape.kv_fp16 = kv_fp16;

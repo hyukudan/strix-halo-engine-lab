@@ -468,7 +468,7 @@ void test_mtp_default() {
     CHECK(on.prefill == "gemv" && on.kmax == 3 && on.adaptive);
     CHECK(rd::print(on).find("effective mtp-bootstrap=chunked") != std::string::npos);
     // pf_wmma per prompt (glm_pair_profile_table.hpp): the FAST band rows 1,024..8,192, the TURBO literal row at
-    // 31,258 and the provisional long band, all for the measured pair execution only (8,192-row chunk, one lane).
+    // 31,258 and the unqualified benchmark arm for long prompts and wider serving shapes.
     {
         struct Work {
             bool pair = true;
@@ -537,6 +537,11 @@ void test_mtp_default() {
             CHECK(!band("fast", wide, {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
             CHECK(!band("fast", wide));  // wider automatic promotion awaits its own sealed evidence
             CHECK(!band("exact", wide));
+            for (const char* tier : {"fast", "turbo"}) {
+                CHECK(band(tier, wide, {"--allow-pending"}));
+                CHECK(!band(tier, wide, {"--allow-pending"}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+                CHECK(!band(tier, wide, {"--allow-pending", "--baseline"}));
+            }
             const auto served = rd::serve_prefill_work(true, true, length, wide.capacity, wide.rows, 64U,
                                                       true, rd::kMeasuredPrefillLayouts[0], {}, wide.lanes);
             CHECK(served.pair_ready && served.promotion_only && served.lanes == wide.lanes);
@@ -590,11 +595,15 @@ void test_mtp_default() {
             using strix::profile::Status;
             CHECK((cell(65536, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::unqualified}));
             CHECK((cell(8192, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::set}));
-            // Outside the declared band the benchmark opt-in opens nothing: below it, above it, another chunk or lanes.
+            // Prompt limits and structurally empty work are still refused.
             CHECK((cell(512, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin}));
             CHECK((cell(131073, 200000, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin}));
-            CHECK((cell(65536, 131072, 4096, 1) == std::pair{std::string("0"), Status::builtin}));
-            CHECK((cell(65536, 131072, rd::kTurboPrefillRows, 2) == std::pair{std::string("0"), Status::builtin}));
+            CHECK((cell(65536, 131072, 0, 1) == std::pair{std::string("0"), Status::builtin}));
+            CHECK((cell(65536, 131072, rd::kTurboPrefillRows, 0) == std::pair{std::string("0"), Status::builtin}));
+            for (const auto length : {8192U,16384U,32768U,65536U}) {
+                CHECK((cell(length, 131072, 4096, 1) == std::pair{std::string("1"), Status::unqualified}));
+                CHECK((cell(length, 131072, rd::kTurboPrefillRows, 2) == std::pair{std::string("1"), Status::unqualified}));
+            }
         }
         Work outside = prompt(1020);
         CHECK(!band("fast", outside, pending));
@@ -604,10 +613,10 @@ void test_mtp_default() {
         outside = prompt(65536);
         outside.capacity = 131072;
         outside.rows = 4096;
-        CHECK(!band("fast", outside, pending));
+        CHECK(band("fast", outside, pending));
         outside.rows = rd::kTurboPrefillRows;
         outside.lanes = 2;
-        CHECK(!band("fast", outside, pending));
+        CHECK(band("fast", outside, pending));
         outside.lanes = 1;
         outside.pair = false;
         CHECK(!band("fast", outside, pending));

@@ -399,7 +399,7 @@ void test_graph_mode() {
         expect(decide(in) == GraphMode::device, "BF16, Q8_0 and Q5_1 are device formats");
     }
     in.table_type = 20U;
-    expect(decide(in) == GraphMode::refused, "IQ4_NL has no device gather");
+    expect(decide(in) == GraphMode::device, "IQ4_NL uses the resident device gather");
     in.table_type = kQ8_0;
     in.head_dim = 48U;
     expect(decide(in) == GraphMode::refused, "partial blocks are refused");
@@ -434,11 +434,11 @@ void test_graph_mode() {
     expect(decide(split) == GraphMode::omitted, "allowing the prefix does not invent a host lookup");
     split.host_lookup = true;
     split.table_resident = true;
-    split.table_type = 20U;
+    split.table_type = 21U;
     split.head_dim = 64U;
     expect(decide(split) == GraphMode::host_prefix, "no launcher device path: the eager host prefix");
     split.launcher_device_path = true;
-    expect(decide(split) == GraphMode::host_prefix, "IQ4_NL has no device gather: the eager host prefix");
+    expect(decide(split) == GraphMode::host_prefix, "unsupported device table uses the eager host prefix");
     split.table_resident = false;
     expect(decide(split) == GraphMode::host_prefix, "a table the device cannot read stays with the host lookup");
     split.table_resident = true;
@@ -446,7 +446,7 @@ void test_graph_mode() {
     expect(decide(split) == GraphMode::device, "a device format keeps the device mode");
     split.prefetch_active = true;
     expect(decide(split) == GraphMode::refused, "the device mode still refuses a lookup in flight");
-    split.table_type = 20U;
+    split.table_type = 21U;
     expect(decide(split) == GraphMode::host_prefix, "the eager PLE step consumes a lookup in flight itself");
     split.prefetch_active = false;
     split.host_contract = true;

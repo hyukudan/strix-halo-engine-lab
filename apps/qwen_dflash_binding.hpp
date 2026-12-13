@@ -244,14 +244,16 @@ struct Held {
 }
 
 [[nodiscard]] inline spec::dflash::PostMixDrafterBinding binding(const decode_cli::Options& o, const ModelContract& model,
-    const ModelManifest& manifest, const ModelRuntimeBinding& residency, Held& held) {
+    const ModelManifest& manifest, const ModelRuntimeBinding& residency, Held& held,
+    spec::ParallelDrafter* parallel = nullptr, hipStream_t stream = nullptr, bool fixed_width = false) {
     constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
     if (model.hidden_size > limit || model.hc_count > limit || model.hidden_layers > limit ||
         model.vocab_size > limit || o.context_tokens > limit)
         throw std::invalid_argument("--dflash: the model exceeds the drafter's ranges");
     spec::dflash::PostMixDrafterBinding b;
     b.directory = o.dflash_directory;
-    b.stream = held.stream.get();
+    b.stream = stream ? stream : held.stream.get();
+    b.parallel = parallel;
     b.projector = held.projector.get();
     b.tier = o.product_profile.profile;
     b.schedule = profile::drafter::post_mix_schedule(b.tier, o.baseline);
@@ -319,6 +321,7 @@ struct Held {
     // and the gears; an explicit STRIX_MTP_BURST_DEPTH=0 keeps every pass at one window, as does baseline.
     const bool burst_off = burst_control != nullptr && std::string_view(burst_control) == "0";
     b.pass_carry = b.width_adapt && b.width_planner.has_value() && !burst_off && mtp_external_pass_carry_default();
+    if (fixed_width) b.width_adapt = b.width_cut = b.pass_carry = false;
     return b;
 }
 
@@ -484,9 +487,10 @@ public:
     using RowContext = PlaneTaps::RowContext;
 
     Speculation(const decode_cli::Options& o, const ModelContract& model, const ModelManifest& manifest,
-                const ModelRuntimeBinding& residency, const CompiledSerialExecution& compiled)
+                const ModelRuntimeBinding& residency, const CompiledSerialExecution& compiled,
+                spec::ParallelDrafter* parallel = nullptr, hipStream_t stream = nullptr, bool fixed_width = false)
         : held_{{}, detail::projector(o), {}, {}, {}},
-          drafter_(detail::binding(o, model, manifest, residency, held_)),
+          drafter_(detail::binding(o, model, manifest, residency, held_, parallel, stream, fixed_width)),
           proposer_(drafter_.block_proposer()), site_(tap_site(drafter_, model.hidden_size, model.hc_count)),
           taps_(site_, TapStore{&drafter_, &site_}, o.context_tokens, drafter_.context_rows()),
           tap_steps_(site_.steps(compiled.execution.steps)) {
@@ -534,6 +538,10 @@ public:
         parents.tiled.tap_rows = [this](std::size_t, const RowContext& row, std::uint32_t rows) {
             taps_.block(row, rows);
         };
+    }
+
+    [[nodiscard]] bool observes(std::size_t step) const {
+        return std::binary_search(tap_steps_.begin(), tap_steps_.end(), step);
     }
 
     // Every owner of a verify-window verifier: each row of a tapped step (a cohort member's rows end where its

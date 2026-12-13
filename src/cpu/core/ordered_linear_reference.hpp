@@ -27,8 +27,6 @@ inline void parallel_ordered_matvec(const OrderedFma& kernel, core::HostLane& la
     });
 }
 
-// A reusable input image for a streamed vocabulary matrix. Pack once, apply
-// to successive blocks of output rows. Each lane preserves the scalar order.
 // The row-sweep declared order (core/dense_linear.hpp): per output the Chunk16Dot sum (lane l owns the 16-element
 // chunks l, l+32, ...; products rounded before each add, no FMA; xor butterfly 16, 8, 4, 2, 1). Same geometry
 // contract as parallel_ordered_matvec; one input row per group.
@@ -42,12 +40,17 @@ inline void parallel_row_sweep_matvec(const Chunk16Dot& dot, core::HostLane& lan
     if (matrix.size() % width || matrix.size() / width != output.size())
         throw std::invalid_argument("row sweep matvec: invalid matrix geometry");
     core::reference_row_ranges(lane, threads, output.size(), [&](std::size_t first, std::size_t last) {
-        for (auto o = first; o < last; ++o)
-            output[o] = dot.run(matrix.data() + o * width, input.data() + (o / group_rows) * width,
-                                static_cast<std::uint32_t>(width));
+        while (first < last) {
+            const auto group = first / group_rows;
+            const auto end = std::min(last, (group + 1) * group_rows);
+            dot.matvec(matrix.data() + first * width, input.data() + group * width,
+                       static_cast<std::uint32_t>(width), output.data() + first, end - first);
+            first = end;
+        }
     });
 }
 
+// Pack the input positions once, then reuse each stripe across adjacent vocabulary outputs.
 class OrderedLinearBatch {
 public:
     OrderedLinearBatch(const std::vector<std::vector<float>>& rows, const OrderedFma& kernel)
@@ -67,6 +70,22 @@ public:
             for (std::size_t i = 0; i < std::min(kLanes, count_ - row); ++i)
                 logits[row + i][col] = values[i];
         }
+    }
+
+    [[nodiscard]] std::size_t block_size() const noexcept { return kernel_.dot8x4 ? 4U : 1U; }
+
+    void columns(std::span<const float> weights, std::vector<std::vector<float>>& logits, std::size_t col) const {
+        if (weights.size() == 4 * width_ && kernel_.dot8x4) {
+            for (std::size_t row = 0; row < count_; row += kLanes) {
+                float values[4 * kLanes];
+                kernel_.dot8x4(weights.data(), packed_.data() + row * width_, width_, values);
+                for (std::size_t i = 0; i < std::min(kLanes, count_ - row); ++i)
+                    for (std::size_t j = 0; j < 4; ++j) logits[row + i][col + j] = values[j * kLanes + i];
+            }
+            return;
+        }
+        for (std::size_t offset = 0; offset < weights.size(); offset += width_)
+            column(weights.subspan(offset, width_), logits, col++);
     }
 
 private:

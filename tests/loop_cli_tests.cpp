@@ -124,20 +124,30 @@ void thinking_ids(const std::string& root) {
     check(!refused("10,2147483647").empty(), "a thinking id outside the model's vocabulary was accepted");
 }
 
-// A looped depth runs target-only: an explicit drafter asset is refused by name on every entry point; the words that
-// mean no asset are what the depth runs. The native depth keeps its drafter.
+// A sidecar is eligible only for a depth it declares. Explicit asset paths may relocate it.
 void drafter_rule(const std::string& root) {
     set_profile_env(nullptr);
     const auto looped = sv::resolve_loop_cli(fixture(root, "4"), std::nullopt, lookup);
-    check(looped.looped(), "--loop 4 must change the schedule");
-    for (const std::string_view word : {"auto", "", "off", "none"})
-        check(refusal([&] { sv::require_loop_cli_no_drafter(looped, word); }).empty(), "a no-asset --mtp word was refused");
-    for (const std::string_view asset : {"drafter.gguf", "model-mtp.safetensors", "OFF"})
-        check(refusal([&] { sv::require_loop_cli_no_drafter(looped, asset); }).find("--mtp FILE") != std::string::npos,
-              "an explicit drafter asset was accepted with a looped depth");
-    const auto native = sv::resolve_loop_cli(sv::LoopCliArgs{}, std::nullopt, lookup);
-    check(!native.looped(), "no --loop must be the native depth");
-    sv::require_loop_cli_no_drafter(native, "drafter.gguf");
+    const auto found = [](const std::filesystem::path& path) {
+        return path == std::filesystem::path("weights") / "model-mtp.safetensors";
+    };
+    const auto run = [&](std::string_view word) {
+        return sv::resolve_loop_drafter(looped, "weights/model.gguf", word, found);
+    };
+    check(run("off").path.empty() && run("none").path.empty(), "target-only overrides a matching sidecar");
+    check(run("auto").reason == "loop-sidecar" && found(run("").path), "auto resolves the sidecar beside the model");
+    check(run("alt/model-mtp.safetensors").reason == "loop-file", "explicitly relocated sidecar");
+    check(sv::resolve_loop_drafter(looped, "missing/model.gguf", "auto", found).reason == "loop-sidecar-absent",
+          "auto must never use the stock GGUF at changed depth");
+    for (const auto* asset : {"drafter.gguf", "OFF", "model.gguf"})
+        check(refusal([&] { (void)run(asset); }).find("--mtp FILE") != std::string::npos, "non-declared drafter accepted");
+    for (const auto* depth : {"2", "3", "5", "8"}) {
+        const auto other = sv::resolve_loop_cli(fixture(root, depth), std::nullopt, lookup);
+        check(sv::resolve_loop_drafter(other, "weights/model.gguf", "auto", found).reason == "loop-depth-uncovered",
+              "auto must not extrapolate drafter calibration");
+        check(refusal([&] { (void)sv::resolve_loop_drafter(other, "model.gguf", looped.spec.drafter, found); })
+                  .find("calibration") != std::string::npos, "explicit path cannot override depth calibration");
+    }
 }
 
 // The zero-row warning names a cause only when the run shows it: with no generated id fed back, nothing is known

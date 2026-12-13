@@ -186,7 +186,13 @@ struct PostMixDrafter::Impl {
           drafter(PostMixTarget{state}, b.directory, b.tier, {}, 1U, 0U, 0U, lever_lookup(b)),
           shadow(config.block - 1U), width_cut(b.width_cut), adaptation(adaptation_of(b, config)), schedule(b.schedule),
           head_name(b.head != nullptr ? std::string(b.head->identity())
-                                      : std::string(post_mix_table_name(b.head_ggml_type)) + "-in-place") {}
+                                      : std::string(post_mix_table_name(b.head_ggml_type)) + "-in-place") {
+        if (b.parallel) {
+            if (b.width_cut || b.width_adapt)
+                throw std::invalid_argument("parallel draft requires a common fixed-width policy");
+            drafter.bind_parallel_drafter(*b.parallel);
+        }
+    }
 
     // The plane the drafter projected its context from is the plane it would read now: the sequence was not
     // restarted or rewound under it, so a new anchor continues the projection instead of rebuilding it.

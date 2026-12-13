@@ -196,8 +196,8 @@ public:
     // forward_slot_prompt (prompt_rows > 0). Slot 0 is the forward's own
     // sequence; slots 1 .. n-1 get their own cross-position caches (latent rows, indexer token / group keys, the next-token
     // block's), position and token history. The lone-sequence API (step, prefill, forward_rows, nextn_rows, ...) acts on the
-    // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). Refused under TP,
-    // with the DFly2 drafter (its rows alias slot 0's caches) and with STRIX_HY4_PF_MHA (its halo is one sequence's).
+    // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). DFly2 shares
+    // the bound slot's KV and keeps a predecessor per slot. Refused under TP and with STRIX_HY4_PF_MHA.
     // forward_slots: groups (slot, rows) in order, tokens host [sum rows]; group g row i at position slot_committed + i.
     //   A lone eager group is a prompt piece (<= prefill_cap rows): prefill() on the slot (prompt_rows windows;
     //   rows passes without them). Else one rows pass of <= verify_rows rows: a lone group is forward_rows on its slot;
