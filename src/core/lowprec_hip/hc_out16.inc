@@ -8,6 +8,8 @@
 // image is the projection's existing RNE FP16 copy, never reconstructed from low_t.
 // LDS: two 128 x 40 coefficient buffers + 32 x 40 lows = 23040 bytes. Target 128..160
 // VGPRs (compiler resource report / native speed gate still required).
+// Every instantiation is held to 0 bytes of scratch and 0 spills on gfx1151 (CI: Kernel scratch budget). The 64-row
+// form has 64 accumulator + 64 mixed registers per lane, so its epilogues work one row tile at a time.
 // Schedule forms of this arithmetic (core/hc_out16_form.hpp): LDS-only stage barriers, the packed FP16 up operand
 // of the residency bank and a 64-row CTA. They are traits of the one body below; the incumbent kernel is form 0.
 bool qpf2k_hc_out16() {
@@ -31,6 +33,16 @@ unsigned qpf2k_hc_out16_form() {
     static const unsigned form = strix::envcfg::number<unsigned>("STRIX_QPF2K_HC_OUT16_FORM", 0U, 0U,
         ::strix::core::hc::kOut16ScheduleMax);
     return form != 0U && strix::qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_OUT16_FORM") ? form : 0U;
+}
+
+// The lane index the out16 epilogues derive their output rows from. On the 64-row CTA (Opaque) it is an opaque copy
+// (no device instruction): from the lane index itself the row pointers of every view are invariants of the stream loop,
+// and the compiler then holds all of them across the WMMA loop beside the 64 accumulator and 64 mixed registers, which
+// does not fit the 256 VGPRs (gfx1151 ISA: 224..752 bytes of scratch). The 32-row CTA keeps the lane index.
+template <bool Opaque>
+__device__ __forceinline__ unsigned qpf2k_hc_out16_row_lane(unsigned lane) {
+    if constexpr (Opaque) asm volatile("" : "+v"(lane));
+    return lane;
 }
 
 // Vec8 is a trait of the recompute epilogue, not a launch argument: as a runtime branch it sat inside the default
@@ -66,7 +78,12 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
         // Prefetch next K32 before consuming this stage's LDS fragments; all global bytes remain read-only.
         _Float16 weights[32];
         uint4 packed[Form::up_vectors];
-        uint4 lows[Form::low_loads];
+        // The 64-row CTA holds two low vectors per thread across the stage barrier. As uint4 structs that array stays
+        // a stack object (48 bytes of scratch, gfx1151 ISA); as vector values it is two registers. The 32-row CTA's
+        // single uint4 is the incumbent's statement.
+        typedef unsigned LowValue __attribute__((ext_vector_type(4)));
+        using LowVector = std::conditional_t<(Form::low_loads > 1U), LowValue, uint4>;
+        LowVector lows[Form::low_loads];
         const auto load = [&](unsigned j) {
             if constexpr (Form::packed_up) {
                 // The two K16 chunks of the stage: four aligned 16-byte loads, no conversion.
@@ -86,7 +103,7 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
             for (unsigned q = 0; q < Form::low_loads; ++q) {
                 const unsigned at = row0 + Form::low_row(tid, q);
                 const unsigned r = at < rows.count ? at : rows.count - 1U;
-                lows[q] = *reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(r) * H::rank + j * 32U +
+                lows[q] = *reinterpret_cast<const LowVector*>(low16 + static_cast<std::uint64_t>(r) * H::rank + j * 32U +
                     Form::low_chunk(tid) * 8U);
             }
         };
@@ -105,7 +122,7 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
             }
 #pragma unroll
             for (unsigned q = 0; q < Form::low_loads; ++q)
-                *reinterpret_cast<uint4*>(as + Form::low_row(tid, q) * Pitch + Form::low_chunk(tid) * 8U) = lows[q];
+                *reinterpret_cast<LowVector*>(as + Form::low_row(tid, q) * Pitch + Form::low_chunk(tid) * 8U) = lows[q];
             if constexpr (Form::lds_barrier) ::strix::core::lds_barrier();
             else __syncthreads();
             if (j + 1U < H::rank_blocks) load(j + 1U);
@@ -134,87 +151,120 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
         if constexpr (Recompute) {
             using Stage = ::strix::core::hc::Out16Vec8Stage;
             static_assert(sizeof(bs[0]) >= Stage::bytes, "bs[0] LDS must hold the 32 x 144 BF16 vec8 staging tile");
-            // Every stream load and inverse read is issued before the first pinned multiply. The pinned operations are
-            // ordering points: loads interleaved with them were each waited for alone (one memory latency per value).
-            unsigned raw[RT][2][8];
-            float inverse[RT][8];
-            const bool staged = Vec8 && Stage::aligned_for_vec8(reinterpret_cast<std::uintptr_t>(rows.recompute_input),
-                                                                rows.recompute_stride, hidden);
-            if (staged) {
-                const unsigned vec_feat0 = fb * Stage::features + Stage::load_feature0(tid);
+            if constexpr (RT == 2U) {
+                // Every stream load and inverse read is issued before the first pinned multiply. The pinned operations
+                // are ordering points: loads interleaved with them were each waited for alone (one memory latency per
+                // value).
+                unsigned raw[RT][2][8];
+                float inverse[RT][8];
+                const bool staged = Vec8 && Stage::aligned_for_vec8(reinterpret_cast<std::uintptr_t>(rows.recompute_input),
+                                                                    rows.recompute_stride, hidden);
+                if (staged) {
+                    const unsigned vec_feat0 = fb * Stage::features + Stage::load_feature0(tid);
 #pragma unroll
-                for (unsigned t = 0; t < 2U; ++t)
+                    for (unsigned t = 0; t < 2U; ++t)
 #pragma unroll
-                    for (unsigned e = 0; e < 8U; ++e)
-                        inverse[t][e] = qpf2k_hc_padded_inverse(as, Pitch, Stage::read_row(t, e, lane), s);
-                // All waves must finish reading bs[] from the WMMA loop before reusing bs[0] for staging.
-                __syncthreads();
-                auto* stage_u16 = reinterpret_cast<std::uint16_t*>(bs[0]);
-                const unsigned stage_feat0 = Stage::load_feature0(tid);
-                // Each vector goes from its global load to its LDS slot. Holding the four of them in an array across
-                // the barrier put them in scratch (80 bytes, gfx1151 ISA); the loads are still independent.
+                        for (unsigned e = 0; e < 8U; ++e)
+                            inverse[t][e] = qpf2k_hc_padded_inverse(as, Pitch, Stage::read_row(t, e, lane), s);
+                    // All waves must finish reading bs[] from the WMMA loop before reusing bs[0] for staging.
+                    __syncthreads();
+                    auto* stage_u16 = reinterpret_cast<std::uint16_t*>(bs[0]);
+                    const unsigned stage_feat0 = Stage::load_feature0(tid);
+                    // Each vector goes from its global load to its LDS slot. Holding the four of them in an array
+                    // across the barrier put them in scratch (80 bytes, gfx1151 ISA); the loads are still independent.
 #pragma unroll
-                for (unsigned q = 0; q < Stage::iters; ++q) {
-                    const unsigned r_local = Stage::load_row(tid, q);
-                    const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + r_local, rows.count - 1U));
-                    *reinterpret_cast<uint4*>(stage_u16 + r_local * Stage::pitch + stage_feat0) =
-                        *reinterpret_cast<const uint4*>(input + s * hidden + vec_feat0);
-                }
-                __syncthreads();
-#pragma unroll
-                for (unsigned t = 0; t < 2U; ++t)
-#pragma unroll
-                    for (unsigned e = 0; e < 8U; ++e) {
-                        const unsigned at = Stage::read_row(t, e, lane);
-#pragma unroll
-                        for (unsigned c = 0; c < 2U; ++c)
-                            raw[t][c][e] = stage_u16[at * Stage::pitch + Stage::read_feature(wave, c, lane)];
+                    for (unsigned q = 0; q < Stage::iters; ++q) {
+                        const unsigned r_local = Stage::load_row(tid, q);
+                        const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + r_local, rows.count - 1U));
+                        *reinterpret_cast<uint4*>(stage_u16 + r_local * Stage::pitch + stage_feat0) =
+                            *reinterpret_cast<const uint4*>(input + s * hidden + vec_feat0);
                     }
-            } else {
+                    __syncthreads();
+#pragma unroll
+                    for (unsigned t = 0; t < 2U; ++t)
+#pragma unroll
+                        for (unsigned e = 0; e < 8U; ++e) {
+                            const unsigned at = Stage::read_row(t, e, lane);
+#pragma unroll
+                            for (unsigned c = 0; c < 2U; ++c)
+                                raw[t][c][e] = stage_u16[at * Stage::pitch + Stage::read_feature(wave, c, lane)];
+                        }
+                } else {
+#pragma unroll
+                    for (unsigned t = 0; t < RT; ++t)
+#pragma unroll
+                        for (unsigned e = 0; e < 8U; ++e) {
+                            const unsigned at = Stage::read_row(t, e, lane);
+                            inverse[t][e] = qpf2k_hc_padded_inverse(as, Pitch, at, s);
+                            const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + at, rows.count - 1U));
+#pragma unroll
+                            for (unsigned c = 0; c < 2U; ++c) raw[t][c][e] = input[s * hidden + feature0 + c * 16U];
+                        }
+                }
 #pragma unroll
                 for (unsigned t = 0; t < RT; ++t)
 #pragma unroll
+                    for (unsigned c = 0; c < 2U; ++c)
+#pragma unroll
+                        for (unsigned e = 0; e < 8U; ++e) {
+                            const float nv = qpf2k_mul(qpf2k_mul(inverse[t][e], __uint_as_float(raw[t][c][e] << 16U)), norm_weight[c]);
+                            mixed[t][c][e] += nv * sigmoid(acc[t][c][e]);
+                        }
+            } else {
+                // The 64-row CTA: one row tile at a time, through an opaque lane (qpf2k_hc_out16_row_lane). Its 64
+                // accumulator and 64 mixed registers leave room for one tile's 16 raw values, 8 inverses and 8 row
+                // pointers; all four tiles in flight took 688..752 bytes of scratch (gfx1151 ISA). Within a tile the
+                // loads are still issued before the first pinned multiply. Vec8 is a 32-row form (static_assert above).
+#pragma unroll
+                for (unsigned t = 0; t < RT; ++t) {
+                    const unsigned ln = qpf2k_hc_out16_row_lane<(RT > 2U)>(lane);
+                    unsigned raw[2][8];
+                    float inverse[8];
+#pragma unroll
                     for (unsigned e = 0; e < 8U; ++e) {
-                        const unsigned at = Stage::read_row(t, e, lane);
-                        inverse[t][e] = qpf2k_hc_padded_inverse(as, Pitch, at, s);
+                        const unsigned at = Stage::read_row(t, e, ln);
+                        inverse[e] = qpf2k_hc_padded_inverse(as, Pitch, at, s);
                         const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + at, rows.count - 1U));
 #pragma unroll
-                        for (unsigned c = 0; c < 2U; ++c) raw[t][c][e] = input[s * hidden + feature0 + c * 16U];
+                        for (unsigned c = 0; c < 2U; ++c) raw[c][e] = input[s * hidden + feature0 + c * 16U];
                     }
+#pragma unroll
+                    for (unsigned c = 0; c < 2U; ++c)
+#pragma unroll
+                        for (unsigned e = 0; e < 8U; ++e) {
+                            const float nv = qpf2k_mul(qpf2k_mul(inverse[e], __uint_as_float(raw[c][e] << 16U)), norm_weight[c]);
+                            mixed[t][c][e] += nv * sigmoid(acc[t][c][e]);
+                        }
+                }
             }
-#pragma unroll
-            for (unsigned t = 0; t < RT; ++t)
-#pragma unroll
-                for (unsigned c = 0; c < 2U; ++c)
-#pragma unroll
-                    for (unsigned e = 0; e < 8U; ++e) {
-                        const float nv = qpf2k_mul(qpf2k_mul(inverse[t][e], __uint_as_float(raw[t][c][e] << 16U)), norm_weight[c]);
-                        mixed[t][c][e] += nv * sigmoid(acc[t][c][e]);
-                    }
         } else
 #pragma unroll
-        for (unsigned t = 0; t < RT; ++t)
+        for (unsigned t = 0; t < RT; ++t) {
+            const unsigned ln = qpf2k_hc_out16_row_lane<(RT > 2U)>(lane);
 #pragma unroll
             for (unsigned c = 0; c < 2U; ++c)
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e) {
-                    const unsigned r = row0 + t * 16U + 2U * e + lane / 16U;
+                    const unsigned r = row0 + t * 16U + 2U * e + ln / 16U;
                     const unsigned index = s * hidden + feature0 + c * 16U;
                     const float nv = qpf2k_hc_normalized<Recompute>(rows,
                         r < rows.count ? r : (Recompute ? rows.count - 1U : 0U), index,
-                        Recompute ? qpf2k_hc_padded_inverse(as, Pitch, t * 16U + 2U * e + lane / 16U, s) : 0.0F,
+                        Recompute ? qpf2k_hc_padded_inverse(as, Pitch, t * 16U + 2U * e + ln / 16U, s) : 0.0F,
                         norm_weight[c]);
                     mixed[t][c][e] += nv * sigmoid(acc[t][c][e]);
                 }
+        }
     }
 #pragma unroll
-    for (unsigned t = 0; t < RT; ++t)
+    for (unsigned t = 0; t < RT; ++t) {
+        const unsigned ln = qpf2k_hc_out16_row_lane<(RT > 2U)>(lane);
 #pragma unroll
         for (unsigned c = 0; c < 2U; ++c)
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) {
-                const unsigned r = row0 + t * 16U + 2U * e + lane / 16U;
+                const unsigned r = row0 + t * 16U + 2U * e + ln / 16U;
                 if (r < rows.count)
                     store_activation(&wide_row(static_cast<Storage*>(rows.output), rows.output_stride, r)[feature0 + c * 16U], mixed[t][c][e] / static_cast<float>(G::streams));
             }
+    }
 }
