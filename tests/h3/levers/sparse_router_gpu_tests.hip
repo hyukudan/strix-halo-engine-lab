@@ -75,6 +75,20 @@ std::size_t compare_lut(const Geometry& gm, const Params& p, std::uint32_t t0, s
     if (D.entries_n != H.entries.size()) ++bad;
     else if (D.entries_n) bad += ndiff(down(D.entries.as<std::int32_t>(), H.entries.size()), H.entries);
     *tele_ok = D.union_sum == H.union_sum && D.parts_sum == H.parts_sum && D.dense_tiles == H.dense_tiles;
+    // Back-to-back visits reuse one allocation. Counts for the first
+    // layer must survive a different mask from the second without a wait.
+    DeviceLut reuse;
+    dev::Buf reports(2U * sizeof(LutReport));
+    Params full = p;
+    full.band = gm.KT;
+    enqueue_lut(reuse, reports.as<LutReport>(), gm, full, t0, t1, qb, thr, j0, j1, kc, nullptr);
+    const auto* entries = reuse.entries.as<std::int32_t>();
+    enqueue_lut(reuse, reports.as<LutReport>() + 1, gm, p, t0, t1, qb, thr, j0, j1, kc, nullptr);
+    const auto rr = down(reports.as<LutReport>(), 2);
+    if (entries != reuse.entries.as<std::int32_t>() || rr[0].entries != (t1 - t0) * kHeads * (j1 - j0) ||
+        rr[1].entries != H.entries.size() || rr[1].parts_sum != H.parts_sum || rr[1].union_sum != H.union_sum) ++bad;
+    bad += ndiff(down(reuse.offsets.as<std::uint32_t>(), H.offsets.size()), H.offsets);
+    if (!H.entries.empty()) bad += ndiff(down(entries, H.entries.size()), H.entries);
     HIP(hipFree(qb)); HIP(hipFree(thr)); HIP(hipFree(kc));
     return bad;
 }
@@ -156,6 +170,7 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    test_shape(257U, 0U, 1e6F, 0);  // empty remote lists, odd last tile, incomplete final scan wave
     test_shape(1000U, 150U, 0.75F, 1);
     test_shape(1450U, 70U, 1.0F, 2);
     test_shape(4100U, 300U, 0.75F, 3);

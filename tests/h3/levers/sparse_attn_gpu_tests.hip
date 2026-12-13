@@ -10,6 +10,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "h3/levers/sparse/attn_sparse.hpp"
 #include "h3/levers/sparse/sparse_attention.hpp"
+#include "h3/dist/sparse_wire_hip.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -60,12 +61,12 @@ struct Problem {
         hq = randbf(static_cast<std::size_t>(S) * W, 1.0F, seed);
         hk = randbf(static_cast<std::size_t>(S) * W, 1.0F, seed + 1);
         hv = randbf(static_cast<std::size_t>(S) * W, 1.0F, seed + 2);
-        std::vector<std::uint16_t> vt(static_cast<std::size_t>(H) * D * pitch, 0x7fc0U);
+        std::vector<std::uint16_t> hvt(static_cast<std::size_t>(H) * D * pitch, 0x7fc0U);
         for (std::uint32_t j = 0; j < S; ++j)
-            for (std::uint64_t e = 0; e < W; ++e) vt[e * pitch + j] = hv[j * W + e];
+            for (std::uint64_t e = 0; e < W; ++e) hvt[e * pitch + j] = hv[j * W + e];
         q = up(hq);
         k = up(hk);
-        this->vt = up(vt);
+        vt = up(hvt);
     }
     attn::KeyBlock block(std::uint32_t j0, std::uint32_t j1) const {
         return attn::KeyBlock{k + j0 * W, vt + j0, D, W, D * pitch, pitch, j1 - j0};
@@ -135,6 +136,41 @@ std::vector<std::uint16_t> merged(const Parts& pp, std::uint32_t nslots) {
     return v;
 }
 
+void test_wire_copy() {
+    namespace wire = dist::sparse_wire;
+    const auto split = dist::Split::sparse(1027U);
+    const auto rows = split.rows(1);
+    const std::vector<wire::Tile> tiles{{0U, 0U}, {2U, 0U}, {2U, 512U}, {55U, 512U}};
+    const auto count = split.message_bytes() / 2U;
+    std::vector<std::uint16_t> input(count), expected(count, 0xffaaU);
+    std::vector<std::uint16_t> packed(tiles.size() * wire::tile_bytes / 2U, 0);
+    Rng rng{765};
+    for (auto& value : input) value = static_cast<std::uint16_t>(rng.next());
+    for (std::size_t t = 0; t < tiles.size(); ++t) {
+        const auto base = t * wire::tile_bytes / 2U;
+        const auto [h, r] = tiles[t];
+        for (unsigned j = 0; j < 64U && j + r < rows; ++j) {
+            for (unsigned d = 0; d < D; ++d) {
+                const auto k = (r + j) * W + h * D + d;
+                const auto v = split.k_bytes() / 2U + (h * D + d) * split.vt_pitch() + r + j;
+                packed[base + j * D + d] = expected[k] = input[k];
+                packed[base + 64U * D + d * 64U + j] = expected[v] = input[v];
+                if (r + j + 1U == rows)
+                    for (unsigned l = 1; (j + l) % 8U; ++l) expected[v + l] = 0;
+            }
+        }
+    }
+    auto* msg = up(input);
+    auto* map = up(tiles);
+    auto* dest = up(std::vector<std::uint16_t>(count, 0xffaaU));
+    auto* buf = up(std::vector<std::uint16_t>(packed.size(), 0x7fc0U));
+    HIP(wire::copy_tiles<true>(msg, buf, split, 1, map, tiles.size(), nullptr));
+    HIP(wire::copy_tiles<false>(buf, dest, split, 1, map, tiles.size(), nullptr));
+    CHECK(down(buf, packed.size()) == packed, "wire: only selected BF16 head slices and defined padding");
+    CHECK(down(dest, count) == expected, "wire: scatter without stray stores");
+    HIP(hipFree(msg)); HIP(hipFree(map)); HIP(hipFree(dest)); HIP(hipFree(buf));
+}
+
 void test_full_lut(std::uint32_t S, std::uint64_t seed) {
     Problem P;
     P.make(S, seed);
@@ -175,6 +211,26 @@ void test_full_lut(std::uint32_t S, std::uint64_t seed) {
     const unsigned errs2 = down(err, 1)[0];
     std::printf("full LUT == dense with a 4-entry stage (global-read path): o %zu ml %zu differ, lut_errors %u\n", so, sml, errs2);
     CHECK(so == 0 && sml == 0 && errs2 == 0, "small stage S %u", S);
+    // Transport the first 128 queries to their key owners, then restore
+    // only those FP32 rows before walking the unmodified suffix LUT.
+    Parts prefix;
+    prefix.alloc(128U, 2);
+    auto remote = q;
+    remote.rows = 128U;
+    attn::launch_partials(remote, blocks, 2, prefix.p(), 0, nullptr);
+    HIP(hipMemset(sm.o, 0xff, 2U * W * S * sizeof(float)));
+    HIP(hipMemset(sm.ml, 0xff, 2U * H * S * 2U * sizeof(float)));
+    HIP(hipMemcpy2D(sm.o, S * D * sizeof(float), prefix.o, 128U * D * sizeof(float), 128U * D * sizeof(float),
+                    H * 2U, hipMemcpyDeviceToDevice));
+    HIP(hipMemcpy2D(sm.ml, S * 2U * sizeof(float), prefix.ml, 128U * 2U * sizeof(float), 128U * 2U * sizeof(float),
+                    H * 2U, hipMemcpyDeviceToDevice));
+    levers::sparse::launch_sparse_partials(q, blocks, luts, 2, sm.p(), 0, err, nullptr, 128U);
+    CHECK(ndiff(sm.ho(), d_o) == 0 && ndiff(sm.hml(), d_ml) == 0 && down(err, 1)[0] == 0, "wire prefix S %u", S);
+    bool rejected = false;
+    try { levers::sparse::launch_sparse_partials(q, blocks, luts, 2, sm.p(), 0, err, nullptr, 64U); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    CHECK(rejected, "refuse partial prefix tiles");
+    prefix.free();
     sm.free();
     HIP(hipFree(err));
     l0.free(); l1.free(); dense.free(); sp.free(); rev.free(); P.free();
@@ -386,6 +442,27 @@ void test_engine() {
     std::printf("engine: dense-window call vs K1 at the lever cut %zu differ; sparse call (call 3, layer 2) vs manual path %zu differ; density %.3f; "
                 "telemetry ok %d; %d of 3 misuse rejected\n", bd, bs, t.mean_density(), tele_ok ? 1 : 0, rej);
     CHECK(bd == 0 && bs == 0 && tele_ok && rej == 3, "engine");
+    // Both the dense window and sparse K1 must count a score violation
+    // once per row/head/key block. Every tile is mandatory in this case.
+    levers::sparse::Params guard;
+    guard.dense_calls = 1U;
+    guard.dense_layers = 0U;
+    guard.band = g.KT;
+    levers::sparse::SparseAttention guarded(guard);
+    guarded.begin_run();
+    HIP(hipMemsetD16(P.q, 0x4280U, static_cast<std::size_t>(P.S) * W));  // BF16 64
+    HIP(hipMemsetD16(P.k, 0x4280U, static_cast<std::size_t>(P.S) * W));
+    unsigned* violations = nullptr;
+    HIP(hipMalloc(&violations, sizeof(unsigned)));
+    for (unsigned call = 0; call < 2; ++call) {
+        HIP(hipMemset(violations, 0, sizeof(unsigned)));
+        guarded.begin_forward(prefix);
+        guarded.run(P.q, P.k, P.vt, P.pitch, P.S, P.S, o_eng, nullptr, violations);
+        guarded.end_forward(nullptr);
+        const auto count = down(violations, 1);
+        CHECK(count[0] == 2U * P.S * H, "bound guard call %u counted %u", call, count[0]);
+    }
+    HIP(hipFree(violations));
     for (void* p : {static_cast<void*>(o_eng), static_cast<void*>(o_ref), static_cast<void*>(big), static_cast<void*>(kc), static_cast<void*>(qb),
              static_cast<void*>(st), static_cast<void*>(mv), static_cast<void*>(thr)})
         HIP(hipFree(p));
@@ -437,6 +514,7 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    test_wire_copy();
     test_full_lut(1000U, 1);   // cut 384, block 1: 616 keys (last tile 40)
     test_full_lut(1450U, 2);   // cut 640, block 1: 810 keys (last tile 42)
     test_full_lut(2048U, 3);   // cut 1024, full tiles

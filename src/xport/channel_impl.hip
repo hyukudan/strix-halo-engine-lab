@@ -6,6 +6,7 @@
 #include "small_progress.hpp"
 #include "failure_log.hpp"
 #include "stream_retirement.hpp"
+#include "../dist/worker_affinity.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/pair/replicated_state.hpp"
@@ -72,8 +73,6 @@ __global__ void load_replay_base(std::uint64_t* device_base, std::uint64_t* devi
                                      __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-__global__ void wait_replay_payload(RxView view) { wait_view(view); }
-
 constexpr unsigned kArgThreads = 1024;
 __device__ __forceinline__ bool better(float v, std::uint32_t i, float bv, std::uint32_t bi) { return v > bv || (v == bv && i < bi); }
 
@@ -134,12 +133,8 @@ template<class Traits>
 class Channel<Traits>::CrcWorker {
 public:
     explicit CrcWorker(int cpu) : thread_([this] { run(); }) {
-        if (cpu >= 0) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(cpu, &set);
-            pthread_setaffinity_np(thread_.native_handle(), sizeof(set), &set);
-        }
+        try { if (cpu >= 0) dist::pin_worker(thread_, cpu); }
+        catch (...) { stop_ = true; thread_.join(); throw; }
     }
     ~CrcWorker() {
         stop_ = true;
@@ -241,8 +236,8 @@ void ChannelOptions<Traits>::from_env() {
     };
     tx_memory = memory((std::string(Traits::kEnvironment) + "TX_MEM").c_str(), tx_memory);
     rx_memory = memory((std::string(Traits::kEnvironment) + "RX_MEM").c_str(), rx_memory);
-    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "PROGRESS_CPU").c_str()); v != nullptr && *v != '\0') progress_cpu = std::atoi(v);
-    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "CRC_CPU").c_str()); v != nullptr && *v != '\0') crc_cpu = std::atoi(v);
+    progress_cpu = envcfg::number<int>((std::string(Traits::kEnvironment) + "PROGRESS_CPU").c_str(), progress_cpu, -1, CPU_SETSIZE - 1);
+    crc_cpu = envcfg::number<int>((std::string(Traits::kEnvironment) + "CRC_CPU").c_str(), crc_cpu, -1, CPU_SETSIZE - 1);
     test_corrupt_sequence = env_u64((std::string(Traits::kEnvironment) + "TEST_CORRUPT").c_str(), test_corrupt_sequence);
     eager_bytes = static_cast<std::size_t>(env_u64((std::string(Traits::kEnvironment) + "EAGER").c_str(), eager_bytes,
                                                    std::uint64_t{1} << 20U));
@@ -250,7 +245,8 @@ void ChannelOptions<Traits>::from_env() {
     busy_telemetry = env_u64((std::string(Traits::kEnvironment) + "BUSY").c_str(), busy_telemetry ? 1U : 0U, 1U) != 0;
     idle_spin_us = static_cast<unsigned>(env_u64((std::string(Traits::kEnvironment) + "IDLE_SPIN_US").c_str(), idle_spin_us,
                                                  std::numeric_limits<unsigned>::max()));
-    timeout = std::chrono::milliseconds(env_u64((std::string(Traits::kEnvironment) + "TIMEOUT_MS").c_str(), static_cast<std::uint64_t>(timeout.count())));
+    timeout = std::chrono::milliseconds(env_u64((std::string(Traits::kEnvironment) + "TIMEOUT_MS").c_str(),
+                                               static_cast<std::uint64_t>(timeout.count()), static_cast<std::uint64_t>(dist::max_wait_ms.count())));
 }
 
 template<class Traits>
@@ -269,6 +265,11 @@ void Channel<Traits>::init() {
     if (options_.replicated_state_check) options_.run_ahead_jobs = 0;
     run_ahead_jobs_.resize(options_.run_ahead_jobs);
     if (options_.rank > 1) throw std::invalid_argument("glmxfer: rank must be 0 or 1");
+    if (options_.timeout.count() <= 0 || options_.timeout > dist::max_wait_ms)
+        throw std::invalid_argument("xport: invalid timeout");
+    if (options_.progress_cpu < -1 || options_.progress_cpu >= CPU_SETSIZE ||
+        options_.crc_cpu < -1 || options_.crc_cpu >= CPU_SETSIZE)
+        throw std::invalid_argument("xport: invalid worker CPU");
     busy_link_ = BusyLink(options_.busy_telemetry);
     // A deferred CRC releases the RX flag before the payload is checked: allowed only when the transport verified the
     // bytes already (USB4 integrity links, in-process). Over a raw stream every payload is checked before publication.
@@ -309,6 +310,7 @@ void Channel<Traits>::init() {
     hip_check(hipMemset(counter_dev_, 0, 64), "counter");
     hip_check(hipMalloc(reinterpret_cast<void**>(&gate_dev_), 64), "gate");
     hip_check(hipMemset(gate_dev_, 0, 64), "gate");
+    hip_check(hipStreamSynchronize(nullptr), "initialize channel counter and gate");
     if (options_.fold_capacity != 0) {
         fx_stride_ = (options_.fold_capacity + 4095) & ~std::size_t{4095};
         hip_check(hipHostMalloc(reinterpret_cast<void**>(&fx_host_), fx_stride_ * options_.depth, flags), "fold slots");
@@ -322,13 +324,14 @@ void Channel<Traits>::init() {
     }
     if (options_.crc && options_.crc_deferred) crc_worker_ = std::make_unique<CrcWorker>(options_.crc_cpu);
     thread_ = std::thread([this] { run(); });
-    if (options_.progress_cpu >= 0) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(options_.progress_cpu, &set);
-        pthread_setaffinity_np(thread_.native_handle(), sizeof(set), &set);
-    }
+    if (options_.progress_cpu >= 0) dist::pin_worker(thread_, options_.progress_cpu);
     } catch (...) {
+        if (thread_.joinable()) {
+            { std::lock_guard lock(mutex_); stop_ = true; }
+            wake_.notify_all();
+            run_ahead_wake_.signal();
+            thread_.join();
+        }
         crc_worker_.reset();
         release_buffers();
         throw;
@@ -368,7 +371,10 @@ Channel<Traits>::~Channel() {
     crc_worker_.reset();
     bool retired = true;
     if (flags_host_ != nullptr) {
-        __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);  // release any waiting stream
+        // A completed job can still have a queued reader. Poison only on
+        // failure, otherwise that reader would trap on a successful drain.
+        if (failed_.load(std::memory_order_acquire))
+            __atomic_store_n(&flags_host_[kRxFlag], kTerminalRx, __ATOMIC_RELEASE);
         retired = stream_retired(options_.stream, Clock::now() + options_.timeout);
     }
     if (!rx_trace_path_.empty()) {
@@ -579,6 +585,8 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
 
 template<class Traits>
 void Channel<Traits>::require_run_ahead_slot() {
+    if (!recording_ && (next_ >= kTerminalRx - 1U || jobs_posted_ >= kTerminalRx - 1U))
+        fail("xport: channel sequence exhausted");
     if (!recording_ && !run_ahead_jobs_.empty() &&
         !dist::run_ahead_slot_available(jobs_posted_, done_.load(std::memory_order_acquire), run_ahead_jobs_.size()))
         fail("xport: decode exceeded its reserved run-ahead job count", pair::FailureReason::worker);
@@ -614,6 +622,7 @@ void Channel<Traits>::publish_jobs() {
 
 template<class Traits>
 void Channel<Traits>::send_copy(const void* local, std::size_t bytes, const Tag& tag) {
+    if (!local || !bytes || bytes > options_.capacity) throw std::invalid_argument("xport: invalid send_copy span");
     auto* dst = static_cast<std::byte*>(tx());
     const unsigned blocks = static_cast<unsigned>(std::clamp<std::size_t>((bytes + 16 * hip::kCopyThreads - 1) / (16 * hip::kCopyThreads), 1, 64));
     hipLaunchKernelGGL(hip::copy_publish_kernel, dim3(blocks), dim3(hip::kCopyThreads), 0, options_.stream, dst,
@@ -686,21 +695,20 @@ void argmax_exchange(Channel<Traits>& x, const float* logits, unsigned rows, uns
 }
 
 template<class Traits>
+void Channel<Traits>::acquire_view(RxView view, hipStream_t stream, void* dst, std::size_t bytes) {
+    if (!view.flag || !view.sequence || view.sequence == kTerminalRx || (bytes && (!dst || !view.payload)))
+        throw std::invalid_argument("xport: invalid receive view");
+    const unsigned blocks = bytes ? static_cast<unsigned>(std::min<std::size_t>(1 + (bytes - 1) / (16 * hip::kCopyThreads), 64)) : 1U;
+    hipLaunchKernelGGL(hip::acquire_copy_kernel, dim3(blocks), dim3(bytes ? hip::kCopyThreads : 32U), 0,
+                       stream, view, static_cast<std::byte*>(dst), bytes);
+    hip_check(hipGetLastError(), "checked channel receive");
+}
+
+template<class Traits>
 const void* Channel<Traits>::recv() {
-    if (recording_) {
-        const auto view = recv_view();
-        hipLaunchKernelGGL(wait_replay_payload, dim3(1), dim3(32), 0, options_.stream, view);
-        hip_check(hipGetLastError(), "graph receive wait");
-        return view.payload;
-    }
-    const std::uint64_t s = received_ + 1;
-    if (s > next_) throw std::logic_error("glmxfer: recv() without a matching send()");
-    hip_check(hipStreamWaitValue64(options_.stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}),
-              "wait for the peer's message");
-    received_ = s;
-    last_local_ = tx_dev_ + (tx_slot(s) - tx_host_);
-    last_folded_ = !folded_.empty() && folded_[(s - 1) % options_.depth] != 0 ? fx_dev_ + ((s - 1) % options_.depth) * fx_stride_ : nullptr;
-    return rx_dev_ + (rx_slot(s) - rx_host_);
+    const auto view = recv_view();
+    acquire_view(view, options_.stream);
+    return view.payload;
 }
 
 template<class Traits>
@@ -891,7 +899,8 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
         return *crc;
     };
     if (deferred) tx_ticket = submit_crc(tx);  // overlaps the wire below
-    auto t = make_trailer<Traits>(job.tag, options_.epoch, options_.plan, job.sequence,
+    const auto plan = channel_crc_plan(options_.plan, options_.crc, options_.crc_deferred);
+    auto t = make_trailer<Traits>(job.tag, options_.epoch, plan, job.sequence,
         job.bytes, options_.rank, deferred,
         !deferred && options_.crc ? dist::crc32c(std::span<const std::byte>(tx, job.bytes)) : 0U,
         prev_deferred_, prev_tx_crc_);

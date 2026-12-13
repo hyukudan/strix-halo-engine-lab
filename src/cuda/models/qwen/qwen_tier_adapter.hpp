@@ -206,9 +206,9 @@ public:
         tiered::enqueue_wait_gather(exchange_->dev(), rows, rawdots, rawdot_stride, status, status_stride, summary, s);
     }
 
-    // After a step/prefill whose stream is synchronized: read the step's expert usage, update the planner, move experts.
+    // Queue the usage read behind the step and drain both before the planner moves any experts.
     // The first call seeds the planner from its routes (a prefill's, normally) and fills the slots from the seed.
-    void after_step(cudaStream_t stream) {
+    void after_step(cudaStream_t stream, std::uint64_t filled) {
         const auto& L = in_.layout;
         const std::uint32_t n = in_.model.layers;
         const std::uint64_t words = std::uint64_t{n} * L.experts;
@@ -216,6 +216,7 @@ public:
         ck(cudaMemsetAsync(counts_, 0, words * 4U, stream), "counts clear");
         ck(cudaStreamSynchronize(stream), "counts sync");
         const std::lock_guard<std::mutex> lock(mu_);  // /api/status reads the receipt from another thread
+        if (filled > context_filled_) context_filled_ = filled;
         const auto t0 = Clock::now();
         if (!seeded_) {
             bool any = false;
@@ -249,12 +250,6 @@ public:
             }
         }
         upload_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    }
-
-    // Highest position written by any session so far (receipt: context actually filled).
-    void note_context(std::uint64_t filled) {
-        const std::lock_guard<std::mutex> lock(mu_);
-        if (filled > context_filled_) context_filled_ = filled;
     }
 
     [[nodiscard]] std::string receipt_json() const {
