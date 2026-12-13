@@ -1,11 +1,15 @@
 #include "strix/known_prompt_chunks.hpp"
+#include "strix/dist/lockstep_generation.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/levers.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -85,8 +89,78 @@ public:
         log.emplace_back(width==32U?'S':'s',position);
     }
 };
+void lockstep_prompt_tests() {
+    using Continuation = strix::dist::lockstep::GreedyContinuation;
+    for (const auto length : {1024U, 1031U, 1040U}) for (const auto last : {1U, 14U}) {
+        std::vector<std::uint32_t> tokens(length);
+        for (unsigned i = 0; i < length; ++i) tokens[i] = i % 16U;
+        tokens.back() = last;
+        strix::KnownPromptChunkRequest plan{tokens, 0, 16, 2048, 4, 15};
+        plan.logical_rows = 1024;
+        plan.tiled_prefill = true;
+        plan.output_policy = strix::KnownWindowOutputPolicy::terminal_row;
+        Rows reference;
+        reference.tiled = true;
+        reference.width = plan.logical_rows;
+        reference.policy = plan.output_policy;
+        Rows paired = reference;
+        Rows tail = paired;
+        tail.width = 16;
+        Rows paired_tail = tail;
+        strix::KnownPromptChunkCursor single(plan, reference, reference);
+        single.set_tail_backend(tail);
+        while (single.advance()) {}
+        const auto terminal = single.frontier();
+        const std::vector<float> logits(terminal.logits.begin(), terminal.logits.end());
+        const auto result = single.finish_greedy();
+        std::ostringstream expected;
+        expected << "\"final_position\":" << result.final_position << ",\"generated_tokens\":[";
+        for (std::size_t i = 0; i < result.generated_tokens.size(); ++i)
+            expected << (i ? "," : "") << result.generated_tokens[i];
+        expected << "]";
+        unsigned ready = 0, rewinds = 0;
+        Continuation continuation(paired, [&](std::uint32_t token, std::uint64_t position) {
+            expect(ready == rewinds + 1U && position >= length, "graph advances only after a complete prompt");
+            return paired.execute_greedy(token, position, 16);
+        }, [&](std::uint32_t pending) {
+            ++ready;
+            expect(pending == result.generated_tokens.front(), "graph receives the single-run first selection");
+        });
+        const auto check_pass = [&] {
+            expect(paired.windows == 1 && paired_tail.windows == tail.windows &&
+                paired.inputs == reference.inputs && paired_tail.inputs == tail.inputs,
+                "lockstep preserves the tile, tail and decode trace without replaying the terminal prompt row");
+        };
+        std::ostringstream out;
+        continuation.run({tokens, 16, 2048, 4, 15}, 2, [&] {
+            check_pass();
+            ++rewinds;
+            paired.inputs.clear();
+            paired_tail.inputs.clear();
+            paired.windows = paired_tail.windows = 0;
+        }, out, [&] {
+            strix::KnownPromptChunkCursor cursor(plan, paired, paired);
+            cursor.set_tail_backend(paired_tail);
+            bool rejected = false;
+            try { (void)Continuation::completed_prompt(cursor); } catch (const std::logic_error&) { rejected = true; }
+            expect(rejected, "an incomplete prompt cannot enter graph decode");
+            while (cursor.advance()) {}
+            const auto frontier = cursor.frontier();
+            expect(std::equal(logits.begin(), logits.end(), frontier.logits.begin(), frontier.logits.end()),
+                "tiled lockstep preserves the single-run terminal logits");
+            return Continuation::completed_prompt(cursor);
+        });
+        check_pass();
+        const auto receipt = out.str();
+        const auto first = receipt.find(expected.str());
+        expect(ready == 2 && rewinds == 1 && first != std::string::npos &&
+            receipt.find(expected.str(), first + 1U) != std::string::npos,
+            "both lockstep passes match all reference IDs, final position and immediate EOS");
+    }
+}
 } // namespace
 int main() {
+    lockstep_prompt_tests();
     {
         Rows backend;
         backend.width=16;backend.tiled=true;backend.policy=strix::KnownWindowOutputPolicy::terminal_row;
