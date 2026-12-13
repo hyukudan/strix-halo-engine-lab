@@ -4,6 +4,7 @@
 // src/hip_deepseek41_prefill_w4a4.inc). Code buffers are a cache: they never decline W4A4 and never take host memory below
 // the shared admission floor (strix::host_memory::floor_bytes).
 #include "strix/ds41_prefill.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/host_memory.hpp"
 #include "strix/lowprec/a4_policy.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
@@ -76,6 +77,16 @@ inline constexpr std::uint8_t kRouteA8 = 0U, kRouteFull = 1U, kRouteGateUp = 2U;
     return kPolicy.act_class(layer, a4::Projection::down) == a4::ActClass::a4 ? kRouteFull : kRouteGateUp;
 }
 [[nodiscard]] constexpr bool policy_layer(std::uint32_t layer) noexcept { return policy_route(layer) != kRouteA8; }
+
+// STRIX_DS41_W4A4_WEIGHT: the weight image rule of the W4A4 layers (gate / up and down). `policy` (default; unset or
+// empty) keeps the model's [moe.a4_policy] weight rule; `mse_s16` takes the 16-level rule of core/iu4a4_rot.hpp (contract
+// dense-iu4a4-rot-v3: weight codes in [-8, 7] with a signed block step, every block error at most the mse_clip one; the
+// kernels and the activation side are unchanged). Read once per process: the step tables are searched once per layer.
+// Two ranks vote it with the D1 fingerprint, so a pair never mixes rules.
+[[nodiscard]] inline bool weight_s16() {
+    static const bool value = ::strix::env_choice("STRIX_DS41_W4A4_WEIGHT", 0U, {"policy", "mse_s16"}) == 1U;
+    return value;
+}
 
 // Vote and execute the same set: mask[l] is the layer's route (kRoute*). An override can remove an A4 layer or move
 // its down to A8, never add A4 work.
