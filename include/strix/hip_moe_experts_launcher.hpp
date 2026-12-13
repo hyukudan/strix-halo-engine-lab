@@ -62,6 +62,8 @@ struct HipMoeExpertsLauncherConfig {
     std::uint32_t a8_envelope_min_rows = 0;
     bool prompt_kquant_bf16_code = false;
     bool prompt_kquant_bf16_activation = false;
+    // kFastPrefillMoeKQuantBf16ActivationDa16 (with the bit above): the packed BF16 h feeds the DA16 FP16 product down.
+    bool prompt_kquant_bf16_activation_da16 = false;
     bool prompt_kquant_wmma_bf16 = false;
     // kFastPrefillMoeW4a4 (explicit, STRIX_MOE_EXPERT_GEMM=w4a4): on that step the shared expert GEMM table may select the
     // integer W4A4 g64 body (Body::grouped_iu4a4) for a layer whose image the loader built (ModelRuntimeBinding::moe_w4a4);

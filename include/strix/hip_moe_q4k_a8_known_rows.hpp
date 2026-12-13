@@ -266,7 +266,9 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // multiple of 8.
 // Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 | 16384 | 32768; unset: 16384). Reserve and enqueue use it.
 unsigned kquant_prompt_pass_rows();
-enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation };
+// Bf16ActivationDa16: packed BF16 SwiGLU rows converted once into the DA16 FP16 image, FP16 product down (a call without
+// the DA16 schedule runs F16Product).
+enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation, Bf16ActivationDa16 };
 // The three routed banks of a layer in a bound rot-lut pack (strix/hip_rot_lut_binding.hpp BoundMatrix; device
 // pointers): tiles of experts x outputs rows, one FP32 scale per row, eight level-table words per expert.
 struct RotLutPromptBank {

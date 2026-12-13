@@ -62,6 +62,8 @@ static_assert(prompt_envelope_supported(12U, 12U, 7U, {2048U, 512U, 256U, 8U}) &
 inline constexpr int kquant_gate_a8_form = 67;
 inline constexpr int kquant_bf16_code_form = 68;
 inline constexpr int kquant_bf16_activation_form = 69;
+// Packed BF16 SwiGLU rows with the DA16 FP16 product down (strix/moe_kquant_activation_plan.hpp).
+inline constexpr int kquant_bf16_activation_da16_form = 70;
 inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-kquant-prefill-v1";
 [[nodiscard]] constexpr bool kquant_down_uses_a8(unsigned down) noexcept { return down == 12U; }
 [[nodiscard]] constexpr bool kquant_gate_a8_supported(unsigned hidden, unsigned intermediate, unsigned experts,
