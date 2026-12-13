@@ -122,15 +122,36 @@ void table_words(const weight::rot_lut::PackMatrix& matrix, std::uint32_t* words
 
 }  // namespace
 
-std::shared_ptr<const BoundMatrix> find_bound(const void* original, std::uint32_t rows, std::uint32_t columns,
-                                              std::uint32_t experts) noexcept {
-    if (bound_count() == 0U || q6p::iu4::suspended() || q6p::iu4::tap_active()) return nullptr;
+namespace {
+// The registered matrix of exactly this shape, whatever the dispatch scope (the callers below decide the scope).
+std::shared_ptr<const BoundMatrix> lookup_bound(const void* original, std::uint32_t rows, std::uint32_t columns,
+                                                std::uint32_t experts) noexcept {
     auto& r = registry();
     const std::lock_guard lock(r.mutex);
     const auto it = r.matrices.find(original);
     if (it == r.matrices.end()) return nullptr;
     const auto& m = *it->second;
     return m.experts == experts && m.expert_rows == rows && m.view.columns == columns ? it->second : nullptr;
+}
+// Suspension depth the innermost PromptWalkScope of this thread declared for its rows (-1: none).
+thread_local int prompt_walk_depth = -1;
+}  // namespace
+
+std::shared_ptr<const BoundMatrix> find_bound(const void* original, std::uint32_t rows, std::uint32_t columns,
+                                              std::uint32_t experts) noexcept {
+    if (bound_count() == 0U || q6p::iu4::suspended() || q6p::iu4::tap_active()) return nullptr;
+    return lookup_bound(original, rows, columns, experts);
+}
+
+PromptWalkScope::PromptWalkScope() noexcept : previous_(prompt_walk_depth) { prompt_walk_depth = q6p::iu4::suspend_depth; }
+PromptWalkScope::~PromptWalkScope() { prompt_walk_depth = previous_; }
+moe_rot_lut_prompt::Scope prompt_scope() noexcept {
+    return {q6p::iu4::suspend_depth, prompt_walk_depth, q6p::iu4::tap_active()};
+}
+std::shared_ptr<const BoundMatrix> find_bound_prompt(const void* original, std::uint32_t rows, std::uint32_t columns,
+                                                     std::uint32_t experts) noexcept {
+    if (bound_count() == 0U || !moe_rot_lut_prompt::lookup_open(prompt_scope())) return nullptr;
+    return lookup_bound(original, rows, columns, experts);
 }
 
 bool registered(const void* original) noexcept {

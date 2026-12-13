@@ -5279,28 +5279,38 @@ static void prompt_h32_image(const HipMoeExpertsLauncherConfig& config, const Mo
 }
 // The pack prompt binding (prompt_rot_lut; strix/moe_rot_lut_prompt_plan.hpp): the three routed banks of the step's
 // layer when they are a bound rot-lut pack the envelope's FP16 tile can run. False keeps the step on its incumbent
-// selection: silently for a layer outside the pack or under suspended dispatch (find_bound answers nothing there),
-// with one strix-decline/v1 row when the layer is bound and the binding cannot take it.
+// selection: silently only for a layer outside the pack; a bound layer the binding does not take writes one
+// strix-decline/v1 row naming why (moe_rot_lut_prompt::step_decision, the host-tested rule this function walks).
+//
+// The lookups are the binding's own (hip_rot_lut::find_bound_prompt): a prompt walk runs its rows inside a reference
+// scope, where find_bound answers nothing, and declares that scope with hip_rot_lut::PromptWalkScope so this step
+// still reaches the pack. An A8 envelope union step (the default prompt organization of an A8 expert configuration)
+// is taken like an exact union step: the pack pass reads only the BF16 rows, routes and route weights of the envelope.
 static bool prompt_rot_lut_banks(const HipMoeExpertsLauncherConfig& config, const ExactKnownRows<>& x, std::uint32_t count,
     RotLutRoutedBanks& owners, moe_q4k_a8::known_rows::RotLutPromptBanks& banks) {
-    if (!config.prompt_rot_lut || x.rows.empty()) return false;
+    if (!config.prompt_rot_lut || x.rows.empty() || hip_rot_lut::bound_count() == 0U) return false;
     const auto& t = x.rows.front().tensors;
-    if (!rot_lut_routed_bound(config, t)) return false;
+    if (t.fused_gate_up) return false;
     const auto find = [&](const RuntimeTensorBinding* b, unsigned rows, unsigned columns) {
-        return hip_rot_lut::find_bound(reinterpret_cast<const void*>(b->address), rows, columns, config.expert_count);
+        return hip_rot_lut::find_bound_prompt(reinterpret_cast<const void*>(b->address), rows, columns, config.expert_count);
     };
     owners = {find(t.gate.runtime, config.intermediate_size, config.hidden_size),
         find(t.up.runtime, config.intermediate_size, config.hidden_size),
         find(t.down.runtime, config.hidden_size, config.intermediate_size)};
-    const char* why = x.a8_rows ? "an A8 envelope union step" :
-        !owners.gate || !owners.up || !owners.down ? "the gate, up and down banks are not all bound" :
-        !owners.gate->tables || !owners.up->tables || !owners.down->tables ? "a bank holds no per-expert level tables" :
-        moe_rot_lut_prompt::refusal({config.hidden_size, config.intermediate_size, config.expert_count, config.top_k},
-            owners.gate->view.bits, owners.up->view.bits, owners.down->view.bits);
-    if (!why && !moe_rot_lut_prompt::rows_admitted(count)) why = "a step outside the envelope's row contract";
-    if (!why && config.prefill_moe_route_prune.active()) why = "route prune";
-    if (why) {
-        hip_rot_lut::record_site_decline("routed_experts", std::string("phase=prefill pack prompt binding: ") + why);
+    moe_rot_lut_prompt::Step step;
+    step.geometry = {config.hidden_size, config.intermediate_size, config.expert_count, config.top_k};
+    step.rows = count;
+    step.registered = hip_rot_lut::registered(reinterpret_cast<const void*>(t.gate.runtime->address));
+    step.gate_bits = owners.gate ? owners.gate->view.bits : 0U;
+    step.up_bits = owners.up ? owners.up->view.bits : 0U;
+    step.down_bits = owners.down ? owners.down->view.bits : 0U;
+    step.tables = owners.gate && owners.up && owners.down && owners.gate->tables && owners.up->tables && owners.down->tables;
+    step.route_prune = config.prefill_moe_route_prune.active();
+    step.a8_union = x.a8_rows;
+    const auto decision = moe_rot_lut_prompt::step_decision(true, hip_rot_lut::prompt_scope(), step);
+    if (!decision.pack) {
+        if (decision.decline)
+            hip_rot_lut::record_site_decline("routed_experts", std::string("phase=prefill pack prompt binding: ") + decision.decline);
         owners = {};
         return false;
     }

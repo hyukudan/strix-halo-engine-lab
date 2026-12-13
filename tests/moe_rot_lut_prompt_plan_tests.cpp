@@ -4,11 +4,16 @@
 //    every step of multi-tile rows of both widths; the 128-row tile's two parts of a step cover the same groups;
 //  - scale: the worst rotated value (16 x the row peak) stays inside FP16 with kRotationHeadroom and overflows with
 //    one bit less (negative control);
-//  - admission, tile choice and launch grids; the stored-release rule names every remaining reader.
+//  - admission, tile choice and launch grids; the stored-release rule names every remaining reader;
+//  - route: the Qwen4 Q4_K route with the bound pack (A8 envelope union steps inside the prompt walk's reference scope,
+//    T 16384 blocks of a 32K prompt and the blocks of an 11.7K prompt) takes every full-T routed step from the pack
+//    (prompt launches > 0), with the undeclared reference scope and the A8-union refusal as negative controls (the two
+//    bypasses that left the receipt at prompt=0), and the scratch reserved at setup holds the pack pass.
 #include "strix/moe_rot_lut_prompt_plan.hpp"
 
 #include "core/iu4r.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -143,6 +148,145 @@ void admission() {
           "identity and switch names");
 }
 
+// A prompt of `tokens` tokens in blocks of at most `block` rows (the walk's full-T steps; a tail keeps its own rows).
+std::vector<unsigned> prompt_blocks(unsigned tokens, unsigned block) {
+    std::vector<unsigned> rows;
+    for (unsigned left = tokens; left != 0U;) {
+        const unsigned n = left < block ? left : block;
+        rows.push_back(n);
+        left -= n;
+    }
+    return rows;
+}
+
+// The CLI prompt walk as the launcher sees it (hip_moe_experts_launcher.hip prompt_rot_lut_banks walks step_decision):
+// one routed full-T step per layer and block. `lookup(scope)`: what the binding's lookups answer in that scope.
+struct Walk {
+    unsigned prompt = 0, stored = 0, silent = 0;
+    const char* first_decline = nullptr;
+};
+Walk walk_prompt(bool binding_on, const plan::Scope& scope, const plan::Geometry& g, unsigned layers, const std::vector<unsigned>& blocks,
+                 unsigned gate_bits, unsigned up_bits, unsigned down_bits, bool a8_union, bool route_prune = false) {
+    Walk w;
+    for (const unsigned rows : blocks)
+        for (unsigned layer = 0; layer < layers; ++layer) {
+            plan::Step step;
+            step.geometry = g;
+            step.rows = rows;
+            step.registered = true;  // the pack binds the gate, up and down banks of every layer (routed_gate/up/down: 40)
+            const bool open = plan::lookup_open(scope);  // hip_rot_lut::find_bound_prompt answers only in an open scope
+            step.gate_bits = open ? gate_bits : 0U;
+            step.up_bits = open ? up_bits : 0U;
+            step.down_bits = open ? down_bits : 0U;
+            step.tables = open;
+            step.route_prune = route_prune;
+            step.a8_union = a8_union;
+            const auto d = plan::step_decision(binding_on, scope, step);
+            if (d.pack) ++w.prompt;
+            else {
+                ++w.stored;
+                if (!d.decline) ++w.silent;
+                else if (!w.first_decline) w.first_decline = d.decline;
+            }
+        }
+    return w;
+}
+
+void qwen4_q4k_route() {
+    // qwen4-35b-a3b: hidden 2048, routed ffn 512, 256 experts, top_k 8, 40 layers. The Q4_K file runs the A8 expert
+    // configuration, so its prompt organization is the A8 envelope union (moe_union=a8-envelope): every routed full-T
+    // step is an A8 union step. The CLI walk holds one reference scope (suspend depth 1) and declares it.
+    const plan::Geometry g{2048U, 512U, 256U, 8U};
+    constexpr unsigned kLayers = 40U;
+    const plan::Scope walk{1, 1, false};        // SuspendScope + PromptWalkScope (apps/hip_decode_token_main.cpp)
+    const plan::Scope undeclared{1, -1, false};  // the walk before the fix: a reference scope nobody declared
+    const plan::Scope golden{2, 1, false};       // a golden replay nested inside the walk
+    const plan::Scope tap{1, 1, true};
+    const plan::Scope open{0, -1, false};        // a walk without a reference scope
+
+    check(plan::lookup_open(walk) && plan::lookup_open(open), "the declared walk scope and an unsuspended thread are open");
+    check(!plan::lookup_open(undeclared) && !plan::lookup_open(golden) && !plan::lookup_open(tap) &&
+              !plan::lookup_open({2, -1, false}) && !plan::lookup_open({1, 0, false}),
+          "an undeclared or nested reference scope and a tap stay closed");
+
+    // 32K prompt (32,768 tokens, T 16384) and the 11.7K prompt, in the pack's width pairs (lut4+6: 4-bit gate / up with a
+    // 4-bit or 6-bit down, and 6-bit gate / up).
+    struct Prompt { unsigned tokens, block; const char* name; };
+    for (const Prompt& prompt : {Prompt{32768U, 16384U, "32K"}, Prompt{11704U, 8192U, "11.7K"}, Prompt{11704U, 16384U, "11.7K one block"},
+                                 Prompt{11704U, 2048U, "11.7K T2048"}}) {
+        const auto blocks = prompt_blocks(prompt.tokens, prompt.block);
+        const auto steps = static_cast<unsigned>(blocks.size()) * kLayers;
+        for (const auto& bits : {std::array<unsigned, 3>{4U, 4U, 4U}, std::array<unsigned, 3>{4U, 4U, 6U}, std::array<unsigned, 3>{6U, 6U, 4U},
+                                 std::array<unsigned, 3>{6U, 6U, 6U}}) {
+            const auto w = walk_prompt(true, walk, g, kLayers, blocks, bits[0], bits[1], bits[2], true);
+            if (w.prompt == 0U || w.prompt != steps || w.stored != 0U) {
+                std::printf("FAIL %s gate %u up %u down %u: prompt=%u of %u steps (%s)\n", prompt.name, bits[0], bits[1], bits[2],
+                            w.prompt, steps, w.first_decline ? w.first_decline : "silent");
+                ++failures;
+            }
+        }
+        // The exact organization (no A8 union) takes the same steps.
+        check(walk_prompt(true, walk, g, kLayers, blocks, 4U, 4U, 6U, false).prompt == steps, "exact union steps run from the pack");
+        check(walk_prompt(true, open, g, kLayers, blocks, 4U, 4U, 6U, true).prompt == steps, "a walk without a reference scope runs from the pack");
+
+        // Negative controls: each bypass keeps every step on the stored experts, and none of them is silent.
+        const auto before = walk_prompt(true, undeclared, g, kLayers, blocks, 4U, 4U, 6U, true);
+        check(before.prompt == 0U && before.stored == steps && before.silent == 0U && before.first_decline != nullptr,
+              "control: an undeclared reference scope gives prompt=0, with a decline record");
+        const auto replay = walk_prompt(true, golden, g, kLayers, blocks, 4U, 4U, 6U, true);
+        check(replay.prompt == 0U && replay.silent == 0U, "control: a nested golden replay reads the stored experts, recorded");
+        const auto tapped = walk_prompt(true, tap, g, kLayers, blocks, 4U, 4U, 6U, true);
+        check(tapped.prompt == 0U && tapped.silent == 0U, "control: a calibration tap reads the stored experts, recorded");
+        const auto pruned = walk_prompt(true, walk, g, kLayers, blocks, 4U, 4U, 6U, true, true);
+        check(pruned.prompt == 0U && pruned.silent == 0U, "control: route prune declines, recorded");
+        const auto mixed = walk_prompt(true, walk, g, kLayers, blocks, 4U, 6U, 4U, true);
+        check(mixed.prompt == 0U && mixed.silent == 0U, "control: gate and up of two widths decline, recorded");
+        const auto off = walk_prompt(false, walk, g, kLayers, blocks, 4U, 4U, 6U, true);
+        check(off.prompt == 0U && off.silent == steps, "switch off: every step keeps the stored experts, no record");
+    }
+
+    // A layer outside the pack is the one silent case; a bound layer with a missing bank or table is recorded.
+    plan::Step step;
+    step.geometry = g;
+    step.rows = 16384U;
+    step.a8_union = true;
+    check(!plan::step_decision(true, walk, step).pack && plan::step_decision(true, walk, step).decline == nullptr,
+          "a layer outside the pack is silent");
+    step.registered = true;
+    step.gate_bits = step.up_bits = 4U;
+    check(!plan::step_decision(true, walk, step).pack && plan::step_decision(true, walk, step).decline != nullptr,
+          "a bound layer without its down bank declines with a record");
+    step.down_bits = 6U;
+    check(!plan::step_decision(true, walk, step).pack && plan::step_decision(true, walk, step).decline != nullptr,
+          "a bound layer without level tables declines with a record");
+    step.tables = true;
+    check(plan::step_decision(true, walk, step).pack && plan::step_decision(true, walk, step).decline == nullptr,
+          "the bound A8 union step of 16384 rows runs from the pack");
+    step.rows = 12U;
+    check(!plan::step_decision(true, walk, step).pack && plan::step_decision(true, walk, step).decline != nullptr,
+          "a step outside the row contract declines with a record");
+
+    // Scratch: the pack pass writes FP32 slot activations. With the binding on the setup reserves that layout whatever
+    // the K-quant selection asked for; the compact BF16 activation layout alone is too small for a pack pass.
+    check(!plan::reserve_compact_activation(true, true) && !plan::reserve_compact_activation(true, false) &&
+              plan::reserve_compact_activation(false, true) && !plan::reserve_compact_activation(false, false),
+          "the binding reserves the FP32 slot layout");
+    namespace pass = strix::moe_prompt_pass;
+    const unsigned pass_rows = pass::kChoices[pass::kDefaultChoice];
+    for (const unsigned rows : {16384U, 8192U, 3512U, 2048U}) {
+        const unsigned chunk = pass::reserved_rows(rows, pass_rows);
+        for (const bool compact_rawdots : {false, true}) {
+            const auto need = pass::envelope_layout(chunk, g.hidden, g.intermediate, g.experts, g.top_k, compact_rawdots, false).bytes;
+            const auto turbo = pass::envelope_layout(chunk, g.hidden, g.intermediate, g.experts, g.top_k, compact_rawdots, true).bytes;
+            const auto reserved = pass::envelope_layout(chunk, g.hidden, g.intermediate, g.experts, g.top_k, compact_rawdots,
+                                                        plan::reserve_compact_activation(true, true)).bytes;
+            check(need <= reserved, "the reserved scratch holds the pack pass");
+            check(turbo <= reserved, "the reserved scratch holds a stored layer's compact pass");
+            check(turbo < need, "control: the compact activation reservation is smaller than the pack pass");
+        }
+    }
+}
+
 void stored_release() {
     plan::StoredReaders r;
     check(plan::stored_release_refusal(r) != nullptr, "default: nothing is released");
@@ -165,6 +309,7 @@ int main() {
     parts();
     headroom();
     admission();
+    qwen4_q4k_route();
     stored_release();
     if (failures == 0) std::printf("moe_rot_lut_prompt_plan_tests: all passed\n");
     return failures == 0 ? 0 : 1;

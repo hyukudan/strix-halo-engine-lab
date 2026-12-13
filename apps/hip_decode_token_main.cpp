@@ -7422,6 +7422,11 @@ static int run_decode_entry(
             // prompt walk does: the plain and the speculative low-bit runs then enter decode from the same state.
             std::optional<strix::q6p::iu4::SuspendScope> prompt_reference_rows;
             prompt_reference_rows.emplace();
+            // The pack prompt binding (STRIX_ROT_LUT_PREFILL with a bound pack) is the one site that reads the pack in
+            // this walk: the routed full-T step looks the pack up at the depth declared here, every other site keeps
+            // the reference weights (strix/moe_rot_lut_prompt_plan.hpp lookup_open).
+            std::optional<strix::hip_rot_lut::PromptWalkScope> prompt_pack_rows;
+            if (!options.product_profile.rot_lut_prompt_identity.empty()) prompt_pack_rows.emplace();
             for (;;) {
                 strix::decode_cli::check_yarn_memory();
                 if (!chunks.advance()) break;
@@ -7431,6 +7436,7 @@ static int run_decode_entry(
                     prefix_state->after_block(session,prompt);
                 }
             }
+            prompt_pack_rows.reset();
             prompt_reference_rows.reset();
             if (session_cache_enabled) std::cerr << "session initial_prefill_ms=" << std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - prefill_start).count() << '\n';

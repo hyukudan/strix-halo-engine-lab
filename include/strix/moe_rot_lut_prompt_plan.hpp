@@ -61,6 +61,64 @@ struct Geometry {
 // Row counts the envelope takes (its rows contract).
 [[nodiscard]] constexpr bool rows_admitted(unsigned rows) noexcept { return rows >= 16U && rows % 8U == 0U; }
 
+// Dispatch scope of the calling thread at a prompt step. A prompt walk runs its rows inside one reference scope
+// (q6p::iu4::SuspendScope: every lossy site reads the stored weights), and the pack lookups of every other site answer
+// nothing there. The pack prompt binding is the explicit exception for the routed step: the walk that opened the
+// reference scope also declares it (hip_rot_lut::PromptWalkScope records the suspension depth of its rows), and the
+// binding's own lookup is open at exactly that depth. A scope nested deeper (a golden replay) and a calibration tap
+// keep it closed, as does a suspension no walk declared.
+struct Scope {
+    int suspend_depth = 0;  // q6p::iu4::suspend_depth of the thread
+    int walk_depth = -1;    // suspension depth a prompt walk declared for its rows (-1: none)
+    bool tap = false;       // a calibration tap is open
+};
+[[nodiscard]] constexpr bool lookup_open(const Scope& s) noexcept {
+    return !s.tap && (s.suspend_depth == 0 || s.suspend_depth == s.walk_depth);
+}
+
+// One full-T prompt step of a layer as the binding sees it. `registered`: the layer's gate bank is in the pack
+// (whatever the scope); the *_bits are the widths the binding's lookup answered (0: no answer).
+struct Step {
+    Geometry geometry{};
+    unsigned rows = 0;
+    bool registered = false;
+    unsigned gate_bits = 0, up_bits = 0, down_bits = 0;
+    bool tables = false;       // every answered bank holds its per-expert level tables
+    bool route_prune = false;  // the route plan drops assignments (the envelope's own refusal)
+    // The step is an A8 envelope union step (the default prompt organization of an A8 expert configuration, e.g. a
+    // Q4_K file): its rows are the BF16 rows, routes and route weights of the envelope, which is all the pack pass
+    // reads, so the binding takes it like an exact union step. Recorded for the receipt only.
+    bool a8_union = false;
+};
+// The decision of a step: the pack takes it, or the incumbent selection keeps it. `decline` names why for the
+// strix-decline/v1 row; null with `pack` false is the one silent case (the binding is off, or the layer is not in
+// the pack). A bound layer the binding does not take always names its reason: a bypass is never silent.
+struct Decision {
+    bool pack = false;
+    const char* decline = nullptr;
+};
+[[nodiscard]] constexpr Decision step_decision(bool binding_on, const Scope& scope, const Step& s) noexcept {
+    if (!binding_on || !s.registered) return {};
+    if (!lookup_open(scope))
+        return {false, scope.tap ? "a calibration tap reads the stored experts" :
+                                   "rows under a reference scope the prompt walk did not declare read the stored experts"};
+    if (s.gate_bits == 0U || s.up_bits == 0U || s.down_bits == 0U) return {false, "the gate, up and down banks are not all bound"};
+    if (!s.tables) return {false, "a bank holds no per-expert level tables"};
+    if (const char* why = refusal(s.geometry, s.gate_bits, s.up_bits, s.down_bits)) return {false, why};
+    if (!rows_admitted(s.rows)) return {false, "a step outside the envelope's row contract"};
+    if (s.route_prune) return {false, "route prune"};
+    return {true, nullptr};
+}
+
+// The envelope scratch is reserved once at setup for the slot layout of the run. The pack pass writes FP32 slot
+// activations (8 bytes per slot value pair), so a run with the binding on reserves that layout even when the K-quant
+// selection asked for the compact BF16 activation image (2 bytes): a compact reservation is smaller than the pack
+// pass needs and every pack step would decline as "not reserved at setup". Stored layers of the same run still use
+// the compact image inside the larger reservation.
+[[nodiscard]] constexpr bool reserve_compact_activation(bool binding_on, bool compact_requested) noexcept {
+    return compact_requested && !binding_on;
+}
+
 // The grouped tile of a pass: 128 rows once it averages 96 assignments per expert, else 64 (the envelope's rule).
 // Tune bits of the tile types: 16 = the FP16 A image, 2 = the 128-row batch-major tile.
 [[nodiscard]] constexpr unsigned tile_rows(unsigned rows, unsigned top_k, unsigned experts) noexcept {

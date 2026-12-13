@@ -18,6 +18,7 @@
 #include "spec/mtp/hip/hip_mtp_window_graph.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "strix/moe_rot_lut_prompt_plan.hpp"
 #include "hip_hc_geometries.hpp"
 #include "hip_prefill_pool.hpp"
 #include "strix/device/hip_completion_wait.hpp"
@@ -1714,7 +1715,9 @@ struct HipKnownPrefixWindow::Impl {
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
                 routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k,
                 routed_config.prompt_kquant_wmma_bf16 && !config.request_scoped_moe_route_bf16,
-                routed_config.prompt_kquant_bf16_activation); });
+                // The pack pass writes FP32 slot activations: with the binding on the scratch holds that layout.
+                moe_rot_lut_prompt::reserve_compact_activation(routed_config.prompt_rot_lut,
+                    routed_config.prompt_kquant_bf16_activation)); });
         // The integer W4A4 body of that step (shared expert GEMM table): its workspace for one pass of prompt rows.
         // The same body rides the fast-prefill MoE (prefill_f16wmma), whose calls carry up to the whole block of rows.
         routed_config.prompt_moe_w4a4=(routed_config.prompt_kquant_wmma||routed_config.prefill_f16wmma)&&

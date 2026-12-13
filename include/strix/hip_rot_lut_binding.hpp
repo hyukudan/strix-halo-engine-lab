@@ -10,13 +10,17 @@
 // the registry still keeps its incumbent launch, so a pack may hold any subset of a model.
 //
 // Suspension. find_bound() returns nothing while q6p::iu4 dispatch is suspended on the calling thread
-// (q6p::iu4::SuspendScope: the exact golden replay) or a calibration tap is open: both read the reference weights.
+// (q6p::iu4::SuspendScope: the exact golden replay, the reference scope of a prompt walk) or a calibration tap is
+// open: both read the reference weights. The one exception is the pack prompt binding (STRIX_ROT_LUT_PREFILL,
+// strix/moe_rot_lut_prompt_plan.hpp): find_bound_prompt() also answers at the suspension depth a prompt walk declared
+// with PromptWalkScope, so the walk's routed full-T steps reach the pack while every other site keeps find_bound().
 //
 // Workspace. The input stage and the batched outputs need device scratch (A8 codes and scales, the contiguous result
 // of a tensor-schedule launch). It is owned here, one arena per stream, allocated on the first launch of a stream and
 // kept until the Residency is destroyed; no caller's temporary buffer grows.
 // Home: shared (HIP backend binding).
 #include "strix/hip_rot_lut_launcher.hpp"
+#include "strix/moe_rot_lut_prompt_plan.hpp"
 #include "strix/weight/rot_lut_binding.hpp"
 
 #include <atomic>
@@ -53,6 +57,22 @@ inline std::atomic<std::uint64_t> bound_matrices{0};
 // The matrix registered for the tensor at `original` when its shape is exactly experts x rows x columns.
 [[nodiscard]] std::shared_ptr<const BoundMatrix> find_bound(const void* original, std::uint32_t rows, std::uint32_t columns,
                                                             std::uint32_t experts = 1U) noexcept;
+
+// The pack prompt binding's lookup (the routed full-T prompt step only): find_bound's answer whenever
+// moe_rot_lut_prompt::lookup_open(prompt_scope()) holds. A prompt walk opens a PromptWalkScope inside its reference
+// scope (after its q6p::iu4::SuspendScope) to declare the suspension depth its rows run at; scopes nest and restore.
+struct PromptWalkScope {
+    PromptWalkScope() noexcept;
+    ~PromptWalkScope();
+    PromptWalkScope(const PromptWalkScope&) = delete;
+    PromptWalkScope& operator=(const PromptWalkScope&) = delete;
+
+private:
+    int previous_;
+};
+[[nodiscard]] moe_rot_lut_prompt::Scope prompt_scope() noexcept;
+[[nodiscard]] std::shared_ptr<const BoundMatrix> find_bound_prompt(const void* original, std::uint32_t rows,
+                                                                   std::uint32_t columns, std::uint32_t experts = 1U) noexcept;
 
 // True when a matrix is registered for the tensor at `original`, whatever its shape and whether or not dispatch is
 // suspended: what a site that cannot run the pack evaluation asks before it records that it keeps its incumbent.

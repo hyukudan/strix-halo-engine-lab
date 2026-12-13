@@ -139,12 +139,25 @@ FP32 accumulation, activation, fail-closed status and ordered merge. What the pa
 Gate and up of one width (4-bit or 6-bit), any down width; hidden and intermediate widths multiples of 256 inside
 the envelope's geometry. The plan, the switch and the identity are in `strix/moe_rot_lut_prompt_plan.hpp`; the
 decoder is `src/moe_core/grouped_rot_lut_f16.hpp` and the kernels `src/moe_core/hip_moe_rot_lut_f16_prefill.inc`.
-The binding reserves the envelope's scratch at setup whether or not the K-quant envelope itself is selected.
+The binding reserves the envelope's scratch at setup whether or not the K-quant envelope itself is selected, and
+always in the FP32 slot layout its pass writes (`reserve_compact_activation`): a run whose K-quant selection asks for
+the compact BF16 activation image keeps that image for its stored layers inside the larger reservation.
 
-A step the binding does not take keeps the stored experts and writes one `strix-decline/v1` record: a step under 16
-rows or not a multiple of 8 rows, route prune, mixed gate / up widths, a geometry outside the contract, a scratch
-that was reserved for another slot layout. Rows under the reference scope and a calibration tap never reach the
-pack. The receipt counts the steps that ran from the pack as `"prompt"` beside the other launch counters.
+Reach. A prompt walk runs its rows inside one reference scope, where every other site of the pack answers nothing
+and reads the stored weights. The single-request prompt walk declares that scope to the binding
+(`hip_rot_lut::PromptWalkScope`), and the binding's own lookup (`find_bound_prompt`, rule `lookup_open`) answers at
+exactly the declared depth, so the routed full-T steps of the walk reach the pack while the shared expert, dense rows
+and head of the same walk keep the stored weights. An A8 envelope union step (the default prompt organization of an
+A8 expert configuration such as a Q4_K file) is taken like an exact union step: the pack pass reads only the BF16
+rows, routes and route weights of the envelope. A reference scope no walk declared (the speculative prompt walk with
+its golden replay), a scope nested deeper and a calibration tap keep the lookup closed.
+
+A step of a bound layer the binding does not take keeps the stored experts and writes one `strix-decline/v1` record
+naming why (`step_decision`): a closed lookup (above), a step under 16 rows or not a multiple of 8 rows, route prune,
+mixed gate / up widths, a missing bank or level table, a geometry outside the contract, an envelope that did not
+admit the step. Only a layer outside the pack is silent. The receipt counts the steps that ran from the pack as
+`"prompt"` beside the other launch counters; with the switch on, a bound pack and `"prompt":0`, the decline records
+name the reason.
 
 The results differ in bits from the stored-weight prompt step (other weights, FP16 operands), so the form has its
 own identity, `moe-rotlut-f16-prompt-v1`, and is unqualified: no device run, no gate run, no timing.
@@ -159,7 +172,7 @@ of the same session read them:
 |---|---|
 | Prompt prefill (the shared expert and dense prompt rows; every prompt MoE form without `STRIX_ROT_LUT_PREFILL=1`) | routed banks, shared expert, dense |
 | With `STRIX_ROT_LUT_PREFILL=1`: prompt steps the binding declines (short or ragged steps, route prune, table above) | routed banks |
-| Rows under the reference scope and a calibration tap | every bound tensor |
+| Rows under the reference scope and a calibration tap (with `STRIX_ROT_LUT_PREFILL=1`: except the routed full-T steps of a declared prompt walk) | every bound tensor |
 | A decode step the pack declines (table above, one `strix-decline/v1` record each) | the declining site's tensor |
 | The speculative drafter that shares the target's head | vocabulary head |
 
