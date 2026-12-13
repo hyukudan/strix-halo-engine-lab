@@ -441,7 +441,7 @@
 {"src/xport/channel_device.hpp", 0x8e2c962ad7e8fdb1ULL},
 {"src/xport/channel_hip.hpp", 0xd60311667e42de7aULL},
 {"src/xport/channel_impl.hip", 0xf30ce9ceb2802e95ULL},
-{"src/xport/channel_publish_hip.hpp", 0xbeb61d9e11b352e7ULL},
+{"src/xport/channel_publish_hip.hpp", 0x1adf17a3bdcbfc07ULL},
 {"src/xport/channel_wait.hpp", 0xa4e81e861b97e78fULL},
 {"src/xport/communicator_backend.hpp", 0xd1ff9d8099ca168fULL},
 {"src/xport/crc32c_fold.hpp", 0xf655a5aebe618ad8ULL},

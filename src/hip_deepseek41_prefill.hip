@@ -4544,8 +4544,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const auto a8 = ::strix::fast_profile::layer_ranges(m.options.layers, [&](unsigned l) { return !w4a4_layer[l]; });
             // cached_layers: this run's layers with resident codes; cache_hits: those that needed no encode this run
             std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u "
-                                 "cached_layers=%u cache_hits=%u a8_layers=%s w4a4_mask=%llx down_a8_mask=%llx weight=%s
-",
+                                 "cached_layers=%u cache_hits=%u a8_layers=%s w4a4_mask=%llx down_a8_mask=%llx weight=%s\n",
                          on, m.options.layers - on, timing.encodes, timing.encode_ms, timing.steps_ms, w4a4_min, timing.capacity, T,
                          m.w4a4_routed->cached_layers(w4a4_layer), timing.cache_hits, a8.c_str(),
                          static_cast<unsigned long long>(result.w4a4_mask), static_cast<unsigned long long>(down_a8),
