@@ -9,11 +9,18 @@
 // from the step start (one shared AttentionScratch for every layer; each row's arithmetic does not depend on the piece:
 // projections, norms and the attend are per row, the compressor pools any closing group, an MLA launch splits at the
 // dense-list bound), the FFN site over every row of the step at once.
+// Step graphs: every decode / verify step's layers (the pure-GPU region between the embed upload or seam upload and the
+// seam download or head, so no host or socket call is captured) run through the rank's StepGraphCache
+// (step_graph_cache.hpp): captured, updated in place under their launch-topology key, launched once.
 #include "ernie/hip/attention_device.hpp"
 #include "ernie/hip/block_device.hpp"
 #include "ernie/hip/device_weights.hpp"
 #include "ernie/hip/ffn_device.hpp"
+#include "ernie/hip/step_graph_cache.hpp"
+#include "ernie/hip/step_graph_hip.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/ernie/serve_slots.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/profiles/ernie.hpp"
 #include "xport/hip_pipe_staging.hpp"
 
@@ -21,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <stdexcept>
@@ -129,6 +137,13 @@ public:
     using Observer = std::function<void(unsigned layer, const float* attention, const float* block, unsigned rows)>;
     using SlotObserver = std::function<void(unsigned slot, unsigned layer, const float* attention, const float* block,
                                             unsigned rows)>;
+    // The host cursors of a draft observer (the drafter's tap write positions) around a recorded step: saved before the
+    // capture, restored when the runtime refused it, so the eager rerun writes the taps where the capture would have.
+    struct DraftCheckpoint {
+        std::function<void()> save, restore;
+        explicit operator bool() const { return save && restore; }
+    };
+    [[nodiscard]] bool clocked() const { return clock_ != nullptr; }
     // Runs the rank's layers on rows [rows][4][4096] at `position`, in place in streams().
     void layers(unsigned rows, unsigned position, hipStream_t s, const Observer& observe = {}) {
         for (unsigned i = 0; i < last_ - first_; ++i) {
@@ -237,11 +252,15 @@ public:
         // whole prompt step: its rows (logits rows x vocab FP32) are sized by those, not by kMaxRows.
         if (rank_ == 1U || local) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
         check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "stream");
+        graph_backend_.bind(stream_, rank_);
         check(hipDeviceSynchronize(), "load sync");
     }
     HipRank(const HipRank&) = delete;
     HipRank& operator=(const HipRank&) = delete;
     ~HipRank() {
+        if (stream_) (void)hipStreamSynchronize(stream_);
+        report_graphs();
+        graphs_.clear();  // the executables go before the stream they launch on
         if (head_input_) (void)hipFree(head_input_);
         if (stream_) (void)hipStreamDestroy(stream_);
     }
@@ -249,14 +268,14 @@ public:
     void local_groups(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
                       std::span<const std::uint32_t> ids, bool prompt, bool final, pair::ServeReply& reply) {
         embed_upload(ids);
-        forward_.grouped_layers(plan, static_cast<unsigned>(ids.size()), separate_ffn_, stream_, slot_draft_observer_);
+        run_grouped(plan, static_cast<unsigned>(ids.size()), prompt, slot_draft_observer_);
         serve_head(plan, groups, prompt, final, reply);
     }
     std::span<const float> lead_group(std::span<const session::SlotBook::Group> plan,
                                       std::span<const std::uint32_t> ids) {
         const auto rows = static_cast<unsigned>(ids.size());
         embed_upload(ids);
-        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, {});
+        run_grouped(plan, rows, false, {});
         return download_rows(rows);
     }
     void follow_group(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
@@ -265,7 +284,7 @@ public:
         if (seam.size() != std::size_t{rows} * kFlat) throw std::invalid_argument("ernie rank: grouped seam extent");
         check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(rows), hipMemcpyHostToDevice, stream_),
               "decode round seam upload");
-        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, slot_draft_observer_);
+        run_grouped(plan, rows, false, slot_draft_observer_);
         serve_head(plan, groups, false, true, reply);
     }
     std::size_t image_bytes(unsigned rows) const { return forward_.image_bytes(rows); }
@@ -296,6 +315,10 @@ public:
         };
     }
     void observe_slot_drafts(RankForward::SlotObserver observer) { slot_draft_observer_ = std::move(observer); }
+    // The draft observer's host cursors (RankDsparkBinding); without one a step with a draft observer is not recorded.
+    void checkpoint_drafts(RankForward::DraftCheckpoint checkpoint) { draft_checkpoint_ = std::move(checkpoint); }
+    // The rank's step graphs (counters of the strix-ernie-step-graphs/v1 receipt).
+    [[nodiscard]] const graph::CacheStats& graph_stats() const { return graphs_.stats(); }
     void read_embedding(std::uint32_t id, std::span<float> row) {
         w_.host().read(draft_tensors::embedding, row, std::size_t{id} * kHidden);
     }
@@ -319,15 +342,17 @@ public:
     //   in streams(), and on the last window the head on the window's last row (logits to the host, read by head_logits()).
     //   seam: the window's residual rows (streams(), rows x 65,536 B) <-> the frame's staging, on this rank's stream.
     // The probe's seam rows are those of the first window (the seam digest of the prompt).
-    layers::StageOps stage_ops(unsigned chat) {
+    // base: the position of the pipeline's first row (a lane resumed on its retained prefix, pair::prefill_prompt; the
+    // caller rewound the lane to base). 0 = a whole prompt from position 0.
+    layers::StageOps stage_ops(unsigned chat, std::uint32_t base = 0U) {
         layers::StageOps ops;
         ops.row_bytes = seam_bytes(1U);
-        ops.forward = [this, chat](std::span<const std::uint32_t> ids, const layers::Window& w, bool head) {
-            const pair::StepInfo info{chat, w.start, w.rows, w.start == 0U};
+        ops.forward = [this, chat, base](std::span<const std::uint32_t> ids, const layers::Window& w, bool head) {
+            const pair::StepInfo info{chat, base + w.start, w.rows, base + w.start == 0U};
             const bool probed = probe_.seam && info.first;
             if (rank_ == 0U) embed_upload(ids);
             else if (probed) probe_.seam(info, download_rows(w.rows));
-            run_layers(info, w.rows);
+            run_layers(info, w.rows, true);
             if (rank_ == 0U && probed) probe_.seam(info, download_rows(w.rows));
             if (head) {
                 if (!head_) throw std::logic_error("ernie rank: only rank 1 has the head");
@@ -451,18 +476,87 @@ private:
         run_layers(info, info.rows);
         check(head_->rows(forward_.streams(), info.rows, stream_), "head");
     }
-    void run_layers(const pair::StepInfo& info, unsigned rows) {
+    // One lane's step (a decode row or a verify window; prompt: a prompt-pipeline window, never recorded).
+    void run_layers(const pair::StepInfo& info, unsigned rows, bool prompt = false) {
         if (probe_.begin) probe_.begin(info);
-        if (slot_draft_observer_) {
-            forward_.layers(rows, info.position, stream_, [&](unsigned layer, const float* attention, const float* block,
-                                                             unsigned count) {
-                if (probe_.observer) probe_.observer(layer, attention, block, count);
-                slot_draft_observer_(active_slot_, layer, attention, block, count);
-            });
-        } else {
-            forward_.layers(rows, info.position, stream_, probe_.observer);
-        }
+        const graph::GroupRows group{active_slot_, info.position, rows};
+        const auto groups = prompt ? std::span<const graph::GroupRows>{} : std::span<const graph::GroupRows>(&group, 1U);
+        run_step(groups, static_cast<bool>(slot_draft_observer_), [&] {
+            if (slot_draft_observer_) {
+                forward_.layers(rows, info.position, stream_, [&](unsigned layer, const float* attention,
+                                                                 const float* block, unsigned count) {
+                    if (probe_.observer) probe_.observer(layer, attention, block, count);
+                    slot_draft_observer_(active_slot_, layer, attention, block, count);
+                });
+            } else {
+                forward_.layers(rows, info.position, stream_, probe_.observer);
+            }
+        }, [&] { forward_.rewind(info.position); });
         if (probe_.end) probe_.end();
+    }
+    // A grouped round (lane groups at their own positions; rows = all rows of the round).
+    void run_grouped(std::span<const session::SlotBook::Group> plan, unsigned rows, bool prompt,
+                     const RankForward::SlotObserver& draft) {
+        group_rows_.clear();
+        if (!prompt)
+            for (const auto& group : plan) group_rows_.push_back({group.slot, group.pos0, group.rows});
+        run_step(group_rows_, static_cast<bool>(draft),
+                 [&] { forward_.grouped_layers(plan, rows, separate_ffn_, stream_, draft); },
+                 [&] {
+                     for (const auto& group : plan) {
+                         forward_.select_slot(group.slot);
+                         forward_.rewind(group.pos0);
+                     }
+                 });
+    }
+    // The step through the rank's graph cache. rewind: back to the step's first position on every lane of the step (a
+    // refused capture advanced the attention frontiers on the host; its device launches never ran).
+    template <class Work, class Rewind>
+    void run_step(std::span<const graph::GroupRows> groups, bool taps, Work&& work, Rewind&& undo) {
+        graph::StepInput in;
+        in.first_layer = first_;
+        in.last_layer = last_;
+        in.groups = groups;
+        in.separate_ffn = separate_ffn_;
+        in.taps = taps;
+        in.host_taps = host_taps_;
+        in.taps_checkpoint = static_cast<bool>(draft_checkpoint_);
+        in.clock = forward_.clocked();
+        in.probe = probe_.begin || probe_.observer || probe_.end;
+        in.enabled = graphs_.enabled();
+        in.epoch = ::strix::serve::launch_epoch();
+        const auto plan = graph::plan_step(in);
+        const bool checkpoint = plan.records() && taps;
+        if (checkpoint) draft_checkpoint_.save();
+        (void)graphs_.run(plan, step_route(groups), work, [&] {
+            undo();
+            if (checkpoint) draft_checkpoint_.restore();
+        });
+    }
+    // plain: one lane's decode row; cohort: a decode round of several lanes; resident_verify: any verify window.
+    static ::strix::exec::GraphRoute step_route(std::span<const graph::GroupRows> groups) {
+        using ::strix::exec::GraphRoute;
+        if (!std::ranges::all_of(groups, [](const graph::GroupRows& group) { return group.rows == 1U; }))
+            return GraphRoute::resident_verify;
+        return groups.size() == 1U ? GraphRoute::plain : GraphRoute::cohort;
+    }
+    void report_graphs() const {
+        const auto& stats = graphs_.stats();
+        if (stats.steps == 0U) return;
+        const auto& lru = graphs_.lru();
+        std::string why;
+        for (std::size_t i = 1; i < stats.declines.size(); ++i) {
+            if (stats.declines[i] == 0U) continue;
+            if (!why.empty()) why += ',';
+            why += std::string(graph::decline_names[i]) + ':' + std::to_string(stats.declines[i]);
+        }
+        const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        std::fprintf(stderr, "strix-ernie-step-graphs/v1 rank=%u enabled=%d steps=%llu captures=%llu launches=%llu "
+                     "updates=%llu recaptures=%llu evictions=%llu refusals=%llu warmups=%llu eager=%llu keys=%zu/%zu "
+                     "eager_why=%s\n", rank_, graphs_.enabled() ? 1 : 0, u(stats.steps), u(stats.captures),
+                     u(stats.launches), u(stats.updates), u(stats.update_failures + lru.recaptures), u(lru.evictions),
+                     u(stats.refusals), u(stats.warmups), u(stats.eager), graphs_.size(), graphs_.limit(),
+                     why.empty() ? "-" : why.c_str());
     }
     unsigned rank_;
     unsigned active_slot_ = 0U;
@@ -476,6 +570,12 @@ private:
     hipStream_t stream_ = nullptr;
     float* head_input_ = nullptr;
     std::vector<float> host_rows_, prompt_logits_, id_logits_;
+    // Step graphs: declared last, so the executables are destroyed first (after the destructor's stream fence).
+    RankForward::DraftCheckpoint draft_checkpoint_;
+    bool host_taps_ = ::strix::envcfg::flag("STRIX_ERNIE_DSPARK_HOST_TAPS", false);  // the binding's diagnostic switch
+    std::vector<graph::GroupRows> group_rows_;
+    graph::HipStepGraphBackend graph_backend_;
+    graph::StepGraphCache<graph::HipStepGraphBackend> graphs_{graph_backend_, ::strix::serve::forward_graphs_enabled()};
 };
 
 }  // namespace strix::ernie::device

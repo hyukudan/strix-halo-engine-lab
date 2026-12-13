@@ -96,17 +96,39 @@ runs all 43 layers and the head; one cohort round is one grouped device pass: th
 KV history and positions, the FFN and the head share the packed rows. Prompts that fit one native window share a pass
 (`STRIX_SERVE_PREFILL_GROUP=auto|0`). The pair keeps the per-lane protocol above; it is not changed by this mode.
 
-`--prefix-cache on|off` (default on) keeps aligned resident prompt and committed reply prefixes on one node
-(`--world 1`, exact KV rows). The layer pair (`--world 2`) carries nothing between requests: the option has no effect
-there, startup prints `ernie: prefix_cache off (world 2)` (a warning when `--prefix-cache on` was given), and
-`--print-effective-config` (`prefix_cache`, `prefix_cache_reason`, `prefix_cache_requested`) and `/v1/capabilities`
-(`prefix_cache.active`, `prefix_cache.reason`) report it. `--session-cache-mb N`
+`--prefix-cache on|off` (default on) keeps aligned resident prompt and committed reply prefixes (exact KV rows) on one
+node (`--world 1`) and on the layer pair (`--world 2`). On the pair both ranks keep each lane's attention rows after its
+request; rank 0 keeps the tokens of those rows and certifies the common prefix of the lane's next prompt (cut to the
+128-row compressor group, the last prompt row always prefilled, `pair::retained_prefix_rows`). That request opens with
+`CohortOp::resume`: both ranks rewind the lane to the retained rows (rank 1 refuses more rows than its own record of the
+lane), and only the suffix crosses the link and runs the prompt pipeline, from that position. The mode is part of the
+cohort hello (`pair::agree_cohort`): match `--prefix-cache` on both ranks. The model drafter of a resumed lane starts when
+its draft window lies in the suffix (`FollowerDraft::resume`), else that request runs without it. The tensor-parallel
+pair (`--pair-layout tensor`) and approximate prefill (`--decoded-tile`, `--prompt-e4m3-f16`, W4A4 prefill) carry
+nothing: startup prints `ernie: prefix_cache off (tensor layout)` / `(approximate prefill)` (a warning when
+`--prefix-cache on` was given), and `--print-effective-config` (`prefix_cache`, `prefix_cache_reason`,
+`prefix_cache_requested`) and `/v1/capabilities` (`prefix_cache.active`, `prefix_cache.reason`) report it. `--session-cache-mb N`
 enables bounded RAM snapshots for requests with a `session` ID, and the shared session CLI moves a snapshot to disk
 (`--session-prompt PROMPT.u32 --session-save DIR`, then `--session-load DIR --session-suffix SUFFIX.u32 --session-output
 OUT`). Reuse restarts at a 128-row compressor boundary and replays the tail; the DSpark taps of slot zero are not restored.
 Both options, and the exact-KV requirement (no `--decoded-tile`), apply to `--world 1` only. While either is
 active, a prefill tile admitted as a provisional tier cell is declined on that node by name.
 An explicit `--decoded-tile 1` keeps its effect and reports reuse off.
+
+### Step graphs
+
+On both ranks of the layer pair and on one node, the layers of each decode and verify step (the region between the
+embed or seam upload and the seam download or head, so no host or link call) are stream-captured and run as one HIP
+graph (`src/ernie/hip/step_graph_cache.hpp`, plan `step_graph_plan.hpp`). Executables are cached under the step's
+launch topology (64 keys). The positions and slot pointers of each step reach a cached executable through
+`hipGraphExecUpdate`. When the runtime refuses an update, the executable is discarded and the new capture is
+instantiated, so stale arguments are never launched. EXACT keeps every bit: the same kernels run with the same arguments
+in the same order. A key runs eagerly the first time it is seen. When a capture is refused, the host frontiers and
+drafter tap cursors are rewound and the step runs eagerly. Prompt windows, step clocks, native-rank probes and
+`STRIX_ERNIE_DSPARK_HOST_TAPS` steps are not recorded. `STRIX_SERVE_FORWARD_GRAPHS=0` turns the graphs off.
+Rank 0 counts in `strix-route-counters/v1` (`graphs.plain` one-lane decode, `graphs.cohort` decode rounds,
+`graphs.resident_verify` verify windows). Each rank prints `strix-ernie-step-graphs/v1` at exit. The tensor-parallel
+pair is not recorded: its layers exchange over the link.
 
 ## Tensor-parallel pair over HTTP (`--pair-layout tensor`)
 
