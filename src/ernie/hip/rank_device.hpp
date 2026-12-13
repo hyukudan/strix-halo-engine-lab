@@ -319,11 +319,13 @@ public:
     //   in streams(), and on the last window the head on the window's last row (logits to the host, read by head_logits()).
     //   seam: the window's residual rows (streams(), rows x 65,536 B) <-> the frame's staging, on this rank's stream.
     // The probe's seam rows are those of the first window (the seam digest of the prompt).
-    layers::StageOps stage_ops(unsigned chat) {
+    // base: the position of the pipeline's first row (a lane resumed on its retained prefix, pair::prefill_prompt; the
+    // caller rewound the lane to base). 0 = a whole prompt from position 0.
+    layers::StageOps stage_ops(unsigned chat, std::uint32_t base = 0U) {
         layers::StageOps ops;
         ops.row_bytes = seam_bytes(1U);
-        ops.forward = [this, chat](std::span<const std::uint32_t> ids, const layers::Window& w, bool head) {
-            const pair::StepInfo info{chat, w.start, w.rows, w.start == 0U};
+        ops.forward = [this, chat, base](std::span<const std::uint32_t> ids, const layers::Window& w, bool head) {
+            const pair::StepInfo info{chat, base + w.start, w.rows, base + w.start == 0U};
             const bool probed = probe_.seam && info.first;
             if (rank_ == 0U) embed_upload(ids);
             else if (probed) probe_.seam(info, download_rows(w.rows));

@@ -97,6 +97,18 @@ public:
                 embedding_ = {};
             },
             [this, lane](bool live) { if (!live) detach(lane); },
+            // A lane resumed at `base` (pair prefix reuse): the forward revisits only rows [base, prompt). The drafter
+            // reads the last kWindow rows' taps, so it starts when they all lie in the suffix; else it stays off.
+            [this, lane](std::uint32_t prompt, std::uint32_t base) {
+                auto& state = lanes_[lane];
+                state.first = prompt > kWindow ? prompt - kWindow : 0U;
+                state.binding.reset(state.first);
+                state.write = base;  // the taps of the suffix rows land at their absolute positions (write_taps)
+                state.live = prompt != 0U && base <= state.first && state.binding.can_draft(prompt);
+                if (state.live) attach();
+                else detach(lane);
+                return state.live;
+            },
         };
     }
 

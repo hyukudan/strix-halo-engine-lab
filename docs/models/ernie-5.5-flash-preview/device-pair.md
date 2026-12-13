@@ -96,11 +96,18 @@ runs all 43 layers and the head; one cohort round is one grouped device pass: th
 KV history and positions, the FFN and the head share the packed rows. Prompts that fit one native window share a pass
 (`STRIX_SERVE_PREFILL_GROUP=auto|0`). The pair keeps the per-lane protocol above; it is not changed by this mode.
 
-`--prefix-cache on|off` (default on) keeps aligned resident prompt and committed reply prefixes on one node
-(`--world 1`, exact KV rows). The layer pair (`--world 2`) carries nothing between requests: the option has no effect
-there, startup prints `ernie: prefix_cache off (world 2)` (a warning when `--prefix-cache on` was given), and
-`--print-effective-config` (`prefix_cache`, `prefix_cache_reason`, `prefix_cache_requested`) and `/v1/capabilities`
-(`prefix_cache.active`, `prefix_cache.reason`) report it. `--session-cache-mb N`
+`--prefix-cache on|off` (default on) keeps aligned resident prompt and committed reply prefixes (exact KV rows) on one
+node (`--world 1`) and on the layer pair (`--world 2`). On the pair both ranks keep each lane's attention rows after its
+request; rank 0 keeps the tokens of those rows and certifies the common prefix of the lane's next prompt (cut to the
+128-row compressor group, the last prompt row always prefilled, `pair::retained_prefix_rows`). That request opens with
+`CohortOp::resume`: both ranks rewind the lane to the retained rows (rank 1 refuses more rows than its own record of the
+lane), and only the suffix crosses the link and runs the prompt pipeline, from that position. The mode is part of the
+cohort hello (`pair::agree_cohort`): match `--prefix-cache` on both ranks. The model drafter of a resumed lane starts when
+its draft window lies in the suffix (`FollowerDraft::resume`), else that request runs without it. The tensor-parallel
+pair (`--pair-layout tensor`) and approximate prefill (`--decoded-tile`, `--prompt-e4m3-f16`, W4A4 prefill) carry
+nothing: startup prints `ernie: prefix_cache off (tensor layout)` / `(approximate prefill)` (a warning when
+`--prefix-cache on` was given), and `--print-effective-config` (`prefix_cache`, `prefix_cache_reason`,
+`prefix_cache_requested`) and `/v1/capabilities` (`prefix_cache.active`, `prefix_cache.reason`) report it. `--session-cache-mb N`
 enables bounded RAM snapshots for requests with a `session` ID, and the shared session CLI moves a snapshot to disk
 (`--session-prompt PROMPT.u32 --session-save DIR`, then `--session-load DIR --session-suffix SUFFIX.u32 --session-output
 OUT`). Reuse restarts at a 128-row compressor boundary and replays the tail; the DSpark taps of slot zero are not restored.
