@@ -1,10 +1,13 @@
 // ERNIE DSpark on the shared DSpark binding (include/strix/spec/dspark_block_forward.hpp) on a synthetic deterministic target: the tap mean,
 // the Markov readout order, the accept rule, the committed-context order, and the whole shared speculation loop
-// (ParallelBlockDrafter + BlockDrafter + BlockSpeculator) emitting exactly the plain greedy ids whatever the drafter gets right.
+// (ParallelBlockDrafter + BlockDrafter + BlockSpeculator) emitting exactly the plain greedy ids whatever the drafter gets right,
+// and the lane form (draft_lanes, strix/ernie/dspark_lanes.hpp) giving every lane its one-lane proposals.
 #include "strix/ernie/draft.hpp"
+#include "strix/ernie/dspark_lanes.hpp"
 #include "strix/spec/dspark/dspark_block_forward.hpp"
 #include "strix/spec/block/block_drafter.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +20,7 @@ namespace {
 namespace ds = strix::spec::dspark;
 constexpr unsigned kHidden = 4096U, kStreams = 4U, kTapWidth = 3U * kHidden;  // ERNIE tap shape
 namespace sp = strix::spec;
+namespace ernie_lanes = strix::ernie::dspark_lanes;
 
 #define DS_CHECK(c, ...) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
     std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); std::exit(1); } } while (0)
@@ -168,6 +172,182 @@ void test_declaration() {
     DS_CHECK(e::dspark_taps[0] == 40 && e::dspark_taps[1] == 41 && e::dspark_taps[2] == 42, "taps");
     DS_CHECK(e::dspark_block_policy.fill_token == 1024U, "noise token");
 }
+
+// draft_lanes (strix/ernie/dspark_lanes.hpp): the proposals of several lanes in shared block passes equal each lane's
+// one-lane proposals (the hooks' ParallelBlockDrafter over the lane's BlockForwardBinding) for C1 / C2 / C4 / C8 at any
+// number of lanes per pass, every lane's committed context reaches only its own rings, and a pass runs only the lanes
+// it was given. The fake device's block result depends on the lane's projected context, its anchor position, its block
+// ids and its anchor row, and each Markov pick on (that result, the row, the previous pick): a lane read from another
+// lane's block, ring or chain, or out of row order, changes the ids.
+struct LaneDevice {
+    explicit LaneDevice(unsigned slots, unsigned per_pass = 1U)
+        : per_pass_(per_pass), taps(slots, std::vector<std::uint64_t>(127U, 0U)), rings(slots) {}
+    unsigned per_pass_, active = 0;
+    std::vector<std::vector<std::uint64_t>> taps;   // [slot][position]: the target's tap rows (device slots)
+    std::vector<std::vector<std::uint64_t>> rings;  // [slot]: the rows projected into the lane's draft rings
+    std::vector<std::uint64_t> blocks;              // the last pass: one block state per lane
+    std::span<const float> embedding;               // the one-lane form's anchor row (the binding's embedding swap)
+    std::uint64_t run_block_calls = 0, run_lanes_calls = 0, select_calls = 0, widest_pass = 0, appended = 0;
+
+    [[nodiscard]] unsigned pass_lanes() const { return per_pass_; }
+    void select_slot(unsigned slot) { active = slot; }
+    void append_context(unsigned first, unsigned rows) {
+        auto& ring = rings.at(active);
+        DS_CHECK(first == ring.size(), "slot %u: context append at %u, have %zu", active, first, ring.size());
+        for (unsigned r = 0; r < rows; ++r) ring.push_back(taps.at(active).at(first + r));
+        appended += rows;
+    }
+    std::uint64_t block_state(unsigned slot, std::span<const std::uint32_t> ids, unsigned anchor,
+                              std::span<const float> row) const {
+        const auto& ring = rings.at(slot);
+        DS_CHECK(anchor == ring.size(), "slot %u: block at %u with %zu context rows", slot, anchor, ring.size());
+        DS_CHECK(ids.size() == 7U && row.size() == 2U, "block shape");
+        std::uint64_t h = mix(anchor + 1ULL);
+        for (const auto v : ring) h = mix(h ^ v);
+        for (const auto id : ids) h = mix(h * 31ULL + id);
+        return mix(h ^ static_cast<std::uint64_t>(row[0]) ^ (static_cast<std::uint64_t>(row[1]) << 20U));
+    }
+    static std::uint32_t pick(std::uint64_t state, unsigned row, std::uint32_t prev) {
+        return static_cast<std::uint32_t>(mix(state + row * 0x9e3779b97f4a7c15ULL + prev) % 50000U);
+    }
+    // the one-lane form (BlockForwardBinding::forward)
+    void run_block(std::span<const std::uint32_t> ids, unsigned anchor) {
+        ++run_block_calls;
+        blocks.assign(1U, block_state(active, ids, anchor, embedding));
+    }
+    std::uint32_t select(unsigned row, std::uint32_t prev) {
+        ++select_calls;
+        return pick(blocks.at(0), row, prev);
+    }
+    // the lane form
+    void run_lanes(std::span<const ernie_lanes::LaneBlock> lanes) {
+        DS_CHECK(!lanes.empty() && lanes.size() <= per_pass_, "pass of %zu lanes, %u per pass", lanes.size(), per_pass_);
+        ++run_lanes_calls;
+        widest_pass = std::max<std::uint64_t>(widest_pass, lanes.size());
+        blocks.clear();
+        for (const auto& lane : lanes) blocks.push_back(block_state(lane.slot, lane.ids, lane.anchor_position, lane.anchor_row));
+    }
+    void select_lanes(std::span<const unsigned> which, unsigned row, std::span<const std::uint32_t> prev,
+                      std::span<std::uint32_t> out) {
+        ++select_calls;
+        DS_CHECK(!which.empty() && which.size() == prev.size() && which.size() == out.size(), "select shape");
+        for (std::size_t i = 0; i < which.size(); ++i) out[i] = pick(blocks.at(which[i]), row, prev[i]);
+    }
+};
+
+using LaneBinding = ds::BlockForwardBinding<LaneDevice>;
+
+struct LaneRig {
+    LaneRig(unsigned slots, unsigned per_pass) : device(slots, per_pass) {
+        bindings.reserve(slots);
+        for (unsigned s = 0; s < slots; ++s) bindings.emplace_back(device, strix::ernie::dspark_block_policy, 127U);
+    }
+    LaneDevice device;
+    std::vector<LaneBinding> bindings;
+    // The target commits `rows` rows of lane `slot` (tap rows written first, as the follower's observer does).
+    void commit(unsigned slot, unsigned rows, std::uint64_t seed) {
+        const auto first = bindings[slot].committed_rows();
+        for (unsigned r = 0; r < rows; ++r) device.taps[slot][first + r] = mix(seed * 977ULL + slot * 131ULL + first + r);
+        bindings[slot].committed(rows, first);
+    }
+};
+
+void test_lanes_equal_one_lane() {
+    const auto policy = strix::ernie::dspark_block_policy;
+    for (const unsigned lanes : {1U, 2U, 4U, 8U}) {
+        for (const unsigned per_pass : {1U, 2U, 3U, 8U}) {
+            LaneRig one(lanes, 1U), many(lanes, per_pass);
+            ernie_lanes::Scratch scratch;
+            std::uint64_t drafting_total = 0, passes_total = 0, most_drafting = 0;
+            for (unsigned round = 0; round < 6U; ++round) {
+                // every lane commits a different number of rows (prompt, then 1..4 per round); some lanes skip a round
+                for (unsigned s = 0; s < lanes; ++s) {
+                    const unsigned rows = round == 0U ? 5U + 3U * s : 1U + (s + round) % 4U;
+                    one.commit(s, rows, round);
+                    many.commit(s, rows, round);
+                }
+                std::vector<std::vector<float>> rows(lanes, std::vector<float>(2U));
+                std::vector<std::vector<std::uint32_t>> want(lanes), got(lanes);
+                std::vector<ernie_lanes::LaneRequest> requests;
+                for (unsigned s = 0; s < lanes; ++s) {
+                    const auto anchor = static_cast<std::uint32_t>(mix(round * 7ULL + s) % 50000U);
+                    rows[s] = {float(anchor % 4096U), float((s + 1U) * (round + 3U))};
+                    // depth 0..7: a lane with nothing to draft is skipped by both forms
+                    const unsigned k = (s * 3U + round) % 8U;
+                    const auto position = one.bindings[s].committed_rows();
+                    if (k != 0U) {  // the one-lane form of the follower hook: select the slot, swap the row, draft
+                        one.device.select_slot(s);
+                        one.device.embedding = rows[s];
+                        sp::ParallelBlockDrafter drafter(policy, one.bindings[s]);
+                        drafter.start(anchor, position);
+                        drafter.draft({}, k, want[s]);
+                        DS_CHECK(want[s].size() == k, "one-lane width");
+                    }
+                    got[s].assign(k, 0xffffffffU);
+                    requests.push_back({s, anchor, position, rows[s], got[s]});
+                    drafting_total += k != 0U ? 1U : 0U;
+                }
+                // request order rotates as the round budget does
+                std::rotate(requests.begin(), requests.begin() + static_cast<std::ptrdiff_t>(round % lanes), requests.end());
+                const auto before = many.device.run_lanes_calls;
+                ernie_lanes::forward_lanes(many.device, policy, std::span<const ernie_lanes::LaneRequest>(requests),
+                                           [&](unsigned slot) -> LaneBinding& { return many.bindings[slot]; }, scratch);
+                const auto drafting = static_cast<std::size_t>(std::count_if(requests.begin(), requests.end(),
+                    [](const ernie_lanes::LaneRequest& r) { return !r.ids.empty(); }));
+                DS_CHECK(many.device.run_lanes_calls - before == ernie_lanes::passes(drafting, per_pass),
+                         "C%u per_pass %u round %u: %llu passes for %zu drafting lanes", lanes, per_pass, round,
+                         static_cast<unsigned long long>(many.device.run_lanes_calls - before), drafting);
+                passes_total += many.device.run_lanes_calls - before;
+                most_drafting = std::max<std::uint64_t>(most_drafting, drafting);
+                for (unsigned s = 0; s < lanes; ++s) {
+                    DS_CHECK(got[s] == want[s], "C%u per_pass %u round %u lane %u: lane-pass ids differ from one-lane ids",
+                             lanes, per_pass, round, s);
+                    DS_CHECK(many.device.rings[s] == one.device.rings[s], "lane %u context rings", s);
+                    DS_CHECK(many.bindings[s].committed_rows() == one.bindings[s].committed_rows() &&
+                             many.bindings[s].pending_rows() == one.bindings[s].pending_rows(), "lane %u frontier", s);
+                }
+            }
+            DS_CHECK(many.device.run_block_calls == 0U, "the lane form never runs the one-lane pass");
+            DS_CHECK(many.device.widest_pass == std::min<std::uint64_t>(per_pass, most_drafting),
+                     "C%u per_pass %u: widest pass %llu", lanes, per_pass,
+                     static_cast<unsigned long long>(many.device.widest_pass));
+            DS_CHECK(many.device.appended == one.device.appended, "the same context rows were projected");
+            if (lanes >= 2U && per_pass >= 2U)
+                DS_CHECK(passes_total < drafting_total, "C%u per_pass %u: lanes shared passes (%llu passes, %llu lane drafts)",
+                         lanes, per_pass, static_cast<unsigned long long>(passes_total),
+                         static_cast<unsigned long long>(drafting_total));
+        }
+    }
+    std::printf("draft_lanes: lane-pass ids == one-lane ids for C1/C2/C4/C8 at 1/2/3/8 lanes per pass\n");
+}
+
+void test_lanes_refuse() {
+    const auto policy = strix::ernie::dspark_block_policy;
+    LaneRig rig(2U, 2U);
+    rig.commit(0U, 4U, 1U);
+    rig.commit(1U, 6U, 1U);
+    ernie_lanes::Scratch scratch;
+    const std::vector<float> row{1.0F, 2.0F};
+    std::array<std::uint32_t, 8> a{}, b{};
+    const auto binding_for = [&](unsigned slot) -> LaneBinding& { return rig.bindings[slot]; };
+    const auto refused = [&](std::vector<ernie_lanes::LaneRequest> requests) {
+        try {
+            ernie_lanes::forward_lanes(rig.device, policy, std::span<const ernie_lanes::LaneRequest>(requests),
+                                       binding_for, scratch);
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    DS_CHECK(refused({{0U, 5U, 4U, row, std::span(a).first(3)}, {0U, 6U, 4U, row, std::span(b).first(3)}}),
+             "one request per slot");
+    DS_CHECK(refused({{0U, 5U, 3U, row, std::span(a).first(3)}}), "the anchor must be the committed frontier");
+    DS_CHECK(refused({{1U, 5U, 6U, row, std::span(a).first(8)}}), "at most seven proposals");
+    DS_CHECK(rig.device.run_lanes_calls == 0U && rig.device.appended == 0U, "a refused round runs nothing");
+    DS_CHECK(!refused({{0U, 5U, 4U, row, std::span(a).first(0)}, {1U, 6U, 6U, row, std::span(b).first(0)}}) &&
+                 rig.device.run_lanes_calls == 0U,
+             "a round without proposals runs no pass");
+}
 }  // namespace
 
 int main() {
@@ -175,6 +355,8 @@ int main() {
     test_taps();
     test_readout_order();
     test_loop_equals_plain();
+    test_lanes_equal_one_lane();
+    test_lanes_refuse();
     std::puts("ernie dspark tests OK");
     return 0;
 }

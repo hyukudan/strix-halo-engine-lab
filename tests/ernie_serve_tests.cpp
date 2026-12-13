@@ -10,6 +10,8 @@
 #include "strix/ernie/rot_lut.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/serve/http_server.hpp"
+#include "strix/serve/replica_router.hpp"
 
 #include <algorithm>
 #include <array>
@@ -585,6 +587,54 @@ void mixed_round_binding() {
     declines.clear();
 }
 
+// draft_lanes (STRIX_ERNIE_DSPARK_LANES): on by default inside the opt-in lane speculation route with two or more slots
+// and the DSpark arm, on both worlds; off with the switch, without lane speculation, with one slot, with lookup or no
+// drafting; declined by name where the decoded tile changes the rows of a lane pass.
+void draft_lanes_binding() {
+    namespace env = strix::env_arms;
+    auto& declines = strix::profile::process_declines();
+    const auto arms = env::parse("on:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=1+STRIX_ERNIE_DSPARK_LANES=1;"
+                                 "off:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=1+STRIX_ERNIE_DSPARK_LANES=0;"
+                                 "family:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=0+STRIX_ERNIE_DSPARK_LANES=1");
+    const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+    const auto lane_declines = [&] {
+        const auto rows = declines.snapshot();
+        return std::ranges::count_if(rows, [](const auto& row) { return row.lever == "STRIX_ERNIE_DSPARK_LANES"; });
+    };
+    env::apply(arms, arms.arms[0]);
+    declines.clear();
+    for (const auto* world : {"1", "2"}) {
+        for (const auto* slots : {"2", "4", "8"}) {
+            for (const auto* draft : {"auto", "dspark"}) {
+                const auto o = parse({"--world", world, "--slots", slots, "--draft", draft});
+                const auto config = e::effective_config(o).dump();
+                check(o.lane_speculation && o.draft_lanes && contains(config, "\"draft_lanes\":true"),
+                      std::string("LANE_SPEC=1 drafts the lanes together at world ") + world + " C" + slots + ": " + config);
+            }
+        }
+    }
+    check(!parse({"--slots", "1", "--draft", "auto"}).draft_lanes, "one slot has no lane pass");
+    check(!parse({"--slots", "4", "--draft", "lookup"}).draft_lanes, "lookup drafting has no lane pass");
+    check(!parse({"--slots", "4", "--draft", "off"}).draft_lanes, "--draft off has no lane pass");
+    check(lane_declines() == 0, "the admitted launches publish no draft_lanes decline");
+    const auto tiled = parse({"--world", "2", "--slots", "4", "--draft", "auto", "--allow-pending"});
+    check(tiled.pair.decoded_tile && tiled.lane_speculation && !tiled.draft_lanes && lane_declines() == 1,
+          "the decoded tile declines draft_lanes by name");
+    declines.clear();
+    check(parse({"--world", "2", "--slots", "4", "--draft", "auto", "--allow-pending", "--decoded-tile", "0"}).draft_lanes,
+          "without the decoded tile the benchmark opt-in keeps draft_lanes");
+    env::apply(arms, arms.arms[1]);
+    const auto off = parse({"--slots", "4", "--draft", "auto"});
+    check(off.lane_speculation && !off.draft_lanes && contains(e::effective_config(off).dump(), "\"draft_lanes\":false"),
+          "STRIX_ERNIE_DSPARK_LANES=0 keeps one drafter pass per lane");
+    env::apply(arms, arms.arms[2]);
+    const auto family = parse({"--slots", "4", "--draft", "auto"});
+    check(!family.lane_speculation && !family.draft_lanes, "without LANE_SPEC no round drafts its lanes together");
+    check(lane_declines() == 0, "off switches publish no draft_lanes decline");
+    env::restore(arms);
+    declines.clear();
+}
+
 // Host stand-in for the resident pair lanes (ResidentSlots): every lane keeps its own committed context and a decode
 // round packs one row per live lane (decode_slots), like the packed pair round. Records the widest round it saw.
 class LaneFake {
@@ -620,6 +670,7 @@ public:
     }
     void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
         widest = std::max(widest, lanes.size());
+        round_widths.push_back(lanes.size());
         rows.clear();
         for (std::size_t r = 0; r < lanes.size(); ++r) {
             auto& c = contexts.at(lanes[r]);
@@ -633,6 +684,7 @@ public:
     std::vector<std::vector<std::uint32_t>> contexts;
     std::vector<std::uint32_t> rows;
     std::size_t widest = 0;
+    std::vector<std::size_t> round_widths;  // lanes of every decode round, in order
 };
 
 // Multi-slot admission and batching through the shared owner: eight concurrent requests on N resident lanes (the
@@ -692,6 +744,113 @@ void multi_slot_tests() {
             else check(fake->widest >= 2U && fake->widest <= lanes,
                        "lanes " + std::to_string(lanes) + " pack concurrent decode rows into one round (" + mode +
                            "): widest " + std::to_string(fake->widest) + ", running " + std::to_string(most_running));
+        }
+    }
+}
+
+struct StatusWriter final : sv::HttpResponseWriter {
+    int status = 0;
+    std::string body;
+    void send(int code, std::string_view, std::string_view text,
+              const std::vector<std::pair<std::string, std::string>>&) override {
+        status = code;
+        body = text;
+    }
+    bool begin_stream(int, std::string_view, const std::vector<std::pair<std::string, std::string>>&) override {
+        return false;
+    }
+    bool write(std::string_view) override { return false; }
+    void end_stream() override {}
+    bool client_gone() const override { return false; }
+};
+
+// C1 / C2 / C4 / C8 on the default served geometry (kCohortSlots resident lanes of the layer pair: rows = kVerifyRows,
+// round rows = max(rows, lanes), as hip_session binds it). The capacity the route publishes (http_slots and the status
+// route's capacity.slots_total, which the replica router reads) is the resident lane count. C concurrent requests are
+// admitted together and every decode round carries one row per live lane: with C clients the rounds reach width C and
+// the request set finishes in about one request's worth of rounds (not C of them, as a serialized owner would). Each
+// request still returns the ids of the single-lane command line path, with and without lone-lane speculation.
+void concurrency_level_tests() {
+    constexpr std::uint32_t kContext = 4096U, kTokens = 32U, kLanes = e::kCohortSlots;
+    for (const std::string mode : {"off", "auto"}) {
+        for (const std::uint32_t clients : {1U, 2U, 4U, 8U}) {
+            const auto label = "C" + std::to_string(clients) + " draft " + mode;
+            std::vector<std::vector<std::uint32_t>> prompts, reference;
+            for (std::uint32_t r = 0; r < clients; ++r) {
+                std::vector<std::uint32_t> p;
+                for (std::uint32_t i = 0; i < 16U; ++i) p.push_back((i * 5U + r * 7U + 2U) % 11U);
+                reference.push_back(cli_ids(p, kTokens, mode, kContext));
+                prompts.push_back(std::move(p));
+            }
+            auto owned = std::make_unique<LaneFake>(kLanes);
+            auto* const fake = owned.get();
+            const auto rows = pr::kVerifyRows;
+            auto backend = std::make_unique<sv::FixedKvCohort<LaneFake>>(std::move(owned), kContext, rows, kLanes,
+                sv::FixedKvCohort<LaneFake>::PrefillPolicy{}, std::max(rows, kLanes));
+            backend->bind_lanes(std::make_unique<pr::PairDraft<LaneFake>>(*fake, mode));
+            e::LeaderAssets assets;
+            assets.backend = std::move(backend);
+            assets.config = pr::cohort_config(kContext, mode, pr::kVerifyRows - 1U, kLanes, false);
+            e::CohortOwner owner(assets);
+            sv::ApiConfig api;
+            owner.session().configure_api(api);
+            check(api.http_slots == kLanes && !api.status_slots, label + ": http_slots is the resident lane count");
+            {
+                sv::ApiService service(api, std::shared_ptr<const sv::BpeTokenizer>{}, owner.queue(),
+                                       assets.backend->max_positions(), false);
+                sv::HttpRequest request;
+                request.method = "GET";
+                request.path = "/api/status";
+                StatusWriter out;
+                service.handle(request, out);
+                const auto state = sv::replica_state_from_status(out.body);
+                check(out.status == 200 && state && state->capacity.slots_total == kLanes,
+                      label + ": the status route publishes the resident lanes: " + out.body);
+            }
+            std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+            for (const auto& p : prompts) {
+                sv::GenerationJob job;
+                job.prompt = p;
+                job.max_tokens = kTokens;
+                auto ticket = owner.queue().submit(job);
+                check(bool(ticket), label + ": queue admits the concurrent request");
+                if (ticket) tickets.push_back(std::move(ticket));
+            }
+            std::uint64_t most_running = 0;
+            for (unsigned step = 0; step < 100000U; ++step) {
+                const auto q = owner.queue().snapshot();
+                most_running = std::max<std::uint64_t>(most_running, q.running);
+                if (q.running == 0 && q.queued == 0) break;
+                owner.session().runtime().step(false);
+            }
+            check(tickets.size() == clients && most_running == clients,
+                  label + ": every client runs at once, running " + std::to_string(most_running));
+            for (std::size_t r = 0; r < tickets.size(); ++r) {
+                bool done = false;
+                const auto ids = tickets[r]->wait(std::chrono::milliseconds(0), done, false);
+                check(done && tickets[r]->error().empty() && ids == reference[r],
+                      label + ": request " + std::to_string(r) + " keeps the single-lane ids " + tickets[r]->error());
+            }
+            const auto& widths = fake->round_widths;
+            const auto full = static_cast<std::size_t>(std::ranges::count(widths, std::size_t{clients}));
+            std::size_t decoded = 0;
+            for (const auto w : widths) decoded += w;
+            if (clients >= 2U) {
+                // Lone-lane speculation (auto) drafts only while one lane is live: C >= 2 rounds are packed decode. The
+                // pair prefills one prompt per step (ernie-pair-single-prompt-executor), so lanes join and leave one
+                // round apart: kTokens - 1 + C rounds in all, of which kTokens - 1 - C carry every client.
+                check(fake->widest == clients && full + clients + 1U >= kTokens,
+                      label + ": all clients advance together in packed rounds: widest " + std::to_string(fake->widest) +
+                          ", full-width rounds " + std::to_string(full) + " of " + std::to_string(widths.size()));
+                check(widths.size() <= std::size_t{kTokens} + clients,
+                      label + ": the set needs about one request's rounds, not one per client: " +
+                          std::to_string(widths.size()) + " rounds");
+            }
+            if (mode == "off") {
+                check(decoded + clients == std::size_t{clients} * kTokens,
+                      label + ": one decode row per generated token after the prefill's: " + std::to_string(decoded));
+                if (clients == 1U) check(fake->widest == 1U, label + ": a lone client decodes one row per round");
+            }
         }
     }
 }
@@ -805,7 +964,9 @@ int main(int argc, char** argv) {
         parity_tests();
         prefill_identity_binding();
         mixed_round_binding();
+        draft_lanes_binding();
         multi_slot_tests();
+        concurrency_level_tests();
         draft_exactness_tests();
         if (argc > 1) real_registry_profile_tests(argv[1]);
         std::filesystem::remove_all(root, ignored);

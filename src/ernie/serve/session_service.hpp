@@ -60,6 +60,10 @@ struct Options {
     std::uint32_t slots = kCohortSlots;
     bool slots_given = false;
     bool lane_speculation = false;
+    // draft_lanes: with lane speculation, the DSpark proposals of a round's lanes run in shared drafter passes (one
+    // multi-lane pass, one pair message on the layer pair). Resolved by resolve_draft_lanes; both ranks agree it in the
+    // cohort hello. STRIX_ERNIE_DSPARK_LANES=0 restores one drafter pass per lane.
+    bool draft_lanes = false;
     sv::ServedMixedRounds mixed_rounds;
     // --pair-decode-batch on|off. Not given: on for the layer pair with two or more slots (packed rounds: one forward
     // per rank for every ready lane), off otherwise. `off` restores one physical decode row per pass.
@@ -82,6 +86,10 @@ struct Options {
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
 // a missing value or a malformed number.
 [[nodiscard]] Options parse_options(std::span<const std::string> args);
+// The draft_lanes value of a launch: lane speculation with two or more slots and the DSpark arm (auto or dspark), the
+// switch STRIX_ERNIE_DSPARK_LANES (default on), and the row sweeps whose per-row bits the lane pass keeps (decoded_tile
+// off; on, the switch is declined by name). Lookup drafting and one-slot launches have no lane pass to share.
+[[nodiscard]] bool resolve_draft_lanes(const Options&, std::ostream& declines);
 // Why this launch cannot serve the tensor-parallel pair (nullptr: it can). Both ranks evaluate it on the same options.
 [[nodiscard]] const char* tensor_pair_refusal(const Options&);
 // The tokenizer file the leader loads.
