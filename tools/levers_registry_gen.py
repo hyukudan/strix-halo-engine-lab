@@ -44,6 +44,9 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
     "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
+    # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
+    # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
+    "STRIX_GDN_Q8_GATES_GROUPED": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.

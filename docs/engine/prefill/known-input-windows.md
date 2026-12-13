@@ -21,6 +21,14 @@ ordered per-row calls. P0 admits the synchronous file-mapped PLE backend without
 an event-upload pool; other lookup/upload paths remain outside this window.
 Both terminal heads run.
 
+All-Q8 GDN gates in prefill (beta / alpha, Q8_0 rows of the hidden input) run their whole 64-row groups of a
+uniformly strided call as one launch: `q8_rows::launch_grouped_rows` puts the group on the grid's second axis and
+`GdnGateGroupedRowsSite` addresses row `64 y + r` itself, with the BF16 VOPD wide kernel body, block shape and per-row
+chains and trees of the per-group launch (EXACT, same bits; plan and admission in `strix/core/q8_grouped_rows.hpp`,
+host test `tests/q8_grouped_rows_tests.cpp`). A 16,384-row window takes 1 launch instead of 256. Rows after the last
+whole group keep the 32 / 16 / 8-row walk; the dense A8 profile, the lane kernel, the other wide kernels and a bound
+RotLUT pack keep the walk entirely. `STRIX_GDN_Q8_GATES_GROUPED=0` keeps the per-group launches.
+
 Admission validates both views, launch plans, resources, capacity, generations
 and lineage before work begins. Every row-loop launcher must provide its pure metadata preflight callback;
 missing callbacks fail admission. The owner must supply an owned eager stream with graph position arguments absent, completion and status
