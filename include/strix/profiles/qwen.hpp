@@ -146,7 +146,7 @@ struct Resolution {
         std::vector<std::string> out;
         if (moe_expansion.active())
             out.emplace_back("experimental MoE target " + moe::expansion_kernel_tag(moe_expansion.plan).substr(1) +
-                             " (unqualified, serial prompt and decode)");
+                             (moe_expansion.mtp.value_or(false) ? " (unqualified, native-width MTP draft)" : " (unqualified)"));
         else if (profile == Name::quality) out.emplace_back("quality: no quality rows for this model, using default");
         if (!weights.honoured()) out.push_back("profile turbo: " + weights.describe().substr(0, weights.describe().size() - 1U));
         for (const auto& entry : entries) if (entry.ladder_lowered) out.push_back(entry.ladder);

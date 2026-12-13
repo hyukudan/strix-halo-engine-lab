@@ -881,6 +881,12 @@ void qwen4_hip_route_parity(const fs::path& data) {
                 "Qwen4 projects its EXACT default to HIP even though the unidentified target defaults to FAST");
     }
     for (const auto* verb : {"run", "serve"}) {
+        const auto batched = resolve(parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--asset", "MODEL.gguf",
+            "--concurrency", "4", "--moe-topk", "12", "--moe-norm-scale=eq4"}),
+            registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+        require(std::ranges::count(batched.args, "--moe-topk") == 1 &&
+                std::ranges::count(batched.args, "--no-mtp") == 0,
+                "Qwen4 launch retains default drafting with an expanded multi-request target");
         for (const auto* tier : {"exact", "fast", "turbo", "quality"}) {
             const auto request = parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--profile", tier,
                 "--asset", "MODEL.gguf", "--moe-topk=12", "--", "--no-mtp", "--moe-norm-scale", "eq4"});

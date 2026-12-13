@@ -116,7 +116,8 @@ int main(int argc, char** argv) {
             CHECK(result.code == 0 && result.out.find("\"profile\":\"turbo\"") != std::string::npos &&
                   result.out.ends_with("native config\n") && !profile::model_preset());
             const auto width = invoke({"serve", "--registry-root", root, "--model", "qwen4-35b-a3b",
-                "--moe-topk", "16", "--profile", "quality", "--moe-norm-scale=eq4", "--print-effective-config"}, factories);
+                "--moe-topk", "16", "--profile", "quality", "--moe-norm-scale=eq4", "--concurrency", "4",
+                "--print-effective-config"}, factories);
             CHECK(width.code == 0 && width.out.find("\"executed_k\":16") != std::string::npos &&
                   width.out.find("\"norm_scale\":\"eq4\"") != std::string::npos &&
                   width.out.find("\"loop\":") == std::string::npos);

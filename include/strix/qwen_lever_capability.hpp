@@ -600,7 +600,7 @@ inline void validate_expansion_inputs(const ModelContract& model, const gguf::Fi
     }
 }
 
-// The prompt envelope and single-row expansion inspect the same checkpoint
+// The prompt envelope and expanded target rows inspect the same checkpoint
 // tensors. The prompt's packed WMMA format and width limits are specific to it.
 [[nodiscard]] inline bool routed_expert_triplets(const ModelContract& model, const ModelManifest& manifest,
                                                 moe::Expansion expansion, std::string* missing = nullptr) {
@@ -635,8 +635,7 @@ inline void validate_expansion_inputs(const ModelContract& model, const gguf::Fi
             // Q8_0 or K-quant gate/up and Q5_1, Q8_0 or K-quant down.
             return gate->role == TensorRole::moe_expert && up->role == TensorRole::moe_expert &&
                 down->role == TensorRole::moe_expert &&
-                (gate->ggml_type == 8U || gate->ggml_type == 12U || gate->ggml_type == 13U) &&
-                down->ggml_type != 20U && moe_wave_rows_triplet(gate->ggml_type, up->ggml_type, down->ggml_type);
+                moe_core::moe_expanded_triplet(gate->ggml_type, up->ggml_type, down->ggml_type);
         };
         if (!admitted()) {
             if (missing) *missing = prefix + "experts";

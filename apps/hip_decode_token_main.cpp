@@ -1342,7 +1342,7 @@ static int run_decode_entry(
             "      [--http-sampling greedy|reject|sample] [--http-default-max-tokens N] [--http-max-queue N] [--http-max-connections N]\n"
             "      (tiled MTP uses a calibration prompt, target-only MoE uses one eager serial request)\n"
             "  --moe-topk off|N [--moe-norm-scale none|eq4] (native width and none by default)\n"
-            "      Experimental expansion for Qwen4-35B-A3B HIP requires --no-mtp, N=10,12,16.\n"
+            "      Experimental Qwen4-35B-A3B HIP target expansion, N=10,12,16. MTP drafts keep native width.\n"
             "  --release-manifest FILE (HTTP only, no multi-input modes; verify assets rooted beside FILE)\n"
             "  --prefetch-q8-qsa-input (opt-in exact-tree Q8 input projections)\n"
             "  --prefetch-q8-shared-expert (opt-in exact-tree Q8 gate/up/down)\n"
@@ -4526,10 +4526,7 @@ static int run_decode_entry(
             throw std::invalid_argument("known-prompt vocabulary exceeds uint32");
         std::uint64_t union_bytes = 0;
         if (options.known_prefix_expert_union && known_prefix_plan->routed_expert_union_steps) {
-            if (model.num_experts > UINT32_MAX || model.num_experts_per_token > UINT32_MAX)
-                throw std::invalid_argument("known-prefix expert union geometry exceeds uint32");
-            union_bytes = strix::q51_known_rows::required_scratch_bytes(known_prefill_plan ? 8U : known_prefix_plan->logical_rows,
-                static_cast<std::uint32_t>(model.num_experts), static_cast<std::uint32_t>(model.num_experts_per_token));
+            union_bytes = known_prefix_plan->routed_union_workspace_bytes();
             if (!union_bytes || union_bytes > 65536U)
                 throw std::invalid_argument("known-prefix expert union exceeds separate 64KiB setup budget");
         }
@@ -5103,8 +5100,7 @@ static int run_decode_entry(
                            options.mtp.window_prefix,options.mtp.window_prefix || options.known_window_router_rows,
                            options.mtp.window_prefix || options.known_window_router_rows,
                            options.rotary.mode()==strix::RotaryMode::yarn});
-                      const auto ub=options.mtp.window_expert_union?strix::q51_known_rows::required_scratch_bytes(wr,
-                          static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token)):0U;
+                      const auto ub=options.mtp.window_expert_union?wp.routed_union_workspace_bytes():0U;
                       window_bytes=strix::mtp_native::sum(window_bytes,strix::mtp_native::sum(wp.arena.physical.total_bytes,8U+ub));
                   }
                   std::uint64_t captures=0;
@@ -5170,10 +5166,7 @@ static int run_decode_entry(
                         " ple " + std::to_string(plan.ple_rows_steps));
                 std::uint64_t union_bytes = 0;
                 if (options.mtp.window_expert_union) {
-                    if (model.num_experts > UINT32_MAX || model.num_experts_per_token > UINT32_MAX)
-                        throw std::invalid_argument("MTP window expert union geometry exceeds uint32");
-                    union_bytes = strix::q51_known_rows::required_scratch_bytes(window_rows,
-                        static_cast<std::uint32_t>(model.num_experts), static_cast<std::uint32_t>(model.num_experts_per_token));
+                    union_bytes = plan.routed_union_workspace_bytes();
                     if (!union_bytes) throw std::logic_error("MTP expert union has no required scratch");
                 }
                 const auto reservation = strix::decode_cli::reserve_mtp_window_memory(plan.arena.physical.total_bytes,

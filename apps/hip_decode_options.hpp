@@ -1514,6 +1514,12 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
         (options.capability_prompt_f16 & strix::kFastPrefillCapWmma)};
 }
 
+// MTP calibration records the numerical identity of the target that produced
+// the hidden rows. A native-width target keeps the original profile bytes.
+inline std::uint64_t mtp_target_profile_identity(DecodeNumericalProfile profile, moe::Expansion plan) noexcept {
+    return numerical_profile_identity(profile) ^ moe::expansion_identity(plan);
+}
+
 // A split pair is admitted only where the code runs it: the tiled known-prefix prefill
 // (full rows), the serial MTP prompt, or the tiled MTP prompt (the serving route: its tiled
 // blocks run the prefill profile, its calibration rows, serial suffix and decode the decode
@@ -1714,8 +1720,8 @@ inline void validate_mtp_pair_handoff_request(const Options& o) {
     return o.http_serve && o.target_only_requested && o.moe_request.numeric() && !o.mtp.enabled;
 }
 // Resolve from the trained contract before planning. An explicit native k is a
-// bypass, including when a drafter was discovered in the normal way. The one
-// new serving mode is an explicit target-only serial control for A/B tests.
+// bypass, including when a drafter was discovered in the normal way. MTP's
+// proposals retain their trained width. Only target rows inherit this plan.
 inline void bind_moe_expansion(Options& o, const ModelContract& model) {
     auto& width = o.product_profile.moe_expansion;
     if (!o.moe_request.given()) {
@@ -1727,16 +1733,16 @@ inline void bind_moe_expansion(Options& o, const ModelContract& model) {
     if (!width.active() && !serial_moe_http(o)) return;
     if (!width.bound)
         throw std::invalid_argument("--moe-topk target-only HTTP requires the Qwen4-35B-A3B HIP binding");
-    if (!o.target_only_requested || o.mtp.enabled || o.mtp.supplied || !o.mtp.cohort.empty() ||
-        !o.dflash_directory.empty() || o.prompt_lookup)
-        throw std::invalid_argument("--moe-topk requires --no-mtp and no other draft or verification route");
-    if (o.execution.mode != DecodeExecutionMode::eager || o.known_prefix_window || o.known_prefix_prefill_rows ||
-        o.teacher_prompt_route || o.prefill_numerical_profile || o.prefill_fast_components ||
+    if (!o.dflash_directory.empty() || o.prompt_lookup)
+        throw std::invalid_argument("--moe-topk supports only native MTP or target-only generation");
+    width.mtp = o.mtp.enabled;
+    if (o.execution.mode != DecodeExecutionMode::eager || o.teacher_prompt_route ||
+        o.prefill_numerical_profile || o.prefill_fast_components ||
         o.numerical_profile != DecodeNumericalProfile::exact_v5 || o.q4k_a8g32_gate_up || o.rotary.mode() != RotaryMode::native)
-        throw std::invalid_argument("--moe-topk requires eager serial prompt and decode with native rotary and BF16 expert inputs");
-    if (o.serving_concurrency != 1 || o.serving_tensor_cohort_rows != 1 || o.http_batch || !o.serving_prefix_files.empty() ||
+        throw std::invalid_argument("--moe-topk requires eager execution with native rotary and BF16 expert inputs");
+    if (o.serving_concurrency != 1 || o.serving_tensor_cohort_rows != 1 || !o.serving_prefix_files.empty() ||
         o.deployment_spec || o.pair_form || o.pair_mode || !o.image_rows.empty() || !o.vision_projector.empty())
-        throw std::invalid_argument("--moe-topk requires a single-device, single-request text target");
+        throw std::invalid_argument("--moe-topk requires a single-device text target");
     if (o.rtx_state_import || !o.rtx_state_import_file.empty() || o.session_management_requested || o.session_options_requested ||
         !o.session_save.empty() || !o.session_load.empty() || !o.session_dir.empty() || o.prefix_cache_roundtrip ||
         o.prefix_cache_host_bytes || o.prefix_batch_cert || !o.prefix_cache_dir.empty() || o.prefix_cache_contract ||
@@ -1746,7 +1752,8 @@ inline void bind_moe_expansion(Options& o, const ModelContract& model) {
         throw std::invalid_argument("--moe-topk excludes prefix and session caches, state import, capture and replay");
     if (o.print_model_graph || o.print_plan)
         throw std::invalid_argument("--moe-topk execution policy requires --print-effective-config for inspection");
-    o.prompt_capability = false;
+    // Keep the untiled serial control unless the caller asked for windows.
+    if (!o.mtp.enabled && !o.known_prefix_window) o.prompt_capability = false;
     o.prefix_cache = false;
     o.session_cache = false;
 }
@@ -2324,6 +2331,10 @@ inline void validate_known_prefill_options(const Options& options) {
         throw std::invalid_argument("known prefill tail rows require full rows, fewer rows than T and an output head");
 }
 
+inline bool exact_moe_union_arithmetic(const Options& o) {
+    return !o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down && !o.q51_slot_parallel_down && o.deferred_moe_status;
+}
+
 inline void validate_resolved_known_prefix_window(const Options& options) {
     validate_known_prefill_options(options);
     strix::validate_known_window_output_policy(options.known_prefix_output_policy);
@@ -2344,13 +2355,17 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
         return;
     }
     if (options.prompt_lookup) throw std::invalid_argument("known prefix and prompt lookup are separate request routes");
-    // The exact block-GEMV union is explicit and uses the tiled owner's budgeted scratch.
-    const bool exact_prefix_union = options.prompt_grouped_moe && options.known_prefix_prefill_rows &&
-        !options.q4k_a8g32_gate_up && !options.grouped_exact_q51_down && !options.q51_slot_parallel_down &&
-        options.deferred_moe_status;
-    if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
-        !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
-        throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
+    // Tiled prompts own grouped block-GEMV scratch. Small expanded windows
+    // use the same per-row wave buffers and retained union as MTP.
+    const bool exact_prefix_union = exact_moe_union_arithmetic(options) && (options.known_prefix_prefill_rows
+        ? options.prompt_grouped_moe : options.product_profile.moe_expansion.active() && options.moe_wave_rows);
+    if (options.known_prefix_expert_union && !exact_prefix_union) {
+        if (options.product_profile.moe_expansion.active())
+            throw std::invalid_argument("--moe-topk known-prefix expert union requires exact BF16 rows with deferred status");
+        if (!options.q4k_a8g32_gate_up || !options.grouped_exact_q51_down ||
+            !options.q51_slot_parallel_down || !options.deferred_moe_status)
+            throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
+    }
     if ((!options.generate_tokens && !resident_layer_pair(options) && !disaggregate_http_requested(options) &&
          !(options.known_prefix_prefill_rows &&
           options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only)) ||
@@ -2811,8 +2826,7 @@ inline void validate_resolved_mtp_cli(const Options& o) {
     }
     // Without any A8 / Q5_1 union arithmetic the union is the exact grouped profile (hip_moe_experts_launcher.hpp
     // moe_exact_window_rows_profile): the moe-wave-rows D1 serial chain is all it needs.
-    const bool exact_union=!o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down && !o.q51_slot_parallel_down &&
-        o.moe_wave_rows && o.deferred_moe_status;
+    const bool exact_union=exact_moe_union_arithmetic(o) && o.moe_wave_rows;
     if(o.mtp.enabled && o.mtp.window_expert_union && !exact_union) {
         const auto absent=missing({{o.q4k_a8g32_gate_up,"--q4k-a8g32-gate-up"},{o.grouped_exact_q51_down,"--grouped-exact-q51-down"},
             {o.q51_slot_parallel_down,"--q51-slot-parallel-down"},{o.deferred_moe_status,"--deferred-moe-status"}});
@@ -3525,7 +3539,10 @@ inline OptimizationProfileResolution resolve_capability_profile(
     if (options.prompt_capability) {
         const auto prompt = qwen_lever::prompt_capability(model, manifest, cap);
         options.prompt_rows_admitted = prompt.admitted();
-        const auto tier = lever_tier(options.product_profile.profile);
+        // The expanded target must reproduce its serial prompt on every tier.
+        // Select the exact grouped rows without enabling a fast prompt family.
+        const auto tier = options.product_profile.moe_expansion.active() ?
+            qwen_lever::Tier::exact : lever_tier(options.product_profile.profile);
         // H32 grouped rows use their own activation trait with the same basis as wave decode.
         const bool h32 = qwen_packs::has_h32_experts(info);
         // The prompt envelope's weight sets (moe_q4k_a8_contract.hpp prompt_envelope_supported): every layer a K-quant

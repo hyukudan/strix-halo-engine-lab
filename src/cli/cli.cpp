@@ -24,7 +24,7 @@ constexpr std::string_view usage =
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
     "             [--moe-topk off|N] [--moe-norm-scale none|eq4] (default native, none)\n"
-    "             Qwen4 HIP can use 10, 12 or 16 routed experts with -- --no-mtp\n"
+    "             Qwen4 HIP can use 10, 12 or 16 routed experts with native MTP or -- --no-mtp\n"
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
     "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
     "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
@@ -524,9 +524,9 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     const auto width = profile::moe_expansion::launch(req.moe_expansion, description,
         req.backend.empty() ? "hip" : req.backend);
     auto query = placement_query(req);
-    if (width.active() && (query.devices != 1U || query.ready_requests > 1U || !req.pair_mode.empty() ||
+    if (width.active() && (query.devices != 1U || !req.pair_mode.empty() ||
         !req.rank.empty() || (query.placement && *query.placement != profile::multi_device::Form::single)))
-        invalid("--moe-topk expansion requires a single local target and one request");
+        invalid("--moe-topk expansion requires a single local target");
     if (query.topology && query.asset.empty()) {
         if (!alias(entry, req.model)) query.asset = req.model;
         else if (!req.args.empty() && value_token(req.args.front())) query.asset = req.args.front();

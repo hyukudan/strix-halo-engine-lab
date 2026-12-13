@@ -4641,8 +4641,8 @@ template <bool Cohort = false, template <class> class Addr = ExactAddr>
 ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, MoeExactSerialScratch serial,
     bool prefill, bool rot_lut = false) {
-    if (config.expansion.active())
-        throw std::invalid_argument("MoE expansion requires serial expert rows without a window or cohort");
+    if (config.expansion.active() && (rot_lut || !moe_exact_window_rows_profile(config)))
+        throw std::invalid_argument("MoE expansion requires exact grouped BF16 expert rows");
     if constexpr (Cohort) {
         if (prefill || rows.size() < 4U || rows.size() > kCohortOperatorMaxRows || !known_window_cohort_active())
             throw std::invalid_argument("exact routed cohort requires 4..128 rows in a cohort scope");
@@ -5693,16 +5693,17 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
 #endif  // part 6
 #if STRIX_MOE_EXPERTS_IN(0)
 std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
-    std::uint32_t chunk_rows, int tile_mode) {
+    std::uint32_t chunk_rows, int tile_mode, std::uint32_t top_k) {
     // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K, Q5_K, Q6_K or Q5_1 down (the Q4_K file).
     HipMoeExpertsLauncherConfig c{};
-    c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
+    c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = top_k;
+    c.expansion = moe::resolve_expansion(8U, top_k, c.expert_count, moe::NormScale::eq4);
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
     if (rows == 0U || rows > 8192U ||
         (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U && down_ggml_type != 7U))
         throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 7, 12, 13 or 14");
     if (chunk_rows > 8192U) throw std::invalid_argument("exact grouped self-test: chunk rows 0..8192");
-    const std::uint32_t chunk = chunk_rows ? chunk_rows : moe_core::exact_grouped_max_chunk_rows;
+    const auto chunk = moe_core::ExactGroupedGeometry{H, I, E, K}.fit(chunk_rows ? chunk_rows : rows, UINT64_MAX).chunk_rows;
     std::uint64_t state = 0x2545f4914f6cdd1dULL ^ (static_cast<std::uint64_t>(seed) << 21U) ^ rows;
     const auto next = [&] { state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U; return state; };
     const auto kblocks = [&](std::uint64_t blocks, std::uint32_t block_bytes) {
@@ -5733,9 +5734,24 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     }
     std::vector<std::uint32_t> route(static_cast<std::size_t>(rows) * K);
     std::vector<float> weight(route.size());
-    for (std::size_t i = 0; i < route.size(); ++i) {
-        route[i] = static_cast<std::uint32_t>(next() % E);
-        weight[i] = static_cast<float>(static_cast<double>(next() >> 40U) / 16777216.0 * 0.3);
+    if (c.expansion.active()) {
+        // Different per-row masses and overlapping expert sets across chunk boundaries.
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            auto* ids = route.data() + r * K;
+            auto* ranked = weight.data() + r * K;
+            for (std::uint32_t s = 0; s < K; ++s) {
+                ids[s] = (r + 37U * s) % E;
+                ranked[s] = 0.125F / static_cast<float>(1U + s + r % 5U);
+            }
+            moe::RouteMass mass;
+            if (!moe::finalize_expanded_route(c.expansion, E, ids, ranked, ranked, mass))
+                throw std::logic_error("exact grouped self-test: invalid expanded row");
+        }
+    } else {
+        for (std::size_t i = 0; i < route.size(); ++i) {
+            route[i] = static_cast<std::uint32_t>(next() % E);
+            weight[i] = static_cast<float>(static_cast<double>(next() >> 40U) / 16777216.0 * 0.3);
+        }
     }
     std::vector<void*> owned;
     const auto upload = [&](const void* host, std::size_t bytes) {

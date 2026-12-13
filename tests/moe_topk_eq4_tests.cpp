@@ -3,6 +3,7 @@
 #include "strix/moe/route_policy.hpp"
 #include "strix/moe_slot_merge.hpp"
 #include "strix/q51_known_rows.hpp"
+#include "strix/spec/device_accept.hpp"
 #include "moe_core/slot_sum.hpp"
 
 #include <algorithm>
@@ -143,6 +144,79 @@ void probabilities() {
     }
 }
 
+// Compare the flattened [row, slot] route and expert-grouped delivery with
+// independent serial decisions. Different rows deliberately share experts,
+// but have different prefix masses and different degrees of saturation.
+void verify_rows(std::uint32_t rows, std::uint32_t k) {
+    const auto plan = resolve_expansion(native, k, experts, NormScale::eq4);
+    std::vector<float> logits(rows * experts);
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned e = 0; e < experts; ++e) {
+            const auto x = (e * 71U + r * 13U) % experts;
+            logits[r * experts + e] = r % 5U == 0U ? 0.0F :
+                r % 5U == 1U ? (x < 8U ? 8.0F : -80.0F) :
+                static_cast<float>(x) / static_cast<float>(3U + r % 31U);
+        }
+    const unsigned pairs = rows * k;
+    std::vector<std::uint32_t> ids(pairs), order(pairs);
+    std::vector<float> weights(pairs);
+    std::vector<RouteMass> mass(rows);
+    route_rows_ref<Math>(router, logits, {}, ids, weights, plan, mass);
+    std::iota(order.begin(), order.end(), 0U);
+    std::sort(order.begin(), order.end(), [&](auto a, auto b) {
+        return ids[a] == ids[b] ? a > b : ids[a] < ids[b];
+    });
+    constexpr unsigned channels = 17;
+    const auto dot = [](unsigned r, unsigned e, unsigned c) {
+        const auto v = (r * 7U + e * 31U + c * 83U) % 211U;
+        return static_cast<float>(static_cast<int>(v) - 105) / 19.0F;
+    };
+    std::vector<float> raw(pairs * channels);
+    for (auto pair : order)
+        for (unsigned c = 0; c < channels; ++c)
+            raw[pair * channels + c] = dot(pair / k, ids[pair], c);
+
+    std::vector<std::uint32_t> serial(rows), verified(rows);
+    for (unsigned r = 0; r < rows; ++r) {
+        std::vector<std::uint32_t> one_id(k);
+        std::vector<float> one_weight(k);
+        RouteMass one;
+        route_rows_ref<Math>(router, std::span{logits}.subspan(r * experts, experts), {}, one_id, one_weight,
+                             plan, std::span{&one, 1U});
+        check(bits(mass[r].trained) == bits(one.trained) && bits(mass[r].selected) == bits(one.selected) &&
+              bits(mass[r].alpha) == bits(one.alpha), "verify row used another row's Eq. 4 masses");
+        for (unsigned j = 0; j < k; ++j)
+            check(ids[r * k + j] == one_id[j] && bits(weights[r * k + j]) == bits(one_weight[j]),
+                  "verify row route differs from serial");
+        std::array<float, channels> expected{}, actual{};
+        for (unsigned c = 0; c < channels; ++c) {
+            for (unsigned j = 0; j < k; ++j)
+                expected[c] = std::fma(one_weight[j], dot(r, one_id[j], c), expected[c]);
+            actual[c] = strix::moe_core::ordered_slot_sum(raw.data() + r * k * channels, weights.data() + r * k,
+                                                         channels, c, k);
+            check(bits(actual[c]) == bits(expected[c]) &&
+                  strix::moe_slot_merge::bf16_rne(bits(actual[c])) == strix::moe_slot_merge::bf16_rne(bits(expected[c])),
+                  "expert-grouped row differs from serial slot order");
+        }
+        const auto greedy = [](const auto& values) {
+            return static_cast<unsigned>(std::max_element(values.begin(), values.end()) - values.begin());
+        };
+        serial[r] = greedy(expected);
+        verified[r] = greedy(actual);
+    }
+    // Each verification window can reject at any depth, including row zero.
+    // The correction (or the full-accept bonus) must be the serial prediction.
+    if (rows <= 8U) {
+        for (unsigned accepted = 0; accepted < rows; ++accepted) {
+            auto draft = serial;
+            if (accepted + 1U < rows) draft[accepted] = (draft[accepted] + 1U) % channels;
+            const auto slot = strix::spec::device_accept_round(draft.data(), rows - 1U, verified.data(), nullptr, 0, 1);
+            check(slot.accepted == accepted && slot.bonus == serial[accepted] && slot.next_input == serial[accepted] &&
+                  std::equal(draft.begin(), draft.begin() + accepted, serial.begin()), "incorrect expanded verify prefix");
+        }
+    }
+}
+
 void invalid_inputs() {
     for (const auto width : {0U, 1U, 7U, 9U, 17U, 24U, UINT32_MAX})
         refuses([&] { (void)resolve_expansion(native, width, experts, NormScale::eq4); });
@@ -256,6 +330,8 @@ void commit_and_capacity() {
 int main() {
     try {
         probabilities();
+        for (const auto rows : {2U, 4U, 8U, 16U, 31U, 32U, 33U, 80U, 81U, 128U})
+            for (const auto k : {10U, 12U, 16U}) verify_rows(rows, k);
         invalid_inputs();
         commit_and_capacity();
         std::cout << "MoE top-k expansion and Eq. 4 host checks passed\n";

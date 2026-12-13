@@ -622,6 +622,8 @@ inline std::string decode_lever_identity_tags(const Options& options) {
              std::pair{options.moe_wave_pair, "wpair"},
              std::pair{options.qwen_decode_f32_residual, residual_precision::kIdentityTag.data()}})
         if (on) levers += std::string(":") + name;
+    const auto& width = options.product_profile.moe_expansion;
+    if (width.active()) levers += ":" + moe::expansion_kernel_tag(width.plan).substr(1);
     return levers;
 }
 // Cache identity includes the resolved geometry, profiles and calibration chain.
@@ -1103,7 +1105,8 @@ inline bool capability_prompt_candidate(const Options& o, const ModelContract& m
     const ModelManifest& manifest, std::string_view verified_content, bool a8_runtime) {
     if (!o.prompt_capability || qualified_checkpoint_content(manifest, verified_content) || model.is_qwen38_flash_next() ||
         qpf2k::has_gsq_gate(manifest)) return false;
-    return qwen_lever::prompt_capability(model, manifest, qwen_lever::capability(model, manifest, info, a8_runtime)).admitted();
+    return qwen_lever::prompt_capability(model, manifest, qwen_lever::capability(model, manifest, info, a8_runtime,
+        {}, o.product_profile.moe_expansion.plan)).admitted();
 }
 // After the decode profile resolved (server, pair ranks): the capability profile applied and admitted the prompt rows.
 inline bool capability_prompt_resolved(const Options& o) noexcept {
@@ -1112,6 +1115,8 @@ inline bool capability_prompt_resolved(const Options& o) noexcept {
 
 inline bool automatic_prefill_runtime_admitted(const Options& o, const gguf::FileInfo& info,
     bool a8_runtime) {
+    // Expanded rows use the exact BF16 chain even when A8 is disabled.
+    if (o.product_profile.moe_expansion.active()) return true;
     const auto tier = lever_tier(o.product_profile.profile);
     const bool native_h32 = kNativeH32PromptRuntimeBuilt && o.prompt_capability &&
         o.prompt_moe_wmma_request == true &&
@@ -1492,7 +1497,8 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 memory.ple_reclaim_page, &result.ple_rolling_h, &result.ple_rolling_bound, &result.ple_rolling_cap);
         return result;
     };
-    if (o.product_profile.moe_expansion.active() || serial_moe_http(o)) return decline("serial-moe-target");
+    if ((o.product_profile.moe_expansion.active() && !o.mtp.enabled && !o.known_prefix_window) || serial_moe_http(o))
+        return decline("serial-moe-target");
     if (baseline) return decline("baseline");
     if (ctx_exact_memory_enabled(exact_environment,"STRIX_QSA_SCORE_RING"))
         (void)qsa_score_ring_rows_override(exact_environment("STRIX_QSA_SCORE_RING_ROWS"));
@@ -2332,7 +2338,8 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
 }
 // Stage A is pure: no host budget estimate, device work or directory probes.
 inline std::string cache_defaults_suppression(const Options& o, const Environment& env) {
-    if (o.product_profile.moe_expansion.active() || serial_moe_http(o)) return "serial-moe-target";
+    if (o.product_profile.moe_expansion.active()) return "moe-expansion";
+    if (serial_moe_http(o)) return "serial-moe-target";
     if (o.baseline || env_is(env,"STRIX_BASELINE","1")) return "baseline";
     if (const auto i=env.find("STRIX_QPF2K_DEFAULTS"); i!=env.end() && !i->second.empty() && i->second[0]=='0')
         return "defaults-suppressed";
@@ -2822,10 +2829,10 @@ inline void resolve_qsa_decode_split_k(Options& o, bool gfx1151, bool paired, st
         error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on gfx1151 without grouped QSA";
 }
 
-// The pilot owns one eager target for the entire prompt and continuation.
+// One eager target covers the prompt, decode and verification rows.
 // Resolve before any route-dependent profile exports or workspace estimates.
-inline void admit_serial_moe_target(RequestedOptions& request, const ModelContract& model,
-                                    const gguf::FileInfo& info, const ModelManifest& manifest) {
+inline void admit_moe_target(RequestedOptions& request, const ModelContract& model,
+                              const gguf::FileInfo& info, const ModelManifest& manifest) {
     auto& o = request.options;
     bind_moe_expansion(o, model);
     const auto& width = o.product_profile.moe_expansion;
@@ -2841,21 +2848,31 @@ inline void admit_serial_moe_target(RequestedOptions& request, const ModelContra
     qwen_lever::validate_expansion_inputs(model, info, manifest);
     std::string missing = "expert geometry";
     if (!qwen_lever::routed_expert_triplets(model, manifest, width.plan, &missing))
-        throw std::invalid_argument("--moe-topk requires an admitted router and separate serial gate, up and down tensors at " + missing);
+        throw std::invalid_argument("--moe-topk requires an admitted router and separate gate, up and down tensors at " + missing);
+    // The serial comparison runs the prompt one token at a time. Even with
+    // no fast components, tiled QSA can shorten its budget and GDN can take
+    // the chunked recurrence. Bind the same exact prompt on every request.
+    const bool windowed = o.mtp.enabled || o.known_prefix_window;
+    if (windowed) o.prefill_exact_fp16 = true;
     // Keep the user's base tier and independent levers. An incompatible
     // automatic proposal is withdrawn before publishing the profile. Never
     // silently lower an explicit request.
     for (auto& entry : o.product_profile.entries) {
         const auto name = entry.lever->name;
-        if (name != "moe_route_prune" && name != "moe_decode_dot2" && name != "decode_f32_residual" &&
+        const bool prompt = windowed && (name == "qsa_budget" || name == "qsa_union_cap" ||
+            std::any_of(kPrefillOptions.begin(), kPrefillOptions.end(), [&](const auto& opt) { return opt.name == name; }));
+        if (!prompt && name != "moe_route_prune" && name != "moe_decode_dot2" && name != "decode_f32_residual" &&
             name != "moe_route_bf16") continue;
-        if (entry.value.empty() || entry.value == entry.lever->builtin) continue;
+        const auto fallback = prompt ? entry.lever->off : entry.lever->builtin;
+        if (entry.value.empty() || entry.value == fallback ||
+            (name == "qsa_budget" && entry.value == entry.lever->builtin)) continue;
         if (qwen_entry_explicit(entry) || entry.cli_override)
             throw std::invalid_argument("--moe-topk conflicts with " + std::string(name));
         entry.status = qwen::profile::Status::pending;
         entry.target = entry.value;
-        entry.value = std::string(entry.lever->builtin);
-        entry.reason = "serial MoE expansion requires unpruned BF16 reference routing and experts";
+        entry.value = std::string(fallback);
+        entry.reason = prompt ? "MoE verification requires serial-equivalent prompt arithmetic" :
+            "MoE expansion requires unpruned BF16 reference routing and experts";
         if (!entry.ladder.empty()) entry.ladder += " / declined by route: " + entry.reason + " -> default=" + entry.value;
         request.environment.erase(std::string(entry.lever->env));
     }
@@ -2878,7 +2895,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     // Stage proposals locally. Route admission needs resolved prefill/serving
     // options and model writers; no candidate reaches process switch readers yet.
     auto proposed = request;
-    admit_serial_moe_target(proposed, model, info, manifest);
+    admit_moe_target(proposed, model, info, manifest);
     admit_product_profile(proposed.options);
     const auto h32 = proposed.environment.find("STRIX_MOE_H32_IMAGE");
     const auto tap = proposed.environment.find("STRIX_IU4_TAP_DIR");
@@ -3097,10 +3114,12 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         (void)noted;
     }
     if (o.product_profile.moe_expansion.active() &&
-        (o.known_prefix_window || o.known_prefix_prefill_rows || o.mtp.enabled || o.q4k_a8g32_gate_up ||
+        (o.numerical_profile != DecodeNumericalProfile::exact_v5 || numerical_profile_pair(o).split() ||
+         numerical_profile_pair(o).fast_components ||
+         o.q4k_a8g32_gate_up || o.grouped_exact_q51_down || o.q51_slot_parallel_down ||
          o.moe_decode_dot2 || o.moe_h32_stage || o.qwen_decode_f32_residual || o.prefill_moe_route_bf16 ||
          !o.rot_lut_pack.empty() || o.turbo.rotated_a8_experts || o.prefix_cache_host_bytes || o.session_management_requested))
-        throw std::invalid_argument("--moe-topk final route is incompatible with the serial BF16 target");
+        throw std::invalid_argument("--moe-topk final route is incompatible with the BF16 target");
     if (o.product_profile.moe_expansion.active()) {
         // Use the ordinary allocator's checked geometry. The optional shared
         // gate is independent of the selected routed weights.

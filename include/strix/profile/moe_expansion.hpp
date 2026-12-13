@@ -90,6 +90,8 @@ struct Decision {
     moe::Expansion plan{};
     bool bound = false;
     RoutedWorkspace workspace{};
+    // A description-only preset has no assets from which to resolve drafting.
+    std::optional<bool> mtp{};
 
     void forward(std::vector<std::string>& arguments) const {
         if (bound) request.append(arguments);
@@ -98,7 +100,7 @@ struct Decision {
     [[nodiscard]] bool active() const noexcept { return plan.active(); }
     [[nodiscard]] std::uint64_t executed_k() const noexcept { return active() ? plan.executed_k : trained_k; }
     [[nodiscard]] std::string_view reason() const noexcept {
-        if (active()) return "explicit serial target experiment";
+        if (active()) return "explicit target expansion";
         if (request.numeric()) return "requested width equals the trained width";
         return request.given() ? "explicit off" : "native model default";
     }
@@ -115,8 +117,11 @@ struct Decision {
         if (active()) {
             out.set("identity", moe::expansion_kernel_tag(plan).substr(1));
             out.set("qualification", "experimental-unqualified");
-            out.set("target", "serial-prompt-and-decode");
-            out.set("draft", false);
+            if (mtp.has_value()) {
+                out.set("target", *mtp ? "prompt-decode-and-verify" : "prompt-and-decode");
+                out.set("draft", *mtp);
+                if (*mtp) out.set("draft_top_k", trained_k);
+            }
             out.set("graph", false);
             out.set("cache_reuse", false);
             out.set("placement", "single");

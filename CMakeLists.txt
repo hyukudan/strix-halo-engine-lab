@@ -7296,6 +7296,8 @@ int main() { return 0; }"
                 target_link_libraries(strix-http-batch-session-tests PRIVATE strix_hip_runtime strix_serve)
                 strix_target_warnings(strix-http-batch-session-tests)
                 add_test(NAME strix-http-batch-session-tests COMMAND strix-http-batch-session-tests)
+                add_test(NAME strix-http-moe-expansion-tests COMMAND strix-http-batch-session-tests --moe-expansion)
+                set_tests_properties(strix-http-moe-expansion-tests PROPERTIES LABELS "cpu" TIMEOUT 30)
                 set_tests_properties(strix-http-batch-session-tests PROPERTIES LABELS "cpu" RUN_SERIAL TRUE TIMEOUT 30)
             endif()
             add_executable(strix-qwen-yarn-host-compile-tests tests/qwen_yarn_host_compile_tests.cpp)
@@ -7629,6 +7631,11 @@ int main() { return 0; }"
             COMMAND strix-hip-known-window-tests --q8-decode-layout compare)
         set_tests_properties(strix-hip-q8-decode-layout-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE TIMEOUT 120)
         add_test(NAME strix-hip-qwen-router-bf16-tests COMMAND strix-hip-known-window-tests --router-bf16)
+        add_test(NAME strix-hip-qwen-router-expanded-tests COMMAND strix-hip-known-window-tests --router-expanded)
+        add_test(NAME strix-hip-qwen-moe-expanded-grouped-tests
+            COMMAND strix-hip-known-window-tests --exact-moe-grouped 17 7 -1 12)
+        set_tests_properties(strix-hip-qwen-router-expanded-tests strix-hip-qwen-moe-expanded-grouped-tests
+            PROPERTIES LABELS "gpu;moe" RUN_SERIAL TRUE)
         set_tests_properties(strix-hip-qwen-router-bf16-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
             ENVIRONMENT "STRIX_Q6P=1;STRIX_QWEN_ROUTER_BF16=1")
         add_executable(strix-hip-token-sampling-device-tests tests/hip_token_sampling_device_tests.hip)

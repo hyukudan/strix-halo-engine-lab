@@ -111,7 +111,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "  Family options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
                     "                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
                     "  --moe-topk off|N --moe-norm-scale none|eq4 (server-wide, default native, none)\n"
-                    "  Qwen4 HIP can use 10, 12 or 16 experts with -- --no-mtp --http-batch 0\n"
+                    "  Qwen4 HIP can use 10, 12 or 16 experts with MTP and HTTP batching\n"
                     "  --prefix-cache-intermediate-limit N\n"
                     "  --vision FILE (image input: the model's projector file, passed to the engine as --vision FILE)\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
@@ -324,10 +324,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             request.placement.asset = selection.arguments.front();
         const std::string_view backend = request.backend.empty() ? "hip" : std::string_view(request.backend);
         const auto width = profile::moe_expansion::launch(request.moe_expansion, &selection.description, backend);
-        if (width.active() && (request.placement.devices != 1U || request.placement.ready_requests > 1U ||
+        if (width.active() && (request.placement.devices != 1U ||
             pair_mode || !request.rank.empty() || (request.placement.placement &&
             *request.placement.placement != profile::multi_device::Form::single)))
-            throw std::invalid_argument("--moe-topk expansion requires a single local target and one request");
+            throw std::invalid_argument("--moe-topk expansion requires a single local target");
         const bool start_service = !request.print && !family_inspect;
         if (start_service) {
             startup_family = selection.model.family;

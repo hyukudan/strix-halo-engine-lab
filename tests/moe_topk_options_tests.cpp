@@ -77,6 +77,7 @@ void model_routes(const std::string& root) {
             const auto d = width::launch(request, &qwen, "hip");
             check(d.active() && d.trained_k == 8 && d.executed_k() == k && width::word(d.plan.scale) == s,
                   "described target policy");
+            check(!d.json().find("draft"), "model-only inspection claimed a runtime drafter decision");
             std::vector<std::string> forwarded;
             d.forward(forwarded);
             check(width::launch(parse(forwarded), &qwen, "hip").plan == d.plan, "forwarded policy");

@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x790f6177175a5c2fULL},
+{"CMakeLists.txt", 0xdc85456295ed319fULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x0fd0fc416943302fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -373,7 +373,7 @@
 {"src/moe_core/route_prune.hpp", 0x4e1157b191c2f93bULL},
 {"src/moe_core/route_serial_plan.hpp", 0x78322d6623a137adULL},
 {"src/moe_core/route_tap_hip.hpp", 0x04662d82c55a3968ULL},
-{"src/moe_core/route_validation.hpp", 0xfbe24d38b0a4db08ULL},
+{"src/moe_core/route_validation.hpp", 0x9e7489cca85daa5eULL},
 {"src/moe_core/route_wave_grid.hpp", 0x7590d6154a257f2bULL},
 {"src/moe_core/route_wave_kernel.hpp", 0xfe7d0a6023b2a326ULL},
 {"src/moe_core/route_wave_split.hpp", 0xb1a91fc533a078c5ULL},

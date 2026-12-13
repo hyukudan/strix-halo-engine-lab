@@ -194,13 +194,13 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
 // the CSR header and the D1 record. Returns {words, words differing}.
 std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std::uint32_t flavor, std::uint32_t seed);
 // q4pf-P1 EXACT grouped routed experts (non-A8 gate/up/down) against the serial row-loop kernels on generated Qwen4
-// geometry (H 2048, I 512, E 256, top-8, BF16 rows, Q4_K gate/up, down Q4_K (12), Q5_K (13) or Q6_K (14)), the
+// geometry (H 2048, I 512, E 256, native or expanded Eq. 4, BF16 rows, Q4_K gate/up, down Q5_1 or K-quant), the
 // grouped side in chunks of chunk_rows rows (0 = moe_core::exact_grouped_max_chunk_rows, the full-T prompt step's
 // cap; 1..8192 measures another chunk plan on the same inputs). Compares every output byte. Returns {elements,
 // elements differing, serial ms, grouped ms}. tile_mode: -1 = the STRIX_MOE_EXACT_TILE lever, 0 = wave form, 1 = tile trait
 // (pi-exact2; geometry permitting).
 std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
-    std::uint32_t chunk_rows = 0U, int tile_mode = -1);
+    std::uint32_t chunk_rows = 0U, int tile_mode = -1, std::uint32_t top_k = 8U);
 // Known-prompt prefill, A8 profile: all T rows (multiple of 8) of one routed step in one
 // call. Every 8-row chunk passes the window admission above (with the window's own
 // 8-row workspace); each per-row view must then be row 0 plus r times one stride.

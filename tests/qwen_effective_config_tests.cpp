@@ -4706,7 +4706,7 @@ static void moe_expansion_route_tests() {
             const auto command = resolve(cli);
             const auto server = resolve(http);
             const auto& width = command.options.product_profile.moe_expansion;
-            expect(width.active() && width.trained_k == 8U && width.executed_k() == 16U &&
+            expect(width.active() && width.mtp == false && width.trained_k == 8U && width.executed_k() == 16U &&
                    (width.plan.scale == moe::NormScale::eq4) == (std::string_view(scale) == "eq4") &&
                    width.json().dump() == server.options.product_profile.moe_expansion.json().dump(),
                    "CLI and serving resolve the same serial target intervention");
@@ -4768,10 +4768,12 @@ static void moe_expansion_route_tests() {
     };
     auto changed = target;
     changed.target_only_requested = false;
-    expect(refuse(changed, {}, "--no-mtp"), "target-only opt-in is explicit");
+    const auto fallback = resolve(changed);
+    expect(!fallback.options.mtp.enabled && fallback.options.product_profile.moe_expansion.plan ==
+           resolve(target).options.product_profile.moe_expansion.plan, "no drafter keeps the expanded serial target");
     changed = target;
-    changed.known_prefix_window = true;
-    expect(refuse(changed, {}, "serial prompt"), "no mixed serial and tiled prompt");
+    changed.prompt_lookup = true;
+    expect(refuse(changed, {}, "native MTP"), "prompt lookup is a separate verification route");
     changed = target;
     changed.execution.mode = DecodeExecutionMode::graph;
     expect(refuse(changed, {}, "eager"), "no captured graph reuse");
