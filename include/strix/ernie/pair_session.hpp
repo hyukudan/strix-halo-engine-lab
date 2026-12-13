@@ -86,10 +86,11 @@ static_assert(sizeof(WindowCommand) == 12);
 // pair, negotiated in agree_cohort). The lead sends ResumeHeader, the RequestHeader of the WHOLE prompt and only the
 // suffix tokens; both ranks rewind the lane to ResumeHeader::retained and run the suffix through the prompt pipeline at
 // that position (prefill_prompt `base`).
-enum class CohortOp : std::uint32_t { open = 0x33435245U, window, done, decode_round, verify_round, commit_round, resume };
+enum class CohortOp : std::uint32_t { open = 0x33435245U, window, done, decode_round, verify_round, commit_round,
+                                      propose_round, resume };
 struct CohortCommand {
     CohortOp op;
-    std::uint32_t lane;  // slot ID, or number of slots for decode_round
+    std::uint32_t lane;  // slot ID, or number of slots for decode_round / verify_round / propose_round
 };
 static_assert(sizeof(CohortCommand) == 8);
 struct ResumeHeader {
@@ -97,6 +98,12 @@ struct ResumeHeader {
     std::uint32_t reserved = 0U;
 };
 static_assert(sizeof(ResumeHeader) == 8);
+// One lane of a propose_round (draft_lanes): the lane's WindowOp::propose fields. noise = 1: the noise row follows the
+// anchor row of this lane in the embedding payload (the lane's first proposal of the request).
+struct ProposeLane {
+    std::uint32_t lane, rows, anchor, noise;
+};
+static_assert(sizeof(ProposeLane) == 16);
 
 struct ServeGroup {
     session::SlotRows extent;
@@ -407,16 +414,19 @@ using ::strix::pair::layers::send_value;
 // prefill tiles and rot-lut pack; folded into the protocol word, so a pair at
 // the incumbent arithmetic sends the same bytes).
 // Check the plan before either peer accepts a prompt.
+// draft_lanes: drafted rounds whose proposals of a round travel as one propose_round (a third word, so a peer built
+// without the command refuses the hello instead of failing in a round).
 // prefix_resume: both ranks keep each lane's rows between requests and accept CohortOp::resume. Off sends the incumbent
 // protocol word; a launch where only one rank has it on is refused here.
 template <class Link>
 void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context,
                   bool grouped = false, bool drafted_rounds = false, std::uint64_t program = 0U,
-                  bool prefix_resume = false) {
+                  bool draft_lanes = false, bool prefix_resume = false) {
     constexpr auto packed_protocol = 0x34524345U;
     constexpr auto drafted_protocol = 0x35524345U;
+    constexpr auto lanes_protocol = 0x00010000U;
     constexpr auto resume_bit = 0x00400000U;
-    const auto protocol = (drafted_rounds ? drafted_protocol + (grouped ? 0x01000000U : 0U)
+    const auto protocol = (drafted_rounds ? drafted_protocol + (grouped ? 0x01000000U : 0U) + (draft_lanes ? lanes_protocol : 0U)
                                           : grouped ? packed_protocol : kRequestProtocol) ^
                           (prefix_resume ? resume_bit : 0U);
     const auto program_fold = static_cast<std::uint32_t>(program ^ (program >> 32U));
@@ -429,9 +439,9 @@ void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t 
         receive_value(link, peer);
         send_value(link, local);
     }
-    if (local != peer) throw std::runtime_error("ernie pair: serve protocol (incl. --prefix-cache), pair arithmetic (prompt "
-                                                "program, decoded_tile, index_bf16 or rot-lut pack), slots or context differ "
-                                                "between ranks");
+    if (local != peer) throw std::runtime_error("ernie pair: serve protocol (packed rounds, drafted rounds, draft_lanes, "
+                                                "--prefix-cache), pair arithmetic (prompt program, decoded_tile, "
+                                                "index_bf16 or rot-lut pack), slots or context differ between ranks");
 }
 
 inline void check_window(std::uint32_t window) {
@@ -589,6 +599,21 @@ struct FollowerDraft {
     // the request runs without the model drafter (its draft context would miss rows the forward does not revisit).
     std::function<bool(std::uint32_t rows, std::uint32_t base)> resume;
 };
+// One lane of a multi-lane proposal (draft_lanes): the arguments FollowerDraft::propose of that lane receives.
+struct DraftLane {
+    std::uint32_t lane = 0;
+    std::span<const float> embedding;  // the anchor row (+ the noise row on the lane's first proposal)
+    std::uint32_t anchor = 0, position = 0;
+    std::span<std::uint32_t> ids;      // out: one proposal per element
+};
+// The proposals of several lanes in shared drafter passes (empty: every lane proposes through its own hook). The ids
+// of each lane equal what its FollowerDraft::propose would write.
+using FollowerDraftLanes = std::function<void(std::span<const DraftLane>)>;
+// One lane of a lead's multi-lane proposal (PairDraft::propose_round): `depth` proposals after `anchor` into *out.
+struct LaneProposal {
+    std::uint32_t lane = 0, anchor = 0, depth = 0;
+    std::vector<std::uint32_t>* out = nullptr;
+};
 
 // A follow device that returns only the greedy ids of a step (follow_ids: same ids as follow_rows + first_argmax, e.g.
 // through an EXACT screened head). Devices without it keep follow_rows + first_argmax.
@@ -710,11 +735,13 @@ std::uint64_t follow_windows(Device& device, Link& link, const RequestHeader& re
 // Each open lane owns its position and target history. Solo/speculative
 // windows retain their wire contract. A decode round advances one row in
 // each listed lane, in one packed forward with independent positions.
+// draft_lanes (drafted rounds only; agree_cohort with draft_lanes on both ranks): a propose_round carries the proposals
+// of several lanes, served in one call of the hook with the same checks and ids as each lane's WindowOp::propose.
 template <class Device, class Link>
 std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, const FollowerDraft& draft = {},
                             std::uint32_t context = kContextLimit, bool grouped = false,
                             bool drafted_rounds = false, std::span<const FollowerDraft> slot_drafts = {},
-                            bool prefix_resume = false) {
+                            const FollowerDraftLanes& draft_lanes = {}, bool prefix_resume = false) {
     const FollowerDraft empty;
     const auto draft_for = [&](std::uint32_t lane) -> const FollowerDraft& {
         if (lane < slot_drafts.size()) return slot_drafts[lane];
@@ -735,6 +762,10 @@ std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, con
     if (drafted_rounds) windows.configure(slots, context, serve_verify_rows(slots));
     std::vector<session::SlotRows> extents;
     std::vector<std::uint32_t> keep;
+    std::vector<ProposeLane> proposals;
+    std::vector<DraftLane> drafting;
+    std::vector<float> embeddings;
+    std::vector<std::uint32_t> proposed;
     const bool verified = [&] {
         if constexpr (requires { link.verifies_delivery(); }) return link.verifies_delivery();
         return false;
@@ -764,6 +795,44 @@ std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, con
             continue;
         }
         if (command.op == CohortOp::done) return steps;
+        if (command.op == CohortOp::propose_round) {
+            if (!drafted_rounds || !draft_lanes || command.lane == 0U || command.lane > slots)
+                throw std::runtime_error("ernie pair: invalid draft round width");
+            proposals.resize(command.lane);
+            link.receive(std::as_writable_bytes(std::span(proposals)));
+            const auto hidden = static_cast<std::size_t>(draft_data::dims::hidden);
+            std::size_t floats = 0, rows = 0;
+            for (std::size_t i = 0; i < proposals.size(); ++i) {
+                const auto& p = proposals[i];
+                if (p.lane >= slots || !lanes[p.lane]) throw std::runtime_error("ernie pair: draft for unopened lane");
+                for (std::size_t j = 0; j < i; ++j)
+                    if (proposals[j].lane == p.lane) throw std::runtime_error("ernie pair: one draft per lane and round");
+                const auto& state = *lanes[p.lane];
+                if (state.staged || !state.model || !state.live || p.rows == 0U || p.rows > dspark_declaration.max_k ||
+                    p.noise != static_cast<std::uint32_t>(state.need_noise) ||
+                    state.position + dspark_declaration.block > draft_data::drafter::policy::context_positions)
+                    throw std::runtime_error("ernie pair: invalid draft request");
+                floats += hidden * (p.noise != 0U ? 2U : 1U);
+                rows += p.rows;
+            }
+            embeddings.resize(floats);
+            link.receive(std::as_writable_bytes(std::span(embeddings)));
+            proposed.assign(rows, 0U);
+            drafting.clear();
+            floats = rows = 0;
+            for (const auto& p : proposals) {
+                auto& state = *lanes[p.lane];
+                const auto width = hidden * (p.noise != 0U ? 2U : 1U);
+                drafting.push_back({p.lane, std::span<const float>(embeddings).subspan(floats, width), p.anchor,
+                                    state.position, std::span(proposed).subspan(rows, p.rows)});
+                state.need_noise = false;
+                floats += width;
+                rows += p.rows;
+            }
+            draft_lanes(std::span<const DraftLane>(drafting));
+            link.send(std::as_bytes(std::span(proposed)));
+            continue;
+        }
         if (command.op == CohortOp::verify_round) {
             if (!drafted_rounds || command.lane == 0U || command.lane > slots)
                 throw std::runtime_error("ernie pair: invalid grouped verify width");

@@ -596,6 +596,54 @@ void mixed_round_binding() {
     declines.clear();
 }
 
+// draft_lanes (STRIX_ERNIE_DSPARK_LANES): on by default inside the opt-in lane speculation route with two or more slots
+// and the DSpark arm, on both worlds; off with the switch, without lane speculation, with one slot, with lookup or no
+// drafting; declined by name where the decoded tile changes the rows of a lane pass.
+void draft_lanes_binding() {
+    namespace env = strix::env_arms;
+    auto& declines = strix::profile::process_declines();
+    const auto arms = env::parse("on:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=1+STRIX_ERNIE_DSPARK_LANES=1;"
+                                 "off:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=1+STRIX_ERNIE_DSPARK_LANES=0;"
+                                 "family:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=0+STRIX_ERNIE_DSPARK_LANES=1");
+    const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+    const auto lane_declines = [&] {
+        const auto rows = declines.snapshot();
+        return std::ranges::count_if(rows, [](const auto& row) { return row.lever == "STRIX_ERNIE_DSPARK_LANES"; });
+    };
+    env::apply(arms, arms.arms[0]);
+    declines.clear();
+    for (const auto* world : {"1", "2"}) {
+        for (const auto* slots : {"2", "4", "8"}) {
+            for (const auto* draft : {"auto", "dspark"}) {
+                const auto o = parse({"--world", world, "--slots", slots, "--draft", draft});
+                const auto config = e::effective_config(o).dump();
+                check(o.lane_speculation && o.draft_lanes && contains(config, "\"draft_lanes\":true"),
+                      std::string("LANE_SPEC=1 drafts the lanes together at world ") + world + " C" + slots + ": " + config);
+            }
+        }
+    }
+    check(!parse({"--slots", "1", "--draft", "auto"}).draft_lanes, "one slot has no lane pass");
+    check(!parse({"--slots", "4", "--draft", "lookup"}).draft_lanes, "lookup drafting has no lane pass");
+    check(!parse({"--slots", "4", "--draft", "off"}).draft_lanes, "--draft off has no lane pass");
+    check(lane_declines() == 0, "the admitted launches publish no draft_lanes decline");
+    const auto tiled = parse({"--world", "2", "--slots", "4", "--draft", "auto", "--allow-pending"});
+    check(tiled.pair.decoded_tile && tiled.lane_speculation && !tiled.draft_lanes && lane_declines() == 1,
+          "the decoded tile declines draft_lanes by name");
+    declines.clear();
+    check(parse({"--world", "2", "--slots", "4", "--draft", "auto", "--allow-pending", "--decoded-tile", "0"}).draft_lanes,
+          "without the decoded tile the benchmark opt-in keeps draft_lanes");
+    env::apply(arms, arms.arms[1]);
+    const auto off = parse({"--slots", "4", "--draft", "auto"});
+    check(off.lane_speculation && !off.draft_lanes && contains(e::effective_config(off).dump(), "\"draft_lanes\":false"),
+          "STRIX_ERNIE_DSPARK_LANES=0 keeps one drafter pass per lane");
+    env::apply(arms, arms.arms[2]);
+    const auto family = parse({"--slots", "4", "--draft", "auto"});
+    check(!family.lane_speculation && !family.draft_lanes, "without LANE_SPEC no round drafts its lanes together");
+    check(lane_declines() == 0, "off switches publish no draft_lanes decline");
+    env::restore(arms);
+    declines.clear();
+}
+
 // Host stand-in for the resident pair lanes (ResidentSlots): every lane keeps its own committed context and a decode
 // round packs one row per live lane (decode_slots), like the packed pair round. Records the widest round it saw.
 class LaneFake {
@@ -925,6 +973,7 @@ int main(int argc, char** argv) {
         parity_tests();
         prefill_identity_binding();
         mixed_round_binding();
+        draft_lanes_binding();
         multi_slot_tests();
         concurrency_level_tests();
         draft_exactness_tests();
