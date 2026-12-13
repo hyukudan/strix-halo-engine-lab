@@ -3,17 +3,18 @@
 // Included by the native GDN owner after the rows and gate policies.
 // A value head v reads Q and K head v % key_heads. Partition every band in
 // the same order. State retains its global strides, so no weight repacking
-// or checkpoint format change is involved.
+// or checkpoint format change is involved. The mapping is the shared
+// dist::lockstep::gdn_value_head (strix/dist/lockstep_head_tp.hpp).
 struct GdnLocalGate : ops::recur::ScalarGate {
     unsigned rank;
     __device__ unsigned local_head(unsigned head, unsigned keys) const {
-        return head + (head / (keys / 2U) + rank) * (keys / 2U);
+        return dist::lockstep::gdn_value_head(head, keys, rank);
     }
 };
 template<unsigned Rank>
 struct GdnLocalRows : GdnRowSpanBinder {
     __device__ static unsigned local_head(unsigned head, unsigned keys) {
-        return head + (head / (keys / 2U) + Rank) * (keys / 2U);
+        return dist::lockstep::gdn_value_head(head, keys, Rank);
     }
 };
 

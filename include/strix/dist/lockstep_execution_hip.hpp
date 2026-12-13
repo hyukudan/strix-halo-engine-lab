@@ -1,6 +1,6 @@
 #pragma once
 #include "strix/dist/lockstep_ep.hpp"
-#include "strix/dist/lockstep_hybrid.hpp"
+#include "strix/dist/lockstep_head_tp.hpp"
 #include <hip/hip_runtime.h>
 #include <functional>
 #include <span>
@@ -55,7 +55,7 @@ struct Execution {
     // the activated rows, then joins the complete local output columns.
     bool down_columns = false, output_columns = false;
     [[nodiscard]] unsigned attention_messages() const noexcept {
-        return columns ? (output_columns ? 2U : 1U) : 0U;
+        return head_tp_messages(static_cast<bool>(columns), output_columns);
     }
     [[nodiscard]] unsigned routed_messages() const noexcept { return down_columns ? 2U : 1U; }
     // One independent step consumed between publication and the peer read.

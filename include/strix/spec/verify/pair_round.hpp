@@ -250,12 +250,15 @@ public:
         : inner_(inner), ex_(std::move(exchange)), position_(std::move(position)), ls_(0U) {}
     PairVerifyLeader(const PairVerifyLeader&) = delete;
     PairVerifyLeader& operator=(const PairVerifyLeader&) = delete;
+    void set_row_rule(const RowRule& rule) override { inner_.set_row_rule(rule); }
+    [[nodiscard]] bool supports_row_rule(bool sampled) const override { return inner_.supports_row_rule(sampled); }
+    void set_first_position(std::uint64_t position) override { inner_.set_first_position(position); }
+    std::span<const float> verify_serial_logits(std::uint32_t anchor) override {
+        announce(std::span(&anchor, 1));
+        return inner_.verify_serial_logits(anchor);
+    }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
-        if (tokens.empty() || tokens.size() > kMaxRows) throw std::invalid_argument("spec pair round: verify rows outside 1..8");
-        Message m = take_pending();
-        m.rows = static_cast<std::uint32_t>(tokens.size());
-        std::copy(tokens.begin(), tokens.end(), m.tokens.begin());
-        (void)detail::swap(ls_, ex_, m);
+        announce(tokens);
         inner_.verify(tokens, greedy);
     }
     void commit(std::uint32_t k) override {
@@ -266,17 +269,33 @@ public:
         chain_ = std::make_unique<Chain>(*this, inner);
         return *chain_;
     }
-    void finish() {
+    // Optional continuation receipt. The follower has all committed inputs already.
+    // The unused token cells of the end message carry the last (unfed) id and an
+    // identity of the complete output. With no receipt the wire bytes stay unchanged.
+    void finish(std::span<const std::uint32_t> continuation = {}) {
         if (finished_) return;
         Message m = take_pending();
         m.rows = 0;
         m.position = position_();
+        if (!continuation.empty()) {
+            const auto hash = draft_hash(continuation);
+            m.tokens[0] = continuation.back();
+            m.tokens[1] = static_cast<std::uint32_t>(hash);
+            m.tokens[2] = static_cast<std::uint32_t>(hash >> 32U);
+        }
         (void)detail::swap(ls_, ex_, m);
         finished_ = true;
     }
     [[nodiscard]] std::uint64_t rounds() const noexcept { return ls_.round(); }
 
 private:
+    void announce(std::span<const std::uint32_t> tokens) {
+        if (tokens.empty() || tokens.size() > kMaxRows) throw std::invalid_argument("spec pair round: verify rows outside 1..8");
+        Message m = take_pending();
+        m.rows = static_cast<std::uint32_t>(tokens.size());
+        std::copy(tokens.begin(), tokens.end(), m.tokens.begin());
+        (void)detail::swap(ls_, ex_, m);
+    }
     class Chain final : public ChainDrafter {
     public:
         Chain(PairVerifyLeader& lead, ChainDrafter& inner) : lead_(lead), inner_(inner) {}
@@ -340,8 +359,11 @@ struct FollowResult {
 // until the end message; `position` = this rank's target position after the last commit, checked against the leader's.
 // The follower's chain must have seen the same prompt and anchor as the leader's (its own prefill observation).
 inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const std::function<std::uint64_t()>& position,
-                                ChainDrafter* chain = nullptr, std::vector<std::uint32_t>* committed_picks = nullptr) {
+                                ChainDrafter* chain = nullptr, std::vector<std::uint32_t>* continuation = nullptr,
+                                std::vector<std::uint32_t>* committed_picks = nullptr) {
     pair::Lockstep ls(1U);
+    Message previous;
+    if (continuation) continuation->clear();
     FollowResult res;
     std::vector<std::uint32_t> greedy, drafted;
     std::uint64_t mine = 0;  // hash of this rank's last draft, until the leader's arrives
@@ -352,6 +374,11 @@ inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const s
         const Message m = detail::swap(ls, exchange, Message{});
         ++res.rounds;
         if (m.commit != kNoCommit) {
+            if (continuation) {
+                if (m.commit > previous.rows) throw pair::ProtocolError("spec pair round: invalid continuation prefix");
+                continuation->insert(continuation->end(), previous.tokens.begin(), previous.tokens.begin() + m.commit);
+                previous.rows = 0;
+            }
             if (committed_picks && m.commit > greedy.size())
                 throw pair::ProtocolError("spec pair round: commit exceeds verified rows");
             target.commit(m.commit);
@@ -379,8 +406,14 @@ inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const s
             if (pos != m.position)
                 throw pair::ProtocolError("spec pair round: follower position " + std::to_string(pos) + " != leader " +
                                           std::to_string(m.position));
+            if (continuation) {
+                continuation->push_back(m.tokens[0]);
+                const auto expected = (std::uint64_t{m.tokens[2]} << 32U) | m.tokens[1];
+                if (draft_hash(*continuation) != expected) throw pair::ProtocolError("spec pair round: continuation mismatch");
+            }
             return res;
         }
+        if (continuation) previous = m;
         target.verify(std::span<const std::uint32_t>(m.tokens.data(), m.rows), greedy);
         ++res.passes;
         res.rows += m.rows;
