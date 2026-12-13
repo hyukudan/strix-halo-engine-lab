@@ -20,10 +20,12 @@ struct HipEngine::Impl::MtpOneLaunch {
 void HipEngine::Impl::forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                    unsigned eager, std::span<std::uint32_t> top) {
     const bool scores = own_end == cfg.layers;
-    const bool wide = tokens.size() > opt.packed_rows && eager == groups.size();
-    const bool lone = wide && groups.size() == 1U;
-    const bool grouped = wide && groups.size() > 1U;
-    const auto limit = lone ? slot_prompt_rows() : grouped ? slot_group_rows() : opt.packed_rows;
+    // A lone paged prompt above the packed width is a grouped pass of one member (resolve_slot_forward).
+    const auto route = qwen35::resolve_slot_forward(tokens.size(), opt.packed_rows, groups.size(), eager, opt.packed_paged_kv);
+    const bool lone = route == SlotForward::lone;
+    const bool grouped = route == SlotForward::grouped;
+    const auto limit = lone || (grouped && groups.size() == 1U) ? slot_prompt_rows()
+        : grouped ? slot_group_rows() : opt.packed_rows;
     if (groups.empty() || groups.size() > slots.size() || eager > groups.size()
         || tokens.empty() || tokens.size() > limit || top.size() != tokens.size())
         throw std::invalid_argument("invalid packed Qwen forward");

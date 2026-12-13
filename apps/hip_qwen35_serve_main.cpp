@@ -158,14 +158,21 @@ Options parse(int argc, char** argv) {
                                     "and the native packed width, without a layer cut or MTP asset");
     if (!o.tensor_pair && !o.tp_rates.empty())
         throw std::invalid_argument("--tp-rates requires --tp-pair");
-    // Paged K/V uses the packed width. Linear K/V can use the exact wide
-    // prefill window when a prompt runs alone.
-    if (o.engine.packed_paged_kv) o.engine.prefill_rows = o.engine.packed_rows;
     if (o.slots > 1U && o.prompt_groups.groups()) {
         const auto slot_rows = std::uint64_t{o.slots} * o.engine.max_positions;
         o.engine.slot_group_rows = static_cast<std::uint32_t>(
             std::min<std::uint64_t>({o.prompt_groups.max_rows, group_rows, slot_rows}));
     }
+    // A prompt that runs alone takes the exact wide prefill window: the session kernels on linear K/V, the grouped
+    // pass of one member on paged K/V (q::resolve_slot_prompt_windows; the engine keeps the packed width where it
+    // does not admit that pass). The layer pair negotiates its group width and the BF16 attention core covers
+    // packed-width groups only, so both keep the packed width. STRIX_QWEN35_PAGED_PREFILL_WIDE=0 restores it.
+    const bool wide_paged = o.pair_cut == 0U && !o.engine.decode_attn_core &&
+        strix::envcfg::flag("STRIX_QWEN35_PAGED_PREFILL_WIDE", true);
+    const auto windows = q::resolve_slot_prompt_windows(o.engine.prefill_rows, o.engine.packed_rows,
+        o.engine.slot_group_rows, o.engine.packed_paged_kv, wide_paged);
+    o.engine.prefill_rows = windows.prefill_rows;
+    o.engine.slot_group_rows = windows.group_rows;
     return o;
 }
 
@@ -193,7 +200,7 @@ sv::CohortSessionHooks dense_job_hooks(std::uint32_t vocab) {
 sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Options& o, const q::HipDenseSpecPlan& spec) {
     const auto solo = engine.slot_prompt_rows();
     const auto decode = o.engine.packed_rows;
-    // EXACT prefill may be cut at any row. Paged KV already uses the decode-sized solo slice.
+    // EXACT prefill may be cut at any row. A paged engine without the wide window has the decode-sized solo slice.
     const bool cuttable = solo > decode;
     const auto passes = sv::packed_short_prompt_passes(solo, decode, engine.slot_group_rows(),
         o.slots > 1U && o.prompt_groups.groups(), o.mixed, {cuttable ? 1U : 0U, 0U});

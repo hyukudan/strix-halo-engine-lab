@@ -1757,6 +1757,7 @@
 {"STRIX_QUALITY_DUMP", "text", "site", "diagnostic", ""},
 {"STRIX_QUALITY_TRACE", "text", "site", "diagnostic", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN35_MTP_KV_CATCHUP", "flag", "on", "unclassified", ""},
+{"STRIX_QWEN35_PAGED_PREFILL_WIDE", "flag", "on", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_QWEN35_PREFILL_LIVENESS", "flag", "on", "unclassified", ""},
 {"STRIX_QWEN35_SERVE", "text", "site", "unclassified", ""},
 {"STRIX_QWEN_CAPABILITY_PROMPT_F16", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
