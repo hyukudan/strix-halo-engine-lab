@@ -23,6 +23,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <span>
@@ -217,6 +218,27 @@ struct LoopCliSetup {
         out.think_source = out.think.enabled() ? "vocabulary" : "absent";
     }
     return out;
+}
+
+// The route resolver handles master opt-outs before asking for a sidecar. An explicit
+// path is checked even during inspection. Auto never falls back to the embedded drafter.
+struct LoopDrafter {
+    std::string path, reason;
+};
+template <class Exists>
+[[nodiscard]] LoopDrafter resolve_loop_drafter(const LoopCliSetup& setup, const std::string& model,
+                                               std::string_view mtp, Exists&& exists) {
+    if (!setup.looped()) throw std::logic_error("loop drafter requested for a native schedule");
+    if (mtp == "off" || mtp == "none") return {{}, "off"};
+    const auto passes = setup.decision.passes;
+    if (!mtp.empty() && mtp != "auto") {
+        setup.spec.require_drafter(passes, std::filesystem::path(mtp).filename().string());
+        return {std::string(mtp), "loop-file"};
+    }
+    if (setup.spec.drafter.empty() || !setup.spec.drafter_covers(passes)) return {{}, "loop-depth-uncovered"};
+    const auto file = std::filesystem::path(model).parent_path() / setup.spec.drafter;
+    if (model.empty() || !exists(file)) return {{}, "loop-sidecar-absent"};
+    return {file.string(), "loop-sidecar"};
 }
 
 // A looped depth runs target-only: the drafter is calibrated per depth, so no draft asset is bound. `mtp` is the
