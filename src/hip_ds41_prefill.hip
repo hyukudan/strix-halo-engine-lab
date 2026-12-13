@@ -1072,6 +1072,22 @@ void PrefillMoe::enqueue_combine_slots(const PrefillMoeInputs& in, float* y, voi
     c.out = y;
     strix::ds41::enqueue_combine(c, stream);
 }
+void PrefillMoe::down_from_slots(const PrefillMoeInputs& in, void* stream) {
+    if (!in.ids || in.rows == 0U || in.rows > chunk_rows_)
+        throw std::invalid_argument("ds41 prefill MoE down from slots: one chunk of rows with routes");
+    const std::uint32_t owned = end_ - first_, slots = in.rows * top_k_;
+    // h [slot][inter] -> A8 rows at the activations' stride (slots of other ranks' experts are quantised too and never read)
+    enqueue_quantize_a8(raw_, w_.inter, slots, act_codes_, act_deltas_, act_sums_, stream);
+    routes_.sparse_max = 0U;
+    const unsigned batch_rows = selected_batch_rows(in.rows);
+    enqueue_build_prefill_expert_assignments(in.ids, in.rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
+    const auto view = prefill_expert_assignments_view(routes_, in.rows, top_k_, owned, batch_rows);
+    PrefillDownView dn;
+    dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
+    pad_activations(in.rows, stream);
+    dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = view; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
+    enqueue_prefill_down(w_.down_format, dn, stream);
+}
 // Half sums of rows [first_row, first_row + rows) of the current chunk's routes into out[row - first_row].
 void PrefillMoe::half_rows(const float* weights, std::uint32_t first_row, std::uint32_t rows, std::uint32_t half, float* out, void* stream) {
     if (rows == 0U) return;

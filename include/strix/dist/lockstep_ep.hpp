@@ -31,6 +31,12 @@ STRIX_LOCKSTEP_HD constexpr std::size_t aligned_bytes(std::size_t bytes) noexcep
 STRIX_LOCKSTEP_HD constexpr std::size_t rounded_slot_bytes(unsigned rows, unsigned width, unsigned top_k) noexcept {
     return aligned_bytes(4U + std::size_t{exact_slot_cap(rows, top_k)} * width * sizeof(std::uint16_t));
 }
+// The split greedy head owns fixed vocabulary halves: rank 0 the lower
+// floor(V/2) ids, rank 1 the rest. Both ranks merge by score, then id.
+STRIX_LOCKSTEP_HD constexpr coop::Slice head_slice(unsigned vocabulary, unsigned rank) noexcept {
+    const unsigned left = vocabulary / 2U;
+    return rank ? coop::Slice{left, vocabulary - left} : coop::Slice{0U, left};
+}
 STRIX_LOCKSTEP_HD constexpr std::size_t head_bytes(unsigned rows) noexcept {
     return aligned_bytes(rows * sizeof(coop::Candidate));
 }

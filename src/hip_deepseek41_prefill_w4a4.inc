@@ -55,15 +55,16 @@ using Sizes = routed::Sizes<kExperts, kTopK>;
     if (expert_tp) return "expert tensor parallel runs a half expert set";
     return nullptr;
 }
-[[nodiscard]] inline std::optional<std::uint64_t> extra_a8() {
+[[nodiscard]] inline std::optional<::strix::ds41::w4a4_cache::A8Override> extra_a8() {
     const char* text = ::strix::envcfg::text("STRIX_DS41_W4A4_A8_LAYERS");
     return ::strix::ds41::w4a4_cache::a8_layers(text ? text : "");
 }
-inline constexpr const char* kBadA8 = "invalid STRIX_DS41_W4A4_A8_LAYERS (expected none or comma-separated layers/ranges in 0..39)";
+inline constexpr const char* kBadA8 = "invalid STRIX_DS41_W4A4_A8_LAYERS (expected none or comma-separated layers/ranges in 0..39, each optionally :all or :down)";
 // Per layer: nullptr = this layer runs on the shared body; "" = the policy keeps it at A8 (not a decline); else the reason.
 [[nodiscard]] inline const char* layer_reason(std::uint32_t layer, std::uint32_t top_k, std::uint32_t experts, std::uint32_t hidden,
                                               std::uint32_t inter) {
     if (top_k != kTopK || experts != kExperts || hidden != kHidden || inter != kInter) return "geometry is not the DS41 routed shape";
+    if (const char* why = ::strix::ds41::w4a4_cache::policy_reason()) return why;
     return policy_layer(layer) ? nullptr : "";
 }
 inline void decline_once(const char* reason) {
@@ -255,14 +256,18 @@ public:
     // Dispatch the owned experts over bounded row slices. The first pass
     // searches missing steps. Each later piece reuses the full image or
     // the last stripe. Resident hits skip encoding across prompts.
+    // full = false (route kRouteGateUp, a ":down" A8 fallback): gate / up only. The raw slots take the activated
+    // rows h ([row * K + slot][kInter] FP32, held experts only) for the engine's incumbent A8 down
+    // (PrefillMoe::down_from_slots); only the gate / up codes are encoded. The step tables keep the full layout
+    // in both forms; the key carries the form, so a later full pass of the layer encodes again.
     void run(std::uint32_t layer, const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down, const std::uint32_t* ids,
-             unsigned rows, const std::int8_t* codes, const float* deltas, float limit, ds41::PrefillMoe& moe, hipStream_t st, std::span<float> spare = {}) {
+             unsigned rows, const std::int8_t* codes, const float* deltas, float limit, ds41::PrefillMoe& moe, hipStream_t st, std::span<float> spare = {}, bool full = true) {
         if (rows == 0U) return;
         if (window_ == 0U || !holds(layer)) throw std::logic_error("deepseek41 prefill: W4A4 pass before allocate");
         if (rows > moe.chunk_rows() || moe.slot_workspace_bytes() < pass_bytes(window_))
             throw std::logic_error("deepseek41 prefill: W4A4 pass exceeds shared MoE storage");
         mc_ = window_;
-        const Prepared key{layer, gate, up, down};
+        const Prepared key{layer, gate, up, down, full};
         const bool resident = cache_[layer].n != 0U;
         auto* const plan = reinterpret_cast<unsigned*>(moe.slot_workspace());
         auto* const workspace = moe.slot_workspace() + Sizes::plan(window_);
@@ -296,14 +301,20 @@ public:
             auto* steps = table(layer) + csr::step_table_floats(first, kHidden, kInter, true);
             auto* bytes = tail ? scratch_.p : image_codes;
             if (!hit || (!keep_tail_ && i != 0U)) encode(key, first, count, steps, bytes, search, st);
-            const auto image = csr::stream_image(bytes, steps, count, kHidden, kInter, true);
+            const auto image = csr::stream_image(bytes, steps, count, kHidden, kInter, full);
+            const std::size_t unit = full ? kHidden : kInter;  // floats per slot row: down outputs, or h
             // A retained A8 slot buffer can be wider than this admission.
             for (std::size_t row = 0; row < rows; row += window_) {
                 const auto n = std::min(window_, rows - static_cast<unsigned>(row));
-                const routed::Buffers b{plan, workspace, slots + row * kTopK * kHidden, status_.p + layer};
+                const routed::Buffers b{plan, workspace, slots + row * kTopK * unit, status_.p + layer};
                 const routed::A8Rows input{codes + row * kHidden, deltas + row * (kHidden / 32U), kHidden};
-                check(routed::enqueue_owned<kExperts, kTopK>(ids + row * kTopK, n, window_, owned, input, Act{limit}, image, b, st),
-                      "w4a4 owned routed pass");
+                if (full)
+                    check(routed::enqueue_owned<kExperts, kTopK>(ids + row * kTopK, n, window_, owned, input, Act{limit}, image, b, st),
+                          "w4a4 owned routed pass");
+                else
+                    check(routed::enqueue_owned_gate_up<kExperts, kTopK>(ids + row * kTopK, n, window_, owned, input, Act{limit}, image, b,
+                                                                         st),
+                          "w4a4 owned gate/up pass");
             }
             if (!resident) last_stripe_ = part;
         }
@@ -374,6 +385,7 @@ private:
         const std::uint8_t* gate = nullptr;
         const std::uint8_t* up = nullptr;
         const std::uint8_t* down = nullptr;
+        bool full = true;  // down codes encoded too (false: gate / up only, route kRouteGateUp)
         bool operator==(const Prepared&) const = default;
     };
     [[nodiscard]] std::size_t table_floats() const { return csr::step_table_floats(owned_.count(), kHidden, kInter, true); }
@@ -413,7 +425,7 @@ private:
                                                       csr::weight_rule(kPolicy.down.weight), steps, st),
                   "w4a4 step table");
         check(hipEventRecord(ev[1], st), "w4a4 timing");
-        check(csr::hip::enqueue_stream_gguf(w, count, kHidden, kInter, true, steps, codes, st), "w4a4 stream codes");
+        check(csr::hip::enqueue_stream_gguf(w, count, kHidden, kInter, key.full, steps, codes, st), "w4a4 stream codes");
         check(hipEventRecord(ev[2], st), "w4a4 timing");
     }
     unsigned stripe_ = 0, last_stripe_ = 0;

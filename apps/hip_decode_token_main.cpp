@@ -1349,7 +1349,7 @@ static int run_decode_entry(
             "  --prefetch-q8-qsa-input (opt-in exact-tree Q8 input projections)\n"
             "  --prefetch-q8-shared-expert (opt-in exact-tree Q8 gate/up/down)\n"
             "  --lockstep-rank 0|1|local [--lockstep-transport usb4gpu|usb4auto] [--lockstep-repeat N]\n"
-            "  --lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce [--lockstep-eager] [--lockstep-tp] [--lockstep-output-sum] [--lockstep-pulse-us N] [--lockstep-draft-tp off|ffn|all] [--lockstep-mtp-head]\n"
+            "  --lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce (reduced wires: FAST/TURBO) [--lockstep-head] [--lockstep-eager] [--lockstep-tp] [--lockstep-output-sum] [--lockstep-pulse-us N] [--lockstep-draft-tp off|ffn|all] [--lockstep-mtp-head]\n"
             "  [--pair-graph] [--lockstep-row-cuts] [--attention-tp heads|sum [--attention-output]] (paired-drafter spellings)\n"
             "  --execution-mode eager|graph (default eager); --no-graph disables serial/MTP/DFlash replay\n"
             "  --deferred-moe-status (owned eager C1 completion before token publication)\n"
@@ -1933,6 +1933,7 @@ static int run_decode_entry(
     if (lockstep.rank) {
         strix::decode_cli::validate_lockstep_decode(decode_options, lockstep.graph,
             lockstep.balance_tiles || lockstep.down_columns);
+        lockstep.admit_tier(decode_options.product_profile.profile == strix::profile::Name::standard);
         if (lockstep.mtp_head && (!options.mtp.enabled || !options.mtp.draft_chain ||
             strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::speculation))
             throw std::invalid_argument("--lockstep-mtp-head needs the native MTP chain");
@@ -2144,6 +2145,7 @@ static int run_decode_entry(
             json.set("lockstep_rank", lockstep.paired() ? std::to_string(*lockstep.rank) : "\"local\"");
             json.set("lockstep_wire", "\"" + std::string(strix::dist::lockstep::wire_name(lockstep.wire)) + "\"");
             json.set("lockstep_wire_identity", "\"" + std::string(lockstep.identity()) + "\"");
+            json.set("lockstep_head", "\"" + std::string(lockstep.head_identity()) + "\"");
             json.set("lockstep_graph", lockstep.graph ? "true" : "false");
             json.set("lockstep_prompt", options.known_prefix_prefill_rows ? "\"tiled\"" :
                 resident_graph ? "\"serial-graph\"" : "\"serial\"");

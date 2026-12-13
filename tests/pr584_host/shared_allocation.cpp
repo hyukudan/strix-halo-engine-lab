@@ -78,7 +78,7 @@ void optional_growth() {
     require(grow(1024U) && scratch->n == 128U, "next growth did not recover");
 }
 namespace slices {
-constexpr unsigned kTopK = 3, kHidden = 64, kExperts = 4;
+constexpr unsigned kTopK = 3, kHidden = 64, kInter = 32, kExperts = 4;
 struct Act { float limit; };
 namespace routed {
 struct Buffers { unsigned* plan; std::uint8_t* workspace; float* slots; unsigned* status; };
@@ -91,22 +91,31 @@ struct Trace {
     unsigned* status;
     unsigned rows = 0, calls = 0;
 };
-template<unsigned, unsigned>
-int enqueue_owned(const unsigned* ids, unsigned n, unsigned cap, Trace& t, A8Rows x, Act, int, Buffers b, hipStream_t) {
+inline int pass(const unsigned* ids, unsigned n, unsigned cap, Trace& t, A8Rows x, Buffers b, std::size_t width) {
     require(n && n <= cap && x.hidden == kHidden, "pass exceeded voted window");
     require(ids == t.ids + t.rows * kTopK && x.codes == t.codes + t.rows * kHidden &&
             x.deltas == t.deltas + t.rows * (kHidden / 32U), "sliced IDs or A8 input rows are misaligned");
-    require(b.slots == t.slots + t.rows * kTopK * kHidden && b.status == t.status, "wrong slot or layer status");
-    std::fill_n(b.slots, n * kTopK * kHidden, 1.0F);
+    require(b.slots == t.slots + t.rows * kTopK * width && b.status == t.status, "wrong slot or layer status");
+    std::fill_n(b.slots, n * kTopK * width, 1.0F);
     t.rows += n;
     ++t.calls;
     return 0;
 }
+template<unsigned, unsigned>
+int enqueue_owned(const unsigned* ids, unsigned n, unsigned cap, Trace& t, A8Rows x, Act, int, Buffers b, hipStream_t) {
+    return pass(ids, n, cap, t, x, b, kHidden);
+}
+// ":down" A8 fallback: gate / up only, the slot rows take the activated h (kInter floats).
+template<unsigned, unsigned>
+int enqueue_owned_gate_up(const unsigned* ids, unsigned n, unsigned cap, Trace& t, A8Rows x, Act, int, Buffers b, hipStream_t) {
+    return pass(ids, n, cap, t, x, b, kInter);
+}
 }  // namespace routed
-void run(unsigned rows, unsigned window_) {
+void run(unsigned rows, unsigned window_, bool full) {
+    const std::size_t unit = full ? kHidden : kInter;
     std::vector<unsigned> route(rows * kTopK);
     std::vector<std::int8_t> a8(rows * kHidden);
-    std::vector<float> scales(rows * (kHidden / 32U)), out(rows * kTopK * kHidden + 2U, -1.0F);
+    std::vector<float> scales(rows * (kHidden / 32U)), out(rows * kTopK * unit + 2U, -1.0F);
     auto* ids = route.data();
     auto* codes = a8.data();
     auto* deltas = scales.data();
@@ -128,7 +137,8 @@ void run(unsigned rows, unsigned window_) {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "slices") == 0) {
-            for (const auto n : {1U, 1024U, 2049U, 4096U, 15488U}) slices::run(n, 1024U);
+            for (const bool full : {true, false})
+                for (const auto n : {1U, 1024U, 2049U, 4096U, 15488U}) slices::run(n, 1024U, full);
             require(live == 0, "slice scratch leaked");
             return 0;
         }

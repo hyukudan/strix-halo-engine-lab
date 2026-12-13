@@ -236,16 +236,31 @@ The layer set therefore depends on the prompt length, and a quality gate
 of this route is scored per prompt-length band. Each run prints one line,
 `ds41 w4a4 summary: layers_w4a4=.. layers_a8=.. encodes=.. encode_ms=..
 steps_ms=.. min_rows=.. mc=.. rows=.. cached_layers=.. cache_hits=..
-a8_layers=.. w4a4_mask=..`, with the device time of the encodes and step
+a8_layers=.. w4a4_mask=.. down_a8_mask=..`, with the device time of the encodes and step
 searches, the admitted pass window and the effective layer set.
 
 `STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38` is an example of an explicit
 quality experiment. The list adds zero-based layers or inclusive ranges to
-the model's A8 exclusions for both projections. Unset or `none` restores
-the model policy. Invalid ranges decline W4A4. The example leaves layers
-4 through 35 eligible before the row threshold. Use the same value on
-both ranks. Each changed layer set needs its own gate v2 and timing
-receipts. W4A4 remains off by default in every tier.
+the model's A8 exclusions. A bare range (or `L-M:all`) covers both
+projections. `L-M:down` keeps only the down projection at A8: the layer
+runs gate/up on the W4A4 body, which writes the SwiGLU rows `h` to the
+raw slots, and the incumbent A8 down (`PrefillMoe::down_from_slots`: the
+a8g32 rows of `h`, then the FAST batch down) turns them into the slot rows
+the combine reads. A whole-layer entry wins over a `:down` entry for the
+same layer. `:gate_up` alone is not a DS41 route and declines W4A4, as do
+invalid ranges. A `:down` word in the model's `[moe.a4_policy]
+a8_layers` takes the same route. Unset or `none` restores the model
+policy. Examples: `1-3,36-38` leaves layers 4 through 35 eligible before
+the row threshold, and `1-3,36-38,4-35:down` keeps their gate/up on W4A4
+with the down at A8. Use the same value on both ranks: the D1 vote
+compares the layer set and the down-only set. Each changed layer set
+needs its own gate v2 and timing receipts. W4A4 remains off by default in
+every tier.
+
+A model policy outside the DS41 binding's class (smoothing on either
+projection, or a rotation or group other than 128 / 32) keeps every layer
+at A8 and records the reason as a decline. It is never silently replaced
+by the plain recipe.
 
 ### W4A4 memory admission
 
