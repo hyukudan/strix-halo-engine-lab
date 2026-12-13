@@ -1,4 +1,5 @@
 #include "formats/catalog.hpp"
+#include "strix/core/rot_lut325.hpp"
 #include "strix/weight/formats/exl3_transport.hpp"
 #include <algorithm>
 #include <cstring>
@@ -19,8 +20,10 @@ Status range_valid(const Slice& slice) {
 template<class Check> Status scan(const Slice& slice,std::size_t element_bytes,Check check) {
  std::array<Byte,65536> buffer{};
  if(slice.range.bytes%element_bytes) return {Error::malformed,"sidecar scalar alignment"};
+ const auto chunk=buffer.size()/element_bytes*element_bytes;  // never split a tile across reads
+ if(!chunk) return {Error::malformed,"element exceeds validation buffer"};
  for(std::uint64_t offset=0;offset<slice.range.bytes;) {
-  const auto bytes=static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(),slice.range.bytes-offset));
+  const auto bytes=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,slice.range.bytes-offset));
   auto status=slice.source->read({slice.range.offset+offset,bytes},std::span(buffer).first(bytes)); if(!status) return status;
   for(std::size_t i=0;i<bytes;i+=element_bytes) if(!check(buffer.data()+i)) return {Error::malformed,"invalid code/scale content"};
   offset+=bytes;
@@ -42,6 +45,20 @@ Status validate_special(const WeightView& view,bool scan_values) {
  const auto name=view.storage.name;
  const auto width=view.shape.dims[view.shape.rank-1],rows=view.shape.rank==2?view.shape.dims[0]:1;
  const NamedSlice* part=nullptr; Status status{Error::ok,{}};
+ if(view.storage==kRotLut325WeightStorage) {
+  namespace rl=core::rot_lut325;
+  const auto rank=view.shape.rank;
+  if((rank!=2 && rank!=3) || width>UINT32_MAX || view.shape.dims[0]>UINT32_MAX || view.shape.dims[1]>UINT32_MAX)
+   return {Error::unsupported_shape,"rot-lut325 requires [N,K] or [E,N,K]"};
+  const rl::Shape shape{static_cast<unsigned>(view.shape.dims[rank-2]),static_cast<unsigned>(width),
+                        rank==3 ? static_cast<unsigned>(view.shape.dims[0]) : 1U};
+  if(!shape.bytes() || shape.bytes()!=view.payload.range.bytes)
+   return {Error::unsupported_shape,"rot-lut325 requires complete per-expert tiles"};
+  if(!view.sidecars.empty()) return {Error::malformed,"rot-lut325 has no sidecars"};
+  return inspect(view.payload,rl::kTileBytes,[shape](const Byte* p) {
+   return rl::valid_tile(shape,{reinterpret_cast<const std::uint8_t*>(p),rl::kTileBytes});
+  });
+ }
  if(name=="image.cb4") {
   status=required(view,"codebook",Scalar::s8,{{16,0,0,0},1},part); if(!status) return status;
   if(scan_values) {
@@ -229,7 +246,7 @@ Status decode(const WeightView& view,const DecodeRequest& request,DecodeBuffer& 
  if(name.starts_with("plain.")) status=decode_plain(view,raw,decoded);
  else if(name=="gguf.iq2_xxs" || name=="gguf.q2_k" || name=="gguf.mxfp4" || name.starts_with("row.")) status=decode_ds41(view,raw,decoded);
  else if(name.starts_with("gguf.")) status=decode_ggml(view,raw,decoded);
- else if(name.starts_with("image.")) status=decode_packed(view,raw,decoded);
+ else if(name.starts_with("image.") || view.storage==kRotLut325WeightStorage) status=decode_packed(view,raw,decoded);
  else if(name.starts_with("block.")) status=decode_fp8(view,raw,decoded);
  else if(name.starts_with("exl3.")) status=decode_exl3(view,raw,decoded);
  else if(name.starts_with("linear.")) status=decode_channel(view,raw,decoded);

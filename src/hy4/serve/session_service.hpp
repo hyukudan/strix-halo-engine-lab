@@ -42,7 +42,7 @@ struct Options {
     bool no_mtp = false;                    // --no-mtp: the shared speculation opt-out (as the native rank)
     std::string dfly;                       // --dfly FILE|beside|off (empty: discover beside the pack)
     // --slots N: concurrent requests on one forward (shared slot cohort, every row bitwise its slot alone). 1 = one lane,
-    // requests queue (the drafter selector with DFly2); N > 1 = N lanes, MTP chain per lane (DFly2 is one sequence's).
+    // requests queue. N > 1 keeps the per-lane MTP chain and offers DFly2 when one lane is active.
     std::uint32_t slots = 1;
     bool slots_given = false;
     bool lane_speculation = false;

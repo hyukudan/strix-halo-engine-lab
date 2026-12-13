@@ -108,13 +108,19 @@ int main() {
     tensor.role = strix::TensorRole::embedding;
     tensor.placement.kind = strix::PlacementKind::local;
     manifest.tensors.push_back(tensor);
-    manifest.total_tensor_bytes = tensor.byte_size;
+    tensor.name = "ngram.weight";
+    tensor.role = strix::TensorRole::ngram_table;
+    tensor.absolute_offset += tensor.byte_size;
+    manifest.tensors.push_back(tensor);
+    manifest.total_tensor_bytes = tensor.byte_size * 2U;
     manifest.layout_identity = strix::model_manifest_layout_identity(manifest);
     strix::ModelRuntimeBinding weights;
     weights.manifest_layout_identity = manifest.layout_identity;
     weights.model_content_identity.bytes[0] = 0x5a;
     weights.tensors.push_back(strix::RuntimeTensorBinding{0, strix::RuntimeTensorStorage::resident,
         static_cast<std::uintptr_t>(0x60000000ULL), tensor.byte_size, 7, 0});
+    weights.tensors.push_back(strix::RuntimeTensorBinding{1, strix::RuntimeTensorStorage::resident,
+        static_cast<std::uintptr_t>(0x61000000ULL), tensor.byte_size, 7, 0});
     strix::SerialSessionStateLayout state_layout;
     state_layout.context_tokens = 32;
     state_layout.device_alignment = 256;
@@ -226,6 +232,78 @@ int main() {
     auto stale = session; ++stale.runtime_compatibility_identity;
     rejects([&] { strix::hand_off_serial_session(stale, to_decode, to_prefill); },
         "a session with another compatibility identity is not owned by the source executor");
+
+    // The eager prompt and the graph have different transient layouts and
+    // PLE owners. Only the persistent state and its provenance cross over.
+    auto graph_request = binding_request;
+    graph_request.device_graph_inputs = graph_request.require_graph_safe = true;
+    const auto graph = strix::compile_serial_execution(model, make_registry(model, graph_request, "graph."),
+        graph_request, buffer_request);
+    rejects([&] { strix::validate_sibling_serial_executions(prefill, graph); },
+        "the sibling API remains eager only");
+    const auto graph_scratch = strix::graph_scratch_after_prompt(prefill, graph, prefill_scratch);
+    expect(graph_scratch.arena_base == prefill_scratch.arena_base &&
+        graph_scratch.execution_identity == graph.execution_identity, "graph reuses the allocation, not the binding");
+    auto oversized = graph;
+    oversized.arena.total_bytes = prefill_scratch.arena_bytes + 256U;
+    rejects([&] { (void)strix::graph_scratch_after_prompt(prefill, oversized, prefill_scratch); },
+        "the graph scratch must fit the prompt allocation");
+    rejects([&] { (void)strix::graph_scratch_after_prompt(other_state, graph, prefill_scratch); },
+        "graph handoff requires the same state accesses");
+    auto unsafe = graph;
+    unsafe.whole_plan_graph_safe = false;
+    rejects([&] { (void)strix::graph_scratch_after_prompt(prefill, unsafe, prefill_scratch); },
+        "graph handoff cannot bypass graph safety");
+    auto mapped = weights;
+    for (auto& t : mapped.tensors) {
+        t.storage = strix::RuntimeTensorStorage::file_mapped;
+        t.address += 0x10000000U;
+        ++t.allocation_generation;
+    }
+    auto prompt_weights = strix::prompt_weights_with_mapped_ple(manifest, weights, mapped);
+    expect(prompt_weights.tensors[0].address == weights.tensors[0].address &&
+        prompt_weights.tensors[1].address == mapped.tensors[1].address &&
+        weights.tensors[1].storage == strix::RuntimeTensorStorage::resident,
+        "only prompt PLE uses the mapped table, leaving resident graph weights untouched");
+    ++mapped.model_content_identity.bytes[0];
+    rejects([&] { (void)strix::prompt_weights_with_mapped_ple(manifest, weights, mapped); },
+        "the mapped table must have the graph model's content identity");
+    auto prompt_resources = prefill_resources;
+    strix::PleEmbeddingLookupPrefetchState prefetch;
+    strix::FileMappedPleEmbeddingLookupBackend lookup;
+    prompt_resources.model_weights = &prompt_weights;
+    prompt_resources.ple_embedding_lookup = &lookup;
+    prompt_resources.ple_prefetch = &prefetch;
+    auto graph_resources = decode_resources;
+    graph_resources.scratch = &graph_scratch;
+    const strix::SessionExecutor prompt_executor{&prefill, &prompt_resources}, graph_executor{&graph, &graph_resources};
+    session.execution_identity = prefill.execution_identity;
+    session.runtime_compatibility_identity = strix::build_runtime_execution_identities(
+        prefill.execution_identity, prefill.arena, prompt_resources).compatibility_identity;
+    before = session;
+    const auto handoff = [&] { strix::hand_off_prompt_to_graph(session, prompt_executor, graph_executor); };
+    prefetch.active = true;
+    rejects(handoff, "active PLE cannot cross prompt handoff");
+    prefetch.active = false;
+    ++prompt_weights.tensors[0].allocation_generation;
+    rejects(handoff, "graph handoff detects stale non-PLE weights");
+    --prompt_weights.tensors[0].allocation_generation;
+    graph_resources.session_state_memory = &other_state_memory;
+    rejects(handoff, "graph handoff cannot substitute another state allocation");
+    graph_resources.session_state_memory = &state_memory;
+    session.committed_tokens = 0;
+    rejects(handoff, "uncommitted prompt cannot cross graph handoff");
+    session.committed_tokens = session.next_position;
+    unchanged(before, "graph handoff refusal leaves identities unchanged");
+    handoff();
+    expect(session.next_position == 1 && session.committed_tokens == 1 &&
+        session.execution_identity == graph.execution_identity &&
+        session.runtime_compatibility_identity == strix::build_runtime_execution_identities(
+            graph.execution_identity, graph.arena, graph_resources).compatibility_identity &&
+        session.arithmetic_lineage.intervals == lineage.intervals &&
+        session.arithmetic_lineage.history_identity == lineage.history_identity,
+        "graph continues at the first unconsumed row with all producer provenance intact");
+    rejects(handoff, "a completed handoff cannot replay the prompt");
 
     std::cout << "session executor handoff failures=" << failures << '\n';
     return failures ? 1 : 0;

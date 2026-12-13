@@ -108,11 +108,25 @@ bool KnownPromptChunkCursor::advance() {
     const bool partial_blocks = request_.schedule_extensions && request_.tiled_prefill && !state_only &&
         windows_.supports_tiled_prefill() && (request_.score_prompt_schedule ||
         (!request_.all_row_heads && windows_.output_policy()!=KnownWindowOutputPolicy::all_rows));
-    const bool balanced=balanced_==1&&partial_blocks&&
-        known_prefill_balanced_rows(remaining,request_.logical_rows)!=0U;
+    // Frame schedule (request_.frame_rows): the same kind of block as a balanced one (a multiple of 128 rows, the first
+    // rows of the T owner's arena), with the caller's block size. Decided per prompt at its first unit, like bit 16.
+    if(frames_<0) {
+        std::vector<std::uint32_t> ladder=request_.ladder_tail_rows;
+        if(ladder.empty()) for(auto* t:tails_) ladder.push_back(t->logical_rows());
+        frames_=request_.frame_rows!=0U&&partial_blocks&&known_prefill_frames_eligible(remaining,request_.logical_rows,ladder,
+            request_.frame_rows,request_.first_frame_rows)?1:0;
+        if(request_.frame_rows!=0U && !planning_only_)
+            std::fprintf(stderr,"qpf2k sched frames %s for %zu rows (frame %u first %u on the T%u owner)\n",
+                frames_?"on":"off (not on the 128-row grid of this owner)",remaining,static_cast<unsigned>(request_.frame_rows),
+                static_cast<unsigned>(request_.first_frame_rows),static_cast<unsigned>(request_.logical_rows));
+    }
+    const std::uint64_t frame_block=frames_==1&&partial_blocks
+        ?known_prefill_frame_block(remaining,request_.frame_rows,request_.first_frame_rows,consumed==0U):0U;
+    const bool balanced=frame_block!=0U||(frames_!=1&&balanced_==1&&partial_blocks&&
+        known_prefill_balanced_rows(remaining,request_.logical_rows)!=0U);
     bool partial=false,merged_unit=false;
     if(balanced) {
-        const auto size=known_prefill_balanced_rows(remaining,request_.logical_rows);
+        const auto size=frame_block!=0U?frame_block:known_prefill_balanced_rows(remaining,request_.logical_rows);
         window=true;tail=false;backend=&windows_;block=static_cast<std::uint32_t>(size);partial=block!=request_.logical_rows;
     }
     // Bit 4 (not balanced): merge the ladder's leading multiple-of-128 tail units into one partial block of the T owner.

@@ -49,7 +49,7 @@ enum class ResidentKvDecline : unsigned char { none, cuda_paged_quantized };
 }
 
 [[nodiscard]] inline bool resident_draft_graph_kv_supported(kv::Form form, bool paged, bool host_tail,
-                                                            bool cuda, bool row_split = false) noexcept {
+                                                            bool cuda, bool row_split) noexcept {
     const bool probe = cuda && paged && row_split && form != kv::Form::bf16 && cuda_paged_quantized_kv_probe();
     return resident_draft_graph_kv_admits(form, paged, cuda, row_split, probe) &&
            resident_kv_windows_supported(form, paged, host_tail);

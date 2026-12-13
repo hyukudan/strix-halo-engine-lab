@@ -106,4 +106,14 @@ inline constexpr Rule kFastV1[] = {
     return ks < 1 ? 1 : (nch < ks ? nch : ks);
 }
 
+// Bound once per owner, before sizing scratch or capturing any launches.
+struct Plan {
+    Profile profile = Profile::exact;
+    Device device{};
+    [[nodiscard]] constexpr std::uint32_t splits(std::uint32_t out, std::uint32_t in,
+                                                 std::uint32_t exact_target = kExactTarget) const {
+        return factor(target(profile, device, out, in, exact_target), out, in);
+    }
+};
+
 }  // namespace strix::split_k

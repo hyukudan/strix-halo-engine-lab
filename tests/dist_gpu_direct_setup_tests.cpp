@@ -215,6 +215,15 @@ void descriptor() {
     refuses([&] { strix::transport::protect_export_fd(1, get, [](int, int) { return -1; }); });
     refuses([&] { strix::transport::protect_export_fd(1, get, [](int, int) { return 0; }); });
     refuses([] { (void)export_gpu_direct_arena(4096, UINT64_MAX); });
+    // An uncached replay arena keeps the same extent, generation and descriptor checks.
+    refuses([] { (void)export_gpu_direct_arena(4096, UINT64_MAX, true); });
+    refuses([] { (void)export_gpu_direct_arena(4095, 1, true); });
+    {
+        auto uncached = export_gpu_direct_arena(4096, 1, true);
+        require(uncached.replay_coherent && !export_gpu_direct_arena(4096, 3).replay_coherent, "replay arena kind");
+        require(uncached.pool.gpu_quiescent(), "replay arena initialization not retired");
+        uncached.pool.require_current();
+    }
     int replaced = -1;
     {
         auto arena = export_gpu_direct_arena(4096, 1);

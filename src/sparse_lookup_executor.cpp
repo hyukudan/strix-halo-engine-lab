@@ -56,6 +56,7 @@ SparseLookupIoExecution execute_sparse_lookup_io_plan(
     execution.operation_payloads.resize(
         plan.io_plan.size());
 
+    std::vector<std::future<std::vector<std::byte>>> futures;
     std::size_t begin = 0;
     while (begin < plan.io_plan.size()) {
         const auto remaining =
@@ -72,7 +73,7 @@ SparseLookupIoExecution execute_sparse_lookup_io_plan(
                 static_cast<std::uint64_t>(
                     width));
 
-        std::vector<std::future<std::vector<std::byte>>> futures;
+        futures.clear();
         futures.reserve(width);
 
         for (std::size_t local = 0;

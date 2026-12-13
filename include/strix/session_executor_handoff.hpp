@@ -32,4 +32,19 @@ void validate_sibling_serial_executions(const CompiledSerialExecution& a, const 
 // unchanged when any binding differs.
 void hand_off_serial_session(SerialSessionContext& session, SessionExecutor from, SessionExecutor to);
 
+// Eager prompt tiles use the original file-backed PLE table. The device graph
+// keeps its resident copy. All other operands stay on the same allocations.
+[[nodiscard]] ModelRuntimeBinding prompt_weights_with_mapped_ple(const ModelManifest& manifest,
+    const ModelRuntimeBinding& resident, const ModelRuntimeBinding& mapped);
+
+// A graph can reuse the eager executor's allocation at a quiescent boundary.
+// The two layouts need not match. No intermediate scratch values cross it.
+[[nodiscard]] ExecutionMemoryBinding graph_scratch_after_prompt(const CompiledSerialExecution& prompt,
+    const CompiledSerialExecution& graph, const ExecutionMemoryBinding& prompt_scratch);
+
+// Transfer a completed, nonempty prompt, including its row lineage, to a
+// graph-safe device-input executor on the same persistent state. The caller
+// has drained the eager work and consumed the last-row selection.
+void hand_off_prompt_to_graph(SerialSessionContext& session, SessionExecutor prompt, SessionExecutor graph);
+
 } // namespace strix

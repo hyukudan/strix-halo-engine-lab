@@ -1,3 +1,4 @@
+#include <hip/hip_runtime.h>
 #include "strix/serial_graph_split.hpp"
 #include "strix/hip_serial_graph.hpp"
 #include "strix/hip_rot_lut_binding.hpp"
@@ -6,7 +7,6 @@
 #include "strix/model_tensor_index.hpp"
 #include "strix/serial_prefix_cache.hpp"
 #include "strix/hip_session_snapshot_transfer.hpp"
-#include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>
 #include <bit>

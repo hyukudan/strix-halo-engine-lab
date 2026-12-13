@@ -15,6 +15,7 @@ weights during decode.
 |---|---|---|
 | `--rot-lut-pack PACK` | `STRIX_ROT_LUT_PACK` | Pack to bind. Unset = off. |
 | `--rot-lut-source CHECKPOINT` | `STRIX_ROT_LUT_SOURCE` | The checkpoint file the pack was built from, when it is not the served model file (for example a pack built from the BF16 checkpoint and served with the Q8_0 file). Default: the model file. |
+| (none) | `STRIX_ROT_LUT_PREFILL=1` | Full-T prompt steps of a bound routed layer evaluate the pack (below). Default off; requires a pack. Unqualified. |
 
 The command line wins over the environment. Both forms `--rot-lut-pack PACK` and `--rot-lut-pack=PACK` are read.
 The switches are server-level: `strix-hip-decode-token` and the HTTP server resolve them through the same code at
@@ -40,11 +41,11 @@ A pack may cover any subset of the offered matrices; the others keep their store
 | Site | Width used by the Qwen plan | Decode rows served | Kept on stored weights |
 |---|---|---|---|
 | Vocabulary head | 4-bit | single row, known windows, served cohorts | fused greedy head forms fall back to the unfused launch |
-| Routed experts (gate, up, down banks) | 4-bit | single row (per-token chain); decode windows and served cohorts of 2 to 128 rows (grouped step, below), under the exact and the A8 expert configurations | full-T prefill, prompt rows under the reference scope |
+| Routed experts (gate, up, down banks) | 4-bit | single row (per-token chain); decode windows and served cohorts of 2 to 128 rows (grouped step, below), under the exact and the A8 expert configurations | full-T prefill unless `STRIX_ROT_LUT_PREFILL=1` (below), prompt rows under the reference scope |
 | Shared expert, dense projections of the q8-rows family | 6-bit | 1 to 64 rows | paired-store forms, more than 64 rows, prefill |
 
-Prompt prefill always evaluates the stored weights. A site that cannot be served while a pack is bound keeps its
-incumbent weights and writes one `strix-decline/v1` record (`lever=rot_lut_pack`) with the site and the reason.
+Prompt prefill evaluates the stored weights unless the routed-expert prompt binding below is switched on. A site that
+cannot be served while a pack is bound keeps its incumbent weights and writes one `strix-decline/v1` record (`lever=rot_lut_pack`) with the site and the reason.
 The integer evaluation of 1 to 4 rows and of 5 to 64 rows is the same arithmetic, so a matrix has one numerical
 identity across the single-row, window and cohort forms. One dense launch takes up to 64 rows;
 `hip_rot_lut::project_rows_any` runs any row count as pieces of 64 through the same launches (each row's values are
@@ -118,6 +119,49 @@ widths, gate and up banks of two widths, single-pair experts), in both schedules
 the fused sum-and-commit rows with the family's commit kernel, and the per-token chain's fused gate / up / activation
 launch with its separate launches. It needs a device; the fused schedule is not run on a device yet.
 
+## Routed experts in prompt prefill
+
+`STRIX_ROT_LUT_PREFILL=1` (default off) runs the full-T prompt step of a layer whose gate, up and down banks are
+bound from the pack, on the grouped FP16 tensor tile of the K-quant prompt envelope. The pass is the envelope's: the
+same prologue, the same plan of (row, slot) assignments in tiles of 64 or 128 rows of one expert, the same K order,
+FP32 accumulation, activation, fail-closed status and ordered merge. What the pack changes:
+
+- Weights. Each tile stages its weight plane from the pack's tiles: a thread reads the code nibbles, the high plane
+  (6-bit) and the tier word of its K32 groups and forms every operand in registers as
+  `fp16(float(level) * tier_value(t))`. This is the format's FP16 evaluation; the register form is bitwise the
+  format's (tier, code) table for all 256 (4-bit) and 1,024 (6-bit) entries (`strix-rot-lut-fp16-register-tests`),
+  and the per-step staging order is checked against the table by `strix-moe-rot-lut-prompt-plan-tests`. Each output
+  takes its row scale once, after the exact unscale. No table is gathered from shared memory.
+- Inputs. The pack rows are stored in the rotated basis, so two one-wave launches write the rotated prompt rows and
+  the rotated activation of every slot once as FP16 images, and the tiles stage them as copies. The row scale of the
+  envelope gets three more bits of headroom, because a rotated value can reach 16 times the row's peak.
+
+Gate and up of one width (4-bit or 6-bit), any down width; hidden and intermediate widths multiples of 256 inside
+the envelope's geometry. The plan, the switch and the identity are in `strix/moe_rot_lut_prompt_plan.hpp`; the
+decoder is `src/moe_core/grouped_rot_lut_f16.hpp` and the kernels `src/moe_core/hip_moe_rot_lut_f16_prefill.inc`.
+The binding reserves the envelope's scratch at setup whether or not the K-quant envelope itself is selected, and
+always in the FP32 slot layout its pass writes (`reserve_compact_activation`): a run whose K-quant selection asks for
+the compact BF16 activation image keeps that image for its stored layers inside the larger reservation.
+
+Reach. A prompt walk runs its rows inside one reference scope, where every other site of the pack answers nothing
+and reads the stored weights. The single-request prompt walk declares that scope to the binding
+(`hip_rot_lut::PromptWalkScope`), and the binding's own lookup (`find_bound_prompt`, rule `lookup_open`) answers at
+exactly the declared depth, so the routed full-T steps of the walk reach the pack while the shared expert, dense rows
+and head of the same walk keep the stored weights. An A8 envelope union step (the default prompt organization of an
+A8 expert configuration such as a Q4_K file) is taken like an exact union step: the pack pass reads only the BF16
+rows, routes and route weights of the envelope. A reference scope no walk declared (the speculative prompt walk with
+its golden replay), a scope nested deeper and a calibration tap keep the lookup closed.
+
+A step of a bound layer the binding does not take keeps the stored experts and writes one `strix-decline/v1` record
+naming why (`step_decision`): a closed lookup (above), a step under 16 rows or not a multiple of 8 rows, route prune,
+mixed gate / up widths, a missing bank or level table, a geometry outside the contract, an envelope that did not
+admit the step. Only a layer outside the pack is silent. The receipt counts the steps that ran from the pack as
+`"prompt"` beside the other launch counters; with the switch on, a bound pack and `"prompt":0`, the decline records
+name the reason.
+
+The results differ in bits from the stored-weight prompt step (other weights, FP16 operands), so the form has its
+own identity, `moe-rotlut-f16-prompt-v1`, and is unqualified: no device run, no gate run, no timing.
+
 ## Residency of the stored weights and upload order
 
 A bound matrix replaces its tensor at the decode sites listed above; it does not replace the tensor. The stored
@@ -126,16 +170,21 @@ of the same session read them:
 
 | Reader of the stored tensor | Tensors |
 |---|---|
-| Prompt prefill (every prompt MoE form, the shared expert and dense prompt rows) | routed banks, shared expert, dense |
-| Rows under the reference scope and a calibration tap | every bound tensor |
+| Prompt prefill (the shared expert and dense prompt rows; every prompt MoE form without `STRIX_ROT_LUT_PREFILL=1`) | routed banks, shared expert, dense |
+| With `STRIX_ROT_LUT_PREFILL=1`: prompt steps the binding declines (short or ragged steps, route prune, table above) | routed banks |
+| Rows under the reference scope and a calibration tap (with `STRIX_ROT_LUT_PREFILL=1`: except the routed full-T steps of a declared prompt walk) | every bound tensor |
 | A decode step the pack declines (table above, one `strix-decline/v1` record each) | the declining site's tensor |
 | The speculative drafter that shares the target's head | vocabulary head |
 
 A served run therefore holds the pack next to the complete stored model, and the receipt states both sizes:
 `resident_bytes` (the pack's device copies) and `stored_resident_bytes` (the stored tensors those copies stand in
 for at decode, still resident). Leaving the stored routed banks unregistered is correct only when no route of the
-session reads them, which requires prompt prefill and the declined decode steps of a bound layer to evaluate the pack.
-That is a numerical change of the prompt rows with its own gates and is not part of this binding.
+session reads them. The prompt binding above removes the largest reader (full-T prompt steps), not all of them:
+`moe_rot_lut_prompt::stored_release_refusal` names what is left (the binding switched off, prompt steps outside the
+envelope's row contract, reference replays and calibration taps, any declined site of the layer). While it names a
+reader nothing is released, `stored_released_bytes` stays 0, and the stored banks stay registered. Releasing them
+needs those readers moved to the pack or refused at admission, and a device receipt of the resulting residency;
+neither is part of this binding.
 
 Upload order. The pack is the largest allocation beside the model. Its device copies need no model address, so they
 are made before the model is registered when the pack and the model backing both fit the observed host and device
@@ -170,8 +219,11 @@ resident S (prompt rows and unserved sites read them), released 0; device-visibl
 
 - The pack content identity is folded into the profile fingerprint, the execution identity and the prefix-cache
   key (a third owner role), so bound and unbound runs never share cached state.
-- `--print-effective-config` reports `rot_lut_pack` with the identity and whether the source is the model or a
-  separate checkpoint. The startup stream and the optimization receipt carry the plan: tag, tier, bound matrices per
+- `STRIX_ROT_LUT_PREFILL=1` adds the identity of the prompt form (`moe-rotlut-f16-prompt-v1`) to the profile
+  fingerprint and the execution identity, so prefix and session state computed from the pack never meets state
+  computed from the stored weights. The switch without a pack is refused at startup.
+- `--print-effective-config` reports `rot_lut_pack` with the identity, whether the source is the model or a
+  separate checkpoint, and `prefill` with the prompt form's identity when it is on. The startup stream and the optimization receipt carry the plan: tag, tier, bound matrices per
   site, weights and device bytes.
 - The device copies are admitted against available UMA / GTT before upload and appear in the owner inventory under
   `rot_lut_pack`.
@@ -190,5 +242,9 @@ supplies one classifier function that names the site of each of its tensors (the
 Native execution on the device (including the grouped rows probe above), bitwise agreement of the bound kernels
 with the host reference on the model's matrices, the FAST gate for 6-bit packs and the TURBO gate for 4-bit packs, the complete-workload check and the
 no-model and model timing. Until they pass the binding stays opt-in and carries no performance claim.
+
+The prompt binding adds its own: device execution of the four kernels on real pack tiles, agreement with the host
+FP16 reference within its bound, the quality gate of the tier on prompt rows, the no-model throughput of the tile
+against the K-quant tile, and the residency receipt once the remaining stored readers are closed.
 
 Home: shared (`include/strix/weight`, `src/weight`, `src/core/lowprec_hip`, HIP backend binding).

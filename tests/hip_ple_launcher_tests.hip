@@ -601,13 +601,13 @@ static void device_ple_gather_cases() {
     };
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "device PLE fixture stream");
-    for (const std::uint32_t type : {30U, 8U, 7U}) {
+    for (const std::uint32_t type : {30U, 8U, 7U, 20U}) {
         const auto row_bytes = strix::ple_resident_row_bytes(type, h.head_dim);
         expect(row_bytes != 0U, "device PLE fixture table format is resident");
         std::vector<std::byte> table(static_cast<std::size_t>(h.minimum_table_rows * row_bytes));
         for (std::size_t i = 0; i < table.size(); ++i) table[i] = static_cast<std::byte>(mix(type * 1000003ULL + i) & 255U);
         if (type != 30U) {  // finite fp16 scale (and Q5_1 minimum), both signs, some subnormal
-            const std::size_t block = type == 7U ? 24U : 34U, headers = type == 7U ? 2U : 1U;
+            const std::size_t block = type == 7U ? 24U : type == 20U ? 18U : 34U, headers = type == 7U ? 2U : 1U;
             for (std::size_t at = 0; at < table.size(); at += block)
                 for (std::size_t k = 0; k < headers; ++k) {
                     auto bits = static_cast<std::uint16_t>(mix(at * 7U + k) >> 16U);

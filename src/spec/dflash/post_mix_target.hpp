@@ -40,6 +40,7 @@
 #include "strix/spec/dflash/draft_head.hpp"
 #include "strix/spec/dflash/packed_projector.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
+#include "strix/spec/block/window_tap.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
 
 #include <algorithm>
@@ -147,12 +148,12 @@ public:
         const bool mean = contract_.point == TargetTapPoint::post_mix_stream_mean;
         if (element_bytes == sizeof(std::uint16_t)) {
             const auto* rows = static_cast<const std::uint16_t*>(mixed);
-            if (mean) launch(tap_mean(layer, rows, position), producer);
-            else launch(tap_copy(layer, rows, position), producer);
+            if (mean) launch(tap_mean(layer, rows, position), producer, position);
+            else launch(tap_copy(layer, rows, position), producer, position);
         } else {
             const auto* rows = static_cast<const float*>(mixed);
-            if (mean) launch(tap_mean(layer, rows, position), producer);
-            else launch(tap_copy(layer, rows, position), producer);
+            if (mean) launch(tap_mean(layer, rows, position), producer, position);
+            else launch(tap_copy(layer, rows, position), producer, position);
         }
     }
 
@@ -242,24 +243,32 @@ public:
 
     // Raw head logits [count][vocab] of `count` hidden rows.
     void score(const float* rows, unsigned count, float* logits) {
+        score_slice(rows, count, 0U, facts_.vocab, logits);
+    }
+    void score_slice(const float* rows, unsigned count, unsigned begin, unsigned size, float* logits) {
+        if (!size || begin >= facts_.vocab || size > facts_.vocab - begin)
+            throw std::invalid_argument("invalid draft head slice");
         if (auto* image = facts_.head) {
             for (unsigned first = 0U; first < count;) {
                 const auto take = std::min(count - first, image->max_rows());
-                image->score(rows + std::size_t{first} * facts_.hidden, take, 0U, facts_.vocab,
-                             logits + std::size_t{first} * facts_.vocab, stream_);
+                image->score(rows + std::size_t{first} * facts_.hidden, take, begin, size,
+                             logits + std::size_t{first} * size, stream_);
                 first += take;
             }
             return;
         }
+        auto part = head_;
+        part.bytes += row_ops::TableRows::row_bytes(part.format, part.width) * begin;
+        part.rows = size;
         // One pass over the table per launch of up to Q8HeadRows::kRows hidden rows (a block's proposals: one launch).
         row_ops::q8_head_launches(count, [&](unsigned first, unsigned take) {
-            const float* hidden = rows + std::size_t{first} * head_.width;
-            float* out = logits + std::size_t{first} * head_.rows;
-            if (head_.format == row_ops::TableFormat::q8_0)
-                device_ops::transform(head_.rows, row_ops::Q8HeadRows{head_.q8(), hidden, out, take}, stream_,
+            const float* hidden = rows + std::size_t{first} * part.width;
+            float* out = logits + std::size_t{first} * part.rows;
+            if (part.format == row_ops::TableFormat::q8_0)
+                device_ops::transform(part.rows, row_ops::Q8HeadRows{part.q8(), hidden, out, take}, stream_,
                                       "post-mix target Q8_0 head rows");
             else
-                device_ops::transform(head_.rows, row_ops::TableHeadRows{head_, hidden, out, take}, stream_,
+                device_ops::transform(part.rows, row_ops::TableHeadRows{part, hidden, out, take}, stream_,
                                       "post-mix target head rows");
         });
     }
@@ -366,9 +375,24 @@ private:
         return target_tap::copy_post_mix_stream_mean(contract_, facts_.target_layers, layer, mixed, 1U, plane_.data(),
                                                      position, 0U, failure_.data());
     }
+    template<class Copy>
+    struct LiveTap {
+        Copy task;
+        const std::uint64_t* position;
+        std::uint64_t offset, capacity;
+        __device__ void operator()(std::size_t i) const {
+            task.at(i, *position + offset, capacity);
+        }
+    };
     template <class Launch>
-    void launch(const Launch& copy, Stream producer) {
-        device_ops::transform(copy.elements, copy.copy, producer, "post-mix target tap");
+    void launch(const Launch& copy, Stream producer, std::uint64_t position) {
+        if (const auto* window = WindowTap::current()) {
+            if (position < window->first || position >= facts_.max_positions)
+                throw std::invalid_argument("post-mix target tap is outside the window");
+            if (!window->replay) device_ops::transform(copy.elements,
+                LiveTap<decltype(copy.copy)>{copy.copy, window->position, position - window->first,
+                                             facts_.max_positions}, producer, "post-mix retained tap");
+        } else device_ops::transform(copy.elements, copy.copy, producer, "post-mix target tap");
     }
     // Compact score buffers of a head image's shortlist pass. Growth waits for the stream: a queued launch may
     // still read the old buffers.
@@ -426,6 +450,9 @@ public:
     [[nodiscard]] const std::uint16_t* embed_norm() const { return nullptr; }
     [[nodiscard]] static float embed_eps() { return 0.0F; }
     void head(const float* rows, unsigned count, float* logits) { state_->score(rows, count, logits); }
+    void head_slice(const float* rows, unsigned count, unsigned begin, unsigned size, float* logits) {
+        state_->score_slice(rows, count, begin, size, logits);
+    }
     [[nodiscard]] unsigned vocab_out() const { return state_->facts().vocab; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return state_->committed_taps(); }
     [[nodiscard]] TargetTapContract tap_contract() const { return state_->contract(); }

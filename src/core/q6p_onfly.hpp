@@ -17,10 +17,14 @@
 // Host code, FP32 sums, rounding to nearest even by the 1.5 * 2^23 shift (needs IEEE semantics: no -ffast-math), codes
 // from a reciprocal multiply. Blocks are independent: callers split rows across threads.
 #include "core/iu4_onfly.hpp"
+#include "strix/q6p_registry.hpp"
+#include "strix/q8_decode_layout.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string_view>
 
 namespace strix::core::onfly {
@@ -132,6 +136,47 @@ inline std::uint64_t requantize_q8_0_rows_q6(const std::uint8_t* q8, std::uint64
             verbatim += requantize_q8_0_block_q6(q8 + offset, out + offset, rule) ? 1U : 0U;
         }
     return verbatim;
+}
+
+// Run the existing conversion and layout on one independent Q6P32 chunk at
+// a time. Both spans cover the entire matrix. Workers own disjoint row ranges.
+// Only the two intermediate Q8 buffers disappear, never the source or its rule.
+inline bool pack_q6p32_rows(q8_decode::Matrix matrix, q8_decode::Layout layout,
+                            std::span<const std::uint8_t> source, std::span<std::uint8_t> packed,
+                            std::uint64_t first, std::uint64_t last, Q6Weight rule, std::uint64_t& verbatim) {
+    constexpr std::uint32_t chunk_blocks = 8;
+    constexpr auto packed_block_bytes = q6p::q6p32_bytes(1U, 32U);
+    static_assert(kQ8Block == q8_decode::Matrix::block_bytes);
+    const auto columns = std::uint64_t{matrix.blocks} * q8_decode::Matrix::codes_per_block;
+    if (!columns || columns > UINT32_MAX || first > last || last > matrix.rows ||
+        std::uint64_t{matrix.blocks} * matrix.rows > SIZE_MAX / kQ8Block ||
+        source.size() != matrix.bytes() || packed.size() != q6p::q6p32_bytes(matrix.rows, columns) ||
+        (layout != q8_decode::Layout::native && layout != q8_decode::Layout::planes4)) return false;
+    std::uint8_t chunk[chunk_blocks * kQ8Block];
+    std::uint8_t native[kQ8Block];
+    std::uint64_t copied = 0;
+    for (auto r = first; r < last; ++r) {
+        for (std::uint32_t base = 0; base < matrix.blocks; base += chunk_blocks) {
+            const auto blocks = std::min(matrix.blocks - base, chunk_blocks);
+            const auto start = r * matrix.blocks + base;
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+                const auto* in = source.data() + (start + b) * kQ8Block;
+                if (layout == q8_decode::Layout::planes4) {
+                    const auto offsets = matrix.planes_block(static_cast<std::uint32_t>(r), base + b);
+                    std::memcpy(native, source.data() + offsets.scale, q8_decode::Matrix::scale_bytes);
+                    std::memcpy(native + q8_decode::Matrix::scale_bytes, source.data() + offsets.codes,
+                                q8_decode::Matrix::codes_per_block);
+                    in = native;
+                }
+                copied += requantize_q8_0_block_q6(in, chunk + b * kQ8Block, rule) ? 1U : 0U;
+            }
+            // Each full chunk has its own qs/qh/d planes. The final short
+            // chunk uses the actual number of blocks, exactly as in a full row.
+            if (!q6p::to_q6p32(chunk, 1, blocks * 32U, packed.data() + start * packed_block_bytes)) return false;
+        }
+    }
+    verbatim = copied;
+    return true;
 }
 
 }  // namespace strix::core::onfly

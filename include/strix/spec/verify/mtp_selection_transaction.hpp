@@ -29,6 +29,8 @@ public:
 class MtpSelectionTransaction {
 public:
     virtual ~MtpSelectionTransaction() = default;
+    // A policy that owns its own draws still observes the scheduler's sampled-draft switch.
+    [[nodiscard]] virtual bool sampled() const noexcept { return false; }
     virtual void reset() = 0;
     // Optional hint after reset(): the drafts the window is about to verify. Row r is reached only when rows
     // 0..r-1 selected drafts 0..r-1, so a policy may prepare those rows' work while the device runs. It never

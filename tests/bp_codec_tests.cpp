@@ -77,6 +77,21 @@ Bytes random_bytes(std::size_t n, std::uint32_t seed) {
     return out;
 }
 
+void test_nested_decode(bp::WorkerPool& pool) {
+    auto input = random_bytes(131075, 19);
+    for (std::size_t i = 0; i < input.size(); ++i)
+        input[i] &= static_cast<std::uint8_t>((1U << (2U + i % 4U)) - 1U);
+    const bp::Region region{input.data(), input.size(), 4};
+    bp::EncodeStats stats;
+    const auto frame = bp::encode(std::span(&region, 1), &pool, {16384U}, &stats);
+    require(stats.huffman_planes >= 32, "nested decode fixture needs multiple Huffman planes per block");
+    pool.run(8, [&](std::size_t) {
+        Bytes decoded(input.size());
+        bp::decode(frame, decoded, &pool);
+        require(decoded == input, "nested decode table reuse changed bytes");
+    });
+}
+
 void test_xxh64() {
     require(bp::xxh64(nullptr, 0) == 0xEF46DB3751D8E999ULL, "xxh64('')");
     const std::uint8_t abc[] = {'a', 'b', 'c'};
@@ -301,6 +316,7 @@ int main(int argc, char** argv) {
         test_xxh64();
         test_edges(pool);
         test_structured(pool);
+        test_nested_decode(pool);
         test_malformed(pool);
         std::cout << "bp-v1 codec tests passed\n";
         return 0;

@@ -522,6 +522,9 @@ Options parse_options(
             argument != "--teacher-logits-file" && !argument.starts_with("--teacher-logits-file=") &&
             argument != "--teacher-logits-rows" && !argument.starts_with("--teacher-logits-rows=") &&
             !operational_session_option(argument)) {
+            options.graph_budget_only = (!options.route_owned || options.graph_budget_only) &&
+                (argument == "--graph-workspace-bytes" || argument == "--graph-executable-bytes" ||
+                 argument == "--graph-capture-peak-bytes" || argument == "--graph-budget-bytes");
             options.route_owned = true;
             // The documented MTP window organization owns the MTP route itself; any other option owns a route of
             // its own.

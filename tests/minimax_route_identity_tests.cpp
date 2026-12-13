@@ -100,6 +100,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/fixed_kv_cohort.hpp",
     "include/strix/serve/forward_graphs.hpp",
     "include/strix/serve/logit_transform_selection.hpp",
+    "include/strix/serve/thinking_budget.hpp",
     "include/strix/token_penalties.hpp",
     "include/strix/msvc_math_builtins.hpp",
     "include/strix/serve/pair_lane_spec.hpp",

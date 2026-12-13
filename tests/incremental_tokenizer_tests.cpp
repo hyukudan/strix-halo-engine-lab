@@ -182,6 +182,34 @@ void qwen4_rule_is_qwen35() {
     }
 }
 
+void long_merge_rounds() {
+    // The first piece creates an intermediate absent from the vocabulary.
+    // The sparse x-y merge leaves a long dense run for the local queue.
+    // Merging a-a must finish the whole round before the lower-ranked
+    // aa-a becomes eligible, including when two pairs overlap.
+    const std::vector<std::string> tokens{"a", "x", "y", "z", "xyz", "aaa", "aaaa", "aa"};
+    const std::vector<std::string> merges{"x y", "aa a", "a a", "aa aa", "xy z", "a a"};
+    const auto tokenizer = BpeTokenizer::from_parts(tokens, std::vector<std::int32_t>(tokens.size(), 1), merges, "qwen35");
+    for (std::size_t n : {4U, 7U, 63U, 64U, 65U, 66U, 4099U}) {
+        Ids expected{4U};
+        const auto triples = n % 2U;
+        const auto pairs = n / 2U - triples;
+        expected.insert(expected.end(), pairs / 2U, 6U);
+        if (pairs % 2U) expected.push_back(7U);
+        if (triples) expected.push_back(5U);
+        const auto text = "xyz" + std::string(n, 'a');
+        require(tokenizer->encode(text, false) == expected, "simultaneous BPE rank rounds");
+        require(tokenizer->encode_ordinary(text) == expected, "cached BPE rank rounds");
+    }
+    bool missing = false;
+    try {
+        (void)tokenizer->encode("xy", false);
+    } catch (const std::runtime_error& error) {
+        missing = std::string_view(error.what()) == "tokenizer: BPE symbol is not in the vocabulary";
+    }
+    require(missing, "unresolved BPE intermediate was emitted");
+}
+
 void equivalence() {
     const auto parts = fragments();
     for (const char* pre : {"qwen35", "deepseek-v3", "glm4"}) {
@@ -266,8 +294,7 @@ void interfaces_and_stream() {
         const std::size_t first = stream->wait_for(128);
         require(first >= 128 && first <= full.size(), "first chunk watermark");
         Ids prompt;
-        std::size_t takes = 0;
-        for (bool done = false; !done; ++takes) {
+        for (bool done = false; !done;) {
             done = stream->take(prompt, true);
             require(prompt.size() <= full.size() && std::equal(prompt.begin(), prompt.end(), full.begin()),
                     "stream yielded an id that is not final");
@@ -572,6 +599,7 @@ int main(int argc, char** argv) {
         if (argc >= 3 && std::string(argv[1]) == "--bench")
             return bench(argv[2], argc >= 4 ? static_cast<std::size_t>(std::stoull(argv[3])) : 100000U);
         benchmark_rejects_nonpositive_rounds();
+        long_merge_rounds();
         equivalence();
         qwen4_rule_is_qwen35();
         interfaces_and_stream();

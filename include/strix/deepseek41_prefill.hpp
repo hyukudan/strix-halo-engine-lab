@@ -208,6 +208,24 @@ inline void apply_d1_prefill(PrefillOptions& o) {
     o.decoder_replay_override = true;
 }
 
+// A nonzero block pins the served D1 cache contract. Every saved position is absolute,
+// aligned to both a complete cache block and a device attention window. A zero resume
+// starts cold. The prefix of a positive resume must already have been imported.
+struct PrefillPrefix {
+    std::uint32_t block = 0, resume = 0;
+    [[nodiscard]] constexpr bool aligned(std::uint64_t total, std::uint32_t capacity, std::uint32_t window,
+        std::span<const std::uint32_t> points) const noexcept {
+        if (block == 0U || window == 0U || block % window != 0U || resume % block != 0U ||
+            resume >= total || total > capacity) return false;
+        auto previous = resume;
+        for (const auto p : points) {
+            if (p <= previous || p >= total || p % block != 0U) return false;
+            previous = p;
+        }
+        return true;
+    }
+};
+
 struct PrefillResult {
     std::vector<float> teacher_logits; // quality_head_rows x vocabulary; empty in normal operation
     std::vector<PrefillLayerTrace> trace; // options.trace
@@ -218,11 +236,16 @@ struct PrefillResult {
     // run_full_prompt only: the band route this request took ("d1", "d1+r<R>") or "previous: <first failing term>";
     // empty for run / extend (no band admission was asked). The served receipt prints it.
     std::string profile_route;
+    bool d1_admitted = false;  // run_full_prompt only, after both ranks voted
+    [[nodiscard]] bool reusable_d1() const noexcept {
+        return d1_admitted && decoder_replay_rows == 0U && w4a4_mask == 0U;
+    }
     std::size_t deferred_snapshots = 0;  // queued captures yielded to the admitted whole-prompt route
     bool decoder_deferred = false;     // set_decoder_deferral admitted: no logits / next token / seed, decode state completed by the next run
     std::vector<std::uint64_t> stream_hashes;  // last row, after each layer (stream_hashes)
     std::uint64_t null_nudged = 0;             // null_ulp_layer: stream elements enqueued for the one-ulp null by this run on this rank
     std::uint32_t w4a4_layers = 0;             // layers of this run on the W4A4 routed-expert body (STRIX_MOE_EXPERT_GEMM=w4a4)
+    std::uint64_t w4a4_mask = 0;               // effective layer set, bit l = layer l, including policy and row exclusions
     bool embed_dead_hash_checked = false, embed_image_router_checked = false; // verify_embed_extras evidence
     // Local sampled evidence only: every observed image residual stays bitwise unchanged,
     // and a text residual in the same run changes in at least one Engram layer.
@@ -369,8 +392,13 @@ public:
     void apply_levers();
     // The whole prompt from position 0 (a fresh sequence).
     PrefillResult run(std::span<const std::uint32_t> tokens);
-    // A fresh, complete request on both ranks, with no subsequent extend or cache reuse.
-    PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, serve::PrefillSnapshotPolicy snapshots = {});
+    // Local eligibility for looking up a D1 prefix, without allocating or contacting the peer.
+    enum class PrefixRoute { previous, d1, fresh_only };
+    [[nodiscard]] PrefixRoute prefix_route(std::uint32_t prompt_rows) const;
+    // Both ranks resolve on the complete prompt. Only an admitted D1 prefix may skip cached rows.
+    // A failed vote restarts from position zero on the previous route.
+    PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, serve::PrefillSnapshotPolicy snapshots = {},
+                                  PrefillPrefix prefix = {});
     // The next piece of the same sequence: tokens at positions [rows so far, + tokens.size()), reading the attention
     // state (rings, compressed KV and index keys, ratio-2 carries) and the Engram history the earlier runs left. The rows
     // so far must be a multiple of window_rows. Every row and the final state equal those of one run of the whole prompt.
@@ -555,7 +583,7 @@ public:
 private:
     friend class PrefillTask;
     friend struct PrefillTask::State;
-    PrefillResult run_from(std::span<const std::uint32_t> tokens, std::uint32_t start);
+    PrefillResult run_from(std::span<const std::uint32_t> tokens, std::uint32_t start, bool d1_resume = false);
     std::unique_ptr<PrefillTask> begin_from(std::span<const std::uint32_t> tokens, bool extend, const PrefillTaskOptions& task);
     std::unique_ptr<Impl> impl_;
 };
