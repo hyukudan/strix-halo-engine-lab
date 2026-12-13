@@ -30,8 +30,10 @@ forms never published a max and are unchanged.
 
 ## FP16 h (`STRIX_QPF2K_MOE_H_FP16=1`, FAST, default off)
 
-On the K-quant envelope's DA16 gate/up (the `project_quantized_prefill_f16x_da16_mg` launch, tunes 80/82, not clamped),
-each tile writes h as FP16 instead of FP32:
+On the DA16 gate/up (the `project_quantized_prefill_f16x_da16_mg` launch, tunes 80/82, not clamped), each tile writes h
+as FP16 instead of FP32. Two schedules take it: the K-quant envelope schedule (K-quant down) and the qpf2k/moe-mi DA16
+schedule, which the prompt envelope runs for a Q4_K gate/up + Q5_1 down file (Qwen4). Until the second dispatch read the
+switch, Qwen4 never engaged it (`gate_up_q4k tune=82` stayed on FP32 h with no witness).
 
 1. The tile stores FP16 of `h × 2^e_t` for its 128 columns. `e_t` is the `f16_exponent` rule applied to the tile's own
    max |h| of the (row, slot), and is known from the LDS table above.
@@ -57,5 +59,12 @@ Its negative control (dropping the tile exponent) fails.
 
 **Admission.** This is a FAST lever. It needs a `tools/strix-gate/gate_v2.py` verdict on its declared inputs before any
 profile may enable it. `STRIX_BASELINE` (and therefore `--baseline`) turns it off. All other gate/up routes (panels,
-clamp, P1, tiers, tile64, GSQ) keep FP32 h. When it is active, a one-time stderr line names it:
-`qpf2k MoE K-quant envelope: FP16 h active (FAST)`.
+clamp, P1, core2, SMALL, tiers, tile64, direct-B, decoded-scale reuse, tune 88, GSQ) keep FP32 h; on the mi schedule the
+rule is `h16_refusal` in `include/strix/moe_q51_prompt_plan.hpp`, and each refusal writes one `strix-decline/v1` row.
+When it is active, a one-time stderr line names it: `qpf2k MoE K-quant envelope: FP16 h active (FAST)` or
+`qpf2k-moe-mi da16 FP16 h active (FAST, tune=82)`.
+
+**Resources (mi schedule).** The H16 body keeps its h values live across the two max |h| barriers. Before the first
+launch the mi dispatch compares the H16 entry with the FP32 entry (`hipFuncGetAttributes`, occupancy) and admits it only
+with no private memory, at most 192 VGPRs and no loss of resident blocks; the line
+`intprefill-resource gate_up_q4k_da16_h16 ... (FP32 h: ...) ADMIT|SKIP` records the comparison.
