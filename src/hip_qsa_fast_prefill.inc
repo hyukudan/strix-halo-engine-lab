@@ -177,52 +177,55 @@ __device__ __forceinline__ unsigned union_score_key(float score) {
     if (!(bits & 0x7fffffffU)) bits = 0U;
     return bits & 0x80000000U ? ~bits : bits | 0x80000000U;
 }
-template <unsigned Rows, unsigned TR>
-__device__ unsigned union_block_score(const Views<Rows>& v, unsigned r0, uint2 pair) {
-    unsigned best = union_score_key(-INFINITY);
-    for (unsigned r = 0; r < TR; ++r)
-        if ((pair.y & (1U << r)) && pair.x < v.score_blocks[r0 + r])
-            best = max(best, union_score_key(v.block_scores[r0 + r][pair.x]));
-    return best;
-}
 __device__ __forceinline__ unsigned union_rank_byte(uint2 pair, unsigned score, unsigned pass, unsigned rows) {
-    if (!pass) return rows - static_cast<unsigned>(__popc(pair.y & 0xffffU));
-    if (pass < 5U) return (~score >> (8U * (4U - pass))) & 255U;
-    return (pair.x >> (8U * (8U - pass))) & 255U;
+    return ::strix::qsa_union_cap_rank_byte(static_cast<unsigned>(__popc(pair.y & 0xffffU)), pair.x, score, pass, rows);
 }
 // Four-row production tiles only. Reuse the union builder's LDS; no additional launch or allocation.
-// Mandatory entries can exceed the requested cap. Nine radix bytes choose a total order in O(9*N).
+// Mandatory entries can exceed the requested cap. Up to nine radix bytes choose a total order in O(9*N); the passes
+// end at the first byte whose cut bucket is kept whole (strix/qsa_prefill_stage_plan.hpp qsa_union_cap_cut): the
+// later bytes would keep the same entries. Every lane scans its share of the union once for the score keys and for
+// each row's best-scored visible entry (lowest index on ties, as an ascending scan finds it): the lanes' maxima
+// meet in LDS, then the lowest index holding a row's maximum.
 // For fixed finite Q/K/V in real arithmetic, dropped softmax mass p gives ||delta O|| <= 2*p*max||V||.
 // Rechunking also changes rounding; this is neither a floating-point error bound nor model qualification.
 template <unsigned Rows, unsigned TR>
 __device__ void union_cap_body(const Views<Rows>& v, unsigned r0, std::uint32_t* header,
     unsigned cap, unsigned* scores, unsigned* waves) {
     static_assert(TR == 4U);
-    constexpr unsigned Keep = 1U << 31U, Candidate = 1U << 30U;
-    __shared__ unsigned n, remaining, bucket, mandatory;
-    __shared__ unsigned row_keep[TR], histogram[256];
+    constexpr unsigned Keep = 1U << 31U, Candidate = 1U << 30U, None = ~0U;
+    __shared__ unsigned n, remaining, bucket, mandatory, last;
+    __shared__ unsigned row_best[TR], row_keep[TR], histogram[256];
     const unsigned t = threadIdx.x;
     auto* pairs = reinterpret_cast<uint2*>(header + 4U + TR);
     __syncthreads();
-    if (!t) { n = header[0]; while (n && !pairs[n - 1U].y) --n; }
+    if (!t) { n = header[0]; while (n && !pairs[n - 1U].y) --n; mandatory = 0U; }
+    if (t < TR) { row_best[t] = 0U; row_keep[t] = None; } // every score key is above 0
     __syncthreads();
     if (!cap || n <= cap) return; // preserve every byte, including the old padding and header
-    if (t < TR) {
-        unsigned best = 0U, at = n;
-        for (unsigned i = 0; i < n; ++i) {
-            const auto pair = pairs[i];
-            if (!(pair.y & (1U << t)) || pair.x * 4U >= v.visible[r0 + t]) continue;
-            const unsigned key = pair.x < v.score_blocks[r0 + t] ?
-                union_score_key(v.block_scores[r0 + t][pair.x]) : union_score_key(-INFINITY);
-            if (at == n || key > best) { best = key; at = i; } // ascending IDs break ties
+    unsigned lane_best[TR], lane_at[TR];
+#pragma unroll
+    for (unsigned r = 0; r < TR; ++r) { lane_best[r] = 0U; lane_at[r] = None; }
+    for (unsigned i = t; i < n; i += 256U) {
+        const auto pair = pairs[i];
+        unsigned best = union_score_key(-INFINITY);
+#pragma unroll
+        for (unsigned r = 0; r < TR; ++r) {
+            if (!(pair.y & (1U << r))) continue;
+            const unsigned key = pair.x < v.score_blocks[r0 + r] ?
+                union_score_key(v.block_scores[r0 + r][pair.x]) : union_score_key(-INFINITY);
+            best = max(best, key);
+            if (pair.x * 4U < v.visible[r0 + r] && (lane_at[r] == None || key > lane_best[r])) { lane_best[r] = key; lane_at[r] = i; }
         }
-        row_keep[t] = at;
+        scores[i] = best;
     }
-    if (!t) mandatory = 0U;
+#pragma unroll
+    for (unsigned r = 0; r < TR; ++r) if (lane_at[r] != None) atomicMax(&row_best[r], lane_best[r]);
+    __syncthreads();
+#pragma unroll
+    for (unsigned r = 0; r < TR; ++r) if (lane_at[r] != None && lane_best[r] == row_best[r]) atomicMin(&row_keep[r], lane_at[r]);
     __syncthreads();
     for (unsigned i = t; i < n; i += 256U) {
         auto pair = pairs[i];
-        scores[i] = union_block_score<Rows, TR>(v, r0, pair);
         bool keep = false;
         for (unsigned r = 0; r < TR; ++r) {
             keep = keep || row_keep[r] == i;
@@ -234,9 +237,9 @@ __device__ void union_cap_body(const Views<Rows>& v, unsigned r0, std::uint32_t*
         if (keep) atomicAdd(&mandatory, 1U);
     }
     __syncthreads();
-    if (!t) remaining = cap > mandatory ? cap - mandatory : 0U;
+    if (!t) { remaining = cap > mandatory ? cap - mandatory : 0U; last = 0U; }
     __syncthreads();
-    for (unsigned pass = 0; pass < 9U && remaining; ++pass) {
+    for (unsigned pass = 0; pass < ::strix::qsa_union_cap_passes && remaining; ++pass) {
         histogram[t] = 0U;
         __syncthreads();
         for (unsigned i = t; i < n; i += 256U) {
@@ -245,19 +248,21 @@ __device__ void union_cap_body(const Views<Rows>& v, unsigned r0, std::uint32_t*
         }
         __syncthreads();
         if (!t) {
-            bucket = 0U;
-            while (bucket < 255U && remaining > histogram[bucket]) remaining -= histogram[bucket++];
+            const auto cut = ::strix::qsa_union_cap_cut(histogram, remaining, pass);
+            bucket = cut.bucket; remaining = cut.remaining; last = cut.last ? 1U : 0U;
         }
         __syncthreads();
         for (unsigned i = t; i < n; i += 256U) {
             auto pair = pairs[i];
             if (!(pair.y & Candidate)) continue;
             const auto byte = union_rank_byte(pair, scores[i], pass, TR);
-            if (byte < bucket || (pass == 8U && byte == bucket)) pair.y = (pair.y & ~Candidate) | Keep;
+            if (byte < bucket || (last && byte == bucket)) pair.y = (pair.y & ~Candidate) | Keep;
             else if (byte > bucket) pair.y &= ~Candidate;
+            else continue; // still a candidate: nothing to store
             pairs[i] = pair;
         }
         __syncthreads();
+        if (last) break; // the cut bucket was kept whole
     }
     unsigned written = 0U;
     for (unsigned base = 0; base < n; base += 256U) {

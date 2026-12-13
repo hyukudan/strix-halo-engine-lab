@@ -1,5 +1,6 @@
 // LoopPlan, the [loop] model section, the multi-valued lever rule, the quality tier and the --loop resolver.
 //   strix-loop-plan-tests SOURCE_DIR
+#include <algorithm>
 #include "strix/cli/cli.hpp"
 #include "strix/core/loop_spec.hpp"
 #include "strix/lever.hpp"
@@ -80,6 +81,17 @@ void plan() {
         check(runtime.state_slot(old.physical_layer, old.pass) == legacy_slot(old.physical_layer, old.pass),
               "per-pass state slot");
     }
+    for (unsigned passes = 1U; passes <= 8U; ++passes) {
+        const core::LoopPlan trunk{64, 24, 40, passes};
+        std::vector<unsigned> seen(trunk.visits());
+        for (const auto& visit : trunk.schedule()) {
+            const unsigned slot = trunk.trunk_first_slot(visit);
+            check(slot < seen.size() && ++seen[slot] == 1U, "every visit owns distinct storage");
+            if (!visit.pass) check(slot == visit.physical_layer, "the native coda keeps its slot");
+            else check(slot == 64U + (visit.pass - 1U) * 16U + visit.physical_layer - 24U, "extra pass order");
+        }
+        check(std::ranges::all_of(seen, [](unsigned n) { return n == 1U; }), "trunk-first layout has no holes");
+    }
     check(runtime.order() == "0..5, (6..17)*3, 18..23", "order string");
     check(core::LoopPlan::flat(64).order() == "0..63" && core::LoopPlan::flat(64).visits() == 64, "flat plan");
     check(core::LoopPlan{4, 0, 4, 2}.order() == "(0..3)*2", "whole-trunk loop");
@@ -89,6 +101,10 @@ void plan() {
     bool threw = false;
     try { (void)runtime.state_slot(5, 1); } catch (const std::out_of_range&) { threw = true; }
     check(threw, "a prelude layer has one pass");
+    check(shared.trunk_first_slot(shared.visit(40)) == 24U, "shared storage still aliases pass zero");
+    threw = false;
+    try { (void)runtime.trunk_first_slot({6, 2, 6}); } catch (const std::out_of_range&) { threw = true; }
+    check(threw, "an inconsistent visit must not select another pass's state");
 }
 
 md::ModelDescription model(std::string_view tail) {

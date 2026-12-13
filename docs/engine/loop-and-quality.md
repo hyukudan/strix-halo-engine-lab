@@ -86,21 +86,109 @@ A native-depth preset reports `native-depth`. A plan the launcher cannot execute
 reports `depth-binding-unavailable` during inspection. These fields describe
 selection and do not establish a quality gain.
 
-The standalone Qwen 27B HIP decoder can select a fixed depth with `--loop-spec MODEL.toml`
-and `--loop N`. A changed schedule requires the declared adapter, a range after layer
-zero, separate KV and recurrent state for each pass, one rank and no state image.
-The binding selects the exact BF16 attention walk, refuses split attention and
-shadow KV overrides and disables MTP. Inspection reports the plan before device
-execution. Adapter qualification remains pending.
+## Qwen3.8-27B on HIP
 
-The decoder and server resolve looped depth and arithmetic together before
-constructing the engine. An explicit `--profile` overrides `STRIX_PROFILE`.
-A changed schedule requires the EXACT base. Both entry points accept `exact`
-and `quality` and reject `fast`, `turbo`, `STRIX_QWEN35_DECODE_ATTN_CORE=1`
-and an explicit `--mtp FILE`. For an explicit decoder window, use
-`--wide-exact N`. With the model specification, `--profile quality --loop auto`
-selects the declared default depth. Use `--loop off` for native depth.
-`--loop-adapter FILE` and `--loop-think` require a changed schedule.
+`strix-hip-qwen35-decode` and `strix-hip-qwen35-serve` share the depth,
+arithmetic and drafter resolvers. Pass `--loop-spec models/qwen3.8-27b.toml`
+and a fixed `--loop N`. The shipped specification repeats layers 24 through 39.
+At depth 4 the engine visits 112 layers and keeps 112 distinct state slots.
+Pass zero uses the stock core. The additional passes use the adapter. The
+layers after the repeated range run once. The declared adapter lives beside
+the GGUF unless `--loop-adapter FILE` selects another path.
+
+For the single-rank reference, use the same depth and adapter as the run
+being checked. This example turns off drafting and uses the exact base.
+
+```sh
+strix-hip-qwen35-decode --model MODEL.gguf --prompt-ids @PROMPT.ids --gen 64 \
+  --loop-spec models/qwen3.8-27b.toml --loop 4 --profile exact --no-mtp
+```
+
+### Arithmetic and inspection
+
+| Request at changed depth | Effective arithmetic |
+|---|---|
+| No tier or `--profile exact` | EXACT. Use `--wide-exact N` for an explicit exact prompt window. |
+| `--profile fast --loop N` | FAST base. An explicit `--wide N` above 16 rows selects FAST prompt projections. Native-depth FAST defaults remain outside this regime. |
+| `--profile quality --loop auto` | The declared default depth (4). The shipped spec uses EXACT. A `[presets.quality]` table can set `levers = "fast"` or `"exact"` with a HIP override. |
+
+An explicit `--profile` overrides `STRIX_PROFILE`. Both bases use the exact
+attention walk and per-pass BF16 KV. `--kv bf16`, `--kv native` and
+`--decode-attn exact` are safe overrides. The binding refuses TURBO, split
+attention, KV shadows and tail overrides, active A4W4 layer overrides and
+`STRIX_QWEN35_DECODE_ATTN_CORE=1`. Leave `STRIX_DENSE_FAST4_EMU` unset or
+set it to `0` for wide FAST prefill. The emulation changes prompt logits
+and is refused on this route. A FAST base alone makes no speed or quality
+guarantee. Use `--loop off` for native depth. The adapter and thinking
+overrides require a changed schedule.
+
+Add `--print-effective-config` to a looped command to inspect it before device
+or transport setup. The `loop` record includes the visit order, `state_slots`,
+`arithmetic_base`, `placement_requested`, `speculation` and `drafter_source`.
+Inspection resolves file selection. Execution validates shapes and types
+and decides placement.
+
+### Two-rank tensor parallelism
+
+Run the same command once per rank, with complementary `--rank 0` and
+`--rank 1`. Supply the measured read rates in rank order to both processes.
+For example, the following server command uses the declared quality depth.
+
+```sh
+strix-hip-qwen35-serve --model MODEL.gguf --loop-spec models/qwen3.8-27b.toml \
+  --profile quality --loop auto --tp-pair --rank "$RANK" \
+  --tp-rates "$RATE0,$RATE1" --transport usb4auto
+```
+
+The same `--tp-pair` flags work on the decoder. It also retains `--tp-rank`
+and `--tp-transport`. Both ranks need the full IU4 trunk, adapter and matching
+sidecar selection. The handshake checks the asset contents, schedule, thinking
+IDs, extrapolation weight, arithmetic, GDN rollback mode, context, rates and
+gather settings. The decoder's `--iu4-reference` diagnostic is single-rank.
+Decoder ranks also agree on the prompt, generation and stop controls, sampling
+and calibration mode. The server receives requests on rank 0.
+
+Set `STRIX_Q35_GDN_ROLLBACK` identically on both ranks. The default
+`legacy` replays saved projections for a partial commit. The `replay`
+and `tape` modes use the shared recurrent commit path with saved operands
+or row checkpoints respectively. The checkpoint mode needs additional
+matrix storage for every recurrent visit in a verification window.
+
+Each rank prefills the whole prompt. Before decode each rank compacts the
+committed K/V rows, recurrent matrices and convolution histories of **every
+visit** into its own head order. A repeated layer shares its physical weights
+and has its own state and rollback data. The adapter's B rows follow the
+projection's column ownership, including interleaved GDN value heads. An A
+projection that reads a joined activation receives the original FP32 values.
+All ranks apply the same mixer and thinking mask.
+
+The decoder prices all visits and joins, including replicated adapter work,
+against one rank. A losing plan keeps the one-rank walk on each replica.
+The server checks discarded one-row passes at startup and refuses a pair
+that fails to beat one rank including control traffic. Check the placement
+receipt to see whether TP was admitted. Layer cuts, stock state images and
+the decoder's native deployment inventory cannot represent these visits.
+
+### Depth-matched drafting
+
+With `--mtp auto` (the default), a changed depth uses the sidecar named by
+`[loop.drafter]` only when its `passes` list covers that depth and the file
+exists beside the model. The shipped declaration selects
+`model-mtp.safetensors` at depth 4 only. Other depths and missing automatic
+assets run target-only. `--mtp FILE` can relocate the named file. A wrong
+name or uncovered depth is refused. The stock embedded head is ineligible.
+The dense binding reads BF16 checkpoint matrices and normalization offsets,
+or the converted predictor from a declared GGUF sidecar.
+
+Use `--no-mtp`, `--mtp off` or `STRIX_MTP=0` for target-only execution.
+The server also accepts `--no-draft`. The decoder's logit dump and active
+token penalties use the target directly. With TP, rank 0 makes proposals.
+Both ranks run the looped target on the same input rows and commit the same
+prefix. A rejected suffix leaves no live KV rows, GDN updates or delimiter
+changes. A zero commit preserves the thinking cursor. The final emitted
+token contributes to the reply but has no input row until fed back.
+
+### Thinking rows and generation
 
 The adapter's extrapolation (`omega`) runs only on thinking rows, so the
 delimiters must be bound whenever the depth extrapolates. When `--loop-think` is
@@ -147,21 +235,27 @@ from full logits, so it uses the serial decode route and refuses `--repeat`
 above one. Commands that do not execute the penalties refuse these options by
 name.
 
-The packed-slot HIP server (`strix-hip-qwen35-serve`) accepts the same
-`--loop`, `--loop-spec`, `--loop-adapter` and `--loop-think` options through
-the same resolver, adapter loader and thinking-row account. A changed schedule
-serves one request at a time on the committed-row serial slot, target-only,
-with exact KV. Before loading the model it refuses, by name, every setting that
-lane cannot honor: a pair route, an explicit `--slots`, `--packed-rows`,
-`--group-rows`, `--mtp FILE`, the prefix cache and sessions. `--no-mtp`,
-`--mtp auto`, `--mtp none` and `--mtp off` are accepted because the lane runs without drafts.
-Each completed request reports its thinking rows under `loop_thinking`
-(`prompt_rows`, `generated_rows`, `fed_rows`, `emitted_tokens`). On cancellation,
-only the executed prompt prefix contributes thinking rows. The warning
-distinguishes a request with no output from a one-token reply, since both
-feed zero tokens back. Native depth keeps the packed cohort route unchanged.
-Device qualification of the looped server route is pending. Host tests cover
-the resolver, the slot contract and the row account.
+### Serving and qualification
+
+A changed schedule serves one request at a time through the shared serial
+slot. `--slots 1` is optional. Larger cohorts, packed and grouped rows, layer
+cuts, prefix caching and sessions are refused. Native depth retains its own
+routes. Each completed request reports `loop_thinking` with `prompt_rows`,
+`generated_rows`, `fed_rows` and `emitted_tokens`. On cancellation only the
+executed prompt prefix counts. The warning distinguishes a request with
+no output from a one-token reply.
+
+The host tests cover schedule and column ownership, per-pass traffic, rank
+agreement, partial commits, retries, sidecar admission and thinking rows.
+A two-rank in-memory cohort test compares greedy and sampled replies with a
+serial reference, including rejected closing markers and a terminal token.
+`strix-qwen35-hip-loop-inspection` checks both binaries without a model or
+device. **Device qualification is pending.** Compare complete token IDs,
+logits and canonical per-pass state with a single-rank run at the same depth,
+base and prompt policy. Include target-only and draft runs, partial accepts
+across both delimiters and consecutive requests. FAST changes also require
+the model fidelity and complete-workload gates. Quality claims require the
+[Q-gate](../quality/q-gate.md).
 
 ## Observing generated repetition
 
