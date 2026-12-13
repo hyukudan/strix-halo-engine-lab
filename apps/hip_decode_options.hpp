@@ -3506,9 +3506,11 @@ inline OptimizationProfileResolution resolve_capability_profile(
             tier, options.prompt_moe_bf16_code_schedule_request);
         const auto* activation_lever = options.product_profile.find("moe_kquant_bf16_activation");
         if (activation_lever && !activation_lever->value.empty() &&
-            activation_lever->value != "0" && activation_lever->value != "1")
-            throw std::invalid_argument("STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION must be 0 or 1");
-        const bool compact_activation_requested = activation_lever && activation_lever->value == "1" &&
+            activation_lever->value != "0" && activation_lever->value != "1" && activation_lever->value != "2")
+            throw std::invalid_argument("STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION must be 0, 1 or 2");
+        const bool compact_activation_da16 = activation_lever && activation_lever->value == "2";
+        const bool compact_activation_requested = activation_lever &&
+            (activation_lever->value == "1" || compact_activation_da16) &&
             tier == qwen_lever::Tier::turbo && options.rotary.mode() != RotaryMode::yarn &&
             !prefill_master_off && kquant_experts && any_expert &&
             !code_requested && !options.prompt_moe_w4a4_request &&
@@ -3553,7 +3555,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.prompt_moe_components = qwen_lever::prompt_moe_components(options.prompt_moe_wmma,
             code_requested && !prefill_master_off && !h32 && !q51_down_envelope, tier);   // BF16 codes: K-quant down only
         if (options.prompt_moe_wmma && compact_activation_requested && !q51_down_envelope)
-            options.prompt_moe_components |= strix::kFastPrefillMoeKQuantBf16Activation;
+            options.prompt_moe_components |= strix::kFastPrefillMoeKQuantBf16Activation |
+                (compact_activation_da16 ? strix::kFastPrefillMoeKQuantBf16ActivationDa16 : 0U);
         options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
             !prefill_master_off && !h32 && !q51_down_envelope;
         const bool fast_gate = (mode == qwen_lever::Mode::fast && qwen_fast_gate_v2(model)) || prompt_column;
