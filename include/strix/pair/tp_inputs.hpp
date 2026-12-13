@@ -9,11 +9,13 @@
 //                latency override (--tp-trip-us) that replaces only the measured latency.
 // Home: shared (host shared, pair facility). Bound by: qwen35 dense HIP exact TP decode (apps/hip_qwen35_decode_main.hip).
 // Host test: tests/pair_tp_gather_tests.cpp.
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "strix/dist/link_cost.hpp"
@@ -42,6 +44,23 @@ struct RankRates {
     if (valid(declared_gbps)) return {declared_gbps, "topology"};
     throw std::invalid_argument("tp rates: no read rate per rank: declare memory_gbytes_ps for every node in the topology "
                                 "(--topology FILE --node ID or STRIX_TOPOLOGY) or pass --tp-rates G0,G1");
+}
+
+[[nodiscard]] inline std::vector<double> parse_pair_rates(std::string_view text) {
+    std::vector<double> rates;
+    for (unsigned rank = 0; rank < 2U; ++rank) {
+        const auto comma = text.find(',');
+        const auto word = text.substr(0, comma);
+        if (word.empty()) throw std::invalid_argument("--tp-rates requires two comma-separated rates in GB/s");
+        double rate = 0;
+        const auto [end, error] = std::from_chars(word.data(), word.data() + word.size(), rate);
+        if (error != std::errc{} || end != word.data() + word.size() ||
+            (rank == 0U) != (comma != std::string_view::npos))
+            throw std::invalid_argument("--tp-rates requires two comma-separated rates in GB/s");
+        rates.push_back(rate);
+        if (comma != std::string_view::npos) text.remove_prefix(comma + 1U);
+    }
+    return rank_rates(rates, {}, 2U).gbytes_ps;
 }
 
 // Trip cost of one gather from the agreed link measurement. override_us > 0 replaces the measured latency only.

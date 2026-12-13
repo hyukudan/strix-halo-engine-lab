@@ -8,7 +8,9 @@
 //   - admit_hip_loop_serve: the server routes a looped depth cannot serve;
 //   - load_hip_loop: the adapter load into HipEngine.
 #include "strix/core/loop_adapter_file.hpp"
+#include "strix/profile/model_preset.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
+#include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/serve/loop_cli.hpp"
 
@@ -27,62 +29,101 @@ struct HipLoopArithmetic {
     hip_profile::DecodeKvResolution decode_kv;
 };
 
-// The one arithmetic resolver of both entry points, called before the engine is built. `inputs.profile` is the tier
-// serve::loop_cli_tier read (--profile, else STRIX_PROFILE; unset: the EXACT default of this engine); `prefill` and
-// `kv` are the entry point's own flags (the server has none: defaults).
-//
-// Native depth: the incumbent resolution, unchanged (resolve_prefill, then resolve_decode_kv on its base tier).
-// Looped depth: the depth adapter runs on the EXACT arithmetic of this engine, on the command line and on the server
-// alike, and a setting that would change it is refused by name, never accepted and dropped:
-//   - a tier whose arithmetic base is not EXACT (fast, turbo), whether spelled --profile or STRIX_PROFILE;
-//   - a bit-changing prompt window (--wide N or a tier window cell) and the A4W4 layer set;
-//   - split attention, a shadow KV precision, a BF16 tail and STRIX_QWEN35_DECODE_ATTN_CORE=1 (resolve_decode_kv).
-// Throws std::invalid_argument (kv_precision::RequestError for the KV refusals).
-[[nodiscard]] inline HipLoopArithmetic resolve_hip_loop_arithmetic(bool looped, const profile::Inputs& inputs,
+// Only native schedules may consume qualified native prefill defaults. FAST at changed
+// depth admits an explicit wide window. Per-pass KV and the attention walk stay exact.
+[[nodiscard]] inline HipLoopArithmetic resolve_hip_loop_arithmetic(const serve::LoopCliSetup& setup, profile::Inputs inputs,
                                                                    const PrefillFlags& prefill,
                                                                    const hip_profile::KvFlags& kv,
                                                                    const hip_profile::Scope& scope = {}) {
-    HipLoopArithmetic out{hip_profile::resolve_prefill(hip_profile::App::decode, inputs, prefill, HipEngine::max_rows(), scope),
-                          {}};
+    const bool looped = setup.looped();
+    const bool quality = inputs.profile == profile::Name::quality;
+    if (looped && quality && setup.description && setup.description->find("presets.quality"))
+        inputs.profile = profile::resolve_model_preset(*setup.description, profile::Name::quality, "hip").levers;
+    HipLoopArithmetic out{hip_profile::resolve_prefill(hip_profile::App::decode, inputs, prefill, HipEngine::max_rows(),
+                                                       looped ? hip_profile::Scope{} : scope), {}};
+    if (setup.reported()) {
+        using Depth = profile::ProfileContract::Depth;
+        out.prefill.depth = looped ? Depth::adapter : Depth::native;
+    }
     if (looped) {
-        const auto requested = inputs.profile.value_or(profile::Name::standard);
-        if (out.prefill.base_profile() != profile::Name::standard)
-            throw std::invalid_argument(std::string("qwen35-hip: --loop requires the exact arithmetic base, incompatible "
-                                                    "with profile ") + profile::name(requested) +
-                                        " (--profile or STRIX_PROFILE; use exact or quality)");
+        if (quality) out.prefill.projected_quality = true;
+        const auto base = out.prefill.base_profile();
+        if (base != profile::Name::standard && base != profile::Name::fast)
+            throw std::invalid_argument("qwen35-hip: --loop requires exact or fast arithmetic, incompatible with turbo");
         const auto width = hip_profile::resolved_width(hip_profile::App::decode, out.prefill, prefill);
-        if (!prefill.row_path() && !prefill.exact && width > HipEngine::max_rows())
-            throw std::invalid_argument("qwen35-hip: --loop requires the exact prompt windows, incompatible with the " +
-                                        std::to_string(width) + "-row window (use --wide-exact N)");
+        if (!prefill.row_path() && !prefill.exact && width > HipEngine::max_rows()) {
+            if (base == profile::Name::standard)
+                throw std::invalid_argument("qwen35-hip: --loop requires the exact prompt windows, incompatible with the " +
+                                            std::to_string(width) + "-row window (use --wide-exact N or --profile fast)");
+            const char* emulation = profile::environment(inputs.env, "STRIX_DENSE_FAST4_EMU");
+            if (emulation && *emulation && std::string_view(emulation) != "0")
+                throw std::invalid_argument("qwen35-hip: --loop wide prefill is incompatible with STRIX_DENSE_FAST4_EMU");
+        }
         for (const auto& entry : out.prefill.entries)
             if (entry.lever->env == hip_profile::kLayersEnv && entry.status != profile::Status::off &&
                 entry.value != entry.lever->builtin)
-                throw std::invalid_argument(std::string("qwen35-hip: --loop requires the exact prompt windows, incompatible "
-                                                        "with ") + std::string(hip_profile::kLayersEnv));
+                throw std::invalid_argument(std::string("qwen35-hip: --loop cannot bind the physical layer list ") + std::string(hip_profile::kLayersEnv));
     }
     out.decode_kv = hip_profile::resolve_decode_kv(out.prefill.base_profile(), kv, looped, inputs.env);
     return out;
 }
 
-// What a server was asked for besides the depth. A looped depth serves one serial lane on the engine's EXACT
-// arithmetic with drafts off, so a setting that route cannot honor is refused by name before the model loads: it is
-// never accepted and dropped. `mtp` is the --mtp word as read ("auto", "off", "none" or an asset path).
+// Use the dense speculation opt-outs and draft-head policy. At changed depth only
+// the declared, depth-matched predictor is eligible, on both the CLI and the server.
+template <class Exists>
+[[nodiscard]] HipDenseSpecPlan resolve_hip_loop_spec(const serve::LoopCliSetup& setup, const std::string& model,
+                                                    HipDenseSpecArgs args, bool plain, bool iu4, Exists&& exists,
+                                                    const char* env) {
+    const auto no_embedded = [](const std::string&) { return false; };
+    auto plan = resolve_hip_dense_spec(model, args, plain, no_embedded, env);
+    if (plan.speculation_off) return plan;
+    const auto draft = serve::resolve_loop_drafter(setup, model, args.mtp, exists);
+    args.mtp = draft.path.empty() ? "off" : draft.path;
+    args.draft_rows = args.draft_rows && iu4;
+    plan = resolve_hip_dense_spec(model, args, false, no_embedded, env);
+    plan.mtp_reason = draft.reason;
+    return plan;
+}
+[[nodiscard]] inline HipDenseSpecPlan resolve_hip_loop_spec(const serve::LoopCliSetup& setup, const std::string& model,
+                                                            const HipDenseSpecArgs& args, bool plain, bool iu4) {
+    return resolve_hip_loop_spec(setup, model, args, plain, iu4,
+                                 [](const auto& path) { return std::filesystem::is_regular_file(path); },
+                                 envcfg::lookup_unrecorded(session::speculation_environment));
+}
+
+[[nodiscard]] inline serve::Json hip_loop_receipt(const serve::LoopCliSetup& setup, const HipLoopArithmetic& arithmetic,
+                                                  const HipDenseSpecPlan& spec, bool tensor_pair) {
+    auto out = setup.receipt(arithmetic.decode_kv.split ? "split" : "exact");
+    if (setup.looped()) {
+        out.set("arithmetic_base", arithmetic.prefill.contract().base_word());
+        out.set("placement_requested", tensor_pair ? "tp-pair" : "single");
+        out.set("state_slots", serve::Json(std::uint64_t{setup.decision.plan.state_slots()}));
+        out.set("speculation", spec.speculation_off ? "off" : "mtp+context");
+        out.set("drafter_source", spec.mtp_reason);
+    }
+    return out;
+}
+
+// TP splits the decode of one logical lane. A layer seam or packed slots
+// would require a different state binding.
 struct HipLoopServeAsk {
-    bool pair = false, slots = false, packed_rows = false, group_rows = false, prefix_cache = false, sessions = false;
-    std::string_view mtp = "auto";
+    bool layer_pair = false, tensor_pair = false;
+    unsigned slots = 1U;
+    bool packed_rows = false, group_rows = false, prefix_cache = false, sessions = false;
 };
 inline void admit_hip_loop_serve(const serve::LoopCliSetup& setup, const HipLoopServeAsk& ask) {
     if (!setup.looped()) return;
     const char* refused = nullptr;
-    if (ask.pair) refused = "a pair route (--pair-cut, --tp-pair)";
-    else if (ask.slots) refused = "--slots";
+    if (ask.layer_pair) refused = "--pair-cut";
+    else if (ask.slots != 1U) refused = "--slots other than 1";
     else if (ask.packed_rows) refused = "--packed-rows";
     else if (ask.group_rows) refused = "--group-rows";
     else if (ask.prefix_cache) refused = "--prefix-cache-mb";
     else if (ask.sessions) refused = "--sessions";
-    if (refused)
-        throw std::invalid_argument(std::string("--loop serves one serial lane without drafts: it cannot honor ") + refused);
-    serve::require_loop_cli_no_drafter(setup, ask.mtp);  // the rule of the decode command line
+    if (refused) {
+        const char* route = ask.tensor_pair ? "--loop --tp-pair" : "--loop";
+        throw std::invalid_argument(std::string(route) + " serves one serial lane: it cannot honor " + refused);
+    }
 }
 
 struct HipLoopLoad {
@@ -91,7 +132,7 @@ struct HipLoopLoad {
     double seconds = 0.0;
 };
 
-// Loads the adapter of a looped setup into the engine (before load_mtp / enable_tp; one rank). The engine's GDN
+// Loads the adapter of a looped setup into the engine (before load_mtp / enable_tp on each rank). The engine's GDN
 // kernels read value heads in tiled order (value head j -> key head j % key heads).
 [[nodiscard]] inline HipLoopLoad load_hip_loop(HipEngine& engine, const serve::LoopCliSetup& setup,
                                               const serve::LoopCliArgs& args, const std::string& model) {
