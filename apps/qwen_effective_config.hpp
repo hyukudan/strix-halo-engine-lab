@@ -1030,6 +1030,7 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             prefill_option_bit(PrefillOption::index_score_wmma) | prefill_option_bit(PrefillOption::qsa_attend_tr8) |
             prefill_option_bit(PrefillOption::ple_rows_f16) | prefill_option_bit(PrefillOption::gdn_gates_f16) |
             prefill_option_bit(PrefillOption::prompt_packet) | prefill_option_bit(PrefillOption::qsa_threshold) |
+            prefill_option_bit(PrefillOption::qsa_kv_f16v) |
             (result.prefill_option_mask & kPrefillGdnChunkRev3);
         result.options.prefill_disabled |= excluded;
         result.prefill_option_mask = normalize_prefill_options(result.prefill_option_mask & ~excluded);

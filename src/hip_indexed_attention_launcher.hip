@@ -19,6 +19,7 @@
 #include <iostream>
 #include "attn_core/kv_head_group.hpp"
 #include "attn_core/index_score_band.hpp"
+#include "attn_core/selected_flash_kv_tiled.hpp"
 #include "attn_core/index_score_decode_hip.hpp"
 #include "attn_core/indexed_key_walk.hpp"
 #include "core/hip_tile_resources.hpp"
@@ -6074,6 +6075,7 @@ std::atomic<std::uint64_t> qpf2k_launch_index16{0}, qpf2k_launch_norm_wave{0}, q
     qpf2k_select_early_flush{0};
 std::array<std::atomic<std::uint64_t>, 4> qpf2k_groups_by_rows{};
 std::atomic<std::uint64_t> qpf2k_launch_shadow{0}, qpf2k_shadow_skipped{0}, qpf2k_shadow_peak_bytes{0};
+std::atomic<std::uint64_t> qpf2k_launch_kv_tiled{0}, qpf2k_kv_tiled_skipped{0}, qpf2k_kv_tiled_peak_bytes{0};
 std::atomic<std::uint64_t> qpf2k_launch_order{0};
 std::atomic<std::uint64_t> qpf2k_launch_index_batch{0}, qpf2k_index_batch_groups{0};
 // STRIX_QPF2K_QSA bit 7 (0x80): the BF16 indexer projections that part 1 of one prefill call launches per 64-row group
@@ -6536,6 +6538,7 @@ void dispatch_small_kind(std::uint32_t type, Launch&& launch) {
 
 #include "hip_qsa_fast_prefill.inc"
 #include "attn_core/selected_flash_prefill_kv_pair.hpp"
+#include "attn_core/selected_flash_prefill_kv_tiled.hpp"
 #include "hip_qsa_fast_prefill_shadow.inc"
 // Fast prefill profile, qsa component (hip_qsa_fast_prefill.inc): union, attend and combine kernels for
 // one prefill group. STRIX_QSA_FAST_TILE=4|8|16 rows per tile (default 4); STRIX_QSA_FAST_SPLITS=1..8
@@ -6638,6 +6641,15 @@ bool qsa_attend_shared_softmax_enabled() {
 bool qsa_fast_kv_pair_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_FAST_KV_PAIR", false);
     return enabled;
+}
+// KV source of the batched four-row attend (attn_core/selected_flash_kv_tiled.hpp). STRIX_QSA_ATTEND_KV_TILED=1 reads
+// a per-call block-tiled image of the batch's BF16 KV prefix (EXACT schedule: the staged tiles are the row source's;
+// default 0; off under the baseline, STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints, as STRIX_QSA_INDEX_PAIRED). The
+// governed option qsa_kv_f16v (STRIX_PREFILL_QSA_KV_F16V=1, identity qsa-kvf16v-v1) reads the image with FP16 V.
+strix::attn_core::selected_flash_kv::Source qsa_attend_kv_source() {
+    static const bool requested = strix::envcfg::flag("STRIX_QSA_ATTEND_KV_TILED", false);
+    const bool tiled = requested && qpf2k::long_context_item_enabled("STRIX_QSA_ATTEND_KV_TILED");
+    return strix::attn_core::selected_flash_kv::requested_source(tiled, prefill_option_enabled(PrefillOption::qsa_kv_f16v));
 }
 template <unsigned G = 3U>
 bool qsa_fast_kv_pair_admitted(bool occ, bool compact_query) {
@@ -6794,7 +6806,71 @@ void qsa_fast_batch_flush(hipStream_t stream) {
         }();
         (void)noted;
     }
-    if (eight_heads) {
+    // Block-tiled KV source: the batch's KV prefix (tokens [0, max visible)) tiled once per call into the page layout of
+    // the paged KV pool (one layer, consecutive pages), then the attend with the image in place of the rows. Stream-ordered
+    // like the shadow (allocated before the build, freed after the attend): it never lives into decode and the BF16 cache
+    // is unchanged. Taken only while kImageReserveBytes of device memory stay free. Without the image the BF16 form runs
+    // the row attend (same bits); the FP16-V form is an identity and is refused instead.
+    namespace kvs = strix::attn_core::selected_flash_kv;
+    const auto kv_request = qsa_attend_kv_source();
+    void* tiled = nullptr;
+    kvs::Image tiled_image{};
+    if (kvs::tiled(kv_request) && !eight_heads && !shadow) {
+        std::uint64_t tokens = 0;
+        for (const auto& g : b.groups) for (unsigned r = 0; r < 64U; ++r) tokens = std::max<std::uint64_t>(tokens, g.visible[r]);
+        const auto layout = kvs::image_layout(kv_request, b.kv_heads, qsa_fast::kDim);
+        const std::uint64_t bytes = kvs::image_bytes(layout, tokens);
+        // Earlier launches are checked first: only this block's own recoverable probe / allocation failure is cleared.
+        check_hip(hipGetLastError(), "QSA attend batch union launch");
+        bool fits = false;
+        if (tokens) {
+            std::size_t free_bytes = 0, total_bytes = 0;
+            if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) fits = kvs::image_fits(bytes, free_bytes);
+            else (void)hipGetLastError(); // the memory query failed: no image
+        }
+        if (fits && hipMallocAsync(&tiled, bytes, stream) != hipSuccess) { (void)hipGetLastError(); tiled = nullptr; }
+        if (!tiled && !kvs::falls_back_to_rows(kv_request))
+            throw std::runtime_error("STRIX_PREFILL_QSA_KV_F16V=1 refused: the block-tiled FP16-V attend image of " +
+                std::to_string(bytes) + " bytes does not fit device memory; use --prefill-disable qsa_kv_f16v");
+        if (tiled) {
+            tiled_image = kvs::make_image(static_cast<const std::uint8_t*>(tiled), layout);
+            const auto grid = static_cast<std::uint32_t>((kvs::tile_tasks(tiled_image, tokens) + 255U) / 256U);
+            if (kv_request == kvs::Source::tiled_f16v)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_f16v>), dim3(grid), dim3(256), 0, stream,
+                    b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_bf16>), dim3(grid), dim3(256), 0, stream,
+                    b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens);
+            qpf2k_kv_tiled_peak_bytes.store(std::max<std::uint64_t>(qpf2k_kv_tiled_peak_bytes.load(), bytes));
+        } else {
+            qpf2k_kv_tiled_skipped.fetch_add(1U, std::memory_order_relaxed);
+        }
+    }
+    if (tiled) {
+        // The grids of the row attend: group-major (STRIX_QPF2K_QSA bit 6) or (tile, kv head x head group).
+        const std::uint32_t ys = b.kv_heads * (b.heads / b.kv_heads / HG);
+        const bool ordered = (qpf2k_qsa_mask() & 64U) != 0U;
+        const auto attend = [&]<kvs::Source Kv>() {
+            if (ordered)
+                STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_tiled_order_kernel, (64U, TR, G, Kv),
+                    dim3(n * (64U / TR) * ys), dim3((2U * G + 4U) * 32U), 0, stream, slot.views, tiled_image, b.heads, b.union_at, ys);
+            else
+                STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_tiled_multi_kernel, (64U, TR, G, Kv),
+                    dim3(n * (64U / TR), ys, 1U), dim3((2U * G + 4U) * 32U), 0, stream, slot.views, tiled_image, b.heads, b.union_at);
+        };
+        if (kv_request == kvs::Source::tiled_f16v) attend.template operator()<kvs::Source::tiled_f16v>();
+        else attend.template operator()<kvs::Source::tiled_bf16>();
+        check_hip(hipFreeAsync(tiled, stream), "QSA attend block-tiled KV image free");
+        qpf2k_launch_kv_tiled.fetch_add(1U, std::memory_order_relaxed);
+        if (ordered) qpf2k_launch_order.fetch_add(1U, std::memory_order_relaxed);
+        static const bool witnessed = [&] {
+            std::fprintf(stderr, "qpf2k qsa attend kv source %s active (%s grid)\n",
+                kv_request == kvs::Source::tiled_f16v ? "block-tiled FP16-V image qsa-kvf16v-v1" : "block-tiled BF16 image (row-source bits)",
+                ordered ? "group-major" : "tile x head");
+            return true;
+        }();
+        (void)witnessed;
+    } else if (eight_heads) {
         constexpr unsigned waves = 2U;
         constexpr unsigned tiles = 64U / TR;
         const auto mask = qpf2k_qsa_mask();
@@ -8661,6 +8737,10 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         check_hip(hipMemcpy(acc.data(), t.acc, sizeof(acc), hipMemcpyDeviceToHost), "QSA trace copy");
         std::fprintf(stderr, "qpf2k qsa trace call %u rows %llu scores %016llx selected %016llx post %016llx attn %016llx\n", t.call,
             static_cast<unsigned long long>(t.rows), acc[0], acc[1], acc[2], acc[3]);
+        if (qpf2k_launch_kv_tiled.load() || qpf2k_kv_tiled_skipped.load())
+            std::fprintf(stderr, "qpf2k qsa attend kv tiled launches %llu skipped %llu peak_mib %llu\n",
+                static_cast<unsigned long long>(qpf2k_launch_kv_tiled.load()), static_cast<unsigned long long>(qpf2k_kv_tiled_skipped.load()),
+                static_cast<unsigned long long>(qpf2k_kv_tiled_peak_bytes.load() >> 20U));
         std::fprintf(stderr, "qpf2k qsa launches score %llu select %llu production score %llu select %llu index16 %llu norm_wave %llu select_batch %llu batch_rows %llu early_flush %llu groups %llu %llu %llu %llu shadow %llu shadow_skipped %llu shadow_peak_mib %llu order %llu index_batch %llu index_batch_groups %llu index_side %llu index_wmma %llu\n",
             static_cast<unsigned long long>(qpf2k_launch_score.load()), static_cast<unsigned long long>(qpf2k_launch_select.load()),
             static_cast<unsigned long long>(qpf2k_launch_prod_score.load()), static_cast<unsigned long long>(qpf2k_launch_prod_select.load()),
