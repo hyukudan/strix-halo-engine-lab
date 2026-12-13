@@ -1,12 +1,14 @@
 #include "strix/dist/lockstep_ep.hpp"
+#include "strix/dist/lockstep_head_tp.hpp"
 #include "strix/dist/lockstep_options.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 #include "strix/spec/block/parallel_drafter.hpp"
 #include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/head_argmax.hpp"
-#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include <array>
 #include <cstring>
+#include <algorithm>
 #include <bit>
 #include <random>
 #include <stdexcept>
@@ -206,6 +208,63 @@ void native_draft() {
     }
 }
 
+// The Qwen4 target splits whole QSA heads with their KV group and whole GDN
+// key heads with the value bands that read them. The two ranks cover every
+// head once, and no head reads a KV or key head of the other rank.
+void head_tp() {
+    namespace q4 = strix::model_data::qwen4_35b_a3b;
+    static_assert(gdn_value_head(0, 16, 0) == 0 && gdn_value_head(8, 16, 0) == 16 && gdn_value_head(15, 16, 0) == 23);
+    static_assert(gdn_value_head(0, 16, 1) == 8 && gdn_value_head(8, 16, 1) == 24 && gdn_value_head(15, 16, 1) == 31);
+    static_assert(head_tp_messages(false, true) == 0 && head_tp_messages(true, false) == 1 &&
+                  head_tp_messages(true, true) == 2);
+    const HeadTpGeometry qwen4{static_cast<unsigned>(q4::dims::n_heads), static_cast<unsigned>(q4::dims::n_kv_heads),
+        static_cast<unsigned>(q4::gdn::key_heads), static_cast<unsigned>(q4::gdn::value_heads)};
+    const HeadTpGeometry flash_next{24U, 2U, 16U, 48U};
+    for (const auto& g : {qwen4, flash_next, HeadTpGeometry{8U, 4U, 0U, 0U}, HeadTpGeometry{0U, 0U, 4U, 4U}}) {
+        std::vector<unsigned> attention(g.attention_heads), values(g.gdn_value_heads);
+        for (unsigned rank = 0; rank < 2U; ++rank) {
+            const auto p = plan_head_tp(g, rank);
+            const unsigned group = g.attention_kv_heads ? g.attention_heads / g.attention_kv_heads : 0U;
+            require(p.attention.count * 2U == g.attention_heads && p.attention.first == rank * p.attention.count);
+            for (unsigned h = p.attention.first; h < p.attention.first + p.attention.count; ++h) {
+                ++attention[h];
+                const auto kv = h / group;
+                require(kv >= p.attention_kv.first && kv < p.attention_kv.first + p.attention_kv.count);
+            }
+            require(p.gdn_values * 2U == g.gdn_value_heads && p.gdn_keys.count * 2U == g.gdn_key_heads);
+            require(!g.gdn_key_heads || p.gdn_bands * g.gdn_key_heads == g.gdn_value_heads);
+            for (unsigned local = 0; local < p.gdn_values; ++local) {
+                const auto v = gdn_value_head(local, g.gdn_key_heads, rank);
+                require(v < g.gdn_value_heads);
+                ++values[v];
+                const auto key = v % g.gdn_key_heads;
+                require(key >= p.gdn_keys.first && key < p.gdn_keys.first + p.gdn_keys.count);
+                // launch_gdn_head_slice: value band b, columns [rank * keys / 2, +keys / 2).
+                require(v / g.gdn_key_heads == local / p.gdn_keys.count &&
+                        v % g.gdn_key_heads == p.gdn_keys.first + local % p.gdn_keys.count);
+            }
+        }
+        require(std::all_of(attention.begin(), attention.end(), [](unsigned n) { return n == 1U; }));
+        require(std::all_of(values.begin(), values.end(), [](unsigned n) { return n == 1U; }));
+    }
+    const auto refused = [](HeadTpGeometry g, unsigned rank) {
+        try { (void)plan_head_tp(g, rank); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    require(refused(qwen4, 2U));
+    require(refused({16U, 1U, 16U, 32U}, 0U));  // one KV head would serve both ranks
+    require(refused({16U, 3U, 0U, 0U}, 0U));    // partial KV group
+    require(refused({15U, 0U, 0U, 0U}, 1U));
+    require(refused({0U, 0U, 15U, 30U}, 0U));   // odd key heads
+    require(refused({0U, 0U, 16U, 40U}, 1U));   // partial value band
+    require(refused({}, 0U));
+    // The final verify window counts against the all-visible indexer budget.
+    constexpr auto budget = static_cast<std::uint64_t>(q4::indexer::budget);
+    static_assert(head_tp_all_visible(1024U, 1016U, 8U, budget) && !head_tp_all_visible(1024U, 1017U, 8U, budget));
+    static_assert(head_tp_all_visible(budget, 0U, 0U, budget) && !head_tp_all_visible(budget + 1U, 0U, 0U, budget));
+    static_assert(!head_tp_all_visible(UINT64_MAX, 2U, 8U, budget) && !head_tp_all_visible(8U, UINT64_MAX, 8U, budget));
+}
+
 void options() {
     const auto parse = [](std::vector<std::string> tokens) {
         std::vector<char*> argv;
@@ -271,6 +330,30 @@ void options() {
     require(refuses({"test", "model", "--lockstep-rank", "0", "--lockstep-transport", "usb4auto",
         "--lockstep-pulse-us", "5"}));
     require(refuses({"test", "model", "--lockstep-rank", "1", "--lockstep-eager", "--lockstep-draft-tp", "all"}));
+    // Paired-drafter spellings: graph replay, row cuts and whole-head TP.
+    const auto spelled = parse({"test", "model", "--lockstep-rank", "0", "--pair-graph", "--lockstep-wire",
+        "fast_bf16_reduce", "--lockstep-row-cuts", "--attention-tp", "heads", "--attention-output"});
+    require(spelled.graph && spelled.row_cuts && spelled.columns && spelled.output_columns && !spelled.output_sum &&
+        std::string_view(spelled.identity()) == "fast_bf16_reduce@2");
+    const auto summed = parse({"test", "model", "--lockstep-rank", "1", "--attention-tp", "sum",
+        "--lockstep-wire", "fast_fp32_reduce"});
+    require(summed.columns && summed.output_sum && !summed.row_cuts &&
+        std::string_view(summed.identity()) == "fast_fp32_reduce@2");
+    require(std::string_view(parse({"test", "model", "--lockstep-rank", "0"}).identity()) == "exact_slots@1");
+    require(parse({"test", "model", "--lockstep-rank", "1", "--lockstep-tp", "--attention-tp", "heads"}).columns);
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--pair-graph", "--lockstep-eager"}));
+    require(refuses({"test", "model", "--lockstep-rank", "local", "--pair-graph"}));
+    require(refuses({"test", "model", "--pair-graph"}));
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--lockstep-row-cuts"}));
+    require(refuses({"test", "model", "--lockstep-rank", "local", "--lockstep-row-cuts"}));
+    require(refuses({"test", "model", "--lockstep-rank", "1", "--attention-tp", "qkv"}));
+    require(refuses({"test", "model", "--lockstep-rank", "1", "--attention-tp", "heads", "--attention-tp", "heads"}));
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--attention-output"}));
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--lockstep-tp", "--attention-output"}));
+    require(refuses({"test", "model", "--lockstep-rank", "1", "--attention-tp", "sum", "--attention-output",
+        "--lockstep-wire", "fast_bf16_reduce"}));
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--attention-tp", "sum"}));
+    require(refuses({"test", "model", "--lockstep-rank", "local", "--attention-tp", "heads"}));
 }
 
 void commands() {
@@ -298,6 +381,7 @@ int main() {
     partitions();
     candidates();
     native_draft();
+    head_tp();
     commands();
     options();
 }

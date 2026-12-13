@@ -41,6 +41,13 @@ struct Options {
     bool parallel_draft = false;
     bool down_columns = false, output_columns = false;
     bool graph = true, columns = false, output_sum = false, mtp_head = false, balance_tiles = false, logit_witness = false;
+    // The routed union of the Qwen target cuts every reduced wire by row
+    // (@2). The explicit switch states that identity, as the paired
+    // drafter binding spells it, and refuses an exact or unpaired wire.
+    bool row_cuts = false;
+
+    [[nodiscard]] bool row_cut_wire() const noexcept { return wire != WireMode::exact_slots; }
+    [[nodiscard]] const char* identity() const noexcept { return wire_identity(wire, row_cut_wire()); }
 
     [[nodiscard]] bool paired() const noexcept { return rank && *rank < 2U; }
     // Resolve only after drafter discovery. Block speculation already splits
@@ -57,6 +64,7 @@ struct Options {
     [[nodiscard]] static Options take(int& argc, char** argv) {
         Options o;
         bool transport_set = false, wire_set = false, repeat_set = false, pulse_set = false, trunk_set = false;
+        bool graph_set = false, attention_set = false, attention_output = false;
         int out = 1;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -94,7 +102,18 @@ struct Options {
                 if (pulse_set || result.ec != std::errc{} || result.ptr != v.data() + v.size())
                     throw std::invalid_argument("expected one unsigned --lockstep-pulse-us");
                 pulse_set = true;
-            } else if (arg == "--lockstep-eager") o.graph = false;
+            } else if (arg == "--attention-tp") {
+                // Same spelling as the paired drafter binding. Only whole-head
+                // partitions are bound here; projection-only splits are not.
+                const auto value = next();
+                if (attention_set || (value != "heads" && value != "sum"))
+                    throw std::invalid_argument("expected one --attention-tp heads|sum");
+                o.columns = attention_set = true;
+                o.output_sum |= value == "sum";
+            } else if (arg == "--attention-output") attention_output = true;
+            else if (arg == "--pair-graph") graph_set = true;
+            else if (arg == "--lockstep-row-cuts") o.row_cuts = true;
+            else if (arg == "--lockstep-eager") o.graph = false;
             else if (arg == "--lockstep-tp") o.columns = true;
             else if (arg == "--lockstep-output-columns") o.output_columns = true;
             else if (arg == "--lockstep-down-tp") o.down_columns = true;
@@ -109,6 +128,15 @@ struct Options {
         }
         argv[out] = nullptr;
         argc = out;
+        if (graph_set && (!o.paired() || !o.graph))
+            throw std::invalid_argument("--pair-graph requires a paired rank and excludes --lockstep-eager");
+        if (attention_output) {
+            if (!attention_set || o.output_sum)
+                throw std::invalid_argument("--attention-output requires --attention-tp heads");
+            o.output_columns = true;
+        }
+        if (o.row_cuts && (!o.paired() || !o.row_cut_wire()))
+            throw std::invalid_argument("--lockstep-row-cuts requires a paired reduced lockstep wire");
         if ((!o.paired() && (transport_set || wire_set || !o.graph || o.columns)) || (repeat_set && !o.rank))
             throw std::invalid_argument("lockstep options require a compatible --lockstep-rank");
         if (o.logit_witness && (!o.rank || o.repeats != 1U))

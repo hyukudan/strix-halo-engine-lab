@@ -12,8 +12,17 @@ const auto lockstep_head_bank = [&]() {
     if (options.mtp.enabled && (!options.mtp.window_prefix ||
         options.tokens.size() + options.generate_tokens - 2U + options.mtp.window_rows > options.context_tokens))
         throw std::invalid_argument("the final lockstep verify window must fit in the target context");
-    if (lockstep.columns && options.tokens.size() + options.generate_tokens + options.mtp.window_rows > model.indexer_budget)
-        throw std::invalid_argument("split indexed attention requires the full request inside the all-visible budget");
+    if (lockstep.columns) {
+        // Whole QSA heads with their KV group and whole GDN key heads with
+        // the value bands that read them: every head keeps its native dots.
+        const strix::dist::lockstep::HeadTpGeometry heads{static_cast<unsigned>(model.attention_heads),
+            static_cast<unsigned>(model.kv_heads), static_cast<unsigned>(model.gdn_key_heads),
+            static_cast<unsigned>(model.gdn_value_heads)};
+        (void)strix::dist::lockstep::plan_head_tp(heads, *lockstep.rank);
+        if (!strix::dist::lockstep::head_tp_all_visible(options.tokens.size(), options.generate_tokens,
+                options.mtp.window_rows, model.indexer_budget))
+            throw std::invalid_argument("split indexed attention requires the full request inside the all-visible budget");
+    }
     const auto tensor = std::find_if(manifest.tensors.begin(), manifest.tensors.end(),
         [](const auto& t) { return t.role == strix::TensorRole::output_head; });
     if (tensor == manifest.tensors.end() || tensor->ggml_type != 8U || tensor->dimensions.size() != 2U ||

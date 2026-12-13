@@ -89,6 +89,47 @@ struct QsaAttendEightRowTile {
     }
 };
 
+// Union and attend phases of one attend batch (the queued 64-row groups of one prefill call). Every group's union is
+// launched once: early, over the groups queued since the last union launch (a capped union ranks indexer scores that
+// live only while its score-ring slice is leased), or with the attend. The attend is launched once, over every queued
+// group, after the last union. `queued` is the number of groups queued so far.
+struct QsaUnionAttendPlan {
+    struct Range { std::uint32_t first = 0, count = 0; };
+    std::uint32_t unioned = 0;
+    // Groups whose union is launched now (count 0: none is pending).
+    Range unions(std::uint32_t queued) {
+        if (queued < unioned) throw std::logic_error("QSA union plan lost queued groups");
+        const Range range{unioned, queued - unioned};
+        unioned = queued;
+        return range;
+    }
+    // Groups of the batch's one attend launch; the batch is empty afterwards.
+    std::uint32_t attend(std::uint32_t queued) {
+        if (queued != unioned) throw std::logic_error("QSA attend launched before the union of every queued group");
+        unioned = 0;
+        return queued;
+    }
+};
+
+// Capped union (qsa_fast::union_cap_body): the candidates are ranked by nine radix bytes, most significant first:
+// rows - memberships (more selecting rows first), the complemented score key (higher score first), the block ID
+// (lower first). Host and device code.
+constexpr unsigned qsa_union_cap_passes = 9U;
+constexpr unsigned qsa_union_cap_rank_byte(unsigned memberships, unsigned block, unsigned score_key, unsigned pass, unsigned rows) {
+    if (!pass) return rows - memberships;
+    if (pass < 5U) return (~score_key >> (8U * (4U - pass))) & 255U;
+    return (block >> (8U * (8U - pass))) & 255U;
+}
+// One radix pass over the candidates' histogram of that pass's byte: candidates below `bucket` are kept, those above
+// are dropped and `remaining` are still to keep among the candidates of `bucket`. `last`: that bucket holds exactly
+// `remaining` candidates (or no byte is left to rank), so they are all kept and no further pass can change the set.
+struct QsaUnionCapCut { unsigned bucket = 0, remaining = 0; bool last = false; };
+constexpr QsaUnionCapCut qsa_union_cap_cut(const unsigned* histogram, unsigned remaining, unsigned pass) {
+    unsigned bucket = 0U;
+    while (bucket < 255U && remaining > histogram[bucket]) remaining -= histogram[bucket++];
+    return {bucket, remaining, pass + 1U == qsa_union_cap_passes || remaining == histogram[bucket]};
+}
+
 inline constexpr unsigned qsa_score_rows_auto = 1U;
 inline unsigned qsa_score_rows_mode(const char* value) {
     if (value && std::string_view(value) == "auto") return qsa_score_rows_auto;

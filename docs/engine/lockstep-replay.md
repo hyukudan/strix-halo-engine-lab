@@ -168,8 +168,13 @@ loaded weights.
   across peers and require `divergence_traps=0`.
 * `--lockstep-tp` partitions recurrent and indexed attention heads within
   the all-visible indexer budget. The native output projection consumes
-  reassembled heads. `--lockstep-output-columns` splits complete output dots
-  with a second join. `--lockstep-output-sum` changes the reduction and
+  reassembled heads. [The head plan](../../include/strix/dist/lockstep_head_tp.hpp)
+  gives each rank whole QSA heads with their KV group and whole GDN key
+  heads with every value head that reads them. It refuses other geometries.
+  The prompt, generation and final verify window must fit in the indexer
+  budget. TP is off by default; without it both ranks run every attention
+  and recurrent head and only the experts are split.
+  `--lockstep-output-columns` splits complete output dots with a second join. `--lockstep-output-sum` changes the reduction and
   requires a reduced wire. `--lockstep-down-tp` distributes expert down
   columns after activation exchange and requires exact slots.
 * Use `--lockstep-logits` for one diagnostic pass. It retains head inputs
@@ -177,6 +182,15 @@ loaded weights.
   retained row outside the generation loop. Compare every ordinal and
   digest, including padded verification rows. This diagnostic is separate
   from throughput measurement.
+* The decoder also accepts the paired-drafter spellings. `--pair-graph`
+  confirms replay, which is the default, and conflicts with `--lockstep-eager`.
+  `--attention-tp heads` equals `--lockstep-tp`. `--attention-tp sum`
+  adds `--lockstep-output-sum`. `--attention-output` equals
+  `--lockstep-output-columns`. `--lockstep-row-cuts` states the `@2`
+  identity. The routed union splits every reduced wire by row, so it
+  refuses exact slots and unpaired ranks. `q` and `qkv` projection splits
+  are not bound. `lockstep_wire_identity` in `--print-effective-config`
+  and `wire_identity` in the receipt report the resolved identity.
 * Read the cumulative `lockstep-target-v1` counters on both ranks. A
   reduced wire changes the numerical contract even with an exact base
   profile. It remains experimental pending held-out quality qualification.
