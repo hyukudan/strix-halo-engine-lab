@@ -7,6 +7,7 @@
 #include "strix/dist/lockstep_generation.hpp"
 #include "strix/dist/lockstep_target_hip.hpp"
 #include "strix/dist/lockstep_witness_hip.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
 #include "strix/pair/executable_identity.hpp"
 #include "qwen_dflash_binding.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
@@ -5281,8 +5282,8 @@ static int run_decode_entry(
                     strix::envcfg::flag("STRIX_MTP_DRAFT_WORTH",true);
                 policy.price_draft_steps = adaptive_minp && priced;
                 policy.seed_short_prompt_costs = adaptive_minp && seeded;
-                policy.timing_independent_schedule =
-                    strix::decode_cli::mtp_sampling(options.mtp) && !options.mtp.sample_timing_schedule;
+                policy.timing_independent_schedule = strix::mtp_timing_independent_schedule(
+                    lockstep.paired(), strix::decode_cli::mtp_sampling(options.mtp), options.mtp.sample_timing_schedule);
                 // Persisted window costs (cost_table_directory_from_env; OFF: STRIX_COST_TABLE=0): the
                 // configuration is filled once the route and HTTP capacity are resolved (below).
                 policy.require_width_identity = options.mtp.decode_policy.require_width_identity;
