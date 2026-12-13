@@ -410,8 +410,8 @@ void launch_index_score_wmma(QsaRowsScoreViews<Rows> views, const void* keys, bo
     using Tile = QsaPanelScoreTile;
     with_index_score_form(form, packed, [&]<bool Packed, score_form::Schedule S, score_form::Accumulate A>() {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(index_score_wmma_kernel<Rows, Batch, Packed, S, A>),
-            dim3(score_form::ctas_per_group(Rows, S) * count, Tile::chunks(max_blocks)), dim3(128), 0, stream,
-            views, keys, max_blocks, maxima, maxima_stride, groups, Tile::strips(max_blocks));
+            dim3(score_form::ctas_per_group(Rows, S) * count, Tile::chunks(max_blocks, packed)), dim3(128), 0, stream,
+            views, keys, max_blocks, maxima, maxima_stride, groups, Tile::strips(max_blocks, packed));
     });
 }
 

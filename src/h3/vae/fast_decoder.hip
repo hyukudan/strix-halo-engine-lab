@@ -18,7 +18,6 @@
 #include "vision/patch_output.hpp"
 #include "h3/vae/latent_stats.hpp"
 #include "h3/vae/vae_kernels.hpp"
-#include "h3/vae/vae_plan.hpp"
 
 namespace strix::h3::vae::fast {
 
@@ -26,94 +25,17 @@ namespace {
 void ck(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("h3 vae fast decoder: ") + what + ": " + hipGetErrorString(e));
 }
-std::vector<std::pair<int, int>> spans(int n, int shift, int size) {
-    std::vector<std::pair<int, int>> out;
-    const int count = (n + shift + size - 1) / size;
-    for (int i = 0; i < count; ++i) {
-        const int lo = std::max(i * size - shift, 0), hi = std::min((i + 1) * size - shift, n);
-        if (hi > lo) out.emplace_back(lo, hi);
-    }
-    return out;
-}
-float window_id(int i, int o, int m) {  // ((i + o) % m + 0.5) / m * 2 - 1 in FP32, then FP16
-    float v = float((i + o) % m) + 0.5F;
-    v = v / float(m);
-    v = v * 2.0F;
-    v = v - 1.0F;
-    return rh(v);
-}
 }  // namespace
-
-Geometry build_geometry(int T, int H, int W) {
-    constexpr int tb = 5, ws = 16, S = kSuffix;
-    if (!admitted_shape(T, H, W))
-        throw std::invalid_argument("h3 vae fast decoder: unsupported geometry");
-    Geometry g;
-    g.T = T; g.H = H; g.W = W;
-    g.nb = (T + tb - 1) / tb;
-    const int HW = H * W;
-    for (int b = 0; b <= g.nb; ++b) g.block_row0.push_back(std::min(b * tb, T) * HW + b * S);
-    g.token_row.resize(std::size_t(T) * HW);
-    for (int t = 0; t < T; ++t)
-        for (int q = 0; q < HW; ++q) g.token_row[std::size_t(t) * HW + q] = g.block_row0[std::size_t(t / tb)] + (t % tb) * HW + q;
-    const int shifts[2][2] = {{0, 0}, {ws / 2, 2}};
-    for (int si = 0; si < 2; ++si) {
-        const int s = shifts[si][0], st = shifts[si][1];
-        Geometry::Shift& sh = g.shift[si];
-        sh.ids.assign(std::size_t(g.rows()) * 3, 0.0F);
-        for (int t = 0; t < T; ++t)
-            for (int y = 0; y < H; ++y)
-                for (int x = 0; x < W; ++x) {
-                    const std::size_t r = std::size_t(g.token_row[(std::size_t(t) * H + y) * W + x]);
-                    sh.ids[r * 3 + 0] = window_id(t, st, tb);
-                    sh.ids[r * 3 + 1] = window_id(y, s, ws);
-                    sh.ids[r * 3 + 2] = window_id(x, s, ws);
-                }
-        for (const auto& [t0, t1] : spans(T, st, tb)) {
-            std::vector<int> blocks = {t0 / tb, (t1 - 1) / tb};
-            if (blocks[0] == blocks[1]) blocks.pop_back();
-            for (const auto& [y0, y1] : spans(H, s, ws))
-                for (const auto& [x0, x1] : spans(W, s, ws)) {
-                    Problem p;
-                    p.qoff = unsigned(sh.qidx.size());
-                    p.koff = unsigned(sh.kidx.size());
-                    for (int t = t0; t < t1; ++t)
-                        for (int y = y0; y < y1; ++y)
-                            for (int x = x0; x < x1; ++x) {
-                                const unsigned r = unsigned(g.token_row[(std::size_t(t) * H + y) * W + x]);
-                                sh.qidx.push_back(r);
-                                sh.kidx.push_back(r);
-                            }
-                    p.nq = unsigned(sh.qidx.size()) - p.qoff;
-                    for (int b : blocks)
-                        for (int k = 0; k < S; ++k) sh.kidx.push_back(unsigned(g.block_row0[std::size_t(b) + 1] - S + k));
-                    p.nk = unsigned(sh.kidx.size()) - p.koff;
-                    sh.problems.push_back(p);
-                }
-        }
-        for (int b = 0; b < g.nb; ++b) {  // global rows attend to their whole block (all rows, in row order)
-            Problem p;
-            p.qoff = unsigned(sh.qidx.size());
-            p.koff = unsigned(sh.kidx.size());
-            for (int k = 0; k < S; ++k) sh.qidx.push_back(unsigned(g.block_row0[std::size_t(b) + 1] - S + k));
-            for (int r = g.block_row0[std::size_t(b)]; r < g.block_row0[std::size_t(b) + 1]; ++r) sh.kidx.push_back(unsigned(r));
-            p.nq = S;
-            p.nk = unsigned(sh.kidx.size()) - p.koff;
-            sh.problems.push_back(p);
-        }
-    }
-    return g;
-}
 
 void rope_from_ids(const std::vector<float>& ids, int rows, std::vector<float>& c, std::vector<float>& s) {
     float inv[8];
-    for (int f = 0; f < 8; ++f) inv[f] = rh(1.0F / std::pow(100.0F, float(f) * 0.125F));
+    for (unsigned f = 0; f < 8; ++f) inv[f] = rh(1.0F / std::pow(100.0F, float(f) * 0.125F));
     const float two_pi = float(2.0 * 3.14159265358979323846);
     c.assign(std::size_t(rows) * kRotPairs, 1.0F);
     s.assign(std::size_t(rows) * kRotPairs, 0.0F);
     for (int r = 0; r < rows; ++r)
-        for (int a = 0; a < 3; ++a)
-            for (int f = 0; f < 8; ++f) {
+        for (unsigned a = 0; a < 3; ++a)
+            for (unsigned f = 0; f < 8; ++f) {
                 const float ang = (two_pi * ids[std::size_t(r) * 3 + a]) * inv[f];
                 c[std::size_t(r) * kRotPairs + a * 8 + f] = rh(std::cos(ang));
                 s[std::size_t(r) * kRotPairs + a * 8 + f] = rh(std::sin(ang));
@@ -378,45 +300,62 @@ GpuDecoder::GpuDecoder(const std::string& weights) {
 
 GpuDecoder::~GpuDecoder() { delete d_; }
 
-std::vector<float> GpuDecoder::decode(const H16& z_norm, int T, int H, int W, double* seconds) {
-    return decode_impl(z_norm, T, H, W, seconds, nullptr);
+std::vector<float> GpuDecoder::decode(const H16& z_norm, int T, int H, int W, double* seconds, const TemporalShard* shard) {
+    return decode_impl(z_norm, T, H, W, seconds, shard, nullptr);
 }
 
 std::vector<std::uint8_t> GpuDecoder::decode_rgb(const H16& z_norm, int T, int H, int W, double* seconds) {
     std::vector<std::uint8_t> rgb;
-    decode_impl(z_norm, T, H, W, seconds, &rgb);
+    decode_impl(z_norm, T, H, W, seconds, nullptr, &rgb);
     return rgb;
 }
 
 std::vector<float> GpuDecoder::decode_impl(const H16& z_norm, int T, int H, int W, double* seconds,
-                                           std::vector<std::uint8_t>* rgb) {
+                                           const TemporalShard* shard, std::vector<std::uint8_t>* rgb) {
     if (!admitted_shape(T, H, W)) throw std::invalid_argument("h3 vae fast decoder: unsupported geometry");
     if (z_norm.size() != std::size_t(24) * std::size_t(T) * std::size_t(H) * std::size_t(W))
         throw std::invalid_argument("h3 vae fast decoder: latent length != 24 x T x H x W");
     const auto t0 = std::chrono::steady_clock::now();
     Dev& d = *d_;
     hipStream_t st = d.st;
-    const Geometry g = build_geometry(T, H, W);
-    const unsigned R = unsigned(g.rows()), Rp = (R + 63U) / 64U * 64U, HW = unsigned(H * W);
+    if (shard && (!shard->transfer || shard->plan.count != T || shard->plan.h != H || shard->plan.w != W))
+        throw std::invalid_argument("h3 vae fast decoder: inconsistent temporal shard");
+    const Geometry g = shard ? local_geometry(shard->plan) : build_geometry(T, H, W);
+    const unsigned R = unsigned(g.rows()), HW = unsigned(H * W);
+    // Rank 1 appends two frames and five suffix rows as odd-layer
+    // attention input. Post-attention work always visits only owned rows.
+    const unsigned expanded = unsigned(g.shift[1].ids.size() / 3U);
+    const unsigned Rp = (expanded + 63U) / 64U * 64U;
     // denormalize (FP16, two roundings) and post_quant_conv on the host, channel-major per block
     H16 zd(z_norm.size());
     for (int c = 0; c < 24; ++c) {
         const float sd = h2f(head_.latents_std[std::size_t(c)]), mu = h2f(head_.latents_mean[std::size_t(c)]);
         for (std::size_t q = 0; q < std::size_t(T) * HW; ++q) {
-            const std::size_t i = std::size_t(c) * T * HW + q;
+            const std::size_t i = std::size_t(c) * unsigned(T) * HW + q;
             zd[i] = f2h(rh(h2f(z_norm[i]) * sd) + mu);
         }
     }
-    const H16 zin = post_quant(head_, zd, int(T * HW));  // [24][T * HW], tokens in (t, y, x) order
+    const H16 zin = post_quant(head_, zd, int(unsigned(T) * HW));  // [24][T * HW], tokens in (t, y, x) order
     std::vector<unsigned> trow(g.token_row.begin(), g.token_row.end());
     // per-call device scratch (released on return or exception)
     Scratch sc;
-    const auto layout = ScratchLayout::make(reuse_);
-    const auto pitch = ScratchLayout::pitch(R);
-    auto* arena = sc.get<_Float16>(pitch * layout.planes);
-    const auto at = [&](unsigned plane) { return arena + plane * pitch; };
-    auto *x = at(layout.x), *a = at(layout.a), *qkv = at(layout.qkv), *o = at(layout.o);
-    auto *gb = at(layout.gb), *q = at(layout.q), *k = at(layout.k), *v = at(layout.v);
+    // One node: the plane arena (optionally aliased). A temporal shard keeps
+    // separate buffers: its odd layers read `expanded` rows and its boundary
+    // transfer uses qkv as idle scratch next to o.
+    _Float16 *x, *a, *qkv, *o, *gb, *q, *k, *v;
+    if (!shard) {
+        const auto layout = ScratchLayout::make(reuse_);
+        const auto pitch = ScratchLayout::pitch(R);
+        auto* arena = sc.get<_Float16>(pitch * layout.planes);
+        const auto at = [&](unsigned plane) { return arena + plane * pitch; };
+        x = at(layout.x); a = at(layout.a); qkv = at(layout.qkv); o = at(layout.o);
+        gb = at(layout.gb); q = at(layout.q); k = at(layout.k); v = at(layout.v);
+    } else {
+        x = sc.get<_Float16>(std::size_t(expanded) * kDim); a = sc.get<_Float16>(std::size_t(expanded) * kDim);
+        qkv = sc.get<_Float16>(std::size_t(expanded) * kQkv); o = sc.get<_Float16>(std::size_t(expanded) * kDim);
+        gb = sc.get<_Float16>(std::size_t(R) * kFf);
+        q = sc.get<_Float16>(std::size_t(32) * Rp * 64); k = sc.get<_Float16>(std::size_t(32) * Rp * 64); v = sc.get<_Float16>(std::size_t(32) * Rp * 64);
+    }
     _Float16* dz = sc.get<_Float16>(zin.size());
     unsigned* drow = sc.get<unsigned>(trow.size());
     ck(hipMemcpyAsync(dz, zin.data(), zin.size() * 2, hipMemcpyHostToDevice, st), "z");
@@ -433,7 +372,7 @@ std::vector<float> GpuDecoder::decode_impl(const H16& z_norm, int T, int H, int 
     for (int si = 0; si < 2; ++si) {
         const auto& sh = g.shift[si];
         std::vector<float> c, s;
-        rope_from_ids(sh.ids, int(R), c, s);
+        rope_from_ids(sh.ids, int(sh.ids.size() / 3U), c, s);
         H16 c16(c.size()), s16(s.size());
         for (std::size_t i = 0; i < c.size(); ++i) { c16[i] = f2h(c[i]); s16[i] = f2h(s[i]); }
         std::vector<Job> jobs;
@@ -454,11 +393,19 @@ std::vector<float> GpuDecoder::decode_impl(const H16& z_norm, int T, int H, int 
     for (int li = 0; li < 24; ++li) {
         const auto& w = d.layers[std::size_t(li)];
         const ShiftDev& s = sd[li % 2];
-        gpu::rms_norm(x, w.norm1, a, R, st);
-        gpu::gemm(a, kDim, w.qkv.w, w.qkv.b, qkv, kQkv, R, kQkv, kDim, st);
-        gpu::rms_rope(qkv, s.rc, s.rs, q, k, v, R, Rp, st);
+        const bool boundary = shard && li % 2;
+        const unsigned inputs = boundary ? expanded : R;
+        if (boundary)
+            shard->transfer(unsigned(li), Boundary::state, x + std::size_t{shard->plan.boundary} * kDim, qkv,
+                            shard->plan.state_bytes(), st);
+        gpu::rms_norm(x, w.norm1, a, inputs, st);
+        gpu::gemm(a, kDim, w.qkv.w, w.qkv.b, qkv, kQkv, inputs, kQkv, kDim, st);
+        gpu::rms_rope(qkv, s.rc, s.rs, q, k, v, inputs, Rp, st);
         STRIX_HIP_LAUNCH(Rdna3Layout, gather_attention_kernel<<<dim3(s.njobs, 32U), 256, 0, st>>>(q, k, v, o, Rp, s.probs, s.jobs, s.qidx, s.kidx));
         ck(hipGetLastError(), "gather attention");
+        if (boundary)
+            shard->transfer(unsigned(li), Boundary::attention, o + std::size_t{shard->plan.boundary} * kDim, qkv,
+                            shard->plan.attention_bytes(), st);
         gpu::gemm_residual(o, kDim, w.out.w, w.out.b, w.scale1, x, kDim, R, kDim, kDim, st);
         gpu::rms_norm(x, w.norm2, a, R, st);
         gpu::gemm_swiglu(a, kDim, w.w1.w, w.w1.b, gb, kFf, R, kFf2, kDim, st);
@@ -467,12 +414,12 @@ std::vector<float> GpuDecoder::decode_impl(const H16& z_norm, int T, int H, int 
     gpu::layer_norm(x, d.ln_w, d.ln_b, a, R, st);
     _Float16* pr = qkv;  // reuse: R x 3072 <= R x 6144
     gpu::gemm(a, kDim, d.proj.w, d.proj.b, pr, kProj, R, kProj, kDim, st);
-    const int F = frames(T), Hp = 16 * H, Wp = 16 * W;
+    const int F = frames(T);
     const ::strix::vision::PatchOutput<16, 4, 5, 3> shape{
         unsigned(H), unsigned(W), kSuffix, unsigned(F),
         {rh(0.229F), rh(0.224F), rh(0.225F)}, {rh(0.485F), rh(0.456F), rh(0.406F)}};
     std::vector<float> out;
-    if (device_finalize_ || rgb) {
+    if (!shard && (device_finalize_ || rgb)) {  // whole-clip geometry only
         // The entire Q,K,V region is dead. The projection precedes it and
         // never aliases the destination, including for a partial last block.
         const auto finish = [&]<class Pixel>(std::vector<Pixel>& result) {
@@ -493,25 +440,7 @@ std::vector<float> GpuDecoder::decode_impl(const H16& z_norm, int T, int H, int 
     H16 rows(std::size_t(R) * kProj);
     ck(hipMemcpyAsync(rows.data(), pr, rows.size() * 2, hipMemcpyDeviceToHost, st), "proj");
     ck(hipStreamSynchronize(st), "sync");
-    // per block: unpatchify its tokens, drop the first 3 frames, finalize
-    out.resize(std::size_t(3) * F * Hp * Wp);
-    int f0 = 0;
-    for (int b = 0; b < g.nb; ++b) {
-        const int nt = std::min(5, T - 5 * b);
-        const H16 br(rows.begin() + std::ptrdiff_t(std::size_t(g.block_row0[std::size_t(b)]) * kProj),
-                     rows.begin() + std::ptrdiff_t(std::size_t(g.block_row0[std::size_t(b)] + nt * int(HW)) * kProj));
-        const H16 px = unpatchify(br, nt, H, W);  // [3][4 nt][Hp][Wp]
-        const int keep = 4 * nt - 3;
-        for (int c = 0; c < 3; ++c)
-            for (int f = 0; f < keep; ++f)
-                for (std::size_t p = 0; p < std::size_t(Hp) * Wp; ++p) {
-                    float val = h2f(px[(std::size_t(c) * 4 * nt + 3 + f) * Hp * Wp + p]) * shape.scale[c];
-                    val = val + shape.offset[c];
-                    val = val < 0.0F ? 0.0F : (val > 1.0F ? 1.0F : val);
-                    out[(std::size_t(c) * F + f0 + f) * Hp * Wp + p] = val;
-                }
-        f0 += keep;
-    }
+    out = finish_frames(g, rows);
     if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return out;
 }

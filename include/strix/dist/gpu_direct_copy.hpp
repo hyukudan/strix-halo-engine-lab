@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace strix::dist {
 
@@ -31,9 +32,39 @@ struct GpuDirectHeader {
 };
 static_assert(sizeof(GpuDirectHeader) == gpu_direct_header_bytes);
 
+// Wire v1 rounds to four bytes. A header may start four bytes past an
+// eight-byte boundary, so only a local object has GpuDirectHeader alignment.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline unsigned* gpu_direct_header_words(void* slot, std::size_t bytes) {
+    return static_cast<unsigned*>(slot) + bytes / 4U + (bytes % 4U != 0U);
+}
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline void gpu_direct_store_header(unsigned* wire, const GpuDirectHeader& header) {
+    __builtin_memcpy(wire, &header, sizeof(header));
+}
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline GpuDirectHeader gpu_direct_load_header(const unsigned* wire) {
+    GpuDirectHeader header;
+    __builtin_memcpy(&header, wire, sizeof(header));
+    return header;
+}
+
+inline bool gpu_direct_vector_copy(const GpuDirectParts& parts, const void* message) {
+    auto alignment = reinterpret_cast<std::uintptr_t>(message);
+    for (unsigned j = 0; j < parts.count; ++j)
+        alignment |= reinterpret_cast<std::uintptr_t>(parts.slot[j]) | parts.offset[j];
+    return alignment % 16U == 0;
+}
+
 // Why a received exchange was refused, written by the gather kernel (host-mapped coherent memory) before it traps.
 struct GpuDirectError {
-    std::uint32_t code;      // 0 none; 1 the host side failed; 2 magic, 3 sequence, 4 plan, 5 request, 6 tag, 7 layer, 8 size, 9 checksum
+    std::uint32_t code;      // 0 none; 1 host failure; 2 magic, 3 sequence, 4 plan, 5 request, 6 tag, 7 layer, 8 size, 9 checksum, 10 reserved
     std::uint32_t tag, layer, peer_tag, peer_layer;
     std::uint32_t pad;
     std::uint64_t sequence;
@@ -54,7 +85,7 @@ struct GpuDirectScratch {
 //                  kernel's event before the slots are read.
 //   wave_release   the default: every wave of every block completes its own stores (a release fence) before the
 //                  block is counted, and the header's before `produced`. `produced` then follows every slot store of
-//                  the launch.
+//                  the launch. Neither form replaces the system-release event before DMA reads cached TX memory.
 enum class GpuDirectScatterFence { block_seq_cst, wave_release };
 
 // One launch: message -> slots, then the header (identity + checksum of every 4-byte word) after the last part.
@@ -65,9 +96,22 @@ void enqueue_scatter(const GpuDirectParts& parts, const void* message, const Gpu
 // One launch: slots -> message, then the received header is checked against `identity`, the checksum of the
 // received words and the failure flag; any mismatch records the reason in `error` and traps (the stream's queue
 // faults, so no later work runs on it and later HIP calls fail). `flag` is the exchange's 64-bit completion flag (failure
-// value 0xffffffff).
+// value 0xffffffffffffffff).
 void enqueue_gather(const GpuDirectParts& parts, void* message, const GpuDirectIdentity& identity, GpuDirectScratch* scratch,
                     const std::uint64_t* flag, GpuDirectError* error, hipStream_t stream);
+
+// One device epoch load per graph, followed by scatter + bounded acquire/gather
+// for each relative message. Gate, base and epoch are separate device words.
+struct GpuReplayView {
+    std::uint64_t* gate = nullptr;
+    std::uint64_t* abort = nullptr;
+    std::uint64_t budget = 0;
+};
+void enqueue_direct_epoch(std::uint64_t* gate, const std::uint64_t* mapped_ring, hipStream_t stream);
+void enqueue_direct_pair(const GpuDirectParts& tx, const GpuDirectParts& rx, const void* source, void* destination,
+                         GpuDirectIdentity relative, GpuDirectScratch* scratch, std::uint64_t* produced,
+                         const std::uint64_t* flag, GpuDirectError* error, GpuReplayView view, hipStream_t stream,
+                         const std::function<void()>& independent);
 
 // Diagnostics of the read path (not used by exchanges): mode 0 copy, 1 read + checksum only, 2 copy + checksum.
 void enqueue_read_test(const void* src, void* dst, std::size_t bytes, int mode, unsigned blocks, void* sink, hipStream_t stream);

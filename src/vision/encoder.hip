@@ -1074,7 +1074,10 @@ struct Encoder::Impl {
                         dst ? dst + std::size_t{r0} * pitch : nullptr, act ? act + std::size_t{r0} * 64U : nullptr,
                         failure.as<unsigned>(), p.inp, nr, tile_rows, p.n16 / 16U, 0U, p.n, pitch, p.inv, add, tail};
             const tall::Plan pl = tall::plan(a.tiles, nr, tail);
-            if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_kernel<16, Gelu>), dim3(pl.full, gy), dim3(256), 0, stream, a);
+            // The x16 form loads its A fragments straight from global memory: like every x16 launch (tall::x16_tc)
+            // it uses at most 4-tile columns. A 16-tile column keeps 16 accumulator chains live and spills. Same
+            // chains per column, so the bits match the 16-tile grouping.
+            if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (staged_kernel<4, Gelu>), dim3(pl.full * 4U, gy), dim3(256), 0, stream, a);
             a.tile0 = pl.full * 16U;
             const dim3 grid(pl.gy, gy);
             switch (pl.tc) {

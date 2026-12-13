@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -564,6 +565,8 @@ void exercise_logit_transforms() {
     session.configure_api(api);
     check(runtime.capabilities().logit_transforms && api.engine_sampled_transforms,
           "a logits-reading cohort did not advertise the shared logit transforms");
+    check(!runtime.capabilities().thinking_budget && !api.engine_sampled_thinking_budget,
+          "a transform-only owner advertised thinking budgets without a binding");
 
     const auto penalty = [](double presence, double frequency, double repetition) {
         sv::LogitTransform transform;
@@ -658,12 +661,16 @@ void exercise_logit_transforms() {
     // A backend without final logits cannot apply a transform: the capability is off and the request is refused.
     Backend blind;
     sv::GenerationQueue blind_queue;
-    sv::CohortSession blind_session(blind_queue, blind, config);
+    sv::CohortSessionHooks blind_hooks;
+    blind_hooks.shared_thinking_budget = true;
+    sv::CohortSession blind_session(blind_queue, blind, config, std::move(blind_hooks));
     sv::ApiConfig blind_api;
     blind_api.sampling_policy = "sampling-v1";
     blind_session.configure_api(blind_api);
     check(!blind_session.runtime().capabilities().logit_transforms && !blind_api.engine_sampled_transforms,
           "a backend without final logits advertised logit transforms");
+    check(!blind_api.engine_thinking_budget && !blind_api.engine_sampled_thinking_budget,
+          "a backend without final logits advertised host thinking budgets");
     const auto unserved = blind_queue.submit(transformed({0, 2}, 3, penalty(1.0, 0.0, 1.0)));
     drain_owner(blind_session.runtime(), blind_queue);
     done = false;
@@ -1703,6 +1710,17 @@ int main(int argc, char** argv) {
         exercise_completion_allocation_failures();
         exercise_admission_allocation_failures();
         exercise_retirement_drain_allocation_failures();
+        {
+            strix::serve::GenerationTicket ticket;
+            ticket.request_visibility();
+            check(ticket.visible_age_ms() < 0, "non-streaming tickets have no visible deadline");
+            ticket.track_visibility();
+            check(ticket.visible_age_ms() == std::numeric_limits<double>::infinity(),
+                  "buffered output waits for a successful delta");
+            ticket.visible_delta();
+            const auto age = ticket.visible_age_ms();
+            check(age >= 0 && age < std::numeric_limits<double>::infinity(), "streaming delta opens deadline");
+        }
         exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();

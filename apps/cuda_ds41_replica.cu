@@ -1475,9 +1475,33 @@ int main(int argc, char** argv) {
         }
 
         const std::uint32_t L = layers_arg, E = shape.experts;
+        // Session captures allocate lazily, after expert placement. Reserve both copies on each
+        // side of the transfer without charging them as live allocations in the meter.
+        namespace sc = strix::ds41::session;
+        const bool session_supported = serving && layers_arg == 40 && session_config.max_parked > 0;
+        const std::uint64_t capture_bound = session_supported ? p.capture_bound() : 0;
+        const std::uint64_t session_bound = session_supported ? capture_bound + 3*128*528 + 2*1024*1024 : 0;
+        const std::uint64_t session_reserve = session_supported ? 8*session_bound + 16*1024*1024 : 0;
+        const std::uint64_t capture_pair = session_supported ? 2 * attn::ExportCapture::reservation_bytes(capture_bound) : 0;
+        const auto session_ceiling = session_config.ram == UINT64_MAX ? 8 * sc::GiB : session_config.ram;
+        const std::uint64_t capture_reserve = session_config.enabled && session_bound + session_reserve <= session_ceiling
+            ? capture_pair : 0;
+        struct SessionResources : sc::Resources {
+            using sc::Resources::Resources;
+            std::unique_ptr<attn::ExportCapture> capture[2];
+            unsigned capture_slot = 0;
+            [[nodiscard]] std::uint64_t pinned_bytes() const {
+                std::uint64_t bytes = 0;
+                for (const auto& c : capture) if (c) bytes += c->pinned_bytes();
+                return bytes;
+            }
+        };
+        std::unique_ptr<SessionResources> session_resources;
         // --arena-gib = the experts kept on the device; the free-slot target comes on top of it
         std::uint32_t slots = static_cast<std::uint32_t>(arena_gib * 1073741824.0 / static_cast<double>(shape.expert_bytes())) + spares;
         const std::uint32_t spare_reserve = std::max(spares, pressure_spares);
+        if (!arena_auto && slots <= spare_reserve)
+            throw std::runtime_error("fixed arena: no resident slots after spare reserve");
         const std::uint64_t headroom_bytes = static_cast<std::uint64_t>(arena_headroom_gib * 1073741824.0);
         const std::uint64_t graph_reserve = 256ULL << 20U;
         const std::uint64_t bank_reserve = (2ULL * shape.top_k * max_rows + 1U) * shape.expert_bytes();
@@ -1490,7 +1514,7 @@ int main(int argc, char** argv) {
             STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
             free_at_arena = free_b;
             fixed_bytes = total_b - free_b;
-            const auto reserve = headroom_bytes + graph_reserve + bank_reserve + site_reserve;
+            const auto reserve = headroom_bytes + graph_reserve + bank_reserve + site_reserve + capture_reserve;
             if (free_b <= reserve) throw std::runtime_error("auto arena: no memory after fixed reserves and headroom");
             const auto available_slots = (free_b - reserve) / shape.expert_bytes();
             slots = static_cast<std::uint32_t>(std::min<std::uint64_t>(available_slots, std::uint64_t{L} * E + spare_reserve));
@@ -1516,7 +1540,7 @@ int main(int argc, char** argv) {
             strix::ds41::rtx::TierPlanIn tin;
             tin.keys = std::uint64_t{L} * E;
             tin.unit_bytes = shape.expert_bytes();
-            tin.residents = slots - (arena_auto ? spare_reserve : spares);
+            tin.residents = slots - spare_reserve;
             tin.host_spares = host_spares;
             tin.ram_gib = ram_expert_gib;
             tin.inclusive_gib = ram_inclusive_gib;
@@ -1524,7 +1548,8 @@ int main(int argc, char** argv) {
             tin.host_margin_gib = host_margin_gib;
             tin.engine_pinned_gib = static_cast<double>(p.pinned_bytes()) / 1073741824.0;
             tin.max_pinned_gib = max_pinned_gib;
-            tin.extra_gib = 16.0 * static_cast<double>(shape.down_expert_bytes()) / 1073741824.0;  // load staging (8 workers x 2)
+            const auto host_extra = 16ULL * shape.down_expert_bytes() + capture_reserve;  // staging (8 workers x 2) and sessions
+            tin.extra_gib = static_cast<double>(host_extra) / 1073741824.0;
             tin.file_tier = file_tier && TierSite::can_disk_tier();
             tin.staging = disk_staging;
             if (meter) {  // tierstream's planner: the caps minus the measured fixed parts size the arena and the pinned tier
@@ -1538,13 +1563,13 @@ int main(int argc, char** argv) {
                 bi.units = tin.keys;
                 bi.unit_bytes = tin.unit_bytes;
                 bi.request_slots = slots;
-                bi.spare_slots = arena_auto ? spare_reserve : spares;
-                bi.min_residents = max_rows * shape.top_k + (spare_reserve - bi.spare_slots);
-                bi.arena_extra_bytes = bank_reserve + site_reserve + graph_reserve;
+                bi.spare_slots = spare_reserve;
+                bi.min_residents = max_rows * shape.top_k;
+                bi.arena_extra_bytes = bank_reserve + site_reserve + graph_reserve + capture_reserve;
                 bi.host_request_blocks = rtx::tier_plan(tin).cap_units;  // today's RAM ceiling: a cap only lowers it
                 bi.host_spares = host_spares;
                 bi.staging = disk_staging;
-                bi.host_extra_bytes = 16ULL * shape.down_expert_bytes();
+                bi.host_extra_bytes = host_extra;
                 bi.file_tier = tin.file_tier;
                 bi.inclusive_bytes = tin.inclusive_gib < 0.0 ? SS_BUDGET_AUTO : rtx::budget_bytes(tin.inclusive_gib);
                 bi.inclusive_auto_cap_bytes = rtx::budget_bytes(tin.inclusive_auto_cap_gib);
@@ -1555,8 +1580,9 @@ int main(int argc, char** argv) {
                 tin = rtx::apply_budget(tin, *bplan);
             }
             const double need_dev = arena_auto ? double(std::uint64_t{slots} * shape.expert_bytes() + bank_reserve +
-                site_reserve + graph_reserve + headroom_bytes) / 1073741824.0 :
-                (static_cast<double>(slots) + 2.0 * shape.top_k * max_rows) * static_cast<double>(shape.expert_bytes()) / 1073741824.0 + 1.5;
+                site_reserve + graph_reserve + headroom_bytes + capture_reserve) / 1073741824.0 :
+                ((static_cast<double>(slots) + 2.0 * shape.top_k * max_rows) * static_cast<double>(shape.expert_bytes()) +
+                 static_cast<double>(capture_reserve)) / 1073741824.0 + 1.5;
             const double have_dev = static_cast<double>(free_b) / 1073741824.0;
             tplan = strix::ds41::rtx::tier_plan(tin);
             if (bplan) strix::ds41::rtx::check_budget_parity(tplan, *bplan);
@@ -1564,7 +1590,7 @@ int main(int argc, char** argv) {
             const double need_host = tplan.need_host_gib, pinned_peak = tplan.pinned_peak_gib;
             std::ostringstream os;
             os << "{\"event\":\"budget\",\"engine_pinned_gib\":" << static_cast<double>(p.pinned_bytes()) / 1073741824.0 << ",\"pinned_peak_gib\":" << pinned_peak << ",\"max_pinned_gib\":" << max_pinned_gib << ",\"device_free_gib\":" << have_dev << ",\"device_need_gib\":" << need_dev << ",\"host_avail_gib\":" << have_host
-               << ",\"host_need_gib\":" << need_host << "}";
+               << ",\"host_need_gib\":" << need_host << ",\"session_capture_reserve_bytes\":" << capture_reserve << "}";
             emit(os.str());
             std::ostringstream ts;  // the plan: GiB and experts per tier (also for 'auto')
             ts << "{\"event\":\"tier_plan\",\"vram_gib\":" << tplan.vram_gib << ",\"vram_experts\":" << tplan.resident << ",\"ram_gib\":" << tplan.ram_gib
@@ -1589,7 +1615,7 @@ int main(int argc, char** argv) {
             to.weight_read = o.weight_read;
             to.layers = L;
             to.slots = slots;
-            to.spare_slots = std::max(spares, pressure_spares);  // slots - spare_slots experts start resident
+            to.spare_slots = spare_reserve;                       // slots - spare_slots experts start resident
             to.spare_target = spares;                            // kept free: exactly --spares
             to.host_spares = static_cast<std::uint32_t>(tplan.spare_blocks);  // --host-spares + the inclusive share
             to.inclusive_units = static_cast<std::uint32_t>(tplan.inclusive);
@@ -1632,10 +1658,10 @@ int main(int argc, char** argv) {
             tier_test_hooks = to.test_hooks;
             std::size_t free_b = 0, total_b = 0;
             STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-            const auto reserve = arena_auto ? headroom_bytes + graph_reserve + site_reserve : (std::uint64_t{3} << 29);
+            const auto reserve = capture_reserve + (arena_auto ? headroom_bytes + graph_reserve + site_reserve : (std::uint64_t{3} << 29));
             if (free_b <= reserve) throw std::runtime_error("no memory after arena reserves");
             to.device_bytes = static_cast<std::uint64_t>(free_b) - reserve;
-            to.host_bytes = static_cast<std::uint64_t>((max_pinned_gib - static_cast<double>(p.pinned_bytes()) / 1073741824.0) * 1073741824.0);
+            to.host_bytes = static_cast<std::uint64_t>(max_pinned_gib * 1073741824.0) - p.pinned_bytes() - capture_reserve;
             tier = std::make_unique<TierSite>(*reader, to);
         }
         DecodeGraphReset graph_destinations{p};
@@ -1650,7 +1676,6 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(std::string("budget: ") + ss_last_error());
             budget_ledger.reset(l);
         }
-        std::uint64_t unseen_pinned = 0;   // pinned bytes the process commit does not show (added to every host sample)
         bool pinned_in_commit = true;
         std::string budget_load_detail;    // the load event's breakdown (declared + measured)
         if (meter) {
@@ -1660,7 +1685,6 @@ int main(int argc, char** argv) {
             const std::uint64_t tier_pinned = tier->host_bytes();
             const std::uint64_t seen = hm.commit != replica_budget::kNone && hm.commit > commit_before_tiers ? hm.commit - commit_before_tiers : 0U;
             pinned_in_commit = static_cast<double>(seen) >= 0.9 * static_cast<double>(tier_pinned);
-            if (!pinned_in_commit) unseen_pinned = tier_pinned + static_cast<std::uint64_t>(p.pinned_bytes());
             const std::string d = p.describe();
             const auto gb = [&](const char* key) -> std::uint64_t {  // describe()'s GB (1e9) figures, as bytes
                 const std::string k = std::string("\"") + key + "\":";
@@ -1691,6 +1715,8 @@ int main(int argc, char** argv) {
             if (!meter) return true;
             constexpr auto none = replica_budget::kNone;
             const auto pt = meter->sample();
+            const auto unseen_pinned = pinned_in_commit ? 0ULL :
+                tier->host_bytes() + p.pinned_bytes() + (session_resources ? session_resources->pinned_bytes() : 0ULL);
             const std::uint64_t host_now = pt.host_commit == none ? none : pt.host_commit + unseen_pinned;
             const std::uint64_t host_peak = pt.host_peak == none ? none : pt.host_peak + unseen_pinned;
             static_assert(replica_budget::kNone == SS_BUDGET_NO_SAMPLE, "no sample = UINT64_MAX on both sides");
@@ -3294,18 +3320,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("budget: the measured use after the graph warmup exceeds a total cap (see the budget event; raise --vram-margin-gib or the cap)");
         }
 
-        namespace sc = strix::ds41::session;
-        const bool session_supported=serving&&layers_arg==40&&session_config.max_parked>0;
-        const std::uint64_t session_bound=session_supported ? p.capture_bound()+3*128*528+2*1024*1024 : 0;
         std::uint64_t session_total_budget=0;
-        const std::uint64_t session_reserve=session_supported ? 8*session_bound+16*1024*1024 : 0;
         bool session_operational=false,session_admission_checked=false;
         if(serving&&!session_config.enabled)std::cerr<<"session cache: off ("<<session_config.reason<<")\n";
-        struct SessionResources : sc::Resources {
-            using sc::Resources::Resources;
-            std::unique_ptr<attn::ExportCapture> capture[2];unsigned capture_slot=0;
-        };
-        std::unique_ptr<SessionResources> session_resources;
         std::uint64_t session_hits=0,session_misses=0,session_refusals=0;
         const auto session_draft_capture=[&]() {
             DeviceScope ds(ddev);const auto s=drafter->export_state();
@@ -3356,7 +3373,10 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
                 const auto environment=sc::compat_environment_record();
 #endif
-                for(auto& c:session_resources->capture){c=std::make_unique<attn::ExportCapture>();c->reserve(p.capture_bound());progress("capture-reserved",0,0);}
+                for(auto& c:session_resources->capture){
+                    if(!c)c=std::make_unique<attn::ExportCapture>();
+                    c->reserve(capture_bound);progress("capture-reserved",0,0);
+                }
                 sc::Bytes record;sc::text(record,"strix-rtx-session-v2;attention-v1;dspark-v1;tp=1/rank=0;fp8-physical;greedy;decode-rows");
                 // Per-component digests go to the log, so two workers' identities can be diffed when a resume is refused.
                 std::string parts;std::size_t mark=record.size();
@@ -3462,6 +3482,7 @@ int main(int argc, char** argv) {
                 struct SessionRequest {
                     sc::Command session_command;
                     std::optional<sc::Lru::Pending> session_input;
+                    std::optional<sc::Snapshot> pending_turn;
                     std::optional<strix::deepseek41::AttentionState> session_attention;
                     std::optional<sc::DraftState> session_draft;
                     std::vector<std::uint32_t> session_tokens,session_prefix,session_output;
@@ -3490,7 +3511,8 @@ int main(int argc, char** argv) {
                         session_config.resolve_ram();session_total_budget=session_config.ram;
                         session_operational=session_supported&&session_bound<=session_total_budget&&
                             session_reserve<=session_total_budget-session_bound&&
-                            session_reserve+session_bound<=sc::host_memory(true);
+                            session_reserve+session_bound+capture_pair<=sc::host_memory(true)&&
+                            tier->host_bytes()+p.pinned_bytes()+capture_pair<=static_cast<std::uint64_t>(max_pinned_gib*1073741824.0);
                         session_admission_checked=true;
                         if(!session_operational)session_config.off("insufficient host memory for configured context");
                     }
@@ -3624,17 +3646,18 @@ int main(int argc, char** argv) {
                         session_request->session_output.assign(state.tokens.end()-c.steps,state.tokens.end());
                         snapshot.frontier=f;snapshot.committed_generation=1;session_validate(snapshot);
                         if(!c.dump.empty())sc::write_file(c.dump+".frontier.bin",f.encode());
-                        session_resources->ram.put(c.id,std::move(snapshot));session_resources->ram.activate(c.id);
-                        session_resources->names.admitted(c.id);
+                        session_request->pending_turn.emplace(std::move(snapshot));
                         // Use the common result builder after this completed ordinary execution.
                     } else {
                     if(session_request->session_input) {
                         session_keep_live=session_resources->ram.keep_live(c.id,*session_request->session_input);
                         if(c.op=="restore"&&session_path_managed)session_resources->disk.touch(c.id);
-                        // New/loaded/history-reset snapshots need a fresh generation.
-                        // Keep the CPU input for device import and checkpoint output.
-                        session_resources->ram.admit(c.id,*session_request->session_input);
-                        session_resources->names.admitted(c.id);
+                        // A create or history reset is still provisional. Keep the previous
+                        // generation available until the quiescent budget check succeeds.
+                        if(c.op!="turn"&&c.op!="create") {
+                            session_resources->ram.admit(c.id,*session_request->session_input);
+                            session_resources->names.admitted(c.id);
+                        }
                     }
                     if(c.op=="list") {
                         std::ostringstream out;out<<"{\"sessions\":[";bool first=true;
@@ -3666,7 +3689,7 @@ int main(int argc, char** argv) {
                             ",\"host_bytes\":"+std::to_string(session_resources->ram.used())+",\"host_budget\":"+std::to_string(session_resources->ram.budget())+
                             ",\"evicted\":"+std::to_string(session_resources->ram.evicted())+",\"active\":"+rs::json_str(session_resources->ram.active())+
                             ",\"total_budget\":"+std::to_string(session_total_budget)+",\"capture_scratch_reserve\":"+std::to_string(session_reserve)+
-                        ",\"pinned_capture_bytes\":"+std::to_string(2*p.capture_bound())+",\"background_dma\":false}";return;
+                        ",\"pinned_capture_bytes\":"+std::to_string(session_resources->pinned_bytes())+",\"background_dma\":false}";return;
                     }
                     if(c.op=="delete") {
                         const bool ram_deleted=session_resources->ram.erase(c.id),disk_deleted=session_resources->disk.erase(c.id);
@@ -3707,7 +3730,8 @@ int main(int argc, char** argv) {
                         }
                         session_copy_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tc).count();
                         session_progress("imported");
-                        session_resources->ram.activate(c.id);
+                        if(c.op=="resume")session_resources->ram.activate(c.id);
+                        else session_resources->ram.clear_active();
                         if(c.op!="resume") {
                             io.logits=chat_logits;io.draft_hidden=c.dspark?hidden_cap:nullptr;
                             // Match ordinary chats0/schats0: no speculative expert
@@ -3777,13 +3801,12 @@ int main(int argc, char** argv) {
                                 sc::write_file(c.dump+".drafter.bin",snapshot.drafter);
                                 sc::write_file(c.dump+".frontier.bin",snapshot.frontier.encode());
                             }
-                            session_resources->ram.put(c.id,std::move(snapshot));
-                            session_resources->ram.activate(c.id);
+                            session_request->pending_turn.emplace(std::move(snapshot));
                         }
                     }
                     }
-                    session_progress("complete");
-                    const auto& saved=session_resources->ram.get(c.id);
+                    if(!session_request->pending_turn)session_progress("complete");
+                    const auto& saved=session_request->pending_turn ? *session_request->pending_turn : session_resources->ram.get(c.id);
                     std::ostringstream output_ids;output_ids<<"[";
                     for(std::size_t j=0;j<session_request->session_output.size();++j)output_ids<<(j?",":"")<<session_request->session_output[j];
                     output_ids<<"]";
@@ -3942,6 +3965,21 @@ int main(int argc, char** argv) {
                             error = e.what();
                             fatal = true;
                         }
+                    }
+                    if (session_used && session_request->pending_turn) {
+                        const auto& id = session_request->session_command.id;
+                        try {
+                            session_resources->ram.finish_turn(id, std::move(*session_request->pending_turn), rc == 0);
+                            if (rc == 0) {
+                                session_resources->names.admitted(id);
+                                session_progress("complete");
+                            }
+                        } catch (const std::exception& e) {
+                            rc = 1;
+                            error = e.what();
+                            fatal = true;
+                        }
+                        if (rc != 0) session_request->session_result = "null";
                     }
                     if (!error.empty()) emit("{\"event\":\"error\",\"what\":" + rs::json_str(error) + "}");
                     emit("{\"event\":\"request_end\",\"name\":" + rs::json_str(*name) + ",\"rc\":" + std::to_string(rc) +

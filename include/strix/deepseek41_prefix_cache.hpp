@@ -110,6 +110,9 @@ struct PrefixCacheStats {
 // takes such a snapshot as a whole-prompt hit (it resumes from it with rows left to prefill).
 inline constexpr std::uint32_t kPrefixUnknownNextToken = 0xFFFFFFFFU;
 
+// Cache-only root. The attention-state importer receives its native (untiled) prompt pin.
+inline constexpr std::uint8_t kPrefixD1 = 2U;
+
 struct PrefixLookup {
     std::uint32_t resume = 0;   // longest snapshot boundary (multiple of block, <= tokens.size()); 0: none
     std::uint64_t key = 0;      // its node's chain key (0 when resume is 0)
@@ -118,6 +121,7 @@ struct PrefixLookup {
     std::uint64_t logits_fnv = 0;  // FNV of the logits at resume - 1 (0: unknown, a session snapshot)
     bool disk = false;             // the state at `resume` needs files of the disk tier
     std::uint64_t disk_bytes = 0;  // their size
+    std::uint8_t route = 0;       // the chain looked up, also used to load or repair it
 };
 
 // A disk-tier entry as the ranks compare them after a restart (kind 1 block, 2 snapshot; digest = payload checksum).
@@ -291,7 +295,7 @@ struct PrefixNamespace {
 // From the environment as the forwards read it (STRIX_DS41_OVERLAY, STRIX_DS41_CB4, STRIX_DS41_TRELLIS,
 // STRIX_DS41_TRELLIS_SITES, STRIX_DS41_TRELLIS_MIX, STRIX_DS41_SHEXP_TP, STRIX_DS41_EP_MAP). expert_tp_decode: the decode
 // forward's identity (BatchForward::expert_tp()); the device prefill is expert parallel.
-[[nodiscard]] PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode);
+[[nodiscard]] PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode, bool d1_prefix = false);
 // Why the configured prefill cannot resume from a stored state (empty: it can). A namespace names the arithmetic of a
 // cold run; a state restored at P0 > 0, or the same prompt cut into other pieces, must continue with that arithmetic.
 // Not true today for FAST attention bf16flash-v1 (only a run from position 0 takes it) nor for FAST dense (its route

@@ -1,4 +1,7 @@
 #include "strix/deepseek41_prefix_cache.hpp"
+#include "strix/deepseek41_pair_defaults.hpp"
+#include "strix/deepseek41_prefill.hpp"
+#include "strix/session/kv.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include <cstdio>
@@ -9,6 +12,88 @@
 #include <string>
 
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+
+// Hold the tier and capacity fixed. Use the actual slot checkpoint and continuation
+// methods with host forwards that record which rows the two routes receive.
+namespace strix::deepseek41::pair_defaults {
+const strix::profile::Resolution& profile_resolution() {
+    static const strix::profile::Resolution startup{};
+    return startup;
+}
+PromptBand whole_prompt_band(const strix::profile::Resolution&) { return {8128U, 32768U}; }
+}
+namespace cohort {
+namespace ds = strix::deepseek41;
+struct BatchForward {
+    static constexpr unsigned max_rows = 8U;
+    ds::AttentionState state;
+    unsigned capacity(unsigned) const { return 32768U; }
+    ds::AttentionState export_state(unsigned) const { return state; }
+    void import_state(unsigned, const ds::AttentionState& st) { state = st; }
+};
+struct Prefill {
+    ds::AttentionState state;
+    bool admit = true;
+    unsigned whole = 0, extended = 0;
+    void import_state(const ds::AttentionState& st) { state = st; }
+    ds::AttentionState export_state() const { return state; }
+    ds::DevicePrefill::DraftSeed draft_seed() const { return {}; }
+    ds::PrefillResult run_full_prompt(std::span<const unsigned> prompt, strix::serve::PrefillSnapshotPolicy, ds::PrefillPrefix prefix) {
+        require(prefix.block == BatchForward::max_rows && prefix.resume == state.position &&
+                prefix.aligned(prompt.size(), 32768U, 8U, {}) && prompt.size() == 30975U &&
+                std::equal(state.tokens.begin(), state.tokens.end(), prompt.begin()), "lost cohort history or window alignment");
+        ++whole;
+        state.position = static_cast<unsigned>(prompt.size());
+        ds::PrefillResult r;
+        r.d1_admitted = admit;
+        r.logits = {7.0F};
+        return r;
+    }
+    ds::PrefillResult extend(std::span<const unsigned> rows) {
+        require(rows.size() == 255U, "native continuation used full prompt");
+        ++extended;
+        state.position += static_cast<unsigned>(rows.size());
+        return {};
+    }
+};
+struct Host {
+    struct Args { unsigned prefill_rows = 32768U, context = 32768U; std::string session_dir; } a_;
+    BatchForward fwd;
+    BatchForward& fwd_ = fwd;
+    Prefill device;
+    Prefill* prefill_ = &device;
+    std::vector<std::vector<unsigned>> hist{std::vector<unsigned>(30720U, 42U)};
+    std::vector<bool> d1_prefix{true};
+#include "cohort_continue.inc"
+#include "cohort_checkpoint.inc"
+};
+void run() {
+    Host h;
+    h.fwd.state.position = 30720U;
+    const auto saved = h.capture(0U);
+    h.hist[0].clear();
+    h.d1_prefix[0] = false;
+    require(!h.restore(0U, saved, 30719U) && !h.d1_prefix[0], "invalid restore changed slot provenance");
+    const std::vector<unsigned> tail(255U, 19U);
+    std::vector<float> scores;
+    for (const bool admit : {true, false}) {
+        require(h.restore(0U, saved, 30720U) && h.d1_prefix[0], "D1 marker lost on restore");
+        h.device.admit = admit;
+        const auto out = h.continue_slot(0U, h.hist[0], tail, scores, h.d1_prefix[0]);
+        require(out.reusable_d1 == admit && out.resume == (admit ? 30720U : 0U) &&
+                scores == std::vector<float>{7.0F} && h.fwd.state.tokens.size() == 30975U &&
+                h.fwd.state.tokens.back() == 19U, "wrong cold retry accounting or slot image");
+    }
+    require(h.restore(0U, saved, 30720U), "restore before native fallback");
+    h.d1_prefix[0] = false;
+    const auto native = h.capture(0U);
+    h.d1_prefix[0] = true;
+    require(h.restore(0U, native, 30720U) && !h.d1_prefix[0], "stale D1 marker after native restore");
+    (void)h.continue_slot(0U, h.hist[0], tail, scores, h.d1_prefix[0]);
+    require(h.device.whole == 2U && h.device.extended == 1U, "wrong cohort dispatch");
+}
+}  // namespace cohort
+
 void env(const char* name, const char* value) {
 #ifdef _WIN32
     require(_putenv_s(name, value) == 0, "set environment");
@@ -20,6 +105,7 @@ int main(int argc, char** argv) {
     try {
         namespace ds = strix::deepseek41;
         namespace fast = strix::ds41::fast_profile;
+        if (argc > 1 && std::string(argv[1]) == "cohort-continuation") { cohort::run(); return 0; }
         env("STRIX_DS41_FAST_PREFILL", "0");
         env("STRIX_DS41_FAST_ATTN", "");
         env("STRIX_DS41_FAST_MOE", "");

@@ -22,13 +22,13 @@ static __device__ __forceinline__ argmax::Partial pick_row(const float* row, uns
     for (unsigned i = threadIdx.x; i < count; i += 1024U) best = argmax::choose(best, argmax::load(row[i], i));
     return argmax::block_argmax<1024>(lanes, threadIdx.x, best);
 }
-static __global__ void mapped_status_kernel(const float* logits, unsigned vocab, int* out, unsigned* status) {
+[[maybe_unused]] static __global__ void mapped_status_kernel(const float* logits, unsigned vocab, int* out, unsigned* status) {
     const auto best = pick_row(logits + std::size_t(blockIdx.x) * vocab, vocab);
     if (threadIdx.x == 0) pick_store(best, int(best.token), out, status);
 }
 // Draft-only subset head: the same pick over the first `count` compact rows (row stride `stride`), then compact row -> token
 // id through the slot table (slot -> source group of `group` ids).
-static __global__ void subset_mapped_status_kernel(const float* logits, unsigned count, unsigned stride, const std::uint32_t* map,
+[[maybe_unused]] static __global__ void subset_mapped_status_kernel(const float* logits, unsigned count, unsigned stride, const std::uint32_t* map,
                                         unsigned group, int* out, unsigned* status) {
     const auto best = pick_row(logits + std::size_t(blockIdx.x) * stride, count);
     if (threadIdx.x == 0) {

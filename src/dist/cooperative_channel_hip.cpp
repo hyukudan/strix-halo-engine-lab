@@ -15,7 +15,7 @@
 namespace strix::dist::coop {
 
 OpenedTransport open_cooperative_channel(const device::Topology* topology, unsigned rank,
-                                         const std::string& transport, bool allow_local) {
+                                         const std::string& transport, bool allow_local, bool replay_coherent) {
     if (rank > 1 || (transport != "usb4auto" && transport != "usb4gpu"))
         throw std::invalid_argument("cooperative channel needs rank 0|1 and usb4auto|usb4gpu");
     if (topology) {
@@ -28,7 +28,9 @@ OpenedTransport open_cooperative_channel(const device::Topology* topology, unsig
     }
     OpenedTransport opened;
     try {
-        opened = open_pair(transport, rank);
+        PairOptions options;
+        options.replay_coherent = replay_coherent;
+        opened = open_pair(transport, rank, options);
     } catch (const std::runtime_error& error) {
         if (rank || !allow_local) throw;
         std::fprintf(stderr, "cooperative peer unavailable, owner runs locally: %s\n", error.what());
@@ -96,9 +98,10 @@ struct HipAsyncChannel::State {
             throw std::invalid_argument("invalid cooperative channel");
         hip_check(hipGetDevice(&device));
         hip_check(hipStreamCreateWithFlags(&transfer, hipStreamNonBlocking));
-        hip_check(hipEventCreateWithFlags(&complete, hipEventDisableTiming));
+        hip_check(hipEventCreateWithFlags(&complete, hipEventDisableTiming | hipEventReleaseToSystem));
         hip_check(hipMalloc(reinterpret_cast<void**>(&counters), 2U * depth * sizeof(unsigned)));
         hip_check(hipMemset(counters, 0, 2U * depth * sizeof(unsigned)));
+        hip_check(hipStreamSynchronize(nullptr));
         for (unsigned i = 0; i < depth; ++i) {
             tx[i].init(capacity, counters + i);
             rx[i].init(capacity, counters + depth + i);
@@ -106,6 +109,7 @@ struct HipAsyncChannel::State {
     }
     void abort_link() noexcept {
         lost.store(true, std::memory_order_release);
+        if (link.direct) link.direct->signal_cancel("cooperative channel closed");
         try { link.host->abort("cooperative channel closed"); } catch (...) {}
     }
     void release_waiters() {
@@ -126,6 +130,7 @@ struct HipAsyncChannel::State {
             close_mailbox();
             abort_link();
             worker.join();
+            if (link.direct) link.direct->retire_cancelled();
             release_waiters();
         }
         if (transfer) (void)hipStreamSynchronize(transfer);
@@ -155,7 +160,11 @@ struct HipAsyncChannel::State {
                 return true;
             };
             if (!dist::wait_until(Clock::now() + timeout, done,
-                    [&] { return cancel.load(std::memory_order_acquire); }, [] { std::this_thread::yield(); }))
+                    [&] { return cancel.load(std::memory_order_acquire); }, [] {
+#if defined(__x86_64__)
+                        __builtin_ia32_pause();
+#endif
+                    }))
                 throw std::runtime_error("cooperative direct transfer timed out");
             if (const auto why = direct->failure(); !why.empty()) throw std::runtime_error(why);
             return;

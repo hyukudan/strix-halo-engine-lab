@@ -231,8 +231,20 @@ inline MiniServeCohort make_mini_device_cohort(
             if (sp4_attention_head && !route)
                 throw std::runtime_error("SP4 residency requires the admitted CLI prefill route");
             const bool wants_windows = opt.speculation && !spec_blocked;
+            // Tape allocation and the backend bind must agree on the effective split, including declines.
+#if !defined(__HIPCC__)
+            const bool shape_attention = wide_verify.rows != 0U && serve::FixedSpecRound::shape_guard();
+            const bool row_split = opt.decode_step.attention || shape_attention;
+            const bool row_split_kv = serve::resident_cuda_row_split_kv(kv_form, mode.paged,
+                opt.kv_host_tail_rows != 0U, row_split);
+            const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv,
+                opt.weight_options.tier.env, row_split, &std::cerr);
+            const bool graph_row_split = attention.row_split;
+#else
+            constexpr bool graph_row_split = false;
+#endif
             const bool kv_windows = serve::resident_draft_graph_kv_supported(kv_form, mode.paged,
-                                                                            opt.kv_host_tail_rows != 0U, !kServeHip);
+                opt.kv_host_tail_rows != 0U, !kServeHip, graph_row_split);
             const bool served_block = lane_policy.served_block;
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
                 exec::resident_draft_verify_requested(served_block || mini_resident_sampling_tier(opt.tier));
@@ -379,12 +391,6 @@ inline MiniServeCohort make_mini_device_cohort(
             windows_declined = "decoder declined verify windows";
 
 #if !defined(__HIPCC__)
-            const bool shape_attention = wide_verify.rows != 0U && serve::FixedSpecRound::shape_guard();
-            const bool row_split = opt.decode_step.attention || shape_attention;
-            const bool row_split_kv = serve::resident_cuda_row_split_kv(kv_form, mode.paged,
-                opt.kv_host_tail_rows != 0U, row_split);
-            const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv,
-                opt.weight_options.tier.env, row_split, &std::cerr);
             decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv, mode.paged,
                 decoder->max_mixed_rows(), opt.context);
             attention_scan = attention.identity();

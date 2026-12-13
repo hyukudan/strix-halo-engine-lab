@@ -39,10 +39,12 @@ window, matching tile and row coverage across arms, an execution witness in
 both FAST arms, and the normal route-file replay evidence.
 
 Without the switch, FAST and TURBO select the K-quant WMMA envelope by
-regime: prompts (or the serving context bound) of at least 8,192 tokens on
-a K-quant expert file. `STRIX_QWEN_PROMPT_MOE_WMMA=0` keeps the exact
+regime: prompts (or the serving context bound) of at least 1,024 tokens on
+a K-quant expert file; a served request shorter than that runs the exact
+grouped chain. `STRIX_QWEN_PROMPT_MOE_WMMA=0` keeps the exact
 grouped chain; `=1` forces the envelope at any length. The receipt shows
-`moe_wmma=kquant-f16-fast-auto-8k` for the automatic choice. H32 IQ4_NL
+`moe_wmma=kquant-f16-fast-auto-8k` for the automatic choice (the word
+predates the 1,024-token bound and is kept for receipt readers). H32 IQ4_NL
 experts stay an explicit opt-in; with the switch on, their prefill union
 admits the type 201 triplet and runs the FP16 H32 grouped form, and any
 row set the envelope declines takes the per-token wave rows.
@@ -238,9 +240,17 @@ long prompt runs W4A4 on the encoder layers and A8 on the decoder layers.
 The layer set therefore depends on the prompt length, and a quality gate
 of this route is scored per prompt-length band. Each run prints one line,
 `ds41 w4a4 summary: layers_w4a4=.. layers_a8=.. encodes=.. encode_ms=..
-steps_ms=.. min_rows=.. mc=.. rows=.. cached_layers=.. cache_hits=..`,
-with the device time of the encodes and step searches and the widest
-pass window.
+steps_ms=.. min_rows=.. mc=.. rows=.. cached_layers=.. cache_hits=..
+a8_layers=.. w4a4_mask=..`, with the device time of the encodes and step
+searches, the admitted pass window and the effective layer set.
+
+`STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38` is an example of an explicit
+quality experiment. The list adds zero-based layers or inclusive ranges to
+the model's A8 exclusions for both projections. Unset or `none` restores
+the model policy. Invalid ranges decline W4A4. The example leaves layers
+4 through 35 eligible before the row threshold. Use the same value on
+both ranks. Each changed layer set needs its own gate v2 and timing
+receipts. W4A4 remains off by default in every tier.
 
 `STRIX_DS41_W4A4_CACHE_LAYERS` (default `auto`; `N`, or `0` to encode
 every prompt) keeps the codes of the first W4A4 layers of a run resident
@@ -272,15 +282,21 @@ the W4A4 memory. In the summary, `cached_layers` counts the run's layers
 with resident codes and `cache_hits` those that needed no encode in
 this run, so a warm run shows `encodes = layers_w4a4 - cache_hits`.
 
-Memory is admitted before the first layer: the step tables of the layers
-above the row threshold, the code scratch and the plan / workspace of the
-widest MoE window must fit the device's free memory less 1/32 of its
-total, and are then allocated at once. Under the D1 prefill composition
+Every admission, including a warm hit, checks the free device and host
+memory after model and drafter residency. It reserves the base MoE slots,
+the full replacement while the old slots remain live, joint inputs, pending
+shared projections, step tables, code scratch and the routed workspace
+before placing optional codes.
+If freeing resident codes leaves too little room for the widest window,
+the planner reduces the window in whole chunks. The pair takes the smaller
+window and resident count. A wider raw slot buffer is filled in bounded
+passes using the same slot offsets, even below the base A8 window. If one
+routed chunk cannot fit alongside the base scratch, both ranks keep A8. Under the D1 prefill composition
 both ranks vote the switch together with the D1 fingerprint (a pair that
 disagrees declines D1 on both ranks). Each rank checks its memory for the
 layers of the planned row counts before the vote, without allocating, and
-sends the result together with its row threshold. If a rank lacks the
-memory, or the two thresholds differ, W4A4 is declined on both ranks and
+sends the result together with its row threshold and layer mask. If a rank
+lacks the memory or the two thresholds or masks differ, both ranks decline W4A4 and
 D1 still runs. Each rank allocates only after both ranks admitted W4A4. A
 second exchange confirms that both allocations succeeded. Otherwise both
 ranks release W4A4 memory. A declined request leaves no W4A4 memory
@@ -298,7 +314,8 @@ D1 then runs `m16_sh_eng_fast3`'s arithmetic. Set
 `STRIX_MOE_EXPERT_GEMM=w4a4` on both ranks. The runner refuses the arm
 unless the route is `d1+w4a4` with at least one W4A4 layer, so prompts
 need at least `STRIX_DS41_W4A4_MIN_ROWS` rows (the 32,768-token band).
-Its run line adds `route` and `w4a4_layers`. The per-layer trace
+Its run line adds `route`, `w4a4_layers` and the integer `w4a4_mask`
+(bit L selects layer L). The per-layer trace
 (`STRIX_QUALITY_TRACE=1`) only reads data after each layer, so it is not
 a term of the D1 admission and the arm writes the same diagnostic lines
 as the other arms. Gate mode refuses the arm. The other arms keep their

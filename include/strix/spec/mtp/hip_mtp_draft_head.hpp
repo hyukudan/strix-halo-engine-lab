@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace strix {
+namespace spec { class MtpSelectorExchange; }
 // Draft-only MTP output head. Drafts are guesses verified by the target, so the
 // head may cover a vocabulary subset: a static base set plus distinct context
 // tokens (prompt and output, capped). Rows are gathered from the Q8_0 head into
@@ -46,6 +47,7 @@ struct HipMtpDraftHeadConfig {
     // Storage of the drafter's 11 projections (strix/spec/mtp/mtp_draft_projections.hpp), resolved by the binding
     // from the drafter's target data and STRIX_MTP_DRAFT_Q4_ALL; proposals only.
     spec::MtpDraftProjections projections=spec::mtp_draft_projections_incumbent;
+    spec::MtpSelectorExchange* selector=nullptr; // optional, greedy single-session only
 };
 // Batch limits of HipMtpDraftHead::launch_rows. strip_size is the member capacity of one batched head launch (the
 // kernel argument block holds that many members; it equals the draft body's hip_mtp_draft_batch_rows, asserted where
@@ -80,7 +82,7 @@ struct HipMtpDraftHeadStrip {
 // both Q8_0 rows gathered from a Q8_0 head (a static prefix vocabulary keeps Q8_0 rows: Qwen4), same source, width
 // and runner-up mode. The batch then runs that form's one-token arithmetic per member (same bits).
 [[nodiscard]] inline bool hip_mtp_draft_head_batch_forms(const HipMtpDraftHeadConfig& a,const HipMtpDraftHeadConfig& b) noexcept {
-    return !a.full && !b.full && a.iu4==HipMtpDraftHeadIu4::off && b.iu4==HipMtpDraftHeadIu4::off &&
+    return !a.selector && !b.selector && !a.full && !b.full && a.iu4==HipMtpDraftHeadIu4::off && b.iu4==HipMtpDraftHeadIu4::off &&
         a.q4==b.q4 && a.source==b.source && a.source_type==b.source_type && (a.q4 || a.source==HipMtpDraftHeadSource::q8_0) &&
         a.hidden_size==b.hidden_size && a.runner_up==b.runner_up;
 }
@@ -100,6 +102,7 @@ public:
     void observe(std::span<const std::uint32_t> tokens);
     // Clears mapped status/tokens and disarms the device cut; the previous chain must have completed.
     void begin_chain();
+    [[nodiscard]] bool paired_selector() const noexcept;
     // After begin_chain: evaluate `cut` on the device as each step's probability is produced. A cut
     // stores the chain depth (plus one) in a device word and in the mapped reply; later head steps of
     // this chain exit at entry (no logits, no argmax, no completion count), so the caller must not

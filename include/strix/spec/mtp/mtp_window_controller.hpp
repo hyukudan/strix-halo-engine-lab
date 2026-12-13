@@ -9,6 +9,13 @@
 #include <vector>
 
 namespace strix {
+// A paired verify owner determines the peer's exchange size. Neither local
+// timings nor a persisted cost prior may change its width or choose serial.
+[[nodiscard]] constexpr bool mtp_timing_independent_schedule(
+    bool paired, bool sampling, bool sample_timing_schedule) noexcept {
+    return paired || (sampling && !sample_timing_schedule);
+}
+
 // Shared tier admission for the experimental, separately priced min-p controller.
 [[nodiscard]] constexpr bool mtp_priced_minp(bool turbo, bool baseline, std::string_view controller) noexcept {
     return turbo && !baseline && controller == "priced-minp";

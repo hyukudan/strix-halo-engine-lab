@@ -1,6 +1,6 @@
 #pragma once
-// Block-sparse variant of K1 (identity h3-attn-sparse-thr-v1, FAST-class, OFF by default): a levers-owned copy of the
-// K1 v1 default schedule (head dim 128, 8 waves = 128 query rows per work-group, early next-tile loads, grid launch,
+// Block-sparse variant of K1 (identity h3-attn-sparse-thr-v1, FAST-class, OFF by default) uses K1's shared
+// v1 schedule (head dim 128, 8 waves = 128 query rows per work-group, early next-tile loads, grid launch,
 // single LDS buffer) whose per-partial key loop walks a LUT of 64-key tiles instead of every tile of the block.
 // Arithmetic per processed tile, partial format (mc, l, o), masking and the canonical merge are K1's (h3/attn
 // b0a559848, attn.hpp / attn_ref.hpp); a LUT listing every tile of a block gives K1's dense partial bit for bit
@@ -27,8 +27,10 @@ struct BlockLut {
 };
 
 // Partials of blocks[0 .. nblocks) with their LUTs into slots slot0 .. (same layout as attn::launch_partials).
+// first_row skips complete query tiles already computed on the key owner.
+// Retain the full output slot stride and the original LUT base for all other rows.
 void launch_sparse_partials(const attn::Queries& q, const attn::KeyBlock* blocks, const BlockLut* luts, unsigned nblocks, const attn::Partials& p,
-                            unsigned slot0, unsigned* lut_errors, void* stream);
+                            unsigned slot0, unsigned* lut_errors, void* stream, unsigned first_row = 0);
 // Tests only: the same kernel with a 4-entry LDS stage, so lists longer than the stage exercise the global-read path.
 void launch_sparse_partials_small_stage_for_test(const attn::Queries& q, const attn::KeyBlock* blocks, const BlockLut* luts, unsigned nblocks,
                                                  const attn::Partials& p, unsigned slot0, unsigned* lut_errors, void* stream);

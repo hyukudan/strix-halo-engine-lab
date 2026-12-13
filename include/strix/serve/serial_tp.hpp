@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -20,20 +19,7 @@
 namespace strix::serve {
 
 [[nodiscard]] inline std::vector<double> serial_tp_rates(std::string_view text) {
-    std::vector<double> rates;
-    for (unsigned rank = 0; rank < 2U; ++rank) {
-        const auto comma = text.find(',');
-        const auto word = text.substr(0, comma);
-        if (word.empty()) throw std::invalid_argument("--tp-rates requires two comma-separated rates in GB/s");
-        double rate = 0;
-        const auto [end, error] = std::from_chars(word.data(), word.data() + word.size(), rate);
-        if (error != std::errc{} || end != word.data() + word.size() ||
-            (rank == 0U) != (comma != std::string_view::npos))
-            throw std::invalid_argument("--tp-rates requires two comma-separated rates in GB/s");
-        rates.push_back(rate);
-        if (comma != std::string_view::npos) text.remove_prefix(comma + 1U);
-    }
-    return pair::tp::rank_rates(rates, {}, 2U).gbytes_ps;
+    return pair::tp::parse_pair_rates(text);
 }
 
 // Use the common wire handshake. This route owns one native lane per rank.
@@ -97,13 +83,13 @@ void require_faster_serial_tp(Gather& gather, dist::Transport& link, Measure mea
     if (!admitted) throw std::runtime_error("serial TP decode plus control did not beat one rank");
 }
 
-[[nodiscard]] inline CohortConfig serial_tp_schedule(std::uint32_t prompt_rows) {
+[[nodiscard]] inline CohortConfig serial_tp_schedule(std::uint32_t prompt_rows, bool drafts = false) {
     CohortConfig config;
     config.prompt_slice = prompt_rows;
     config.forward_prompts = false;
-    config.max_draft = 0;
-    config.context_draft = false;
-    config.sampled_drafts = false;
+    if (!drafts) config.max_draft = 0;
+    config.context_draft = drafts;
+    config.sampled_drafts = drafts;
     return config;
 }
 

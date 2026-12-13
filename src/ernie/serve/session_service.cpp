@@ -4,6 +4,7 @@
 #include "strix/ernie/rot_lut.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/weight/rot_lut_family.hpp"
@@ -245,7 +246,8 @@ Options parse_options(std::span<const std::string> arguments) {
         else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
-    if (!o.slots_given && (o.pair.context > pair::kContextLimit || (o.pair_layout == "tensor" && o.world == 2U))) o.slots = 1U;
+    // Automatic lanes: the default resident row budget at any --ctx (auto_slots); the explicit tensor layout serves one.
+    if (!o.slots_given) o.slots = o.pair_layout == "tensor" && o.world == 2U ? 1U : auto_slots(o.pair.context);
     if (o.mixed_rounds.requested && (o.slots < 2U || o.pair.draft_depth == 0U || pair::draft_mode(o.pair) == "off"))
         o.lane_speculation = false;
     // Packed pair rounds are the default wherever they apply (the layer pair with two or more slots); both ranks
@@ -287,7 +289,24 @@ Options parse_options(std::span<const std::string> arguments) {
     }
     namespace kvf = session::kv_forms;
     o.kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, o.pair.product.profile, kv_request);
+    // draft_lanes last: it reads the final decoded_tile (one node with exact KV retention may have declined it above).
+    o.draft_lanes = resolve_draft_lanes(o, std::cerr);
     return o;
+}
+
+bool resolve_draft_lanes(const Options& o, std::ostream& declines) {
+    const auto mode = pair::draft_mode(o.pair);
+    if (!o.lane_speculation || o.slots < 2U || o.pair.draft_depth == 0U ||
+        (mode != "auto" && mode != dspark_declaration.id) || !envcfg::flag("STRIX_ERNIE_DSPARK_LANES", true))
+        return false;
+    if (o.pair.decoded_tile) {
+        // Launches of more than 16 rows take the decoded tile: a lane's proposals would leave its one-lane bits.
+        (void)profile::record_decline({"STRIX_ERNIE_DSPARK_LANES", "1", "0", profile::DeclineOrigin::backend,
+                                       profile::decline_regime("decode", o.pair.context, o.slots),
+                                       "decoded-tile-changes-lane-pass-rows"}, declines);
+        return false;
+    }
+    return true;
 }
 
 const char* tensor_pair_refusal(const Options& o) {
@@ -415,6 +434,8 @@ sv::Json effective_config(const Options& options) {
     values.set("draft", entry(sv::Json(draft.enabled ? options.pair.draft : "off"),
                               draft.enabled ? (options.pair.draft_given ? "cli" : "model") : draft.source.data()));
     values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
+    values.set("http_slots_rule", sv::Json(std::string(options.slots_given ? "--slots" :
+        options.pair_layout == "tensor" && options.world == 2U ? "tensor layout: one lane" : "resident row budget / ctx, 1..8")));
     values.set("pair_decode_batch", sv::Json(options.pair_decode_batch));
     values.set("pair_decode_shape", sv::Json(options.pair_decode_shape));
     values.set("pair_layout", entry(sv::Json(std::string(options.world == 1U ? "one-node" : options.tensor_pair ? "tensor" : "layer-cut")),
@@ -432,6 +453,7 @@ sv::Json effective_config(const Options& options) {
                                   std::to_string(pair::kContextMax) + "): both ranks size their attention caches by it at "
                                   "load; a prompt of this many tokens or more is refused as context"));
     limits.set("rows_per_window", sv::Json(std::uint64_t{pair::kMaxRows}));
+    limits.set("resident_row_budget", sv::Json(std::uint64_t{kResidentRowBudget}));
     limits.set("verify_round_rows", sv::Json(std::uint64_t{options.lane_speculation ? pair::serve_verify_rows(options.slots)
                                                                                   : pair::kVerifyRows}));
 
@@ -457,17 +479,22 @@ sv::Json effective_config(const Options& options) {
         lever("prefix_cache", "the shared lane home can retain aligned prompt and reply inputs in their resident slots");
         lever("schedule", options.lane_speculation ? "shared cost policy for drafts on every live slot" :
               "pair::cohort_config: model draft on slot zero with the same draft limit as the native rank");
+        if (options.draft_lanes)
+            lever("draft_lanes", "the DSpark proposals of a round's lanes in shared drafter passes (same ids per lane)");
     } else {
         lever("http_slots", options.pair_decode_batch ? "shared CohortSession over packed pair decode rounds"
             : "shared CohortSession over resident pair lanes, one physical decode row per pass");
         lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
         lever("schedule", options.lane_speculation ? "negotiated grouped verify with independent prefixes" :
               "pair::cohort_config: whole prompt in one pipeline call and the same draft limit as the native rank");
+        if (options.draft_lanes)
+            lever("draft_lanes", "one propose_round message and shared drafter passes on rank 1 (same ids per lane)");
     }
 
     auto out = sv::Json::object();
     out.set("family", sv::Json(kFamily));
     out.set("lane_speculation", sv::Json(options.lane_speculation));
+    out.set("draft_lanes", sv::Json(options.draft_lanes));
     out.set("product_profile", sv::parse_json(pair::profile_json(options.pair)));
     out.set("kv", sv::parse_json(options.kv.json()));
     out.set("values", std::move(values));
@@ -490,7 +517,8 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     config.strict_context_limit = true;
     config.capabilities_extra = [batch = options.pair_decode_batch, shape = options.pair_decode_shape,
                                  slots = options.slots, world = options.world,
-                                 lane_spec = options.lane_speculation, kv = sv::parse_json(options.kv.json()),
+                                 lane_spec = options.lane_speculation, draft_lanes = options.draft_lanes,
+                                 kv = sv::parse_json(options.kv.json()),
                                  prefix_cache = prefix_cache_capability(options),
                                  rot_lut = rot_lut_status(options,
                                      ::strix::weight::rot_lut::family::pack_from_environment())](sv::Json& out) {
@@ -499,8 +527,10 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
         out.set("pair_decode_batch", sv::Json(batch));
         out.set("pair_decode_shape", sv::Json(shape));
         out.set("kv", kv);
-        if (lane_spec)
+        if (lane_spec) {
             out.set("verify_round_rows", sv::Json(std::uint64_t{pair::serve_verify_rows(slots)}));
+            out.set("draft_lanes", sv::Json(draft_lanes));
+        }
         out.set("decode_batch_max_lanes", sv::Json(std::uint64_t{world == 1U || batch ? slots : 1U}));
     };
 }
@@ -523,8 +553,11 @@ const char* usage() {
            "  --ctx N                   positions per request = cache size of both ranks (default 16384, at most 1048576)\n"
            "  --max-tokens N            default reply cap (default 64)\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
-           "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
+           "  --slots N                 resident pair lanes (1..8; auto keeps the 8 x 16K row budget: 8 through\n"
+           "                            16K, 4 at 32K, 2 at 64K, else 1; tensor layout 1); match both ranks\n"
            "  STRIX_ERNIE_LANE_SPEC=1   up to 32 slots with grouped verification on one node or both ranks\n"
+           "  STRIX_ERNIE_DSPARK_LANES=0  one DSpark pass per drafting lane (default: the lanes of a round share\n"
+           "                            the drafter passes; match both ranks)\n"
            "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default on\n"
            "                            with --world 2 and two or more slots; off = one row per pass)\n"
            "  --pair-decode-shape grouped|rotated|auto  rank 0 with packed rounds: one round (default), two cohorts\n"

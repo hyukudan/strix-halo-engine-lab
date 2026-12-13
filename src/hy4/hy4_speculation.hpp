@@ -21,6 +21,7 @@ namespace strix::hy4 {
 // (strix-hy4-rows --mtp, 11-21, ids == plain): one node code 32.2 / prose 22.93 tok/s vs plain 17.9; TP pair code 47.24.
 // The layer split holds no whole model (no block on either stage): unavailable there.
 namespace draft_data = ::strix::model_data::hy4_flash::drafter::policy;
+inline constexpr char dfly_live_decline[] = "hy4-dfly-requires-one-active-lane";
 
 [[nodiscard]] inline ::strix::spec::ResolvedDrafter resolve_block_drafter(std::string_view option,
     const std::filesystem::path& pack, bool enabled) {

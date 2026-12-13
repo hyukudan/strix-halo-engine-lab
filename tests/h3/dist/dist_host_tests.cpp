@@ -8,6 +8,7 @@
 // Gate (G3 on the host): 1 node (block_forward_host with the canonical 2-block split) == world 1 == world 2
 // (rank 0 | rank 1 concatenated) == world 2 with swapped ranks, bitwise, per block (FNV-1a of each key block's rows).
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +30,9 @@
 #include "h3/dist/host_attn.hpp"
 #include "h3/dist/host_dist.hpp"
 #include "h3/dist/kv_exchange.hpp"
+#include "h3/dist/norm_scan.hpp"
+#include "h3/dist/sparse_wire.hpp"
+#include "h3/levers/sparse/router_ref.hpp"
 
 using namespace strix::h3;
 using namespace strix::h3::dist;
@@ -409,11 +413,233 @@ void forward_tables_tests() {
     check(t.rope_id != id2 && same(t, ForwardTables::build(g, L2, q)), "forward tables: new inv_freq recomputes the rope");
 }
 
+void exact_norm_tests() {
+    std::array<std::uint16_t, kHeadDim> x{};
+    const auto exact = [&](bool expect_retry) {
+        unsigned peak = 0;
+        for (auto v : x) peak = std::max(peak, v & 0x7fffU);
+        const auto base = norm_scan::base_exponent(peak);
+        bool retry = false;
+        std::uint64_t total = 0;
+        double ref = 0;
+        for (auto v : x) {
+            const auto u = norm_scan::units(v & 0x7fffU, base, retry);
+            total += std::uint64_t{u} * u;
+            const double d = gemm::bf16_to_f32(v);
+            ref += d * d;
+        }
+        if (retry != expect_retry) return false;
+        if (retry) return true;
+        return total <= norm_scan::sum_mask && norm_scan::restore(norm_scan::encode(total, base)) == ref;
+    };
+    bool ok = true;
+    for (unsigned raw = 0; raw < 65536U; ++raw) {
+        x.fill(static_cast<std::uint16_t>(raw));
+        ok &= exact((raw & 0x7f80U) == 0x7f80U);
+    }
+    check(ok, "norm: every BF16 payload, both zero signs, subnormals, infinities and NaNs");
+    ok = true;
+    for (unsigned hi = 1; hi <= 254U; ++hi) {
+        for (unsigned gap = 0; gap < hi; ++gap) {
+            x.fill(static_cast<std::uint16_t>((hi << 7U) | 127U));
+            x[0] = static_cast<std::uint16_t>((hi - gap) << 7U);
+            x[1] = 0x8000U;
+            ok &= exact(gap > 15U);
+        }
+    }
+    check(ok, "norm: every normal exponent pair, exact through gap 15, FP64 retry beyond");
+    unsigned seed = 41;
+    ok = true;
+    for (unsigned i = 0; i < 8192; ++i) {
+        for (auto& v : x) {
+            seed = 1664525U * seed + 1013904223U;
+            const unsigned e = (i % 239U) + (seed >> 28U);
+            v = static_cast<std::uint16_t>((e << 7U) | (seed & 0x807fU));
+        }
+        ok &= exact(false);
+    }
+    check(ok, "norm: mixed signs and mantissas in 8192 finite windows equal ordered binary64 sums");
+}
+
+// Compare the requests made by the two ranks with one global LUT.
+// The prefix may cross the rank boundary or be too large to return.
+void routed_wire_test(unsigned rows, unsigned prefix) {
+    namespace wire = sparse_wire;
+    namespace router = levers::sparse;
+    const auto sp = Split::sparse(rows);
+    const auto g = router::geometry(rows, prefix);
+    const wire::Geometry route(sp, prefix);
+    constexpr unsigned stride = kHeads * kHeadDim;
+    static_assert(stride == router::kHeads * router::kDim);
+    std::vector<std::uint16_t> k(std::size_t{g.KT} * stride);
+    std::vector<float> q(k.size());
+    std::mt19937 rng(rows + prefix);
+    for (auto& v : k) v = gemm::f32_to_bf16(static_cast<float>(static_cast<int>(rng() % 129U) - 64) / 64.0F);
+    for (auto& v : q) v = static_cast<float>(static_cast<int>(rng() % 129U) - 64) / 64.0F;
+    const auto split = std::size_t{g.cut / router::kTile} * stride;
+    const auto mid = k.begin() + static_cast<std::ptrdiff_t>(split);
+    const std::vector<std::uint16_t> kc[2] = {{k.begin(), mid}, {mid, k.end()}};
+    const auto stats = router::stats_finalize({router::stats_partial(kc[0], route.block[0].tiles),
+                                               router::stats_partial(kc[1], route.block[1].tiles)});
+    const router::Params policy;
+    const auto thr = router::thresholds(q, g.KT, stats, policy.tau);
+    const auto full = router::route(g, policy, 0, g.QT, q, thr, 0, g.KT, k);
+    router::validate_lut(full);
+    std::vector<unsigned> request[2];
+    std::vector<wire::Tile> expected[2];
+    bool ok = true;
+    for (unsigned r = 0; r < 2; ++r) {
+        const unsigned peer = 1U - r;
+        const auto& a = route.block[r];
+        const auto& b = route.block[peer];
+        const auto t0 = sp.first(r) / router::kQTile, t1 = t0 + (a.rows + router::kQTile - 1U) / router::kQTile;
+        const auto j0 = sp.first(peer) / router::kTile, j1 = j0 + b.tiles;
+        const auto begin = q.begin() + static_cast<std::ptrdiff_t>(std::size_t{2U * t0} * stride);
+        const std::vector<float> qb(begin, begin + static_cast<std::ptrdiff_t>(std::size_t{a.tiles} * stride));
+        const auto limits = router::thresholds(qb, a.tiles, stats, policy.tau);
+        const auto local = router::route(g, policy, t0, t1, qb, limits, j0, j1, kc[peer]);
+        router::validate_lut(local);
+        std::vector<unsigned> words(std::size_t{t1 - t0} * kHeads * b.words);
+        std::vector<bool> used(kHeads * b.tiles);
+        for (unsigned t = t0; t < t1; ++t) {
+            for (unsigned h = 0; h < kHeads; ++h) {
+                const unsigned n = (t - t0) * kHeads + h;
+                for (auto i = local.offsets[n]; i < local.offsets[n + 1U]; ++i) {
+                    const auto j = static_cast<unsigned>(local.entries[i]) - j0;
+                    words[n * b.words + j / 32U] |= 1U << (j % 32U);
+                }
+                const unsigned l = t * kHeads + h;
+                if ((t - t0) * router::kQTile < a.prefix) {
+                    ok &= full.offsets[l + 1U] - full.offsets[l] == g.KT;
+                    continue;
+                }
+                for (auto i = full.offsets[l]; i < full.offsets[l + 1U]; ++i) {
+                    const auto j = static_cast<unsigned>(full.entries[i]);
+                    if (j >= j0 && j < j1) used[h * b.tiles + j - j0] = true;
+                }
+            }
+        }
+        request[r].resize(route.mask_words);
+        for (unsigned i = 0; i < kHeads * b.words; ++i)
+            request[r][i] = wire::request_word(words.data(), i, b.words, (a.prefix + 127U) / 128U, t1 - t0);
+        for (unsigned h = 0; h < kHeads; ++h)
+            for (unsigned j = 0; j < b.tiles; ++j)
+                if (used[h * b.tiles + j]) expected[r].push_back({h, j * router::kTile});
+    }
+    for (unsigned r = 0; r < 2; ++r) {
+        wire::Request plan;
+        plan.plan(route, r, request[r], request[1U - r]);
+        ok &= plan.receive == expected[r] && plan.send == expected[1U - r];
+    }
+    check(ok, "wire: split router requests exactly the global LUT tiles, rows=" + std::to_string(rows) +
+        ", prefix=" + std::to_string(prefix));
+}
+
+void sparse_wire_tests() {
+    namespace wire = sparse_wire;
+    const Split sp = Split::sparse(37734);
+    const wire::Geometry g(sp, 130U);
+    const auto& left = g.block[0];
+    const auto& right = g.block[1];
+    check(left.prefix == 256 && right.prefix == 0 && left.tiles == 294 && right.tiles == 296 &&
+        g.control_bytes == left.centroid_bytes() + 256U * kInner * 2U, "wire: prefix covers whole dense query tiles");
+    check(throws([] { (void)wire::Geometry(Split::of(400), 0); }) &&
+        throws([&] { (void)wire::Geometry(sp, sp.S); }), "wire: reject wrong cut and prefix");
+    std::vector<unsigned> a(g.mask_words), b(g.mask_words);
+    const unsigned stride = right.words * kHeads;
+    std::vector<unsigned> m(4U * stride);
+    std::fill_n(m.begin(), 2U * stride, 0xffffffffU);
+    m[2U * stride + right.words] = 2U;
+    m[3U * stride + right.words] = 6U;
+    m[3U * stride + right.words * 50U] = 2U;
+    m.back() = 1U << ((right.tiles - 1U) % 32U);
+    for (unsigned i = 0; i < stride; ++i) a[i] = wire::request_word(m.data(), i, right.words, 2, 4);
+    b[1] = 1U;
+    wire::Request x, y;
+    x.plan(g, 0, a, b);
+    y.plan(g, 1, b, a);
+    check(x.receive == std::vector<wire::Tile>{{1, 64}, {1, 128}, {50, 64}, {55, 295U * 64U}} &&
+        x.send == std::vector<wire::Tile>{{0, 2048}} && x.receive == y.send && x.send == y.receive,
+        "wire: union within each head, repeated and overlapping tiles, both block owners");
+    check(x.frames.size() == 1 && y.frames.size() == 1 && x.frames[0].bytes == y.frames[0].bytes &&
+        x.frames[0].bytes == left.result_bytes() + 4U * wire::tile_bytes, "wire: peer prefix FP32 and length agreement");
+    // Independent scalar oracle for every BF16 lane of a full tile
+    // and the final ragged tile. Include the V^T pitch and K padding.
+    bool layout = true;
+    for (const auto& t : x.receive) {
+        for (unsigned i = 0; i < 2U * wire::plane_vectors; ++i) {
+            const auto v = wire::locate(t, i, right.rows, sp.vt_pitch(), sp.k_bytes() / 16U);
+            for (unsigned lane = 0; lane < 8; ++lane) {
+                const bool vt = i >= wire::plane_vectors;
+                const unsigned e = (i % wire::plane_vectors) * 8U + lane;
+                const unsigned r = t.row + (vt ? e % 64U : e / kHeadDim);
+                const unsigned d = t.head * kHeadDim + (vt ? e / 64U : e % kHeadDim);
+                const auto expected = vt ? sp.k_bytes() / 2U + d * sp.vt_pitch() + r : std::size_t{r} * kInner + d;
+                layout = layout && ((lane < v.valid) == (r < right.rows)) &&
+                    (r >= right.rows || (v.vector * 8U + lane == expected && expected < sp.message_bytes() / 2U));
+            }
+        }
+    }
+    check(layout, "wire: exact K / V transpose vector addresses and final valid lanes");
+    a.back() |= 0x80000000U;
+    check(throws([&] { x.plan(g, 0, a, b); }) && throws([&] { x.plan(g, 0, {}, b); }),
+        "wire: reject out-of-range tile and container size mismatch");
+    for (const unsigned rows : {256U, 257U, 401U, 4097U, 37734U}) {
+        const wire::Geometry f(Split::sparse(rows), rows / 8U);
+        std::vector<unsigned> mask(f.mask_words), empty(f.mask_words);
+        const auto& peer = f.block[1];
+        for (unsigned h = 0; h < kHeads; ++h)
+            for (unsigned j = 0; j < peer.tiles; ++j) mask[h * peer.words + j / 32U] |= 1U << (j % 32U);
+        x.plan(f, 0, mask, empty);
+        y.plan(f, 1, empty, mask);
+        std::size_t received = 0;
+        bool ok = x.frames.size() == y.frames.size() && !x.frames.empty();
+        for (std::size_t i = 0; ok && i < x.frames.size(); ++i) {
+            const auto& u = x.frames[i];
+            const auto& v = y.frames[i];
+            ok = u.bytes == v.bytes && u.bytes <= f.capacity && u.first == received && u.tx == v.rx &&
+                u.rx == v.tx && u.first == v.first;
+            received += u.rx;
+        }
+        check(ok && received == kHeads * peer.tiles && x.receive == y.send && x.send.empty(),
+            "wire: saturated vs empty, ring-bounded frames at S=" + std::to_string(rows));
+        if (peer.words > f.block[0].words) {
+            empty.back() = 1U;
+            check(throws([&] { x.plan(f, 0, mask, empty); }), "wire: reject nonzero mask padding");
+        }
+    }
+    const wire::Geometry none(sp, 0);
+    a.assign(g.mask_words, 0);
+    x.plan(none, 0, a, a);
+    check(x.frames.empty(), "wire: no prefix and no selected tiles needs no payload");
+    routed_wire_test(256, 0);
+    routed_wire_test(257, 1);
+    routed_wire_test(401, 200);
+    routed_wire_test(897, 129);
+    routed_wire_test(4097, 0);
+}
+
 void unit_tests() {
     std::printf("[unit]\n");
+    exact_norm_tests();
+    sparse_wire_tests();
     admission_tests();
+    block::QLinear fc1;
+    check(block::fuse_fc1(fc1, true) && !block::fuse_fc1(fc1, false), "FC1: only requested int8 rows are permuted");
+    fc1.operand = gemm::Operand::w4a8;
+    check(!block::fuse_fc1(fc1, true), "FC1: packed rows keep checkpoint order");
+    fc1.operand = gemm::Operand::int8_convrot;
+    fc1.bf16.push_back(1);
+    check(!block::fuse_fc1(fc1, true), "FC1: dense rows keep checkpoint order");
     forward_tables_tests();
     check(crc32c_sw("123456789", 9) == 0xE3069283U, "crc32c check value");
+    {
+        constexpr char bytes[] = "123456789";
+        bool ok = true;
+        for (std::size_t i = 0; i <= 9; ++i)
+            ok &= crc32c_sw(bytes + i, 9 - i, crc32c_sw(bytes, i)) == 0xE3069283U;
+        check(ok, "crc32c: unaligned words, byte tails and continuation across every split");
+    }
     {
         const Split a = Split::of(400), b = Split::of(37910);
         check(a.cut == 192 && a.rows(1) == 208 && a.vt_pitch() == 256 && a.message_bytes() % 64 == 0, "split S=400: cut 192, 208 rows, pitch 256");
@@ -576,6 +802,8 @@ int main(int argc, char** argv) {
     try {
         for (const auto& md : modes) {
             if (md == "unit") unit_tests();
+            else if (md == "norm") exact_norm_tests();
+            else if (md == "wire") sparse_wire_tests();
             else if (md == "forward") fixture_case("dit_t2va_small", 50);
             else if (md == "mid") fixture_case("dit_t2va_mid", 4);
             else { std::printf("unknown mode %s\n", md.c_str()); return 2; }

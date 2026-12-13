@@ -3,11 +3,19 @@
 // Invariant: whatever shares a packed forward (prompt pieces of other lanes, staged decode windows, partial accepts),
 // each lane's MTP chain sees exactly the lane's committed rows (id, position, trunk hidden, successor) on the lane's
 // own slot, so its drafts (alone or in the round) equal those of a lone chain fed the lane's committed sequence.
+#include "replica_test_transport.hpp"
+#include "strix/core/loop_adapter.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
+#include "strix/serve/serial_tp.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
+#include "strix/serve/job_sampling.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/session/slot_book.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <future>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -87,6 +95,7 @@ struct FakeRows {
     const std::uint32_t* top = nullptr;
     const float* hidden_post = nullptr;
     const float* hidden_pre = nullptr;
+    const float* logits = nullptr;
 };
 
 // MTP layer of the fake model: a pure function of (slot cache, input id, position, input hidden).
@@ -216,6 +225,182 @@ std::vector<std::uint32_t> lone_drafts(std::uint32_t slot, const Lane& lane, std
     return out;
 }
 
+// A single cache with no packed slot table. The draft observer must see just the
+// accepted prefix, including after a zero commit and reuse of the lane.
+struct SerialEngine : MtpPart {
+    enum class LogitRows { last, all };
+    std::array<std::uint32_t, 16> tops{};
+    std::array<float, 16 * kH> hidden{};
+    std::uint32_t committed = 0;
+    std::uint32_t vocab() const { return kV; }
+    void select_mtp_slot(std::uint32_t) { throw std::logic_error("serial engine has no packed slots"); }
+    void read_logits(const FakeRows&, unsigned, float*) const { throw std::logic_error("unexpected logits"); }
+    FakeRows forward_rows(const std::uint32_t* ids, unsigned n, LogitRows want) {
+        for (unsigned r = 0; r < n; ++r) {
+            tops[r] = trunk_pick(ids[r], committed + r);
+            hidden[r * kH] = trunk_hid(ids[r], committed + r);
+        }
+        return {tops.data() + (want == LogitRows::last ? n - 1U : 0U), hidden.data(), hidden.data()};
+    }
+    FakeRows forward_prefill(const std::uint32_t* ids, unsigned n, LogitRows want) {
+        auto result = forward_rows(ids, n, want);
+        committed += n;
+        return result;
+    }
+    void commit(std::uint32_t keep) { committed += keep; }
+};
+struct SerialPhases {
+    void begin_prompt(SerialEngine& e) const { e.committed = 0; }
+    void begin_decode(SerialEngine&) const {}
+    void finish_decode() const {}
+};
+void serial_cohort_drafts_equal_lone() {
+    SerialEngine engine;
+    sv::SerialSlot slot(engine, SerialPhases{});
+    using SerialDrafts = sv::SlotMtpDrafts<SerialEngine, Dev>;
+    sv::PackedSlotCohort<decltype(slot), SerialDrafts> cohort(slot, 1, 16, 512,
+        SerialDrafts::Declared{16, kArms});
+    SB_CHECK(cohort.device_drafts(), "serial cache eligible");
+    for (unsigned run = 0; run < 2; ++run) {
+        Lane lane{{20U + run, 21U, 22U, 23U, 24U}, 0U};
+        cohort.prefill(0U, std::span(lane.ids).first(3), true);
+        cohort.prefill(0U, std::span(lane.ids).subspan(3), false);
+        lane.pending = (cohort.prefill_top(0U) + run) % kV;
+        auto* draft = cohort.lane_chain_drafter(0U, lane.pending, lane.ids.size());
+        for (const std::uint32_t keep : {0U, 1U, 2U, 3U, 1U}) {
+            std::vector<std::uint32_t> result;
+            draft->draft({}, 3U, result);
+            SB_CHECK(result == lone_drafts(0U, lane, 3U), "serial chain equals the accepted prefix");
+            const sv::CohortGroup group{0U, 3U};
+            const std::uint32_t input[] = {lane.pending, 10U, 11U};
+            std::uint32_t top[3]{};
+            cohort.verify(std::span(&group, 1), input, top);
+            cohort.commit(std::span(&keep, 1));
+            lane.ids.insert(lane.ids.end(), input, input + keep);
+            if (keep) {
+                lane.pending = (top[keep - 1U] + run) % kV;
+                if (keep == 2U) {
+                    // The next proposal supplies the successor when no chain was selected.
+                    draft = cohort.lane_chain_drafter(0U, lane.pending, lane.ids.size());
+                } else {
+                    std::vector<std::uint32_t> emitted(input + 1U, input + keep);
+                    emitted.push_back(lane.pending);
+                    draft->accept(emitted);
+                }
+            }
+            SB_CHECK(engine.committed == lane.ids.size(), "serial target prefix");
+        }
+        cohort.release(0U);
+    }
+}
+
+// End-to-end serial pair. Only the leader owns a predictor. A wrong proposal
+// closes the thinking block early and must be absent from both committed prefixes.
+struct SerialPairEngine : SerialEngine {
+    bool leader = false, decoding = false;
+    strix::core::ThinkingRows thinking{10U, 11U};
+    std::uint64_t mask = 0;
+    unsigned thinking_rows = 0, rejected_closes = 0, multi_keeps = 0;
+    std::vector<std::uint32_t> staged, fed;
+    std::vector<float> logits;
+
+    bool has_mtp() const { return leader; }
+    FakeRows mtp_forward(const std::uint32_t* ids, const float* h, unsigned n, unsigned pos, bool output) {
+        SB_CHECK(leader, "a follower cannot propose");
+        auto rows = MtpPart::mtp_forward(ids, h, n, pos, output);
+        for (unsigned r = 0; r < n; ++r)
+            out_top[r] = (pos + r) % 3U == 0U ? thinking.close : trunk_pick(ids[r], pos + r + 1U);
+        return rows;
+    }
+    void read_logits(const FakeRows& rows, unsigned n, float* host) const {
+        std::copy_n(rows.logits, n * kV, host);
+    }
+    FakeRows forward_rows(const std::uint32_t* ids, unsigned n, LogitRows want) {
+        auto rows = SerialEngine::forward_rows(ids, n, want);
+        staged.assign(ids, ids + n);
+        (void)thinking.mark_mask(ids, n, mask);
+        logits.assign(n * kV, -100.0F);
+        for (unsigned r = 0; r < n; ++r) logits[r * kV + tops[r]] = 100.0F;
+        rows.logits = logits.data() + (want == LogitRows::last ? (n - 1U) * kV : 0U);
+        return rows;
+    }
+    void commit(unsigned keep) {
+        SB_CHECK(keep <= staged.size(), "committing beyond a staged window");
+        const auto end = staged.begin() + keep;
+        if (std::find(end, staged.end(), thinking.close) != staged.end()) ++rejected_closes;
+        if (decoding && keep > 1U) ++multi_keeps;
+        thinking.commit_mask(mask, keep);
+        thinking_rows += static_cast<unsigned>(std::popcount(mask & ((std::uint64_t{1} << keep) - 1U)));
+        fed.insert(fed.end(), staged.begin(), end);
+        SerialEngine::commit(keep);
+    }
+    FakeRows forward_prefill(const std::uint32_t* ids, unsigned n, LogitRows want) {
+        auto result = forward_rows(ids, n, want);
+        commit(n);
+        return result;
+    }
+};
+
+struct SerialPairPhases : SerialPhases {
+    void begin_prompt(SerialPairEngine& e) const {
+        SerialPhases::begin_prompt(e);
+        e.decoding = false;
+        e.thinking.inside = false;
+        e.fed.clear();
+        e.thinking_rows = 0;
+    }
+    void begin_decode(SerialPairEngine& e) const { e.decoding = true; }
+};
+
+void serial_pair_drafts(bool sampled, bool lone) {
+    SerialPairEngine leader, follower;
+    leader.leader = true;
+    sv::SerialSlot left(leader, SerialPairPhases{}), right(follower, SerialPairPhases{});
+    using Observer = sv::SlotMtpDrafts<SerialPairEngine, Dev>;
+    using Backend = sv::PackedSlotCohort<decltype(left), Observer>;
+    const Observer::Declared declared{16U, kArms};
+    Backend a(left, 1, 16, 512, declared), b(right, 1, 16, 512, declared);
+    for (auto* engine : {&a, &b})
+        engine->set_prompt_passes(sv::packed_short_prompt_passes(16, 16, 0, false, false, {1, 0}));
+    strix::test::Pair link;
+    sv::ReplicatedCohort pair(a, link.t0);
+    auto peer = std::async(std::launch::async, [&] { return sv::follow_cohort(b, link.t1); });
+    auto config = sv::serial_tp_schedule(3, true);
+    config.round_arms.enabled = false;
+    config.learn_cost = false;
+    config.prior = {1000.0, 0.0, 0.0, 0.0, 0.0, {}};
+    config.lane_speculation.enabled = lone;
+    sv::CohortDecoder decoder(pair, config);
+    const std::vector<std::uint32_t> prompt{52U, 10U, 99U, 7U, 24U};
+    std::vector<std::uint32_t> expected = prompt;
+    while (expected.size() < 22U)
+        expected.push_back(trunk_pick(expected.back(), static_cast<unsigned>(expected.size() - 1U)));
+    sv::CohortRequest request;
+    request.prompt = prompt;
+    request.max_tokens = 32;
+    request.stop = {expected.back()};
+    if (sampled) {
+        request.sampling.temperature = 0.8F;
+        request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+    }
+    decoder.submit(std::move(request));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    pair.close();
+    SB_CHECK(peer.get() == pair.rounds(), "both ranks ended on the same round");
+    SB_CHECK(results.size() == 1U && results.front().error.empty(), "serial pair failed");
+    const auto& ids = results.front().ids;
+    SB_CHECK(std::ranges::equal(ids, std::span(expected).subspan(prompt.size())), "serial pair differs from solo");
+    expected.pop_back();  // final stop was never an input
+    SB_CHECK(leader.fed == expected && follower.fed == expected, "replica committed rows differ from solo");
+    const auto account = strix::core::account_thinking_rows({10U, 11U}, prompt, ids);
+    SB_CHECK(leader.thinking_rows == account.prompt + account.generated && follower.thinking_rows == leader.thinking_rows &&
+             follower.thinking.inside && leader.thinking.inside, "a rejected close changed the thinking rows");
+    SB_CHECK(leader.passes && !follower.passes && leader.rejected_closes == follower.rejected_closes &&
+             leader.rejected_closes && leader.multi_keeps && leader.multi_keeps == follower.multi_keeps,
+             "expected leader-only proposals and mixed commits");
+}
+
 void packed_cohort_drafts_equal_lone() {
     SlotEngine engine;
     sv::PackedSlotCohort<SlotEngine, Drafts> cohort(engine, 3, 16, 4096, Drafts::Declared{16, kArms});
@@ -300,12 +485,72 @@ void packed_cohort_drafts_equal_lone() {
         cohort.propose(1, 3, got, prob);
         SB_CHECK(got == lone_drafts(1, lanes[1], 3), "lane 1 alone after a %u-row commit == lone chain", keep[0]);
     }
+    // Two score-reading lanes keep different prefixes. Both successors differ from the raw top,
+    // as when a penalty changes a pick or a thinking budget forces a control token.
+    {
+        const sv::CohortGroup groups[] = {{2, 3}, {0, 2}};
+        const std::uint32_t tokens[] = {lanes[2].pending, 14, 15, lanes[0].pending, 16};
+        std::uint32_t top[5]{};
+        cohort.verify(groups, tokens, top);
+        SB_CHECK(cohort.selected_commit_pending(), "scored MTP windows need the selected successors");
+        const std::uint32_t keep[] = {2, 1};
+        const std::uint32_t terminal[] = {(top[1] + 1U) % kV, (top[3] + 1U) % kV};
+        cohort.commit_selected(keep, terminal);
+        lanes[2].ids.insert(lanes[2].ids.end(), {tokens[0], tokens[1]});
+        lanes[0].ids.push_back(tokens[3]);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto slot = groups[i].lane;
+            lanes[slot].pending = terminal[i];
+            std::vector<std::uint32_t> got;
+            cohort.propose(slot, 3, got, prob);
+            SB_CHECK(got == lone_drafts(slot, lanes[slot], 3), "MTP consumed the selected successor on slot %u", slot);
+        }
+    }
     const auto arms = cohort.lane_chain_arms(2, lanes[2].pending, lanes[2].ids.size());
     SB_CHECK(arms.size() == 2U && arms[0].chain != nullptr && arms[1].chain == nullptr, "declared arms: mtp bound, lookup");
     // the off switch: no device drafts, propose answers nothing
     cohort.drafts().set_drafting(false);
     SB_CHECK(!cohort.device_drafts(), "drafting off");
     std::printf("packed cohort MTP drafts: round and lane drafts == lone chains over mixed forwards\n");
+}
+
+// Both real proposal owners see the selected context. On the flat target row the first id
+// pays presence once, switches to the runner-up, then leads again after both ids pay presence.
+void packed_policy_windows() {
+    for (const bool mtp : {false, true}) {
+        SlotEngine engine;
+        sv::PackedSlotCohort<SlotEngine, Drafts> backend(engine, 2, 16, 4096, Drafts::Declared{16, kArms});
+        backend.drafts().set_drafting(mtp);
+        sv::CohortConfig config;
+        config.burst_admission = true;
+        config.round_arms.enabled = false;
+        config.learn_cost = false;
+        config.accept_prior = 0.25;  // allow a repeated context span to displace the synthetic MTP ids
+        config.prior = {1000.0, 0.0, 0.0, 0.0, 0.0, {}};
+        sv::CohortDecoder decoder(backend, config);
+        for (std::uint32_t id : {7U, 23U}) {
+            sv::CohortRequest request;
+            request.id = id;
+            request.prompt = {id, id, id, id};
+            request.max_tokens = 40;
+            sv::LogitTransform policy{1.5, 0, 1, {{id, 3.0}, {id + 1U, 2.0}}};
+            // Mix greedy and seeded top-1 selections in the same round. Both must see only their own IDs.
+            const sv::SamplingParameters sampling{id == 7U ? 0.0 : 0.7, 1.0, 1, 0.0, 181U, true};
+            const auto sampler = sv::make_job_sampler(sampling, strix::SampledAcceptance::coupled);
+            request.selection = std::make_shared<sv::LogitTransformSelection>(policy, request.prompt, sampler);
+            request.selection_reads_logits = true;
+            decoder.submit(std::move(request));
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        SB_CHECK(results.size() == 2 && (engine.round_passes != 0U) == mtp, "MTP arm did not follow its switch");
+        for (const auto& result : results) {
+            std::vector<std::uint32_t> expected(40U, static_cast<std::uint32_t>(result.id));
+            ++expected[1];
+            SB_CHECK(result.error.empty() && result.ids == expected, "interleaved penalties differ from serial");
+            SB_CHECK(result.accepted > 0 && result.drafted >= result.accepted, "context span was never committed");
+        }
+    }
 }
 
 void wide_lone_prompt_window() {
@@ -442,11 +687,16 @@ void wide_packed_ids_equal_solo(bool price_mixed_rows) {
 int main() {
     slot_book_contract();
     packed_cohort_drafts_equal_lone();
+    serial_cohort_drafts_equal_lone();
+    serial_pair_drafts(false, false);
+    serial_pair_drafts(true, false);
+    serial_pair_drafts(false, true);
     wide_lone_prompt_window();
     grouped_wide_prompt_window();
     wide_draft_round(false);
     wide_draft_round(true);
     wide_packed_ids_equal_solo(false);
     wide_packed_ids_equal_solo(true);
+    packed_policy_windows();
     return 0;
 }

@@ -465,13 +465,12 @@ inline std::string prefill_promotion_execution(const PrefillWork& work, std::str
         strix::profile::PromotionCapacity::request_sized);
 }
 
-// The declared provisional long band of pf_wmma (glm_pair_profile_table.hpp): one prompt of the band on the measured
-// chunk and lane count of a voted pair, under --allow-pending of a lossy profile (the benchmark arm is the FAST cell;
-// TURBO nests it). The capacity is not a coordinate.
+// The pair has already admitted its layout and storage. Keep the actual chunk
+// and lane count in the key even when benchmarking an unsealed shape.
 inline bool provisional_prefill_band(const Request& r, const PrefillWork& work) {
     return r.product.allow_pending &&
         (r.product.profile == strix::profile::Name::fast || r.product.profile == strix::profile::Name::turbo) &&
-        work.pair_ready && work.lanes == 1U && work.rows == kTurboPrefillRows && long_prefill_band(work.prompt);
+        work.pair_ready && prefill_benchmark_shape(work.prompt, work.rows, work.lanes);
 }
 
 inline std::optional<strix::profile::Resolution> resolve_product(const Request& r, const EnvGet& env, bool baseline,
@@ -540,7 +539,7 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
         if (entry.lever->name != "pf_wmma" || entry.status != strix::profile::Status::unqualified || provisional) continue;
         entry.value = std::string(entry.lever->builtin);
         entry.status = strix::profile::Status::builtin;
-        entry.reason = "per-prompt cell: the benchmark opt-in opens it only in the provisional long band";
+        entry.reason = "per-prompt cell: outside the admitted benchmark shapes";
         entry.ladder.clear();
         entry.ladder_lowered = false;
     }
@@ -616,7 +615,7 @@ inline bool measured_prefill_switches(const Effective& e, const EnvGet& env) {
 // Called for a whole prompt, after pair agreement and the final chunk/layout admission. The composition, the chunk and
 // the lane count are part of the receipt key. Structural admission does not impose the old 8K/single-lane ceiling;
 // automatic selection still needs a matching receipt. Explicit 1 can exercise unqualified regimes, and so can
-// --allow-pending of a lossy profile inside the provisional long band (stamped unqualified); 0 always wins.
+// --allow-pending of a lossy profile inside the benchmark band (stamped unqualified). 0 always wins.
 inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvGet& env, const PrefillWork& work) {
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env) ||
         work.prompt < kPrefillMinPrompt || work.rows == 0U || work.lanes == 0U)

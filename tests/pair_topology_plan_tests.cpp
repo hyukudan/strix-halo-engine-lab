@@ -340,8 +340,35 @@ void qwen_moe_cut() {
     require(base.cut == same.cut && base.half == same.half && same_bits(base.a, same.a) && same_bits(base.b, same.b), "Qwen MoE: scale {1,1} = today");
     const auto moved = strix::qwen_pp::choose_cut(costs, legal, half, slow_b);
     require(moved.cut > base.cut, "Qwen MoE: slow rank 1 takes fewer layers (" + std::to_string(base.cut) + " -> " + std::to_string(moved.cut) + ")");
+    const auto fixed = strix::qwen_pp::predict_cut(costs, moved.stage(), slow_b);
+    require(same_bits(fixed.a, moved.a) && same_bits(fixed.b, moved.b) &&
+            same_bits(fixed.single_ms_per_row(), base.a + base.b),
+            "Qwen MoE: a pinned cut uses the same rank speeds as the legal cut sweep");
     const std::array<double, 3> three{1.0, 1.0, 2.0};
     require(throws([&] { (void)strix::qwen_pp::choose_cut(costs, legal, half, three); }), "Qwen MoE: 3 scaled ranks refused (two-party route)");
+    const std::array<double, 2> invalid{1.0, 0.0};
+    require(throws([&] { (void)strix::qwen_pp::predict_cut(costs, base.stage(), invalid); }),
+            "Qwen MoE: a zero rank cost cannot define the one-device baseline");
+
+    // A transfer-calibrated 40-layer fixture. A+B prices a sequential
+    // execution on two different ranks. The actual solo executor is rank 0.
+    costs.layers.assign(40U, 0.01);
+    costs.has_transfer = true;
+    costs.has_attention = false;
+    costs.lm_head = 0.0;
+    const auto cut = strix::qwen_pp::choose_cut(costs, legal, half, slow_b);
+    require(cut.cut == 27U && !strix::qwen_pp::choose_prompt_route(8192, 2048, &costs, cut).prefix,
+            "Qwen MoE: refuse a balanced pipe slower than rank 0 alone");
+    const std::array<double, 2> slow_a{2.0, 1.0};
+    const auto help = strix::qwen_pp::predict_cut(costs, 20, slow_a);
+    require(strix::qwen_pp::choose_prompt_route(4096, 2048, &costs, help).prefix == 4096,
+            "Qwen MoE: a faster peer can beat a slow rank 0");
+    costs.layers.assign(40U, 0.005);
+    costs.lm_head = 0.02;
+    costs.fixed_ms = 110.0;
+    const auto headed = strix::qwen_pp::predict_cut(costs, 30, slow_b);
+    require(strix::qwen_pp::choose_chunk("auto", 8192, 32768, &costs, headed).rows == 2048,
+            "Qwen MoE: remove the scaled terminal head when pricing interior chunks");
 }
 
 // ---- 5. host mesh: fake in-memory transports ----

@@ -84,7 +84,9 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
     {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "0"},
     // Prefill: keep FAST prefill attention off the 64-row BF16 tile route by default (gfx1151 2.3K: 1,800 vs 1,490
     // tok/s; 35K silicon receipt: 1,090 -> 1,540 tok/s when turning STRIX_HIP_TURBO_PREFILL_ATTN=1 off, i.e. =1 is
-    // -29 %; explicit =1 still selects it).
+    // -29 %; explicit =1 still selects it). That receipt predates the register schedule of the tile
+    // (attn_core/bf16_relative_bias_prefill.hpp: DPP reductions, no scratch reloads in the key loops), which has no
+    // device timing yet: the pin stays until an interleaved A/B at 2.3K and 35K shows the route ahead.
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "0"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).
     {"draft-topk-fused", "STRIX_HIP_DFLASH_TOPK_FUSED", "1"},
