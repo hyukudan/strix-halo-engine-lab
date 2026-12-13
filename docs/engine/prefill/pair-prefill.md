@@ -178,7 +178,25 @@ explicit cut or a costs file `qwen.pair_half_cut` (`STRIX_QWEN_PAIR_HALF_CUT`, a
 65,537 context tokens; `0` keeps 23, `1` forces 23.5) picks it per prompt (`cut-source=
 measured-default-half`). Measured exact / FAST ms, 23 vs 23.5: 8K 3,320 / 3,051 vs 3,285 / 3,003;
 32K 11,176 / 10,111 vs 11,105 / 10,023; 64K 21,604 / 19,634 vs 21,512 / 19,369; 128K 42,489 /
-38,123 vs 42,714 / 38,404; logits identical. A costs file
+38,123 vs 42,714 / 38,404; logits identical.
+
+The length policy prices frames with the calibration of the pair it was measured on (48 layers,
+hidden 2,560). For another model geometry each term is scaled from the two model contracts: row
+work by layers x hidden^2, the per-chunk fixed cost by layers, the seam latency by seam row bytes
+and the per-row hand-off by layers x hidden. The startup line `qwen-pair cost-model source=...`
+names the source: `calibrated`, `geometry-scaled` (a prediction until that pair has its own
+receipt) or `measured`, when the costs file carries a `pipeline` object with `fixed_ms`,
+`ms_per_row`, `seam_ms`, `handoff_fixed_ms`, `handoff_ms_per_row` and `single_ms_per_row`.
+
+Two opt-in switches change the frame schedule, not the arithmetic; both ranks must set the same
+values. `STRIX_QWEN_PAIR_OWNER_TILE=native` keeps the one-node tile owner on each rank and runs
+every seam frame as a partial block of it instead of compiling a frame-sized owner (default
+`frame`). `STRIX_QWEN_PAIR_FIRST_FRAME=<rows>` (a multiple of 128 below the chunk) or `auto`
+runs a shorter first frame; `auto` takes the cost model's choice, which is none while the stage
+split is balanced or unmeasured, because the idle time of a balanced pipeline is one stage of its
+largest frame wherever that frame sits. Both need a prompt whose pipelined rows sit on the
+128-row block grid, are refused with `STRIX_QWEN_PAIR_FORCE_PIPELINE`, and are ignored under the
+baseline. Neither has a device receipt yet. A costs file
 (`STRIX_QWEN_PF_PIPE_COSTS`) may add an `attention` object next to `layers` (per-layer cost
 of the attention sub-block, same units); only then does the cost model also offer half-layer
 cuts. The cut type and the half-layer balance are shared code (`strix/pair/pipe.hpp`,

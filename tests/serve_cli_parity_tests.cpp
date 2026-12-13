@@ -1381,7 +1381,7 @@ void ds41() {
         }
     }
     // The served piece plan: a fresh prompt in the tier's band runs as one piece when the prefill holds it; everything
-    // else keeps the default pieces (cache capture, a disk tier, image rows, a continuation, EXACT).
+    // else keeps the default pieces unless a complete D1 prefix plan can be pinned.
     {
         const auto band = [&](const char* profile) {
             return pd::whole_prompt_band(*pd::resolve(pd::App::serve, {model, "--rank", "0", "--transport", "usb4auto",
@@ -1402,10 +1402,35 @@ void ds41() {
               pd::served_piece_rows(16384U, 32768U, 32768U, fast, 0U, false, true, false) == 16384U &&
               pd::served_piece_rows(16384U, 32768U, 32768U, fast, 0U, true, false, false) == 16384U &&
               pd::served_piece_rows(16384U, 32768U, 32768U, fast, 512U, false, false, false) == 16384U,
-              "ds41: capture, a disk tier, image rows and a continuation keep the pieces");
+              "ds41: unpinned capture, disk, image and continuation keep the pieces");
         check(pd::served_piece_rows(16384U, 32768U, 40000U, fast, 0U, false, false, false) == 16384U &&
               pd::served_piece_rows(16384U, 32768U, 8192U, fast, 0U, false, false, false) == 16384U,
               "ds41: outside the band, and inside one piece already, nothing changes");
+        for (const auto tier : {fast, turbo}) {
+            for (const auto resume : {0U, 4096U, 28672U}) {
+                const auto pinned = pd::served_d1_prefix(tier, 30975U, 32768U, 256U, true, 0U, false);
+                const auto rows = pd::served_piece_rows(16384U, 32768U, 30975U, tier, resume, false, true, true, pinned);
+                const auto plan = ds::select_prefix_prefill_plan(resume, resume, 30975U, 256U, rows, 9U, true, true, false, 0U, 8200U);
+                const auto bypass = ds::select_prefix_prefill_plan(resume, resume, 30975U, 256U, rows, 9U, false, true, false, 0U, 8200U);
+                const ds::PrefillPrefix prefix{256U, resume};
+                check(bypass.ends == std::vector<std::uint32_t>{30975U} && bypass.points.empty(),
+                      "ds41: host pressure can decline capture without cutting a D1 suffix at an absolute block boundary");
+                check(pinned && plan.ends == std::vector<std::uint32_t>{30975U} && !plan.points.empty() &&
+                      plan.points.back() == 30720U && prefix.aligned(30975U, 32768U, 8U, plan.points),
+                      "ds41: cold, disk and short-tail D1 use one aligned run and keep interior checkpoints");
+                check((resume >= 8192U || plan.points.front() == 8192U) &&
+                      pd::served_full_prompt(resume, plan.ends.back(), 30975U, false, true, pinned) &&
+                      !pd::served_route_decline(resume, plan.ends.back(), 30975U, tier, false, true, false, pinned),
+                      "ds41: stable prefix rounds down and the whole length controls admission after a hit");
+            }
+        }
+        check(!pd::served_d1_prefix(exact, 30975U, 32768U, 256U, true, 0U, false) &&
+              !pd::served_d1_prefix(fast, 30975U, 30975U, 256U, true, 0U, false) &&
+              !pd::served_d1_prefix(fast, 30975U, 16384U, 256U, true, 0U, false) &&
+              !pd::served_d1_prefix(fast, 30975U, 32768U, 256U, true, 0U, true) &&
+              !pd::served_d1_prefix(fast, 30975U, 32768U, 256U, true, 512U, false) &&
+              !pd::served_d1_prefix(fast, 30975U, 32768U, 256U, false, 0U, false),
+              "ds41: EXACT, capacity, parked sessions and forced cuts exclude D1 cache admission");
         // the served 32K prompt (30,975 tokens): the piece rows round up to 8 and the default plan is ONE piece to the end
         const auto rows = pd::served_piece_rows(16384U, 32768U, 30975U, fast, 0U, false, false, false);
         const auto plan = ds::select_prefix_prefill_plan(0U, 0U, 30975U, 1024U, rows, 9U, false, false, false, 0U, 0U);

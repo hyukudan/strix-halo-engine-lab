@@ -741,6 +741,9 @@ struct Options {
     strix::pair::StageCut qwen_pair_cut;
     bool qwen_pair_fixed_tiles = false;
     bool qwen_pair_native_tail = false;
+    // Qwen pair frame schedule (qwen_pp::resolve_pair_route; 0: every seam frame is one tile, the incumbent): rows of a
+    // seam frame run as a partial block of the tile owner, and of the short first frame.
+    std::uint32_t qwen_pair_frame_rows = 0, qwen_pair_first_frame_rows = 0;
     // The prompt prefix qwen_pp::resolve_pair_route chose (with its reason
     // literal); the MTP hand-off runs this route instead of deciding again.
     std::uint64_t qwen_pair_prefix = 0;

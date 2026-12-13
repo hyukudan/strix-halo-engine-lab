@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xa24d61bb6132e6e9ULL},
+{"CMakeLists.txt", 0xabeee39e5376251aULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x0fd0fc416943302fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -309,7 +309,6 @@
 {"src/moe_core/grouped_mxfp8.hpp", 0x25d60a487dc6c740ULL},
 {"src/moe_core/grouped_plan_tile.hpp", 0x8c972429bc0f0120ULL},
 {"src/moe_core/grouped_policy.hpp", 0xad27a93518276f15ULL},
-{"src/moe_core/grouped_rot_lut_f16.hpp", 0xfa11c82292730ebcULL},
 {"src/moe_core/grouped_row_image.hpp", 0x2432afa7ab7f4d85ULL},
 {"src/moe_core/grouped_row_iu4.hpp", 0xa1ebc457521bd8c3ULL},
 {"src/moe_core/grouped_rows.hpp", 0xb99854b737f85501ULL},
@@ -342,7 +341,6 @@
 {"src/moe_core/hip_moe_prefill_g3.inc", 0xd907dfa8b0d46c6bULL},
 {"src/moe_core/hip_moe_prefill_p1.inc", 0xa7428979e4d58c7dULL},
 {"src/moe_core/hip_moe_prefill_p1da16.inc", 0x091be5b8b77cbcb5ULL},
-{"src/moe_core/hip_moe_rot_lut_f16_prefill.inc", 0x638e97f98a39edb7ULL},
 {"src/moe_core/hip_moe_rot_lut_rows.inc", 0xf040250e6652d365ULL},
 {"src/moe_core/hip_moe_wave_rows.inc", 0x99ca9d8d275fd565ULL},
 {"src/moe_core/hip_prefill_wide_tile.hpp", 0xe73a5c4cfe08b98eULL},
