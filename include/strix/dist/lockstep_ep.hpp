@@ -92,5 +92,13 @@ STRIX_LOCKSTEP_HD constexpr std::uint64_t ticket(std::uint64_t step, std::uint32
 STRIX_LOCKSTEP_HD constexpr coop::Candidate winner(coop::Candidate a, coop::Candidate b) noexcept {
     return b.value > a.value || (b.value == a.value && b.id < a.id) ? b : a;
 }
+// Merged greedy-row status: zero is a valid selection; any nonzero bit fails the row. The bits name the cause so a
+// failure can tell a rank's non-finite logits from a ticket (step or hidden-digest) drift between the ranks.
+inline constexpr unsigned kMergeRank0NonFinite = 1U, kMergeRank1NonFinite = 2U, kMergeTicketDrift = 4U;
+STRIX_LOCKSTEP_HD constexpr unsigned merge_status(coop::Candidate a, coop::Candidate b,
+                                                  std::uint32_t non_finite) noexcept {
+    return (a.id == non_finite ? kMergeRank0NonFinite : 0U) | (b.id == non_finite ? kMergeRank1NonFinite : 0U) |
+           (a.ticket != b.ticket ? kMergeTicketDrift : 0U);
+}
 #undef STRIX_LOCKSTEP_HD
 } // namespace strix::dist::lockstep

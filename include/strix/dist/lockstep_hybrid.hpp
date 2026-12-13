@@ -6,6 +6,11 @@
 #include <stdexcept>
 
 namespace strix::dist::lockstep {
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_LOCKSTEP_HYBRID_HD __host__ __device__
+#else
+#define STRIX_LOCKSTEP_HYBRID_HD
+#endif
 
 // Column parallelism preserves the complete K reduction at every output.
 // A row-parallel output sum is a distinct, potentially bit-changing choice.
@@ -96,4 +101,22 @@ struct ColumnGroup {
     }
     [[nodiscard]] std::size_t bytes() const noexcept { return aligned_bytes(std::size_t{words} * 4U); }
 };
+
+// The single source of the gather addressing, shared by the kernels and the host tests. `at` is the word index
+// inside a segment's outgoing [rows, columns] half. The resident pack reads rank's half of the final
+// [rows, 2 * columns] plane; the join writes rank 0's word at the returned offset and rank 1's `columns` later.
+STRIX_LOCKSTEP_HYBRID_HD constexpr ColumnGroup::Segment locate_column_segment(const ColumnGroup& group,
+                                                                              unsigned word) noexcept {
+    unsigned member = 0;
+    while (member + 1U < group.count && word >= group.segment[member + 1U].begin) ++member;
+    return group.segment[member];
+}
+STRIX_LOCKSTEP_HYBRID_HD constexpr unsigned resident_column_offset(unsigned at, unsigned columns,
+                                                                   unsigned rank) noexcept {
+    return at + (at / columns + rank) * columns;
+}
+STRIX_LOCKSTEP_HYBRID_HD constexpr unsigned joined_column_offset(unsigned at, unsigned columns) noexcept {
+    return at + at / columns * columns;
+}
+#undef STRIX_LOCKSTEP_HYBRID_HD
 } // namespace strix::dist::lockstep

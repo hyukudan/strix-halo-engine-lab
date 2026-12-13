@@ -93,10 +93,9 @@ __global__ void merge_lockstep_candidates_kernel(const Candidate* part0, const C
     const auto r = threadIdx.x;
     if (r >= rows) return;
     const auto a = part0[r], b = part1[r];
-    const bool drift = a.ticket != b.ticket;
-    if (drift) atomicAdd(traps, 1U);
-    const bool bad = drift || a.id == pair::kNonFiniteId || b.id == pair::kNonFiniteId;
-    replies[r] = {bad ? pair::kNonFiniteId : winner(a, b).id, unsigned(bad)};
+    const unsigned status = merge_status(a, b, pair::kNonFiniteId);
+    if (status & kMergeTicketDrift) atomicAdd(traps, 1U);
+    replies[r] = {status ? pair::kNonFiniteId : winner(a, b).id, status};
 }
 
 // The first word of each row carries (digest, message number). The

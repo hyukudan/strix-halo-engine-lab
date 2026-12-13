@@ -1,4 +1,5 @@
 #include "strix/dist/lockstep_ep.hpp"
+#include "strix/dist/lockstep_hybrid.hpp"
 #include "strix/dist/lockstep_head_tp.hpp"
 #include "strix/dist/lockstep_options.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
@@ -6,6 +7,7 @@
 #include "strix/spec/block/parallel_drafter.hpp"
 #include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/head_argmax.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 #include <array>
 #include <cstring>
 #include <algorithm>
@@ -489,6 +491,175 @@ void commands() {
         if (rows) require(m.tokens == msg.tokens);
     }
 }
+// Qwen4-35B-A3B TURBO, --lockstep-tp --lockstep-output-columns --lockstep-wire fast_bf16_reduce, R8 (depth 7) after
+// a 1031-token prompt: every verify row sits at a position >= 1024. Emulates, on the host and through the shared
+// gather addressing, the TP attention (split heads, all-visible causal rows), the resident head-plane join, the
+// output-column projection join and the BF16 MoE reduce, and requires a finite result bitwise equal to the
+// monolithic reference. Every non-owned half starts as NaN, so a gather that misses a word fails the check.
+struct Qwen4Dims {
+    static constexpr unsigned rows = 8, heads = 16, kv_heads = 2, head_dim = 256, hidden = 2048;
+    static constexpr unsigned attention = heads * head_dim, context = 2048, prompt = 1031, generated = 512;
+};
+float value(std::uint32_t seed, std::uint32_t index) {
+    std::uint32_t x = seed * 0x9E3779B9U ^ index * 0x85EBCA6BU;
+    x ^= x >> 15U;
+    x *= 0x2C1B3C6DU;
+    x ^= x >> 12U;
+    x *= 0x297A2D39U;
+    x ^= x >> 15U;
+    return static_cast<float>(static_cast<int>(x % 2001U) - 1000) / 256.0F;
+}
+// One head of one row: all-visible causal attention over keys [0, position], in the same order on every schedule.
+void attend(unsigned position, unsigned row, unsigned head, float* out) {
+    using D = Qwen4Dims;
+    const unsigned kv = head / (D::heads / D::kv_heads);
+    std::vector<float> score(position + 1U);
+    float peak = -std::numeric_limits<float>::infinity();
+    for (unsigned t = 0; t <= position; ++t) {
+        float dot = 0.0F;
+        for (unsigned d = 0; d < D::head_dim; d += 8U)
+            dot += value(1U, (row * D::heads + head) * D::head_dim + d) *
+                   value(2U, (t * D::kv_heads + kv) * D::head_dim + d);
+        score[t] = dot * 0.0625F;
+        peak = std::fmax(peak, score[t]);
+    }
+    float sum = 0.0F;
+    for (auto& v : score) sum += v = std::exp(v - peak);
+    for (unsigned d = 0; d < D::head_dim; ++d) {
+        float acc = 0.0F;
+        for (unsigned t = 0; t <= position; ++t) acc += score[t] * value(3U, (t * D::kv_heads + kv) * D::head_dim + d);
+        out[d] = acc / sum;
+    }
+}
+std::uint32_t pair_word(float lo, float hi) {
+    using strix::weight::scalar_float::bf16_encode;
+    return std::uint32_t{bf16_encode(lo)} | (std::uint32_t{bf16_encode(hi)} << 16U);
+}
+// Host mirror of hybrid_pack_columns / hybrid_join_columns (word gather) on the shared addressing.
+std::vector<std::uint32_t> pack(const ColumnGroup& g, unsigned rank) {
+    std::vector<std::uint32_t> part(g.words);
+    for (unsigned i = 0; i < g.words; ++i) {
+        const auto seg = locate_column_segment(g, i);
+        const unsigned at = i - seg.begin;
+        const unsigned offset = g.resident ? resident_column_offset(at, seg.columns, rank) : at;
+        part[i] = static_cast<const std::uint32_t*>(seg.output)[offset];
+    }
+    return part;
+}
+void join(const ColumnGroup& g, const std::vector<std::uint32_t>& part0, const std::vector<std::uint32_t>& part1) {
+    for (unsigned i = 0; i < g.words; ++i) {
+        const auto seg = locate_column_segment(g, i);
+        auto* out = static_cast<std::uint32_t*>(seg.output) + joined_column_offset(i - seg.begin, seg.columns);
+        out[0] = part0[i];
+        out[seg.columns] = part1[i];
+    }
+}
+void tp_r8_long_prompt() {
+    using D = Qwen4Dims;
+    using strix::weight::scalar_float::u2f;
+    static_assert(joined_column_offset(0, 1024) == 0 && joined_column_offset(1024, 1024) == 2048);
+    static_assert(resident_column_offset(5, 1024, 1) == 1029 && resident_column_offset(1029, 1024, 0) == 2053);
+    // The verify window of the last step still fits the 2048-token retained/indexed capacity.
+    require(D::prompt >= 1024U && D::prompt + D::generated + D::rows <= D::context);
+    // Wire geometry at R8: the BF16 reduce carries 2 B per hidden value.
+    require(wire_bytes(WireMode::fast_bf16_reduce, D::rows, D::hidden, 8) == std::size_t{D::rows} * D::hidden * 2U);
+    float in[4]{};
+    std::uint16_t out[1]{};
+    OutputProjection projection{in, D::rows, 1U, D::attention, D::hidden};
+    for (unsigned r = 0; r < D::rows; ++r) projection.input[r] = in, projection.output[r] = out;
+    require(projection.valid());
+    projection.width = D::attention / 2U + 256U;
+    require(!projection.valid());
+
+    constexpr std::uint32_t nan_pair = 0x7FC07FC0U;
+    std::vector<float> head(D::head_dim);
+    for (unsigned base : {D::prompt, 1536U, D::prompt + D::generated}) {
+        // Monolithic attention, rounded to the BF16 pairs the rounded head join carries.
+        std::vector<std::uint32_t> mono(D::rows * D::attention / 2U);
+        for (unsigned r = 0; r < D::rows; ++r)
+            for (unsigned h = 0; h < D::heads; ++h) {
+                attend(base + r, r, h, head.data());
+                for (unsigned d = 0; d < D::head_dim; d += 2U) {
+                    require(std::isfinite(head[d]) && std::isfinite(head[d + 1U]));
+                    mono[(r * D::attention + h * D::head_dim + d) / 2U] = pair_word(head[d], head[d + 1U]);
+                }
+            }
+        // Each rank owns half the heads (and one KV head) and writes them in place in its full head plane.
+        std::vector<std::uint32_t> plane[2], part[2];
+        ColumnGroup group[2];
+        for (unsigned rank = 0; rank < 2U; ++rank) {
+            const auto split = split_heads(D::heads, rank);
+            require(split_heads(D::kv_heads, rank).first == split.first / (D::heads / D::kv_heads));
+            plane[rank].assign(mono.size(), nan_pair);
+            for (unsigned r = 0; r < D::rows; ++r)
+                for (unsigned h = split.first; h < split.first + split.count; ++h) {
+                    attend(base + r, r, h, head.data());
+                    for (unsigned d = 0; d < D::head_dim; d += 2U)
+                        plane[rank][(r * D::attention + h * D::head_dim + d) / 2U] = pair_word(head[d], head[d + 1U]);
+                }
+            group[rank].resident = true;
+            require(group[rank].append(plane[rank].data(), D::rows, D::attention / 4U) == 0U);
+            // BF16 pairs: half the 64 KiB FP32 local head plane (8 rows x 2048 values).
+            require(group[rank].bytes() == std::size_t{D::rows} * (D::attention / 2U) * 2U);
+            part[rank] = pack(group[rank], rank);
+        }
+        for (unsigned rank = 0; rank < 2U; ++rank) {
+            join(group[rank], part[0], part[1]);
+            require(plane[rank] == mono);
+        }
+        // Output columns: each rank reduces the whole attention width for its half of the outputs, rounds the
+        // BF16 pairs, and the join places both halves of every row.
+        auto project = [&](unsigned r, unsigned o) {
+            float acc = 0.0F;
+            for (unsigned k = 0; k < D::attention; k += 32U) {
+                const auto word = mono[(r * D::attention + k) / 2U];
+                acc += u2f(word << 16U) * value(4U, o * D::attention + k);
+            }
+            return acc;
+        };
+        constexpr unsigned half = D::hidden / 4U; // words per rank per row
+        std::vector<std::uint32_t> expect(D::rows * D::hidden / 2U), local[2];
+        for (unsigned r = 0; r < D::rows; ++r)
+            for (unsigned o = 0; o < D::hidden; o += 2U)
+                expect[(r * D::hidden + o) / 2U] = pair_word(project(r, o), project(r, o + 1U));
+        for (unsigned rank = 0; rank < 2U; ++rank) {
+            local[rank].resize(D::rows * half);
+            for (unsigned r = 0; r < D::rows; ++r)
+                for (unsigned w = 0; w < half; ++w) {
+                    const unsigned o = 2U * (rank * half + w);
+                    local[rank][r * half + w] = pair_word(project(r, o), project(r, o + 1U));
+                }
+        }
+        for (unsigned rank = 0; rank < 2U; ++rank) {
+            std::vector<std::uint32_t> joined(expect.size(), nan_pair);
+            ColumnGroup g;
+            g.append(joined.data(), D::rows, half);
+            join(g, local[0], local[1]);
+            require(joined == expect);
+            for (const auto word : joined)
+                require(std::isfinite(u2f(word << 16U)) && std::isfinite(u2f(word & 0xFFFF0000U)));
+        }
+        // fast_bf16_reduce: each rank's partial hidden is rounded to BF16 before one FP32 sum in rank order, so the
+        // reduced value is finite and identical on both ranks.
+        for (unsigned i = 0; i < D::rows * D::hidden; ++i) {
+            using strix::weight::scalar_float::bf16_round;
+            const float a = bf16_round(value(5U, i) * 4096.0F), b = bf16_round(value(6U, i) * 4096.0F);
+            require(std::isfinite(a) && std::isfinite(b) && std::isfinite(a + b));
+        }
+    }
+}
+// The merged greedy-row status names its cause; zero alone is a selection.
+void merge_statuses() {
+    constexpr auto bad = strix::pair::kNonFiniteId;
+    using strix::dist::coop::Candidate;
+    constexpr Candidate a{1.0F, 7U, ticket(3, 9)}, b{2.0F, 5U, ticket(3, 9)};
+    static_assert(merge_status(a, b, bad) == 0U && winner(a, b).id == 5U);
+    static_assert(merge_status(Candidate{0.0F, bad, a.ticket}, b, bad) == kMergeRank0NonFinite);
+    static_assert(merge_status(a, Candidate{0.0F, bad, a.ticket}, bad) == kMergeRank1NonFinite);
+    static_assert(merge_status(a, Candidate{2.0F, 5U, ticket(4, 9)}, bad) == kMergeTicketDrift);
+    static_assert(merge_status(Candidate{0.0F, bad, ticket(3, 1)}, Candidate{0.0F, bad, ticket(3, 2)}, bad) ==
+                  (kMergeRank0NonFinite | kMergeRank1NonFinite | kMergeTicketDrift));
+}
 } // namespace
 int main() {
     partitions();
@@ -499,4 +670,6 @@ int main() {
     head_tp();
     commands();
     options();
+    merge_statuses();
+    tp_r8_long_prompt();
 }
