@@ -18,6 +18,40 @@ inline constexpr std::uint16_t moe_route_bf16_bits(std::uint32_t bits) {
 inline constexpr std::uint64_t moe_route_row_bytes(unsigned width, unsigned top_k, bool bf16) {
     return std::uint64_t{width} * top_k * (bf16 ? sizeof(std::uint16_t) : sizeof(float));
 }
+// Packed slot writes of the WMMA down epilogues (f16x down, GSQ, rot-lut). Lane l (l16 = l % 16) of a half-wave holds
+// the dots of columns l16 and l16 + 16 of a 32-column group for one row. Two 16-bit stores per lane leave each store
+// instruction 32 bytes per row (half the FP32 image's 64), so BF16 slots issued as many store instructions as FP32 for
+// half the bytes. The pair rule packs one 32-bit word per lane instead: an even lane 2m stores columns 2m, 2m + 1 (its
+// low dot and its odd neighbour's low dot); the odd lane 2m + 1 stores columns 16 + 2m, 17 + 2m (its even neighbour's
+// high dot and its own high dot). One exchange with lane l ^ 1, one dword store: 64 contiguous bytes per row per
+// instruction, the same BF16 bits at the same slot columns as the 16-bit stores.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr unsigned moe_route_bf16_pair_column(unsigned lane16) {
+    return (lane16 & 1U) != 0U ? lane16 + 15U : lane16;
+}
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr std::uint16_t moe_route_bf16_pair_send(unsigned lane16, std::uint16_t low, std::uint16_t high) {
+    return (lane16 & 1U) != 0U ? low : high;
+}
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr std::uint32_t moe_route_bf16_pair_word(unsigned lane16, std::uint16_t low, std::uint16_t high,
+    std::uint16_t partner) {
+    return (lane16 & 1U) != 0U ? (std::uint32_t{partner} | (std::uint32_t{high} << 16U)) :
+        (std::uint32_t{low} | (std::uint32_t{partner} << 16U));
+}
+// Element c of an even slot column pair is the low half of the little-endian word.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr std::uint16_t moe_route_bf16_pair_half(std::uint32_t word, unsigned element) {
+    return static_cast<std::uint16_t>(element != 0U ? word >> 16U : word & 0xffffU);
+}
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __device__ __forceinline__ float moe_route_bf16_load(const std::uint16_t* base, std::uint64_t slot_column) {
     return __uint_as_float(static_cast<std::uint32_t>(base[slot_column]) << 16U);
@@ -27,6 +61,25 @@ __device__ __forceinline__ float moe_route_bf16_store(std::uint16_t* base, std::
     const auto bits = moe_route_bf16_bits(__float_as_uint(dot));
     base[slot_column] = bits;
     return __uint_as_float(static_cast<std::uint32_t>(bits) << 16U);
+}
+// Both elements of an even slot column pair with one 32-bit load (the two 16-bit loads of moe_route_bf16_load, same
+// values). Requires slot_column even and a 4-byte aligned base, as every merge's 2p column is.
+__device__ __forceinline__ float2 moe_route_bf16_load_pair(const std::uint16_t* base, std::uint64_t slot_column) {
+    const std::uint32_t word = *reinterpret_cast<const std::uint32_t*>(base + slot_column);
+    return make_float2(__uint_as_float(word << 16U), __uint_as_float(word & 0xffff0000U));
+}
+#endif
+#if defined(__HIPCC__)
+// The pair rule above on a wave32 half: low / high are the dots of columns group + lane16 and group + lane16 + 16 of one
+// row. Lane lane16 ^ 1 must be active with the same row and group (every caller's row index depends only on the
+// half-wave), and group must be even. quad_perm [1,0,3,2] is the l ^ 1 exchange.
+__device__ __forceinline__ void moe_route_bf16_store_pair(std::uint16_t* base, std::uint64_t group, unsigned lane16,
+    float low, float high) {
+    const std::uint16_t lo = moe_route_bf16_bits(__float_as_uint(low)), hi = moe_route_bf16_bits(__float_as_uint(high));
+    const auto send = static_cast<int>(moe_route_bf16_pair_send(lane16, lo, hi));
+    const auto partner = static_cast<std::uint16_t>(static_cast<unsigned>(__builtin_amdgcn_update_dpp(0, send, 0xb1, 0xf, 0xf, false)));
+    *reinterpret_cast<std::uint32_t*>(base + group + moe_route_bf16_pair_column(lane16)) =
+        moe_route_bf16_pair_word(lane16, lo, hi, partner);
 }
 #endif
 inline bool moe_route_bf16_environment_requested(const char* request, const char* baseline, const char* defaults) {

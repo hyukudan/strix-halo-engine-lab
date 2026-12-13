@@ -48,6 +48,13 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
     __shared__ __attribute__((aligned(16))) std::uint16_t Vs[Wide ? 1U : C * kSQ];
     __shared__ float2 Gs[C];
     static_assert(C * kSQ * sizeof(float) <= sizeof(qk_raw));
+    // Residency is the plan's (gated_delta_chunk_plan.hpp, scan_grid): its LDS bytes are these arrays and its waves per
+    // SIMD target is the attribute above. One CTA per value head is the admitted grid: the row epilogue's norm needs
+    // all 128 columns in one CTA, and a column split would exceed the WGPs' LDS residency (see scan_grid).
+    static_assert(sizeof(qk_raw) + sizeof(KTs) + sizeof(Ts32) + sizeof(Ps32) + sizeof(Vs) + sizeof(Gs) ==
+        chunk_plan::scan_lds_bytes<C>());
+    static_assert(chunk_plan::scan_waves_per_simd_target<C>() == (Wide ? 4U : 6U));
+    static_assert(chunk_plan::scan_threads == 256U && chunk_plan::scan_head_dim == kD && chunk_plan::scan_q_stride == kSQ);
     static_assert(!Wide || 2U * PackedPlane * sizeof(_Float16) <= sizeof(qk_raw));
     auto* Qs = reinterpret_cast<_Float16*>(qk_raw);
     auto* Ks = Qs + C * kSQ;
