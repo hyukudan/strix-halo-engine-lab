@@ -140,6 +140,27 @@ int main() {
     expect(!qmd::defer_final_priming(true, 0, 8192, 8192, false, true, false, false), "batch");
     expect(!qmd::defer_final_priming(true, 0, 8192, 8192, false, false, true, false), "state export");
     expect(!qmd::defer_final_priming(true, 0, 8192, 8192, false, false, false, true), "earlier priming in flight");
+    // Tail stash scope (STRIX_MTP_PRIME_TAIL_STASH): a unit of the block owner never stashes; by default only the chain of
+    // a single-pass prompt is hidden; mode 2 adds the last block of a multi-block prompt; a tail's own chain never counts.
+    {
+        using qmd::TailStash;
+        static_assert(qmd::tail_stash_mode(-1) == TailStash::off && qmd::tail_stash_mode(0) == TailStash::off);
+        static_assert(qmd::tail_stash_mode(1) == TailStash::single_pass && qmd::tail_stash_mode(2) == TailStash::last_block &&
+                      qmd::tail_stash_mode(7) == TailStash::last_block);
+        for (const auto mode : {TailStash::off, TailStash::single_pass, TailStash::last_block})
+            for (std::uint64_t units = 0; units < 4; ++units)
+                for (const bool chain_block : {false, true}) {
+                    expect(!qmd::tail_stash_admit(mode, true, chain_block, units), "a block-owner unit never stashes");
+                    if (!chain_block) expect(!qmd::tail_stash_admit(mode, false, false, units), "a tail unit's chain is never hidden");
+                    if (mode == TailStash::off) expect(!qmd::tail_stash_admit(mode, false, chain_block, units), "off");
+                }
+        // The measured plans at 11,664 tokens: single pass 11520 | 64 64 16, two blocks 8192 3328 | 64 64 16.
+        expect(qmd::tail_stash_admit(TailStash::single_pass, false, true, 1), "single pass: tails hide the one long chain");
+        expect(!qmd::tail_stash_admit(TailStash::single_pass, true, true, 2), "two blocks: the partial block is not a tail");
+        expect(!qmd::tail_stash_admit(TailStash::single_pass, false, true, 2), "two blocks: tails keep the incumbent by default");
+        expect(qmd::tail_stash_admit(TailStash::last_block, false, true, 2), "mode 2: tails after the last block");
+        expect(!qmd::tail_stash_admit(TailStash::last_block, true, true, 2), "mode 2: still never a block-owner unit");
+    }
     // Order and frontier: blocks of `t` rows over `n` positions; block k primes the pairs (previous held row or none, rows
     // 0..rows-2) inline except the last block, whose call is recorded. After the prompt the primed frontier plus the deferred
     // rows reaches n - 1 whether or not the last block is deferred; the deferred call primes exactly the rows that follow the

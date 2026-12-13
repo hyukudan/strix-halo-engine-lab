@@ -35,6 +35,8 @@ Removal candidates, not proven dead.
 - `STRIX_CUDA_MOE_ADAPTIVE_ROWS`
 - `STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST`
 - `STRIX_CUDA_MOE_BLOCK_SCALED_TRACE`
+- `STRIX_CUDA_NVFP4_PACK_ROWS`
+- `STRIX_CUDA_NVFP4_SKIP_PADDING`
 - `STRIX_CUDA_PACKED_DECODE_ATTENTION`
 - `STRIX_CUDA_PROGRAM_PDL`
 - `STRIX_CUDA_ROUTE_TOPK`
@@ -315,6 +317,8 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_NVFP4_ROWS64` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_WIDE_NATIVE_TILE` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_CUDA_NVFP4_PACK_ROWS` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_NVFP4_SKIP_PADDING` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_PACKED_DECODE_ATTENTION` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_PAGED_QKV_PROBE` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_CUDA_PREPARED_FLASH_SWZ4` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1558,7 +1562,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_PRIME_BATCH` | integer | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_MTP_PRIME_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_MTP_PRIME_TAIL_STASH` | flag | on | unclassified | `docs/toggles.md` |
+| `STRIX_MTP_PRIME_TAIL_STASH` | integer | site | unclassified | `docs/toggles.es.md` |
 | `STRIX_MTP_PRIME_VALIDATE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_PROFILE_DRAFT_Q4` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_PROFILE_DRAFT_VOCAB` | flag | on | unclassified | **UNDOCUMENTED** |

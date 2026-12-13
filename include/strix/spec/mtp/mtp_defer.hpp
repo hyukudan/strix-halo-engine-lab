@@ -71,6 +71,28 @@ constexpr bool defer_final_priming(bool enabled, std::uint64_t first, std::uint3
     return defer_block(enabled, first, rows, position) && rows > 0 && !has_cache && !batch && !export_state && !earlier_priming_in_flight;
 }
 
+// Tail stash scope (the HIP bridge's STRIX_MTP_PRIME_TAIL_STASH): which in-flight predictor chain a finishing tail unit may
+// stay behind instead of waiting for it. A stashed unit's rows are primed later as one synchronous chain, so the stash
+// only pays when the chain it hides is much longer than the stash itself.
+//   off          0: every unit waits for the previous unit's rows (the incumbent).
+//   single_pass  1 (default): only the chain of a prompt whose block part ran as ONE unit of the block owner (a single
+//                pass: one chain as long as the prompt, which the first tail unit cannot hide).
+//   last_block   2: also the chain of the last block-owner unit of a multi-block prompt.
+// Never a unit of the block owner itself (a T block or a partial / merged block on it): such a unit is as long as a chain
+// and its rows must keep building behind the units that follow it. Receipt (Qwen4-35B-A3B, 11,664 tokens, gfx1151): a
+// row-count-only rule stashed the 3,328-row partial block of the two-block prompt and primed 3,392 rows synchronously.
+enum class TailStash : std::uint8_t { off = 0, single_pass = 1, last_block = 2 };
+constexpr TailStash tail_stash_mode(int value) noexcept {
+    return value <= 0 ? TailStash::off : value == 1 ? TailStash::single_pass : TailStash::last_block;
+}
+// unit_on_block_owner: the finishing unit ran on the block (T) owner. chain_on_block_owner: the in-flight chain was
+// submitted by a unit of the block owner. block_owner_units: units of the block owner this prompt has run so far.
+constexpr bool tail_stash_admit(TailStash mode, bool unit_on_block_owner, bool chain_on_block_owner,
+                                std::uint64_t block_owner_units) noexcept {
+    if (mode == TailStash::off || unit_on_block_owner || !chain_on_block_owner) return false;
+    return mode == TailStash::last_block || block_owner_units == 1U;
+}
+
 // The predictor frontier invariant of a prompt: the source rows primed so far plus the rows still deferred (each source row
 // is followed by its successor token) reach the last prompt position. Checked at the end of the prompt, before any draft.
 constexpr bool prompt_frontier_reached(std::uint64_t primed_frontier, std::uint64_t deferred_rows, std::uint64_t position) noexcept {
