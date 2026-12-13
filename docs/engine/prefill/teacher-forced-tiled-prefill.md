@@ -252,6 +252,20 @@ the model policy. Invalid ranges decline W4A4. The example leaves layers
 both ranks. Each changed layer set needs its own gate v2 and timing
 receipts. W4A4 remains off by default in every tier.
 
+`STRIX_DS41_W4A4_WEIGHT` (default `policy`) selects the weight image rule of
+those layers. `policy` keeps the model's `[moe.a4_policy]` rule (`mse_clip`).
+`mse_s16` takes the 16-level rule of `src/core/iu4a4_rot.hpp` (contract
+`dense-iu4a4-rot-v3`). Weight codes use the whole signed nibble `[-8, 7]`,
+and each block's step carries the sign that puts level -8 on either tail.
+Per clip ratio the search tries the `mse_clip` step and both signed `amax / 8`
+steps, so no block error exceeds the `mse_clip` image's. Only the step search
+and the code clamp of the encode change. The kernels, the integer bounds
+(`|code product| <= 56`) and the activation side stay the same. On Gaussian
+(rotated) blocks the weight error is 16 % lower in squared terms. The rule is
+read once per process, and two ranks vote it with the D1 fingerprint. The
+summary line names it (`weight=`). It changes bits and needs its own gate v2
+receipt.
+
 `STRIX_DS41_W4A4_CACHE_LAYERS` (default `auto`; `N`, or `0` to encode
 every prompt) keeps the codes of the first W4A4 layers of a run resident
 between prompts. It acts only while W4A4 is active

@@ -39,6 +39,14 @@ int main() {
     const auto extra = cache::a8_layers("1-3,36-38");
     expect(extra && cache::a8_layers("38,36-37,1,1-3") == extra, "extra A8 ranges canonicalize");
     expect(cache::a8_layers("") == 0U && cache::a8_layers("none") == 0U, "no additional A8 layers by default");
+    {  // STRIX_DS41_W4A4_WEIGHT: unset keeps the policy rule; the one other word is mse_s16; any other word is refused
+        const char* set = strix::envcfg::lookup_unrecorded("STRIX_DS41_W4A4_WEIGHT");
+        const bool s16 = cache::weight_s16();
+        expect(set == nullptr || set[0] == 0 ? !s16 : s16 == (std::string_view(set) == "mse_s16"), "weight rule follows the switch");
+        expect(cache::kPolicy.gate_up.weight == strix::lowprec::a4::WeightRule::mse_clip && cache::kPolicy.down.weight ==
+                   strix::lowprec::a4::WeightRule::mse_clip,
+               "the policy rule (what `policy` keeps) is mse_clip");
+    }
     const auto middle = cache::layer_bits(cache::layer_mask(full, 8192U, extra.value_or(0U)));
     expect(middle == (std::uint64_t{0xFFFFFFFFU} << 4U), "quality arm only admits the middle layers");
     const auto shifted = cache::layer_bits(cache::layer_mask(full, 8192U, cache::a8_layers("1-6").value()));
