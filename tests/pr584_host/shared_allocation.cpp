@@ -111,15 +111,16 @@ void run(unsigned rows, unsigned window_) {
     auto* codes = a8.data();
     auto* deltas = scales.data();
     auto* slots = out.data() + 1U;
-    Dev<unsigned> plan_(1U), status_(2U);
-    Dev<std::uint8_t> workspace_(1U);
+    Dev<unsigned> status_(2U);
+    unsigned plan[1]{};
+    std::uint8_t workspace[1]{};
     constexpr unsigned layer = 1U;
-    routed::Trace owned_{ids, codes, deltas, slots, status_.p + layer};
+    routed::Trace owned{ids, codes, deltas, slots, status_.p + layer};
     constexpr float limit = 0.0F;
     constexpr int image = 0;
     hipStream_t st = nullptr;
 #include "w4a4_slices.inc"
-    require(owned_.rows == rows && owned_.calls == (rows + window_ - 1U) / window_, "slices did not cover the pass");
+    require(owned.rows == rows && owned.calls == (rows + window_ - 1U) / window_, "slices did not cover the pass");
     require(out.front() == -1.0F && out.back() == -1.0F &&
             std::all_of(out.begin() + 1, out.end() - 1, [](float v) { return v == 1.0F; }), "slice overrun or hole");
 }

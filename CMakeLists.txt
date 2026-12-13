@@ -9380,7 +9380,7 @@ endif()
 if(STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_ds41_device_prefill STATIC src/hip_deepseek41_prefill.hip)
     target_link_libraries(strix_ds41_device_prefill PUBLIC strix_ds41_xport strix_ds41_device_forward strix_ds41_prefill_hip strix_ds41_layer_hip
-        strix_ds41_attention_hip strix_dist PRIVATE strix_tiled_core)
+        strix_ds41_attention_hip strix_dist PRIVATE strix_tiled_core strix_exec)
     target_include_directories(strix_ds41_device_prefill PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     set_target_properties(strix_ds41_device_prefill PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_compile_options(strix_ds41_device_prefill PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off

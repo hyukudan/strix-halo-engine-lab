@@ -181,7 +181,7 @@ struct PrefillMoeInputs {
 class PrefillMoe {
 public:
     PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, std::uint32_t experts, std::uint32_t split,
-               std::uint32_t chunk_rows, std::uint32_t first = 0, std::uint32_t end = 0);
+               std::uint32_t chunk_rows, std::uint32_t first = 0, std::uint32_t end = 0, std::uint64_t slot_workspace = 0U);
     ~PrefillMoe();
     PrefillMoe(const PrefillMoe&) = delete;
     PrefillMoe& operator=(const PrefillMoe&) = delete;
@@ -194,6 +194,12 @@ public:
     // written to raw_slots() (row * top_k + slot, `hidden` floats each, at most chunk_rows rows, unweighted); this builds the
     // routes' combine order for `in` (rows <= chunk_rows, a view of one chunk) and runs the same combine on them. Every expert.
     [[nodiscard]] float* raw_slots() noexcept { return raw_; }
+    // Exclusive to the slot pass. Raw outputs and packed joint inputs stay live
+    // outside this range. The next A8 pass or combine overwrites its contents.
+    [[nodiscard]] std::uint8_t* slot_workspace() noexcept { return static_cast<std::uint8_t*>(memory_); }
+    [[nodiscard]] std::uint64_t slot_workspace_bytes() const noexcept { return slot_workspace_bytes_; }
+    [[nodiscard]] bool has_joint() const noexcept { return joint_ != nullptr; }
+    void reserve_joint();
     void enqueue_combine_slots(const PrefillMoeInputs& in, float* y, void* stream);
     // ... or the half sum of its rows (requires the owned range to be exactly that half).
     void enqueue_half(const PrefillMoeInputs& in, std::uint32_t chunk, std::uint32_t half, float* out, void* stream);
@@ -240,7 +246,7 @@ private:
     [[nodiscard]] const float* down_deltas() const noexcept { return pad_deltas_ ? pad_deltas_ : act_deltas_; }
     PrefillMoeWeights w_;
     std::uint32_t top_k_, experts_, split_, chunk_rows_, first_, end_;
-    std::uint64_t scratch_bytes_ = 0;
+    std::uint64_t scratch_bytes_ = 0, slot_workspace_bytes_ = 0;
     double window_mean_ = 5.0;
     bool select_hist_ = true;
     void* memory_ = nullptr;

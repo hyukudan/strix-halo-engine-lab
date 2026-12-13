@@ -905,7 +905,7 @@ void PrefillMoe::pad_activations(std::uint32_t rows, void* stream) {
 }
 
 PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, std::uint32_t experts, std::uint32_t split,
-                       std::uint32_t chunk_rows, std::uint32_t first, std::uint32_t end)
+                       std::uint32_t chunk_rows, std::uint32_t first, std::uint32_t end, std::uint64_t slot_workspace)
     : w_(weights), top_k_(top_k), experts_(experts), split_(split), chunk_rows_(chunk_rows), first_(first), end_(end ? end : experts) {
     if (top_k == 0U || top_k > 16U || experts == 0U || chunk_rows == 0U || first_ >= end_ || end_ > experts || !w_.gate || !w_.up ||
         !w_.down || w_.hidden == 0U || w_.inter == 0U || (w_.down_width != 0U && (w_.down_width < w_.inter || w_.down_width % 32U != 0U)))
@@ -914,7 +914,9 @@ PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, st
     const std::uint64_t owned = end_ - first_;
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW_MEAN"); v && *v) window_mean_ = std::strtod(v, nullptr);
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_SELECT"); v && *v) select_hist_ = std::strcmp(v, "mean") != 0;
-    const auto layout = prefill_moe_layout(chunk_rows, top_k, static_cast<std::uint32_t>(owned), w_.hidden, w_.inter, w_.down_width);
+    const auto layout = prefill_moe_layout(chunk_rows, top_k, static_cast<std::uint32_t>(owned), w_.hidden, w_.inter, w_.down_width,
+                                           slot_workspace);
+    slot_workspace_bytes_ = layout.o_raw;
     const bool pad = w_.down_width != w_.inter;
     scratch_bytes_ = layout.bytes;
     check(hipMalloc(&memory_, layout.bytes), "prefill MoE scratch");
@@ -1090,6 +1092,9 @@ void PrefillMoe::half_from_slots(const PrefillMoeInputs& in, std::uint32_t half,
     route_order(in.ids, in.rows, stream);
     half_rows(in.weights, 0U, in.rows, half, out, stream);
 }
+void PrefillMoe::reserve_joint() {
+    if (!joint_) check(hipMalloc(&joint_, prefill_joint_layout(chunk_rows_, top_k_, w_.hidden).bytes), "prefill MoE joint scratch");
+}
 void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillMoeInputs& own, std::uint32_t half, float* out_peer,
                                     float* out_own, void* stream, void* peer_done, const SlotPass* slot_pass) {
     const bool covers = half == 0U ? first_ == 0U && end_ == split_ : first_ == split_ && end_ == experts_;
@@ -1099,7 +1104,7 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
     const auto queue = static_cast<hipStream_t>(stream);
     const std::uint64_t H = w_.hidden, G = w_.hidden / 32U, K = top_k_;
     const auto [codes_at, deltas_at, ids_at, weights_at, total] = prefill_joint_layout(chunk_rows_, top_k_, w_.hidden);
-    if (!joint_) check(hipMalloc(&joint_, total), "prefill MoE joint scratch");
+    reserve_joint();
     auto* base = static_cast<unsigned char*>(joint_);
     PrefillMoeInputs j;
     j.codes = reinterpret_cast<const std::int8_t*>(base + codes_at);

@@ -344,6 +344,22 @@ void auto_rows() {
     expect(sc::auto_prefill_rows(49152, t, 32768U) == 32768U, "auto rows: the whole-prompt band holds 32768 rows when they fit");
     expect(sc::auto_piece_rows(32768U) == 16384U && sc::auto_piece_rows(8192U) == 8192U, "auto rows: default pieces stay <= 16384");
     expect(sc::auto_prefill_rows(36864, t, 32768U) == 32768U, "auto rows: context 36864 holds a 32768-row whole prompt");
+    {
+        auto split = t;
+        constexpr auto bytes = sc::prefill_piece_bytes(32768U, 36864U);
+        split.whole_row_savings = 1950ULL << 20U;
+        split.own_weights = 900ULL << 20U;
+        split.mem_available = split.own_weights + split.margin + bytes - split.whole_row_savings;
+        expect(sc::auto_prefill_rows(36864U, split, 32768U) == 32768U, "whole prompt fits at the exact split credit");
+        --split.mem_available;
+        expect(sc::auto_prefill_rows(36864U, split, 32768U) == 16384U, "one byte short cannot spend the margin");
+        split.whole_row_savings = bytes;
+        expect(sc::auto_prefill_rows(36864U, split, 32768U) == 16384U, "credit cannot erase all prompt storage");
+        split.device_free = split.margin + split.own_weights + sc::prefill_piece_bytes(16384U, 36864U) - 1U;
+        expect(sc::auto_prefill_rows(36864U, split, 32768U) == 8192U, "smaller pieces cannot spend the whole-prompt credit");
+        split.drafter = ~std::uint64_t{0};
+        expect(!sc::auto_prefill_rows(36864U, split, 32768U), "an overflowing reserve cannot admit any piece");
+    }
     expect(sc::auto_prefill_rows(49152, t, 16384U) == 16384U, "auto rows: a band inside the default pieces changes nothing");
     expect(sc::auto_prefill_rows(16384, t, 32768U) == 16384U, "auto rows: never above the context");
     t.wide_pieces = false;

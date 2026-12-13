@@ -92,34 +92,64 @@ int main() {
     expect(!cache::fits(7U * kGiB, kGiB, free_before) && cache::fits(7U * kGiB, kGiB, free_before + buffers),
            "check: freeing resident codes turns a decline into an admission");
 
-    // A long HTTP prompt after a short warm-up. The old common scratch is
-    // already resident. The replacement and the joint buffers must both fit.
-    constexpr unsigned base = 4096U, cap = 16384U;
-    const auto raw = [](unsigned n) { return strix::ds41::prefill_moe_layout(n, 6U, 192U, 5120U, 2304U, 0U).bytes; };
-    const auto joint = [](unsigned n) { return strix::ds41::prefill_joint_layout(n, 6U, 5120U).bytes; };
-    const auto pending = [](unsigned n) { return cache::pending_moe_bytes(base, base, n, 192U, 6U, 5120U, 2304U); };
-    const auto missing = [](unsigned n) { return 7U * kGiB + std::uint64_t{n} * 16384U; };
-    expect(pending(cap) == raw(cap) + joint(cap), "budget charges full replacement, not the delta");
-    expect(pending(base) == joint(base), "existing scratch need not be allocated again");
-    expect(cache::pending_moe_bytes(0U, base, cap, 192U, 6U, 5120U, 2304U) == raw(base) + pending(cap),
-           "cold admission counts base plus replacement");
-    expect(cache::pending_moe_bytes(cap, base, base, 192U, 6U, 5120U, 2304U) == joint(cap),
-           "retained wide scratch has a wide joint pass");
-    const auto plan = [&](std::uint64_t room) { return cache::plan_window(base, 1024U, cap, room, missing, pending); };
-    const auto exact_fit = missing(8192U) + pending(8192U);
-    expect(plan(exact_fit).rows == 8192U && plan(exact_fit).cache_budget == 0U, "shrink window before optional codes");
-    expect(plan(exact_fit - 1U).rows == 7168U, "one byte below the boundary picks the next smaller chunk");
-    expect(plan(missing(base) + pending(base) - 1U).rows == 0U, "insufficient minimum declines W4A4");
-    const auto roomy = plan(missing(cap) + pending(cap) + kGiB);
-    expect(roomy.rows == cap && roomy.cache_budget == kGiB, "ample capacity keeps the widest window");
-    expect(cache::plan_window(base, 1024U, cap, pending(base) - 1U, [](unsigned) { return 0U; }, pending).rows == 0U,
-           "warm admission rechecks future allocations even when all weights are held");
-    const auto huge = [](unsigned) { return ~std::uint64_t{0}; };
-    expect(cache::plan_window(base, 1024U, cap, ~std::uint64_t{0}, huge, pending).rows == 0U, "peak cannot overflow");
+    // At request time model, DSpark, KV and prefill storage are already
+    // resident. Neither their original size nor MemFree is another deduction.
+    const auto uma = [](std::uint64_t hip, std::uint64_t avail) {
+        return cache::Memory{hip, 128U * kGiB, {128U * kGiB, hm::kMiB, avail, true}, true};
+    };
+    expect(uma(16U * kGiB, 12U * kGiB).reserve() == 4U * kGiB, "UMA keeps the shared host floor");
+    expect(uma(16U * kGiB, 12U * kGiB).available() == 8U * kGiB &&
+           uma(12U * kGiB, 16U * kGiB).available() == 8U * kGiB, "both counters independently limit a shared allocation");
+    expect(cache::reserve_bytes(128U * kGiB, unread, true) == 8U * kGiB &&
+           cache::reserve_bytes(128U * kGiB, host(0U, 12U * kGiB), true) == 8U * kGiB &&
+           cache::reserve_bytes(128U * kGiB, tight, false) == 8U * kGiB, "no UMA relief with unknown totals or discrete GPU");
 
-    const auto tiny = cache::plan_window(1024U, 1024U, cap, missing(1024U) + pending(1024U), missing, pending);
-    expect(tiny.rows == 1024U && tiny.cache_budget == 0U && pending(1024U) == pending(base),
-           "W4A4 may slice a larger live raw slot buffer without shrinking the base A8 allocation");
+    constexpr unsigned base = 4096U, cap = 16384U, chunk = 1024U;
+    const auto layout = [](unsigned n, std::uint64_t prefix = 0U) {
+        return strix::ds41::prefill_moe_layout(n, 6U, 192U, 5120U, 2304U, 0U, prefix);
+    };
+    const auto joint = [](unsigned n) { return strix::ds41::prefill_joint_layout(n, 6U, 5120U).bytes; };
+    const auto original = layout(base);
+    // The W4A4 producer overwrites A8 routes and activations, never raw outputs
+    // needed by order/half sum. Smaller workspaces require no extra allocation.
+    expect(layout(base, original.o_raw).bytes == original.bytes && layout(base, 1U).o_raw == original.o_raw,
+           "A8 prefix is reused, including an exact fit");
+    const auto larger = layout(base, original.o_raw + 1U);
+    expect(larger.o_raw == original.o_raw + 256U && larger.o_raw % 256U == 0U &&
+           larger.bytes - larger.o_raw == std::uint64_t{base} * 6U * 5120U * 4U &&
+           larger.o_codes == original.o_codes && larger.o_sums == original.o_sums,
+           "slot prefix grows only by aligned excess, keeping every A8 offset and raw slot");
+    const cache::MoeStorage warm{base, original.o_raw, false};
+    expect(warm.pending(base, 1U, 192U, 6U, 5120U, 2304U, true) == joint(base), "only missing joint inputs charged");
+    expect(warm.pending(base, original.o_raw + 1U, 192U, 6U, 5120U, 2304U, true) == larger.bytes + joint(base),
+           "width alone never admits a too-small prefix, full replacement charged");
+    expect(warm.pending(cap, 0U, 192U, 6U, 5120U, 2304U, false) == layout(cap).bytes, "no joint on single rank");
+    expect(cache::MoeStorage{cap, larger.o_raw, true}.pending(base, larger.o_raw, 192U, 6U, 5120U, 2304U, true) == 0U,
+           "retained pass and joint have zero new cost");
+
+    const auto pending = [](unsigned n) { return std::uint64_t{n} * 65536U; };
+    const cache::StepTables cold{16U, 0U, 200U * hm::kMiB};
+    constexpr auto fixed = 3U * kGiB;
+    const auto plan = [&](std::uint64_t room) { return cache::plan_window(base, chunk, cap, room, fixed, cold, pending); };
+    const auto exact_fit = fixed + pending(8192U) + cold.bytes * cold.selected;
+    expect(plan(exact_fit).rows == 8192U && plan(exact_fit).tables == 16U && !plan(exact_fit).cache_budget,
+           "widest pass retaining every table before codes");
+    expect(plan(exact_fit - 1U).rows == 7168U, "one byte below boundary drops a chunk");
+    const auto min_fit = fixed + pending(chunk) + cold.bytes;
+    expect(plan(min_fit).rows == chunk && plan(min_fit).tables == 1U && !plan(min_fit - 1U).rows,
+           "minimum uses a single shared table and no second A8 scratch");
+    expect(plan(fixed + pending(base) + cold.bytes * 5U).tables == 5U, "keep partial step residency within budget");
+    const auto roomy = plan(fixed + pending(cap) + cold.bytes * cold.selected + kGiB);
+    expect(roomy.rows == cap && roomy.cache_budget == kGiB, "code images receive only surplus");
+    const auto huge = [](unsigned) { return ~std::uint64_t{0}; };
+    expect(!cache::plan_window(base, chunk, cap, ~std::uint64_t{0}, 1U, cold, huge).rows, "peak cannot wrap");
+    expect(!cache::plan_window(base, chunk, cap, ~std::uint64_t{0}, 0U, {}, pending).rows &&
+           !cache::plan_window(base, chunk, cap, ~std::uint64_t{0}, 0U, {3U, 4U, 1U}, pending).rows,
+           "empty or inconsistent residency refuses");
+    const auto reused = cache::plan_window(base, chunk, cap, 0U, 0U, {16U, 16U, cold.bytes}, [](unsigned) { return 0U; });
+    expect(reused.rows == cap && !uma(12U * kGiB, 3U * kGiB).above_floor() && !uma(2U * kGiB, 12U * kGiB).above_floor(),
+           "warm hit is still subject to the live floor");
+
     const cache::Vote fast{8192U, cap, 7U}, tight_rank{8192U, 3072U, 1U};
     const auto pair = cache::agree(fast, cache::Vote::unpack(tight_rank.word()), normal, normal);
     expect(pair.rows == 3072U && pair.codes == 1U && pair.threshold == 8192U &&

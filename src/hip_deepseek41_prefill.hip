@@ -41,6 +41,7 @@
 #include "strix/hip_ds41_formats.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_w4a4_cache.hpp"
+#include "strix/exec/arena.hpp"
 #include "strix/hip_ds41_layer.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 #include "strix/hip_ds41_rn_table.hpp"
@@ -64,6 +65,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <exception>
 #include <sstream>
 #include <string>
@@ -207,6 +209,10 @@ struct DirectLoader : strix::core::HipRangeWeightLoader {
 std::uint64_t row_bytes(ds41::WeightFormat f, std::uint32_t width) {
     return std::uint64_t{width} / ds41::block_elements(f) * ds41::block_bytes(f);
 }
+const char* expert_kind_tensor(const std::string& kind) {
+    return kind == "gate" ? "ffn_gate_exps.weight" : kind == "up" ? "ffn_up_exps.weight" : "ffn_down_exps.weight";
+}
+
 double seconds_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
@@ -216,6 +222,116 @@ double seconds_since(std::chrono::steady_clock::time_point t) {
 void clear_allocation_error() {
     const auto status = hipGetLastError();
     if (status != hipErrorOutOfMemory) check(status, "optional allocation");
+}
+
+// Layer-local views of the serial DS41 plan. Residuals, positions, cache
+// entries, index results, routes and x/y survive one or more boundaries and
+// stay outside. Only compact row-split W4A4 uses the shared arena planner.
+struct LayerTemps {
+    Dev<std::uint8_t> arena;
+    Dev<float> qr, kv, ckv, cscore, iq, iw, peer_kv, peer_ckv, peer_cscore;
+    Dev<std::int8_t> qcodes;
+    Dev<float> qdeltas;
+    Dev<std::int32_t> qsums;
+    Dev<float> q, o, o_low, y_own, y_other;
+    Dev<std::int8_t> ocodes, olcodes;
+    Dev<float> odeltas, oldeltas;
+    Dev<std::int32_t> osums, olsums;
+    Dev<std::uint8_t> erows;
+    Dev<float> emb, ekv;
+    Dev<std::uint32_t> pack_send, pack_recv;
+    Dev<std::int8_t> sh_codes;
+    Dev<float> sh_deltas;
+    Dev<std::int32_t> sh_sums;
+    Dev<float> scores, shared, half_own, half_other, half_recv;
+
+    ::strix::exec::ArenaPlan allocate_layer_temps(const ::strix::deepseek41::TargetModel& target,
+                                                 const ::strix::deepseek41::PrefillOptions& opts,
+                                                 ds41::w4a4_cache::RowStorage storage, unsigned banks, bool compact) {
+        namespace attn = ds41::attn;
+        const auto& c = target.config;
+        const std::size_t R = storage.exchange, C = opts.chunk_rows, H = c.hidden_size, I = c.moe_intermediate_size;
+        const std::size_t QA = c.q_lora_rank, QH = std::size_t{c.num_attention_heads} * c.head_dim;
+        const std::size_t OL = std::size_t{c.o_groups} * c.o_lora_rank, cols = target.engram.rows_per_token();
+
+        // Number phases in reverse to place the largest simultaneous outputs
+        // first. Lifetimes include both endpoints. Keep Dev's tail per view.
+        enum Phase : unsigned { sum, ffn, attention, engram };
+        std::vector<::strix::exec::BufferLifetime> views;
+        std::vector<std::function<void(std::uint8_t*)>> bind;
+        const auto temp = [&]<class U>(Dev<U>& view, std::size_t n, Phase first, Phase last) {
+            if (!compact) {
+                view = Dev<U>(n);
+                return;
+            }
+            views.push_back({static_cast<unsigned>(bind.size()), first, last, std::max<std::size_t>(n, 1U) * sizeof(U) + 256U});
+            bind.emplace_back([&view, n](std::uint8_t* p) { view = Dev<U>::borrow(p, n); });
+        };
+
+        // Host Engram read-ahead uses separate pinned storage. The device
+        // copies, lookup and projection all precede attention on the main stream.
+        temp(erows, C * cols * 264U, engram, engram);
+        temp(emb, C * cols * 256U, engram, engram);
+        temp(ekv, C * H * (c.hc_mult + 1U), engram, engram);
+        // Include all early q_b banks, peer exchange and attention lanes.
+        // Each joins the main stream before the router starts.
+        temp(qr, R * QA, attention, attention);
+        temp(qcodes, R * QA, attention, attention);
+        temp(qdeltas, R * QA / 32U, attention, attention);
+        temp(qsums, R * QA / 32U, attention, attention);
+        temp(kv, R * attn::kHeadDim, attention, attention);
+        temp(ckv, R * attn::kHeadDim, attention, attention);
+        temp(cscore, R * attn::kHeadDim, attention, attention);
+        temp(iq, R * attn::kIdxHeads * attn::kIdxDim, attention, attention);
+        temp(iw, R * attn::kIdxHeads, attention, attention);
+        temp(q, banks * C * QH, attention, attention);
+        temp(o, C * QH, attention, attention);
+        temp(ocodes, C * QH, attention, attention);
+        temp(odeltas, C * QH / 32U, attention, attention);
+        temp(osums, C * QH / 32U, attention, attention);
+        temp(o_low, C * OL, attention, attention);
+        temp(olcodes, C * OL, attention, attention);
+        temp(oldeltas, C * OL / 32U, attention, attention);
+        temp(olsums, C * OL / 32U, attention, attention);
+        temp(scores, R * c.n_routed_experts, ffn, ffn);
+        temp(sh_codes, R * I, ffn, ffn);
+        temp(sh_deltas, R * I / 32U, ffn, ffn);
+        temp(sh_sums, R * I / 32U, ffn, ffn);
+        temp(shared, R * H, sum, ffn);
+        if (opts.world == 2U) {
+            // The input gather can overlap the shared expert. Its unpack
+            // joins before the first half pass. The sum (including fused
+            // hc_post) reads all terms before the next layer starts.
+            temp(half_own, storage.local * H, sum, sum);
+            temp(half_other, storage.local * H, sum, sum);
+            if (opts.row_split) {
+                temp(half_recv, storage.local * H, sum, sum);
+                temp(peer_kv, R * attn::kHeadDim, attention, attention);
+                temp(peer_ckv, R * attn::kHeadDim, attention, attention);
+                temp(peer_cscore, R * attn::kHeadDim, attention, attention);
+                const auto words = std::max<std::size_t>(3U * attn::kHeadDim, H / 4U + H / 32U + 2U * c.num_experts_per_tok);
+                temp(pack_send, R * words, ffn, attention);
+                temp(pack_recv, R * words, ffn, attention);
+            }
+            if (opts.tp_attention) {
+                temp(y_own, C * H, attention, attention);
+                temp(y_other, C * H, attention, attention);
+            }
+        }
+        if (!compact) return {};
+        auto plan = ::strix::exec::Arena::plan(views);
+        arena = Dev<std::uint8_t>(plan.total_bytes);
+        for (const auto& a : plan.allocations) bind[a.lifetime.id](arena.p + a.offset);
+        return plan;
+    }
+};
+
+// Gate/up are one transaction. A failure leaves the existing pair intact.
+void reserve_shared_fast(Dev<float>& gate, Dev<float>& up, std::size_t elements) {
+    if (gate.n >= elements && up.n >= elements) return;
+    Dev<float> new_gate(elements), new_up(elements);
+    gate = std::move(new_gate);
+    up = std::move(new_up);
 }
 
 #include "hip_deepseek41_prefill_w4a4.inc"
@@ -352,6 +468,19 @@ bool prefill_o_b_one() {
 // STRIX_DS41_PREFILL_WINDOW_DRAIN (default 1; 0 off; bit 1 = drain the main stream and the lanes before a chunk's windows,
 // bit 2 = after them): host synchronisation at the points --timing synchronises at. Bit 1 alone holds the whole gain: with
 // the main stream drained, the lanes' wait on chunk_ready is already satisfied when their window launches are queued.
+std::uint32_t split_threshold(const PrefillOptions& options) {
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
+        return static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+    return options.split_min_rows;
+}
+
+ds41::w4a4_cache::RowStorage prefill_row_storage(const PrefillOptions& o, std::size_t total, std::uint32_t split_min) {
+    namespace gemm = ::strix::moe_core::expert_gemm;
+    const bool split = o.world == 2U && o.row_split;
+    const bool compact = split && !o.expert_tp && !o.group_members && gemm::override_from_env() == gemm::Override::w4a4;
+    return ds41::w4a4_cache::row_storage(total, o.window_rows, split_min, split, compact);
+}
+
 bool prefill_moe_pass_window() { return strix::envcfg::flag("STRIX_DS41_PREFILL_MOE_PASS_WINDOW", true, strix::EnvFlagMatch::exact); }
 // ds41-attn-bf16flash-v1 layers: q_b writes q's BF16 image after RoPE (query_op of the shared flash core; same bits,
 // half the q bytes). Default on (bitwise); STRIX_DS41_FAST_ATTN_Q16=0 keeps the FP32 q and the flash prologue.
@@ -435,7 +564,7 @@ struct PrefillGroupPlan {
     std::vector<prefill_plan::DenseRoute> dense;
 };
 
-struct DevicePrefill::Impl {
+struct DevicePrefill::Impl : LayerTemps {
     PrefillOptions options;
     TargetModel model;
     Plan plan;
@@ -481,7 +610,6 @@ struct DevicePrefill::Impl {
     std::uint32_t early_q_b_chunks = 1U, q_banks = 1U;
     bool staged_gather_allowed = true;  // not STRIX_DS41_PREFILL_STAGED_GATHER=0 (staged_gather also needs staged_half)
     PrefillOptions requested;           // the options the object was constructed with: the base apply_levers resolves from
-    Dev<std::uint32_t> pack_send, pack_recv;
     // sites run on the dense WMMA kernel instead of the batch kernel (STRIX_DS41_PREFILL_DENSE_SITES, comma list of
     // q_a, kv, q_b, o_a; default q_a,kv, faster on the dense kernel at 512 and 2048 rows; "none" = all on the batch
     // kernel; o_a: one dense call per o-group): both give the decode's bits
@@ -790,7 +918,7 @@ struct DevicePrefill::Impl {
     Dev<ds41::attn::RopeRow> lrope_window, lrope_comp, lrope_group;
     // row_split: the peer's rows received (K/V for the ring and the compressor, MoE input), the peer's half sums of
     // this rank's rows, the last row's head input
-    Dev<float> peer_kv, peer_ckv, peer_cscore, peer_xdeltas, peer_route_w, half_recv, h_peer;
+    Dev<float> peer_xdeltas, peer_route_w, h_peer;
     Dev<std::int8_t> peer_xcodes;
     Dev<std::uint32_t> peer_ids;
     std::uint32_t local_rows_done = 0;
@@ -805,10 +933,10 @@ struct DevicePrefill::Impl {
     Dev<ds41::HcMix> mix_attn, mix_ffn;
     Dev<float> mix_partial;
     Dev<std::uint32_t> hc_counters;  // enqueue_hc_site's counters, back at zero after every launch
-    Dev<float> x, qr, kv, ckv, cscore, iq, iw, y, shared, scores, route_w;
-    Dev<std::int8_t> xcodes, qcodes;
-    Dev<float> xdeltas, qdeltas;
-    Dev<std::int32_t> xsums, qsums;
+    Dev<float> x, y, route_w;
+    Dev<std::int8_t> xcodes;
+    Dev<float> xdeltas;
+    Dev<std::int32_t> xsums;
     Dev<std::uint32_t> ids;
     Dev<std::uint8_t> image_rows;
     // Embedding rows (set_embed_rows): the splice of the next run, the one of the run in progress, the device staging of
@@ -816,22 +944,9 @@ struct DevicePrefill::Impl {
     strix::session::EmbedSplice embed_next, embed_run;
     Dev<std::uint16_t> embed_stage;
     bool image_rows_set = false;
-    // per chunk of chunk_rows rows
-    Dev<float> q, o, o_low;
-    Dev<std::int8_t> ocodes, olcodes;
-    Dev<float> odeltas, oldeltas;
-    Dev<std::int32_t> osums, olsums;
-    Dev<std::uint8_t> erows;
-    Dev<float> emb, ekv;
-    // shared expert activations (every row)
-    Dev<std::int8_t> sh_codes;
-    Dev<float> sh_deltas;
-    Dev<std::int32_t> sh_sums;
     // FAST shared expert (ds41-shared-f16-v1): FP32 gate / up of one pass of at most kSharedFastRows rows (allocated on first use)
     Dev<float> sh_gate, sh_up;
     const unsigned fast_shared_min_rows = ds41::fast_profile::dense_min_rows();
-    // world 2: half sums of every row; TP attention: this rank's and the peer's wo_b K-half of a chunk
-    Dev<float> half_own, half_other, y_own, y_other;
     // head (last row)
     Dev<float> h, logits, quality_h, quality_logits;
     Dev<std::uint64_t> trace_hash;
@@ -878,9 +993,7 @@ struct DevicePrefill::Impl {
         moe_joint = v != nullptr && v[0] == '1';
         v = ::strix::levers::raw("STRIX_DS41_PREFILL_OVERLAP");
         overlap = !(v != nullptr && v[0] == '0');
-        split_min_rows = req.split_min_rows;
-        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
-            split_min_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+        split_min_rows = split_threshold(req);
         joint_max_rows = req.joint_max_rows;
         if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_JOINT_MAX_ROWS"); v != nullptr && *v != 0)
             joint_max_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
@@ -956,79 +1069,225 @@ struct DevicePrefill::Impl {
         }
         return r;
     }
-    // A row-split pass never exceeds the larger rank's alternating attention windows.
-    // Allocate to this request's largest possible MoE pass, subject to the CSR row bound.
+    [[nodiscard]] unsigned w4a4_rank_rows(unsigned rows, unsigned rank) const {
+        if (!distributed() || !options.row_split || rows < split_min_rows) return rows;
+        const auto w = options.window_rows;
+        const auto first = rows / (2U * w) * w + std::min(w, rows % (2U * w));
+        return rank == 0U ? first : rows - first;
+    }
+    [[nodiscard]] std::size_t engram_requests(unsigned local_rows) const {
+        const auto& e = model.engram;
+        const auto active = std::count_if(e.layer_ids.begin(), e.layer_ids.end(), [&](auto l) { return l < options.layers; });
+        return std::size_t{local_rows} * static_cast<std::size_t>(active) * e.rows_per_token();
+    }
+    // run_from builds the global hashes, local read requests and their row
+    // payload after admission. The pinned payload survives across requests.
+    [[nodiscard]] std::uint64_t pending_engram_bytes(unsigned rows) const {
+        const auto& e = model.engram;
+        const auto hash_count = (std::uint64_t{rows} + 1U) * e.layer_ids.size() * e.rows_per_token();
+        const auto requests = engram_requests(w4a4_rank_rows(rows, options.rank));
+        const auto payload = requests * ds41::engram_row_bytes;
+        const auto held = overlap ? engram_pinned_bytes : 0U;  // released before a larger allocation
+        return hash_count * sizeof(std::uint64_t) + requests * sizeof(ds41::EngramRowRequest) +
+               (payload > held ? payload - held : 0U);
+    }
+    // Rank zero owns the first alternating attention window, hence the larger pass.
     [[nodiscard]] unsigned w4a4_capacity(unsigned rows) const {
-        if (distributed() && options.row_split && rows >= split_min_rows) {
-            const auto w = options.window_rows;
-            rows = rows / (2U * w) * w + std::min(w, rows % (2U * w));
-        }
+        rows = w4a4_rank_rows(rows, 0U);
         const auto limit = 65535U / options.chunk_rows * options.chunk_rows;
         return std::min(limit, ds41::bounded_moe_window_rows(options.moe_chunk_rows, options.chunk_rows, rows,
             prefill_moe_window_cap(), prefill_moe_pass_window() && moe_window_auto, 0U));
     }
-    // Account for simultaneous allocations after model, drafter and service
-    // residency. Recheck even on a warm hit: a larger prompt can still need
-    // the common MoE scratch, or the host may now be under pressure.
+    // The MoE geometry and addresses are available before the vote. For streamed
+    // experts these are the two fixed slot addresses. Only dispatch reads them.
+    [[nodiscard]] ds41::PrefillMoeWeights moe_weights(unsigned layer) const {
+        const auto& c = model.config;
+        const auto weight = [&](const std::string& kind) -> const std::uint8_t* {
+            if (options.stream_experts) return slots[layer % 2U].kinds.at(kind).p;
+            return dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
+        };
+        ds41::PrefillMoeWeights w;
+        w.gate = weight("gate");
+        w.up = weight("up");
+        w.down = weight("down");
+        w.hidden = c.hidden_size;
+        w.inter = expert_tp ? ds41::expert_tp::half : c.moe_intermediate_size;
+        w.down_width = expert_tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U;
+        w.gate_row_bytes = row_bytes(ds41::WeightFormat::iq2_xxs, w.hidden);
+        w.down_row_bytes = expert_tp ? ds41::expert_tp::down_row_bytes : row_bytes(ds41::WeightFormat::q2_k, w.inter);
+        w.limit = static_cast<float>(c.swiglu_limit);
+        return w;
+    }
+    [[nodiscard]] std::unique_ptr<ds41::PrefillMoe> make_moe_scratch(const ds41::PrefillMoeWeights& w, unsigned rows,
+                                                                    std::uint64_t prefix = 0U) const {
+        const auto& c = model.config;
+        return std::make_unique<ds41::PrefillMoe>(w, c.num_experts_per_tok, c.n_routed_experts,
+            expert_tp ? c.n_routed_experts : plan.expert_split, rows, expert_first, expert_end, prefix);
+    }
+    [[nodiscard]] ds41::w4a4_cache::MoeStorage moe_storage() const {
+        if (!moe || !moe_persist) return {};
+        return {moe->chunk_rows(), moe->slot_workspace_bytes(), moe->has_joint()};
+    }
+    void release_w4a4() {
+        if (!w4a4_routed) return;
+        w4a4_routed->release(stream);
+        if (moe && moe->slot_workspace_bytes() > ds41::prefill_moe_layout(moe->chunk_rows(), w4a4::kTopK,
+                expert_end - expert_first, w4a4::kHidden, w4a4::kInter, 0U).o_raw)
+            moe.reset();  // return an enlarged workspace too, after the stream wait
+    }
+    // A readable host snapshot and a positive integrated-device query are
+    // both required to use the UMA floor. The two free readings are limits
+    // on the same allocation, including after the peer vote.
+    [[nodiscard]] static std::optional<ds41::w4a4_cache::Memory> w4a4_memory() {
+        std::size_t free = 0, total = 0;
+        int device = 0, integrated = 0;
+        const auto query = [](auto status) {
+            if (status == hipSuccess) return true;
+            // Do not leak a failed query into the fallback's launch check, or
+            // discard an unrelated error on the calling thread.
+            if (const auto last = hipGetLastError(); last != status) check(last, "W4A4 memory query");
+            return false;
+        };
+        if (!query(hipMemGetInfo(&free, &total)) || !query(hipGetDevice(&device))) return std::nullopt;
+        const bool uma = query(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device)) && integrated != 0;
+        return ds41::w4a4_cache::Memory{free, total, ::strix::host_memory::read_meminfo(), uma};
+    }
+    static constexpr auto kSharedElements = std::size_t{ds41::dense_geometry::kPolicy.shared_fast_rows} * w4a4::kInter;
+    [[nodiscard]] std::uint64_t pending_shared_bytes() const {
+        return sh_gate.n < kSharedElements || sh_up.n < kSharedElements ? 2U * (kSharedElements * sizeof(float) + 256U) : 0U;
+    }
+    [[nodiscard]] std::uint64_t pending_moe_bytes(unsigned rows) const {
+        return moe_storage().pending(rows, w4a4::pass_bytes(rows), expert_end - expert_first,
+                                     w4a4::kTopK, w4a4::kHidden, w4a4::kInter, distributed() && options.row_split);
+    }
     [[nodiscard]] std::string check_w4a4(const std::vector<std::uint8_t>& mask, unsigned prompt_rows, ds41::w4a4_cache::Window& window) {
         namespace cache = ds41::w4a4_cache;
-        if (cache::layer_bits(mask) == 0U) return "no eligible layers at this row threshold and A8 policy";
+        const auto bits = cache::layer_bits(mask);
+        if (!bits) return "no eligible layers at this row threshold and A8 policy";
         if (!w4a4_routed) w4a4_routed = std::make_unique<w4a4::Routed>(expert_first, expert_end, model.config.num_hidden_layers);
+        w4a4_routed->select(bits, stream);
         const auto widest = w4a4_capacity(prompt_rows);
-        const auto minimum = std::min(options.chunk_rows, widest);
-        // FAST shared gate/up are allocated lazily on the first eligible layer.
-        const auto shared_elements = std::uint64_t{ds41::dense_geometry::kPolicy.shared_fast_rows} * w4a4::kInter;
-        const auto shared_bytes = sh_gate.n < shared_elements || sh_up.n < shared_elements
-            ? 2U * (shared_elements * sizeof(float) + 256U) : 0U;
-        const auto pending = [&](unsigned rows) {
-            return shared_bytes + cache::pending_moe_bytes(moe && moe_persist ? moe->chunk_rows() : 0U,
-                options.moe_chunk_rows, rows, expert_end - expert_first, w4a4::kTopK, w4a4::kHidden, w4a4::kInter);
-        };
-        const auto missing = [&](unsigned rows) { return w4a4_routed->missing_bytes(mask, rows); };
+        const auto steps = w4a4_routed->steps();
+        const auto staging = pending_engram_bytes(prompt_rows);
+        const auto later = pending_shared_bytes() + staging;
+        const auto fixed = w4a4_routed->missing_bytes() + later;
+        const auto pending = [&](unsigned rows) { return pending_moe_bytes(rows); };
+        std::optional<cache::Memory> mem;
         do {
-            std::size_t free_bytes = 0, total_bytes = 0;
-            if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
-                clear_allocation_error();
-                return "device memory query failed";
-            }
-            const auto available = cache::budget(free_bytes, total_bytes, 0U, ::strix::host_memory::read_meminfo());
-            window = cache::plan_window(minimum, options.chunk_rows, widest, available, missing, pending);
-            if (window.rows == widest) break;
-            // Do not trade a pass window for resident codes from an earlier request.
+            mem = w4a4_memory();
+            if (!mem) return "device memory query failed";
+            window = mem->above_floor() ? cache::plan_window(options.moe_chunk_rows, options.chunk_rows, widest,
+                mem->available(), fixed, steps, pending) : cache::Window{};
+            if (window.rows == widest && window.tables == steps.selected) break;
+            // Do not trade a pass window or a step table for old codes.
         } while (w4a4_routed->evict_cache(stream) != 0U);
+        // Try the complete image first, including after evicting optional
+        // codes. Only a single split sequence can lend the inactive residual
+        // to an expert stripe. The width is local, like the table layout.
+        const auto spare = std::min(streams[0].n, streams[1].n) * sizeof(float);
+        const auto stripe = distributed() && options.row_split && !options.group_members
+            ? w4a4_routed->stripe_width(spare) : 0U;
+        const auto tight = w4a4_routed->missing_bytes(stripe) + later;
+        if (window.rows < std::min(options.moe_chunk_rows, widest) && mem->above_floor() && stripe && tight < fixed) {
+            // Prefer a complete image across two buffers to re-encoding
+            // every chunk. The smaller allocation covers only the tail.
+            if (stripe < expert_end - expert_first) {
+                const auto split = w4a4_routed->missing_bytes(stripe, true) + later;
+                auto two = cache::plan_window(options.moe_chunk_rows, options.chunk_rows, widest,
+                                               mem->available(), split, steps, pending);
+                if (two.rows > window.rows) {
+                    two.stripe = stripe;
+                    two.keep_tail = true;
+                    window = two;
+                }
+            }
+            if (!window.rows) {
+                window = cache::plan_window(options.moe_chunk_rows, options.chunk_rows, widest,
+                                            mem->available(), tight, steps, pending);
+                if (window.rows) window.stripe = stripe;
+            }
+        }
+        const auto chunk = std::min(options.chunk_rows, widest);
+        if (!window.rows && moe && moe_persist && !steps.held) {
+            // A preceding A8 prompt may own an incompatible or oversized
+            // arena. Release it only if a cold minimum could then fit.
+            // Re-read both counters after the wait and free. This retry
+            // cannot repeat because it enters with no MoE allocation.
+            const auto held = moe->scratch_bytes() + (moe->has_joint()
+                ? ds41::prefill_joint_layout(moe->chunk_rows(), w4a4::kTopK, w4a4::kHidden).bytes : 0U);
+            const auto cold = cache::MoeStorage{}.pending(chunk, w4a4::pass_bytes(chunk), expert_end - expert_first,
+                w4a4::kTopK, w4a4::kHidden, w4a4::kInter, distributed() && options.row_split);
+            const auto need = mem->reserve() + tight + steps.bytes + cold;
+            const auto free = mem->host.ok ? std::min(mem->device_free, mem->host.available) : mem->device_free;
+            if (need <= held || need - held <= free) {
+                check(hipStreamSynchronize(stream), "W4A4 release previous MoE workspace");
+                moe.reset();
+                return check_w4a4(mask, prompt_rows, window);
+            }
+        }
+        window.staging = staging;
+        const auto minimum = pending(chunk) + (steps.held ? 0U : steps.bytes);
+        std::fprintf(stderr, "ds41 w4a4 memory: device_free=%llu host_available=%llu reserve=%llu minimum_new=%llu full_image_min_new=%llu "
+                             "host_staging=%llu eligible=%u tables=%u rows=%u stripe_experts=%u keep_tail=%u\n",
+                     static_cast<unsigned long long>(mem->device_free),
+                     static_cast<unsigned long long>(mem->host.ok ? mem->host.available : 0U),
+                     static_cast<unsigned long long>(mem->reserve()), static_cast<unsigned long long>(minimum + tight),
+                     static_cast<unsigned long long>(minimum + fixed),
+                     static_cast<unsigned long long>(staging), steps.selected, window.tables, window.rows, window.stripe,
+                     static_cast<unsigned>(window.keep_tail));
         if (window.rows == 0U) return "insufficient device/host memory for the minimum W4A4 and MoE window plus reserve";
         return {};
     }
-    // The most layers that may hold resident W4A4 codes (STRIX_DS41_W4A4_CACHE_LAYERS; `auto`: every layer).
-    [[nodiscard]] unsigned w4a4_cache_limit() const {
-        const std::uint32_t asked = w4a4_cache_layers();
-        return asked == kW4a4CacheAuto ? static_cast<unsigned>(model.config.num_hidden_layers) : asked;
-    }
     [[nodiscard]] unsigned w4a4_cache_fit(const std::vector<std::uint8_t>& mask, ds41::w4a4_cache::Window window) const {
-        return w4a4_routed->cache_fit(mask, w4a4_cache_limit(), window.cache_budget);
+        if (window.stripe || window.tables != w4a4_routed->steps().selected) return 0U;
+        return w4a4_routed->cache_fit(mask, w4a4_cache_layers(), window.cache_budget);
     }
-    // Allocates what check_w4a4 counted (after the check; two ranks: after both ranks voted W4A4) and the resident codes
-    // of the first `cache_layers` layers of `mask` (w4a4_cache_fit; two ranks: the pair's smaller count). A failed
-    // allocation releases everything W4A4 holds and returns the reason, else "".
-    [[nodiscard]] std::string allocate_w4a4(const std::vector<std::uint8_t>& mask, unsigned rows, unsigned cache_layers) {
+    // Physical table residency is local. The pair agrees the arithmetic mask,
+    // pass capacity and code count. Recheck after the exchange, then allocate
+    // every large buffer before voting success, including the later A8 layers.
+    [[nodiscard]] std::string allocate_w4a4(const std::vector<std::uint8_t>& mask, ds41::w4a4_cache::Window window,
+                                             unsigned cache_layers) {
+        const auto rows = window.rows;
+        const auto steps = w4a4_routed->steps();
+        const auto fixed = w4a4_routed->missing_bytes(window.stripe, window.keep_tail) + (window.tables - steps.held) * steps.bytes;
+        // A fresh reading already reflects every successful allocation. Hold
+        // back the projections, MoE storage and host work still outstanding.
+        const auto fits = [&](std::uint64_t bytes) {
+            const auto mem = w4a4_memory();
+            const auto later = pending_shared_bytes() + pending_moe_bytes(rows) + window.staging;
+            return mem && mem->above_floor() && ds41::w4a4_cache::fits(bytes, later, mem->available());
+        };
+        const auto fits_or_evict = [&](std::uint64_t bytes) {
+            return fits(bytes) || (w4a4_routed->evict_cache(stream) && fits(bytes));
+        };
         try {
-            w4a4_routed->allocate(mask, rows, cache_layers, w4a4_cache_limit(), stream);
+            if (!fits_or_evict(fixed)) return "memory changed before W4A4 allocation";
+            w4a4_routed->allocate(mask, window, fits);
+            if ((pending_shared_bytes() || pending_moe_bytes(rows)) && !fits_or_evict(0U))
+                return "memory changed before shared MoE allocation";
+            reserve_shared_fast(sh_gate, sh_up, kSharedElements);
+            if (moe_persist) {
+                if (!moe_storage().covers(rows, w4a4::pass_bytes(rows))) {
+                    if (moe) check(hipStreamSynchronize(stream), "w4a4 MoE workspace");
+                    auto next = make_moe_scratch(moe_weights(0U), rows, w4a4::pass_bytes(rows));
+                    if (distributed() && options.row_split) next->reserve_joint();
+                    moe = std::move(next);
+                } else if (distributed() && options.row_split) moe->reserve_joint();
+            }
+            w4a4_routed->place_cache(mask, cache_layers, stream, fits);
+            if (!fits_or_evict(0U)) return "memory changed during W4A4 allocation";
         } catch (const std::runtime_error& e) {
             clear_allocation_error();
-            w4a4_routed->release(stream);
             return std::string("allocation failed: ") + e.what();
         }
         return {};
     }
-    // One rank: check, then allocate. Returns "" or the decline reason.
     [[nodiscard]] std::string admit_w4a4(const std::vector<std::uint8_t>& mask, unsigned rows) {
         ds41::w4a4_cache::Window window;
         std::string why = check_w4a4(mask, rows, window);
-        if (!why.empty()) {
-            if (w4a4_routed) w4a4_routed->release(stream);
-            return why;
-        }
-        return allocate_w4a4(mask, window.rows, w4a4_cache_fit(mask, window));
+        if (why.empty()) why = allocate_w4a4(mask, window, w4a4_cache_fit(mask, window));
+        if (!why.empty()) release_w4a4();
+        return why;
     }
     std::unique_ptr<ds41::WeightOverlay> overlay;  // weights_overlay (Q8_0 form)
     [[nodiscard]] const std::uint8_t* dev(const std::string& name) const { return weights.at(name).p; }
@@ -1211,6 +1470,10 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     const std::size_t P = options.max_positions + 4U * W;  // positions the caches hold
     if (options.max_rows > options.max_positions) throw std::invalid_argument("deepseek41 prefill: max_rows > max_positions");
     const std::size_t T = (options.max_rows != 0U ? options.max_rows : options.max_positions) + 4U * W;  // rows of one run
+    // R bounds every local and padded peer access for single-sequence split
+    // W4A4, even on a layer that uses the A8 fallback. Keep global bounds T, P.
+    const auto storage = prefill_row_storage(options, T, m.split_min_rows);
+    const auto R = storage.exchange;
     m.roles = attn::released_plan();
     std::uint32_t max_count = 1;
     for (std::uint32_t l = 0; l < options.layers; ++l) {
@@ -1228,8 +1491,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             }
         }
         if (r.owns_index) {
-            L.idx = Dev<std::uint32_t>(T * attn::kTopK);
-            L.idx_count = Dev<std::uint32_t>(T);
+            L.idx = Dev<std::uint32_t>(R * attn::kTopK);
+            L.idx_count = Dev<std::uint32_t>(R);
         }
         m.attn.push_back(std::move(L));
     }
@@ -1258,23 +1521,22 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         ln.attn_partial = Dev<float>(W * attn::kHeads * attn::kMaxChunks * (2U + attn::kHeadDim));
     }
     m.pos64 = Dev<std::uint64_t>(T);
-    m.dtokens = Dev<std::uint32_t>(T);
+    m.dtokens = Dev<std::uint32_t>(R);
     m.rope_window = Dev<attn::RopeRow>(T);
     m.rope_comp = Dev<attn::RopeRow>(T);
     m.rope_group = Dev<attn::RopeRow>(T);
-    m.lpos64 = Dev<std::uint64_t>(T);
-    m.ppos64 = Dev<std::uint64_t>(T);
-    m.lrope_window = Dev<attn::RopeRow>(T);
-    m.lrope_comp = Dev<attn::RopeRow>(T);
-    m.lrope_group = Dev<attn::RopeRow>(T);
+    m.lpos64 = Dev<std::uint64_t>(R);
+    m.ppos64 = Dev<std::uint64_t>(R);
+    m.lrope_window = Dev<attn::RopeRow>(R);
+    m.lrope_comp = Dev<attn::RopeRow>(R);
+    m.lrope_group = Dev<attn::RopeRow>(R);
     m.upload_positions(0U, m.stream);
     m.hasher = std::make_unique<ds41::EngramHasher>(m.model.engram);
-    const std::size_t H = c.hidden_size, hc = c.hc_mult, I = c.moe_intermediate_size, K = c.num_experts_per_tok;
-    const std::size_t QA = c.q_lora_rank, QH = std::size_t{c.num_attention_heads} * c.head_dim, OL = std::size_t{c.o_groups} * c.o_lora_rank;
+    const std::size_t H = c.hidden_size, hc = c.hc_mult, K = c.num_experts_per_tok;
+    const std::size_t QH = std::size_t{c.num_attention_heads} * c.head_dim;
     // the residual streams hold local rows only (every access is by local row): with the row split one rank's windows of
     // a split run, or a whole run below split_min_rows (the half sums' bound below); otherwise every row
-    const std::size_t split_stream_rows = ((T + 2U * W - 1U) / (2U * W)) * W;
-    const std::size_t stream_rows = m.distributed() && options.row_split ? std::max(split_stream_rows, std::min<std::size_t>(T, m.split_min_rows)) : T;
+    const auto split_stream_rows = storage.split, stream_rows = storage.local;
     m.streams[0] = Dev<float>(stream_rows * hc * H);
     m.streams[1] = Dev<float>(stream_rows * hc * H);
     if (options.draft_rows != 0U) {
@@ -1285,31 +1547,20 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             m.seed[j] = Dev<float>(std::size_t{options.draft_rows} * hc * H);
         }
     }
-    m.mix_attn = Dev<ds41::HcMix>(T);
-    m.mix_ffn = Dev<ds41::HcMix>(T);
-    m.mix_partial = Dev<float>(ds41::hc_mix_partial_floats(static_cast<std::uint32_t>(T), static_cast<std::uint32_t>(H)));
-    m.hc_counters = Dev<std::uint32_t>(ds41::hc_site_counter_count(static_cast<std::uint32_t>(T)));
+    m.mix_attn = Dev<ds41::HcMix>(R);
+    m.mix_ffn = Dev<ds41::HcMix>(R);
+    m.mix_partial = Dev<float>(ds41::hc_mix_partial_floats(static_cast<std::uint32_t>(R), static_cast<std::uint32_t>(H)));
+    m.hc_counters = Dev<std::uint32_t>(ds41::hc_site_counter_count(static_cast<std::uint32_t>(R)));
     check(hipMemset(m.hc_counters.p, 0, m.hc_counters.n * 4U), "hc counters");
-    m.x = Dev<float>(T * H);
-    m.xcodes = Dev<std::int8_t>(T * H);
-    m.xdeltas = Dev<float>(T * H / 32U);
-    m.xsums = Dev<std::int32_t>(T * H / 32U);
-    m.qr = Dev<float>(T * QA);
-    m.qcodes = Dev<std::int8_t>(T * QA);
-    m.qdeltas = Dev<float>(T * QA / 32U);
-    m.qsums = Dev<std::int32_t>(T * QA / 32U);
-    m.kv = Dev<float>(T * attn::kHeadDim);
-    m.ckv = Dev<float>(T * attn::kHeadDim);
-    m.cscore = Dev<float>(T * attn::kHeadDim);
-    m.iq = Dev<float>(T * attn::kIdxHeads * attn::kIdxDim);
-    m.iw = Dev<float>(T * attn::kIdxHeads);
-    m.y = Dev<float>(T * H);
-    m.shared = Dev<float>(T * H);
-    m.scores = Dev<float>(T * c.n_routed_experts);
-    m.route_w = Dev<float>(T * K);
-    m.ids = Dev<std::uint32_t>(T * K);
-    m.trace_hash = Dev<std::uint64_t>(T);
-    m.image_rows = Dev<std::uint8_t>(T);
+    m.x = Dev<float>(R * H);
+    m.xcodes = Dev<std::int8_t>(R * H);
+    m.xdeltas = Dev<float>(R * H / 32U);
+    m.xsums = Dev<std::int32_t>(R * H / 32U);
+    m.y = Dev<float>(R * H);
+    m.route_w = Dev<float>(R * K);
+    m.ids = Dev<std::uint32_t>(R * K);
+    m.trace_hash = Dev<std::uint64_t>(R);
+    m.image_rows = Dev<std::uint8_t>(R);
     m.image_rows.zero(m.stream);
     if (m.distributed() && options.row_split && m.staged_gather_allowed && m.early_q_b_chunks > 1U) {
         const auto rank_chunks = static_cast<std::uint32_t>((split_stream_rows + C - 1U) / C);
@@ -1318,27 +1569,9 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         std::fprintf(stderr, "deepseek41 prefill q_b requested=%u banks=%u extra_bytes=%zu\n",
             m.early_q_b_chunks, m.q_banks, std::size_t{m.q_banks - 1U} * C * QH * sizeof(float));
     }
-    m.q = Dev<float>(std::size_t{m.q_banks} * C * QH);
-    m.o = Dev<float>(C * QH);
-    m.ocodes = Dev<std::int8_t>(C * QH);
-    m.odeltas = Dev<float>(C * QH / 32U);
-    m.osums = Dev<std::int32_t>(C * QH / 32U);
-    m.o_low = Dev<float>(C * OL);
-    m.olcodes = Dev<std::int8_t>(C * OL);
-    m.oldeltas = Dev<float>(C * OL / 32U);
-    m.olsums = Dev<std::int32_t>(C * OL / 32U);
-    const std::size_t cols = m.model.engram.rows_per_token();
-    m.erows = Dev<std::uint8_t>(C * cols * 264U);
-    m.emb = Dev<float>(C * cols * 256U);
-    m.ekv = Dev<float>(C * H * (hc + 1U));
-    m.sh_codes = Dev<std::int8_t>(T * I);
-    m.sh_deltas = Dev<float>(T * I / 32U);
-    m.sh_sums = Dev<std::int32_t>(T * I / 32U);
+    m.allocate_layer_temps(m.model, options, storage, m.q_banks, R < T);
     if (m.distributed()) {
-        // row_split: the half sums hold one rank's rows of a split run (every other window), or a whole run below
-        // split_min_rows (no split); without the row split, every row
-        const std::size_t split_rows = ((T + 2U * W - 1U) / (2U * W)) * W;
-        const std::size_t half_rows = options.row_split ? std::max(split_rows, std::min<std::size_t>(T, m.split_min_rows)) : T;
+        const auto split_rows = storage.split;
         if (options.row_split) {
             bool want = true;
             if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGED_HALF"); v != nullptr && v[0] == '0') want = false;
@@ -1352,26 +1585,12 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             }
             m.staged_gather = m.staged_half && m.staged_gather_allowed;  // (STAGED_GATHER, EARLY_QB: Impl::resolve_levers)
         }
-        m.half_own = Dev<float>(half_rows * H);
-        m.half_other = Dev<float>(half_rows * H);
         if (options.row_split) {
-            m.peer_kv = Dev<float>(T * attn::kHeadDim);
-            m.peer_ckv = Dev<float>(T * attn::kHeadDim);
-            m.peer_cscore = Dev<float>(T * attn::kHeadDim);
-            m.peer_xcodes = Dev<std::int8_t>(T * H);
-            m.peer_xdeltas = Dev<float>(T * H / 32U);
-            m.peer_ids = Dev<std::uint32_t>(T * K);
-            m.peer_route_w = Dev<float>(T * K);
-            m.half_recv = Dev<float>(half_rows * H);
+            m.peer_xcodes = Dev<std::int8_t>(R * H);
+            m.peer_xdeltas = Dev<float>(R * H / 32U);
+            m.peer_ids = Dev<std::uint32_t>(R * K);
+            m.peer_route_w = Dev<float>(R * K);
             m.h_peer = Dev<float>(H);
-            // the widest packed row: window K/V + compressor kv + score (3 x 512 floats), or the MoE input
-            const std::size_t pack_words = std::max<std::size_t>(3U * attn::kHeadDim, H / 4U + H / 32U + 2U * K);
-            m.pack_send = Dev<std::uint32_t>(T * pack_words);
-            m.pack_recv = Dev<std::uint32_t>(T * pack_words);
-        }
-        if (options.tp_attention) {
-            m.y_own = Dev<float>(C * H);
-            m.y_other = Dev<float>(C * H);
         }
     }
     if(options.quality_head_rows>1) {
@@ -1498,6 +1717,11 @@ std::uint64_t DevicePrefill::shared_weight_bytes() const noexcept {
     return n;
 }
 double DevicePrefill::load_seconds() const noexcept { return impl_->load_seconds; }
+std::uint64_t DevicePrefill::whole_prompt_row_savings(const PrefillOptions& o) {
+    if (!o.window_rows || !o.max_rows) return 0U;
+    const auto total = std::size_t{o.max_rows} + 4U * o.window_rows;
+    return prefill_row_storage(o, total, split_threshold(o)).saved_bytes(total);
+}
 std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& o) {
     const auto model = validate_target(read_file(gguf));
     const auto plan = build_decode_plan(model, 0, o.layers);
@@ -1526,14 +1750,6 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
 }
 std::string DevicePrefill::overlay_description() const { return impl_->overlay ? impl_->overlay->describe() : std::string{}; }
 std::filesystem::path DevicePrefill::overlay_path() const { return impl_->overlay ? impl_->overlay->path() : std::filesystem::path{}; }
-
-namespace {
-
-const char* expert_kind_tensor(const std::string& kind) {
-    return kind == "gate" ? "ffn_gate_exps.weight" : kind == "up" ? "ffn_up_exps.weight" : "ffn_down_exps.weight";
-}
-
-}  // namespace
 
 DevicePrefill::DraftSeed DevicePrefill::draft_seed() const noexcept {
     const auto& m = *impl_;
@@ -1995,7 +2211,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     auto deferred = snapshots.release_if_admitted(admitted, m.snap_next);
     if (!admitted || !d1_w4a4) {  // W4A4 is not this request's route: the pair holds none of its memory
         m.w4a4_pair_mask = 0U;
-        if (m.w4a4_routed) m.w4a4_routed->release(m.stream);
+        m.release_w4a4();
     }
     if (!admitted) {
         std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
@@ -2019,7 +2235,8 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
                                 "; peer: " + (peer[2] != 0U ? "admitted" : "declined") + ")").c_str());
     }
     if (w4a4_pair) {  // both ranks admitted: allocate now, then agree that both allocations succeeded
-        const std::string allocated = m.allocate_w4a4(w4a4_mask, agreed.rows, agreed.codes);
+        w4a4_window.rows = agreed.rows;
+        const std::string allocated = m.allocate_w4a4(w4a4_mask, w4a4_window, agreed.codes);
         const std::array<std::uint64_t, 1> ok{allocated.empty() ? 1U : 0U};
         std::array<std::uint64_t, 1> peer_ok{};
         o.communicator->exchange_host(std::as_bytes(std::span(ok)), std::as_writable_bytes(std::span(peer_ok)),
@@ -2038,7 +2255,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     if (d1_w4a4) {
         m.w4a4_pair_mask = w4a4_pair ? mine[3] : 0U;
         m.w4a4_pair_min_rows = w4a4_pair ? w4a4_min : 0U;
-        if (!w4a4_pair && m.w4a4_routed) m.w4a4_routed->release(m.stream);
+        if (!w4a4_pair) m.release_w4a4();
     }
     // The vote admits this request only: a later run / extend outside this route (an explicit arm of the quality runner,
     // a group pass) declines W4A4 again instead of inheriting the agreement. The memory stays (resident codes).
@@ -2121,12 +2338,6 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         m.prefetch.join();
         m.expert_wait_seconds += seconds_since(t0);
         if (m.prefetch_error) std::rethrow_exception(std::exchange(m.prefetch_error, nullptr));
-    };
-    const auto expert_weight = [&m](std::uint32_t layer, const std::string& kind) -> const std::uint8_t* {
-        if (!m.options.stream_experts) return m.dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
-        const auto& slot = m.slots[layer % 2U];
-        if (slot.layer != static_cast<std::int32_t>(layer)) throw std::logic_error("deepseek41 prefill: expert slot not loaded");
-        return slot.kinds.at(kind).p;
     };
     m.expert_read_seconds = m.expert_wait_seconds = 0.0;
     if (m.options.stream_experts) {
@@ -2390,6 +2601,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const auto window_owner = [&](std::uint32_t k) { return split ? k % 2U : me; };  // one sequence (the draft seed)
     const std::uint32_t Tn = lcount[me], Tp = split ? lcount[peer] : 0U;
     if (std::size_t{Tn} * c.hc_mult * c.hidden_size > m.streams[0].n) throw std::logic_error("deepseek41 prefill: local rows exceed the residual streams");
+    if (std::max(Tn, Tp) > m.dtokens.n) throw std::logic_error("deepseek41 prefill: rank rows exceed local storage");
     const bool last_local = wins[nw - 1U].owner == me;
     std::vector<std::uint32_t> global_row;
     global_row.reserve(Tn);
@@ -2738,6 +2950,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             std::copy(one.begin(), one.end(), ids.begin() + static_cast<std::ptrdiff_t>(std::size_t{t} * per_token));
         }
         result.embed_dead_hash_checked = dead_matches && dead_differs;
+        requests.reserve(m.engram_requests(Tn));
         for (std::uint32_t li = 0; li < m.model.engram.layer_ids.size(); ++li) {
             if (m.model.engram.layer_ids[li] >= m.options.layers) continue;
             engram_layers.push_back(li);
@@ -2789,7 +3002,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             } catch (const std::system_error&) {
             }
         };
-        const std::size_t bytes = requests.size() * 264U;
+        const std::size_t bytes = requests.size() * ds41::engram_row_bytes;
         if (m.overlap) {
             if (m.engram_pinned_bytes < bytes) {
                 if (m.engram_pinned != nullptr) check(strix::host_pin::release(m.engram_pinned), "engram pinned");
@@ -4022,12 +4235,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (ds41::q8_0_a8_fast_core_supported(product(wg, H, I, xc, xd, out, pass)) &&
                         ds41::q8_0_a8_fast_core_supported(product(wu, H, I, xc, xd, out, pass)) &&
                         ds41::q8_0_a8_fast_core_supported(product(wd, I, H, m.sh_codes.p, m.sh_deltas.p, out, no))) {
-                        if (m.sh_gate.n < std::size_t{kSharedFastRows} * I || m.sh_up.n < std::size_t{kSharedFastRows} * I) {
-                            // Commit only after both allocations succeed, so a caught failure is retryable.
-                            Dev<float> gate(std::size_t{kSharedFastRows} * I), up(std::size_t{kSharedFastRows} * I);
-                            m.sh_gate = std::move(gate);
-                            m.sh_up = std::move(up);
-                        }
+                        reserve_shared_fast(m.sh_gate, m.sh_up, std::size_t{kSharedFastRows} * I);
                         for (std::uint32_t r = 0; r < no; r += kSharedFastRows) {
                             const std::uint32_t n = std::min(kSharedFastRows, no - r);
                             const std::int8_t* c0 = xc + std::size_t{r} * H;
@@ -4076,12 +4284,6 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             break;  // with the combine, chunk by chunk
         case Op::combine: {
             sync_time(moe_s, [&] {
-                ds41::PrefillMoeWeights w;
-                const auto gate_row = row_bytes(ds41::WeightFormat::iq2_xxs, H);
-                // expert TP: 1152 local intermediate rows; down rows of 5 whole Q2_K blocks (dup layout) read as width 1280
-                const std::uint32_t I_routed = m.expert_tp ? ds41::expert_tp::half : static_cast<std::uint32_t>(I);
-                const std::uint32_t down_width = m.expert_tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U;
-                const auto down_row = m.expert_tp ? ds41::expert_tp::down_row_bytes : row_bytes(ds41::WeightFormat::q2_k, I);
                 const std::uint32_t moe_half = m.expert_tp ? 0U : m.options.rank;  // expert TP: every slot in half 0
                 if (m.options.stream_experts) {
                     // this layer's slot was filled meanwhile; the other slot (layer - 1, finished) takes layer + 1
@@ -4089,16 +4291,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (m.slots[layer % 2U].layer != static_cast<std::int32_t>(layer)) load_experts(layer);
                     join_prefetch();
                     start_prefetch(layer + 1U);
+                    if (m.slots[layer % 2U].layer != static_cast<std::int32_t>(layer))
+                        throw std::logic_error("deepseek41 prefill: expert slot not loaded");
                 }
-                w.gate = expert_weight(layer, "gate");
-                w.up = expert_weight(layer, "up");
-                w.down = expert_weight(layer, "down");
-                w.gate_row_bytes = gate_row;
-                w.down_row_bytes = down_row;
-                w.hidden = H;
-                w.inter = I_routed;
-                w.down_width = down_width;
-                w.limit = static_cast<float>(c.swiglu_limit);
+                const auto w = m.moe_weights(layer);
                 // Window size is arithmetic-independent (S4 on/off hashes equal). A rank-local
                 // allocation fallback changes timing only; no cross-rank exchange is needed.
                 const std::uint32_t pass_rows = std::max(no, split ? Tp - local_of(peer, R0.o0) : 0U);
@@ -4106,16 +4302,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const auto base_rows = task_cap != 0U ? std::min(task_cap, m.options.moe_chunk_rows) : m.options.moe_chunk_rows;
                 auto desired_rows = ds41::bounded_moe_window_rows(m.options.moe_chunk_rows, C, pass_rows,
                     prefill_moe_window_cap(), prefill_moe_pass_window() && m.moe_window_auto, task_cap);
-                if (w4a4_run == nullptr) desired_rows = std::min(desired_rows, m.w4a4_routed->window());
+                const bool admitted_w4a4 = w4a4_run == nullptr;
+                if (admitted_w4a4) desired_rows = m.w4a4_routed->window();
                 const auto make_moe = [&](std::uint32_t rows) {
-                    return std::make_unique<ds41::PrefillMoe>(w, K, c.n_routed_experts,
-                        m.expert_tp ? c.n_routed_experts : m.plan.expert_split, rows,
-                        m.distributed() ? m.expert_first : 0U, m.distributed() ? m.expert_end : 0U);
+                    return m.make_moe_scratch(w, rows, admitted_w4a4 ? w4a4::pass_bytes(rows) : 0U);
                 };
                 std::unique_ptr<ds41::PrefillMoe> layer_moe;
                 auto& scratch = m.moe_persist ? m.moe : layer_moe;
-                // Establish the previously fitting window before attempting optional growth.
-                if (!scratch) scratch = make_moe(base_rows);
+                // Voted W4A4 already owns the arena. On the ordinary path
+                // establish the base window before attempting optional growth.
+                if (!scratch) scratch = make_moe(admitted_w4a4 ? desired_rows : base_rows);
                 if (!moe_growth_failed && scratch->chunk_rows() < desired_rows) {
                     check(hipStreamSynchronize(st), "moe window grow");
                     const auto owned = m.distributed() ? m.expert_end - m.expert_first : c.n_routed_experts;
@@ -4126,7 +4322,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         clear_allocation_error();
                         moe_growth_failed = true;
                     } else {
-                        if (w4a4_run == nullptr) {
+                        // A paired W4A4 refusal may be due to UMA pressure.
+                        // Keep optional A8 growth inside both readings too.
+                        if (w4a4_run && *w4a4_run) {
                             const auto joint = ds41::prefill_joint_layout(desired_rows, K, w.hidden).bytes;
                             free_bytes = ds41::w4a4_cache::budget(free_bytes, total_bytes, joint, ::strix::host_memory::read_meminfo());
                         }
@@ -4156,8 +4354,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 };
                 // shared W4A4 body (STRIX_MOE_EXPERT_GEMM=w4a4: opt-in, FAST MoE, an A4 layer of the policy, admitted for
                 // the run above; world 1 or two expert-parallel ranks, resident or slot-streamed experts): the layer's step
-                // table (first use) and codes are made on its first pass and serve every pass of the layer (a layer with
-                // no rows makes neither); the status is read after the prompt (settle)
+                // table is made on its first pass. A full image serves every piece, or the inactive residual holds one
+                // expert range at a time. The status survives all pieces and is read after the prompt (settle).
                 const char* w4a4_decline = w4a4_run;
                 if (w4a4_decline == nullptr) w4a4_decline = w4a4::layer_reason(layer, K, c.n_routed_experts, H, I);
                 w4a4::decline_once(w4a4_decline);
@@ -4168,8 +4366,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const auto* w4a4_down = static_cast<const std::uint8_t*>(w.down);
                 // the slot rows of `piece` (rows <= MC) into the MoE's raw slots: this rank's held experts only
                 const ds41::PrefillMoe::SlotPass w4a4_pass = [&](const ds41::PrefillMoeInputs& piece, void*) {
+                    // The current residual stays live. The next one is dead
+                    // from the attention expansion through this layer's last
+                    // slot pass. FFN hc_post then overwrites it on this stream.
+                    auto& spare = m.streams[1 - m.cur];
                     m.w4a4_routed->run(layer, w4a4_gate, w4a4_up, w4a4_down, piece.ids, piece.rows, piece.codes, piece.deltas, w.limit,
-                                       moe.raw_slots(), st);
+                                       moe, st, {spare.p, spare.n});
                 };
                 const auto half_piece = [&](const ds41::PrefillMoeInputs& a, std::uint32_t k, float* out) {
                     if (use_w4a4) {  // the same pieces (TMC = MC: chunk k of MC rows), the half sum of the W4A4 slots

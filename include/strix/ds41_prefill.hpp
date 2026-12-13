@@ -99,7 +99,8 @@ struct PrefillMoeLayout {
     std::uint64_t o_counts, o_begins, o_rows, o_slots, o_bexp, o_bbeg, o_bcnt, o_btot, o_order, o_low, o_sexp, o_sbeg, o_stot, o_codes, o_deltas, o_sums, o_raw, o_pcodes, o_pdeltas, bytes;
 };
 inline PrefillMoeLayout prefill_moe_layout(std::uint32_t chunk_rows, std::uint32_t top_k,
-    std::uint32_t owned, std::uint32_t hidden, std::uint32_t inter, std::uint32_t down_width) {
+    std::uint32_t owned, std::uint32_t hidden, std::uint32_t inter, std::uint32_t down_width,
+    std::uint64_t slot_workspace = 0U) {
     if (down_width == 0U) down_width = inter;
     const std::uint64_t slots = static_cast<std::uint64_t>(chunk_rows) * top_k;
     const std::uint64_t batches = prefill_max_batches(chunk_rows, top_k, owned, 8U);
@@ -111,6 +112,9 @@ inline PrefillMoeLayout prefill_moe_layout(std::uint32_t chunk_rows, std::uint32
     const auto o_order = take(slots * 4U), o_low = take(static_cast<std::uint64_t>(chunk_rows) * 4U);
     const auto o_sexp = take(batches * 4U), o_sbeg = take((batches + 1U) * 4U), o_stot = take(4U);
     const auto o_codes = take(slots * inter), o_deltas = take(slots * inter / 32U * 4U), o_sums = take(slots * inter / 32U * 4U);
+    // A slot producer can use the A8 routes and activations until it publishes
+    // raw. The combine rebuilds the order afterwards on the same stream.
+    if (slot_workspace > offset) take(slot_workspace - offset);
     const auto o_raw = take(slots * hidden * 4U);
     const bool pad = down_width != inter;
     const auto o_pcodes = pad ? take(slots * down_width) : 0U, o_pdeltas = pad ? take(slots * down_width / 32U * 4U) : 0U;

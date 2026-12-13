@@ -12,6 +12,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${ROOT}/src/hip_deepseek41_prefill_w4a4.inc"
     "${ROOT}/src/hip_ds41_layer.hip"
     "${ROOT}/src/hip_ds41_prefill.hip"
+    "${ROOT}/src/moe_core/device_plan.hpp"
+    "${ROOT}/src/moe_core/expert_rows_plan.hpp"
     "${ROOT}/src/core/f16_dense_q8a8.hpp"
     "${ROOT}/src/hip/weight/ggml_sources.hpp")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract.py"
@@ -58,6 +60,19 @@ add_test(NAME ds41-cohort-d1-continuation COMMAND pr584-cache cohort-continuatio
 host_target(pr720-shared-allocation shared_allocation.cpp)
 add_test(NAME pr720-shared-allocation-retry COMMAND pr720-shared-allocation)
 add_test(NAME ds41-w4a4-sliced-passes COMMAND pr720-shared-allocation slices)
+host_target(ds41-w4a4-serve w4a4_serve.cpp "${ROOT}/src/ds41_prefill.cpp")
+target_include_directories(ds41-w4a4-serve PRIVATE "${ROOT}/src")
+if(TARGET strix_exec)
+    target_link_libraries(ds41-w4a4-serve PRIVATE strix_exec)
+else()
+    target_sources(ds41-w4a4-serve PRIVATE "${ROOT}/src/exec/arena.cpp")
+endif()
+foreach(case fit pressure reuse startup stripes incumbent)
+    add_test(NAME ds41-w4a4-serve-${case} COMMAND ds41-w4a4-serve ${case})
+endforeach()
+set_tests_properties(ds41-w4a4-serve-startup PROPERTIES ENVIRONMENT
+    "STRIX_MOE_EXPERT_GEMM=w4a4;STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38;STRIX_DS41_PREFILL_SPLIT_MIN_ROWS=9")
+set_tests_properties(ds41-w4a4-serve-incumbent PROPERTIES ENVIRONMENT "STRIX_MOE_EXPERT_GEMM=incumbent")
 
 host_target(pr584-profile profile.cpp "${ROOT}/src/deepseek41_pair_defaults.cpp")
 include("${ROOT}/cmake/StrixDevice.cmake")  # the pair defaults check HIP receipt profiles (strix/device/profiles.hpp)

@@ -22,6 +22,31 @@ namespace model = ::strix::model_data::deepseek_v4_1_flash;
 inline constexpr auto kPolicy = STRIX_A4_POLICY(::strix::model_data::deepseek_v4_1_flash::moe);
 static_assert(model::dims::layers <= 64);
 
+// Alternating whole windows. The last window may be partial, and a short
+// prompt can run unsplit. Both the local and the peer exchange views may
+// extend by a window at a rounded suffix boundary. Position-indexed storage
+// (KV, candidates, global RoPE) always uses the original full bounds.
+struct RowStorage {
+    std::size_t split, local, exchange;
+    [[nodiscard]] constexpr std::uint64_t saved_bytes(std::size_t total) const noexcept {
+        // Conservative credit against the server's whole-prompt estimate.
+        // Count only guaranteed row savings. Exclude lifetime reuse, the
+        // per-index results and any read-ahead or optional buffers.
+        constexpr std::uint64_t h = model::dims::hidden;
+        constexpr auto words = 3U * h + model::attention::index_head_dim * model::attention::index_n_heads +
+            12U * model::dims::head_dim + model::moe::n_routed_experts; // x/y/shared, index, KV, pack, router
+        constexpr auto bytes = words * sizeof(float) + 2U * h + 3U * h / 8U + // local and peer x A8
+            5U * model::attention::q_lora_rank + model::dims::intermediate; // query and shared codes
+        return total > exchange ? (total - exchange) * bytes : 0U;
+    }
+};
+[[nodiscard]] constexpr RowStorage row_storage(std::size_t total, std::size_t w, std::size_t split_min,
+                                               bool row_split, bool compact) noexcept {
+    const auto split = (total + 2U * w - 1U) / (2U * w) * w;
+    const auto local = row_split ? std::max(split, std::min(total, split_min)) : total;
+    return {split, local, compact ? std::min(total, local + 2U * w) : total};
+}
+
 // Extra whole-layer A8 fallbacks use the model policy's inclusive, zero-based range syntax.
 // A malformed list declines the entire override, including any valid leading ranges.
 [[nodiscard]] inline std::optional<std::uint64_t> a8_layers(std::string_view list) {
@@ -64,9 +89,12 @@ static_assert(model::dims::layers <= 64);
     return bits;
 }
 
-// Kept free for the run's other allocations after the buffers: max(6 GiB, device total / 16) and, when /proc/meminfo is
-// readable, at least the host floor (on a unified-memory node the buffers are host RAM).
-[[nodiscard]] inline std::uint64_t reserve_bytes(std::uint64_t device_total, const host_memory::Reading& host) noexcept {
+// On a confirmed UMA device with a live host reading there is one pool. Charge
+// the actual outstanding allocations and leave the shared host floor in both
+// counters. Keep the larger device guard on discrete or unknown configurations.
+[[nodiscard]] inline std::uint64_t reserve_bytes(std::uint64_t device_total, const host_memory::Reading& host,
+                                                  bool integrated = false) noexcept {
+    if (integrated && host.ok && host.total != 0U) return host_memory::floor_bytes(host.total);
     const std::uint64_t device = std::max<std::uint64_t>(6U * host_memory::kGiB, device_total / 16U);
     return host.ok ? std::max(device, host_memory::floor_bytes(host.total)) : device;
 }
@@ -74,12 +102,24 @@ static_assert(model::dims::layers <= 64);
 // Bytes new buffers may take: min(device free, MemAvailable) less `held_back` (what the run still allocates) and the
 // reserve, saturating at 0. An unreadable meminfo leaves the device reading alone.
 [[nodiscard]] inline std::uint64_t budget(std::uint64_t device_free, std::uint64_t device_total, std::uint64_t held_back,
-                                          const host_memory::Reading& host) noexcept {
+                                          const host_memory::Reading& host, bool integrated = false) noexcept {
     const std::uint64_t room = host.ok ? std::min(device_free, host.available) : device_free;
-    const std::uint64_t keep = reserve_bytes(device_total, host);
+    const std::uint64_t keep = reserve_bytes(device_total, host, integrated);
     if (room <= keep || room - keep <= held_back) return 0U;
     return room - keep - held_back;
 }
+
+// A warm request that needs zero new bytes must still protect the floor.
+struct Memory {
+    std::uint64_t device_free, device_total;
+    host_memory::Reading host;
+    bool integrated;
+    [[nodiscard]] std::uint64_t reserve() const { return reserve_bytes(device_total, host, integrated); }
+    [[nodiscard]] bool above_floor() const {
+        return device_free >= reserve() && (!host.ok || host.available >= reserve());
+    }
+    [[nodiscard]] std::uint64_t available() const { return budget(device_free, device_total, 0U, host, integrated); }
+};
 
 // How many of the first `want` layers of `mask` can hold codes when `budget` bytes may still be allocated, at
 // `per_layer` bytes per new buffer (`held[l]` != 0: the layer already holds one, free).
@@ -103,34 +143,58 @@ static_assert(model::dims::layers <= 64);
     return headroom <= free_bytes && need <= free_bytes - headroom;
 }
 
-// The common raw slots are live even for W4A4. On first use the base allocation
-// precedes optional growth. Growth holds the old scratch until the replacement
-// succeeds, and the joint pass can allocate its packed inputs on a later layer.
-[[nodiscard]] inline std::uint64_t pending_moe_bytes(unsigned held, unsigned base, unsigned rows, unsigned owned,
-                                                     unsigned top_k, unsigned hidden, unsigned inter) {
-    const auto bytes = [&](unsigned n) { return prefill_moe_layout(n, top_k, owned, hidden, inter, 0U).bytes; };
-    const unsigned live = held == 0U ? base : held;
-    return (held == 0U ? bytes(base) : 0U) + (rows > live ? bytes(rows) : 0U) +
-           prefill_joint_layout(std::max(rows, live), top_k, hidden).bytes;
-}
+// One MoE allocation for both routes. A cold admission allocates the agreed
+// window directly. A replacement must fit while the old allocation is live.
+struct MoeStorage {
+    unsigned rows = 0;
+    std::uint64_t workspace = 0;
+    bool joint = false;
+
+    [[nodiscard]] bool covers(unsigned n, std::uint64_t prefix) const noexcept {
+        return rows >= n && workspace >= prefix;
+    }
+    [[nodiscard]] std::uint64_t pending(unsigned n, std::uint64_t prefix, unsigned owned, unsigned top_k,
+                                        unsigned hidden, unsigned inter, bool need_joint) const {
+        const bool reuse = covers(n, prefix);
+        const auto scratch = reuse ? 0U : prefill_moe_layout(n, top_k, owned, hidden, inter, 0U, prefix).bytes;
+        const auto packed = need_joint && !(reuse && joint) ? prefill_joint_layout(reuse ? rows : n, top_k, hidden).bytes : 0U;
+        return scratch + packed;
+    }
+};
+
+struct StepTables {
+    unsigned selected = 0, held = 0;
+    std::uint64_t bytes = 0;
+};
 
 struct Window {
     unsigned rows = 0;
     std::uint64_t cache_budget = 0;
+    unsigned tables = 0;  // physical tables, including the shared last one if fewer than selected
+    std::uint64_t staging = 0;  // Engram host work still outstanding after the vote
+    unsigned stripe = 0;  // experts in the borrowed image, zero for the dedicated full image
+    bool keep_tail = false;  // a separate image for the remaining experts avoids repeated encodes
 };
 
-// The routed window may be smaller than the base A8 scratch. Prefer whole chunks up
-// to the widest pass, then give only the remainder to optional resident code images.
-template<class Missing, class Pending>
+// Keep the expensive step searches warm up to the base window. When all
+// tables cannot fit, share the last table across the remaining layers. Below
+// the base, prefer the widest viable chunk. Only surplus can cache codes.
+template<class Pending>
 [[nodiscard]] Window plan_window(unsigned base, unsigned chunk, unsigned widest, std::uint64_t available,
-                                 Missing missing, Pending pending) {
-    if (base == 0U || chunk == 0U || base > widest) return {};
-    for (unsigned rows = widest;; rows = std::max(base, (rows - 1U) / chunk * chunk)) {
-        const auto required = missing(rows);
+                                 std::uint64_t fixed, StepTables steps, Pending pending) {
+    if (!base || !chunk || !widest || !steps.selected || !steps.bytes || steps.held > steps.selected || fixed > available)
+        return {};
+    Window best;
+    for (unsigned rows = widest; rows != 0U; rows = (rows - 1U) / chunk * chunk) {
         const auto later = pending(rows);
-        if (fits(required, later, available)) return {rows, available - required - later};
-        if (rows == base) return {};
+        if (!fits(fixed, later, available)) continue;
+        const auto room = available - fixed - later;
+        const auto add = std::min<std::uint64_t>(steps.selected - steps.held, room / steps.bytes);
+        const auto tables = steps.held + static_cast<unsigned>(add);
+        if (tables > best.tables) best = {rows, room - add * steps.bytes, tables};
+        if (best.tables == steps.selected || (rows <= base && best.rows != 0U)) break;
     }
+    return best;
 }
 
 // The D1 vote carries the exact layer bits separately. A zero word declines the
