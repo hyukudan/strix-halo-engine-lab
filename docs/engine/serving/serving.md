@@ -411,6 +411,30 @@ prefill pieces (`rank R: cohort prompt pieces: ...`; it declines with
 cohort route reads its engine unit (a chunk or a chunk group) in layer slices,
 pieces of a quarter of `--max-rows` (`minimax prompt pieces: ...`).
 
+### Solo-prefill parity (served prompt = CLI geometry)
+
+An engine whose served prefill had one interleave chunk for every prompt binds
+the shared `serve::SoloPrefill` policy (`strix/serve/solo_prefill.hpp`,
+`serve::bind_solo_prefill`). The unbounded slice is then the whole slot, and
+the interleave chunk is used only for pieces beside decoding lanes. The
+decoder picks the geometry once per prompt, from the call that opens it (or
+the first call after a prefix restore):
+
+- **Solo**: the opening call holds every row, which happens only while no
+  other lane decodes. The engine gets the whole prompt and cuts it into its own
+  max-rows calls, as the rank CLI does. Its FAST admission (the ladder regime:
+  prompt, lanes, call rows) gets the CLI's inputs, so the same levers apply.
+- **Interleaved**: the opening call is shorter. The prompt keeps the chunk
+  geometry until it ends, even if the decoders finish in the meantime.
+
+EXACT keeps its bits: on an engine whose EXACT cores give the same bits at any
+call size (GLM X3 vs TM16), only the schedule changes.
+`STRIX_SERVE_SOLO_WHOLE_PROMPT=0` restores the incumbent: every prompt runs in
+chunks. Both ranks of a pair must agree, and the GLM pair hello carries the
+switch. The GLM cohort route binds the policy and prints
+`solo-prefill=whole|chunked` on its `cohort route` line. DeepSeek V4.1 and
+MiniMax already bind the whole slot as their unbounded slice.
+
 Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
 against a running server: N streaming chats decode, then one long prompt joins.
 It prints the joiner's time to first token, the decoding chats' largest gap and

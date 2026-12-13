@@ -1991,6 +1991,7 @@
 {"STRIX_SERVE_SHORT_CONV_KV_WRITE", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_SIDE_FIRST", "flag", "off", "unclassified", ""},
 {"STRIX_SERVE_SLOT_EXACT", "text", "site", "unclassified", "docs/engine/serving/serving.md"},
+{"STRIX_SERVE_SOLO_WHOLE_PROMPT", "flag", "on", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_SPECULATIVE_BUCKET_GRAPH", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_SPECULATIVE_LOOKAHEAD", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_SPECULATIVE_REPLAY", "flag", "site", "unclassified", "docs/engine/serving/serving.md"},
