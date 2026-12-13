@@ -17,8 +17,11 @@ struct Q8Rows {
 };
 
 struct F32Rows {
+    // Accounting only. Either role may use transient storage at a reused address.
+    enum class Role { projection, selected_expert };
     std::span<const float> values; // contiguous W[output][input]
     std::size_t rows, width;
+    Role role = Role::projection;
 };
 
 struct DenseAttentionRow {

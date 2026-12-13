@@ -48,6 +48,10 @@ SITE_TIERS = {
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
     "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
+    # docs/architecture/backend-intel.md. Opt-in scheduling only, native qualification pending.
+    "STRIX_INTEL_REFERENCE_BATCH": "exact",
+    "STRIX_INTEL_REFERENCE_REUSE": "exact",
+    "STRIX_INTEL_GATHER_IMAGE_BYTES": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
     # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.

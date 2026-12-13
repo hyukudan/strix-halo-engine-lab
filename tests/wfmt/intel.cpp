@@ -1,9 +1,12 @@
 #include "backend_fixture.hpp"
 #include "intel/weight/source.hpp"
+#include <set>
+#include <string>
 namespace {
 using namespace strix::weight;
 using namespace strix::weight::test;
-bool intel_case(std::string_view directory,std::uint32_t rows,std::uint32_t n,std::uint32_t k,std::uint32_t accumulate,std::uint32_t seed) {
+bool intel_case(std::string_view directory,std::set<std::string>& cases,std::uint32_t rows,std::uint32_t n,
+                std::uint32_t k,std::uint32_t accumulate,std::uint32_t seed) {
  auto f=dense_fixture(rows,n,k,seed%2?17u:0u,7,seed);
  const ::strix::intel::dense::Q8A8View old{f.weights->data(),f.codes.data(),f.deltas.data(),f.expected.data(),
    f.row_bytes,f.prefix,k,n,rows,f.x_stride,f.out_stride,accumulate};
@@ -39,7 +42,9 @@ bool intel_case(std::string_view directory,std::uint32_t rows,std::uint32_t n,st
  Plan plan{}; if(!resolved(weight,intel::candidates()[0],rows,plan)) return false;
  status=enqueue(plan,weight,arguments(args),f.actual.data(),nullptr,0,context);
  if(!check(bool(status),status.detail) || !check(same_bytes(f.expected,f.actual),"Intel generic host oracle output differs")) return false;
- const auto name="intel-"+std::to_string(rows)+"-"+std::to_string(n)+"-"+std::to_string(k)+"-"+std::to_string(accumulate);
+ const auto name="intel-"+std::to_string(rows)+"-"+std::to_string(n)+"-"+std::to_string(k)+"-"+std::to_string(accumulate)
+                 +"-seed"+std::to_string(seed);
+ if(!check(cases.insert(name).second,"duplicate Intel capture ID")) return false;
  if(!record_dense(directory,name,"intel-q8a8-f16-ascending@1",weight,f)) return false;
  if(!binding_rejections(weight,args,[&](const intel::DenseArguments& bad) { return intel::enqueue_dense(weight,bad,context); })) return false;
  auto stale_prefix=args; stale_prefix.view.k_bytes=7;
@@ -59,16 +64,18 @@ bool intel_case(std::string_view directory,std::uint32_t rows,std::uint32_t n,st
  return true;
 }
 bool intel_cases(std::string_view directory) {
- std::size_t cases=0;
- if(!intel_case(directory,1,2,128,0,1)) return false;
+ std::set<std::string> cases;
+ std::uint32_t seed=0;
+ if(!intel_case(directory,cases,1,2,128,0,1)) return false;
  for(auto rows:tails) for(auto k:{128u,256u,1024u}) for(unsigned accumulate:{0u,1u})
-  if(!intel_case(directory,rows,1u+2u*(rows%4),k,accumulate,static_cast<std::uint32_t>(++cases))) return false;
+  if(!intel_case(directory,cases,rows,1u+2u*(rows%4),k,accumulate,++seed)) return false;
  for(auto n:tails) for(unsigned accumulate:{0u,1u})
-  if(!intel_case(directory,1,n,128,accumulate,static_cast<std::uint32_t>(++cases))) return false;
+  if(!intel_case(directory,cases,1,n,128,accumulate,++seed)) return false;
+ if(!check(cases.size()==1+8*tails.size(),"incomplete Intel capture set")) return false;
  if(std::string_view(::strix::intel::dense::kQ8A8PolicyName)!="dense-q8a8-f16-v1" ||
     !(intel::candidates()[0].arithmetic==ArithmeticId{"intel-q8a8-f16-ascending",1})) return false;
  auto wrong=cpu_execution_context(); if(intel::install_native_sources({},wrong).code!=Error::unsupported_backend) return false;
- std::cout << "Intel ascending F16 host-oracle cases=" << cases << "; native empty-queue dispatch never falls back\n";
+ std::cout << "Intel ascending F16 host-oracle cases=" << cases.size() << "; native empty-queue dispatch never falls back\n";
  return true;
 }
 }

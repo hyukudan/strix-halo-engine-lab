@@ -525,17 +525,18 @@ struct HostRef::State {
     bool dense_of(std::uint32_t l) const { return l < c.layers && c.dense[l] != 0U; }
     const Vec& t(const std::string& name) const { return w.tensor(name); }
 
-    Vec linear(const Vec& coefficients, const Vec& x, std::size_t rows, bool round = true) const {
+    Vec linear(const Vec& coefficients, const Vec& x, std::size_t rows, bool round = true,
+               core::F32Rows::Role role = core::F32Rows::Role::projection) const {
         if (!operators) return linear_ref(coefficients, x, rows, round);
         Vec y(rows);
-        operators->linear({coefficients, rows, x.size()}, x, y);
+        operators->linear({coefficients, rows, x.size(), role}, x, y);
         if (round) for (auto& v : y) v = bf(v);
         return y;
     }
 
-    Vec expert_linear(const std::string& name, std::size_t first_row, const Vec& x, std::size_t rows) {
+    Vec expert_linear(const std::string& name, std::size_t first_row, const Vec& x, std::size_t rows, Vec& coefficients) {
         if (!operators) return linear_rows_ref(w, name, first_row, x, rows);
-        Vec coefficients;
+        coefficients.clear();
         if (rows && x.size() > coefficients.max_size() / rows)
             throw std::invalid_argument("hy4 ref: expert matrix size overflow");
         coefficients.reserve(rows * x.size());
@@ -544,7 +545,7 @@ struct HostRef::State {
             if (row.size() != x.size()) throw std::invalid_argument("hy4 ref: weight row width mismatch");
             coefficients.insert(coefficients.end(), row.begin(), row.end());
         }
-        return linear(coefficients, x, rows);
+        return linear(coefficients, x, rows, true, core::F32Rows::Role::selected_expert);
     }
 
     void engram(std::uint32_t layer, std::uint32_t ordinal, Vec& x) {
@@ -726,11 +727,13 @@ struct HostRef::State {
         const auto wu = blk(l, "ffn_up_exps.weight");
         const auto wd = blk(l, "ffn_down_exps.weight");
         Vec expert_out(r.ids.size() * c.latent);
+        // The synchronous binding finishes each projection before we refill it.
+        Vec coefficients;
         for (std::size_t k = 0; k < r.ids.size(); ++k) {
             const std::size_t e = r.ids[k];
-            auto g = expert_linear(wg, e * c.expert_ff, z, c.expert_ff);
-            auto u = expert_linear(wu, e * c.expert_ff, z, c.expert_ff);
-            const auto d = expert_linear(wd, e * c.latent, swiglu(g, u, c.swiglu_limit), c.latent);
+            auto g = expert_linear(wg, e * c.expert_ff, z, c.expert_ff, coefficients);
+            auto u = expert_linear(wu, e * c.expert_ff, z, c.expert_ff, coefficients);
+            const auto d = expert_linear(wd, e * c.latent, swiglu(g, u, c.swiglu_limit), c.latent, coefficients);
             std::ranges::copy(d, expert_out.begin() + static_cast<std::ptrdiff_t>(k * c.latent));
         }
         Vec acc(c.latent, 0.0F);

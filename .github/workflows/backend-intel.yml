@@ -1,7 +1,6 @@
 name: Intel backend compile check
 
-# A newer push to the same pull request cancels its older run. Non-required (continue-on-error) jobs
-# run on relevant PRs (including shared sources), and on every main push.
+# A newer push to the same pull request cancels its older run.
 concurrency:
   group: backend-intel-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -28,6 +27,10 @@ on:
       - '.github/workflows/backends.yml'
       - '.github/workflows/backend-intel.yml'
       - 'src/intel/**'
+      - 'src/device/**'
+      - 'src/weight/**'
+      - 'apps/hy4_ref_main.cpp'
+      - 'apps/gemma4_*'
       - 'src/vulkan/**'
       - 'src/metal/**'
       - 'src/device/**'
@@ -36,6 +39,12 @@ on:
       - 'src/gemma4/**'
       - 'src/hy4/**'
       - 'tests/intel_*'
+      - 'tests/intel_sycl_stub/**'
+      - 'tests/wfmt/**'
+      - 'tests/gemma4_gpu/fixture.hpp'
+      - 'tests/gemma4_integration/integration.cpp'
+      - 'tests/a8_row_pitch_tests.cpp'
+      - 'tests/mtp_profile_data_tests.cpp'
       - 'tests/gpu_port_host_tests.cpp'
       - 'tests/vulkan*'
       - 'tests/metal*'
@@ -51,8 +60,6 @@ defaults:
 jobs:
   intel:
     runs-on: ubuntu-24.04
-    # First compile on this toolchain has yet to be observed in CI.
-    continue-on-error: true
     container:
       image: intel/oneapi-basekit:2025.3.0-0-devel-ubuntu24.04@sha256:f62000b9049c57fc4022d3694360bc8a5c34ffee1e4726b042b1ed701d561d61
       options: --user root
@@ -67,18 +74,39 @@ jobs:
           apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake g++ git ninja-build
       - uses: actions/checkout@v4
+      - name: Test the standalone host build without SYCL
+        run: |
+          CXX=g++ cmake -S src/intel -B build/intel-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRIX_WFMT_TESTS=ON -DBUILD_TESTING=ON
+          cmake --build build/intel-host -j2 --target strix-intel-backend-host-tests \
+            strix-intel-sycl-boundary-tests strix-wfmt-intel-tests
+          ctest --test-dir build/intel-host -j2 --output-on-failure --no-tests=error \
+            -R '^(strix-intel-.*|wfmt\.intel-binding)$'
       - name: Compile the Intel backend and host tests
         run: |
           # The image entrypoint may already have set the environment; setvars.sh then returns non-zero.
           if ! command -v icpx >/dev/null; then set +e; source /opt/intel/oneapi/setvars.sh >/dev/null; set -e; fi
           command -v icpx
           CXX=icpx cmake -S . -B build/backend-intel -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTRIX_BACKEND_INTEL=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF -DSTRIX_FAMILY_GEMMA4=ON -DBUILD_TESTING=ON
+            -DSTRIX_BACKEND_INTEL=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF -DSTRIX_FAMILY_GEMMA4=ON \
+            -DSTRIX_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=ON
           grep -Fx 'STRIX_INTEL_SYCL_COMPILES:INTERNAL=1' build/backend-intel/CMakeCache.txt
           grep -Fx 'STRIX_INTEL_SYCL_MATRIX_COMPILES:INTERNAL=1' build/backend-intel/CMakeCache.txt
-          cmake --build build/backend-intel --target strix_device_intel strix_intel_core \
+          cmake --build build/backend-intel -j2 --target strix_device_intel strix_intel_core \
+            strix-a8-row-pitch-tests strix-mtp-profile-data-tests \
             strix-intel-backend-host-tests strix-intel-sycl-boundary-tests strix-intel-hy4-host-tests \
-            strix-gemma4-decode strix-gemma4-serve strix_gemma4_session_service strix-hy4-ref
+            strix-gemma4-decode strix-gemma4-serve strix_gemma4_session_service strix-gemma4-integration-tests strix-hy4-ref
+          ctest --test-dir build/backend-intel -j2 --output-on-failure --no-tests=error \
+            -R '^(strix-intel-.*|strix-a8-row-pitch-tests|strix-mtp-profile-data-tests|gemma4-integration-(host|off))$'
+      - name: Rebuild the SYCL reference with matrix support disabled
+        run: |
+          if ! command -v icpx >/dev/null; then set +e; source /opt/intel/oneapi/setvars.sh >/dev/null; set -e; fi
+          cmake -S . -B build/backend-intel -DSTRIX_INTEL_SYCL_MATRIX_COMPILES:BOOL=OFF
+          grep -Fx 'STRIX_INTEL_SYCL_COMPILES:INTERNAL=1' build/backend-intel/CMakeCache.txt
+          grep -Fx 'STRIX_INTEL_SYCL_MATRIX_COMPILES:BOOL=OFF' build/backend-intel/CMakeCache.txt
+          cmake --build build/backend-intel -j2 --target strix_intel_core strix-intel-backend-host-tests
+          ctest --test-dir build/backend-intel -j2 --output-on-failure --no-tests=error \
+            -R '^strix-intel-(linear-plan|reference-admission|backend-host-tests)$'
 
   vulkan:
     runs-on: ubuntu-24.04

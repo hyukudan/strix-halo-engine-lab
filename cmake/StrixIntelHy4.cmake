@@ -1,4 +1,4 @@
-if(NOT TARGET strix_intel_core)
+if(NOT STRIX_BACKEND_INTEL OR NOT TARGET strix_intel_core)
     return()
 endif()
 
@@ -13,4 +13,11 @@ if(BUILD_TESTING)
         target_compile_options(strix-intel-hy4-host-tests PRIVATE -fno-fast-math -ffp-contract=off)
     endif()
     add_test(NAME strix-intel-hy4-binding COMMAND strix-intel-hy4-host-tests)
+
+    # Exercise the actual reference kernels through the family adapters. Only
+    # the test double is linked here, even when the real SYCL library is built.
+    target_sources(strix-intel-sycl-boundary-tests PRIVATE tests/intel_reference_model_tests.cpp)
+    target_compile_definitions(strix-intel-sycl-boundary-tests PRIVATE STRIX_INTEL_TEST_HY4=1)
+    target_link_libraries(strix-intel-sycl-boundary-tests PRIVATE strix_hy4_ref)
+    add_test(NAME strix-intel-hy4-schedule COMMAND strix-intel-sycl-boundary-tests hy4)
 endif()

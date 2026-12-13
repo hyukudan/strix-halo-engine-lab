@@ -14,7 +14,7 @@ if(MSVC)
     target_compile_definitions(strix_gemma4_engine PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 target_link_libraries(strix_gemma4_engine PUBLIC strix_gemma4_serve strix_session_runtime)
-if(TARGET strix_intel_core)
+if(STRIX_BACKEND_INTEL AND TARGET strix_intel_core)
     # Link only: the engine includes SDK-free headers and must not inherit -fsycl (its exact-rounding host flags are
     # not supported in device compilation).
     target_link_libraries(strix_gemma4_engine PRIVATE $<LINK_ONLY:strix_intel_core>)
