@@ -57,7 +57,6 @@ __device__ __forceinline__ unsigned row_digest(const unsigned* hidden, unsigned 
     unsigned hash = 2166136261U;
     for (unsigned base = 0; base < words; base += 32U) {
         const unsigned value = base + lane < words ? hidden[base + lane] : 0U;
-#pragma unroll 4
         for (unsigned j = 0; j < 32U && base + j < words; ++j) {
             const unsigned word = __shfl(value, static_cast<int>(j), 32);
 #pragma unroll
