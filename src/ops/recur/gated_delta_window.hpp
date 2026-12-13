@@ -98,7 +98,9 @@ __device__ __forceinline__ void prepare_rows(const RowSet<Rows>& rows, typename 
     using Load = typename B::Load;
     using Slot = typename Codec::Slot;
     constexpr std::uint32_t taps = B::taps, max_rows = B::max_rows;
-    const auto lane = static_cast<std::uint32_t>(threadIdx.x), block = static_cast<std::uint32_t>(blockIdx.x);
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x);
+    auto block = static_cast<std::uint32_t>(blockIdx.x);
+    if constexpr (requires { B::local_head(block, key_heads); }) block = B::local_head(block, key_heads);
     const auto pending = pending_rows<max_rows>(control), slot = control->pending_slot & 1U, next = slot ^ 1U;
     const auto key_width = key_heads * head_dim;
     if (block >= key_heads * 2U + value_heads) {
@@ -361,7 +363,8 @@ __device__ __forceinline__ void recurrence_at(const RowSet<Rows ? Rows : 1U>& ro
     const auto lane = site.lane();
     const auto tiles = head_dim / Columns;
     const auto tile = site.tile(tiles);
-    const auto value_head = tile / tiles;
+    auto value_head = tile / tiles;
+    if constexpr (requires { B::local_head(value_head, key_heads); }) value_head = B::local_head(value_head, key_heads);
     const auto value_base = tile % tiles * Columns;
     const auto key_offset = value_head % key_heads * head_dim, key_width = key_heads * head_dim;
     const auto value_offset = static_cast<std::uint64_t>(value_head) * head_dim + value_base;
@@ -567,7 +570,11 @@ template <class B, unsigned Rows, GdnRecurrentStorage Storage, std::uint32_t Col
 __global__ __launch_bounds__(32)
 void recurrent_kernel(RowSet<Rows> rows, float* state, SavedRows saved,
     const typename B::Control* control, std::uint32_t key_heads, std::uint32_t head_dim) {
-    recurrence<B, Rows, Storage, Columns, Scatter, false, S>(rows, state, saved, control, key_heads, head_dim);
+    // A partitioned eight-row window would otherwise hold all eight
+    // rows of uniform inputs at once. Reuse the cohort lookahead without
+    // changing the row order, state cadence or unpartitioned schedule.
+    constexpr bool ahead = Rows > 4U && requires { B::local_head(0U, 0U); };
+    recurrence<B, Rows, Storage, Columns, Scatter, false, S, ahead>(rows, state, saved, control, key_heads, head_dim);
 }
 template <class B, GdnRecurrentStorage Storage, std::uint32_t Columns, RecurrentStateType S = RecurrentStateType::f32>
 __global__ __launch_bounds__(32)
@@ -747,7 +754,9 @@ void norm_kernel(RowSet<Rows> rows, const void* norm_weights, typename B::Load::
     std::uint32_t head_dim, float epsilon) {
     __shared__ float scratch[kWindowThreads];
     const auto lane = static_cast<std::uint32_t>(threadIdx.x), row = static_cast<std::uint32_t>(blockIdx.y);
-    const auto index = static_cast<std::uint64_t>(blockIdx.x) * head_dim + lane;
+    auto head = static_cast<std::uint32_t>(blockIdx.x);
+    if constexpr (requires { B::local_head(head, gridDim.x); }) head = B::local_head(head, gridDim.x);
+    const auto index = static_cast<std::uint64_t>(head) * head_dim + lane;
     float* core = rows.core[row];
     const float value = core[index];
     const float inv = rsqrtf(sum128(scratch, lane, value * value) / static_cast<float>(head_dim) + epsilon);

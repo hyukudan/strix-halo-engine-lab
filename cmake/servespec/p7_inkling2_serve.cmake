@@ -78,7 +78,7 @@ if(TARGET strix_cohort_session AND TARGET strix_inkling2_mini_checkpoint)
         target_compile_definitions(strix_inkling2_mini_serve_engine PRIVATE
             STRIX_INKLING2_SERVE_${_inkling_backend_upper}=1)
         strix_target_warnings(strix_inkling2_mini_serve_engine)
-        strix_serve_register_engine(inkling2_mini strix::inkling2::serve_engine)
+        strix_serve_register_engine(inkling2 strix::inkling2::serve_engine)
         target_link_libraries(strix_session_shell PRIVATE strix_inkling2_mini_serve_engine)
         if(BUILD_TESTING)
             add_test(NAME inkling2-mini-serve-factory-${_inkling_backend}

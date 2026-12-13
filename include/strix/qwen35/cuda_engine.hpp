@@ -154,8 +154,7 @@ struct EngineOptions {
     std::uint32_t prefill_operand_cache_cap_mib = 0;
     // NVFP4 GEMV split-K policy (strix/split_k_policy.hpp; resolved by the profile resolver strix/profiles/qwen_dense_cuda.hpp, lever split_k): exact = target
     // 1000 (today's bits); fast = FAST nvfp4-splitk-fast-v1 (per-shape targets for the device, identity suffix "-skf1").
-    // Process-wide: the policy is core state (nvfp4_set_split_profile), so every live CudaEngine of a process shares one
-    // split policy and the last init() wins. The "-skf1" suffix names the request; on a device without FAST rows the bits
+    // Per-engine plan bound to the weights at init. The "-skf1" suffix names the request; on a device without FAST rows the bits
     // are EXACT (print_split_policy reports the effective policy and the device key).
     split_k::Profile nvfp4_split = split_k::Profile::exact;
 };
@@ -184,6 +183,14 @@ struct EngineOptions {
     if (o.turbo_weights == TurboWeights::native) return "qwen35-turbo-native-" + a + "-v1" + pf + sk;
     // converted packs hold the onfly bytes: same arithmetic identity as onfly (prefix caches may be shared)
     return "qwen35-turbo-nvfp4-onfly-rtn16-v2-retained-" + a + (o.turbo_lm_head ? "" : "-lmhead-bf16") + pf + sk;
+}
+// Diagnostic route key. The numerical cache identity remains independent of draft and graph scheduling.
+[[nodiscard]] inline std::string effective_route_key(const EngineOptions& o, std::string_view draft) {
+    const char* decode = o.decode_int4 ? "int4" : o.decode_nvfp4 ? (o.nvfp4_rne ? "nvfp4-rne" : "nvfp4")
+                       : o.decode_attn8 ? "fp8" : "bf16";
+    return engine_identity(o) + "/prefill_kv=" +
+           (o.prefill_attn8 && o.prefill_arith != PrefillArith::exact ? "fp8" : "bf16") +
+           "/decode_kv=" + decode + "/draft=" + std::string(draft) + "/graphs=" + (o.use_graphs ? "on" : "off");
 }
 // Writes the onfly NVFP4 weights of the BF16 gguf `src` as a converted pack at `out` (use with TurboWeights::converted). Returns bytes.
 std::uint64_t save_converted_pack(const std::string& src, const std::string& out, const EngineOptions& opt);

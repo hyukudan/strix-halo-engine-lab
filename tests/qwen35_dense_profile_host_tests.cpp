@@ -618,11 +618,29 @@ int main() {
             gains[0].joint_scope.reference = reference;
             gains[0].joint_scope.candidate_base = candidate_base;
         }
-        {   // r32 P2-e: the launcher's native route `--profile fast --kv fp8` forces both FP8 readers, with missing and with
+        {   // The recorded preset and an explicit KV request select the same readers, with missing and with
             // valid pair evidence alike (the TURBO ledger neither admits nor removes it).
             auto large = regime;
             large.route = qp::Route::large_prefill;
             const qp::TurboEvidence valid[] = {{large.weights, large.route, "fixture", gates, gains}};
+            for (unsigned prompt : {8191U, 8192U, 8193U}) {
+                auto boundary = large;
+                boundary.prompt_tokens = prompt;
+                for (const auto word : {"native", "fp8"}) {
+                    Pairs preset, user;
+                    qp::kvp::Request a, b;
+                    qp::kvp::set(a, word, "--preset-kv");
+                    qp::kvp::set(b, word);
+                    const auto from_model = qp::resolve_kv(Name::fast, a, boundary.route, preset);
+                    const auto explicit_kv = qp::resolve_kv(Name::fast, b, boundary.route, user);
+                    check(from_model.source == qp::kvp::Source::preset && explicit_kv.source == qp::kvp::Source::explicit_option &&
+                          from_model.precision == explicit_kv.precision && preset == user, "preset keeps its source and arithmetic");
+                    Options applied;
+                    qp::apply(applied, *qp::resolve(Name::fast, boundary, preset, qp::qualified, {}));
+                    const bool fp8 = from_model.precision == qp::kvp::Precision::fp8;
+                    check(applied.decode_attn8 == fp8 && applied.prefill_attn8 == fp8, "preset KV boundary");
+                }
+            }
             for (const auto ledger : {std::span<const qp::TurboEvidence>{}, std::span<const qp::TurboEvidence>(valid)}) {
                 Pairs forced;
                 const auto kv_fp8 = qp::resolve_kv(Name::fast, qp::kvp::Request{qp::kvp::Precision::fp8, false, "--kv", {}},

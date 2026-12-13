@@ -439,7 +439,7 @@ __device__ __forceinline__ std::uint32_t tree_row_end(const DecodeRows& rp, cons
     return end;
 }
 
-template<bool TREE>
+template<bool TREE, int Parts>
 __global__ void __launch_bounds__(256, 1)
     flash8_decode_kernel(AttentionDims d, const float* q, GroupedView qv, Shadow sh, DecodeRows rp, std::uint32_t rows, float* part_o,
                          float2* part_ml, bool neutral_tail, const std::uint32_t* self) {
@@ -477,7 +477,11 @@ __global__ void __launch_bounds__(256, 1)
             if (st < static_cast<int>(ntiles)) load_tile(smem_base + st * STAGE, sh, kvh, k0 + st * KT, kend, neutral_tail);
             asm volatile("cp.async.commit_group;");
         }
-        const std::uint32_t w0 = pb + warp * 16;
+        // For short blocks use the idle warps for disjoint V columns.
+        // Each warp computes the same score and normalizer in the same order.
+        constexpr int tiles = 32 / Parts;
+        const int col = (warp % Parts) * tiles * 8;
+        const std::uint32_t w0 = pb + (warp / Parts) * 16;
         const bool act = w0 < pe;  // warp-uniform: idle warps only load
         const std::uint32_t p0 = min(w0 + g, pe - 1), p1 = min(w0 + g + 8, pe - 1);
         const std::uint32_t r0 = p0 / G, r1 = p1 / G, h0 = kvh * G + p0 % G, h1 = kvh * G + p1 % G;
@@ -490,9 +494,9 @@ __global__ void __launch_bounds__(256, 1)
             const float* qp1 = q + static_cast<std::size_t>(r1) * qv.rs() + static_cast<std::size_t>(h1) * qv.gs() + 8 * q4;
             quant_q8(qp0, qp1, qa, sq0, sq1);
         }
-        float o[32][4];
+        float o[tiles][4];
 #pragma unroll
-        for (int i = 0; i < 32; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+        for (int i = 0; i < tiles; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
         float m0 = attn_core::mask::excluded_score, m1 = attn_core::mask::excluded_score, l0 = 0.0f, l1 = 0.0f, mu0 = 1.0f, mu1 = 1.0f;
         const float r0s = sl2 * sq0, r1s = sl2 * sq1;
 
@@ -577,7 +581,7 @@ __global__ void __launch_bounds__(256, 1)
                 mu1 = ct1;
             }
 #pragma unroll
-            for (int i = 0; i < 32; ++i) {
+            for (int i = 0; i < tiles; ++i) {
                 o[i][0] *= f0; o[i][1] *= f0; o[i][2] *= f1; o[i][3] *= f1;
             }
             std::uint32_t pa[2][4];
@@ -605,12 +609,17 @@ __global__ void __launch_bounds__(256, 1)
                 pa[kk][2] = pack4_e4m3(p[2][0], p[2][1], p[3][0], p[3][1]);
                 pa[kk][3] = pack4_e4m3(p[2][2], p[2][3], p[3][2], p[3][3]);
             }
-#pragma unroll
+            // Issue one V panel at a time. Constant indices keep both
+            // packed probability fragments in registers across the loop.
+#pragma unroll 1
             for (int kk = 0; kk < 2; ++kk) {
+                std::uint32_t weights[4];
 #pragma unroll
-                for (int np = 0; np < 32; ++np) {
-                    const uint2 b = *reinterpret_cast<const uint2*>(sb + v_read(np * 8 + g, kk, q4));
-                    mma_e4m3(o[np], pa[kk], b.x, b.y);
+                for (int i = 0; i < 4; ++i) weights[i] = kk == 0 ? pa[0][i] : pa[1][i];
+#pragma unroll
+                for (int np = 0; np < tiles; ++np) {
+                    const uint2 b = *reinterpret_cast<const uint2*>(sb + v_read(col + np * 8 + g, kk, q4));
+                    mma_e4m3(o[np], weights, b.x, b.y);
                 }
             }
         }
@@ -627,9 +636,9 @@ __global__ void __launch_bounds__(256, 1)
             const float mu = h ? mu1 : mu0;
             float* dst = part_o + (base + p) * D;
 #pragma unroll
-            for (int nt = 0; nt < 32; ++nt)
-                *reinterpret_cast<float2*>(dst + 8 * nt + 2 * q4) = make_float2(o[nt][2 * h] * mu, o[nt][2 * h + 1] * mu);
-            if (q4 == 0) part_ml[base + p] = make_float2(h ? m1 : m0, h ? l1 : l0);
+            for (int nt = 0; nt < tiles; ++nt)
+                *reinterpret_cast<float2*>(dst + col + 8 * nt + 2 * q4) = make_float2(o[nt][2 * h] * mu, o[nt][2 * h + 1] * mu);
+            if (col == 0 && q4 == 0) part_ml[base + p] = make_float2(h ? m1 : m0, h ? l1 : l0);
         }
     }
 }
@@ -717,7 +726,9 @@ cudaError_t attention_decode8(const AttentionDims& d, const float* q, const Grou
     const auto plan = plan_for(d);
     if (!plan || rows == 0 || rows > kMaxShortRows || plan->scratch_floats(rows) == 0) return cudaErrorInvalidValue;
     if (!detail::kE4m3KvRowMap.supports(rm)) return cudaErrorNotSupported;
-    const auto kernel = rm.self ? flash8_decode_kernel<true> : flash8_decode_kernel<false>;
+    const bool narrow = rows * plan->group <= MB / 2;
+    const auto kernel = rm.self ? (narrow ? flash8_decode_kernel<true, 2> : flash8_decode_kernel<true, 1>)
+                                : (narrow ? flash8_decode_kernel<false, 2> : flash8_decode_kernel<false, 1>);
     if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM); e != cudaSuccess) return e;
     int dev = 0, sms = 0;
     if (auto e = cudaGetDevice(&dev); e != cudaSuccess) return e;

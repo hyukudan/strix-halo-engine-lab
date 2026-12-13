@@ -117,6 +117,18 @@ inline PrefillMoeLayout prefill_moe_layout(std::uint32_t chunk_rows, std::uint32
     return {o_counts, o_begins, o_rows, o_slots, o_bexp, o_bbeg, o_bcnt, o_btot, o_order, o_low, o_sexp, o_sbeg, o_stot, o_codes, o_deltas, o_sums, o_raw, o_pcodes, o_pdeltas, offset};
 }
 
+// The joint pass gathers A8 rows, scales, expert ids and weights in one allocation.
+// Admission and enqueue_half_joint must account for the same aligned byte ranges.
+struct PrefillJointLayout {
+    std::uint64_t codes, deltas, ids, weights, bytes;
+};
+[[nodiscard]] constexpr PrefillJointLayout prefill_joint_layout(std::uint32_t rows, std::uint32_t top_k, std::uint32_t hidden) {
+    const auto aligned = [](std::uint64_t n) { return (n + 255U) / 256U * 256U; };
+    const std::uint64_t elements = std::uint64_t{rows} * hidden, slots = std::uint64_t{rows} * top_k;
+    const auto deltas = aligned(elements), ids = deltas + aligned(elements / 32U * 4U), weights = ids + aligned(slots * 4U);
+    return {0U, deltas, ids, weights, weights + slots * 4U};
+}
+
 // Budget is free memory while the old allocation remains live. Commit only after success.
 template<class Scratch, class Allocate>
 bool try_grow_moe_scratch(std::unique_ptr<Scratch>& current, std::uint64_t bytes,

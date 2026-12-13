@@ -94,6 +94,62 @@ std::size_t stress(bool device_only) {
     }
     return mismatches;
 }
+// The link already stages the device snapshot to construct its tagged host
+// message. A CRC-prefixed send removes only the pipe's duplicate copy.
+void prefixed_send_checks() {
+    using namespace strix::pair;
+    seam_visibility::device_only = false;
+    const auto run = [](std::size_t bytes, bool offer, bool recheck) {
+        std::vector<std::byte> source(bytes), wire;
+        for (std::size_t i = 0; i < bytes; ++i) source[i] = static_cast<std::byte>(i % 251U);
+        const auto append = [&](std::span<const std::byte> data) { wire.insert(wire.end(), data.begin(), data.end()); };
+        const auto ack = [](std::span<std::byte> data) {
+            const std::array<std::uint64_t, 2> reply{0x50503241434bULL, 0U};
+            require(data.size() == sizeof(reply));
+            std::memcpy(data.data(), reply.data(), sizeof(reply));
+        };
+        PipeOptions options;
+        options.validate = [](const PipeHeader&, std::uint64_t) { return 0U; };
+        options.recheck_sent = recheck;
+        hipStream_t first = nullptr;
+        unsigned prefixes = 0;
+        Pipe pipe(0, 1, append, ack, [] {}, options, [&] {
+            auto slot = strix::qwen_pp::make_hip_pipe_staging(bytes);
+            if (!first) first = seam_visibility::last_stream;
+            if (offer) slot->offer_crc_send([](std::size_t n) { return n > 65536U; },
+                [&](void* device, std::size_t n) {
+                    ++prefixes;
+                    const std::span payload(static_cast<const std::byte*>(device), n);
+                    SeamCrc crc;
+                    crc.update(payload);
+                    const auto word = crc.value();
+                    append(std::as_bytes(std::span(&word, 1)));
+                    append(payload);
+                    return word;
+                });
+            return slot;
+        }, {}, [&](bool sending, PipeStaging& slot, std::size_t offset, std::size_t n) {
+            require(sending);
+            append({static_cast<const std::byte*>(slot.device_piece(offset)), n});
+            return true;
+        });
+        auto& frame = pipe.acquire(0);
+        frame.resize(bytes);
+        frame.staging->copy(true, 0U, source.data(), bytes);
+        frame.staging->seal(bytes);
+        std::fill(source.begin(), source.end(), std::byte{0xff});
+        pipe.release(0);
+        pipe.finish(1);
+        const bool optimized = offer && !recheck && bytes > 65536U;
+        require(prefixes == (optimized ? 1U : 0U) && first->copies.size() == (optimized ? 0U : 1U));
+        return wire;
+    };
+    for (const auto bytes : {65536U, 65537U}) {
+        const auto original = run(bytes, false, false);
+        require(run(bytes, true, false) == original);
+        require(run(bytes, true, true) == original);
+    }
+}
 // Strided pack/scatter: three components gathered from strided rows equal the per-row packing, both ways.
 void strided_rows() {
     using namespace strix::qwen_pp;
@@ -152,6 +208,7 @@ int main() {
                 slot->read_device_piece(offset, std::min(strix::qwen_pp::seam_piece_bytes, size - offset));
             require(std::all_of(host.begin(), host.end(), [](auto byte) { return byte == std::byte{0x37}; }));
         }
+        prefixed_send_checks();
         strided_rows();
         require(strix::xport::crc_executions == 0U);
         std::cout << "PASS: 24 seeded sizes x 2 slots; shuffled copy/fence order, source reuse and partial tails; device-only mismatches="

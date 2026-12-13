@@ -14,10 +14,16 @@
 //    by default on every tier, each OFF control keeps the arithmetic, and the admission runs once or falls back.
 // 8. STRIX_PREFILL_TAIL_MASK32: the masked 32-row prompt tail (tail-mask32-v1), TURBO only, same on every entry point.
 #include "../apps/qwen_prompt_organization.hpp"
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+#include "../apps/qwen_prefill_plan.hpp"
+#include "strix/session_executor_handoff.hpp"
+#endif
 #include "strix/decode_numerical_profile.hpp"
+#include "strix/dist/lockstep_options.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/known_prefix_prefill.hpp"
 #include "strix/known_window_geometry.hpp"
+#include "strix/moe_prompt_pass_plan.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -162,6 +168,68 @@ struct Builder {
     }
     void q8m(const std::string& name, std::uint64_t width, std::uint64_t rows) { add(name, {width, rows}, 8U, q8(width, rows)); }
 };
+
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+// Complete the capability fixture with the embedding, state and norm operands
+// required by the real tensor-access planner. No payloads or device calls.
+void check_lockstep_plans(Builder file, const ModelContract& model, const Options& single,
+    const Options& paired, const Options& graph) {
+    file.m.architecture = model.gguf_architecture;
+    for (auto& t : file.m.tensors) {
+        if (t.name.find("shexp") != std::string::npos) {
+            t.layer = static_cast<std::uint32_t>(std::stoul(t.name.substr(4)));
+            t.role = TensorRole::dense_projection;
+        }
+        if (t.name.find("indexer.") != std::string::npos) t.role = TensorRole::sparse_index;
+    }
+    const auto add = [&](std::optional<std::uint32_t> layer, const std::string& name, TensorRole role,
+                         std::vector<std::uint64_t> shape, std::uint32_t type = 0U) {
+        std::uint64_t n = 1;
+        for (auto dim : shape) n *= dim;
+        file.add((layer ? "blk." + std::to_string(*layer) + "." : "") + name + ".weight", std::move(shape),
+            type, type == 8U ? n / 32U * 34U : type == 2U ? n / 32U * 18U : n * 4U);
+        file.m.tensors.back().layer = layer;
+        file.m.tensors.back().role = role;
+    };
+    const auto h = model.hidden_size, width = h * model.hc_count;
+    const auto hash = build_ple_history_hash_contract(model);
+    add({}, "token_embd", TensorRole::embedding, {h, model.vocab_size}, 8U);
+    add({}, "per_layer_token_embd", TensorRole::ngram_table, {hash.head_dim, hash.minimum_table_rows}, 2U);
+    for (std::uint32_t l = 0; l < model.hidden_layers; ++l) {
+        if (l + 1U == model.ple_layer_1based) {
+            add(l, "ple_key", TensorRole::ple_parameter, {h, width}, 8U);
+            add(l, "ple_value", TensorRole::ple_parameter, {h, h}, 8U);
+            for (const auto* n : {"ple_norm_key", "ple_norm_query", "ple_norm_conv"})
+                add(l, n, TensorRole::ple_parameter, {width});
+            add(l, "ple_conv1d", TensorRole::ple_parameter, {model.ple_conv_kernel_size, width});
+        }
+        for (const auto* n : {"hc_attn_norm", "hc_ffn_norm"}) add(l, n, TensorRole::normalization, {width});
+        if ((l + 1U) % model.full_attention_interval == 0U) {
+            add(l, "attn_q_norm", TensorRole::normalization, {model.head_dim});
+            add(l, "attn_k_norm", TensorRole::normalization, {model.head_dim});
+        }
+    }
+    add({}, "output_hc_norm", TensorRole::normalization, {width});
+    for (const auto& t : file.m.tensors) file.m.total_tensor_bytes += t.byte_size;
+    file.m.layout_identity = model_manifest_layout_identity(file.m);
+    const auto solo = compile_prompt_requirements(single, model, file.m, file.offset);
+    const auto prompt = compile_prompt_requirements(paired, model, file.m, file.offset);
+    for (const auto* field : {"serial_execution_identity", "serial_kernel_plan_identity", "prefill_execution_identity",
+             "prefill_kernel_plan_identity", "prefill_arena_bytes", "prefill_metadata_bytes"})
+        expect(solo.organization.at(field) == prompt.organization.at(field), std::string("lockstep matches solo ") + field);
+
+    const auto compile = [&](const Options& o) {
+        const auto cfg = prompt_compiler_requests(o, model, file.m);
+        kernels::KernelRegistry registry;
+        register_complete_hip_kernel_catalog(model, cfg.binding, cfg.catalog, registry);
+        return compile_serial_execution(model, registry, cfg.binding, cfg.buffers, 256);
+    };
+    const auto producer = compile(paired), consumer = compile(graph);
+    const ExecutionMemoryBinding scratch{producer.execution_identity, 0x1000000U, producer.arena.total_bytes, 42U};
+    const auto rebound = graph_scratch_after_prompt(producer, consumer, scratch);
+    expect(rebound.execution_identity == consumer.execution_identity, "graph reuses the admitted prompt scratch");
+}
+#endif
 
 // Prompt-route operands of a contract laid out like the converter's output (beta/alpha F32 like the q4_k pack).
 // hc: also the typed Q8 hyper-connection chain (Q8_0 up/down, F32 inject; tests/qwen_lever_capability_tests.cpp layout),
@@ -398,9 +466,35 @@ qwen_lever::Capability full_decode() {
     c.qsa_input_prefetch = c.qsa_output_wave8 = c.shared_expert_prefetch = true;
     return c;
 }
+
+void check_lockstep_schedule() {
+    Options window;
+    window.mtp.enabled = window.mtp.window_expert_union = window.mtp.window_prefix = true;
+    window.known_prefix_prefill_rows = 1024U;
+    window.mtp.window_rows = 8U;
+    window.mtp.window_rows_set = {2U, 4U, 8U};
+    window.mtp.spec_min_p = 0.7;
+    const auto fingerprint = [](const Options& o) { return lockstep_schedule(o, 10U, 20U, 30U); };
+    const auto plan = fingerprint(window);
+    auto other = window;
+    other.mtp.window_rows_set = {8U};
+    expect(plan != fingerprint(other), "equal maximum widths can have different verify owners");
+    other = window;
+    other.mtp.spec_min_p = 0.5;
+    expect(plan != fingerprint(other), "different confidence cuts can select different widths");
+    other = window;
+    other.known_prefix_tail_rows.push_back(16U);
+    expect(plan != fingerprint(other) && plan != lockstep_schedule(window, 10U, 20U, 31U) &&
+        plan != lockstep_schedule(window, 10U, 21U, 30U) && plan == fingerprint(window),
+        "the agreement covers prompt tails, arithmetic and schedule");
+    other = window;
+    other.known_prefix_prefill_rows = 0;
+    expect(plan != fingerprint(other), "independent prompt fallback cannot silently change one rank");
+}
 } // namespace
 
 int main() try {
+    check_lockstep_schedule();
     const auto fn = ModelContract::qwen38_flash_next();
     // The shipped Qwen4 receipt governs the prompt members of the explicit FAST column.
     const auto q4_gated = ModelContract::qwen4_35b_a3b();
@@ -523,7 +617,7 @@ int main() try {
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
         expect((strix::kFastPrefillPromptMoe & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
-        // Tri-state switch and the regime auto-select (FAST/TURBO, >= 8,192 prompt tokens, K-quant experts only).
+        // Tri-state switch and the regime auto-select (FAST/TURBO, >= 1,024 prompt tokens, K-quant experts only).
         expect(!qwen_lever::parse_prompt_moe_wmma_switch(nullptr).has_value() &&
             !qwen_lever::parse_prompt_moe_wmma_switch("").has_value() &&
             qwen_lever::parse_prompt_moe_wmma_switch("1") == true && qwen_lever::parse_prompt_moe_wmma_switch("0") == false,
@@ -531,13 +625,26 @@ int main() try {
         refused = false;
         try { (void)qwen_lever::parse_prompt_moe_wmma_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_PROMPT_MOE_WMMA refuses other values");
-        expect(qwen_lever::prompt_moe_wmma_auto(Tier::fast, 8192U, true) &&
-            qwen_lever::prompt_moe_wmma_auto(Tier::turbo, 32768U, true) &&
-            !qwen_lever::prompt_moe_wmma_auto(Tier::fast, 8191U, true) &&
-            !qwen_lever::prompt_moe_wmma_auto(Tier::exact, 32768U, true) &&
-            !qwen_lever::prompt_moe_wmma_auto(Tier::quality, 32768U, true) &&
-            !qwen_lever::prompt_moe_wmma_auto(Tier::turbo, 32768U, false),
-            "prompt MoE WMMA auto: FAST/TURBO from 8,192 tokens on K-quant experts, never EXACT/quality, GSQ or H32");
+        expect(qwen_lever::kPromptMoeWmmaAutoMinTokens == 1024U, "prompt MoE WMMA auto bound");
+        for (const std::uint64_t n : {1ULL, 16ULL, 512ULL, 1023ULL, 1024ULL, 1031ULL, 2048ULL, 4096ULL, 8191ULL, 8192ULL, 32768ULL}) {
+            const bool in_regime = n >= 1024U;
+            expect(qwen_lever::prompt_moe_wmma_auto(Tier::fast, n, true) == in_regime &&
+                qwen_lever::prompt_moe_wmma_auto(Tier::turbo, n, true) == in_regime &&
+                !qwen_lever::prompt_moe_wmma_auto(Tier::exact, n, true) &&
+                !qwen_lever::prompt_moe_wmma_auto(Tier::quality, n, true) &&
+                !qwen_lever::prompt_moe_wmma_auto(Tier::fast, n, false) &&
+                !qwen_lever::prompt_moe_wmma_auto(Tier::turbo, n, false),
+                "prompt MoE WMMA auto: FAST/TURBO from 1,024 tokens on K-quant experts, never EXACT/quality, GSQ or H32 (" +
+                std::to_string(n) + " tokens)");
+            expect(qwen_lever::prompt_moe_wmma_request_withdrawn(true, n) == !in_regime &&
+                !qwen_lever::prompt_moe_wmma_request_withdrawn(false, n),
+                "a served request keeps the auto-selected envelope exactly where the CLI rule selects it");
+            // The bound's passes run the 64-row tile at the Qwen4 routing (256 experts, top-8); the 128-row tile starts
+            // at 3,072 rows.
+            if (n >= 16U)
+                expect(moe_prompt_pass::tile_rows(static_cast<unsigned>(n), 8U, 256U) == (n >= 3072U ? 128U : 64U),
+                    "envelope tile of a " + std::to_string(n) + "-row pass");
+        }
         expect(!qwen_lever::parse_prompt_qsa_eight_heads_switch(nullptr).has_value() &&
             !qwen_lever::parse_prompt_qsa_eight_heads_switch("").has_value() &&
             qwen_lever::parse_prompt_qsa_eight_heads_switch("1") == true &&
@@ -1034,7 +1141,7 @@ int main() try {
     }
 
     // 5b. The decode lever moe-wave-rows (STRIX_QWEN_LEVER_EXT unset = all, the shipped default) keeps the grouped
-    // prompt MoE: K-quant expert files group in every tier (EXACT: grouped exact chain; FAST/TURBO at 8K: the WMMA
+    // prompt MoE: K-quant expert files group in every tier (EXACT: grouped exact chain; FAST/TURBO from 1,024 tokens: the WMMA
     // envelope auto-select) while decode keeps the wave-rows step. H32 still needs WMMA + wave rows.
     {
         expect(qwen_lever::prompt_grouped_moe_kind(false, false, true) && qwen_lever::prompt_grouped_moe_kind(false, true, true) &&
@@ -1073,8 +1180,8 @@ int main() try {
                 !q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(1 << 30)),
                 "A8 envelope scope: an explicit row count, bounded by the largest prompt step");
         }
-        // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 8K regime.
-        for (const std::uint64_t n : {1ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
+        // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 1,024-token regime.
+        for (const std::uint64_t n : {1ULL, 512ULL, 1023ULL, 1024ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
             const auto judged = qwen_lever::prompt_moe_wmma_auto_tokens(n, true);
             expect(qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::turbo, judged, true) &&
                 qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::fast, judged, true) &&
@@ -1116,10 +1223,14 @@ int main() try {
             file = b.m;
         }
         const PrefillCapabilities caps{true, true, true};
+        // A K-quant pack without the A8 union (Q4_K gate/up, Q6_K down) takes the envelope by regime from 1,024 prompt
+        // tokens in FAST and TURBO; below it, and in EXACT at every length, the prompt MoE is the grouped exact chain.
+        // The command line and the server resolve one prompt alike.
         for (const std::string_view tier : {"exact", "fast", "turbo"})
+        for (const std::size_t tokens : {512U, 1023U, 1024U, 1031U, 2048U, 4096U, 8192U})
         for (const bool ext_all : {true, false}) {
             Options prompt;
-            prompt.tokens.resize(8192, 1U);
+            prompt.tokens.resize(tokens, 1U);
             prompt.generate_tokens = 1;
             prompt.context_tokens = 16384;
             prompt.context_explicit = true;
@@ -1131,16 +1242,37 @@ int main() try {
             const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
             const auto& o = cli.options;
             const auto& receipt = cli.organization.prompt_capability_receipt;
+            const auto what = std::string(tier) + " at " + std::to_string(tokens) + " tokens" +
+                (ext_all ? " (ext all)" : " (ext off)") + ": '" + receipt + "'";
+            const bool envelope = tier != "exact" && tokens >= 1024U;
             expect(o.lever_capability_applied && o.moe_wave_rows == ext_all,
                 "default extensions keep the decode wave-rows lever for " + std::string(tier) + ": " + cli.reason + " " + cli.error);
             expect(o.prompt_grouped_moe && o.known_prefix_expert_union &&
                 receipt.find("moe=grouped-exact") != std::string::npos && receipt.find("serial-row-loop") == std::string::npos,
-                "wave rows no longer sends the K-quant prompt to the serial row loop for " + std::string(tier) +
-                (ext_all ? " (ext all)" : " (ext off)") + ": '" + receipt + "'");
-            expect(o.prompt_moe_wmma == (tier != "exact") &&
-                (tier == "exact" || receipt.find("moe_wmma=kquant-f16-fast-auto-8k") != std::string::npos),
-                "8K FAST/TURBO default takes the K-quant WMMA envelope, EXACT the grouped exact chain, for " +
-                std::string(tier) + ": '" + receipt + "'");
+                "wave rows no longer sends the K-quant prompt to the serial row loop for " + what);
+            expect(o.prompt_moe_wmma == envelope && o.prompt_moe_wmma_auto_selected == envelope &&
+                ((o.prompt_moe_components & kFastPrefillMoeKQuant) != 0U) == envelope &&
+                (receipt.find("moe_wmma=kquant-f16-fast-auto-8k") != std::string::npos) == envelope &&
+                receipt.find("moe_union=a8-envelope") == std::string::npos,
+                "FAST/TURBO from 1,024 tokens take the K-quant WMMA envelope, shorter prompts and EXACT the grouped exact "
+                "chain, for " + what);
+            if (!ext_all) continue;
+            // Served at the same context bound: the load selects the envelope (FAST/TURBO) and each request keeps it
+            // exactly where the command line selects it for that prompt length.
+            auto server = prompt;
+            server.tokens.clear();
+            server.http_serve = true;
+            const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+            expect(served.options.prompt_moe_wmma == (tier != "exact") &&
+                served.options.prompt_moe_wmma_auto_selected == (tier != "exact") &&
+                (served.options.prompt_moe_wmma &&
+                    !qwen_lever::prompt_moe_wmma_request_withdrawn(served.options.prompt_moe_wmma_auto_selected, tokens)) == envelope,
+                "the served request resolves the command line's prompt MoE for " + what);
+            // Off switch: the grouped exact chain at every length.
+            prompt.prompt_moe_wmma_request = false;
+            const auto off = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+            expect(off.options.prompt_grouped_moe && !off.options.prompt_moe_wmma && !off.options.prompt_moe_wmma_auto_selected,
+                "STRIX_QWEN_PROMPT_MOE_WMMA=0 restores the grouped exact chain for " + what);
         }
         // The A8 envelope union (Q4_K gate/up + Q5_1 down: the A8 routed set in FAST and TURBO) follows the contract's
         // gate v2 receipt ([gates] fast_v2_a8_envelope) in FAST and TURBO; without the receipt only the shared pending
@@ -1168,6 +1300,111 @@ int main() try {
             const auto a8_file = b.m;
             check_expanded_mtp(q4_gated, a8_file, caps, memory);
             check_expanded_mtp(q4_gated, a8_file, {false, true, false}, memory);
+            for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+                const auto parse_run = [&](bool graph, std::size_t rows = 1031U, std::size_t generate = 32U) {
+                    std::vector<std::string> args{"decoder", "MODEL.gguf"};
+                    args.insert(args.end(), rows, "1");
+                    args.insert(args.end(), {"--profile", std::string(tier), "--generate", std::to_string(generate), "--no-mtp"});
+                    if (graph) args.insert(args.end(), {"--lockstep-rank", "0", "--execution-mode", "graph",
+                        "--residency", "copy", "--graph-workspace-bytes", "1073741824",
+                        "--graph-executable-bytes", "1073741824", "--graph-capture-peak-bytes", "1073741824",
+                        "--graph-budget-bytes", "3221225472"});
+                    std::vector<char*> argv;
+                    for (auto& arg : args) argv.push_back(arg.data());
+                    int argc = static_cast<int>(argv.size());
+                    argv.push_back(nullptr);
+                    const auto lockstep = dist::lockstep::Options::take(argc, argv.data());
+                    expect(lockstep.paired() == graph, "lockstep controls are removed before prompt parsing");
+                    return parse_options(argc, argv.data(), true, {}, DecodeAssets::defer, "gfx1151");
+                };
+                auto observed = memory;
+                observed.estimate = [&](const Options& candidate) {
+                    auto required = memory.estimate(candidate);
+                    required.serial_scratch = required.device_base = 1U << 20U;
+                    return required;
+                };
+                const auto resolve = [&](const Options& o, bool lockstep, const Environment& env = {}) {
+                    return resolve_effective_config({o, env, true, false, lockstep}, q4_gated, info, a8_file,
+                        "qwen4-content", caps, observed);
+                };
+                const auto single = resolve(parse_run(false), false);
+                auto cli = parse_run(true);
+                const auto graph_only = resolve(cli, false);
+                expect(!graph_only.admitted && !graph_only.graph_decode && graph_only.reason == "explicit-route",
+                    "ordinary graph commands keep their explicit route");
+                const auto paired = resolve(cli, true);
+                const auto what = std::string(tier) + " " + paired.reason + " " + paired.tile_fallback + " " + paired.error;
+                expect(single.admitted && paired.admitted && paired.graph_decode && paired.error.empty() &&
+                    paired.options.known_prefix_prefill_rows == single.options.known_prefix_prefill_rows &&
+                    paired.options.known_prefix_tail_rows == single.options.known_prefix_tail_rows &&
+                    paired.options.known_prefix_ladder_tail_rows == single.options.known_prefix_ladder_tail_rows &&
+                    paired.options.known_prefix_output_policy == single.options.known_prefix_output_policy &&
+                    paired.options.q4k_a8g32_gate_up == single.options.q4k_a8g32_gate_up &&
+                    numerical_profile_pair(paired.options).fast_components == numerical_profile_pair(single.options).fast_components,
+                    "lockstep graph shares the 1031-row prompt route and arithmetic with one device: " + what);
+                if (!paired.graph_decode) continue;
+                const auto& decode = *paired.graph_decode;
+                validate_lockstep_decode(decode, true, false);
+#ifdef STRIX_TEST_QWEN_HIP_CATALOG
+                check_lockstep_plans(b, q4_gated, single.options, paired.options, decode);
+#endif
+                const auto eager_plan = prompt_compiler_requests(paired.options, q4_gated, a8_file);
+                const auto graph_plan = prompt_compiler_requests(decode, q4_gated, a8_file);
+                expect(!eager_plan.binding.device_graph_inputs && eager_plan.binding.deferred_moe_status &&
+                    graph_plan.binding.require_graph_safe && graph_plan.binding.device_graph_inputs &&
+                    !graph_plan.binding.deferred_moe_status && !graph_plan.binding.q4k_a8g32_gate_up &&
+                    decode.product_profile.profile == cli.product_profile.profile &&
+                    paired.host_compilation.at("lockstep_graph_peak_bytes") == 3U * gib &&
+                    paired.host_compilation.at("lockstep_graph_growth_bytes") == 3U * gib - (1U << 20U) &&
+                    decode.execution.graph_budget_bytes == cli.execution.graph_budget_bytes,
+                    "separate eager and graph plans preserve safety and declared memory: " + what);
+                auto window = paired.options;
+                window.mtp.enabled = window.mtp.window_expert_union = window.mtp.window_prefix = true;
+                validate_lockstep_decode(window, true, false);
+                const auto refused = [&](const Options& o, bool replay, bool split_down) {
+                    try { validate_lockstep_decode(o, replay, split_down); }
+                    catch (const std::invalid_argument&) { return true; }
+                    return false;
+                };
+                expect(refused(decode, false, false) && refused(paired.options, true, false) &&
+                    refused(window, true, true) == window.q4k_a8g32_gate_up, "lockstep retains graph and down guards");
+                for (const auto profile : {DecodeNumericalProfile::q51_a8_down_v1,
+                         DecodeNumericalProfile::q51_q80_a8_down_v1,
+                         DecodeNumericalProfile::hc_splitk_f32_q51_q80_a8_down_q5k_a8_gateup_v1}) {
+                    auto unsupported = window;
+                    unsupported.numerical_profile = profile;
+                    expect(refused(unsupported, true, false), "both MTP union forms require float down: " + what);
+                }
+                window.mtp.window_prefix = false;
+                expect(refused(window, true, false), "partial MTP window is never admitted");
+                auto bad = decode;
+                bad.execution.graph_budget_bytes = gib;
+                expect(refused(bad, true, false), "insufficient graph memory cannot pass admission");
+                bad = decode;
+                bad.attention_kv_storage = AttentionKvStorage::int8_token;
+                expect(refused(bad, true, false), "unsupported graph KV precision is refused");
+                const auto short_solo = resolve(parse_run(false, 43U, 512U), false);
+                const auto short_graph = resolve(parse_run(true, 43U, 512U), true);
+                expect(short_solo.admitted && short_graph.admitted && short_graph.graph_decode &&
+                    short_graph.options.known_prefix_prefill_rows == short_solo.options.known_prefix_prefill_rows &&
+                    short_graph.options.known_prefix_tail_rows == short_solo.options.known_prefix_tail_rows,
+                    "short prompt and long continuation use the one-device schedule: " + what);
+                const auto tiny = resolve(parse_run(true, 8U, 512U), true);
+                expect(!tiny.graph_decode && tiny.reason == "prompt-not-eligible" && !tiny.options.known_prefix_window,
+                    "sub-tile prompts retain the serial graph: " + what);
+                validate_lockstep_decode(tiny.options, true, false);
+                const auto off = resolve(cli, true, {{"STRIX_KNOWN_PREFIX_WINDOW", "0"}});
+                expect(!off.graph_decode && !off.options.known_prefix_window && off.reason == "feature-disabled",
+                    "explicit tiled off keeps the graph-only route");
+                observed.gtt_limit = 3U * gib;
+                const auto constrained = resolve(cli, true);
+                expect(!constrained.graph_decode && !constrained.options.known_prefix_window &&
+                    constrained.options.execution.mode == DecodeExecutionMode::graph &&
+                    !constrained.tile_fallback.empty(), "graph and prompt must fit together before admitting a tile");
+                validate_lockstep_decode(constrained.options, true, false);
+                cli.graph_budget_only = false;
+                expect(resolve(cli, true).reason == "explicit-route", "other graph controls still own their route");
+            }
             const Environment pending_env{{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
             for (const std::string_view tier : {"exact", "fast", "turbo"})
             for (const bool gate_receipt : {false, true})
@@ -1231,9 +1468,10 @@ int main() try {
             cli.context_tokens = 4096;
             cli.context_explicit = true;
             cli.prompt_capability = true;
+            cli.product_profile_inputs.max_prompt_tokens = cli.tokens.size();  // the CLI parser's prompt regime
             cli.product_profile_requested = qwen::profile::parse(tier);
             cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
-            const auto without = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
+            const auto without =resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
             cli.product_profile_inputs.cli.emplace_back("moe_kquant_bf16_activation", "1");
             // gate v2 pending: the shared explicit admission refuses the candidate without --allow-pending (and under
             // EXACT at all) before the route reads it.

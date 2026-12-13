@@ -522,7 +522,8 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
         float* const g_olat = vr.olat + std::size_t{row0} * lrow;
         if (dfly_block_id(l) && !gi::dense(preset::indexer, p0 - 1U)) {
             const auto offset = dfly_selection(l - df.first, p0 - 1U);
-            DsaDraftPolicy::Args a{latent[l], df.lists + offset * kIndexListStride, df.counts + offset,
+            const auto& history = df.history[bound];
+            DsaDraftPolicy::Args a{latent[l], history.lists + offset * kIndexListStride, history.counts + offset,
                                    0U, p0, 0U, 0U, g_qt, sinks, g_olat};
             strix::attn_core::sparse::launch_flash_rows<DsaDraftPolicy, 32U>(a, n * DsaSpec::kGroups, s, kIndexListStride + n);
             check(hipGetLastError(), "flash draft rows launch");
@@ -1117,10 +1118,12 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
             ~Restore() { block.sink = std::move(kept); }
         } restore{nx, saved};
         nx.sink = {};
-        if (keep)
-            nx.sink = [this, p_start, h](const float* rows, std::uint32_t p0, std::uint32_t k) {
-                check(hipMemcpyAsync(slot_ph + std::size_t{p0 - p_start} * h, rows, std::size_t{k} * h * 4U, hipMemcpyDeviceToDevice, s),
-                      "slot prompt hidden copy");
+        if (keep || df.on)
+            nx.sink = [this, p_start, h, n, keep](const float* rows, std::uint32_t p0, std::uint32_t k) {
+                if (keep)
+                    check(hipMemcpyAsync(slot_ph + std::size_t{p0 - p_start} * h, rows, std::size_t{k} * h * 4U, hipMemcpyDeviceToDevice, s),
+                          "slot prompt hidden copy");
+                if (df.on && p0 + k == p_start + n) dfly_hidden(rows + (k - 1U) * h, p0 + k - 1U);
             };
         slot_last = prefill(std::vector<std::uint32_t>(toks, toks + n));  // the last row's logits (the lone serve's)
     } else {
@@ -1132,6 +1135,7 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
                 check(hipMemcpyAsync(slot_ph + std::size_t{off} * h, vr.xn, std::size_t{k} * h * 4U, hipMemcpyDeviceToDevice, s),
                       "slot prompt hidden copy");
             if (off + k == n) {  // the piece's last row: its logits row of the last rows pass
+                if (df.on) dfly_hidden(vr.xn + (k - 1U) * h, p_start + n - 1U);
                 slot_last.resize(c.vocab);
                 check(hipMemcpyAsync(slot_last.data(), vr.logits + std::size_t{k - 1U} * c.vocab, std::size_t{c.vocab} * 4U,
                                      hipMemcpyDeviceToHost, s), "slot prompt logits read");
@@ -1149,7 +1153,6 @@ void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
     if (n == 0U) throw std::invalid_argument("hy4 hip forward: slots must be >= 1");
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: slots need verify rows");
     if (tp.world != 1U) throw std::logic_error("hy4 hip forward: slots under tensor parallelism");
-    if (df.on) throw std::logic_error("hy4 hip forward: slots with the DFly2 drafter (its rows alias slot 0's caches)");
     if (pf_mha) throw std::logic_error("hy4 hip forward: slots with STRIX_HY4_PF_MHA (its halo rows are one sequence's)");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: slots configured inside a verify window");
     book.configure(n, context, vr.max);
@@ -1168,7 +1171,11 @@ void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
         sq.latent.resize(latent.size());
         sq.tkeys.resize(tkeys.size());
         sq.gkeys.resize(gkeys.size());
-        for (std::size_t l = 0; l < latent.size(); ++l) sq.latent[l] = own(latent[l]);
+        // DFly2 reads this slot's target cache. An independent allocation at
+        // the draft layer would never receive the target's KV writes.
+        for (std::size_t l = 0; l < latent.size(); ++l)
+            sq.latent[l] = dfly_block_id(static_cast<std::uint32_t>(l)) ? sq.latent[df.share[l - df.first]] : own(latent[l]);
+        if (df.on) allocate_dfly_slot();
         for (std::size_t l = 0; l < tkeys.size(); ++l) sq.tkeys[l] = own(tkeys[l]);
         for (std::size_t l = 0; l < gkeys.size(); ++l) sq.gkeys[l] = own(gkeys[l]);
     }
@@ -1191,6 +1198,11 @@ void reset_slot(std::uint32_t slot) {
         }
     book.reset(slot);
     bind_slot(slot);
+    if (df.on) {
+        auto& history = df.history[bound];
+        history.predecessor = ~0U;
+        std::ranges::fill(history.selected, ~0U);
+    }
     pos = 0U;
     tokens.clear();
     res_start = kNoResident;
@@ -1226,6 +1238,11 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
             forward_rows({toks, R}, false);
         } else {
             forward_groups(plan, toks, R);
+        }
+        if (df.on) for (std::uint32_t i = 0; i < eager; ++i) {
+            const auto& grp = plan[i];
+            bind_slot(grp.slot);
+            dfly_hidden(vr.xn + std::size_t{grp.row0 + grp.rows - 1U} * c.hidden, grp.pos0 + grp.rows - 1U);
         }
         if (nx.on) {  // the next-token pass reuses vr.xn
             check(hipMemcpyAsync(slot_hidden, vr.xn, std::size_t{R} * c.hidden * 4U, hipMemcpyDeviceToDevice, s), "slot hidden copy");
@@ -1277,6 +1294,10 @@ void commit_slots(const std::uint32_t* accept) {
         bind_slot(pend[i].slot);
         pos = pend[i].pos0 + accept[i];
         tokens.resize(pos);
+        if (df.on && accept[i]) {
+            const auto row = pend[i].row0 + accept[i] - 1U;
+            dfly_hidden((nx.on ? slot_hidden : vr.xn) + std::size_t{row} * c.hidden, pos - 1U);
+        }
     }
     vr.rows = 0U;
     book.commit(accept);

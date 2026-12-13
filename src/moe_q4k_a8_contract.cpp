@@ -1,4 +1,5 @@
 #include "strix/moe_q4k_a8_contract.hpp"
+#include "core/a8_environment.hpp"
 #include "moe_core/expert_batch_decode_plan.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/moe/expert_union.hpp"
@@ -59,12 +60,8 @@ float contribution(std::span<const std::byte> block, const QuantizedRow& row, st
 }
 }
 void require_f32_environment() {
-    check(std::numeric_limits<float>::is_iec559 && std::numeric_limits<float>::digits == 24 &&
-        FLT_EVAL_METHOD == 0 && std::fegetround() == FE_TONEAREST,
-        "Q4K A8 requires binary32 nearest-even without excess precision");
-    volatile float tiny = std::numeric_limits<float>::denorm_min(); volatile float two = 2.0F;
-    volatile float normal = std::numeric_limits<float>::min(); volatile float half = 0.5F;
-    check(normal*half != 0 && tiny*two != 0, "Q4K A8 requires gradual binary32 subnormals/noDAZ/noFTZ");
+    check(core::a8g32::binary32_rne(), "Q4K A8 requires binary32 nearest-even without excess precision");
+    check(core::a8g32::gradual_underflow(), "Q4K A8 requires gradual binary32 subnormals/noDAZ/noFTZ");
 }
 QuantizedRow quantize_f32(std::span<const float> values) {
     require_f32_environment();

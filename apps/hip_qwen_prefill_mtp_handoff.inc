@@ -154,7 +154,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         [&]{
             auto staging=qwen_pp::make_hip_pipe_staging(static_cast<std::size_t>(tiled.rows)*geometry.seam.row_bytes());
             if(fixed_tiles)
-                staging->route_device([wire=link.get()](std::size_t bytes){return wire->device_checked(bytes);});
+                link->bind_staging(*staging);
             return staging;
         },
         [](std::span<const std::byte> data){return dist::crc32c(data);},

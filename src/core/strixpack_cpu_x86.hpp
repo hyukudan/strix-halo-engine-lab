@@ -91,8 +91,8 @@ void decode_rows(const Header& h, const std::uint8_t* block, std::size_t rows, s
 
 // Eight rows of decoded weights -> eight vectors across rows, consumed in
 // ascending K. FMA lanes own independent outputs, so no reduction is needed.
-template <unsigned Half>
-__m256 accumulate(const Vec (&v)[8], const float* x, __m256 sum) {
+template <unsigned Half, unsigned Inputs>
+void accumulate(const Vec (&v)[8], const float* const* x, std::size_t offset, __m256 (&sum)[Inputs]) {
     const auto a0 = _mm256_unpacklo_ps(half<Half>(v[0]), half<Half>(v[1]));
     const auto a1 = _mm256_unpackhi_ps(half<Half>(v[0]), half<Half>(v[1]));
     const auto a2 = _mm256_unpacklo_ps(half<Half>(v[2]), half<Half>(v[3]));
@@ -105,21 +105,27 @@ __m256 accumulate(const Vec (&v)[8], const float* x, __m256 sum) {
                          _mm256_shuffle_ps(a1, a3, 0x44), _mm256_shuffle_ps(a1, a3, 0xee)};
     const __m256 hi[] = {_mm256_shuffle_ps(a4, a6, 0x44), _mm256_shuffle_ps(a4, a6, 0xee),
                          _mm256_shuffle_ps(a5, a7, 0x44), _mm256_shuffle_ps(a5, a7, 0xee)};
-    for (unsigned j = 0; j < 4; ++j)
-        sum = _mm256_fmadd_ps(_mm256_set1_ps(x[j]), _mm256_permute2f128_ps(lo[j], hi[j], 0x20), sum);
-    for (unsigned j = 0; j < 4; ++j)
-        sum = _mm256_fmadd_ps(_mm256_set1_ps(x[j + 4]), _mm256_permute2f128_ps(lo[j], hi[j], 0x31), sum);
-    return sum;
+    for (unsigned j = 0; j < 4; ++j) {
+        const auto w = _mm256_permute2f128_ps(lo[j], hi[j], 0x20);
+        for (unsigned a = 0; a < Inputs; ++a)
+            sum[a] = _mm256_fmadd_ps(_mm256_set1_ps(x[a][offset + j]), w, sum[a]);
+    }
+    for (unsigned j = 0; j < 4; ++j) {
+        const auto w = _mm256_permute2f128_ps(lo[j], hi[j], 0x31);
+        for (unsigned a = 0; a < Inputs; ++a)
+            sum[a] = _mm256_fmadd_ps(_mm256_set1_ps(x[a][offset + 4 + j]), w, sum[a]);
+    }
 }
 
-template <class S>
-void project_rows(const Header& h, const std::uint8_t* bytes, std::size_t rows, std::size_t k, const float* x, float* y) {
+template <class S, unsigned Inputs>
+void project_rows(const Header& h, const std::uint8_t* bytes, std::size_t rows, std::size_t k,
+                  const float* const* x, float* y) {
     constexpr std::size_t tile = 8;
     const std::size_t pitch = S::row_bytes(k);
     const auto table = make_table<S>(h);
     const auto full = rows / tile * tile;
     for (std::size_t row = 0; row < full; row += tile, bytes += tile * pitch) {
-        auto sum = _mm256_setzero_ps();
+        __m256 sum[Inputs]{};
         const auto* block = bytes;
         for (std::size_t col = 0; col < k; col += S::elements, block += S::bytes)
             for (unsigned g = 0; g < S::groups; ++g) {
@@ -129,14 +135,20 @@ void project_rows(const Header& h, const std::uint8_t* bytes, std::size_t rows, 
                 for (unsigned j = g * S::group; j < (g + 1U) * S::group; j += lanes) {
                     Vec v[tile];
                     for (unsigned r = 0; r < tile; ++r) v[r] = values<S>(block + r * pitch, j, table, scale[r]);
-                    sum = accumulate<0>(v, x + col + j, sum);
-                    if constexpr (lanes == 16) sum = accumulate<1>(v, x + col + j + 8, sum);
+                    accumulate<0>(v, x, col + j, sum);
+                    if constexpr (lanes == 16) accumulate<1>(v, x, col + j + 8, sum);
                 }
             }
-        _mm256_storeu_ps(y + row, sum);
+        for (unsigned a = 0; a < Inputs; ++a) _mm256_storeu_ps(y + a * rows + row, sum[a]);
     }
-    if (full < rows) cpu_project(S::bits, CpuIsa::scalar)(h, bytes, rows - full, k, x, y + full);
+    if (full < rows)
+        for (unsigned a = 0; a < Inputs; ++a)
+            cpu_project(S::bits, CpuIsa::scalar)(h, bytes, rows - full, k, x[a], y + a * rows + full);
 }
+
+template <class S>
+constexpr auto entry = operations<project_rows<S, 1>, project_rows<S, 2>, project_rows<S, 3>, project_rows<S, 4>>(
+    decode_rows<S>);
 
 }  // namespace
 
@@ -145,8 +157,6 @@ const Operations avx512[]
 #else
 const Operations avx2[]
 #endif
-    {{decode_rows<SP2Storage>, project_rows<SP2Storage>},
-     {decode_rows<SP3Storage>, project_rows<SP3Storage>},
-     {decode_rows<SP4Storage>, project_rows<SP4Storage>}};
+    {entry<SP2Storage>, entry<SP3Storage>, entry<SP4Storage>};
 
 }  // namespace strix::weight::sp::cpu_detail

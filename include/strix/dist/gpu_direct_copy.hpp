@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace strix::dist {
 
@@ -98,6 +99,19 @@ void enqueue_scatter(const GpuDirectParts& parts, const void* message, const Gpu
 // value 0xffffffffffffffff).
 void enqueue_gather(const GpuDirectParts& parts, void* message, const GpuDirectIdentity& identity, GpuDirectScratch* scratch,
                     const std::uint64_t* flag, GpuDirectError* error, hipStream_t stream);
+
+// One device epoch load per graph, followed by scatter + bounded acquire/gather
+// for each relative message. Gate, base and epoch are separate device words.
+struct GpuReplayView {
+    std::uint64_t* gate = nullptr;
+    std::uint64_t* abort = nullptr;
+    std::uint64_t budget = 0;
+};
+void enqueue_direct_epoch(std::uint64_t* gate, const std::uint64_t* mapped_ring, hipStream_t stream);
+void enqueue_direct_pair(const GpuDirectParts& tx, const GpuDirectParts& rx, const void* source, void* destination,
+                         GpuDirectIdentity relative, GpuDirectScratch* scratch, std::uint64_t* produced,
+                         const std::uint64_t* flag, GpuDirectError* error, GpuReplayView view, hipStream_t stream,
+                         const std::function<void()>& independent);
 
 // Diagnostics of the read path (not used by exchanges): mode 0 copy, 1 read + checksum only, 2 copy + checksum.
 void enqueue_read_test(const void* src, void* dst, std::size_t bytes, int mode, unsigned blocks, void* sink, hipStream_t stream);

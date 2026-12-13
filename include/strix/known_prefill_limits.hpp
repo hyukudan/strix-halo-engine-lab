@@ -43,6 +43,21 @@ inline bool known_prefill_balanced_eligible(std::uint64_t m, std::uint64_t t, st
     }
     return rest == m % g;
 }
+// Frame schedule (KnownPromptChunkRequest::frame_rows, the pair pipeline's seam frames): the rows the ladder runs in
+// multiple-of-128 units instead run as blocks of `frame` rows of the T owner, the first one of `first` rows when set.
+// It is the balanced plan with a chosen block size, so the same rule makes it bitwise equal to the ladder: only
+// multiple-of-128 units are regrouped into multiple-of-128 blocks, and the rest runs as the ladder runs it.
+inline bool known_prefill_frames_eligible(std::uint64_t m, std::uint64_t t, std::span<const std::uint32_t> tails,
+                                          std::uint64_t frame, std::uint64_t first) {
+    constexpr auto g = known_prefill_balanced_granule;
+    return frame != 0U && frame % g == 0U && frame <= t && first % g == 0U && first < frame &&
+           known_prefill_balanced_eligible(m, t, tails);
+}
+// The next frame block for m remaining rows (0: none; the rest runs as the ladder runs it).
+inline std::uint64_t known_prefill_frame_block(std::uint64_t m, std::uint64_t frame, std::uint64_t first, bool at_start) {
+    constexpr auto g = known_prefill_balanced_granule;
+    return std::min(at_start && first != 0U ? first : frame, m / g * g);
+}
 // Bit 4: on the m rows left after the T blocks (m < T), the ladder's leading tail units that are multiples of 128 rows
 // merged into ONE partial block of the T owner; the first used unit off the 128 grid, the smaller ones and the serial
 // suffix stay as the ladder runs them. Returns the merged rows, or 0 when fewer than two units would merge.

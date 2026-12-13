@@ -1,4 +1,5 @@
 #include "strix/hip_gdn_launcher.hpp"
+#include "strix/dist/lockstep_execution_hip.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/q6p_registry.hpp"
@@ -227,12 +228,36 @@ struct Fixture {
         for (const auto& row : views) gdn_row_span_serial_row_probe(layer(serial), row, config, owner.stream);
         owner.finish();
     }
+    bool split = false;
     void window_rows(unsigned first, unsigned count, bool capture) {
         const auto views = rows(window, first, count);
-        if (!capture) { gdn_row_span_enqueue(layer(window), views, device_control(), config, owner.stream); owner.finish(); return; }
+        const auto enqueue = [&] {
+            auto execute = [&] { gdn_row_span_enqueue(layer(window), views, device_control(), config, owner.stream); };
+            if (!split) return execute();
+            // The ranks share one allocation in this fixture. Rank 1 sees
+            // rank 0's normalized columns directly. A stray write to either
+            // half changes the assembled workspace, state or final output.
+            dist::lockstep::Execution binding;
+            binding.stream = owner.stream;
+            binding.columns = [](std::size_t) -> float* { throw std::runtime_error("unexpected staging"); };
+            unsigned joins = 0;
+            binding.gather = [&](const dist::lockstep::ColumnGroup& group, const auto& independent) {
+                require(group.resident && group.count == count && group.words == count * key_width,
+                    "invalid partitioned GDN exchange");
+                if (independent) independent();
+                ++joins;
+            };
+            dist::lockstep::ExecutionScope scope(binding);
+            for (unsigned rank : {0U, 1U}) {
+                binding.routed.rank = rank;
+                execute();
+            }
+            require(joins == 2U, "missing partitioned GDN exchange");
+        };
+        if (!capture) { enqueue(); owner.finish(); return; }
         hipGraph_t graph = nullptr; hipGraphExec_t exec = nullptr;
         check(hipStreamBeginCapture(owner.stream, hipStreamCaptureModeThreadLocal), "begin deferred GDN capture");
-        gdn_row_span_enqueue(layer(window), views, device_control(), config, owner.stream);
+        enqueue();
         check(hipStreamEndCapture(owner.stream, &graph), "end deferred GDN capture"); owner.graphs.push_back(graph);
         check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate deferred GDN graph"); owner.execs.push_back(exec);
         check(hipGraphLaunch(exec, owner.stream), "launch deferred GDN graph"); owner.finish();
@@ -716,6 +741,21 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == "bench-cold") { benchmark_cold(); return 0; }
         if (argc > 1 && std::string_view(argv[1]) == "bench-gates") { benchmark_gates(); return 0; }
         unsigned cases = 0;
+        for (const bool q8 : {false, true}) {
+            Fixture f(GdnRecurrentStorage::key_value, HipGdnRecurrentLayout::baseline, q8, q8, 41U);
+            f.config.model.gdn_value_heads = 2U * keys;
+            f.config.model.hidden_size = key_width;
+            f.split = true;
+            for (const unsigned rows : {2U, 4U, 8U}) {
+                f.scenario(rows, rows / 2U, rows, true, rows);
+                f.scenario(rows, rows, 1U, false, rows == 8U ? 2U : 8U);
+                cases += 2U;
+            }
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "partition") {
+            std::cout << cases << " split GDN window cases bit-exact (workspace, output, state, history)\n";
+            return 0;
+        }
         struct Variant { GdnRecurrentStorage storage; HipGdnRecurrentLayout layout; bool q8, bf16_small; };
         for (const auto variant : {Variant{GdnRecurrentStorage::key_value, HipGdnRecurrentLayout::baseline, false, false},
                                    Variant{GdnRecurrentStorage::key_value, HipGdnRecurrentLayout::transposed, false, false},

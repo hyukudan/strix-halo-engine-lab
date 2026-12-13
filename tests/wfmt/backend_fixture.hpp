@@ -43,9 +43,9 @@ inline DenseFixture dense_fixture(std::uint32_t rows,std::uint32_t n,std::uint32
    f.input[std::size_t(r)*f.x_stride+j]=value;
   }
   const auto activation=::strix::ds41::quantize_a8({f.input.data()+std::size_t(r)*f.x_stride,k});
-  std::copy(activation.codes.begin(),activation.codes.end(),f.codes.begin()+std::size_t(r)*f.x_stride);
-  std::copy(activation.deltas.begin(),activation.deltas.end(),f.deltas.begin()+std::size_t(r)*(f.x_stride/32));
-  std::copy(activation.sums.begin(),activation.sums.end(),f.sums.begin()+std::size_t(r)*(f.x_stride/32));
+  std::copy(activation.codes.begin(),activation.codes.end(),f.codes.data()+std::size_t(r)*f.x_stride);
+  std::copy(activation.deltas.begin(),activation.deltas.end(),f.deltas.data()+std::size_t(r)*(f.x_stride/32));
+  std::copy(activation.sums.begin(),activation.sums.end(),f.sums.data()+std::size_t(r)*(f.x_stride/32));
  }
  f.expected.resize(std::size_t(rows)*f.out_stride,1.25F); f.actual=f.expected;
  return f;

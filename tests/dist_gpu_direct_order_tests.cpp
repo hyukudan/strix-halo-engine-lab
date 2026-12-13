@@ -30,6 +30,8 @@ struct Script {
     bool tx_first = true, on_receive = false, fault = false, stall = false;
     bool hold_first_scatter = false;
     std::uint64_t* produced = nullptr;
+    unsigned depth = 2, recorded = 0, epoch_loads = 0;
+    bool coherent = false;
     bool unsafe_tx = false;
     std::array<std::vector<std::byte>, 6> arenas;
     GpuDirectOptions options{1, 2};
@@ -108,7 +110,8 @@ std::unique_ptr<GpuDirectLinks> Script::open(unsigned rings, std::chrono::millis
         auto& rx = arenas[j * 2U + 1U];
         tx.resize(ring_frames * SGU_FRAME_BYTES);
         rx.resize(tx.size());
-        links.push_back({std::to_string(j), endpoint.io, endpoint.expected, {tx.data(), rx.data(), Endpoint::pool()}});
+        endpoint.expected.depth = depth;
+        links.push_back({std::to_string(j), endpoint.io, endpoint.expected, {tx.data(), rx.data(), Endpoint::pool(), coherent}});
         links.back().cable = j % 2U + 1U;
     }
     options.timeout = timeout;
@@ -320,9 +323,84 @@ void failures() {
         require(rejected && script.flag() == UINT64_MAX && !direct->failure().empty(), "deadline or terminal error failed open");
     }
 }
+
+// A recorded round: one worker job per epoch on uncached arenas. The worker
+// makes no HIP query, and the way back to eager exchanges retires every RX.
+void replay() {
+    ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
+    ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    StubStream stream;
+    {
+        Script cached;
+        cached.depth = 4;
+        auto direct = cached.open(1);
+        require(!direct->replay(&stream), "a cached arena admitted a replay without its producer event");
+    }
+    {
+        Script shallow;
+        shallow.coherent = true;
+        auto two = shallow.open(1);
+        require(!two->replay(&stream), "replay admitted without the four-slot ring");
+    }
+    Script script;
+    script.depth = 4;
+    script.coherent = true;
+    auto direct = script.open(1);
+    exchange(*direct);
+    auto* graph = direct->replay(&stream);
+    require(graph && direct->replay(&stream) == graph && !direct->replay(nullptr), "replay binding");
+    constexpr std::size_t messages = 4;
+    static std::uint64_t data[1024];
+    DeviceReplay::Round round;
+    require(graph->replay_phase() == 1U && script.queries == 1, "entry from eager");
+    graph->begin_replay(round, messages);
+    for (std::uint32_t i = 0; i < messages; ++i) graph->record_exchange(round, data, data, sizeof data, 1, {1, 0, 2, i}, {});
+    require(script.epoch_loads == 1 && script.recorded == messages && script.produced, "recorded nodes");
+    bool refused = false;
+    try { graph->record_exchange(round, data, data, 100, 1, {}, {}); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "unaligned replay payload");
+    round.shapes->pop_back();
+    require(!graph->prepare_replay(round, messages), "short recording prepared");
+    graph->record_exchange(round, data, data, sizeof data, 1, {1, 0, 2, 3}, {});
+    // Two epochs run ahead of the device, then the device produces in order
+    // and consumes each message only after the worker has published it.
+    std::uint64_t sequence = 1;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned epoch = 0; epoch < 2; ++epoch) {
+            require(graph->prepare_replay(round, messages), "replay epoch refused");
+            graph->submit_replay(round);
+        }
+        for (unsigned i = 0; i < 2U * messages; ++i) {
+            __atomic_store_n(script.produced, ++sequence, __ATOMIC_RELEASE);
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (script.flag() < sequence && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            require(script.flag() == sequence, "replay message was not published in order");
+        }
+    }
+    require(graph->replay_phase() == 1U, "whole epochs keep the phase");
+    direct->quiesce(&stream);
+    const auto stats = direct->stats();
+    require(script.queries == 1 && script.tx_submits == 17 && stats.exchanges == 17, "replay queried an event or lost a message");
+    require(stats.preposted == 12 && !stats.prepost_misses && stats.bytes_rx == 17U * sizeof data, "replay preposts or bytes");
+    require(stats.ring_bytes[0] >= 17U * sizeof data && !stats.ring_bytes[1], "ring byte account");
+    require(script.rx_retires == 17 && script.retired_at.size() == 17, "replay stranded an operation");
+    // Back to eager: the slot holds no replay receive and the event rule returns.
+    exchange(*direct);
+    direct->quiesce(nullptr);
+    require(script.queries == 2 && direct->stats().exchanges == 18 && script.flag() == 18, "eager after replay");
+    require(!graph->prepare_replay(round, messages), "a recording was replayed on another ring phase");
+}
 } // namespace
 
 namespace strix::dist {
+void enqueue_direct_epoch(std::uint64_t*, const std::uint64_t*, hipStream_t) { ++::test->epoch_loads; }
+void enqueue_direct_pair(const GpuDirectParts&, const GpuDirectParts&, const void*, void*, GpuDirectIdentity, GpuDirectScratch*,
+                         std::uint64_t* produced, const std::uint64_t*, GpuDirectError*, GpuReplayView, hipStream_t,
+                         const std::function<void()>& independent) {
+    ::test->produced = produced;
+    ++::test->recorded;
+    if (independent) independent();
+}
 void enqueue_scatter(const GpuDirectParts&, const void*, const GpuDirectIdentity& id, GpuDirectScratch*, std::uint64_t* produced,
                      hipStream_t, GpuDirectScatterFence) {
     ::test->witnessed = false;
@@ -348,4 +426,5 @@ int main() {
     contention();
     bootstrap_and_diagnose();
     failures();
+    replay();
 }

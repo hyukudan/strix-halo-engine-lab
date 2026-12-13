@@ -10,13 +10,17 @@
 // the registry still keeps its incumbent launch, so a pack may hold any subset of a model.
 //
 // Suspension. find_bound() returns nothing while q6p::iu4 dispatch is suspended on the calling thread
-// (q6p::iu4::SuspendScope: the exact golden replay) or a calibration tap is open: both read the reference weights.
+// (q6p::iu4::SuspendScope: the exact golden replay, the reference scope of a prompt walk) or a calibration tap is
+// open: both read the reference weights. The one exception is the pack prompt binding (STRIX_ROT_LUT_PREFILL,
+// strix/moe_rot_lut_prompt_plan.hpp): find_bound_prompt() also answers at the suspension depth a prompt walk declared
+// with PromptWalkScope, so the walk's routed full-T steps reach the pack while every other site keeps find_bound().
 //
 // Workspace. The input stage and the batched outputs need device scratch (A8 codes and scales, the contiguous result
 // of a tensor-schedule launch). It is owned here, one arena per stream, allocated on the first launch of a stream and
 // kept until the Residency is destroyed; no caller's temporary buffer grows.
 // Home: shared (HIP backend binding).
 #include "strix/hip_rot_lut_launcher.hpp"
+#include "strix/moe_rot_lut_prompt_plan.hpp"
 #include "strix/weight/rot_lut_binding.hpp"
 
 #include <atomic>
@@ -54,6 +58,22 @@ inline std::atomic<std::uint64_t> bound_matrices{0};
 [[nodiscard]] std::shared_ptr<const BoundMatrix> find_bound(const void* original, std::uint32_t rows, std::uint32_t columns,
                                                             std::uint32_t experts = 1U) noexcept;
 
+// The pack prompt binding's lookup (the routed full-T prompt step only): find_bound's answer whenever
+// moe_rot_lut_prompt::lookup_open(prompt_scope()) holds. A prompt walk opens a PromptWalkScope inside its reference
+// scope (after its q6p::iu4::SuspendScope) to declare the suspension depth its rows run at; scopes nest and restore.
+struct PromptWalkScope {
+    PromptWalkScope() noexcept;
+    ~PromptWalkScope();
+    PromptWalkScope(const PromptWalkScope&) = delete;
+    PromptWalkScope& operator=(const PromptWalkScope&) = delete;
+
+private:
+    int previous_;
+};
+[[nodiscard]] moe_rot_lut_prompt::Scope prompt_scope() noexcept;
+[[nodiscard]] std::shared_ptr<const BoundMatrix> find_bound_prompt(const void* original, std::uint32_t rows,
+                                                                   std::uint32_t columns, std::uint32_t experts = 1U) noexcept;
+
 // True when a matrix is registered for the tensor at `original`, whatever its shape and whether or not dispatch is
 // suspended: what a site that cannot run the pack evaluation asks before it records that it keeps its incumbent.
 [[nodiscard]] bool registered(const void* original) noexcept;
@@ -65,6 +85,8 @@ void record_site_decline(std::string_view site, std::string_view reason);
 
 // Launch counters (printed by the Residency at exit and quoted in receipts).
 inline std::atomic<std::uint64_t> head_launches{0}, routed_launches{0}, rows_launches{0};
+// Full-T prompt steps a layer of the pack ran on the envelope's FP16 tile (strix/moe_rot_lut_prompt_plan.hpp).
+inline std::atomic<std::uint64_t> prompt_launches{0};
 
 // Device scratch of one launch on `stream`: A8 codes (32-bit words), A8 scales and FP32 results. Valid until the
 // Residency is destroyed; a later, larger request on the same stream never frees a block a queued kernel may read.
@@ -203,7 +225,7 @@ public:
     [[nodiscard]] const std::vector<Copy>& copies() const noexcept { return copies_; }
     [[nodiscard]] std::uint64_t device_bytes() const noexcept { return bytes_; }
     [[nodiscard]] const std::string& tag() const noexcept { return tag_; }
-    // "head":N,"routed":N,"rows":N launches so far (JSON members, no braces).
+    // "head":N,"routed":N,"rows":N,"prompt":N launches so far (JSON members, no braces).
     [[nodiscard]] static std::string launch_counts_json();
 
 private:

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -734,30 +735,97 @@ void coder_stages(std::mt19937& rng) {
           "a start-scale count outside 1 .. 9 is refused");
 }
 
+// A comparison between two fitting trajectories is specific to the input. Standard-library
+// normal distributions need not generate the same matrix. Use the specified mt19937 words,
+// twelve centered 10-bit uniforms, binary scales and sparse outliers for the 1% regression.
+std::vector<float> table_fixture(std::size_t n, std::size_t k) {
+    std::mt19937 words(20261209U);
+    std::vector<float> w(n * k);
+    for (std::size_t r = 0; r < n; ++r) {
+        const float spread = static_cast<float>(256U + words() % 768U) / 512.0F;
+        for (std::size_t j = 0; j < k; ++j) {
+            int sum = -6138;
+            for (int i = 0; i < 12; ++i) sum += static_cast<int>(words() >> 22U);
+            const float scale = words() % 100U == 0 ? 6.0F : 1.0F;
+            w[r * k + j] = static_cast<float>(sum) * (1.0F / 65536.0F) * spread * scale;
+        }
+    }
+    iu4r::rotate_rows(w.data(), n, k);
+    return w;
+}
+
+template <class Header>
+double final_error(const Header& h, const std::vector<float>& w, std::size_t n, std::size_t k, const double* diagonal) {
+    const auto q = dequantise(calib::quantise(w.data(), n, k, h, nullptr, diagonal, {}, 2U));
+    double sum = 0.0;
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        const double diff = static_cast<double>(q[i]) - w[i];
+        sum += diagonal[i % k] * diff * diff;
+    }
+    return sum;
+}
+
+// For the variable input, check what the fitter guarantees. On its sampled rows and
+// one-sweep objective the winning candidate must be at least as good as the initial grid.
+template <unsigned Bits>
+void check_fit_objective(const std::vector<float>& w, std::size_t n, std::size_t k, const double* diagonal) {
+    constexpr auto count = calib::kTableSampleRows;
+    std::vector<std::size_t> order(n);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::vector<double> norm(n);
+    for (std::size_t i = 0; i < w.size(); ++i) norm[i / k] += static_cast<double>(w[i]) * w[i];
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return norm[a] < norm[b]; });
+    std::vector<bool> sampled(n);
+    for (std::size_t i = 0; i < count; ++i) sampled[order[(2U * i + 1U) * n / (2U * count)]] = true;
+    const auto weighted = calib::fit_table<Bits>(w.data(), n, k, 6U, count, diagonal);
+    const auto cost = [&](const auto& h) {
+        calib::Options opt;
+        opt.feedback = false;
+        opt.cd_sweeps = 1U;
+        opt.frozen_guard = false;
+        const auto image = calib::quantise(w.data(), n, k, h, nullptr, diagonal, opt, 2U);
+        double total = 0.0;
+        for (std::size_t r = 0; r < n; ++r) {
+            if (!sampled[r]) continue;
+            double error = 0.0;
+            for (std::size_t j = 0; j < k; ++j) {
+                const double scale = static_cast<double>(image.row_scale[r]) * rl::tier_value(image.tier(r, j));
+                const double diff = scale * h.level(image.code(r, j)) - w[r * k + j];
+                error += diagonal[j] * diff * diff;
+            }
+            total += error;
+        }
+        return total;
+    };
+    check(cost(weighted) <= cost(calib::fit_table<Bits>(w.data(), n, k, 0U, count, diagonal)),
+          "table fit retains the best sampled weighted objective");
+
+    // Keep the original all-row comparison visible. Neither the plain trajectory nor
+    // the final multi-sweep coder participates in the weighted candidate selection.
+    const double plain_error = final_error(calib::fit_table<Bits>(w.data(), n, k), w, n, k, diagonal);
+    const double weighted_error = final_error(weighted, w, n, k, diagonal);
+    check(std::isfinite(plain_error) && std::isfinite(weighted_error), "table fit: finite all-row errors");
+    std::printf("rot-lut%u variable matrix, plain %.12f, weighted %.12f\n", Bits, plain_error, weighted_error);
+}
+
 // The table fit: sampled rows by norm, weighted by the input energies, independent of the thread count.
 void table_fit(std::mt19937& rng) {
     constexpr std::size_t k = 256, n = 700;  // more rows than the sample
-    const auto w = rotated_weights(n, k, rng, true);
+    const auto variable = rotated_weights(n, k, rng, true);
+    const auto w = table_fixture(n, k);
     std::vector<double> diagonal(k);
     for (std::size_t j = 0; j < k; ++j) diagonal[j] = j % 32U < 8U ? 40.0 : 0.25;  // a few inputs carry the output energy
+    check_fit_objective<4>(variable, n, k, diagonal.data());
+    check_fit_objective<6>(variable, n, k, diagonal.data());
     const std::vector<double> ones(k, 1.0);
     for (const unsigned bits : {4U, 6U}) {
-        const auto weighted_error = [&](const auto& header) {
-            const auto image = calib::quantise(w.data(), n, k, header, nullptr, diagonal.data(), {}, 2U);
-            const auto q = dequantise(image);
-            double sum = 0.0;
-            for (std::size_t i = 0; i < n * k; ++i) {
-                const double d = static_cast<double>(q[i]) - static_cast<double>(w[i]);
-                sum += diagonal[i % k] * d * d;
-            }
-            return sum;
-        };
         const auto run = [&](auto plain, auto same, auto unit, auto weighted, auto threaded, auto small, auto all) {
             check(*weighted.invalid() == '\0' && *plain.invalid() == '\0', "table fit: valid tables");
             check(plain.table == unit.table, "table fit: unit input energies are the plain squared error");
             check(weighted.table == threaded.table && plain.table == same.table, "table fit independent of the thread count");
             check(small.table == all.table, "table fit: a matrix within the sample uses every row");
-            const double e_plain = weighted_error(plain), e_weighted = weighted_error(weighted);
+            const double e_plain = final_error(plain, w, n, k, diagonal.data());
+            const double e_weighted = final_error(weighted, w, n, k, diagonal.data());
             std::printf("rot-lut%u table fit, energy-weighted coding error: plain table %.4e, weighted table %.4e\n", bits, e_plain, e_weighted);
             check(e_weighted <= e_plain * 1.01, "table fitted under the input energies codes no worse under them");
         };

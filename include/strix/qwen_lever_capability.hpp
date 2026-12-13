@@ -149,10 +149,15 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     throw std::invalid_argument("STRIX_QWEN_PROMPT_MOE_WMMA must be 0 or 1");
 }
 // Regime auto-select for K-quant weights: FAST and TURBO prompts (CLI prompt length, or the serving context bound)
-// of at least kPromptMoeWmmaAutoMinTokens. Receipt: allin50-q4 (Qwen4 35B-A3B K-quant, gfx1151, p8192 FAST,
-// all-on 14672 ms vs all-on minus the envelope 31935 ms). Longer prompts run the same per-pass kernels in more passes
-// of kquant_prompt_pass_rows() rows; shorter prompts have no receipt and keep the exact grouped chain.
-inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
+// of at least kPromptMoeWmmaAutoMinTokens. Receipt at the upper band: allin50-q4 (Qwen4 35B-A3B K-quant, gfx1151,
+// p8192 FAST, all-on 14672 ms vs all-on minus the envelope 31935 ms). Longer prompts run the same per-pass kernels in
+// more passes of kquant_prompt_pass_rows() rows. The bound is the shortest pass whose tiles are filled: at 256 experts /
+// top-8 a 1,024-row pass averages 32 rows per expert on the 64-row tile (moe_prompt_pass::tile_rows; the 128-row tile
+// starts at 3,072 rows), the same tile and kernels the A8 envelope union already runs at every length. Below 8,192 the
+// evidence is a same-device p1031 TURBO pair of two packs of one model (envelope pack 496 ms, a pack held on the exact
+// grouped chain by the former 8,192 bound 1373 ms), not a one-switch A/B; STRIX_QWEN_PROMPT_MOE_WMMA=0 restores the
+// exact grouped chain. Shorter prompts (under half a tile per expert) have no receipt and keep the exact grouped chain.
+inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 1024U;
 // kquant_experts: every routed expert layer is a K-quant triplet the envelope admits (gate == up in Q4_K|Q5_K, down
 // Q4_K|Q5_K|Q6_K). Native H32 has a separate default in prompt_moe_wmma_requested.
 [[nodiscard]] constexpr bool prompt_moe_wmma_auto(Tier tier, std::uint64_t max_prompt_tokens, bool kquant_experts) noexcept {
@@ -172,8 +177,8 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
 [[nodiscard]] constexpr std::uint64_t prompt_moe_wmma_auto_tokens(std::uint64_t prompt_tokens, bool a8_union_envelope) noexcept {
     return a8_union_envelope && prompt_tokens < kPromptMoeWmmaAutoMinTokens ? kPromptMoeWmmaAutoMinTokens : prompt_tokens;
 }
-static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_request_withdrawn(true, 8191U) &&
-                  !prompt_moe_wmma_request_withdrawn(true, 8192U),
+static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_request_withdrawn(true, 1023U) &&
+                  !prompt_moe_wmma_request_withdrawn(true, 1024U) && !prompt_moe_wmma_request_withdrawn(true, 8192U),
               "an auto-selected served envelope holds exactly for requests the CLI rule selects");
 
 // STRIX_PREFILL_QSA_EIGHT_HEADS: 1 = on, 0 = off, unset/empty = the tier default below. Any other value is refused.

@@ -70,6 +70,10 @@ struct HipMoeExpertsLauncherConfig {
     // kFastPrefillMoeH32Image (TURBO, STRIX_MOE_H32_IMAGE=1): the K-quant prompt envelope of a layer with a load-time H32
     // IQ4_NL image (ModelRuntimeBinding::moe_h32) runs the shared H32 FP16 WMMA kernels on it; other layers keep theirs.
     bool prompt_moe_h32 = false;
+    // STRIX_ROT_LUT_PREFILL (opt-in, default off, unqualified; strix/moe_rot_lut_prompt_plan.hpp): the full-T prompt step
+    // of a layer whose three routed banks are a bound rot-lut pack runs the pack on the envelope's FP16 tile
+    // (moe-rotlut-f16-prompt-v1). A layer or step it does not take keeps the stored experts (decline recorded).
+    bool prompt_rot_lut = false;
     // RoutePrune (FAST, default off): the lowest-weight route assignments leave the prefill route plan (moe_route_prune.hpp).
     moe_core::RoutePrune prefill_moe_route_prune{};
     moe::Expansion expansion{};

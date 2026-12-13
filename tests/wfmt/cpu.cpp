@@ -87,8 +87,15 @@ bool cpu_cases(std::string_view directory) {
  for(auto n:tails) for(unsigned accumulate:{0u,1u})
   if(!cpu_case(directory,1,n,128,accumulate,static_cast<std::uint32_t>(++cases))) return false;
  if(!cpu::require_isa(::strix::cpu::Isa::scalar)) return false;
- for(auto isa:{::strix::cpu::Isa::avx2,::strix::cpu::Isa::avx512,::strix::cpu::Isa::amx,::strix::cpu::Isa::neon,::strix::cpu::Isa::sve})
-  if(cpu::require_isa(isa).code!=Error::unavailable_isa) return false;
+ const auto native=::strix::cpu::caps();
+ const auto& selected=cpu::native_kernels();
+ const auto direct=::strix::cpu::select(native);
+ if(selected.q8_isa!=direct.q8_isa || selected.gemv_q8_0_a8!=direct.gemv_q8_0_a8) return false;
+ for(auto isa:{::strix::cpu::Isa::avx2,::strix::cpu::Isa::avx512,::strix::cpu::Isa::amx,::strix::cpu::Isa::neon,::strix::cpu::Isa::sve}) {
+  const bool supported=isa==selected.q8_isa || (isa==::strix::cpu::Isa::avx2 && native.avx2);
+  if(cpu::require_isa(isa).code!=(supported?Error::ok:Error::unavailable_isa)) return false;
+ }
+ std::cout << "CPU registered Q8 body=" << ::strix::cpu::isa_name(selected.q8_isa) << (selected.q8_dotprod?"+dotprod":"") << "\n";
  std::cout << "CPU Q8 tree32 cases=" << cases << " capture=" <<
 #if defined(STRIX_WFMT_CAPTURE)
  "partials+output\n";
