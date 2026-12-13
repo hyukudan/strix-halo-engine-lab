@@ -198,6 +198,31 @@ int main() try {
         }
         require(P::strips(4096U) == 1U && P::chunks(4096U) == 64U, "short calls keep the per-strip grid");
         require(P::strips(65536U) == 4U && P::chunks(65536U) == 256U, "256K calls stage four strips per CTA");
+        // Pool-aware plan (P16384 FP32-pool repair): the packed image keeps the plan above at every length; the FP32
+        // container never reads a larger key chunk per grid row than the packed image does at the same length.
+        unsigned previous_fp32 = 1U;
+        for (unsigned blocks = 1U; blocks <= (1U << 18U); blocks += blocks < 4096U ? 1U : 61U) {
+            require(P::strips(blocks, true) == P::strips(blocks) && P::chunks(blocks, true) == P::chunks(blocks),
+                "the packed pool keeps the incumbent grid");
+            const unsigned s = P::strips(blocks, false), c = P::chunks(blocks, false), span = s * P::strip_blocks;
+            require(s >= 1U && s <= P::max_strips / 2U && s >= previous_fp32, "FP32 pool strips range/monotone");
+            require(static_cast<std::uint64_t>(c) * span >= blocks && (c - 1U) * span < blocks,
+                "FP32 pool chunks cover blocks once");
+            require(P::chunk_key_bytes(blocks, false, dim) <= std::max(P::chunk_key_bytes(blocks, true, dim),
+                    P::strip_blocks * dim * P::key_value_bytes(false)),
+                "FP32 pool key chunk exceeds the packed chunk of the same length");
+            previous_fp32 = s;
+        }
+        // P=16384 of a 32K prompt (T16384, ratio 4): 8,192 scored blocks.
+        const unsigned p16384 = (16384U + 16384U) / ratio;
+        require(P::strips(p16384, true) == 2U && P::chunks(p16384, true) == 64U, "P16384 packed grid changed");
+        require(P::strips(p16384, false) == 1U && P::chunks(p16384, false) == 128U,
+            "P16384 FP32 pool must keep the one-strip grid of the short calls");
+        require(P::chunk_key_bytes(p16384, false, dim) == P::chunk_key_bytes(4096U, false, dim) &&
+            P::chunk_key_bytes(p16384, false, dim) == P::chunk_key_bytes(p16384, true, dim),
+            "P16384 FP32 key chunk equals the P0 FP32 chunk and the P16384 packed chunk");
+        require(P::strips(4096U, false) == 1U && P::chunks(4096U, false) == 64U, "P0 FP32 grid changed");
+        require(P::strips(65536U, false) == 2U && P::chunks(65536U, false) == 512U, "256K FP32 pool stages two strips per CTA");
     }
     const auto score = prefill_option_bit(PrefillOption::index_score_wmma);
     const auto empty = [](const char*) -> const char* { return nullptr; };
