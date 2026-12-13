@@ -5450,10 +5450,12 @@ static bool prompt_rot_lut_banks(const HipMoeExpertsLauncherConfig& config, cons
     step.tables = owners.gate && owners.up && owners.down && owners.gate->tables && owners.up->tables && owners.down->tables;
     step.route_prune = config.prefill_moe_route_prune.active();
     step.a8_union = x.a8_rows;
-    const auto decision = moe_rot_lut_prompt::step_decision(true, hip_rot_lut::prompt_scope(), step);
+    const auto scope = hip_rot_lut::prompt_scope();
+    const auto decision = moe_rot_lut_prompt::step_decision(true, scope, step);
     if (!decision.pack) {
         if (decision.decline)
-            hip_rot_lut::record_site_decline("routed_experts", std::string("phase=prefill pack prompt binding: ") + decision.decline);
+            hip_rot_lut::record_site_decline("routed_experts", std::string("phase=prefill pack prompt binding: ") + decision.decline +
+                moe_rot_lut_prompt::scope_suffix(scope));
         owners = {};
         return false;
     }

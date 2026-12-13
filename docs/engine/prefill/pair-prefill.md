@@ -28,7 +28,11 @@ chunks and the new handoff; it is an estimate, not a short-context speed claim.
 Seam packing fences the D2D snapshot before source arenas can be reused by
 independent streams. Diagnostic files use an owned copy of authenticated staging
 bytes. Final-state wire v2 uses two pinned 16 MiB slots, a separate copy stream,
-CRC32C per piece and one completion ACK after all H2D installs. Both ranks must
+CRC32C per piece and one completion ACK after all H2D installs. When the pair's link
+agreement elides the seam CRC (both links verify every delivered byte), the handoff
+pieces carry a zero CRC word on both ranks instead of a second host CRC32C pass over the
+state (`qwen_pp::handoff_checksum`); the agreement is the same on both ranks, and a
+rank pair that did not agree fails with a CRC mismatch. Both ranks must
 use this wire version. Memory overhead is 32 MiB pinned host per active handoff.
 
 ## Pair startup boundary
