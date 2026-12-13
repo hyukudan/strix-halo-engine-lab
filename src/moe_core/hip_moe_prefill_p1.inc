@@ -31,7 +31,7 @@ template<class T> struct F16LdsOf {
     using Rows=F16Rows<T::Table?T::Batch:1U>;
 };
 // The base kernel bodies (the same source the kernels include) for one (batch, tile) item, LDS passed in.
-template<bool Q5K,unsigned Tune,unsigned Core,bool Reuse=false,unsigned Tag=0U,class Tile=F16TileX<Tune,Core>>
+template<bool Q5K,unsigned Tune,unsigned Core,bool Reuse=false,unsigned Tag=0U,class Tile=F16TileX<Tune,Core>,bool HalfH=false>
 __device__ __forceinline__ void project_f16x_body(const unsigned char* gate,const unsigned char* up,const PrefillRows& view,
     unsigned hidden,unsigned outputs,const uint4* a16,const unsigned p1_batch,const unsigned p1_tile,
     typename F16LdsOf<Tile>::Stage* const p1_sb,typename F16LdsOf<Tile>::Rows& p1_rows) {
@@ -40,7 +40,9 @@ __device__ __forceinline__ void project_f16x_body(const unsigned char* gate,cons
 #define STRIX_F16X_HDR_REUSE Reuse
 #include "strix/env_flags.hpp"
 #define STRIX_F16X_TILE Tile
+#define STRIX_F16X_PROJECT_H_FP16 HalfH
 #include "hip_moe_f16x_project_body.inc"
+#undef STRIX_F16X_PROJECT_H_FP16
 #undef STRIX_F16X_TILE
 #undef STRIX_F16X_HDR_REUSE
 #undef STRIX_F16X_BATCH_TILE
