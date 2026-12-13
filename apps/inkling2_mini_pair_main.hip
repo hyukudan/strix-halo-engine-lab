@@ -479,7 +479,7 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
         } else {
             strix::spec::EngineVerifyTarget<MiniResidentDecoder> target(d);
             if (rank && !parallel) {
-                const auto stats = rounds::pair_follow(target, swap, position, nullptr, &ids);
+                const auto stats = rounds::pair_follow(target, swap, position, nullptr, nullptr, &ids);
                 passes = stats.passes;
                 accepted = stats.committed - passes;
             } else {

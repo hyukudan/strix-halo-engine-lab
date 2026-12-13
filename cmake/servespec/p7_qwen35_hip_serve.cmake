@@ -13,6 +13,13 @@ if(TARGET strix_cohort_session AND TARGET strix_qwen35_hip_engine)
     target_link_libraries(strix-hip-qwen35-serve PRIVATE strix_model_preset strix_weight_archive)  # --loop: [loop] spec, adapter sidecar
     strix_target_warnings(strix-hip-qwen35-serve)
 
+    if(TARGET strix-hip-qwen35-decode)
+        strix_servespec_python_test(NAME strix-qwen35-hip-loop-inspection
+            SCRIPT tests/qwen35_hip_loop_inspection.py
+            ARGS "$<TARGET_FILE:strix-hip-qwen35-decode>" "$<TARGET_FILE:strix-hip-qwen35-serve>"
+                 "${CMAKE_SOURCE_DIR}/models/qwen3.8-27b.toml")
+    endif()
+
     # Concurrency A/B and solo-token parity of the same packed cohort (token-id workloads, no tokenizer, no HTTP).
     add_executable(strix-hip-qwen35-cohort apps/hip_qwen35_cohort_main.hip)
     set_target_properties(strix-hip-qwen35-cohort PROPERTIES
