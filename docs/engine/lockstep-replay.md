@@ -26,6 +26,10 @@ work between publication and the receive wait. That work cannot touch the wire
 buffers or recursively use the link.
 
 Direct replay uses uncached device TX and RX arenas on a release-fenced channel.
+A recorded scatter has no producer event to query, so a link with cached arenas
+refuses replay. Eager exchanges on the same link keep the producer event. A
+link that splits payloads between Channel and the Direct rings
+(`STRIX_DIST_LOCKSTEP_CHANNEL_BYTES`) also refuses replay.
 Reusing a slot requires completion of the previous consumer and retirement of
 the corresponding I/O. Epoch completion retains graph resources until it is
 safe to retire them. Channel replay uses the same phase contract with mapped
