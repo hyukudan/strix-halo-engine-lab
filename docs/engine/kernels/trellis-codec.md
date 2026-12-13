@@ -34,11 +34,24 @@ it. The Gemma exact many-row route keeps its `Column` ring addressing in
 | Decode | `Book::value` (FP32 reference), `Book::half`, `Book::half16`, `Book::pair`, `PairDecode8`, `ScalarDecode8` |
 
 Every reader is split into an issue step (raw words, no dependence on earlier loads) and a decode step (register
-arithmetic only). A tile geometry chooses where to issue: three words per lane for the lane reader, four to seven
+arithmetic only). A tile geometry chooses where to issue: up to three words per lane for the lane reader, four to seven
 for the fragment reader, for as many tiles ahead as it wants.
 
 `TileStates::state<J>()` returns a `State16`: converting it to an integer masks it to 16 bits; `mul1_pair` takes it
 unmasked, because the pair decode reads only the low 16 bits of each state.
+
+For prefetched GEMV slots and the folded FP16 core, `TileStates::from_words` uses two words
+at 3 and 4 bits by default. The `stream_column` register ring retains the general reader
+to limit register pressure when it holds both weights and activations.
+The two short windows end at states 5 and 7 for K3, or 3 and 7 for K4.
+Each state then needs at most one constant right shift. The upper bits can differ from the
+general reader. Only the low 16 bits enter the hash. The codebook, dot products, matrix
+accumulation order and input and output transforms stay unchanged.
+
+The packed PIPE and PAIR fragment readers use `PairDecode8::normalized_state`.
+When the 16 bits fit in one normalized word, a right shift suffices. A crossing
+state uses a funnel shift. Both return unmasked containers only to a codebook
+that declares it ignores the high half. Scalar readers keep the mask.
 
 Layout policy stays with the engine: where the tile row of an input tile starts and how experts are addressed
 (for example `moe_core` `ExpertLayout::packed_stride`, or Gemma's payload with its scale vectors in front).
@@ -64,7 +77,8 @@ bind in a particular process.
 
 ## Tests
 
-- `strix-trellis-codec-tests` (CPU): random tensors for Bits 1..8, single tiles and odd tile counts, decoded
+- `strix-trellis-codec-tests` (CPU) checks each single-bit K3 and K4 ring against `Format::state` before hashing.
+  It also checks random tensors for Bits 1..8, single tiles and odd tile counts, decoded
   through the host reference, the codebook forms, the reader tables and frozen transcriptions of the decoders the
   codec replaced; all images are bit-identical and equal to hashes recorded from the replaced implementations.
 - `strix-hip-trellis-codec-tests` (device): the whole-tile readers and the mul1 codebook forms against the host

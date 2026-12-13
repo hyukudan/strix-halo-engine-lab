@@ -237,10 +237,52 @@ template <int Bits> struct LaneWords {
     }
 };
 
+// Eight overlapping states fit in two words at K3 and K4. End each extracted
+// window on a state boundary, so every state is just a constant right shift.
+// Relative to the end of {a,b}, state J ends at align + 16 - J*Bits.
+// K3: align = 5,13,21,29. Windows ending at J=5,7 shift by align+1,align-5.
+// K4: align = 12. Windows ending at J=3,7 shift by 16,0 (the second is b).
+template <int Bits> struct ShortLane {
+    static_assert(Bits == 3 || Bits == 4);
+    static constexpr int kFirstEnd = Bits == 3 ? 5 : 3;
+    std::uint32_t first, last;
+
+    __host__ __device__ __forceinline__ ShortLane(std::uint32_t a, std::uint32_t b, unsigned align) {
+        const auto window = [&](unsigned shift) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            return __builtin_amdgcn_alignbit(a, b, shift);
+#else
+            return static_cast<std::uint32_t>(((static_cast<std::uint64_t>(a) << 32U) | b) >> shift);
+#endif
+        };
+        first = window(align + 16U - kFirstEnd * Bits);
+        last = window(align + 16U - 7U * Bits);
+    }
+
+    template <int J> __host__ __device__ __forceinline__ State16 state() const {
+        static_assert(J >= 0 && J < 8);
+        if constexpr (J <= kFirstEnd) return State16{first >> ((kFirstEnd - J) * Bits)};
+        else return State16{last >> ((7 - J) * Bits)};
+    }
+};
+
 // The decode half: the aligned 3-word window and its eight states (compile-time shifts).
 template <int Bits> struct TileStates {
     std::uint32_t high, low, tail;
     TileStates() = default;
+    // Prefetched lane words. Leave c unused on short lanes so its load can die.
+    template <bool UseShort = true>
+    static __device__ __forceinline__ auto from_words(std::uint32_t a, std::uint32_t b, std::uint32_t c, unsigned align) {
+        if constexpr (UseShort && (Bits == 3 || Bits == 4)) {
+            return ShortLane<Bits>(a, b, align);
+        } else {
+            TileStates t;
+            t.high = __builtin_amdgcn_alignbit(a, b, align);
+            t.low = __builtin_amdgcn_alignbit(b, c, align);
+            t.tail = c << (32U - align);
+            return t;
+        }
+    }
     __device__ __forceinline__ TileStates(const unsigned char* tile, const LaneGeom<Bits>& g) {
         const std::uint32_t a = load_u32(tile, g.oa), b = load_u32(tile, g.ob), c = load_u32(tile, g.oc);
         high = __builtin_amdgcn_alignbit(a, b, g.align);  // (a << shift) | (b >> (32 - shift))
@@ -433,6 +475,19 @@ template <int Bits, class Book = Mul1> struct ScalarDecode8 {
 };
 template <int Bits, class Book = Mul1> struct PairDecode8 {
     static constexpr bool kPacked = true;
+    // Packed pairs consume the low half only. Keep the one-word case explicit:
+    // dropping the mask on a funnel shift alone can keep another load live.
+    static __host__ __device__ __forceinline__ std::uint32_t normalized_state(const std::uint32_t* nrm, int r) {
+        static_assert(Book::kPairIgnoresHighBits);
+        const int g = Norm<Bits>::g(r);
+        const unsigned shift = Norm<Bits>::shift(r);
+        if (shift <= 16U) return nrm[g] >> shift;
+#if defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_amdgcn_alignbit(nrm[g - 1], nrm[g], shift);
+#else
+        return (nrm[g - 1] << (32U - shift)) | (nrm[g] >> shift);
+#endif
+    }
     static __host__ __device__ __forceinline__ void decode8(const std::uint32_t (&st)[8], Half2 (&out)[4]) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = Book::pair(st[2 * i], st[2 * i + 1]);

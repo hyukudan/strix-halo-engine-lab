@@ -504,10 +504,8 @@ static __device__ void item_pipe_run(const Item& it, unsigned bx, unsigned by, u
                     std::uint32_t st[8];
                     Half2 decoded[4];
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const int rr = r + i;
-                        st[i] = __builtin_amdgcn_alignbit(nrm[NW::g(rr) - 1], nrm[NW::g(rr)], NW::shift(rr)) & 65535U;
-                    }
+                    for (int i = 0; i < 8; ++i)
+                        st[i] = Traits::template Decode<Bits>::normalized_state(nrm, r + i);
                     Traits::template Decode<Bits>::decode8(st, decoded);
 #pragma unroll
                     for (int i = 0; i < 4; ++i) mine[r / 2 + i] = __builtin_bit_cast(std::uint32_t, decoded[i]);
@@ -715,7 +713,7 @@ static __device__ void item_pipe_pair(const Item& it, unsigned bx, unsigned by, 
                 Half2 decoded[4];
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
-                    st[i] = __builtin_amdgcn_alignbit(nrm[NW::g(i) - 1], nrm[NW::g(i)], NW::shift(i)) & 65535U;
+                    st[i] = Traits::template Decode<Bits>::normalized_state(nrm, i);
                 Traits::template Decode<Bits>::decode8(st, decoded);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) mine[i] = __builtin_bit_cast(std::uint32_t, decoded[i]);
@@ -853,21 +851,23 @@ static __device__ void item_pipe_band(const Item& it, unsigned bx, unsigned by, 
         }
         const int buffer = (tile_k - begin) & 1;
         { // Decode temporaries die before the second A bank becomes live.
-            std::uint32_t nrm[kNL - 1], state[N], mine[N / 2];
+            std::uint32_t nrm[kNL - 1], mine[N / 2];
 #pragma unroll
             for (int i = 0; i < kNL - 1; ++i) nrm[i] = __builtin_amdgcn_alignbit(ln[i], ln[i + 1], sh);
-#pragma unroll
-            for (int i = 0; i < N; ++i)
-                state[i] = __builtin_amdgcn_alignbit(nrm[NW::g(i) - 1], nrm[NW::g(i)], NW::shift(i)) & 65535U;
             if constexpr (!Simplify && Traits::template Decode<Bits>::kPacked) {
                 std::uint32_t st[8];  // decode8 pairs are independent: the repeats beyond N are dead
                 Half2 decoded[4];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) st[i] = state[i % N];
+                for (int i = 0; i < 8; ++i)
+                    st[i] = Traits::template Decode<Bits>::normalized_state(nrm, i % N);
                 Traits::template Decode<Bits>::decode8(st, decoded);
 #pragma unroll
                 for (int i = 0; i < N / 2; ++i) mine[i] = __builtin_bit_cast(std::uint32_t, decoded[i]);
             } else {
+                std::uint32_t state[N];
+#pragma unroll
+                for (int i = 0; i < N; ++i)
+                    state[i] = __builtin_amdgcn_alignbit(nrm[NW::g(i) - 1], nrm[NW::g(i)], NW::shift(i)) & 65535U;
 #pragma unroll
                 for (int r = 0; r < N; r += 2) {
                     std::uint16_t v[2];

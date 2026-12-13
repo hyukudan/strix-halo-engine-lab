@@ -147,13 +147,10 @@ __device__ __forceinline__ void load_slot(Slot<Bits, R>& s, const unsigned char*
     for (int r = 0; r < R; ++r)
         if (static_cast<unsigned>(r) < nrows) load_act(x + static_cast<std::size_t>(r) * xstride, k, lane, s.act[r][0], s.act[r][1]);
 }
-template <int Bits, int R>
+template <int Bits, int R, bool UseShort = true>
 __device__ __forceinline__ void compute_slot(const Slot<Bits, R>& s, const LaneGeom<Bits>& g, unsigned nrows,
                                              float (&sums)[R][2]) {
-    TileStates<Bits> t;
-    t.high = __builtin_amdgcn_alignbit(s.a, s.b, g.align);
-    t.low = __builtin_amdgcn_alignbit(s.b, s.c, g.align);
-    t.tail = s.c << (32U - g.align);
+    const auto t = TileStates<Bits>::template from_words<UseShort>(s.a, s.b, s.c, g.align);
     const Half2 w0 = mul1_pair(t.template state<0>(), t.template state<1>());
     const Half2 w1 = mul1_pair(t.template state<2>(), t.template state<3>());
     const Half2 w2 = mul1_pair(t.template state<4>(), t.template state<5>());
@@ -433,7 +430,9 @@ __device__ __forceinline__ void stream_column(const std::uint32_t* trellis, unsi
                 const Slot<Bits, R> cur = ring[j];
                 if (k + Depth < k1)
                     load_slot<Bits, R>(ring[j], base + (k + Depth) * kstride, g, x, xstride, nrows, k + Depth, lane);
-                compute_slot<Bits, R>(cur, g, nrows, sums);
+                // Keep the original window when the ring holds both weights and
+                // activations. Deep register rings otherwise spill more at K3.
+                compute_slot<Bits, R, false>(cur, g, nrows, sums);
                 if (k + 1U == send) {
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
