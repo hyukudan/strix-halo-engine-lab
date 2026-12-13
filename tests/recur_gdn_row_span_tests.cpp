@@ -12,6 +12,7 @@
 #include "ops/recur/gated_delta_projection_tile.hpp"
 #include "strix/gdn_prefill_activations.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -96,36 +97,53 @@ void check_projection_tiles() {
     check(detects_bad_border, "dropping the preceding rows changes the convolution at a tile border");
 }
 
-// Block shapes of the projection's tile epilogue: the wide 256 x 256 block (16 waves, 64 KiB K-loop arena) holds two
-// projection tiles and two heads; its waves convolve every non-carry row exactly once, as the narrow 128 x 128 block's.
+// Block shapes of the projection's tile epilogue. The wide block (the plain projection's pinned Lean form 4: 256 x 256,
+// 16 waves, 64 KiB K-loop arena) stages one 256-row head at a time and its eight waves of that head convolve it, four per
+// projection tile (block_wave); every non-carry row is convolved exactly once, the same rows as the narrow 128 x 128
+// block's eight waves. Only the pinned form 4 is wide (form 3 and the unpinned Lean form spill on gfx1151).
 void check_projection_blocks() {
     namespace tile = recur::gdn_projection_tile;
-    check(tile::block_fits(256U, 256U, kD, 16U, 65536U) && tile::block_fits(128U, 128U, kD, 8U, 40960U),
-        "wide (256 x 256, 16 waves, 64 KiB) and narrow (128 x 128, 8 waves) blocks fit their K-loop arena");
-    check(!tile::block_fits(256U, 256U, kD, 16U, 65535U) && !tile::block_fits(256U, 256U, kD, 12U, 65536U) &&
-        !tile::block_fits(192U, 256U, kD, 16U, 65536U) && !tile::block_fits(256U, 192U, kD, 16U, 65536U) &&
-        !tile::block_fits(256U, 256U, kD, 1U, 65536U),
-        "a head image beyond the arena, a ragged wave span, a partial projection tile or a span over two tiles is refused");
+    check(tile::block_fits(256U, 128U, kD, 8U, 65536U) && tile::block_fits(128U, 128U, kD, 8U, 32768U) &&
+        tile::block_fits(256U, 256U, kD, 16U, 65536U),
+        "a wide head image (256 rows, 8 waves, 64 KiB) and the narrow tile (128 rows, 8 waves) fit their K-loop arena");
+    check(!tile::block_fits(256U, 128U, kD, 8U, 65535U) && !tile::block_fits(256U, 128U, kD, 12U, 65536U) &&
+        !tile::block_fits(192U, 128U, kD, 8U, 65536U) && !tile::block_fits(256U, 192U, kD, 8U, 65536U) &&
+        !tile::block_fits(256U, 128U, kD, 1U, 65536U) && !tile::block_fits(256U, 128U, kD, 0U, 65536U),
+        "an image beyond the arena, a ragged wave span, a partial projection tile or a span over two tiles is refused");
     // Qwen4-35B-A3B: 16 key heads, 32 value heads of 128 (q|k|v 8192 columns, z 4096).
     constexpr std::uint32_t qkv = (2U * 16U + 32U) * kD, z = 32U * kD;
-    check(tile::wide_block(4U, qkv, qkv + z, true) && tile::wide_block(3U, qkv, qkv + z, true) &&
-        tile::wide_block(4U, qkv, qkv, false),
-        "forms 3 / 4 take the wide block for the coupled q|k|v|z and the decoupled q|k|v launches");
-    check(!tile::wide_block(4U, qkv, qkv + z, false) && !tile::wide_block(0U, qkv, qkv + z, true) &&
-        !tile::wide_block(1U, qkv, qkv + z, true) && !tile::wide_block(4U, (2U * 16U + 31U) * kD, qkv + z, true) &&
-        !tile::wide_block(4U, 0U, z, true) && !tile::wide_block(4U, qkv + z, qkv, true),
+    check(tile::wide_block(4U, true, qkv, qkv + z, true) && tile::wide_block(4U, true, qkv, qkv, false),
+        "the pinned form 4 takes the wide block for the coupled q|k|v|z and the decoupled q|k|v launches");
+    check(!tile::wide_block(3U, true, qkv, qkv + z, true) && !tile::wide_block(4U, false, qkv, qkv + z, true) &&
+        !tile::wide_block(3U, false, qkv, qkv + z, true),
+        "form 3 and the unpinned Lean form keep the narrow block (their wide kernels spill)");
+    check(!tile::wide_block(4U, true, qkv, qkv + z, false) && !tile::wide_block(0U, true, qkv, qkv + z, true) &&
+        !tile::wide_block(1U, true, qkv, qkv + z, true) && !tile::wide_block(4U, true, (2U * 16U + 31U) * kD, qkv + z, true) &&
+        !tile::wide_block(4U, true, 0U, z, true) && !tile::wide_block(4U, true, qkv + z, qkv, true),
         "no vector z store, forms 0..2, q|k|v off the 256-column grid or an empty / oversized q|k|v keeps the narrow block");
 
-    const auto cover = [](std::uint32_t count, unsigned block_rows, unsigned waves, std::vector<unsigned>& hits) {
+    // block_wave: every projection tile of the image gets the same number of waves, each a distinct wave of that tile.
+    bool split = true;
+    for (unsigned w = 0; w < 8U; ++w) {
+        const auto narrow = tile::block_wave(128U, 8U, w), wide = tile::block_wave(256U, 8U, w);
+        split &= narrow.tile == 0U && narrow.wave == w && narrow.waves == 8U;
+        split &= wide.tile == w / 4U && wide.wave == w % 4U && wide.waves == 4U;
+    }
+    check(split, "block_wave: narrow keeps every wave on its tile, wide gives each projection tile four waves");
+
+    // Image rows each thread group convolves (as projection_conv_tile: the wave's tile, then that tile's wave_rows).
+    const auto cover = [](std::uint32_t count, unsigned image_rows, unsigned waves, std::vector<unsigned>& hits) {
         hits.assign(count, 0U);
         bool inside = true;
-        for (std::uint32_t first = 0; first < count; first += block_rows)
+        for (std::uint32_t first = 0; first < count; first += image_rows)
             for (unsigned wave = 0; wave < waves; ++wave) {
-                const auto span = tile::wave_rows(count, first, block_rows, waves, wave);
-                inside &= span.begin <= span.end && span.end <= tile::rows && span.tile_first % tile::rows == 0U &&
-                    span.tile_first >= first && span.tile_first < first + block_rows;
+                const auto own = tile::block_wave(image_rows, waves, wave);
+                const std::uint32_t tile_first = first + own.tile * tile::rows;
+                if (tile_first >= count) continue;
+                const auto span = tile::wave_rows(tile::size(count, tile_first), own.wave, own.waves);
+                inside &= own.tile < image_rows / tile::rows && span.end <= tile::rows;
                 for (unsigned row = span.begin; row < span.end; ++row)
-                    if (span.tile_first + row < count) ++hits[span.tile_first + row];
+                    if (tile_first + row < count) ++hits[tile_first + row];
                     else inside = false;
             }
         return inside;
@@ -133,13 +151,189 @@ void check_projection_blocks() {
     bool exact = true, same_rows = true;
     std::vector<unsigned> wide, narrow;
     for (const std::uint32_t count : {1U, 3U, 4U, 17U, 127U, 128U, 129U, 131U, 255U, 256U, 257U, 259U, 384U, 385U, 1000U, 4096U}) {
-        exact &= cover(count, 256U, 16U, wide) && cover(count, 128U, 8U, narrow);
+        exact &= cover(count, 256U, 8U, wide) && cover(count, 128U, 8U, narrow);
         for (std::uint32_t row = 0; row < count; ++row)
             exact &= wide[row] == (row % tile::rows >= tile::carry ? 1U : 0U);
         same_rows &= wide == narrow;
     }
-    check(exact, "wide-block waves convolve every row past a tile's carry exactly once, inside their own tile");
-    check(same_rows, "wide and narrow blocks convolve the same rows");
+    check(exact, "wide-image waves convolve every row past a tile's carry exactly once, inside their own tile");
+    check(same_rows, "wide and narrow images convolve the same rows");
+}
+
+// STRIX_QPF2K_GDN_PROJECTION_CONV split of the causal convolution, emulated on the host with the shared helpers the
+// device uses: the projection tile (GdnInputConvTileSite -> gdn_fp16_chunk::projection_conv_tile: edge rows, then
+// projection_tile::wave_rows of each of 8 waves from the tile image), chunk preparation (core/gdn_chunk_prep.hpp:
+// prep_conv_rows of a chunk at a tile start from the edges or the saved history, prep_skips_segment for V segments) and
+// the history commit (edges). Every row must be convolved exactly once, from written operands only, with the untiled
+// route's value; every padded row of a chunk must sit in a segment preparation runs. C 32 / 64, segments 8 / 16.
+// Sabotage: 1 the tile convolves its carry rows too, 2 preparation drops them, 3 preparation reads the carry from the
+// current tile's rows instead of the preceding tile's tail, 4 a wave's halo starts at its own first row.
+struct ConvSplitResult {
+    bool values = true, coverage = true, operands = true, padding = true, history = true;
+    [[nodiscard]] bool all() const { return values && coverage && operands && padding && history; }
+};
+ConvSplitResult conv_split(unsigned count, unsigned chunk, unsigned segment, unsigned sabotage) {
+    namespace tile = recur::gdn_projection_tile;
+    namespace bf16 = strix::gdn_prefill::bf16;
+    constexpr unsigned channels = 3U, waves = 8U, kernel = 4U;
+    constexpr std::array<float, kernel> weights{0.375F, -0.75F, 0.5F, 1.25F};
+    std::vector<std::uint16_t> raw(std::size_t{count} * channels);
+    std::array<std::uint16_t, kernel * channels> history{};
+    for (std::size_t i = 0; i < raw.size(); ++i)
+        raw[i] = bf16::float_to_bf16(static_cast<float>((i * 37U) % 61U) * 0.125F - 3.5F);
+    for (std::size_t i = 0; i < history.size(); ++i) history[i] = bf16::float_to_bf16(static_cast<float>(i) * 0.25F + 0.5F);
+    const auto at = [&](unsigned row, unsigned ch) { return bf16::bf16_to_float(raw[std::size_t{row} * channels + ch]); };
+    const auto old = [&](int u, unsigned ch) { return bf16::bf16_to_float(history[static_cast<unsigned>(u + 4) * channels + ch]); };
+    const auto conv = [&](float x0, float x1, float x2, float x3) {  // conv_channel's sum order
+        float sum = 0.0F;
+        sum += x0 * weights[0];
+        sum += x1 * weights[1];
+        sum += x2 * weights[2];
+        sum += x3 * weights[3];
+        return sum;
+    };
+    std::vector<float> ref(std::size_t{count} * channels), got(ref.size(), 0.0F);
+    for (unsigned r = 0; r < count; ++r)
+        for (unsigned ch = 0; ch < channels; ++ch) {
+            float x[kernel];
+            for (unsigned j = 0; j < kernel; ++j) {
+                const int u = static_cast<int>(r + j) - 3;
+                x[j] = u < 0 ? old(u, ch) : at(static_cast<unsigned>(u), ch);
+            }
+            ref[std::size_t{r} * channels + ch] = conv(x[0], x[1], x[2], x[3]);
+        }
+    std::vector<unsigned> produced(count, 0U);
+    std::vector<std::uint16_t> edges(std::size_t{tile::count(count)} * tile::slots * channels, 0xffffU);
+    std::vector<bool> edge_written(edges.size(), false);
+    ConvSplitResult res;
+    // Projection tiles: edges, then the waves' rows from the tile's own image (rows [first, first + tile_rows)).
+    for (unsigned first = 0; first < count; first += tile::rows) {
+        const unsigned tile_rows = tile::size(count, first);
+        for (unsigned slot = 0; slot < tile::slots; ++slot) {
+            const unsigned row = tile::edge_row(tile_rows, slot);
+            if (row >= tile_rows) continue;
+            for (unsigned ch = 0; ch < channels; ++ch) {
+                const auto e = tile::edge_index(count, first + row) * channels + ch;
+                edges[e] = raw[std::size_t{first + row} * channels + ch];
+                edge_written[e] = true;
+            }
+        }
+        for (unsigned w = 0; w < waves; ++w) {
+            auto span = tile::wave_rows(tile_rows, w, waves);
+            if (sabotage == 1U && w == 0U) span.begin = 0U;
+            if (span.begin >= span.end) continue;
+            for (unsigned ch = 0; ch < channels; ++ch) {
+                float x[3];
+                for (unsigned j = 0; j < 3U; ++j) {
+                    const int local = static_cast<int>(span.begin) - 3 + static_cast<int>(j);
+                    const int halo = sabotage == 4U ? static_cast<int>(span.begin) : local;
+                    if (halo < 0 || static_cast<unsigned>(halo) >= tile_rows) {
+                        res.operands = false;
+                        x[j] = 0.0F;
+                        continue;
+                    }
+                    x[j] = at(first + static_cast<unsigned>(halo), ch);
+                }
+                for (unsigned r = span.begin; r < span.end; ++r) {
+                    const float now = at(first + r, ch);
+                    got[std::size_t{first + r} * channels + ch] = conv(x[0], x[1], x[2], now);
+                    x[0] = x[1]; x[1] = x[2]; x[2] = now;
+                }
+            }
+            for (unsigned r = span.begin; r < span.end; ++r) ++produced[first + r];
+        }
+    }
+    // Preparation: the carry rows of a chunk at a tile start, from the edges (in_qkv<..., Projected>) or the history.
+    for (unsigned first = 0; first < count; first += chunk) {
+        const unsigned m = std::min(chunk, count - first);
+        const unsigned conv_rows = sabotage == 2U ? 0U : tile::prep_conv_rows(first, m);
+        const auto edge = [&](unsigned u, unsigned ch) {
+            const unsigned row = sabotage == 3U && u < first ? first + (u + tile::carry - first % tile::carry) % tile::carry : u;
+            const auto e = tile::edge_index(count, row < count ? row : count - 1U) * channels + ch;
+            if (e >= edges.size() || !edge_written[e]) {
+                res.operands = false;
+                return 0.0F;
+            }
+            return bf16::bf16_to_float(edges[e]);
+        };
+        for (unsigned ch = 0; ch < channels; ++ch) {
+            float x[3];
+            for (unsigned i = 0; i < 3U; ++i) {
+                const int u = static_cast<int>(first) - 3 + static_cast<int>(i);
+                x[i] = conv_rows == 0U ? 0.0F : u < 0 ? old(u, ch) : edge(static_cast<unsigned>(u), ch);
+            }
+            for (unsigned r = 0; r < conv_rows; ++r) {
+                const float now = edge(first + r, ch);
+                got[std::size_t{first + r} * channels + ch] = conv(x[0], x[1], x[2], now);
+                x[0] = x[1]; x[1] = x[2]; x[2] = now;
+            }
+        }
+        for (unsigned r = 0; r < conv_rows; ++r) ++produced[first + r];
+        // V segments: a skipped one holds only valid rows the tile convolved; every padded row sits in a run segment.
+        for (unsigned r0 = 0; r0 < chunk; r0 += segment) {
+            if (!tile::prep_skips_segment(r0, segment, conv_rows, m)) continue;
+            for (unsigned r = r0; r < r0 + segment; ++r) res.padding &= r < m && r >= conv_rows;
+        }
+    }
+    for (unsigned r = 0; r < count; ++r) {
+        res.coverage &= produced[r] == 1U;
+        for (unsigned ch = 0; ch < channels; ++ch)
+            res.values &= same(got[std::size_t{r} * channels + ch], ref[std::size_t{r} * channels + ch]);
+    }
+    // History commit (commit_conv_history_channel<true, true>): rows count - 4 .. count - 1 from the edges.
+    for (unsigned i = 0; i < kernel; ++i) {
+        const int u = static_cast<int>(count) - 4 + static_cast<int>(i);
+        if (u < 0) continue;
+        for (unsigned ch = 0; ch < channels; ++ch) {
+            const auto e = tile::edge_index(count, static_cast<unsigned>(u)) * channels + ch;
+            res.history = res.history && edge_written[e] && edges[e] == raw[static_cast<std::size_t>(u) * channels + ch];
+        }
+    }
+    return res;
+}
+
+void check_projection_conv_split() {
+    namespace tile = recur::gdn_projection_tile;
+    // The wave spans of the 256-thread, 128-row tile cover rows [carry, tile_rows) once, in wave order.
+    bool spans = true;
+    for (unsigned tile_rows = 1U; tile_rows <= tile::rows; ++tile_rows) {
+        unsigned next = tile::carry;
+        for (unsigned w = 0; w < 8U; ++w) {
+            const auto span = tile::wave_rows(tile_rows, w, 8U);
+            if (span.begin >= span.end) continue;
+            spans = spans && span.begin == next && span.begin >= tile::carry && span.end <= tile_rows;
+            next = span.end;
+        }
+        spans = spans && next == std::max(tile_rows, tile::carry);
+    }
+    check(spans, "projection wave spans cover each tile's rows past the carry exactly once");
+    check(tile::prep_conv_rows(0U, 32U) == 3U && tile::prep_conv_rows(0U, 2U) == 2U && tile::prep_conv_rows(32U, 32U) == 0U &&
+        tile::prep_conv_rows(128U, 1U) == 1U && tile::prep_conv_rows(192U, 64U) == 0U,
+        "preparation convolves a tile's carry rows only");
+    check(!tile::prep_skips_segment(0U, 8U, 3U, 32U) && tile::prep_skips_segment(8U, 8U, 3U, 32U) &&
+        !tile::prep_skips_segment(24U, 16U, 0U, 30U) && tile::prep_skips_segment(16U, 16U, 0U, 32U),
+        "a V segment is skipped only when the projection stored every row of it");
+    bool all = true;
+    unsigned cases = 0U;
+    for (const unsigned chunk : {32U, 64U})
+        for (const unsigned segment : {8U, 16U})
+            for (const unsigned count : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 31U, 32U, 33U, 63U, 64U, 65U, 127U, 128U, 129U, 130U,
+                     131U, 132U, 133U, 160U, 255U, 256U, 257U, 259U, 383U, 384U, 385U, 1000U, 1024U, 1027U}) {
+                const auto r = conv_split(count, chunk, segment, 0U);
+                if (!r.all())
+                    std::printf("  conv split C%u seg%u count %u: values %d coverage %d operands %d padding %d history %d\n",
+                        chunk, segment, count, r.values, r.coverage, r.operands, r.padding, r.history);
+                all = all && r.all();
+                ++cases;
+            }
+    check(all, "projection-tile + preparation convolution equals the untiled route at every tile and chunk border");
+    // Negative controls: each sabotage breaks a count that crosses a tile border.
+    for (unsigned sabotage = 1U; sabotage <= 4U; ++sabotage) {
+        bool detected = false;
+        for (const unsigned count : {131U, 259U, 1000U}) detected = detected || !conv_split(count, 32U, 8U, sabotage).all();
+        check(detected, "a sabotaged projection / preparation split is detected");
+    }
+    std::printf("recur_gdn_row_span_tests: projection convolution split: %u cases\n", cases);
 }
 
 void check_prefill_activations() {
@@ -314,6 +508,7 @@ void window_step(std::vector<float>& state, const Row& r, float* out) {
 int main() {
     check_projection_tiles();
     check_projection_blocks();
+    check_projection_conv_split();
     check_prefill_activations();
     std::mt19937 rng(20261122U);
     std::normal_distribution<float> normal(0.0F, 1.0F);

@@ -408,7 +408,7 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_HOST_D2H_KERNEL_BYTES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_HOST_PIPELINED` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_LATENCY_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
-| `STRIX_DIST_LOCKSTEP_CHANNEL_BYTES` | number | site | exact | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_LOCKSTEP_CHANNEL_BYTES` | number | site | exact | `docs/engine/lockstep-replay.md` |
 | `STRIX_DIST_PROGRESS_CPU` | number | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_PROGRESS_SPIN_US` | number | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_ROUTE` | text | site | unclassified | `docs/coord/transport-routing.md` |
@@ -1565,7 +1565,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_PRIME_BATCH` | integer | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_MTP_PRIME_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_MTP_PRIME_TAIL_STASH` | flag | on | unclassified | `docs/toggles.md` |
+| `STRIX_MTP_PRIME_TAIL_STASH` | integer | site | unclassified | `docs/toggles.es.md` |
 | `STRIX_MTP_PRIME_VALIDATE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_PROFILE_DRAFT_Q4` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_PROFILE_DRAFT_VOCAB` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1684,7 +1684,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_PROMPT_PACKET` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_PREFILL_Q8_BF16` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_Q8_BF16_EPOCH` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
-| `STRIX_PREFILL_QSA_ATTEND_TR8` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_PREFILL_QSA_ATTEND_TR8` | text | site | profile | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
 | `STRIX_PREFILL_QSA_EIGHT_HEADS` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_QSA_KV_F16V` | text | site | profile | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
 | `STRIX_PREFILL_QSA_THRESHOLD` | text | site | profile | `docs/engine/prefill/index-score-wmma.md` |
@@ -1773,7 +1773,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_DENSE_MIN_ROWS` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_QPF2K_DENSE_RASTER` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_DENSE_SITES` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_QPF2K_DENSE_TRACE` | flag | off | diagnostic | `docs/optimizations.md` |
+| `STRIX_QPF2K_DENSE_TRACE` | flag | off | diagnostic | `docs/engine/kernels/gdn-fp16-chunk.md` |
 | `STRIX_QPF2K_DENSE_VEC_SITES` | integer | site | unclassified | `docs/optimizations.md` |
 | `STRIX_QPF2K_GDN` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_GDN_CHECK` | flag | off | diagnostic | `docs/optimizations.json` |
@@ -1844,13 +1844,14 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_QSA_TRACE` | flag | off | diagnostic | `docs/engine/prefill/hc-output-wmma-qualification.md` |
 | `STRIX_QPF2K_QSA_UNION_CAP` | text | site | profile | `docs/models/qwen3.8/allon.md` |
 | `STRIX_QPF2K_QSA_UNION_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_QPF2K_ROUTER_OVERLAP` | flag | off | exact | `docs/optimizations.md` |
 | `STRIX_QPF2K_SCHED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SCORE_ROWS` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SHADOW_MAX_TOKENS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_SHARED_PRE` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SIDE_CUS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_SIDE_FORK` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_QPF2K_WMMA_PIN` | flag | on | unclassified | `docs/measured-gains.es.md` |
+| `STRIX_QPF2K_WMMA_PIN` | flag | on | unclassified | `docs/engine/kernels/gdn-fp16-chunk.md` |
 | `STRIX_QRTX_ALLOW_SYSMEM` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QRTX_BLOCK_FIT` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QRTX_COHORT` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
@@ -1944,7 +1945,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_FAST_INT8` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_FAST_KV_PAIR` | flag | off | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_FAST_SPLITS` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
-| `STRIX_QSA_FAST_STATS` | flag | off | diagnostic | `docs/reference/qwen-yarn-host-table.md` |
+| `STRIX_QSA_FAST_STATS` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_QSA_FAST_TILE` | text | site | unclassified | `docs/engine/prefill/prefill-numerical-profile.md` |
 | `STRIX_QSA_FINAL_CONE` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QSA_INDEX_BAND` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -2218,6 +2219,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_SHORT_CONV_KV_WRITE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_SIDE_FIRST` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_SLOT_EXACT` | text | site | unclassified | `docs/engine/serving/serving.md` |
+| `STRIX_SERVE_SOLO_WHOLE_PROMPT` | flag | on | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_SPECULATIVE_BUCKET_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_SPECULATIVE_LOOKAHEAD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_SPECULATIVE_REPLAY` | flag | site | unclassified | `docs/engine/serving/serving.md` |

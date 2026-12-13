@@ -7,6 +7,7 @@
 #include "strix/qsa_prefill_stage_plan.hpp"
 #include "strix/qsa_shape.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -299,7 +300,7 @@ void dispatch() {
             kv::attend_plan(source, true, 16U, 2U, 4U, 0x4000U, false).grid == AttendGrid::tile_by_head, "eight-head grid bits");
         // Routes that keep the row source say why.
         const auto tr8 = kv::attend_plan(source, true, 16U, 2U, strix::QsaAttendEightRowTile::rows, mask, false);
-        check(!tr8.tiled() && tr8.source == Source::rows_bf16 && tr8.decline == AttendDecline::eight_row_tile, "eight-row tile declines");
+        check(tr8.tiled() && tr8.source == source && tr8.decline == AttendDecline::none, "eight-row tile takes the image");
         const auto shadow = kv::attend_plan(source, false, 24U, 2U, 4U, mask, true);
         check(!shadow.tiled() && shadow.decline == AttendDecline::shadow_attend, "shadow attend declines");
         // Without the eight-head form 16 / 2 has no whole twelve-head group: declined, never a short grid.
@@ -317,7 +318,7 @@ void dispatch() {
     const auto off = kv::attend_plan(Source::rows_bf16, true, 16U, 2U, 4U, mask, false);
     check(!off.tiled() && off.decline == AttendDecline::not_requested && off.wave_groups == 0U, "no request, no image");
     for (const AttendDecline why : {AttendDecline::none, AttendDecline::not_requested, AttendDecline::eight_row_tile,
-             AttendDecline::shadow_attend, AttendDecline::head_groups})
+             AttendDecline::shadow_attend, AttendDecline::head_groups, AttendDecline::tile_rows})
         check(kv::decline_reason(why) != nullptr && kv::decline_reason(why)[0] != '\0', "every decline has a reason");
     // The image of the Qwen4 attend at the two measured lengths fits beside the reserve on a 64 GiB-class device.
     const auto l = kv::image_layout(Source::tiled_bf16, qwen4->kv_heads, qwen4->head_dim);
@@ -328,11 +329,121 @@ void dispatch() {
         kv::attend_plan(Source::tiled_bf16, true, 16U, 2U, 4U, mask, false).ys,
         static_cast<unsigned long long>(kv::image_bytes(l, 131072U) >> 20U));
 }
+// The eight-row ordered tile (qsa_attend_tr8, strix::QsaAttendEightRowTile) with the image: the plan (eligibility and
+// declines), its LDS budget, the group-major grid and column indexing attend_tiled_order_kernel<64, 8, 4, Kv> runs, and
+// the staged chunks of an eight-row union (the tile's visible prefix is the largest of its eight rows) against the row
+// source. The loaders stage a chunk from its four blocks and the tile's visible prefix alone, so the tile height changes
+// which blocks a chunk names, never how a block is staged.
+void eight_row_tile() {
+    using Tile = strix::QsaAttendEightRowTile;
+    using kv::AttendDecline;
+    using kv::AttendGrid;
+    static_assert(Tile::rows == kv::kAttendEightTileRows && Tile::wave_groups == kv::kAttendEightRowWaveGroups);
+    const std::uint32_t mask = default_qsa_mask();
+    for (const Source source : {Source::tiled_bf16, Source::tiled_f16v}) {
+        for (const std::uint32_t m : {mask, 0U, 0x40U, 0x4040U, mask | 0x4000U}) {
+            const auto plan = kv::attend_plan(source, true, 16U, 2U, Tile::rows, m, false);
+            // attend_order_kernel<64, 8, 4>'s launch: grid (groups x 8 tiles x 2 kv heads), 384 threads, ys = kv heads.
+            check(plan.tiled() && plan.source == source && plan.decline == AttendDecline::none && plan.tile_rows == Tile::rows &&
+                plan.wave_groups == Tile::wave_groups && plan.threads() == Tile::threads &&
+                plan.heads_per_workgroup() == Tile::heads && plan.ys == 2U && plan.grid == AttendGrid::group_major,
+                "Qwen4 eight-row tile takes the image on its own group-major launch under every mask");
+            check(plan.lds_bytes() <= kv::kAttendLdsLimit, "the eight-row attend fits 64 KiB of LDS");
+        }
+        // Eight query heads per KV head on other KV head counts: ys follows the KV heads.
+        check(kv::attend_plan(source, true, 32U, 4U, Tile::rows, mask, false).ys == 4U &&
+            kv::attend_plan(source, true, 8U, 1U, Tile::rows, mask, false).ys == 1U, "eight-row ys = kv heads");
+        check(kv::attend_plan(source, false, 24U, 2U, Tile::rows, mask, false).decline == AttendDecline::eight_row_tile,
+            "the eight-row tile binds the image only on the eight-head form");
+        check(kv::attend_plan(source, true, 16U, 2U, 16U, mask, false).decline == AttendDecline::tile_rows &&
+            kv::attend_plan(source, true, 16U, 2U, 2U, mask, false).decline == AttendDecline::tile_rows,
+            "a tile height without a loader form declines by name");
+        check(kv::attend_plan(source, true, 16U, 2U, Tile::rows, mask, true).decline == AttendDecline::shadow_attend,
+            "the shadow attend keeps the rows at either tile height");
+        check(kv::attend_plan(source, true, 16U, 0U, Tile::rows, mask, false).decline == AttendDecline::head_groups,
+            "no KV head, no eight-row image");
+    }
+    check(kv::attend_plan(Source::rows_bf16, true, 16U, 2U, Tile::rows, mask, false).decline == AttendDecline::not_requested,
+        "no request, no eight-row image");
+    // LDS of attend_body: K [2][16][264] + V [2][256][16] FP16 (33,280 B), exchange G x 2 KiB, meta 64 B, scale 4 B.
+    check(kv::attend_lds_bytes(2U) == 37444U && kv::attend_lds_bytes(3U) == 39492U && kv::attend_lds_bytes(4U) == 41540U,
+        "attend LDS bytes per wave-pair count");
+
+    // Grid: x = (group * ys + y) * tiles + tile (attend_tiled_order_form). Every (group, tile, kv head) once.
+    constexpr std::uint32_t groups = 3U, tiles = 64U / Tile::rows, heads = 16U, kv_heads = 2U;
+    const auto plan = kv::attend_plan(Source::tiled_bf16, true, heads, kv_heads, Tile::rows, mask, false);
+    std::vector<unsigned> seen(std::size_t{groups} * tiles * kv_heads, 0U);
+    std::vector<unsigned> cell(std::size_t{groups} * 64U * heads, 0U);  // (group, row, query head)
+    const std::uint32_t per_kv = heads / kv_heads, head_groups = per_kv / plan.heads_per_workgroup();
+    constexpr std::uint32_t hpw = 16U / Tile::rows, hg_heads = Tile::wave_groups * hpw;
+    for (std::uint32_t bx = 0; bx < groups * tiles * plan.ys; ++bx) {
+        const std::uint32_t tile = bx % tiles, y = (bx / tiles) % plan.ys, g = bx / (tiles * plan.ys);
+        const std::uint32_t kvh = y / head_groups, hg = y % head_groups;
+        ++seen[(std::size_t{g} * tiles + tile) * kv_heads + kvh];
+        // Compute lanes: wave pair grp, column col: row col % TR of the tile, head kvh * per_kv + hg * HG + grp * HPW + col / TR.
+        for (std::uint32_t grp = 0; grp < Tile::wave_groups; ++grp)
+            for (std::uint32_t col = 0; col < 16U; ++col) {
+                const std::uint32_t row = tile * Tile::rows + col % Tile::rows;
+                const std::uint32_t head = kvh * per_kv + hg * hg_heads + grp * hpw + col / Tile::rows;
+                ++cell[(std::size_t{g} * 64U + row) * heads + head];
+            }
+    }
+    bool once = true;
+    for (const unsigned s : seen) once = once && s == 1U;
+    check(once, "the eight-row grid runs every (group, tile, kv head) once");
+    once = true;
+    for (const unsigned c : cell) once = once && c == 1U;
+    check(once, "the eight-row wave pairs cover every (row, query head) once");
+    // Loader tasks per chunk (Loaders = 128): K tasks lt + i * 128 (i < KT = 4) are the 16 slots x 32 words once; V tasks
+    // are the 4 blocks x 32 feature groups once. Independent of the tile height.
+    std::vector<unsigned> k_task(16U * 32U, 0U), v_task(4U * 32U, 0U);
+    for (std::uint32_t lt = 0; lt < 128U; ++lt) {
+        for (std::uint32_t i = 0; i < 4U; ++i) ++k_task[lt + i * 128U];
+        ++v_task[(lt % 4U) * 32U + lt / 4U];
+    }
+    once = true;
+    for (const unsigned t : k_task) once = once && t == 1U;
+    for (const unsigned t : v_task) once = once && t == 1U;
+    check(once, "the loader waves stage every K word and V task of a chunk once");
+
+    // Staged chunks of eight-row unions: rows r0 .. r0 + 7 of a causal prompt (visible = position + 1), each selecting
+    // ascending blocks of its own prefix; the union in ascending order, padded to whole chunks with blocks past the
+    // visible prefix (staged as zero). Every chunk stages the row source's tiles bit for bit.
+    const Fixture f(2U, 331U, false);
+    const Built bf16 = build(Source::tiled_bf16, f), f16v = build(Source::tiled_f16v, f);
+    std::size_t chunks = 0;
+    for (std::uint32_t trial = 0; trial < 24U; ++trial) {
+        const std::uint32_t r0 = 8U * (mix(trial + 91U) % (f.tokens / 8U));
+        std::uint32_t tile_visible = 0U;
+        std::vector<std::uint32_t> blocks;
+        for (std::uint32_t row = 0; row < Tile::rows; ++row) {
+            const std::uint32_t visible = std::min(f.tokens, r0 + row + 1U);
+            tile_visible = std::max(tile_visible, visible);
+            const std::uint32_t own = (visible + 3U) / 4U;
+            for (std::uint32_t pick = 0; pick < 5U; ++pick) blocks.push_back(mix(trial * 977U + row * 31U + pick) % own);
+            blocks.push_back(own - 1U);  // the row's own (possibly partial) block
+        }
+        std::sort(blocks.begin(), blocks.end());
+        blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+        while (blocks.size() % kv::kChunkBlocks != 0U) blocks.push_back((tile_visible + 3U) / 4U + 7U);
+        for (std::size_t c = 0; c < blocks.size(); c += kv::kChunkBlocks, ++chunks)
+            for (std::uint32_t head = 0; head < f.kv_heads; ++head) {
+                const Diff exact = compare(Source::tiled_bf16, f, bf16, head, &blocks[c], tile_visible);
+                check(exact.k == 0U && exact.v == 0U, "eight-row union: tiled BF16 stages the row tiles bit for bit");
+                const Diff fast = compare(Source::tiled_f16v, f, f16v, head, &blocks[c], tile_visible);
+                check(fast.k == 0U && fast.v == fast.v_outside_normal, "eight-row union: FP16 V differs only outside the normals");
+            }
+    }
+    std::printf("selected_flash_kv_tiled_tests: eight-row tile: %u threads, %u B LDS, %zu union chunks staged bitwise\n",
+        plan.threads(), plan.lds_bytes(), chunks);
+}
+
 }  // namespace
 
 int main() {
     statements();
     dispatch();
+    eight_row_tile();
     for (const Source source : {Source::tiled_bf16, Source::tiled_f16v}) {
         image_is_a_paged_layer(source, 2U, 256U);
         image_is_a_paged_layer(source, 2U, 197U);

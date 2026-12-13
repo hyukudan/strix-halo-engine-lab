@@ -127,12 +127,36 @@ The state-cast and update boundaries are at multiples of 64. T/P stores only the
 The scan consumes V and Z where used and reuses the Q/K region for T/P and then O. The optional
 `STRIX_QPF2K_GDN_PROJECTION_CONV=1` projection epilogue uses the same padded scratch geometry as preparation and scan.
 Its projection runs the same block as the plain BF16 input projection (`launch_tile_epilogue`, wide block): 256 x 256
-outputs, 16 waves, form 4 Lean/pinned (form 3 above the form-4 K cap). A q|k|v block packs its accumulators to BF16,
-stages one 256-row head at a time into the dead K-loop LDS arena (64 KiB, no extra LDS) and convolves both 128-row
-projection tiles. z blocks use the vector store. Until this change the tile epilogue forced 128 x 128 blocks, 8 waves,
-not Lean, with scalar z stores. That doubled the B dequantization and the staged bytes per FLOP, and it measured -4.1 %
-on Qwen4 32K TURBO (8,685.5 -> 9,053.0 ms, same SHA). The narrow block remains for the BF16 code epoch and for
-`STRIX_QPF2K_DENSE_FORM` 0..2. `STRIX_QPF2K_DENSE_TRACE=1` prints the chosen block once.
+outputs, 16 waves, form 4 Lean with pinned WMMA operands, two blocks per WGP at <= 192 VGPRs. In a q|k|v block the
+eight waves of each head stage that head's 256 rows as BF16 into the dead K-loop LDS arena (64 KiB, no extra LDS), one
+head after the other, and convolve it themselves, four waves per 128-row projection tile (`block_wave`). The two heads
+take wave-uniform paths with three barriers each, so no wave holds its accumulators while it convolves, and the lane
+and wave are recomputed after the K loop, so the K loop carries no thread index for the epilogue. z blocks use the
+vector store. Until this change the tile epilogue forced 128 x 128 blocks, 8 waves, not Lean, with scalar z stores.
+That doubled the B dequantization and the staged bytes per FLOP, and it measured -4.1 % on Qwen4 32K TURBO
+(8,685.5 -> 9,053.0 ms, same SHA). Only the pinned form 4 is built wide: the form 3 and unpinned Lean 256 x 256 conv
+kernels spilled 379 to 549 VGPRs on gfx1151, so form 3, the unpinned Lean form (`STRIX_QPF2K_WMMA_PIN=0`), the BF16
+code epoch and `STRIX_QPF2K_DENSE_FORM` 0..2 keep the narrow block. `STRIX_QPF2K_DENSE_TRACE=1` prints the chosen
+block once.
+
+## Projection-tile convolution (`STRIX_QPF2K_GDN_PROJECTION_CONV=1`)
+
+The tiled q | k | v projection (128-row tiles, one head per 128-column tile) convolves its own rows in LDS
+(`gdn_fp16_chunk::projection_conv_tile`) and stores Q16 / K16 / BF16 V into the scratch rows preparation would
+store, so the BF16 q | k | v rows are neither written nor re-read; only z rows and seven edge rows per tile
+(`ops/recur/gated_delta_projection_tile.hpp`: the first three, whose halo is in the preceding tile, and the last
+four, which the next tile and the conv history read) go to memory. Preparation convolves the first three rows of
+each tile from the edges or the saved history (`prep_conv_rows`) and skips V segments the tile stored
+(`prep_skips_segment`). Same statements as preparation (`conv_channel`, `normalize_qk`, the FP16 / BF16 stores),
+so the route is bitwise the BF16-row route. The form takes whole calls only; a call whose tiled prefix stops short
+of its count (off the 32-row grid) keeps the plain BF16-row form and its tail copy, as with the switch unset.
+
+Checks: `strix-recur-gdn-row-span-tests` emulates the split with the shared helpers (every row once, written
+operands only, untiled values, padded rows stored, history from the edges; C 32 / 64, segments 8 / 16, tile
+borders and tails); `strix-hip-gdn-fp16-chunk-tests` runs the tile epilogue on poisoned scratch and edges and
+compares rows, state and conv history bitwise with the BF16-row route at tile borders 1..6, 127..132, 256, 291 and
+385 rows (C32 and C64), for the narrow 128-row tile and for the wide block's 256-row head image (eight waves). Device qualification is pending: registers and spills of the projection kernel with the
+tile epilogue, the fixture on gfx1151, then 32K bitwise (`=1` against unset) and timing.
 
 The `strix-hip-gdn-fp16-chunk-c64-tests` CTest case covers the FP64 recurrence screen, all 64 tail lengths, reset
 and tiny-decay boundaries, both state layouts, a BF16 matrix, FP32 and BF16 input rows, and 64-aligned split identity.

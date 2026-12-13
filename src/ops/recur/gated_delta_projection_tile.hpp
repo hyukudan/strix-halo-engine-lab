@@ -51,7 +51,8 @@ STRIX_GDN_TILE_HD constexpr std::uint64_t edge_index(std::uint32_t total, std::u
 // Block epilogue of the tiled projection (src/hip_dense_f16_tiled.hpp project_kernel). A block of block_rows x
 // block_cols outputs holds block_rows / rows projection tiles and block_cols / head_cols heads. It stages one head
 // (block_rows x head_cols BF16 values) at a time into its dead K-loop LDS arena (arena_bytes, no LDS of its own), and
-// each of its waves convolves block_rows / waves consecutive rows of that head, never straddling a projection tile.
+// `waves` waves convolve it, an equal share of them per projection tile (block_wave), each block_rows / waves
+// consecutive rows of its tile.
 constexpr bool block_fits(unsigned block_rows, unsigned block_cols, unsigned head_cols, unsigned waves,
     unsigned arena_bytes) {
     return block_rows && head_cols && waves && block_rows % rows == 0U && block_cols % head_cols == 0U &&
@@ -59,30 +60,52 @@ constexpr bool block_fits(unsigned block_rows, unsigned block_cols, unsigned hea
         2ULL * block_rows * head_cols <= arena_bytes;
 }
 
-// Wide blocks (the projection's forms 3 / 4: 256 x 256 outputs, 16 waves, the incumbent form of the plain BF16 input
-// projection) need the q|k|v columns to end on a block boundary, so a block is all q|k|v heads or all z, and, when z
-// columns exist, the site's vector z store. Otherwise the conv tile keeps its 128 x 128 block (same values).
+// Wide blocks: the plain BF16 input projection's incumbent form 4 (256 x 256 outputs, 16 waves, Lean, pinned WMMA
+// operands, two blocks per WGP at <= 192 VGPRs). The q|k|v columns must end on a block boundary, so a block is all q|k|v
+// heads or all z, and, when z columns exist, the site's vector z store must hold. Form 3 and the unpinned Lean form are
+// not wide: their 256 x 256 conv epilogue spills (379 to 549 VGPRs on gfx1151), so they keep the 128 x 128 block (same
+// values).
 constexpr unsigned wide_cols = 256U;
-constexpr bool wide_block(unsigned form, std::uint32_t qkv_width, std::uint32_t outputs, bool vector_z) {
-    return (form == 3U || form == 4U) && qkv_width && qkv_width % wide_cols == 0U && qkv_width <= outputs &&
+constexpr bool wide_block(unsigned form, bool pinned, std::uint32_t qkv_width, std::uint32_t outputs, bool vector_z) {
+    return form == 4U && pinned && qkv_width && qkv_width % wide_cols == 0U && qkv_width <= outputs &&
         (outputs == qkv_width || vector_z);
 }
 
-// The rows one wave convolves in a block starting at call row `first`: projection-tile-local rows [begin, end) of the
-// tile starting at call row tile_first (begin == end: none). The first carry rows of every tile wait for preparation.
+// Rows [begin, end) of a projection tile whose convolution the tile epilogue computes in wave `wave` of `waves`
+// (GdnInputConvTileSite::finish): each wave owns rows / waves consecutive rows and reads its three halo rows from the
+// tile's own LDS image; the tile's first `carry` rows are left to chunk preparation, which reads the preceding tile's
+// tail from the edges (or the saved history). begin >= end: the wave has no row.
 struct WaveRows {
-    std::uint32_t tile_first;
     unsigned begin, end;
 };
-STRIX_GDN_TILE_HD constexpr WaveRows wave_rows(std::uint32_t total, std::uint32_t first, unsigned block_rows,
-    unsigned waves, unsigned wave) {
-    const unsigned span = block_rows / waves, at = wave * span, local = at % rows;
-    const std::uint64_t start = first + static_cast<std::uint64_t>(at / rows) * rows;
-    if (start >= total) return {first, 0U, 0U};
-    const unsigned tile_rows = size(total, static_cast<std::uint32_t>(start));
-    const unsigned begin = local > carry ? local : carry;
-    const unsigned end = local + span < tile_rows ? local + span : tile_rows;
-    return {static_cast<std::uint32_t>(start), begin, begin < end ? end : begin};
+STRIX_GDN_TILE_HD constexpr WaveRows wave_rows(unsigned tile_rows, unsigned wave, unsigned waves) {
+    const unsigned span = rows / waves, first = wave * span, last = first + span;
+    return {first > carry ? first : carry, last < tile_rows ? last : tile_rows};
+}
+
+// Rows [0, prep_conv_rows) of a chunk of m valid rows starting at call row `first` that chunk preparation convolves
+// itself when the projection ran the convolution: the first `carry` rows of a projection tile (chunks divide a tile,
+// so only a chunk at a tile start has any).
+STRIX_GDN_TILE_HD constexpr unsigned prep_conv_rows(std::uint32_t first, unsigned m) {
+    return first % rows == 0U ? (m < carry ? m : carry) : 0U;
+}
+
+// A V segment [r0, r0 + segment) of such a chunk that preparation skips: every row of it is valid and was convolved and
+// stored by the projection. A segment holding a padded row (>= m) still runs, so its padded rows are stored as zero.
+STRIX_GDN_TILE_HD constexpr bool prep_skips_segment(unsigned r0, unsigned segment, unsigned conv_rows, unsigned m) {
+    return r0 >= conv_rows && r0 + segment <= m;
+}
+
+// Wave `wave` of the `waves` waves convolving a block_rows-row image (block_fits): projection tile `tile` of the block
+// goes to waves [tile * per, (tile + 1) * per), per = waves / (block_rows / rows), each running that tile's wave_rows
+// as wave `wave` of `waves` (the returned fields). A one-tile image keeps every wave on tile 0.
+struct BlockWave {
+    unsigned tile, wave, waves;
+};
+STRIX_GDN_TILE_HD constexpr BlockWave block_wave(unsigned block_rows, unsigned waves, unsigned wave) {
+    if (block_rows == rows) return {0U, wave, waves};
+    const unsigned per = waves / (block_rows / rows);
+    return {wave / per, wave % per, per};
 }
 
 #undef STRIX_GDN_TILE_HD

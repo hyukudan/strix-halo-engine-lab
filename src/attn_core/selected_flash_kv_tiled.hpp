@@ -205,43 +205,63 @@ inline constexpr std::uint64_t kImageReserveBytes = std::uint64_t{2} << 30U;
 [[nodiscard]] constexpr bool falls_back_to_rows(Source source) noexcept { return bit_exact(source); }
 
 // ---- attend dispatch ----------------------------------------------------------------------------------------------------
-// Which batched attend a flush launches for a requested source. The image is a loader trait, so it binds to both wave
-// forms of the four-row tile: three 16-column wave pairs per head group (twelve query heads per (tile, y)), and the
-// eight-head form, two wave pairs per KV head (a KV head that owns eight query heads: 16 / 2). The grid is the row
-// attend's own for that form, so only the KV loads differ:
+// Which batched attend a flush launches for a requested source. The image is a loader trait, so it binds to every wave
+// form of the batched attend. The four-row tile: three 16-column wave pairs per head group (twelve query heads per
+// (tile, y)), and the eight-head form, two wave pairs per KV head (a KV head that owns eight query heads: 16 / 2). The
+// eight-row ordered tile (qsa_attend_tr8, strix::QsaAttendEightRowTile): four wave pairs of two query heads x eight
+// rows per KV head, so one chunk's K / V tiles serve eight prompt rows instead of four (half the chunk fetches per row).
+// The grid is the row attend's own for that form, so only the KV loads differ:
 //   twelve heads  group-major with STRIX_QPF2K_QSA bit 6, else (tile, kv head x head group);
-//   eight heads   group-major with bits 6 and 14, else (tile, kv head).
-// The eight-row ordered tile (qsa_attend_tr8) and the FP16 shadow attend keep the row source.
+//   eight heads   group-major with bits 6 and 14, else (tile, kv head);
+//   eight rows    group-major always (the eight-row tile is admitted on the ordered batch only), ys = kv heads.
+// The tiled image keeps the row source's staged bits for every tile height (the loaders stage a chunk from its blocks
+// and the tile's visible prefix alone), so binding it to the eight-row tile keeps that tile's own bits (qsa-tr8-v1).
+// The FP16 shadow attend keeps the row source.
 inline constexpr std::uint32_t kAttendTileRows = 4U;
+inline constexpr std::uint32_t kAttendEightTileRows = 8U, kAttendEightRowWaveGroups = 4U;
 inline constexpr std::uint32_t kMaskGroupMajor = 0x40U, kMaskEightHeadGroupMajor = 0x4040U;
 enum class AttendGrid : std::uint32_t { tile_by_head, group_major };
-enum class AttendDecline : std::uint32_t { none, not_requested, eight_row_tile, shadow_attend, head_groups };
+enum class AttendDecline : std::uint32_t { none, not_requested, eight_row_tile, shadow_attend, head_groups, tile_rows };
+// Static LDS of attend_body (hip_qsa_fast_prefill.inc) for G wave pairs, BF16 / FP16 KV: double-buffered K tile
+// [2][16][256 + 8] and V tile [2][256][16] FP16, the softmax exchange [G][2][32][8] FP32, the chunk meta [2][4] uint2
+// and the one-float scale slot. The image changes no LDS (the loaders stage the same tiles).
+inline constexpr std::uint32_t kAttendLdsLimit = 64U * 1024U;
+[[nodiscard]] constexpr std::uint32_t attend_lds_bytes(std::uint32_t wave_groups) noexcept {
+    return 2U * kChunkSlots * (256U + 8U) * 2U + 2U * 256U * kChunkSlots * 2U + wave_groups * 2U * 32U * 8U * 4U +
+        2U * 4U * 8U + 4U;
+}
 struct AttendPlan {
     Source source = Source::rows_bf16;   // what the attend loaders read
     AttendDecline decline = AttendDecline::not_requested;
     std::uint32_t wave_groups = 0;       // G: 16-column wave pairs per workgroup
     std::uint32_t ys = 0;                // kv heads x head groups: grid y, or the group-major stride
     AttendGrid grid = AttendGrid::tile_by_head;
+    std::uint32_t tile_rows = kAttendTileRows;  // TR: prompt rows per tile (a 16-column wave pair: 16 / TR heads)
     [[nodiscard]] constexpr bool tiled() const noexcept { return selected_flash_kv::tiled(source); }
     [[nodiscard]] constexpr std::uint32_t threads() const noexcept { return (2U * wave_groups + 4U) * 32U; }
     [[nodiscard]] constexpr std::uint32_t heads_per_workgroup() const noexcept {
-        return wave_groups * (16U / kAttendTileRows);
+        return wave_groups * (16U / tile_rows);
     }
+    [[nodiscard]] constexpr std::uint32_t lds_bytes() const noexcept { return attend_lds_bytes(wave_groups); }
 };
 [[nodiscard]] constexpr AttendPlan attend_plan(Source request, bool eight_heads, std::uint32_t heads,
     std::uint32_t kv_heads, std::uint32_t tile_rows, std::uint32_t mask, bool shadow) noexcept {
     AttendPlan plan{};
     if (!tiled(request)) return plan;
     const auto declined = [&](AttendDecline why) { plan.decline = why; return plan; };
-    if (tile_rows != kAttendTileRows) return declined(AttendDecline::eight_row_tile);
+    const bool eight_rows = tile_rows == kAttendEightTileRows;
+    if (eight_rows && !eight_heads) return declined(AttendDecline::eight_row_tile);
+    if (!eight_rows && tile_rows != kAttendTileRows) return declined(AttendDecline::tile_rows);
     if (shadow) return declined(AttendDecline::shadow_attend);
-    plan.wave_groups = eight_heads ? 2U : 3U;
+    plan.tile_rows = tile_rows;
+    plan.wave_groups = eight_rows ? kAttendEightRowWaveGroups : eight_heads ? 2U : 3U;
     const std::uint32_t hg = plan.heads_per_workgroup();
     if (kv_heads == 0U || heads % kv_heads != 0U || (heads / kv_heads) % hg != 0U)
         return declined(AttendDecline::head_groups);
     plan.ys = kv_heads * (heads / kv_heads / hg);
-    const bool group_major = eight_heads ? (mask & kMaskEightHeadGroupMajor) == kMaskEightHeadGroupMajor
-                                         : (mask & kMaskGroupMajor) != 0U;
+    const bool group_major = eight_rows ? true
+        : eight_heads ? (mask & kMaskEightHeadGroupMajor) == kMaskEightHeadGroupMajor
+                      : (mask & kMaskGroupMajor) != 0U;
     plan.grid = group_major ? AttendGrid::group_major : AttendGrid::tile_by_head;
     plan.source = request;
     plan.decline = AttendDecline::none;
@@ -251,9 +271,10 @@ struct AttendPlan {
     switch (why) {
         case AttendDecline::none: return "taken";
         case AttendDecline::not_requested: return "not requested";
-        case AttendDecline::eight_row_tile: return "the eight-row ordered tile reads the rows";
+        case AttendDecline::eight_row_tile: return "the eight-row tile binds the image only on the eight-head form";
         case AttendDecline::shadow_attend: return "the FP16 shadow attend runs instead";
         case AttendDecline::head_groups: return "query heads per KV head do not fill the attend's wave groups";
+        case AttendDecline::tile_rows: return "the attend tile height has no block-tiled loader form";
     }
     return "unknown";
 }

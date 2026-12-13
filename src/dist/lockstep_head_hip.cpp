@@ -160,7 +160,7 @@ struct LockstepHead::State {
     core::dense_linear::View matrix{};
     float cap = 0;
     State(LockstepLink& l, unsigned v, unsigned bytes, Greedy g)
-        : link(l), slice{l.rank() ? v / 2U : 0U, l.rank() ? v - v / 2U : v / 2U},
+        : link(l), slice(head_slice(v, l.rank())),
           words(bytes / 4U), greedy(std::move(g)),
           scratch(coop::max_rows * hip_greedy_rows_scratch_bytes(1U, slice.count)) {
         hip_check(hipMemset(traps.data(), 0, sizeof(unsigned)));

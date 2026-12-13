@@ -544,46 +544,52 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
         if (more) store.template operator()<false, true, !PairRows>(0U);
         lds_barrier();
     }
-    // Recompute the Wave32 lane after the last barrier to release the thread index during K.
-    const unsigned output_lane = PairRows ? __builtin_amdgcn_mbcnt_lo(~0U, 0U) : lane;
-    if constexpr (TileEpilogue && BN == 256U) {
-        // Wide tile epilogue (gdn_projection_tile::wide_block): the block is all q|k|v heads or all z. q|k|v: pack the
-        // accumulators to the site's BF16 bits first (64 VGPRs instead of 128 FP32 across the passes), then per head
-        // its waves stage BM x Cols bits into the dead K-loop arena and every wave runs the site's finish over that
-        // head. z blocks fall through to the vector store below. No LDS beyond the K-loop stages.
+    // Recompute the Wave32 lane after the last barrier to release the thread index during K. The wide tile epilogue
+    // does the same: its 192-VGPR K loop carries no thread index for the convolution after it.
+    constexpr bool WideTile = TileEpilogue && BN == 256U;
+    const unsigned output_lane = PairRows || WideTile ? __builtin_amdgcn_mbcnt_lo(~0U, 0U) : lane;
+    if constexpr (WideTile) {
+        // Wide tile epilogue (gdn_projection_tile::wide_block, form 4 only): the block is all q|k|v heads or all z. In a
+        // q|k|v block the waves of head h (wn / HeadWaves == h, a 256 x 128 BF16 image = the whole 64 KiB K-loop arena)
+        // stage their accumulators straight into the arena and then convolve that head themselves (site finish, eight
+        // waves, Rows = BM). The two heads take wave-uniform paths with three barriers each, so no wave holds its
+        // accumulators while it convolves: head 0 waves stage, convolve, then wait; head 1 waves wait until the arena
+        // is free, then stage and convolve. z blocks fall through to the vector store below. No LDS beyond the K-loop
+        // stages.
+        static_assert(Lean && Pin, "the wide tile epilogue is bound to the pinned Lean form 4 only (others spill)");
         static_assert(ProbeIn == 0U && !CodeScale && MT == kMT && WM == kWM);
         constexpr unsigned Cols = Site::dense_epilogue_cols, Heads = BN / Cols, HeadWaves = WavesN / Heads;
-        static_assert(Heads * Cols == BN && HeadWaves * kWN == Cols && BM * Cols <= 2U * StageH);
+        static_assert(Heads == 2U && Heads * Cols == BN && HeadWaves * kWN == Cols && BM * Cols <= 2U * StageH);
         if (site.stages_tile(n0)) {
             auto* image = reinterpret_cast<std::uint16_t*>(lds);
-            unsigned bits[MT][kNT][4];
+            const unsigned head = wn / HeadWaves, head_wave = wm * HeadWaves + wn % HeadWaves;  // wave-uniform
+            const auto stage_head = [&] {
 #pragma unroll
-            for (unsigned t = 0; t < MT; ++t)
+                for (unsigned t = 0; t < MT; ++t)
 #pragma unroll
-                for (unsigned u = 0; u < kNT; ++u)
+                    for (unsigned u = 0; u < kNT; ++u) {
+                        const unsigned col = wn % HeadWaves * kWN + 16U * u + output_lane % 16U;
 #pragma unroll
-                    for (unsigned e = 0; e < 8U; e += 2U)
-                        bits[t][u][e / 2U] = static_cast<unsigned>(site.tile_bits(acc[t][u][e])) |
-                            static_cast<unsigned>(site.tile_bits(acc[t][u][e + 1U])) << 16U;
-#pragma unroll
-            for (unsigned h = 0; h < Heads; ++h) {
-                // The last stage barrier (or the previous head's) retires every reader of the arena.
-                if (wn / HeadWaves == h) {
-#pragma unroll
-                    for (unsigned t = 0; t < MT; ++t)
-#pragma unroll
-                        for (unsigned u = 0; u < kNT; ++u) {
-                            const unsigned col = wn % HeadWaves * kWN + 16U * u + output_lane % 16U;
-#pragma unroll
-                            for (unsigned e = 0; e < 8U; ++e) {
-                                const unsigned row = wm * WM + 16U * t + 2U * e + output_lane / 16U;
-                                image[row * Cols + col] = static_cast<std::uint16_t>(bits[t][u][e / 2U] >> (16U * (e % 2U)));
-                            }
-                        }
-                }
-                lds_barrier();
-                site.template finish<Cols, Threads, BM>(image, m0, n0 + h * Cols, rows);
-                if (h + 1U < Heads) lds_barrier();
+                        for (unsigned e = 0; e < 8U; ++e)
+                            image[(wm * WM + 16U * t + 2U * e + output_lane / 16U) * Cols + col] = site.tile_bits(acc[t][u][e]);
+                    }
+            };
+            const auto convolve = [&] {
+                site.template finish<Cols, Threads / Heads, BM>(image, m0, n0 + head * Cols, rows, head_wave, output_lane);
+            };
+            // The last stage barrier retires every reader of the arena before head 0 stages.
+            if (head == 0U) {
+                stage_head();
+                lds_barrier();  // 1: head 0 staged
+                convolve();
+                lds_barrier();  // 2: head 0 read
+                lds_barrier();  // 3
+            } else {
+                lds_barrier();  // 1
+                lds_barrier();  // 2: the arena is free
+                stage_head();
+                lds_barrier();  // 3: head 1 staged
+                convolve();
             }
             return;
         }
@@ -604,11 +610,11 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
             }
         if (site.stages_tile(n0)) {
             lds_barrier();
-            site.template finish<BN, Threads>(image, m0, n0, rows);
+            site.template finish<BN, Threads>(image, m0, n0, rows, threadIdx.x / 32U, threadIdx.x % 32U);
         }
         return;
     }
-    if constexpr ((requires { Site::dense_vector_epilogue; } || (TileEpilogue && BN == 256U)) && !NoStores) {
+    if constexpr ((requires { Site::dense_vector_epilogue; } || WideTile) && !NoStores) {
         // Reuse the dead A/B LDS arena. Each wave scatters a 16x64 FP32
         // accumulator strip, then reads four adjacent output columns per lane.
         // XOR the low row bit into column bit 4 to avoid two-way LDS conflicts.
@@ -1092,9 +1098,10 @@ void launch_prefill_operand(const Site& site, std::uint32_t rows, hipStream_t st
     else launch(site, rows, stream, any_order);
 }
 
-// Block epilogues keep the site's input staging mode. Wide (the site's wide_block(form, ...) admits the form the plain
-// projection would run, 3 or 4): the incumbent 256 x 256 block, Lean / pinned as launch_projection binds form 4.
-// Otherwise the narrow block: Site::dense_epilogue_rows x 128. Same values either way.
+// Block epilogues keep the site's input staging mode. Wide (the site's wide_block(form, pinned) admits the form the plain
+// projection would run): the incumbent 256 x 256 form 4 block, Lean with pinned WMMA operands, the only wide kernel
+// built. Otherwise (form 3, the unpinned Lean form, forms 0..2, FP32 rows) the narrow block: Site::dense_epilogue_rows
+// x 128. Same values either way.
 template <class Site>
 void launch_tile_epilogue(const Site& site, std::uint32_t rows, hipStream_t stream) {
     const unsigned mode = mode_of(site);
@@ -1102,7 +1109,8 @@ void launch_tile_epilogue(const Site& site, std::uint32_t rows, hipStream_t stre
     if (form_id == 4U && site.width > strix::projection_role::kF16Form4MaxWidth && !lean_site<Site>()) form_id = 3U;
     if (form_id == 4U && mode == kPre && !wmma_pin()) form_id = 3U;  // unpinned scratch-A + vector store spills
     const bool wide = [&] {
-        if constexpr (requires(const Site& s) { s.wide_block(0U); }) return site.wide_block(form_id);
+        if constexpr (sizeof(typename Site::Input) != 4U && requires(const Site& s) { s.wide_block(0U, true); })
+            return site.wide_block(form_id, wmma_pin());
         else return false;
     }();
     constexpr unsigned BM = Site::dense_epilogue_rows;
@@ -1119,11 +1127,13 @@ void launch_tile_epilogue(const Site& site, std::uint32_t rows, hipStream_t stre
         const auto go = [&](auto kernel, unsigned threads) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(tiles), dim3(threads), 0, stream, site, rows, input, raster(Mode), overflow);
         };
-        if (!wide) go(project_kernel<Site, Mode>, Shape::threads);
-        else if constexpr (Mode == kF32) go(project_kernel<Site, Mode, 0U, 256U>, 512U);
-        else if (form_id == 3U) go(project_kernel<Site, Mode, 0U, 256U>, 512U);
-        else if (Mode == kPre || wmma_pin()) go(project_kernel<Site, Mode, 0U, 256U, true, true>, 512U);
-        else go(project_kernel<Site, Mode, 0U, 256U, true>, 512U);
+        if constexpr (Mode != kF32) {
+            if (wide) {
+                go(project_kernel<Site, Mode, 0U, 256U, true, true>, 512U);
+                return;
+            }
+        }
+        go(project_kernel<Site, Mode>, Shape::threads);
     };
     if constexpr (sizeof(typename Site::Input) == 4U) project.template operator()<kF32>(nullptr);
     else if (mode == kPre) {

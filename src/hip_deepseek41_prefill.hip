@@ -452,6 +452,7 @@ struct DevicePrefill::Impl {
     // ranks never mix W4A4 and A8 halves.
     std::uint64_t w4a4_pair_mask = 0;
     std::uint32_t w4a4_pair_min_rows = 0;  // the voted STRIX_DS41_W4A4_MIN_ROWS of the pair
+    std::uint64_t w4a4_pair_down = 0;      // the voted layers whose down stays A8 (":down" fallbacks, route kRouteGateUp)
     bool moe_persist = true;
     // resumable runs (PrefillTask): the task whose run is in progress (its worker thread runs run_from and stops at the
     // unit boundaries), and a sequence left invalid by a cancelled task (extend refused until the next run)
@@ -1984,9 +1985,10 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     // A different checkpoint set would change the decoder cone and the subsequent exchanges.
     const std::array<std::uint32_t, 3> shape{prefix.resume, prefix.block, snapshots.defer_on_admission ? 1U : 0U};
     const auto plan = fnv_bytes(m.snap_next.data(), m.snap_next.size() * sizeof(std::uint32_t), fnv_bytes(shape.data(), sizeof(shape)));
-    const std::array<std::uint64_t, 5> mine{tokens.size(), local ? resolution->fingerprint() ^ (d1_w4a4 ? kD1W4a4Vote : 0U) : 0U,
-                                            w4a4_vote.word(), ds41::w4a4_cache::layer_bits(w4a4_mask), plan};
-    std::array<std::uint64_t, 5> peer{};
+    const std::array<std::uint64_t, 6> mine{tokens.size(), local ? resolution->fingerprint() ^ (d1_w4a4 ? kD1W4a4Vote : 0U) : 0U,
+                                            w4a4_vote.word(), ds41::w4a4_cache::layer_bits(w4a4_mask), plan,
+                                            ds41::w4a4_cache::down_a8_bits(w4a4_mask)};
+    std::array<std::uint64_t, 6> peer{};
     o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
         strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
     if (peer[0] != mine[0]) throw std::runtime_error("deepseek41 D1: ranks disagree on prompt length");
@@ -2006,10 +2008,10 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     }
     std::fprintf(stderr, "%s\n", d1->ladder.c_str());
     // the same words on both ranks: the same decision
-    const auto agreed = ds41::w4a4_cache::agree(w4a4_vote, Vote::unpack(peer[2]), mine[3], peer[3]);
+    const auto agreed = ds41::w4a4_cache::agree(w4a4_vote, Vote::unpack(peer[2]), mine[3], peer[3], mine[5], peer[5]);
     bool w4a4_pair = d1_w4a4 && agreed.rows != 0U;
     if (d1_w4a4 && !w4a4_pair) {
-        if (mine[2] != 0U && peer[2] != 0U && mine[3] != peer[3])
+        if (mine[2] != 0U && peer[2] != 0U && (mine[3] != peer[3] || mine[5] != peer[5]))
             w4a4::decline_once("the ranks disagree on W4A4 layers (check STRIX_DS41_W4A4_A8_LAYERS and STRIX_DS41_W4A4_MIN_ROWS)");
         else if (mine[2] != 0U && peer[2] != 0U)
             w4a4::decline_once(("the ranks disagree on STRIX_DS41_W4A4_MIN_ROWS (this rank: " + std::to_string(mine[2] & 0xFFFFFFFFU) +
@@ -2038,6 +2040,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     if (d1_w4a4) {
         m.w4a4_pair_mask = w4a4_pair ? mine[3] : 0U;
         m.w4a4_pair_min_rows = w4a4_pair ? w4a4_min : 0U;
+        m.w4a4_pair_down = w4a4_pair ? mine[5] : 0U;
         if (!w4a4_pair && m.w4a4_routed) m.w4a4_routed->release(m.stream);
     }
     // The vote admits this request only: a later run / extend outside this route (an explicit arm of the quality runner,
@@ -2047,6 +2050,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         ~ForgetVote() {
             m.w4a4_pair_mask = 0U;
             m.w4a4_pair_min_rows = 0U;
+            m.w4a4_pair_down = 0U;
         }
     } forget_vote{m};
 
@@ -2333,7 +2337,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             for (std::size_t l = 0; l < layer_rows.size(); ++l) layer_rows[l] = T - rows[l].o0;
             if (m.distributed()) {
                 // A step table retained from a different prompt is not a vote.
-                w4a4_layer = ds41::w4a4_cache::layer_mask(layer_rows, w4a4_min, ~m.w4a4_pair_mask);
+                w4a4_layer = ds41::w4a4_cache::layer_mask(layer_rows, w4a4_min, {~m.w4a4_pair_mask, m.w4a4_pair_down});
             } else if (const auto a8 = w4a4::extra_a8()) {
                 w4a4_layer = ds41::w4a4_cache::layer_mask(layer_rows, w4a4_min, *a8);
                 w4a4_why = m.admit_w4a4(w4a4_layer, T);
@@ -4167,9 +4171,13 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const auto* w4a4_up = static_cast<const std::uint8_t*>(w.up);
                 const auto* w4a4_down = static_cast<const std::uint8_t*>(w.down);
                 // the slot rows of `piece` (rows <= MC) into the MoE's raw slots: this rank's held experts only
+                // route kRouteGateUp (a ":down" A8 fallback): W4A4 gate / up writes h to the raw slots, then the incumbent
+                // A8 down of the same experts turns them into the down slot rows the combine reads
+                const bool w4a4_full = use_w4a4 && w4a4_layer[layer] == ds41::w4a4_cache::kRouteFull;
                 const ds41::PrefillMoe::SlotPass w4a4_pass = [&](const ds41::PrefillMoeInputs& piece, void*) {
                     m.w4a4_routed->run(layer, w4a4_gate, w4a4_up, w4a4_down, piece.ids, piece.rows, piece.codes, piece.deltas, w.limit,
-                                       moe.raw_slots(), st);
+                                       moe.raw_slots(), st, w4a4_full);
+                    if (!w4a4_full) moe.down_from_slots(piece, st);
                 };
                 const auto half_piece = [&](const ds41::PrefillMoeInputs& a, std::uint32_t k, float* out) {
                     if (use_w4a4) {  // the same pieces (TMC = MC: chunk k of MC rows), the half sum of the W4A4 slots
@@ -4525,16 +4533,18 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             throw;
         }
         if (w4a4_run == nullptr) {  // one line per run: the encode cost E, the layers on each route and the pass window MC
-            const auto on = static_cast<unsigned>(std::count(w4a4_layer.begin(), w4a4_layer.end(), std::uint8_t{1}));
+            const auto on = static_cast<unsigned>(std::count_if(w4a4_layer.begin(), w4a4_layer.end(),
+                                                                [](std::uint8_t r) { return r != ds41::w4a4_cache::kRouteA8; }));
             result.w4a4_layers = on;
             result.w4a4_mask = ds41::w4a4_cache::layer_bits(w4a4_layer);
+            const auto down_a8 = ds41::w4a4_cache::down_a8_bits(w4a4_layer);
             const auto a8 = ::strix::fast_profile::layer_ranges(m.options.layers, [&](unsigned l) { return !w4a4_layer[l]; });
             // cached_layers: this run's layers with resident codes; cache_hits: those that needed no encode this run
             std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u "
-                                 "cached_layers=%u cache_hits=%u a8_layers=%s w4a4_mask=%llx\n",
+                                 "cached_layers=%u cache_hits=%u a8_layers=%s w4a4_mask=%llx down_a8_mask=%llx\n",
                          on, m.options.layers - on, timing.encodes, timing.encode_ms, timing.steps_ms, w4a4_min, timing.capacity, T,
                          m.w4a4_routed->cached_layers(w4a4_layer), timing.cache_hits, a8.c_str(),
-                         static_cast<unsigned long long>(result.w4a4_mask));
+                         static_cast<unsigned long long>(result.w4a4_mask), static_cast<unsigned long long>(down_a8));
         }
     }
     m.seed_rows = defer ? 0U : seed_n;

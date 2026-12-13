@@ -2156,11 +2156,12 @@ void gdn_prefill_norm_rows_kernel(GdnPrefillRows rows, std::uint32_t count, std:
 
 // Tile epilogue for the compact FAST chunk route. A head is 128 columns; the waves use the same four channels per lane
 // as chunk preparation. Two block shapes (src/hip_dense_f16_tiled.hpp project_kernel, launch_tile_epilogue):
-//   wide (default, gdn_projection_tile::wide_block): the plain BF16 projection's own 256 x 256 form 3 / 4 block. q|k|v
-//     blocks pack their accumulators to BF16 (tile_bits), stage one head of 256 rows (64 KiB, the dead K-loop arena)
-//     per pass and run finish over both 128-row projection tiles; z blocks take the vector store (store4).
-//   narrow: one 128 x 128 block per projection tile and head (stage(), scalar z stores); the BF16 code epoch and
-//     STRIX_QPF2K_DENSE_FORM 0..2 keep it.
+//   wide (default, gdn_projection_tile::wide_block): the plain BF16 projection's own 256 x 256 form 4 block (Lean,
+//     pinned WMMA operands). In a q|k|v block the eight waves of each head stage that head's 256 rows as BF16
+//     (tile_bits) into the dead 64 KiB K-loop arena, one head after the other, and convolve it themselves (finish over
+//     both 128-row projection tiles, four waves each); z blocks take the vector store (store4).
+//   narrow: one 128 x 128 block per projection tile and head (stage(), scalar z stores); the BF16 code epoch, form 3,
+//     the unpinned Lean form and STRIX_QPF2K_DENSE_FORM 0..2 keep it.
 // Both store the same BF16 values: every output keeps its K16 accumulation order whatever block it lands in.
 struct GdnInputConvTileSite : GdnInputTiled16Site {
     static constexpr unsigned dense_epilogue_rows = gdn_fp16_chunk::projection_tile::rows;
@@ -2192,66 +2193,19 @@ struct GdnInputConvTileSite : GdnInputTiled16Site {
         return reinterpret_cast<std::uintptr_t>(output) % 8U == 0U && output_stride % 4U == 0U && outputs % 4U == 0U &&
             z_offset % 4U == 0U;
     }
-    // launch_tile_epilogue: the plain projection's form `form` as the conv tile's block.
-    bool wide_block(unsigned form) const {
-        return gdn_fp16_chunk::projection_tile::wide_block(form, z_offset, outputs, vector_z_supported());
+    // launch_tile_epilogue: the plain projection's form `form` (pinned: STRIX_QPF2K_WMMA_PIN) as the conv tile's block.
+    bool wide_block(unsigned form, bool pinned) const {
+        return gdn_fp16_chunk::projection_tile::wide_block(form, pinned, z_offset, outputs, vector_z_supported());
     }
 
     // image: Rows x Cols BF16 values of head col0 / kD for call rows first .. first + Rows - 1 (Rows / 128 projection
-    // tiles; rows past count are never read).
+    // tiles; rows past count are never read), convolved by Threads / 32 waves: this thread is lane `lane` of wave `wave`
+    // (wave-uniform) of them.
     template <unsigned Cols, unsigned Threads, unsigned Rows = gdn_fp16_chunk::projection_tile::rows>
-    __device__ __forceinline__ void finish(const std::uint16_t* image, unsigned first, unsigned col0, unsigned count) const {
-        using namespace gdn_fp16_chunk;
-        constexpr unsigned tile = projection_tile::rows, edge_items = projection_tile::slots * Cols;
-        static_assert(Cols == kD && projection_tile::block_fits(Rows, Cols, Cols, Threads / 32U, 2U * Rows * Cols));
-        for (unsigned i = threadIdx.x; i < Rows / tile * edge_items; i += Threads) {
-            const unsigned sub = i / edge_items, col = i % Cols;
-            const auto tile_first = static_cast<std::uint64_t>(first) + sub * tile;
-            if (tile_first >= count) continue;
-            const unsigned tile_rows = projection_tile::size(count, static_cast<std::uint32_t>(tile_first));
-            const unsigned row = projection_tile::edge_row(tile_rows, i % edge_items / Cols);
-            if (row < tile_rows)
-                edges[projection_tile::edge_index(count, static_cast<std::uint32_t>(tile_first) + row) * z_offset + col0 + col] =
-                    image[(sub * tile + row) * Cols + col];
-        }
-
-        const unsigned lane = threadIdx.x % 32U;
-        const auto span = projection_tile::wave_rows(count, first, Rows, Threads / 32U, threadIdx.x / 32U);
-        const unsigned begin = span.begin, end = span.end;
-        if (begin >= end) return;
-        image += (span.tile_first - first) * Cols;  // this wave's projection tile
-        const unsigned head = col0 / kD;
-        const bool is_q = head < key_heads, is_v = head >= 2U * key_heads;
-        const unsigned head_index = is_q ? head : is_v ? head - 2U * key_heads : head - key_heads;
-        const auto rows_p = chunk_plan::padded_rows(count, scratch.chunk_rows);
-        const auto row_base = (head_index * rows_p + span.tile_first) * kD;
-        float w4[4][kGdnRowSpanKernel], x[3][4];
-#pragma unroll
-        for (unsigned p = 0; p < 4U; ++p) {
-            const unsigned col = p * 32U + lane;
-#pragma unroll
-            for (unsigned j = 0; j < kGdnRowSpanKernel; ++j)
-                w4[p][j] = load_small(weights, kind, static_cast<std::uint64_t>(col0 + col) * kGdnRowSpanKernel + j);
-#pragma unroll
-            for (unsigned j = 0; j < projection_tile::carry; ++j)
-                x[j][p] = bf16_to_float(image[(begin - projection_tile::carry + j) * Cols + col]);
-        }
-        for (unsigned row = begin; row < end; ++row) {
-            float v[4];
-#pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) {
-                const float now = bf16_to_float(image[row * Cols + p * 32U + lane]);
-                v[p] = conv_channel(x[0][p], x[1][p], x[2][p], now, w4[p]);
-                x[0][p] = x[1][p]; x[1][p] = x[2][p]; x[2][p] = now;
-            }
-            if (!is_v) normalize_qk(v, epsilon, is_q);
-            const auto o = row_base + row * kD + lane;
-#pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) {
-                if (is_v) scratch.v16[o + p * 32U] = float_to_bf16(v[p]);
-                else (is_q ? scratch.q16 : scratch.k16)[o + p * 32U] = static_cast<_Float16>(v[p]);
-            }
-        }
+    __device__ __forceinline__ void finish(const std::uint16_t* image, unsigned first, unsigned col0, unsigned count,
+        unsigned wave, unsigned lane) const {
+        gdn_fp16_chunk::projection_conv_tile<Cols, Threads, Rows>(image, first, col0, count, scratch, edges, z_offset, weights,
+            kind, key_heads, epsilon, wave, lane);
     }
 };
 // qwen-gdn-fp16-chunk row epilogue: gdn_prefill_norm_rows_kernel's gated RMSNorm expression (and dense A8) for one row
@@ -5439,8 +5393,10 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in16.width = first.hidden; in16.outputs = first.conv_width + first.value_width;
             in16.input0 = reinterpret_cast<const unsigned char*>(tiles[0][0].input.address); in16.input_stride = si;
             in16.output_stride = in16.outputs; in16.z_offset = first.conv_width;
-            // The LDS-convolution form publishes per-tile edges of every row: it keeps whole calls only.
-            if (rows_t != count && gdn_fp16_chunk::projection_conv_requested()) return false;
+            // The LDS-convolution form publishes per-tile edges of every row, so it takes whole calls only (conv_tile_shape
+            // below). A call whose tiled prefix stops short of its count keeps the plain BF16-row form here, whose tail rows
+            // are copied in after the ladder; that form computes the same BF16 rows (and preparation the same conv values)
+            // as the incumbent ladder walk, so the request no longer sends the whole call back to the per-width launches.
             if (q8_rows::tiled::supports_prefill_operand(in16, rows_t, code_epoch)) {
                 using namespace gdn_fp16_chunk;
                 hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
