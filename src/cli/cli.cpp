@@ -429,7 +429,8 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
                 cmd.placement = profile::multi_device::resolve(*description, query);
             } else {
                 cmd.preset = profile::resolve_model_preset(*description, req.profile, route.backend, query);
-                cmd.preset->append_options(cmd.args);
+                const bool dense_cuda = entry.family == "qwen35" && route.backend == "cuda";
+                cmd.preset->append_options(cmd.args, dense_cuda ? "--preset-kv" : "--kv");
                 cmd.placement = cmd.preset->placement;
             }
             if (native_pair) cmd.placement.reset();

@@ -635,6 +635,13 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
 }
 
 int run(int argc, char** argv) {
+    constexpr auto usage =
+        "usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
+        " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...";
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::puts(usage);
+        return 0;
+    }
     namespace kvp = strix::session::kv_precision;
     namespace kvf = strix::session::kv_forms;
     kvp::Request kv_request;
@@ -706,8 +713,7 @@ int run(int argc, char** argv) {
     const auto sampling_policy = sampling.policy();
     const unsigned rank = settings.rank;
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
-        throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
-                                    " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
+        throw std::invalid_argument(usage);
 
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint. The head
     // stage binds on the rank that owns the whole head (ernie/hip/rot_lut_device.hpp); the other stage classes, and

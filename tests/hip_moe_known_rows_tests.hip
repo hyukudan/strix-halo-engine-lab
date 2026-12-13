@@ -1,4 +1,6 @@
 #include "strix/known_window_cohort.hpp"
+#include "strix/dist/lockstep_execution_hip.hpp"
+#include <cmath>
 #include "strix/cohort_step_plan.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/moe/routed_window_batch.hpp"
@@ -485,7 +487,108 @@ void a8_fixture(unsigned count,Profile profile) {
     for(unsigned mode=0;mode<3U;++mode)f.reject_device(mode);
     f.readonly_and_guards();
 }
+// Rebuild each peer message from the monolithic down dots. Check the
+// outgoing bytes, not just the final rounded result, and poison unused slots.
+template<unsigned H, unsigned E, unsigned I, unsigned K>
+void check_partition(Fixture<H, E, I, K>& f, unsigned active) {
+    namespace ls = strix::dist::lockstep;
+    const auto layout = moe_q4k_a8::build_runtime_workspace(H, I, E, K, true);
+    const auto count = static_cast<unsigned>(f.rows.size());
+    const auto reference = f.run(true);
+    const auto global_csr = read(f.csr);
+    const auto footprint = ls::wire_bytes(ls::WireMode::exact_slots, count, H, K);
+    auto plan = f.owner->allocate(ls::RoutedWork::plan_bytes(E));
+    auto map = f.owner->allocate(count * K * sizeof(unsigned));
+    auto tx = f.owner->allocate(footprint), rx = f.owner->allocate(footprint);
+    const auto rounded = [](float x) {
+        const auto bits = std::bit_cast<unsigned>(x);
+        return static_cast<std::uint16_t>((bits + 32767U + ((bits >> 16U) & 1U)) >> 16U);
+    };
+    const auto set = [](auto& v, std::size_t offset, const auto& x) {
+        require(offset + sizeof(x) <= v.size(), "peer message overflow");
+        std::memcpy(v.data() + offset, &x, sizeof(x));
+    };
+    for (auto wire : {ls::WireMode::exact_slots, ls::WireMode::fast_fp32_reduce, ls::WireMode::fast_bf16_reduce}) {
+        const bool exact = wire == ls::WireMode::exact_slots;
+        const unsigned n = active * K / 2U;
+        const auto bytes = exact ? ls::aligned_bytes(4U + n * H * 4U) : ls::wire_bytes(wire, active, H, K);
+        std::array<std::vector<std::byte>, 2> payload;
+        for (auto& v : payload) {
+            v.resize(bytes, std::byte{0xa5});
+            if (exact) set(v, 0, n);
+        }
+        std::vector<std::uint16_t> expected(count * H);
+        for (unsigned r = 0; r < active; ++r) {
+            const auto temp = f.temp[r].address - f.scratch.address + layout.rawdots_offset;
+            const auto mix = f.mix[r].address - f.scratch.address;
+            const auto out = f.output[r].address - f.scratch.address;
+            for (unsigned i = 0; i < H; ++i) {
+                float partial[2]{};
+                for (unsigned s = 0; s < K; ++s) {
+                    const auto id = f.selected[r * K + s];
+                    unsigned p = 0;
+                    for (unsigned j = 0; j < K; ++j) p += f.selected[r * K + j] < id;
+                    const auto rank = p / (K / 2U);
+                    float dot, weight;
+                    std::memcpy(&dot, reference.data() + temp + (s * H + i) * 4U, 4U);
+                    std::memcpy(&weight, reference.data() + mix + s * 4U, 4U);
+                    if (exact) set(payload[rank], 4U + ((r * (K / 2U) + p % (K / 2U)) * H + i) * 4U, dot);
+                    else partial[rank] = std::fma(weight, dot, partial[rank]);
+                }
+                const auto index = r * H + i;
+                if (exact) std::memcpy(&expected[index], reference.data() + out + i * 2U, 2U);
+                else {
+                    for (unsigned rank = 0; rank < 2; ++rank) {
+                        auto& x = partial[rank];
+                        if (wire == ls::WireMode::fast_bf16_reduce) {
+                            set(payload[rank], index * 2U, rounded(x));
+                            x = std::bit_cast<float>(static_cast<unsigned>(rounded(x)) << 16U);
+                        } else set(payload[rank], index * 4U, x);
+                    }
+                    expected[index] = rounded(partial[0] + partial[1]);
+                }
+            }
+        }
+        for (unsigned rank = 0; rank < 2; ++rank) {
+            ls::Execution execution;
+            execution.stream = f.owner->stream;
+            bool called = false;
+            execution.routed = {rank, H, K, E, count, wire, nullptr, reinterpret_cast<void*>(plan.address),
+                reinterpret_cast<unsigned*>(map.address), nullptr, reinterpret_cast<void*>(tx.address),
+                reinterpret_cast<void*>(rx.address), [&](std::size_t size) {
+                    require(!called && size == bytes, "unexpected local routed exchange");
+                    called = true;
+                }};
+            upload(rx, payload[1U - rank].data(), bytes);
+            check(hipMemset(reinterpret_cast<void*>(tx.address), 0xa5, footprint), "poison local routed message");
+            ls::ExecutionScope bound(execution);
+            f.active_rows = active;
+            const auto actual = f.run(true);
+            f.active_rows = 0;
+            require(called && read({tx.address, bytes}) == payload[rank], "routed peer message differs");
+            if (active == count) require(global_csr == read(f.csr), "changed global union");
+            for (unsigned r = 0; r < count; ++r)
+                require(!std::memcmp(expected.data() + r * H, actual.data() + (f.output[r].address - f.scratch.address), H * 2U),
+                    "local routed output differs");
+        }
+    }
+    for (auto v : {plan, map, tx, rx}) guards(v);
+}
+
 int main(int argc,char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "partition") {
+        for (unsigned count : {2U, 4U, 8U}) {
+            Fixture<256U, 96U> f(count, true);
+            for (auto mode : {0U, 1U, 2U, 3U, 5U}) {
+                f.prepare(mode);
+                check_partition(f, count);
+                check_partition(f, count - 1U);
+            }
+            f.readonly_and_guards();
+        }
+        std::cout << "A8 gate/up routed partitions PASS R2/4/8 180 peer messages and outputs\n";
+        return 0;
+    }
     if(argc==3&&std::string_view(argv[1])=="single-read-window") {
         const auto count=static_cast<unsigned>(std::stoul(argv[2]));
         require(count==16U||count==32U,"single-read fixture rows must be 16 or 32");

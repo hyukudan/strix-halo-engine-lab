@@ -86,6 +86,16 @@ rows, so eight anchor rows can fill it by themselves. DFlash keeps its single-la
 policy. `STRIX_G4_DRAFT_MULTI=0` keeps drafts at single-lane width, and `--draft-k N`
 caps each window.
 
+In an all-decode Coordinator pass, a request with `dflash: "on"` reserves a bounded
+window. The planner keeps one anchor for every request and leaves room for automatic
+MTP proposals when spare rows permit. Forced requests never enter the automatic
+proposal round. Wider mixed batches use balanced passes so each anchor can
+have a draft row within the planner's width limit. The `multistream_evidence`
+receipt separates mixed timings by `forced_rows` and, on split rounds,
+`mixed_pass`. This keeps the same forced work in each baseline and gives
+every pass its own probe schedule.
+Prefill and continuation passes retain their existing restrictions.
+
 CUDA EXACT serves plain `packed-slot` by default. Pass `--backend cuda --profile exact
 --draft-mtp DIR` to the decode CLI or HTTP server to load the assistant. The HTTP
 route reports `fixed-kv-mtp` in capabilities and phase receipts. CUDA projects the

@@ -99,13 +99,15 @@ private:
         config.request_timings = true;
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = options.mixed,
                                      draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity(),
-                                     row_limit = backend_.rows_per_forward(),
+                                     row_limit = backend_.rows_per_forward(), engine_options = engine_->options(),
                                      lane_spec = options.draft && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)](sv::Json& value) {
             cohort(value);
             value.set("mixed_prefill", mixed);
             value.set("row_limit", std::uint64_t(row_limit));
             value.set("identity", identity);
-            value.set("drafter", !draft ? "off" : mtp ? "mtp+context" : "context");
+            const auto drafter = !draft ? "off" : mtp ? "mtp+context" : "context";
+            value.set("drafter", drafter);
+            value.set("route_key", q::effective_route_key(engine_options, drafter));
             value.set("lane_speculation", lane_spec);
         };
         return config;

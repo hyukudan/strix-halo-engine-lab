@@ -1342,11 +1342,10 @@ void PrefixStateCache::evict_to_budget_locked(std::uint64_t reserve, const Prefi
                 const auto branch = c.segments.empty() ? d : c.segments[std::min(shared,c.segments.size()-1)]->digest;
                 branches[d][key] = branch;
                 auto full = checkpoint_host_bytes(c);
-                auto charge = static_cast<long double>(full) / static_cast<long double>(e.conversations.size());
+                auto charge = static_cast<long double>(full)/e.conversations.size();
                 for (const auto& seg : c.segments) {
                     full += seg->payload.bytes;
-                    const auto shares = owners[seg->digest].at(key) * owners[seg->digest].size();
-                    charge += static_cast<long double>(seg->payload.bytes) / static_cast<long double>(shares);
+                    charge += static_cast<long double>(seg->payload.bytes) / (owners[seg->digest].at(key) * owners[seg->digest].size());
                 }
                 auto& g = groups[key]; g.bytes += charge; g.largest = std::max(g.largest,full);
                 g.age = std::min(g.age, newest - e.epoch);
@@ -1370,23 +1369,21 @@ void PrefixStateCache::evict_to_budget_locked(std::uint64_t reserve, const Prefi
                     const auto cap = std::min(policy_.host_byte_budget, std::max(g.largest,policy_.host_byte_budget/3));
                     const auto branch = branches.at(it->first).at(key);
                     const auto branch_cap = std::min(cap,std::max(g.branch_largest.at(branch),cap/g.branches.size()));
-                    const bool borrowed = groups.size() > 1 && g.bytes > static_cast<long double>(cap);
-                    const bool over_branch_cap = g.branches.at(branch) > static_cast<long double>(branch_cap);
+                    const bool borrowed = groups.size()>1 && g.bytes>cap;
                     // Age alone cannot establish abandonment. Require a newer group
                     // sharing a prefix private to this pair, beyond every rival's
                     // divergence. Common headers and reused groups cannot qualify.
                     const bool idle = policy_.fair_reclaim_idle_groups && !named_session_parking_ && certified_only &&
                         !g.reused && g.activity && g.activity->private_successor && g.age - newest_age > 32;
-                    ordinary_rank = std::max(ordinary_rank, over_branch_cap ? 3U : borrowed ? 2U : 0U);
-                    rank = std::max(rank, over_branch_cap ? 3U : borrowed || idle ? 2U : 0U);
+                    ordinary_rank = std::max(ordinary_rank, g.branches.at(branch)>branch_cap ? 3U : borrowed ? 2U : 0U);
+                    rank = std::max(rank, g.branches.at(branch)>branch_cap ? 3U : borrowed || idle ? 2U : 0U);
                 }
                 const bool unleased = it->second.checkpoint.use_count()==1;
                 std::uint64_t marginal = unleased ? c.metadata.size() + c.producer_certificate.size()*sizeof(std::uint64_t) : 0;
                 if (unleased && c.fixed.data.use_count()==1) marginal += c.fixed.bytes;
                 for (const auto& seg : c.segments)
                     if (unleased && refs[seg->digest] == 1 && seg.use_count()==1) marginal += seg->payload.bytes;
-                const auto score = static_cast<long double>(marginal) * static_cast<long double>(1 + epoch_ - it->second.epoch) /
-                    static_cast<long double>(1 + it->second.reuse);
+                const auto score = static_cast<long double>(marginal) * (1 + epoch_ - it->second.epoch) / (1 + it->second.reuse);
                 if (rank > victim_rank || (rank == victim_rank && (score > best ||
                     (score == best && (it->second.epoch < victim->second.epoch ||
                         (it->second.epoch == victim->second.epoch && DigestLess{}(it->first,victim->first))))))) {
@@ -1669,16 +1666,16 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
             // Certified and legacy lookups never cross. Check before payload allocation.
             if (known == PrefixLookupTicket::disk_unknown) {
                 File probe(checkpoint_path(policy_.disk_directory, digest), "rb");
-                CheckpointHeader disk_header;
+                CheckpointHeader probe_header;
                 if (!probe.open()) {
                     const auto unopenable = unopenable_checkpoint(checkpoint_path(policy_.disk_directory, digest));
                     if (refused == PrefixLookupMiss::none) refused = unopenable;
                     continue;
                 }
-                probe.read(&disk_header, sizeof(disk_header));
+                probe.read(&probe_header, sizeof(probe_header));
                 // A malformed marker is a stored candidate that does not verify: named like any unreadable file.
-                if (disk_header.reserved > 1U) throw std::runtime_error("prefix cache checkpoint marker is malformed");
-                if (disk_header.reserved != (eligible ? 1U : 0U)) continue;
+                if (probe_header.reserved > 1U) throw std::runtime_error("prefix cache checkpoint marker is malformed");
+                if (probe_header.reserved != (eligible ? 1U : 0U)) continue;
             } else if ((known == PrefixLookupTicket::disk_certified) != static_cast<bool>(eligible)) continue;
             auto candidate_refused = PrefixLookupMiss::none;
             auto loaded = load_from_disk(identity, digest, tokens.first(static_cast<std::size_t>(position)), block_rows,

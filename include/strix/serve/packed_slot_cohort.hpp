@@ -119,6 +119,7 @@ public:
         return {};
     }
     [[nodiscard]] bool reads_window_rows() const override { return kLogits; }
+    [[nodiscard]] bool reads_host_window_rows() const override { return kLogits; }
     [[nodiscard]] bool samples_on_device() const override { return kDeviceSamples; }
     [[nodiscard]] bool samples_windows_in_round() const override {
         return requires(Engine& engine, std::span<CohortSampleWindow> windows) { engine.sample_slot_windows(windows); };
@@ -235,12 +236,16 @@ private:
         pending_groups_ = groups.size();
         std::ranges::copy(std::span(picks_).subspan(prompt_rows, decode_rows), top.begin());
         if constexpr (kDrafts) {
+            selected_commit_ = false;
             if (drafts_.on()) {
                 const auto rows = engine_.slot_rows();
                 for (const auto& prompt : prompts)
                     drafts_.prompt(prompt.lane, prompt.first, drafts_.at(rows, starts_[prompt.lane]), prompt.tokens);
                 staged_.clear();
-                for (const auto& group : groups) staged_.push_back({group.lane, starts_[group.lane], group.rows});
+                for (const auto& group : groups) {
+                    staged_.push_back({group.lane, starts_[group.lane], group.rows});
+                    selected_commit_ |= group.output == CohortOutput::scores;
+                }
                 drafts_.stage(rows, staged_, ids_, std::span(picks_).first(ids_.size()));
             }
         }
@@ -265,6 +270,13 @@ public:
         engine_.commit_slots(keep);
         pending_groups_ = 0U;
         if constexpr (kDrafts) drafts_.commit(keep);
+    }
+    [[nodiscard]] bool selected_commit_pending() const override {
+        return pending_groups_ != 0U && selected_commit_;
+    }
+    void commit_selected(std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal) override {
+        if constexpr (kDrafts) drafts_.select_successors(keep, terminal);
+        commit(keep);
     }
     [[nodiscard]] bool aborts_verify_lanes() const override {
         if constexpr (requires { engine_.aborts_slot_windows(); }) return engine_.aborts_slot_windows();
@@ -337,6 +349,7 @@ private:
     std::vector<session::SlotRows> groups_;
     std::uint32_t packed_rows_ = 0;
     std::size_t pending_groups_ = 0;
+    bool selected_commit_ = false;
     std::vector<std::uint32_t> discard_counts_;
     Drafts drafts_;
     std::vector<typename Drafts::Staged> staged_;

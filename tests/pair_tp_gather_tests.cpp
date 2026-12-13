@@ -5,8 +5,11 @@
 // tag sequence is the call count and survives a counter restart; rates and trip costs come only from a flag, the
 // declaration or the measurement (no compiled default).
 #include "strix/pair/gather_link.hpp"
+#include "strix/pair/loop_adapter.hpp"
 #include "strix/pair/tp_inputs.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <cstdio>
@@ -52,6 +55,90 @@ template<char C> struct FakeExchange {
 using Legacy = FakeExchange<'l'>;
 using Fast = FakeExchange<'f'>;
 using Link = strix::pair::GatherLink<FakeOps, Legacy, Fast>;
+
+void adapter_columns() {
+    namespace tp = strix::pair::tp;
+    using S = strix::core::AdapterSite;
+    // A non-uniform split with interleaved value heads. Each local B row must accumulate
+    // into the same output as the one-rank projection. Scalar gates are selected later.
+    const std::vector<tp::Segment> qkv{{4, 2}, {10, 2}, {16, 2}, {22, 2}};
+    const tp::AdapterColumns layout{qkv, {16, 8}, {4, 2}, {64, 128}, {128, 256}, 6};
+    check(tp::select_map(layout.rows(S::gdn_qkv)) == std::vector<int>({4, 5, 10, 11, 16, 17, 22, 23}), "QKV row order");
+    for (auto site : {S::gdn_a, S::gdn_b})
+        check(tp::select_map(layout.rows(site)) == std::vector<int>({0, 1, 2, 3, 4, 5}), "replicated scalar gates");
+    for (auto site : {S::attn_k, S::attn_v})
+        check(tp::select_map(layout.rows(site)) == std::vector<int>({4, 5}), "KV share");
+    check(tp::width(layout.rows(S::attn_q)) == 8U && layout.rows(S::attn_q)[0].global == 16U, "gated Q share");
+    for (auto site : {S::attn_o, S::gdn_out, S::mlp_down})
+        check(tp::width(layout.rows(site)) == 128U && layout.rows(site)[0].global == 64U, "residual share");
+    check(tp::width(layout.rows(S::mlp_up)) == 256U && layout.rows(S::mlp_up)[0].global == 128U, "MLP up share");
+
+    // Reconstruct a full per-pass projection for every non-empty two-rank cut.
+    // Independent indexing by (global head, channel) checks both convolution
+    // state and the adapter's local B row in tiled value-head order.
+    constexpr unsigned keys = 8, repeats = 3, kd = 4, vd = 2;
+    constexpr unsigned channels = keys * (2U * kd + repeats * vd);
+    for (unsigned cut = 1U; cut < keys; ++cut) {
+        std::array<unsigned, channels> seen{};
+        for (const auto share : {tp::Share{0, cut}, tp::Share{cut, keys}}) {
+            const auto heads = tp::mod_value_heads(keys, keys * repeats, share);
+            const auto segments = tp::gdn_qkv_channels(keys, kd, vd, share, heads);
+            const tp::AdapterColumns local{segments, {}, {}, {}, {}, keys * repeats};
+            const auto map = tp::select_map(local.rows(S::gdn_qkv));
+            const auto n = share.size();
+            check(map.size() == n * (2U * kd + repeats * vd), "compact QKV stride");
+            for (unsigned i = 0; i < map.size(); ++i) {
+                const bool value = i >= 2U * n * kd;
+                const auto channel = value ? i - 2U * n * kd : i;
+                const auto dim = value ? vd : kd;
+                const auto global_head = channel / dim / n * keys + share.begin + channel / dim % n;
+                const auto expected = (value ? 2U * keys * kd : 0U) + global_head * dim + channel % dim;
+                check(map[i] == static_cast<int>(expected), "adapter and convolution share global channels");
+                ++seen.at(static_cast<unsigned>(map[i]));
+            }
+        }
+        check(std::ranges::all_of(seen, [](unsigned n) { return n == 1U; }), "two ranks cover each QKV row once");
+    }
+}
+
+void loop_traffic() {
+    namespace tp = strix::pair::tp;
+    namespace split = strix::pair::split;
+    using S = strix::core::AdapterSite;
+    const strix::core::LoopPlan plan{3, 1, 2, 3};
+    std::vector<tp::LoopLayerTraffic> layers(3, {2, 64, {10, 20, 30, 40}, {}});
+    layers[1].heads = 4;
+    layers[1].width = 128;
+    layers[1].add_fold(S::gdn_qkv, 10);
+    layers[1].add_fold(S::gdn_a, 9);  // replicated, part of the remainder
+    layers[1].add_fold(S::gdn_out, 12);
+    layers[1].add_fold(S::mlp_down, 6);
+    layers[2].add_fold(S::attn_o, 4);
+    const auto traffic = [&](bool halves, bool logits, unsigned head, std::uint64_t total = 700U) {
+        return tp::loop_traffic(plan, layers, total, 128, 256, 64, halves, 80, head, logits);
+    };
+    const auto pick = traffic(true, false, 512);
+    const auto& stages = pick.stages;
+    check(stages.size() == 22 && stages[20].join == split::Join::pick && stages[20].join_bytes_per_row == 8,
+          "five visits, four joins each, one argmax, replicated work");
+    check(stages[4].bytes == 10 && stages[4].units == 4 && stages[4].join_bytes_per_row == 256 &&
+          stages[6].join_bytes_per_row == 512, "core pass zero retains prepared halves and no LoRA");
+    for (unsigned v : {2U, 3U}) {
+        const auto i = v * 4U;
+        check(stages[i].bytes == 20 && stages[i + 1U].bytes == 32 && stages[i].join_bytes_per_row == 512 &&
+              stages[i + 2U].join_bytes_per_row == 1024, "later passes include folded B and gather FP32 LoRA inputs");
+    }
+    check(stages[16].join_bytes_per_row == 256 && stages[18].join_bytes_per_row == 512 &&
+          stages[17].bytes == 24, "coda pays only its own LoRA");
+    check(stages.back().axis == split::Axis::replicated && stages.back().bytes == 60,
+          "replicated bytes charged in full, total traffic conserved");
+    const auto full = traffic(false, true, 512);
+    check(full.gather_row > pick.gather_row && full.stages[20].join == split::Join::gather &&
+          full.stages[20].join_bytes_per_row == 2048, "FP32 joins and complete vocabulary");
+    const auto replicated = traffic(true, true, 0);
+    check(replicated.stages.size() == 21 && replicated.stages.back().bytes == 140, "unsplit vocabulary has no join");
+    check(throws([&] { (void)traffic(true, false, 512, 10); }), "inconsistent split byte count");
+}
 
 void test_routes() {
     using strix::pair::GatherRoute;
@@ -184,6 +271,8 @@ void test_route_split() {
 }
 
 int main() {
+    adapter_columns();
+    loop_traffic();
     test_routes();
     test_finish_and_route();
     test_inputs();

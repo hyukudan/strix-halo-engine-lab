@@ -240,7 +240,7 @@ ModelLaunch load_model_launch(const std::filesystem::path& directory, std::strin
     return result;
 }
 
-void ModelPreset::append_options(std::vector<std::string>& args) const {
+void ModelPreset::append_options(std::vector<std::string>& args, std::string_view kv_option) const {
     const auto has = [&args](std::string_view option) {
         return std::ranges::any_of(args, [option](std::string_view arg) {
             return arg == option || (arg.starts_with(option) && arg.substr(option.size()).starts_with('='));
@@ -255,7 +255,7 @@ void ModelPreset::append_options(std::vector<std::string>& args) const {
     args.emplace_back("--profile");
     args.emplace_back(tier_word(levers));
     if (kv != "resolver" && !has("--kv") && !has("--prefill-attn8") && !has("--decode-attn8")) {
-        args.emplace_back("--kv");
+        args.emplace_back(kv_option);
         args.push_back(kv);
     }
     // The preset's resident pack is a default, not a request: any explicit weight source, width or pack wins, and the

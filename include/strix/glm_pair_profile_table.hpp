@@ -142,7 +142,7 @@ inline constexpr std::string_view kWireBf16Receipt =
 
 // Kernel admission has no 8K prompt, single-lane or capacity ceiling: longer prompts run in admitted chunks. The rows
 // below describe qualification, not kernel limits. Unmeasured lengths/lane counts run the bundle only by an explicit
-// PF_WMMA=1 or, inside the declared long band below, as the --allow-pending benchmark arm, until their scoped
+// PF_WMMA=1 or, inside the declared benchmark band below, as the --allow-pending arm, until their scoped
 // compiler/native/fidelity/workload receipts are sealed; never stretch an 8K receipt to label them PASS.
 inline constexpr std::uint64_t kPrefillMinPrompt = 1024;
 // A prompt inside the FAST band: the startup pair vote probes whether the measured bundle can run at all.
@@ -205,9 +205,8 @@ inline constexpr std::uint64_t kPrefillBandMaxPrompt = strix::profile::band_max_
     product_ladder_rows, "pf_wmma", strix::profile::Phase::prefill, kTurboPrefillDevice, /*include_promotions=*/false);
 static_assert(kPrefillBandMaxPrompt >= kPrefillProbePrompt, "the startup probe prompt lies inside the FAST band");
 
-// Provisional long band of pf_wmma (a declaration, not a receipt): prompts above the sealed FAST bands, up to 131,072
-// tokens, on the measured chunk and one lane. The kernels admit it; its gate v2 replay windows and its band timing are
-// the qualification in progress. Until the promotion below is sealed and bound in product_ladder_rows:
+// The provisional pf_wmma arm covers long prompts and other admitted chunk and lane shapes. Each shape needs
+// its own scoped gate and timings before automatic promotion. Until then:
 //   --profile fast | turbo           the exact prefill cores (TURBO keeps its one measured point, the literal row);
 //   --profile fast --allow-pending   the bundle per prompt, as the shared unqualified benchmark arm (receipt stamped;
 //                                    --profile turbo --allow-pending nests that FAST cell);
@@ -220,6 +219,10 @@ inline constexpr std::string_view kLongPrefillPromotion = "glm-pair-pf-wmma-long
 inline constexpr std::uint64_t kLongPrefillMinPrompt = kPrefillBandMaxPrompt + 1, kLongPrefillMaxPrompt = 131072;
 [[nodiscard]] constexpr bool long_prefill_band(std::uint64_t prompt) noexcept {
     return prompt >= kLongPrefillMinPrompt && prompt <= kLongPrefillMaxPrompt;
+}
+[[nodiscard]] constexpr bool prefill_benchmark_shape(std::uint64_t prompt, unsigned rows, unsigned lanes) noexcept {
+    return rows != 0U && lanes != 0U && prompt >= kPrefillMinPrompt && prompt <= kLongPrefillMaxPrompt &&
+           (long_prefill_band(prompt) || rows != kTurboPrefillRows || lanes > 1U);
 }
 // Besides pf_wmma the FAST column proposes decode work (decode_sp4) and the BF16 wire (pf_wire_bf16: its own gate v2
 // receipt and startup row, so it is never a benchmark-only cell), and the benchmark arm opens FAST cells only, so the

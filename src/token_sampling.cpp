@@ -28,13 +28,6 @@ void validate_forced_rejection(const TokenSamplerOptions& options) {
         "forced rejection requires coupled acceptance and a row 0..7 or rotate");
 }
 
-struct Entry {
-    double z = 0.0; // (logit - max logit) / temperature, <= 0
-    std::uint32_t token = 0;
-};
-
-bool before(const Entry& a,const Entry& b) noexcept {return a.z>b.z || (a.z==b.z && a.token<b.token);}
-
 // The first double delta whose rounded division delta/temperature reaches the cutoff. Comparing a logit's
 // (logit - max) against it is the same decision as the general path's (logit - max)/temperature >= cutoff for every
 // double, without a division per entry. (Comparing against the rounded product alone could move entries across the
@@ -202,100 +195,160 @@ std::uint32_t TokenDistribution::sample(double uniform) const {
 }
 
 
-// The distribution of a whole logits row (ids = row indices) without top-k / top-p: the same z, tail cut, exp and
-// probabilities per entry as the general path below, the total summed in token order. The kept entries are ascending
-// by construction, so neither the entry sort nor the by-token sort is needed. Internal (no public declaration).
-TokenDistribution make_row_distribution(std::span<const float> logits,const TokenSamplingPolicy& policy) {
-    TokenDistribution out;
-    double total=0.0;
-    row_weights(logits,policy,out.tokens_,out.probabilities_,total);
-    for(auto& probability:out.probabilities_) probability/=total;
-    out.by_token_.resize(out.tokens_.size());
-    for(std::size_t i=0;i<out.by_token_.size();++i) out.by_token_[i]=static_cast<std::uint32_t>(i);
-    return out;
-}
-
-std::uint32_t sample_token_row(std::span<const float> logits,std::span<const std::uint32_t> ids,
-    const TokenSamplingPolicy& policy,double uniform) {
-    require(policy.identity!=SamplingPolicyIdentity::keyed_race_v3,"keyed race requires a TokenSampler and an absolute position");
-    if(ids.empty() && !policy.top_k && policy.top_p>=1.0F && logits.size()>=65536U) {
-        validate_token_sampling_policy(policy);
-        require(std::isfinite(uniform) && uniform>=0.0 && uniform<1.0,
-            "token sampling needs a non-empty distribution and a uniform in [0, 1)");
-        std::vector<std::uint32_t> tokens;std::vector<double> weights;double total=0.0;
-        row_weights(logits,policy,tokens,weights,total);
-        // Each weight is divided before it is added (the stored probabilities of the distribution); scaling the
-        // uniform instead would move rounded CDF boundaries.
-        double cumulative=0.0;
-        for(std::size_t i=0;i<tokens.size();++i) {
-            cumulative+=weights[i]/total;
-            if(uniform<cumulative) return tokens[i];
-        }
-        return tokens.back();
+// A distribution that escapes (e.g. a draft) always owns its result. Decisions consume their
+// result synchronously, so concurrent calls on the same sampler can reuse separate worker buffers.
+struct TokenSamplingScratch {
+    struct Entry {
+        double z;
+        std::uint32_t token;
+    };
+    static bool before(const Entry& a, const Entry& b) noexcept {
+        return a.z > b.z || (a.z == b.z && a.token < b.token);
     }
-    return make_token_distribution(logits,ids,policy).sample(uniform);
-}
 
-TokenDistribution make_token_distribution(std::span<const float> logits,std::span<const std::uint32_t> ids,
-    const TokenSamplingPolicy& policy) {
-    require(token_sampling_enabled(policy),"token distribution requires a positive temperature");
-    validate_token_sampling_policy(policy);
-    require(!logits.empty() && (ids.empty() || ids.size()==logits.size()) &&
-        logits.size()<=std::numeric_limits<std::uint32_t>::max(),"token distribution geometry is invalid");
-    if(ids.empty() && !policy.top_k && policy.top_p>=1.0F && logits.size()>=65536U)
-        return make_row_distribution(logits,policy);
-    float max=-std::numeric_limits<float>::infinity();
-    for(const auto value:logits) {
-        require(std::isfinite(value),"token distribution requires finite logits");
-        max=std::max(max,value);
-    }
-    const double temperature=policy.temperature;
-    const double cutoff=token_sampling_logit_cutoff(policy);
     std::vector<Entry> kept;
-    for(std::size_t i=0;i<logits.size();++i) {
-        const double z=(static_cast<double>(logits[i])-static_cast<double>(max))/temperature;
-        if(z>=cutoff) kept.push_back({z,ids.empty()?static_cast<std::uint32_t>(i):ids[i]});
+    std::vector<double> weights;
+    std::vector<std::uint32_t> order;
+    TokenDistribution target;
+
+    // An unusually large unfiltered vocabulary must not permanently grow every worker.
+    TokenSamplingScratch& for_row(std::size_t size, std::uint32_t top_k) {
+        constexpr std::size_t max_retained = 1U << 18;
+        if (size > max_retained && (!top_k || top_k > max_retained)) return *this;
+        static thread_local TokenSamplingScratch worker;
+        return worker;
     }
-    if(policy.top_k && kept.size()>policy.top_k) {
-        std::nth_element(kept.begin(),kept.begin()+policy.top_k-1,kept.end(),before);
-        kept.resize(policy.top_k);
+
+    void build(TokenDistribution& out, std::span<const float> logits, std::span<const std::uint32_t> ids,
+               const TokenSamplingPolicy& policy, bool lookup) {
+        require(token_sampling_enabled(policy), "token distribution requires a positive temperature");
+        validate_token_sampling_policy(policy);
+        require(!logits.empty() && (ids.empty() || ids.size() == logits.size()) &&
+                logits.size() <= std::numeric_limits<std::uint32_t>::max(), "token distribution geometry is invalid");
+        out.tokens_.clear();
+        out.probabilities_.clear();
+        out.by_token_.clear();
+        if (ids.empty() && !policy.top_k && policy.top_p >= 1.0F && logits.size() >= 65536U) {
+            double total = 0.0;
+            row_weights(logits, policy, out.tokens_, out.probabilities_, total);
+            for (auto& probability : out.probabilities_) probability /= total;
+        } else {
+            filter(out, logits, ids, policy);
+        }
+        if (!lookup) return;
+        out.by_token_.resize(out.tokens_.size());
+        for (std::size_t i = 0; i < out.by_token_.size(); ++i) out.by_token_[i] = static_cast<std::uint32_t>(i);
+        if (!std::is_sorted(out.tokens_.begin(), out.tokens_.end()))
+            std::sort(out.by_token_.begin(), out.by_token_.end(),
+                      [&](std::uint32_t a, std::uint32_t b) { return out.tokens_[a] < out.tokens_[b]; });
     }
-    // Sums run in token id order (or the top-p order below), never in a library-dependent order.
-    // (Already ascending when the ids are the row indices and no top-k selection reordered them: skip the sort.)
-    const auto by_id=[](const Entry& a,const Entry& b){return a.token<b.token;};
-    if(!std::is_sorted(kept.begin(),kept.end(),by_id)) std::sort(kept.begin(),kept.end(),by_id);
-    for(std::size_t i=1;i<kept.size();++i) require(kept[i-1].token!=kept[i].token,"token distribution ids must be distinct");
+
+    void filter(TokenDistribution& out, std::span<const float> logits, std::span<const std::uint32_t> ids,
+                const TokenSamplingPolicy& policy) {
+        float maximum = -std::numeric_limits<float>::infinity();
+        for (const auto value : logits) {
+            require(std::isfinite(value), "token distribution requires finite logits");
+            maximum = std::max(maximum, value);
+        }
+        const double cutoff = token_sampling_logit_cutoff(policy);
+        const auto limit = policy.top_k ? std::min<std::size_t>(policy.top_k, logits.size()) : logits.size();
+        kept.clear();
+        kept.reserve(std::min<std::size_t>(limit, 1024U));
+        // Only heapify if a surviving candidate actually overflows k. The root is the worst
+        // retained (rounded z, id), including at ties. Never discard before validating the row.
+        bool heap = false;
+        for (std::size_t i = 0; i < logits.size(); ++i) {
+            const double z = token_sampling_logit_offset(logits[i], maximum, policy.temperature);
+            if (z < cutoff) continue;
+            const Entry e{z, ids.empty() ? static_cast<std::uint32_t>(i) : ids[i]};
+            if (kept.size() < limit) {
+                kept.push_back(e);
+                continue;
+            }
+            if (!heap) {
+                std::make_heap(kept.begin(), kept.end(), before);
+                heap = true;
+            }
+            if (before(e, kept.front())) {
+                std::pop_heap(kept.begin(), kept.end(), before);
+                kept.back() = e;
+                std::push_heap(kept.begin(), kept.end(), before);
+            }
+        }
+        const auto by_id = [](const Entry& a, const Entry& b) { return a.token < b.token; };
+        if (!std::is_sorted(kept.begin(), kept.end(), by_id)) std::sort(kept.begin(), kept.end(), by_id);
+        for (std::size_t i = 1; i < kept.size(); ++i)
+            require(kept[i - 1].token != kept[i].token, "token distribution ids must be distinct");
+
+        // Sum in ID order before the top-p prefix. Divide each weight before its CDF addition.
+        double total = 0.0;
+        auto& values = policy.top_p < 1.0F ? weights : out.probabilities_;
+        values.resize(kept.size());
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            values[i] = std::exp(kept[i].z);
+            total += values[i];
+        }
+        if (policy.top_p >= 1.0F) {
+            out.tokens_.reserve(kept.size());
+            for (std::size_t i = 0; i < kept.size(); ++i) {
+                out.tokens_.push_back(kept[i].token);
+                values[i] /= total;
+            }
+            return;
+        }
+        const double threshold = static_cast<double>(policy.top_p) * total;
+        order.resize(kept.size());
+        for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<std::uint32_t>(i);
+        const auto rank = [&](std::uint32_t a, std::uint32_t b) { return before(kept[a], kept[b]); };
+        std::size_t sorted = std::min<std::size_t>(order.size(), 1024U), count = 0;
+        double mass = 0.0;
+        for (;;) {
+            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(sorted), order.end(), rank);
+            mass = 0.0;
+            count = 0;
+            while (count < sorted && mass < threshold) mass += weights[order[count++]];
+            if (mass >= threshold || sorted == order.size()) break;
+            sorted = std::min(order.size(), sorted * 8U);
+        }
+        out.tokens_.reserve(count);
+        out.probabilities_.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            out.tokens_.push_back(kept[order[i]].token);
+            out.probabilities_.push_back(weights[order[i]] / mass);
+        }
+    }
+};
+
+std::uint32_t sample_token_row(std::span<const float> logits, std::span<const std::uint32_t> ids,
+                               const TokenSamplingPolicy& policy, double uniform) {
+    require(policy.identity != SamplingPolicyIdentity::keyed_race_v3, "keyed race requires a TokenSampler and an absolute position");
+    TokenSamplingScratch local;
+    auto& scratch = local.for_row(logits.size(), policy.top_k);
+    if (ids.empty() && !policy.top_k && policy.top_p >= 1.0F && logits.size() >= 65536U) {
+        validate_token_sampling_policy(policy);
+        require(std::isfinite(uniform) && uniform >= 0.0 && uniform < 1.0,
+                "token sampling needs a non-empty distribution and a uniform in [0, 1)");
+        scratch.order.clear();
+        scratch.weights.clear();
+        double total = 0.0;
+        row_weights(logits, policy, scratch.order, scratch.weights, total);
+        // Keep the large-row early exit and divide before each rounded CDF addition.
+        double cumulative = 0.0;
+        for (std::size_t i = 0; i < scratch.order.size(); ++i) {
+            cumulative += scratch.weights[i] / total;
+            if (uniform < cumulative) return scratch.order[i];
+        }
+        return scratch.order.back();
+    }
+    scratch.build(scratch.target, logits, ids, policy, false);
+    return scratch.target.sample(uniform);
+}
+
+TokenDistribution make_token_distribution(std::span<const float> logits, std::span<const std::uint32_t> ids,
+                                           const TokenSamplingPolicy& policy) {
     TokenDistribution out;
-    std::vector<double> weights(kept.size());
-    double total=0.0;
-    for(std::size_t i=0;i<kept.size();++i) {weights[i]=std::exp(kept[i].z);total+=weights[i];}
-    if(policy.top_p<1.0F) {
-        const double target=static_cast<double>(policy.top_p)*total;
-        std::vector<std::uint32_t> order(kept.size());
-        for(std::size_t i=0;i<order.size();++i) order[i]=static_cast<std::uint32_t>(i);
-        auto rank=[&](std::uint32_t a,std::uint32_t b){return before(kept[a],kept[b]);};
-        // Sorted prefixes grow until they reach the requested mass; the prefix is unique under (z desc, id asc).
-        std::size_t sorted=std::min<std::size_t>(order.size(),1024U),count=0;
-        double mass=0.0;
-        for(;;) {
-            std::partial_sort(order.begin(),order.begin()+static_cast<std::ptrdiff_t>(sorted),order.end(),rank);
-            mass=0.0;count=0;
-            while(count<sorted) {mass+=weights[order[count]];++count;if(mass>=target) break;}
-            if(mass>=target || sorted==order.size()) break;
-            sorted=std::min(order.size(),sorted*8U);
-        }
-        out.tokens_.reserve(count);out.probabilities_.reserve(count);
-        for(std::size_t i=0;i<count;++i) {
-            out.tokens_.push_back(kept[order[i]].token);out.probabilities_.push_back(weights[order[i]]/mass);
-        }
-    } else {
-        out.tokens_.reserve(kept.size());out.probabilities_.reserve(kept.size());
-        for(std::size_t i=0;i<kept.size();++i) {out.tokens_.push_back(kept[i].token);out.probabilities_.push_back(weights[i]/total);}
-    }
-    out.by_token_.resize(out.tokens_.size());
-    for(std::size_t i=0;i<out.by_token_.size();++i) out.by_token_[i]=static_cast<std::uint32_t>(i);
-    if(!std::is_sorted(out.tokens_.begin(),out.tokens_.end()))  // identity order when the tokens are ascending
-        std::sort(out.by_token_.begin(),out.by_token_.end(),[&](std::uint32_t a,std::uint32_t b){return out.tokens_[a]<out.tokens_[b];});
+    TokenSamplingScratch local;
+    local.for_row(logits.size(), policy.top_k).build(out, logits, ids, policy, true);
     return out;
 }
 
@@ -423,15 +476,20 @@ TokenDecision TokenSampler::decide_keyed_candidates(std::span<const float> logit
 TokenDecision TokenSampler::decide_keyed_uncounted(std::span<const float> logits,
     std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const {
     require(!draft || draft->position==position,"draft position differs from the decided position");
-    const auto support=make_token_distribution(logits,ids,policy_);
-    const auto token=pick_keyed_token(logits,ids,policy_,position,support);
+    TokenSamplingScratch local;
+    auto& scratch = local.for_row(logits.size(), policy_.top_k);
+    scratch.build(scratch.target, logits, ids, policy_, !ids.empty());
+    const auto token=pick_keyed_token(logits,ids,policy_,position,scratch.target);
     return {.token=token,.drafted=draft!=nullptr,.accepted=draft && token==draft->token};
 }
 
 TokenDecision TokenSampler::decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const {
     if(keyed()) return decide_keyed_uncounted(logits,{},position,draft);
     require(!draft || draft->position==position,"draft position differs from the decided position");
-    const auto p=make_token_distribution(logits,{},policy_);
+    TokenSamplingScratch local;
+    auto& scratch = local.for_row(logits.size(), policy_.top_k);
+    scratch.build(scratch.target, logits, {}, policy_, draft && !coupled());
+    const auto& p = scratch.target;
     const auto u = uniforms(position, draft != nullptr);
     return coupled() ? decide_token_coupled(p, draft, u.plain) : decide_token(p, draft, u.plain, u.accept, u.residual);
 }

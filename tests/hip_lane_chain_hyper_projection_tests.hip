@@ -111,6 +111,57 @@ void synthetic(Shape s,unsigned adversary,bool injection){
         const auto before=f.semantic(true),low_before=read(f.test_low),inject_before=read(f.test_inject);auto bad=f.down.span();bad.address+=2U;bool rejected=false;try{strix::hc_projection_diagnostic::enqueue(s,f.normalized.span(),bad,f.inject.span(),f.test_low.span(),f.test_inject.span(),opw,prefetch,true,nullptr);}catch(const std::invalid_argument&){rejected=true;}require(rejected && f.semantic(true)==before && read(f.test_low)==low_before && read(f.test_inject)==inject_before,"misaligned diagnostic owner did not fail before enqueue");
     }
 }
+void window_projection(Shape shape, bool injection) {
+    constexpr std::size_t guard = 32U;
+    const auto low_bytes = shape.rows * shape.rank * sizeof(float);
+    const auto inject_bytes = shape.rows * shape.streams * sizeof(float);
+    std::vector<float> n(shape.rows * shape.width);
+    for (unsigned i = 0; i < n.size(); ++i)
+        n[i] = std::bit_cast<float>(0x3c000000U | (hash_word(71U + i) & 0x807fffffU));
+    std::vector<std::byte> w(shape.rank * (shape.width / 32U) * 34U);
+    for (unsigned j = 0; j < w.size(); ++j)
+        w[j] = static_cast<std::byte>(j % 34U == 1U ? 0x24U : hash_word(j) & 255U);
+    Owner x(n.size() * sizeof(float)), down(w.size()), low(low_bytes + guard), out(injection ? inject_bytes + guard : 0U);
+    Stream stream;
+    check(hipMemcpy(x.p, n.data(), x.n, hipMemcpyHostToDevice), "window inputs");
+    check(hipMemcpy(down.p, w.data(), down.n, hipMemcpyHostToDevice), "window weights");
+    const auto launch = [&](unsigned group) {
+        strix::hc_projection_diagnostic::enqueue_window(shape, x.span(), down.span(), low.span(), out.span(), group, stream.value);
+    };
+    const auto poison = [&](int value) {
+        for (auto* p : {&low, &out}) if (p->n) check(hipMemsetAsync(p->p, value, p->n, stream.value), "poison window");
+    };
+    const auto snapshot = [&](std::byte pattern) {
+        check(hipStreamSynchronize(stream.value), "drain HC window");
+        std::vector<std::byte> result;
+        for (auto* p : {&low, &out}) if (p->n) {
+            auto data = read(*p);
+            require(std::all_of(data.end() - guard, data.end(), [=](auto b) { return b == pattern; }), "HC window guard");
+            result.insert(result.end(), data.begin(), data.end() - guard);
+        }
+        return result;
+    };
+    poison(0xa5);
+    launch(0U);
+    const auto reference = snapshot(std::byte{0xa5});
+    for (unsigned group : {1U, 2U}) {
+        if (shape.rows % group) continue;
+        poison(0x5a);
+        launch(group);
+        require(snapshot(std::byte{0x5a}) == reference, "changed HC window projection");
+        Graph graph;
+        check(hipStreamBeginCapture(stream.value, hipStreamCaptureModeThreadLocal), "begin window capture");
+        launch(group);
+        check(hipStreamEndCapture(stream.value, &graph.graph), "end window capture");
+        check(hipGraphInstantiate(&graph.executable, graph.graph, nullptr, nullptr, 0), "instantiate HC window");
+        for (unsigned replay = 0; replay < 3U; ++replay) {
+            poison(0x5a);
+            check(hipGraphLaunch(graph.executable, stream.value), "replay HC window");
+            require(snapshot(std::byte{0x5a}) == reference, "changed captured HC window projection");
+        }
+    }
+}
+
 struct Library{std::string path,sha;std::uint64_t bytes=0;bool operator==(const Library&)const=default;};
 std::vector<Library> libraries(){
     std::ifstream maps("/proc/self/maps");require(maps.good(),"cannot read live benchmark mappings");std::string text((std::istreambuf_iterator<char>(maps)),std::istreambuf_iterator<char>());
@@ -184,6 +235,11 @@ void bench(const Options& a){
 }
 int main(int argc,char** argv)try{
     if(argc>1){require(std::string(argv[1])=="--bench","expected no args or --bench options");bench(parse(argc,argv));return 0;}
+    for (bool injection : {false, true}) for (unsigned rows : {2U, 4U, 8U}) {
+        window_projection({8192U, 4U, 256U, rows}, injection);
+        window_projection({768U, 3U, 33U, rows}, injection);
+    }
+    std::cout << "HC grouped window Q8 projections exact, including injection and guards\n";
     for(bool injection:{false,true})for(unsigned adversary=0;adversary<5;++adversary){synthetic({256,2,1,2},adversary,injection);synthetic({768,3,33,2},adversary,injection);synthetic({10240,4,320,1},adversary,injection);synthetic({512,8,511,2},adversary,injection);}
     std::cout<<"HC exact projection prototype cases 40 variants 6 eager+graph3 and plain/rows8 reference PASS\n";
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

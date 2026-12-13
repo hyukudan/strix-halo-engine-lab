@@ -154,8 +154,8 @@ Options parse_options(std::span<const std::string> arguments) {
     namespace kvf = session::kv_forms;
     o.kv = kvf::resolve(kvf::Engine::hy4, kvf::Backend::hip,
                         o.profile.profile.value_or(::strix::profile::Name::standard), kv_request);
-    if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
-        throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
+    if (o.pair_cut != 0U && !o.dfly.empty() && o.dfly != "off")
+        throw std::invalid_argument("--dfly FILE or beside requires a whole-model rank");
     const auto tier = o.profile.profile.value_or(::strix::profile::Name::standard);
     const bool exact_tier = tier == ::strix::profile::Name::standard;
     const bool lossy_tier = tier == ::strix::profile::Name::fast || tier == ::strix::profile::Name::turbo;
@@ -312,15 +312,13 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     const auto resolved = profile::resolve(regime, options.profile);
     out.set("profile", sv::parse_json(resolved->resolution.json()));
     // Present only when a tier cell is declined by the serving shape (absent: the incumbent document, byte for byte).
+    auto declines = sv::Json::array();
     if (const auto declined = profile::pf_mha_slot_decline(*resolved); !declined.empty()) {
         auto decline = sv::Json::object();
         decline.set("lever", sv::Json("pf_mha"));
         decline.set("reason", sv::Json(declined));
-        auto declines = sv::Json::array();
         declines.push(std::move(decline));
-        out.set("profile_declines", std::move(declines));
     }
-    out.set("kv", sv::parse_json(options.kv.json()));
     // The decode route the native rank resolves for a whole-model request (one node or a TP rank): the same decision.
     const auto decision = served_speculation(options, pack);
     auto speculation = sv::Json::object();
@@ -335,10 +333,21 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     speculation.set("verify_round_rows", sv::Json(std::uint64_t{
         wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows}));
     const auto block = ::strix::hy4::resolve_block_drafter(
-        options.slots > 1U ? "off" : options.dfly, options.gguf, decision.enabled);
+        options.pair_cut != 0U ? "off" : options.dfly, options.gguf, decision.enabled);
     speculation.set("mtp", sv::Json(decision.enabled && pack.next_token_block && draft_data::mtp));
     speculation.set("lookup", sv::Json(decision.enabled && draft_data::lookup));
     speculation.set("block_source", sv::Json(std::string(::strix::spec::drafter_source_name(block.source))));
+    if (options.slots > 1U && block.enabled()) {
+        speculation.set("block_max_live", sv::Json(std::uint64_t{1}));
+        auto decline = sv::Json::object();
+        decline.set("lever", sv::Json("dfly"));
+        decline.set("regime", sv::Json("decode with more than one active lane"));
+        decline.set("effective", sv::Json("off"));
+        decline.set("reason", sv::Json(dfly_live_decline));
+        declines.push(std::move(decline));
+    }
+    if (declines.size()) out.set("profile_declines", std::move(declines));
+    out.set("kv", sv::parse_json(options.kv.json()));
     if (options.tensor_pair) {
         // Rank 0 drafts (one-node next-token block, DFly2, lookup); both ranks run every verify pass. Greedy lanes only:
         // a sampled request decodes one row per pass, as before.
@@ -399,7 +408,7 @@ const char* usage() {
            "  --prompt-rows N --head-q8 0|1  explicit profile overrides\n"
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
            "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
-           "  --slots N                 concurrent requests on one forward (default 1; N > 1: MTP chain per lane, no DFly2)\n"
+           "  --slots N                 concurrent requests on one forward (default 1, DFly2 with one active lane)\n"
            "  STRIX_HY4_LANE_SPEC=1     up to 32 slots with shared MTP and verify rows on one node\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --pair-cut L --rank 0|1   layer pair with 2..8 slots and the exact head: verify-row prefill, or prompt\n"

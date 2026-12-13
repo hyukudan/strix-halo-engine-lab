@@ -10,6 +10,8 @@
 #include "strix/ernie/rot_lut.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/serve/http_server.hpp"
+#include "strix/serve/replica_router.hpp"
 
 #include <algorithm>
 #include <array>
@@ -83,8 +85,28 @@ void shell_tests(const std::filesystem::path& root) {
     const auto serial_config = e::effective_config(serial).dump();
     check(contains(serial_config, "\"http_slots\":{\"value\":1,\"origin\":\"cli\"}") &&
           contains(serial_config, "\"draft\":{\"value\":\"off\",\"origin\":\"cli-opt-out\"}"), "explicit single-slot plan");
-    const auto long_context = e::parse_options(std::vector<std::string>{"--ctx", "65536"});
-    check(long_context.slots == 1U, "long contexts keep the original per-rank memory bound");
+    // Automatic lanes keep the default resident row budget (8 x 16K) at any --ctx instead of one serialized lane.
+    check(e::auto_slots(4096U) == 8U && e::auto_slots(16384U) == 8U && e::auto_slots(16385U) == 7U &&
+              e::auto_slots(32768U) == 4U && e::auto_slots(65536U) == 2U && e::auto_slots(131072U) == 1U &&
+              e::auto_slots(pr::kContextMax) == 1U, "auto_slots keeps the resident row budget");
+    for (const auto& [ctx, lanes] : std::vector<std::pair<std::string, std::uint32_t>>{
+             {"8192", 8U}, {"16384", 8U}, {"32768", 4U}, {"65536", 2U}, {"131072", 1U}}) {
+        const auto o = e::parse_options(std::vector<std::string>{"--ctx", ctx});
+        const auto config = e::effective_config(o).dump();
+        check(o.slots == lanes && !o.slots_given && o.pair_decode_batch == (lanes >= 2U) &&
+                  std::uint64_t{o.slots} * o.pair.context <= e::kResidentRowBudget &&
+                  contains(config, "\"http_slots\":{\"value\":" + std::to_string(lanes) + ",\"origin\":\"builtin\"}") &&
+                  contains(config, "\"http_slots_rule\":\"resident row budget / ctx, 1..8\"") &&
+                  contains(config, "\"resident_row_budget\":131072"),
+              "--ctx " + ctx + " serves " + std::to_string(lanes) + " automatic lanes: " + config);
+    }
+    check(e::parse_options(std::vector<std::string>{"--ctx", "65536", "--slots", "1"}).slots == 1U &&
+              e::parse_options(std::vector<std::string>{"--ctx", "32768", "--slots", "8"}).slots == 8U &&
+              e::parse_options(std::vector<std::string>{"--slots", "1", "--ctx", "8192"}).slots == 1U,
+          "--slots N overrides the automatic lanes in either order (--slots 1 is the serial fallback)");
+    check(e::parse_options(std::vector<std::string>{"--tp", "--ctx", "32768"}).slots == 1U &&
+              e::parse_options(std::vector<std::string>{"--tp", "--ctx", "32768"}).tensor_pair,
+          "the tensor layout keeps one lane at any context");
     const auto rejects = [](std::vector<std::string> args, std::string_view reason) {
         try { (void)e::parse_options(args); }
         catch (const std::invalid_argument& error) { return reason == error.what(); }
@@ -115,7 +137,8 @@ void shell_tests(const std::filesystem::path& root) {
                   contains(e::effective_config(off).dump(), "one physical decode row per pass"),
               "--pair-decode-batch off restores the per-lane forward");
         check(!parse({"--slots", "1"}).pair_decode_batch && !parse({"--world", "1"}).pair_decode_batch &&
-                  !parse({"--world", "1", "--slots", "8"}).pair_decode_batch && !parse({"--ctx", "65536"}).pair_decode_batch &&
+                  !parse({"--world", "1", "--slots", "8"}).pair_decode_batch && !parse({"--ctx", "131072"}).pair_decode_batch &&
+                  parse({"--ctx", "65536"}).pair_decode_batch &&
                   parse({"--slots", "2"}).pair_decode_batch && parse({"--ctx", "65536", "--slots", "4"}).pair_decode_batch,
               "one slot, one node and the long-context single slot keep the unpacked route");
         check(parse({"--pair-decode-shape", "auto"}).pair_decode_shape == "auto" &&
@@ -638,6 +661,360 @@ void mixed_round_binding() {
     declines.clear();
 }
 
+// draft_lanes (STRIX_ERNIE_DSPARK_LANES): on by default inside the opt-in lane speculation route with two or more slots
+// and the DSpark arm, on both worlds; off with the switch, without lane speculation, with one slot, with lookup or no
+// drafting; declined by name where the decoded tile changes the rows of a lane pass.
+void draft_lanes_binding() {
+    namespace env = strix::env_arms;
+    auto& declines = strix::profile::process_declines();
+    const auto arms = env::parse("on:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=1+STRIX_ERNIE_DSPARK_LANES=1;"
+                                 "off:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=1+STRIX_ERNIE_DSPARK_LANES=0;"
+                                 "family:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=0+STRIX_ERNIE_DSPARK_LANES=1");
+    const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+    const auto lane_declines = [&] {
+        const auto rows = declines.snapshot();
+        return std::ranges::count_if(rows, [](const auto& row) { return row.lever == "STRIX_ERNIE_DSPARK_LANES"; });
+    };
+    env::apply(arms, arms.arms[0]);
+    declines.clear();
+    for (const auto* world : {"1", "2"}) {
+        for (const auto* slots : {"2", "4", "8"}) {
+            for (const auto* draft : {"auto", "dspark"}) {
+                const auto o = parse({"--world", world, "--slots", slots, "--draft", draft});
+                const auto config = e::effective_config(o).dump();
+                check(o.lane_speculation && o.draft_lanes && contains(config, "\"draft_lanes\":true"),
+                      std::string("LANE_SPEC=1 drafts the lanes together at world ") + world + " C" + slots + ": " + config);
+            }
+        }
+    }
+    check(!parse({"--slots", "1", "--draft", "auto"}).draft_lanes, "one slot has no lane pass");
+    check(!parse({"--slots", "4", "--draft", "lookup"}).draft_lanes, "lookup drafting has no lane pass");
+    check(!parse({"--slots", "4", "--draft", "off"}).draft_lanes, "--draft off has no lane pass");
+    check(lane_declines() == 0, "the admitted launches publish no draft_lanes decline");
+    const auto tiled = parse({"--world", "2", "--slots", "4", "--draft", "auto", "--allow-pending"});
+    check(tiled.pair.decoded_tile && tiled.lane_speculation && !tiled.draft_lanes && lane_declines() == 1,
+          "the decoded tile declines draft_lanes by name");
+    declines.clear();
+    check(parse({"--world", "2", "--slots", "4", "--draft", "auto", "--allow-pending", "--decoded-tile", "0"}).draft_lanes,
+          "without the decoded tile the benchmark opt-in keeps draft_lanes");
+    env::apply(arms, arms.arms[1]);
+    const auto off = parse({"--slots", "4", "--draft", "auto"});
+    check(off.lane_speculation && !off.draft_lanes && contains(e::effective_config(off).dump(), "\"draft_lanes\":false"),
+          "STRIX_ERNIE_DSPARK_LANES=0 keeps one drafter pass per lane");
+    env::apply(arms, arms.arms[2]);
+    const auto family = parse({"--slots", "4", "--draft", "auto"});
+    check(!family.lane_speculation && !family.draft_lanes, "without LANE_SPEC no round drafts its lanes together");
+    check(lane_declines() == 0, "off switches publish no draft_lanes decline");
+    env::restore(arms);
+    declines.clear();
+}
+
+// Host stand-in for the resident pair lanes (ResidentSlots): every lane keeps its own committed context and a decode
+// round packs one row per live lane (decode_slots), like the packed pair round. Records the widest round it saw.
+class LaneFake {
+public:
+    explicit LaneFake(std::uint32_t lanes) : contexts(lanes) {}
+    void allocate_slots(std::uint32_t lanes) { check(lanes == contexts.size(), "lane fake: inconsistent slot plan"); }
+    [[nodiscard]] std::uint32_t max_slot_window() const { return pr::kVerifyRows; }
+    [[nodiscard]] std::uint32_t max_slot_window(std::uint32_t) const { return pr::kVerifyRows; }
+    [[nodiscard]] bool model_ready() const { return false; }
+    [[nodiscard]] bool final_logits_supported() const { return true; }
+    [[nodiscard]] std::uint32_t logit_width() const { return 11U; }
+    void read_slot_logits(std::uint32_t row, std::span<float> out) const {
+        std::ranges::fill(out, -1.0F);
+        out[rows.at(row)] = 100.0F;
+    }
+    void bind_slot(std::uint32_t, std::uint64_t, std::span<const std::uint32_t>) {}
+    std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool first) {
+        if (!first) throw std::logic_error("prompt in one call");
+        contexts.at(lane).assign(prompt.begin(), prompt.end());
+        rows.assign(1U, FakeSlot::next(contexts.at(lane)));
+        return rows.front();
+    }
+    void stage_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
+        auto c = contexts.at(lane);
+        for (std::size_t r = 0; r < ids.size(); ++r) {
+            c.push_back(ids[r]);
+            top[r] = FakeSlot::next(c);
+        }
+        rows.assign(1U, top.back());
+    }
+    void commit_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::uint32_t keep) {
+        contexts.at(lane).insert(contexts.at(lane).end(), ids.begin(), ids.begin() + keep);
+    }
+    void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
+        widest = std::max(widest, lanes.size());
+        round_widths.push_back(lanes.size());
+        rows.clear();
+        for (std::size_t r = 0; r < lanes.size(); ++r) {
+            auto& c = contexts.at(lanes[r]);
+            c.push_back(ids[r]);
+            top[r] = FakeSlot::next(c);
+            rows.push_back(top[r]);
+        }
+    }
+    void release_slot(std::uint32_t lane) { contexts.at(lane).clear(); }
+    void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>& out) { out.clear(); }
+    std::vector<std::vector<std::uint32_t>> contexts;
+    std::vector<std::uint32_t> rows;
+    std::size_t widest = 0;
+    std::vector<std::size_t> round_widths;  // lanes of every decode round, in order
+};
+
+// Multi-slot admission and batching through the shared owner: eight concurrent requests on N resident lanes (the
+// hip_session pair geometry: rows = kVerifyRows, round rows = max(rows, N)) give, request by request, the ids of the
+// single-lane command line path; N >= 2 admits several requests at once and packs their decode rows into one round,
+// N = 1 (the --slots 1 fallback) serves them one at a time with the same ids.
+void multi_slot_tests() {
+    constexpr std::uint32_t kContext = 4096U, kTokens = 24U;
+    std::vector<std::vector<std::uint32_t>> prompts;
+    for (std::uint32_t r = 0; r < 8U; ++r) {
+        std::vector<std::uint32_t> p;
+        for (std::uint32_t i = 0; i < 12U + r; ++i) p.push_back((i * 7U + r * 3U + 1U) % 11U);
+        prompts.push_back(std::move(p));
+    }
+    for (const std::string mode : {"off", "lookup", "auto"}) {
+        std::vector<std::vector<std::uint32_t>> reference;
+        for (const auto& p : prompts) reference.push_back(cli_ids(p, kTokens, mode, kContext));
+        for (const std::uint32_t lanes : {1U, 4U, 8U}) {
+            auto owned = std::make_unique<LaneFake>(lanes);
+            auto* const fake = owned.get();
+            const auto rows = pr::kVerifyRows;
+            auto backend = std::make_unique<sv::FixedKvCohort<LaneFake>>(std::move(owned), kContext, rows, lanes,
+                sv::FixedKvCohort<LaneFake>::PrefillPolicy{}, std::max(rows, lanes));
+            backend->bind_lanes(std::make_unique<pr::PairDraft<LaneFake>>(*fake, mode));
+            e::LeaderAssets assets;
+            assets.backend = std::move(backend);
+            assets.config = pr::cohort_config(kContext, mode, pr::kVerifyRows - 1U, lanes, false);
+            e::CohortOwner owner(assets);
+            sv::ApiConfig api;
+            owner.session().configure_api(api);
+            check(api.http_slots == lanes, "the shared owner publishes the resident lanes as http_slots (" + mode + ")");
+            std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+            for (const auto& p : prompts) {
+                sv::GenerationJob job;
+                job.prompt = p;
+                job.max_tokens = kTokens;
+                auto ticket = owner.queue().submit(job);
+                check(bool(ticket), "queue admits concurrent request");
+                if (ticket) tickets.push_back(std::move(ticket));
+            }
+            std::uint64_t most_running = 0;
+            for (unsigned step = 0; step < 100000U; ++step) {
+                const auto q = owner.queue().snapshot();
+                most_running = std::max<std::uint64_t>(most_running, q.running);
+                if (q.running == 0 && q.queued == 0) break;
+                owner.session().runtime().step(false);
+            }
+            check(tickets.size() == prompts.size(), "all concurrent requests admitted");
+            for (std::size_t r = 0; r < tickets.size(); ++r) {
+                bool done = false;
+                const auto ids = tickets[r]->wait(std::chrono::milliseconds(0), done, false);
+                check(done && tickets[r]->error().empty() && ids == reference[r],
+                      "lanes " + std::to_string(lanes) + " draft " + mode + ": request " + std::to_string(r) +
+                          " keeps the single-lane ids " + tickets[r]->error());
+            }
+            if (lanes == 1U) check(fake->widest <= 1U, "--slots 1 serves one request at a time (" + mode + ")");
+            else check(fake->widest >= 2U && fake->widest <= lanes,
+                       "lanes " + std::to_string(lanes) + " pack concurrent decode rows into one round (" + mode +
+                           "): widest " + std::to_string(fake->widest) + ", running " + std::to_string(most_running));
+        }
+    }
+}
+
+struct StatusWriter final : sv::HttpResponseWriter {
+    int status = 0;
+    std::string body;
+    void send(int code, std::string_view, std::string_view text,
+              const std::vector<std::pair<std::string, std::string>>&) override {
+        status = code;
+        body = text;
+    }
+    bool begin_stream(int, std::string_view, const std::vector<std::pair<std::string, std::string>>&) override {
+        return false;
+    }
+    bool write(std::string_view) override { return false; }
+    void end_stream() override {}
+    bool client_gone() const override { return false; }
+};
+
+// C1 / C2 / C4 / C8 on the default served geometry (kCohortSlots resident lanes of the layer pair: rows = kVerifyRows,
+// round rows = max(rows, lanes), as hip_session binds it). The capacity the route publishes (http_slots and the status
+// route's capacity.slots_total, which the replica router reads) is the resident lane count. C concurrent requests are
+// admitted together and every decode round carries one row per live lane: with C clients the rounds reach width C and
+// the request set finishes in about one request's worth of rounds (not C of them, as a serialized owner would). Each
+// request still returns the ids of the single-lane command line path, with and without lone-lane speculation.
+void concurrency_level_tests() {
+    constexpr std::uint32_t kContext = 4096U, kTokens = 32U, kLanes = e::kCohortSlots;
+    for (const std::string mode : {"off", "auto"}) {
+        for (const std::uint32_t clients : {1U, 2U, 4U, 8U}) {
+            const auto label = "C" + std::to_string(clients) + " draft " + mode;
+            std::vector<std::vector<std::uint32_t>> prompts, reference;
+            for (std::uint32_t r = 0; r < clients; ++r) {
+                std::vector<std::uint32_t> p;
+                for (std::uint32_t i = 0; i < 16U; ++i) p.push_back((i * 5U + r * 7U + 2U) % 11U);
+                reference.push_back(cli_ids(p, kTokens, mode, kContext));
+                prompts.push_back(std::move(p));
+            }
+            auto owned = std::make_unique<LaneFake>(kLanes);
+            auto* const fake = owned.get();
+            const auto rows = pr::kVerifyRows;
+            auto backend = std::make_unique<sv::FixedKvCohort<LaneFake>>(std::move(owned), kContext, rows, kLanes,
+                sv::FixedKvCohort<LaneFake>::PrefillPolicy{}, std::max(rows, kLanes));
+            backend->bind_lanes(std::make_unique<pr::PairDraft<LaneFake>>(*fake, mode));
+            e::LeaderAssets assets;
+            assets.backend = std::move(backend);
+            assets.config = pr::cohort_config(kContext, mode, pr::kVerifyRows - 1U, kLanes, false);
+            e::CohortOwner owner(assets);
+            sv::ApiConfig api;
+            owner.session().configure_api(api);
+            check(api.http_slots == kLanes && !api.status_slots, label + ": http_slots is the resident lane count");
+            {
+                sv::ApiService service(api, std::shared_ptr<const sv::BpeTokenizer>{}, owner.queue(),
+                                       assets.backend->max_positions(), false);
+                sv::HttpRequest request;
+                request.method = "GET";
+                request.path = "/api/status";
+                StatusWriter out;
+                service.handle(request, out);
+                const auto state = sv::replica_state_from_status(out.body);
+                check(out.status == 200 && state && state->capacity.slots_total == kLanes,
+                      label + ": the status route publishes the resident lanes: " + out.body);
+            }
+            std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+            for (const auto& p : prompts) {
+                sv::GenerationJob job;
+                job.prompt = p;
+                job.max_tokens = kTokens;
+                auto ticket = owner.queue().submit(job);
+                check(bool(ticket), label + ": queue admits the concurrent request");
+                if (ticket) tickets.push_back(std::move(ticket));
+            }
+            std::uint64_t most_running = 0;
+            for (unsigned step = 0; step < 100000U; ++step) {
+                const auto q = owner.queue().snapshot();
+                most_running = std::max<std::uint64_t>(most_running, q.running);
+                if (q.running == 0 && q.queued == 0) break;
+                owner.session().runtime().step(false);
+            }
+            check(tickets.size() == clients && most_running == clients,
+                  label + ": every client runs at once, running " + std::to_string(most_running));
+            for (std::size_t r = 0; r < tickets.size(); ++r) {
+                bool done = false;
+                const auto ids = tickets[r]->wait(std::chrono::milliseconds(0), done, false);
+                check(done && tickets[r]->error().empty() && ids == reference[r],
+                      label + ": request " + std::to_string(r) + " keeps the single-lane ids " + tickets[r]->error());
+            }
+            const auto& widths = fake->round_widths;
+            const auto full = static_cast<std::size_t>(std::ranges::count(widths, std::size_t{clients}));
+            std::size_t decoded = 0;
+            for (const auto w : widths) decoded += w;
+            if (clients >= 2U) {
+                // Lone-lane speculation (auto) drafts only while one lane is live: C >= 2 rounds are packed decode. The
+                // pair prefills one prompt per step (ernie-pair-single-prompt-executor), so lanes join and leave one
+                // round apart: kTokens - 1 + C rounds in all, of which kTokens - 1 - C carry every client.
+                check(fake->widest == clients && full + clients + 1U >= kTokens,
+                      label + ": all clients advance together in packed rounds: widest " + std::to_string(fake->widest) +
+                          ", full-width rounds " + std::to_string(full) + " of " + std::to_string(widths.size()));
+                check(widths.size() <= std::size_t{kTokens} + clients,
+                      label + ": the set needs about one request's rounds, not one per client: " +
+                          std::to_string(widths.size()) + " rounds");
+            }
+            if (mode == "off") {
+                check(decoded + clients == std::size_t{clients} * kTokens,
+                      label + ": one decode row per generated token after the prefill's: " + std::to_string(decoded));
+                if (clients == 1U) check(fake->widest == 1U, label + ": a lone client decodes one row per round");
+            }
+        }
+    }
+}
+
+// The --draft exactness contract: every draft mode returns the ids of --draft off (greedy), on the command line path and
+// on the served path, at every draft depth.
+void draft_exactness_tests() {
+    const std::vector<std::uint32_t> prompt{2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9, 0, 4, 5};
+    const auto off = cli_ids(prompt, 40U, "off", 4096U);
+    for (const std::string mode : {"auto", "lookup", "dspark"}) {
+        check(cli_ids(prompt, 40U, mode, 4096U) == off, "cli --draft " + mode + " = --draft off");
+        unsigned windows = 0;
+        for (const auto depth : {1U, 3U, pr::kVerifyRows - 1U})
+            check(served_ids(prompt, 40U, mode, 4096U, windows, depth) == off,
+                  "served --draft " + mode + " depth " + std::to_string(depth) + " = --draft off");
+    }
+    // The default arm is auto; --no-mtp and --draft off both resolve to target-only decode.
+    const auto defaults = e::parse_options(std::vector<std::string>{});
+    check(defaults.pair.draft == "auto" && pr::draft_mode(defaults.pair, nullptr) == "auto", "--draft auto is the default");
+    check(pr::draft_mode(e::parse_options(std::vector<std::string>{"--no-mtp"}).pair, nullptr) == "off" &&
+              pr::draft_mode(e::parse_options(std::vector<std::string>{"--draft", "off"}).pair, nullptr) == "off",
+          "--no-mtp and --draft off select target-only decode");
+}
+
+// The shell's --profile with the real registry (presets.native_resolution.hip): the word before `--` reaches the ERNIE
+// parser once, legacy family options keep their meaning beside it, and a second --profile is refused by name.
+void real_registry_profile_tests(const std::filesystem::path& repo) {
+    if (!std::filesystem::exists(repo / "models" / "registry.toml")) return;
+    sv::ServiceFactories host;
+    e::install_session_service(host, {});
+    const std::string r = repo.string(), model = "ernie-5.5-flash-preview";
+    const auto run = [&](std::vector<std::string> shell, std::vector<std::string> family) {
+        std::vector<std::string> argv{"serve", "--registry-root", r, "--model", model};
+        argv.insert(argv.end(), shell.begin(), shell.end());
+        argv.emplace_back("--");
+        argv.insert(argv.end(), family.begin(), family.end());
+        return invoke(argv, host);
+    };
+    for (const std::string tier : {"exact", "fast", "turbo"}) {
+        // No family arguments: the shell prints the model preset it resolved (no engine inspection).
+        const auto preset = run({"--profile", tier, "--print-effective-config"}, {});
+        check(preset.code == 0 && contains(preset.out, "\"profile\":\"" + tier + "\""),
+              "strix-serve --profile " + tier + " prints its model preset: " + preset.out + preset.error);
+        // With family arguments the word reaches the ERNIE resolver (native resolution appends it once).
+        const auto shell = run({"--profile", tier, "--print-effective-config"}, {"--rank", "0"});
+        check(shell.code == 0 && contains(shell.out, "\"tier\":\"" + tier + "\""),
+              "strix-serve --profile " + tier + " reaches the ERNIE resolver: " + shell.out + shell.error);
+        const auto family = run({}, {"--profile", tier, "--print-effective-config"});
+        check(family.code == 0 && contains(family.out, "\"tier\":\"" + tier + "\""),
+              "-- --profile " + tier + " (family spelling) still resolves: " + family.out + family.error);
+    }
+    const auto legacy = run({"--profile", "fast", "--print-effective-config"},
+                            {"--no-mtp", "--ctx", "32768", "--slots", "4", "--greedy-id-only", "0",
+                             "--pair-decode-batch", "on", "--max-tokens", "128"});
+    check(legacy.code == 0 && contains(legacy.out, "\"tier\":\"fast\"") &&
+              contains(legacy.out, "\"http_slots\":{\"value\":4,\"origin\":\"cli\"}") &&
+              contains(legacy.out, "\"draft\":{\"value\":\"off\"") && contains(legacy.out, "\"greedy_scores\":\"full scores\""),
+          "shell --profile fast keeps the legacy family flags: " + legacy.out + legacy.error);
+    const auto fast_default = run({"--profile", "fast", "--print-effective-config"}, {"--rank", "0"});
+    check(fast_default.code == 0 && contains(fast_default.out, "\"decoded_tile\":false"),
+          "FAST keeps decoded_tile pending (provisional) until its gate v2 receipt: " + fast_default.out);
+    const auto tile = run({"--profile", "fast", "--print-effective-config"}, {"--decoded-tile", "1"});
+    check(tile.code == 0 && contains(tile.out, "\"decoded_tile\":true"),
+          "--profile fast admits an explicit --decoded-tile 1: " + tile.out + tile.error);
+    const auto twice = run({"--profile", "fast"}, {"--profile", "fast", "--print-effective-config"});
+    check(twice.code == 2 && contains(twice.error, "--profile"), "a second --profile is refused by name: " + twice.error);
+    // The serving path (no inspection): shell placement admission, the ERNIE parser and the loader see one tier word.
+    e::Options seen;
+    sv::ServiceFactories fake;
+    e::install_session_service(fake, [&](const e::Options& o, const strix::TokenSamplerOptions&) {
+        seen = o;
+        e::SessionAssets assets;
+        assets.follow = [] { return 7; };
+        return assets;
+    });
+    for (const std::string tier : {"", "exact", "fast", "turbo"}) {
+        std::vector<std::string> argv{"serve", "--registry-root", r, "--model", model};
+        if (!tier.empty()) argv.insert(argv.end(), {"--profile", tier});
+        argv.insert(argv.end(), {"--asset", "/rank1", "--", "--rank", "1", "--slots", "4", "--no-mtp"});
+        const auto served = invoke(argv, fake);
+        const auto want = tier.empty() ? std::string("fast") : tier;
+        check(served.code == 7 && seen.pair.rank == 1U && seen.pair.model == "/rank1" && seen.slots == 4U &&
+                  pr::draft_mode(seen.pair, nullptr) == "off" &&
+                  std::string(strix::profile::name(seen.pair.product.profile)) == (want == "exact" ? "default" : want),
+              "strix-serve --profile " + (tier.empty() ? std::string("(default)") : tier) + " serves the ERNIE route: " +
+                  std::to_string(served.code) + " " + served.error + " tier " +
+                  std::string(strix::profile::name(seen.pair.product.profile)));
+    }
+}
+
 void parity_tests() {
     const std::vector<std::uint32_t> prompt{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2, 3, 8, 4};
     for (const std::string mode : {"off", "lookup", "auto"}) {
@@ -652,7 +1029,7 @@ void parity_tests() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto root = std::filesystem::temp_directory_path() / "strix-ernie-serve-tests";
         std::error_code ignored;
@@ -662,6 +1039,11 @@ int main() {
         served_score_demand();
         prefill_identity_binding();
         mixed_round_binding();
+        draft_lanes_binding();
+        multi_slot_tests();
+        concurrency_level_tests();
+        draft_exactness_tests();
+        if (argc > 1) real_registry_profile_tests(argv[1]);
         std::filesystem::remove_all(root, ignored);
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: exception " << ex.what() << '\n';

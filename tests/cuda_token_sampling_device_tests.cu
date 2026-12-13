@@ -36,8 +36,10 @@ void cuda_resident_cases() {
     std::array<std::unique_ptr<TokenSampler>, lanes> samplers{}, singletons{};
     for (unsigned lane = 0U; lane < lanes; ++lane) {
         TokenSamplingPolicy policy;
-        policy.temperature = lane < lanes / 2U ? 0.8F : 0.0F;
-        policy.top_k = 16U;
+        // TokenSampler requires positive temperature. A singleton top-k
+        // keeps the greedy half deterministic, including ties.
+        policy.temperature = 0.8F;
+        policy.top_k = lane % 2U == 0U ? 16U : 1U;
         policy.seed = 731U + lane;
         const TokenSamplerOptions options{.acceptance = SampledAcceptance::coupled, .request_identity = lane + 1U};
         samplers[lane] = std::make_unique<TokenSampler>(policy, options);
@@ -51,8 +53,15 @@ void cuda_resident_cases() {
         rows[lane] = {address, 79U + lane, nullptr};
         groups[lane] = {samplers[lane].get(), std::span(&rows[lane], 1U)};
     }
-    CudaTokenSamplerDevice batch(vocabulary, lanes), singleton(vocabulary, 1U);
-    const auto actual = batch.decide(groups, stream.get());
+    // The device sampler admits up to 16 live rows per batch. Cover all
+    // 64 final rows of the padded M512 score buffer in mixed batches.
+    constexpr unsigned batch_rows = 16U;
+    CudaTokenSamplerDevice batch(vocabulary, batch_rows), singleton(vocabulary, 1U);
+    std::vector<TokenDecision> actual;
+    for (unsigned first = 0; first < lanes; first += batch_rows) {
+        const auto part = batch.decide(std::span(groups).subspan(first, batch_rows), stream.get());
+        actual.insert(actual.end(), part.begin(), part.end());
+    }
     if (actual.size() != lanes) throw std::runtime_error("M512 sampled extent");
     for (unsigned lane = 0U; lane < lanes; ++lane) {
         const auto expected = singleton.decide(*singletons[lane], groups[lane].rows, stream.get());

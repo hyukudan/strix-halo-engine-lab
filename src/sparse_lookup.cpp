@@ -1,6 +1,7 @@
 #include "strix/sparse_lookup.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <list>
 #include <stdexcept>
@@ -46,27 +47,37 @@ SparseLookupPlan build_sparse_lookup_plan(
         checked_mul(plan.requests, request.row_bytes);
     plan.cache_capacity_rows = request.cache_capacity_rows;
 
-    std::unordered_set<std::uint64_t> unique;
-    unique.reserve(request.row_ids.size());
-
     for (const auto row : request.row_ids) {
-        if (row >= request.table_rows) {
-            throw std::invalid_argument(
-                "sparse lookup row is outside the table");
-        }
-        unique.insert(row);
+        if (row >= request.table_rows)
+            throw std::invalid_argument("sparse lookup row is outside the table");
     }
 
-    plan.unique_rows =
-        static_cast<std::uint64_t>(unique.size());
+    // Decode gathers are small enough to sort and deduplicate in-place. Keep
+    // the hash pass for large, highly repetitive requests. Cache accounting
+    // below always receives the original request order, including duplicates.
+    std::array<std::uint64_t, 64> local;
+    std::vector<std::uint64_t> large;
+    std::span<std::uint64_t> sorted;
+    if (request.row_ids.size() <= local.size()) {
+        sorted = std::span(local).first(request.row_ids.size());
+        std::copy(request.row_ids.begin(), request.row_ids.end(), sorted.begin());
+        std::sort(sorted.begin(), sorted.end());
+        sorted = sorted.first(static_cast<std::size_t>(std::unique(sorted.begin(), sorted.end()) - sorted.begin()));
+        plan.runs.reserve(sorted.size());
+        plan.io_plan.reserve(sorted.size());
+    } else {
+        std::unordered_set<std::uint64_t> unique;
+        unique.reserve(request.row_ids.size());
+        unique.insert(request.row_ids.begin(), request.row_ids.end());
+        large.assign(unique.begin(), unique.end());
+        std::sort(large.begin(), large.end());
+        sorted = large;
+    }
+    plan.unique_rows = static_cast<std::uint64_t>(sorted.size());
     plan.duplicate_requests =
         plan.requests - plan.unique_rows;
     plan.unique_bytes =
         checked_mul(plan.unique_rows, request.row_bytes);
-
-    std::vector<std::uint64_t> sorted(
-        unique.begin(), unique.end());
-    std::sort(sorted.begin(), sorted.end());
 
     if (!sorted.empty()) {
         std::uint64_t run_first = sorted.front();
@@ -139,9 +150,7 @@ SparseLookupPlan build_sparse_lookup_plan(
     plan.io_waves =
         plan.io_operations == 0
             ? 0
-            : (plan.io_operations +
-               plan.max_inflight_ios - 1ULL) /
-                  plan.max_inflight_ios;
+            : 1U + (plan.io_operations - 1U) / plan.max_inflight_ios;
 
     if (request.cache_capacity_rows != 0) {
         using Lru = std::list<std::uint64_t>;

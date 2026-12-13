@@ -10,13 +10,14 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#include "cpu/arch/avx2/routed_expert_avx2.hpp"
 #include "core/host_lane.hpp"
 #include "strix/env_flags.hpp"
 #if defined(__linux__)
@@ -34,6 +35,11 @@
 #define STRIX_PAUSE() _mm_pause()
 #elif defined(__x86_64__) || defined(__i386__)
 #define STRIX_PAUSE() __builtin_ia32_pause()
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#define STRIX_PAUSE() __yield()
+#elif defined(__aarch64__)
+#define STRIX_PAUSE() __asm__ volatile("yield")
 #else
 #define STRIX_PAUSE() std::this_thread::yield()
 #endif
@@ -52,7 +58,7 @@ u32 b_of(float f) noexcept { u32 b; std::memcpy(&b, &f, 4); return b; }
 bool finite(float x) noexcept { return (b_of(x) & 0x7f800000U) != 0x7f800000U; }
 
 constexpr u32 kGateItemOutputs = 32;  // phase 1 item = one 32-output group (= one h quantization group)
-constexpr u32 kDownItemOutputs = 16;  // phase 2 item = this many hidden outputs of one expert
+constexpr std::size_t kAlignment = 128;  // also separates independently written counters on wide cache lines
 
 std::vector<u32> read_u32_file(const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -188,6 +194,37 @@ void validate_formats(const LayerWeights& weights) {
 unsigned gate_index(GateFormat format) { return format == GateFormat::q5_k ? 1U : 0U; }
 unsigned down_index(DownFormat format) { return format == DownFormat::q8_0 ? 1U : 0U; }
 
+void validate_job(const Job& j, std::vector<std::uint64_t>& destinations) {
+    const auto& w = j.weights;
+    validate_formats(w);
+    const auto [hidden, ffn] = w.shape;
+    if (!hidden || hidden % 256 || !ffn || ffn % 128)
+        throw std::invalid_argument("routed-expert widths must be positive multiples of 256 and 128");
+    if (!j.rows || !j.assignments || !j.rawdots || !j.status || !w.gate || !w.up || !w.down)
+        throw std::invalid_argument("routed-expert job has a null operand");
+
+    constexpr auto max_bytes = std::numeric_limits<std::size_t>::max();
+    const auto gate_limit = max_bytes / ffn / (hidden / 256) / detail::kGateBlockBytes[gate_index(w.gate_format)];
+    const auto down_limit = max_bytes / hidden / (ffn / 32) / detail::kDownBlockBytes[down_index(w.down_format)];
+    const auto stride = j.rawdot_row_stride;
+    destinations.clear();
+    destinations.reserve(j.count);
+    for (u32 a = 0; a < j.count; ++a) {
+        const auto& as = j.assignments[a];
+        const auto end = (std::uint64_t{as.slot} + 1U) * hidden;
+        if (as.row >= j.row_count || as.expert >= j.expert_count || as.expert >= std::min(gate_limit, down_limit) ||
+            end > stride || stride > max_bytes / sizeof(float) || as.row > (max_bytes / sizeof(float) - end) / stride)
+            throw std::invalid_argument("routed-expert assignment outside the layer or output row");
+        const auto& x = j.rows[as.row];
+        if (!x.codes || !x.deltas || !x.sums) throw std::invalid_argument("routed-expert row has a null operand");
+        destinations.push_back((std::uint64_t{as.row} << 32U) | as.slot);
+    }
+    if (!std::is_sorted(destinations.begin(), destinations.end()))
+        std::sort(destinations.begin(), destinations.end());
+    if (std::adjacent_find(destinations.begin(), destinations.end()) != destinations.end())
+        throw std::invalid_argument("routed-expert duplicate output slot");
+}
+
 std::size_t gate_row_offset(const LayerWeights& w, u32 expert, u32 o) {
     const u32 blocks = w.shape.hidden / 256;
     return (static_cast<std::size_t>(expert) * w.shape.ffn + o) * blocks * detail::kGateBlockBytes[gate_index(w.gate_format)];
@@ -216,6 +253,30 @@ const Kernels& scalar_kernels() noexcept {
         return t;
     }();
     return k;
+}
+
+const Kernels* select_kernels(Kernel kernel) noexcept {
+    if (kernel == Kernel::scalar) return &scalar_kernels();
+    const bool automatic = kernel == Kernel::automatic;
+#if defined(_M_X64) || defined(__x86_64__)
+    const auto c = caps();
+    if (c.avx2 && c.f16c) {
+        if ((automatic || kernel == Kernel::avx512_vnni) && c.avx512f && c.avx512bw && c.avx512vnni)
+            if (const auto* k = arch::avx512::vnni_kernels()) return k;
+        if ((automatic || kernel == Kernel::avx_vnni) && c.avx_vnni)
+            if (const auto* k = arch::avx2::vnni_kernels()) return k;
+        if (automatic || kernel == Kernel::avx2) return arch::avx2::expert_kernels();
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const auto c = caps();
+    if (c.neon) {
+#if defined(STRIX_CPU_ARM_DOTPROD)
+        if ((automatic || kernel == Kernel::dotprod) && c.dotprod) return arch::neon::dotprod_kernels();
+#endif
+        if (automatic || kernel == Kernel::neon) return arch::neon::expert_kernels();
+    }
+#endif
+    return automatic ? &scalar_kernels() : nullptr;
 }
 }  // namespace detail
 
@@ -260,7 +321,8 @@ float Gfx1151Exp::expf(float x) const noexcept {
 void reference_run(const Job& job, const Gfx1151Exp& exp) {
     if (job.count == 0) return;
     const LayerWeights& w = job.weights;
-    validate_formats(w);
+    std::vector<std::uint64_t> destinations;
+    validate_job(job, destinations);
     const u32 hidden = w.shape.hidden, ffn = w.shape.ffn, blocks = hidden / 256, groups = ffn / 32;
     const detail::Kernels& k = detail::scalar_kernels();
     std::vector<i8> hc(static_cast<std::size_t>(job.count) * ffn);
@@ -364,6 +426,30 @@ unsigned pin_expert_workers(std::vector<std::thread>& workers, const std::vector
 #if defined(_MSC_VER)
 #pragma warning(disable : 4324)  // cache-line aligned counters pad the struct on purpose
 #endif
+namespace {
+// Retain capacity across jobs and align both the base and each assignment. A
+// shorter verification window must not zero or reallocate a previous high-water mark.
+template <class T>
+struct ScratchRows {
+    std::vector<T> buffer;
+    std::size_t stride = 0;
+    T* first = nullptr;
+
+    void prepare(u32 count, u32 width) {
+        constexpr std::size_t elements = kAlignment / sizeof(T);
+        stride = (width + elements - 1) / elements * elements;
+        if (count > (buffer.max_size() - elements) / stride) throw std::length_error("routed-expert scratch overflow");
+        const auto size = count * stride;
+        if (buffer.size() < size + elements) buffer.resize(size + elements);
+        void* p = buffer.data();
+        auto space = buffer.size() * sizeof(T);
+        first = static_cast<T*>(std::align(kAlignment, size * sizeof(T), p, space));
+    }
+
+    T* operator[](u32 index) const noexcept { return first + index * stride; }
+};
+}  // namespace
+
 struct Executor::Impl {
     unsigned nthreads = 1, l3_workers = 0;
     const Gfx1151Exp& exp;
@@ -379,27 +465,25 @@ struct Executor::Impl {
 
     // prepared job (read-only while participants run)
     const Job* job = nullptr;
-    u32 hidden = 0, ffn = 0, blocks = 0, groups = 0, n_experts = 0, n1 = 0, n2 = 0;
+    u32 hidden = 0, blocks = 0, groups = 0;
+    detail::ClaimShape claims{};
+    std::size_t n1 = 0, n2 = 0;
+    std::vector<std::uint64_t> destinations;
     std::vector<u32> order, ex_id, ex_begin;                 // order: assignment indices grouped by expert
     std::vector<const RowA8*> row_ptr;                       // by order position
     std::vector<const i8*> c_ptr;
     std::vector<const float*> d_ptr;
     std::vector<const i32*> s_ptr;
-    std::vector<i8> hcodes;
-    std::vector<float> hdelta;
-    std::vector<i32> hsum;
-    alignas(64) std::atomic<u32> next1{0};
-    alignas(64) std::atomic<u32> done1{0};
-    alignas(64) std::atomic<u32> next2{0};
-    alignas(64) std::atomic<u32> done2{0};
-    alignas(64) std::atomic<bool> bad{false};
+    ScratchRows<i8> hcodes;
+    ScratchRows<float> hdelta;
+    ScratchRows<i32> hsum;
+    alignas(kAlignment) std::atomic<std::size_t> next1{0};
+    alignas(kAlignment) std::atomic<std::size_t> done1{0};
+    alignas(kAlignment) std::atomic<std::size_t> next2{0};
+    alignas(kAlignment) std::atomic<bool> bad{false};
 
-    Impl(unsigned t, const Gfx1151Exp& e, bool simd) : nthreads(t ? t : 1), exp(e) {
-        kern = &detail::scalar_kernels();
-        const auto usable = caps();
-        if (select_isa(usable, {simd && usable.f16c, false}) == Isa::avx2) {
-            if (const detail::Kernels* k = arch::avx2::expert_kernels()) kern = k;
-        }
+    Impl(unsigned t, const Gfx1151Exp& e, Kernel kernel) : nthreads(t ? t : 1), exp(e), kern(detail::select_kernels(kernel)) {
+        if (!kern) throw std::invalid_argument("routed-expert kernel unavailable on this host");
         // Read topology before starting joinable threads. A failure here can then unwind normally.
 #if defined(__linux__)
         const auto domains = requested_expert_l3_domains(nthreads);
@@ -453,39 +537,52 @@ struct Executor::Impl {
     }
 
     void prepare(const Job& j) {
+        validate_job(j, destinations);
         job = &j;
-        const LayerWeights& w = j.weights;
-        hidden = w.shape.hidden; ffn = w.shape.ffn; blocks = hidden / 256; groups = ffn / 32;
+        const auto shape = j.weights.shape;
+        hidden = shape.hidden;
+        blocks = hidden / 256;
+        groups = shape.ffn / 32;
         const u32 n = j.count;
         order.resize(n); row_ptr.resize(n); c_ptr.resize(n); d_ptr.resize(n); s_ptr.resize(n);
-        hcodes.resize(static_cast<std::size_t>(n) * ffn);
-        hdelta.resize(static_cast<std::size_t>(n) * groups);
-        hsum.resize(static_cast<std::size_t>(n) * groups);
+        hcodes.prepare(n, shape.ffn);
+        hdelta.prepare(n, groups);
+        hsum.prepare(n, groups);
         ex_id.clear(); ex_begin.clear();
-        // group by expert, stable (first-seen expert order, assignment order inside an expert)
-        std::vector<u32>& idx = order;
-        for (u32 a = 0; a < n; ++a) idx[a] = a;
-        std::stable_sort(idx.begin(), idx.end(), [&](u32 x, u32 y) { return j.assignments[x].expert < j.assignments[y].expert; });
+        ex_id.reserve(n);
+        ex_begin.reserve(static_cast<std::size_t>(n) + 1);
+        // Tie-break on original position to preserve assignment order without a stable-sort buffer.
+        std::iota(order.begin(), order.end(), 0U);
+        const auto before = [&](u32 x, u32 y) {
+            const u32 a = j.assignments[x].expert, b = j.assignments[y].expert;
+            return a == b ? x < y : a < b;
+        };
+        if (!std::is_sorted(order.begin(), order.end(), before)) std::sort(order.begin(), order.end(), before);
         for (u32 p = 0; p < n; ++p) {
-            const Assignment& as = j.assignments[idx[p]];
-            if (p == 0 || as.expert != j.assignments[idx[p - 1]].expert) { ex_id.push_back(as.expert); ex_begin.push_back(p); }
+            const auto& as = j.assignments[order[p]];
+            if (ex_id.empty() || as.expert != ex_id.back()) {
+                ex_id.push_back(as.expert);
+                ex_begin.push_back(p);
+            }
             row_ptr[p] = &j.rows[as.row];
-            c_ptr[p] = hcodes.data() + static_cast<std::size_t>(p) * ffn;
-            d_ptr[p] = hdelta.data() + static_cast<std::size_t>(p) * groups;
-            s_ptr[p] = hsum.data() + static_cast<std::size_t>(p) * groups;
+            c_ptr[p] = hcodes[p];
+            d_ptr[p] = hdelta[p];
+            s_ptr[p] = hsum[p];
         }
         ex_begin.push_back(n);
-        n_experts = static_cast<u32>(ex_id.size());
-        n1 = n_experts * groups;
-        n2 = n_experts * (hidden / kDownItemOutputs);
-        next1.store(0, std::memory_order_relaxed); done1.store(0, std::memory_order_relaxed);
-        next2.store(0, std::memory_order_relaxed); done2.store(0, std::memory_order_relaxed);
+        claims = detail::claim_shape(shape, static_cast<u32>(ex_id.size()), nthreads);
+        n1 = ex_id.size() * groups;
+        n2 = ex_id.size() * (hidden / claims.down_outputs);
+        next1.store(0, std::memory_order_relaxed);
+        done1.store(0, std::memory_order_relaxed);
+        next2.store(0, std::memory_order_relaxed);
         bad.store(false, std::memory_order_relaxed);
     }
 
-    void gate_item(u32 item) {
+    void gate_item(std::size_t item) {
         const LayerWeights& w = job->weights;
-        const u32 e = item / groups, grp = item % groups, expert = ex_id[e];
+        const auto e = item / groups;
+        const u32 grp = static_cast<u32>(item % groups), expert = ex_id[e];
         const u32 begin = ex_begin[e], count = ex_begin[e + 1] - begin;
         const unsigned gf = gate_index(w.gate_format);
         float g[detail::kMaxAssign][kGateItemOutputs], u[detail::kMaxAssign][kGateItemOutputs];
@@ -500,8 +597,7 @@ struct Executor::Impl {
             }
             for (u32 a = 0; a < na; ++a) {
                 const u32 p = first + a;
-                if (!swiglu_quantize(exp, g[a], u[a], hcodes.data() + static_cast<std::size_t>(p) * ffn + grp * 32,
-                                     &hdelta[static_cast<std::size_t>(p) * groups + grp], &hsum[static_cast<std::size_t>(p) * groups + grp])) {
+                if (!swiglu_quantize(exp, g[a], u[a], hcodes[p] + grp * 32, hdelta[p] + grp, hsum[p] + grp)) {
                     bad.store(true, std::memory_order_relaxed);
                     or_status(job->status + job->assignments[order[p]].row, kNonfinite);
                 }
@@ -509,15 +605,16 @@ struct Executor::Impl {
         }
     }
 
-    void down_item(u32 item) {
+    void down_item(std::size_t item) {
         const LayerWeights& w = job->weights;
-        const u32 per = hidden / kDownItemOutputs;
-        const u32 e = item / per, o0 = (item % per) * kDownItemOutputs, expert = ex_id[e];
+        const u32 per = hidden / claims.down_outputs;
+        const auto e = item / per;
+        const u32 o0 = static_cast<u32>(item % per) * claims.down_outputs, expert = ex_id[e];
         const u32 begin = ex_begin[e], count = ex_begin[e + 1] - begin;
         const unsigned df = down_index(w.down_format);
         for (u32 c0 = 0; c0 < count; c0 += detail::kMaxAssign) {
             const u32 na = std::min(detail::kMaxAssign, count - c0), first = begin + c0;
-            for (u32 l = 0; l < kDownItemOutputs; ++l) {
+            for (u32 l = 0; l < claims.down_outputs; ++l) {
                 const u32 o = o0 + l;
                 float t[detail::kMaxAssign];
                 kern->down[df](w.down + down_row_offset(w, expert, o), groups, &c_ptr[first], &d_ptr[first], &s_ptr[first], na, t);
@@ -530,12 +627,17 @@ struct Executor::Impl {
     }
 
     void participate() {
+        std::size_t completed = 0;
         for (;;) {
-            const u32 i = next1.fetch_add(1, std::memory_order_relaxed);
-            if (i >= n1) break;
-            gate_item(i);
-            done1.fetch_add(1, std::memory_order_release);
+            if (next1.load(std::memory_order_relaxed) >= n1) break;
+            const auto first = next1.fetch_add(claims.gate_groups, std::memory_order_relaxed);
+            if (first >= n1) break;
+            for (u32 g = 0; g < claims.gate_groups; ++g) gate_item(first + g);
+            completed += claims.gate_groups;
         }
+        // One release per active participant. All modifications are RMWs, so the acquire
+        // of the final total observes every gate result, including any non-finite status.
+        if (completed) done1.fetch_add(completed, std::memory_order_release);
         unsigned spins = 0;
         while (done1.load(std::memory_order_acquire) < n1) {
             STRIX_PAUSE();
@@ -543,39 +645,42 @@ struct Executor::Impl {
         }
         if (bad.load(std::memory_order_relaxed)) return;
         for (;;) {
-            const u32 i = next2.fetch_add(1, std::memory_order_relaxed);
+            if (next2.load(std::memory_order_relaxed) >= n2) break;
+            const auto i = next2.fetch_add(1, std::memory_order_relaxed);
             if (i >= n2) break;
             down_item(i);
-            done2.fetch_add(1, std::memory_order_release);
         }
     }
 
     void run(const Job& j) {
         if (j.count == 0) return;
-        validate_formats(j.weights);
         prepare(j);
+        if (workers.empty()) {
+            for (std::size_t i = 0; i < n1; ++i) gate_item(i);
+            if (!bad.load(std::memory_order_relaxed))
+                for (std::size_t i = 0; i < n2; ++i) down_item(i);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(m);
             job_active = true;
             gen.fetch_add(1, std::memory_order_release);
         }
-        if (!workers.empty()) {
-            if (atomic_doorbell) gen.notify_all();
-            else cv_wake.notify_all();
-        }
+        if (atomic_doorbell) gen.notify_all();
+        else cv_wake.notify_all();
         participate();
-        unsigned spins = 0;
-        while (!bad.load(std::memory_order_relaxed) && done2.load(std::memory_order_acquire) < n2) {
-            STRIX_PAUSE();
-            if (++spins > 20000) { std::this_thread::yield(); spins = 0; }
-        }
+        // Every down range has an owner (or the gate failed). The existing mutex
+        // joins all owners and excludes late entrants, so no down counter is needed.
         std::unique_lock<std::mutex> lk(m);
         job_active = false;
         cv_idle.wait(lk, [&] { return inside == 0; });
     }
 };
 
-Executor::Executor(unsigned threads, const Gfx1151Exp& exp, bool allow_simd) : impl_(std::make_unique<Impl>(threads, exp, allow_simd)) {}
+Executor::Executor(unsigned threads, const Gfx1151Exp& exp, bool allow_simd)
+    : Executor(threads, exp, allow_simd ? Kernel::automatic : Kernel::scalar) {}
+Executor::Executor(unsigned threads, const Gfx1151Exp& exp, Kernel kernel)
+    : impl_(std::make_unique<Impl>(threads, exp, kernel)) {}
 Executor::~Executor() = default;
 void Executor::run(const Job& job) { impl_->run(job); }
 void prefetch_gate_up(const LayerWeights& weights, std::uint32_t expert) noexcept {

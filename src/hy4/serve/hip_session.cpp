@@ -655,7 +655,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.nextn = enabled && draft_data::mtp && pack.next_token_block;
     const bool drafts_here = !options.tensor_pair || options.pair_rank.value_or(0U) == 0U;
     const auto drafter = resolve_block_drafter(
-        options.slots > 1U || !drafts_here ? "off" : options.dfly, native.parts.front(), enabled);
+        drafts_here ? options.dfly : "off", native.parts.front(), enabled);
     if (drafts_here && options.dfly == "beside" && !drafter.enabled())
         throw std::invalid_argument("--dfly beside needs speculation and a DFly2 shard beside the pack");
     if (!enabled && !options.dfly.empty() && options.dfly != "off")
@@ -680,7 +680,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
                                              ::strix::hy4::rot_lut_route(native.rot_lut.get()));
     }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
-    if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane
+    if (options.slots > 1U) {
         native.wide_cohort = options.lane_speculation && (!options.mixed_rounds.requested || enabled);
         if (native.wide_cohort) native.verify_rows = rows::serve_verify_rows(options.slots);
         // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)

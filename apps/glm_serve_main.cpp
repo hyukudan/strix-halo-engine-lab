@@ -615,14 +615,8 @@ struct EngineOps {
     std::function<bool(std::uint64_t, unsigned, bool, unsigned, unsigned)> turbo_prefill_policy{};
     bool select_turbo_prefill(std::uint64_t tokens, unsigned generated, bool fresh,
                               unsigned lanes = 1U, unsigned rows = 0U) const {
-        return turbo_prefill_policy && turbo_prefill_policy(tokens, generated, fresh, lanes, rows);
-    }
-    std::uint32_t prefill_turbo(std::uint32_t slot, std::span<const std::uint32_t> tokens) {
-        if (!turbo_prefill_pair)
-            throw gs::ProtocolError("control channel: TURBO prefill without pair agreement");
-        const auto& levers = strix::glm::pf::wmma_x::request_levers(true);
-        const strix::levers::RequestScope scope(levers);
-        return prefill_mtp(slot, tokens, 0, true);
+        return tokens >= rd::kPrefillMinPrompt && turbo_prefill_policy &&
+               turbo_prefill_policy(tokens, generated, fresh, lanes, rows);
     }
 
     // The CLI bootstrap: exact chunked prompt + MTP layer (or reference rows), seed for the slot's first cycle. A
@@ -820,7 +814,8 @@ struct EngineOps {
     // Import gate (I0): per component of state_bytes_upto(slot, frontier): fnv64 lo/hi, size lo/hi. Reads only.
     std::vector<std::uint32_t> state_digest(std::uint32_t slot, std::uint64_t frontier) {
         const auto b = eng.state_bytes_upto(slot, frontier);
-        const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{control.rank} : std::nullopt;
+        std::optional<unsigned> shard;
+        if (eng.kv_shard_enabled()) shard.emplace(control.rank);
         auto comps = gs::state_digest_components(b.size(), world, frontier, shard, digest_mtp_loaded);
         if (comps.empty()) comps.push_back({"all", b.size(), false});
         std::vector<std::uint32_t> out;
@@ -1745,7 +1740,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (rd::ordinary_lossy_prefill(request, eff) && !strix::glm::pf::wmma_x::enabled()) {
             ops.turbo_prefill_policy = [&](std::uint64_t prompt, unsigned generated, bool fresh, unsigned lanes, unsigned rows) {
                 const auto work = rd::serve_prefill_work(ops.turbo_prefill_pair, fresh, prompt, opt.capacity,
-                                                         rows != 0U ? rows : opt.max_rows,
+                                                         rows != 0U ? std::min(rows, opt.max_rows) : opt.max_rows,
                                                          generated, rd::routed_prefill_scratch(), pair_link, promotion, lanes);
                 const bool selected = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
                 rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected);

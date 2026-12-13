@@ -1,4 +1,5 @@
 #include "strix/residency/expert_residency.hpp"
+#include "strix/residency/hybrid_budget.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,58 @@ void set_env(const char* k, const char* v) {
 }
 
 bool has(const std::string& s, const char* k) { return s.find(k) != std::string::npos; }
+
+void test_tiered_slot_limit() {
+    auto m = qwen_like();
+    m.expert_bytes.assign(m.layers, 3'072'000U);
+    constexpr std::uint64_t stripe = 48ULL * 3'072'000;
+    const auto s = sessions();
+    const CardBytes card{96 * GiB, 96 * GiB};
+    Options o;
+    o.mode = Mode::tiered;
+    const auto generic = resolve(o, m, card, s, {4 * GiB});
+    REQUIRE(generic.ok && generic.slots_per_layer == 512 && !generic.cold_storage_bytes);
+
+    m.max_tiered_slots = 511;
+    for (const auto slots : {510U, 511U, 512U}) {
+        o.vram_budget = m.core + s.scratch + s.margin + session_bytes(s, s.positions) + (slots + 1U) * stripe;
+        const auto expected = slots == 510U ? 510U : 511U;
+        const auto cold = (m.experts - expected) * stripe;
+        const auto short_by_one = resolve(o, m, card, s, {4 * GiB, cold - 1});
+        REQUIRE(!short_by_one.ok && short_by_one.slots_per_layer == expected && short_by_one.cold_storage_bytes == cold);
+        const auto fit = resolve(o, m, card, s, {4 * GiB, cold});
+        REQUIRE(fit.ok && fit.slots_per_layer == expected && fit.cold_storage_bytes == cold);
+        const auto json = decision_json(fit);
+        REQUIRE(json.find("\"slots_per_layer\":" + std::to_string(expected) + ",") != std::string::npos);
+        REQUIRE(json.find("\"expert_cold_storage_bytes\":" + std::to_string(cold)) != std::string::npos);
+    }
+    // Both draft plans can hold 511. The target's extra physical slot cannot count as a draft loss.
+    m.mtp_head = stripe;
+    o.vram_budget -= stripe;
+    o.protect_draft_residency = true;
+    const auto drafted = resolve_with_draft(o, m, card, big_host(), s, s, {});
+    REQUIRE(drafted.ok && drafted.slots_per_layer == 511 && drafted.draft_veto.empty());
+
+    o.vram_budget = 0;
+    o.async_buffer_bytes = 16U << 20;
+    const auto host = 4 * GiB + 2 * o.async_buffer_bytes;
+    const auto sync = resolve(o, m, card, s, {host, stripe - 1});
+    REQUIRE(sync.ok && !sync.async_buffer_bytes && sync.cold_storage_bytes == stripe - 2 * o.async_buffer_bytes);
+    const auto async = resolve(o, m, card, s, {host, stripe});
+    REQUIRE(async.ok && async.async_buffer_bytes == o.async_buffer_bytes && async.cold_storage_bytes == stripe);
+    m.max_tiered_slots = 0;
+    REQUIRE(!resolve(o, m, card, s, big_host()).ok);
+    o.mode = Mode::automatic;
+    const auto full = resolve(o, m, card, s, big_host());
+    REQUIRE(full.ok && full.mode == Mode::full && full.slots_per_layer == m.experts);
+    o.unified_memory = true;
+    const auto small = resolve(o, m, {8 * GiB, 8 * GiB}, s, big_host());
+    REQUIRE(!small.ok && !has(small.error, "tiered"));
+    Receipt receipt;
+    REQUIRE(has(receipt_json(receipt), "\"exchange_ms\":null"));
+    receipt.exchange_ms = 0;
+    REQUIRE(has(receipt_json(receipt), "\"exchange_ms\":0"));
+}
 
 void test_resolve() {
     const ModelBytes m = qwen_like();
@@ -510,6 +563,7 @@ void test_explicit_promotion_budget() {
 
 int main() try {
     test_resolve();
+    test_tiered_slot_limit();
     test_flags();
     test_planner();
     test_weighted_histogram();

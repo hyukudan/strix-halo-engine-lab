@@ -1,11 +1,15 @@
 #include "strix/known_prompt_chunks.hpp"
+#include "strix/dist/lockstep_generation.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/levers.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -85,8 +89,78 @@ public:
         log.emplace_back(width==32U?'S':'s',position);
     }
 };
+void lockstep_prompt_tests() {
+    using Continuation = strix::dist::lockstep::GreedyContinuation;
+    for (const auto length : {1024U, 1031U, 1040U}) for (const auto last : {1U, 14U}) {
+        std::vector<std::uint32_t> tokens(length);
+        for (unsigned i = 0; i < length; ++i) tokens[i] = i % 16U;
+        tokens.back() = last;
+        strix::KnownPromptChunkRequest plan{tokens, 0, 16, 2048, 4, 15};
+        plan.logical_rows = 1024;
+        plan.tiled_prefill = true;
+        plan.output_policy = strix::KnownWindowOutputPolicy::terminal_row;
+        Rows reference;
+        reference.tiled = true;
+        reference.width = plan.logical_rows;
+        reference.policy = plan.output_policy;
+        Rows paired = reference;
+        Rows tail = paired;
+        tail.width = 16;
+        Rows paired_tail = tail;
+        strix::KnownPromptChunkCursor single(plan, reference, reference);
+        single.set_tail_backend(tail);
+        while (single.advance()) {}
+        const auto terminal = single.frontier();
+        const std::vector<float> logits(terminal.logits.begin(), terminal.logits.end());
+        const auto result = single.finish_greedy();
+        std::ostringstream expected;
+        expected << "\"final_position\":" << result.final_position << ",\"generated_tokens\":[";
+        for (std::size_t i = 0; i < result.generated_tokens.size(); ++i)
+            expected << (i ? "," : "") << result.generated_tokens[i];
+        expected << "]";
+        unsigned ready = 0, rewinds = 0;
+        Continuation continuation(paired, [&](std::uint32_t token, std::uint64_t position) {
+            expect(ready == rewinds + 1U && position >= length, "graph advances only after a complete prompt");
+            return paired.execute_greedy(token, position, 16);
+        }, [&](std::uint32_t pending) {
+            ++ready;
+            expect(pending == result.generated_tokens.front(), "graph receives the single-run first selection");
+        });
+        const auto check_pass = [&] {
+            expect(paired.windows == 1 && paired_tail.windows == tail.windows &&
+                paired.inputs == reference.inputs && paired_tail.inputs == tail.inputs,
+                "lockstep preserves the tile, tail and decode trace without replaying the terminal prompt row");
+        };
+        std::ostringstream out;
+        continuation.run({tokens, 16, 2048, 4, 15}, 2, [&] {
+            check_pass();
+            ++rewinds;
+            paired.inputs.clear();
+            paired_tail.inputs.clear();
+            paired.windows = paired_tail.windows = 0;
+        }, out, [&] {
+            strix::KnownPromptChunkCursor cursor(plan, paired, paired);
+            cursor.set_tail_backend(paired_tail);
+            bool rejected = false;
+            try { (void)Continuation::completed_prompt(cursor); } catch (const std::logic_error&) { rejected = true; }
+            expect(rejected, "an incomplete prompt cannot enter graph decode");
+            while (cursor.advance()) {}
+            const auto frontier = cursor.frontier();
+            expect(std::equal(logits.begin(), logits.end(), frontier.logits.begin(), frontier.logits.end()),
+                "tiled lockstep preserves the single-run terminal logits");
+            return Continuation::completed_prompt(cursor);
+        });
+        check_pass();
+        const auto receipt = out.str();
+        const auto first = receipt.find(expected.str());
+        expect(ready == 2 && rewinds == 1 && first != std::string::npos &&
+            receipt.find(expected.str(), first + 1U) != std::string::npos,
+            "both lockstep passes match all reference IDs, final position and immediate EOS");
+    }
+}
 } // namespace
 int main() {
+    lockstep_prompt_tests();
     {
         Rows backend;
         backend.width=16;backend.tiled=true;backend.policy=strix::KnownWindowOutputPolicy::terminal_row;
@@ -466,6 +540,54 @@ int main() {
             score_units.unit_rows == serve_units.unit_rows, "teacher heads preserve the served prompt block and serial suffix plan");
         for (const auto& unit : score_trace)
             expect(!unit.headless && !unit.deferred, "every scored block publishes its heads before staging is reused");
+    }
+    {   // Frame schedule: the rows on the 128-row grid run as frame-sized blocks of the T owner (first one shorter when
+        // set); the off-grid rest and the serial suffix stay as the ladder runs them. Off (0) is the incumbent plan.
+        std::vector<std::pair<char, std::uint64_t>> trace;
+        Tiled owner(1024, trace), tail256(256, trace), tail16(16, trace);
+        Rows serial;
+        const auto plan_of = [&](std::size_t rows, std::uint32_t frame, std::uint32_t first, bool extensions = true) {
+            const std::vector<std::uint32_t> prompt(rows, 1U);
+            strix::KnownPromptChunkRequest request{prompt, 0, 16, 4096, 1, 15};
+            request.logical_rows = 1024;
+            request.tiled_prefill = true;
+            request.schedule_extensions = extensions;
+            request.output_policy = Policy::terminal_row;
+            request.frame_rows = frame;
+            request.first_frame_rows = first;
+            strix::KnownPromptChunkCursor cursor(request, owner, serial);
+            cursor.set_tail_backend(tail256);
+            cursor.set_tail_backend(tail16);
+            return strix::known_prompt_pipeline_plan(cursor.cold_plan());
+        };
+        using Units = std::vector<std::uint64_t>;
+        const auto ladder = plan_of(2577, 0, 0);
+        expect(ladder.unit_rows == Units{1024U, 1024U, 256U, 256U, 16U} && ladder.serial_rows == 1U,
+            "frame schedule off: T blocks, the tail ladder and the serial suffix");
+        const auto frames = plan_of(2577, 512, 0);
+        expect(frames.unit_rows == Units{512U, 512U, 512U, 512U, 512U, 16U} && frames.serial_rows == 1U &&
+            frames.rows == ladder.rows, "frame schedule: frame-sized blocks, then the ladder's off-grid unit and serial row");
+        plan_of(2576, 512, 0).check_frame_schedule(512U, 0U);     // the pipelined prefix carries no serial row
+        const auto shorter = plan_of(2577, 512, 128);
+        expect(shorter.unit_rows == Units{128U, 512U, 512U, 512U, 512U, 384U, 16U} && shorter.rows == ladder.rows &&
+            shorter.serial_rows == 1U, "a short first frame moves its rows to a last partial frame");
+        plan_of(2576, 512, 128).check_frame_schedule(512U, 128U);
+        std::uint64_t grid_rows = 0;
+        for (std::size_t at = 0; at + 1U < shorter.unit_rows.size(); ++at) grid_rows += shorter.unit_rows[at];
+        expect(grid_rows == 2560U && strix::known_prefill_frames_eligible(2577U, 1024U, std::vector<std::uint32_t>{256U, 16U}, 512U, 128U),
+            "the frames cover exactly the rows the ladder runs in multiple-of-128 units");
+        expect(plan_of(2577, 512, 128, false).unit_rows == ladder.unit_rows, "the frame schedule needs schedule extensions");
+        expect(plan_of(2577, 2048, 0).unit_rows == ladder.unit_rows, "a frame larger than the owner keeps the ladder");
+        expect(plan_of(2577, 500, 0).unit_rows == ladder.unit_rows, "a frame off the 128-row grid keeps the ladder");
+        expect(plan_of(2577, 512, 512).unit_rows == ladder.unit_rows, "a first frame as long as a frame keeps the ladder");
+        // 2,704 rows: the ladder runs 1024 + 1024 + 256 + 256 + 16 x 9: its 16-row units carry 144 rows, not 2704 % 128 = 16,
+        // so regrouping would change which rows share a block: the prompt keeps the ladder.
+        expect(!strix::known_prefill_frames_eligible(2704U, 1024U, std::vector<std::uint32_t>{256U, 16U}, 512U, 0U) &&
+            plan_of(2704, 512, 0).unit_rows == plan_of(2704, 0, 0).unit_rows, "a prompt the rule does not admit keeps the ladder");
+        expect(strix::known_prefill_frame_block(2577U, 512U, 128U, true) == 128U &&
+            strix::known_prefill_frame_block(2449U, 512U, 128U, false) == 512U &&
+            strix::known_prefill_frame_block(401U, 512U, 128U, false) == 384U &&
+            strix::known_prefill_frame_block(17U, 512U, 128U, false) == 0U, "frame block rule");
     }
     return failures?1:0;
 }

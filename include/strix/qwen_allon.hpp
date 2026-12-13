@@ -68,7 +68,8 @@ inline constexpr std::array levers{
     Lever{"index_proj_wmma", "STRIX_PREFILL_INDEX_PROJ_WMMA", "1", true,
         "BF16 indexer projections on WMMA"},
     Lever{"index_score_wmma", "STRIX_PREFILL_INDEX_SCORE_WMMA", "1", true,
-        "BF16 index score on WMMA; P16384 unpacked regression recorded, repair pending"},
+        "BF16 index score on WMMA; P16384 unpacked (FP32 pool) strip plan repaired on the host (pool-aware key chunk, same bits); "
+        "device receipt pending"},
     Lever{"qsa_budget_1536", "STRIX_QPF2K_QSA_BUDGET", "1536", true,
         "attention budget 1536 (kept at 1536 by decision)"},
 };

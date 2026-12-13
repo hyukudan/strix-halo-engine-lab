@@ -8,7 +8,7 @@ namespace strix::core::embedding {
 
 // Unchecked device IDs, one block per destination row. The caller admits the
 // table and IDs before launch. The table is F32, BF16 or Q8_0 with a byte pitch.
-static __global__ void embedding_rows_kernel(const std::uint8_t* table, unsigned fmt, std::size_t row_bytes, unsigned hidden, const int* ids, float* out) {
+[[maybe_unused]] static __global__ void embedding_rows_kernel(const std::uint8_t* table, unsigned fmt, std::size_t row_bytes, unsigned hidden, const int* ids, float* out) {
     const unsigned r = blockIdx.x;
     const std::uint8_t* row = table + std::size_t(ids[r]) * row_bytes;
     for (unsigned i = threadIdx.x; i < hidden; i += blockDim.x) {

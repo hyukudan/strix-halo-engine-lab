@@ -19,6 +19,9 @@ if(TARGET strix_session_runtime)
     strix_servespec_host_test(NAME strix-cohort-session-tests
         SOURCES tests/cohort_session_tests.cpp
         LIBS strix_cohort_session)
+    strix_servespec_host_test(NAME strix-cohort-selection-tests
+        SOURCES tests/cohort_selection_tests.cpp
+        LIBS strix_cohort_session)
     # Shared KV home (CohortLaneStore) over a fake lane-state engine: restored / checkpointed / named-turn requests emit
     # the ids of their cold solo run, declined and throwing restores, no home = the round-1 backend calls.
     strix_servespec_host_test(NAME strix-cohort-lane-store-tests

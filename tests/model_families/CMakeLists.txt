@@ -8,7 +8,7 @@ if(CASE STREQUAL "duplicate")
     strix_register_model_family(KEY sample DESCRIPTIONS inkling2_mini)
 elseif(CASE STREQUAL "engine")
     strix_register_model_family(KEY sample DESCRIPTIONS sample SERVICE sample_service
-        ENGINE_KEY inkling2_mini ADAPTER strix::sample)
+        ENGINE_KEY inkling2 ADAPTER strix::sample)
 elseif(CASE STREQUAL "adapter")
     strix_register_model_family(KEY sample DESCRIPTIONS sample SERVICE sample_service)
 elseif(CASE STREQUAL "listener")
@@ -48,7 +48,7 @@ elseif(CASE STREQUAL "valid")
     function(check_installers)
         get_property(keys GLOBAL PROPERTY installs)
         get_target_property(libs strix_session_shell LINK_LIBRARIES)
-        if(NOT keys STREQUAL "inkling2_mini=strix::inkling2::serve_engine;sample=strix::sample"
+        if(NOT keys STREQUAL "inkling2=strix::inkling2::serve_engine;sample=strix::sample"
            OR NOT libs STREQUAL "strix_inkling2_mini_serve_engine;sample_service")
             message(FATAL_ERROR "Wrong service projection ${keys} ${libs}")
         endif()

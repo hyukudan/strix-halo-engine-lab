@@ -494,9 +494,11 @@ if(NOT STRIX_CUDA_DS41_ONLY)
         set(_declaration "${CMAKE_CURRENT_SOURCE_DIR}/models/${_model}.toml")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_declaration}")
         file(READ "${_declaration}" _toml)
-        # MSVC limits the length of one literal. Adjacent raw literals keep
-        # the original newlines and concatenate to the same declaration.
-        string(REPLACE "\n" "\n)strix_toml\"\nR\"strix_toml(" _toml "${_toml}")
+        if(MSVC)
+            # A complete declaration can exceed MSVC's single literal limit.
+            # Keep each newline inside its literal and concatenate at compile time.
+            string(REPLACE "\n" "\n)strix_toml\" R\"strix_toml(" _toml "${_toml}")
+        endif()
         string(APPEND STRIX_MTP_MODEL_DECLARATIONS "    {\"${_model}\", R\"strix_toml(\n${_toml}\n)strix_toml\"},\n")
     endforeach()
     configure_file(cmake/MtpProfileData.hpp.in generated/strix/profiles/mtp_data.hpp @ONLY)
@@ -2944,6 +2946,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-paged-kv-pool-tests)
     add_test(NAME strix-paged-kv-pool-tests COMMAND strix-paged-kv-pool-tests)
     set_tests_properties(strix-paged-kv-pool-tests PROPERTIES LABELS "cpu;session;exactness")
+    # KV source trait of the selected-key flash prefill attend (attn_core/selected_flash_kv_tiled.hpp): the per-call
+    # block-tiled image is a paged layer image, BF16 V stages the row source's tiles bit for bit, FP16 V differs only
+    # outside the binary16 normals.
+    add_executable(strix-selected-flash-kv-tiled-tests tests/selected_flash_kv_tiled_tests.cpp)
+    target_include_directories(strix-selected-flash-kv-tiled-tests PRIVATE include src)
+    target_compile_features(strix-selected-flash-kv-tiled-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-selected-flash-kv-tiled-tests)
+    add_test(NAME strix-selected-flash-kv-tiled-tests COMMAND strix-selected-flash-kv-tiled-tests)
+    set_tests_properties(strix-selected-flash-kv-tiled-tests PROPERTIES LABELS "cpu;session;exactness")
     # Hybrid sink + recent BF16 / int8-middle page policy of the paged KV pool (strix/session/paged_kv_hybrid_pool.hpp,
     # attn_core/paged_kv_hybrid.hpp): window arithmetic, page / byte budget, demotion, draft rollback, rewind, value range.
     add_executable(strix-paged-kv-hybrid-tests tests/paged_kv_hybrid_tests.cpp)
@@ -3104,6 +3115,36 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-g32-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-g32-host-tests COMMAND strix-rot-lut-g32-host-tests)
     set_tests_properties(strix-rot-lut-g32-host-tests PROPERTIES LABELS "cpu")
+    add_executable(strix-rot-lut325-tests tests/rot_lut325_tests.cpp)
+    target_include_directories(strix-rot-lut325-tests PRIVATE src)
+    target_link_libraries(strix-rot-lut325-tests PRIVATE strix-weight)
+    target_compile_options(strix-rot-lut325-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    strix_target_warnings(strix-rot-lut325-tests)
+    add_test(NAME strix-rot-lut325-tests COMMAND strix-rot-lut325-tests)
+    set_tests_properties(strix-rot-lut325-tests PROPERTIES LABELS "cpu")
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME strix-rot-lut325-q4k COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/rot_lut325_q4k.py" "$<TARGET_FILE:strix-rot-lut325-tests>")
+        set_tests_properties(strix-rot-lut325-q4k PROPERTIES LABELS "cpu" SKIP_RETURN_CODE 77)
+    endif()
+    # rot-lut g32 FP16 operand formed in registers (byte-select decode, tier product, RNE) == the LDS (tier, code) table:
+    # every entry of both widths (256 / 1,024), every element position, whole tiles, negative controls.
+    add_executable(strix-rot-lut-fp16-register-tests tests/rot_lut_fp16_register_tests.cpp)
+    target_include_directories(strix-rot-lut-fp16-register-tests PRIVATE src include)
+    target_compile_features(strix-rot-lut-fp16-register-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-rot-lut-fp16-register-tests)
+    target_compile_options(strix-rot-lut-fp16-register-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-rot-lut-fp16-register-tests COMMAND strix-rot-lut-fp16-register-tests)
+    set_tests_properties(strix-rot-lut-fp16-register-tests PROPERTIES LABELS "cpu")
+    # Routed-expert prompt rows on a bound rot-lut pack (strix/moe_rot_lut_prompt_plan.hpp): the K64-step weight staging
+    # against the format's FP16 table, the rotation headroom of the activation scale, admission, grids, release rule.
+    add_executable(strix-moe-rot-lut-prompt-plan-tests tests/moe_rot_lut_prompt_plan_tests.cpp)
+    target_include_directories(strix-moe-rot-lut-prompt-plan-tests PRIVATE src include)
+    target_compile_features(strix-moe-rot-lut-prompt-plan-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-moe-rot-lut-prompt-plan-tests)
+    target_compile_options(strix-moe-rot-lut-prompt-plan-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-moe-rot-lut-prompt-plan-tests COMMAND strix-moe-rot-lut-prompt-plan-tests)
+    set_tests_properties(strix-moe-rot-lut-prompt-plan-tests PROPERTIES LABELS "cpu")
     # Exercise host dispatch and scratch reuse without a HIP runtime or a model.
     add_executable(strix-rot-lut-group-host-tests tests/rot_lut_group_host_tests.cpp)
     target_include_directories(strix-rot-lut-group-host-tests PRIVATE tests/stubs/hip_archguard src include)
@@ -4363,6 +4404,16 @@ if(BUILD_TESTING)
     target_compile_features(strix-moe-prompt-pass-plan-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-moe-prompt-pass-plan-tests)
     add_test(NAME strix-moe-prompt-pass-plan-tests COMMAND strix-moe-prompt-pass-plan-tests)
+    add_executable(strix-moe-kquant-activation-plan-tests tests/moe_kquant_activation_plan_tests.cpp)
+    target_include_directories(strix-moe-kquant-activation-plan-tests PRIVATE include)
+    target_compile_features(strix-moe-kquant-activation-plan-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-moe-kquant-activation-plan-tests)
+    add_test(NAME strix-moe-kquant-activation-plan-tests COMMAND strix-moe-kquant-activation-plan-tests)
+    add_executable(strix-prefill-router-overlap-tests tests/prefill_router_overlap_tests.cpp)
+    target_include_directories(strix-prefill-router-overlap-tests PRIVATE include)
+    target_compile_features(strix-prefill-router-overlap-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-prefill-router-overlap-tests)
+    add_test(NAME strix-prefill-router-overlap-tests COMMAND strix-prefill-router-overlap-tests)
     add_executable(strix-dense-site-masks-tests tests/dense_site_masks_tests.cpp)
     target_include_directories(strix-dense-site-masks-tests PRIVATE include)
     target_compile_features(strix-dense-site-masks-tests PRIVATE cxx_std_20)
@@ -5741,13 +5792,29 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     # wave32 / denormal options and the HIP platform macros apply to both sources.
     set_source_files_properties(src/hip_hybrid_rot_lut_overlay.cpp PROPERTIES LANGUAGE HIP)
     add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip src/hip_rot_lut_binding.hip
-        src/hip_hybrid_rot_lut_overlay.cpp)
+        src/hip_rot_lut325_launcher.hip src/hip_hybrid_rot_lut_overlay.cpp)
     target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hip_rot_lut PRIVATE
         -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
     set_target_properties(strix_hip_rot_lut PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix_hip_rot_lut PUBLIC strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
     strix_target_warnings(strix_hip_rot_lut)
+    add_executable(strix-hip-rot-lut325-bench EXCLUDE_FROM_ALL tools/bench/rot_lut325_bandwidth.cpp)
+    target_compile_definitions(strix-hip-rot-lut325-bench PRIVATE __HIP_PLATFORM_AMD__=1)
+    target_include_directories(strix-hip-rot-lut325-bench SYSTEM PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+    target_link_libraries(strix-hip-rot-lut325-bench PRIVATE strix_hip_rot_lut)
+    strix_target_warnings(strix-hip-rot-lut325-bench)
+    if(BUILD_TESTING)
+        add_executable(strix-hip-rot-lut325-tests tests/hip_rot_lut325_tests.hip)
+        set_target_properties(strix-hip-rot-lut325-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-rot-lut325-tests PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+        target_link_libraries(strix-hip-rot-lut325-tests PRIVATE strix_hip_rot_lut)
+        target_compile_options(strix-hip-rot-lut325-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off)
+        strix_target_warnings(strix-hip-rot-lut325-tests)
+        add_test(NAME strix-hip-rot-lut325-tests COMMAND strix-hip-rot-lut325-tests)
+        set_tests_properties(strix-hip-rot-lut325-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
+    endif()
     # Device qualification and timing of a rot-lut pack through that launcher (no model); --synthetic is its fixture.
     add_executable(strix-hip-rot-lut-pack-bench tools/bench/hip_rot_lut_pack_bench.hip)
     set_target_properties(strix-hip-rot-lut-pack-bench PROPERTIES
@@ -5806,6 +5873,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     add_executable(strix-inkling2-mini-pair apps/inkling2_mini_pair_main.hip)
     target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_embed_splice_hip strix_core
         strix_serve strix_device_hip strix_device strix_dist)
+    target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_lockstep strix_spec_dflash strix_draft_runner strix_hip_token_sampling)
     target_include_directories(strix-inkling2-mini-pair PRIVATE src)
     strix_target_warnings(strix-inkling2-mini-pair)
     target_compile_options(strix-inkling2-mini-pair PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
@@ -6835,7 +6903,7 @@ int main() { return 0; }"
         set_source_files_properties(
             src/qwen35/hip/engine_decode.hip src/qwen35/hip/engine_prefill.hip src/qwen35/hip/engine_verify.hip
             PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
-        target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core PRIVATE strix_hip_token_sampling)
+        target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core PRIVATE strix_hip_token_sampling strix_weight_archive)
         target_include_directories(strix_qwen35_hip_engine PRIVATE src)  # attn_core headers include "attn_core/..."
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
         set_target_properties(strix-hip-qwen35-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -6938,7 +7006,7 @@ int main() { return 0; }"
         target_include_directories(strix-hip-mtp-model-qualification PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
         # Same link closure as strix-hip-decode-token: the runner compiles the same main.
         target_link_libraries(strix-hip-mtp-model-qualification PRIVATE
-            strix_hip_runtime strix_mtp_projection_component_fixtures strix_serve strix_serve_json strix_assets
+            strix_hip_runtime strix_lockstep strix_mtp_projection_component_fixtures strix_serve strix_serve_json strix_assets
             strix_qwen_model_description strix_device_profile strix_native_batch_owner
             strix_spec_dflash_post_mix_hip strix_hip_rot_lut)
         # Large state snapshots are diagnostic-only. Prefer the system SHA-256
@@ -7573,6 +7641,7 @@ int main() { return 0; }"
             target_compile_options(strix-hip-moe-known-rows-tests PRIVATE
                 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
             strix_target_warnings(strix-hip-moe-known-rows-tests)
+            add_test(NAME strix-hip-moe-known-rows-partition COMMAND strix-hip-moe-known-rows-tests partition)
             foreach(rows 2 4 8)
                 foreach(batched 0 1)
                     add_test(NAME strix-hip-moe-known-rows-${rows}-batched-${batched}
@@ -7624,6 +7693,8 @@ int main() { return 0; }"
         target_compile_options(strix-hip-token-sampling-device-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG})
         strix_target_warnings(strix-hip-token-sampling-device-tests)
         add_test(NAME strix-hip-token-sampling-device-tests COMMAND strix-hip-token-sampling-device-tests)
+        add_test(NAME strix-hip-known-window-hc-grid-replay COMMAND strix-hip-known-window-tests --hc-grids)
+        set_tests_properties(strix-hip-known-window-hc-grid-replay PROPERTIES ENVIRONMENT "STRIX_HC_PERSISTENT=1")
         add_test(NAME strix-hip-known-window-hc-persistent-tests COMMAND strix-hip-known-window-tests --hc-rows)
         set_tests_properties(strix-hip-known-window-hc-persistent-tests PROPERTIES ENVIRONMENT "STRIX_HC_PERSISTENT=1;STRIX_HC_PERSISTENT_INJECT=1")
         add_test(NAME strix-hip-known-window-fold-tests COMMAND strix-hip-known-window-tests --window-folds)
@@ -8176,7 +8247,7 @@ if(BUILD_TESTING)
     # of both entry points and the server's route admission, on the host.
     if(TARGET strix_model_preset)
         add_executable(strix-qwen35-hip-loop-cli-tests tests/qwen35_hip_loop_cli_tests.cpp)
-        target_link_libraries(strix-qwen35-hip-loop-cli-tests PRIVATE strix_family_qwen35 strix_model_preset strix_serve_json)
+        target_link_libraries(strix-qwen35-hip-loop-cli-tests PRIVATE strix_family_qwen35 strix_model_preset strix_serve_json strix_weight_archive)
         strix_target_warnings(strix-qwen35-hip-loop-cli-tests)
         add_test(NAME strix-qwen35-hip-loop-cli-tests COMMAND strix-qwen35-hip-loop-cli-tests "${CMAKE_CURRENT_SOURCE_DIR}")
         set_tests_properties(strix-qwen35-hip-loop-cli-tests PROPERTIES LABELS "cpu;profile" TIMEOUT 30)
@@ -8424,6 +8495,17 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-hc-geometry-tests COMMAND strix-hc-geometry-tests)
     set_tests_properties(strix-hc-geometry-tests PROPERTIES LABELS cpu)
+    add_executable(strix-hc-out16-form-tests tests/hc_out16_form_tests.cpp)
+    target_include_directories(strix-hc-out16-form-tests PRIVATE include src)
+    target_compile_features(strix-hc-out16-form-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-hc-out16-form-tests)
+    if(MSVC)
+        target_compile_options(strix-hc-out16-form-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-hc-out16-form-tests PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME strix-hc-out16-form-tests COMMAND strix-hc-out16-form-tests)
+    set_tests_properties(strix-hc-out16-form-tests PROPERTIES LABELS cpu)
     add_executable(strix-qsa-cache-only-tests tests/qsa_cache_only_tests.cpp)
     target_link_libraries(strix-qsa-cache-only-tests PRIVATE strix_core)
     target_compile_features(strix-qsa-cache-only-tests PRIVATE cxx_std_20)
@@ -10443,7 +10525,7 @@ endif()
 # Host-only RTX session envelope/LRU tests (also available in CUDA-only builds).
 if(BUILD_TESTING AND STRIX_FAMILY_DEEPSEEK41)
     add_executable(strix-ds41-session-cache-tests tests/ds41_session_cache_test.cpp src/deepseek41_attention_state.cpp)
-    target_link_libraries(strix-ds41-session-cache-tests PRIVATE strix_core strix_ds41_attention strix_ds41_formats Threads::Threads)
+    target_link_libraries(strix-ds41-session-cache-tests PRIVATE strix_core strix_session strix_ds41_attention strix_ds41_formats Threads::Threads)
     target_include_directories(strix-ds41-session-cache-tests PRIVATE include)
     target_compile_features(strix-ds41-session-cache-tests PRIVATE cxx_std_20)
     if(MSVC)
@@ -10823,12 +10905,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-pair-window-ring-tests)
     add_test(NAME strix-pair-window-ring-tests COMMAND strix-pair-window-ring-tests)
     set_tests_properties(strix-pair-window-ring-tests PROPERTIES TIMEOUT 60)
-    add_test(NAME strix-qwen-chain-plan-1gbe COMMAND strix-qwen-chain-plan --rows 32768 --card-rate 4320
-        --node-rate 1600 --link-mbps 118 --decoder card)
-    set_tests_properties(strix-qwen-chain-plan-1gbe PROPERTIES
-        PASS_REGULAR_EXPRESSION "chosen card[.][.]card decoder=card cuts=0/48")
-    add_test(NAME strix-qwen-chain-plan-invalid-numbers COMMAND ${CMAKE_COMMAND}
-        -DPLANNER=$<TARGET_FILE:strix-qwen-chain-plan> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_chain_cli.cmake)
+    if(TARGET strix-qwen-chain-plan)
+        add_test(NAME strix-qwen-chain-plan-help COMMAND strix-qwen-chain-plan --help)
+        add_test(NAME strix-qwen-chain-plan-1gbe COMMAND strix-qwen-chain-plan --rows 32768 --card-rate 4320
+            --node-rate 1600 --link-mbps 118 --decoder card)
+        set_tests_properties(strix-qwen-chain-plan-1gbe PROPERTIES
+            PASS_REGULAR_EXPRESSION "chosen card[.][.]card decoder=card cuts=0/48")
+        add_test(NAME strix-qwen-chain-plan-invalid-numbers COMMAND ${CMAKE_COMMAND}
+            -DPLANNER=$<TARGET_FILE:strix-qwen-chain-plan> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_chain_cli.cmake)
+    endif()
     # Shared placement over N ranks from the topology declaration: N-stage balance (balance_split = its N = 2 form,
     # bit-identical), chain planner topology binding (1-4 ranks, unequal memory / speed, slow link, lab plan unchanged),
     # Qwen MoE cut with rank speeds, host mesh collectives and facts exchange over N.
