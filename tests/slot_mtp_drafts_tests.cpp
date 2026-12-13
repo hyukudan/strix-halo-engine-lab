@@ -3,11 +3,17 @@
 // Invariant: whatever shares a packed forward (prompt pieces of other lanes, staged decode windows, partial accepts),
 // each lane's MTP chain sees exactly the lane's committed rows (id, position, trunk hidden, successor) on the lane's
 // own slot, so its drafts (alone or in the round) equal those of a lone chain fed the lane's committed sequence.
+#include "replica_test_transport.hpp"
+#include "strix/core/loop_adapter.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
+#include "strix/serve/serial_tp.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
 #include "strix/session/slot_book.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <future>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -286,6 +292,113 @@ void serial_cohort_drafts_equal_lone() {
     }
 }
 
+// End-to-end serial pair. Only the leader owns a predictor. A wrong proposal
+// closes the thinking block early and must be absent from both committed prefixes.
+struct SerialPairEngine : SerialEngine {
+    bool leader = false, decoding = false;
+    strix::core::ThinkingRows thinking{10U, 11U};
+    std::uint64_t mask = 0;
+    unsigned thinking_rows = 0, rejected_closes = 0, multi_keeps = 0;
+    std::vector<std::uint32_t> staged, fed;
+    std::vector<float> logits;
+
+    bool has_mtp() const { return leader; }
+    FakeRows mtp_forward(const std::uint32_t* ids, const float* h, unsigned n, unsigned pos, bool output) {
+        SB_CHECK(leader, "a follower cannot propose");
+        auto rows = MtpPart::mtp_forward(ids, h, n, pos, output);
+        for (unsigned r = 0; r < n; ++r)
+            out_top[r] = (pos + r) % 3U == 0U ? thinking.close : trunk_pick(ids[r], pos + r + 1U);
+        return rows;
+    }
+    void read_logits(const FakeRows& rows, unsigned n, float* host) const {
+        std::copy_n(rows.logits, n * kV, host);
+    }
+    FakeRows forward_rows(const std::uint32_t* ids, unsigned n, LogitRows want) {
+        auto rows = SerialEngine::forward_rows(ids, n, want);
+        staged.assign(ids, ids + n);
+        (void)thinking.mark_mask(ids, n, mask);
+        logits.assign(n * kV, -100.0F);
+        for (unsigned r = 0; r < n; ++r) logits[r * kV + tops[r]] = 100.0F;
+        rows.logits = logits.data() + (want == LogitRows::last ? (n - 1U) * kV : 0U);
+        return rows;
+    }
+    void commit(unsigned keep) {
+        SB_CHECK(keep <= staged.size(), "committing beyond a staged window");
+        const auto end = staged.begin() + keep;
+        if (std::find(end, staged.end(), thinking.close) != staged.end()) ++rejected_closes;
+        if (decoding && keep > 1U) ++multi_keeps;
+        thinking.commit_mask(mask, keep);
+        thinking_rows += static_cast<unsigned>(std::popcount(mask & ((std::uint64_t{1} << keep) - 1U)));
+        fed.insert(fed.end(), staged.begin(), end);
+        SerialEngine::commit(keep);
+    }
+    FakeRows forward_prefill(const std::uint32_t* ids, unsigned n, LogitRows want) {
+        auto result = forward_rows(ids, n, want);
+        commit(n);
+        return result;
+    }
+};
+
+struct SerialPairPhases : SerialPhases {
+    void begin_prompt(SerialPairEngine& e) const {
+        SerialPhases::begin_prompt(e);
+        e.decoding = false;
+        e.thinking.inside = false;
+        e.fed.clear();
+        e.thinking_rows = 0;
+    }
+    void begin_decode(SerialPairEngine& e) const { e.decoding = true; }
+};
+
+void serial_pair_drafts(bool sampled, bool lone) {
+    SerialPairEngine leader, follower;
+    leader.leader = true;
+    sv::SerialSlot left(leader, SerialPairPhases{}), right(follower, SerialPairPhases{});
+    using Observer = sv::SlotMtpDrafts<SerialPairEngine, Dev>;
+    using Backend = sv::PackedSlotCohort<decltype(left), Observer>;
+    const Observer::Declared declared{16U, kArms};
+    Backend a(left, 1, 16, 512, declared), b(right, 1, 16, 512, declared);
+    for (auto* engine : {&a, &b})
+        engine->set_prompt_passes(sv::packed_short_prompt_passes(16, 16, 0, false, false, {1, 0}));
+    strix::test::Pair link;
+    sv::ReplicatedCohort pair(a, link.t0);
+    auto peer = std::async(std::launch::async, [&] { return sv::follow_cohort(b, link.t1); });
+    auto config = sv::serial_tp_schedule(3, true);
+    config.round_arms.enabled = false;
+    config.learn_cost = false;
+    config.prior = {1000.0, 0.0, 0.0, 0.0, 0.0, {}};
+    config.lane_speculation.enabled = lone;
+    sv::CohortDecoder decoder(pair, config);
+    const std::vector<std::uint32_t> prompt{52U, 10U, 99U, 7U, 24U};
+    std::vector<std::uint32_t> expected = prompt;
+    while (expected.size() < 22U)
+        expected.push_back(trunk_pick(expected.back(), static_cast<unsigned>(expected.size() - 1U)));
+    sv::CohortRequest request;
+    request.prompt = prompt;
+    request.max_tokens = 32;
+    request.stop = {expected.back()};
+    if (sampled) {
+        request.sampling.temperature = 0.8F;
+        request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+    }
+    decoder.submit(std::move(request));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    pair.close();
+    SB_CHECK(peer.get() == pair.rounds(), "both ranks ended on the same round");
+    SB_CHECK(results.size() == 1U && results.front().error.empty(), "serial pair failed");
+    const auto& ids = results.front().ids;
+    SB_CHECK(std::ranges::equal(ids, std::span(expected).subspan(prompt.size())), "serial pair differs from solo");
+    expected.pop_back();  // final stop was never an input
+    SB_CHECK(leader.fed == expected && follower.fed == expected, "replica committed rows differ from solo");
+    const auto account = strix::core::account_thinking_rows({10U, 11U}, prompt, ids);
+    SB_CHECK(leader.thinking_rows == account.prompt + account.generated && follower.thinking_rows == leader.thinking_rows &&
+             follower.thinking.inside && leader.thinking.inside, "a rejected close changed the thinking rows");
+    SB_CHECK(leader.passes && !follower.passes && leader.rejected_closes == follower.rejected_closes &&
+             leader.rejected_closes && leader.multi_keeps && leader.multi_keeps == follower.multi_keeps,
+             "expected leader-only proposals and mixed commits");
+}
+
 void packed_cohort_drafts_equal_lone() {
     SlotEngine engine;
     sv::PackedSlotCohort<SlotEngine, Drafts> cohort(engine, 3, 16, 4096, Drafts::Declared{16, kArms});
@@ -513,6 +626,9 @@ int main() {
     slot_book_contract();
     packed_cohort_drafts_equal_lone();
     serial_cohort_drafts_equal_lone();
+    serial_pair_drafts(false, false);
+    serial_pair_drafts(true, false);
+    serial_pair_drafts(false, true);
     wide_lone_prompt_window();
     grouped_wide_prompt_window();
     wide_draft_round(false);

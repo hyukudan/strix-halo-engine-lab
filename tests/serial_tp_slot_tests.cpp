@@ -162,7 +162,7 @@ void serial_lane() {
           "second request settles independently");
 }
 
-// An engine that commits every decode row when it runs (a looped depth): no deferred window, nothing to drop.
+// A target-only lane can commit each decode row eagerly without a deferred window.
 struct CommittedNative {
     enum class LogitRows { last, all };
     struct Rows {
