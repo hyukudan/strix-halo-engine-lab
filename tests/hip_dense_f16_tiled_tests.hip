@@ -532,8 +532,45 @@ void queue_gate(hipStream_t stream) {
     check(hipStreamDestroy(first), "first stream"); check(hipStreamDestroy(second), "second stream");
     std::cout << "queued / two-stream tiled calls: PASS\n";
 }
+// Exercise the two pinned BF16 QSA schedules directly. Keep the accumulators in
+// FP32 for the comparison, before any site-specific rounding of the outputs.
+template <unsigned SiteBit> struct PinnedBf16Site : TiledSite<std::uint16_t> {
+    static constexpr unsigned dense_vector_store = SiteBit;
+    __device__ void store4(unsigned col, unsigned r, q8_rows::tiled::f4 value) const {
+        for (unsigned i = 0; i < 4U; ++i) store(col + i, r, value[i]);
+    }
+};
+void pinned_bf16_gate(hipStream_t stream) {
+    constexpr unsigned rows = 513U;
+    for (unsigned width : {64U, 2560U}) {
+        for (unsigned flavor : {0U, 1U}) {
+            auto p = make_problem({"pinned BF16", width, {256U, 104U}, true, 256U}, rows, flavor, 123U + width);
+            const auto n = std::size_t{p.rows_up} * p.outputs;
+            Buffer ref(n * sizeof(float));
+            reference<std::uint16_t, 256U>(p, ref.as<float>(), stream);
+            check(hipStreamSynchronize(stream), "pinned BF16 reference");
+            const auto expected = download_u32(ref, n);
+            const auto run = [&]<class Site>(Site site) {
+                static_cast<TiledSite<std::uint16_t>&>(site) = tiled_site<std::uint16_t>(p, p.out->as<float>());
+                check(hipMemsetAsync(p.out->p, 0xa5, p.out->bytes, stream), "poison pinned output");
+                const unsigned before = overflow_now();
+                const unsigned tiles = (p.rows_up / 256U) * ((p.outputs + 255U) / 256U);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                    HIP_KERNEL_NAME(q8_rows::tiled::project_kernel<Site, q8_rows::tiled::kBf16, 0U, 256U, true, true>),
+                    dim3(tiles), dim3(512U), 0, stream, site, rows, nullptr, 2U, q8_rows::dense_f16_overflow_counter());
+                check(hipGetLastError(), "pinned BF16 launch");
+                check(hipStreamSynchronize(stream), "pinned BF16 completion");
+                require(overflow_now() - before == p.expected_overflow, "pinned BF16 overflow count");
+                compare(expected, download_u32(*p.out, n), rows, p.outputs, "pinned BF16");
+            };
+            run(PinnedBf16Site<4U>{});
+            run(q8_rows::tiled::DenseVectorEpilogue<PinnedBf16Site<8U>>{});
+        }
+    }
+}
 void gates(hipStream_t stream) {
     dequant_gate(stream);
+    pinned_bf16_gate(stream);
     unsigned cases = 0;
     for (const auto& shape : shapes()) {
         const auto run = [&]<class In>() {

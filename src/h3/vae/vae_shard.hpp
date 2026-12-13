@@ -19,6 +19,10 @@
 
 namespace strix::h3::vae {
 
+// The clip writer truncates after clamping scaled FP32 pixels. Frame
+// ranges can be packed independently and concatenated without blending.
+std::vector<std::uint8_t> rgb24(const std::vector<float>& frames, std::size_t plane);
+
 // Calls [call_first, call_last) of the canonical order, all inside temporal chunk `chunk`.
 // whole: the piece covers every call of the chunk and carries `canvas` (FP16 [3][4 nt][16 H][16 W]);
 // otherwise it carries `tiles` (the decoder outputs of its calls, canonical order).
