@@ -21,6 +21,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,7 @@
 
 #include "glm/serve/glm_serve_import.hpp"
 #include "glm/serve/glm_serve_prefix_cache.hpp"
+#include "glm/prefill/glm_pf_wmma.hpp"
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/control_channel.hpp"
 #include "strix/pair/handshake.hpp"
@@ -37,7 +39,7 @@
 namespace strix::glm::serve {
 
 inline constexpr std::uint32_t kControlMagic = 0x434D4C47U;  // "GLMC" (little-endian bytes)
-inline constexpr std::uint32_t kControlVersion = 16;  // v16: bilateral prefix-cache pressure probe
+inline constexpr std::uint32_t kControlVersion = 17;  // v17: prompt-scoped WMMA on interleaved chunks and layer units
 inline constexpr std::uint32_t kPrefillMtp = 1U;   // prefill pflags: exact chunked MTP bootstrap (prefill_mtp)
 inline constexpr std::uint32_t kPrefillLast = 2U;  // prefill pflags: the prompt's last chunk (MTP: its seed is kept)
 // prefill pflags (with kPrefillMtp): a prefill_mtp session of layer units; `budget` = units to run (0: cancel it).
@@ -50,7 +52,10 @@ inline constexpr std::uint32_t kPrefillSample = 128U;  // final prefill chunk (p
 // rows, width, axes; checked before any allocation), then the bytes as 32-bit words. The follower re-interns the rows
 // and remaps the ids to its own handles.
 inline constexpr std::uint32_t kPrefillEmbeds = 256U;
-inline constexpr std::uint32_t kPrefillTurbo = 512U;  // a whole prompt, negotiated in hello
+inline constexpr std::uint32_t kPrefillTurbo = 512U;  // every piece of one fresh MTP prompt, negotiated in hello
+// Each independent prefill pass processes one prompt. Reserved slots and lanes
+// decoding between pieces contribute no rows to the prefill execution key.
+inline constexpr std::uint32_t kPromptPrefillLanes = 1U;
 inline constexpr std::uint32_t kEmbedFrameMaxBytes = 1U << 30U;
 inline constexpr std::size_t kEmbedFrameMessage = std::size_t{1} << 19U;  // first message index of a frame (prompt messages stay below)
 inline constexpr std::uint32_t kStepSample = 1U << 31;  // step pflags carries a sampled-row mask
@@ -409,9 +414,39 @@ public:
             const std::string m = hello_mismatch(mine, message.hello);
             if (!m.empty()) throw ProtocolError("hello mismatch between the ranks: " + m);
         });
-        if (turbo_prefill) *turbo_prefill = (c.pflags & peer.pflags & kHelloTurboPrefillVote) != 0;
+        wmma_agreed_ = (c.pflags & peer.pflags & kHelloTurboPrefillVote) != 0;
+        if (turbo_prefill) *turbo_prefill = wmma_agreed_;
         return (c.pflags & peer.pflags & kHelloSamplingVote) != 0;
     }
+
+    // The lead owns at most one unfinished prompt. The arithmetic may only
+    // start at a slot reset, never on a restored suffix or in mid-prompt.
+    void check_prefill_route(const Control& c) {
+        if (c.pslot >= 32U) throw ProtocolError("control channel: prefill slot out of range");
+        const bool units = (c.pflags & kPrefillUnits) != 0U;
+        const bool start = (c.pflags & kPrefillStart) != 0U;
+        const bool fresh = c.ppos == 0 && (!units || start);
+        const bool turbo = (c.pflags & kPrefillTurbo) != 0U;
+        if (!turbo) {
+            if (fresh) wmma_slot_ = ~0U;
+            else if (wmma_slot_ == c.pslot) throw ProtocolError("control channel: changed prefill arithmetic");
+            return;
+        }
+        constexpr auto allowed = kPrefillMtp | kPrefillLast | kPrefillTurbo | kPrefillUnits | kPrefillStart;
+        if (!wmma_agreed_ || !(c.pflags & kPrefillMtp) || (c.pflags & ~allowed) || (start && !units))
+            throw ProtocolError("control channel: WMMA requires an agreed native MTP prefill");
+        if (fresh) {
+            if (!(c.resets & (1U << c.pslot))) throw ProtocolError("control channel: WMMA requires a fresh slot");
+        } else if (wmma_slot_ != c.pslot || wmma_next_ != c.ppos || units != wmma_units_ || start || c.resets) {
+            throw ProtocolError("control channel: unmatched WMMA prefill continuation");
+        }
+        const bool finished = (c.pflags & kPrefillLast) || (units && !c.budget);
+        wmma_slot_ = finished ? ~0U : c.pslot;
+        wmma_units_ = units;
+        wmma_next_ = units ? c.ppos : c.ppos + c.plen;
+    }
+
+    void forget_prefill(std::uint32_t slot) { if (wmma_slot_ == slot) wmma_slot_ = ~0U; }
 
     [[nodiscard]] std::uint64_t agree_prefix_pressure(std::uint64_t mine) {
         if (!paired()) return mine;
@@ -437,6 +472,9 @@ private:
     Wire wire_;
     FailureNotice notify_;
     bool notified_ = false;
+    bool wmma_agreed_ = false, wmma_units_ = false;
+    std::uint32_t wmma_slot_ = ~0U;
+    std::uint64_t wmma_next_ = 0;
     strix::pair::Lockstep lock_;
     std::uint64_t echo_round_ = kNoRound;
     std::uint32_t echo_count_ = 0, echo_token_ = 0, echo_hash_ = ::strix::serve::resident::kFnv32Offset;
@@ -617,7 +655,10 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
         (cmd == Cmd::prefill && (c.pflags & kPrefillSample) != 0U ? 1U : 0U);
     if (slots < 32 && (c.resets >> slots) != 0) throw ProtocolError("control channel: reset of a slot out of range");
     for (std::uint32_t s = 0; s < slots && s < 32; ++s)
-        if ((c.resets >> s) & 1U) eng.reset(s);
+        if ((c.resets >> s) & 1U) {
+            ch.forget_prefill(s);
+            eng.reset(s);
+        }
     std::vector<std::uint32_t> out;
     switch (cmd) {
         case Cmd::prefix_pressure: {
@@ -714,6 +755,7 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
             return out;
         }
         case Cmd::prefix_restore: {
+            ch.forget_prefill(c.pslot);
             bool ok = false;
             try {
                 if (cache && c.pslot < slots) {
@@ -742,13 +784,14 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
         case Cmd::prefill: {
             // The MTP bootstrap (whole or in layer units) restores the prompt's last-row logits after seeding its
             // drafter, so the call that completes the prompt can be sampled on either route.
-            const bool turbo = (c.pflags & kPrefillTurbo) != 0U;
-            if (turbo && (c.ppos != 0 || c.pflags != (kPrefillMtp | kPrefillLast | kPrefillTurbo)))
-                throw ProtocolError("control channel: TURBO requires a complete native MTP prefill");
+            if (c.pslot >= slots) throw ProtocolError("control channel: prefill slot out of range");
+            ch.check_prefill_route(c);
+            std::optional<pf::wmma_x::ProfileScope> arithmetic;
+            if (c.pflags & kPrefillTurbo) arithmetic.emplace(true);
             if (sample_mask && (c.pflags & kPrefillLast) == 0U)
                 throw ProtocolError("control channel: sampling requires the final prefill chunk");
             if ((c.pflags & kPrefillUnits) != 0U && (c.pflags & kPrefillStart) == 0U) {  // resume / cancel: no tokens
-                if (c.pslot >= slots || (c.pflags & kPrefillMtp) == 0U || c.plen != 0)
+                if ((c.pflags & kPrefillMtp) == 0U || c.plen != 0)
                     throw ProtocolError("control channel: prefill units resume out of range");
                 if constexpr (requires { eng.prefill_units(c.pslot, std::span<const std::uint32_t>{}, c.ppos, false, c.budget); })
                     out.push_back(eng.prefill_units(c.pslot, std::span<const std::uint32_t>{}, c.ppos, false, c.budget));
@@ -756,7 +799,7 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
                     throw ProtocolError("control channel: this engine has no prefill units");
                 break;
             }
-            if (c.pslot >= slots || (c.ppos == 0 && ((c.resets >> c.pslot) & 1U) == 0))
+            if (c.ppos == 0 && ((c.resets >> c.pslot) & 1U) == 0)
                 throw ProtocolError("control channel: prefill without its slot reset");
             if (c.plen == 0 || c.ppos >= capacity || c.plen >= capacity - c.ppos)
                 throw ProtocolError("control channel: prompt chunk out of range");
@@ -772,15 +815,8 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
                     throw ProtocolError("control channel: this engine has no prefill units");
                 break;
             }
-            if (turbo) {
-                if constexpr (requires { eng.prefill_turbo(c.pslot, p); })
-                    out.push_back(eng.prefill_turbo(c.pslot, p));
-                else
-                    throw ProtocolError("control channel: this engine has no TURBO prefill");
-            } else {
-                out.push_back((c.pflags & kPrefillMtp) != 0 ? eng.prefill_mtp(c.pslot, p, c.ppos, (c.pflags & kPrefillLast) != 0)
-                                                            : eng.prefill(c.pslot, p, c.ppos));
-            }
+            out.push_back((c.pflags & kPrefillMtp) != 0 ? eng.prefill_mtp(c.pslot, p, c.ppos, (c.pflags & kPrefillLast) != 0)
+                                                        : eng.prefill(c.pslot, p, c.ppos));
             break;
         }
         case Cmd::import_state: {
