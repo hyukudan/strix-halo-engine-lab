@@ -10445,7 +10445,7 @@ endif()
 # Host-only RTX session envelope/LRU tests (also available in CUDA-only builds).
 if(BUILD_TESTING AND STRIX_FAMILY_DEEPSEEK41)
     add_executable(strix-ds41-session-cache-tests tests/ds41_session_cache_test.cpp src/deepseek41_attention_state.cpp)
-    target_link_libraries(strix-ds41-session-cache-tests PRIVATE strix_core strix_ds41_attention strix_ds41_formats Threads::Threads)
+    target_link_libraries(strix-ds41-session-cache-tests PRIVATE strix_core strix_session strix_ds41_attention strix_ds41_formats Threads::Threads)
     target_include_directories(strix-ds41-session-cache-tests PRIVATE include)
     target_compile_features(strix-ds41-session-cache-tests PRIVATE cxx_std_20)
     if(MSVC)

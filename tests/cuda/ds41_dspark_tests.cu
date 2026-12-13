@@ -3,6 +3,7 @@
 // confidence, logits, every stage's streams), appends from device memory after a verify, restricted and real draft
 // vocabularies (STRIX_DS41_DSPARK_VOCAB_DIR), then a smoke timing. STRIX_DS41_DSPARK_BENCH=1: timing only.
 #include "strix/cuda/ds41_dspark.hpp"
+#include "strix/cuda/ds41_common.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "../ds41_dspark_model.hpp"
 #include "strix/levers.hpp"
@@ -79,7 +80,13 @@ void test_real(const Files& f) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto model = load_model(f);
     const auto& w = model->w;
+    const auto before = strix::ds41::cuda::device_buffer_bytes().load();
     CudaDrafter device(w, drafter_options());
+    const auto check_device_bytes = [&] {
+        if (device.device_bytes() != strix::ds41::cuda::device_buffer_bytes().load() - before)
+            throw std::runtime_error("draft device byte receipt differs from live allocations");
+    };
+    check_device_bytes();
     std::cout << "head: " << (drafter_options().tile_head ? "tiled" : "rows") << std::endl;
     std::cout << "real weights loaded and uploaded in " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
               << " s, drafter device bytes " << device.device_bytes() << std::endl;
@@ -163,6 +170,9 @@ void test_real(const Files& f) {
     }
     Vocab v;
     v.core = 32768;
+    for (unsigned id = 0; id < 8193; ++id) v.extra.push_back(v.core + id);
+    device.set_vocabulary(v);
+    check_device_bytes();
     v.extra = {40000U, 100000U, 128000U};
     device.set_vocabulary(v);
     {

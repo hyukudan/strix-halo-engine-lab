@@ -175,6 +175,7 @@ int main(int argc, char** argv) {
             else if (a == "--pdl") pdl = next() != "0";  // EngineOptions::pdl, as the decode CLI
             else if (a == "--prelaunch") prelaunch = next() != "0";  // verify pre-launch (BlockSpeculator::set_prelaunch)
             else if (a == "--profile") profile = strix::qwen35::profile::parse(next());  // one tier word; exact = default
+            else if (a == "--preset-kv") strix::session::kv_precision::set(kv_request, next(), a);
             else if (strix::session::kv_precision::take(argc, argv, i, kv_request)) {}  // --kv X / --kv=X
             else if (a == "--split-k") lever_cli.emplace_back("split_k", next());  // exact|fast: overrides the profile
             else if (a == "--dense-activation") lever_cli.emplace_back("dense_activation", next());
@@ -492,6 +493,9 @@ int main(int argc, char** argv) {
                 if (oracle >= 0.0) chain = &oracle_chain;
                 else chain = mtp_chain;
                 if (sources == "none") { bc.copy = bc.chain = bc.hybrid = false; }
+                const auto draft = bc.chain && chain ? (oracle >= 0.0 ? "oracle" : bc.copy ? "mtp+context" : "mtp")
+                                                     : bc.copy ? "context" : "off";
+                std::fprintf(stderr, "  route_key=%s\n", q::effective_route_key(E->options(), draft).c_str());
                 if (arm.subset && !draft_rows) {
                     sp::DraftRowsConfig dc;
                     dc.vocab = E->config().vocab;

@@ -180,7 +180,8 @@ public:
                      MiniTensorWeights tensor_formats = {},
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
-                     bool block_scaled_moe_decode = false, bool served_block_verify = false,
+                     bool block_scaled_moe_decode = false, bool block_scaled_moe_column = false,
+                     bool served_block_verify = false,
                      bool expert_width_route = false, std::string_view cost_device = {},
                      CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& tier_env = {},
                      bool route_ksplit = false, std::string_view hip_decode_wmma_unset = "0",
@@ -222,7 +223,7 @@ public:
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
                                                    dense_a4w4, fp8_attention, block_scaled_moe_decode,
-                                                   tier == profile::Name::turbo, route_ksplit);
+                                                   tier == profile::Name::turbo, route_ksplit, block_scaled_moe_column);
         std::cerr << "Inkling dense_a4w4 " << (levers.dense_a4w4 ? dense_a4w4 : 0U) << '\n';
         if (route_prune) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
@@ -1204,7 +1205,8 @@ int main(int argc, char** argv) {
                             mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
                             mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                             mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
-                            block_scaled_moe_decode, served_block_verify, expert_width_route,
+                            block_scaled_moe_decode, block_scaled_moe_decode && mini_block_scaled_moe_from_column(options.tier),
+                            served_block_verify, expert_width_route,
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
                                 options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit,

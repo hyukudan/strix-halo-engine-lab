@@ -261,6 +261,19 @@ int main(int argc,char** argv) {
     wrong=attention;wrong.layers[0].carry_valid=true;bad.attention=strix::deepseek41::serialize_attention_state(wrong);
     refuses([&]{validate_attention(bad,attention,100);});
     const auto n=s.size();Lru l(n*2);l.put("A",s);l.put("B",s);(void)l.get("A");l.put("C",s);
+    {
+        Lru turns(n*2);
+        turns.put("turn",s);
+        turns.activate("turn");
+        auto next=s;
+        ++next.committed_generation;
+        turns.finish_turn("turn",next,false);
+        check(turns.active().empty()&&turns.get("turn").committed_generation==s.committed_generation);
+        turns.finish_turn("new",next,false);
+        check(!turns.contains("new"));
+        turns.finish_turn("turn",next,true);
+        check(turns.active()=="turn"&&turns.get("turn").committed_generation==next.committed_generation);
+    }
     check(l.contains("A")&&!l.contains("B")&&l.contains("C"));check(l.used()==n*2&&l.evicted()==1);
     auto big=s;big.attention.resize(n*3);refuses([&]{l.put("A",big);});check(l.contains("A")&&l.used()==n*2);
     refuses([&]{l.get("B");});check(l.erase("C"));check(!l.erase("C"));check(l.used()==n);
