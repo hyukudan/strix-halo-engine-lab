@@ -262,7 +262,9 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // multiple of 8.
 // Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 | 16384 | 32768; unset: 16384). Reserve and enqueue use it.
 unsigned kquant_prompt_pass_rows();
-enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation };
+// Bf16ActivationDa16: packed BF16 SwiGLU rows converted once into the DA16 FP16 image, FP16 product down (a call without
+// the DA16 schedule runs F16Product).
+enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation, Bf16ActivationDa16 };
 
 struct KQuantPromptRows {
     unsigned rows = 0, hidden = 0, intermediate = 0, experts = 0, top_k = 0;

@@ -2835,7 +2835,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             gemm == proposed.environment.end() ? nullptr : gemm->second.c_str(), pending_allowed);
     }
     for (auto& entry : proposed.options.product_profile.entries) {
-        if (entry.lever->name != "moe_kquant_bf16_activation" || entry.value != "1" ||
+        if (entry.lever->name != "moe_kquant_bf16_activation" || (entry.value != "1" && entry.value != "2") ||
             (!h32_requested && !tap_requested && pending_allowed)) continue;
         entry.status = qwen::profile::Status::pending;
         entry.value = std::string(entry.lever->builtin);
@@ -2905,8 +2905,8 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     resolve_http_session_ram(result,memory);
     auto& o = result.options;
     for (auto& entry : o.product_profile.entries) {
-        if (entry.value != "1") continue;
         const auto name = entry.lever->name;
+        if (entry.value != "1" && !(entry.value == "2" && name == "moe_kquant_bf16_activation")) continue;
         const bool moe_declined = name == "moe_bf16_code" && !(o.prompt_moe_components & kFastPrefillMoeBf16Code);
         const bool activation_declined = name == "moe_kquant_bf16_activation" &&
             !(o.prompt_moe_components & kFastPrefillMoeKQuantBf16Activation);
