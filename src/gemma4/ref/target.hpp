@@ -33,6 +33,7 @@ public:
     [[nodiscard]] KvView kv_view(std::uint32_t layer, const KvTxn* transaction = nullptr) const;
 private:
     struct Impl;
+    explicit HostStream(const Impl& source);
     std::shared_ptr<Impl> impl_;
     friend class HostTarget;
 };

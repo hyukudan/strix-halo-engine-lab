@@ -3,6 +3,7 @@
 #include "attn_core/kv_publication_device.hpp"
 #include "gemma4/kernels/internal.hpp"
 #include "strix/attn/cache_rows.hpp"
+#include "strix/attn/live_kv.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/env_flags.hpp"
 #include <algorithm>
@@ -20,13 +21,6 @@ void fork_checked(hipError_t e) {
 void stream_checked(hipError_t e) {
     if (e != hipSuccess)
         throw std::runtime_error(std::string("gemma4 device KV stream: ") + hipGetErrorString(e));
-}
-// Copy between host and device on the stream's queue (or synchronously on the null stream when it has none).
-void stream_copy(Queue q, void* dst, const void* src, std::size_t bytes, hipMemcpyKind kind) {
-    if (!bytes) return;
-    if (!q) { stream_checked(hipMemcpy(dst, src, bytes, kind)); return; }
-    stream_checked(hipMemcpyAsync(dst, src, bytes, kind, static_cast<hipStream_t>(q)));
-    stream_checked(hipStreamSynchronize(static_cast<hipStream_t>(q)));
 }
 } // namespace
 namespace detail {
@@ -184,9 +178,18 @@ DeviceStream::DeviceStream(const ModelConfig& config, unsigned admitted) : impl_
             c.k.resize(std::size_t(c.slots) * c.width * sizeof(float));
             c.v.resize(c.k.size());
             c.tags.resize(std::size_t(c.slots) * sizeof(std::uint64_t));
-            std::vector<std::uint64_t> tags(c.slots, UINT64_MAX);
-            stream_copy(impl_->queue, c.tags.data(), tags.data(), c.tags.size(), hipMemcpyHostToDevice);
         }
+    // A fresh stream has no writer yet. Initialize all producer tags on one
+    // queue and retire the batch before a different executor may take over.
+    const auto queue = own_queue ? hipStreamPerThread : nullptr;
+    try {
+        for (auto& owner : impl_->cache)
+            if (owner.tags.size()) stream_checked(hipMemsetAsync(owner.tags.data(), 0xff, owner.tags.size(), queue));
+        stream_checked(hipStreamSynchronize(queue));
+    } catch (...) {
+        (void)hipStreamSynchronize(queue);
+        throw;
+    }
 }
 DeviceStream::~DeviceStream() = default;
 // Bound once, right after the stream is created or forked (its mirror is empty then).
@@ -252,6 +255,7 @@ std::unique_ptr<DeviceStream> DeviceStream::fork(std::uint32_t admitted) const {
         throw std::runtime_error("device stream cannot be forked");
     if (impl_->frontier < impl_->complete_at) return nullptr;
     auto out = std::make_unique<DeviceStream>(impl_->config, admitted);
+    if (!impl_->frontier && compact_checkpoint_enabled()) return out;
     // A quiescent commit completed on its producer queue. Order all copies on
     // that queue, including null-stream publication when KV_QUEUE is off.
     const auto q = static_cast<hipStream_t>(impl_->queue);
@@ -300,6 +304,9 @@ std::string DeviceStream::digest() const {
     const bool batched = !batch_switch || std::string_view(batch_switch) != "0";
     strix::Sha256Fast h;
     h.update({reinterpret_cast<const std::byte*>(&impl_->frontier), sizeof(impl_->frontier)});
+    if (!impl_->frontier) return strix::model_content_identity_hex(h.finalize());
+    std::vector<std::uint64_t> tags;
+    std::vector<float> ks, vs;
     for (const auto& c : impl_->cache)
         if (c.width) {
             const auto first =
@@ -320,32 +327,27 @@ std::string DeviceStream::digest() const {
                 }
                 continue;
             }
-            // One copy per array of the slots the committed range occupies (the whole sliding ring, global slots
-            // [0, frontier)) on the stream's writer queue (null stream without one), one synchronization, then the
-            // same per-position hash input as position-by-position reads.
+            // Use one physical prefix per owner, retaining the staging capacity
+            // across layers. Logical order and tag checks match the scalar path.
+            const attn::LiveKvRows live{{c.width, c.global ? 0U : c.slots}, impl_->frontier};
+            const auto used = static_cast<std::size_t>(live.slots());
             const auto q = static_cast<hipStream_t>(impl_->queue);
-            const std::size_t used = c.global ? std::size_t(impl_->frontier) : std::size_t(c.slots);
-            std::vector<std::uint64_t> tags(used);
-            std::vector<float> ks(used * c.width), vs(used * c.width);
-            if (used) try {
+            const auto elements = used * c.width;
+            if (tags.size() < used) tags.resize(used);
+            if (ks.size() < elements) {
+                ks.resize(elements);
+                vs.resize(elements);
+            }
+            try {
                 stream_checked(hipMemcpyAsync(tags.data(), c.tags.data(), used * sizeof(std::uint64_t), hipMemcpyDeviceToHost, q));
-                stream_checked(hipMemcpyAsync(ks.data(), c.k.data(), ks.size() * sizeof(float), hipMemcpyDeviceToHost, q));
-                stream_checked(hipMemcpyAsync(vs.data(), c.v.data(), vs.size() * sizeof(float), hipMemcpyDeviceToHost, q));
+                stream_checked(hipMemcpyAsync(ks.data(), c.k.data(), elements * sizeof(float), hipMemcpyDeviceToHost, q));
+                stream_checked(hipMemcpyAsync(vs.data(), c.v.data(), elements * sizeof(float), hipMemcpyDeviceToHost, q));
                 stream_checked(hipStreamSynchronize(q));
             } catch (...) {
-                // Host staging must remain alive until every queued write ends.
                 if (hipStreamSynchronize(q) != hipSuccess) impl_->poisoned = true;
                 throw;
             }
-            for (auto p = first; p < impl_->frontier; ++p) {
-                const auto slot = std::size_t(c.global ? p : p % c.slots);
-                const std::uint64_t tag = tags[slot];
-                if (tag != p)
-                    throw std::runtime_error("committed device KV tag missing");
-                h.update({reinterpret_cast<const std::byte*>(&tag), sizeof(tag)});
-                h.update({reinterpret_cast<const std::byte*>(ks.data() + slot * c.width), c.width * sizeof(float)});
-                h.update({reinterpret_cast<const std::byte*>(vs.data() + slot * c.width), c.width * sizeof(float)});
-            }
+            live.hash(h, std::span(tags).first(used), std::span(ks).first(elements), std::span(vs).first(elements));
         }
     return strix::model_content_identity_hex(h.finalize());
 }

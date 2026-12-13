@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "host_backend.hpp"
+#include "gemma4/kv/layout.hpp"
 #include <algorithm>
 #include <cstdlib>
 
@@ -63,6 +64,9 @@ bool HostBackend::input_continuation_supported() const {
         std::none_of(manifest_.tensors.begin(), manifest_.tensors.end(), [](const auto& t) {
             return t.view.format == WeightFormat::exl3_mul1;
         });
+}
+std::uint64_t HostBackend::prefix_payload_floor(std::uint32_t rows) const {
+    return kv::array_bytes(manifest_.config, rows);
 }
 std::unique_ptr<StreamState> HostBackend::create_stream() { return std::make_unique<HostState>(manifest_.config); }
 ForwardResult HostBackend::forward_rows(std::span<const RowPlan> rows) { return target_.forward_rows(rows); }

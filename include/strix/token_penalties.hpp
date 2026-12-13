@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -64,31 +65,34 @@ inline void apply_token_penalties(std::span<float> row, const TokenPenalties& p,
     }
 }
 
-// The history of one request for a serial owner: the prompt, then every accepted reply token in order. A neutral
-// request keeps no history: the prompt is copied only when a penalty is active.
+// Only repetition reads the prompt. Active penalties count accepted reply
+// tokens. Neutral requests keep just the cursor, even when constructing an
+// empty map would allocate storage on this standard library.
 class TokenPenaltyHistory {
 public:
     TokenPenaltyHistory() = default;
     TokenPenaltyHistory(const TokenPenalties& penalties, std::span<const std::uint32_t> prompt) : penalties_(penalties) {
         validate_token_penalties(penalties_);
-        if (penalties_.active()) prompt_.assign(prompt.begin(), prompt.end());
+        if (penalties_.active()) reply_.emplace();
+        if (penalties_.repetition != 1.0) prompt_.assign(prompt.begin(), prompt.end());
     }
     [[nodiscard]] bool active() const noexcept { return penalties_.active(); }
     [[nodiscard]] const TokenPenalties& penalties() const noexcept { return penalties_; }
-    [[nodiscard]] const TokenCounts& reply_counts() const noexcept { return reply_; }
+    [[nodiscard]] const TokenCounts& reply_counts() const noexcept { return reply_ ? *reply_ : empty_reply_; }
     [[nodiscard]] std::uint64_t reply_tokens() const noexcept { return accepted_; }
     void apply(std::span<float> row) const {
-        if (active()) apply_token_penalties(row, penalties_, prompt_, reply_);
+        if (reply_) apply_token_penalties(row, penalties_, prompt_, *reply_);
     }
     void accept(std::uint32_t token) {
         ++accepted_;
-        if (active()) ++reply_[token];
+        if (reply_) ++(*reply_)[token];
     }
 
 private:
     TokenPenalties penalties_{};
     std::vector<std::uint32_t> prompt_;
-    TokenCounts reply_;
+    std::optional<TokenCounts> reply_;
+    inline static const TokenCounts empty_reply_{};
     std::uint64_t accepted_ = 0;
 };
 

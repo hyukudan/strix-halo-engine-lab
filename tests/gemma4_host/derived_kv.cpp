@@ -2,6 +2,9 @@
 // correct position tag with a rejected row's bytes cannot pass.
 #include "test.hpp"
 #include "strix/attn/derived_prefix.hpp"
+#include "strix/attn/live_kv.hpp"
+#include "strix/device/transfer_arena.hpp"
+#include <vector>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -67,6 +70,65 @@ void aliases_and_generation() {
     after.publish(1100);
     CHECK(pack.valid() == 0);
 }
+void transfer_arena() {
+    using strix::device::TransferArena;
+    std::array<std::byte, 3 * TransferArena::alignment + 64> buffer{};
+    const auto pass = [&](unsigned id) {
+        TransferArena space(buffer.data() + 1U, buffer.size() - 1U);
+        auto tokens = space.take<unsigned>(7U);
+        std::fill(tokens.begin(), tokens.end(), id);
+        auto positions = space.take<std::uint64_t>(5U);
+        std::fill(positions.begin(), positions.end(), id + 1U);
+        auto status = space.take<unsigned>(4U);
+        std::fill(status.begin(), status.end(), id + 2U);
+        CHECK(tokens.back() == id && positions.front() == id + 1U && status.back() == id + 2U);
+        CHECK(reinterpret_cast<std::uintptr_t>(positions.data()) % TransferArena::alignment == 0U);
+        refuses([&] { (void)space.take<unsigned>(buffer.size()); });
+        refuses([&] { (void)space.take<std::uint64_t>(SIZE_MAX); });
+        return tokens.data();
+    };
+    const auto first = pass(100);
+    CHECK(pass(200) == first);
+    TransferArena small(buffer.data(), 3U);
+    refuses([&] { (void)small.take<float>(1); });
+}
+
+struct Bytes {
+    std::vector<std::byte> data;
+    void update(std::span<const std::byte> bytes) { data.insert(data.end(), bytes.begin(), bytes.end()); }
+};
+
+void live_digest() {
+    // Independent scalar oracle. Include -0 and a nontrivial payload so an
+    // inadvertent numeric conversion cannot masquerade as identity.
+    for (const unsigned ring : {0U, 8U}) for (std::uint64_t end = 0; end <= 25; ++end) {
+        const strix::attn::LiveKvRows live{{2U, ring}, end};
+        const auto first = ring && end > ring ? end - ring : 0U;
+        CHECK(live.slots() == end - first);
+        std::vector<std::uint64_t> tags(live.slots());
+        std::vector<float> k(2 * tags.size()), v(k.size());
+        Bytes reference, actual;
+        for (auto* sink : {&reference, &actual}) sink->update(std::as_bytes(std::span(&end, 1U)));
+        for (auto p = first; p < end; ++p) {
+            const auto slot = ring ? p % ring : p;
+            tags[slot] = p;
+            k[slot * 2] = -0.0F;
+            k[slot * 2 + 1U] = static_cast<float>(p + 3);
+            v[slot * 2] = static_cast<float>(p + 11);
+            v[slot * 2 + 1U] = -static_cast<float>(p);
+            reference.update(std::as_bytes(std::span(&p, 1U)));
+            reference.update(std::as_bytes(std::span(k.data() + slot * 2, 2U)));
+            reference.update(std::as_bytes(std::span(v.data() + slot * 2, 2U)));
+        }
+        live.hash(actual, tags, k, v);
+        CHECK(actual.data == reference.data);
+        if (!tags.empty()) {
+            tags.back() = UINT64_MAX;
+            refuses([&] { live.hash(actual, tags, k, v); });
+            refuses([&] { live.hash(actual, tags, k, std::span(v).subspan(1)); });
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -74,6 +136,8 @@ int main() {
         replace_tile(0, true);
         for (auto retained : {0U, 1U, 15U, 16U, 17U, 31U}) replace_tile(retained, false);
         aliases_and_generation();
+        live_digest();
+        transfer_arena();
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

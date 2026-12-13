@@ -46,6 +46,14 @@ void append_chunks(std::span<const Token> prompt, std::size_t max_rows, Append&&
     return std::min<std::size_t>(available, chunk - position % chunk);
 }
 
+// Only the last full boundary before the pending anchor is offered for
+// prompt reuse when a decode row is not a valid replacement for prefill.
+[[nodiscard]] constexpr bool last_aligned_checkpoint(
+    std::uint64_t frontier, std::size_t prompt, std::size_t chunk) noexcept {
+    return chunk && frontier && frontier < prompt && frontier % chunk == 0 &&
+           prompt - 1U - frontier < chunk;
+}
+
 // Extent actually run by a fresh pipeline. The scalar tail and anchor can
 // still be pending. Both ranks must use the same chunk callback as execution.
 struct GroupedPrefix {

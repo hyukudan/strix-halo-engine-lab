@@ -720,6 +720,9 @@ void DeviceTarget::head_logits(std::span<const float> hidden, std::vector<float>
 LinearView DeviceTarget::resident_embedding() const { return impl_->w.embedding; }
 LinearView DeviceTarget::resident_head() const { return impl_->w.head.data ? impl_->w.head : impl_->w.embedding; }
 const HostWeights& DeviceTarget::borrow_device_weights() const { return impl_->w; }
+ResidentTables DeviceTarget::borrow_device_tables() const {
+    return {impl_->sliding.as<float>(), impl_->global.as<float>(), impl_->table_positions};
+}
 const DeviceStats& DeviceTarget::stats() const {
     return impl_->stats;
 }

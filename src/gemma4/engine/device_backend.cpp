@@ -189,8 +189,7 @@ public:
             if (a8_route && !target_->stats().a8)
                 throw std::logic_error("a8 prefill requires g4-a8-v1 decode");
             if (many_row) {
-                prefill_ = std::make_unique<prefill::DevicePrefill>(target_->borrow_device_weights(),tables,
-                    prefill::Residency::device,false,attention,linears,low_bit,packed_ple);
+                prefill_ = std::make_unique<prefill::DevicePrefill>(*target_, attention, linears, low_bit, packed_ple);
                 if (low_bit_requested) metadata_.set("prefill_low_bit_matrices",std::uint64_t(prefill_->stats().low_bit_matrices));
                 if (packed_ple) {
                     metadata_.set("prefill_packed_ple_matrices",std::uint64_t(prefill_->stats().packed_ple_matrices));
@@ -313,15 +312,16 @@ public:
     // EXL3 keeps its own core order; WMMA prefill never matches decode rows.
     bool prefill_matches_decode() const override { return prefill_matches_decode_; }
     bool defer_prefill_draft_hidden() const override { return defer_prefill_draft_hidden_; }
-    PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) override {
+    PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, spec::TapRequest taps) override {
         if (!prefill_) throw std::logic_error("many-row prefill is off");
         auto chunk = prefill_->forward(transaction,tokens,false,false,hidden,taps,true);
         PrefillRows out;
         out.taps = std::move(chunk.taps); out.hidden = std::move(chunk.hidden); out.tap_width = chunk.tap_width;
+        out.device_taps = chunk.device_taps;
         out.tap_view = chunk.pinned_taps; out.hidden_view = chunk.pinned_hidden; out.levers = chunk.levers; out.host_ms = chunk.host_ms;
         return out;
     }
-    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) override {
+    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, spec::TapRequest taps) override {
         if (!prefill_) throw std::logic_error("many-row prefill is off");
         std::vector<prefill::PrefillSegment> segments;
         for (const auto& item : items) segments.push_back({item.transaction,item.tokens});
@@ -330,6 +330,7 @@ public:
         for (std::size_t i = 0; i < chunks.size(); ++i) {
             auto& chunk = chunks[i]; auto& o = out[i];
             o.taps = std::move(chunk.taps); o.hidden = std::move(chunk.hidden); o.tap_width = chunk.tap_width;
+            o.device_taps = chunk.device_taps;
             o.tap_view = chunk.pinned_taps; o.hidden_view = chunk.pinned_hidden; o.levers = chunk.levers; o.host_ms = chunk.host_ms;
         }
         return out;
@@ -361,6 +362,9 @@ public:
         logits.resize(config_.vocab);
         head_output_.download(logits.data(),logits.size() * sizeof(float));
         return true;
+    }
+    std::uint64_t prefix_payload_floor(std::uint32_t rows) const override {
+        return kv::array_bytes(config_, rows);
     }
     std::unique_ptr<StreamState> create_stream() override { return create_stream(config_.max_positions); }
     std::unique_ptr<StreamState> create_stream(std::uint32_t admitted) override {
@@ -474,6 +478,11 @@ public:
     }
     void stage(std::span<const float> taps, std::span<const std::uint64_t> positions) override {
         drafter_->stage_append(taps,positions);
+    }
+    [[nodiscard]] spec::TapRequest prompt_taps() const override { return spec::TapRequest::resident; }
+    void stage_prompt(const spec::PromptGroup& group) override {
+        if (group.device) drafter_->stage_device(group);
+        else DraftSession::stage_prompt(group);
     }
     void publish() override { drafter_->publish_append(); }
     void discard() noexcept override { drafter_->discard_append(); }

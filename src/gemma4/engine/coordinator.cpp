@@ -358,6 +358,29 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
             !std::equal(prefix->tokens.begin(),prefix->tokens.end(),prompt.begin()) || !prefix->state ||
             prefix->state->frontier() != prefix->tokens.size()))
         prefix.reset();
+    s->dflash_enabled = dflash::enabled_from_environment();
+    const auto create_draft = [&] {
+        if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_)
+            s->draft = drafts_();
+        if (s->request.dflash == DraftMode::on && s->dflash_enabled)
+            require(bool(s->draft), "DFlash on requires a drafter");
+    };
+    // A restore forks an existing stream. Check the draft's seed contract before
+    // copying it. Cold factories can depend on the newly bound target stream.
+    const bool restoring = bool(prefix);
+    if (restoring) create_draft();
+    constexpr auto unseedable = "the drafter cannot be seeded at the restored frontier";
+    const bool wants_hidden = s->draft && s->draft->hidden_demand() != HiddenDemand::none;
+    if (prefix && s->draft) {
+        // A complete turn always carries a final hidden row. A prompt
+        // checkpoint carries it only for readers that consume that row.
+        const bool turn = prefix->purpose == PrefixSnapshot::Purpose::complete_turn;
+        if (!s->draft->can_seed_prompt() || (wants_hidden && prefix->hidden.size() != c.hidden) ||
+            (!turn && !wants_hidden && !prefix->hidden.empty())) {
+            s->out.prefix_decline = unseedable;
+            prefix.reset();
+        }
+    }
     if (prefix) s->state = prefix->state->fork(admitted);
     if (!s->state) { prefix.reset(); s->state = backend_.create_stream(admitted); }
     // Requests live besides this one: the lane count the request regime (decode attention band rows) resolves with.
@@ -371,32 +394,22 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
     if (!prefix) s->out.digest = s->state->digest();
     s->workload = measurement_key(backend_,s->request);
     s->out.rng_draws = s->request.sampling.draws;
-    s->dflash_enabled = dflash::enabled_from_environment();
-    if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_)
-        s->draft = drafts_();
+    if (!restoring) create_draft();
     if (s->draft) s->draft->attach(*s->state);
     if (s->draft && confidence_.enabled()) s->confidence = s->draft->resolve_confidence(confidence_);
-    if (s->request.dflash == DraftMode::on && s->dflash_enabled)
-        require(bool(s->draft), "DFlash on requires a drafter");
     if (prefix) {
         const auto F = prefix->tokens.size();
-        // The drafter must hold exactly the context of the restored rows; one that cannot be seeded gets a fresh stream.
-        // A complete turn always carries the final hidden row: a drafter that reads none is seeded without it.
-        const bool wants_hidden = s->draft && s->draft->hidden_demand() != HiddenDemand::none;
-        const bool turn = prefix->purpose==PrefixSnapshot::Purpose::complete_turn;
-        if (s->draft && ((turn ? wants_hidden && prefix->hidden.empty() : wants_hidden != !prefix->hidden.empty()) ||
-                !s->draft->seed({prompt.data(),F+1},
-                    wants_hidden ? std::span<const float>(prefix->hidden) : std::span<const float>{}))) {
+        if (s->draft && !s->draft->seed({prompt.data(),F+1},
+                    wants_hidden ? std::span<const float>(prefix->hidden) : std::span<const float>{})) {
             s->draft.reset();
             s->state = backend_.create_stream(admitted);
             s->state->bind_request(std::uint32_t(prompt.size()), lanes);
             s->out.decode_attention = s->state->decode_attention();
-            if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_)
-                s->draft = drafts_();
+            create_draft();
             if (s->draft) s->draft->attach(*s->state);
             if (s->draft && confidence_.enabled()) s->confidence = s->draft->resolve_confidence(confidence_);
             s->out.digest = s->state->digest();
-            s->out.prefix_decline = "the drafter cannot be seeded at the restored frontier";
+            s->out.prefix_decline = unseedable;
         } else {
             s->prompt_processed = F;
             s->out.cached_tokens = F;
@@ -715,7 +728,8 @@ bool Coordinator::advance_with_depth(std::span<const LaneAdvance> lanes, spec::R
     return progressed;
 }
 
-bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subset, const spec::RoundDepth::Choice* depth) {
+bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subset, const spec::RoundDepth::Choice* depth,
+                                  Rollback owner) {
     std::vector<std::function<bool()>> probes(slots_.size());
     std::vector<bool> seen(slots_.size());
     for(const auto& lane:lanes) {
@@ -763,13 +777,13 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         }
     }
     // Complete copies are rollback protection, never shared-prefix capability.
-    // Reserve/copy every attempted continuation lane before cancellation or writes.
+    // The session owns a complete checkpoint taken before staging. Standalone
+    // callers still need the local copy before any cancellation or writes.
     std::vector<std::unique_ptr<Slot>> rollback;
     const bool continuation = std::any_of(lanes.begin(),lanes.end(),[&](const auto& lane){return slots_[lane.slot]->input_mode;});
-    if (continuation)
-        rollback.resize(slots_.size());
+    if (continuation && owner == Rollback::local) rollback.resize(slots_.size());
     for (const auto& lane:lanes) if (slots_[lane.slot]->input_mode) {
-        rollback[lane.slot]=slots_[lane.slot]->clone();
+        if (owner == Rollback::local) rollback[lane.slot]=slots_[lane.slot]->clone();
         slots_[lane.slot]->out.error.clear();
     }
     const auto observe=[&](std::size_t i) {
@@ -852,6 +866,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 std::uint64_t position;
                 std::size_t rows;
                 HiddenDemand hidden;
+                bool checkpoint;
             };
             std::vector<std::vector<Chunk>> calls;
             std::size_t cursor = prefill_cursor_, decoding = 0;
@@ -889,9 +904,13 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 }
                 auto tx = s.state->begin();
                 require(tx->frontier() == position, "prefill transaction frontier");
+                const bool checkpoint = s.request.retain_prompt_prefix && !prompt_prefill_hook.begin &&
+                    demand(s) == HiddenDemand::last_committed && s.draft->can_seed_prompt() &&
+                    !backend_.prefill_matches_decode() && s.out.prefill_frontier == position &&
+                    session::prompt_windows::last_aligned_checkpoint(position+n, s.request.prompt.size(), chunk);
                 const auto hidden = prefill_liveness::prompt_chunk_hidden_demand(
-                    demand(s),s.request.prompt.size()-s.prompt_processed-n,defer_hidden);
-                calls.back().push_back({i,std::move(tx),position,n,hidden});
+                    demand(s),s.request.prompt.size()-s.prompt_processed-n,defer_hidden && !checkpoint);
+                calls.back().push_back({i,std::move(tx),position,n,hidden,checkpoint});
                 cursor = i+1;
             }
             for (auto& call : calls) {
@@ -904,25 +923,25 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 });
                 if(call.empty()) continue;
                 // A shared call narrows its layers only when no member reads its last row: grouped members defer
-                // the final last-committed hidden to the anchor's decode row (prefill_row_liveness.hpp). Such a lane
-                // has no prompt-frontier hidden, so snapshot() declines its prefix candidate (needs_hidden).
+                // the final last-committed hidden to the anchor's decode row (prefill_row_liveness.hpp).
+                // A prefix checkpoint also reads its final hidden, even if a scalar tail follows.
                 // Opt-in until a device receipt measures it: STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN=1. Unset or 0,
                 // grouped members keep the full stack (the incumbent schedule).
                 static const bool defer_grouped = strix::env_flag_default_off("STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN");
                 if (defer_grouped && call.size() > 1)
                     for (auto& c : call)
-                        c.hidden = prefill_liveness::grouped_prompt_chunk_hidden_demand(c.hidden,1,defer_hidden,call.size());
+                        if (!c.checkpoint) c.hidden = prefill_liveness::grouped_prompt_chunk_hidden_demand(c.hidden,1,defer_hidden,call.size());
                 const auto begin = Clock::now();
                 std::vector<PrefillRows> results;
                 // One pass serves every segment: the merged demand (all_rows > last_committed > none). A backend whose
                 // plan keeps only the pass's last row keeps every row for a multi-segment last_committed pass itself.
                 HiddenDemand any_hidden = HiddenDemand::none;
-                bool any_taps = false;
+                auto any_taps = spec::TapRequest::none;
                 std::size_t group_rows = 0U;
                 for (const auto& c : call) {
                     group_rows += c.rows;
                     const auto& s = *slots_[c.slot];
-                    any_hidden = merge(any_hidden,c.hidden); any_taps |= s.draft && s.draft->wants_taps();
+                    any_hidden = merge(any_hidden,c.hidden); any_taps = merge(any_taps, prompt_taps(s.draft.get()));
                 }
                 const auto call_start = Clock::now();
                 if (call.size() > 1) {
@@ -942,7 +961,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                     if (prompt_prefill_hook.begin && call.front().position == 0 && s.prompt_processed == 0)
                         (void)prompt_prefill_hook.begin(s.request.prompt);
                     results.push_back(backend_.prefill_rows(*call.front().tx,{s.request.prompt.data()+s.prompt_processed,call.front().rows},
-                        call.front().hidden,s.draft && s.draft->wants_taps()));
+                        call.front().hidden,any_taps));
                     if (prompt_prefill_hook.chunk) prompt_prefill_hook.chunk();
                 }
                 const auto call_ms = elapsed(call_start);
@@ -954,58 +973,34 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 const auto position = c.position;
                 const auto n = c.rows;
                 const auto wanted = c.hidden;
-                const bool hidden = wanted != HiddenDemand::none, taps = s.draft && s.draft->wants_taps();
+                const bool hidden = wanted != HiddenDemand::none;
                 const bool deferred = defer_hidden && !hidden && demand(s) == HiddenDemand::last_committed;
                 const auto& rows = results[k];
                 const auto width = std::size_t(backend_.config().hidden);
-                const auto tap_rows = rows.tap_rows();
-                // last_committed: the backend returns the last row alone, or every row (a pass it did not narrow).
-                const auto returned = rows.hidden_rows();
-                const auto hidden_rows = wanted == HiddenDemand::last_committed && returned.size() == n*width ? returned.last(width) : returned;
-                // Taps nobody consumes may be omitted. Returned taps are scanned
-                // here unless the backend checked them on the device before its failure fence.
-                require(rows.tap_width == 5*width && (tap_rows.size() == n*rows.tap_width || (!taps && tap_rows.empty())) &&
-                    (!hidden || hidden_rows.size() == (wanted == HiddenDemand::last_committed ? width : n*width)),
-                    "invalid backend prefill layout");
-                if (!(rows.levers & prefill::lever_device_finite))
-                    for (const auto x : tap_rows) require(std::isfinite(x), "nonfinite backend taps");
+                const auto prompt = rows.prompt_rows(n, width, wanted, prompt_taps(s.draft.get()),
+                                                     (rows.levers & prefill::lever_device_finite) != 0U);
                 for (const auto& lever : prefill::lever_names) if (rows.levers & lever.bit) ++s.out.prefill_levers[lever.name];
                 if (deferred) ++s.out.prefill_levers["defer_draft_hidden"];
-                if (rows.levers & prefill::lever_pinned_taps) s.out.prefill_taps = tap_rows.empty() ? "skipped (no consumer)" : "pinned-async";
+                if (rows.device_taps) s.out.prefill_taps = "device-resident";
+                else if (rows.levers & prefill::lever_pinned_taps) s.out.prefill_taps = prompt.taps.empty() ? "skipped (no consumer)" : "pinned-async";
                 if (call.size() > 1) { ++s.out.prefill_batched_calls; s.out.prefill_batch_streams = std::max<std::uint64_t>(s.out.prefill_batch_streams,call.size()); }
-                std::size_t staged = 0;
-                const auto stage = [&] {
-                    const auto first = staged, count = std::min<std::size_t>(8,n-first);
-                    std::vector<std::uint64_t> positions;
-                    std::vector<std::uint32_t> next;
-                    for (std::size_t r = first; r < first+count; ++r) {
-                        positions.push_back(position+r);
-                        next.push_back(s.request.prompt[s.prompt_processed+r+1]);
-                    }
-                    // last_committed: only the group holding the last row carries hidden (that row alone).
-                    const auto group_hidden = !hidden ? std::span<const float>{} :
-                        wanted == HiddenDemand::all_rows ? hidden_rows.subspan(first*width,count*width) :
-                        first+count == n ? hidden_rows : std::span<const float>{};
-                    s.draft->stage_rows(tap_rows.empty() ? std::span<const float>{} : tap_rows.subspan(first*rows.tap_width,count*rows.tap_width),
-                        group_hidden,next,positions);
-                    staged += count;
+                const auto commit = [&] {
+                    const auto commit_start = Clock::now();
+                    tx->commit(n);
+                    tx.reset();
+                    s.out.commit_ms += elapsed(commit_start);
                 };
-                double context_ms = 0;
-                if (s.draft) { const auto t = Clock::now(); stage(); context_ms += elapsed(t); }
-                const auto commit_start = Clock::now();
-                tx->commit(n);
-                tx.reset();
-                s.out.commit_ms += elapsed(commit_start);
                 if (s.draft) {
                     const auto t = Clock::now();
-                    s.draft->publish();
-                    while (staged < n) { stage(); s.draft->publish(); }
-                    if (hidden) s.last_hidden.assign(hidden_rows.end()-std::ptrdiff_t(width),hidden_rows.end());
-                    // A cached frontier must carry the hidden row of its own last position.
+                    const auto old_commit = s.out.commit_ms;
+                    const auto next = std::span(s.request.prompt).subspan(s.prompt_processed + 1U, n);
+                    prompt.append<dflash::block>(position, next,
+                        [&](const spec::PromptGroup& group) { s.draft->stage_prompt(group); }, commit,
+                        [&] { s.draft->publish(); }, [&] { s.draft->discard(); });
+                    if (hidden) s.last_hidden.assign(prompt.hidden.end()-std::ptrdiff_t(width),prompt.hidden.end());
                     else if (deferred) s.last_hidden.clear();
-                    context_ms += elapsed(t);
-                }
-                s.out.context_ms += context_ms;
+                    s.out.context_ms += elapsed(t) - (s.out.commit_ms - old_commit);
+                } else commit();
                 ++s.out.target_calls; s.out.target_rows += n;
                 if (s.out.prefill_frontier == position) s.out.prefill_frontier = s.state->frontier();
                 s.out.frontier = s.state->frontier();
@@ -1330,8 +1325,9 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         for (std::size_t i=0;i<slots_.size();++i) {
             if (!seen[i]) continue;
             auto& s=slots_[i];
-            if (!rollback.empty() && rollback[i]) {
-                s=std::move(rollback[i]); s->out.error=error;
+            if (s->input_mode) {
+                if (owner == Rollback::local) s=std::move(rollback[i]);
+                s->out.error=error;
                 continue;
             }
             if (s->draft) s->draft->discard();

@@ -188,6 +188,7 @@ HostStream::HostStream(const ModelConfig& config) : impl_(std::make_shared<Impl>
         }
     }
 }
+HostStream::HostStream(const Impl& source) : impl_(std::make_shared<Impl>(source)) {}
 HostStream::~HostStream() = default;
 std::uint64_t HostStream::retained_bytes() const {
     if (impl_->busy) throw std::invalid_argument("cannot size an in-flight host stream");
@@ -206,9 +207,9 @@ std::uint64_t HostStream::retained_bytes() const {
 }
 std::unique_ptr<HostStream> HostStream::snapshot() const {
     if (impl_->busy) throw std::invalid_argument("cannot snapshot an in-flight host stream");
-    auto copy = std::make_unique<HostStream>(impl_->config);
-    copy->impl_ = std::make_shared<Impl>(*impl_);
-    return copy;
+    // Copy directly. A fresh stream would allocate and clear every sliding
+    // ring only to discard it when installing the independent snapshot.
+    return std::unique_ptr<HostStream>(new HostStream(*impl_));
 }
 std::unique_ptr<KvTxn> HostStream::begin() {
     if (impl_->busy) throw std::runtime_error("stream already has an unpublished KV transaction");

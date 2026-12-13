@@ -123,11 +123,17 @@ public:
     void attach(StreamState& state) override { inner_->attach(state); }
     [[nodiscard]] HiddenDemand hidden_demand() const override { return inner_->hidden_demand(); }
     [[nodiscard]] bool wants_taps() const override { return inner_->wants_taps(); }
+    [[nodiscard]] spec::TapRequest prompt_taps() const override { return inner_->prompt_taps(); }
+    void stage_prompt(const spec::PromptGroup& group) override {
+        inner_->stage_prompt(group);
+        remember(group.next, group.positions);
+    }
     [[nodiscard]] bool multi_stream_candidate() const override { return inner_->multi_stream_candidate(); }
     [[nodiscard]] bool confidence_capable() const override { return inner_->confidence_capable(); }
     [[nodiscard]] ConfidenceConfig resolve_confidence(const ConfidenceConfig& config) const override {
         return inner_->resolve_confidence(config);
     }
+    [[nodiscard]] bool can_seed_prompt() const override { return inner_->can_seed_prompt(); }
     bool seed(std::span<const std::uint32_t> tokens, std::span<const float> hidden) override {
         if (!inner_->seed(tokens, hidden)) return false;
         if (gear_) gear_->reset();
@@ -143,6 +149,9 @@ public:
     void stage_rows(std::span<const float> taps, std::span<const float> hidden, std::span<const std::uint32_t> next,
                     std::span<const std::uint64_t> positions) override {
         inner_->stage_rows(taps, hidden, next, positions);
+        remember(next, positions);
+    }
+    void remember(std::span<const std::uint32_t> next, std::span<const std::uint64_t> positions) {
         staged_.assign(next.begin(), next.end());
         staged_position_ = positions.empty() ? 0U : positions.front() + 1U;
     }

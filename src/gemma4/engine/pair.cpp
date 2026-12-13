@@ -212,7 +212,7 @@ int run_pair_stage(const Options& options, const Runtime& runtime, std::span<con
         while (const auto n = prompt_chunk_rows(prompt.size(), processed, state->frontier(), s.chunk)) {
             const auto begin = Clock::now();
             auto tx = state->begin();
-            (void)s.backend.prefill_rows(*tx, ids.subspan(processed, n), HiddenDemand::none, false);
+            (void)s.backend.prefill_rows(*tx, ids.subspan(processed, n), HiddenDemand::none, spec::TapRequest::none);
             tx->commit(n);
             processed += n;
             const auto end = Clock::now();

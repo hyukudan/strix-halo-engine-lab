@@ -50,7 +50,7 @@ public:
             const auto width = prompt_chunk_rows(ids.size(), at, state.frontier(), backend_.prefill_chunk_rows());
             if (width != 0U) {
                 auto txn = state.begin();
-                backend_.prefill_rows(*txn, ids.subspan(at, width), HiddenDemand::none, false);
+                backend_.prefill_rows(*txn, ids.subspan(at, width), HiddenDemand::none, spec::TapRequest::none);
                 txn->commit(width);
                 at += width;
             } else {
@@ -194,7 +194,7 @@ private:
             transactions[i] = slots_[body[i].lane].state->begin();
             items[i] = {transactions[i].get(), body[i].tokens};
         }
-        if (backend_.prefill_rows_batch(std::span(items).first(body.size()), HiddenDemand::none, false).size() != body.size())
+        if (backend_.prefill_rows_batch(std::span(items).first(body.size()), HiddenDemand::none, spec::TapRequest::none).size() != body.size())
             throw std::runtime_error("Gemma4 grouped prefill returned a different segment count");
         for (std::size_t i = 0; i < body.size(); ++i) transactions[i]->commit(body[i].tokens.size());
     }

@@ -30,6 +30,28 @@ and profile admission. Compiler, native token/logit/state identity and workload
 gates for the changed tree remain required; these contracts claim no new speed
 measurement or device qualification.
 
+## Prompt taps and DFlash publication
+
+The coordinator and cohort decoder accept taps from the current prefill pass
+as a borrowed device view. A host-only reader in a grouped pass selects host
+rows for the group. Either `STRIX_G4_PREFILL_PINNED_TAPS=0` or
+`STRIX_G4_PREFILL_DEVICE_FINITE=0` also selects the host handoff. The
+coordinator reports `device-resident` for the device handoff.
+
+The target records an event after producing and checking the taps. The draft
+stream waits for that event before the first projection. It validates each
+group of up to eight rows and stages the first group before the target commits.
+Only a successful commit permits publication. The stream writes K/V and copies
+the changed absolute tags in order, splitting at ring wrap. The next projection
+fence confirms the preceding publication. A final event protects workspace
+reuse and confirms the last group before the host advances its draft frontier.
+A failed publication prevents reuse of the draft instance.
+
+Host tests cover grouped handoff, rejection, tag continuity and rollback.
+The device test compares the projected keys and values, proposals, logits,
+hidden rows and target digest over a full chunk and a short tail. Native
+execution and complete-workload qualification remain required.
+
 ## Cohort service
 
 The opt-in cohort route binds the shared decoder, phase-program co-forward,

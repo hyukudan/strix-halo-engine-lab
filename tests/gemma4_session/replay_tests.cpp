@@ -114,17 +114,17 @@ struct Backend final : e::Backend {
     std::size_t prefill_chunk_rows() const override { return 16; }
     bool prefill_matches_decode() const override { return same; }
     bool prefill_batch_supported() const override { return true; }
-    e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> ids, g::HiddenDemand hidden, bool taps) override {
+    e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> ids, g::HiddenDemand hidden, strix::spec::TapRequest taps) override {
         rendezvous();
         auto& tx=static_cast<Tx&>(transaction); Json tokens=Json::array(); for(auto id:ids) tokens.push(std::uint64_t(id));
         trace.push(Json(Json::Object{{"prefill",tokens},{"position",tx.start},{"same",same}}));
         for(auto id:ids) row(tx,tx.start+tx.rows.size(),id^(same?0U:0x40000000U));
         e::PrefillRows out; out.tap_width=5*c.hidden;
-        if(taps) out.taps.assign(ids.size()*out.tap_width,0.5F);
+        if (taps != strix::spec::TapRequest::none) out.taps.assign(ids.size()*out.tap_width,0.5F);
         if(hidden!=g::HiddenDemand::none) out.hidden.assign(ids.size()*c.hidden,0.25F);
         return out;
     }
-    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden, bool taps) override {
+    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden, strix::spec::TapRequest taps) override {
         trace.push(Json(Json::Object{{"prefill_batch",std::uint64_t(items.size())}}));
         std::vector<e::PrefillRows> out;
         for(const auto& item:items) out.push_back(prefill_rows(*item.transaction,item.tokens,hidden,taps)); return out;
@@ -137,6 +137,7 @@ struct Draft final : e::DraftSession {
     explicit Draft(Backend& backend) : b(backend) { ++b.attached; }
     void attach(e::StreamState& state) override { s=dynamic_cast<Stream*>(&state); }
     void append(std::span<const float>,std::span<const std::uint64_t>) override {}
+    [[nodiscard]] bool can_seed_prompt() const override { return true; }
     bool seed(std::span<const std::uint32_t>,std::span<const float>) override { return true; }
     std::array<std::uint32_t,7> propose(std::uint32_t anchor,std::uint64_t) override {
         std::array<std::uint32_t,7> out{}; auto h=mix(s->hashes.back(),anchor);

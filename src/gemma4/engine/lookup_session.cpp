@@ -76,6 +76,15 @@ public:
     [[nodiscard]] bool wants_taps() const override {
         return std::ranges::any_of(drafts_, [](const auto& draft) { return draft->wants_taps(); });
     }
+    [[nodiscard]] spec::TapRequest prompt_taps() const override {
+        auto result = spec::TapRequest::none;
+        for (const auto& draft : drafts_) result = merge(result, draft->prompt_taps());
+        return result;
+    }
+    void stage_prompt(const spec::PromptGroup& group) override {
+        for (auto& draft : drafts_) draft->stage_prompt(group);
+        remember(group.next, group.positions);
+    }
     [[nodiscard]] bool multi_stream_candidate() const override {
         return config_.enabled ||
             std::ranges::any_of(drafts_, [](const auto& draft) { return draft->multi_stream_candidate(); });
@@ -94,9 +103,13 @@ public:
     void stage_rows(std::span<const float> taps, std::span<const float> hidden,
                     std::span<const std::uint32_t> next, std::span<const std::uint64_t> positions) override {
         for (auto& draft : drafts_) draft->stage_rows(taps, hidden, next, positions);
+        remember(next, positions);
+    }
+    void remember(std::span<const std::uint32_t> next, std::span<const std::uint64_t> positions) {
         staged_.assign(next.begin(), next.end());
         if (!positions.empty()) staged_position_ = positions.front() + 1;
     }
+    [[nodiscard]] bool can_seed_prompt() const override { return std::ranges::all_of(drafts_, [](const auto& draft) { return draft->can_seed_prompt(); }); }
     bool seed(std::span<const std::uint32_t> tokens, std::span<const float> hidden) override {
         for (auto& draft : drafts_)
             if (!draft->seed(tokens, hidden)) return false;

@@ -125,6 +125,19 @@ views and arithmetic/reduction order. Slot snapshots also include hidden/taps,
 logits, canonical history, output IDs, pending ID and sampler/policy state.
 These are full rollback copies, with no page-sharing claim.
 
+SessionEngine keeps one pre-write checkpoint per affected lane across all
+chunks of a staged operation. The coordinator owns rollback when called
+directly. Cache pressure can decline optional retention before copying KV.
+A required rollback checkpoint is independent of that decision. The cohort
+cache checks token and hidden metadata plus the minimum physical K/V and
+tag storage against its byte budget before forking. It charges the captured
+copy using the actual payload size.
+
+The device digest starts with the frontier. For an empty stream that is the
+entire input. Otherwise each producer contributes its live tags, keys and
+values in logical position order, including across sliding-ring wrap.
+`STRIX_G4_DIGEST_BATCH=0` selects the scalar reader for comparison.
+
 A scalar input call restores its entire original boundary even if an earlier
 chunk committed before a later evaluation/publication failed. Grouped work
 protects every attempted continuation lane. A failed grouped call returns

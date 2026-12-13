@@ -515,6 +515,18 @@ void allocation_free_publication() {
         expect(row[3] == kAttractor[3] / 1.5F, "an active history lost its prompt");
     }
     expect(neutral_allocations == 0U && active_allocations != 0U, "a neutral penalty history copied the prompt");
+    // Pure reply penalties consume counts, never the input history. The
+    // implementation's empty map cost may vary across standard libraries.
+    std::optional<strix::TokenPenaltyHistory> short_history, long_history;
+    const strix::TokenPenalties reply_only{.frequency = 0.5};
+    const auto empty_cost = allocations_of([&] { short_history.emplace(reply_only, std::span<const std::uint32_t>{}); });
+    const auto full_cost = allocations_of([&] { long_history.emplace(reply_only, long_prompt); });
+    expect(full_cost == empty_cost, "a reply-only penalty copied the prompt");
+    long_history->accept(3U);
+    auto penalized = kAttractor;
+    long_history->apply(penalized);
+    expect(long_history->reply_counts().at(3U) == 1U && penalized[3] == kAttractor[3] - 0.5F,
+           "reply-only history lost its accepted token");
 }
 
 void sampled_transform_selection() {

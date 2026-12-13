@@ -81,14 +81,14 @@ public:
     std::size_t prefill_chunk_rows() const override { return backend_->prefill_chunk_rows(); }
     bool prefill_matches_decode() const override { return backend_->prefill_matches_decode(); }
     bool defer_prefill_draft_hidden() const override { return backend_->defer_prefill_draft_hidden(); }
-    PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) override {
+    PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, spec::TapRequest taps) override {
         return backend_->prefill_rows(transaction,tokens,hidden,taps);
     }
     bool prefill_batch_supported() const override { return backend_->prefill_batch_supported(); }
     std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
         return backend_->prefill_batch_class(rows, hidden);
     }
-    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) override {
+    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, spec::TapRequest taps) override {
         return backend_->prefill_rows_batch(items,hidden,taps);
     }
     bool head_logits(std::span<const float> hidden, std::vector<float>& logits) override {

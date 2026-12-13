@@ -4,6 +4,7 @@
 // to its committed state. Admission requires native arithmetic and fidelity gates.
 #include "gemma4/contracts/g4_types.hpp"
 #include "strix/levers.hpp"
+#include "strix/spec/prompt_taps.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 #include <cstdlib>
 #include <string_view>
@@ -105,6 +106,7 @@ struct ChunkResult {
     // PINNED_TAPS: views of the prefill object's pinned host rows instead of
     // taps/hidden, valid until its next forward(). Use tap_rows()/hidden_rows().
     std::span<const float> pinned_taps, pinned_hidden;
+    spec::DeviceTapRows device_taps;
     std::uint32_t levers = 0;
     // Host time of this call outside the device's work: before the first launch and after the final sync.
     double host_ms = 0.0;

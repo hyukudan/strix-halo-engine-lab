@@ -1,4 +1,5 @@
 // Full-model diagnostics are an explicit CLI, never a ctest or admission token.
+#include "strix/env_arms.hpp"
 #include "strix/env_flags.hpp"
 #include <array>
 #include "check_profile.hpp"
@@ -282,7 +283,8 @@ void last_kv_ab(pf::DevicePrefill& prefill, const g4::ModelConfig& config, std::
     std::string digest;
     std::vector<float> logits, taps, chunk_hidden;
     const auto once = [&](bool on, bool engine, unsigned iteration, bool mtp = false) {
-        if (setenv("STRIX_G4_PREFILL_LAST_KV", on ? "1" : "0", 1) != 0) throw std::runtime_error("setenv STRIX_G4_PREFILL_LAST_KV");
+        strix::env_arms::set_env("STRIX_G4_PREFILL_LAST_KV", on ? "1" : "0");
+        if (pf::lever_enabled(pf::lever_last_kv) != on) throw std::runtime_error("setenv STRIX_G4_PREFILL_LAST_KV");
         prefill.keep_last_row(!engine);
         gpu::DeviceStream stream(config, unsigned(tokens.size()));
         unsigned levers = 0;
@@ -295,7 +297,7 @@ void last_kv_ab(pf::DevicePrefill& prefill, const g4::ModelConfig& config, std::
             for (unsigned first = 0; first < count;) {
                 const auto rows = std::min(pf::chunk_rows, count - first);
                 auto tx = stream.begin();
-                const auto chunk = prefill.forward(*tx, tokens.subspan(first, rows), false, false, demand, false, true);
+                const auto chunk = prefill.forward(*tx, tokens.subspan(first, rows), false, false, demand, strix::spec::TapRequest::none, true);
                 if (mtp) {
                     const auto h = chunk.hidden_rows(), last = h.last(config.hidden);
                     if (h.size() != (on ? 1U : rows) * std::size_t(config.hidden)) throw std::runtime_error("mtp form exported hidden rows");
@@ -329,7 +331,7 @@ void last_kv_ab(pf::DevicePrefill& prefill, const g4::ModelConfig& config, std::
         once(false, false, r); once(true, false, r); once(false, true, r); once(true, true, r);
         once(false, true, r, true); once(true, true, r, true);
     }
-    (void)unsetenv("STRIX_G4_PREFILL_LAST_KV");
+    strix::env_arms::set_env("STRIX_G4_PREFILL_LAST_KV", std::nullopt);
     prefill.keep_last_row(true);
     std::cout << "{\"gate\":\"last-kv-off-vs-on\",\"rows\":" << tokens.size() << ",\"runs\":" << 6 * repetitions
               << ",\"kv_digest\":\"" << digest << "\",\"verdict\":\"EXACT\"}\n";

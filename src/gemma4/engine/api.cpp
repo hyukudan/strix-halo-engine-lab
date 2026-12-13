@@ -323,6 +323,7 @@ struct Api::Impl {
         h.initial_allowance=[](const GenerationJob& j){return std::uint32_t(task(j)->phase.max_tokens);};
         h.opened=[this](const SessionView& v){auto t=task(v.job);t->handle=v.state;t->admitted=steps;
             t->steps=t->width_sum=t->width_max=t->shared_prefill=0;t->prompt_kept=false;
+            t->phase.retain_prompt_prefix=prefix_cache && !turns && v.job.cache_retention!=CacheRetention::no_store;
             session_engine->prepare(v.state,t->phase);};
         h.ready=[this](const SessionView& v){session_engine->start(v.state);};
         h.initial_cursor=[this](const SessionView& v){return session_engine->initial_cursor(v.state);};
@@ -341,8 +342,8 @@ struct Api::Impl {
             const auto& r=session_engine->result(v.state);const bool same=session_engine->matches_decode();
             if(boundary==SessionCheckpoint::progress){const auto chunk=session_engine->chunk_rows();
                 if(t->prompt_kept || r.status==Status::failed || r.frontier<=r.cached_tokens ||
-                    !(same?r.frontier+1>=v.job.prompt.size():chunk && r.prefill_frontier==r.frontier && r.frontier%chunk==0 &&
-                        v.job.prompt.size()-1-r.frontier<chunk))return false;
+                    !(same?r.frontier+1>=v.job.prompt.size():r.prefill_frontier==r.frontier &&
+                        session::prompt_windows::last_aligned_checkpoint(r.frontier,v.job.prompt.size(),chunk)))return false;
                 t->prompt_kept=true;
             } else if(!same || (r.status!=Status::stopped && r.status!=Status::length))return false;
             return session_engine->cache_candidate(v.state);

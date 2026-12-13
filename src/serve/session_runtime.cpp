@@ -256,10 +256,10 @@ struct SessionRuntime::Impl {
                 hooks.identity.ranks != store.ranks() || !l.turn->metadata.known() ||
                 !l.turn->max_state_bytes ||
                 !cache->can_admit_turn(hooks.identity, l.turn->metadata, logical(frontier(l)), l.turn->max_state_bytes) ||
-                !hooks.turn_checkpoint || !hooks.turn_checkpoint(l.view(), reason)) {
+                !hooks.turn_checkpoint || pressure_refuses() || !hooks.turn_checkpoint(l.view(), reason)) {
                 ++turn_refused; return;
             }
-            if (cancelled(l) || pressure_refuses()) { ++turn_refused; return; }
+            if (cancelled(l)) { ++turn_refused; return; }
             auto credit = cache->reserve_turn(hooks.identity, l.turn->metadata, logical(frontier(l)), l.turn->max_state_bytes);
             if (!credit) { ++turn_refused; return; }
             const auto before = frontier(l);
@@ -475,7 +475,7 @@ struct SessionRuntime::Impl {
         if (!caching() || !hooks.prompt_restart_cache || !policy.store || !policy.max_entries ||
             (!policy.max_bytes && !policy.retain_one_oversize) ||
             l.taken.job.cache_retention == CacheRetention::no_store || l.nonfinite || !hooks.prompt_checkpoint ||
-            !hooks.prompt_checkpoint(l.view(), boundary) || pressure_refuses()) return;
+            pressure_refuses() || !hooks.prompt_checkpoint(l.view(), boundary)) return;
         auto snap = std::make_shared<session::PrefixSnapshot>();
         snap->identity = hooks.identity;
         snap->state = store.capture_prompt(l.handle);
@@ -491,8 +491,8 @@ struct SessionRuntime::Impl {
         if (!caching() || !policy.store || !policy.max_entries || !policy.max_bytes ||
             l.taken.job.cache_retention == CacheRetention::no_store || l.nonfinite || !hooks.checkpoint ||
             l.stats.generated_tokens != 0 ||
-            store.pending(l.handle) || !store.consumed(l.handle) || !hooks.checkpoint(l.view()) ||
-            pressure_refuses()) return;
+            store.pending(l.handle) || !store.consumed(l.handle) || pressure_refuses() ||
+            !hooks.checkpoint(l.view())) return;
         auto snap = std::make_shared<session::PrefixSnapshot>();
         snap->identity = hooks.identity;
         snap->state = store.capture(l.handle);

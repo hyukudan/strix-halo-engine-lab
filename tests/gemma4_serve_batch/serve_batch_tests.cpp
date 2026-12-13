@@ -117,17 +117,17 @@ struct Backend final : e::Backend {
     bool prefill_batch_supported() const override { return grouped_prefill; }
     bool prefill_matches_decode() const override { return same; }
     e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> tokens, g::HiddenDemand hidden,
-                                bool taps) override {
+                                strix::spec::TapRequest taps) override {
         auto& tx = static_cast<Txn&>(transaction);
         for (std::size_t i = 0; i < tokens.size(); ++i) (void)row_hash(tx, tx.start + tx.tokens.size(), tokens[i] ^ salt);
         e::PrefillRows rows;
         rows.tap_width = 5 * c.hidden;
-        if (taps) rows.taps.assign(tokens.size() * rows.tap_width, 0.5F);
+        if (taps != strix::spec::TapRequest::none) rows.taps.assign(tokens.size() * rows.tap_width, 0.5F);
         if (hidden != g::HiddenDemand::none) rows.hidden.assign(tokens.size() * c.hidden, 0.0F);
         return rows;
     }
     std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden,
-                                                  bool taps) override {
+                                                  strix::spec::TapRequest taps) override {
         if (items.size() > 1U) ++grouped_prompt_tiles;
         std::vector<e::PrefillRows> results;
         for (const auto& item : items) results.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));

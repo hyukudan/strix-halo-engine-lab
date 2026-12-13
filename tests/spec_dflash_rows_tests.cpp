@@ -9,6 +9,8 @@
 #include "strix/serve/speculative_replay.hpp"
 #include "strix/session/step_replay.hpp"
 #include "strix/spec/lane/draft_width.hpp"
+#include "strix/spec/dflash/resident_ring.hpp"
+#include "strix/spec/prompt_taps.hpp"
 #include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 
@@ -1345,9 +1347,97 @@ void test_shortlist_head_rows() {
            "tail updates rewrite their rows only");
 }
 
+void test_resident_prompt_publication() {
+    using namespace strix::spec;
+    using Ring = dflash::ResidentRing<1024, 8>;
+    constexpr std::size_t n = 512, width = 5, hidden = 2;
+    std::array<float, n * width> taps{};
+    std::iota(taps.begin(), taps.end(), 1.0F);
+    std::array<float, hidden> last{1, 2};
+    std::array<std::uint32_t, n> next{};
+    std::iota(next.begin(), next.end(), 2U);
+    int event = 0, stream = 0;
+    const DeviceTapRows device{taps.data(), n, width, &event, &stream};
+    const PromptRows rows{width, hidden, {}, device, last};
+    const auto rejects = [](auto&& run) {
+        try { run(); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    expect(merge(TapRequest::none, TapRequest::resident) == TapRequest::resident &&
+           merge(TapRequest::host, TapRequest::resident) == TapRequest::host, "host tap reader wins in a mixed pass");
+    rows.validate(n, TapRequest::resident, true);
+    expect(rejects([&] { rows.validate(n, TapRequest::host, true); }) &&
+           rejects([&] { rows.validate(n, TapRequest::resident, false); }) &&
+           rejects([&] { rows.validate(n - 1U, TapRequest::resident, true); }) &&
+           rejects([&] { (void)device.slice(n - 1U, 2U); }), "resident view requires its exact layout and finite fence");
+    auto malformed = rows;
+    malformed.device.ready = nullptr;
+    expect(rejects([&] { malformed.validate(n, TapRequest::resident, true); }), "missing target-ready dependency");
+    const PromptRows fallback{width, hidden, taps, {}, last};
+    fallback.validate(n, TapRequest::resident, false);
+    taps.back() = std::numeric_limits<float>::infinity();
+    expect(rejects([&] { fallback.validate(n, TapRequest::resident, false); }), "host fallback still checks taps");
+    taps.back() = float(taps.size());
+
+    Ring ring;
+    std::array<std::uint64_t, 1024> device_tags, expected;
+    device_tags.fill(~std::uint64_t{0});
+    expected = device_tags;
+    constexpr std::uint64_t start = 1021;
+    unsigned groups = 0, copies = 0, changed = 0, ready = 0, waits = 0, discarded = 0;
+    bool committed = false, more = false;
+    std::array<std::uint64_t, 8> uploaded{};
+    const auto stage = [&](const PromptGroup& group) {
+        const auto first = groups * 8U;
+        expect(group.taps.empty() && group.device.data == taps.data() + first * width &&
+               group.device.rows == 8U && group.device.width == width && group.device.ready == &event &&
+               group.device.producer == &stream && group.next.data() == next.data() + first &&
+               group.positions.front() == start + first && group.positions.back() == start + first + 7U &&
+               group.hidden.size() == (group.last ? hidden : 0U), "resident group slices and hidden liveness");
+        if (group.first) ++ready;
+        expect(committed == !group.first, "first projection precedes target commit");
+        ring.begin(group.positions, 65536U);
+        std::copy(group.positions.begin(), group.positions.end(), uploaded.begin());
+        ring.confirm();  // the projection fence covers any previous publication on the same queue
+        more = !group.last;
+        ++groups;
+    };
+    const auto publish = [&] {
+        ring.publish(more, [&](unsigned count) {
+            expect(committed && count == 8U, "no draft publication before target commit");
+        }, [&](unsigned slot, unsigned source, unsigned count) {
+            std::copy_n(uploaded.data() + source, count, device_tags.data() + slot);
+            ++copies;
+            changed += count;
+        }, [&] { ++waits; });
+        if (more) expect(ring.frontier() < uploaded.back() + 1U, "unconfirmed publication did not advance host state");
+    };
+    const auto discard = [&] { ++discarded; ring.discard(); };
+    expect(rejects([&] {
+        rows.append<8>(start, next, stage, [] { throw std::runtime_error("target refused"); }, publish, discard);
+    }) && ring.frontier() == 0U && discarded == 1U && copies == 0U, "discard the staged first group on target failure");
+    groups = ready = 0;
+    rows.append<8>(start, next, stage, [&] { committed = true; }, publish, discard);
+    for (auto p = start; p < start + n; ++p) expected[p % expected.size()] = p;
+    expect(ready == 1U && groups == 64U && waits == 1U && changed == n && copies == 65U &&
+           expected == device_tags && ring.frontier() == start + n && ring.contains(start) &&
+           !ring.contains(start - 1U), "one ready and one publication fence, only changed slots including a wrap");
+    const std::array<std::uint64_t, 2> gap{start + n, start + n + 2U};
+    expect(rejects([&] { ring.begin(gap, 65536U); }) &&
+           rejects([&] { ring.begin(uploaded, 65536U); }), "gapped and duplicate projections refused");
+    const std::array<std::uint64_t, 1> tail{start + n};
+    ring.begin(tail, 65536U);
+    expect(rejects([&] {
+        ring.publish(false, [](unsigned) {}, [](unsigned, unsigned, unsigned) {},
+                     [] { throw std::runtime_error("failed event"); });
+    }) && ring.poisoned() && ring.frontier() == tail.front() && !ring.contains(tail.front()) &&
+       rejects([&] { ring.begin(tail, 65536U); }), "failed publication poisons reuse without publishing tags");
+}
+
 }  // namespace
 
 int main() {
+    test_resident_prompt_publication();
     test_q8_head_rows();
     test_table_rows();
     test_shortlist_head_rows();
