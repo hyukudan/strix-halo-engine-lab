@@ -148,6 +148,20 @@ and can retire it for the request. Device-resident activation taps are the defau
 rank verifies a window in one forward. The incoming server uses a single resident
 cohort lane and publishes final-row logits for sampled requests.
 
+With grouped lane speculation (`STRIX_ERNIE_LANE_SPEC=1`, two or more slots,
+`--draft auto` or `dspark`), the DSpark proposals of a round's lanes run in
+shared drafter passes (`draft_lanes`). One pass stacks up to 18 lane blocks of
+7 rows. Each lane attends only its own draft rings at its own anchor position.
+The Markov readout picks one row of every lane per sync. On the layer pair
+the round travels as one `propose_round` message, and both ranks agree on the
+setting in the cohort hello. A lane's proposals are the bits of its one-lane
+pass: the projection and MoE sweeps keep per-row bits at any row count. The
+decoded tile does not keep them, so it declines `draft_lanes` by name. Every
+multi-lane round counts one launch of the `draft_lanes` route in
+`strix-route-counters/v1`. `STRIX_ERNIE_DSPARK_LANES=0` restores one drafter
+pass per lane; set it the same on both ranks. The device check of equal
+proposals and the C2 / C4 / C8 timing receipt are pending.
+
 On 2026-11-28, the FAST 8K prefill measurement on one Strix Halo rank rose from
 749.5 to 852.2 tok/s for its 22-layer slice. The measured path uses the shared
 projection sweep and BF16-rounded head mix folded into the integration branch

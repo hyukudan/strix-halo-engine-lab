@@ -11,6 +11,13 @@
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_pipe_dump.hpp"
 #include "strix/dist/communicator.hpp"
+#include "strix/dist/lockstep_execution_hip.hpp"
+#include "strix/dist/lockstep_witness_hip.hpp"
+#include "dist/lockstep_capture_hip.hpp"
+#include "dist/lockstep_position_hip.hpp"
+#include "strix/spec/block/window_tap.hpp"
+#include <map>
+#include <atomic>
 #include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/batch_nested_prefill.hpp"
@@ -18,6 +25,7 @@
 #include "spec/mtp/hip/hip_mtp_window_graph.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "strix/moe_rot_lut_prompt_plan.hpp"
 #include "hip_hc_geometries.hpp"
 #include "hip_prefill_pool.hpp"
 #include "strix/device/hip_completion_wait.hpp"
@@ -25,6 +33,8 @@
 #include "strix/dispatch_fuse.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/prefill_identity.hpp"
+#include "strix/prefill_router_overlap.hpp"
+#include "strix/moe/route_file.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #include "strix/levers.hpp"
@@ -39,6 +49,7 @@
 
 #include "strix/deferred_moe_status.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
+#include "strix/hip_gdn_launcher.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/dispatch_resources.hpp"
@@ -308,6 +319,9 @@ struct HipKnownPrefixWindow::Impl {
         // Two event sets used by alternate windows: re-recording an event whose cross-stream wait of the
         // previous window may still be queued can block the host.
         std::vector<hipEvent_t> forked, joined;
+        // STRIX_QPF2K_ROUTER_OVERLAP: fork / join events of a router enqueued on the side stream, used in turn (an
+        // event is recorded again only two blocks of layers later).
+        std::vector<hipEvent_t> route_forked, route_joined;
         std::vector<unsigned char> pending;
         std::uint32_t parity = 0;
         void* workspace = nullptr;
@@ -319,6 +333,8 @@ struct HipKnownPrefixWindow::Impl {
             if (side) (void)hipStreamSynchronize(side);
             for (auto e : forked) if (e) (void)hipEventDestroy(e);
             for (auto e : joined) if (e) (void)hipEventDestroy(e);
+            for (auto e : route_forked) if (e) (void)hipEventDestroy(e);
+            for (auto e : route_joined) if (e) (void)hipEventDestroy(e);
             if (workspace) (void)hipFree(workspace);
             if (prefill_workspace) (void)hipFree(prefill_workspace);
             if (side) (void)hipStreamDestroy(side);
@@ -587,6 +603,7 @@ struct HipKnownPrefixWindow::Impl {
         auto d = std::make_unique<SharedDetach>();
         const auto layers = static_cast<std::size_t>(model.hidden_layers);
         d->forked.assign(2U * layers, nullptr); d->joined.assign(2U * layers, nullptr); d->pending.assign(layers, 0U);
+        if (prefill && router_overlap_enabled()) { d->route_forked.assign(2U * layers, nullptr); d->route_joined.assign(2U * layers, nullptr); }
         // STRIX_QPF2K_SCHED bit 32 (tiled prefill owners only): the side stream at the lowest priority, so the detached
         // shared expert fills what the routed kernels leave instead of competing with them (same kernels and bits).
         // STRIX_QPF2K_SIDE_CUS=N (tiled prefill owners, 1 <= N < CU count): the side stream's queue may only use the last N
@@ -610,7 +627,7 @@ struct HipKnownPrefixWindow::Impl {
             hip_check(hipStreamCreateWithPriority(&d->side, hipStreamNonBlocking, least), "create known prefill low-priority shared stream");
         } else
         hip_check(hipStreamCreateWithFlags(&d->side, hipStreamNonBlocking), "create known-window shared stream");
-        for (auto* list : {&d->forked, &d->joined})
+        for (auto* list : {&d->forked, &d->joined, &d->route_forked, &d->route_joined})
             // Both streams are on this device: no system-scope fence (an L2 writeback per event otherwise).
             for (auto& e : *list) hip_check(hipEventCreateWithFlags(&e, hipEventDisableTiming | hipEventDisableSystemFence),
                 "create known-window shared event");
@@ -662,6 +679,19 @@ struct HipKnownPrefixWindow::Impl {
         const auto& step = serial.execution.steps[i];
         if (prefill_join_due) throw std::logic_error("known prefill detached step was not observed before the next step");
         settle_late_shared();
+        // Router overlap: only the outstanding router's own shared-expert step, proven independent of it, is enqueued
+        // beside it; every other step waits for the router first (strix/prefill_router_overlap.hpp).
+        if (route_ledger.pending()) {
+            namespace ro = prefill_router_overlap;
+            const bool shared = step.op == SerialOp::shared_expert && !rows.empty();
+            bool beside = false;
+            if (shared && step.layer && *step.layer == route_ledger.layer() && !(prefill_schedule() & 65U) &&
+                rows.front().reads_state == PersistentState::none && rows.front().writes_state == PersistentState::none) {
+                step_extents(rows, shared_extents);
+                beside = ro::independent(route_extents, shared_extents);
+            }
+            if (route_ledger.before_step(step.layer, shared, beside) == ro::Action::join) join_route();
+        }
         if (!prefill || !step.layer || *step.layer >= model.hidden_layers) return false;
         const auto layer = *step.layer;
         // Bit 64 (late fork): the shared step only records its rows here; the layer's routed step enqueues it at its
@@ -723,8 +753,83 @@ struct HipKnownPrefixWindow::Impl {
         }
         // Every step after the fork other than the routed experts (the MoE combine first) runs after the shared expert.
         if (step.op != SerialOp::moe_experts) join_all_shared();
+        if (step.op == SerialOp::moe_route && !rows.empty() &&
+            prefill->tile8.r2_variant[i] == KnownWindowR2Variant::moe_route_rows_v1)
+            return fork_route(layer, rows);
         return false;
     }
+    // STRIX_QPF2K_ROUTER_OVERLAP=1 (default 0; tiled prefill only, EXACT schedule): a layer's full-row router step is
+    // enqueued on the side stream and its shared-expert step on the owner's stream, so both run at once; the routed
+    // experts wait for the router. The router's kernels, launch arguments and buffers are the serial ones (only
+    // hip_execution_stream() differs during its launch), so routes and logits are the serial bytes. Admission, the
+    // buffer independence proof and the join order are host policy (strix/prefill_router_overlap.hpp); a step that
+    // is not admitted or not proven independent runs in the serial order. With STRIX_QPF2K_SCHED bits 1 / 64 the
+    // shared expert is itself detached after the router's join (no overlap with the router).
+    static bool router_overlap_enabled() {
+        static const bool on = ::strix::qpf2k::flag("STRIX_QPF2K_ROUTER_OVERLAP", false, strix::EnvFlagMatch::exact);
+        return on && !qpf2k::baseline;
+    }
+    // The strided families of every buffer use of a full-row step: rows r of tile 0, tile 1 and the last tile (the
+    // step's launcher admits every 8-row tile one stride apart or throws). A use that is not one ascending stride
+    // apart is recorded invalid, which independent() reports as a dependency.
+    static void step_extents(std::span<const ExecutionDispatchContext> rows, prefill_router_overlap::StepExtents& out) {
+        namespace ro = prefill_router_overlap;
+        out.clear();
+        if (rows.size() < 16U || rows.size() % 8U) return;
+        const std::uint64_t tiles = rows.size() / 8U;
+        const auto family = [&](ExecutionBufferAddress (*resolve)(const ExecutionDispatchContext&, std::size_t), std::size_t uses,
+            std::vector<ro::Comb>& list) {
+            for (std::size_t k = 0; k < uses; ++k)
+                for (std::size_t r = 0; r < 8U; ++r) {
+                    const auto a = resolve(rows[r], k), b = resolve(rows[8U + r], k), c = resolve(rows[rows.size() - 8U + r], k);
+                    if (!a.bytes && !b.bytes && !c.bytes) continue;
+                    list.push_back(a.bytes == b.bytes && a.bytes == c.bytes
+                        ? ro::tile_comb(a.address, b.address, c.address, a.bytes, tiles) : ro::Comb{});
+                }
+        };
+        family(&resolve_dispatch_read, rows.front().reads.size(), out.reads);
+        family(&resolve_dispatch_write, rows.front().writes.size(), out.writes);
+        family(&resolve_dispatch_temporary, rows.front().temporaries.size(), out.writes);
+    }
+    bool fork_route(std::uint32_t layer, std::span<const ExecutionDispatchContext> rows) {
+        namespace ro = prefill_router_overlap;
+        if (!router_overlap_enabled()) return false;
+        const auto& head = rows.front();
+        const auto* saved = active_hip_launch_context;
+        const auto decline = ro::admit({true, prefill_observed || !saved, strix::moe::RouteTap::instance().active(),
+            head.shared_gate != nullptr || head.route_validation != nullptr,
+            head.reads_state != PersistentState::none || head.writes_state != PersistentState::none, rows.size()});
+        if (decline != ro::Decline::none) { ++route_declined; return false; }
+        step_extents(rows, route_extents);
+        auto& d = detach_state();
+        const auto e = route_event_next;
+        route_event_next = (e + 1U) % d.route_forked.size();
+        hip_check(hipEventRecord(d.route_forked[e], scope.stream), "record known prefill router fork");
+        hip_check(hipStreamWaitEvent(d.side, d.route_forked[e], 0), "order known prefill router stream");
+        // The router's own launch with the side stream as the execution stream.
+        HipLaunchContext side = *saved;
+        side.stream = d.side;
+        active_hip_launch_context = &side;
+        try { moe_route_known_prefill_rows_launch(rows, route_config); } catch (...) { active_hip_launch_context = saved; throw; }
+        active_hip_launch_context = saved;
+        hip_check(hipEventRecord(d.route_joined[e], d.side), "record known prefill router join");
+        route_event = e;
+        route_ledger.fork(layer);
+        return true;
+    }
+    void join_route() {
+        hip_check(hipStreamWaitEvent(scope.stream, shared_detach->route_joined[route_event], 0), "join known prefill router stream");
+    }
+    // A block that did not finish may have left a router on the side stream: drain it before the next block.
+    void reset_route_overlap() {
+        if (!route_ledger.pending()) return;
+        if (shared_detach && shared_detach->side) hip_check(hipStreamSynchronize(shared_detach->side), "drain known prefill router stream");
+        route_ledger.reset();
+    }
+    prefill_router_overlap::Ledger route_ledger;
+    prefill_router_overlap::StepExtents route_extents, shared_extents;
+    std::size_t route_event = 0, route_event_next = 0;
+    std::uint64_t route_declined = 0;
     // STRIX_QPF2K_SCHED bit 64 (tiled prefill only; the bit-1 side stream, detached launch, workspace and join): the
     // full-T shared expert is enqueued on the side stream from inside the layer's routed enqueue, right after its stage
     // STRIX_QPF2K_SIDE_FORK (1 = CSR, 2 = gate/up [default], 3 = before the merge), so it runs beside the memory-bound
@@ -1696,21 +1801,30 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.a8_envelope_min_rows=prefill?prefill->a8_envelope_min_rows:0U;
         routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
         routed_config.prompt_kquant_bf16_activation=(config.fast_prefill_components & kFastPrefillMoeKQuantBf16Activation) != 0U;
+        routed_config.prompt_kquant_bf16_activation_da16=routed_config.prompt_kquant_bf16_activation &&
+            (config.fast_prefill_components & kFastPrefillMoeKQuantBf16ActivationDa16) != 0U;
         routed_config.prompt_kquant_wmma_bf16=(config.fast_prefill_components & kFastPrefillMoeKQuantBF16) != 0U;
         routed_config.prompt_moe_h32=routed_config.prompt_kquant_wmma &&
             (config.fast_prefill_components & kFastPrefillMoeH32Image) != 0U;
+        // The pack prompt binding (strix/moe_rot_lut_prompt_plan.hpp; opt-in, default off): a layer of a bound rot-lut
+        // pack runs its full-T prompt step from the pack on the envelope's tile, whatever the K-quant selection.
+        static const bool rot_lut_prompt=strix::envcfg::flag("STRIX_ROT_LUT_PREFILL", false, strix::EnvFlagMatch::exact);
+        routed_config.prompt_rot_lut=rot_lut_prompt;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
         // A scoped A8 envelope plan whose T is below the scope never runs the envelope: nothing to reserve.
-        if(routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
-           (!prefill->a8_envelope_union || known_prefill_a8_envelope_runs(*prefill)) &&
-           kquant_prompt_runtime_admitted(window.h32_routed_union, strix::q4k_a8_runtime_enabled()) &&
+        if((routed_config.prompt_kquant_wmma || routed_config.prompt_rot_lut) && prefill && prefill->logical_rows>=16U &&
+           (routed_config.prompt_rot_lut || !prefill->a8_envelope_union || known_prefill_a8_envelope_runs(*prefill)) &&
+           (routed_config.prompt_rot_lut ||
+            kquant_prompt_runtime_admitted(window.h32_routed_union, strix::q4k_a8_runtime_enabled())) &&
            moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
                 routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k,
                 routed_config.prompt_kquant_wmma_bf16 && !config.request_scoped_moe_route_bf16,
-                routed_config.prompt_kquant_bf16_activation); });
+                // Rot-lut writes FP32 slots and DA16 can fall back to FP32 h on a per-call decline.
+                moe_rot_lut_prompt::reserve_compact_activation(routed_config.prompt_rot_lut,
+                    routed_config.prompt_kquant_bf16_activation && !routed_config.prompt_kquant_bf16_activation_da16)); });
         // The integer W4A4 body of that step (shared expert GEMM table): its workspace for one pass of prompt rows.
         // The same body rides the fast-prefill MoE (prefill_f16wmma), whose calls carry up to the whole block of rows.
         routed_config.prompt_moe_w4a4=(routed_config.prompt_kquant_wmma||routed_config.prefill_f16wmma)&&
@@ -1838,7 +1952,9 @@ struct HipKnownPrefixWindow::Impl {
                 },
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
                     auto& self=*static_cast<Impl*>(object);
-                    self.ple_window->launch(rows,self.resident_row_tokens());
+                    if (self.pair_execution && self.pair_execution->replay && dist::lockstep::WindowFrontier::get())
+                        self.ple_window->enqueue_staged_verify();
+                    else self.ple_window->launch(rows,self.resident_row_tokens());
                 }});
         }
     }
@@ -1951,6 +2067,20 @@ struct HipKnownPrefixWindow::Impl {
             },
             [](std::span<const ExecutionDispatchContext> rows,void* object) {
                 const auto& self=*static_cast<Impl*>(object);
+                if (!self.prefill)
+                    dist::lockstep::LogitWitness::record(true, static_cast<unsigned>(rows.size()), hip_execution_stream(),
+                        [&](unsigned r) { return resolve_dispatch_read(rows[r], 0); });
+                if(auto* binding=dist::lockstep::ExecutionScope::checked(hip_execution_stream())) {
+                    if(!self.greedy_replies || rows.size()>8U) throw std::invalid_argument("unsupported split head window");
+                    std::array<const void*,8> input{};
+                    for(std::size_t r=0;r<rows.size();++r) {
+                        const auto row=resolve_dispatch_read(rows[r],0);
+                        if(row.bytes<2ULL*binding->routed.width) throw std::invalid_argument("undersized split head row");
+                        input[r]=reinterpret_cast<const void*>(row.address);
+                    }
+                    binding->greedy(std::span(input).first(rows.size()),self.greedy_replies);
+                    return;
+                }
                 if(self.screened_head && self.screened_head->usable() && self.greedy_replies &&
                     self.screened_fp32_scratch) {
                     const auto stream=strix::hip_execution_stream();
@@ -2256,7 +2386,9 @@ struct HipKnownPrefixWindow::Impl {
         std::vector<CapturedLauncher> launchers;
         std::array<KnownWindowR2Entry,3> recorded_r2;
         std::vector<KnownWindowRowsEntry> recorded_rows;
+        mutable std::map<std::pair<std::size_t, unsigned>, std::uint64_t> programs;
     };
+#include "dist/lockstep_window.inc"
     std::vector<std::unique_ptr<PreparedCapture>> prepared_captures;
     bool executing=false;
     // The resident window being executed: its device drafts and, once collected, the actual input tokens.
@@ -3304,6 +3436,10 @@ struct HipKnownPrefixWindow::Impl {
                 active_resident_tokens.fill(0U);active_resident_tokens[0]=tokens.front();
                 hip_check(hipStreamWaitEvent(scope.stream,resident->ready,0),"join MTP resident drafts");
             }
+            if (pair_execution && capture && !prefill) {
+                execution_scope.mtp_window_begin = session.next_position;
+                execution_scope.mtp_window_rows = block_rows;
+            }
             const HipLaunchScope active(execution_scope);
             lap("scope");
             KnownWindowExecutionHooks hooks;
@@ -3349,8 +3485,9 @@ struct HipKnownPrefixWindow::Impl {
             hooks.position_reader_implementations = position_readers;
             hooks.record_actual_window_lineage=static_cast<bool>(capture);
             fused_hc_step=SIZE_MAX;folded_steps.clear();
-            const bool detach=!prefill && shared_detach_enabled(), fuse_hc=!prefill && hc_inject_fusion_enabled(),
-                fold=!prefill && (inject_norm_enabled() || combine_inject_enabled() || commit_combine_enabled());
+            const bool detach=!prefill && !pair_execution && shared_detach_enabled(),
+                fuse_hc=!prefill && !pair_execution && hc_inject_fusion_enabled(),
+                fold=!prefill && !pair_execution && (inject_norm_enabled() || combine_inject_enabled() || commit_combine_enabled());
             if(detach || fuse_hc || fold)
                 hooks.before_step=[&,detach,fuse_hc,fold](std::size_t i,const std::vector<std::vector<ExecutionDispatchContext>>& contexts) {
                     // Folded steps first; the shared-expert join (at the MoE combine) precedes a fold started there.
@@ -3421,24 +3558,36 @@ struct HipKnownPrefixWindow::Impl {
                 if(hooks.after_step&&!qrtx_step_dump_path()) hooks.after_step_observes=prefill_observes;
                 // STRIX_QPF2K_SCHED: prefill schedule hook. A step observer (MTP tap copies, step dumps) of a detached step
                 // runs on the side stream before that step's join is recorded (prefill_observe).
-                if(prefill_schedule()) {
-                    prefill_observed=static_cast<bool>(hooks.after_step);prefill_join_due=0U;reset_late_shared();
+                if(prefill_schedule()||router_overlap_enabled()) {
+                    prefill_observed=static_cast<bool>(hooks.after_step);prefill_join_due=0U;reset_late_shared();reset_route_overlap();
+                    const auto route_forks_before=route_ledger.forks(),route_overlapped_before=route_ledger.overlapped(),
+                        route_serial_before=route_ledger.serial_joins(),route_declined_before=route_declined;
                     const auto detached_before=prefill_detached_shared;
                     const auto late_before=prefill_late_launched,fallback_before=prefill_late_fallback;
                     const auto deferred_before=deferred_blocks,checked_before=deferred_checked;
                     // The step hook only when a bit can detach a step (1, 64): without them prefill_schedule_step takes no
                     // step and its joins have nothing pending, and an installed hook keeps the final-block cone to the
                     // final mix (known_prefix_prefill_runtime.cpp, STRIX_PREFILL_FINAL_CONE=2).
-                    if(prefill_schedule()&65U)
+                    if((prefill_schedule()&65U)||router_overlap_enabled())
                         hooks.prefill_step=[this](std::size_t i,std::span<const ExecutionDispatchContext> rows){return prefill_schedule_step(i,rows);};
                     if(prefill_observed)
                         hooks.after_step=[this,inner=hooks.after_step](std::size_t i,const std::function<ExecutionDispatchContext(std::uint32_t)>& row){
                             prefill_observe(i,row,inner);};
-                    hooks.complete=[&,inner=hooks.complete,detached_before,deferred_before,checked_before,late_before,fallback_before]{
+                    hooks.complete=[&,inner=hooks.complete,detached_before,deferred_before,checked_before,late_before,fallback_before,
+                            route_forks_before,route_overlapped_before,route_serial_before,route_declined_before]{
                         if(prefill_join_due) throw std::logic_error("known prefill detached step left without its join");
                         settle_late_shared();
                         if(late_shared_due){launch_late_shared(scope.stream);++prefill_late_fallback;}
+                        if(route_ledger.complete()==prefill_router_overlap::Action::join) join_route();
                         join_all_shared();inner();
+                        // Execution witness (STRIX_QPF2K_ROUTER_OVERLAP): routers of this block on the side stream, those
+                        // with their shared expert beside them, those joined in the serial order, and declined steps.
+                        if(router_overlap_enabled())
+                            std::fprintf(stderr,"qpf2k router overlap block rows=%u forked=%llu overlapped=%llu serial=%llu declined=%llu\n",block_rows,
+                                static_cast<unsigned long long>(route_ledger.forks()-route_forks_before),
+                                static_cast<unsigned long long>(route_ledger.overlapped()-route_overlapped_before),
+                                static_cast<unsigned long long>(route_ledger.serial_joins()-route_serial_before),
+                                static_cast<unsigned long long>(route_declined-route_declined_before));
                         // Execution witness (STRIX_QPF2K_SCHED): detached shared-expert steps of this block.
                         // S2: whether this block was deferred, deferred blocks checked in its completion, still pending.
                         std::fprintf(stderr,"qpf2k sched block rows %u detached_shared %llu late %llu fallback %llu deferred %llu checked %llu pending %d\n",block_rows,
@@ -3459,6 +3608,27 @@ struct HipKnownPrefixWindow::Impl {
                     observed->pointers,observed->recorded_r2,observed->recorded_rows,hooks);
                 const auto work=[&] {for(std::size_t step=0;step<run.steps();++step)run.launch_step(step);};
                 try {
+                    if(pair_execution) {
+                        auto& input = *static_cast<dist::lockstep::WindowInputs*>(pair_inputs.get());
+                        if (tokens.empty() || tokens.size() > std::size(input.tokens))
+                            throw std::invalid_argument("unsupported lockstep verify width");
+                        input.position = first_position;
+                        const auto live = resident ? resident_row_tokens() : tokens;
+                        if (live.size() != tokens.size()) throw std::invalid_argument("resident window input count differs");
+                        std::copy(live.begin(), live.end(), input.tokens);
+                        if (ple_window && pair_execution->replay) {
+                            for (std::size_t step = 0; step < run.steps(); ++step) {
+                                if (window.mode[step] == KnownWindowStepMode::ple_rows)
+                                    ple_window->stage_verify(run.step_rows(step), live);
+                            }
+                        }
+                        hip_check(hipMemcpyAsync(pair_storage.get(), &input, sizeof(input), hipMemcpyHostToDevice,
+                            scope.stream), "update retained window inputs");
+                        const dist::lockstep::WindowFrontier frontier(pair_device);
+                        run_pair_regions(run,*observed,*capture);
+                        run.complete();
+                        return run.publish();
+                    }
                     // Window launchers bake the frontier (QSA rows positions, row-0 embedding token): host scalars.
                     const spec::MtpWindowGraphKey key{block_rows,0U,
                         resources.session_state_layout->context_tokens,window.window_execution_identity,
@@ -3492,7 +3662,8 @@ struct HipKnownPrefixWindow::Impl {
             };
             const bool graph=resident && spec::mtp_window_graph_enabled() && !hooks.before_step &&
                 !resources.qsa_committed_pool && !qsa_config.window_pool && !ple_window;
-            auto result=graph ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
+            const bool paired=pair_execution && capture && !prefill;
+            auto result=(graph || paired) ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
                 launch_plans.front(),r2_entries,rows_entries,hooks,prefill_entries) :
                 execute_known_prefix_window_eager(window, serial, resources, scratch, session, tokens,
                     capture?std::span<const CompiledLaunchPlan* const>(observed->pointers):std::span<const CompiledLaunchPlan* const>(launch_pointers),
@@ -3657,7 +3828,12 @@ HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixWindow window,
     : impl_(std::make_unique<Impl>(std::move(window), std::move(serial_snapshot), std::move(model),
           canonical_window_config(std::move(config)), serial_resources, window_scratch, scope, std::move(actual_owner),
           std::move(routed_union_workspace))) {}
-HipKnownPrefixWindow::~HipKnownPrefixWindow() = default;
+HipKnownPrefixWindow::~HipKnownPrefixWindow() {
+    // STRIX_QPF2K_GDN_OUT_PROLOGUE: the z side stream and events the GDN launcher created for this owner's stream are
+    // drained and released before the owner's scratch (which the side stream writes) is freed. A no-op when the route
+    // never ran on it; a later owner of the same stream creates its fork again on first use.
+    if (impl_ && impl_->scope.stream) gdn_out_prologue_release(impl_->scope.stream);
+}
 HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixPrefill prefill,
     CompiledSerialExecution serial,ModelContract model,HipLauncherCatalogConfig config,
     const ExecutionRuntimeResources& resources,ExecutionMemoryBinding memory,HipLaunchContext scope,
@@ -3797,6 +3973,27 @@ void HipKnownPrefixWindow::reset_cancelled_prefill() {
         for (const auto& entry : s.prefill_union_workspace) clear(entry.second);
     hip_check(hipStreamSynchronize(s.scope.stream),"complete cancelled prefill reset");
     s.prefill_union_rows=0;s.last_union_observation.reset();s.pending_union_summary={};s.completion_status={};
+}
+bool HipKnownPrefixWindow::requires_window_verification() const noexcept {
+    return impl_->pair_execution != nullptr || dist::lockstep::LogitWitness::requires_window();
+}
+void HipKnownPrefixWindow::bind_lockstep(dist::lockstep::Execution& binding, std::function<bool(std::size_t)> tap) {
+    auto& i=*impl_;
+    if(i.executing || i.failed || i.prefill || i.pair_execution || i.scope.stream!=binding.stream)
+        throw std::invalid_argument("lockstep needs a fresh verify owner on the pair stream");
+    void* host = nullptr;
+    hip_check(hipHostMalloc(&host, sizeof(dist::lockstep::WindowInputs), hipHostMallocMapped | hipHostMallocCoherent),
+        "allocate retained window inputs");
+    i.pair_inputs.reset(host);
+    void* device = nullptr;
+    hip_check(hipMalloc(&device, sizeof(dist::lockstep::WindowInputs)), "bind retained window inputs");
+    i.pair_storage.reset(device);
+    void* grid = nullptr;
+    hip_check(hipMalloc(&grid, dist::lockstep::WindowRecording::grid_bytes), "bind retained grid counters");
+    i.pair_grid.reset(grid);
+    i.pair_device = static_cast<dist::lockstep::WindowInputs*>(device);
+    i.pair_execution=&binding;
+    i.pair_host_tap=std::move(tap);
 }
 void HipKnownPrefixWindow::set_window_step_observer(PrefillStepObserver observer) {
     impl_->window_observer=std::move(observer);

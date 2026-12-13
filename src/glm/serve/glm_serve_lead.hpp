@@ -381,6 +381,7 @@ private:
         std::vector<std::uint32_t> emitted;  // reply tokens (only with prefix_reply_store)
         std::optional<double> first_token_ms;
         bool mtp_ok = false;  // prefilled with the MTP bootstrap
+        bool wmma_prefill = false;  // separate numerical identity through reply completion
         std::unique_ptr<LaneDrafts> batch_drafts;
         std::optional<strix::TokenSampler> sampler;
         std::uint64_t imported = 0;  // prompt tokens restored from the RTX state (GenerationStats::imported_tokens)
@@ -391,7 +392,6 @@ private:
         std::uint32_t slot = 0;
         std::size_t done = 0;
         unsigned chunk = 0;  // fixed at admission
-        bool turbo = false;  // only a whole, fresh prefill with its own numerical identity
         bool prefill_route_resolved = false;
         std::uint64_t root = 0;  // root row still to store (LeadConfig::prefix_root); 0: none
         Active a;
@@ -643,7 +643,7 @@ private:
             x.cmd = static_cast<std::uint32_t>(Cmd::prefill);
             x.pslot = p->slot;
             x.ppos = p->done;
-            x.pflags = kPrefillMtp | kPrefillUnits;
+            x.pflags = kPrefillMtp | kPrefillUnits | (p->a.wmma_prefill ? kPrefillTurbo : 0U);
             x.budget = 0;
             (void)engine_round(x);
             p->units = false;
@@ -680,7 +680,7 @@ private:
         // the same pacer; grouping is capped at one base-equivalent: a layer unit has no per-call pass to amortize.
         // A prompt that fits one base chunk keeps the token call (one call either way).
         // A root still to store keeps the token calls up to it (a units session runs to the end of the prompt).
-        if (p.units || (p.root <= p.done && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
+        if (p.units || (!p.a.wmma_prefill && p.root <= p.done && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
                         cfg_.prefill_units_admit && cfg_.prefill_units_admit(n - p.done) &&
                         (!cfg_.pin_admits || cfg_.pin_admits(n, p.done, n)))) {  // the session's max_rows pieces must be admitted calls
             const bool start = !p.units;
@@ -718,15 +718,17 @@ private:
             c.pflags = (p.a.mtp_ok ? kPrefillMtp : 0U) | (last ? kPrefillLast : 0U);
             chunk.assign(prompt.begin() + static_cast<std::ptrdiff_t>(p.done), prompt.begin() + static_cast<std::ptrdiff_t>(p.done + m));
         }
-        // Cached roots/suffixes, interleaving and sampled or image prompts keep the existing route.
-        if constexpr (requires { eng_.select_turbo_prefill(n, request(p.a).max_tokens, false); }) {
+        // Resolve once using the full prompt. Other slots can decode between
+        // chunks without changing this prompt's arithmetic or its lane count.
+        if constexpr (requires { eng_.select_turbo_prefill(n, request(p.a).max_tokens, false, kPromptPrefillLanes, 0U); }) {
             if (!p.prefill_route_resolved) {
                 p.prefill_route_resolved = true;
-                const bool fresh = !p.units && p.done == 0 && last && lanes == 0 && p.a.mtp_ok &&
+                const bool fresh = p.done == 0 && p.root == 0 && p.a.mtp_ok &&
                     !p.a.sampler && !request(p.a).embeds && p.import_id == 0;
-                p.turbo = eng_.select_turbo_prefill(n, request(p.a).max_tokens, fresh);
-                if (p.turbo) c.pflags |= kPrefillTurbo;
+                const auto rows = p.units ? cfg_.prefill_units_rows : last ? 0U : static_cast<unsigned>(m);
+                p.a.wmma_prefill = eng_.select_turbo_prefill(n, request(p.a).max_tokens, fresh, kPromptPrefillLanes, rows);
             }
+            if (p.a.wmma_prefill) c.pflags |= kPrefillTurbo;
         }
         // Image rows: the engine of this rank resolves the chunk's virtual ids against the request's table; the
         // follower gets the rows of the chunk's spans in the embed frame after the tokens (once per image).
@@ -799,7 +801,7 @@ private:
             return;
         }
         // Native FAST snapshots must never restore WMMA state on an unmatched request.
-        if (cfg_.prefix_cache_bytes && !request(p.a).embeds && !p.turbo) store_prefix(p);
+        if (cfg_.prefix_cache_bytes && !request(p.a).embeds && !p.a.wmma_prefill) store_prefix(p);
         const auto ready = cfg_.prefix_cache_bytes ? Clock::now() : t1;
         const std::uint32_t slot = p.slot;
         Active a = std::move(p.a);
@@ -1013,7 +1015,7 @@ private:
         Active& a = *active_[s];
         a.last = t;
         ++a.generated;
-        if (cfg_.prefix_reply_store && cfg_.prefix_cache_bytes) a.emitted.push_back(t);
+        if (cfg_.prefix_reply_store && cfg_.prefix_cache_bytes && !a.wmma_prefill) a.emitted.push_back(t);
         if (a.generated == 1 && request(a).observed)
             a.first_token_ms = std::chrono::duration<double, std::milli>(Clock::now() - runtime().inspect(a.state).submitted).count();
         trace(ticket_key(a), TraceEvent::token);
@@ -1034,7 +1036,7 @@ private:
             else leave();
         }
         Active& a = *active_[s];
-        if (cfg_.prefix_reply_store && cfg_.prefix_cache_bytes && error.empty() && !failing_) store_reply(s, why);
+        if (cfg_.prefix_reply_store && cfg_.prefix_cache_bytes && !a.wmma_prefill && error.empty() && !failing_) store_reply(s, why);
         trace(ticket_key(a), TraceEvent::finish);
         strix::serve::GenerationStats st;
         st.finish = why;
@@ -1052,6 +1054,7 @@ private:
                 (cfg_.prefix_reply_store ? std::string(",\"kind\":\"") + (a.hit_tokens == 0 ? "none" : a.hit_kind == strix::serve::KeepKind::reply_end ? "reply_end" : "prompt_end") + "\"" : std::string()) + "}");
         }
         if (!a.route.empty()) st.engine_extra.emplace_back("prefill_route", a.route);
+        if (a.wmma_prefill) st.engine_extra.emplace_back("glm_pf_wmma", "true");
         runtime().complete_native(a.state, std::move(st), error);
         active_[s].reset();
         table_.release(s);

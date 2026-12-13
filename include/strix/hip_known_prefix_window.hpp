@@ -14,6 +14,7 @@
 #include <span>
 
 namespace strix {
+namespace dist::lockstep { struct Execution; }
 struct HipGreedyRowsReply;
 struct GdnRowSpanControl;
 struct HipMtpResidentDraft;
@@ -151,6 +152,11 @@ public:
     void set_prefill_step_observer(PrefillStepObserver observer, std::function<bool(std::size_t)> observes = {});
     // Diagnostics only: the same observer for verify windows (every step after it was enqueued). Set while idle.
     void set_window_step_observer(PrefillStepObserver observer);
+    // The binding and its fixed stream must outlive this window. host_tap
+    // names the observer steps requiring a fresh host callback on each visit.
+    void bind_lockstep(dist::lockstep::Execution& binding, std::function<bool(std::size_t)> host_tap = {});
+    // A partitioned target cannot read the other rank's dormant state.
+    [[nodiscard]] bool requires_window_verification() const noexcept;
     [[nodiscard]] std::uint32_t logical_rows() const noexcept;
     [[nodiscard]] bool supports_tiled_prefill() const noexcept;
     [[nodiscard]] bool gsq_model() const noexcept;

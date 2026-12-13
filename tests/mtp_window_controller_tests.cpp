@@ -1,4 +1,5 @@
 #include "strix/cohort_step_plan.hpp"
+#include "strix/dist/lockstep_options.hpp"
 #include "strix/spec/dflash/block_proposal.hpp"
 #include "strix/spec/mtp/mtp_cohort_partition.hpp"
 #include "strix/spec/mtp/mtp_window_controller.hpp"
@@ -26,6 +27,35 @@ void expect(bool pass,const char* message) {
 using strix::MtpMinPWindowController;
 using strix::MtpWindowCostEstimate;
 using Model=MtpWindowCostEstimate::Model;
+
+void paired_schedule() {
+    using strix::mtp_timing_independent_schedule;
+    strix::dist::lockstep::Options lockstep;
+    for (bool local : {false, true}) {
+        if (local) lockstep.rank = 2U;
+        expect(!mtp_timing_independent_schedule(lockstep.paired(), false, false), "single greedy stays adaptive");
+        expect(mtp_timing_independent_schedule(lockstep.paired(), true, false), "single sampling is reproducible");
+        expect(!mtp_timing_independent_schedule(lockstep.paired(), true, true), "single sampling timing opt-in");
+    }
+    const std::array<std::uint8_t, 3> fits{1, 1, 1};
+    using Prior = MtpMinPWindowController::CostPrior;
+    for (unsigned rank : {0U, 1U}) {
+        lockstep.rank = rank;
+        const bool fixed = mtp_timing_independent_schedule(lockstep.paired(), false, false);
+        expect(fixed && mtp_timing_independent_schedule(lockstep.paired(), true, true),
+               "both physical ranks require timing-independent verification, even for greedy");
+        MtpMinPWindowController c({2, 4, 8}, 0.8F, Model::robust, 64, fixed);
+        c.seed_costs(std::array<Prior, 3>{{{2, rank ? 1.0 : 90.0, 8}, {4, 40.0, 8}, {8, rank ? 90.0 : 1.0, 8}}});
+        for (std::size_t n = 0; n <= 7; ++n) {
+            std::array<float, 7> probabilities{};
+            std::fill_n(probabilities.begin(), n, 0.9F);
+            const auto owner = c.choose(probabilities, probabilities.size(), fits);
+            expect(owner == (n == 0 ? MtpMinPWindowController::serial : n == 1 ? 0U : n <= 3 ? 1U : 2U),
+                   "conflicting priors and observations cannot change the paired 1/2/4/8-row schedule");
+            c.observe(owner, n + 1U, (rank == 0U) == (n <= 3U) ? 1.0 : 90.0);
+        }
+    }
+}
 
 struct Run {std::map<std::uint32_t,std::uint64_t> rows;std::uint64_t tokens=0,probes=0;double ms=0.0;};
 // One synthetic decode against the controller, driven like HipMtpGreedyRuntime + the verifier:
@@ -337,6 +367,7 @@ void external_block_width() {
 } // namespace
 
 int main() {
+    paired_schedule();
     external_block_width();
     {
         expect(strix::mtp_seeded_minp(true,false,"seeded-minp") &&

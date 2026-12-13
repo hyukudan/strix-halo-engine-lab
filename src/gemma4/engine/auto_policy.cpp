@@ -227,11 +227,12 @@ MultiStreamPolicy::MultiStreamPolicy(MultiStreamConfig config) : config_(config)
     if (config_.max_k < 1 || config_.max_k > 7 || !(config_.max_draft_share >= 0) || !(config_.min_gain >= 1))
         throw std::invalid_argument("invalid multi-stream policy config");
 }
-BatchPlan MultiStreamPolicy::plan(std::span<const StreamCandidate> streams, double plain_ms, bool include_unmeasured) const {
+BatchPlan MultiStreamPolicy::plan(std::span<const StreamCandidate> streams, double plain_ms, bool include_unmeasured,
+                                  std::uint32_t row_limit) const {
     // Mirrors Coordinator::step's row allocation: slot order, every later stream keeps at least one row.
     BatchPlan p;
     const double share_ms = config_.max_draft_share*plain_ms/double(streams.size());
-    std::size_t remaining = kDecodePassRows, pending = streams.size();
+    std::size_t remaining = row_limit, pending = streams.size();
     for (std::size_t i = 0; i < streams.size(); ++i) {
         const auto& s = streams[i];
         const auto capacity = remaining-(--pending);
@@ -265,7 +266,7 @@ BatchPlan MultiStreamPolicy::plan(std::span<const StreamCandidate> streams, doub
     return p;
 }
 BatchPlan MultiStreamPolicy::plan_shared(std::span<const StreamCandidate> streams, const Row& evidence,
-                                         double plain_ms, bool probe) const {
+                                         double plain_ms, bool probe, std::uint32_t row_limit) const {
     // Pool survival at each depth. The shared planner takes conditional
     // probabilities, so divide successive increments of expected tokens.
     AutoPolicy::Survival pooled;
@@ -294,7 +295,7 @@ BatchPlan MultiStreamPolicy::plan_shared(std::span<const StreamCandidate> stream
         demand.max_rows = demand.remaining_tokens = depth + 1U;
     }
     const auto width = static_cast<std::uint32_t>(streams.size());
-    const auto room = static_cast<std::uint32_t>(kDecodePassRows) - width;
+    const auto room = row_limit - width;
     if (room == 0U) return {};
     std::array<double, kDecodePassRows> measured{};
     for (std::uint32_t d = 0; d <= room; ++d)
@@ -303,7 +304,6 @@ BatchPlan MultiStreamPolicy::plan_shared(std::span<const StreamCandidate> stream
     // only totals with complete batch walls including draft and commit.
     std::array<std::uint32_t, kDecodePassRows> totals{width};
     std::size_t count = 1;
-    auto row_limit = static_cast<std::uint32_t>(kDecodePassRows);
     if (probe) {
         row_limit = width + 1U + static_cast<std::uint32_t>((evidence.probes / 2U) % room);
         accept.fill(0.9F);
@@ -326,17 +326,22 @@ BatchPlan MultiStreamPolicy::plan_shared(std::span<const StreamCandidate> stream
     return result;
 }
 
-BatchPlan MultiStreamPolicy::choose(std::span<const StreamCandidate> streams) const {
+BatchPlan MultiStreamPolicy::choose(std::span<const StreamCandidate> streams, std::uint32_t forced_rows,
+                                    std::size_t mixed_pass) const {
     const auto c = streams.size();
     if (!config_.enabled || c < 2 || c > std::min<std::size_t>(8, config_.max_streams)) return {};
-    const auto& row = rows_[c-1];
+    if (forced_rows >= kDecodePassRows - c) return {};
+    const auto found = rows_.find({c, forced_rows, mixed_pass});
+    if (found == rows_.end()) return {};
+    const auto& row = found->second;
+    const auto limit = static_cast<std::uint32_t>(kDecodePassRows) - forced_rows;
     if (row.step[0].n < 3) return {};
     const double plain = row.step[0].bound(false);
     if (!(plain > 0)) return {};
     // Refresh the plain batch baseline at least every sixteen steps.
     if (row.cycles%16 == 15) return {};
     BatchPlan result;
-    const auto admitted = config_.shared_rows ? plan_shared(streams,row,plain,false) : plan(streams,plain,false);
+    const auto admitted = config_.shared_rows ? plan_shared(streams,row,plain,false,limit) : plan(streams,plain,false,limit);
     const double plain_rate = double(c)/plain;
     if (admitted.extra && row.step[admitted.extra].n >= 1.5) {
         const double cost = row.step[admitted.extra].bound(true), rate = admitted.tokens/cost;
@@ -347,7 +352,7 @@ BatchPlan MultiStreamPolicy::choose(std::span<const StreamCandidate> streams) co
     const bool bootstrap = row.cycles >= 4 && row.probes < 6 && row.cycles%2 == 0;
     const bool refresh = row.cycles >= 16 && (row.pending_probe || row.cycles%(result.extra ? 32 : 16) == 0);
     if (bootstrap || refresh) {
-        auto probe = config_.shared_rows ? plan_shared(streams,row,plain,true) : plan(streams,plain,true);
+        auto probe = config_.shared_rows ? plan_shared(streams,row,plain,true,limit) : plan(streams,plain,true,limit);
         if (probe.extra) {
             probe.probe = true; probe.cost_ms = row.step[probe.extra].bound(true);
             return probe;
@@ -355,11 +360,13 @@ BatchPlan MultiStreamPolicy::choose(std::span<const StreamCandidate> streams) co
     }
     return result;
 }
-void MultiStreamPolicy::observe(std::size_t streams, std::uint32_t extra_rows, double step_ms, bool probe) {
-    if (streams < 2 || streams > 8 || extra_rows > 8-streams || !std::isfinite(step_ms) || step_ms <= 0)
+void MultiStreamPolicy::observe(std::size_t streams, std::uint32_t extra_rows, double step_ms, bool probe,
+                                std::uint32_t forced_rows, std::size_t mixed_pass) {
+    if (streams < 2 || streams > 8 || forced_rows > 8-streams || extra_rows > 8-streams-forced_rows ||
+        !std::isfinite(step_ms) || step_ms <= 0)
         throw std::invalid_argument("invalid multi-stream step observation");
     if (!config_.enabled) return;
-    auto& row = rows_[streams-1];
+    auto& row = rows_[{streams,forced_rows,mixed_pass}];
     for (auto& m : row.step) m.decay();
     row.step[extra_rows].add(step_ms);
     if (probe && extra_rows) {
@@ -371,12 +378,15 @@ void MultiStreamPolicy::observe(std::size_t streams, std::uint32_t extra_rows, d
 strix::serve::Json MultiStreamPolicy::receipt() const {
     using Json = strix::serve::Json;
     auto result = Json::array();
-    for (std::size_t i = 1; i < rows_.size(); ++i) {
-        const auto& r = rows_[i]; if (!r.cycles) continue;
+    for (const auto& [shape,r] : rows_) {
+        const auto [streams,forced,pass] = shape;
         auto upper = Json::array(), samples = Json::array();
         for (const auto& m : r.step) { upper.push(m.bound(true)); samples.push(m.n); }
-        result.push(Json(Json::Object{{"streams",std::uint64_t(i+1)},{"cycles",r.cycles},{"probes",r.probes},
-            {"plain_lower_ms",r.step[0].bound(false)},{"step_upper_ms_by_extra_rows",upper},{"decayed_samples",samples}}));
+        Json entry(Json::Object{{"streams",std::uint64_t(streams)},{"cycles",r.cycles},{"probes",r.probes},
+            {"plain_lower_ms",r.step[0].bound(false)},{"step_upper_ms_by_extra_rows",upper},{"decayed_samples",samples}});
+        if (forced) entry.set("forced_rows",std::uint64_t(forced));
+        if (pass) entry.set("mixed_pass",std::uint64_t(pass));
+        result.push(std::move(entry));
     }
     return result;
 }

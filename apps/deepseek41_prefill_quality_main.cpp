@@ -334,7 +334,8 @@ int main(int argc,char** argv) try {
             if(voted && (r.profile_route.rfind("d1+w4a4",0)!=0 || r.w4a4_layers==0U))
                 throw std::runtime_error("arm "+label+" case "+name+": route '"+r.profile_route+"' with "+std::to_string(r.w4a4_layers)+
                                          " W4A4 layers, not D1 + W4A4 (STRIX_MOE_EXPERT_GEMM=w4a4, prompts of at least STRIX_DS41_W4A4_MIN_ROWS rows)");
-            const std::string route_field=voted?",\"route\":\""+r.profile_route+"\",\"w4a4_layers\":"+std::to_string(r.w4a4_layers):std::string();
+            const std::string route_field=voted?",\"route\":\""+r.profile_route+"\",\"w4a4_layers\":"+std::to_string(r.w4a4_layers)+
+                ",\"w4a4_mask\":"+std::to_string(r.w4a4_mask):std::string();
             if(label=="exact" && !control_done){
                 auto repeat=prefill.run(ids);
                 if(repeat.teacher_logits.size()!=r.teacher_logits.size() || repeat.logits.size()!=r.logits.size() ||

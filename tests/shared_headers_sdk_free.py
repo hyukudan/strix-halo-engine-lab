@@ -17,6 +17,7 @@ NATIVE_HEADERS = {
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
     "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
     "src/attn_core/qsa_threshold_select.hpp",  # HIP threshold cut, candidate select and launch of the QSA panel score.
+    "src/core/bf16_lm_head_ordered_hip.hpp",  # Native ordered head projection onto a vocabulary slice.
     "src/core/bf16_rows_f16.hpp",  # HIP launch of the BF16 rows on the shared FP16 dense tall body (PLE prefill).
     "src/core/hip_q8_c1_gemv.hpp",  # HIP body of the shared C1 Q8 GEMV load and row-schedule traits.
     "src/core/hip_rows_pair.hpp",  # HIP body of the shared two-matrix rows launch (row trait per caller).
@@ -45,6 +46,15 @@ NATIVE_HEADERS = {
     "include/strix/serve/step_family_timer_device.hpp",  # CUDA/HIP stamp kernel of the step family timer.
     "include/strix/device/width_graphs.hpp",
     "include/strix/dist/communicator_hip.hpp",
+    "include/strix/dist/lockstep_witness_hip.hpp",  # Post-run HIP logit qualification.
+    "include/strix/dist/lockstep_execution_hip.hpp",  # Scoped stream binding.
+    "include/strix/dist/lockstep_target_hip.hpp",  # Native routed target.
+    "include/strix/dist/lockstep_hybrid_hip.hpp",  # Stream-ordered HIP row and column joins.
+    "include/strix/dist/lockstep_link_hip.hpp",  # Stream-ordered HIP exchange.
+    "include/strix/dist/lockstep_head_hip.hpp",  # HIP split greedy projection.
+    "src/moe_core/expert_window_scan_hip.hpp",  # Shared HIP expert mask scan.
+    "src/dist/lockstep_slots_hip.hpp",  # HIP launch binding for cooperative expert slots.
+    "src/moe_core/lockstep_ep_hip.hpp",  # HIP partition, wire packing and combine.
     "include/strix/dist/cooperative_channel_hip.hpp",  # HIP async cooperative channel and device frame publish helper.
     "include/strix/dist/gpu_direct.hpp",
     "include/strix/dist/gpu_direct_copy.hpp",
@@ -198,6 +208,7 @@ NATIVE_HEADERS = {
     "src/moe_core/grouped_iu4a4.hpp",  # Native launch binding; grouped_iu4a4_contract.hpp and plan remain checked.
     "src/moe_core/grouped_microscaled.hpp",
     "src/moe_core/grouped_row_iu4.hpp",  # HIP launch of the grouped rotated IU4 expert rows.
+    "src/moe_core/grouped_rot_lut_f16.hpp",  # HIP fetch / convert body of the rot-lut decoder of the grouped FP16 tile.
     "src/moe_core/grouped_rows.hpp",
     "src/moe_core/grouped_row_image.hpp",  # HIP launch of the grouped row-image expert tile.
     "src/moe_core/microscaled_r1.hpp",

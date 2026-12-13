@@ -29,7 +29,7 @@ struct ModelPreset {
     std::string model_file{};
     std::string model_pack{};
 
-    void append_options(std::vector<std::string>& args) const;
+    void append_options(std::vector<std::string>& args, std::string_view kv_option = "--kv") const;
 };
 
 [[nodiscard]] std::string_view tier_word(Name);

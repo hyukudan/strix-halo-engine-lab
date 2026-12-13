@@ -635,7 +635,8 @@ int main() {
         }
         // Opt-in schedules without a state-digest receipt stay in the identity when requested; unset and OFF do not move it.
         for (const char* key : {"STRIX_QSA_FINAL_CONE", "STRIX_QSA_CACHE_ONLY_SKIP_Q", "STRIX_QPF2K_T16K_SINGLE_PASS",
-                "STRIX_QPF2K_HC_OUT16_VEC8", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX", "STRIX_QPF2K_GDN_CORE_PAIRWISE"}) {
+                "STRIX_QPF2K_HC_OUT16_VEC8", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX", "STRIX_QPF2K_GDN_CORE_PAIRWISE",
+                "STRIX_QPF2K_HC_OUT16_FORM"}) {
             EnvGuard restore_opt_in_env(key);
             const char* old = std::getenv(key);
             const std::optional<std::string> saved = old ? std::optional<std::string>{old} : std::nullopt;

@@ -113,6 +113,24 @@ void thinking_masks() {
     check(cursor.mark_mask(wide, 64, mask) && mask == ~std::uint64_t{0}, "all 64 rows active");
     cursor.inside = cursor.mark(wide, 65, flags);
     check(flags[0] && flags[63] && !flags[64] && !cursor.inside, "wide window closes inline thinking");
+    // A speculative target may preview either delimiter and commit any prefix. Both
+    // ranks must get the same next window as serial ingestion of just that prefix.
+    for (unsigned i = 0; i < 64U; ++i) wide[i] = i % 5 == 0 ? 7U : i % 5 == 2 ? 8U : 0U;
+    for (bool inside : {false, true}) {
+        for (std::size_t keep = 0; keep <= 64U; ++keep) {
+            ThinkingRows leader{7U, 8U, inside}, peer = leader, serial = leader;
+            (void)leader.mark_mask(wide, 64U, mask);
+            leader.commit_mask(mask, keep);
+            std::uint64_t prefix = 0;
+            (void)peer.mark_mask(wide, keep, prefix);
+            peer.commit_mask(prefix, keep);
+            serial.commit(wide, keep);
+            check(leader.inside == serial.inside && peer.inside == serial.inside, "rejected think markers must not leak");
+            const std::uint32_t next[] = {2, 7, 1, 8, 1};
+            check(leader.commit(next, 5) == serial.commit(next, 5), "next window continues the accepted prefix");
+        }
+    }
+    check(refuses([&] { cursor.commit_mask(mask, 65); }), "a thinking commit cannot shift past the mask");
     check(!ThinkingRows{}.mark_mask(wide, 64, mask) && mask == 0U, "disabled mask clears stale bits");
 }
 

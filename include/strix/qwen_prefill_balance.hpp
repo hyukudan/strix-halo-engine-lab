@@ -18,6 +18,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -118,6 +119,10 @@ struct LayerCosts {
     bool has_transfer = false;
     // Optional increment to the balanced length model, in ms per causal query/key pair.
     double causal_ms_per_pair = 0.0;
+    // Optional "pipeline": this pair's measured two-stage length costs (pair::PipelineCost fields fixed_ms, ms_per_row,
+    // seam_ms, handoff_fixed_ms, handoff_ms_per_row, single_ms_per_row). When present the length policy prices frames
+    // with it instead of the geometry-scaled calibration (pipeline_cost_for).
+    std::optional<pair::PipelineCost> pipeline;
 };
 inline const serve::Json& cost_field(const serve::Json& object, std::string_view key) {
     const auto* value = object.find(key);
@@ -131,6 +136,8 @@ inline double cost_number(const serve::Json& value) {
     return number;
 }
 // Schema: {"buckets":[{"context":32768,"layers":{"0":ms_per_row,...,"47":ms_per_row},"lm_head":ms_per_row}]}.
+// Optional per bucket: "attention", "transfer_ms_per_row" + "fixed_ms", "causal_ms_per_pair" and
+// "pipeline":{"fixed_ms":..,"ms_per_row":..,"seam_ms":..,"handoff_fixed_ms":..,"handoff_ms_per_row":..,"single_ms_per_row":..}.
 // Use the smallest covering context bucket, or the largest bucket beyond calibration.
 inline LayerCosts parse_costs(std::string_view text, std::uint64_t context,
                               std::uint32_t model_layers = PairGeometry::flash_next().layers) {
@@ -150,6 +157,21 @@ inline LayerCosts parse_costs(std::string_view text, std::uint64_t context,
         candidate.context = static_cast<std::uint64_t>(bucket_context);
         if (const auto* causal = bucket.find("causal_ms_per_pair"))
             candidate.causal_ms_per_pair = cost_number(*causal);
+        if (const auto* pipeline = bucket.find("pipeline")) {
+            if (!pipeline->is_object() || pipeline->as_object().size() != 6U)
+                throw std::invalid_argument("pair prefill costs: pipeline requires fixed_ms, ms_per_row, seam_ms, "
+                                            "handoff_fixed_ms, handoff_ms_per_row and single_ms_per_row");
+            pair::PipelineCost measured;
+            measured.fixed_ms = cost_number(cost_field(*pipeline, "fixed_ms"));
+            measured.ms_per_row = cost_number(cost_field(*pipeline, "ms_per_row"));
+            measured.seam_ms = cost_number(cost_field(*pipeline, "seam_ms"));
+            measured.handoff_fixed_ms = cost_number(cost_field(*pipeline, "handoff_fixed_ms"));
+            measured.handoff_ms_per_row = cost_number(cost_field(*pipeline, "handoff_ms_per_row"));
+            measured.single_ms_per_row = cost_number(cost_field(*pipeline, "single_ms_per_row"));
+            if (!(measured.ms_per_row > 0.0) || !(measured.single_ms_per_row > 0.0))
+                throw std::invalid_argument("pair prefill costs: pipeline row costs must be positive");
+            candidate.pipeline = measured;
+        }
         const auto* transfer = bucket.find("transfer_ms_per_row");
         const auto* fixed = bucket.find("fixed_ms");
         if ((transfer == nullptr) != (fixed == nullptr))
@@ -201,38 +223,48 @@ inline LayerCosts load_costs(const char* path, std::uint64_t context,
 }
 struct CutPrediction {
     std::uint32_t cut = 24; double a = 0; double b = 0; bool half = false;
+    std::array<double, 2> scale{1.0, 1.0};
     pair::StageCut stage() const noexcept { return {cut, half}; }
+    // The fallback runs both stages on rank 0. Stage B already includes
+    // rank 1's scale, including its head.
+    double single_ms_per_row() const noexcept { return a + b * (scale[0] / scale[1]); }
 };
+inline std::array<double, 2> pair_cost_scale(std::span<const double> scale) {
+    if (std::all_of(scale.begin(), scale.end(), [](double v) { return v == 1.0; })) return {1.0, 1.0};
+    if (scale.size() != 2U || !std::all_of(scale.begin(), scale.end(), [](double v) { return v > 0 && std::isfinite(v); }))
+        throw std::invalid_argument("pair prefill cut needs a positive finite cost scale per rank (2)");
+    return {scale[0], scale[1]};
+}
 inline std::vector<double> attention_costs(const LayerCosts& costs) {
     if (costs.has_attention) return costs.attention;
     auto front = costs.layers;
     for (auto& value : front) value *= 0.5;
     return front;
 }
-inline CutPrediction predict_cut(const LayerCosts& costs, pair::StageCut cut) {
+inline CutPrediction predict_cut(const LayerCosts& costs, pair::StageCut cut, std::span<const double> rank_scale = {}) {
+    const auto scale = pair_cost_scale(rank_scale);
     const auto split = pair::predict_split(costs.layers, attention_costs(costs), costs.lm_head, cut.layer, cut.half);
-    return {split.cut, split.a, split.b, split.half};
+    return {split.cut, split.a * scale[0], split.b * scale[1], split.half, scale};
 }
 // Half-layer cuts compete only when the costs carry the attention sub-block times. `rank_scale` (pair route: two
 // entries, pair/chain_topology.hpp stage_cost_scale of the declared topology) multiplies the costs of the rank running
 // each stage; empty or all 1.0 (equal or undeclared nodes) is the equal-rank balance, bit for bit.
 inline CutPrediction choose_cut(const LayerCosts& costs, const LegalCuts& legal, const LegalCuts& legal_half = {},
                                 std::span<const double> rank_scale = {}) {
-    const bool scaled = std::any_of(rank_scale.begin(), rank_scale.end(), [](double v) { return v != 1.0; });
-    if (scaled && rank_scale.size() != 2U) throw std::invalid_argument("pair prefill cut needs one cost scale per rank (2)");
+    const auto scale = pair_cost_scale(rank_scale);
     try {
-        if (scaled) {
+        if (scale[0] != 1.0 || scale[1] != 1.0) {
             const auto front = attention_costs(costs);
             std::array<std::vector<double>, 2> layer{costs.layers, costs.layers}, attention{front, front};
             for (std::size_t r = 0; r < 2U; ++r)
-                for (std::size_t l = 0; l < costs.layers.size(); ++l) { layer[r][l] = costs.layers[l] * rank_scale[r]; attention[r][l] = front[l] * rank_scale[r]; }
+                for (std::size_t l = 0; l < costs.layers.size(); ++l) { layer[r][l] = costs.layers[l] * scale[r]; attention[r][l] = front[l] * scale[r]; }
             const std::span<const double> stage[2] = {layer[0], layer[1]};
             const std::span<const double> fronts[2] = {attention[0], attention[1]};
             const auto chain = pair::balance_chain(std::span<const std::span<const double>>(stage),
-                std::span<const std::span<const double>>(fronts), costs.lm_head * rank_scale[1],
+                std::span<const std::span<const double>>(fronts), costs.lm_head * scale[1],
                 [&](std::uint32_t cut) { return legal[cut]; },
                 [&](std::uint32_t cut) { return costs.has_attention && legal_half[cut]; });
-            return {chain.cuts.at(0), chain.work.at(0), chain.work.at(1), chain.half.at(0)};
+            return {chain.cuts.at(0), chain.work.at(0), chain.work.at(1), chain.half.at(0), scale};
         }
         const auto split = pair::balance_split(costs.layers, attention_costs(costs), costs.lm_head,
             [&](std::uint32_t cut) { return legal[cut]; },
@@ -270,7 +302,7 @@ inline PromptRoute choose_prompt_route(std::uint64_t prompt, std::uint32_t rows,
     const auto handoff_ms = 266.6666667 + n * (5200.0 / 98304.0);
     const auto pipe_ms = (prediction.a + prediction.b) * tile + transfer +
         (chunks - 1.0) * stage + handoff_ms;
-    return pipe_ms < (prediction.a + prediction.b) * n ?
+    return pipe_ms < prediction.single_ms_per_row() * n ?
         PromptRoute{prefix, "pipeline-cost-model"} : PromptRoute{0U, "single-cost-model"};
 }
 struct ChunkChoice {
@@ -306,7 +338,7 @@ inline ChunkChoice choose_chunk(const char* value, std::uint32_t legacy, std::ui
     // Both stages must cover the seam, including an unbalanced cut's faster stage.
     for (const auto rows : {1024U, 2048U, 4096U, 8192U, 16384U}) {
         if (rows > legacy || rows > prompt || !valid_chunk(rows, prompt)) continue;
-        const auto b = prediction.b - (prompt > rows ? costs->lm_head : 0.0);
+        const auto b = prediction.b - (prompt > rows ? costs->lm_head * prediction.scale[1] : 0.0);
         const auto compute = std::min(prediction.a, b);
         if (compute * rows > costs->transfer_ms_per_row * rows + costs->fixed_ms)
             return {rows, "auto-cost-model"};
@@ -319,6 +351,76 @@ inline ChunkChoice choose_chunk(const char* value, std::uint32_t legacy, std::ui
 inline constexpr pair::PipelineCost pipeline_cost{168.0, 0.5474, 35.0, 28.0, 0.0028, 0.536};
 // Alternate cuts and layer-only cost files still use this balanced cut-23 calibration, not their
 // supplied stage imbalance. Their crossover and native exactness remain unqualified.
+//
+// The calibration belongs to the geometry it was measured on (Flash Next: 48 layers, hidden 2560, 4 streams). Used
+// as is for another model it prices every row at that model's work: Qwen4 (40 x 2048) costs about half as much per
+// row, so the length model predicted 11.0 s for a 32K pipeline that runs in about 6.3 s. pipeline_cost_for scales
+// each term by what it is made of, from the two model contracts alone:
+//   row work (ms_per_row, single_ms_per_row)   layers x hidden^2 (dense and routed GEMM work per row);
+//   per-chunk fixed cost                       layers (launches and fences per layer step);
+//   seam latency                               seam row bytes (hidden x streams);
+//   hand-off                                   fixed part unchanged, per-row part layers x hidden (state bytes).
+// Flash Next gets the calibration itself, bit for bit. For another geometry the result is a prediction until that
+// pair's own receipt: a measured "pipeline" object in STRIX_QWEN_PF_PIPE_COSTS replaces it.
+struct PipelineCostChoice {
+    pair::PipelineCost cost;
+    const char* source = "calibrated";
+};
+inline PipelineCostChoice pipeline_cost_for(const PairGeometry& geometry, const LayerCosts* costs = nullptr) {
+    PipelineCostChoice out{pipeline_cost, "calibrated"};
+    if (costs && costs->pipeline) {
+        out = {*costs->pipeline, "measured"};
+    } else if (!(geometry == PairGeometry::flash_next())) {
+        const auto reference = PairGeometry::flash_next();
+        const double layers = static_cast<double>(geometry.layers) / static_cast<double>(reference.layers);
+        const double seam = static_cast<double>(geometry.seam.row_bytes()) / static_cast<double>(reference.seam.row_bytes());
+        const double hidden = static_cast<double>(geometry.seam.hidden) / static_cast<double>(reference.seam.hidden);
+        out.cost.ms_per_row *= layers * hidden * hidden;
+        out.cost.single_ms_per_row *= layers * hidden * hidden;
+        out.cost.fixed_ms *= layers;
+        out.cost.seam_ms *= seam;
+        out.cost.handoff_ms_per_row *= layers * hidden;
+        out.source = "geometry-scaled";
+    }
+    if (costs) out.cost.causal_ms_per_pair = costs->causal_ms_per_pair;
+    return out;
+}
+// Candidate rows of a short first frame (the cursor's partial-block grid is 128 rows).
+inline constexpr std::array<std::uint32_t, 5> pipeline_first_frame_candidates{512U, 1024U, 2048U, 4096U, 8192U};
+inline constexpr std::uint32_t pipeline_frame_grid = 128U;
+// STRIX_QWEN_PAIR_OWNER_TILE=native: the pipeline's seam frames keep the length model's rows, but each rank keeps the
+// one-node tile owner and runs a frame as a partial block of it (the cursor's frame schedule), instead of compiling
+// a frame-sized owner. Default off: the frame-sized owner is the incumbent physical identity.
+inline constexpr char owner_tile_env[] = "STRIX_QWEN_PAIR_OWNER_TILE";
+// STRIX_QWEN_PAIR_FIRST_FRAME=<rows> | auto: a shorter first seam frame (multiple of 128 rows, below the chunk).
+// "auto" takes the cost model's choice, which needs a measured stage split (a cost file): with balanced stages a
+// short first frame cannot shorten the wall (pair::frame_schedule_wall_ms). Default off (0).
+inline constexpr char first_frame_env[] = "STRIX_QWEN_PAIR_FIRST_FRAME";
+struct PairFrameRequest {
+    bool owner_native = false;
+    bool first_auto = false;
+    std::uint32_t first_rows = 0;
+    [[nodiscard]] bool any() const noexcept { return owner_native || first_auto || first_rows != 0U; }
+};
+inline PairFrameRequest parse_pair_frame_request(const char* owner, const char* first) {
+    PairFrameRequest out;
+    if (owner && *owner) {
+        const std::string_view text(owner);
+        if (text == "native") out.owner_native = true;
+        else if (text != "frame") throw std::invalid_argument("STRIX_QWEN_PAIR_OWNER_TILE requires frame or native");
+    }
+    if (first && *first) {
+        const std::string_view text(first);
+        if (text == "auto") out.first_auto = true;
+        else {
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), out.first_rows);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+                out.first_rows % pipeline_frame_grid != 0U)
+                throw std::invalid_argument("STRIX_QWEN_PAIR_FIRST_FRAME requires auto, 0 or a multiple of 128 rows");
+        }
+    }
+    return out;
+}
 inline constexpr std::array<std::uint32_t, 5> pipeline_chunk_candidates{1024U, 2048U, 4096U, 8192U, 16384U};
 // qwen.pair_chunk_policy: ON = length (pair::choose_pipeline picks route and chunk per prompt length),
 // OFF = fixed (4,096-row chunks, pipeline from 28,672 rows without a cost file). Both arms are bitwise.
@@ -358,6 +460,7 @@ struct PairPolicy {
     lever::Choice half_cut;
     bool force_pipeline = false;
     bool native_tail = false;
+    PairFrameRequest frames{};
 };
 // Select once before read-only inspection and retain these choices for execution.
 inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execution, bool baseline) {
@@ -371,8 +474,14 @@ inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execut
     const bool native_tail = native_tail_requested();
     if (native_tail && (!force || execution != PairExecution::handoff))
         throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires forced native-tile handoff");
+    // Baseline keeps the incumbent frame-sized owner and uniform frames whatever the switches say.
+    const auto frames = baseline ? PairFrameRequest{}
+        : parse_pair_frame_request(envcfg::text("STRIX_QWEN_PAIR_OWNER_TILE"), envcfg::text("STRIX_QWEN_PAIR_FIRST_FRAME"));
+    if (frames.any() && force)
+        throw std::invalid_argument("forced native-tile pair prefill has a fixed frame schedule "
+                                    "(unset STRIX_QWEN_PAIR_OWNER_TILE and STRIX_QWEN_PAIR_FIRST_FRAME)");
     return {select(chunk_policy_lever), select(single_tiles_lever), execution, baseline, select(half_cut_lever),
-        force, native_tail};
+        force, native_tail, frames};
 }
 // The stage cut without a cost file: an explicit STRIX_QWEN_PF_PIPE_CUT wins, else the measured default 23, or
 // 23.5 where qwen.pair_half_cut is on and layer 23 can carry a feed-forward seam.
@@ -401,6 +510,13 @@ inline std::string inspect_pair_policy(std::string_view config, const PairPolicy
         {native_tail_env, policy.native_tail},
         {"execution", policy.execution == PairExecution::handoff ? "handoff" : "prefill-only"},
         {"route", "pending-device-admission"}, {"tile_rows", nullptr}});
+    // The frame-schedule switches are reported only when set, so the incumbent inspection is unchanged.
+    if (policy.frames.any()) {
+        auto& pair_object = out.as_object().back().second.as_object();
+        pair_object.emplace_back(owner_tile_env, policy.frames.owner_native ? "native" : "frame");
+        pair_object.emplace_back(first_frame_env, policy.frames.first_auto ? Json("auto")
+            : Json(static_cast<std::int64_t>(policy.frames.first_rows)));
+    }
     return out.dump();
 }
 struct PairRoute {
@@ -410,14 +526,28 @@ struct PairRoute {
     std::uint64_t chunks = 0;        // actual pipeline chunks (not the model's candidate)
     const char* policy = "fixed";
     pair::PipelineChoice model{};    // length policy only: the predicted walls
+    const char* cost_source = "none"; // length policy only: where its PipelineCost came from (pipeline_cost_for)
+    // Frame schedule the cursor runs as partial blocks of the tile owner (0: every frame is one tile, the incumbent):
+    // rows of a seam frame, and of the short first frame (0: none).
+    std::uint32_t frame_rows = 0;
+    std::uint32_t first_frame_rows = 0;
+    pair::FirstFrameChoice first_frame{};  // predicted walls of the uniform and the chosen schedule
 };
+// Stage A's share of a frame from a measured cut prediction (per-row costs of both stages); 0.5 when unmeasured.
+inline double stage_a_share(const CutPrediction& prediction) {
+    const double total = prediction.a + prediction.b;
+    return prediction.a > 0.0 && prediction.b > 0.0 && std::isfinite(total) ? prediction.a / total : 0.5;
+}
 // The one resolver of the pair route (CLI and any server front end call this, never a second branch).
 // Transfer-bearing costs retain the old cost-model route. Layer-only costs still select the cut,
 // but use the calibrated length route when enabled. An explicit chunk is its only candidate.
 inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, const char* chunk_value,
     const LayerCosts* costs, const CutPrediction& prediction, bool length_policy, bool single_tiles,
-    PairExecution execution = PairExecution::handoff, bool force_pipeline = false, bool native_tail = false) {
+    PairExecution execution = PairExecution::handoff, bool force_pipeline = false, bool native_tail = false,
+    const PairGeometry& geometry = PairGeometry::flash_next(), const PairFrameRequest& frames = {}) {
     PairRoute out;
+    if (frames.any() && force_pipeline)
+        throw std::invalid_argument("forced pair prefill has a fixed frame schedule");
     if (native_tail && !force_pipeline)
         throw std::invalid_argument("native pair tail requires forced native tiles");
     if (force_pipeline) {
@@ -442,9 +572,10 @@ inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, 
         return out;
     }
     out.chunk = choose_chunk(chunk_value, legacy, prompt, costs, prediction);
+    auto frame_cost = pipeline_cost_for(geometry, costs);
     if (length_policy && !(costs && costs->has_transfer)) {
-        auto model = pipeline_cost;
-        if (costs) model.causal_ms_per_pair = costs->causal_ms_per_pair;
+        const auto model = frame_cost.cost;
+        out.cost_source = frame_cost.source;
         out.policy = model.causal_ms_per_pair > 0.0 ? "length-causal" : "length";
         const std::array<std::uint32_t, 1> explicit_rows{out.chunk.rows};
         const bool fixed_rows = chunk_value != nullptr;
@@ -473,6 +604,34 @@ inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, 
     out.tile_rows = out.route.prefix == 0U && single_tiles ? legacy : out.chunk.rows;
     if (out.route.prefix && out.tile_rows)
         out.chunks = (out.route.prefix + out.tile_rows - 1U) / out.tile_rows;
+    // Frame schedule (opt-in): seam frames as partial blocks of the tile owner, on the cursor's 128-row grid. The
+    // owner is never larger than the one-node tile the resolver admitted (`legacy`).
+    if (frames.any() && out.route.prefix != 0U) {
+        constexpr auto grid = pipeline_frame_grid;
+        const std::uint32_t chunk = out.chunk.rows;
+        if (chunk % grid != 0U || out.route.prefix % grid != 0U)
+            throw std::invalid_argument("pair frame schedule requires a chunk and a pipelined prefix on the 128-row grid");
+        std::uint32_t first = frames.first_rows;
+        if (first != 0U && (first >= chunk || first >= out.route.prefix))
+            throw std::invalid_argument("STRIX_QWEN_PAIR_FIRST_FRAME must be shorter than the pipeline chunk");
+        out.first_frame = pair::choose_first_frame(out.route.prefix, chunk, frame_cost.cost, stage_a_share(prediction),
+            frames.first_auto ? std::span<const std::uint32_t>(pipeline_first_frame_candidates) : std::span<const std::uint32_t>{},
+            [&](std::uint32_t rows) { return rows % grid == 0U; });
+        if (frames.first_auto) first = out.first_frame.first;
+        else if (first != 0U) {
+            out.first_frame.first = first;
+            out.first_frame.wall_ms = pair::frame_schedule_wall_ms(pair::frame_schedule(out.route.prefix, chunk, first),
+                frame_cost.cost, stage_a_share(prediction));
+        }
+        const bool native = frames.owner_native && legacy > chunk && legacy % grid == 0U;
+        if (native || first != 0U) {
+            out.frame_rows = chunk;
+            out.first_frame_rows = first;
+            if (native) out.tile_rows = legacy;
+            out.chunks = pair::frame_schedule(out.route.prefix, chunk, first).size();
+            if (out.cost_source == std::string_view("none")) out.cost_source = frame_cost.source;
+        }
+    }
     return out;
 }
 // The MTP pair hand-off runs the route resolve_pair_route chose (no second threshold), cut back to the rows the MTP

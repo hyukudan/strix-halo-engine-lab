@@ -445,7 +445,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
     auto command = resolve(req, entries, matrix, probes, "bin", exists, &dense);
     require(command.executable.stem() == "strix-cuda-qwen35-decode", "launches the qualified backend route");
     require(command.args == std::vector<std::string>{"--model", "model.gguf", "--n-gen", "32", "--profile",
-        "fast", "--kv", "fp8", "--print-effective-config"}, "TURBO and native config arguments");
+        "fast", "--preset-kv", "fp8", "--print-effective-config"}, "TURBO preset KV provenance");
     {
         // --device-count / --placement are resolver inputs: the engine arguments do not change, and the effective config
         // is the shared resolver's for the same query (strix-serve builds the same query from the same options).
@@ -454,7 +454,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         require(placed.device_count == 2 && placed.placement == "single", "run parses --device-count and --placement");
         const auto placed_command = resolve(placed, entries, matrix, probes, "bin", exists, &dense);
         require(placed_command.args == std::vector<std::string>{"--model", "model.gguf", "--n-gen", "32", "--profile",
-            "fast", "--kv", "native", "--print-effective-config"}, "placement options never reach the engine");
+            "fast", "--preset-kv", "native", "--print-effective-config"}, "placement options never reach the engine");
         strix::profile::multi_device::Query query;
         query.devices = 2;
         query.placement = strix::profile::multi_device::Form::single;

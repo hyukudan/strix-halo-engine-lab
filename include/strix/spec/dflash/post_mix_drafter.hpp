@@ -37,6 +37,7 @@
 // next proposal reads. A drafter serves one of the two arms: observe() or block_proposer(), never both.
 // Home: shared (strix::spec::dflash).
 #include "strix/engine_profile.hpp"
+#include "strix/spec/block/parallel_drafter.hpp"
 #include "strix/spec/dflash/block_proposal.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/dflash/draft_head.hpp"
@@ -88,6 +89,7 @@ struct PostMixDrafterBinding {
     // stream, which serves eager passes only (a requested draft graph is declined by name: the runtime records no
     // graph on the default stream).
     void* stream = nullptr;
+    ParallelDrafter* parallel = nullptr;  // optional single-lane executor on that same stream
     // Shortlist head policy of the model (STRIX_DFLASH_SHORTLIST_HEAD). Unset: the switch is refused by name.
     shortlist::Geometry shortlist{};
     shortlist::PressureConfig pressure{};

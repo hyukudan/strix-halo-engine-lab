@@ -430,6 +430,7 @@ struct MtpDecodeTargetParents final {
         HipMtpTargetStepObserver serial;
         std::function<void(HipMtpWindowVerifier&)> windows;
     } block_draft;
+    spec::MtpSelectorExchange* draft_selector = nullptr;
     // Set: serve requests after the calibration replay instead of the command-line request.
     MtpDecodeServe serve;
     // Set: batched decoding after the calibration replay. This request's state is slot 0; batch_slots are
@@ -894,9 +895,13 @@ public:
     }
     // The step observer of a block: copies every row's wide hidden state (the MTP target tap) out of the arena.
     [[nodiscard]] HipKnownPrefixWindow::PrefillStepObserver block_observer(std::uint32_t rows) {
+        // Stashed tail rows (stash_tail_rows) occupy the front of the tap buffer: a unit that would not fit after
+        // them primes them first, so every unit's tap rows stay inside the buffer.
+        if(tail_stash_rows_ && static_cast<std::uint64_t>(tail_stash_rows_)+rows>tiled_.rows) drain_priming();
         return [this,rows](std::size_t step,const std::function<ExecutionDispatchContext(std::uint32_t)>& row) {
             if(tiled_.tap_rows && tiled_.tap_steps && tiled_.tap_steps(step)) tiled_.tap_rows(step,row,rows);
             if(step!=tap_) return;
+            auto* const unit_rows=block_hidden_+static_cast<std::size_t>(tail_stash_rows_)*width_;
             const auto stream=hip_execution_stream();
             const struct TapTimer {double& total;std::chrono::steady_clock::time_point t0=std::chrono::steady_clock::now();
                 ~TapTimer(){total+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}} tap_timer{prime_tap_ms_};
@@ -908,7 +913,7 @@ public:
                 bool even=address[1]>address[0] && pitch>=width_ && bytes>=width_;
                 for(std::uint32_t r=2;even && r<rows;++r) even=address[r]-address[r-1U]==pitch;
                 if(even) {
-                    strix::hip_check(hipMemcpy2DAsync(block_hidden_,static_cast<std::size_t>(width_),reinterpret_cast<const void*>(address[0]),
+                    strix::hip_check(hipMemcpy2DAsync(unit_rows,static_cast<std::size_t>(width_),reinterpret_cast<const void*>(address[0]),
                         static_cast<std::size_t>(pitch),static_cast<std::size_t>(width_),rows,hipMemcpyDeviceToDevice,stream),"tiled MTP tap rows copy");
                     return;
                 }
@@ -917,7 +922,7 @@ public:
                 const auto c=row(r);
                 const auto source=resolve_dispatch_write(c,0);
                 if(source.bytes<width_)throw std::logic_error("tiled MTP tap row is undersized");
-                strix::hip_check(hipMemcpyAsync(block_hidden_+static_cast<std::size_t>(r)*width_,reinterpret_cast<const void*>(source.address),
+                strix::hip_check(hipMemcpyAsync(unit_rows+static_cast<std::size_t>(r)*width_,reinterpret_cast<const void*>(source.address),
                     static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice,stream),"tiled MTP tap copy");
             }
         };
@@ -937,6 +942,9 @@ public:
         if(batch_ && batch_cert_.enabled)
             trace_.push_back({pos_,pos_+rows,rows,block.backend==tiled_.blocks,
                 (executed_owner?executed_owner:block.owner)==tiled_.block_owner.get(),grouped,small_,forced_ladder_,adopted_});
+        // This unit's tap rows: after any stashed tail rows (drain_priming primes those and clears the count).
+        std::byte* const tap=block_hidden_+static_cast<std::size_t>(tail_stash_rows_)*width_;
+        if(stash_tail_rows(block,grouped)) return;
         drain_priming();
         check_yarn_memory();
         if(block.capture && rows!=tiled_.rows)++small_units_;      // STRIX_BATCH_PROMPT_SMALL: a T block run as tail-size units
@@ -951,10 +959,10 @@ public:
             // Same rows, kernels and order as below; the wait moves to the next unit of the prompt.
             std::vector<MtpDeviceView> views;std::vector<std::uint32_t> next;
             if(pos_){views.push_back(view(held_));next.push_back(tokens_[static_cast<std::size_t>(pos_)]);}
-            for(std::uint32_t r=0;r+1U<rows;++r){views.push_back(view(block_hidden_+static_cast<std::size_t>(r)*width_));
+            for(std::uint32_t r=0;r+1U<rows;++r){views.push_back(view(tap+static_cast<std::size_t>(r)*width_));
                 next.push_back(tokens_[static_cast<std::size_t>(pos_+r+1U)]);}
             const auto stream=static_cast<hipStream_t>(runtime_.resources().stream());
-            const auto* last=block_hidden_+static_cast<std::size_t>(rows-1U)*width_;
+            const auto* last=tap+static_cast<std::size_t>(rows-1U)*width_;
             if((block.capture || tiled_.cache_tails) && tiled_.cache && !legacy_cache()) {
                 const auto order=capture_order(block,grouped,stream);
                 capture_=tiled_.cache->try_prepare_capture(session_,cache_key(),block.owner->producer_stream(),
@@ -987,7 +995,7 @@ public:
         }
         std::vector<MtpDeviceView> views;std::vector<std::uint32_t> next;
         if(pos_){views.push_back(view(held_));next.push_back(tokens_[static_cast<std::size_t>(pos_)]);}
-        for(std::uint32_t r=0;r+1U<rows;++r){views.push_back(view(block_hidden_+static_cast<std::size_t>(r)*width_));
+        for(std::uint32_t r=0;r+1U<rows;++r){views.push_back(view(tap+static_cast<std::size_t>(r)*width_));
             next.push_back(tokens_[static_cast<std::size_t>(pos_+r+1U)]);}
         const bool split_capture=(block.capture || tiled_.cache_tails) && tiled_.cache && tiled_.cache->pooled_capture();
         if(split_capture) {
@@ -1014,11 +1022,11 @@ public:
             deferred_.views=views;deferred_.next=next;deferred_.rotary=producer_rotary_;
             deferred_.hidden=std::shared_ptr<std::byte>(hidden_allocation_,release);
             hidden_allocation_=nullptr;
-            strix::hip_check(hipMemcpy(held_,block_hidden_+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
+            strix::hip_check(hipMemcpy(held_,tap+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
                 "tiled MTP held copy");
         } else {
         prime_or_stash(views,next);
-        strix::hip_check(hipMemcpy(held_,block_hidden_+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
+        strix::hip_check(hipMemcpy(held_,tap+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
             "tiled MTP held copy");
         }
         prime_sync_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prime_t0).count();
@@ -1144,7 +1152,7 @@ public:
         // Execution witnesses for gates: pipe-async blocks, SMALL units, grouped tail blocks, window rows run in a cohort.
         {const auto counts=runtime_.prime_row_counts();
          out<<",\"prime_tap_ms\":"<<prime_tap_ms_<<",\"prime_sync_ms\":"<<prime_sync_ms_<<",\"prime_sync_rows\":"<<prime_sync_rows_<<",\"prime_submit_ms\":"<<prime_submit_ms_
-            <<",\"prime_drain_ms\":"<<prime_drain_ms_<<",\"prime_batched_rows\":"<<counts.first<<",\"prime_single_rows\":"<<counts.second
+            <<",\"prime_drain_ms\":"<<prime_drain_ms_<<",\"prime_tail_stash_units\":"<<tail_stash_units_<<",\"prime_batched_rows\":"<<counts.first<<",\"prime_single_rows\":"<<counts.second
             <<",\"prime_deferred_rows\":"<<deferred_.rows()<<",\"exec_ms\":"<<exec_ms_<<",\"finish_ms\":"<<finish_ms_<<",\"adopt_ms\":"<<adopt_ms_;}
         out<<",\"pipe_async_blocks\":"<<pipe_async_blocks_<<",\"small_units\":"<<small_units_<<",\"grouped_tail_blocks\":"<<grouped_tail_blocks_
            <<",\"cohort_window_rows\":"<<cohort_window_rows_;
@@ -1281,14 +1289,58 @@ private:
     bool pipe_mtp() const {return (pipe_flags()&1U)!=0U;}
     bool pipe_tap_copy() const {return (pipe_flags()&2U)!=0U;}
     bool pipe_worker() const {return (pipe_flags()&32U)!=0U;}
+    // True when the async predictor rows of the previous block are no longer running: their worker returned and the
+    // MTP stream is idle (or failed: drain_priming reports it). It only chooses where the wait happens, never the rows.
+    bool priming_settled() {
+        if(submitter_.valid() && submitter_.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return false;
+        if(hipStreamQuery(static_cast<hipStream_t>(runtime_.resources().stream()))==hipErrorNotReady) {(void)hipGetLastError();return false;}
+        return true;
+    }
+    // STRIX_MTP_PRIME_TAIL_STASH (default on): a tail unit that finishes while the previous block's predictor rows still
+    // run on the MTP stream does not wait for them. Its tap rows stay in the free tap buffer after the rows stashed before
+    // it, and drain_priming primes the stash as one chain behind them: the same rows, next tokens and order as unit by
+    // unit, so the predictor state is unchanged (priming batch composition does not change it: docs/measured-gains.md,
+    // "Qwen MTP priming in 64-row groups"). The long chain of a single-pass block (STRIX_QPF2K_T16K_SINGLE_PASS) then
+    // runs under every tail unit instead of being waited for after the first. Not for T blocks, the final unit, prompt
+    // groups, batch certification, the prefix cache, deferred staging or state export.
+    bool stash_tail_rows(const Block& block,bool grouped) {
+        static const bool on=strix::envcfg::flag("STRIX_MTP_PRIME_TAIL_STASH",true);
+        if(!on || !priming_ || !pipe_mtp() || block.final || block.capture || grouped || batch_ || tiled_.cache || capture_ ||
+           deferred_.stash || rtx_state_export_request() || block.rows>=tiled_.rows || !pos_ || priming_settled()) return false;
+        if(!tail_stash_rows_) tail_stash_pos_=pos_;
+        if(tail_stash_pos_+tail_stash_rows_!=pos_) throw std::logic_error("tiled MTP tail stash is not contiguous");
+        tail_stash_rows_+=block.rows;
+        pos_+=block.rows;
+        ++tail_blocks_;++tail_stash_units_;
+        check_yarn_memory();
+        return true;
+    }
+    // The stashed tail rows once the previous block's rows completed: the held row and the stash as one synchronous
+    // chain, then the held row becomes the stash's last row (finish_block's synchronous path, for the whole stash).
+    void flush_tail_rows() {
+        if(!tail_stash_rows_) return;
+        const auto rows=std::exchange(tail_stash_rows_,0U);
+        const auto t0=std::chrono::steady_clock::now();
+        std::vector<MtpDeviceView> views;std::vector<std::uint32_t> next;
+        views.reserve(rows);next.reserve(rows);
+        views.push_back(view(held_));next.push_back(tokens_[static_cast<std::size_t>(tail_stash_pos_)]);
+        for(std::uint32_t r=0;r+1U<rows;++r){views.push_back(view(block_hidden_+static_cast<std::size_t>(r)*width_));
+            next.push_back(tokens_[static_cast<std::size_t>(tail_stash_pos_+r+1U)]);}
+        runtime_.prime_hidden_rows(qualified_,activated_,views,next,producer_rotary_);
+        strix::hip_check(hipMemcpy(held_,block_hidden_+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
+            "tiled MTP stashed held copy");
+        prime_sync_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+        prime_sync_rows_+=rows;
+    }
     void drain_priming() {
-        if(!priming_) {PrefixAsyncCapture::reap();return;}
+        if(!priming_) {flush_tail_rows();PrefixAsyncCapture::reap();return;}
         priming_=false;
         try {
             const auto drain_t0=std::chrono::steady_clock::now();
             const bool pending=!submitter_.valid() || submitter_.get();
             if(pending) runtime_.prime_hidden_rows_complete(); // incumbent completion location
             prime_drain_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-drain_t0).count();
+            flush_tail_rows();
             if(capture_) {
                 capture_->commit(!runtime_.prime_hidden_rows_pending() &&
                     runtime_.next_source_position()+1U==capture_->checkpoint->position &&
@@ -1520,6 +1572,8 @@ private:
     std::byte* hidden_allocation_=nullptr;
     Phase phase_=Phase::blocks;
     bool adopted_=false,window_refused_=false,priming_=false;
+    std::uint32_t tail_stash_rows_=0;  // tail rows whose priming waits behind the previous block's (stash_tail_rows)
+    std::uint64_t tail_stash_pos_=0,tail_stash_units_=0;
     const char* row_class_note_="";   // the row-class capture at this prompt's class point: "captured" or why not
     int balanced_=-1;
     HipPrefixStateCacheSession::Capture capture_;
@@ -3909,6 +3963,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;draft.projections=mtp_draft_projections(m);
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
+            if (parents->draft_selector && draft_sampler)
+                throw std::invalid_argument("the split MTP selector requires greedy generation");
+            draft.selector=parents->draft_selector;
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
             if(draft_sampler && m.sample_speculation)draft_runtime.set_draft_sampler(draft_sampler);
         };
