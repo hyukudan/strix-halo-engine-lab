@@ -250,6 +250,11 @@ inline constexpr unsigned prefill_organization_items = bit(Item::pipe) | bit(Ite
     bit(Item::score_park) | bit(Item::norm_group) | bit(Item::index_rows) | bit(Item::score_rows) |
     bit(Item::ple_batch) | bit(Item::shared_pre) | bit(Item::moe_mc) | bit(Item::moe_hdr) | bit(Item::moe_xor64) |
     bit(Item::dense_rows) | bit(Item::hc_lowband);
+// The decoder's window-step organisation: the lean verify-window and cohort heads and the dispatch fuse. Every
+// form writes the bytes of the launches it replaces (each logit, each folded step), so the resident server takes
+// them with its admitted prefill organisation, as the single-request owner does. A policy request keeps its MTP
+// window under the fuse (known_window_policy_selection_admitted). Each item keeps its own "0" switch.
+inline constexpr unsigned window_step_items = bit(Item::cohort_lean) | bit(Item::rows_lean) | bit(Item::dispatch_fuse);
 // The resident owner takes the current row-pipeline bits of the single-request cursor. With bits 2|16 only, the
 // per-block binding/scope validation (bit 8) and the per-row view lookups (bit 128) ran on the host inside the block
 // and the device waited for them: 0.4 s of an 8,192-row block, measured on both entry points with the same mask.
@@ -302,10 +307,13 @@ struct Organization {
     unsigned items = 0U;      // defaults this owner may take
     unsigned pipe_mask = ~0U; // bits of the default row-pipeline mask this owner takes
 };
-// Resident reclamation is admitted through the paged file owner.
-constexpr Organization admitted_organization(PrefillOwner owner, bool paged_reclaim = false) noexcept {
+// Resident reclamation is admitted through the paged file owner. window_steps = false keeps the resident owner
+// without the decoder's window-step organisation (YaRN: its rotary route resolves the window separately).
+constexpr Organization admitted_organization(PrefillOwner owner, bool paged_reclaim = false,
+                                             bool window_steps = true) noexcept {
     return owner == PrefillOwner::single_request ? Organization{~0U, ~0U}
-        : Organization{prefill_organization_items | (paged_reclaim ? bit(Item::ple_reclaim) : 0U), serving_pipe_mask};
+        : Organization{prefill_organization_items | (window_steps ? window_step_items : 0U) |
+                       (paged_reclaim ? bit(Item::ple_reclaim) : 0U), serving_pipe_mask};
 }
 // Every default the single-request owner takes and the resident server does not, with the reason serving requires
 // it. An item without a reason here is an unexplained difference: the parity host test fails on it.
@@ -313,7 +321,7 @@ constexpr const char* serving_exclusion_reason(Item item) noexcept {
     switch (item) {
     case Item::ple_reclaim: return "resident reclamation requires explicit paging admission";
     case Item::cohort_lean: case Item::rows_lean: case Item::dispatch_fuse:
-        return "decode organisation belongs to the batch runner's own admission";
+        return "window-step organisation is not taken on the YaRN rotary route";
     default: return nullptr;
     }
 }

@@ -234,7 +234,6 @@ int main(int argc, char** argv) {
         // No profile in this benchmark: STRIX_QWEN35_DECODE_ATTN_CORE=1 is itself the FAST-class opt-in (default off).
         opt.decode_attn_core = q::decode_attn_core::resolve(std::nullopt);
         opt.packed_paged_kv = paged_kv;  // linear slot K/V (default here): lone prompt groups run the wide prefill window
-        if (paged_kv) opt.prefill_rows = packed_rows;  // paged K/V uses the packed width (as the served path)
         opt.max_positions = static_cast<std::uint32_t>(std::max<std::uint64_t>(max_pos, longest + max_tokens + 64U));
         if (model.empty()) throw std::invalid_argument("--model GGUF");
         if (lanes == 0) lanes = n_req;
@@ -253,6 +252,13 @@ int main(int argc, char** argv) {
             const auto slot_rows = std::uint64_t{lanes} * opt.max_positions;
             opt.slot_group_rows = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>({groups.max_rows, default_group_rows, slot_rows}));
+        }
+        {  // as the served path: a lone paged prompt takes the wide window (--prefill-rows 16: the packed width)
+            const bool wide_paged = !opt.decode_attn_core && strix::envcfg::flag("STRIX_QWEN35_PAGED_PREFILL_WIDE", true);
+            const auto windows = q::resolve_slot_prompt_windows(opt.prefill_rows, opt.packed_rows, opt.slot_group_rows,
+                                                                opt.packed_paged_kv, wide_paged);
+            opt.prefill_rows = windows.prefill_rows;
+            opt.slot_group_rows = windows.group_rows;
         }
         auto E = q::HipEngine::from_gguf(model, opt);
         if (mtp == "auto") mtp = q::HipEngine::has_mtp_layer(model) ? model : "none";

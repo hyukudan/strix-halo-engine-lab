@@ -1993,6 +1993,7 @@ Removal candidates, not proven dead.
 | `STRIX_QUALITY_DUMP` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_QUALITY_TRACE` | text | site | diagnostic | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN35_MTP_KV_CATCHUP` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_QWEN35_PAGED_PREFILL_WIDE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_QWEN35_PREFILL_LIVENESS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN35_SERVE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_CAPABILITY_PROMPT_F16` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
@@ -2142,8 +2143,8 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_DENSE_VERIFY_BUCKETS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_DEVICE_GREEDY_PREFIX` | flag | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_SERVE_DEVICE_SAMPLED_WINDOWS` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_SERVE_DEVICE_SAMPLING` | flag | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_DEVICE_SAMPLED_WINDOWS` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_SERVE_DEVICE_SAMPLING` | flag | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_DRAFT_PREMIUM` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_DYNAMIC_DRAFT_DEPTH` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_EXACT_SAMPLING` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -2246,6 +2247,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_WIDE_MIXED_GRAPHS` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_WIDE_PLAIN_REFRESH` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_WIDE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_WIDE_SELECTION_ANCHOR` | flag | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_WIDE_VERIFY` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SESSION_CACHE` | text | site | unclassified | `docs/deployment.es.md` |
 | `STRIX_SESSION_DISK` | text | site | unclassified | `docs/engine/serving/session-cache.md` |

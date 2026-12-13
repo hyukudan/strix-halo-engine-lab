@@ -603,6 +603,23 @@ void yarn_serial_window_selection_tests(const strix::ModelContract& native_model
         }
         expect(!known_window_policy_selection_admitted(w,true,false,{}) &&
             !known_window_policy_selection_admitted(w,false,true,{}),"prefill and GSQ remain excluded from policy admission");
+        // The dispatch-fuse folds keep the bytes of the separate launches: a native owner that runs them stays a
+        // policy owner. The combine + inject fold is outside that set and declines in every combination.
+        for(unsigned bits=0;bits<8;++bits) {
+            const KnownWindowFolds native{(bits&1)!=0,(bits&2)!=0,(bits&4)!=0};
+            expect(known_window_policy_selection_admitted(w,false,false,native)==!native.combine_inject,
+                "native owner admits the dispatch-fuse folds and declines combine + inject");
+            expect(!known_window_policy_selection_admitted(w,true,false,native) &&
+                !known_window_policy_selection_admitted(w,false,true,native),"folds never admit prefill or GSQ");
+        }
+        expect(known_window_dispatch_fuse_folds.inject_norm && known_window_dispatch_fuse_folds.commit_combine &&
+            !known_window_dispatch_fuse_folds.combine_inject &&
+            known_window_policy_selection_admitted(w,false,false,known_window_dispatch_fuse_folds),
+            "the dispatch fuse selects admitted folds only");
+        const auto fused_witness=known_window_arithmetic_witness(w,false,false,false,known_window_dispatch_fuse_folds);
+        expect(fused_witness.find("\"policy_selection_admitted\":true")!=std::string::npos &&
+            fused_witness.find("\"folds\":{\"inject_norm\":true,\"combine_inject\":false,\"commit_combine\":true}")!=std::string::npos,
+            "witness records the fused folds of an admitted policy owner");
         auto bad=w;bad.r2_variant[0]=V::gdn_q8_virtual256_r2_v1;
         expect(!known_window_policy_selection_admitted(bad,false,false,{}),"nonserial GDN remains excluded after repair");
         bad.r2_variant[0]=static_cast<V>(known_window_r2_variant_slots);

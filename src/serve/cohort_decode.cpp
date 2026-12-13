@@ -1183,6 +1183,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         : "bound-mixed-arithmetic";
     const bool wide_route_requested = std::string_view(wide_route_reason) != "off";
     config_.wide_route_arbiter = std::string_view(wide_route_reason) == "bound-mixed-arithmetic";
+    config_.wide_selection_anchors = envcfg::flag("STRIX_SERVE_WIDE_SELECTION_ANCHOR", config_.wide_selection_anchors,
+                                                  EnvFlagMatch::exact);
     calibrate_schedules_ = config_.qualified_schedules && !config_.deterministic_mixed_rounds &&
         cohort_schedule_calibration_enabled(config_.exact_schedule);
     // FAST/TURBO: the fixed cohort plan follows the engine's per-backend binding (CohortConfig::fixed_cohort_plan),
@@ -4116,18 +4118,40 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         return spec::round_proposal_room({
             token_limit(lane.request) - lane.result.ids.size(), backend_.max_positions() - lane.position - 1U,
             backend_.max_window(slot), std::min(config_.max_draft, round.wide_verify.draft_room(lane.position)),
-            lane.sampler != nullptr});
+            lane.sampler != nullptr || lane.request.selection != nullptr});
     };
     const auto planned_wide_bucket = round.wide_verify.lane_bucket(static_cast<unsigned>(plan.decode_lanes.size()));
     const bool wide_score_storage = planned_wide_bucket != 0U && backend_.supports_final_logits() &&
         backend_.max_batch_verify_rows() >= planned_wide_bucket;
+    // A selection lane (constraint, penalty, bias, logprobs) decides every row on the host, so it takes no resident
+    // draft. It rides the wide round as a one-row anchor, as a sampled lane does, and the other lanes keep their
+    // drafted wide target. A policy that reads logits needs the wide score storage. A selection the backend runs
+    // inside its own forwards (bind_selection) keeps the narrow round. Off: STRIX_SERVE_WIDE_SELECTION_ANCHOR=0.
+    const auto wide_selection_anchor = [&](const Lane& lane) {
+        return config_.wide_selection_anchors && !lane.pass_selects && !lane.sampler &&
+            (!lane.request.selection_reads_logits || wide_score_storage);
+    };
+    // The anchors need a drafted neighbour: a round of selection lanes alone keeps its narrow plan.
+    const auto wide_selection_lanes = [&](const auto& round_lanes, const auto& lane_of) {
+        bool drafted = false;
+        for (const auto& member : round_lanes) {
+            const Lane& lane = lane_of(member);
+            if (!lane.request.selection) drafted = drafted || !lane.sampler;
+            else if (!wide_selection_anchor(lane)) return false;
+        }
+        return drafted;
+    };
+    const bool planned_selection_anchors =
+        std::ranges::any_of(plan.decode_lanes, [&](std::uint32_t slot) { return lanes_[slot]->request.selection != nullptr; });
     // A prompt piece that is not co-forwarded runs as its own prefill forward
     // before (or after) the decode round, so the decoding lanes keep their
     // wide round and their prepared blocks on prefill turns.
     const bool planned_wide = planned_wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && !any_ride &&
+        (!planned_selection_anchors ||
+            wide_selection_lanes(plan.decode_lanes, [&](std::uint32_t slot) -> const Lane& { return *lanes_[slot]; })) &&
         std::ranges::all_of(plan.decode_lanes, [&](std::uint32_t slot) {
             const auto& lane = *lanes_[slot];
-            return !lane.request.selection && (!lane.sampler || wide_score_storage) && wide_drafter(lane) &&
+            return (!lane.sampler || wide_score_storage) && wide_drafter(lane) &&
                 (!shaped || fixed_room(lane, slot) == FixedSpecRound::depth);
         });
     const bool pure_decode = prompt_rows == 0U && !any_ride && live_lanes == plan.decode_lanes.size() && live_lanes != 0U;
@@ -4802,8 +4826,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const auto wide_bucket = round.wide_verify.lane_bucket(width);
     const bool has_sampler = std::ranges::any_of(run, [](const Lane* lane) { return lane->sampler != nullptr; });
     const bool wide_scores = !has_sampler || wide_score_storage;
+    const bool selection_anchors =
+        std::ranges::any_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; });
     const bool wide_eligible = wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && riders.empty() && wide_scores &&
-        std::ranges::none_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; }) &&
+        (!selection_anchors || wide_selection_lanes(run, [](const Lane* lane) -> const Lane& { return *lane; })) &&
         std::ranges::all_of(run, [&](const Lane* lane) { return wide_drafter(*lane); });
     // STRIX_SERVE_WIDE_ARBITER: an eligible round takes the wide route only while its realized yield is at least the
     // narrow route's at this key; startup trials keep the incumbent (wide whenever eligible).
@@ -5179,7 +5205,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 (backend_.reads_host_window_rows() && (n == 1U || backend_.reads_mixed_window_rows()) &&
                  (scored_rows == 0U || verify_budget <= scored_rows)));
         const bool one_row = (l.request.selection && (!selection_window ||
-                                  (!config_.sampled_drafts && l.request.selection->sampled()))) ||
+                                  (!config_.sampled_drafts && l.request.selection->sampled()) || wide_round)) ||
                              (l.sampler && (wide_round || !score_window));
         auto window = backend_.max_window(decode_ids[k]);
         if (co_forward && config_.unified_token_budget && fwd.unified_window_rows != 0U)
@@ -5508,7 +5534,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     };
     const auto resident_eligible = [&](std::size_t k) {
         const auto& lane = *run[k];
-        if (lane.request.selection || ((!has_sampler || wide_round) && lane.drafter && !config_.resident_drafts_with_lookup)) return false;
+        if ((!has_sampler || wide_round) && lane.drafter && !config_.resident_drafts_with_lookup) return false;
+        // A wide round admitted its selection lanes as one-row anchors (rooms[k] == 0): they hold no proposal.
+        if (lane.request.selection) return wide_round && rooms[k] == 0U;
         if (!lane.sampler || wide_round) return true;
         return lane.sampled_drafts && lane.sampler->coupled() && !lane.sampler->rng_digest() &&
             lane.sampler->options().force_reject_row == TokenSamplerOptions::forced_rejection_off &&

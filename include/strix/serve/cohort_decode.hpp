@@ -1312,6 +1312,11 @@ struct CohortConfig {
     // arithmetic (deterministic_mixed_rounds as bound, before its env override) on a backend whose mixed arithmetic
     // does not follow the row count: only then are the ids of both routes the same.
     bool wide_route_arbiter = false;
+    // A selection lane (constraint, penalty, bias, logprobs) rides a wide round as a one-row anchor next to at least
+    // one drafted greedy lane, as a sampled lane does, instead of sending every lane of the round to the narrow plan.
+    // Schedule only: the lane's rows are decided by the same host policy. STRIX_SERVE_WIDE_SELECTION_ANCHOR=0/1
+    // overrides at construction; false restores the round that any selection lane makes narrow.
+    bool wide_selection_anchors = true;
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
