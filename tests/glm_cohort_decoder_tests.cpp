@@ -1071,11 +1071,18 @@ struct RetentionEngine : GroupEngine {
     using GroupEngine::GroupEngine;
     bool allow_store = true;
     bool wmma = false;
+    std::uint64_t wmma_min = 0;
+    std::vector<bool> arithmetic;
     unsigned media_calls = 0;
     mutable std::uint32_t selection_lanes = 0;
-    bool select_turbo_prefill(std::uint64_t, unsigned, bool, std::uint32_t lanes, std::uint32_t) const {
+    bool select_turbo_prefill(std::uint64_t total, unsigned, bool, std::uint32_t lanes, std::uint32_t) const {
         selection_lanes = lanes;
-        return wmma;
+        return wmma && total >= wmma_min;
+    }
+    void prefill_mtp_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                           std::span<std::uint32_t> firsts) {
+        arithmetic.push_back(strix::glm::pf::wmma_x::profile_enabled());
+        GroupEngine::prefill_mtp_group(slots, prompts, firsts);
     }
     std::uint64_t bound_request = 0;
     void bind_cohort_slot(std::uint32_t, std::uint64_t request, std::span<const std::uint32_t>) {
@@ -1097,9 +1104,54 @@ struct RetentionEngine : GroupEngine {
     std::uint32_t cohort_prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens,
                                  std::uint64_t pos, bool last, bool mtp) {
         ++media_calls;
+        arithmetic.push_back(strix::glm::pf::wmma_x::profile_enabled());
         return mtp ? Engine::prefill_mtp(slot, tokens, pos, last) : Engine::prefill(slot, tokens, pos);
     }
 };
+
+void prefill_arithmetic_by_slot() {
+    using Purpose = sv::CohortBackend::LaneStatePurpose;
+    constexpr unsigned chunk = 4096U;
+    auto cfg = config(3U, chunk);
+    cfg.capacity = 65536U;
+    RetentionEngine engine(cfg.slots, chunk);
+    engine.max_rows = 2U * chunk;
+    engine.wmma = true;
+    engine.wmma_min = 1024U;
+    auto backend = gs::make_glm_cohort(engine, cfg);
+    const std::vector<std::uint32_t> a(chunk, 3U), b(chunk, 7U), short_prompt(32U, 1U);
+    const sv::CohortPrompt group[]{{2U, a}, {5U, b}};
+    backend->prefill_group(group);
+    check(engine.selection_lanes == 2U && engine.arithmetic == std::vector<bool>{true} && engine.group_calls == 1U,
+          "the group uses its physical lane count and a single WMMA scope");
+    for (const auto& member : group) {
+        check(backend->prefill_top(member.lane) == next_id(engine.ctx[member.lane]) &&
+              !backend->capture_lane(member.lane, chunk, Purpose::prompt).owner,
+              "each grouped WMMA slot has its own first token and declines ordinary prefix storage");
+    }
+    engine.arithmetic.clear();
+    const sv::CohortPrompt mixed[]{{2U, short_prompt}, {5U, b}};
+    backend->prefill_group(mixed);
+    check(engine.arithmetic == std::vector<bool>{false, true} && engine.group_calls == 1U &&
+          engine.ctx[2] == short_prompt && engine.ctx[5] == b, "a short member keeps its own arithmetic");
+    engine.wmma = false;
+    backend->prefill_group(group);
+    check(!engine.arithmetic.back() && backend->capture_lane(5U, chunk, Purpose::prompt).owner,
+          "a new exact group clears the slot's previous WMMA identity");
+    engine.arithmetic.clear();
+    for (unsigned i = 0; i < 8U; ++i) {
+        if (i < 4U) {
+            engine.wmma = i == 0U;
+            backend->prefill_scoped(0U, a, i == 0U, 4U * chunk);
+        }
+        engine.wmma = i != 0U;
+        backend->prefill_scoped(1U, b, i == 0U, 8U * chunk);
+        check(!strix::glm::pf::wmma_x::profile_enabled(), "cohort prefill leaves no WMMA scope behind");
+    }
+    check(engine.arithmetic == std::vector<bool>{true,false,true,false,true,false,true,false,false,false,false,false} &&
+          engine.ctx[0].size() == 4U * chunk && engine.ctx[1].size() == 8U * chunk && engine.chunk_ok,
+          "interleaved 16K and 32K prompts keep their original decisions over every chunk");
+}
 
 void prompt_retention_and_media_binding() {
     for (const bool mtp : {false, true}) {
@@ -1166,6 +1218,7 @@ void prompt_retention_and_media_binding() {
 
 int main() {
     try {
+        prefill_arithmetic_by_slot();
         prompt_retention_and_media_binding();
         seeded_draft_pricing();
         (void)run_pair(4U, 3U, true, true, true, sv::PairLaneSpec::speculate, false, true);

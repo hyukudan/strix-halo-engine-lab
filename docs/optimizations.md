@@ -5436,23 +5436,16 @@ inherit it).
   8,192 (x1.50) and at the lower edge, pair CLI ABBA cold: 2,049 EXACT 3.83 / 3.82 s vs FAST 2.79 / 2.79 s x1.37,
   4,096 6.70 / 6.67 s vs 4.57 / 4.55 s x1.47; the row takes the lower ratio). A second band row covers 1,024..2,048 tokens with its own gate and timing: pair CLI, one load per arm, product route, 1,024 tokens EXACT 2.17 / 2.17 s vs FAST 1.66 / 1.67 s (x1.31), 2,048 tokens 3.52 / 3.54 s vs 2.62 / 2.64 s (x1.34), same argmax ids; the row takes x1.31. TURBO runs the FAST cell inside that
   band and its own literal receipt at 31,258 tokens. Each prompt prints
-  `glm-pf-wmma-x profile=<p> prompt=<n> chunk=<rows> scratch=<routed|full> effective=wmma|exact-cores (reason)` and the `strix-ladder/v1 pf_wmma`
+  `glm-pf-wmma-x profile=<p> prompt=<n> chunk=<rows> lanes=<n> scratch=<routed|full> effective=wmma|exact-cores (reason)` and the `strix-ladder/v1 pf_wmma`
   route that decided it.
-- **Fallback notice:** prompts of fewer than 1,024 tokens, above 8,192 tokens (32K is TURBO only, and only on the rank CLI: the server prefills in chunks of at most 8,192 rows), other devices, links,
-  chunks or compositions, and two-rank native modes without configuration agreement keep the exact cores. Two-rank
-  execution still requires configuration agreement for an explicit arithmetic switch.
-- **Provisional long band:** prompts of 8,193..131,072 tokens on the same pair execution (8,192-row chunk, one lane)
-  are declared in `include/strix/glm_pair_profile_table.hpp` (`kLongPrefill*`) and are not qualified: no gate v2
-  replay windows and no band timing exist above 8,192 tokens (the TURBO receipt is one timed prompt of 31,258 tokens
-  in a 36,864-position slot, and its literal key decides that execution only). `--allow-pending` under
-  `--profile fast` (or `--profile turbo`, which nests the FAST cell) runs
-  the bundle there per prompt as the shared benchmark arm, on the CLI and for a fresh served prompt; the receipt says
-  `provisional long band: unqualified benchmark opt-in` and the profile line lists `pf_wmma` as unqualified. Plain
-  `--profile fast` and `--profile turbo` keep the exact cores in that band, `--profile exact`, `--baseline` and
-  `STRIX_GLM_PF_WMMA=0` always do. The slot capacity is not a coordinate of the band: the FAST band
-  rows never read it, and the promotion key of the long band spells it `context=request`, so the row sealed as
-  `glm-pair-pf-wmma-long-fast` decides every `--capacity` that holds the prompt. Seal it from the key a plain
-  `--profile fast` capture reports; TURBO then nests the sealed FAST row.
+- **Automatic fallback** keeps the exact prefill cores outside matching pair, prompt, chunk and lane
+  receipts. The 31,258-token TURBO point covers only its recorded CLI execution.
+- **Benchmark coverage** includes fresh 1,024..131,072-token prompts on the admitted pair.
+  `--allow-pending` under FAST or TURBO opens the bundle for long prompts, smaller chunks and
+  multiple workload lanes. Unsealed shapes report `unqualified benchmark opt-in`. Both ranks
+  must agree. EXACT, baseline and `STRIX_GLM_PF_WMMA=0` exclude this benchmark arm.
+  The promotion key retains the chunk and lanes and spells capacity as `context=request`.
+  The long band requires its own gate and timing before sealing `glm-pair-pf-wmma-long-fast`.
 - **Exactness evidence (1,024..2,048 band):** gate v2 with MoE route replay, pair, 8 windows (six of 2,048 and two of 1,024 tokens: prose, JSON, two 32K-document slices), 2,040 held-out rows: pooled KL 0.00001 (one-ulp null 0.00001), top-1 0.9995, dNLL -0.00038 (se 0.00016), free route-flip ratio 1.07; every window passes; TURBO limits pass too.
 - **Exactness evidence:** FAST identity (new FP32 summation order). FAST gate v2 with MoE route replay, pair, 5 windows
   of 8,192 tokens (prose, JSON, two 32K-document slices), 1,275 held-out rows: pooled KL 0.00018 (one-ulp null
