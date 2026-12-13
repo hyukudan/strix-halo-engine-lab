@@ -3,12 +3,17 @@
 // table), the tiled loader stages the incumbent's K and V tiles bit for bit with BF16 V, and the FP16 V form differs
 // from the incumbent exactly where the stored binary16 is not the truncated one (below 2^-14, above 65504).
 #include "attn_core/selected_flash_kv_tiled.hpp"
+#include "strix/qpf2k_defaults.hpp"
+#include "strix/qsa_prefill_stage_plan.hpp"
+#include "strix/qsa_shape.hpp"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -247,10 +252,87 @@ void statements() {
         !kv::image_fits(4U * gib, 3U * gib) && kv::image_fits(kv::image_bytes(l, 262144U), 8U * gib),
         "an image is taken only beside the free-memory reserve");
 }
+
+// The mask of STRIX_QPF2K_QSA_MASK a run without switches resolves (strix/qpf2k_defaults.hpp).
+std::uint32_t default_qsa_mask() {
+    for (const auto& d : strix::qpf2k::defaults)
+        if (d.item == strix::qpf2k::Item::qsa_mask) return static_cast<std::uint32_t>(std::strtoul(d.on, nullptr, 0));
+    return 0U;
+}
+// Dispatch of the image onto the batched attend each described model runs by default (kv::attend_plan is what
+// qsa_fast_batch_flush launches from). Qwen4-35B-A3B is 16 query heads on 2 KV heads: the eight-head form, two wave
+// pairs per KV head on the (tile, kv head) grid under the default mask. A request that only the twelve-head form
+// served never executed there.
+void dispatch() {
+    namespace shape = strix::qsa_shape;
+    using kv::AttendDecline;
+    using kv::AttendGrid;
+    const std::uint32_t mask = default_qsa_mask();
+    check(mask == 0x2257U && (mask & kv::kMaskGroupMajor) != 0U &&
+        (mask & kv::kMaskEightHeadGroupMajor) != kv::kMaskEightHeadGroupMajor, "default QSA mask: bit 6 set, bit 14 clear");
+    const shape::Shape* qwen4 = nullptr;
+    for (const auto& s : shape::kDescribed) {
+        const bool eight = shape::prefill_eight_heads(s.heads, s.kv_heads, s.head_dim);
+        if (s.name == std::string_view("qwen4-35b-a3b")) qwen4 = &s;
+        for (const Source source : {Source::tiled_bf16, Source::tiled_f16v}) {
+            // Every described model's default batched attend takes the requested image.
+            const auto plan = kv::attend_plan(source, eight, s.heads, s.kv_heads, kv::kAttendTileRows, mask, false);
+            check(plan.tiled() && plan.source == source && plan.decline == AttendDecline::none, "described model takes the image");
+            check(plan.wave_groups == (eight ? 2U : 3U) && (s.heads / s.kv_heads) % plan.heads_per_workgroup() == 0U &&
+                plan.ys * plan.heads_per_workgroup() == s.heads, "the workgroups of a tile cover every query head once");
+            // The grid is the row attend's own for the form (hip_indexed_attention_launcher.hip, qsa_fast_batch_flush).
+            check(plan.grid == (eight ? AttendGrid::tile_by_head : AttendGrid::group_major), "default grid of the form");
+            check(kv::image_layout(source, s.kv_heads, s.head_dim).geometry.kv_heads == s.kv_heads, "image geometry");
+        }
+    }
+    check(qwen4 != nullptr, "Qwen4-35B-A3B is a described model");
+    if (qwen4 == nullptr) return;
+    check(qwen4->heads == 16U && qwen4->kv_heads == 2U && qwen4->head_dim == 256U &&
+        shape::prefill_eight_heads(qwen4->heads, qwen4->kv_heads, qwen4->head_dim), "Qwen4 attend geometry: 16 / 2 x 256");
+    for (const Source source : {Source::tiled_bf16, Source::tiled_f16v}) {
+        const auto plan = kv::attend_plan(source, true, qwen4->heads, qwen4->kv_heads, kv::kAttendTileRows, mask, false);
+        // attend_multi_kernel<64, 4, 2>'s launch: grid (groups x 16 tiles, 2 kv heads), 256 threads, 8 heads per workgroup.
+        check(plan.tiled() && plan.wave_groups == 2U && plan.ys == 2U && plan.threads() == 256U &&
+            plan.heads_per_workgroup() == 8U && plan.grid == AttendGrid::tile_by_head, "Qwen4 default attend launch");
+        // Bits 6 and 14 select the group-major grid of the eight-head form; bit 6 alone does not.
+        check(kv::attend_plan(source, true, 16U, 2U, 4U, mask | 0x4000U, false).grid == AttendGrid::group_major &&
+            kv::attend_plan(source, true, 16U, 2U, 4U, 0x4000U, false).grid == AttendGrid::tile_by_head, "eight-head grid bits");
+        // Routes that keep the row source say why.
+        const auto tr8 = kv::attend_plan(source, true, 16U, 2U, strix::QsaAttendEightRowTile::rows, mask, false);
+        check(!tr8.tiled() && tr8.source == Source::rows_bf16 && tr8.decline == AttendDecline::eight_row_tile, "eight-row tile declines");
+        const auto shadow = kv::attend_plan(source, false, 24U, 2U, 4U, mask, true);
+        check(!shadow.tiled() && shadow.decline == AttendDecline::shadow_attend, "shadow attend declines");
+        // Without the eight-head form 16 / 2 has no whole twelve-head group: declined, never a short grid.
+        const auto twelve = kv::attend_plan(source, false, 16U, 2U, 4U, mask, false);
+        check(!twelve.tiled() && twelve.decline == AttendDecline::head_groups, "partial head group declines");
+        check(!kv::attend_plan(source, true, 16U, 0U, 4U, mask, false).tiled() &&
+            !kv::attend_plan(source, true, 17U, 2U, 4U, mask, false).tiled(), "malformed head counts decline");
+        // Twelve-head form (24 / 2): group-major with bit 6, (tile, kv head x head group) without.
+        const auto wide = kv::attend_plan(source, false, 24U, 2U, 4U, mask, false);
+        check(wide.tiled() && wide.wave_groups == 3U && wide.ys == 2U && wide.threads() == 320U &&
+            wide.grid == AttendGrid::group_major &&
+            kv::attend_plan(source, false, 24U, 2U, 4U, mask & ~kv::kMaskGroupMajor, false).grid == AttendGrid::tile_by_head,
+            "twelve-head launch");
+    }
+    const auto off = kv::attend_plan(Source::rows_bf16, true, 16U, 2U, 4U, mask, false);
+    check(!off.tiled() && off.decline == AttendDecline::not_requested && off.wave_groups == 0U, "no request, no image");
+    for (const AttendDecline why : {AttendDecline::none, AttendDecline::not_requested, AttendDecline::eight_row_tile,
+             AttendDecline::shadow_attend, AttendDecline::head_groups})
+        check(kv::decline_reason(why) != nullptr && kv::decline_reason(why)[0] != '\0', "every decline has a reason");
+    // The image of the Qwen4 attend at the two measured lengths fits beside the reserve on a 64 GiB-class device.
+    const auto l = kv::image_layout(Source::tiled_bf16, qwen4->kv_heads, qwen4->head_dim);
+    check(kv::image_bytes(l, 32768U) == 512U * l.page_bytes && kv::image_bytes(l, 131072U) == 2048U * l.page_bytes &&
+        kv::image_fits(kv::image_bytes(l, 131072U), std::uint64_t{8} << 30U), "Qwen4 image at 32K and 131K");
+    std::printf("selected_flash_kv_tiled_tests: dispatch: Qwen4 16/2 -> %u wave pairs, grid (tile, %u), image %llu MiB at 131K\n",
+        kv::attend_plan(Source::tiled_bf16, true, 16U, 2U, 4U, mask, false).wave_groups,
+        kv::attend_plan(Source::tiled_bf16, true, 16U, 2U, 4U, mask, false).ys,
+        static_cast<unsigned long long>(kv::image_bytes(l, 131072U) >> 20U));
+}
 }  // namespace
 
 int main() {
     statements();
+    dispatch();
     for (const Source source : {Source::tiled_bf16, Source::tiled_f16v}) {
         image_is_a_paged_layer(source, 2U, 256U);
         image_is_a_paged_layer(source, 2U, 197U);

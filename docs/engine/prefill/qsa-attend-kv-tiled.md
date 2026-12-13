@@ -1,8 +1,11 @@
 # Block-tiled KV source of the prefill attend
 
-Status: implemented and covered on the host; the HIP kernels have not been compiled or run on a
-device from this change. Both switches are opt-in and unset by default, so a run without them
-executes the incumbent attend, byte for byte. No device receipt, gate or timing exists.
+Status: implemented and covered on the host. The launcher compiles for gfx1151 with a
+compile-only toolchain, and the image kernels of both wave forms show the row attend's register
+count, LDS size and occupancy with no scratch. The image attend has not been executed on a device
+on a 16 / 2 model: the binding to the eight-head form is newer than every device run. Both
+switches are opt-in and unset by default, so a run without them executes the incumbent attend,
+byte for byte. No device receipt, gate or timing exists.
 
 ## What changes
 
@@ -67,11 +70,28 @@ checkpoints. When the image is not taken (memory), the batch runs the row attend
 under pending admission. When the image is not taken the launch is refused by name: free memory
 never chooses the arithmetic. MTP routes exclude it.
 
-Both apply to the batched 64-row groups of the four-row attend with BF16 KV. The eight-head route,
-the eight-row tile, int8 KV and the single-group launch keep the row source. The active launch
-prints `qpf2k qsa attend kv source ... active`; a requested switch alone is not evidence of
-execution. The launch statistics line `qpf2k qsa attend kv tiled launches` counts the batches
-that took the image and those that did not.
+Both apply to the batched 64-row groups of the four-row attend with BF16 KV, in both of its wave
+forms (`attend_plan` in `src/attn_core/selected_flash_kv_tiled.hpp` is the dispatch the launcher
+runs):
+
+| query heads per KV head | wave pairs per workgroup | grid of the image attend |
+|---|---|---|
+| 8 (16 / 2, Qwen4-35B-A3B) | 2 (eight heads) | (tile, KV head); group-major with `STRIX_QPF2K_QSA` bits 6 and 14 |
+| a multiple of 12 (24 / 2) | 3 (twelve heads) | group-major with bit 6 (default), else (tile, KV head x head group) |
+
+The grid is the one the row attend of that form uses, so only the KV loads differ. An earlier
+revision bound the image to the twelve-head form only: on a 16 / 2 model the default prefill
+attend is the eight-head form, the request was silently ignored there, and a bitwise comparison
+of the two arms compared the row attend with itself.
+
+The eight-row ordered tile (`qsa_attend_tr8`), the FP16 shadow attend, int8 KV and the
+single-group launch (groups of fewer than 64 rows, an inactive attend batch) keep the row source.
+The active launch prints `qpf2k qsa attend kv source ... active (... grid, N query heads per
+workgroup)`. A batch that was asked for the image and runs a form that does not read it records
+one `strix-decline/v1 lever=STRIX_QSA_ATTEND_KV_TILED` (or `STRIX_PREFILL_QSA_KV_F16V`) line with
+`effective=rows_bf16` and the reason. A requested switch alone is not evidence of execution: look
+for the `... active` line. The launch statistics line `qpf2k qsa attend
+kv tiled launches` counts the batches that took the image and those that did not.
 
 ## Checks
 
@@ -85,7 +105,11 @@ that took the image and those that did not.
 - with FP16 V the K tile is bitwise and every changed V value belongs to a live token whose BF16
   value is not zero or a binary16 normal; on normal values the V tile is bitwise too;
 - every loader word is 16-byte aligned, a V pair is two adjacent `VLoadHoist` groups, and the
-  launch policy (requested source, memory admission, no fallback for the FP16-V identity).
+  launch policy (requested source, memory admission, no fallback for the FP16-V identity);
+- dispatch: every model described in `include/strix/qsa_shape.hpp` takes the image on its default
+  batched attend under the default `STRIX_QPF2K_QSA_MASK`; Qwen4-35B-A3B (16 / 2 x 256) resolves
+  two wave pairs, grid (16 tiles per group, 2 KV heads), 256 threads; the eight-row tile, the
+  shadow attend and a partial head group decline with a reason.
 
 The host model of the loader conversion is round toward zero with saturation at 65504. The device
 equality of `tiled_bf16` rests on the same `bf16x2_to_f16x2` being applied to the same BF16 words;
@@ -94,10 +118,11 @@ it still needs the device comparison below.
 ## Device qualification (pending)
 
 1. Compile the launcher and `tests/qsa_flash_prod.inc` users for gfx1151; read the generated code
-   of `attend_tiled_multi_kernel`, `attend_tiled_order_kernel` and `kv_tile_kernel` (registers,
-   spills, LDS) against `attend_multi_kernel`.
+   of `attend_tiled_multi_kernel`, `attend_tiled_order_kernel` (wave pairs 2 and 3) and
+   `kv_tile_kernel` (registers, spills, LDS) against `attend_multi_kernel`.
 2. `STRIX_QSA_ATTEND_KV_TILED=1` against `0`: last-row logits and state digests bitwise at 32K,
-   131K and 262K.
+   131K and 262K, on a run whose log carries the `... active` line. A comparison without that line
+   is not evidence (the 16 / 2 comparison made before the eight-head binding was such a run).
 3. Per-block milliseconds for blocks 0, 7 and 15 of a 262K prefill, per arm (rows, BF16 image,
    FP16-V image), with the build and the attend reported separately.
 4. `qsa_kv_f16v`: the FAST gate with long-context windows before any promotion.

@@ -204,6 +204,60 @@ inline constexpr std::uint64_t kImageReserveBytes = std::uint64_t{2} << 30U;
 // form is an identity: it is refused by name, never replaced by the rows (free memory must not choose the arithmetic).
 [[nodiscard]] constexpr bool falls_back_to_rows(Source source) noexcept { return bit_exact(source); }
 
+// ---- attend dispatch ----------------------------------------------------------------------------------------------------
+// Which batched attend a flush launches for a requested source. The image is a loader trait, so it binds to both wave
+// forms of the four-row tile: three 16-column wave pairs per head group (twelve query heads per (tile, y)), and the
+// eight-head form, two wave pairs per KV head (a KV head that owns eight query heads: 16 / 2). The grid is the row
+// attend's own for that form, so only the KV loads differ:
+//   twelve heads  group-major with STRIX_QPF2K_QSA bit 6, else (tile, kv head x head group);
+//   eight heads   group-major with bits 6 and 14, else (tile, kv head).
+// The eight-row ordered tile (qsa_attend_tr8) and the FP16 shadow attend keep the row source.
+inline constexpr std::uint32_t kAttendTileRows = 4U;
+inline constexpr std::uint32_t kMaskGroupMajor = 0x40U, kMaskEightHeadGroupMajor = 0x4040U;
+enum class AttendGrid : std::uint32_t { tile_by_head, group_major };
+enum class AttendDecline : std::uint32_t { none, not_requested, eight_row_tile, shadow_attend, head_groups };
+struct AttendPlan {
+    Source source = Source::rows_bf16;   // what the attend loaders read
+    AttendDecline decline = AttendDecline::not_requested;
+    std::uint32_t wave_groups = 0;       // G: 16-column wave pairs per workgroup
+    std::uint32_t ys = 0;                // kv heads x head groups: grid y, or the group-major stride
+    AttendGrid grid = AttendGrid::tile_by_head;
+    [[nodiscard]] constexpr bool tiled() const noexcept { return selected_flash_kv::tiled(source); }
+    [[nodiscard]] constexpr std::uint32_t threads() const noexcept { return (2U * wave_groups + 4U) * 32U; }
+    [[nodiscard]] constexpr std::uint32_t heads_per_workgroup() const noexcept {
+        return wave_groups * (16U / kAttendTileRows);
+    }
+};
+[[nodiscard]] constexpr AttendPlan attend_plan(Source request, bool eight_heads, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t tile_rows, std::uint32_t mask, bool shadow) noexcept {
+    AttendPlan plan{};
+    if (!tiled(request)) return plan;
+    const auto declined = [&](AttendDecline why) { plan.decline = why; return plan; };
+    if (tile_rows != kAttendTileRows) return declined(AttendDecline::eight_row_tile);
+    if (shadow) return declined(AttendDecline::shadow_attend);
+    plan.wave_groups = eight_heads ? 2U : 3U;
+    const std::uint32_t hg = plan.heads_per_workgroup();
+    if (kv_heads == 0U || heads % kv_heads != 0U || (heads / kv_heads) % hg != 0U)
+        return declined(AttendDecline::head_groups);
+    plan.ys = kv_heads * (heads / kv_heads / hg);
+    const bool group_major = eight_heads ? (mask & kMaskEightHeadGroupMajor) == kMaskEightHeadGroupMajor
+                                         : (mask & kMaskGroupMajor) != 0U;
+    plan.grid = group_major ? AttendGrid::group_major : AttendGrid::tile_by_head;
+    plan.source = request;
+    plan.decline = AttendDecline::none;
+    return plan;
+}
+[[nodiscard]] constexpr const char* decline_reason(AttendDecline why) noexcept {
+    switch (why) {
+        case AttendDecline::none: return "taken";
+        case AttendDecline::not_requested: return "not requested";
+        case AttendDecline::eight_row_tile: return "the eight-row ordered tile reads the rows";
+        case AttendDecline::shadow_attend: return "the FP16 shadow attend runs instead";
+        case AttendDecline::head_groups: return "query heads per KV head do not fill the attend's wave groups";
+    }
+    return "unknown";
+}
+
 #if !defined(__HIPCC__) && !defined(__CUDACC__)
 // ---- host reference ---------------------------------------------------------------------------------------------------
 // v_cvt_pkrtz_f16_f32 on one value: binary16 with round toward zero. A finite magnitude beyond the largest binary16

@@ -6651,6 +6651,16 @@ strix::attn_core::selected_flash_kv::Source qsa_attend_kv_source() {
     const bool tiled = requested && qpf2k::long_context_item_enabled("STRIX_QSA_ATTEND_KV_TILED");
     return strix::attn_core::selected_flash_kv::requested_source(tiled, prefill_option_enabled(PrefillOption::qsa_kv_f16v));
 }
+// A requested image that the launched attend form does not read: said once, so a run cannot pass for the image.
+void qsa_attend_kv_declined(strix::attn_core::selected_flash_kv::Source request, strix::attn_core::selected_flash_kv::AttendDecline why) {
+    namespace kvs = strix::attn_core::selected_flash_kv;
+    static const bool noted = [=] {
+        const bool f16v = request == kvs::Source::tiled_f16v;
+        return strix::profile::record_decline({f16v ? "STRIX_PREFILL_QSA_KV_F16V" : "STRIX_QSA_ATTEND_KV_TILED", "1", "rows_bf16",
+            strix::profile::DeclineOrigin::backend, "phase=prefill-attend", kvs::decline_reason(why)}, std::cerr);
+    }();
+    (void)noted;
+}
 template <unsigned G = 3U>
 bool qsa_fast_kv_pair_admitted(bool occ, bool compact_query) {
     const void* pair = reinterpret_cast<const void*>(&qsa_fast::attend_order_kv_pair_kernel<64U, false, G>);
@@ -6733,6 +6743,8 @@ void qsa_fast_batch_flush(hipStream_t stream) {
             0, stream, slot.views, b.kv, b.kv_heads, b.heads, b.union_at, b.kv_heads);
         qpf2k_launch_order.fetch_add(1U, std::memory_order_relaxed);
         finish();
+        if (const auto request = qsa_attend_kv_source(); strix::attn_core::selected_flash_kv::tiled(request))
+            qsa_attend_kv_declined(request, strix::attn_core::selected_flash_kv::AttendDecline::eight_row_tile);
         static const bool witnessed = [] {
             std::fprintf(stderr, "qpf2k qsa attend ordered TR=8 active (eight query heads per KV head)\n");
             return true;
@@ -6811,11 +6823,15 @@ void qsa_fast_batch_flush(hipStream_t stream) {
     // like the shadow (allocated before the build, freed after the attend): it never lives into decode and the BF16 cache
     // is unchanged. Taken only while kImageReserveBytes of device memory stay free. Without the image the BF16 form runs
     // the row attend (same bits); the FP16-V form is an identity and is refused instead.
+    // kvs::attend_plan binds the image to the wave form this batch runs: three wave pairs per head group, or the
+    // eight-head form (two wave pairs per KV head, 16 / 2: the default prefill attend of such a model).
     namespace kvs = strix::attn_core::selected_flash_kv;
     const auto kv_request = qsa_attend_kv_source();
+    const auto kv_plan = kvs::attend_plan(kv_request, eight_heads, b.heads, b.kv_heads, b.tile_rows, qpf2k_qsa_mask(), shadow != nullptr);
+    if (kvs::tiled(kv_request) && !kv_plan.tiled()) qsa_attend_kv_declined(kv_request, kv_plan.decline);
     void* tiled = nullptr;
     kvs::Image tiled_image{};
-    if (kvs::tiled(kv_request) && !eight_heads && !shadow) {
+    if (kv_plan.tiled()) {
         std::uint64_t tokens = 0;
         for (const auto& g : b.groups) for (unsigned r = 0; r < 64U; ++r) tokens = std::max<std::uint64_t>(tokens, g.visible[r]);
         const auto layout = kvs::image_layout(kv_request, b.kv_heads, qsa_fast::kDim);
@@ -6847,26 +6863,33 @@ void qsa_fast_batch_flush(hipStream_t stream) {
         }
     }
     if (tiled) {
-        // The grids of the row attend: group-major (STRIX_QPF2K_QSA bit 6) or (tile, kv head x head group).
-        const std::uint32_t ys = b.kv_heads * (b.heads / b.kv_heads / HG);
-        const bool ordered = (qpf2k_qsa_mask() & 64U) != 0U;
-        const auto attend = [&]<kvs::Source Kv>() {
+        // The grid of the row attend of this wave form (kvs::attend_plan): group-major or (tile, kv head x head group).
+        const std::uint32_t ys = kv_plan.ys;
+        const bool ordered = kv_plan.grid == kvs::AttendGrid::group_major;
+        const auto attend = [&]<unsigned Waves, kvs::Source Kv>() {
             if (ordered)
-                STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_tiled_order_kernel, (64U, TR, G, Kv),
-                    dim3(n * (64U / TR) * ys), dim3((2U * G + 4U) * 32U), 0, stream, slot.views, tiled_image, b.heads, b.union_at, ys);
+                STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_tiled_order_kernel, (64U, TR, Waves, Kv),
+                    dim3(n * (64U / TR) * ys), dim3((2U * Waves + 4U) * 32U), 0, stream, slot.views, tiled_image, b.heads, b.union_at, ys);
             else
-                STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_tiled_multi_kernel, (64U, TR, G, Kv),
-                    dim3(n * (64U / TR), ys, 1U), dim3((2U * G + 4U) * 32U), 0, stream, slot.views, tiled_image, b.heads, b.union_at);
+                STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_tiled_multi_kernel, (64U, TR, Waves, Kv),
+                    dim3(n * (64U / TR), ys, 1U), dim3((2U * Waves + 4U) * 32U), 0, stream, slot.views, tiled_image, b.heads, b.union_at);
         };
-        if (kv_request == kvs::Source::tiled_f16v) attend.template operator()<kvs::Source::tiled_f16v>();
-        else attend.template operator()<kvs::Source::tiled_bf16>();
+        const bool f16v = kv_request == kvs::Source::tiled_f16v;
+        if (kv_plan.wave_groups == 2U) {
+            if (f16v) attend.template operator()<2U, kvs::Source::tiled_f16v>();
+            else attend.template operator()<2U, kvs::Source::tiled_bf16>();
+        } else {
+            static_assert(G == 3U);
+            if (f16v) attend.template operator()<G, kvs::Source::tiled_f16v>();
+            else attend.template operator()<G, kvs::Source::tiled_bf16>();
+        }
         check_hip(hipFreeAsync(tiled, stream), "QSA attend block-tiled KV image free");
         qpf2k_launch_kv_tiled.fetch_add(1U, std::memory_order_relaxed);
         if (ordered) qpf2k_launch_order.fetch_add(1U, std::memory_order_relaxed);
         static const bool witnessed = [&] {
-            std::fprintf(stderr, "qpf2k qsa attend kv source %s active (%s grid)\n",
-                kv_request == kvs::Source::tiled_f16v ? "block-tiled FP16-V image qsa-kvf16v-v1" : "block-tiled BF16 image (row-source bits)",
-                ordered ? "group-major" : "tile x head");
+            std::fprintf(stderr, "qpf2k qsa attend kv source %s active (%s grid, %u query heads per workgroup)\n",
+                f16v ? "block-tiled FP16-V image qsa-kvf16v-v1" : "block-tiled BF16 image (row-source bits)",
+                ordered ? "group-major" : "tile x head", kv_plan.heads_per_workgroup());
             return true;
         }();
         (void)witnessed;
