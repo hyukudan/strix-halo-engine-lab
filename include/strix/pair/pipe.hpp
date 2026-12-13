@@ -134,6 +134,22 @@ struct PipeStaging {
     virtual void route_device(std::function<bool(std::size_t bytes)>) {}
     virtual bool device_routed(std::size_t, std::size_t) { return false; }
     virtual std::uint32_t device_crc(std::size_t, std::size_t, bool) { throw std::logic_error("pair staging has no device CRC"); }
+    // A one-way host route can send the seam CRC32C and tagged payload
+    // from one pinned copy of the immutable device snapshot. Only the
+    // sender may omit staging, and only if the pipe needs no recheck.
+    void offer_crc_send(std::function<bool(std::size_t)> route,
+                        std::function<std::uint32_t(void*, std::size_t)> send) {
+        crc_route_ = std::move(route);
+        crc_send_ = std::move(send);
+    }
+    [[nodiscard]] bool sends_crc_prefix(std::size_t bytes) const {
+        return allow_crc_send_ && crc_send_ && crc_route_ && crc_route_(bytes);
+    }
+private:
+    friend class Pipe;
+    bool allow_crc_send_ = false;
+    std::function<bool(std::size_t)> crc_route_;
+    std::function<std::uint32_t(void*, std::size_t)> crc_send_;
 };
 std::shared_ptr<PipeStaging> make_hip_pipe_staging(std::size_t capacity);
 using PipeHeader = std::array<std::uint64_t, 48>;
@@ -188,7 +204,11 @@ public:
           timeline_(options_.timeline && options_.timeline->enabled() ? options_.timeline : nullptr) {
         if (rank_ > 1U || count_ == 0U) throw std::invalid_argument("pair prefill rank must be 0 or 1");
         if (!options_.validate) throw std::invalid_argument("pair pipe requires a seam header validator");
-        if (staging) for (auto& frame : frames_) frame.staging = staging();
+        if (staging) for (auto& frame : frames_) {
+            frame.staging = staging();
+            if (frame.staging) frame.staging->allow_crc_send_ =
+                rank_ == 0U && transfer_piece_ && !options_.recheck_sent && !options_.delivery_verified;
+        }
         worker_ = std::thread([this] { progress(); });
     }
     ~Pipe() { stop(); }
@@ -295,6 +315,13 @@ private:
             // A device-checked piece never visits the host: its CRC comes from the device snapshot.
             const bool device = frame.staging && transfer_piece_ && frame.staging->device_routed(offset, piece.size());
             if (rank_ == 0U) {
+                if (!device && frame.staging && frame.staging->sends_crc_prefix(piece.size())) {
+                    crc = timed(sequence, column.wire, [&] {
+                        return frame.staging->crc_send_(frame.staging->device_piece(offset), piece.size());
+                    });
+                    whole.append(crc, piece.size());
+                    continue;
+                }
                 if (device) crc = timed(sequence, column.crc, [&] { return frame.staging->device_crc(offset, piece.size(), false); });
                 else {
                     if (frame.staging) timed(sequence, column.d2h_wait, [&] { frame.staging->await_piece(offset); });

@@ -4,6 +4,14 @@
 #include <cmath>
 
 namespace strix::cpu::detail {
+void chunk16_tile_avx2(const float*, const float*, std::uint32_t, float*) noexcept;
+void chunk16_tile_avx512(const float*, const float*, std::uint32_t, float*) noexcept;
+void chunk16_tile_neon(const float*, const float*, std::uint32_t, float*) noexcept;
+float chunk16_neon(const float*, const float*, std::uint32_t) noexcept;
+void ordered_matvec_neon(const float*, const float*, std::size_t, float*, std::size_t) noexcept;
+void ordered_dot8_neon(const float*, const float*, std::size_t, float*) noexcept;
+void ordered_dot8x4_neon(const float*, const float*, std::size_t, float*) noexcept;
+void ordered_dot8x4_avx2(const float*, const float*, std::size_t, float*) noexcept;
 void ordered_matvec_avx2(const float*, const float*, std::size_t, float*, std::size_t) noexcept;
 void ordered_dot8_avx2(const float*, const float*, std::size_t, float*) noexcept;
 }
@@ -42,20 +50,35 @@ Chunk16Dot chunk16_kernel(Isa maximum) noexcept {
     // The 512-bit TU may also use AVX2 for narrower operations.
     const auto isa = select_isa(usable, {maximum == Isa::avx2 || maximum == Isa::avx512,
                                        maximum == Isa::avx512 && usable.avx2});
-    if (isa == Isa::avx512) return {isa, detail::chunk16_avx512};
-    if (isa == Isa::avx2) return {isa, detail::chunk16_avx2};
+    if (isa == Isa::avx512) return {isa, detail::chunk16_avx512, 16, detail::chunk16_tile_avx512};
+    if (isa == Isa::avx2) return {isa, detail::chunk16_avx2, 8, detail::chunk16_tile_avx2};
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (maximum == Isa::neon && caps().neon)
+        return {Isa::neon, detail::chunk16_neon, 4, detail::chunk16_tile_neon};
 #else
     (void)maximum;
 #endif
     return {Isa::scalar, chunk16_scalar};
 }
 
+Chunk16Dot chunk16_kernel() noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return chunk16_kernel(Isa::neon);
+#else
+    return chunk16_kernel(Isa::avx512);
+#endif
+}
+
 OrderedFma ordered_fma_kernel(bool allow_simd) noexcept {
 #if defined(_M_X64) || defined(__x86_64__)
     if (allow_simd) {
         const auto usable = caps();
-        if (usable.avx2 && usable.fma) return {Isa::avx2, detail::ordered_matvec_avx2, detail::ordered_dot8_avx2};
+        if (usable.avx2 && usable.fma)
+            return {Isa::avx2, detail::ordered_matvec_avx2, detail::ordered_dot8_avx2, detail::ordered_dot8x4_avx2};
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (allow_simd && caps().neon)
+        return {Isa::neon, detail::ordered_matvec_neon, detail::ordered_dot8_neon, detail::ordered_dot8x4_neon};
 #else
     (void)allow_simd;
 #endif

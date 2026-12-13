@@ -1507,8 +1507,8 @@ cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, cons
                                     float* out, cudaStream_t stream, FlashPipe pipe, FlashTail tail, std::uint32_t tail_warps) {
     static_assert(PadLayout::D == static_cast<int>(kPrefillFlashHeadDim) && SwzLayout::D == static_cast<int>(kPrefillFlashHeadDim));
     if (!can_launch_prefill_flash(d, pos0, rows)) return cudaErrorInvalidValue;
-    static int sms = 0;
-    if (sms == 0 && tail != FlashTail::off) {
+    int sms = 0;
+    if (tail != FlashTail::off) {
         int dev = 0;
         if (auto e = cudaGetDevice(&dev); e != cudaSuccess) return e;
         if (auto e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev); e != cudaSuccess) return e;
@@ -2690,24 +2690,30 @@ unsigned lanes_detail::row_split_slice_rows(const AttentionDims& d, std::span<fl
 // shared-memory opt-in (flash_smem::reserve), or the occupancy query sees the 48 KiB default.
 template <class LY, class Lanes>
 std::pair<unsigned, unsigned> row_split_residency() {
-    static const auto resident = [] {
-        constexpr auto kernel = flash_row_split_decode_work<LY, Lanes>;
-        constexpr auto bytes = smem_bytes<LY>();
-        int device = 0, sms = 0, per_sm = 0;
-        if (cudaGetDevice(&device) != cudaSuccess ||
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel,
+    constexpr auto bytes = smem_bytes<LY>();
+    // The CUDA device belongs to the calling thread and can change between submissions.
+    static thread_local int cached_device = -1;
+    static thread_local std::pair<unsigned, unsigned> resident{};
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        return {1U, 1U};
+    }
+    if (device != cached_device) {
+        int sms = 0, per_sm = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, flash_row_split_decode_work<LY, Lanes>,
                 static_cast<int>(row_split_work_threads), bytes) != cudaSuccess) {
             static_cast<void>(cudaGetLastError());
-            return std::pair<unsigned, unsigned>{1U, 1U};
+            return {1U, 1U};
         }
         if (decode_plan_receipt_enabled()) {
             std::fprintf(stderr, "cuda_row_split_pipeline stages=%d dynamic_smem=%d resident_ctas=%d sm=%d\n",
                          LY::STAGES, bytes, per_sm, sms);
         }
-        return std::pair<unsigned, unsigned>{static_cast<unsigned>(std::max(sms, 1)),
-                                             static_cast<unsigned>(std::max(per_sm, 1))};
-    }();
+        resident = {static_cast<unsigned>(std::max(sms, 1)), static_cast<unsigned>(std::max(per_sm, 1))};
+        cached_device = device;
+    }
     return resident;
 }
 

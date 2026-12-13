@@ -19,6 +19,7 @@
 //                gate / up only (a layer whose down keeps its incumbent kernel): after gate / up one launch copies each
 //                h row to its destination row and hands the max |h| of every position to the view.
 #include "core/iu4a4_rot.hpp"
+#include "strix/msvc_math_builtins.hpp"
 #include "moe_core/grouped_iu4a4_stream.hpp"
 
 #include <cmath>

@@ -25,10 +25,14 @@ def function(marker):
     return source[start:end]
 
 # PR720: exercise the actual allocation transaction with fault-injected HIP allocation.
-(out / "shared_dev.inc").write_text("template <typename T>\n" + function("struct Dev {") + ";\n")
+(out / "shared_dev.inc").write_text("template <typename T>\n" + function("struct Dev {") + ";\n" +
+                                    function("void clear_allocation_error()"))
 start = source.index("                        if (m.sh_gate.n <")
 end = source.index("                        for (std::uint32_t r = 0; r < no;", start)
 (out / "shared_alloc.inc").write_text(source[start:end])
+start = source.index("if (bytes <= free_bytes && !ds41::try_grow_moe_scratch(")
+end = source.index("}", source.index("moe_growth_failed = true;", start)) + 1
+(out / "optional_growth.inc").write_text(source[start:end])
 
 
 methods = function("bool flash_attn_at(") + "\n"
@@ -72,6 +76,16 @@ assert source.index("exchange_rows(m.pack_send.p, own_words") < start
 assert end < source.index('hipEventRecord(m.chunk_ready, st)', end)
 (out / "unpack.inc").write_text(unpack)
 
+# Resume needs both the previous ring window and the entire compressed history.
+# Exercise the launch arguments and ordering using the same fake mirror as the peer test.
+start = source.index('check(hipGetLastError(), "ring restore");')
+mirror = source.index("if (m.flash_attn_at(layer))", start)
+end = source.index("}", source.index("}, st);", mirror) + 1)
+assert end < source.index('hipEventRecord(m.chunk_ready, st)', end)
+(out / "restore.inc").write_text(
+    re.search(r"m.flash_run = [^;]+;", run_from)[0] + "\n" + function("if (d1_resume) {") + "\n" +
+    source[mirror:end] + "\n" + function("if (m.flash_attn_at(layer) && r.ratio != 0U)"))
+
 source = read("src/hip/weight/ggml_sources.hpp")
 (out / "weight_supported.inc").write_text(function("template<class V> static bool supported("))
 source = read("src/core/f16_dense_q8a8.hpp")
@@ -88,3 +102,15 @@ helper = function("static strix::core::f16_dense_tall::q8a8::View fast_dense_vie
 (out / "fast_dense_on.inc").write_text(function("static bool fast_dense_on()"))
 source = read("src/hip_ds41_prefill.hip")
 (out / "fast_moe.inc").write_text(function("bool fast_moe() {"))
+
+# Exercise the exact raw-slot addressing used by the bounded W4A4 launch loop.
+source = read("src/hip_deepseek41_prefill_w4a4.inc")
+(out / "w4a4_slices.inc").write_text(function("for (std::size_t row = 0; row < rows; row += window_)"))
+
+source = read("apps/deepseek41_serve_main.cpp")
+(out / "cohort_continue.inc").write_text(function("struct PrefillOutcome {") + ";\n" +
+                                         function("PrefillOutcome continue_slot("))
+source = source[source.index("struct CohortEngineOps {"):]
+(out / "cohort_checkpoint.inc").write_text(function("struct Checkpoint {") + ";\n" +
+                                           function("strix::session::RankState capture(") + "\n" +
+                                           function("bool restore(std::uint32_t slot, const strix::session::RankState&"))

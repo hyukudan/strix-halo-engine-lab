@@ -80,6 +80,43 @@ void reroot(strix::PrefixCacheBuffer& b) {
     std::memcpy(b.data.get()+b.bytes-32,h.bytes.data(),32);
 }
 }
+void session_envelope_bytes_test() {
+    strix::SessionCheckpoint c;
+    c.compatibility = {hash("m"), hash("e"), "linear", true};
+    c.frontier.consumed = c.frontier.accepted = 3;
+    c.frontier.emitted = 4;
+    c.frontier.pending = 19U;
+    c.frontier.predictor = 2;
+    c.frontier.tokens = {0U, 3U, UINT32_MAX};
+    // An empty section, a copy crossing the chunk boundary and two unaligned starts.
+    constexpr std::size_t sizes[] = {0, 65537, 7, 32768};
+    for (std::size_t i = 0; i < std::size(sizes); ++i) {
+        auto p = heap(sizes[i]);
+        for (std::size_t j = 0; j < sizes[i]; ++j)
+            p.data.get()[j] = static_cast<std::byte>((83U * i + 7U * j) & 255U);
+        c.sections.emplace_back("target." + std::to_string(i), p);
+    }
+    unsigned calls = 0;
+    const auto blob = strix::encode_session_checkpoint(c, [&](std::uint64_t n) {
+        ++calls;
+        auto p = heap(n + 1U);
+        p.data.get()[n] = std::byte{0x7f};
+        return p;
+    });
+    check(calls == 1 && blob.bytes == 98908 && blob.data.get()[blob.bytes] == std::byte{0x7f},
+          "session envelope allocation and guard byte");
+    // Digest of the complete legacy v1 envelope, including its original root.
+    check(strix::model_content_identity_hex(strix::sha256_bytes(blob.span())) ==
+          "f9abf814a0582afc320297b015340af39c454e69312b7bda2f65d566bfe5c912", "legacy session bytes changed");
+    refused([&] { (void)strix::encode_session_checkpoint(c, [](std::uint64_t n) { return heap(n - 1U); }); },
+            "undersized envelope allocation accepted");
+    c.sections[1].payload.bytes = SIZE_MAX;
+    refused([&] { (void)strix::encode_session_checkpoint(c, [&](std::uint64_t) {
+        ++calls;
+        return strix::PrefixCacheBuffer{};
+    }); }, "session size overflow accepted");
+    check(calls == 1, "session overflow reached the allocator");
+}
 void session_tail_plan_test() {
     EnvGuard restore_env("STRIX_QPF2K_SCHED");
     set_env("STRIX_QPF2K_SCHED","8");
@@ -343,6 +380,7 @@ int main() {
     const auto dir=std::filesystem::temp_directory_path()/
         ("strix-session-tests-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
+        session_envelope_bytes_test();
         session_tail_plan_test();
         sequential_reader_tests(dir/"reader");
         old_format_session_tests(dir/"old-format");
@@ -597,7 +635,8 @@ int main() {
         }
         // Opt-in schedules without a state-digest receipt stay in the identity when requested; unset and OFF do not move it.
         for (const char* key : {"STRIX_QSA_FINAL_CONE", "STRIX_QSA_CACHE_ONLY_SKIP_Q", "STRIX_QPF2K_T16K_SINGLE_PASS",
-                "STRIX_QPF2K_HC_OUT16_VEC8", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX", "STRIX_QPF2K_GDN_CORE_PAIRWISE"}) {
+                "STRIX_QPF2K_HC_OUT16_VEC8", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX", "STRIX_QPF2K_GDN_CORE_PAIRWISE",
+                "STRIX_QPF2K_HC_OUT16_FORM"}) {
             EnvGuard restore_opt_in_env(key);
             const char* old = std::getenv(key);
             const std::optional<std::string> saved = old ? std::optional<std::string>{old} : std::nullopt;

@@ -3,6 +3,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/core/mtp_draft_launchers.hpp"
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
@@ -241,6 +242,37 @@ template<bool Second> __global__ __launch_bounds__(threads) void draft_argmax(co
     std::uint32_t* halt,spec::MtpDraftCut cut,const spec::MtpDraftSchedule* schedule) {
     draft_argmax_body<Second>(logits,ids,rows,partials,done,step,slots,reply,halt,cut,schedule);
 }
+template<bool Second> __global__ __launch_bounds__(threads) void draft_selector_partials(
+    const float* logits, const unsigned* ids, unsigned count, uint4* packet) {
+    const auto i = blockIdx.x * threads + threadIdx.x;
+    const auto value = mtp_draft_selector::selector_block<Second>(i < count ? logits[i] : 0.0F, ids, count);
+    if (!threadIdx.x) reinterpret_cast<Partial*>(packet + 1)[blockIdx.x] = value;
+}
+
+struct OrderedParts {
+    const Partial* left;
+    const Partial* right;
+    unsigned split;
+    bool drift;
+    __device__ Partial operator[](unsigned i) const {
+        auto value = i < split ? left[i] : right[i - split];
+        if (drift) value.bad = 1U;
+        return value;
+    }
+};
+
+template<bool Second> __global__ __launch_bounds__(threads) void draft_selector_finish(
+    const uint4* left, const uint4* right, unsigned* traps, unsigned split, unsigned count,
+    unsigned step, unsigned* slots, Reply* reply) {
+    static_assert(sizeof(uint4) == spec::MtpSelectorSplit::stamp_bytes);
+    const uint4 a = *left, b = *right;
+    const bool drift = a.x != b.x || a.y != b.y || a.z != b.z || a.w != b.w;
+    if (drift && !threadIdx.x) atomicAdd(traps, 1U);
+    const OrderedParts all{reinterpret_cast<const Partial*>(left + 1),
+                           reinterpret_cast<const Partial*>(right + 1), split, drift};
+    mtp_draft_selector::draft_argmax_finish_body<Second>(all, count, step, slots, reply, nullptr, {}, nullptr);
+}
+
 template<bool Second> __global__ __launch_bounds__(threads) void draft_argmax_rows(DraftHeadRows h,std::uint32_t step) {
     const auto t=blockIdx.y;
     if(blockIdx.x>=(h.rows[t]-1U)/threads+1U) return;
@@ -250,6 +282,7 @@ template<bool Second> __global__ __launch_bounds__(threads) void draft_argmax_ro
 
 struct HipMtpDraftHead::Impl {
     HipMtpDraftHeadConfig config;
+    unsigned selector_ids = 2166136261U;
     const std::uint8_t* head=nullptr;
     std::uint32_t row_bytes=0,capacity=0,rows=0,base_rows=0,context_rows=0,context_dropped=0;
     std::vector<std::uint8_t> seen;
@@ -292,6 +325,10 @@ struct HipMtpDraftHead::Impl {
             if(token>=config.vocab_size || seen[token]) continue;
             if(added>=limit || rows>=capacity) {++context_dropped;continue;}
             seen[token]=1U;host_ids[rows++]=token;++added;
+            if (config.selector) {
+                for (unsigned shift = 0; shift < 32U; shift += 8U)
+                    selector_ids = (selector_ids ^ ((token >> shift) & 255U)) * 16777619U;
+            }
         }
         if(rows==first) return 0;
         hip_check(hipMemcpyAsync(ids+first,host_ids+first,(rows-first)*sizeof(std::uint32_t),hipMemcpyHostToDevice,stream),"MTP draft ids upload");
@@ -326,6 +363,8 @@ HipMtpDraftHead::HipMtpDraftHead(const void* head,HipMtpDraftHeadConfig config,v
     auto& p=*impl_;
     require(head && stream && config.hidden_size && config.hidden_size%32U==0U && config.hidden_size<=10240U &&
         config.vocab_size && config.max_depth && config.max_depth<=max_slots,"MTP draft head geometry is invalid");
+    require(!config.selector || (!config.full && config.q4 && config.iu4 == HipMtpDraftHeadIu4::off),
+        "paired MTP selector requires a compact Q4_0 head");
     p.head=static_cast<const std::uint8_t*>(head);p.stream=static_cast<hipStream_t>(stream);
     p.row_bytes=config.hidden_size/32U*34U;
     require(config.source!=HipMtpDraftHeadSource::ggml || (hip_mtp_draft_head_ggml_type(config.source_type) &&
@@ -383,6 +422,7 @@ void HipMtpDraftHead::observe(std::span<const std::uint32_t> tokens) {
     auto& p=*impl_;if(p.config.full) return;
     p.context_rows+=p.admit(tokens,p.config.context_capacity-p.context_rows);
 }
+bool HipMtpDraftHead::paired_selector() const noexcept { return impl_->config.selector != nullptr; }
 void HipMtpDraftHead::begin_chain() {*impl_->reply=Reply{};impl_->cut=spec::MtpDraftCut{};}
 void HipMtpDraftHead::arm_cut(const spec::MtpDraftCut& cut,void* stream,const spec::MtpDraftSchedule& schedule) {
     auto& p=*impl_;
@@ -403,6 +443,32 @@ void HipMtpDraftHead::launch(const std::uint16_t* hidden,std::uint32_t step,void
     auto& p=*impl_;
     require(step<p.config.max_depth && stream==p.stream && p.rows,"MTP draft head step/stream is invalid");
     const bool fused=p.config.iu4==HipMtpDraftHeadIu4::fused;
+    if (auto* pair = p.config.selector) {
+        require(!p.runner_logits && !p.armed_halt(), "paired MTP selector needs greedy fixed proposals without logit copies");
+        const auto rank = pair->rank();
+        const auto slice = spec::MtpSelectorSplit::make(p.rows, rank);
+        const auto v = pair->views(slice.bytes());
+        const auto blocks = p.config.hidden_size / 32U;
+        const auto* bank = p.compact + std::size_t{slice.first} * blocks * 18U;
+        hipLaunchKernelGGL(draft_q4_head,dim3((slice.rows+7U)/8U),dim3(256),0,p.stream,
+            hidden,bank,blocks,slice.rows,p.logits,static_cast<const std::uint32_t*>(nullptr));
+        hip_check(hipGetLastError(), "MTP draft Q4 slice");
+        const auto select = [&]<bool Second>() {
+            auto* local = static_cast<uint4*>(v.local);
+            const auto* remote = static_cast<const uint4*>(v.remote);
+            hipLaunchKernelGGL(draft_selector_partials<Second>, dim3((slice.rows-1U)/threads+1U),
+                dim3(threads), 0, p.stream, p.logits, p.ids + slice.first, slice.rows, local);
+            hip_check(hipGetLastError(), "MTP selector blocks");
+            pair->exchange(hidden, p.config.hidden_size, p.rows, step, p.selector_ids, stream);
+            hipLaunchKernelGGL(draft_selector_finish<Second>, dim3(1), dim3(threads), 0, p.stream,
+                rank ? remote : local, rank ? local : remote, v.traps, slice.left_blocks,
+                slice.blocks, step, p.slots, p.device_reply);
+            hip_check(hipGetLastError(), "MTP selector finish");
+        };
+        if (p.config.runner_up) select.template operator()<true>();
+        else select.template operator()<false>();
+        return;
+    }
     if(p.config.q4) {
         hipLaunchKernelGGL(draft_q4_head,dim3((p.rows+7U)/8U),dim3(256),0,p.stream,hidden,p.compact,p.config.hidden_size/32U,p.rows,p.logits,
             static_cast<const std::uint32_t*>(p.armed_halt()));
@@ -576,7 +642,9 @@ void HipMtpDraftHead::wait_published(std::uint32_t step,void* raw_stream,bool or
     hip_check(hipStreamSynchronize(stream),"MTP draft early-stop step");
 }
 void HipMtpDraftHead::read_logits(std::vector<float>& out) const {
-    const auto& p=*impl_;out.resize(p.rows);
+    const auto& p=*impl_;
+    require(!p.config.selector, "distributed MTP selector has no complete logit plane");
+    out.resize(p.rows);
     hip_check(hipMemcpyAsync(out.data(),p.logits,p.rows*sizeof(float),hipMemcpyDeviceToHost,p.stream),"MTP draft logits readback");
     hip_check(hipStreamSynchronize(p.stream),"MTP draft logits readback completion");
 }
@@ -622,6 +690,6 @@ bool HipMtpDraftHead::full() const noexcept {return impl_->config.full;}
 HipMtpDraftHeadStats HipMtpDraftHead::stats() const noexcept {
     const auto& p=*impl_;return {p.rows,p.base_rows,p.context_rows,p.context_dropped};
 }
-const float* HipMtpDraftHead::logits() const noexcept {return impl_->logits;}
+const float* HipMtpDraftHead::logits() const noexcept {return paired_selector() ? nullptr : impl_->logits;}
 const std::uint32_t* HipMtpDraftHead::ids() const noexcept {return impl_->ids;}
 } // namespace strix

@@ -2,6 +2,7 @@
 #include "strix/weight/host_lowbit.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/sha256.hpp"
+#include "cpu/core/widen.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -99,11 +100,7 @@ Status load_bf16_lowbit(const Slice& source, std::uint64_t input_bytes, std::spa
   if (const auto status = read_slice(chunk, std::span(staging).first(count)); !status) return status;
   for (std::size_t block = 0; block < count; block += block_bytes) {
    float values[Storage::elements];
-   for (std::size_t lane = 0; lane < Storage::elements; ++lane) {
-    const auto pos = block + lane * sizeof(std::uint16_t);
-    values[lane] = core::onfly::bf16_bits_to_f32(static_cast<std::uint16_t>(
-        std::to_integer<unsigned>(staging[pos]) | (std::to_integer<unsigned>(staging[pos + 1]) << 8U)));
-   }
+   cpu::widen_bf16(reinterpret_cast<const std::uint8_t*>(staging.data() + block), values, Storage::elements);
    const auto encoded = lowbit::encode_block<Storage>(values, reinterpret_cast<std::uint8_t*>(out.data() + written));
    if (encoded.code == lowbit::EncodeStatus::nonfinite) return {Error::malformed, "nonfinite BF16 matrix weight"};
    if (!encoded) return {Error::malformed, "low-bit weight group scale exceeds the FP16 range"};
@@ -200,12 +197,9 @@ Status load_bf16_matrix(const Slice& source, const Shape& shape, FormatId destin
   if (const auto status = read_slice(chunk, std::span(staging).first(count)); !status) return status;
   for (std::size_t block = 0; block < count; block += block_bytes) {
    float values[Q8Storage::elements];
+   cpu::widen_bf16(reinterpret_cast<const std::uint8_t*>(staging.data() + block), values, Q8Storage::elements);
    float amax = 0.0F;
    for (std::size_t lane = 0; lane < Q8Storage::elements; ++lane) {
-    const auto pos = block + lane * sizeof(std::uint16_t);
-    const auto bits = static_cast<std::uint16_t>(std::to_integer<unsigned>(staging[pos]) |
-                                               (std::to_integer<unsigned>(staging[pos + 1]) << 8U));
-    values[lane] = core::onfly::bf16_bits_to_f32(bits);
     if (!std::isfinite(values[lane])) return {Error::malformed, "nonfinite BF16 matrix weight"};
     amax = std::max(amax, std::abs(values[lane]));
    }

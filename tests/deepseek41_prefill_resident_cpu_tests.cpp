@@ -83,6 +83,8 @@ void table_covers_sources() {
     // the adapter's runner table maps every row; a name outside the table is reload
     const rp::LeverTable t = dr::lever_table();
     check(t.size() == table.size(), "runner table has every row");
+    check(rp::lever_class(t, "STRIX_DS41_W4A4_A8_LAYERS") == rp::LeverClass::runtime,
+          "extra A8 layers take effect at the next W4A4 vote");
     check(rp::lever_class(t, "STRIX_DS41_NOT_A_LEVER") == rp::LeverClass::reload, "undeclared lever is reload");
     check(rp::lever_class(t, "STRIX_DS41_PREFILL_SPLIT_MIN_ROWS") == rp::LeverClass::reload,
           "allocation-dependent split threshold requires reload");

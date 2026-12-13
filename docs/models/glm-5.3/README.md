@@ -46,12 +46,12 @@ snapshot into a fresh slot and re-seed MTP from the prompt suffix. Reply state a
 profile-selected WMMA prompt state are not retained. These new cohort bindings
 still need native pair token/logit/state checks; host fixtures do not qualify them.
 
-WMMA admission has no structural 8K prompt or single-lane ceiling. Explicit
-`STRIX_GLM_PF_WMMA=1` can exercise 16K/32K and wider served regimes using admitted
-chunks; `=0` restores the exact cores. Automatic FAST selection retains the sealed
-receipt bands above until each wider execution has its own compiler, native,
-fidelity and workload evidence. An 8K receipt does not qualify 32K or a wider
-cohort. EXACT keeps the incumbent arithmetic. `STRIX_GLM_XPORT_FMT=bf16` remains
+Use `--profile fast --allow-pending` on both ranks to exercise WMMA on fresh
+16K/32K prompts, smaller admitted chunks and wider workloads. TURBO includes
+the same benchmark arm. Its receipt says `unqualified` until the shape passes
+its own compiler, native, fidelity and workload checks. The process override
+`STRIX_GLM_PF_WMMA=1` remains available for controlled comparisons. `=0` restores
+the exact cores. EXACT keeps the incumbent arithmetic. `STRIX_GLM_XPORT_FMT=bf16` remains
 an explicit FAST/TURBO wire identity (`f32` restores the incumbent), and
 `STRIX_GLM_PAIR_RUN_AHEAD=1` remains explicit and plain-decode-only (`=0` off):
 verify reply/checkpoint lifetimes have no late-retirement binding yet.
@@ -372,19 +372,19 @@ windows of 8,192 tokens (1,275 rows): pooled KL 0.00018 (null 0.00007), top-1 0.
 dNLL -0.0013 (se 0.0009), route-flip ratio 1.05. The band receipt is the lower observed
 8K EXACT-to-bundle ratio (12.319 to 8.227 s cold, x1.50 with a 10 % margin; see
 [glm-pf-wmma-x](../../optimizations.md#glm-pf-wmma-x)). TURBO also admits it at the
-measured 31,258-token prompt (55.006 to 35.552 s against FAST); that row is CLI-only:
-the server asks the ladder only for a fresh whole prompt (no decoding cohort, so the
-engine cuts it into 8,192-row pieces as the CLI does) up to the FAST band's own upper
-edge (the band row's data). Prompts of 8,193-131,072 tokens are a declared provisional
-band, not a qualified one: `--allow-pending` (FAST or TURBO) runs the bundle there as an
-unqualified benchmark arm in any `--capacity` that holds the prompt, and the row sealed
-as `glm-pair-pf-wmma-long-fast` will make it the FAST and TURBO default. Prompts below
-1,024 tokens and other prompts above 8,192 tokens keep the exact cores; a served prompt above the band says so in its line
-(`outside measured execution: prompt above the FAST band`).
+measured 31,258-token prompt (55.006 to 35.552 s against FAST). That row is CLI-only.
+HTTP needs a matching scoped receipt outside the measured bands. The benchmark arm
+covers prompts from 1,024 to 131,072 tokens on the admitted pair, including a
+4,096-row memory fallback. The prompt receipt reports the chunk and workload lanes.
 
-Other executions use the FAST route, including host-only inspection, memory
-fallback to a smaller chunk, cached or interleaved prefill, and native modes
-without configuration agreement. The prompt receipt names the selected route.
+The lead resolves the full prompt once. Both ranks apply the chosen arithmetic to
+each token chunk or layer-unit call and release it before the next decode step.
+An independent prefill pass has one workload lane even when other slots decode
+between chunks. A grouped cohort pass uses its member count. When only some
+members qualify for WMMA, the cohort runs each prompt independently.
+Both ranks must use control protocol v17. Restored suffixes,
+cache-root splits, sampled and image prompts keep their existing lead routes.
+The lead excludes WMMA-prefilled prompts and replies from ordinary prefix storage.
 Explicit arithmetic switches retain their controls and require pair
 configuration agreement. `STRIX_GLM_PF_WMMA=0` disables the umbrella.
 

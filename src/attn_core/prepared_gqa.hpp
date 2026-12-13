@@ -6,6 +6,7 @@
 #include "paged_kv_policy.hpp"
 #include "prepared_gqa_glue.hpp"
 #include "strix/attn/group_pool.hpp"
+#include "strix/dist/lockstep_hybrid.hpp"
 #include "strix/state/lane_view.hpp"
 
 #include <algorithm>
@@ -476,6 +477,29 @@ typename Backend::Status enqueue_prepared_gqa(
     const std::array k_projections{project(Role::key, work.raw_keys), project(Role::key_taps, work.dynamic_keys)};
     const std::array v_projections{project(Role::value, work.raw_values), project(Role::value_taps, work.dynamic_values)};
     using Member = core::InputRowProjection<std::remove_cvref_t<decltype(q_projections[0])>>;
+    // A column split retains the native dots. Run replicated KV and side
+    // projections under the Q/gate exchange, or keep Q/gate local through
+    // attention and join at the gated output.
+    bool split = false;
+    if constexpr (requires { backend.columns; backend.split_kv; }) {
+        if (backend.columns) {
+            using dist::lockstep::ColumnProjection;
+            const auto part = [&](const float* input, const auto& view, bool replicated) {
+                return ColumnProjection{input, detail::bf16_projection(view.weights), view.output,
+                                        view.outputs, replicated};
+            };
+            const std::array members{
+                part(inputs.query, q_projections[0], false), part(inputs.query, q_projections[1], true),
+                part(inputs.query, q_projections[2], true), part(inputs.query, q_projections[3], false),
+                part(inputs.key, k_projections[0], !backend.split_kv),
+                part(inputs.value, v_projections[0], !backend.split_kv),
+                part(inputs.key, k_projections[1], true), part(inputs.value, v_projections[1], true)};
+            const auto heads = backend.columns->policy.heads;
+            if (heads && backend.split_kv) return Backend::invalid;
+            backend.columns->project(Shape::kHiddenWidth, rows, std::span(members).first(full ? 8U : 6U), heads);
+            split = true;
+        }
+    }
     std::optional<typename Backend::Status> wide_grouped;
     if constexpr (requires(std::span<const Member> members) {
         backend.try_wide_grouped_linear(Shape::kHiddenWidth, rows, members, 6U);
@@ -488,10 +512,12 @@ typename Backend::Status enqueue_prepared_gqa(
         };
         // A wide group writes only the six raw projection destinations. Full-attention taps retain
         // their BF16 linear calls and finish before the first consumer, just as on the split path.
-        wide_grouped = backend.try_wide_grouped_linear(Shape::kHiddenWidth, rows,
+        if (!split) wide_grouped = backend.try_wide_grouped_linear(Shape::kHiddenWidth, rows,
             std::span(members).first(full ? members.size() : 6U), 6U);
     }
-    if (wide_grouped) {
+    if (split) {
+        // Every live member, including taps, was scheduled by the pair.
+    } else if (wide_grouped) {
         if (*wide_grouped != Backend::success) return *wide_grouped;
         if (full) {
             if (auto status = linear(inputs.key, std::span(k_projections).last(1U)); status != Backend::success)
@@ -739,6 +765,29 @@ typename Backend::Status enqueue_prepared_gqa_output(
         linear.round_separate = rounded;  // the store of the separate Bf16Round pass (core::RoundStore::separate)
     }
     const std::array projection{linear};
+    if constexpr (requires { backend.columns->policy.output; }) {
+        if (backend.columns && (backend.columns->policy.output || backend.columns->policy.heads)) {
+            const auto* matrix = detail::bf16_projection(output_weight);
+            if (!matrix) return Backend::invalid;
+            if (!pregated) {
+                if (auto status = backend.gate(attended, gate_logits, gated, std::size_t{rows} * Shape::kQueryWidth);
+                    status != Backend::success) return status;
+            }
+            const std::array parts{dist::lockstep::ColumnProjection{
+                gated, matrix, output, Shape::kHiddenWidth, false, output_row_bytes}};
+            const auto policy = backend.columns->policy;
+            if (policy.heads) backend.columns->join_heads(Shape::kQueryWidth, rows, gated, parts[0]);
+            if (policy.output) {
+                backend.columns->project(Shape::kQueryWidth, rows, parts);
+                if (policy.rounded) return Backend::success;
+            } else if (!policy.partial) {
+                if (auto status = backend.linear(gated, Shape::kQueryWidth, rows, projection);
+                    status != Backend::success) return status;
+                if (rounded) return Backend::success;
+            }
+            return backend.round(output, std::size_t{rows} * Shape::kHiddenWidth);
+        }
+    }
     if constexpr (std::is_same_v<Attended, float> && detail::PreparedGqaGatedLinear<Backend, decltype(linear)>) {
         const std::span<const decltype(linear)> call(projection);
         if (backend.gated_linear_admits(Shape::kQueryWidth, rows, call)) {
@@ -811,6 +860,9 @@ std::optional<typename Backend::Status> enqueue_prepared_gqa_output_tail(
     const Backend& backend, unsigned rows, const Matrix& output_weight, const float* attended,
     const float* gate_logits, float* gated, float* output, std::size_t output_row_bytes, const Tail& tail,
     bool pregated = false) {
+    if constexpr (requires { backend.columns->policy.output; })
+        if (backend.columns && (backend.columns->policy.output || backend.columns->policy.heads))
+            return std::nullopt;
     if (rows != 1U || !attended || !gate_logits || !prepared_gqa_aligned(gated) ||
         !detail::projection_aligned(output_weight) || !prepared_gqa_aligned(output) || gated == output)
         return std::nullopt;

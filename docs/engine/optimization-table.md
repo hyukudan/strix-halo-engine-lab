@@ -184,5 +184,5 @@ this section for Qwen, `STRIX_QWEN_ALLON=fast` also the FAST rows. An explicit p
 | qwen | moe_route_bf16 | `STRIX_QPF2K_MOE_ROUTE_BF16` | 1 | fast (qualification in progress) | BF16 routed output storage |
 | qwen | moe_route_i8 | `STRIX_PREFILL_MOE_ROUTE_I8` | 1 | fast (qualification in progress) | one-byte route dot storage with per-group exponent; needs moe_route_bf16 |
 | qwen | index_proj_wmma | `STRIX_PREFILL_INDEX_PROJ_WMMA` | 1 | fast (qualification in progress) | BF16 indexer projections on WMMA |
-| qwen | index_score_wmma | `STRIX_PREFILL_INDEX_SCORE_WMMA` | 1 | fast (qualification in progress) | BF16 index score on WMMA; P16384 unpacked regression recorded, repair pending |
+| qwen | index_score_wmma | `STRIX_PREFILL_INDEX_SCORE_WMMA` | 1 | fast (qualification in progress) | BF16 index score on WMMA; P16384 unpacked (FP32 pool) strip plan repaired on the host (pool-aware key chunk, same bits); device receipt pending |
 | qwen | qsa_budget_1536 | `STRIX_QPF2K_QSA_BUDGET` | 1536 | fast (qualification in progress) | attention budget 1536 (kept at 1536 by decision) |

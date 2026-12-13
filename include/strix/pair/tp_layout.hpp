@@ -51,6 +51,19 @@ struct Segment {
     return out;
 }
 
+// Compact Q | K | V channels in the same order for weights, convolution
+// history, rollback operands and adapter rows. V follows the matrix head map.
+[[nodiscard]] inline std::vector<Segment> gdn_qkv_channels(std::uint32_t key_heads, std::uint32_t key_dim,
+                                                          std::uint32_t value_dim, Share keys,
+                                                          std::span<const Segment> values) {
+    if (keys.begin >= keys.end || keys.end > key_heads || !key_dim || !value_dim || values.empty())
+        throw std::invalid_argument("tp: invalid GDN channel share");
+    const auto first = keys.begin * key_dim, count = keys.size() * key_dim;
+    std::vector<Segment> channels{{first, count}, {key_heads * key_dim + first, count}};
+    for (const auto& segment : expand(values, value_dim, 2U * key_heads * key_dim)) channels.push_back(segment);
+    return channels;
+}
+
 // Vocabulary head columns per rank. The head is split in `unit`-column blocks only when its format allows a column
 // share (`splittable`) and V is a whole number of blocks; otherwise it is replicated and every rank owns [0, V) (each
 // rank runs the whole head and its own argmax). Either way the union of what the ranks compute covers every column:

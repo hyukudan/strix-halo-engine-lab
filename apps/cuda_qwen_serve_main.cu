@@ -54,7 +54,7 @@
 #include "strix/serve/prefix_join.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
-#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/cuda/qwen_exp_shape.hpp"
 #include "strix/spec/selector/declared_arms.hpp"
 #include "strix/serve/short_first.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -92,6 +92,7 @@
 std::string strix::render_preflight(const PreflightObservation&, const PreflightAssessment&) { return "{}"; }
 
 namespace qp = strix::cuda::qwen_prefill;
+namespace qx = strix::cuda::qwen_exp;
 namespace qc = strix::cuda::qwen_cohort;
 namespace qic = strix::cuda::qwen_image_cohort;
 namespace px = strix::cuda::qwen_prefix;
@@ -148,7 +149,7 @@ struct Options {
     strix::TokenSamplerOptions sampler_options{};
     std::string effective_config;               // --print-effective-config: JSON, printed instead of serving
     px::Settings prefix;
-    std::string bind = "127.0.0.1", api_key_file, model_id = "qwen3.8-flash-next";
+    std::string bind = "127.0.0.1", api_key_file, model_id{qx::kShape.name};
     std::string vision;  // --vision MMPROJ.gguf: image_url content parts (Qwen4 projector, shared media bridge)
     std::vector<std::string> prompt_files;
     std::optional<std::uint32_t> generate;
@@ -386,24 +387,33 @@ public:
     }
     [[nodiscard]] std::vector<sp::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
                                                            std::uint64_t position) override {
-        return sp::bind_declared_arms(strix::model_data::qwen3_8_flash_next::drafter::arms,
+        return sp::bind_declared_arms(qx::kDrafterArms,
             [&](std::string_view name) { return name == "mtp" ? lane_chain_drafter(lane, anchor, position) : nullptr; });
     }
     void tune_lane_speculation(sp::BlockConfig& config) const override {
         config.copy = copy_;
         config.chain_max_k = std::max(depth_, 1U);
     }
+    // Keep the lane's selector and history across rounds. Only the current chain is capped.
+    void plan_draft(std::uint32_t depth, float min_p) {
+        draft_limit_ = std::min(depth_, depth);
+        min_p_ = min_p;
+        drafted_ = 0;
+    }
+    [[nodiscard]] std::uint32_t drafted() const { return drafted_; }
     void draft(std::span<const std::uint32_t>, std::uint32_t depth, std::vector<std::uint32_t>& out) override {
         out.clear();
         const auto session = slot_.value_or(0);
-        if (!engine_.mtp_deferred(session)) out = engine_.draft(session, pending_, depth, min_p_).tokens;
+        depth = std::min(depth, draft_limit_);
+        if (depth && !engine_.mtp_deferred(session)) out = engine_.draft(session, pending_, depth, min_p_).tokens;
+        drafted_ = static_cast<std::uint32_t>(out.size());
     }
     void accept(std::span<const std::uint32_t>) override {}  // the engine advances the draft context at target commit
 
 private:
     qp::Prefill& engine_;
     std::uint64_t position_;
-    std::uint32_t depth_, pending_ = 0;
+    std::uint32_t depth_, pending_ = 0, draft_limit_ = depth_, drafted_ = 0;
     float min_p_;
     bool copy_;
     std::optional<qp::SessionId> slot_;
@@ -1357,15 +1367,17 @@ private:
             chunk_done(*slots[i], members[i].from + members[i].rows, ms, false, true);
     }
 
-    qc::StreamStep step_lone(Slot& s, qc::Stream& stream, std::uint32_t depth) {
+    qc::StreamStep step_lone(Slot& s, qc::Stream& stream, std::uint32_t depth, float min_p) {
         const auto& job = s.job->job;
-        if (job.draft_depth_max) depth = std::min(depth, job.draft_depth_max);
         if (!s.lane) {
-            s.lane = std::make_unique<QwenGreedyLane>(e_, stream.position, mtp_ ? depth : 0U, o_.min_p,
+            auto cap = std::min(o_.mtp_depth, qc::kWindowRows - 1U);
+            if (job.draft_depth_max) cap = std::min(cap, job.draft_depth_max);
+            s.lane = std::make_unique<QwenGreedyLane>(e_, stream.position, mtp_ ? cap : 0U, min_p,
                                                       s.ctx != nullptr, stream.session);
             s.lane_spec = std::make_unique<serve::LaneSpeculator>(*s.lane, 0U,
                 serve::CohortConfig::LaneSpeculation{}, s.lane->rows_per_forward());
         }
+        s.lane->plan_draft(depth, min_p);
         if (!s.lane_spec->active()) {
             auto history = job.prompt;
             history.insert(history.end(), s.emitted.begin(), s.emitted.end());
@@ -1383,6 +1395,7 @@ private:
         if (step.tokens.empty()) throw std::logic_error("Qwen lane verify emitted no token");
         step.rows = step.window_rows = record.rows;
         step.window_sessions = 1;
+        step.drafted = s.lane->drafted();
         if (record.source == sp::Source::lookup) {
             step.context_proposed = record.proposed;
             step.context_accepted = record.accepted;
@@ -1431,7 +1444,7 @@ private:
                 !live.front()->transaction && !streams.front().copy_rows && !streams.front().window_rows &&
                 (mtp_ || live.front()->ctx);
             if (lane) {
-                r.push_back(step_lone(*live.front(), streams.front(), std::min(o_.mtp_depth, qc::kWindowRows - 1U)));
+                r.push_back(step_lone(*live.front(), streams.front(), opt.depth, opt.min_p));
             } else {
                 for (auto* slot : live) if (slot->lane_spec) slot->lane_spec->suspend();
                 // A session below its image prompt's boundary verifies alone (eager, its own gathered table); the

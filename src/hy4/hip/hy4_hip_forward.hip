@@ -2512,13 +2512,17 @@ struct Forward::Impl {
             nx.words = static_cast<std::uint32_t*>(wp);
         }
         if (rmax) {
-            nx.ph = alloc<float>(std::size_t{rmax} * h);
-            nx.pu = alloc<float>(std::size_t{rmax} * h);
-            nx.mixh = alloc<hcc::MixRow<kHead>>(rmax);
-            nx.partial = alloc<float>(hcc::mix_partial_floats<kHead>(rmax, c.hidden));
             nx.we = alloc<float>(std::size_t{rmax} * h);
             nx.wcat = alloc<float>(std::size_t{rmax} * 2U * h);
         }
+    }
+
+    // Both model drafters consume output_norm, including a DFly2-only pack.
+    void allocate_prompt_hidden() {
+        nx.ph = alloc<float>(std::size_t{rmax} * c.hidden);
+        nx.pu = alloc<float>(std::size_t{rmax} * c.hidden);
+        nx.mixh = alloc<hcc::MixRow<kHead>>(rmax);
+        nx.partial = alloc<float>(hcc::mix_partial_floats<kHead>(rmax, c.hidden));
     }
 
     // Rows form of nextn_rows: rows off .. off + rows_n - 1 of the call (rows_n <= vr.max) through the verify rows form at
@@ -3087,6 +3091,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16);
     if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
     if (impl_->vr.max) impl_->allocate_verify();
+    if (impl_->rmax && (impl_->nx.on || !o.dfly.empty())) impl_->allocate_prompt_hidden();
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
@@ -3274,8 +3279,7 @@ const float* Forward::rows_hidden() const noexcept { return impl_->vr.xn; }
 bool Forward::has_nextn() const noexcept { return impl_->nx.on; }
 bool Forward::has_dfly() const noexcept { return impl_->df.on; }
 void Forward::dfly_hidden(const float* device_row, std::uint32_t position) {
-    copy_f32_async(impl_->df.hid, device_row, impl_->c.hidden);
-    impl_->df.predecessor = position;
+    impl_->dfly_hidden(device_row, position);
 }
 bool Forward::dfly_confidence() const noexcept { return impl_->df.confidence; }
 void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence) {

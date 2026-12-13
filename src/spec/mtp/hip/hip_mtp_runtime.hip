@@ -658,7 +658,9 @@ struct HipMtpRuntime::Impl {
         const auto work=[&](bool recording) {
             while(chain_launch_step(recording) && chain_after_step()) {}
         };
-        if(!spec::mtp_window_graph_enabled() || owner->qsa_pool()) {
+        // A paired selector owns a separate four-phase replay. Its exchange
+        // is submitted from the host once per actual proposal, never nested.
+        if(!spec::mtp_window_graph_enabled() || owner->qsa_pool() || draft->paired_selector()) {
             work(false);
             return;
         }

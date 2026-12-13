@@ -20,6 +20,8 @@ struct MiniResidentGqaBackend : Base {
     tensor_projection::Workspace* tensor_workspace{};
 #if defined(__HIPCC__)
     core::Sp4SplitKWorkspace sp4_split_k{};
+    dist::lockstep::Bf16Columns* columns{};
+    bool split_kv{};
 #endif
 
     Status linear(const float* input, unsigned width, unsigned rows,
@@ -27,8 +29,8 @@ struct MiniResidentGqaBackend : Base {
         if (!integer_dense) return Base::linear(input, width, rows, views);
         return mini_integer::project_rows(integer_dense.route, integer_dense.scratch, input, width, rows, views,
             this->stream,
-            [&](const auto& projection, unsigned columns) -> const mini_integer::Image* {
-                if (const auto* image = integer_dense.find(projection, columns)) return &image->image;
+            [&](const auto& projection, unsigned inputs) -> const mini_integer::Image* {
+                if (const auto* image = integer_dense.find(projection, inputs)) return &image->image;
                 return nullptr;
             },
             [&](std::span<const MiniAttentionLinear> group) { return Base::linear(input, width, rows, group); },

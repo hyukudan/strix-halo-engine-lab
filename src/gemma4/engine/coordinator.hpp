@@ -441,7 +441,8 @@ public:
 private:
     struct Slot;
     [[nodiscard]] StreamCandidate stream_candidate(const Slot&) const;
-    bool advance_bounded(std::span<const LaneAdvance>, bool subset, const spec::RoundDepth::Choice* depth);
+    bool advance_bounded(std::span<const LaneAdvance>, bool subset, const spec::RoundDepth::Choice* depth,
+                         std::size_t mixed_pass = 0);
     bool advance_with_depth(std::span<const LaneAdvance>, spec::RoundDepth&, const spec::RoundDepth::Choice&);
     Backend& backend_;
     DraftFactory drafts_;

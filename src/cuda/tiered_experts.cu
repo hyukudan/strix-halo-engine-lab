@@ -59,14 +59,15 @@ __global__ __launch_bounds__(256) void publish_kernel(TierDev d, std::uint32_t l
     }
     if (t < 32U) {
         const unsigned bal = __ballot_sync(0xffffffffU, miss);
-        const unsigned n = __popc(bal);
+        const auto n = static_cast<unsigned>(__popc(bal));
         unsigned base = 0;
         if (t == 0U && n) base = atomicAdd(&d.state->n_miss, n);
         base = __shfl_sync(0xffffffffU, base, 0);
         if (miss) {
             Miss m;
             m.row = row; m.slot = t; m.expert = id; m.pad = 0;
-            d.miss[base + __popc(bal & ((1U << t) - 1U))] = m;
+            const auto prior = static_cast<unsigned>(__popc(bal & ((1U << t) - 1U)));
+            d.miss[base + prior] = m;
             __threadfence_system();
         }
         if (t == 0U) any_miss = n != 0U;
@@ -323,6 +324,8 @@ void TierWorker::loop() {
                 job.rawdots = ex_.rawdots();
                 job.rawdot_row_stride = std::uint64_t{lay.top_k} * lay.hidden;
                 job.status = ex_.status();
+                job.row_count = rows;
+                job.expert_count = lay.experts;
                 executor_.run(job);
                 if (prefetch) {
                     std::fill(counts.begin(), counts.end(), 0U);

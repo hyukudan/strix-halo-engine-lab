@@ -8,7 +8,9 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixPython.cmake")
 strix_find_python_interpreter(REQUIRED)
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ExtractFixture.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${ROOT}/apps/deepseek41_serve_main.cpp"
     "${ROOT}/src/hip_deepseek41_prefill.hip"
+    "${ROOT}/src/hip_deepseek41_prefill_w4a4.inc"
     "${ROOT}/src/hip_ds41_layer.hip"
     "${ROOT}/src/hip_ds41_prefill.hip"
     "${ROOT}/src/core/f16_dense_q8a8.hpp"
@@ -28,6 +30,7 @@ endfunction()
 host_target(pr584-orchestration orchestration.cpp)
 add_test(NAME pr584-peer-ring-boundary COMMAND pr584-orchestration ring)
 add_test(NAME pr584-flash-transition COMMAND pr584-orchestration precision)
+add_test(NAME ds41-flash-prefix-restore COMMAND pr584-orchestration restore)
 add_test(NAME pr584-k-part-cancellation-demonstration COMMAND pr584-orchestration cancellation)
 if(TARGET ds41_prefix_owner_fixture)
     host_target(pr584-cache cache.cpp)
@@ -41,12 +44,20 @@ else()
     host_target(pr584-cache cache.cpp "${ROOT}/src/deepseek41_prefix_cache.cpp")
     target_link_libraries(pr584-cache PRIVATE strix_state_cache)
 endif()
+if(TARGET strix_ds41_attention)
+    target_link_libraries(pr584-cache PRIVATE strix_ds41_attention)
+else()
+    target_sources(pr584-cache PRIVATE "${ROOT}/src/ds41_attention.cpp")
+    target_include_directories(pr584-cache PRIVATE "${ROOT}/src")
+endif()
 add_test(NAME pr584-dense-cache-threshold COMMAND pr584-cache)
 add_test(NAME pr720-shared-cache-continuation COMMAND pr584-cache shared-continuation)
 add_test(NAME pr720-shared-cache-namespace COMMAND pr584-cache shared-namespace)
 add_test(NAME ds41-prompt-tile-cache-continuation COMMAND pr584-cache prompt-continuation)
+add_test(NAME ds41-cohort-d1-continuation COMMAND pr584-cache cohort-continuation)
 host_target(pr720-shared-allocation shared_allocation.cpp)
 add_test(NAME pr720-shared-allocation-retry COMMAND pr720-shared-allocation)
+add_test(NAME ds41-w4a4-sliced-passes COMMAND pr720-shared-allocation slices)
 
 host_target(pr584-profile profile.cpp "${ROOT}/src/deepseek41_pair_defaults.cpp")
 include("${ROOT}/cmake/StrixDevice.cmake")  # the pair defaults check HIP receipt profiles (strix/device/profiles.hpp)
