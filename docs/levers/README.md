@@ -1565,7 +1565,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_PRIME_BATCH` | integer | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_MTP_PRIME_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_MTP_PRIME_TAIL_STASH` | flag | on | unclassified | `docs/toggles.es.md` |
+| `STRIX_MTP_PRIME_TAIL_STASH` | integer | site | unclassified | `docs/toggles.es.md` |
 | `STRIX_MTP_PRIME_VALIDATE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_PROFILE_DRAFT_Q4` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_PROFILE_DRAFT_VOCAB` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1945,7 +1945,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_FAST_INT8` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_FAST_KV_PAIR` | flag | off | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_FAST_SPLITS` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
-| `STRIX_QSA_FAST_STATS` | flag | off | diagnostic | `docs/reference/qwen-yarn-host-table.md` |
+| `STRIX_QSA_FAST_STATS` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_QSA_FAST_TILE` | text | site | unclassified | `docs/engine/prefill/prefill-numerical-profile.md` |
 | `STRIX_QSA_FINAL_CONE` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QSA_INDEX_BAND` | flag | off | unclassified | **UNDOCUMENTED** |

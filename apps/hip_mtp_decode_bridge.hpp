@@ -938,6 +938,7 @@ public:
         // This unit's tap rows: after any stashed tail rows (drain_priming primes those and clears the count).
         std::byte* const tap=block_hidden_+static_cast<std::size_t>(tail_stash_rows_)*width_;
         if(stash_tail_rows(block,grouped)) return;
+        if(block.owner==tiled_.block_owner.get())++block_owner_units_;
         drain_priming();
         check_yarn_memory();
         if(block.capture && rows!=tiled_.rows)++small_units_;      // STRIX_BATCH_PROMPT_SMALL: a T block run as tail-size units
@@ -978,6 +979,7 @@ public:
             // block (the predictor, its stream, the held row and this block's tap buffer are the worker's until the drain).
             if(pipe_worker()) {submitter_=std::async(std::launch::async,submit);priming_=true;}
             else priming_=submit();
+            priming_block_owner_=block.owner==tiled_.block_owner.get();   // whose chain is in flight (stash_tail_rows)
             std::swap(block_hidden_,spare_hidden_);
             pos_+=rows;
             if(!priming_) report_progress();
@@ -1289,17 +1291,22 @@ private:
         if(hipStreamQuery(static_cast<hipStream_t>(runtime_.resources().stream()))==hipErrorNotReady) {(void)hipGetLastError();return false;}
         return true;
     }
-    // STRIX_MTP_PRIME_TAIL_STASH (default on): a tail unit that finishes while the previous block's predictor rows still
-    // run on the MTP stream does not wait for them. Its tap rows stay in the free tap buffer after the rows stashed before
-    // it, and drain_priming primes the stash as one chain behind them: the same rows, next tokens and order as unit by
-    // unit, so the predictor state is unchanged (priming batch composition does not change it: docs/measured-gains.md,
+    // STRIX_MTP_PRIME_TAIL_STASH (default 1): a tail unit that finishes while the predictor rows of a single-pass block
+    // still run on the MTP stream does not wait for them. Its tap rows stay in the free tap buffer after the rows stashed
+    // before it, and drain_priming primes the stash as one chain behind them: the same rows, next tokens and order as unit
+    // by unit, so the predictor state is unchanged (priming batch composition does not change it: docs/measured-gains.md,
     // "Qwen MTP priming in 64-row groups"). The long chain of a single-pass block (STRIX_QPF2K_T16K_SINGLE_PASS) then
-    // runs under every tail unit instead of being waited for after the first. Not for T blocks, the final unit, prompt
-    // groups, batch certification, the prefix cache, deferred staging or state export.
+    // runs under every tail unit instead of being waited for after the first. Scope (spec::mtp_defer::tail_stash_admit):
+    // only units of a tail owner, and by default only behind the chain of a prompt whose block part was one unit; 2 adds
+    // the last block of a multi-block prompt, 0 is off. A unit of the block owner (a T block, or a partial / merged block
+    // shorter than T) never stashes: its own rows are a long chain that must build behind the units after it. Not for the
+    // final unit, prompt groups, batch certification, the prefix cache, deferred staging or state export.
     bool stash_tail_rows(const Block& block,bool grouped) {
-        static const bool on=strix::envcfg::flag("STRIX_MTP_PRIME_TAIL_STASH",true);
-        if(!on || !priming_ || !pipe_mtp() || block.final || block.capture || grouped || batch_ || tiled_.cache || capture_ ||
-           deferred_.stash || rtx_state_export_request() || block.rows>=tiled_.rows || !pos_ || priming_settled()) return false;
+        static const auto mode=strix::spec::mtp_defer::tail_stash_mode(strix::envcfg::integer("STRIX_MTP_PRIME_TAIL_STASH",1));
+        if(!priming_ || !pipe_mtp() || block.final || block.capture || grouped || batch_ || tiled_.cache || capture_ ||
+           deferred_.stash || rtx_state_export_request() || block.rows>=tiled_.rows || !pos_ ||
+           !strix::spec::mtp_defer::tail_stash_admit(mode,block.owner==tiled_.block_owner.get(),priming_block_owner_,block_owner_units_) ||
+           priming_settled()) return false;
         if(!tail_stash_rows_) tail_stash_pos_=pos_;
         if(tail_stash_pos_+tail_stash_rows_!=pos_) throw std::logic_error("tiled MTP tail stash is not contiguous");
         tail_stash_rows_+=block.rows;
@@ -1567,6 +1574,8 @@ private:
     bool adopted_=false,window_refused_=false,priming_=false;
     std::uint32_t tail_stash_rows_=0;  // tail rows whose priming waits behind the previous block's (stash_tail_rows)
     std::uint64_t tail_stash_pos_=0,tail_stash_units_=0;
+    std::uint64_t block_owner_units_=0;  // units this prompt ran on the block (T) owner
+    bool priming_block_owner_=false;     // the in-flight async predictor chain was submitted by a block-owner unit
     const char* row_class_note_="";   // the row-class capture at this prompt's class point: "captured" or why not
     int balanced_=-1;
     HipPrefixStateCacheSession::Capture capture_;
