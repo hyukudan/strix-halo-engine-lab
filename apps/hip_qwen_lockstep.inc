@@ -37,7 +37,7 @@ if (lockstep.logit_witness) {
         width, vocab, capacity, options.mtp.enabled,
         [bank = lockstep_head_bank(), split = lockstep.paired()](const std::uint16_t* hidden, float* logits,
                                                                hipStream_t stream) {
-            const unsigned cut = split ? vocab / 2U : vocab;
+            const unsigned cut = split ? strix::dist::lockstep::head_slice(vocab, 0U).count : vocab;
             strix::launch_hip_q8_head_rows(hidden, bank, width, cut, logits, stream);
             if (split) {
                 const auto* rest = static_cast<const std::byte*>(bank) + std::size_t{cut} * (width / 32U) * 34U;

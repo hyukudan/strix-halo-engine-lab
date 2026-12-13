@@ -2,7 +2,11 @@
 #include "strix/dist/lockstep_options.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 #include "strix/spec/block/parallel_drafter.hpp"
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -105,6 +109,93 @@ void candidates() {
         }
     }
 }
+// Qwen4-35B-A3B lockstep geometry: hidden 2048, top-8 routed experts, vocab 248320.
+constexpr unsigned kQwen4Width = 2048U, kQwen4TopK = 8U, kQwen4Vocab = 248320U;
+namespace coop = strix::dist::coop;
+
+// Host model of the split greedy head: each rank takes the first maximum of
+// its vocabulary half (lowest local id on a tie), maps it to a global id and
+// both ranks merge in rank order with winner(). It must equal the first
+// maximum over the whole vocabulary for every row of R1 and of the R2/R4/R8
+// verify windows, including ties that straddle the cut.
+coop::Candidate local_pick(const float* row, coop::Slice slice, std::uint64_t t) {
+    coop::Candidate best{-std::numeric_limits<float>::infinity(), slice.first, t};
+    for (unsigned i = 0; i < slice.count; ++i) {
+        const float v = row[slice.first + i];
+        if (v > best.value) best = {v, slice.first + i, t};
+    }
+    return best;
+}
+unsigned split_argmax(const float* row, unsigned vocab, std::uint64_t t) {
+    const auto a = local_pick(row, head_slice(vocab, 0U), t), b = local_pick(row, head_slice(vocab, 1U), t);
+    // Rank 0 holds (a local, b peer); rank 1 holds (b local, a peer).
+    const auto on0 = winner(*rank_part(0U, 0U, &a, &b), *rank_part(1U, 0U, &a, &b));
+    const auto on1 = winner(*rank_part(0U, 1U, &b, &a), *rank_part(1U, 1U, &b, &a));
+    require(on0.id == on1.id && on0.ticket == t && on1.ticket == t);
+    return on0.id;
+}
+unsigned full_argmax(const float* row, unsigned vocab) {
+    return static_cast<unsigned>(std::max_element(row, row + vocab) - row);
+}
+void split_head() {
+    static_assert(head_slice(kQwen4Vocab, 0U).first == 0U && head_slice(kQwen4Vocab, 0U).count == 124160U);
+    static_assert(head_slice(kQwen4Vocab, 1U).first == 124160U && head_slice(kQwen4Vocab, 1U).count == 124160U);
+    static_assert(head_slice(151937U, 1U).first == 75968U && head_slice(151937U, 1U).count == 75969U);
+    for (unsigned vocab : {2U, 3U, 257U, 151937U, kQwen4Vocab}) {
+        const auto a = head_slice(vocab, 0U), b = head_slice(vocab, 1U);
+        require(!a.first && a.count && b.first == a.count && a.count + b.count == vocab && b.count - a.count <= 1U);
+    }
+    // One exchange carries one candidate per row for every admitted window.
+    for (unsigned rows : {1U, 2U, 4U, 8U}) require(head_bytes(rows) >= rows * sizeof(coop::Candidate));
+    std::mt19937 rng(2048);
+    for (unsigned vocab : {2U, 3U, 257U, 1031U}) {
+        std::vector<float> logits(std::size_t{8} * vocab);
+        for (unsigned trial = 0; trial < 2000U; ++trial) {
+            // Few distinct levels force frequent ties, also across the cut.
+            const unsigned levels = 1U + trial % 7U;
+            for (auto& v : logits) v = static_cast<float>(rng() % levels) - 3.0F;
+            if (trial % 5U == 0U) {
+                const auto cut = head_slice(vocab, 1U).first;
+                logits[cut] = logits[cut - 1U] = 9.0F;  // straddling tie: the lower id wins
+            }
+            for (unsigned rows : {1U, 2U, 4U, 8U}) {
+                for (unsigned r = 0; r < rows; ++r) {
+                    const float* row = logits.data() + std::size_t{r} * vocab;
+                    require(split_argmax(row, vocab, ticket(trial, r)) == full_argmax(row, vocab));
+                }
+            }
+        }
+    }
+    std::vector<float> wide(std::size_t{8} * kQwen4Vocab);
+    std::normal_distribution<float> normal(0.0F, 4.0F);
+    for (auto& v : wide) v = normal(rng);
+    wide[std::size_t{3} * kQwen4Vocab + 124159U] = wide[std::size_t{3} * kQwen4Vocab + 124160U] = 99.0F;
+    for (unsigned r = 0; r < 8U; ++r) {
+        const float* row = wide.data() + std::size_t{r} * kQwen4Vocab;
+        require(split_argmax(row, kQwen4Vocab, ticket(r, 7U)) == full_argmax(row, kQwen4Vocab));
+    }
+    require(split_argmax(wide.data() + std::size_t{3} * kQwen4Vocab, kQwen4Vocab, 0U) == 124159U);
+}
+
+// The routed combine payload per exchange at the Qwen4 geometry. The BF16
+// reduction is half of the FP32 reduction for every verify window.
+void qwen4_wire() {
+    static_assert(wire_bytes(WireMode::exact_slots, 1, kQwen4Width, kQwen4TopK) == 32832U);
+    static_assert(wire_bytes(WireMode::exact_slots, 8, kQwen4Width, kQwen4TopK) == 294976U);
+    static_assert(wire_bytes(WireMode::fast_fp32_reduce, 1, kQwen4Width, kQwen4TopK) == 8192U);
+    static_assert(wire_bytes(WireMode::fast_bf16_reduce, 1, kQwen4Width, kQwen4TopK) == 4096U);
+    static_assert(wire_bytes(WireMode::fast_bf16_reduce, 8, kQwen4Width, kQwen4TopK) == 32768U);
+    for (unsigned rows : {1U, 2U, 4U, 8U}) {
+        const auto exact = wire_bytes(WireMode::exact_slots, rows, kQwen4Width, kQwen4TopK);
+        const auto fp32 = wire_bytes(WireMode::fast_fp32_reduce, rows, kQwen4Width, kQwen4TopK);
+        const auto bf16 = wire_bytes(WireMode::fast_bf16_reduce, rows, kQwen4Width, kQwen4TopK);
+        require(2U * bf16 == fp32 && bf16 < exact && bf16 % 64U == 0U);
+    }
+    for (auto mode : {WireMode::exact_slots, WireMode::fast_fp32_reduce, WireMode::fast_bf16_reduce})
+        require(wire_mode(wire_name(mode)) == mode);
+    require(std::string_view(wire_identity(WireMode::fast_bf16_reduce, true)) == "fast_bf16_reduce@2");
+    require(std::string_view(wire_identity(WireMode::exact_slots, true)) == "exact_slots@1");
+}
 void options() {
     const auto parse = [](std::vector<std::string> tokens) {
         std::vector<char*> argv;
@@ -145,6 +236,30 @@ void options() {
     require(refuses({"test", "model", "--lockstep-rank", "0", "--lockstep-transport", "usb4auto",
         "--lockstep-pulse-us", "5"}));
     require(refuses({"test", "model", "--lockstep-rank", "1", "--lockstep-eager", "--lockstep-draft-tp", "all"}));
+    // --lockstep-head states the always-split paired head; it needs a peer.
+    const auto head = parse({"test", "--lockstep-head", "model", "--lockstep-rank", "0"});
+    require(head.head && head.head_identity() == "split_greedy@1" && head.wire == WireMode::exact_slots);
+    require(!parse({"test", "model", "--lockstep-rank", "1"}).head);
+    require(parse({"test", "model", "--lockstep-rank", "1"}).head_identity() == "split_greedy@1");
+    require(local.head_identity() == "single");
+    require(refuses({"test", "model", "--lockstep-head"}));
+    require(refuses({"test", "model", "--lockstep-rank", "local", "--lockstep-head"}));
+    // Tier admission: EXACT keeps exact slots; FAST/TURBO admit a reduced wire.
+    const auto admits = [](const Options& o, bool exact) {
+        try { o.admit_tier(exact); } catch (const std::invalid_argument&) { return false; }
+        return true;
+    };
+    const auto bf16 = parse({"test", "model", "--lockstep-rank", "0", "--lockstep-head",
+        "--lockstep-wire", "fast_bf16_reduce"});
+    const auto fp32 = parse({"test", "model", "--lockstep-rank", "1", "--lockstep-wire", "fast_fp32_reduce"});
+    const auto slots = parse({"test", "model", "--lockstep-rank", "1", "--lockstep-wire", "exact_slots"});
+    require(bf16.wire == WireMode::fast_bf16_reduce && bf16.head && fp32.wire == WireMode::fast_fp32_reduce);
+    require(!admits(bf16, true) && !admits(fp32, true) && !admits(pair, true));
+    require(admits(bf16, false) && admits(fp32, false) && admits(pair, false));
+    require(admits(slots, true) && admits(slots, false) && admits(head, true) && admits(local, true));
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--lockstep-wire", "fast_bf16_reduce",
+        "--lockstep-wire", "exact_slots"}));
+    require(refuses({"test", "model", "--lockstep-rank", "0", "--lockstep-wire", "bf16"}));
 }
 
 void commands() {
@@ -171,6 +286,8 @@ void commands() {
 int main() {
     partitions();
     candidates();
+    split_head();
+    qwen4_wire();
     commands();
     options();
 }
