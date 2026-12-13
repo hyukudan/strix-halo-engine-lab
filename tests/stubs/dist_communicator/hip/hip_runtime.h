@@ -7,7 +7,7 @@
 
 enum hipError_t { hipSuccess = 0, hipErrorOutOfMemory = 2, hipErrorNotReady = 600 };
 struct StubStream {};
-struct StubEvent { bool recorded = false; };
+struct StubEvent { bool recorded = false; unsigned flags = 0; };
 using hipStream_t = StubStream*;
 using hipEvent_t = StubEvent*;
 enum hipMemcpyKind { hipMemcpyHostToHost, hipMemcpyHostToDevice, hipMemcpyDeviceToHost, hipMemcpyDeviceToDevice, hipMemcpyDefault };
@@ -50,7 +50,9 @@ inline hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attribu
 inline hipError_t hipMemset(void* p, int v, std::size_t n) { std::memset(p, v, n); return hipSuccess; }
 inline hipError_t hipMemsetAsync(void* p, int v, std::size_t n, hipStream_t) { return hipMemset(p, v, n); }
 inline hipError_t hipMemcpy(void* d, const void* s, std::size_t n, hipMemcpyKind) { std::memcpy(d, s, n); return hipSuccess; }
-inline hipError_t hipMemcpyAsync(void* d, const void* s, std::size_t n, hipMemcpyKind, hipStream_t) {
+inline thread_local unsigned stub_d2h_copies = 0;
+inline hipError_t hipMemcpyAsync(void* d, const void* s, std::size_t n, hipMemcpyKind kind, hipStream_t) {
+    if (kind == hipMemcpyDeviceToHost) ++stub_d2h_copies;
     std::memcpy(d, s, n);
     return hipSuccess;
 }
@@ -60,11 +62,13 @@ inline hipError_t hipStreamDestroy(hipStream_t s) { delete s; return hipSuccess;
 inline hipError_t hipStreamSynchronize(hipStream_t) { return hipSuccess; }
 inline hipError_t hipDeviceSynchronize() { return hipSuccess; }
 inline hipError_t hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigned) { return hipSuccess; }
-inline hipError_t hipEventCreateWithFlags(hipEvent_t* e, unsigned) { *e = new StubEvent; return hipSuccess; }
+inline hipError_t hipEventCreateWithFlags(hipEvent_t* e, unsigned flags) { *e = new StubEvent{false, flags}; return hipSuccess; }
 inline hipError_t hipEventCreate(hipEvent_t* e) { return hipEventCreateWithFlags(e, 0U); }
 inline thread_local unsigned stub_event_records = 0;
+inline thread_local unsigned stub_system_releases = 0;
 inline hipError_t hipEventRecord(hipEvent_t e, hipStream_t = nullptr) {
     ++stub_event_records;
+    if (e->flags & hipEventReleaseToSystem) ++stub_system_releases;
     e->recorded = true;
     return hipSuccess;
 }

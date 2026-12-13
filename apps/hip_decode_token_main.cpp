@@ -7345,7 +7345,7 @@ static int run_decode_entry(
                 [&] {
                     auto staging = strix::qwen_pp::make_hip_pipe_staging(
                         static_cast<std::size_t>(known_prefill_plan->logical_rows) * pair_geometry.seam.row_bytes());
-                    staging->route_device([link = pair_link.get()](std::size_t bytes) { return link->device_checked(bytes); });
+                    pair_link->bind_staging(*staging);
                     return staging; },
                 [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
                 [&](bool sending, strix::qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {

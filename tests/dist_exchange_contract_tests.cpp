@@ -340,6 +340,50 @@ void carry_interop() {
     }
 }
 
+void prefixed_host_pieces() {
+    constexpr auto bytes = (std::size_t{1} << 20U) + 64U;
+    constexpr auto gpu_bytes = std::size_t{1} << 20U;
+    const Tag tag{static_cast<std::uint32_t>(TagKind::raw_slots), 1U, 17U};
+    for (bool corrupt : {false, true}) {
+        auto peers = make_pair({.direct = true, .corrupt_rank1_at = corrupt ? 1L : -1L, .max_bytes = bytes});
+        std::vector<std::byte> source(bytes), target(bytes);
+        for (std::size_t i = 0; i < bytes; ++i) source[i] = pattern(0U, i, 17U);
+        const auto expected = crc32c(source);
+        auto& sender = *peers[0].comm;
+        bool refused = false;
+        try { (void)sender.send_crc_prefixed(nullptr, source.data(), gpu_bytes, tag); }
+        catch (const std::invalid_argument&) { refused = true; }
+        expect(refused && !peers[0].host->sent, "a device route cannot emit a host CRC prefix");
+        std::uint32_t sent = 0, received = 0;
+        const auto errors = run(peers, [&](unsigned rank, Rank& side) {
+            if (rank == 0U) {
+                const auto copies = stub_d2h_copies, releases = stub_system_releases;
+                sent = side.comm->send_crc_prefixed(nullptr, source.data(), bytes, tag);
+                if (stub_d2h_copies != copies + 1U || stub_system_releases != releases + 1U)
+                    throw std::runtime_error("expected one D2H copy with system publication");
+            } else {
+                // Unchanged receiver: the seam word is separate from the
+                // message with the ordinary sequence, tag and CRC trailer.
+                side.host->receive(std::as_writable_bytes(std::span(&received, 1)));
+                if (!side.comm->transfer(nullptr, false, target.data(), bytes, tag))
+                    throw std::runtime_error("host receiver declined");
+            }
+        });
+        expect(errors[0].empty() && sent == expected && received == expected, "seam CRC matches the tagged payload");
+        expect(peers[0].host->sent == sizeof(sent) + bytes + sizeof(Trailer) && !peers[1].host->sent,
+            "one sender, one CRC word and one framed payload");
+        if (corrupt) {
+            expect(errors[1].find("CRC") != std::string::npos, "corruption after the prefix fails the trailer check");
+        } else {
+            expect(errors[1].empty() && target == source, "CRC-prefixed one-way payload arrives intact");
+            const auto follow = run(peers, [&](unsigned rank, Rank& side) {
+                if (!one_way(*side.comm, rank, 1U, 4096U, 18U)) throw std::runtime_error("reverse host transfer declined");
+            });
+            expect(follow[0].empty() && follow[1].empty(), "sequence and direction survive the prefixed transfer");
+        }
+    }
+}
+
 void one_way_routes() {
     const std::size_t sizes[] = {std::size_t{64} << 10U, std::size_t{1} << 20U, (std::size_t{1} << 20U) + 64U,
                                  std::size_t{16} << 20U, (std::size_t{5} << 20U) + 192U};
@@ -861,6 +905,10 @@ int main() {
     std::fputs("[dist-contract] starting carry_interop\n", stderr);
     carry_interop();
     std::fputs("[dist-contract] starting one_way_routes\n", stderr);
+    prefixed_host_pieces();
+    setenv("STRIX_DIST_STAGING", "copy", 1);
+    prefixed_host_pieces();
+    unsetenv("STRIX_DIST_STAGING");
     one_way_routes();
     std::fputs("[dist-contract] starting one_way_carry\n", stderr);
     one_way_carry();

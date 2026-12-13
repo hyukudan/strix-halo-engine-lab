@@ -3026,6 +3026,10 @@ Communicator::~Communicator() {
         retired = hipEventSynchronize(send_ready_) == hipSuccess && retired;
         (void)hipEventDestroy(send_ready_);
     }
+    if (crc_prefix_ready_) {
+        retired = hipEventSynchronize(crc_prefix_ready_) == hipSuccess && retired;
+        (void)hipEventDestroy(crc_prefix_ready_);
+    }
     if (receive_done_) {
         retired = hipEventSynchronize(receive_done_) == hipSuccess && retired;
         (void)hipEventDestroy(receive_done_);
@@ -3197,6 +3201,13 @@ void Communicator::start_direct_chunk(hipStream_t stream, std::size_t offset, st
                    ExchangeIdentity{group_.plan, tag_.request, tag_.kind, tag_.layer + static_cast<std::uint32_t>(offset / chunk)});
 }
 
+namespace {
+struct TransferDirectionScope {
+    ExchangeDirection& value;
+    ~TransferDirectionScope() { value = ExchangeDirection::both; }
+};
+}
+
 bool Communicator::transfer(hipStream_t stream, bool sending, void* device, std::size_t bytes, const Tag& tag) {
     if (!device || bytes == 0U) throw std::invalid_argument("dist transfer size or buffer");
     // Host route: one way on the host transport. Pure device and mixed routes need the engine's one-way form (the mixed
@@ -3210,17 +3221,32 @@ bool Communicator::transfer(hipStream_t stream, bool sending, void* device, std:
         }
         if (!one_way_) return false;
     }
-    struct Scope {
-        ExchangeDirection& value;
-        ~Scope() { value = ExchangeDirection::both; }
-    } scope{direction_};
+    TransferDirectionScope scope{direction_};
     direction_ = sending ? ExchangeDirection::send : ExchangeDirection::receive;
     start(stream, sending ? device : nullptr, bytes, tag);
     finish(stream, sending ? nullptr : device);
     return true;
 }
 
+std::uint32_t Communicator::send_crc_prefixed(hipStream_t stream, const void* device, std::size_t bytes, const Tag& tag) {
+    if (!device || !bytes || bytes > max_bytes_ || !host_routed(bytes))
+        throw std::invalid_argument("dist CRC-prefixed send requires a bounded host route");
+    TransferDirectionScope scope{direction_};
+    direction_ = ExchangeDirection::send;
+    start_message(stream, device, bytes, tag, true);
+    finish(stream, nullptr);
+    // A one-way host transfer never defers its CRC. The progress job has
+    // retired and the staging slot is still ours until the next start.
+    Trailer sent;
+    std::memcpy(&sent, send_host_ + bytes, sizeof(sent));
+    return sent.crc32c;
+}
+
 void Communicator::start(hipStream_t stream, const void* local, std::size_t bytes, const Tag& tag) {
+    start_message(stream, local, bytes, tag, false);
+}
+
+void Communicator::start_message(hipStream_t stream, const void* local, std::size_t bytes, const Tag& tag, bool crc_prefix) {
     // stop() records the causal failure before publishing cancellation.
     // Preserve that evidence on the next submission as the other entry points do.
     if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
@@ -3269,7 +3295,7 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
     // The chunked pipeline is symmetric: a one-way transfer() takes the plain host path.
     if (direction_ == ExchangeDirection::both && pipeline_ && bytes > pipeline_->chunk && bytes <= pipeline_->capacity)
         start_pipeline(stream, local, bytes);
-    else start_host(stream, local, bytes);
+    else start_host(stream, local, bytes, crc_prefix);
 }
 
 bool Communicator::start_async(hipStream_t stream, const void* local, void* remote, std::size_t bytes, const Tag& tag,
@@ -3589,7 +3615,7 @@ void Communicator::wait_receive_reuse(std::chrono::steady_clock::time_point dead
     receive_pending_ = false;
 }
 
-void Communicator::start_host(hipStream_t stream, const void* local, std::size_t bytes) {
+void Communicator::start_host(hipStream_t stream, const void* local, std::size_t bytes, bool crc_prefix) {
     if (cancel_.load(std::memory_order_acquire)) throw std::runtime_error("dist exchange: the link was cancelled");
     drain_tail();
     // Views (ready: staged_started_, fused: staged_) hand the receive buffer itself to the consumer, so their CRCs are
@@ -3628,8 +3654,12 @@ void Communicator::start_host(hipStream_t stream, const void* local, std::size_t
                 check(hipMemcpyAsync(send_host_, local, bytes, hipMemcpyDeviceToHost, stream), "device to host");
         }
         latency::mark("d2h_copy_submitted");
-        if (!send_ready_) check(hipEventCreateWithFlags(&send_ready_, hipEventDisableTiming), "send event");
-        check(hipEventRecord(send_ready_, stream), "send event");
+        // The seam's CPU CRC needs the same system publication as the
+        // original pipe slot, including with coarse-grained host staging.
+        auto& ready = crc_prefix ? crc_prefix_ready_ : send_ready_;
+        if (!ready) check(hipEventCreateWithFlags(&ready, crc_prefix ?
+            hipEventDisableTiming | hipEventReleaseToSystem : hipEventDisableTiming), "send event");
+        check(hipEventRecord(ready, stream), "send event");
         latency::mark("d2h_enqueued");
     }
     bytes_ = bytes;
@@ -3637,7 +3667,7 @@ void Communicator::start_host(hipStream_t stream, const void* local, std::size_t
     started_at_ = entry;
     set_phase(Phase::producer);
     // A one-way transfer() (host route or the head of a mixed one): the sender only sends, the receiver only receives.
-    progress_->worker.post([this, direction = direction_] {
+    progress_->worker.post([this, direction = direction_, crc_prefix] {
         const bool sends = direction != ExchangeDirection::receive;
         const bool receives = direction != ExchangeDirection::send;
         // Spin on the copy's event: a blocking synchronize may sleep and add its wake-up to every exchange. Bounded:
@@ -3662,7 +3692,8 @@ void Communicator::start_host(hipStream_t stream, const void* local, std::size_t
             wait_staged_flag(producer_flag_, staged_token_, deadline);
             latency::mark("producer_flag_ready");
         } else if (sends) {
-            bounded(send_ready_, "the producer's device-to-host copy");
+            bounded(crc_prefix ? crc_prefix_ready_ : send_ready_, "the producer's device-to-host copy");
+            if (crc_prefix) check(hipEventSynchronize(crc_prefix_ready_), "publish the host CRC source");
         }
         latency::mark("d2h_observed");
         std::uint64_t cmd = 0;
@@ -3692,6 +3723,7 @@ void Communicator::start_host(hipStream_t stream, const void* local, std::size_t
         if (sends) std::memcpy(send_host_ + bytes_, &trailer, sizeof(trailer));
         stats_.last_staged = std::chrono::steady_clock::now();
         latency::mark("transport_begin");
+        if (crc_prefix) transport_->send(std::as_bytes(std::span(&trailer.crc32c, 1)));
         if (!receives)
             transport_->send(std::span<const std::byte>(send_host_, bytes_ + sizeof(Trailer)));
         else if (!sends)
