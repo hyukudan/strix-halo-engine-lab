@@ -1336,6 +1336,7 @@
 {"STRIX_MTP_PRIME_BATCH", "integer", "site", "unclassified", "docs/measured-gains.es.md"},
 {"STRIX_MTP_PRIME_PROJ_ROWS", "integer", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_MTP_PRIME_ROWS", "text", "site", "unclassified", "docs/measured-gains.es.md"},
+{"STRIX_MTP_PRIME_TAIL_STASH", "flag", "on", "unclassified", "docs/toggles.md"},
 {"STRIX_MTP_PRIME_VALIDATE", "text", "site", "unclassified", ""},
 {"STRIX_MTP_PROFILE_DRAFT_Q4", "flag", "on", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},
 {"STRIX_MTP_PROFILE_DRAFT_VOCAB", "flag", "on", "unclassified", ""},

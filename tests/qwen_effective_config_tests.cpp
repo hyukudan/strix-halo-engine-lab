@@ -852,11 +852,11 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             // it exactly when the CLI rule selects it for that prompt length; an explicit one is never withdrawn.
             auto served = server;
             served.prompt_moe_wmma = served.prompt_moe_wmma_auto_selected = true;
-            for (const auto rows : {1U, 4096U, 8191U, 8192U, 32768U})
-                expect(resolve_http_prefill_policy(served, rows).moe_kquant_wmma == (rows >= 8192U),
+            for (const auto rows : {1U, 512U, 1023U, 1024U, 2048U, 4096U, 8191U, 8192U, 32768U})
+                expect(resolve_http_prefill_policy(served, rows).moe_kquant_wmma == (rows >= 1024U),
                     "HTTP withdraws the auto-selected MoE envelope below the CLI auto bound only");
             served.prompt_moe_wmma_auto_selected = false;
-            expect(resolve_http_prefill_policy(served, 4096U).moe_kquant_wmma,
+            expect(resolve_http_prefill_policy(served, 512U).moe_kquant_wmma,
                 "an explicitly requested MoE envelope stays on every request");
             expect(admitted_prefill_policy(served).moe_kquant_wmma, "the load policy keeps the envelope");
         }
