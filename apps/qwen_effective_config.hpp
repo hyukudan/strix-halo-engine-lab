@@ -1141,10 +1141,13 @@ inline void validate_lockstep_decode(const Options& o, bool replay, bool split_d
         o.execution.validate(o.residency == HipModelResidencyMode::resident_copy, o.prefix_cache_roundtrip);
         return;
     }
-    const bool quantized = accelerated && o.q4k_a8g32_gate_up && o.grouped_exact_q51_down &&
-        o.q51_slot_parallel_down && !numerical_profile_q51_a8_down(o.numerical_profile) &&
+    const bool quantized = accelerated && o.q4k_a8g32_gate_up && o.grouped_exact_q51_down && o.q51_slot_parallel_down;
+    // Both union launchers require float down and exclude Q5_K A8 gate/up.
+    // These arithmetic choices live in the profile, separate from the layout flags.
+    const bool compatible = !numerical_profile_q51_a8_down(o.numerical_profile) &&
         !numerical_profile_q80_a8_down(o.numerical_profile) && !numerical_profile_q5k_a8_gateup(o.numerical_profile);
-    if (!o.mtp.window_expert_union || !o.mtp.window_prefix || !o.deferred_moe_status || (!floating && !quantized))
+    if (!o.mtp.window_expert_union || !o.mtp.window_prefix || !o.deferred_moe_status ||
+        !compatible || (!floating && !quantized))
         throw std::invalid_argument("lockstep needs a full floating-point or FAST/TURBO Q4_K MTP window with float down");
     if (split_down && quantized)
         throw std::invalid_argument("split down and tile balancing require a floating-point expert union");

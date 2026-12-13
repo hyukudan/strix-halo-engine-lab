@@ -1118,6 +1118,13 @@ int main() try {
                 };
                 expect(refused(decode, false, false) && refused(paired.options, true, false) &&
                     refused(window, true, true) == window.q4k_a8g32_gate_up, "lockstep retains graph and down guards");
+                for (const auto profile : {DecodeNumericalProfile::q51_a8_down_v1,
+                         DecodeNumericalProfile::q51_q80_a8_down_v1,
+                         DecodeNumericalProfile::hc_splitk_f32_q51_q80_a8_down_q5k_a8_gateup_v1}) {
+                    auto unsupported = window;
+                    unsupported.numerical_profile = profile;
+                    expect(refused(unsupported, true, false), "both MTP union forms require float down: " + what);
+                }
                 window.mtp.window_prefix = false;
                 expect(refused(window, true, false), "partial MTP window is never admitted");
                 auto bad = decode;
