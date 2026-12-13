@@ -39,10 +39,12 @@ window, matching tile and row coverage across arms, an execution witness in
 both FAST arms, and the normal route-file replay evidence.
 
 Without the switch, FAST and TURBO select the K-quant WMMA envelope by
-regime: prompts (or the serving context bound) of at least 8,192 tokens on
-a K-quant expert file. `STRIX_QWEN_PROMPT_MOE_WMMA=0` keeps the exact
+regime: prompts (or the serving context bound) of at least 1,024 tokens on
+a K-quant expert file; a served request shorter than that runs the exact
+grouped chain. `STRIX_QWEN_PROMPT_MOE_WMMA=0` keeps the exact
 grouped chain; `=1` forces the envelope at any length. The receipt shows
-`moe_wmma=kquant-f16-fast-auto-8k` for the automatic choice. H32 IQ4_NL
+`moe_wmma=kquant-f16-fast-auto-8k` for the automatic choice (the word
+predates the 1,024-token bound and is kept for receipt readers). H32 IQ4_NL
 experts stay an explicit opt-in; with the switch on, their prefill union
 admits the type 201 triplet and runs the FP16 H32 grouped form, and any
 row set the envelope declines takes the per-token wave rows.

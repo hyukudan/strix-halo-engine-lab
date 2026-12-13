@@ -23,6 +23,7 @@
 #include "strix/env_arms.hpp"
 #include "strix/known_prefix_prefill.hpp"
 #include "strix/known_window_geometry.hpp"
+#include "strix/moe_prompt_pass_plan.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -476,7 +477,7 @@ int main() try {
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
         expect((strix::kFastPrefillPromptMoe & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
-        // Tri-state switch and the regime auto-select (FAST/TURBO, >= 8,192 prompt tokens, K-quant experts only).
+        // Tri-state switch and the regime auto-select (FAST/TURBO, >= 1,024 prompt tokens, K-quant experts only).
         expect(!qwen_lever::parse_prompt_moe_wmma_switch(nullptr).has_value() &&
             !qwen_lever::parse_prompt_moe_wmma_switch("").has_value() &&
             qwen_lever::parse_prompt_moe_wmma_switch("1") == true && qwen_lever::parse_prompt_moe_wmma_switch("0") == false,
@@ -484,13 +485,26 @@ int main() try {
         refused = false;
         try { (void)qwen_lever::parse_prompt_moe_wmma_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_PROMPT_MOE_WMMA refuses other values");
-        expect(qwen_lever::prompt_moe_wmma_auto(Tier::fast, 8192U, true) &&
-            qwen_lever::prompt_moe_wmma_auto(Tier::turbo, 32768U, true) &&
-            !qwen_lever::prompt_moe_wmma_auto(Tier::fast, 8191U, true) &&
-            !qwen_lever::prompt_moe_wmma_auto(Tier::exact, 32768U, true) &&
-            !qwen_lever::prompt_moe_wmma_auto(Tier::quality, 32768U, true) &&
-            !qwen_lever::prompt_moe_wmma_auto(Tier::turbo, 32768U, false),
-            "prompt MoE WMMA auto: FAST/TURBO from 8,192 tokens on K-quant experts, never EXACT/quality, GSQ or H32");
+        expect(qwen_lever::kPromptMoeWmmaAutoMinTokens == 1024U, "prompt MoE WMMA auto bound");
+        for (const std::uint64_t n : {1ULL, 16ULL, 512ULL, 1023ULL, 1024ULL, 1031ULL, 2048ULL, 4096ULL, 8191ULL, 8192ULL, 32768ULL}) {
+            const bool in_regime = n >= 1024U;
+            expect(qwen_lever::prompt_moe_wmma_auto(Tier::fast, n, true) == in_regime &&
+                qwen_lever::prompt_moe_wmma_auto(Tier::turbo, n, true) == in_regime &&
+                !qwen_lever::prompt_moe_wmma_auto(Tier::exact, n, true) &&
+                !qwen_lever::prompt_moe_wmma_auto(Tier::quality, n, true) &&
+                !qwen_lever::prompt_moe_wmma_auto(Tier::fast, n, false) &&
+                !qwen_lever::prompt_moe_wmma_auto(Tier::turbo, n, false),
+                "prompt MoE WMMA auto: FAST/TURBO from 1,024 tokens on K-quant experts, never EXACT/quality, GSQ or H32 (" +
+                std::to_string(n) + " tokens)");
+            expect(qwen_lever::prompt_moe_wmma_request_withdrawn(true, n) == !in_regime &&
+                !qwen_lever::prompt_moe_wmma_request_withdrawn(false, n),
+                "a served request keeps the auto-selected envelope exactly where the CLI rule selects it");
+            // The bound's passes run the 64-row tile at the Qwen4 routing (256 experts, top-8); the 128-row tile starts
+            // at 3,072 rows.
+            if (n >= 16U)
+                expect(moe_prompt_pass::tile_rows(static_cast<unsigned>(n), 8U, 256U) == (n >= 3072U ? 128U : 64U),
+                    "envelope tile of a " + std::to_string(n) + "-row pass");
+        }
         expect(!qwen_lever::parse_prompt_qsa_eight_heads_switch(nullptr).has_value() &&
             !qwen_lever::parse_prompt_qsa_eight_heads_switch("").has_value() &&
             qwen_lever::parse_prompt_qsa_eight_heads_switch("1") == true &&
@@ -987,7 +1001,7 @@ int main() try {
     }
 
     // 5b. The decode lever moe-wave-rows (STRIX_QWEN_LEVER_EXT unset = all, the shipped default) keeps the grouped
-    // prompt MoE: K-quant expert files group in every tier (EXACT: grouped exact chain; FAST/TURBO at 8K: the WMMA
+    // prompt MoE: K-quant expert files group in every tier (EXACT: grouped exact chain; FAST/TURBO from 1,024 tokens: the WMMA
     // envelope auto-select) while decode keeps the wave-rows step. H32 still needs WMMA + wave rows.
     {
         expect(qwen_lever::prompt_grouped_moe_kind(false, false, true) && qwen_lever::prompt_grouped_moe_kind(false, true, true) &&
@@ -1026,8 +1040,8 @@ int main() try {
                 !q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(1 << 30)),
                 "A8 envelope scope: an explicit row count, bounded by the largest prompt step");
         }
-        // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 8K regime.
-        for (const std::uint64_t n : {1ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
+        // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 1,024-token regime.
+        for (const std::uint64_t n : {1ULL, 512ULL, 1023ULL, 1024ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
             const auto judged = qwen_lever::prompt_moe_wmma_auto_tokens(n, true);
             expect(qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::turbo, judged, true) &&
                 qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::fast, judged, true) &&
@@ -1069,10 +1083,14 @@ int main() try {
             file = b.m;
         }
         const PrefillCapabilities caps{true, true, true};
+        // A K-quant pack without the A8 union (Q4_K gate/up, Q6_K down) takes the envelope by regime from 1,024 prompt
+        // tokens in FAST and TURBO; below it, and in EXACT at every length, the prompt MoE is the grouped exact chain.
+        // The command line and the server resolve one prompt alike.
         for (const std::string_view tier : {"exact", "fast", "turbo"})
+        for (const std::size_t tokens : {512U, 1023U, 1024U, 1031U, 2048U, 4096U, 8192U})
         for (const bool ext_all : {true, false}) {
             Options prompt;
-            prompt.tokens.resize(8192, 1U);
+            prompt.tokens.resize(tokens, 1U);
             prompt.generate_tokens = 1;
             prompt.context_tokens = 16384;
             prompt.context_explicit = true;
@@ -1084,16 +1102,37 @@ int main() try {
             const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
             const auto& o = cli.options;
             const auto& receipt = cli.organization.prompt_capability_receipt;
+            const auto what = std::string(tier) + " at " + std::to_string(tokens) + " tokens" +
+                (ext_all ? " (ext all)" : " (ext off)") + ": '" + receipt + "'";
+            const bool envelope = tier != "exact" && tokens >= 1024U;
             expect(o.lever_capability_applied && o.moe_wave_rows == ext_all,
                 "default extensions keep the decode wave-rows lever for " + std::string(tier) + ": " + cli.reason + " " + cli.error);
             expect(o.prompt_grouped_moe && o.known_prefix_expert_union &&
                 receipt.find("moe=grouped-exact") != std::string::npos && receipt.find("serial-row-loop") == std::string::npos,
-                "wave rows no longer sends the K-quant prompt to the serial row loop for " + std::string(tier) +
-                (ext_all ? " (ext all)" : " (ext off)") + ": '" + receipt + "'");
-            expect(o.prompt_moe_wmma == (tier != "exact") &&
-                (tier == "exact" || receipt.find("moe_wmma=kquant-f16-fast-auto-8k") != std::string::npos),
-                "8K FAST/TURBO default takes the K-quant WMMA envelope, EXACT the grouped exact chain, for " +
-                std::string(tier) + ": '" + receipt + "'");
+                "wave rows no longer sends the K-quant prompt to the serial row loop for " + what);
+            expect(o.prompt_moe_wmma == envelope && o.prompt_moe_wmma_auto_selected == envelope &&
+                ((o.prompt_moe_components & kFastPrefillMoeKQuant) != 0U) == envelope &&
+                (receipt.find("moe_wmma=kquant-f16-fast-auto-8k") != std::string::npos) == envelope &&
+                receipt.find("moe_union=a8-envelope") == std::string::npos,
+                "FAST/TURBO from 1,024 tokens take the K-quant WMMA envelope, shorter prompts and EXACT the grouped exact "
+                "chain, for " + what);
+            if (!ext_all) continue;
+            // Served at the same context bound: the load selects the envelope (FAST/TURBO) and each request keeps it
+            // exactly where the command line selects it for that prompt length.
+            auto server = prompt;
+            server.tokens.clear();
+            server.http_serve = true;
+            const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+            expect(served.options.prompt_moe_wmma == (tier != "exact") &&
+                served.options.prompt_moe_wmma_auto_selected == (tier != "exact") &&
+                (served.options.prompt_moe_wmma &&
+                    !qwen_lever::prompt_moe_wmma_request_withdrawn(served.options.prompt_moe_wmma_auto_selected, tokens)) == envelope,
+                "the served request resolves the command line's prompt MoE for " + what);
+            // Off switch: the grouped exact chain at every length.
+            prompt.prompt_moe_wmma_request = false;
+            const auto off = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+            expect(off.options.prompt_grouped_moe && !off.options.prompt_moe_wmma && !off.options.prompt_moe_wmma_auto_selected,
+                "STRIX_QWEN_PROMPT_MOE_WMMA=0 restores the grouped exact chain for " + what);
         }
         // The A8 envelope union (Q4_K gate/up + Q5_1 down: the A8 routed set in FAST and TURBO) follows the contract's
         // gate v2 receipt ([gates] fast_v2_a8_envelope) in FAST and TURBO; without the receipt only the shared pending
@@ -1287,9 +1326,10 @@ int main() try {
             cli.context_tokens = 4096;
             cli.context_explicit = true;
             cli.prompt_capability = true;
+            cli.product_profile_inputs.max_prompt_tokens = cli.tokens.size();  // the CLI parser's prompt regime
             cli.product_profile_requested = qwen::profile::parse(tier);
             cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
-            const auto without = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
+            const auto without =resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
             cli.product_profile_inputs.cli.emplace_back("moe_kquant_bf16_activation", "1");
             // gate v2 pending: the shared explicit admission refuses the candidate without --allow-pending (and under
             // EXACT at all) before the route reads it.
