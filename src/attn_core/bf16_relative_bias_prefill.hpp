@@ -13,6 +13,17 @@
 //
 // Lossy relative to EXACT (BF16 Q and P, different summation order): TURBO only, switch STRIX_HIP_TURBO_PREFILL_ATTN
 // (default off). admit_tier refuses the switch outside --profile turbo.
+//
+// Register schedule (gfx1151 ISA; every item keeps the bits of the statement above):
+//   row max / row sum   the 16-lane reductions exchange lanes with register DPP (hip_wave32_dpp::xor32) in the same
+//                       pairing and order as the shuffle form they replace: no LDS-routed permute and no wait per level;
+//   near loop           the staging thread index and the K fragment column are opaque to the loop optimizer, so the
+//                       masked loop keeps one induction instead of one strength-reduced address chain per fragment
+//                       (the chains pushed the 3-head kernel over 256 registers and into scratch on every block);
+//   bias index          the per-lane part of the bias address is formed once per tile;
+//   rescale             the O rows are multiplied by alpha only when a row maximum moved (x * 1 == x).
+// The kernel-scratch records of the family follow (tools/kernel_scratch_known_models.txt). No device timing of this
+// schedule exists yet: the serving presets that pin the switch off keep doing so until a device A/B says otherwise.
 
 #include "attn_core/kv_head_group.hpp"
 #include "strix/env_flags.hpp"
@@ -122,6 +133,7 @@ constexpr unsigned end_block(unsigned key_end) { return (key_end + kBlockN - 1U)
 #include "attn_core/prepared_gqa_attention.hpp"
 #include "attn_core/wmma_frag.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -199,24 +211,30 @@ __device__ __forceinline__ unsigned window_first(unsigned pos, unsigned window) 
 __device__ __forceinline__ float bf16_lo(unsigned w) { return __builtin_bit_cast(float, w << 16U); }
 __device__ __forceinline__ float bf16_hi(unsigned w) { return __builtin_bit_cast(float, w & 0xFFFF0000U); }
 
+// Reductions over the 16 lanes of a half-wave (one query row). The exchange is the shared wave32 one
+// (strix/hip_wave32_dpp.hpp): a register DPP instruction on gfx1151, the HIP shuffle elsewhere, the same bits either
+// way, so the tree and its order are the ones of the shuffle form. The shuffle form costs an LDS round trip
+// (ds_bpermute and its wait) per exchange: 64 per key block of the softmax, on a loop that holds 16 WMMAs.
 __device__ __forceinline__ float row_max16(float x) {
-#pragma unroll
-    for (int off = 8; off >= 1; off >>= 1) x = fmaxf(x, __shfl_xor(x, off));
-    return x;
+    x = fmaxf(x, hip_wave32_dpp::xor32<8>(x));
+    x = fmaxf(x, hip_wave32_dpp::xor32<4>(x));
+    x = fmaxf(x, hip_wave32_dpp::xor32<2>(x));
+    return fmaxf(x, hip_wave32_dpp::xor32<1>(x));
 }
 __device__ __forceinline__ float row_sum16(float x) {
-#pragma unroll
-    for (int off = 8; off >= 1; off >>= 1) x += __shfl_xor(x, off);
-    return x;
+    x += hip_wave32_dpp::xor32<8>(x);
+    x += hip_wave32_dpp::xor32<4>(x);
+    x += hip_wave32_dpp::xor32<2>(x);
+    return x + hip_wave32_dpp::xor32<1>(x);
 }
 
 // Stage K (swizzled; WithKeys) and V^T of keys [key_begin, key_begin + 16); keys outside [lo, hi) read as zero.
 template <unsigned Dim, unsigned Heads, bool WithKeys = true, class Kv>
 __device__ __forceinline__ void stage(Smem<Dim, Heads>& s, const Kv& kv, unsigned kvh, unsigned key_begin,
-                                      unsigned lo, unsigned hi) {
+                                      unsigned lo, unsigned hi, unsigned thread) {
     constexpr unsigned pieces = Dim / 8U;
 #pragma unroll
-    for (unsigned i = threadIdx.x; i < kBlockN * pieces; i += Heads * kThreads) {
+    for (unsigned i = thread; i < kBlockN * pieces; i += Heads * kThreads) {
         const unsigned key = i / pieces, piece = i % pieces, pos = key_begin + key;
         tile::U4 kp{0, 0, 0, 0}, vp{0, 0, 0, 0};
         if (pos >= lo && pos < hi) {
@@ -278,6 +296,9 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
 
     // Bias rows of this tile from a scalar base: a 32-bit in-tile offset per row (fewer VGPRs than 64-bit row pointers).
     const float* const bias_tile = a.bias ? a.bias + std::size_t(q0) * a.heads * a.extent : nullptr;
+    // Row qrow = row0 + 2 e + half of the tile is at ((qrow - q0) * heads + head) * extent: one lane offset and one
+    // scalar step per accumulator row (eight per-row offsets held across the masked loop went to scratch).
+    const unsigned bias_lane = ((row0 - q0 + half) * a.heads + head) * a.extent, bias_step = 2U * a.heads * a.extent;
     float m[8], l[8];
     tile::Acc o[chunks];
 #pragma unroll
@@ -288,13 +309,22 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
     const auto step = [&](unsigned blk, auto near_tag, bool edges) {
         constexpr bool near = decltype(near_tag)::value;
         const unsigned key_begin = blk * kBlockN;
+        // The masked loop holds the mask, bias and edge state of its rows besides the operands: the LDS addresses of
+        // this lane (the staging slots; the swizzled K pieces, two per chunk) are formed here, per block, from opaque
+        // copies of the thread and the column instead of living in registers across the loop (they pushed it into
+        // scratch: 29 to 33 spilled registers, reloaded in every block).
+        unsigned thread = threadIdx.x, kcol = col;
+        if constexpr (near) {
+            __asm__ volatile("" : "+v"(thread));
+            __asm__ volatile("" : "+v"(kcol));
+        }
         __syncthreads();
-        detail::stage<Dim>(sm, kv, kvh, key_begin, lo, hi);
+        detail::stage<Dim>(sm, kv, kvh, key_begin, lo, hi, thread);
         __syncthreads();
         tile::Acc s = tile::acc_zero();
 #pragma unroll
         for (unsigned c = 0; c < chunks; ++c)
-            s = tile::mma<tile::Operand::bf16>(qf[c], tile::frag_swz(sm.k, col, c, pieces), s);
+            s = tile::mma<tile::Operand::bf16>(qf[c], tile::frag_swz(sm.k, kcol, c, pieces), s);
         const unsigned key = key_begin + col;
         float alpha[8];
 #pragma unroll
@@ -306,7 +336,7 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
                 if (edges) edge = qrow < a.rows ? detail::edge_kind(pos, a.window, key_begin) : 0U;
                 const bool valid = qrow < a.rows && key < hi && key <= pos && (a.window == 0U || pos - key < a.window);
                 if (valid && a.bias && pos - key < a.extent)
-                    x += bias_tile[((qrow - q0) * a.heads + head) * a.extent + (pos - key)] * kLog2e;
+                    x += bias_tile[bias_lane + e * bias_step + (pos - key)] * kLog2e;
                 x = valid ? x : -INFINITY;
             }
             const float m_new = fmaxf(m[e], detail::row_max16(x));
@@ -326,10 +356,18 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
                 }
             }
         }
+        // o *= alpha only in a block where some row of the wave moved its running maximum: with every alpha equal to
+        // 1 the products are o itself (x * 1 is x, bit for bit), and past the first blocks of a long prefix that is
+        // nearly every block (chunks * 8 multiplies beside 2 * chunks WMMAs). Wave-uniform branch.
+        bool rescale = false;
 #pragma unroll
-        for (unsigned c = 0; c < chunks; ++c)
+        for (unsigned e = 0; e < 8U; ++e) rescale = rescale || alpha[e] != 1.0F;
+        if (__any(rescale)) {
 #pragma unroll
-            for (unsigned e = 0; e < 8U; ++e) o[c][e] *= alpha[e];
+            for (unsigned c = 0; c < chunks; ++c)
+#pragma unroll
+                for (unsigned e = 0; e < 8U; ++e) o[c][e] *= alpha[e];
+        }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
         __builtin_amdgcn_wave_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
@@ -368,7 +406,7 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
     for (unsigned i = 0; i < edge_blocks; ++i) {
         const unsigned blk = split && i > lo_end - lo_begin ? own_begin + (i - (lo_end - lo_begin + 1U)) : edge_first + i;
         __syncthreads();
-        detail::stage<Dim, Heads, false>(sm, kv, kvh, blk * kBlockN, lo, hi);
+        detail::stage<Dim, Heads, false>(sm, kv, kvh, blk * kBlockN, lo, hi, threadIdx.x);
         __syncthreads();
         if (wave_rows == 0U) continue;
 #pragma unroll
