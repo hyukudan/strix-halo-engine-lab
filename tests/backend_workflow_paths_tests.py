@@ -59,6 +59,9 @@ REQUIRED = {
         "apps/gemma4_*",
         "src/vulkan/**",
         "src/metal/**",
+        "src/device/**",
+        "src/weight/**",
+        "data/catalog/**",
         "src/gemma4/**",
         "src/hy4/**",
         "tests/intel_*",
@@ -70,7 +73,8 @@ REQUIRED = {
         "tests/mtp_profile_data_tests.cpp",
         "tests/gpu_port_host_tests.cpp",
         "tests/vulkan*",
-        "tests/metal*"
+        "tests/metal*",
+        "tests/metal/**"
     ]
 }
 
