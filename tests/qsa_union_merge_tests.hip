@@ -384,21 +384,24 @@ static bool run_case(const Case& c, hipStream_t s, std::map<std::string, unsigne
     std::vector<unsigned> sizes;
     for (unsigned tile = 0; tile < Rows / TR; ++tile) {
         const auto at = static_cast<std::size_t>(tile * TR) * per_row + union_at;
-        unsigned n = 0U;
+        unsigned n = 0U, lower = 0U, upper = 0U;
         for (unsigned i = 0; i < a[at]; ++i) {
             const auto bits = a[at + 4U + TR + 2U * i + 1U];
             if (bits) ++n;
             for (unsigned r = 0; r < TR; ++r) want.per_row_blocks += (bits >> r) & 1U;
+            lower += (bits & ((1U << (TR / 2U)) - 1U)) != 0U ? 1U : 0U;   // the two half-height tiles' own unions
+            upper += (bits >> (TR / 2U)) != 0U ? 1U : 0U;
         }
         sizes.push_back(n);
         want.blocks += n; want.chunks += a[at] / 4U; want.padded += a[at] - n;
+        want.half_chunks += (lower + 3U) / 4U + (upper + 3U) / 4U;
     }
     std::sort(sizes.begin(), sizes.end());
     want.rows = Rows; want.tiles = Rows / TR;
     want.p50 = sizes[(sizes.size() + 1U) / 2U - 1U];
     want.p90 = sizes[(9U * sizes.size() + 9U) / 10U - 1U]; want.maximum = sizes.back();
     const bool stats_ok = got.rows == want.rows && got.tiles == want.tiles && got.per_row_blocks == want.per_row_blocks &&
-        got.blocks == want.blocks && got.chunks == want.chunks && got.padded == want.padded &&
+        got.blocks == want.blocks && got.chunks == want.chunks && got.padded == want.padded && got.half_chunks == want.half_chunks &&
         got.p50 == want.p50 && got.p90 == want.p90 && got.maximum == want.maximum;
     if (diagnostic != a || nonbinding != b || !stats_ok) {
         std::fprintf(stderr, "FAIL %s diagnostic bytes / host recount / nonbinding cap\n", c.name); ok = false;
