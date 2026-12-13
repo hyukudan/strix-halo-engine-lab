@@ -283,6 +283,8 @@ inline constexpr std::array yarn_environment_rules{
     // Opt-in (code default OFF, "1" requests) until a device receipt: coalesced vec8 HC recompute loads and the GDN
     // output/core16 tiled prefix. Load width and launch routing only, no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::nonrotary, "0|1"},
+    // Opt-in schedule forms of the HC out16 kernel (barrier kind, packed up operand, 64-row block): no rotary site.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_FORM", YarnEnvironmentClass::nonrotary, "0|1|2|3"},
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::nonrotary, "0|1"},
     // Opt-in grid admission of the fused GDN core (how many value heads run at once); recurrence only, no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_CORE_PAIRWISE", YarnEnvironmentClass::nonrotary, "0|1"},

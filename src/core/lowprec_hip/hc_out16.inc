@@ -8,6 +8,8 @@
 // image is the projection's existing RNE FP16 copy, never reconstructed from low_t.
 // LDS: two 128 x 40 coefficient buffers + 32 x 40 lows = 23040 bytes. Target 128..160
 // VGPRs (compiler resource report / native speed gate still required).
+// Schedule forms of this arithmetic (core/hc_out16_form.hpp): LDS-only stage barriers, the packed FP16 up operand
+// of the residency bank and a 64-row CTA. They are traits of the one body below; the incumbent kernel is form 0.
 bool qpf2k_hc_out16() {
     return strix::prefill_option_enabled(strix::PrefillOption::hc_output_wmma) && qpf2k_hc_mask() != 0U;
 }
@@ -21,67 +23,111 @@ bool qpf2k_hc_out16_vec8() {
     return on && strix::qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_OUT16_VEC8");
 }
 
+// STRIX_QPF2K_HC_OUT16_FORM (default 0 = the incumbent kernel; the baseline, STRIX_QPF2K_DEFAULTS=0 and a GSQ owner
+// keep 0 whatever it says): 1 = LDS-only stage barriers, 2 = 1 + the packed FP16 up operand when the residency weight
+// bank holds it (else the Q8 decode), 3 = 2 on a 64-row CTA. Written to be bit-identical to form 0 (same operands, each
+// accumulator's ascending K16 chain); opt-in until a same-build device receipt shows that identity and an ABAB a win.
+unsigned qpf2k_hc_out16_form() {
+    static const unsigned form = strix::envcfg::number<unsigned>("STRIX_QPF2K_HC_OUT16_FORM", 0U, 0U,
+        ::strix::core::hc::kOut16ScheduleMax);
+    return form != 0U && strix::qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_OUT16_FORM") ? form : 0U;
+}
+
 // Vec8 is a trait of the recompute epilogue, not a launch argument: as a runtime branch it sat inside the default
 // kernel too and cost that kernel 80 bytes of scratch (gfx1151 ISA). Vec8 = false is the scalar-load kernel alone.
-template <typename Storage, bool Recompute = false, class G = HcwGeometry, bool Vec8 = false>
+// Form (core/hc_out16_form.hpp) is the schedule trait: row tiles per CTA, the up operand's storage and the barrier
+// kind. `up` is the Q8_0 blocks, or with Form::packed_up the FP16 image of hcw_pack_up_kernel.
+// The default Form is the incumbent kernel: 32-row CTA, in-loop Q8 decode, full stage barriers (form 0).
+template <typename Storage, bool Recompute = false, class G = HcwGeometry, bool Vec8 = false,
+          class Form = ::strix::core::hc::Out16Form<2U, false, false>>
 __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows, const unsigned char* __restrict__ up,
     const _Float16* __restrict__ low16, unsigned hidden) {
     static_assert(Recompute || !Vec8, "vec8 is a form of the recompute epilogue");
+    static_assert(!Vec8 || Form::row_tiles == 2U, "the vec8 staging tile is 32 rows");
     using H = HcwShape<G>;
-    constexpr unsigned Pitch = G::stage_pitch, Band = 16U;
+    constexpr unsigned Pitch = G::stage_pitch, Band = Form::band, RT = Form::row_tiles, Rows = Form::rows;
     __shared__ __align__(16) _Float16 bs[2][128U * Pitch];
-    __shared__ __align__(16) _Float16 as[32U * Pitch];
+    __shared__ __align__(16) _Float16 as[Rows * Pitch];
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
     const unsigned groups = gridDim.x, features = gridDim.y, cta = blockIdx.x + groups * blockIdx.y;
     const unsigned base = cta / (Band * features) * Band, count = min(Band, groups - base), local = cta - base * features;
-    const unsigned row0 = (base + local % count) * 32U, fb = local / count;
+    const unsigned row0 = (base + local % count) * Rows, fb = local / count;
     const unsigned feature0 = fb * 128U + wave * 32U + lane % 16U;
-    if constexpr (Recompute) qpf2k_hc_load_padded_inverse<32U, 128U>(rows, as, Pitch, row0);
-    float mixed[2][2][8]{};
+    if constexpr (Recompute) qpf2k_hc_load_padded_inverse<Rows, 128U>(rows, as, Pitch, row0);
+    float mixed[RT][2][8]{};
     for (unsigned s = 0; s < G::streams; ++s) {
         float norm_weight[2]{};
         if constexpr (Recompute) {
 #pragma unroll
             for (unsigned c = 0; c < 2U; ++c) norm_weight[c] = rows.recompute_norm[s * hidden + feature0 + c * 16U];
         }
-        hcw_v8f acc[2][2]{};
-        // Each thread decodes one feature's Q8 block. Prefetch next K32 before
-        // consuming this stage's LDS fragments; all global bytes remain read-only.
+        hcw_v8f acc[RT][2]{};
+        // Each thread stages one feature's K32 operand: decoded from its Q8 block, or loaded from the packed image.
+        // Prefetch next K32 before consuming this stage's LDS fragments; all global bytes remain read-only.
         _Float16 weights[32];
-        uint4 lows;
+        uint4 packed[Form::up_vectors];
+        uint4 lows[Form::low_loads];
         const auto load = [&](unsigned j) {
-            const auto* b = up + (static_cast<std::uint64_t>(s * hidden + fb * 128U + tid) * H::rank_blocks + j) * 34U;
+            if constexpr (Form::packed_up) {
+                // The two K16 chunks of the stage: four aligned 16-byte loads, no conversion.
 #pragma unroll
-            for (unsigned k = 0; k < 32U; ++k) weights[k] = static_cast<_Float16>(hcw_q8_value(b, k));
-            const unsigned r = row0 + tid / 4U < rows.count ? row0 + tid / 4U : rows.count - 1U;
-            lows = *reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(r) * H::rank + j * 32U + (tid % 4U) * 8U);
+                for (unsigned h = 0; h < 2U; ++h) {
+                    const auto* p = reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(up) +
+                        Form::packed_up_half(s, fb * 128U + tid, 2U * j + h, H::k16, G::streams));
+                    packed[2U * h] = p[0];
+                    packed[2U * h + 1U] = p[1];
+                }
+            } else {
+                const auto* b = up + (static_cast<std::uint64_t>(s * hidden + fb * 128U + tid) * H::rank_blocks + j) * 34U;
+#pragma unroll
+                for (unsigned k = 0; k < 32U; ++k) weights[k] = static_cast<_Float16>(hcw_q8_value(b, k));
+            }
+#pragma unroll
+            for (unsigned q = 0; q < Form::low_loads; ++q) {
+                const unsigned at = row0 + Form::low_row(tid, q);
+                const unsigned r = at < rows.count ? at : rows.count - 1U;
+                lows[q] = *reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(r) * H::rank + j * 32U +
+                    Form::low_chunk(tid) * 8U);
+            }
         };
         load(0U);
         for (unsigned j = 0; j < H::rank_blocks; ++j) {
             const unsigned buffer = j & 1U;
             // Previous stage's readers must finish before overwriting the lows.
-            __syncthreads();
+            if constexpr (Form::lds_barrier) ::strix::core::lds_barrier();
+            else __syncthreads();
 #pragma unroll
             for (unsigned q = 0; q < 4U; ++q) {
                 uint4 word;
-                __builtin_memcpy(&word, weights + q * 8U, 16U);
+                if constexpr (Form::packed_up) word = packed[q];
+                else __builtin_memcpy(&word, weights + q * 8U, 16U);
                 *reinterpret_cast<uint4*>(bs[buffer] + tid * Pitch + q * 8U) = word;
             }
-            *reinterpret_cast<uint4*>(as + (tid / 4U) * Pitch + (tid % 4U) * 8U) = lows;
-            __syncthreads();
+#pragma unroll
+            for (unsigned q = 0; q < Form::low_loads; ++q)
+                *reinterpret_cast<uint4*>(as + Form::low_row(tid, q) * Pitch + Form::low_chunk(tid) * 8U) = lows[q];
+            if constexpr (Form::lds_barrier) ::strix::core::lds_barrier();
+            else __syncthreads();
             if (j + 1U < H::rank_blocks) load(j + 1U);
 #pragma unroll
             for (unsigned h = 0; h < 2U; ++h) {
+                // Row tiles 0 and 1 keep the incumbent's own statements (its register allocation follows them).
                 const hcw_v16h a0 = hcw_lds_fragment(as + (lane % 16U) * Pitch + h * 16U);
                 const hcw_v16h a1 = hcw_lds_fragment(as + (16U + lane % 16U) * Pitch + h * 16U);
+                hcw_v16h a[RT > 2U ? RT - 2U : 1U];
+#pragma unroll
+                for (unsigned t = 2U; t < RT; ++t) a[t - 2U] = hcw_lds_fragment(as + (t * 16U + lane % 16U) * Pitch + h * 16U);
 #pragma unroll
                 for (unsigned c = 0; c < 2U; ++c) {
                     const hcw_v16h b = hcw_lds_fragment(bs[buffer] + (wave * 32U + c * 16U + lane % 16U) * Pitch + h * 16U);
                     acc[0][c] = hcw_wmma(a0, b, acc[0][c]);
                     acc[1][c] = hcw_wmma(a1, b, acc[1][c]);
+#pragma unroll
+                    for (unsigned t = 2U; t < RT; ++t) acc[t][c] = hcw_wmma(a[t - 2U], b, acc[t][c]);
                     // Bound live LDS fragments; this emits no device instruction
                     // and leaves each accumulator's ascending K16 chain intact.
-                    asm volatile("" : "+v"(acc[0][c]), "+v"(acc[1][c]) :: "memory");
+                    if constexpr (RT == 2U) asm volatile("" : "+v"(acc[0][c]), "+v"(acc[1][c]) :: "memory");
+                    else asm volatile("" : "+v"(acc[0][c]), "+v"(acc[1][c]), "+v"(acc[2][c]), "+v"(acc[3][c]) :: "memory");
                 }
             }
         }
@@ -90,8 +136,8 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
             static_assert(sizeof(bs[0]) >= Stage::bytes, "bs[0] LDS must hold the 32 x 144 BF16 vec8 staging tile");
             // Every stream load and inverse read is issued before the first pinned multiply. The pinned operations are
             // ordering points: loads interleaved with them were each waited for alone (one memory latency per value).
-            unsigned raw[2][2][8];
-            float inverse[2][8];
+            unsigned raw[RT][2][8];
+            float inverse[RT][8];
             const bool staged = Vec8 && Stage::aligned_for_vec8(reinterpret_cast<std::uintptr_t>(rows.recompute_input),
                                                                 rows.recompute_stride, hidden);
             if (staged) {
@@ -126,7 +172,7 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
                     }
             } else {
 #pragma unroll
-                for (unsigned t = 0; t < 2U; ++t)
+                for (unsigned t = 0; t < RT; ++t)
 #pragma unroll
                     for (unsigned e = 0; e < 8U; ++e) {
                         const unsigned at = Stage::read_row(t, e, lane);
@@ -137,7 +183,7 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
                     }
             }
 #pragma unroll
-            for (unsigned t = 0; t < 2U; ++t)
+            for (unsigned t = 0; t < RT; ++t)
 #pragma unroll
                 for (unsigned c = 0; c < 2U; ++c)
 #pragma unroll
@@ -147,7 +193,7 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
                     }
         } else
 #pragma unroll
-        for (unsigned t = 0; t < 2U; ++t)
+        for (unsigned t = 0; t < RT; ++t)
 #pragma unroll
             for (unsigned c = 0; c < 2U; ++c)
 #pragma unroll
@@ -162,7 +208,7 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
                 }
     }
 #pragma unroll
-    for (unsigned t = 0; t < 2U; ++t)
+    for (unsigned t = 0; t < RT; ++t)
 #pragma unroll
         for (unsigned c = 0; c < 2U; ++c)
 #pragma unroll

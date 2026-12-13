@@ -2130,6 +2130,13 @@ static int run_decode_entry(
     strix::decode_cli::YarnMemoryWatchdogScope yarn_watchdog_scope(yarn_watchdog.get());
     { strix::startup::Phase marker("preflight_reset");
       yarn_preflight_reclaimer.reset(); } // runtime owns a fresh verified drop after registration
+    // The capacity plan's grant for the HC prefill weight cache reaches the launcher here (0: none); an operator's
+    // STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES still wins there.
+    strix::core::hc::weight_cache_grant().store(effective.hc_weight_cache.bytes, std::memory_order_relaxed);
+    if (effective.admitted)
+        std::fprintf(stderr, "qwen-capacity hc-weight-cache grant-bytes=%llu reason=\"%s\"\n",
+            static_cast<unsigned long long>(effective.hc_weight_cache.bytes),
+            strix::core::hc::weight_cache_grant_reason(effective.hc_weight_cache.reason));
     strix::qpf2k::ResolvedLevers prefill_levers;
     prefill_levers.baseline = options.baseline;
     for (const auto& [name, value] : effective.environment) {
@@ -4256,9 +4263,11 @@ static int run_decode_entry(
         const auto pair_route = strix::qwen_pp::resolve_pair_route(options.tokens.size(), pair_legacy_rows,
             ::strix::levers::raw("STRIX_QWEN_PF_PIPE_CHUNK"), pair_cost_bucket ? &*pair_cost_bucket : nullptr, pair_prediction,
             pair_policy->chunk_policy.on, pair_policy->single_tiles.on, pair_policy->execution, pair_policy->force_pipeline,
-            pair_policy->native_tail);
+            pair_policy->native_tail, pair_geometry, pair_policy->frames);
         const auto& choice = pair_route.chunk;
         options.known_prefix_prefill_rows = pair_route.tile_rows;
+        options.qwen_pair_frame_rows = pair_route.frame_rows;
+        options.qwen_pair_first_frame_rows = pair_route.first_frame_rows;
         pair_prompt_route = pair_route.route;
         options.qwen_pair_cut = pair_prediction.stage();
         options.qwen_pair_fixed_tiles = pair_policy->force_pipeline;
@@ -4268,6 +4277,10 @@ static int run_decode_entry(
             "model-single-ms=%.0f tile-rows=%u\n", pair_route.policy, pair_prompt_route.prefix ? "pipeline" : "single",
             choice.rows, static_cast<unsigned long long>(pair_route.chunks), pair_route.model.pipeline_ms,
             pair_route.model.single_ms, pair_route.tile_rows);
+        std::fprintf(stderr, "qwen-pair cost-model source=%s frame-rows=%u first-frame-rows=%u owner-rows=%u "
+            "model-uniform-ms=%.0f model-frames-ms=%.0f\n", pair_route.cost_source,
+            pair_route.frame_rows ? pair_route.frame_rows : choice.rows, pair_route.first_frame_rows, pair_route.tile_rows,
+            pair_route.first_frame.uniform_ms, pair_route.first_frame.wall_ms);
         std::fprintf(stderr, "qwen-handoff route=%s prefix=%llu suffix=%llu\n", pair_prompt_route.reason,
             static_cast<unsigned long long>(pair_prompt_route.prefix),
             static_cast<unsigned long long>(options.tokens.size() - pair_prompt_route.prefix));
@@ -7062,6 +7075,8 @@ static int run_decode_entry(
                 r.max_new_tokens = request.max_new_tokens; r.eos_token_id = request.eos_token_id;
                 r.logical_rows = options.known_prefix_prefill_rows ? options.known_prefix_prefill_rows : options.known_prefix_rows;
                 r.tiled_prefill = true;
+                r.frame_rows = options.qwen_pair_frame_rows;
+                r.first_frame_rows = options.qwen_pair_first_frame_rows;
                 r.output_policy = options.known_prefix_output_policy;
                 r.all_row_heads = false;
                 r.schedule_extensions = true;
@@ -7098,6 +7113,10 @@ static int run_decode_entry(
             const bool pair_crc_elided = pair_agreement.crc_elided;
             // Pipe workers, their destructors and the mux reader abort the one link through this serialized adapter.
             strix::pair::SerialAbort pair_abort([&](const std::string& why) { pair_link->abort(why); });
+            // An opted-in frame schedule must be the one the cursor planned (a prompt its 128-row rule does not admit
+            // keeps the incumbent schedule in the cursor, which this refuses on both ranks before any pipe starts).
+            if (options.qwen_pair_frame_rows)
+                pair_plan.check_frame_schedule(options.qwen_pair_frame_rows, options.qwen_pair_first_frame_rows);
             if (options.qwen_pair_fixed_tiles) {
                 pair_plan.check_fixed_tiles(pair_prompt_size, pair_req.logical_rows);
                 pair_link->agree_prefill(pair_rank, pair_geometry, pair_prediction.stage(), pair_plan,
@@ -7338,6 +7357,8 @@ static int run_decode_entry(
             paired.max_new_tokens = request.max_new_tokens; paired.eos_token_id = request.eos_token_id;
             paired.logical_rows = options.known_prefix_prefill_rows ? options.known_prefix_prefill_rows : options.known_prefix_rows;
             paired.tiled_prefill = static_cast<bool>(known_prefill_plan);
+            paired.frame_rows = options.qwen_pair_frame_rows;
+            paired.first_frame_rows = options.qwen_pair_first_frame_rows;
             paired.output_policy = options.known_prefix_output_policy;
             // Teacher-forced: no headless block, and the serial suffix rows are scored like serial rows.
             paired.all_row_heads = options.teacher_forced_score;

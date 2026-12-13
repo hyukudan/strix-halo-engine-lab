@@ -186,6 +186,64 @@ int main() try {
         std::printf("Qwen 8K v=1 %.0f ms (C=%llu) -> %s\n", q8v1.pipeline_ms, static_cast<unsigned long long>(q8v1.chunks),
             strix::pair::effective_line(q8).c_str());
     }
+    {   // explicit frame schedules (frame_schedule_wall_ms): where a short first frame can and cannot help
+        using namespace strix::pair;
+        const PipelineCost cost{140.0, 0.292, 28.0, 28.0, 0.0019, 0.286};
+        const auto near = [](double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)); };
+        for (const std::uint64_t rows : {8192ULL, 32768ULL, 131072ULL})
+            for (const std::uint32_t chunk : {1024U, 2048U, 4096U, 8192U}) {
+                if (chunk >= rows) continue;
+                const auto frames = frame_schedule(rows, chunk);
+                require(frames.size() == rows / chunk, "uniform schedule: one frame per chunk");
+                require(near(frame_schedule_wall_ms(frames, cost), pipeline_wall_ms(rows, chunk, cost)),
+                    "balanced uniform frames reproduce pipeline_wall_ms");
+            }
+        const auto cut = frame_schedule(32768U, 4096U, 512U);
+        std::uint64_t sum = 0;
+        for (const auto frame : cut) sum += frame;
+        require(cut.size() == 9U && cut.front() == 512U && cut[1] == 4096U && cut.back() == 3584U && sum == 32768U,
+            "a short first frame moves its rows to the last frame");
+        require(frame_schedule(32768U, 4096U, 4096U) == frame_schedule(32768U, 4096U) &&
+            frame_schedule(4096U, 4096U, 512U).size() == 2U && frame_schedule(0U, 4096U).empty() &&
+            frame_schedule(4096U, 0U).empty(), "frame schedule edge cases");
+        const auto uniform = frame_schedule(32768U, 4096U);
+        const double p = cost.fixed_ms + cost.ms_per_row * 4096.0;
+        // balanced: idle is one stage of the largest frame; the short frame only adds one fixed cost
+        require(near(frame_schedule_wall_ms(cut, cost, 0.5) - frame_schedule_wall_ms(uniform, cost, 0.5), 0.5 * cost.fixed_ms),
+            "balanced stages: a short first frame costs half a fixed cost and buys nothing");
+        // stage B critical: wall = stage A of the first frame + all of stage B
+        const double share = 0.375;
+        const double total = 8.0 * p, over = cost.seam_ms + cost.handoff_fixed_ms + cost.handoff_ms_per_row * 32768.0;
+        require(near(frame_schedule_wall_ms(uniform, cost, share), share * p + (1.0 - share) * total + over),
+            "stage B critical: uniform wall");
+        // a 512-row first frame is too short: stage B finishes it and waits for the second frame's stage A
+        const double p512 = cost.fixed_ms + cost.ms_per_row * 512.0, p2048 = cost.fixed_ms + cost.ms_per_row * 2048.0;
+        require(near(frame_schedule_wall_ms(cut, cost, share),
+                share * (p512 + p) + (1.0 - share) * (total + cost.fixed_ms - p512) + over),
+            "stage B critical: too short a first frame moves the wait to the second frame");
+        require(frame_schedule_wall_ms(cut, cost, share) > frame_schedule_wall_ms(uniform, cost, share),
+            "stage B critical: a 512-row first frame loses to uniform frames");
+        const std::array<std::uint32_t, 5> firsts{512U, 1024U, 2048U, 4096U, 8192U};
+        const auto grid = [](std::uint32_t rows) { return rows % 128U == 0U; };
+        const auto even = choose_first_frame(32768U, 4096U, cost, 0.5, firsts, grid);
+        require(even.first == 0U && even.wall_ms == even.uniform_ms, "balanced stages keep uniform frames");
+        const auto b_critical = choose_first_frame(32768U, 4096U, cost, share, firsts, grid);
+        require(b_critical.first == 2048U && b_critical.wall_ms < b_critical.uniform_ms &&
+            near(b_critical.uniform_ms - b_critical.wall_ms, (1.0 - 2.0 * share) * p2048 - (1.0 - share) * cost.fixed_ms),
+            "stage B critical: the first frame nearest share_a / (1 - share_a) of a chunk wins");
+        require((b_critical.uniform_ms - b_critical.wall_ms) / b_critical.uniform_ms < 0.02,
+            "stage B critical at 3:5: the gain is under 2% of the wall");
+        const auto a_critical = choose_first_frame(32768U, 4096U, cost, 0.625, firsts, grid);
+        require(a_critical.first == 2048U &&
+            near(a_critical.uniform_ms - a_critical.wall_ms, (2.0 * 0.625 - 1.0) * p2048 - 0.625 * cost.fixed_ms),
+            "stage A critical: the mirror image, through the 2,048-row last frame the first one leaves");
+        require(choose_first_frame(32768U, 4096U, cost, share, firsts, [](std::uint32_t rows) { return rows == 1024U; }).first == 1024U,
+            "the engine's block rule filters candidates");
+        PipelineCost needs_gain = cost;
+        needs_gain.min_gain = 1.0e6;
+        require(choose_first_frame(32768U, 4096U, needs_gain, share, firsts, grid).first == 0U, "min_gain holds the uniform schedule");
+        require(frame_schedule_wall_ms({}, cost) == 0.0 && frame_schedule_wall_ms(uniform, cost, 0.0) == 0.0, "degenerate inputs");
+    }
     std::puts("PASS: pair regime selection and stage balance");
     return 0;
 } catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
