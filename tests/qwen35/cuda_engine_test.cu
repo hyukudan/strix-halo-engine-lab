@@ -4,6 +4,7 @@
 //  3. MTP: rows in one call == rows one at a time
 //  --kv8fed: decode_attn8 verify fed (forward_rows_fed) == unfed (forward_rows) after a big prefill (bounded ticket)
 //  --kv8tree: tree / serial bitwise logits and hidden over one e4m3 KV reader (bounded ticket)
+//  --kv8reset: a large FP8 append after reset and a BF16 window must match a fresh engine
 // Home: specific (qwen35 engine test).
 #include <algorithm>
 #include <cmath>
@@ -165,6 +166,51 @@ static Verify read_window(q::CudaEngine& E, const q::RowsOut& o, std::uint32_t r
     E.read_top(o, rows, v.top.data());
     return v;
 }
+static int kv8reset() {
+    q::EngineOptions opt;
+    opt.max_positions = 512;
+    opt.prefill_chunk = 128;
+    opt.prefill_arith = q::PrefillArith::flash;
+    opt.prefill_attn8 = true;
+    opt.quiet = true;
+    auto cfg = small_cfg();
+    cfg.gdn_value_heads = 16;
+    std::mt19937 rng(3921);
+    std::vector<std::uint32_t> ids(384);
+    for (auto& id : ids) id = rng() % cfg.vocab;
+    for (const bool decode8 : {false, true}) {
+        opt.decode_attn8 = decode8;
+        auto reused = q::CudaEngine::synthetic(cfg, q::PackFormat::bf16, opt, 7);
+        CHECK(reused->prefill_is_big(), "kv8reset: requires large prefill");
+        for (const bool graphs : {false, true}) {
+            auto fresh = q::CudaEngine::synthetic(cfg, q::PackFormat::bf16, opt, 7);
+            reused->reset();
+            reused->prefill(ids.data(), 128, q::LogitRows::none);
+            auto append = [&](q::CudaEngine& e) {
+                e.set_graphs(graphs);
+                e.reset();
+                e.forward_rows(ids.data() + 128, 16, q::LogitRows::none);
+                e.commit(8);
+                e.forward_rows(ids.data() + 144, 8, q::LogitRows::none);
+                e.commit(0);
+                const auto o = e.prefill(ids.data() + 152, 131, q::LogitRows::last);
+                auto result = read_window(e, o, 1);
+                const auto next = read_window(e, e.forward_rows(ids.data() + 283, 8, q::LogitRows::all), 8);
+                result.logits.insert(result.logits.end(), next.logits.begin(), next.logits.end());
+                result.top.insert(result.top.end(), next.top.begin(), next.top.end());
+                return result;
+            };
+            const auto ref = append(*fresh);
+            const auto got = append(*reused);
+            CHECK(std::all_of(ref.logits.begin(), ref.logits.end(), [](float x) { return std::isfinite(x); }) &&
+                      same(got.logits, ref.logits) && got.top == ref.top,
+                  "kv8reset: stale prefix after reset (graphs=%d, decode8=%d)", graphs, decode8);
+        }
+    }
+    std::printf(g_fail ? "kv8reset: FAILED (%d)\n" : "kv8reset: PASS\n", g_fail);
+    return g_fail ? 1 : 0;
+}
+
 static int kv8fed() {
     if (!strix::cuda_core::dense_big_fast8_supported()) {
         std::printf("kv8fed: SKIP (this build has no FAST8 e4m3 tensor-core kernels)\n");
@@ -268,6 +314,7 @@ static int kv8tree() {
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--kv8reset") == 0) return kv8reset();
     if (argc > 1 && std::strcmp(argv[1], "--kv8tree") == 0) return kv8tree();
     if (argc > 1 && std::strcmp(argv[1], "--kv8fed") == 0) return kv8fed();
     // variants: 0 bf16, 1 q8_0, 2 nvfp4 onfly (all 2-D incl. lm_head, ssm beta/alpha, multi launches), 3 nvfp4 onfly lm_head bf16
