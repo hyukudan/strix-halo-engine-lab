@@ -135,6 +135,9 @@ SITE_TIERS = {
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
     "STRIX_MOE_WINDOW_SINGLETON": "exact",
     "STRIX_QPF2K_MOE_FUSED_INJECT": "exact",
+    # docs/optimizations.md (router overlap): the router's own launches on the owner's side stream beside the layer's
+    # shared expert; same kernels, arguments and buffers, joined before the first reader of the routes.
+    "STRIX_QPF2K_ROUTER_OVERLAP": "exact",
     "STRIX_LM_HEAD_COHORT_ONE_PASS": "exact",
     "STRIX_LM_HEAD_COHORT_A8_WMMA": "fast",
     "STRIX_HC_COHORT_WMMA": "fast",
