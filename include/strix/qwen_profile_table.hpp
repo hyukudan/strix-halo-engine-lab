@@ -119,10 +119,11 @@ inline constexpr Lever table[] = {
     {.name = "moe_kquant_bf16_activation", .env = "STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION",
      .option = "--prefill-moe-kquant-bf16-activation", .value = {}, .builtin = "0", .kind = Kind::bit_changing,
      .ready = {true, false, true, false}, .runnable = {false, false, false, true},
-     .target = "compact BF16 SwiGLU rows and BF16 code-scale down", .off = "0",
-     .source = "opt-in TURBO K-quant grouped prefill; slower at 8K and 32K; gate v2 pending",
+     .target = "compact BF16 SwiGLU rows; 1 = BF16 code-scale down, 2 = DA16 FP16 product down", .off = "0",
+     .source = "opt-in TURBO K-quant grouped prefill; 1 is slower at 8K and 32K; 2 device timing pending; gate v2 pending",
      .omit_builtin_fingerprint = true,
-     .identity = {{{"0", "v1"}, {"1", "moe-kquant-bf16-activation-v1"}}}, .omit_builtin_ladder = true},
+     .identity = {{{"0", "v1"}, {"1", "moe-kquant-bf16-activation-v1"}, {"2", "moe-kquant-bf16-activation-da16-v2"}}},
+     .omit_builtin_ladder = true},
     // TURBO default through the shared capability resolver (qwen_lever::prompt_hc_requests; the row exports nothing,
     // so an unset env keeps that default and =0 turns it off): the incumbent HC arithmetic in one schedule, UD TURBO
     // 8K 2666 -> ~2550 ms with the same logits hash as its control (k-tkc3 12-07). FAST takes it by default only where

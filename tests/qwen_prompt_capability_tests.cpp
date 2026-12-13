@@ -1355,6 +1355,20 @@ int main() try {
                 (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(base)) == enabled &&
                 !qwen_lever::prompt_moe_wmma_request_withdrawn(served.options.prompt_moe_wmma_auto_selected, cli.tokens.size()),
                 "compact activation is explicit TURBO with a common CLI/server prompt identity");
+            {   // Value 2: the DA16 form rides the activation bit and carries its own prompt identity.
+                auto da16 = cli;
+                da16.product_profile_inputs.cli.pop_back();
+                da16.product_profile_inputs.cli.emplace_back("moe_kquant_bf16_activation", "2");
+                da16.product_profile = resolve_request_product_profile(da16, da16.tokens.size());
+                const auto resolved = resolve_effective_config({da16, pending, false}, q4, info, file, "other-content", caps, memory);
+                const auto pair2 = numerical_profile_pair(resolved.options);
+                constexpr auto both = activation | kFastPrefillMoeKQuantBf16ActivationDa16;
+                expect(((pair2.fast_components & both) == both) == enabled && (enabled || !(pair2.fast_components & both)) &&
+                    numerical_profile_pair_admitted(pair2) &&
+                    (numerical_profile_pair_identity(pair2) != numerical_profile_pair_identity(pair)) == enabled &&
+                    (numerical_profile_pair_identity(pair2) != numerical_profile_pair_identity(base)) == enabled,
+                    "compact activation value 2 selects the DA16 form with its own prompt identity");
+            }
             cli.prompt_moe_wmma_request = false;
             const auto disabled = resolve_effective_config({cli, pending, false}, q4, info, file, "other-content", caps, memory);
             expect(!(numerical_profile_pair(disabled.options).fast_components & activation),
