@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xc9bd79fdfe714bb5ULL},
+{"CMakeLists.txt", 0xc31ef6b9ed910ab3ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x0fd0fc416943302fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -61,7 +61,7 @@
 {"include/strix/serve/engine.hpp", 0xa240689808876653ULL},
 {"include/strix/serve/fixed_kv_cohort.hpp", 0xf6ec08881cb0e10bULL},
 {"include/strix/serve/forward_graphs.hpp", 0x12304266c36a93a4ULL},
-{"include/strix/serve/logit_transform_selection.hpp", 0xeb2c873410b2a365ULL},
+{"include/strix/serve/logit_transform_selection.hpp", 0x0d61e977cae48bdbULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x4cdb4dca71e14207ULL},
 {"include/strix/serve/prefill_group.hpp", 0x239cfd1d8f8bdce4ULL},
@@ -139,7 +139,7 @@
 {"include/strix/spec/verify/greedy_prefix.hpp", 0x38e6be011c9db480ULL},
 {"include/strix/spec/verify/linear_verify_step.hpp", 0xc21d57177066446fULL},
 {"include/strix/spec/verify/pair_round.hpp", 0xafa0f2d62002ad7fULL},
-{"include/strix/token_penalties.hpp", 0x7a09cfb9b8a4d711ULL},
+{"include/strix/token_penalties.hpp", 0xaa487e33a4ad5b8eULL},
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},
 {"models/minimax-m3.1-flash.toml", 0xc03c593ac2ac7c5eULL},
 {"src/bp_codec.cpp", 0x6fec1b9e2b5f27deULL},
@@ -338,8 +338,6 @@
 {"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0x51d12d9cdcbcb843ULL},
 {"src/moe_core/hip_moe_gsq_weights.inc", 0xd960fad228155111ULL},
 {"src/moe_core/hip_moe_gsq_wmma_prefill.inc", 0xd7cc6706983edc5dULL},
-{"src/moe_core/hip_moe_prefill_core2.inc", 0xf712a113feeaac96ULL},
-{"src/moe_core/hip_moe_prefill_da16.inc", 0x82425800702a4bf9ULL},
 {"src/moe_core/hip_moe_lockstep.inc", 0xab741b8174d5b1a6ULL},
 {"src/moe_core/hip_moe_lockstep_a8.inc", 0xdc65b12e49657940ULL},
 {"src/moe_core/hip_moe_prefill_core2.inc", 0xf712a113feeaac96ULL},
@@ -397,6 +395,7 @@
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/slot_sum.hpp", 0x264a844039b8c775ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
+{"src/moe_core/swiglu_h_tiles.hpp", 0x82970088829256acULL},
 {"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
 {"src/serve/adaptive_cluster.cpp", 0xcd56e84e0ae8b154ULL},
 {"src/serve/cluster_handoff.cpp", 0x8e3c783c11996b3fULL},

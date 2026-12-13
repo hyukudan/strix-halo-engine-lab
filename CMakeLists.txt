@@ -1801,6 +1801,7 @@ if(BUILD_TESTING)
     # SwiGLU h epilogue rules (moe_core/swiglu_h_tiles.hpp): LDS max |h| table = per-group atomicMax word; FP16 h rescale.
     add_executable(strix-swiglu-h-tiles-host-test tests/moe_core/swiglu_h_tiles_host_test.cpp)
     target_include_directories(strix-swiglu-h-tiles-host-test PRIVATE src)
+    target_compile_features(strix-swiglu-h-tiles-host-test PRIVATE cxx_std_20)
     target_compile_options(strix-swiglu-h-tiles-host-test PRIVATE -ffp-contract=off)
     strix_target_warnings(strix-swiglu-h-tiles-host-test)
     add_test(NAME strix-swiglu-h-tiles-host-test COMMAND strix-swiglu-h-tiles-host-test)
