@@ -4303,8 +4303,10 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         prefill_tap_plain()=tap;
         try {
             const int form=compact_activation?kquant_bf16_activation_form:code_operand?kquant_bf16_code_form:3;
-            if(rot_lut)detail::enqueue_prefill_rot_lut(rq,v,n,p.hidden,*p.rot_lut,stream);
-            else enqueue_prefill(rq,v,n,p.hidden,p.gate,p.up,p.down_type,p.down,stream,form,{},tap?nullptr:p.w4a4);
+            // The clear rows are never read on these passes (moe_prompt_pass::prologue_clear_words): no zero fill.
+            const unsigned clear_words=moe_prompt_pass::prologue_clear_words(p.hidden,p.down_type,rot_lut);
+            if(rot_lut)detail::enqueue_prefill_rot_lut(rq,v,n,clear_words,*p.rot_lut,stream);
+            else enqueue_prefill(rq,v,n,clear_words,p.gate,p.up,p.down_type,p.down,stream,form,{},tap?nullptr:p.w4a4);
         }
         catch(...) { prefill_tap_plain()=false; throw; }
         prefill_tap_plain()=false;

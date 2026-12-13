@@ -7533,7 +7533,8 @@ static int run_decode_entry(
                             auto* device = reinterpret_cast<void*>(views[index].second.address + offset);
                             pair_staging->copy_device(save, device, data);
                         }
-                    }, [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
+                    }, strix::qwen_pp::handoff_checksum(pair_crc_elided,
+                        [](std::span<const std::byte> data) { return strix::dist::crc32c(data); }),
                     [&] { pair_abort("pair handoff state transfer failed"); }, pair_geometry.layers);
                 check_hip(hipDeviceSynchronize(), "pair handoff installed state fence");
                 // Rank 1 digests only the state it computed: one dump per owned run (v > 1 owns several; v = 1 one run

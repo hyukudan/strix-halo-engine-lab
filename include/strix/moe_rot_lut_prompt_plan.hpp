@@ -30,6 +30,7 @@
 #include "strix/weight/formats/rot_lut_fp16_register.hpp"
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace strix::moe_rot_lut_prompt {
@@ -108,6 +109,14 @@ struct Decision {
     if (!rows_admitted(s.rows)) return {false, "a step outside the envelope's row contract"};
     if (s.route_prune) return {false, "route prune"};
     return {true, nullptr};
+}
+// The scope facts a closed-lookup decline carries in its strix-decline/v1 row (empty for every other decline), so a
+// device receipt names which reference scope held the rows: the suspension depth of the thread, the depth a prompt
+// walk declared (-1: none) and the calibration tap.
+[[nodiscard]] inline std::string scope_suffix(const Scope& s) {
+    if (lookup_open(s)) return {};
+    return " (suspend_depth=" + std::to_string(s.suspend_depth) + " walk_depth=" + std::to_string(s.walk_depth) +
+           " tap=" + (s.tap ? "1" : "0") + ")";
 }
 
 // The envelope scratch is reserved once at setup for the slot layout of the run. The pack pass writes FP32 slot
