@@ -1902,6 +1902,14 @@ void bind_mixed_service(CohortConfig& config, MixedServicePieces pieces, PromptP
     config.trace_steps = config.trace_steps || env_flag_default_off("STRIX_SERVE_STEP_TRACE");
 }
 
+void bind_solo_prefill(CohortConfig& config, const SoloPrefill& policy) {
+    const auto slice = std::min<std::uint64_t>(std::max<std::uint64_t>(policy.prompt_slice(), 1U), UINT32_MAX);
+    config.prompt_slice = static_cast<std::uint32_t>(slice);
+    config.prompt_slice_decoding = 0U;
+    if (policy.binds())
+        bind_mixed_service(config, {policy.interleave_rows, config.prompt_share}, policy.piece_rule(), slice);
+}
+
 std::uint64_t CohortDecoder::piece_rows(Lane& l, std::uint64_t want, std::uint32_t full_slice, bool bounded,
                                         bool priced, bool& over, bool fixed) {
     over = false;
