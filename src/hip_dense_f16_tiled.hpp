@@ -229,8 +229,9 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     constexpr unsigned Probe = ProbeIn == 5U ? 3U : ProbeIn == 4U ? 0U : ProbeIn;
     constexpr bool NoStores = ProbeIn >= 4U;
     constexpr bool TileEpilogue = requires { Site::dense_epilogue_rows; };
+    // Tile epilogues bind 128-row blocks at BN 128 (narrow) and the incumbent 256-row block at BN 256 (wide).
     constexpr unsigned BM = [] {
-        if constexpr (TileEpilogue) return Site::dense_epilogue_rows;
+        if constexpr (TileEpilogue && BN != 256U) return Site::dense_epilogue_rows;
         else return kBM;
     }();
     using TS = TileShape<BN, BM>;
@@ -545,7 +546,48 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
     }
     // Recompute the Wave32 lane after the last barrier to release the thread index during K.
     const unsigned output_lane = PairRows ? __builtin_amdgcn_mbcnt_lo(~0U, 0U) : lane;
-    if constexpr (TileEpilogue) {
+    if constexpr (TileEpilogue && BN == 256U) {
+        // Wide tile epilogue (gdn_projection_tile::wide_block): the block is all q|k|v heads or all z. q|k|v: pack the
+        // accumulators to the site's BF16 bits first (64 VGPRs instead of 128 FP32 across the passes), then per head
+        // its waves stage BM x Cols bits into the dead K-loop arena and every wave runs the site's finish over that
+        // head. z blocks fall through to the vector store below. No LDS beyond the K-loop stages.
+        static_assert(ProbeIn == 0U && !CodeScale && MT == kMT && WM == kWM);
+        constexpr unsigned Cols = Site::dense_epilogue_cols, Heads = BN / Cols, HeadWaves = WavesN / Heads;
+        static_assert(Heads * Cols == BN && HeadWaves * kWN == Cols && BM * Cols <= 2U * StageH);
+        if (site.stages_tile(n0)) {
+            auto* image = reinterpret_cast<std::uint16_t*>(lds);
+            unsigned bits[MT][kNT][4];
+#pragma unroll
+            for (unsigned t = 0; t < MT; ++t)
+#pragma unroll
+                for (unsigned u = 0; u < kNT; ++u)
+#pragma unroll
+                    for (unsigned e = 0; e < 8U; e += 2U)
+                        bits[t][u][e / 2U] = static_cast<unsigned>(site.tile_bits(acc[t][u][e])) |
+                            static_cast<unsigned>(site.tile_bits(acc[t][u][e + 1U])) << 16U;
+#pragma unroll
+            for (unsigned h = 0; h < Heads; ++h) {
+                // The last stage barrier (or the previous head's) retires every reader of the arena.
+                if (wn / HeadWaves == h) {
+#pragma unroll
+                    for (unsigned t = 0; t < MT; ++t)
+#pragma unroll
+                        for (unsigned u = 0; u < kNT; ++u) {
+                            const unsigned col = wn % HeadWaves * kWN + 16U * u + output_lane % 16U;
+#pragma unroll
+                            for (unsigned e = 0; e < 8U; ++e) {
+                                const unsigned row = wm * WM + 16U * t + 2U * e + output_lane / 16U;
+                                image[row * Cols + col] = static_cast<std::uint16_t>(bits[t][u][e / 2U] >> (16U * (e % 2U)));
+                            }
+                        }
+                }
+                lds_barrier();
+                site.template finish<Cols, Threads, BM>(image, m0, n0 + h * Cols, rows);
+                if (h + 1U < Heads) lds_barrier();
+            }
+            return;
+        }
+    } else if constexpr (TileEpilogue) {
         static_assert(ProbeIn == 0U && BM == Site::dense_epilogue_rows && BM * BN <= 2U * StageH);
         // The last stage barrier retires every A/B read before the epilogue reuses LDS.
         auto* image = reinterpret_cast<std::uint16_t*>(lds);
@@ -566,7 +608,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(1, TileShape<BN>::threads)
         }
         return;
     }
-    if constexpr (requires { Site::dense_vector_epilogue; } && !NoStores) {
+    if constexpr ((requires { Site::dense_vector_epilogue; } || (TileEpilogue && BN == 256U)) && !NoStores) {
         // Reuse the dead A/B LDS arena. Each wave scatters a 16x64 FP32
         // accumulator strip, then reads four adjacent output columns per lane.
         // XOR the low row bit into column bit 4 to avoid two-way LDS conflicts.
@@ -1050,21 +1092,43 @@ void launch_prefill_operand(const Site& site, std::uint32_t rows, hipStream_t st
     else launch(site, rows, stream, any_order);
 }
 
-// Block epilogues bind their row span and keep the site's input staging mode.
+// Block epilogues keep the site's input staging mode. Wide (the site's wide_block(form, ...) admits the form the plain
+// projection would run, 3 or 4): the incumbent 256 x 256 block, Lean / pinned as launch_projection binds form 4.
+// Otherwise the narrow block: Site::dense_epilogue_rows x 128. Same values either way.
 template <class Site>
 void launch_tile_epilogue(const Site& site, std::uint32_t rows, hipStream_t stream) {
+    const unsigned mode = mode_of(site);
+    unsigned form_id = form<Site>(mode);
+    if (form_id == 4U && site.width > strix::projection_role::kF16Form4MaxWidth && !lean_site<Site>()) form_id = 3U;
+    if (form_id == 4U && mode == kPre && !wmma_pin()) form_id = 3U;  // unpinned scratch-A + vector store spills
+    const bool wide = [&] {
+        if constexpr (requires(const Site& s) { s.wide_block(0U); }) return site.wide_block(form_id);
+        else return false;
+    }();
     constexpr unsigned BM = Site::dense_epilogue_rows;
     using Shape = TileShape<kBN, BM>;
-    const auto tiles = ((rows + BM - 1U) / BM) * ((site.outputs + kBN - 1U) / kBN);
-    const unsigned mode = mode_of(site);
+    const auto block_rows = wide ? kBM : BM, block_cols = wide ? 256U : kBN;
+    const auto tiles = ((rows + block_rows - 1U) / block_rows) * ((site.outputs + block_cols - 1U) / block_cols);
     auto* overflow = dense_f16_overflow_counter();
+    static const bool trace = strix::envcfg::flag("STRIX_QPF2K_DENSE_TRACE", false);
+    static std::atomic<bool> witnessed{false};
+    if (trace && !witnessed.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "qpf2k dense tile epilogue: rows %u width %u outputs %u form %u %s block %ux%u tiles %u\n", rows,
+            site.width, site.outputs, form_id, wide ? "wide" : "narrow", block_rows, block_cols, tiles);
     const auto project = [&]<unsigned Mode>(const _Float16* input) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_kernel<Site, Mode>),
-            dim3(tiles), dim3(Shape::threads), 0, stream, site, rows, input, raster(Mode), overflow);
+        const auto go = [&](auto kernel, unsigned threads) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(tiles), dim3(threads), 0, stream, site, rows, input, raster(Mode), overflow);
+        };
+        if (!wide) go(project_kernel<Site, Mode>, Shape::threads);
+        else if constexpr (Mode == kF32) go(project_kernel<Site, Mode, 0U, 256U>, 512U);
+        else if (form_id == 3U) go(project_kernel<Site, Mode, 0U, 256U>, 512U);
+        else if (Mode == kPre || wmma_pin()) go(project_kernel<Site, Mode, 0U, 256U, true, true>, 512U);
+        else go(project_kernel<Site, Mode, 0U, 256U, true>, 512U);
     };
     if constexpr (sizeof(typename Site::Input) == 4U) project.template operator()<kF32>(nullptr);
     else if (mode == kPre) {
-        const auto padded_rows = (static_cast<std::uint64_t>(rows) + BM - 1U) / BM * BM;
+        // FP16-scratch A stages whole blocks unclamped: pad to the block that runs.
+        const auto padded_rows = (static_cast<std::uint64_t>(rows) + block_rows - 1U) / block_rows * block_rows;
         auto* input = scratch(stream, padded_rows * scratch_pitch(site.width));
         const auto groups = static_cast<std::uint64_t>(rows) * (site.width / 8U);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(convert_kernel<Site>),

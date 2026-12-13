@@ -2154,10 +2154,17 @@ void gdn_prefill_norm_rows_kernel(GdnPrefillRows rows, std::uint32_t count, std:
 #include "hip_gdn_qpf2k_prefill.inc"
 #include "hip_gdn_fp16_chunk.inc"
 
-// Tile epilogue for the compact FAST chunk route. A column tile is exactly one
-// head; the waves use the same four channels per lane as chunk preparation.
+// Tile epilogue for the compact FAST chunk route. A head is 128 columns; the waves use the same four channels per lane
+// as chunk preparation. Two block shapes (src/hip_dense_f16_tiled.hpp project_kernel, launch_tile_epilogue):
+//   wide (default, gdn_projection_tile::wide_block): the plain BF16 projection's own 256 x 256 form 3 / 4 block. q|k|v
+//     blocks pack their accumulators to BF16 (tile_bits), stage one head of 256 rows (64 KiB, the dead K-loop arena)
+//     per pass and run finish over both 128-row projection tiles; z blocks take the vector store (store4).
+//   narrow: one 128 x 128 block per projection tile and head (stage(), scalar z stores); the BF16 code epoch and
+//     STRIX_QPF2K_DENSE_FORM 0..2 keep it.
+// Both store the same BF16 values: every output keeps its K16 accumulation order whatever block it lands in.
 struct GdnInputConvTileSite : GdnInputTiled16Site {
     static constexpr unsigned dense_epilogue_rows = gdn_fp16_chunk::projection_tile::rows;
+    static constexpr unsigned dense_epilogue_cols = gdn_fp16_chunk::kD;
     gdn_fp16_chunk::Scratch scratch;
     std::uint16_t* edges;
     const void* weights;
@@ -2166,36 +2173,58 @@ struct GdnInputConvTileSite : GdnInputTiled16Site {
     float epsilon;
 
     __device__ bool stages_tile(unsigned col) const { return col < z_offset; }
+    __device__ std::uint16_t tile_bits(float value) const { return float_to_bf16(value); }
 
     template <unsigned Cols>
     __device__ __forceinline__ void stage(std::uint16_t* image, unsigned first, unsigned col0, unsigned count,
         unsigned row, unsigned col, float value) const {
         if (first + row >= count) return;
-        const auto bits = float_to_bf16(value);
+        const auto bits = tile_bits(value);
         if (stages_tile(col0)) image[row * Cols + col] = bits;
         else output[static_cast<std::uint64_t>(first + row) * output_stride + col0 + col - z_offset] = bits;
     }
+    // Wide z blocks: outputs out .. out + 3 (all z, out >= z_offset) of row r; output holds z rows only.
+    __device__ void store4(std::uint32_t out, std::uint32_t r, q8_rows::tiled::f4 value) const {
+        q8_rows::tiled::store4_u16(output + r * output_stride + (out - z_offset), tile_bits(value.x), tile_bits(value.y),
+            tile_bits(value.z), tile_bits(value.w));
+    }
+    bool vector_z_supported() const {
+        return reinterpret_cast<std::uintptr_t>(output) % 8U == 0U && output_stride % 4U == 0U && outputs % 4U == 0U &&
+            z_offset % 4U == 0U;
+    }
+    // launch_tile_epilogue: the plain projection's form `form` as the conv tile's block.
+    bool wide_block(unsigned form) const {
+        return gdn_fp16_chunk::projection_tile::wide_block(form, z_offset, outputs, vector_z_supported());
+    }
 
-    template <unsigned Cols, unsigned Threads>
+    // image: Rows x Cols BF16 values of head col0 / kD for call rows first .. first + Rows - 1 (Rows / 128 projection
+    // tiles; rows past count are never read).
+    template <unsigned Cols, unsigned Threads, unsigned Rows = gdn_fp16_chunk::projection_tile::rows>
     __device__ __forceinline__ void finish(const std::uint16_t* image, unsigned first, unsigned col0, unsigned count) const {
         using namespace gdn_fp16_chunk;
-        static_assert(Cols == kD && projection_tile::rows % (Threads / 32U) == 0U);
-        constexpr unsigned span = projection_tile::rows / (Threads / 32U);
-        const unsigned tile_rows = projection_tile::size(count, first);
-        for (unsigned i = threadIdx.x; i < projection_tile::slots * Cols; i += Threads) {
-            const unsigned row = projection_tile::edge_row(tile_rows, i / Cols), col = i % Cols;
+        constexpr unsigned tile = projection_tile::rows, edge_items = projection_tile::slots * Cols;
+        static_assert(Cols == kD && projection_tile::block_fits(Rows, Cols, Cols, Threads / 32U, 2U * Rows * Cols));
+        for (unsigned i = threadIdx.x; i < Rows / tile * edge_items; i += Threads) {
+            const unsigned sub = i / edge_items, col = i % Cols;
+            const auto tile_first = static_cast<std::uint64_t>(first) + sub * tile;
+            if (tile_first >= count) continue;
+            const unsigned tile_rows = projection_tile::size(count, static_cast<std::uint32_t>(tile_first));
+            const unsigned row = projection_tile::edge_row(tile_rows, i % edge_items / Cols);
             if (row < tile_rows)
-                edges[projection_tile::edge_index(count, first + row) * z_offset + col0 + col] = image[row * Cols + col];
+                edges[projection_tile::edge_index(count, static_cast<std::uint32_t>(tile_first) + row) * z_offset + col0 + col] =
+                    image[(sub * tile + row) * Cols + col];
         }
 
-        const unsigned wave_first = threadIdx.x / 32U * span, lane = threadIdx.x % 32U;
-        const unsigned begin = max(wave_first, projection_tile::carry), end = min(wave_first + span, tile_rows);
+        const unsigned lane = threadIdx.x % 32U;
+        const auto span = projection_tile::wave_rows(count, first, Rows, Threads / 32U, threadIdx.x / 32U);
+        const unsigned begin = span.begin, end = span.end;
         if (begin >= end) return;
+        image += (span.tile_first - first) * Cols;  // this wave's projection tile
         const unsigned head = col0 / kD;
         const bool is_q = head < key_heads, is_v = head >= 2U * key_heads;
         const unsigned head_index = is_q ? head : is_v ? head - 2U * key_heads : head - key_heads;
         const auto rows_p = chunk_plan::padded_rows(count, scratch.chunk_rows);
-        const auto row_base = (head_index * rows_p + first) * kD;
+        const auto row_base = (head_index * rows_p + span.tile_first) * kD;
         float w4[4][kGdnRowSpanKernel], x[3][4];
 #pragma unroll
         for (unsigned p = 0; p < 4U; ++p) {

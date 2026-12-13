@@ -96,6 +96,52 @@ void check_projection_tiles() {
     check(detects_bad_border, "dropping the preceding rows changes the convolution at a tile border");
 }
 
+// Block shapes of the projection's tile epilogue: the wide 256 x 256 block (16 waves, 64 KiB K-loop arena) holds two
+// projection tiles and two heads; its waves convolve every non-carry row exactly once, as the narrow 128 x 128 block's.
+void check_projection_blocks() {
+    namespace tile = recur::gdn_projection_tile;
+    check(tile::block_fits(256U, 256U, kD, 16U, 65536U) && tile::block_fits(128U, 128U, kD, 8U, 40960U),
+        "wide (256 x 256, 16 waves, 64 KiB) and narrow (128 x 128, 8 waves) blocks fit their K-loop arena");
+    check(!tile::block_fits(256U, 256U, kD, 16U, 65535U) && !tile::block_fits(256U, 256U, kD, 12U, 65536U) &&
+        !tile::block_fits(192U, 256U, kD, 16U, 65536U) && !tile::block_fits(256U, 192U, kD, 16U, 65536U) &&
+        !tile::block_fits(256U, 256U, kD, 1U, 65536U),
+        "a head image beyond the arena, a ragged wave span, a partial projection tile or a span over two tiles is refused");
+    // Qwen4-35B-A3B: 16 key heads, 32 value heads of 128 (q|k|v 8192 columns, z 4096).
+    constexpr std::uint32_t qkv = (2U * 16U + 32U) * kD, z = 32U * kD;
+    check(tile::wide_block(4U, qkv, qkv + z, true) && tile::wide_block(3U, qkv, qkv + z, true) &&
+        tile::wide_block(4U, qkv, qkv, false),
+        "forms 3 / 4 take the wide block for the coupled q|k|v|z and the decoupled q|k|v launches");
+    check(!tile::wide_block(4U, qkv, qkv + z, false) && !tile::wide_block(0U, qkv, qkv + z, true) &&
+        !tile::wide_block(1U, qkv, qkv + z, true) && !tile::wide_block(4U, (2U * 16U + 31U) * kD, qkv + z, true) &&
+        !tile::wide_block(4U, 0U, z, true) && !tile::wide_block(4U, qkv + z, qkv, true),
+        "no vector z store, forms 0..2, q|k|v off the 256-column grid or an empty / oversized q|k|v keeps the narrow block");
+
+    const auto cover = [](std::uint32_t count, unsigned block_rows, unsigned waves, std::vector<unsigned>& hits) {
+        hits.assign(count, 0U);
+        bool inside = true;
+        for (std::uint32_t first = 0; first < count; first += block_rows)
+            for (unsigned wave = 0; wave < waves; ++wave) {
+                const auto span = tile::wave_rows(count, first, block_rows, waves, wave);
+                inside &= span.begin <= span.end && span.end <= tile::rows && span.tile_first % tile::rows == 0U &&
+                    span.tile_first >= first && span.tile_first < first + block_rows;
+                for (unsigned row = span.begin; row < span.end; ++row)
+                    if (span.tile_first + row < count) ++hits[span.tile_first + row];
+                    else inside = false;
+            }
+        return inside;
+    };
+    bool exact = true, same_rows = true;
+    std::vector<unsigned> wide, narrow;
+    for (const std::uint32_t count : {1U, 3U, 4U, 17U, 127U, 128U, 129U, 131U, 255U, 256U, 257U, 259U, 384U, 385U, 1000U, 4096U}) {
+        exact &= cover(count, 256U, 16U, wide) && cover(count, 128U, 8U, narrow);
+        for (std::uint32_t row = 0; row < count; ++row)
+            exact &= wide[row] == (row % tile::rows >= tile::carry ? 1U : 0U);
+        same_rows &= wide == narrow;
+    }
+    check(exact, "wide-block waves convolve every row past a tile's carry exactly once, inside their own tile");
+    check(same_rows, "wide and narrow blocks convolve the same rows");
+}
+
 void check_prefill_activations() {
     namespace act = strix::gdn_prefill;
     constexpr std::array low_bits{0U, 1U, 0x7fffU, 0x8000U, 0x8001U, 0xffffU};
@@ -267,6 +313,7 @@ void window_step(std::vector<float>& state, const Row& r, float* out) {
 
 int main() {
     check_projection_tiles();
+    check_projection_blocks();
     check_prefill_activations();
     std::mt19937 rng(20261122U);
     std::normal_distribution<float> normal(0.0F, 1.0F);

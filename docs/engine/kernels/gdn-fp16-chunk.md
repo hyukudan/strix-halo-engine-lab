@@ -126,6 +126,13 @@ C64 joins two wave32 gate prefixes, keeps the unfactored decay expression and so
 The state-cast and update boundaries are at multiples of 64. T/P stores only the ten causal 16×16 panels per matrix.
 The scan consumes V and Z where used and reuses the Q/K region for T/P and then O. The optional
 `STRIX_QPF2K_GDN_PROJECTION_CONV=1` projection epilogue uses the same padded scratch geometry as preparation and scan.
+Its projection runs the same block as the plain BF16 input projection (`launch_tile_epilogue`, wide block): 256 x 256
+outputs, 16 waves, form 4 Lean/pinned (form 3 above the form-4 K cap). A q|k|v block packs its accumulators to BF16,
+stages one 256-row head at a time into the dead K-loop LDS arena (64 KiB, no extra LDS) and convolves both 128-row
+projection tiles. z blocks use the vector store. Until this change the tile epilogue forced 128 x 128 blocks, 8 waves,
+not Lean, with scalar z stores. That doubled the B dequantization and the staged bytes per FLOP, and it measured -4.1 %
+on Qwen4 32K TURBO (8,685.5 -> 9,053.0 ms, same SHA). The narrow block remains for the BF16 code epoch and for
+`STRIX_QPF2K_DENSE_FORM` 0..2. `STRIX_QPF2K_DENSE_TRACE=1` prints the chosen block once.
 
 The `strix-hip-gdn-fp16-chunk-c64-tests` CTest case covers the FP64 recurrence screen, all 64 tail lengths, reset
 and tiny-decay boundaries, both state layouts, a BF16 matrix, FP32 and BF16 input rows, and 64-aligned split identity.
