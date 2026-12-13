@@ -5,6 +5,7 @@
 // receipt (argv + env, tests/fixtures/minimax_production_receipt.txt), serve's routed default is checked separately, every off switch restores its item's former
 // value, STRIX_MM_BASELINE=1 restores all of them, and apply() exports what --print-effective-config prints.
 #include "minimax/engine/mm_defaults.hpp"
+#include "minimax/engine/mm_fast_i4.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/dist/transport_spec.hpp"
 #include "strix/minimax/model_assets.hpp"
@@ -1590,6 +1591,45 @@ void test_unbound_levers() {
     check(threw, "unbound levers: the effective config refuses as the launch does");
 }
 
+static void test_rotated_w4a4() {
+    using strix::minimax::engine::fast_i4::RotatedW4a4;
+    for (const auto* tier : {"fast", "turbo"}) {
+        EnvMap off{{md::kProductProfileEnv, tier}, {"STRIX_MM_FAST_PREFILL", "0"}};
+        auto on = off;
+        on["STRIX_MOE_EXPERT_GEMM"] = "w4a4";
+        const auto p = md::prefill_policy(lookup(on));
+        const RotatedW4a4 arm{p.rotated_w4a4};
+        check(!p.fast_i4 && !md::prefill_policy(lookup(off)).rotated_w4a4, "rotated W4A4 is explicit and separate from fast_i4");
+        for (unsigned l = 0; l < 60; ++l) {
+            const bool a4 = l >= 4 && l <= 58;
+            check(arm.layer(l) == a4 && arm.runs(l, 4096) == a4 && arm.runs(l, 9) == a4 && !arm.runs(l, 8),
+                  "rotated W4A4 model mask and row boundary");
+        }
+        const auto r = md::profile_resolution(lookup(on));
+        check(r.find("moe_expert_gemm") && r.find("moe_expert_gemm")->value == "w4a4" &&
+                  r.fingerprint() != md::profile_resolution(lookup(off)).fingerprint(), "rotated W4A4 rank agreement");
+        check(md::prefill_identity(lookup(on)).find("minimax-rot-w4a4-g32-v1") != std::string::npos &&
+                  md::session_cache_identity_fields(lookup(on)) != md::session_cache_identity_fields(lookup(off)),
+              "rotated W4A4 cache isolation");
+        on["STRIX_MOE_EXPERT_GEMM"] = "table";
+        check(md::profile_resolution(lookup(on)).fingerprint() == md::profile_resolution(lookup(off)).fingerprint(),
+              "rotated W4A4 off restores the incumbent");
+    }
+    EnvMap fast{{md::kProductProfileEnv, "fast"}, {"STRIX_MOE_EXPERT_GEMM", "w4a4"}};
+    const auto p = md::prefill_policy(lookup(fast));
+    check(!p.msa_flash && !p.router_wmma, "rotated W4A4 excludes the EXL3-only FAST bundle");
+    for (const auto& [key, value] : EnvMap{{md::kProductProfileEnv, "exact"}, {"STRIX_MM_BASELINE", "1"},
+            {"STRIX_MM_MOE", "off"}, {"STRIX_MM_PREFILL_IDENTITY", "fp32"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"},
+            {"STRIX_MMX_FAKEQ_A4", "1"}, {"STRIX_MOE_W4A4_ARM", "p2"}, {"STRIX_MOE_W4A4_IMAGE", "resident"},
+            {"STRIX_MOE_W4A4_ACT", "plain"}}) {
+        auto bad = fast;
+        bad[key] = value;
+        bool refused = false;
+        try { (void)md::prefill_policy(lookup(bad)); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "rotated W4A4 rejects " + key);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: " << argv[0] << " minimax_production_receipt.txt\n";
@@ -1616,6 +1656,7 @@ int main(int argc, char** argv) {
         test_entry_points_host_defaults();
         test_split_frame();
         test_fast_prefill_profile();
+        test_rotated_w4a4();
         test_fast_product_profile_bundle();
         test_tp2_exchange_format();
         test_xport_format();

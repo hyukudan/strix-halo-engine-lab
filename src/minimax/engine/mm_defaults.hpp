@@ -78,6 +78,7 @@ std::vector<Resolved> resolve(const Lookup& env);  // pure: same order as items(
 struct PrefillPolicy {
     std::map<std::string, std::string> canonical;  // expanded bundle switch and members (strix/fast_profile.hpp)
     bool fast_i4 = false;
+    bool rotated_w4a4 = false;  // streamed g32 expert images, separate from transient g64 fast_i4
     strix::core::LayerSet iu4_layers;
     unsigned msa_flash = 0;                        // 0 exact in-block kernel, 1 one-term BF16, 2 two-term operands
     unsigned msa_flash_requested = 0;              // selected before static execution guards
