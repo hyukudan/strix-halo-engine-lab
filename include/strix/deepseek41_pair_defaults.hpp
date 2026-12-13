@@ -163,14 +163,6 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
 // The drafter seed bound is this R (seed <= R), never a separate literal.
 [[nodiscard]] std::uint32_t replay_rows_from_value(std::string_view value);
 [[nodiscard]] std::uint32_t resolved_replay_rows(const strix::profile::Resolution& resolution);
-// The served device prefill enters the one admission (DevicePrefill::run_full_prompt, the pair prefill CLI's entry)
-// for a fresh whole text prompt run as one piece, whatever the slot count: the band rows then decide as for the CLI.
-// A server with a disk tier (prefix cache directory, session directory) keeps the previous route: the cache namespace
-// does not record the per-request arithmetic, so another process of another tier could restore that state.
-[[nodiscard]] constexpr bool served_full_prompt(std::uint32_t at, std::uint32_t end, std::uint32_t prompt_tokens,
-    bool image_rows, bool disk_state) noexcept {
-    return at == 0U && end == prompt_tokens && !image_rows && !disk_state;
-}
 // The prompt lengths the startup tier's whole-prompt band rows cover (d1_prefill, ladder_rows): FAST and TURBO (which
 // nests FAST) without an explicit or switched-off profile entry, else {0, 0}. Startup facts only: the device, the
 // live lanes and both ranks still decide each request in DevicePrefill::run_full_prompt.
@@ -186,27 +178,36 @@ PromptBand whole_prompt_band(const strix::profile::Resolution& startup);
 [[nodiscard]] constexpr std::uint32_t whole_prompt_capacity(PromptBand band, std::uint32_t context) noexcept {
     return band.max != 0U && band.min <= context ? (band.max < context ? band.max : context) : 0U;
 }
-// The served default piece plan's piece size for a request. A fresh text prompt inside the band that the device
-// prefill can hold (capacity_rows) and that no in-run cache capture cuts runs as ONE piece, the CLI's execution, so
-// served_full_prompt admits it; every other request keeps the default pieces (piece_rows). Without this a 32,768-token
-// prompt split into two 16,384-row pieces and took the exact plan (1,290 tok/s served vs 1,981 on the CLI).
+// A versioned D1 prefix may be resumed only on a single text run. The whole prompt must fit the
+// mirrors. An explicit reach bound can split the run, and parked sessions also contain decoded rows.
+[[nodiscard]] constexpr bool served_d1_prefix(PromptBand band, std::uint32_t prompt_tokens, std::uint32_t capacity,
+    std::uint32_t block, bool inrun, std::uint32_t reach, bool session_disk) noexcept {
+    return band.covers(prompt_tokens) && prompt_tokens <= capacity / 8U * 8U && block != 0U && block % 8U == 0U &&
+           inrun && reach == 0U && !session_disk;
+}
+// A fresh whole prompt or the entire remaining suffix of a D1 prefix. A prefix directory is safe
+// only with the pinned route. The unversioned session disk and virtual image rows stay outside it.
+[[nodiscard]] constexpr bool served_full_prompt(std::uint32_t at, std::uint32_t end, std::uint32_t prompt_tokens,
+    bool image_rows, bool disk_state, bool pinned = false) noexcept {
+    return at < end && end == prompt_tokens && !image_rows && (pinned || (at == 0U && !disk_state));
+}
+// In-run checkpoints widen the decoder cone without cutting a piece. The no-capture planner also
+// uses this limit as an absolute block boundary, so round the full length even on a suffix hit.
 [[nodiscard]] constexpr std::uint32_t served_piece_rows(std::uint32_t piece_rows, std::uint32_t capacity_rows,
     std::uint32_t prompt_tokens, PromptBand band, std::uint32_t resume, bool image_rows, bool disk_state,
-    bool capture) noexcept {
-    // the plan's piece rows are a multiple of 8 (plan_prefill_pieces); the one piece still ends at the prompt's end
-    const std::uint32_t rows = prompt_tokens > 0xFFFFFFF7U ? 0U : (prompt_tokens + 7U) / 8U * 8U;
-    const bool whole = resume == 0U && !image_rows && !disk_state && !capture && band.covers(prompt_tokens) &&
-                       rows != 0U && rows <= capacity_rows;
-    return whole && rows > piece_rows ? rows : piece_rows;
+    bool capture, bool pinned = false) noexcept {
+    if (!band.covers(prompt_tokens) || prompt_tokens > capacity_rows || (capture && !pinned) ||
+        !served_full_prompt(resume, prompt_tokens, prompt_tokens, image_rows, disk_state, pinned)) return piece_rows;
+    const auto rows = prompt_tokens > 0xFFFFFFF7U ? 0U : (prompt_tokens + 7U) / 8U * 8U;
+    return rows <= capacity_rows && rows > piece_rows ? rows : piece_rows;
 }
-// Why a served request inside the band does not reach the whole-prompt admission (run_full_prompt): nullptr when
-// it does or when the band does not cover the prompt (nothing declined). `task` is a phase-B unit task.
+// Why a served request inside the band does not reach run_full_prompt. A task may stop mid-piece.
 [[nodiscard]] constexpr const char* served_route_decline(std::uint32_t at, std::uint32_t end, std::uint32_t prompt_tokens,
-    PromptBand band, bool image_rows, bool disk_state, bool task) noexcept {
+    PromptBand band, bool image_rows, bool disk_state, bool task, bool pinned = false) noexcept {
     if (!band.covers(prompt_tokens)) return nullptr;
-    if (at != 0U) return "served route: resumed from the prefix cache";
+    if (at != 0U && !pinned) return "served route: resumed from the prefix cache";
     if (image_rows) return "served route: image rows";
-    if (disk_state) return "served route: disk tier";
+    if (disk_state && !pinned) return "served route: disk tier";
     if (task) return "served route: phase-B unit task";
     if (end != prompt_tokens) return "served route: prompt cut into pieces (capacity or cache capture)";
     return nullptr;

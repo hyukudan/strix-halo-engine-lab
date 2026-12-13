@@ -2947,6 +2947,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-paged-kv-pool-tests)
     add_test(NAME strix-paged-kv-pool-tests COMMAND strix-paged-kv-pool-tests)
     set_tests_properties(strix-paged-kv-pool-tests PROPERTIES LABELS "cpu;session;exactness")
+    # KV source trait of the selected-key flash prefill attend (attn_core/selected_flash_kv_tiled.hpp): the per-call
+    # block-tiled image is a paged layer image, BF16 V stages the row source's tiles bit for bit, FP16 V differs only
+    # outside the binary16 normals.
+    add_executable(strix-selected-flash-kv-tiled-tests tests/selected_flash_kv_tiled_tests.cpp)
+    target_include_directories(strix-selected-flash-kv-tiled-tests PRIVATE include src)
+    target_compile_features(strix-selected-flash-kv-tiled-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-selected-flash-kv-tiled-tests)
+    add_test(NAME strix-selected-flash-kv-tiled-tests COMMAND strix-selected-flash-kv-tiled-tests)
+    set_tests_properties(strix-selected-flash-kv-tiled-tests PROPERTIES LABELS "cpu;session;exactness")
     # Hybrid sink + recent BF16 / int8-middle page policy of the paged KV pool (strix/session/paged_kv_hybrid_pool.hpp,
     # attn_core/paged_kv_hybrid.hpp): window arithmetic, page / byte budget, demotion, draft rollback, rewind, value range.
     add_executable(strix-paged-kv-hybrid-tests tests/paged_kv_hybrid_tests.cpp)

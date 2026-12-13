@@ -763,6 +763,32 @@ void test_d1_request_profile() {
                       "ds_pfprof: a declined served geometry names its first failing term");
                 check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, false) == "outside the measured execution route",
                       "ds_pfprof: an unmeasured route is named");
+                ds::PrefillResult result;
+                check(!result.reusable_d1(), "native states cannot seed a D1 continuation");
+                result.d1_admitted = true;
+                check(result.reusable_d1(), "ordinary D1 can seed a D1 continuation");
+                result.decoder_replay_rows = 512U;
+                check(!result.reusable_d1(), "a bounded decoder replay cannot seed ordinary D1");
+                result.decoder_replay_rows = 0U;
+                result.w4a4_mask = 2U;
+                check(!result.reusable_d1(), "mixed expert arithmetic cannot seed ordinary D1");
+                const ds::PrefillPrefix prefix{256U, 4096U};
+                check(prefix.aligned(8192U, 8192U, 8U, std::array{4352U, 7936U}) &&
+                      prefix.aligned(8192U, 8192U, 8U, {}) &&
+                      !prefix.aligned(8192U, 8192U, 8U, std::array{4096U}) &&
+                      !prefix.aligned(8192U, 8192U, 8U, std::array{4352U, 4352U}) &&
+                      !prefix.aligned(8192U, 8192U, 8U, std::array{4360U}) &&
+                      !prefix.aligned(8192U, 8192U, 8U, std::array{8192U}) &&
+                      !prefix.aligned(8192U, 4096U, 8U, {}) &&
+                      !ds::PrefillPrefix{256U, 4104U}.aligned(8192U, 8192U, 8U, {}) &&
+                      !ds::PrefillPrefix{12U, 0U}.aligned(8192U, 8192U, 8U, {}) &&
+                      !ds::PrefillPrefix{}.aligned(8192U, 8192U, 8U, {}),
+                      "D1 prefix: ordered whole blocks inside a single capacity-bounded window-aligned suffix");
+                check(pd::served_full_prompt(4096, 8192, 8192, false, true, true) &&
+                      !pd::served_full_prompt(4096, 6144, 8192, false, true, true) &&
+                      !pd::served_full_prompt(4096, 8192, 8192, true, false, true) &&
+                      !pd::served_full_prompt(8192, 8192, 8192, false, true, true),
+                      "D1 prefix: complete suffix only, never a partial unit, an image or an empty run");
                 check(pd::served_route_decline(0, 8192, 8192, band, false, false, false) == nullptr,
                       "ds_pfprof: a fresh whole served prompt reaches the admission");
                 if (expect_d1) {

@@ -135,6 +135,23 @@ void multi_stream() {
     CHECK(defaults.enabled && !defaults.shared_rows && defaults.max_k == 1 && defaults.max_draft_share == 0.25 &&
           defaults.min_gain == 1.05 && defaults.max_streams == 4);
     CHECK(e::MultiStreamConfig().max_k == 1 && e::MultiStreamConfig::from_environment(false).max_k == 1);
+    for (const bool shared : {false,true}) {
+        auto config = defaults;
+        config.shared_rows = shared;
+        config.max_k = 7;
+        e::MultiStreamPolicy policy(config);
+        e::AutoPolicy a;
+        const std::array<e::StreamCandidate,3> streams{{{}, {&a,10,7}, {&a,10,7}}};
+        for (int step = 0; step < 4; ++step) policy.observe(3,0,1.0,false,3);
+        const auto mixed = policy.choose(streams,3);
+        CHECK(mixed.probe && mixed.k[0] == 0 && mixed.extra > 0 && mixed.extra <= 2);
+        CHECK(!policy.choose(streams).probe && !policy.choose(streams,2).probe);
+        for (int step = 0; step < 4; ++step) policy.observe(3,0,1.0,false,3,1);
+        CHECK(policy.choose(streams,3,1).probe && !policy.choose(streams,3,2).probe);
+        bool rejected = false;
+        try { policy.observe(3,3,1.0,true,3); } catch (const std::invalid_argument&) { rejected = true; }
+        CHECK(rejected);
+    }
     {   // Shared-row routes (wide lane speculation, the cohort serve route) raise the cap to 7; the env wins on both.
         const auto cohort = e::MultiStreamConfig::from_environment(true);
         CHECK(cohort.enabled && cohort.shared_rows && cohort.max_k == 7);
