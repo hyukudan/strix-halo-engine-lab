@@ -162,6 +162,7 @@ struct HipMtpWindowVerifier::Impl {
     std::size_t external_first=SIZE_MAX;
     std::vector<double> external;
     bool timing_independent=false;
+    HipMtpWindowVerificationPolicy::WindowAgreement agree_window;
     std::vector<float> sampled_logits;
     struct DeviceAccept {
         HipMtpDeviceAccept* owner = nullptr;
@@ -376,7 +377,7 @@ struct HipMtpWindowVerifier::Impl {
          maximum_history_intervals(policy.capture.maximum_history_intervals),bounded(policy.bounded_window_rollback),
          require_width_identity(policy.require_width_identity),width_proof(std::move(policy.width_proof)),
          width_identities(std::move(policy.width_identities)),min_probability(policy.min_probability),
-         timing_independent(policy.timing_independent_schedule) {
+         timing_independent(policy.timing_independent_schedule),agree_window(std::move(policy.agree_window)) {
         require(target && resource_owner && resources.session_state_layout && !w.empty() &&
             resources.session_state_memory==&target->memory_owner()->state() &&
             resources.scratch==&target->memory_owner()->scratch() &&
@@ -1442,14 +1443,35 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
         if(owner && (budget<owner->rows || room<owner->rows || !history || candidates.empty())) owner=nullptr;
         option=nullptr;
     }
+    // A rank with a head partition does not own a full serial state. Keep
+    // short proposal sets (including the last token) on a physical owner
+    // and commit only actual proposals. Padding is inside context and never
+    // eligible for acceptance, predictor feedback or token emission.
+    // The full-logit diagnostic pins the same tail on its local control.
+    const bool partitioned=i.window->requires_window_verification();
+    if(partitioned) {
+        require(i.prefix && !diagnostic && !sampler && !transaction && history,
+            "partitioned verification requires a closed greedy prefix window");
+        if(!owner) for(auto& o:i.owners) {
+            if(i.width_admitted(o.rows) && o.rows<=room && o.rows>=candidates.size()+1U) {
+                owner=&o;
+                break;
+            }
+        }
+        require(owner && owner->window->requires_window_verification(),
+            "partitioned verification requires a retained owner within context");
+    }
     const bool use_window=owner!=nullptr;
     const auto rows=use_window?owner->rows:1U;
     // Rows whose drafts can be accepted; the owner's later rows are padding (outside the expert union
     // when fewer than its physical rows).
-    const auto active=option?option->active:use_window && !transaction && !resident && seeds_short_prompt_costs()
+    const auto requested=option?option->active:use_window && !transaction && !resident && seeds_short_prompt_costs()
         ? std::min(rows,static_cast<std::uint32_t>(candidates.size()+1U)):rows;
+    const auto active=partitioned && !resident
+        ? std::min({requested, budget, static_cast<std::uint32_t>(candidates.size()+1U)}) : requested;
     out.physical_rows=rows;
     out.chosen_rows=active;
+    if(partitioned && i.agree_window) i.agree_window(session.next_position,rows,active);
     const auto calibrate=[&](std::size_t accepted,std::size_t verified) {
         // A policy-selected window calibrates too unless its selection refused a row.
         if((transaction && out.selection_failure) || probabilities.size()!=candidates.size()) return;
@@ -1494,7 +1516,7 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
             // before commit and its deferred GDN bank is shared by the owners.
             if(!resident) i.fence_previous_owner(owner);
             auto& previous=i.window_base;previous=session;
-            const auto accept=!transaction && !sampler && !diagnostic
+            const auto accept=!transaction && !sampler && !diagnostic && (!partitioned || active>1U)
                 ? i.arm_device_accept(*owner,*capture,previous.next_position,pending,candidates,active,budget,eos,resident) : Impl::DeviceAccept{};
             host_phase_mark("4 verify prologue");
             ++out.target_forwards;
@@ -1502,8 +1524,9 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
             auto native=[&] {
                 if(resident) return owner->window->execute_mtp_resident(session,pending,*resident,capture);
                 std::vector<std::uint32_t> inputs;inputs.reserve(rows);inputs.push_back(pending);
-                for(std::uint32_t r=1;r<rows;++r) inputs.push_back(candidates[std::min<std::size_t>(r-1U,candidates.size()-1U)]);
-                return owner->window->execute_mtp_captured(session,inputs,capture,{},active);
+                for(std::uint32_t r=1;r<rows;++r)
+                    inputs.push_back(candidates.empty()?pending:candidates[std::min<std::size_t>(r-1U,candidates.size()-1U)]);
+                return owner->window->execute_mtp_captured(session,inputs,capture,{},partitioned?0U:active);
             }();
             if(resident) {
                 for(std::uint32_t r=1;r<rows;++r) completed_inputs[r-1U]=native.batch.input_token(r);

@@ -48,8 +48,8 @@ using FileHashProgress=std::function<void(std::uint64_t,std::uint64_t)>;
 [[nodiscard]] ModelContentIdentity sha256_bytes(
     std::span<const std::byte> bytes);
 
-// The same digest as sha256_bytes from the fastest provider for in-memory bytes: the CPU's SHA extensions (x86 SHA-NI,
-// detected at run time), else the portable implementation. sha256_fast_provider() names the one in use.
+// The same digest as sha256_bytes. Resolve x86 SHA-NI, Arm SHA2 or the portable implementation at run time.
+// sha256_fast_provider() names the one in use.
 [[nodiscard]] ModelContentIdentity sha256_bytes_fast(
     std::span<const std::byte> bytes);
 [[nodiscard]] const char* sha256_fast_provider() noexcept;

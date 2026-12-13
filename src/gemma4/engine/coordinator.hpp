@@ -489,7 +489,7 @@ private:
     friend class SessionEngine;
     enum class Rollback { local, session };
     bool advance_bounded(std::span<const LaneAdvance>, bool subset, const spec::RoundDepth::Choice* depth,
-                         Rollback owner = Rollback::local);
+                         Rollback owner = Rollback::local, std::size_t mixed_pass = 0);
     bool advance_staged(std::span<const LaneAdvance> lanes) {
         return advance_bounded(lanes, true, nullptr, Rollback::session);
     }

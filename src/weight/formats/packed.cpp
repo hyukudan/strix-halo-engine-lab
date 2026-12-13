@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "strix/core/rot_lut325.hpp"
 #include "strix/ds41_packed.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/q6p_registry.hpp"
@@ -6,6 +7,27 @@
 #include <algorithm>
 #include <cstring>
 namespace strix::weight::detail {
+namespace {
+Status pair_geometry(const Parameters&, Geometry& out) {
+    namespace rl = core::rot_lut325;
+    out = {rl::kTileWeights, rl::kTileBytes, rl::kGroup, rl::kGroup, 1, rl::kGroup, rl::kAlignment, false};
+    return {Error::ok, {}};
+}
+
+FormatDescriptor pair_descriptor() {
+    // Projections only. A readable image never implicitly enables a model binding.
+    constexpr auto roles = (1ULL << unsigned(Role::router)) - (1ULL << unsigned(Role::head));
+    auto result = descriptor(kRotLut325WeightStorage, core::rot_lut325::kIdentity, transformed_linear,
+                             true, pair_geometry, false, roles);
+    result.cost = [](const WeightView& weight, ImageId image) {
+        auto value = cost(weight, image);
+        value.image_bytes_per_weight = value.packed_bytes_per_weight;
+        value.reuse_rows = core::rot_lut325::kMaxInputs;
+        return value;
+    };
+    return result;
+}
+}  // namespace
 template <unsigned Bits>
 FormatDescriptor strixpack_descriptor(FormatId id, std::string_view layout) {
  using S = sp::Storage<Bits>;
@@ -25,13 +47,18 @@ std::span<const FormatDescriptor> packed_formats() {
   descriptor(kSP4TWeightStorage,"derived-sp4t",quantized_linear,false,fixed<128,68,32>),
   // One 256-weight tile of a row; the FP32 row scales are a separate plane (strix/weight/rot_lut_pack.hpp).
   descriptor(kRotLut4G32WeightStorage,"derived-rot-lut4-g32",quantized_linear,false,fixed<256,132,32>),
-  descriptor(kRotLut6G32WeightStorage,"derived-rot-lut6-g32",quantized_linear,false,fixed<256,196,32>)
+  descriptor(kRotLut6G32WeightStorage,"derived-rot-lut6-g32",quantized_linear,false,fixed<256,196,32>),
+  pair_descriptor()
  };
  return formats;
 }
 Status decode_packed(const WeightView& view,const std::vector<Byte>& raw,std::vector<float>& out) {
  const auto width=view.shape.dims[view.shape.rank-1];
  const auto* bytes=reinterpret_cast<const std::uint8_t*>(raw.data());
+ if(view.storage==kRotLut325WeightStorage) {
+  core::rot_lut325::View::open({bytes,raw.size()}).unpack(out);
+  return {Error::ok,{}};
+ }
  if(view.storage.name=="image.q6p32") {
   std::vector<std::uint8_t> q8(out.size()/32*34);
   q6p::to_q8_0(bytes,out.size()/width,width,q8.data());

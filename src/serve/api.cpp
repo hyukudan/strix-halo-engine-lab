@@ -714,6 +714,10 @@ struct ApiService::Impl {
 
     void build_capabilities() {
         Json out = Json::object();
+        // Admission also checks the tokenizer. Do not promise a budget whose closing control
+        // is missing or would end the request before the reserved answer.
+        const bool budgets = config.engine_thinking_budget && thinking_closure_usable(*tokenizer, config.stop_tokens) &&
+                             tokenizer->find("</think>") != tokenizer->eos_token();
         out.set("object", Json("strix.capabilities")); out.set("version", Json(1));
         out.set("model", Json(config.model_id)); out.set("context_tokens", Json(context_tokens));
         if (config.minimum_prompt_tokens) out.set("minimum_prompt_tokens", Json(std::uint64_t(config.minimum_prompt_tokens)));
@@ -726,7 +730,7 @@ struct ApiService::Impl {
         sampling.set("sampled_constraints", Json(sampled_constraints()));
         sampling.set("sampled_logprobs", Json(sampled_logprobs()));
         sampling.set("sampled_transforms", Json(sampled_transforms()));
-        sampling.set("sampled_thinking_budget", Json(sampled_thinking_budget()));
+        sampling.set("sampled_thinking_budget", Json(budgets && sampled_thinking_budget()));
         sampling.set("positive_temperature", Json(engine_samples ? "sample" : config.sampling_policy == "reject" ? "reject" : "downgrade"));
         Json filters = Json::object();
         const auto filter = [&](const char* field, Json range, bool supported) {
@@ -758,8 +762,8 @@ struct ApiService::Impl {
         out.set("prefill_progress", Json(config.engine_progress));
         out.set("loop_guard", Json::Object{{"policy", "repetition-guard-v1"}, {"default", "off"},
                                            {"modes", Json::Array{"off", "observe"}}, {"changes_tokens", false}});
-        out.set("thinking_budget", Json(config.engine_thinking_budget));
-        out.set("thinking_budget_policy", config.engine_thinking_budget ? Json("thinking-budget-v1") : Json());
+        out.set("thinking_budget", Json(budgets));
+        out.set("thinking_budget_policy", budgets ? Json("thinking-budget-v1") : Json());
         out.set("prompt_logprobs", Json(config.engine_prompt_logprobs));
         out.set("logprobs", Json(config.engine_logprobs)); out.set("penalties", Json(config.engine_logit_transforms)); out.set("logit_bias", Json(config.engine_logit_transforms));
         Json scoring = Json::object(); scoring.set("max_top_logprobs", Json(20)); scoring.set("basis", Json("target-row-log-softmax")); scoring.set("execution", Json(config.scoring_execution));
@@ -767,7 +771,14 @@ struct ApiService::Impl {
         scoring.set("precision", Json(config.scoring_precision)); scoring.set("values", Json(config.engine_logit_transforms ? "raw, or transformed when logit transforms are active" : "raw"));
         scoring.set("prompt_logprobs", Json(config.engine_prompt_logprobs));
         if (config.engine_logprobs) out.set("scoring", std::move(scoring));
-        if (config.engine_logit_transforms) { Json t = Json::object(); t.set("identity", Json("logit-transform-v1")); t.set("execution", Json("serial-host")); t.set("sampling", Json(sampled_transforms())); out.set("logit_transforms", std::move(t)); }
+        if (config.engine_logit_transforms) {
+            Json t = Json::object();
+            t.set("identity", Json("logit-transform-v1"));
+            const auto& routes = config.constraint_execution_routes;
+            t.set("execution", routes.empty() ? Json("serial-host") : Json(routes.front()));
+            t.set("sampling", Json(sampled_transforms()));
+            out.set("logit_transforms", std::move(t));
+        }
         out.set("json_object", Json(config.engine_constraints));
         out.set("json_schema", Json(config.engine_constraints));
         Json constraints = Json::object(), identities = Json::array(), routes = Json::array(), limits = Json::object();

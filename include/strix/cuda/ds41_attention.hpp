@@ -283,6 +283,8 @@ public:
     ExportCapture(const ExportCapture&) = delete;
     ExportCapture& operator=(const ExportCapture&) = delete;
 
+    // Pinned bytes and, separately, device bytes for a fresh capture including metadata.
+    [[nodiscard]] static std::size_t reservation_bytes(std::size_t bytes);
     void reserve(std::size_t bytes);
     // Digest + checksum (seal_attention_frame on `threads` threads, 0: its default): after it bytes() is the serialized
     // state. sha256: also the SHA-256 of the bytes (the fast provider, strix::Sha256Fast) on one more thread, over the

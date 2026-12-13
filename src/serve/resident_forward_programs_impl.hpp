@@ -18,6 +18,7 @@ void ResidentForwardPrograms<Model>::reset_step_graph() noexcept {
 
 template <class Model>
 void ResidentForwardPrograms<Model>::reset_decode_graphs() noexcept {
+    invalidate_pair();
     graph_.reset();
     cohort_graphs_.reset();
     if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
@@ -27,7 +28,7 @@ void ResidentForwardPrograms<Model>::reset_decode_graphs() noexcept {
 template <class Model>
 void ResidentForwardPrograms<Model>::invalidate_width_graphs() noexcept {
     invalidate_cohort_width_graphs();
-    window_graphs_.invalidate();
+    invalidate_window_graphs();
 }
 
 template <class Model>
@@ -40,7 +41,7 @@ void ResidentForwardPrograms<Model>::invalidate_cohort_width_graphs() noexcept {
 template <class Model>
 bool ResidentForwardPrograms<Model>::abandon_capture() noexcept {
     graph_.invalidate();
-    window_graphs_.invalidate();
+    invalidate_window_graphs();
     // try_launch closes even a failed capture before it returns or throws.
     return false;
 }

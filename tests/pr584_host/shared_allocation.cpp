@@ -1,17 +1,23 @@
+#include "strix/ds41_prefill.hpp"
 #include <algorithm>
+#include <memory>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 using hipStream_t = void*;
 constexpr int hipMemcpyHostToDevice = 0;
 int attempts = 0, fail_at = 0, live = 0;
+constexpr int hipErrorOutOfMemory = 2;
+int last_error = 0;
+int hipGetLastError() { return std::exchange(last_error, 0); }
 int hipMalloc(void** p, std::size_t bytes) {
-    if (++attempts == fail_at) return 1;
+    if (++attempts == fail_at) return last_error = hipErrorOutOfMemory;
     *p = std::malloc(bytes);
     if (*p == nullptr) return 1;
     ++live;
@@ -50,8 +56,83 @@ void scenario(bool growing) {
     allocate(m);
     require(attempts == allocated, "sufficient scratch allocated again");
 }
-int main() {
+void optional_growth() {
+    namespace ds41 = strix::ds41;
+    auto scratch = std::make_unique<Dev<float>>(32U);
+    const auto* original = scratch->p;
+    fail_at = attempts + 1;
+    const auto make_moe = [](unsigned rows) { return std::make_unique<Dev<float>>(rows); };
+    const auto grow = [&](std::size_t free_bytes) {
+        constexpr unsigned desired_rows = 128U, bytes = desired_rows * sizeof(float);
+        bool moe_growth_failed = false;
+#include "optional_growth.inc"
+        return !moe_growth_failed;
+    };
+    require(!grow(1024U) && attempts == fail_at, "optional growth failure was not exercised");
+    require(scratch->p == original, "allocation pressure lost existing scratch");
+    check(hipGetLastError(), "unpack rows inherited an allocation failure");
+    last_error = 7;
+    bool caught = false;
+    try { clear_allocation_error(); } catch (const std::runtime_error&) { caught = true; }
+    require(caught, "unrelated launch error swallowed");
+    require(grow(1024U) && scratch->n == 128U, "next growth did not recover");
+}
+namespace slices {
+constexpr unsigned kTopK = 3, kHidden = 64, kExperts = 4;
+struct Act { float limit; };
+namespace routed {
+struct Buffers { unsigned* plan; std::uint8_t* workspace; float* slots; unsigned* status; };
+struct A8Rows { const std::int8_t* codes; const float* deltas; unsigned hidden; };
+struct Trace {
+    const unsigned* ids;
+    const std::int8_t* codes;
+    const float* deltas;
+    float* slots;
+    unsigned* status;
+    unsigned rows = 0, calls = 0;
+};
+template<unsigned, unsigned>
+int enqueue_owned(const unsigned* ids, unsigned n, unsigned cap, Trace& t, A8Rows x, Act, int, Buffers b, hipStream_t) {
+    require(n && n <= cap && x.hidden == kHidden, "pass exceeded voted window");
+    require(ids == t.ids + t.rows * kTopK && x.codes == t.codes + t.rows * kHidden &&
+            x.deltas == t.deltas + t.rows * (kHidden / 32U), "sliced IDs or A8 input rows are misaligned");
+    require(b.slots == t.slots + t.rows * kTopK * kHidden && b.status == t.status, "wrong slot or layer status");
+    std::fill_n(b.slots, n * kTopK * kHidden, 1.0F);
+    t.rows += n;
+    ++t.calls;
+    return 0;
+}
+}  // namespace routed
+void run(unsigned rows, unsigned window_) {
+    std::vector<unsigned> route(rows * kTopK);
+    std::vector<std::int8_t> a8(rows * kHidden);
+    std::vector<float> scales(rows * (kHidden / 32U)), out(rows * kTopK * kHidden + 2U, -1.0F);
+    auto* ids = route.data();
+    auto* codes = a8.data();
+    auto* deltas = scales.data();
+    auto* slots = out.data() + 1U;
+    Dev<unsigned> plan_(1U), status_(2U);
+    Dev<std::uint8_t> workspace_(1U);
+    constexpr unsigned layer = 1U;
+    routed::Trace owned_{ids, codes, deltas, slots, status_.p + layer};
+    constexpr float limit = 0.0F;
+    constexpr int image = 0;
+    hipStream_t st = nullptr;
+#include "w4a4_slices.inc"
+    require(owned_.rows == rows && owned_.calls == (rows + window_ - 1U) / window_, "slices did not cover the pass");
+    require(out.front() == -1.0F && out.back() == -1.0F &&
+            std::all_of(out.begin() + 1, out.end() - 1, [](float v) { return v == 1.0F; }), "slice overrun or hole");
+}
+}  // namespace slices
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "slices") == 0) {
+            for (const auto n : {1U, 1024U, 2049U, 4096U, 15488U}) slices::run(n, 1024U);
+            require(live == 0, "slice scratch leaked");
+            return 0;
+        }
+        optional_growth();
+        require(live == 0, "optional growth leaked");
         scenario(false);
         require(live == 0, "initial scratch leaked");
         scenario(true);

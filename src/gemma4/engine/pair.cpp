@@ -90,7 +90,7 @@ std::unique_ptr<pair::Pipe> make_pipe(Session& s, std::size_t count, std::uint64
         [&link] { link.abort("gemma4 pair prefill stopped"); }, std::move(o),
         [&link, capacity] {
             auto staging = pair::make_hip_pipe_staging(capacity, [] { return static_cast<hipStream_t>(prefill::pair_stage.queue); });
-            staging->route_device([&link](std::size_t bytes) { return link.device_checked(bytes); });
+            link.bind_staging(*staging);
             return staging; },
         [](std::span<const std::byte> data) { return dist::crc32c(data); },
         [&link](bool sending, pair::PipeStaging& staging, std::size_t offset, std::size_t bytes) {

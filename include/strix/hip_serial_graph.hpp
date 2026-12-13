@@ -4,6 +4,7 @@
 #include <memory>
 
 namespace strix {
+namespace dist::lockstep { struct Execution; }
 // Trusted scheduler owner: retains model, scratch and session allocations and
 // excludes conflicting writes/rebinding until this graph is drained/destroyed.
 // The returned resource metadata is rechecked before and after every replay.
@@ -30,6 +31,11 @@ public:
     HipSerialGraph(const HipSerialGraph&) = delete;
     HipSerialGraph& operator=(const HipSerialGraph&) = delete;
     [[nodiscard]] EagerExecutionResult execute(SerialSessionContext&, std::uint32_t token);
+    // The pair owns its capture cache and must release it before the serial
+    // graph. This variant returns a checked winner and does not publish logits.
+    [[nodiscard]] void* stream() const noexcept;
+    [[nodiscard]] std::uint32_t execute_greedy(SerialSessionContext&, std::uint32_t token,
+        dist::lockstep::Execution&, std::size_t messages);
     [[nodiscard]] bool drain() noexcept;
     [[nodiscard]] bool failed() const noexcept;
     [[nodiscard]] const GraphCapturePlan& capture_plan() const noexcept;

@@ -1,10 +1,8 @@
 // NVFP4 register decoder and activation staging. This body is included in
 // both CUDA entry points to hold the legacy kernel's lowering fixed.
     const std::uint32_t ks = J.ks, out = J.out;
-    if (blockIdx.y >= ks || (blockIdx.z == 1 && J.w[1] == nullptr)) return;  // block-uniform
-    const std::uint32_t bx = blockIdx.x - J.g0;
+    if (kidx >= ks || (blockIdx.z == 1 && J.w[1] == nullptr)) return;  // block-uniform
     const float gs0 = J.gs[0];
-    const std::uint32_t kidx = blockIdx.y;
     const unsigned char* w = J.w[blockIdx.z];
     const std::uint32_t nch = in >> 7, ntiles = out >> 4;
     const std::uint32_t c0 = static_cast<std::uint32_t>(static_cast<std::uint64_t>(kidx) * nch / ks);

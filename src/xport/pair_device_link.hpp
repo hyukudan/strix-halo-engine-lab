@@ -5,11 +5,11 @@
 // both ways and the link-rank-0 -> 1 direction keeps its single-sequence tags.
 //
 // Control (headers, piece CRCs, whole-frame CRC, consumption ACK) keeps its order and bytes. A piece above the eager
-// size goes through dist::Communicator::transfer() on every route (a mixed route's host head too): the sender posts no
+// size goes through dist::Communicator on every route (a mixed route's host head too): the sender posts no
 // receive and the receiver no transmit, the receiver checks the identity and checksum (in-band on the GPU for the
 // device part, the trailer for a host part), and no early receive is posted, so no scratch
 // payload ever travels in the unused direction. With device CRC the staging computes the seam CRC-32C on the device
-// at both ends (PipeStaging::route_device with device_checked()), so the piece is never copied to the host.
+// at both ends. With host CRC, an eligible one-way host send uses the communicator's pinned copy for both checks.
 // The communicator's route table (STRIX_DIST_ROUTE; the default table sends sizes from 1 MiB up to its host capacity,
 // here one full seam piece, over the host path) decides which path a routed piece takes. The device exchange counts
 // only its own share, so the receipt also states the pieces and bytes per path (strix/pair/piece_routes.hpp): zero
@@ -131,8 +131,21 @@ public:
     }
     // The size rule of piece(): which pieces this link moves itself.
     [[nodiscard]] bool routes(std::size_t bytes) const noexcept { return comm_ && bytes > eager_bytes; }
-    // Pieces whose CRC the staging computes on the device (PipeStaging::route_device).
-    [[nodiscard]] bool device_checked(std::size_t bytes) const noexcept { return device_crc_ && routes(bytes); }
+    // Bind after link agreement. The host-only optimization is disjoint
+    // from device CRC, mixed transfers and symmetric exchanges.
+    void bind_staging(PipeStaging& staging) {
+        staging.route_device([this](std::size_t bytes) { return device_crc_ && routes(bytes); });
+        if (!one_way_ || device_crc_ || !comm_) return;
+        staging.offer_crc_send(
+            [this](std::size_t bytes) { return routes(bytes) && comm_->host_routed(bytes); },
+            [this](void* device, std::size_t bytes) {
+                check(hipSetDevice(device_));
+                const auto crc = comm_->send_crc_prefixed(stream_, device, bytes, tags_.next(true));
+                comm_->check_exchanges();
+                routed_.add(dist::RoutePath::host, bytes);
+                return crc;
+            });
+    }
     // Pipe::TransferPiece: moves one staged piece (true) or leaves it to send()/receive() (false).
     bool piece(bool sending, PipeStaging& staging, std::size_t offset, std::size_t bytes) {
         if (!routes(bytes)) return false;

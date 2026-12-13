@@ -13,7 +13,8 @@
 namespace strix::device {
 
 ArchMask arch_mask(std::string_view arch) noexcept {
-    if (arch == "sm_120" || arch == "sm_120a") return ArchMask::sm120;
+    // Catalog masks identify instruction families. The selected launcher still checks the exact image.
+    if (arch == "sm_120" || arch == "sm_120a" || arch == "sm_121" || arch == "sm_121a") return ArchMask::sm120;
     if (arch == "gfx1151") return ArchMask::gfx1151;
     return ArchMask::none;
 }
@@ -922,7 +923,8 @@ std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, device::
 }
 
 std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, const device::Capabilities& caps) const {
-    return find(key, caps.major == 12 && caps.minor == 0 ? device::ArchMask::sm120 : device::ArchMask::none);
+    return find(key, caps.major == 12 && (caps.minor == 0 || caps.minor == 1) ?
+                     device::ArchMask::sm120 : device::ArchMask::none);
 }
 
 std::span<const KernelEntry> Catalog::builtin_entries(Backend backend) noexcept {

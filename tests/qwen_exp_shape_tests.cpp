@@ -98,7 +98,13 @@ int main() {
     check(qx::shape_for("qwen4exp", 4096, 40) == nullptr, "undescribed width");
 #if STRIX_QWEN_EXP_SHAPE == 0
     check(&qx::kShape == &qx::kFlashNext, "default build is Flash Next");
+    namespace declared = strix::model_data::qwen3_8_flash_next;
+#else
+    check(&qx::kShape == &qx::kQwen4_35b, "alternate build is Qwen4");
+    namespace declared = strix::model_data::qwen4_35b_a3b;
 #endif
+    static_assert(qx::kShape.name == declared::name);
+    static_assert(&qx::kDrafterArms == &declared::drafter::arms);
     if (failures != 0) return EXIT_FAILURE;
     std::puts("qwen_exp_shape_tests: OK");
     return EXIT_SUCCESS;

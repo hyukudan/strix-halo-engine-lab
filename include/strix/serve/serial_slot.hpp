@@ -10,7 +10,7 @@
 namespace strix::serve {
 
 // Phases::committed_rows (optional, default false): the engine commits a decode window whole when it runs (its
-// state has no deferred rows to drop), e.g. a looped depth. Such a slot serves target-only schedules
+// state has no deferred rows to drop). Such a slot serves target-only schedules
 // (CohortConfig::max_draft 0): one decode row per step through Engine::forward_commit; a row the owner then drops
 // (keep 0: its request ends) leaves the slot unusable until the next reset.
 template <class Phases>
@@ -26,6 +26,11 @@ public:
     SerialSlot(Engine& engine, Phases phases) : engine_(engine), phases_(phases) {}
 
     [[nodiscard]] std::uint32_t vocab() const { return engine_.vocab(); }
+
+    // One resident draft cache follows this lane. Expose the committed / staged
+    // hidden rows to the same draft observer that consumes packed forwards.
+    [[nodiscard]] Engine& serial_engine() { return engine_; }
+    [[nodiscard]] const typename Engine::Rows& slot_rows() const { return rows_; }
 
     void configure_slots(std::uint32_t slots) const {
         if (slots != 1U) throw std::invalid_argument("serial slot requires exactly one lane");

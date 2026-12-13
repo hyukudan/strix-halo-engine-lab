@@ -204,6 +204,15 @@ int main() {
         q::EngineOptions off;
         off.turbo_weights = q::TurboWeights::off;
         const std::string off_id = engine_identity(off);
+        const auto key = effective_route_key(off, "off");
+        auto variant = off;
+        variant.use_graphs = !off.use_graphs;
+        check(key != effective_route_key(variant, "off") && key != effective_route_key(off, "mtp+context"),
+              "route key distinguishes graph and draft policy");
+        variant = off;
+        variant.decode_attn8 = true;
+        check(key != effective_route_key(variant, "off") &&
+              effective_route_key(variant, "off").find("decode_kv=fp8") != std::string::npos, "route key names the KV reader");
         off.nvfp4_split = strix::split_k::Profile::fast;
         check(engine_identity(off) == off_id, "turbo off: split policy is not part of the identity (no NVFP4 tensor)");
         for (const char* word : {"fast", "default"}) {

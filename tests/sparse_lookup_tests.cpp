@@ -90,6 +90,22 @@ int main() {
                uncached.largest_io_rows == uncached.largest_run_rows,
            "zero max rows leaves each contiguous run as one I/O");
 
+    for (const std::size_t n : {0U, 1U, 32U, 64U, 65U, 321U}) {
+        std::vector<std::uint64_t> ids(n);
+        for (std::size_t i = 0; i < n; ++i) ids[i] = 2U * ((i * 13U) % 17U);
+        auto sparse = no_cache;
+        sparse.row_ids = ids;
+        sparse.max_inflight_ios = UINT64_MAX;
+        const auto result = strix::build_sparse_lookup_plan(sparse);
+        const auto distinct = n < 17U ? n : 17U;
+        expect(result.unique_rows == distinct && result.duplicate_requests == n - distinct &&
+               result.io_operations == distinct && result.io_waves == (n ? 1U : 0U),
+               "short and long gathers deduplicate without overflowing the wave count");
+        for (std::size_t i = 0; i < result.io_plan.size(); ++i)
+            expect(result.io_plan[i].first_row == 2U * i && result.io_plan[i].row_count == 1U,
+                   "unique reads remain sorted independent of scratch capacity");
+    }
+
     bool zero_inflight = false;
     try {
         auto broken = request;

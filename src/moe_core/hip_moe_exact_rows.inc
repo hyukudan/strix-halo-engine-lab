@@ -243,11 +243,18 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
     const auto band_end = band_begin + band_rows < active ? band_begin + band_rows : active;
     const auto pair_begin = band_begin * top_k, pair_end = band_end * top_k;
     auto* const dots = band_dots + wave * band_rows * top_k;  // only lane 0 reads and writes this slice
+    constexpr bool distributed = requires { accumulation.publish(0U, 0U, 0U, 0.0F); };
+    const auto publish = [&](unsigned p, float value) {
+        if (lane != 0U) return;
+        if constexpr (distributed) accumulation.publish(p, hidden_size, out, value);
+        else dots[p - pair_begin] = value;
+    };
     const auto touched = summary->touched;
     for (std::uint32_t t = 0; t < touched; ++t) {
         const auto expert = touched_list[t];
         const auto begin = offsets[expert], end = offsets[expert + 1U];
         auto row = static_cast<std::uint64_t>(expert) * hidden_size + out;
+        if constexpr (requires { slots.first_column; }) row += slots.first_column;
         const void* selected_weights = weights;
         if constexpr (StageWeights) {
             // Staging is selected only when the band covers every active row.
@@ -262,7 +269,11 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
         for (auto i = begin; i < end; ++i) {
             const auto p = pairs[i];
             if (p < pair_begin || p >= pair_end) continue;
-            const float* intermediate = slots.at(p / top_k, 0U) + 2ULL * (p % top_k) * intermediate_size;
+            const auto* intermediate = [&] {
+                if constexpr (requires { slots.activation(p, intermediate_size); })
+                    return slots.activation(p, intermediate_size);
+                else return slots.at(p / top_k, 0U) + 2ULL * (p % top_k) * intermediate_size;
+            }();
             float partial[1][8] = {};
             if constexpr (Leaf.ahead > 0U) {  // loads-ahead trait (exact_rows_gate_up_kernel), same bits
                 static_assert(!Leaf.stage_h32 && wave_ahead_kind<Kind>);
@@ -278,7 +289,7 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
                         if (base + c < chunks) wave_raw_apply<Kind>(raw[c], lane, partial[0]);
                 }
                 wave_reduce_expert<Kind>(partial[0], lane);
-                if (lane == 0U) dots[p - pair_begin] = partial[0][0];
+                publish(p, partial[0][0]);
                 continue;
             }
             for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
@@ -292,18 +303,20 @@ __global__ __launch_bounds__(256) void exact_rows_down_kernel(Addr<const float> 
                 }
             }
             wave_reduce_expert<Kind>(partial[0], lane);
-            if (lane == 0U) dots[p - pair_begin] = partial[0][0];
+            publish(p, partial[0][0]);
         }
         // All waves finish reading this expert before the next expert reuses the tile.
         if constexpr (StageWeights) {
             if (end - begin > 1U) __syncthreads();
         }
     }
+    if constexpr (distributed) return;
     if (lane != 0U) return;
     for (std::uint32_t r = band_begin; r < band_end; ++r) {
         const float* w = route_weights.at(r, 0U);
         float current = 0.0F;
         for (std::uint32_t s = 0; s < top_k; ++s) current = current + dots[(r - band_begin) * top_k + s] * w[s];
+        if constexpr (requires { accumulation.check(current); }) accumulation.check(current);
         accumulation.at(r, 0U)[out] = current;
     }
 }

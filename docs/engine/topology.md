@@ -133,8 +133,9 @@ N-rank predictions and two-rank compatibility (`strix-pair-partition-tests`).
   layer-owned pipeline (stages keep their layers' state for decode) only accepts plans whose stages fit, so a smaller
   node gets fewer layers instead of a failed start. Bound by the Qwen dense pair route (any number of ranks).
 - Stage balance over N ranks (`include/strix/pair/balance.hpp` `balance_chain`, one cost vector per rank); the
-  two-rank `balance_split` is its N = 2 form with the same cut bit for bit. The Qwen MoE pair cut (measured cost
-  file) scales each rank's costs by the declared speed (`stage_cost_scale`); equal or undeclared nodes scale by 1.0.
+  two-rank `balance_split` is its N = 2 form with the same cut bit for bit. With measured layer costs, the Qwen
+  MoE pair planner applies the declared rank speeds (`stage_cost_scale`) to both pinned and automatic cuts.
+  It prices the single-device alternative with both stages on rank 0. Equal or undeclared nodes scale by 1.0.
 - Host collectives over N ranks (`include/strix/dist/mesh.hpp`: ordered all-gather / all-reduce over pairwise
   exchanges) and the deploy facts exchange over N (`exchange_facts`; `exchange_pair_facts` is its N = 2 form, same
   wire record).

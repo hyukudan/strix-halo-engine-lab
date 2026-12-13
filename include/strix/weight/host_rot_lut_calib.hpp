@@ -1128,11 +1128,11 @@ inline Header<Bits> fit_table(const float* w_rot, std::size_t n, std::size_t k, 
     options.feedback = false;
     options.cd_sweeps = 1U;
     options.frozen_guard = false;  // the levels are fitted on the joint coding alone, as before the guard
+    // Each pass overwrites every row. Reuse the scratch and retain the serial merge order.
+    std::vector<std::array<double, S::levels>> row_num(count), row_den(count);
+    std::vector<double> row_error(count), magnitudes(S::levels);
     for (unsigned it = 0; it <= iterations; ++it) {
         const auto image = quantise<Bits>(rows.data(), count, k, header, nullptr, diagonal, options, threads);
-        // Per-row sums, then the rows in order: the same additions for any thread count.
-        std::vector<std::array<double, S::levels>> row_num(count), row_den(count);
-        std::vector<double> row_error(count, 0.0);
         parallel_for(count, threads, [&](std::size_t r) {
             std::array<double, S::levels> num{}, den{};
             double error = 0.0;
@@ -1163,7 +1163,6 @@ inline Header<Bits> fit_table(const float* w_rot, std::size_t n, std::size_t k, 
             best_error = error;
             best = header;
         }
-        std::vector<double> magnitudes(S::levels);
         for (unsigned i = 0; i < S::levels; ++i)
             magnitudes[i] = den[i] > 0.0 ? num[i] / den[i] : static_cast<double>(header.table[i]);
         const auto next = detail::integer_table<Bits>(magnitudes);

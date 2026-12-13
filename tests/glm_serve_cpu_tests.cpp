@@ -1357,11 +1357,157 @@ void test_sampled_mtp_replay() {
         const bool threw = throws_with([&] { first = gs::replay(units, solo, pf, prompt, true, 2, 64, nullptr, choice); }, "");
         CHECK(!threw && first.size() == 1 && first[0] == gs::kPrefillPending);
     }
-    static_assert(gs::kControlVersion == 16);
+    static_assert(gs::kControlVersion == 17);
     std::printf("sampled MTP replay: flags and the lead's sampler reach the engine; unknown flags and engines refused\n");
 }
 
 }  // namespace
+
+// Both ranks replay the arithmetic decision. An unrelated decode between
+// pieces must not inherit it, even when the prompt pauses inside a layer pass.
+void interleaved_wmma() {
+    namespace arithmetic = strix::glm::pf::wmma_x;
+    struct Probe : FakeEng {
+        using FakeEng::FakeEng;
+        std::vector<std::uint64_t> resolved;
+        unsigned rows = 0, lanes = 0, selected = 0, plain = 0;
+        bool leaked = false;
+        bool select_turbo_prefill(std::uint64_t length, unsigned, bool fresh, unsigned width, unsigned chunk) {
+            resolved.push_back(length);
+            rows = chunk;
+            lanes = width;
+            return fresh && length >= 1024;
+        }
+        std::uint32_t prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> t, std::uint64_t pos, bool last) {
+            ++(arithmetic::profile_enabled() ? selected : plain);
+            return FakeEng::prefill_mtp(slot,t,pos,last);
+        }
+        std::uint32_t prefill_units(std::uint32_t slot, std::span<const std::uint32_t> t, std::uint64_t pos, bool start,
+                                    std::uint32_t count) {
+            ++(arithmetic::profile_enabled() ? selected : plain);
+            return FakeEng::prefill_units(slot,t,pos,start,count);
+        }
+        std::vector<std::uint32_t> step(std::span<const gs::WireRow> rows_in) {
+            leaked |= arithmetic::profile_enabled();
+            return FakeEng::step(rows_in);
+        }
+    };
+    for (const bool units : {false,true}) {
+        const unsigned length = units ? 32768U : 16384U;
+        Probe a(4), b(4);
+        a.stops = b.stops = false;
+        a.unit_rows = b.unit_rows = 8192U;
+        a.unit_layers = b.unit_layers = 4U;
+        Loopback link;
+        gs::Channel c0(link.side(0),0), c1(link.side(1),1);
+        auto hello = hello_for(4,65536,2);
+        hello.prefix_cache_bytes = 1U << 20;
+        bool vote0 = true, vote1 = true;
+        std::thread follower([&] { gs::follow(b,c1,hello,4,65536,false,&vote1); });
+        c0.hello(hello,false,&vote0);
+        sv::GenerationQueue queue(8);
+        gs::LeadConfig cfg;
+        cfg.slots = 4;
+        cfg.capacity = 65536;
+        cfg.mtp = true;
+        cfg.short_first = false;
+        cfg.prefill_chunk = 4096;
+        cfg.interleave.select = sv::PrefillInterleave::Select::off;
+        cfg.prefix_cache_bytes = hello.prefix_cache_bytes;
+        cfg.prefix_reply_store = true;
+        if (units) {
+            cfg.prefill_units_rows = a.unit_rows;
+            cfg.prefill_units_layers = a.unit_layers;
+            cfg.prefill_units_admit = [](std::uint64_t) { return true; };
+        }
+        std::atomic<bool> stop{false};
+        gs::Lead<Probe> lead(a,c0,queue,cfg,stop);
+        const auto submit = [&](unsigned size, unsigned token, unsigned count) {
+            sv::GenerationJob job;
+            job.prompt.assign(size,token);
+            job.max_tokens = count;
+            return queue.submit(std::move(job));
+        };
+        const auto neighbour = submit(16,3,80);
+        const auto big = submit(length,9,6);
+        std::thread runner([&] { lead.loop(); });
+        const auto drain = [](const auto& ticket) {
+            bool done = false;
+            std::vector<std::uint32_t> ids;
+            while (!done) {
+                const auto part = ticket->wait(std::chrono::milliseconds(100),done);
+                ids.insert(ids.end(),part.begin(),part.end());
+            }
+            return ids;
+        };
+        const auto ids = drain(big);
+        const auto other = drain(neighbour);
+        stop.store(true);
+        runner.join();
+        follower.join();
+        CHECK(vote0 && vote1 && a.log == b.log && !a.leaked && !b.leaked);
+        CHECK((a.resolved == std::vector<std::uint64_t>{16,length}) && b.resolved.empty());
+        CHECK(a.lanes == 1 && a.rows == (units ? a.unit_rows : cfg.prefill_chunk));
+        CHECK(a.plain == 1 && b.plain == 1 && a.selected == b.selected && a.selected > 1);
+        CHECK(a.selected == (units ? a.unit_calls.size() : length / cfg.prefill_chunk));
+        // Only the ordinary neighbour has a reusable prompt. Neither rank
+        // should even copy a snapshot of the WMMA trunk or its reply.
+        CHECK(lead.stats().prefix_stores == 1 && lead.stats().prefix_stores_reply == 0);
+        CHECK(a.snapshot_copies == 1 && b.snapshot_copies == 1);
+        CHECK(other.size() == 80 && ids.size() == 6);
+        const auto stats = big->stats();
+        CHECK(std::ranges::any_of(stats.engine_extra, [](const auto& field) {
+            return field.first == "glm_pf_wmma" && field.second == "true";
+        }));
+        FakeEng reference(1);
+        reference.stops = false;
+        reference.reset(0);
+        auto next = reference.prefill(0,std::vector<std::uint32_t>(length,9),0);
+        for (auto id : ids) {
+            CHECK(id == next);
+            const gs::WireRow row{0,id,reference.frontier[0]};
+            next = reference.step({&row,1})[0];
+        }
+    }
+
+    gs::Channel ch({},0);
+    gs::Control piece;
+    piece.cmd = static_cast<std::uint32_t>(gs::Cmd::prefill);
+    piece.pflags = gs::kPrefillMtp | gs::kPrefillTurbo;
+    piece.plen = 32;
+    piece.resets = 1U;
+    CHECK(throws_with([&] { ch.check_prefill_route(piece); },"agreed"));
+    bool vote = true;
+    ch.hello(hello_for(2,4096,1),false,&vote);
+    auto invalid_slot = piece;
+    invalid_slot.pslot = 32U;
+    CHECK(throws_with([&] { ch.check_prefill_route(invalid_slot); },"slot out of range"));
+    for (const auto extra : {gs::kPrefillSample,gs::kPrefillEmbeds,gs::kPrefillStart}) {
+        auto invalid = piece;
+        invalid.pflags |= extra;
+        CHECK(throws_with([&] { ch.check_prefill_route(invalid); },"native"));
+    }
+    ch.check_prefill_route(piece);
+    piece.resets = 0;
+    piece.ppos = 33;
+    CHECK(throws_with([&] { ch.check_prefill_route(piece); },"unmatched"));
+    piece.ppos = 32;
+    piece.pflags = gs::kPrefillMtp | gs::kPrefillLast;
+    CHECK(throws_with([&] { ch.check_prefill_route(piece); },"changed"));
+    piece.pflags |= gs::kPrefillTurbo;
+    ch.check_prefill_route(piece);
+    CHECK(throws_with([&] { ch.check_prefill_route(piece); },"unmatched"));
+    piece.ppos = 0;
+    piece.resets = 1U;
+    piece.pflags = gs::kPrefillMtp | gs::kPrefillTurbo | gs::kPrefillUnits | gs::kPrefillStart;
+    piece.budget = 1;
+    ch.check_prefill_route(piece);
+    piece.resets = piece.plen = piece.budget = 0;
+    piece.pflags &= ~gs::kPrefillStart;
+    ch.check_prefill_route(piece);  // cancel releases the in-progress unit session
+    piece.budget = 1;
+    CHECK(throws_with([&] { ch.check_prefill_route(piece); },"unmatched"));
+}
 
 // Host protocol regressions: geometry decline and imports ready inside/between pieces.
 // These checks cover ordering/accounting, not native residual/logit/state equality.
@@ -2013,6 +2159,7 @@ int main(int argc, char** argv) {
         return failures == 0 ? 0 : 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--interleave-only") {
+        interleaved_wmma();
         queued_successor_interleave();
         return failures == 0 ? 0 : 1;
     }
@@ -2974,6 +3121,7 @@ int main(int argc, char** argv) {
         const auto r = run_pair(3, 4, true, 40, 0, hello_for(8, 4096, 2), false, 100, 3);
         CHECK(r.lead_error.empty() && r.follow_error.empty() && r.driver_error.empty() && r.result.exact && r.log0 == r.log1);
     }
+    interleaved_wmma();
     queued_successor_interleave();
 
     // ---- decode-first: a running stream gets one decode round between consecutive prefill chunks of a new prompt

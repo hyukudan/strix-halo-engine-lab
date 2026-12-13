@@ -729,7 +729,7 @@ bool Coordinator::advance_with_depth(std::span<const LaneAdvance> lanes, spec::R
 }
 
 bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subset, const spec::RoundDepth::Choice* depth,
-                                  Rollback owner) {
+                                  Rollback owner, std::size_t mixed_pass) {
     std::vector<std::function<bool()>> probes(slots_.size());
     std::vector<bool> seen(slots_.size());
     for(const auto& lane:lanes) {
@@ -757,18 +757,37 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         auto& policy = draft_depths_.try_emplace(key, cap, 0U).first->second;
         return advance_with_depth(lanes, policy, policy.choose(true, multi_.config().min_gain));
     }
-    if (!depth && multi_.config().shared_rows && lanes.size() >= kDecodePassRows &&
+    // At a wider mixed decode, balance physical passes within the planner's
+    // width and leave at least one potential draft row per anchor. Keep the
+    // normal pass geometry for prefill, plain decode and unmixed traffic.
+    const auto mixed_width = std::min<std::size_t>(multi_.config().max_streams, kDecodePassRows / 2U);
+    bool split_mixed = false;
+    if (!depth && multi_.config().enabled && mixed_width >= 2U && lanes.size() > mixed_width) {
+        bool forced = false, automatic = false;
+        for (const auto& lane : lanes) {
+            const auto& s = *slots_[lane.slot];
+            if (s.out.status != Status::running || s.input_mode || s.prompt_processed+1 < s.request.prompt.size()) {
+                forced = false;
+                break;
+            }
+            forced |= s.request.dflash == DraftMode::on;
+            automatic |= stream_candidate(s).limit != 0U;
+        }
+        split_mixed = forced && automatic;
+    }
+    if (!depth && (split_mixed || (multi_.config().shared_rows && lanes.size() >= kDecodePassRows)) &&
         std::ranges::none_of(lanes, [&](const auto& lane) { return slots_[lane.slot]->input_mode; })) {
         // Balance bounded passes so every live stream keeps an anchor and a
         // drafting pass has spare rows even at a multiple of the native width.
-        const std::size_t width = kDecodePassRows - (multi_.config().enabled ? 1U : 0U);
+        const auto width = split_mixed ? mixed_width : kDecodePassRows - (multi_.config().enabled ? 1U : 0U);
         const std::size_t passes = (lanes.size() + width - 1U) / width;
         if (passes > 1U) {
             std::size_t begin = 0;
             bool progressed = false;
             for (std::size_t pass = 0; pass < passes; ++pass) {
                 const auto count = lanes.size() / passes + (pass < lanes.size() % passes ? 1U : 0U);
-                progressed = advance_bounded(lanes.subspan(begin, count), true, nullptr) || progressed;
+                progressed = advance_bounded(lanes.subspan(begin, count), true, nullptr,
+                                             owner, split_mixed ? pass + 1U : 0U) || progressed;
                 begin += count;
             }
             for (const auto& lane : lanes)
@@ -809,19 +828,48 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
     if (!live) return false;
     const auto start = Clock::now();
     ++steps_;
-    // Multi-stream: a whole-batch plan when >1 stream is live, every live stream decodes and none is forced on. Mixed
-    // prefill/forced steps stay plain for auto (as before) and are not batch evidence.
+    // Keep an anchor per live stream. Forced drafts have a fixed reservation so
+    // a forced lane earlier in slot order cannot consume a queued auto offer.
     bool batch = false;
     BatchPlan plan;
-    if ((live > 1 || depth) && multi_.config().enabled &&
+    std::array<std::uint32_t,kDecodePassRows> forced{};
+    std::uint32_t forced_rows = 0;
+    if ((live > 1 || depth) && live <= kDecodePassRows && multi_.config().enabled &&
         std::none_of(lanes.begin(),lanes.end(),[&](const auto& l){return slots_[l.slot]->input_mode;})) {
         batch = true;
         std::vector<StreamCandidate> candidates;
+        std::size_t automatic = 0;
+        std::size_t forced_lanes = 0;
+        bool mixed = false;
         for (std::size_t i=0;i<slots_.size();++i) {
             const auto& s = *slots_[i];
             if (s.out.status != Status::running || !seen[i]) continue;
-            if (s.prompt_processed+1 < s.request.prompt.size() || s.request.dflash == DraftMode::on) { batch = false; break; }
-            candidates.push_back(stream_candidate(s));
+            if (s.prompt_processed+1 < s.request.prompt.size()) { batch = false; break; }
+            const auto candidate = stream_candidate(s);
+            if (s.request.dflash == DraftMode::on) {
+                mixed = true;
+                if (s.draft && candidate.position+7 < backend_.config().max_positions)
+                    forced[candidates.size()] = dflash::admit_window(s.request.draft_k,candidate.position,
+                        s.request.max_tokens-s.out.ids.size(),s.dflash_enabled,false);
+                if (forced[candidates.size()]) ++forced_lanes;
+            } else if (candidate.limit) ++automatic;
+            candidates.push_back(candidate);
+        }
+        if (batch && mixed) {
+            const auto spare = kDecodePassRows - live;
+            // Leave room for one probe per eligible neighbour where possible.
+            // Pure forced batches and widths outside the policy keep their normal allocation.
+            batch = automatic && spare > 1 && live <= multi_.config().max_streams;
+            if (batch) {
+                auto room = spare - std::min(automatic, spare-1);
+                for (auto& k : forced) {
+                    if (!k) continue;
+                    const auto reserved = std::min(room, --forced_lanes);
+                    k = std::min(k,static_cast<std::uint32_t>(room - reserved));
+                    room -= k;
+                    forced_rows += k;
+                }
+            }
         }
         if (batch && depth) {
             plan.probe = depth->probe;
@@ -832,7 +880,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 plan.extra += plan.k[i];
             }
         } else if (batch) {
-            plan = multi_.choose(candidates);
+            plan = multi_.choose(candidates,forced_rows,mixed_pass);
         }
     }
     try {
@@ -995,7 +1043,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                     const auto old_commit = s.out.commit_ms;
                     const auto next = std::span(s.request.prompt).subspan(s.prompt_processed + 1U, n);
                     prompt.append<dflash::block>(position, next,
-                        [&](const spec::PromptGroup& group) { s.draft->stage_prompt(group); }, commit,
+                        [&](const spec::PromptGroup& prompt_group) { s.draft->stage_prompt(prompt_group); }, commit,
                         [&] { s.draft->publish(); }, [&] { s.draft->discard(); });
                     if (hidden) s.last_hidden.assign(prompt.hidden.end()-std::ptrdiff_t(width),prompt.hidden.end());
                     else if (deferred) s.last_hidden.clear();
@@ -1027,6 +1075,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
             if(seen[i] && s.out.status==Status::running && !prefilled[i]) ++rowed;
         }
         if(!rowed) return true;
+        if (rowed != live) batch = false; // a cancellation changed the slot-to-plan mapping
         const auto anchor_of = [](const Slot& s) {
             return s.out.ids.empty() ? s.request.prompt.back() : s.out.ids.back();
         };
@@ -1076,7 +1125,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                     if (depth && batch) {
                         k = std::min(plan.k[index], limit);
                         w.decision = {k, plan.probe, k ? s.policy.expected_tokens(position, k) : 1, plan.cost_ms, plan.gain};
-                    } else if (s.request.dflash == DraftMode::on) k = limit;
+                    } else if (s.request.dflash == DraftMode::on) k = batch ? std::min(limit,forced[index]) : limit;
                     // Drafter-confidence-gated C1 window: k is only the cap; the session picks the window below.
                     else if (live == 1 && s.confidence.enabled() && s.request.dflash == DraftMode::automatic &&
                              s.draft->confidence_capable()) { w.confident = true; k = std::min(limit,s.confidence.max_k); }
@@ -1306,12 +1355,14 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         }
         // Multi-stream: complete all-decode C>1 steps are whole-batch evidence; drafted streams add acceptance/draft cost.
         if (batch && work.size() == live) {
-            std::uint32_t extra = 0;
+            std::uint32_t extra = 0, actual_forced = 0;
             for (const auto& w : work) {
+                if (slots_[w.slot]->request.dflash == DraftMode::on) { actual_forced += w.k; continue; }
                 extra += w.k;
                 if (w.k) slots_[w.slot]->policy.observe_multi(plans[w.start].position,w.k,w.draft_ms,w.delta);
             }
-            if (!depth) multi_.observe(live,extra,ms,plan.probe);
+            if (!depth && actual_forced == forced_rows)
+                multi_.observe(live,extra,ms,plan.probe,forced_rows,mixed_pass);
         }
         for (const auto& w : work) {
             auto& s = *slots_[w.slot];
