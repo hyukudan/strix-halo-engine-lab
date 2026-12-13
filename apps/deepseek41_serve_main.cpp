@@ -958,6 +958,10 @@ public:
     SlotPrefill(const SlotPrefill&) = delete;
     SlotPrefill& operator=(const SlotPrefill&) = delete;
     [[nodiscard]] bool has_cache() const noexcept { return cache_ != nullptr; }
+    // The device prefill's route for a whole prompt of this length (0 = the default, length-independent route).
+    [[nodiscard]] std::uint8_t prompt_route(std::span<const std::uint32_t> prompt) const noexcept {
+        return prefill_->prompt_route(prompt.size());
+    }
     void set_moe_chunk_rows(std::uint32_t r) noexcept { moe_chunk_rows_ = r; }
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept { return prefill_->weight_bytes(); }  // loaded (owned) by the prefill
     [[nodiscard]] bool aligned_prefix(std::uint32_t rows) const {
