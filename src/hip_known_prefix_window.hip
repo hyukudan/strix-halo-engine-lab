@@ -3897,9 +3897,10 @@ std::string HipKnownPrefixWindow::arithmetic_witness() const {
 }
 bool HipKnownPrefixWindow::policy_selection_admitted() const noexcept {
     const auto& i=*impl_;
-    // Preserve native lazy-reader ordering as well as its selected arithmetic.
-    if(i.prefill || i.scope.gsq_model || i.inject_norm_enabled() || i.combine_inject_enabled() || i.commit_combine_enabled()) return false;
-    return known_window_policy_selection_admitted(i.window,false,false,{});
+    // One rule (known_window_policy_selection_admitted): the dispatch-fuse folds keep the separate launches' bytes
+    // and stay admitted; prefill, GSQ and the explicit combine + inject fold decline.
+    return known_window_policy_selection_admitted(i.window,!!i.prefill,i.scope.gsq_model,
+        {i.inject_norm_enabled(),i.combine_inject_enabled(),i.commit_combine_enabled()});
 }
 bool HipKnownPrefixWindow::defers_state() const noexcept {
     return impl_->window.gdn_deferred_rows_steps || impl_->window.ple_rows_steps;

@@ -1269,7 +1269,8 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
 // known-prefix window options; any other route-owning or low-level option excludes it), the plain MTP command
 // (plain_mtp_command), no cohort, HTTP, serving prefix, prefix roundtrip, prompt lookup, scoring, recording or
 // final-state validation, no diagnostic/execution control, a qualified target and checkpoint. Its declined
-// resolution also takes STRIX_DISPATCH_FUSE. Every fused form is
+// resolution also takes STRIX_DISPATCH_FUSE. The resident server takes the fuse and both lean heads with its admitted
+// prefill organisation instead (qpf2k::window_step_items). Every fused form is
 // operand-pinned to, and fixture-checked byte for byte against, the separate launches, so the window organization
 // flags do not change the result; the exclusions only keep routes whose configuration identity, diagnostics or
 // qualification must not change. YaRN resolves separately; STRIX_DISPATCH_FUSE=0 (or any explicit value) wins.
@@ -2211,7 +2212,8 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             // STRIX_SERVE_PREFILL_ORG=0 (or the earlier rule, STRIX_SERVE_ROUTE=0) keeps the startup items only;
             // each item keeps its own "0" switch, and GSQ owners filter injected values in their readers.
             if (shared_route && !env_is(requested,"STRIX_SERVE_PREFILL_ORG","0")) {
-                const auto policy = qpf2k::admitted_organization(qpf2k::PrefillOwner::resident_server,o.http_serve && env_is(requested,"STRIX_PLE_RECLAIMABLE","1"));
+                const auto policy = qpf2k::admitted_organization(qpf2k::PrefillOwner::resident_server,
+                    o.http_serve && env_is(requested,"STRIX_PLE_RECLAIMABLE","1"), o.rotary.mode() != RotaryMode::yarn);
                 const unsigned taken = apply_prefill_organization(result,requested,policy,policy.items);
                 unsigned count = 0U;
                 for (unsigned bits = taken; bits; bits &= bits - 1U) ++count;

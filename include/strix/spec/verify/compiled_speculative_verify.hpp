@@ -208,10 +208,14 @@ struct KnownWindowFolds {
 [[nodiscard]] inline KnownWindowFolds known_window_folds_for_route(bool serial_rows, KnownWindowFolds requested) noexcept {
     return serial_rows ? KnownWindowFolds{} : requested;
 }
+// The folds STRIX_DISPATCH_FUSE selects in a verify window: inject + HC norm and routed commit + combine. Each is
+// operand-pinned to, and fixture-checked byte for byte against, the separate launches (window-step-folds.md), so
+// a window that runs them keeps the rows the policy route was admitted on. The combine + inject fold is outside
+// that set (explicit opt-in only) and still declines.
+inline constexpr KnownWindowFolds known_window_dispatch_fuse_folds{true, false, true};
 [[nodiscard]] inline bool known_window_policy_selection_admitted(const CompiledKnownPrefixWindow& window,
     bool prefill, bool gsq, KnownWindowFolds folds) noexcept {
-    return !prefill && !gsq && !folds.inject_norm && !folds.combine_inject && !folds.commit_combine &&
-        known_window_policy_serial_rows(window);
+    return !prefill && !gsq && !folds.combine_inject && known_window_policy_serial_rows(window);
 }
 // Setup witness of the selected entries (not numerical qualification).
 [[nodiscard]] std::string known_window_arithmetic_witness(const CompiledKnownPrefixWindow& window,

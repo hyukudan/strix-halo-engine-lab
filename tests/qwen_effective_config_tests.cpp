@@ -3,6 +3,7 @@
 #include "../apps/qwen_http_memory.hpp"
 #include "../apps/mtp_asset_verification.hpp"
 #include "../apps/qwen_cache_family_contract.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "../apps/qwen_prefill_plan.hpp"
 #include "../apps/prefix_state_cache_identity.hpp"
@@ -726,7 +727,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             {"env:STRIX_PREFILL_PIPE","organisation of the tiled prefill admitted at serving startup"},
             {"env:STRIX_PREFILL_PLE_BATCH","organisation of the tiled prefill admitted at serving startup"},
             {"env:STRIX_INTPREFILL_DENSE_ROWS","organisation of the tiled prefill admitted at serving startup"},
-            {"env:STRIX_DISPATCH_FUSE","serial-route dispatch fusion; the tiled serving route does not use it"},
+            {"env:STRIX_LM_HEAD_*","lean window heads: the serving owner takes them with its admitted organisation"},
         };
         // Opt-in strict audit keeps unresolved output differences visible instead of blessing broad allowances.
         const auto report=sp::compare(view(cli),view(served),allowed,
@@ -5551,10 +5552,9 @@ int main(int argc, char** arguments) {
                 // One prefill organisation value: the admitted server owner takes the items the single-request route takes.
                 const auto policy=qpf2k::admitted_organization(qpf2k::PrefillOwner::resident_server);
                 const auto single_policy=qpf2k::admitted_organization(qpf2k::PrefillOwner::single_request);
-                expect(policy.items==qpf2k::prefill_organization_items && (single_policy.items&policy.items)==policy.items &&
-                    !(policy.items&(qpf2k::bit(qpf2k::Item::ple_reclaim)|qpf2k::bit(qpf2k::Item::cohort_lean)|
-                        qpf2k::bit(qpf2k::Item::rows_lean)|qpf2k::bit(qpf2k::Item::dispatch_fuse))),
-                    "server organisation is a subset of the single-request one without reclamation or decoding items");
+                expect(policy.items==(qpf2k::prefill_organization_items|qpf2k::window_step_items) &&
+                    (single_policy.items&policy.items)==policy.items && !(policy.items&qpf2k::bit(qpf2k::Item::ple_reclaim)),
+                    "server organisation is a subset of the single-request one without reclamation");
                 const auto organised=[&](const EffectiveConfig& c,bool want,const char* skip=nullptr) {
                     for(const auto& entry:qpf2k::defaults) {
                         if(skip && std::string_view(skip)==entry.name) continue;
@@ -5568,8 +5568,26 @@ int main(int argc, char** arguments) {
                     return true;
                 };
                 const auto shared=resolve(http,memory);
+                // The HTTP owner takes the bit-identical window-step organisation, and a policy request keeps its MTP
+                // window under the folds the fuse selects.
+                expect(shared.environment.at("STRIX_DISPATCH_FUSE")=="1" &&
+                    shared.sources.at("STRIX_DISPATCH_FUSE")==OptionSource::automatic &&
+                    shared.environment.at("STRIX_LM_HEAD_ROWS_LEAN")=="2" &&
+                    shared.environment.at("STRIX_LM_HEAD_COHORT_LEAN")=="1",
+                    "HTTP serving takes the dispatch fuse and both lean heads");
+                CompiledKnownPrefixWindow policy_owner;
+                policy_owner.logical_rows=4U;
+                const bool fused=shared.environment.at("STRIX_DISPATCH_FUSE")=="1";
+                const KnownWindowFolds served_folds{fused && known_window_dispatch_fuse_folds.inject_norm,
+                    false,fused && known_window_dispatch_fuse_folds.commit_combine};
+                const auto unconstrained=known_window_policy_serial_rows(policy_owner);
+                const auto constrained=resolve_mtp_selection_route(shared.options.http_selection_mtp,true,
+                    known_window_policy_selection_admitted(policy_owner,false,false,served_folds));
+                expect(unconstrained && served_folds.inject_norm && served_folds.commit_combine && constrained.mtp &&
+                    !constrained.fallback,
+                    "a JSON-constrained HTTP request keeps the MTP window under the served folds");
                 expect(shared.options.known_prefix_prefill_rows && organised(shared,true) &&
-                    shared.serve_prefill_notice.find("prefill organization shared with the single-request route (13 items automatic, row pipeline 255)")!=std::string::npos,
+                    shared.serve_prefill_notice.find("prefill organization shared with the single-request route (16 items automatic, row pipeline 255)")!=std::string::npos,
                     "admitted server owner takes the shared prefill organisation and prints it");
                 for(const auto& entry:qpf2k::defaults)
                     if(qpf2k::historical_items&qpf2k::bit(entry.item))
@@ -6265,7 +6283,8 @@ int main(int argc, char** arguments) {
         historical_equal(owned,absent);
         expect(!absent.environment.contains("STRIX_PREFILL_PIPE") && !absent.environment.contains("STRIX_LM_HEAD_COHORT_LEAN"),
             "declined serving/MTP/cohort injects no wrapper settings");
-        // Only the single-session MTP route (route 0) takes the window dispatch fusion; cohort, serving and HTTP do not.
+        // Of the declined routes only the single-session MTP route (route 0) takes the window dispatch fusion. The
+        // admitted serving organisation takes it through resolve_serve_prefill.
         expect(route == 0 ? absent.environment.contains("STRIX_DISPATCH_FUSE") &&
                 absent.environment.at("STRIX_DISPATCH_FUSE") == "1" &&
                 absent.sources.at("STRIX_DISPATCH_FUSE") == OptionSource::automatic
@@ -6393,12 +6412,23 @@ int main(int argc, char** arguments) {
                 "an unqualified checkpoint keeps the MTP route unfused");
         }
         if(route==3) {
+            // A declined serving route takes no organisation. The admitted one takes the fuse (resolve_serve_prefill);
+            // neither sets the individual fold switches.
             expect(!absent.environment.contains("STRIX_DISPATCH_FUSE") &&
                 !absent.environment.contains("STRIX_WINDOW_INJECT_NORM") &&
                 !absent.environment.contains("STRIX_WINDOW_COMMIT_COMBINE"),
-                "default HTTP route does not inject window-only folds");
-            const auto policy=resolve_mtp_selection_route(absent.options.http_selection_mtp,true,true);
-            expect(policy.mtp && !policy.fallback,"default HTTP policy uses an admitted serial-equivalent owner");
+                "a declined HTTP route injects no window fold");
+            CompiledKnownPrefixWindow owner;
+            owner.logical_rows=8U;
+            for(const auto folds:{KnownWindowFolds{},known_window_dispatch_fuse_folds}) {
+                const auto policy=resolve_mtp_selection_route(absent.options.http_selection_mtp,true,
+                    known_window_policy_selection_admitted(owner,false,false,folds));
+                expect(policy.mtp && !policy.fallback,"HTTP policy uses an admitted serial-equivalent owner with and without the fuse");
+            }
+            const auto explicit_fold=resolve_mtp_selection_route(absent.options.http_selection_mtp,true,
+                known_window_policy_selection_admitted(owner,false,false,{false,true,false}));
+            expect(!explicit_fold.mtp && std::string_view(explicit_fold.fallback)=="window-arithmetic-not-serial",
+                "the explicit combine + inject fold still sends a policy request to its fallback");
         }
         for (const bool explicit_t16k : {false,true}) {
             auto blocked = owned;
