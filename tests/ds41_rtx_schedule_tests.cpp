@@ -233,6 +233,14 @@ int main() {
     auto d = tier_plan(in);
     assert(d.three_tier && !d.ram_auto && d.pinned + 48 + 8 == static_cast<std::uint64_t>(64.0 * gib / 9953280.0));
     assert(d.resident + d.pinned + d.disk == in.keys && d.file_gib > 25.0 && d.file_gib < 35.0);
+    // Disabling the file tier cannot silently enlarge an explicit host tier.
+    in.file_tier = false;
+    assert(tier_plan(in).refuse != nullptr);
+    in.ram_gib = static_cast<double>(in.keys - in.residents + in.host_spares) * static_cast<double>(in.unit_bytes) / gib;
+    assert(tier_plan(in).refuse == nullptr);
+    in.ram_gib -= static_cast<double>(in.unit_bytes) / gib;
+    assert(tier_plan(in).refuse != nullptr);
+    in.file_tier = true;
     // (e) an explicit RAM budget above what the host can pin now is clamped (never refused)
     in.ram_gib = 500.0;
     auto e = tier_plan(in);

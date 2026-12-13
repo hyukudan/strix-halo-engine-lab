@@ -15,13 +15,16 @@
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/weight/rot_lut_family.hpp"
+#include "strix/moe_rot_lut_prompt_plan.hpp"
 #include "strix/residual_precision_route.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/family_unbound_levers.hpp"
+#include <bit>
 #include <iostream>
 #include "strix/serve/owner_admission.hpp"
 #include "hip_decode_options.hpp"
@@ -36,6 +39,7 @@
 #include "strix/ctx_exact_memory.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/moe_prompt_pass_plan.hpp"
+#include "strix/core/hc_weight_cache_plan.hpp"
 #include "strix/linux_uma_observation.hpp"
 #include "strix/uma_owner_inventory.hpp"
 #include <map>
@@ -59,6 +63,7 @@ struct RequestedOptions {
     Environment environment;
     bool permit_generation_defaults = true;
     bool paired_prefill = false;
+    bool lockstep = false;
 };
 struct PrefillCapabilities {
     bool a8_runtime = false;
@@ -134,6 +139,9 @@ inline void validate_http_serving_memory(const Options& o,const PrefillMemory& m
 struct EffectiveConfig {
     RecurrentStateType recurrent_state = RecurrentStateType::f32;
     Options options;
+    // Present only when an automatic eager prompt precedes a resident
+    // lockstep decode graph. The original, validated graph ceilings live here.
+    std::optional<Options> graph_decode;
     unsigned prefill_option_mask = 0U;
     OptimizationProfileResolution organization;
     Environment environment;
@@ -157,6 +165,9 @@ struct EffectiveConfig {
     bool gsq_owner = false;
     std::map<std::string, std::uint64_t> host_compilation;
     std::map<std::string, std::uint64_t> admission;
+    // Optional image granted by the capacity plan after the admitted tile's required reservations
+    // (strix/core/hc_weight_cache_plan.hpp); zero bytes when nothing was left for it.
+    strix::core::hc::WeightCacheGrant hc_weight_cache{};
     QwenRouterBf16Reservation router_bf16_reservation;
     RotaryIdentity rotary_identity;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
@@ -926,8 +937,13 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         };
         const auto pack = pick(request.options.rot_lut_request.pack, strix::rot_lut_manifest::kPackEnv);
         const auto source = pick(request.options.rot_lut_request.source, strix::rot_lut_manifest::kSourceEnv);
+        // The pack evaluation of prompt rows (strix/moe_rot_lut_prompt_plan.hpp; opt-in, unqualified): its own identity
+        // in the fingerprint and the execution identity, so its prefix and session state never meets the stored-weight
+        // prompt step's.
+        const bool pack_prompt = env_is(request.environment, std::string(strix::moe_rot_lut_prompt::kSwitch).c_str(), "1");
         if (pack.empty()) {
             if (!source.empty()) throw std::invalid_argument("--rot-lut-source / STRIX_ROT_LUT_SOURCE requires a rot-lut pack");
+            if (pack_prompt) throw std::invalid_argument("STRIX_ROT_LUT_PREFILL=1 requires a rot-lut pack");
         } else {
             if (strix::rot_lut_manifest::tier_of(strix::profile::name(o.product_profile.profile)) == strix::weight::rot_lut::Tier::exact)
                 throw std::invalid_argument("a rot-lut pack changes bits: it binds only under --profile fast or turbo "
@@ -951,6 +967,7 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             o.rot_lut_pack = pack;
             o.rot_lut_source = source.empty() ? o.model_path : source;
             o.product_profile.rot_lut_pack_identity = model_content_identity_hex(pack_content_identity(pack));
+            if (pack_prompt) o.product_profile.rot_lut_prompt_identity = std::string(strix::moe_rot_lut_prompt::kIdentity);
             if (o.product_profile.is_turbo())
                 result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
         }
@@ -1030,6 +1047,7 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             prefill_option_bit(PrefillOption::index_score_wmma) | prefill_option_bit(PrefillOption::qsa_attend_tr8) |
             prefill_option_bit(PrefillOption::ple_rows_f16) | prefill_option_bit(PrefillOption::gdn_gates_f16) |
             prefill_option_bit(PrefillOption::prompt_packet) | prefill_option_bit(PrefillOption::qsa_threshold) |
+            prefill_option_bit(PrefillOption::qsa_kv_f16v) |
             (result.prefill_option_mask & kPrefillGdnChunkRev3);
         result.options.prefill_disabled |= excluded;
         result.prefill_option_mask = normalize_prefill_options(result.prefill_option_mask & ~excluded);
@@ -1102,6 +1120,76 @@ inline bool capability_prompt_candidate(const Options& o, const ModelContract& m
 // After the decode profile resolved (server, pair ranks): the capability profile applied and admitted the prompt rows.
 inline bool capability_prompt_resolved(const Options& o) noexcept {
     return o.prompt_capability && o.lever_capability_applied && o.prompt_rows_admitted;
+}
+
+inline std::uint64_t lockstep_graph_peak(const DecodeExecutionOptions& execution) {
+    return prefill_checked_add(execution.graph_workspace_bytes,
+        prefill_checked_add(execution.graph_executable_bytes, execution.graph_capture_peak_bytes));
+}
+
+// HipSerialGraph charges its entire retained scratch allocation to the
+// workspace ceiling. The prompt already owns that same arena. Credit just
+// the compiled extent, leaving allocator padding and auxiliary space charged.
+inline std::uint64_t lockstep_graph_growth(const DecodeExecutionOptions& execution, std::uint64_t shared_scratch) {
+    if (shared_scratch > execution.graph_workspace_bytes)
+        throw std::invalid_argument("lockstep graph workspace cannot hold the prompt scratch arena");
+    return lockstep_graph_peak(execution) - shared_scratch;
+}
+
+// Admission follows the resolved executor. A FAST/TURBO prompt can feed
+// the same graph as EXACT. The quantized verify union still has float down.
+inline void validate_lockstep_decode(const Options& o, bool replay, bool split_down) {
+    const auto tier = o.product_profile.profile;
+    const bool accelerated = tier == profile::Name::fast || tier == profile::Name::turbo;
+    if (tier != profile::Name::standard && !accelerated)
+        throw std::invalid_argument("lockstep requires EXACT, FAST or TURBO");
+    const bool floating = o.moe_wave_rows && !o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down &&
+        !o.q51_slot_parallel_down;
+    if (!o.mtp.enabled) {
+        if (!replay || o.execution.mode != DecodeExecutionMode::graph || !floating || o.deferred_moe_status ||
+            o.numerical_profile != DecodeNumericalProfile::exact_v5 || o.attention_kv_storage != AttentionKvStorage::bf16 ||
+            o.moe_decode_dot2 || o.qsa_decode_split_k)
+            throw std::invalid_argument("lockstep target-only decode requires the BF16 wave-row device graph");
+        o.execution.validate(o.residency == HipModelResidencyMode::resident_copy, o.prefix_cache_roundtrip);
+        return;
+    }
+    const bool quantized = accelerated && o.q4k_a8g32_gate_up && o.grouped_exact_q51_down && o.q51_slot_parallel_down;
+    // Both union launchers require float down and exclude Q5_K A8 gate/up.
+    // These arithmetic choices live in the profile, separate from the layout flags.
+    const bool compatible = !numerical_profile_q51_a8_down(o.numerical_profile) &&
+        !numerical_profile_q80_a8_down(o.numerical_profile) && !numerical_profile_q5k_a8_gateup(o.numerical_profile);
+    if (!o.mtp.window_expert_union || !o.mtp.window_prefix || !o.deferred_moe_status ||
+        !compatible || (!floating && !quantized))
+        throw std::invalid_argument("lockstep needs a full floating-point or FAST/TURBO Q4_K MTP window with float down");
+    if (split_down && quantized)
+        throw std::invalid_argument("split down and tile balancing require a floating-point expert union");
+}
+
+// The maximum window in PairHello alone cannot distinguish a fixed R8
+// owner from 2/4/8, or a tiled prompt from a memory-induced fallback.
+// The link compares a fixed-size digest even if the lists have different lengths.
+inline std::vector<std::uint64_t> lockstep_schedule(const Options& o, std::uint64_t prompt_execution,
+    std::uint64_t prefill_identity, std::uint64_t schedule) {
+    const auto& m = o.mtp;
+    std::vector<std::uint64_t> words{
+        prompt_execution, prefill_identity, schedule, numerical_profile_pair_identity(numerical_profile_pair(o)),
+        static_cast<unsigned>(o.product_profile.profile), static_cast<unsigned>(o.attention_kv_storage),
+        o.known_prefix_prefill_rows, static_cast<unsigned>(o.known_prefix_output_policy),
+        m.enabled, m.window_rows, m.candidate_depth, m.window_prefix, m.window_expert_union,
+        m.window_hyper_mix, m.window_qsa_rows, m.decode_policy.require_width_identity,
+        m.draft_chain, m.draft_exact, m.draft_q4, static_cast<unsigned>(m.draft_head_iu4),
+        m.draft_context_vocab, m.ngram_draft, m.ngram_off, m.ngram_context, m.ngram_copy_edit,
+        m.ngram_lookup_first, m.ngram_wide_only, m.burst_depth, static_cast<unsigned>(m.history_copy),
+        static_cast<unsigned>(m.paged_lookup), m.confidence_depth.enabled(),
+        std::bit_cast<std::uint32_t>(m.confidence_depth.threshold()),
+        std::bit_cast<std::uint32_t>(m.enabled ? mtp_draft_min_probability(m) : 0.0F),
+        m.enabled ? spec::configured_mtp_depth_policy().fixed_depth : 0U};
+    for (const auto* rows : {&o.known_prefix_tail_rows, &o.known_prefix_ladder_tail_rows,
+                             &m.window_rows_set, &m.copy_wide_rows}) {
+        words.push_back(rows->size());
+        words.insert(words.end(), rows->begin(), rows->end());
+    }
+    return words;
 }
 
 inline bool automatic_prefill_runtime_admitted(const Options& o, const gguf::FileInfo& info,
@@ -1300,6 +1388,16 @@ inline unsigned apply_prefill_organization(EffectiveConfig& result, const Enviro
 }
 // Prompt and generation share the native position limit. Round the state
 // extent like the CLI so HTTP can reserve capacity for a complete request.
+// The capacity plan's grant for the residency HC prefill weight cache: the model's HC sites priced from its own
+// dimensions, admitted against the smaller of the device and UMA room left after the required reservations.
+inline strix::core::hc::WeightCacheGrant hc_weight_cache_plan_grant(const ModelContract& model,
+    std::uint64_t device_left, std::uint64_t uma_left, std::uint64_t available) {
+    namespace hc = strix::core::hc;
+    const auto sites = hc::weight_cache_sites(model.hidden_layers);
+    return hc::plan_weight_cache_grant(
+        hc::weight_cache_demand(model.hidden_size, model.hc_count, model.hc_lowrank, sites, sites),
+        std::min(device_left, uma_left), available);
+}
 inline std::uint64_t prompt_context_capacity(const ModelContract& model, std::uint64_t prompt,
                                              std::uint64_t generation) {
     const auto needed = prefill_checked_add(prompt, std::max(generation, UINT64_C(512)));
@@ -1492,7 +1590,10 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         (void)qsa_score_ring_rows_override(exact_environment("STRIX_QSA_SCORE_RING_ROWS"));
     // A drafter bundle found beside the model keeps the automatic prompt route: it adds exact MTP decode to it.
     const bool bundle_default = o.mtp_native_bundle && !o.route_owned_beyond_mtp;
-    if ((o.route_owned && !bundle_default) || o.any_low_level_flag || o.known_prefix_window || o.prompt_lookup || o.http_serve ||
+    const bool graph_prompt = request.lockstep && !o.mtp.enabled && o.execution.mode == DecodeExecutionMode::graph &&
+        o.graph_budget_only && o.residency == HipModelResidencyMode::resident_copy && capability_prompt &&
+        model.name == model_data::qwen4_35b_a3b::name;
+    if ((o.route_owned && !bundle_default && !graph_prompt) || o.any_low_level_flag || o.known_prefix_window || o.prompt_lookup || o.http_serve ||
         o.prefix_cache_roundtrip || !o.serving_prefix_files.empty() || ((o.mtp.supplied || o.mtp.enabled) && !bundle_default) ||
         !o.mtp.cohort.empty() || (o.teacher_forced_score && !o.teacher_prompt_route) ||
         !o.raw_recording_path.empty() || !o.validation_final_state_path.empty()) return decline("explicit-route");
@@ -1513,8 +1614,16 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         return decline("memory-observation-unavailable");
     const auto call_costs = load_prompt_call_costs(request.environment, !o.teacher_prompt_route);
     auto candidate = o;
+    if (graph_prompt) {
+        o.execution.validate(true, o.prefix_cache_roundtrip);
+        // Keep the graph's resolved KV and weight policies. Only the prompt
+        // uses the ordinary eager D1 owner, including its serial suffix.
+        candidate.execution = {};
+        candidate.route_owned = candidate.route_owned_beyond_mtp = candidate.route_owned_beyond_serve = false;
+        candidate.graph_budget_only = false;
+    }
     auto organization = resolve_optimization_profile(candidate, model, info, manifest, verified_content,
-        capabilities.a8_runtime, false);
+        capabilities.a8_runtime, false, graph_prompt);
     if (!organization.automatic_applied) return decline(organization.reason);
     if (capability_prompt && !capability_prompt_resolved(candidate)) return decline("capability-prompt-not-applied");
     // SCHED bit 256 (prompt packet) changes prompt bits: on the exact prompt arithmetic the run is refused here, never
@@ -1608,6 +1717,13 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 }
                 settle_known_prefill_prompt_ladder(candidate);
                 const auto add = prefill_checked_add;
+                if (graph_prompt) {
+                    const auto extra = lockstep_graph_growth(o.execution, required.serial_scratch);
+                    required.runtime_payload = add(required.runtime_payload, extra);
+                    required.device_base = add(required.device_base, extra);
+                    required.organization["lockstep_graph_peak_bytes"] = lockstep_graph_peak(o.execution);
+                    required.organization["lockstep_graph_growth_bytes"] = extra;
+                }
                 std::uint64_t native_gtt = 0;
                 if (wide_owner) {
                     candidate.known_prefill_workspace_budget = add(required.workspace, required.tails);
@@ -1648,6 +1764,13 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 if (add(add(live.reservation_upper_bound_bytes, growth), required.runtime_payload) > uma)
                     throw std::runtime_error("insufficient-memory");
                 (void)plan_uma_reservation_growth(live, growth, required.runtime_payload, {uma, uma});
+                // Optional image, funded last: the HC prefill weight cache takes only what the required reservations
+                // above left on both the device and the UMA budget, so this tile's admission (and the T16384 -> T8192
+                // fallback) does not depend on it. The launcher still checks the device's own free report.
+                result.hc_weight_cache = hc_weight_cache_plan_grant(model,
+                    *memory.gtt_limit - *memory.gtt_used -
+                        add(required.device_base, add(add(required.workspace, required.tails), native_gtt)),
+                    uma - add(add(live.reservation_upper_bound_bytes, growth), required.runtime_payload), *memory.available);
                 result.ple_reclaim_credit = credit;
                 result.ple_rolling_h = rolling_h;
                 result.ple_rolling_bound = rolling_bound;
@@ -1676,6 +1799,11 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 if (candidate.prefill_profile_automatic) result.sources["--prefill-numerical-profile"] = OptionSource::automatic;
                 if (rows == 2048U && rows != primary_rows && !measured)
                     result.sources["--known-prefix-tail-rows"] = OptionSource::automatic;
+                if (graph_prompt) {
+                    result.graph_decode.emplace(std::move(o));
+                    result.graph_decode->context_tokens = candidate.context_tokens;
+                    result.graph_decode->unqualified_context = candidate.unqualified_context;
+                }
                 result.options = std::move(candidate);
                 result.organization = std::move(organization);
                 if (measured) {
@@ -1690,7 +1818,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
               catch (const std::runtime_error&) { failed_reason = "insufficient-memory"; }
               catch (const std::exception& error) {
                   failed_reason = "candidate-not-admitted";
-                  if (bundle_default || o.teacher_prompt_route) failed_reason += std::string(": ") + error.what();
+                  if (bundle_default || o.teacher_prompt_route || graph_prompt) failed_reason += std::string(": ") + error.what();
               }
             if (!result.tile_fallback.empty()) result.tile_fallback += ',';
             result.tile_fallback += "T" + std::to_string(rows) + ':' + failed_reason;
@@ -1699,7 +1827,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     } catch (const std::overflow_error&) { return decline("memory-overflow"); }
       catch (const std::runtime_error&) { return decline("insufficient-memory"); }
       catch (const std::exception& error) {
-          return decline(bundle_default || o.teacher_prompt_route ? std::string("candidate-not-admitted: ") + error.what()
+          return decline(bundle_default || o.teacher_prompt_route || graph_prompt ? std::string("candidate-not-admitted: ") + error.what()
                                                                  : "candidate-not-admitted");
       }
     return result;
@@ -3007,8 +3135,21 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         result.environment[std::string(profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
         break;
     }
-    resolve_moe_decode_dot2(o, capabilities.target_qualified, request.paired_prefill, result.error);
-    if (result.error.empty()) resolve_qsa_decode_split_k(o, capabilities.target_qualified, request.paired_prefill, result.error);
+    const bool partitioned = request.paired_prefill || request.lockstep;
+    resolve_moe_decode_dot2(o, capabilities.target_qualified, partitioned, result.error);
+    if (result.error.empty()) resolve_qsa_decode_split_k(o, capabilities.target_qualified, partitioned, result.error);
+    if (request.lockstep && request.options.execution.mode == DecodeExecutionMode::graph) {
+        auto& schedule = result.graph_decode ? *result.graph_decode : o;
+        // Graph aggregate status replaces eager D1. Never select eager-only
+        // arithmetic for the device-input executor, including on FAST/TURBO.
+        schedule.prompt_capability = false;
+        auto graph_profile = resolve_capability_profile(schedule, model, info, manifest,
+            qwen_lever::Mode::exact, capabilities.a8_runtime, false);
+        schedule.deferred_moe_status = false;
+        if (!graph_profile.automatic_applied || !schedule.moe_wave_rows)
+            throw std::invalid_argument("graph did not admit exact expert wave rows");
+        if (!result.graph_decode) result.organization = std::move(graph_profile);
+    }
     const auto direct=moe_direct_b_policy(o,result.environment,manifest,capabilities.fp16_operands);
     o.prefill_moe_direct_b_requested=direct.requested;
     o.prefill_moe_direct_b=direct.effective;
@@ -3335,7 +3476,10 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         out << "\"hc_q4_pack_identity\":\"" << o.product_profile.decode_q4_pack_identity << "\",";
     if (!o.rot_lut_pack.empty())
         out << "\"rot_lut_pack\":{\"identity\":\"" << o.product_profile.rot_lut_pack_identity << "\",\"source\":\""
-            << (o.rot_lut_source == o.model_path ? "model" : "checkpoint") << "\"},";
+            << (o.rot_lut_source == o.model_path ? "model" : "checkpoint") << "\""
+            << (o.product_profile.rot_lut_prompt_identity.empty() ? std::string() :
+                ",\"prefill\":\"" + o.product_profile.rot_lut_prompt_identity + "\"")
+            << "},";
     if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";
     if (o.mtp.decode_policy.proposal_vocabulary_rows || o.mtp.decode_policy.confidence_cut) {
         out << "\"mtp_decode_policy\":{\"vocabulary_rows\":" << o.mtp.decode_policy.proposal_vocabulary_rows

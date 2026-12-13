@@ -13,6 +13,7 @@
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/selector/chain_arm.hpp"
 #include "strix/spec/block_parallel.hpp"
@@ -30,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -203,9 +205,26 @@ public:
     [[nodiscard]] std::uint32_t vocab() const { return cfg_.vocab; }
     [[nodiscard]] std::uint32_t max_positions() const { return f_.max_positions(); }
     [[nodiscard]] std::uint32_t prefill_cap() const { return prefill_cap_; }
-    void configure_slots(std::uint32_t n) { f_.configure_slots(n, prefill_cap_); }
-    void reset_slot(std::uint32_t slot) { f_.reset_slot(slot); }
-    void release_slot(std::uint32_t) {}  // a freed slot's rows are rewritten from position 0 after its next reset_slot
+    [[nodiscard]] Fwd& forward() { return f_; }
+    [[nodiscard]] bool lone_slot(std::uint32_t slot) const { return live_ == 1U && active_.at(slot); }
+    void configure_slots(std::uint32_t n) {
+        f_.configure_slots(n, prefill_cap_);
+        active_.assign(n, false);
+    }
+    void reset_slot(std::uint32_t slot) {
+        f_.reset_slot(slot);
+        if (active_.at(slot)) return;
+        active_[slot] = true;
+        if (++live_ == 2U && f_.has_dfly() && !reported_decline_) {
+            ::strix::profile::record_decline({"dfly", "on", "off", ::strix::profile::DeclineOrigin::request,
+                ::strix::profile::decline_regime("decode", max_positions(), live_), dfly_live_decline}, std::cerr);
+            reported_decline_ = true;
+        }
+    }
+    void release_slot(std::uint32_t slot) {
+        if (active_.at(slot)) --live_;
+        active_[slot] = false;
+    }
     // `prompts` leading groups committed at once, then decode groups pending until commit_slots; picks = every row's
     // greedy id (a prompt piece: its last row's, from the piece's last-row logits by the first-max rule).
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids, std::uint32_t prompts,
@@ -274,6 +293,9 @@ private:
     Cfg cfg_;
     Rows rows_{};
     bool prompt_ = false;
+    std::vector<bool> active_;
+    std::uint32_t live_ = 0;
+    bool reported_decline_ = false;
 };
 
 // The MTP drafter of one sequence. The teacher pass over the prompt rides on prefill: install(prompt) before
@@ -359,13 +381,14 @@ private:
 // ---- DFly2 block drafter: the shared ParallelBlockDrafter (strix/spec/block_parallel.hpp, preset hy4_dfly2) over
 // Forward::dfly_block. Fwd additionally: dfly_block(anchor, pos, k, out) (synchronises), dfly_hidden(device row, predecessor position),
 // rows_hidden(), set_prompt_hidden(sink), position(). The drafter changes which rows are verified, never an emitted id.
-template <class Fwd>
+template <class Fwd, bool Slotted = false>
 class DflyForward final : public spec::BlockForward {
 public:
-    explicit DflyForward(Fwd& f) : f_(f) {}
+    explicit DflyForward(Fwd& f, std::uint32_t slot = 0U) : f_(f), slot_(slot) {}
     void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) override {
         if (req.prefix != 0U || req.ids.size() != std::size_t{req.k} + 1U) throw std::logic_error("hy4 dfly: block rows (no prefix rows)");
         proposals.resize(req.k);
+        if constexpr (Slotted) f_.bind_slot(slot_);
         if (f_.dfly_confidence()) confidence.resize(req.k);
         f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(),
                       confidence.empty() ? nullptr : confidence.data());
@@ -373,11 +396,14 @@ public:
     // KV share: the new anchor's predecessor is row emitted.size() - 1 of the last verify pass (its output_norm hidden)
     void accept(std::span<const std::uint32_t> emitted) override {
         if (emitted.empty()) throw std::logic_error("hy4 dfly: accept without emitted ids");
-        f_.dfly_hidden(f_.rows_hidden() + (emitted.size() - 1U) * std::size_t{f_.config().hidden}, f_.position() - 1U);
+        // Packed commit already retained this lane's final accepted row, including when a different arm ran.
+        if constexpr (!Slotted)
+            f_.dfly_hidden(f_.rows_hidden() + (emitted.size() - 1U) * std::size_t{f_.config().hidden}, f_.position() - 1U);
     }
 
 private:
     Fwd& f_;
+    std::uint32_t slot_;
 };
 
 // The DFly2 drafter of one sequence: the prompt pass hands it the last prompt row's hidden (Forward::set_prompt_hidden,

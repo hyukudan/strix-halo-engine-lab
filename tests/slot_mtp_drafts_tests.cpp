@@ -5,6 +5,8 @@
 // own slot, so its drafts (alone or in the round) equal those of a lone chain fed the lane's committed sequence.
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
+#include "strix/serve/job_sampling.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/session/slot_book.hpp"
 
 #include <array>
@@ -300,12 +302,72 @@ void packed_cohort_drafts_equal_lone() {
         cohort.propose(1, 3, got, prob);
         SB_CHECK(got == lone_drafts(1, lanes[1], 3), "lane 1 alone after a %u-row commit == lone chain", keep[0]);
     }
+    // Two score-reading lanes keep different prefixes. Both successors differ from the raw top,
+    // as when a penalty changes a pick or a thinking budget forces a control token.
+    {
+        const sv::CohortGroup groups[] = {{2, 3}, {0, 2}};
+        const std::uint32_t tokens[] = {lanes[2].pending, 14, 15, lanes[0].pending, 16};
+        std::uint32_t top[5]{};
+        cohort.verify(groups, tokens, top);
+        SB_CHECK(cohort.selected_commit_pending(), "scored MTP windows need the selected successors");
+        const std::uint32_t keep[] = {2, 1};
+        const std::uint32_t terminal[] = {(top[1] + 1U) % kV, (top[3] + 1U) % kV};
+        cohort.commit_selected(keep, terminal);
+        lanes[2].ids.insert(lanes[2].ids.end(), {tokens[0], tokens[1]});
+        lanes[0].ids.push_back(tokens[3]);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto slot = groups[i].lane;
+            lanes[slot].pending = terminal[i];
+            std::vector<std::uint32_t> got;
+            cohort.propose(slot, 3, got, prob);
+            SB_CHECK(got == lone_drafts(slot, lanes[slot], 3), "MTP consumed the selected successor on slot %u", slot);
+        }
+    }
     const auto arms = cohort.lane_chain_arms(2, lanes[2].pending, lanes[2].ids.size());
     SB_CHECK(arms.size() == 2U && arms[0].chain != nullptr && arms[1].chain == nullptr, "declared arms: mtp bound, lookup");
     // the off switch: no device drafts, propose answers nothing
     cohort.drafts().set_drafting(false);
     SB_CHECK(!cohort.device_drafts(), "drafting off");
     std::printf("packed cohort MTP drafts: round and lane drafts == lone chains over mixed forwards\n");
+}
+
+// Both real proposal owners see the selected context. On the flat target row the first id
+// pays presence once, switches to the runner-up, then leads again after both ids pay presence.
+void packed_policy_windows() {
+    for (const bool mtp : {false, true}) {
+        SlotEngine engine;
+        sv::PackedSlotCohort<SlotEngine, Drafts> backend(engine, 2, 16, 4096, Drafts::Declared{16, kArms});
+        backend.drafts().set_drafting(mtp);
+        sv::CohortConfig config;
+        config.burst_admission = true;
+        config.round_arms.enabled = false;
+        config.learn_cost = false;
+        config.accept_prior = 0.25;  // allow a repeated context span to displace the synthetic MTP ids
+        config.prior = {1000.0, 0.0, 0.0, 0.0, 0.0, {}};
+        sv::CohortDecoder decoder(backend, config);
+        for (std::uint32_t id : {7U, 23U}) {
+            sv::CohortRequest request;
+            request.id = id;
+            request.prompt = {id, id, id, id};
+            request.max_tokens = 40;
+            sv::LogitTransform policy{1.5, 0, 1, {{id, 3.0}, {id + 1U, 2.0}}};
+            // Mix greedy and seeded top-1 selections in the same round. Both must see only their own IDs.
+            const sv::SamplingParameters sampling{id == 7U ? 0.0 : 0.7, 1.0, 1, 0.0, 181U, true};
+            const auto sampler = sv::make_job_sampler(sampling, strix::SampledAcceptance::coupled);
+            request.selection = std::make_shared<sv::LogitTransformSelection>(policy, request.prompt, sampler);
+            request.selection_reads_logits = true;
+            decoder.submit(std::move(request));
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        SB_CHECK(results.size() == 2 && (engine.round_passes != 0U) == mtp, "MTP arm did not follow its switch");
+        for (const auto& result : results) {
+            std::vector<std::uint32_t> expected(40U, static_cast<std::uint32_t>(result.id));
+            ++expected[1];
+            SB_CHECK(result.error.empty() && result.ids == expected, "interleaved penalties differ from serial");
+            SB_CHECK(result.accepted > 0 && result.drafted >= result.accepted, "context span was never committed");
+        }
+    }
 }
 
 void wide_lone_prompt_window() {
@@ -448,5 +510,6 @@ int main() {
     wide_draft_round(true);
     wide_packed_ids_equal_solo(false);
     wide_packed_ids_equal_solo(true);
+    packed_policy_windows();
     return 0;
 }

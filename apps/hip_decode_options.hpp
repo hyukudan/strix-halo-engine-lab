@@ -33,6 +33,7 @@
 #include "strix/raw_baseline_recording.hpp"
 #include "strix/final_generation_state_export.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/wave_router_contract.hpp"
 #include <algorithm>
 #include <array>
@@ -496,6 +497,9 @@ struct Options {
     std::optional<std::uint32_t> resolved_qsa_prefill_budget;
     bool automatic_prefill = false;
     bool route_owned = false;
+    // Graph memory ceilings constrain the decode owner only. Any other
+    // route-owning option still excludes an automatic lockstep prompt.
+    bool graph_budget_only = false;
     bool route_owned_beyond_mtp = false; // route_owned by an option outside mtp_window_organization_option (or by export)
     // route_owned_beyond_mtp without the --http-* serving options (transport, limits, defaults, slot cap): the served
     // single route owns only the MTP route plus its HTTP front end (qwen_decode_q4_cli onfly_iu4 admission).
@@ -741,6 +745,9 @@ struct Options {
     strix::pair::StageCut qwen_pair_cut;
     bool qwen_pair_fixed_tiles = false;
     bool qwen_pair_native_tail = false;
+    // Qwen pair frame schedule (qwen_pp::resolve_pair_route; 0: every seam frame is one tile, the incumbent): rows of a
+    // seam frame run as a partial block of the tile owner, and of the short first frame.
+    std::uint32_t qwen_pair_frame_rows = 0, qwen_pair_first_frame_rows = 0;
     // The prompt prefix qwen_pp::resolve_pair_route chose (with its reason
     // literal); the MTP hand-off runs this route instead of deciding again.
     std::uint64_t qwen_pair_prefix = 0;
@@ -1544,6 +1551,9 @@ inline void validate_prefill_numerical_profile_cli(const Options& options) {
     if (governed_mtp && (pair.fast_components & strix::kFastPrefillQsa) &&
         (option_mask & strix::prefill_option_bit(strix::PrefillOption::qsa_attend_tr8)))
         throw std::invalid_argument("MTP QSA TR=8 attend is unqualified; use --prefill-disable qsa_attend_tr8");
+    if (governed_mtp && (pair.fast_components & strix::kFastPrefillQsa) &&
+        (option_mask & strix::prefill_option_bit(strix::PrefillOption::qsa_kv_f16v)))
+        throw std::invalid_argument("MTP QSA FP16-V attend image is unqualified; use --prefill-disable qsa_kv_f16v");
     if (governed_mtp && strix::index_wmma_unqualified_route(option_mask, pair.fast_components))
         throw std::invalid_argument((option_mask & strix::prefill_option_bit(strix::PrefillOption::index_score_wmma)) ?
             "MTP index score WMMA is unqualified; use --prefill-disable index_proj_wmma,index_score_wmma" :
@@ -3690,7 +3700,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
 inline OptimizationProfileResolution resolve_optimization_profile(
     Options& options, const ModelContract& model, const gguf::FileInfo& info,
     const ModelManifest& manifest, std::string_view content_identity,
-    bool has_q4k_a8_runtime, bool permit_generation_defaults = true) {
+    bool has_q4k_a8_runtime, bool permit_generation_defaults = true, bool resident_graph_prompt = false) {
     OptimizationProfileResolution result;
     const auto fallback = [&](std::string reason) {
         result.reason = std::move(reason);
@@ -3706,7 +3716,9 @@ inline OptimizationProfileResolution resolve_optimization_profile(
         return fallback("execution-mode-not-qualified");
     if (options.execution.integer_head != DecodeIntegerHead::none)
         return fallback("integer-head-explicit");
-    if (options.residency != HipModelResidencyMode::registered_file_mapping)
+    if (options.residency != HipModelResidencyMode::registered_file_mapping &&
+        !(resident_graph_prompt && options.residency == HipModelResidencyMode::resident_copy &&
+          model.name == model_data::qwen4_35b_a3b::name && !options.mtp.enabled && !permit_generation_defaults))
         return fallback("residency-not-qualified");
     if (!options.reference_path.empty())
         return fallback("explicit-replay-reference");

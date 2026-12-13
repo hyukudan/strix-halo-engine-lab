@@ -15,12 +15,14 @@ namespace ep = moe_core::cooperative_ep;
 namespace gd = moe_core::grouped_dispatch;
 namespace dg = moe_core::device_grouped;
 
+template<class T> using SlotBuffer = device::native::Buffer<T>;
+
+// Project a device-resident subset of tiles. The transport owns the
+// subsequent combine and selects the incumbent or resident schedule.
 template<class Config>
-class CooperativeSlots final : public SlotHook {
+struct SlotProjection {
     static constexpr unsigned k = Config::top_k, width = Config::hidden, experts = Config::experts;
     static constexpr unsigned assignments = max_rows * k;
-    static constexpr unsigned token_bytes = width * 2U;
-    static constexpr unsigned record_bytes = sizeof(ep::Assignment);
     static_assert(width % 2U == 0 && max_rows <= gd::HipBackend::rows_per_tile);
     static_assert(std::is_same_v<typename Config::Combine, gd::Bf16Combine>);
     struct Part : Config {
@@ -30,15 +32,15 @@ class CooperativeSlots final : public SlotHook {
     };
     using Bank = std::function<std::span<const gd::ExpertWeights>(unsigned)>;
     using Pretile = std::function<gd::SparsePretile(unsigned)>;
-    template<class T> using Buffer = device::native::Buffer<T>;
+
     static constexpr auto need = gd::workspace_requirement<Part>(max_rows);
 
     struct Work {
-        Buffer<std::uint16_t> image{need.bf16}, activation{need.activation};
-        Buffer<float> down{need.fp32}, scales{assignments};
-        Buffer<unsigned> rows{assignments}, order{assignments},
+        SlotBuffer<std::uint16_t> image{need.bf16}, activation{need.activation};
+        SlotBuffer<float> down{need.fp32}, scales{assignments};
+        SlotBuffer<unsigned> rows{assignments}, order{assignments},
             ids{assignments}, begins{assignments}, count{1}, local{1}, failure{1};
-        Buffer<gd::TileRows> gate_tiles{assignments}, down_tiles{assignments};
+        SlotBuffer<gd::TileRows> gate_tiles{assignments}, down_tiles{assignments};
 
         dg::Args args(unsigned n, const gd::ExpertWeights* bank, unsigned* error) {
             return {nullptr, nullptr, nullptr, n, k, experts, max_rows, bank,
@@ -46,6 +48,7 @@ class CooperativeSlots final : public SlotHook {
                     {scales.data(), order.data(), gate_tiles.data(), down_tiles.data(), count.data(), error, n * k},
                     {image.data(), down.data(), width, Config::intermediate}};
         }
+        template<bool ResidentSchedule = false>
         void project(unsigned layer, const dg::Args& a, gd::SparsePretile pretile, hipStream_t stream) {
             const unsigned n = a.rows * k;
             gd::Workspace workspace{image.span(), down.span(), activation.span()};
@@ -57,14 +60,21 @@ class CooperativeSlots final : public SlotHook {
             const bool wide = format == weight::microscaled::MatrixFormat::nvfp4 && pretile.format == format &&
                 pretile.wide && pretile.gate_up && pretile.down && gm::register_wmma::sparse_device() &&
                 !gd::wide_wmma_refusal<Part, gd::HipBackend>(a.rows, format, workspace);
-            if (wide) plan.schedule = gm::Schedule::pretile_m32;
+            if constexpr (ResidentSchedule) {
+                if (gm::register_wmma::sparse_device() &&
+                    (format != weight::microscaled::MatrixFormat::nvfp4 || pretile.wide))
+                    plan.schedule = gd::bind_pretile_schedule<Part>(gm::Schedule::sparse_decode, a.rows,
+                        format, workspace, {}, false, false);
+            } else if (wide) plan.schedule = gm::Schedule::pretile_m32;
             gd::detail::Visit visit{};
             // Inputs have already been encoded by the planner. The deferred
             // combine never reads the ordinary input/output spans.
             if (!gd::detail::preflight_visit<Part, gd::HipBackend>(plan, down.span(), down.span(), workspace, visit))
                 throw std::invalid_argument("invalid cooperative grouped plan");
             visit.token_image_ready = true;
-            if (wide) {
+            if (format == weight::microscaled::MatrixFormat::nvfp4 &&
+                (plan.schedule == gm::Schedule::short_wmma || gm::pretile_descriptor_rows(plan.schedule))) {
+                if (pretile.format != format) throw std::invalid_argument("wrong cooperative pretile format");
                 visit.gate_up.descriptor_experts = visit.down.descriptor_experts = ids.data();
                 visit.gate_up.nvfp4_pretile = pretile.gate_up;
                 visit.down.nvfp4_pretile = pretile.down;
@@ -73,7 +83,18 @@ class CooperativeSlots final : public SlotHook {
                                                                        workspace, visit, stream));
         }
     };
-    Buffer<gd::ExpertWeights> matrices_{Config::layers * experts};
+};
+
+template<class Config>
+class CooperativeSlots final : public SlotHook {
+    static constexpr unsigned k = Config::top_k, width = Config::hidden, experts = Config::experts;
+    static constexpr unsigned assignments = max_rows * k;
+    static constexpr unsigned token_bytes = width * 2U;
+    static constexpr unsigned record_bytes = sizeof(ep::Assignment);
+    using Work = typename SlotProjection<Config>::Work;
+    using Bank = typename SlotProjection<Config>::Bank;
+    using Pretile = typename SlotProjection<Config>::Pretile;
+    SlotBuffer<gd::ExpertWeights> matrices_{Config::layers * experts};
     std::array<gd::SparsePretile, Config::layers> images_{};
     Work local_, helper_;
     WireMode mode_;

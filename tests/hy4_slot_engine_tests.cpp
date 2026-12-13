@@ -6,10 +6,11 @@
 // window until commit_slots, greedy on the slot's own history, next-token block rows with device-style ids), every
 // request's ids at C1 / C4 / C8, drafts off and on (MTP chain per lane), equal its greedy reference; the slot pass's
 // greedy ids reach the decoder through read_top (top == nullptr) and the MTP rows' through their own ids.
-#include "hy4/hip/hy4_hip_rows.hpp"
+#include "hy4/hip/cohort_backend.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -120,7 +121,26 @@ public:
     [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const { return greedy_; }
     [[nodiscard]] const float* rows_logits_device() const { return logits_.data(); }
     [[nodiscard]] const std::vector<float>& slot_prompt_logits() const { return slot_last_; }
-    [[nodiscard]] bool has_nextn() const { return true; }
+    bool nextn = true, dfly = false;
+    std::vector<std::uint32_t> block_slots;
+    [[nodiscard]] bool has_nextn() const { return nextn; }
+    [[nodiscard]] bool has_dfly() const { return dfly; }
+    [[nodiscard]] bool dfly_confidence() const { return false; }
+    [[nodiscard]] std::uint32_t slot_committed(std::uint32_t lane) const { return book_.committed(lane); }
+    [[nodiscard]] bool dfly_room(std::uint64_t position, std::uint32_t width) const {
+        return dfly && width >= 2U && width <= kVerifyRows && position == hist_.at(bound).size() && position + width <= kContext;
+    }
+    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* tokens, float*) {
+        CHECK(dfly_room(pos, k + 1U));
+        auto history = hist_.at(bound);
+        CHECK(anchor == model_next(history));
+        block_slots.push_back(bound);
+        history.push_back(anchor);
+        for (std::uint32_t i = 0; i < k; ++i) {
+            tokens[i] = model_next(history);
+            history.push_back(tokens[i]);
+        }
+    }
     NextnOut nextn_rows(const std::uint32_t* tokens, const float* hidden, std::uint32_t n, std::uint32_t, bool, std::uint32_t = ~0U) {
         CHECK(n >= 1U && n <= kNextnRows);
         auto& o = nextn_.emplace_back();  // stable until the test ends (a chain reads its rows later)
@@ -168,9 +188,107 @@ std::vector<std::uint32_t> reference(std::vector<std::uint32_t> h, std::uint32_t
 
 constexpr std::string_view kArms[] = {"mtp", "lookup"};
 using Engine = rows::SlotEngine<FakeForward>;
-using Drafts = sv::SlotMtpDrafts<Engine, strix::spec::EngineChainDev>;
+using Drafts = strix::hy4::hipbind::CohortDrafts<FakeForward>;
 using Backend = sv::PackedSlotCohort<Engine, Drafts>;
 constexpr std::uint32_t kPromptRows = 256;
+
+void block_liveness() {
+    auto& declines = strix::profile::process_declines();
+    declines.clear();
+    FakeForward f;
+    f.dfly = true;
+    Engine engine(f, kPromptRows);
+    Backend be(engine, 4U, kVerifyRows, kContext, Drafts::Declared{FakeForward::kNextnRows, kArms});
+    const std::vector<std::uint32_t> prompt{1,2,3}, other{9,8,7};
+    be.prefill(2U,prompt,true);
+    const auto anchor = be.prefill_top(2U);
+    const auto arms = be.lane_chain_arms(2U,anchor,prompt.size());
+    CHECK(arms.size() == 2U && arms[0].name == "mtp" && arms[1].name == "dfly");
+    CHECK(arms[1].available(prompt.size(),3U) && declines.snapshot().empty());
+    be.prefill(0U,other,true);
+    CHECK(!arms[1].available(prompt.size(),3U));
+    const auto events = declines.snapshot();
+    CHECK(events.size() == 1U && events.front().reason == strix::hy4::dfly_live_decline &&
+          events.front().regime.find("lanes=2") != std::string::npos);
+    be.release(0U);
+    CHECK(arms[1].available(prompt.size(),3U));
+    f.bind_slot(0U);
+    std::vector<std::uint32_t> proposed;
+    arms[1].chain->draft({},2U,proposed);
+    CHECK(proposed.size() == 2U && f.block_slots.back() == 2U);
+    be.release(2U);
+    be.prefill(2U,other,true);
+    const auto reused = be.lane_chain_arms(2U,be.prefill_top(2U),other.size());
+    CHECK(reused[1].available(other.size(),3U));
+    reused[1].chain->draft({},2U,proposed);
+    be.drafts().set_drafting(false);
+    for (const auto& arm : be.lane_chain_arms(2U,be.prefill_top(2U),other.size())) CHECK(arm.name != "dfly");
+    be.release(2U);
+    declines.clear();
+}
+
+// Avoid wall-clock-dependent decisions on a microsecond mock. Keep Hy4's
+// arm ordering, availability and probe threshold, pricing both fake chains
+// cheaply enough to exercise multi-token verification.
+struct PricedDrafts : Drafts {
+    using Drafts::Drafts;
+    std::vector<strix::spec::ChainArm> lane_chain_arms(std::uint32_t slot, std::uint32_t anchor) {
+        auto arms = Drafts::lane_chain_arms(slot, anchor);
+        for (auto& arm : arms) {
+            arm.tune = [tune = arm.tune](strix::spec::BlockConfig& c) {
+                if (tune) tune(c);
+                c.fixed_costs = true;
+                c.chain_seed_step_ms = c.chain_seed_flush_ms = 0.01;
+            };
+            arm.seed = [](strix::spec::BlockDrafter& d) {
+                for (std::uint32_t r = 1U; r <= kVerifyRows; ++r) d.seed_verify_ms(r, 100.0 + 0.01 * r);
+                std::array<double, kVerifyRows> survival;
+                survival.fill(0.99);
+                d.seed_chain_survival(survival, 1024.0);
+            };
+        }
+        return arms;
+    }
+};
+
+void block_after_drain(bool with_mtp) {
+    FakeForward f;
+    f.dfly = true;
+    f.nextn = with_mtp;
+    Engine engine(f,kPromptRows);
+    sv::PackedSlotCohort<Engine, PricedDrafts> be(engine, 4U, kVerifyRows, kContext,
+                                                   Drafts::Declared{FakeForward::kNextnRows, kArms});
+    be.set_prompt_passes({.rows = kPromptRows, .group_rows = kVerifyRows});
+    sv::CohortConfig cfg;
+    cfg.context_draft = true;
+    cfg.lane_speculation.enabled = true;
+    cfg.lane_speculation.select_by_live = true;
+    double clock = 0.0;
+    cfg.lane_speculation.arm_selector.clock_ms = [&clock] { return ++clock; };
+    cfg.prompt_slice = kPromptRows;
+    cfg.burst_admission = true;
+    sv::CohortDecoder decoder(be,cfg);
+    decoder.set_fake_clock(1.0);
+    const std::vector<sv::CohortRequest> requests{
+        {0, {2,7,4}, 4, {}}, {1, {6,2,5}, 256, {}}, {2, {3,8,7}, 12, {}}};
+    decoder.submit(requests[0]);
+    decoder.submit(requests[1]);
+    while (f.block_slots.empty() && !decoder.idle()) decoder.step();
+    CHECK(!f.block_slots.empty());
+    // Interrupt a lone block drafter with a second burst. Both its anchor and
+    // its position must catch up with the packed commits when it resumes.
+    const auto before = f.block_slots.size();
+    decoder.submit(requests[2]);
+    decoder.run();
+    const auto finished = decoder.take_finished();
+    CHECK(finished.size() == requests.size() && f.multi_passes > 0U);
+    for (const auto& result : finished) {
+        const auto& request = requests.at(result.id);
+        CHECK(result.error.empty() && result.ids == reference(request.prompt,static_cast<std::uint32_t>(request.max_tokens)));
+    }
+    CHECK(f.block_slots.size() > before && std::ranges::all_of(f.block_slots, [](auto slot) { return slot == 1U; }));
+    CHECK((f.nextn_calls != 0U) == with_mtp);
+}
 
 // The shared hook alone: by default a prompt shares the decode forward's rows and may ride in it; with prompt passes
 // of their own a lone prompt group takes up to their rows, a verify forward keeps the row limit, prompts do not ride.
@@ -269,6 +387,9 @@ void wide_native_round() {
 }  // namespace
 
 int main() {
+    block_liveness();
+    block_after_drain(false);
+    block_after_drain(true);
     prompt_passes_contract();
     grouped_prompt_and_continuous_admission();
     wide_native_round();

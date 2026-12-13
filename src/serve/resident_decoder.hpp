@@ -417,6 +417,17 @@ public:
                                                const session::EmbedSplice& splice);
     [[nodiscard]] static constexpr unsigned embed_width() noexcept { return Model::hidden_width; }
 
+#if defined(__HIPCC__)
+    // Eager or transport-owned greedy decode and verify. A producer writes native replies
+    // on the decoder stream before the ordinary commit fence.
+    using EagerHead = std::function<void(const float*, unsigned, HipGreedyRowsReply*, hipStream_t)>;
+    void set_eager_head(EagerHead head) {
+        if (head && (backend_.programs().step_graphs() || window_programs()) && !backend_.programs().pair_graphs())
+            throw std::logic_error("external head requires eager or paired programs");
+        if (backend_.programs().pair_graphs()) backend_.programs().invalidate_step_graph();
+        eager_head_ = std::move(head);
+    }
+#endif
     // External stateless head on a dedicated eager session. The returned device
     // row remains valid until the next append. Never replay a graph with a bound head.
     [[nodiscard]] std::span<const float> decode_hidden(unsigned token) {
@@ -1933,7 +1944,12 @@ public:
     // An empty context for a new request in the same load, with a fresh load's bits: the load's own reset (slot 0's
     // committed and staged rows, histories cleared, a new tap sequence; the step graph recaptured on next use).
     // Positions, chunk capacity, levers and the tap scale cache are unchanged.
-    void rewind() { reset_gate_session(); }
+    void rewind() {
+        if (!backend_.programs().pair_graphs()) return reset_gate_session();
+        // One fixed pair binding across requests, with a new state frontier.
+        reset_slot(0U);
+        device::native::synchronize(stream_.get());
+    }
 
     void set_request_expert_weights(bool alternate) noexcept {
         if (backend_.select_expert_image(alternate)) backend_.programs().select_expert_image(alternate);
@@ -3255,6 +3271,9 @@ private:
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
     bool fixed_decode_weight_image_ = false;
+#if defined(__HIPCC__)
+    EagerHead eager_head_;
+#endif
     core::ResidentGreedy greedy_;
     std::optional<core::ResidentGreedyTop2> greedy_top2_;
     CohortVerifyWork decode_advance_work_{};

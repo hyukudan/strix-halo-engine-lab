@@ -853,11 +853,11 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             // it exactly when the CLI rule selects it for that prompt length; an explicit one is never withdrawn.
             auto served = server;
             served.prompt_moe_wmma = served.prompt_moe_wmma_auto_selected = true;
-            for (const auto rows : {1U, 4096U, 8191U, 8192U, 32768U})
-                expect(resolve_http_prefill_policy(served, rows).moe_kquant_wmma == (rows >= 8192U),
+            for (const auto rows : {1U, 512U, 1023U, 1024U, 2048U, 4096U, 8191U, 8192U, 32768U})
+                expect(resolve_http_prefill_policy(served, rows).moe_kquant_wmma == (rows >= 1024U),
                     "HTTP withdraws the auto-selected MoE envelope below the CLI auto bound only");
             served.prompt_moe_wmma_auto_selected = false;
-            expect(resolve_http_prefill_policy(served, 4096U).moe_kquant_wmma,
+            expect(resolve_http_prefill_policy(served, 512U).moe_kquant_wmma,
                 "an explicitly requested MoE envelope stays on every request");
             expect(admitted_prefill_policy(served).moe_kquant_wmma, "the load policy keeps the envelope");
         }
@@ -2109,6 +2109,28 @@ void yarn_owner_inventory_regression(RequestedOptions request, const gguf::FileI
     expect(admitted.options.context_tokens == o.context_tokens &&
         admitted.options.prefill_numerical_profile == DecodeNumericalProfile::fast_prefill_f16wmma_v1,
         "tile storage fallback preserves context and numerical profile");
+    {   // HC prefill weight cache: an optional image the capacity plan funds last, from what the admitted tile left on
+        // the device and the UMA budget; refused when memory is tight. The YaRN admission does not resolve the tile
+        // ladder, so it carries no grant (a declared STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES is its only budget).
+        namespace hc = strix::core::hc;
+        using Reason = hc::WeightCacheGrantReason;
+        const auto sites = hc::weight_cache_sites(model.hidden_layers);
+        const auto demand = hc::weight_cache_demand(model.hidden_size, model.hc_count, model.hc_lowrank, sites, sites);
+        expect(demand.base != 0U && demand.packed_up != 0U, "the model contract prices its HC weight cache");
+        expect(admitted.hc_weight_cache.bytes == 0U, "the YaRN admission grants no HC weight cache budget");
+        const std::uint64_t ample = 1ULL << 40U;
+        expect(hc_weight_cache_plan_grant(model, ample, ample, ample).bytes == demand.full() &&
+            hc_weight_cache_plan_grant(model, demand.full() - 1U, ample, ample).bytes == demand.base &&
+            hc_weight_cache_plan_grant(model, ample, demand.full() - 1U, ample).reason == Reason::granted_base,
+            "the smaller of the device and UMA room decides; the packed up images are the first to go");
+        expect(hc_weight_cache_plan_grant(model, demand.base - 1U, ample, ample).reason == Reason::no_headroom &&
+            hc_weight_cache_plan_grant(model, ample, 0U, ample).bytes == 0U &&
+            hc_weight_cache_plan_grant(model, ample, ample, demand.base * 16U - 1U).reason == Reason::over_share,
+            "no room after the required reservations, or above the residency share: no cache");
+        auto bare = model; bare.hc_count = 0U;
+        expect(hc_weight_cache_plan_grant(bare, ample, ample, ample).reason == Reason::no_demand,
+            "a model without hyper-connections asks for nothing");
+    }
     auto ample = memory; ample.total = ample.available = ample.gtt_limit = 1ULL << 40U; ample.gtt_used = 0U;
     for(const auto context:{262144U,1048576U}) for(const bool mtp:{false,true}) {
         auto candidate=request;
@@ -3525,6 +3547,52 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
         expect(http_fallback.options.known_prefix_prefill_rows == 16384U &&
             http_fallback.serve_prefill_notice.find("T32768:memory") != std::string::npos,
             "HTTP retains T16384 under T32768 memory pressure");
+        {   // The tile ladder funds the HC prefill weight cache last, from what the admitted tile left.
+            namespace hc = strix::core::hc;
+            const auto sites = hc::weight_cache_sites(model.hidden_layers);
+            const auto demand = hc::weight_cache_demand(model.hidden_size, model.hc_count, model.hc_lowrank, sites, sites);
+            for (const auto* plan : {&cli, &cli_fallback}) {
+                const auto& grant = plan->hc_weight_cache;
+                expect(grant.bytes == 0U ? grant.reason != hc::WeightCacheGrantReason::granted_full
+                                         : (grant.bytes <= *measured_memory.available / 16U &&
+                                            (grant.bytes == demand.full() || grant.bytes == demand.base)),
+                    "the ladder grants the bank, its base tier or nothing, never above the residency share");
+            }
+            auto roomy_memory = measured_memory;
+            roomy_memory.total = roomy_memory.available = roomy_memory.gtt_limit = 1ULL << 40U; roomy_memory.gtt_used = 0U;
+            const auto roomy = resolve(prompt, roomy_memory);
+            expect(roomy.admitted && roomy.hc_weight_cache.reason == hc::WeightCacheGrantReason::granted_full &&
+                roomy.hc_weight_cache.bytes == demand.full() && demand.full() != 0U,
+                "free UMA grants the whole HC weight bank, packed up images included");
+            // The smallest device limit that still admits this tile leaves nothing optional: the grant is refused and
+            // the tile and its reason are unchanged. Each byte of extra device room then goes to the bank's tiers.
+            const auto at_limit = [&](std::uint64_t limit) {
+                auto bounded = roomy_memory;
+                bounded.gtt_limit = limit;
+                return resolve(prompt, bounded);
+            };
+            const auto same_tile = [&](const EffectiveConfig& plan) {
+                return plan.admitted && plan.options.known_prefix_prefill_rows == roomy.options.known_prefix_prefill_rows;
+            };
+            std::uint64_t refused = 0U, admitted_limit = *roomy_memory.gtt_limit;
+            while (admitted_limit - refused > 1U) {
+                const auto middle = refused + (admitted_limit - refused) / 2U;
+                (same_tile(at_limit(middle)) ? admitted_limit : refused) = middle;
+            }
+            const auto tight = at_limit(admitted_limit);
+            expect(same_tile(tight) && tight.reason == roomy.reason && tight.hc_weight_cache.bytes == 0U &&
+                tight.hc_weight_cache.reason == hc::WeightCacheGrantReason::no_headroom,
+                "a device with no room left after the tile refuses the grant and keeps the tile");
+            const auto base_room = at_limit(admitted_limit + demand.base);
+            const auto full_room = at_limit(admitted_limit + demand.full());
+            expect(same_tile(base_room) && base_room.hc_weight_cache.reason == hc::WeightCacheGrantReason::granted_base &&
+                base_room.hc_weight_cache.bytes == demand.base &&
+                at_limit(admitted_limit + demand.base - 1U).hc_weight_cache.bytes == 0U,
+                "room for the base tier grants exactly the base tier");
+            expect(same_tile(full_room) && full_room.hc_weight_cache.bytes == demand.full() &&
+                at_limit(admitted_limit + demand.full() - 1U).hc_weight_cache.bytes == demand.base,
+                "room for the whole bank grants the packed up images too");
+        }
         std::filesystem::remove(path);
     }
     for (const auto count : {32767U,32768U,65535U,65536U,131072U,262143U}) {
