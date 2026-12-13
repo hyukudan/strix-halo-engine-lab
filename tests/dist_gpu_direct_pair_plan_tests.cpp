@@ -159,7 +159,7 @@ Result exchange(const std::vector<std::uint32_t>& source, const std::vector<std:
 std::vector<std::uint32_t> pattern(std::size_t words, std::uint32_t seed) {
     std::mt19937 rng(seed);
     std::vector<std::uint32_t> v(words);
-    for (auto& w : v) w = rng();
+    for (auto& w : v) w = static_cast<std::uint32_t>(rng());
     return v;
 }
 
