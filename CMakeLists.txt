@@ -6837,7 +6837,7 @@ int main() { return 0; }"
         set_source_files_properties(
             src/qwen35/hip/engine_decode.hip src/qwen35/hip/engine_prefill.hip src/qwen35/hip/engine_verify.hip
             PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_EXACT_FP_OPTIONS}")
-        target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core PRIVATE strix_hip_token_sampling)
+        target_link_libraries(strix_qwen35_hip_engine PUBLIC strix_hip_runtime strix_core PRIVATE strix_hip_token_sampling strix_weight_archive)
         target_include_directories(strix_qwen35_hip_engine PRIVATE src)  # attn_core headers include "attn_core/..."
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
         set_target_properties(strix-hip-qwen35-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -8178,7 +8178,7 @@ if(BUILD_TESTING)
     # of both entry points and the server's route admission, on the host.
     if(TARGET strix_model_preset)
         add_executable(strix-qwen35-hip-loop-cli-tests tests/qwen35_hip_loop_cli_tests.cpp)
-        target_link_libraries(strix-qwen35-hip-loop-cli-tests PRIVATE strix_family_qwen35 strix_model_preset strix_serve_json)
+        target_link_libraries(strix-qwen35-hip-loop-cli-tests PRIVATE strix_family_qwen35 strix_model_preset strix_serve_json strix_weight_archive)
         strix_target_warnings(strix-qwen35-hip-loop-cli-tests)
         add_test(NAME strix-qwen35-hip-loop-cli-tests COMMAND strix-qwen35-hip-loop-cli-tests "${CMAKE_CURRENT_SOURCE_DIR}")
         set_tests_properties(strix-qwen35-hip-loop-cli-tests PROPERTIES LABELS "cpu;profile" TIMEOUT 30)

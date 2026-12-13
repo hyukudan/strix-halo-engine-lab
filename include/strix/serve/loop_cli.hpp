@@ -86,7 +86,6 @@ struct LoopCliSetup {
         out.set("think_close", think.enabled() ? Json(std::uint64_t{think.close}) : Json(nullptr));
         out.set("think_source", Json(think_source));
         out.set("extrapolation_active", extrapolates());
-        if (looped()) out.set("speculation", "off: depth adapter");
         return out;
     }
 
@@ -239,18 +238,6 @@ template <class Exists>
     const auto file = std::filesystem::path(model).parent_path() / setup.spec.drafter;
     if (model.empty() || !exists(file)) return {{}, "loop-sidecar-absent"};
     return {file.string(), "loop-sidecar"};
-}
-
-// A looped depth runs target-only: the drafter is calibrated per depth, so no draft asset is bound. `mtp` is the
-// --mtp word as read: "auto" (or empty), "off" and "none" are what the depth runs; an asset path is refused by name on every
-// entry point, never accepted and dropped. Throws std::invalid_argument.
-[[nodiscard]] constexpr bool loop_cli_drafter_word(std::string_view mtp) noexcept {
-    return mtp.empty() || mtp == "auto" || mtp == "off" || mtp == "none";
-}
-inline void require_loop_cli_no_drafter(const LoopCliSetup& setup, std::string_view mtp) {
-    if (setup.looped() && !loop_cli_drafter_word(mtp))
-        throw std::invalid_argument("--loop runs without drafts: it cannot honor --mtp FILE (the drafter is calibrated "
-                                    "per depth; use --mtp off or omit it)");
 }
 
 }  // namespace strix::serve

@@ -349,7 +349,7 @@ Removal candidates, not proven dead.
 | `STRIX_DENSE_A8_TILE` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DENSE_A8_WMMA_SMALL` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DENSE_F16_TILE` | number | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DENSE_FAST4_EMU` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DENSE_FAST4_EMU` | choice | site | unclassified | `docs/engine/loop-and-quality.md` |
 | `STRIX_DENSE_FMA_ROWS_SPLIT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DENSE_GLU_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DENSE_GLU_X16` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1719,7 +1719,7 @@ Removal candidates, not proven dead.
 | `STRIX_PROMPT_STATE_DIGEST` | flag | off | unclassified | `docs/engine/prefill/prefill-state-receipts.md` |
 | `STRIX_PROMPT_WINDOW` | flag | on | unclassified | `docs/engine/prefill/prompt-batch.md` |
 | `STRIX_PROMPT_WINDOW_COHORT` | flag | on | unclassified | `docs/engine/prefill/prompt-batch.md` |
-| `STRIX_Q35_GDN_ROLLBACK` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_Q35_GDN_ROLLBACK` | choice | site | unclassified | `docs/engine/loop-and-quality.md` |
 | `STRIX_Q35_WIDE_ATTN` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q6P` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_Q8_C1_HC` | flag | on | exact | `docs/architecture/06-quantization-and-numerics.md` |
