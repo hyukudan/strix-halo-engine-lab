@@ -96,6 +96,37 @@ and `STRIX_QSA_ATTEND_KV_TILED=1`; `STRIX_QSA_ATTEND_KV_TILED=0` is the same til
 A tile height other than four or eight declines with `the attend tile height has no block-tiled
 loader form`.
 
+### Work of the eight-row tile
+
+`strix::QsaAttendTileWork` (`include/strix/qsa_prefill_stage_plan.hpp`) is the work model of
+the eight-head attend per tile height. Every wave pair of a workgroup runs every chunk (four
+union blocks) of its tile's union. A row that did not select a block still runs that block's
+chunk with masked scores. The eight-row tile's union `U8` is the union of its two four-row halves
+`Ua` and `Ub`, so `max(|Ua|, |Ub|) <= |U8| <= |Ua| + |Ub|`. Compared with the two four-row tiles
+over the same rows:
+
+| | TR=4 (two tiles, G=2 each) | TR=8 (one tile, G=4) | ratio TR=8 / TR=4 |
+|---|---|---|---|
+| wave-pair chunk steps (QK, softmax, PV) | `2 (chunks(Ua) + chunks(Ub))` | `4 chunks(U8)` | `>= 1` |
+| chunk fetches (16 K + 16 V slots) | `chunks(Ua) + chunks(Ub)` | `chunks(U8)` | `[1/2, 1]` |
+
+The eight-row tile never runs less compute. It matches TR=4 only when both halves select the same
+blocks, and it saves at most half of the chunk fetches. It can win only while the attend is
+fetch-bound and the union inflation stays below two. The block-tiled image makes each fetch
+cheaper, which moves the attend toward compute-bound, so TR=8 pays the full inflation there.
+`tests/qsa_attend_tile_work_tests.cpp` checks these bounds over random selections, the geometry
+against the launched forms, and the half-union recount.
+
+TR=8 is admitted only with the exact union (`STRIX_QPF2K_QSA_UNION_CAP` unset or `0`), so it never
+runs under a capped union. The union kernel of the eight-row tile always uses the range form
+(`kMergeFits<8>` is false). Below 6 x 8192 blocks (about 196K tokens) the four-row tile uses the
+range form too.
+
+`STRIX_QPF2K_QSA_UNION_STATS=1` prints `half_chunks` and `tile_inflation`
+(`2 chunks / half_chunks`) per layer for the tile height that ran. Under
+`STRIX_PREFILL_QSA_ATTEND_TR8=1`, `tile_inflation` is the TR=8 / TR=4 compute ratio, measured on
+the run's own selections.
+
 The FP16 shadow attend, int8 KV and the single-group launch (groups of fewer than 64 rows, an
 inactive attend batch) keep the row source.
 The active launch prints `qpf2k qsa attend kv source ... active (... grid, N query heads per
@@ -149,3 +180,7 @@ it still needs the device comparison below.
 3. Per-block milliseconds for blocks 0, 7 and 15 of a 262K prefill, per arm (rows, BF16 image,
    FP16-V image), with the build and the attend reported separately.
 4. `qsa_kv_f16v`: the FAST gate with long-context windows before any promotion.
+5. Eight-row tile: on the TR=8 arm, the `tile_inflation` from `STRIX_QPF2K_QSA_UNION_STATS=1`, and
+   the attend kernel times of both arms from a kernel trace. Use the same grid in both arms:
+   TR=8 is always group-major, so the TR=4 arm needs `STRIX_QPF2K_QSA_MASK` bits 6 and 14 (`0x4040`). TR=8 is a
+   candidate only where its attend time falls below TR=4's.
