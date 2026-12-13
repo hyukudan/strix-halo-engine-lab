@@ -65,6 +65,7 @@
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/spec/mtp/mtp_draft_activation.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/mtp_draft_qualification.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/linux_uma_observation.hpp"
@@ -3962,9 +3963,18 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;draft.projections=mtp_draft_projections(m);
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
-            if (parents->draft_selector && draft_sampler)
-                throw std::invalid_argument("the split MTP selector requires greedy generation");
-            draft.selector=parents->draft_selector;
+            if (auto* exchange = parents->draft_selector) {
+                if (draft_sampler) throw std::invalid_argument("the split MTP selector requires greedy generation");
+                const auto* top2 = ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2");
+                const bool copies = top2 && top2[0] != '0';
+                const std::uint32_t contract[]{draft.full, draft.q4, unsigned(draft.iu4), unsigned(draft.projections),
+                    draft.context_capacity, draft.runner_up, copies};
+                exchange->agree(std::as_bytes(std::span(contract)));
+                const auto ids = sha256_bytes(std::as_bytes(std::span(draft.base_tokens)));
+                exchange->agree(std::as_bytes(std::span(ids.bytes)));
+                if (copies) throw std::invalid_argument("the split MTP selector excludes runner-up logit copies");
+                draft.selector = exchange;
+            }
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
             if(draft_sampler && m.sample_speculation)draft_runtime.set_draft_sampler(draft_sampler);
         };

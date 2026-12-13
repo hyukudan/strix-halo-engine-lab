@@ -144,11 +144,28 @@ loaded weights.
   and exchange the position, physical width and active count before each
   adaptive window. A mismatch stops the run before the first variable-size
   receive. The local control keeps its ordinary timing policy.
-* For native verification, the compact chain can split its selector with
-  `--lockstep-mtp-head`. For block verification, use the admitted DFlash2
-  bundle and a fixed width. The pair exchanges ranked candidates before
-  applying the local selector. `--lockstep-draft-tp off|ffn|all` controls
-  trunk partitioning.
+* For native MTP, add `--parallel-draft` on both ranks to split a compact
+  Q8_0 or Q4_0 greedy head at selector block boundaries. The existing
+  `--lockstep-mtp-head` spelling also selects this path. Both ranks agree
+  on the ordered vocabulary and projection storage, then fold the same
+  block partials at each depth. Adaptive cuts use the merged probability
+  on the host. Full heads, IU4, runner-up logit copies and vocabularies
+  with fewer than two selector blocks are unsupported.
+* `--lockstep-draft-tp off` keeps native draft projections replicated.
+  `ffn` splits routed gate/up work by slot, replicates the shared slot,
+  exchanges FP32 activations and splits complete down output dots.
+  `all` also splits Q/K/V and attention output dots. FP32 joins precede
+  normalization and KV publication. BF16 outputs cross as stored bits.
+  Either split enables the parallel head and requires the one-token draft
+  kernels. The separate `--mtp-draft-exact` teacher override supports only
+  head splitting. Target `--profile exact` remains available for all modes.
+* Block verification retains the admitted DFlash2 bundle and fixed width.
+  Both ranks already exchange ranked candidates on that route. The same
+  draft TP switch selects its block projections.
+* Native draft TP is opt-in pending device qualification. For each mode,
+  compare complete greedy IDs and logit witnesses with the same-build
+  local EXACT control. Check matching `mtp_head_graphs` and `draft_joins`
+  across peers and require `divergence_traps=0`.
 * `--lockstep-tp` partitions recurrent and indexed attention heads within
   the all-visible indexer budget. The native output projection consumes
   reassembled heads. `--lockstep-output-columns` splits complete output dots

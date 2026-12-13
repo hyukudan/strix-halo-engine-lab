@@ -38,10 +38,22 @@ struct Options {
     WireMode wire = WireMode::exact_slots;
     spec::DraftTrunk trunk = spec::DraftTrunk::replicated;
     unsigned repeats = 1U, pulse_us = 0U;
+    bool parallel_draft = false;
     bool down_columns = false, output_columns = false;
     bool graph = true, columns = false, output_sum = false, mtp_head = false, balance_tiles = false, logit_witness = false;
 
     [[nodiscard]] bool paired() const noexcept { return rank && *rank < 2U; }
+    // Resolve only after drafter discovery. Block speculation already splits
+    // the head on both peers. A native chain exchanges ordered partials instead.
+    void bind_draft(bool block, bool chain, bool teacher) {
+        if (mtp_head && block)
+            throw std::invalid_argument("--lockstep-mtp-head needs the native MTP chain");
+        if (block || !(parallel_draft || mtp_head || trunk != spec::DraftTrunk::replicated)) return;
+        if (!chain) throw std::invalid_argument("parallel drafting needs a native MTP chain or block drafter");
+        if (teacher && trunk != spec::DraftTrunk::replicated)
+            throw std::invalid_argument("--lockstep-draft-tp ffn/all excludes --mtp-draft-exact");
+        mtp_head = true;
+    }
     [[nodiscard]] static Options take(int& argc, char** argv) {
         Options o;
         bool transport_set = false, wire_set = false, repeat_set = false, pulse_set = false, trunk_set = false;
@@ -88,7 +100,10 @@ struct Options {
             else if (arg == "--lockstep-down-tp") o.down_columns = true;
             else if (arg == "--lockstep-logits") o.logit_witness = true;
             else if (arg == "--lockstep-balance") o.balance_tiles = true;
-            else if (arg == "--lockstep-mtp-head") o.mtp_head = true;
+            else if (arg == "--parallel-draft") {
+                if (o.parallel_draft) throw std::invalid_argument("duplicate --parallel-draft");
+                o.parallel_draft = true;
+            } else if (arg == "--lockstep-mtp-head") o.mtp_head = true;
             else if (arg == "--lockstep-output-sum") o.output_sum = true;
             else argv[out++] = argv[i];
         }
@@ -106,8 +121,8 @@ struct Options {
             throw std::invalid_argument("--lockstep-balance requires paired exact slots");
         if (o.output_sum && (!o.columns || o.wire == WireMode::exact_slots))
             throw std::invalid_argument("--lockstep-output-sum requires --lockstep-tp and a FAST wire");
-        if (o.mtp_head && (!o.paired() || !o.graph || trunk_set))
-            throw std::invalid_argument("--lockstep-mtp-head requires paired graphs and the native chain");
+        if ((o.parallel_draft || o.mtp_head) && (!o.paired() || !o.graph))
+            throw std::invalid_argument("parallel draft heads require paired graphs");
         if (trunk_set && (!o.paired() || !o.graph))
             throw std::invalid_argument("--lockstep-draft-tp requires paired graphs");
         if (pulse_set && (!o.paired() || !o.graph || o.transport != "usb4gpu"))
