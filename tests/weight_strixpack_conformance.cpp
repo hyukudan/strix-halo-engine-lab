@@ -77,7 +77,8 @@ float ref(const std::uint8_t* block, unsigned j, unsigned bits, int base, const 
     return std::ldexp(static_cast<float>(c < levels ? m : -m), base + static_cast<int>(s / 8U) - 3);
 }
 
-constexpr sp::CpuIsa isas[]{sp::CpuIsa::scalar, sp::CpuIsa::avx2, sp::CpuIsa::avx512, sp::CpuIsa::automatic};
+constexpr sp::CpuIsa isas[]{sp::CpuIsa::scalar, sp::CpuIsa::avx2, sp::CpuIsa::avx512,
+                            sp::CpuIsa::neon, sp::CpuIsa::automatic};
 
 template <class S>
 void differential(const sp::Header& h, const Bytes& payload, std::size_t n, std::size_t k,
@@ -110,7 +111,9 @@ void differential(const sp::Header& h, const Bytes& payload, std::size_t n, std:
     for (auto isa : isas) {
         if (!sp::cpu_supports(isa)) {
             require(sp::cpu_decode(S::bits, isa) == sp::cpu_decode(S::bits, sp::CpuIsa::scalar) &&
-                    sp::cpu_project(S::bits, isa) == sp::cpu_project(S::bits, sp::CpuIsa::scalar), "unsupported ISA fallback");
+                    sp::cpu_project(S::bits, isa) == sp::cpu_project(S::bits, sp::CpuIsa::scalar) &&
+                    sp::cpu_project_batch(S::bits, isa) == sp::cpu_project_batch(S::bits, sp::CpuIsa::scalar),
+                    "unsupported ISA fallback");
             continue;
         }
         sp::cpu_decode(S::bits, isa)(h, payload.data(), n, k, got.data());
@@ -118,6 +121,24 @@ void differential(const sp::Header& h, const Bytes& payload, std::size_t n, std:
         for (std::size_t a = 0; a < x.size() / k; ++a)
             sp::cpu_project(S::bits, isa)(h, payload.data(), n, k, x.data() + a * k, actual.data() + a * n);
         require(same(y, actual), "CPU fused projection bits");
+        if (n > 64) continue;
+        const auto batch = sp::cpu_project_batch(S::bits, isa);
+        if (isa != sp::CpuIsa::scalar && isa != sp::CpuIsa::automatic)
+            require(batch != sp::cpu_project_batch(S::bits, sp::CpuIsa::scalar), "admitted ISA fell back");
+        // Arbitrarily ordered and repeated inputs, all four unrolls and a
+        // second tile. Compare to the independent ascending-K scalar oracle.
+        std::vector<const float*> pointers;
+        std::vector<float> oracle;
+        for (std::size_t count = 0; count <= 9; ++count) {
+            std::vector<float> result(n * count + 2, -37.5F);
+            batch(h, payload.data(), n, k, pointers, result.data() + 1);
+            require(result.front() == -37.5F && result.back() == -37.5F, "batched output overrun");
+            require(std::ranges::equal(oracle, std::span(result).subspan(1, count * n),
+                                       [](float a, float b) { return same(a, b); }), "CPU batched projection bits");
+            const auto idx = (count * 7 + 1) % (x.size() / k);
+            pointers.push_back(x.data() + idx * k);
+            oracle.insert(oracle.end(), y.data() + idx * n, y.data() + (idx + 1) * n);
+        }
     }
 }
 
@@ -238,11 +259,13 @@ void bundle(const fs::path& dir) {
         const grouped::MatrixView view{e.storage, n, k, h, payload};
         const std::array<std::uint32_t, 2> ids{0, 0};
         const std::array<float, 2> gates{1, 1};
-        const auto plan = strix::moe_core::build_expert_major_plan({2, 1, 1, 0, ids}, gates, 1);
-        std::vector<float> y(projections.size());
-        for (auto mode : {grouped::InputRows::token, grouped::InputRows::assignment}) {
-            require(bool(grouped::project(plan, std::span(&view, 1), mode, k, n, input, y)), "grouped fixture status");
-            require(same(y, projections), "grouped fixture projection");
+        for (const unsigned rows : {1U, 2U}) {
+            const auto plan = strix::moe_core::build_expert_major_plan({2, 1, 1, 0, ids}, gates, rows);
+            for (auto mode : {grouped::InputRows::token, grouped::InputRows::assignment}) {
+                std::vector<float> y(projections.size());
+                require(bool(grouped::project(plan, std::span(&view, 1), mode, k, n, input, y)), "grouped fixture status");
+                require(same(y, projections), "grouped fixture projection");
+            }
         }
     }
     container_refusals(bytes, checkpoint);
@@ -262,6 +285,14 @@ void source_decoders(const fs::path& dir) {
     for (std::uint32_t i = 0; i < 65536U; ++i)
         require(std::bit_cast<std::uint32_t>(decoded[i]) == i * 65536U, "BF16 source widening");
     require(same(decoded, floats(read(dir / "bf16.decoded.f32le"))), "published BF16 decode");
+    for (std::size_t n = 1; n <= 33; ++n) {
+        const Bytes tail(codes.end() - static_cast<std::ptrdiff_t>(2 * n), codes.end());
+        source = {Encoding::bf16, 1, n, source_slice(tail), {}};
+        std::vector<float> result;
+        require(bool(source.decode(result)) && result.size() == n, "BF16 tail shape");
+        for (std::size_t i = 0; i < n; ++i)
+            require(same(result[i], decoded[decoded.size() - n + i]), "BF16 tail bits");
+    }
 
     // All 16 codes at every finite E8M0 exponent whose largest code is finite.
     codes = read(dir / "mxfp4.codes.bin");
@@ -396,6 +427,11 @@ void random_matrix() {
     std::vector<float> x(k);
     for (auto& v : x) v = (static_cast<float>(rng() % 10001U) - 5000.0F) / 5001.0F;
     differential<S>(h, bytes, n, k, x);
+
+    constexpr std::size_t small_n = 13, small_k = 384;
+    bytes.resize(small_n * S::row_bytes(small_k));
+    x.resize(5 * small_k);
+    differential<S>(h, bytes, small_n, small_k, x);
 }
 
 }  // namespace
@@ -403,6 +439,7 @@ void random_matrix() {
 int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::runtime_error("expected fixture directory");
+        require(!sp::cpu_project_batch(1) && !sp::cpu_project_batch(5), "invalid width accepted");
         bundle(argv[1]);
         source_decoders(argv[1]);
         coder_and_geometry<sp::SP2Storage>(w::kSP2WeightStorage, argv[1]);

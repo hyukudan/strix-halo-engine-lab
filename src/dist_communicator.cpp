@@ -12,6 +12,10 @@
 #include "dist/usb4_sysfs.hpp"
 #include "dist/worker_affinity.hpp"
 #include "dist_crc32c_vector.hpp"
+#if defined(__aarch64__) && !defined(__HIP_DEVICE_COMPILE__)
+#include "cpu/arch/neon/checksum.hpp"
+#include "cpu/arch/neon/features.hpp"
+#endif
 #include "dist_latency_trace.hpp"
 #include "dist_stream_link.hpp"
 
@@ -1965,6 +1969,8 @@ std::uint32_t crc32c(std::span<const std::byte> bytes) noexcept {
         if (parallel && bytes.size() >= 12288U) return detail::crc32c_parallel(bytes);
         return crc32c_sse42(bytes);
     }
+#elif defined(__aarch64__) && !defined(__HIP_DEVICE_COMPILE__)
+    if (cpu::arch::neon::hardware().crc32) return cpu::arch::neon::crc32c(bytes);
 #endif
     const auto& table = crc_table();
     std::uint32_t c = 0xffffffffU;
