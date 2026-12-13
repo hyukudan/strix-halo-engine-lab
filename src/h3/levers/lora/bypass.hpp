@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "core/lds_barrier.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/levers/lora/bypass_ref.hpp"
 
@@ -30,7 +31,25 @@ namespace dev {
 // +0; the tiling (and the rank chunking) only decides which thread runs which chains.
 constexpr std::uint32_t kTile = 64U;  // rows x (rank | columns) per work-group, 4 x 4 outputs per thread
 constexpr std::uint32_t kKc = 32U;    // reduction chunk staged in LDS (down)
-constexpr std::uint32_t kPad = 4U;    // LDS row pad (floats)
+constexpr std::uint32_t kPad = 4U;    // LDS row pad (packed pairs)
+
+// Keep adjacent reduction terms packed all the way through LDS. A pair contributes
+// two consecutive FMAs to each accumulator. No intermediate BF16 rounding.
+__device__ __forceinline__ void accumulate_pair(uint4 x, uint4 w, float (&acc)[4][4]) {
+    const unsigned xp[4] = {x.x, x.y, x.z, x.w}, wp[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (unsigned shift = 0; shift < 32U; shift += 16U) {
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i) {
+            const float a = gemm::bf16_to_f32(static_cast<std::uint16_t>(xp[i] >> shift));
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) {
+                const float b = gemm::bf16_to_f32(static_cast<std::uint16_t>(wp[j] >> shift));
+                acc[i][j] = __builtin_fmaf(a, b, acc[i][j]);
+            }
+        }
+    }
+}
 
 // t[m][j] = bf16(fma chain over k of x[m][k] * A[j][k]); work-group = 64 rows x 64 rank columns (blockIdx.y = rank
 // chunk); rank rows >= r are staged as zero and never stored (they are separate outputs, not a reduction term).
@@ -38,37 +57,31 @@ template <int = 0>
 __global__ __launch_bounds__(256) void down_kernel(const std::uint16_t* __restrict__ x, std::uint64_t x_ld, std::uint32_t rows, std::uint32_t k,
     const std::uint16_t* __restrict__ a, std::uint32_t rank, std::uint16_t* __restrict__ t) {
 #pragma clang fp contract(off)
-    __shared__ float xs[kKc][kTile + kPad];
-    __shared__ float as[kKc][kTile + kPad];
+    __shared__ __align__(16) std::uint32_t xs[kKc / 2U][kTile + kPad];
+    __shared__ __align__(16) std::uint32_t as[kKc / 2U][kTile + kPad];
     const std::uint32_t tid = threadIdx.x, tr = tid / 16U, tc = tid % 16U, r0 = blockIdx.x * kTile, jb = blockIdx.y * kTile;
     const std::uint32_t lr = tid / 4U, lk = (tid % 4U) * 8U;  // staging: one 16-byte load of x and of A per thread
     const bool row_ok = r0 + lr < rows, a_ok = jb + lr < rank;
-    const std::uint16_t* xr = x + static_cast<std::uint64_t>(r0 + lr) * x_ld + lk;
-    const std::uint16_t* ar = a + static_cast<std::uint64_t>(jb + lr) * k + lk;
+    const auto xi = static_cast<std::uint64_t>(r0 + lr) * x_ld + lk;
+    const auto ai = static_cast<std::uint64_t>(jb + lr) * k + lk;
     float acc[4][4] = {};
     for (std::uint32_t k0 = 0; k0 < k; k0 += kKc) {
         uint4 xv = make_uint4(0U, 0U, 0U, 0U), av = make_uint4(0U, 0U, 0U, 0U);
-        if (row_ok) xv = *reinterpret_cast<const uint4*>(xr + k0);
-        if (a_ok) av = *reinterpret_cast<const uint4*>(ar + k0);
+        if (row_ok) xv = *reinterpret_cast<const uint4*>(x + xi + k0);
+        if (a_ok) av = *reinterpret_cast<const uint4*>(a + ai + k0);
         const std::uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w}, aw[4] = {av.x, av.y, av.z, av.w};
-        __syncthreads();
+        if (k0) core::lds_barrier();  // only reuse of the previous LDS tile needs ordering
 #pragma unroll
         for (std::uint32_t i = 0; i < 4U; ++i) {
-            xs[lk + 2U * i][lr] = gemm::bf16_to_f32(static_cast<std::uint16_t>(xw[i] & 0xffffU));
-            xs[lk + 2U * i + 1U][lr] = gemm::bf16_to_f32(static_cast<std::uint16_t>(xw[i] >> 16U));
-            as[lk + 2U * i][lr] = gemm::bf16_to_f32(static_cast<std::uint16_t>(aw[i] & 0xffffU));
-            as[lk + 2U * i + 1U][lr] = gemm::bf16_to_f32(static_cast<std::uint16_t>(aw[i] >> 16U));
+            xs[lk / 2U + i][lr] = xw[i];
+            as[lk / 2U + i][lr] = aw[i];
         }
-        __syncthreads();
-#pragma unroll 8
-        for (std::uint32_t kk = 0; kk < kKc; ++kk) {
-            const float4 xv4 = *reinterpret_cast<const float4*>(&xs[kk][tr * 4U]);
-            const float4 av4 = *reinterpret_cast<const float4*>(&as[kk][tc * 4U]);
-            const float xq[4] = {xv4.x, xv4.y, xv4.z, xv4.w}, aq[4] = {av4.x, av4.y, av4.z, av4.w};
-#pragma unroll
-            for (std::uint32_t i = 0; i < 4U; ++i)
-#pragma unroll
-                for (std::uint32_t j = 0; j < 4U; ++j) acc[i][j] = __builtin_fmaf(xq[i], aq[j], acc[i][j]);
+        core::lds_barrier();
+#pragma unroll 4
+        for (std::uint32_t pair = 0; pair < kKc / 2U; ++pair) {
+            const uint4 x4 = *reinterpret_cast<const uint4*>(&xs[pair][tr * 4U]);
+            const uint4 w4 = *reinterpret_cast<const uint4*>(&as[pair][tc * 4U]);
+            accumulate_pair(x4, w4, acc);
         }
     }
     if (jb + tc * 4U >= rank) return;
@@ -90,13 +103,15 @@ template <int = 0>
 __global__ __launch_bounds__(256) void up_add_kernel(const std::uint16_t* __restrict__ t, std::uint32_t rows, const std::uint16_t* __restrict__ b,
     std::uint32_t rank, float s, std::uint16_t* __restrict__ y, std::uint64_t y_ld) {
 #pragma clang fp contract(off)
-    __shared__ float ts[kTile][kTile + kPad];
-    __shared__ float bs[kTile][kTile + kPad];
+    __shared__ __align__(16) std::uint32_t ts[kTile / 2U][kTile + kPad];
+    __shared__ __align__(16) std::uint32_t bs[kTile / 2U][kTile + kPad];
     const std::uint32_t tid = threadIdx.x, tr = tid / 16U, tc = tid % 16U, r0 = blockIdx.y * kTile, c0 = blockIdx.x * kTile;
     float acc[4][4] = {};
     for (std::uint32_t jb = 0; jb < rank; jb += kTile) {
-        const std::uint32_t jn = rank - jb < kTile ? rank - jb : kTile;
-        if (jb) __syncthreads();  // previous chunk consumed
+        // The admitted rank is a multiple of 32. Both the half tile and
+        // the full tile contain whole groups of four reduction pairs.
+        const std::uint32_t jn = rank - jb < kTile ? kTile / 2U : kTile;
+        if (jb) core::lds_barrier();  // previous chunk consumed
 #pragma unroll
         for (std::uint32_t h = 0; h < 2U; ++h) {  // 64 x 64 bf16 of t and of B: two 16-byte loads of each per thread
             const std::uint32_t idx = tid + h * 256U, lr = idx / 8U, lj = (idx % 8U) * 8U;
@@ -108,22 +123,16 @@ __global__ __launch_bounds__(256) void up_add_kernel(const std::uint16_t* __rest
             const std::uint32_t tw[4] = {tv.x, tv.y, tv.z, tv.w}, bw[4] = {bv.x, bv.y, bv.z, bv.w};
 #pragma unroll
             for (std::uint32_t i = 0; i < 4U; ++i) {
-                ts[lj + 2U * i][lr] = gemm::bf16_to_f32(static_cast<std::uint16_t>(tw[i] & 0xffffU));
-                ts[lj + 2U * i + 1U][lr] = gemm::bf16_to_f32(static_cast<std::uint16_t>(tw[i] >> 16U));
-                bs[lj + 2U * i][lr] = gemm::bf16_to_f32(static_cast<std::uint16_t>(bw[i] & 0xffffU));
-                bs[lj + 2U * i + 1U][lr] = gemm::bf16_to_f32(static_cast<std::uint16_t>(bw[i] >> 16U));
+                ts[lj / 2U + i][lr] = tw[i];
+                bs[lj / 2U + i][lr] = bw[i];
             }
         }
-        __syncthreads();
-#pragma unroll 8
-        for (std::uint32_t j = 0; j < jn; ++j) {
-            const float4 tv4 = *reinterpret_cast<const float4*>(&ts[j][tr * 4U]);
-            const float4 bv4 = *reinterpret_cast<const float4*>(&bs[j][tc * 4U]);
-            const float tq[4] = {tv4.x, tv4.y, tv4.z, tv4.w}, bq[4] = {bv4.x, bv4.y, bv4.z, bv4.w};
-#pragma unroll
-            for (std::uint32_t i = 0; i < 4U; ++i)
-#pragma unroll
-                for (std::uint32_t o = 0; o < 4U; ++o) acc[i][o] = __builtin_fmaf(tq[i], bq[o], acc[i][o]);
+        core::lds_barrier();
+#pragma unroll 4
+        for (std::uint32_t pair = 0; pair < jn / 2U; ++pair) {
+            const uint4 x4 = *reinterpret_cast<const uint4*>(&ts[pair][tr * 4U]);
+            const uint4 w4 = *reinterpret_cast<const uint4*>(&bs[pair][tc * 4U]);
+            accumulate_pair(x4, w4, acc);
         }
     }
 #pragma unroll

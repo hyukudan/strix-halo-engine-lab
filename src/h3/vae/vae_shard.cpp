@@ -1,9 +1,12 @@
 // Two-node gather of the VAE decode: call split, pieces, wire format, and the incremental frame assembler.
 #include "h3/vae/vae_shard.hpp"
+#include "h3/vae/fast_decoder.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -260,5 +263,236 @@ std::vector<float> FrameAssembler::take() {
     if (s_->done != s_->p.num_chunks) throw std::logic_error("h3 vae assembler: frames taken before every chunk arrived");
     return std::move(s_->out);
 }
+
+namespace {
+
+template <class Work>
+void parallel_frames(std::size_t jobs, const Work& run) {
+    if (jobs <= 1U) {
+        if (jobs) run(0U);
+        return;
+    }
+    const auto count = std::min<std::size_t>(jobs, std::max(1U, std::thread::hardware_concurrency()));
+    Workers workers;
+    for (std::size_t t = 0; t < count; ++t)
+        workers.run([&, t] {
+            for (std::size_t i = t; i < jobs; i += count) run(i);
+        });
+    workers.join();
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> rgb24(const std::vector<float>& frames, std::size_t plane) {
+    if (!plane || frames.size() % 3U || frames.size() / 3U % plane)
+        throw std::invalid_argument("h3 vae: RGB frame shape");
+    const auto channel = frames.size() / 3U;
+    std::vector<std::uint8_t> rgb(frames.size());
+    parallel_frames(channel / plane, [&](std::size_t f) {
+        for (std::size_t i = f * plane; i < (f + 1U) * plane; ++i)
+            for (std::size_t c = 0; c < 3; ++c)
+                rgb[3U * i + c] = static_cast<std::uint8_t>(std::clamp(frames[c * channel + i] * 255.0F, 0.0F, 255.0F));
+    });
+    return rgb;
+}
+
+namespace fast {
+
+namespace {
+
+void validate_dimensions(int T, int H, int W) {
+    if (T < 1 || H < 1 || W < 1 || T > std::numeric_limits<int>::max() / 5 ||
+        H > std::numeric_limits<int>::max() / 16 || W > std::numeric_limits<int>::max() / 16 ||
+        std::uint64_t(H) * std::uint64_t(W) > (std::numeric_limits<int>::max() - T - 4) / std::uint64_t(T))
+        throw std::invalid_argument("h3 vae: unsupported temporal dimensions");
+}
+
+std::vector<std::pair<int, int>> spans(int n, int shift, int size) {
+    std::vector<std::pair<int, int>> out;
+    const int count = (n + shift + size - 1) / size;
+    for (int i = 0; i < count; ++i) {
+        const int lo = std::max(i * size - shift, 0), hi = std::min((i + 1) * size - shift, n);
+        if (hi > lo) out.emplace_back(lo, hi);
+    }
+    return out;
+}
+float window_id(int i, int o, int m) {  // ((i + o) % m + 0.5) / m * 2 - 1 in FP32, then FP16
+    float v = float((i + o) % m) + 0.5F;
+    v = v / float(m);
+    v = v * 2.0F;
+    v = v - 1.0F;
+    return rh(v);
+}
+}  // namespace
+
+Geometry build_geometry(int T, int H, int W) {
+    validate_dimensions(T, H, W);
+    constexpr int tb = 5, ws = 16, S = kSuffix;
+    Geometry g;
+    g.T = T; g.H = H; g.W = W;
+    g.nb = (T + tb - 1) / tb;
+    const int HW = H * W;
+    for (int b = 0; b <= g.nb; ++b) g.block_row0.push_back(std::min(b * tb, T) * HW + b * S);
+    g.token_row.resize(std::size_t(T) * HW);
+    for (int t = 0; t < T; ++t)
+        for (int q = 0; q < HW; ++q) g.token_row[std::size_t(t) * HW + q] = g.block_row0[std::size_t(t / tb)] + (t % tb) * HW + q;
+    const int shifts[2][2] = {{0, 0}, {ws / 2, 2}};
+    for (int si = 0; si < 2; ++si) {
+        const int s = shifts[si][0], st = shifts[si][1];
+        Geometry::Shift& sh = g.shift[si];
+        sh.ids.assign(std::size_t(g.rows()) * 3, 0.0F);
+        for (int t = 0; t < T; ++t)
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const std::size_t r = std::size_t(g.token_row[(std::size_t(t) * H + y) * W + x]);
+                    sh.ids[r * 3 + 0] = window_id(t, st, tb);
+                    sh.ids[r * 3 + 1] = window_id(y, s, ws);
+                    sh.ids[r * 3 + 2] = window_id(x, s, ws);
+                }
+        for (const auto& [t0, t1] : spans(T, st, tb)) {
+            std::vector<int> blocks = {t0 / tb, (t1 - 1) / tb};
+            if (blocks[0] == blocks[1]) blocks.pop_back();
+            for (const auto& [y0, y1] : spans(H, s, ws))
+                for (const auto& [x0, x1] : spans(W, s, ws)) {
+                    Problem p;
+                    p.qoff = unsigned(sh.qidx.size());
+                    p.koff = unsigned(sh.kidx.size());
+                    for (int t = t0; t < t1; ++t)
+                        for (int y = y0; y < y1; ++y)
+                            for (int x = x0; x < x1; ++x) {
+                                const unsigned r = unsigned(g.token_row[(std::size_t(t) * H + y) * W + x]);
+                                sh.qidx.push_back(r);
+                                sh.kidx.push_back(r);
+                            }
+                    p.nq = unsigned(sh.qidx.size()) - p.qoff;
+                    for (int b : blocks)
+                        for (int k = 0; k < S; ++k) sh.kidx.push_back(unsigned(g.block_row0[std::size_t(b) + 1] - S + k));
+                    p.nk = unsigned(sh.kidx.size()) - p.koff;
+                    sh.problems.push_back(p);
+                }
+        }
+        for (int b = 0; b < g.nb; ++b) {  // global rows attend to their whole block (all rows, in row order)
+            Problem p;
+            p.qoff = unsigned(sh.qidx.size());
+            p.koff = unsigned(sh.kidx.size());
+            for (int k = 0; k < S; ++k) sh.qidx.push_back(unsigned(g.block_row0[std::size_t(b) + 1] - S + k));
+            for (int r = g.block_row0[std::size_t(b)]; r < g.block_row0[std::size_t(b) + 1]; ++r) sh.kidx.push_back(unsigned(r));
+            p.nq = S;
+            p.nk = unsigned(sh.kidx.size()) - p.koff;
+            sh.problems.push_back(p);
+        }
+    }
+    return g;
+}
+
+TemporalPlan temporal_plan(int T, int H, int W, int rank) {
+    validate_dimensions(T, H, W);
+    if (T <= 5 || (rank != 0 && rank != 1))
+        throw std::invalid_argument("h3 vae: temporal sharding requires two ranks and at least two blocks");
+    // Closest complete block to the midpoint. On a tie give one more
+    // block to the left, since the right handles the crossing windows.
+    const int cut = std::clamp(5 * ((T + 5) / 10), 5, 5 * ((T - 1) / 5));
+    const auto hw = unsigned(H * W);
+    const int count = rank ? T - cut : cut;
+    const unsigned left = unsigned(cut) * hw + unsigned(cut / 5) * kSuffix;
+    const unsigned rows = unsigned(count) * hw + unsigned((count + 4) / 5) * kSuffix;
+    // x and attention use the same local index. On the right these
+    // rows are appended after all owned rows and never reach the FFN.
+    const unsigned boundary = rank ? rows : left - 2U * hw - kSuffix;
+    return {T, H, W, rank, cut, rank ? cut : 0, count, rank ? left : 0U, rows, boundary, 2U * hw};
+}
+
+std::size_t TemporalPlan::latent_size() const {
+    return std::size_t(kLatentC) * std::size_t(count) * std::size_t(h) * std::size_t(w);
+}
+
+H16 local_latents(const TemporalPlan& plan, const H16& z) {
+    if (plan != temporal_plan(plan.total_t, plan.h, plan.w, plan.rank))
+        throw std::invalid_argument("h3 vae: invalid shard");
+    const auto hw = std::size_t(plan.h) * std::size_t(plan.w);
+    const auto channel = std::size_t(plan.total_t) * hw, length = std::size_t(plan.count) * hw;
+    if (z.size() != kLatentC * channel) throw std::invalid_argument("h3 vae: wrong latent size");
+    H16 part(plan.latent_size());
+    for (unsigned c = 0; c < kLatentC; ++c)
+        std::copy_n(z.data() + c * channel + std::size_t(plan.first) * hw, length, part.data() + c * length);
+    return part;
+}
+
+Geometry local_geometry(const TemporalPlan& plan) {
+    if (plan != temporal_plan(plan.total_t, plan.h, plan.w, plan.rank))
+        throw std::invalid_argument("h3 vae: invalid shard");
+    const Geometry full = build_geometry(plan.total_t, plan.h, plan.w);
+    const unsigned left = unsigned(full.block_row0[std::size_t(plan.cut / 5)]);
+    const unsigned halo = left - kSuffix - plan.tokens;
+    const unsigned first = plan.row0, last = first + plan.rows;
+    Geometry local;
+    local.T = plan.count;
+    local.H = plan.h;
+    local.W = plan.w;
+    local.nb = (plan.count + 4) / 5;
+    for (int b = 0; b <= local.nb; ++b)
+        local.block_row0.push_back(full.block_row0[std::size_t(plan.first / 5 + b)] - int(first));
+    const auto hw = std::size_t(plan.h) * std::size_t(plan.w);
+    for (std::size_t t = 0; t < std::size_t(plan.count) * hw; ++t)
+        local.token_row.push_back(full.token_row[std::size_t(plan.first) * hw + t] - int(first));
+    for (unsigned si = 0; si < 2; ++si) {
+        const auto& src = full.shift[si];
+        auto& dst = local.shift[si];
+        const auto owns = [&](unsigned q) {
+            if (si && q >= halo && q < left - kSuffix) return plan.rank == 1;
+            return q >= first && q < last;
+        };
+        const auto remap = [&](unsigned row) {
+            if (row >= first && row < last) return row - first;
+            if (si && plan.rank && row >= halo && row < left) return plan.rows + (row - halo);
+            throw std::logic_error("h3 vae: key outside temporal boundary");
+        };
+        dst.ids.assign(src.ids.data() + std::size_t{first} * 3U, src.ids.data() + std::size_t{last} * 3U);
+        if (si && plan.rank)
+            dst.ids.insert(dst.ids.end(), src.ids.data() + std::size_t{halo} * 3U, src.ids.data() + std::size_t{left} * 3U);
+        // Preserve the full problem, including the original per-window
+        // key order, both suffixes and the complete 128-query job slices.
+        for (const Problem& p : src.problems) {
+            if (!owns(src.qidx[p.qoff])) continue;
+            dst.problems.push_back({unsigned(dst.qidx.size()), p.nq, unsigned(dst.kidx.size()), p.nk});
+            for (unsigned j = 0; j < p.nq; ++j) {
+                const auto row = src.qidx[p.qoff + j];
+                if (!owns(row)) throw std::logic_error("h3 vae: partial temporal window");
+                dst.qidx.push_back(remap(row));
+            }
+            for (unsigned j = 0; j < p.nk; ++j) dst.kidx.push_back(remap(src.kidx[p.koff + j]));
+        }
+    }
+    return local;
+}
+
+std::vector<float> finish_frames(const Geometry& g, const H16& projected) {
+    if (g.nb <= 0 || g.block_row0.size() != std::size_t(g.nb) + 1U ||
+        projected.size() != std::size_t(g.rows()) * kProj)
+        throw std::invalid_argument("h3 vae: wrong projection size");
+    const auto hw = std::size_t(g.H) * std::size_t(g.W), plane = hw * 256U;
+    const auto frames = std::size_t(4 * g.T - 3 * g.nb);
+    const float mean16[3] = {rh(0.485F), rh(0.456F), rh(0.406F)};
+    const float std16[3] = {rh(0.229F), rh(0.224F), rh(0.225F)};
+    std::vector<float> out(3U * frames * plane);
+    parallel_frames(std::size_t(g.nb), [&](std::size_t b) {
+        const int nt = std::min(5, g.T - 5 * int(b));
+        const auto* start = projected.data() + std::size_t(g.block_row0[b]) * kProj;
+        const H16 block(start, start + std::size_t(nt) * hw * kProj);
+        const H16 pixels = unpatchify(block, nt, g.H, g.W);
+        const auto count = std::size_t(4 * nt - 3);
+        for (std::size_t c = 0; c < 3; ++c)
+            for (std::size_t f = 0; f < count; ++f)
+                for (std::size_t p = 0; p < plane; ++p) {
+                    float val = h2f(pixels[(c * std::size_t(4 * nt) + 3U + f) * plane + p]) * std16[c];
+                    val = val + mean16[c];
+                    val = val < 0.0F ? 0.0F : (val > 1.0F ? 1.0F : val);
+                    out[(c * frames + b * 17U + f) * plane + p] = val;
+                }
+    });
+    return out;
+}
+
+}  // namespace fast
 
 }  // namespace strix::h3::vae

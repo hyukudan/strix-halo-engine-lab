@@ -551,6 +551,38 @@ void compare_variants(const std::string& name, const std::vector<std::uint16_t>&
     CHECK(d == 0 && a == b, "quantizer variants differ on %s (%zu diffs, flush %u vs %u)", name.c_str(), d, a, b);
 }
 void test_quant_variants(const char* dumps, const char* qs) {
+    // Cover every wave count, including a final 16-lane team. Put the
+    // maximum and one flush in the last team, then make every team flush.
+    // The two device schedules share the fold, so check both against CPU.
+    for (unsigned groups = 1; groups <= 64U; ++groups) {
+        const unsigned k = 256U * groups;
+        constexpr unsigned rows = 3;
+        std::vector<std::uint16_t> x(rows * k, 0x3f80U);
+        x[k - 1U] = 0x4580U;
+        x[2U * k - 2U] = 0x0080U;
+        x[2U * k - 1U] = 0xc580U;
+        for (unsigned j = 0; j < groups; ++j) x[2U * k + j * 256U] = 0x0080U;
+        std::vector<float> scales(rows);
+        std::vector<std::int8_t> codes(x.size());
+        unsigned flushed = 0;
+        for (unsigned r = 0; r < rows; ++r) {
+            const auto stats = rotate_quantize_row(x.data() + r * k, k, codes.data() + r * k);
+            scales[r] = stats.scale;
+            flushed += stats.inexact;
+        }
+        CHECK(flushed == groups + 1U, "invalid quantizer input, groups %u", groups);
+        Dev<std::uint16_t> dx(x);
+        Dev<std::int8_t> dq(x.size());
+        Dev<float> ds(rows);
+        Dev<unsigned> df(1);
+        for (int mode : {0, 1}) {
+            HIP(hipMemset(df.p, 0, sizeof(unsigned)));
+            launch_quantize(dx.p, k, rows, k, dq.p, ds.p, df.p, nullptr, mode);
+            HIP(hipDeviceSynchronize());
+            CHECK(ndiff(dq.get(), codes) == 0 && ndiff(ds.get(), scales) == 0 && df.get()[0] == flushed,
+                  "quantizer fold K%u variant %d vs CPU", k, mode);
+        }
+    }
     for (const std::uint32_t k : {256U, 1280U, 5376U, 7168U, 14336U, 16384U})
         for (const std::uint32_t m : {1U, 77U, 300U}) compare_variants("random K " + std::to_string(k), activations(m, k, 1000U + k + m), m, k);
     {   // extreme groups: carry group, subnormals, huge/tiny mixes (flushed), spans around 15 and 47 binades

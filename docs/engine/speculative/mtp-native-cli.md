@@ -225,7 +225,7 @@ N-row forward of the N-row tiled tail owner instead of the 8-row window; listed 
 span too short or cut by an edit for 32 may still fill 16). Every listed size needs a tail owner (all-rows heads and
 the multi-row head; `--known-prefix-tail-rows` must include each, the default tail set adds them); the sizes share
 one state snapshot. Rows are selected by the target's finite first-max rule; a full acceptance keeps the N committed
-rows and adopts the last as the pending row. A rejection (or an EOS before the last row) abandons the wide cycle: the
+rows and adopts the last as the pending row. By default a rejection or early EOS abandons the wide cycle. The
 snapshotted recurrent/convolution state and the session are restored, nothing is committed, the predictor is
 untouched, the drafter scores the proposal as a shadow (its rejected row lowers the long-unanimous cells), and the
 ordinary cycle runs instead (copy-first windows re-cover the accepted prefix); no wide cycle of any size is proposed
@@ -236,6 +236,15 @@ again until the committed frontier passes the rejected row. The receipt adds `wi
 size and, with a second size, one full and one abandoned cycle of it (the pre-cycle state exactly, the cooldown of
 every size) and the ordinary cycles after them against a 176-row serial oracle (tokens, full logits of every wide
 row, committed state).
+
+Set `STRIX_MTP_WIDE_PREFIX_COMMIT=1` to opt into partial commits on that
+greedy route. On divergence the owner restores the mutable checkpoint and
+replays only the pending input and the accepted proposal inputs through the
+serial target. The last decision remains pending. The predictor receives the
+replayed teacher rows once. A disagreement restores the checkpoint again
+before ordinary fallback. The receipt includes `wide_partial_commits` and
+`wide_replayed_rows`. With this switch the same gate checks partial commits
+and the following ordinary cycles. Native qualification is pending.
 
 ### Explicit YaRN MTP CLI
 

@@ -1095,6 +1095,9 @@ void set_attention_prefetch(bool on) { g_attn_prefetch = on; }
 void enqueue_attention(const AttentionView& v, cudaStream_t stream) {
     if (v.rows == 0U || v.heads == 0U || v.heads % 4U != 0U || v.capacity < kWindow + v.rows || v.topk > kTopK)
         throw std::invalid_argument("ds41 cuda attention geometry");
+    // Keep the head grouping and partial strides fixed. With no index list the
+    // combine reads at most the window, so the remaining chunks are always empty.
+    const unsigned chunks = (kWindow + (v.idx_count ? v.topk : 0U) + kChunk - 1U) / kChunk;
     // 16 heads per block when there are enough blocks for the device, else 4 (more blocks for a decode row), or 2
     // (set_attention_chunk_warps(1): twice the blocks, each head's arithmetic unchanged)
     if (g_chunk_warps == 4U && !(v.heads % 16U == 0U && std::size_t{v.rows} * kMaxChunks * (v.heads / 16U) >= 376U)) {
@@ -1103,24 +1106,24 @@ void enqueue_attention(const AttentionView& v, cudaStream_t stream) {
             static const bool opt41a =
                 cudaFuncSetAttribute(attention_chunk_kernel<4, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmemAll) == cudaSuccess;
             if (!opt41a) throw std::runtime_error("ds41 cuda attention: shared memory opt-in");
-            attention_chunk_kernel<4, 1, true><<<dim3(kMaxChunks, v.heads / 4U, v.rows), 4 * 32, kAttnSmemAll, stream>>>(v);
+            attention_chunk_kernel<4, 1, true><<<dim3(chunks, v.heads / 4U, v.rows), 4 * 32, kAttnSmemAll, stream>>>(v);
         } else {
             static const bool opt41 = cudaFuncSetAttribute(attention_chunk_kernel<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem) == cudaSuccess;
             if (!opt41) throw std::runtime_error("ds41 cuda attention: shared memory opt-in");
-            attention_chunk_kernel<4, 1><<<dim3(kMaxChunks, v.heads / 4U, v.rows), 4 * 32, kAttnSmem, stream>>>(v);
+            attention_chunk_kernel<4, 1><<<dim3(chunks, v.heads / 4U, v.rows), 4 * 32, kAttnSmem, stream>>>(v);
         }
     } else if (g_chunk_warps == 1U && !(v.heads % 16U == 0U && std::size_t{v.rows} * kMaxChunks * (v.heads / 16U) >= 376U)) {
         static const bool opt1 = cudaFuncSetAttribute(attention_chunk_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem) == cudaSuccess;
         if (!opt1) throw std::runtime_error("ds41 cuda attention: shared memory opt-in");
-        attention_chunk_kernel<1><<<dim3(kMaxChunks, v.heads / 2U, v.rows), 32, kAttnSmem, stream>>>(v);
+        attention_chunk_kernel<1><<<dim3(chunks, v.heads / 2U, v.rows), 32, kAttnSmem, stream>>>(v);
     } else if (v.heads % 16U == 0U && std::size_t{v.rows} * kMaxChunks * (v.heads / 16U) >= 376U) {
         static const bool opt8 = cudaFuncSetAttribute(attention_chunk_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem) == cudaSuccess;
         if (!opt8) throw std::runtime_error("ds41 cuda attention: shared memory opt-in");
-        attention_chunk_kernel<8><<<dim3(kMaxChunks, v.heads / 16U, v.rows), 8 * 32, kAttnSmem, stream>>>(v);
+        attention_chunk_kernel<8><<<dim3(chunks, v.heads / 16U, v.rows), 8 * 32, kAttnSmem, stream>>>(v);
     } else {
         static const bool opt2 = cudaFuncSetAttribute(attention_chunk_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem) == cudaSuccess;
         if (!opt2) throw std::runtime_error("ds41 cuda attention: shared memory opt-in");
-        attention_chunk_kernel<2><<<dim3(kMaxChunks, v.heads / 4U, v.rows), 2 * 32, kAttnSmem, stream>>>(v);
+        attention_chunk_kernel<2><<<dim3(chunks, v.heads / 4U, v.rows), 2 * 32, kAttnSmem, stream>>>(v);
     }
     STRIX_CUDA_CHECK(cudaGetLastError());
     if (g_attn_prefetch) attention_combine_kernel<true><<<dim3(v.heads, v.rows), 32, 0, stream>>>(v);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/session/kv.hpp"
+#include "strix/session/prompt_leaf.hpp"
 #include "strix/prefix_state_cache.hpp"
 
 #include <cstdint>
@@ -45,6 +46,7 @@ struct PrefixSnapshot {
   std::uint64_t attention_frontier = 0;
   std::uint64_t recurrent_frontier = 0;
   std::optional<TurnMetadata> turn;
+  std::shared_ptr<const PromptLeaf> leaf = {};
 };
 
 // A free physical slot, not an immutable payload. Valid only while its store
@@ -105,6 +107,15 @@ public:
   PrefixCache& operator=(const PrefixCache&) = delete;
   [[nodiscard]] const std::shared_ptr<PrefixStateCache>& owner() const noexcept { return owner_; }
   bool admit(std::shared_ptr<const PrefixSnapshot>, PrefixStateCache::Reservation* = nullptr);
+  // A synchronous producer offers a sealed prompt snapshot and its pre-policy
+  // row together. This product is isolated from ordinary prefix and turn keys.
+  bool admit_leaf(std::shared_ptr<const PrefixSnapshot>, std::shared_ptr<const PromptLeaf>);
+  [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup_leaf(
+      std::span<const std::uint32_t>, const Identity&, const PromptLeafKey&) const;
+  // Recheck the directory generation after acquiring the immutable payload.
+  // A lease keeps storage alive across eviction, but cannot authorize a restore.
+  [[nodiscard]] bool leaf_current(const std::shared_ptr<const PrefixSnapshot>&,
+      std::span<const std::uint32_t>, const Identity&, const PromptLeafKey&) const;
   // A family with a validated native snapshot supplies its known allocation
   // size and match function. Equal match scores use the oldest eligible entry.
   bool admit_owned(std::shared_ptr<const void>, std::uint64_t bytes);
@@ -122,7 +133,7 @@ public:
   // of those states may be the poisoned one. Returns the number removed. Leases already taken stay valid.
   std::size_t purge_prefixes(std::span<const std::uint32_t> prompt, const Identity& identity) noexcept;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup(
-      std::span<const std::uint32_t>, const Identity&) const;
+      std::span<const std::uint32_t>, const Identity&, const PromptLeafKey* = nullptr) const;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup_turn(
       std::span<const std::uint32_t>, const Identity&, const TurnMetadata&) const;
   // The completed turn of this conversation sharing the longest leading run of tokens with `prompt` (a follow-up
@@ -145,9 +156,11 @@ public:
   [[nodiscard]] std::size_t size() const noexcept;
 
 private:
+  bool admit_impl(std::shared_ptr<const PrefixSnapshot>, PrefixStateCache::Reservation*,
+      std::shared_ptr<const PromptLeaf>);
   [[nodiscard]] bool room(std::uint64_t, const TurnMetadata*) const;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> find(
-      std::span<const std::uint32_t>, const Identity&, const TurnMetadata*) const;
+      std::span<const std::uint32_t>, const Identity&, const TurnMetadata*, const PromptLeafKey* = nullptr) const;
   [[nodiscard]] PrefixEntryPolicy retention(bool strict = false) const;
   Policy policy_;
   std::shared_ptr<PrefixStateCache> owner_;
