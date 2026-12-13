@@ -312,6 +312,15 @@ if constexpr(BWords>=4U)
                 if(live&&i==0U)hmax[HMax::index(cg,a)]=__float_as_uint(m);
             } else if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
         }
+#ifdef STRIX_F16X_PROJECT_COMPACT_MAX
+        // Packed BF16 h with the FP16 product down (moe-kquant-bf16-activation-da16-v2): the slot maximum the down's
+        // scale reads is the maximum of the stored values, i.e. of BF16(h) (rounding is monotonic, so it is BF16(max |h|)).
+        if constexpr(Compact&&STRIX_F16X_PROJECT_COMPACT_MAX) {
+            float m=fabsf(__uint_as_float(bf16_word(hv)<<16U));
+            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
+            if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
+        }
+#endif
         if(live&&bad){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}
     }
     if constexpr(LdsMax)if(publish_max) {

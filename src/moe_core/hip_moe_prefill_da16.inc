@@ -130,6 +130,42 @@ __global__ __launch_bounds__((Tile::Threads),prefill_core2_min_waves(Tune,0U)) v
     uint4* image,float swiglu_limit) {
     project_quantized_prefill_f16x_da16_entry<false,Tune,true,false,0U,true,Tile>(gate,up,view,hidden,outputs,a16,arrive,image,nullptr,swiglu_limit);
 }
+// Packed BF16 h (STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=2, moe-kquant-bf16-activation-da16-v2; plan and byte / issue
+// budget in strix/moe_kquant_activation_plan.hpp): the unclamped body with the header reuse, its compact epilogue (h
+// rounded once to BF16, [slot][output] per prompt row, 2 B per value instead of 4) and the slot maximum of the stored
+// values; the last tile of the batch converts the BF16 h into the same CSR-ordered FP16 image (da16_write_batch_image
+// Bf16H). The down is the incumbent DA16 down, unchanged: same kernel, same WMMA and VALU issue, same image reads.
+template<bool Q5K,unsigned Tune,class Tile>
+__device__ __forceinline__ void project_f16x_body_bf16h(const unsigned char* gate,const unsigned char* up,const PrefillRows& view,
+    unsigned hidden,unsigned outputs,const uint4* a16,const unsigned p1_batch,const unsigned p1_tile,
+    typename F16LdsOf<Tile>::Stage* const p1_sb,typename F16LdsOf<Tile>::Rows& p1_rows) {
+    constexpr unsigned Core=0U;
+#define STRIX_F16X_BATCH_TILE const unsigned batch=p1_batch,tile=p1_tile;
+#define STRIX_F16X_LDS(S,R) S* const sb=p1_sb; R& rows=p1_rows;
+#define STRIX_F16X_HDR_REUSE true
+#define STRIX_F16X_TILE Tile
+#define STRIX_F16X_PROJECT_COMPACT_ACTIVATION true
+#define STRIX_F16X_PROJECT_COMPACT_MAX true
+#include "hip_moe_f16x_project_body.inc"
+#undef STRIX_F16X_PROJECT_COMPACT_MAX
+#undef STRIX_F16X_PROJECT_COMPACT_ACTIVATION
+#undef STRIX_F16X_TILE
+#undef STRIX_F16X_HDR_REUSE
+#undef STRIX_F16X_BATCH_TILE
+#undef STRIX_F16X_LDS
+}
+template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>>
+__global__ __launch_bounds__((Tile::Threads)) void project_quantized_prefill_f16x_da16_bf16h(const unsigned char* gate,const unsigned char* up,
+    PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
+    static_assert(!f16_code_operand<Tile>);
+    using L=F16LdsOf<Tile>;
+    __shared__ __align__(16) typename L::Stage sb[1];
+    __shared__ typename L::Rows rows;
+    __shared__ unsigned last;
+    __shared__ float scale_of[Tile::Batch];
+    project_f16x_body_bf16h<Q5K,Tune,Tile>(gate,up,view,hidden,outputs,a16,blockIdx.y,blockIdx.x,sb,rows);
+    da16_write_batch_image<Tile::Batch,0U,true>(view,blockIdx.y,rows,outputs,arrive,image,last,scale_of);
+}
 // Down: down_prefill_f16x (Core 0, no probe bits) with A staged from the image. B, the K chain and the epilogue are the base's.
 template<bool Q51,unsigned Tune,bool UniformA>
 __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16x_da16(const unsigned char* weights,PrefillRows view,

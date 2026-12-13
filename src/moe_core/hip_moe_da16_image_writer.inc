@@ -30,7 +30,10 @@ __device__ __forceinline__ uint4 da16_h16_image_word(const PrefillRows& view,uns
     const uint4 x=da16_h16_as_f32(w.x,restore),y=da16_h16_as_f32(w.y,restore),z=da16_h16_as_f32(w.z,restore),v=da16_h16_as_f32(w.w,restore);
     return f16_from_f32(uint4{x.x,x.y,y.x,y.y},uint4{z.x,z.y,v.x,v.y},scale);
 }
-template<unsigned Batch,unsigned TileOutputs=0U,class Rows>
+// Bf16H (moe-kquant-bf16-activation-da16-v2): h is stored packed, BF16 [slot][output] per prompt row (gate/up's compact
+// epilogue), and the slot maximum is the maximum of those BF16 values. The image word is f16_from_bf16 of the 8 stored
+// values with the same scale: one 16-byte load per image word instead of two, half the h bytes written and read back.
+template<unsigned Batch,unsigned TileOutputs=0U,bool Bf16H=false,class Rows>
 __device__ __forceinline__ void da16_write_batch_image(const PrefillRows& view,unsigned batch,const Rows& rows,unsigned outputs,
     unsigned* arrive,uint4* image,unsigned& last,float* scale_of) {
     const unsigned t=threadIdx.x;
@@ -60,6 +63,16 @@ __device__ __forceinline__ void da16_write_batch_image(const PrefillRows& view,u
         const unsigned j=i+blockDim.x;
         const bool two=j<total;
         const unsigned a0=i/per,c0=i%per,a1=two?j/per:a0,c1=two?j%per:c0;
+        if constexpr(Bf16H) {
+            const auto* p0=reinterpret_cast<const std::uint16_t*>(at(view.output,rows.row[a0]))+static_cast<std::size_t>(rows.slot[a0])*outputs+8U*c0;
+            const auto* p1=reinterpret_cast<const std::uint16_t*>(at(view.output,rows.row[a1]))+static_cast<std::size_t>(rows.slot[a1])*outputs+8U*c1;
+            const uint4 w0=*reinterpret_cast<const uint4*>(p0);
+            uint4 w1{};
+            if(two)w1=*reinterpret_cast<const uint4*>(p1);
+            image[static_cast<std::size_t>(begin+a0)*per+c0]=f16_from_bf16(w0,scale_of[a0]);
+            if(two)image[static_cast<std::size_t>(begin+a1)*per+c1]=f16_from_bf16(w1,scale_of[a1]);
+            continue;
+        }
         const float* h0=at(view.output,rows.row[a0])+2ULL*rows.slot[a0]*outputs+8U*c0;
         const float* h1=at(view.output,rows.row[a1])+2ULL*rows.slot[a1]*outputs+8U*c1;
         const uint4 lo0=*reinterpret_cast<const uint4*>(h0),hi0=*reinterpret_cast<const uint4*>(h0+4);
