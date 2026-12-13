@@ -1530,6 +1530,8 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     auto& m = r.model;
     m.layers = geometry.model.layers;
     m.experts = geometry.model.experts;
+    // Routed slot IDs share the expert ID range. Reserve its last ID for the always-miss slot.
+    m.max_tiered_slots = m.experts ? m.experts - 1U : 0U;
     m.top_k = geometry.model.top_k;
     m.expert_bytes.assign(geometry.model.layers, 0);
     std::vector<unsigned> expert_kinds(geometry.model.layers, 0);
@@ -1709,8 +1711,6 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>(read_model
         if (m.route_policy.enabled)
             throw std::runtime_error("expert residency: tiered declines BF16 route storage (the host gather writes FP32 raw dots; "
                                      "qwen_moe.cu merge_kernel<true> reads BF16): use --expert-residency full or unset STRIX_QWEN_MOE_ROUTE_BF16");
-        // slot ids are expert ids of the routed kernels (< 512): the zero slot is the last, so at most 511 experts per layer
-        m.plan.decision.slots_per_layer = std::min(m.plan.decision.slots_per_layer, impl_->geometry.model.experts - 1U);
         m.cfg.block_schedule = {kTierRows};
         m.cfg.final_block_rows = 0;
         m.cfg.max_positions = m.plan.decision.positions;

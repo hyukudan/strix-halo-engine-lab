@@ -218,7 +218,8 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
                        " of " + gib(d.budget) + " GiB";
         } else {
             d.error = "expert-residency full does not fit: needs " + gib(need_full) + " GiB, budget " + gib(d.budget) +
-                      " GiB, short " + gib(need_full - d.budget) + " GiB (use auto or tiered)";
+                      " GiB, short " + gib(need_full - d.budget) + " GiB" +
+                      (opt.unified_memory ? " (reduce context or increase the memory budget)" : " (use auto or tiered)");
             d.reason = d.error;
         }
         return d;
@@ -226,6 +227,15 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
 
     d.mode = Mode::tiered;
     d.host_expert_bytes = experts_all;
+    const auto limit = std::min(m.experts, m.max_tiered_slots);
+    if (!limit) {
+        d.error = "tiered binding has no usable slot after reserving the zero slot";
+        d.reason = d.error;
+        return d;
+    }
+    const auto usable_slots = [&](std::uint64_t pool) {
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(pool / zero_all, limit));
+    };
     // Positions: the requested count first, then multiples of 1024 downwards (down to 1024).
     std::vector<std::uint32_t> tries{s.positions};
     for (std::uint32_t p = (s.positions > 1024 ? (s.positions - 1) / 1024 * 1024 : 0); p >= 1024; p -= 1024) {
@@ -262,7 +272,7 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
         async <= (d.expert_pool - zero_all) / kPromotionBuffers &&
         async <= host_room / kPromotionBuffers) {
         const auto pool = d.expert_pool - async * kPromotionBuffers;
-        const auto slots = std::min<std::uint64_t>(pool / zero_all, m.experts);
+        const auto slots = usable_slots(pool);
         const auto cold = place_cold_weights(experts_all - slots * zero_all, host, host_fixed,
                                              async * kPromotionBuffers, false);
         if (cold.fits || !opt.host_check) {
@@ -270,15 +280,13 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
             d.expert_pool = pool;
         }
     }
-    d.slots_per_layer = static_cast<std::uint32_t>(std::min<std::uint64_t>(d.expert_pool / zero_all, m.experts));
+    d.slots_per_layer = usable_slots(d.expert_pool);
     d.reason = "tiered: " + gib(need_full) + " GiB needed, budget " + gib(d.budget) + " GiB, " +
                std::to_string(d.slots_per_layer) + "/" + std::to_string(m.experts) + " slots per layer";
     if (d.positions != d.positions_requested)
         d.reason += ", positions reduced " + std::to_string(d.positions_requested) + " -> " + std::to_string(d.positions);
     // the CPU only reads experts that are not resident (promotions re-read the mapped model file)
-    std::uint64_t resident = 0;
-    for (const auto b : m.expert_bytes) resident += std::uint64_t{d.slots_per_layer} * b;
-    const auto nonresident = experts_all - std::min(resident, experts_all);
+    const auto nonresident = experts_all - d.slots_per_layer * zero_all;
     const auto pinned = d.async_buffer_bytes * kPromotionBuffers;
     const auto cold = place_cold_weights(nonresident, host, host_fixed, pinned, false);
     d.cold_storage_bytes = cold.storage;
@@ -332,7 +340,7 @@ std::string receipt_json(const Receipt& r) {
     o += ",\"steps\":" + std::to_string(r.steps);
     o += ",\"cpu_ms\":" + num(r.cpu_ms);
     o += ",\"upload_ms\":" + num(r.upload_ms);
-    o += ",\"exchange_ms\":" + num(r.exchange_ms);
+    o += ",\"exchange_ms\":" + (r.exchange_ms ? num(*r.exchange_ms) : "null");
     o += ",\"resident_bytes\":" + std::to_string(r.resident_bytes);
     o += ",\"context_filled\":" + std::to_string(r.context_filled);
     if (r.promotion_budget_bytes)

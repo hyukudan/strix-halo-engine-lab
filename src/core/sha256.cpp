@@ -10,6 +10,9 @@
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__HIP_DEVICE_COMPILE__)
 #define STRIX_H3_TE_SHA_NI 1
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include "cpu/arch/neon/checksum.hpp"
+#include "cpu/arch/neon/features.hpp"
 #endif
 
 namespace strix::core {
@@ -86,7 +89,15 @@ bool sha256_uses_sha_ni() {
 #endif
 }
 
-Sha256::Sha256(bool portable) : ni_(!portable && sha256_uses_sha_ni()) {
+bool sha256_uses_arm_sha2() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return cpu::arch::neon::hardware().sha2;
+#else
+    return false;
+#endif
+}
+
+Sha256::Sha256(bool portable) : accelerated_(!portable && (sha256_uses_sha_ni() || sha256_uses_arm_sha2())) {
     static constexpr std::uint32_t init[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                              0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     std::memcpy(h_, init, sizeof h_);
@@ -94,8 +105,13 @@ Sha256::Sha256(bool portable) : ni_(!portable && sha256_uses_sha_ni()) {
 
 void Sha256::blocks(const std::uint8_t* p, std::size_t n) {
 #ifdef STRIX_H3_TE_SHA_NI
-    if (ni_) {
+    if (accelerated_) {
         blocks_ni(h_, p, n);
+        return;
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (accelerated_) {
+        cpu::arch::neon::sha256_blocks(h_, p, n, kK);
         return;
     }
 #endif
@@ -121,6 +137,7 @@ void Sha256::block(const std::uint8_t* p) {
 }
 
 void Sha256::update(const void* data, std::size_t n) {
+    if (!n) return;
     const auto* p = static_cast<const std::uint8_t*>(data);
     total_ += n;
     if (fill_) {
