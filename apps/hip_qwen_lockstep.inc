@@ -80,6 +80,13 @@ const auto open_lockstep = [&](hipStream_t queue) {
                 width, vocab, slice.first, slice.count, rows, work, stream);
         }, block);
     session_pair->agree(std::as_bytes(std::span(prompt_hash.bytes)), "prompt");
+    const auto* sched = strix::qpf2k::raw("STRIX_QPF2K_SCHED");
+    const auto plan = strix::decode_cli::lockstep_schedule(options, compiled.execution_identity,
+        strix::prefill_identity_hash(effective.prefill_option_mask, options.resolved_qsa_prefill_budget.value_or(0U),
+            strix::qsa_union_cap_active()),
+        strix::qpf2k::effective_sched(sched ? std::strtoul(sched, nullptr, 0) : 0UL, strix::qpf2k::cli_sched_defers(false)));
+    const auto plan_hash = strix::sha256_bytes(std::as_bytes(std::span(plan)));
+    session_pair->agree(std::as_bytes(std::span(plan_hash.bytes)), "prompt plan or MTP verify-window schedule");
     if (options.mtp.enabled) {
         const auto sidecar = strix::sha256_file_content(options.mtp.sidecar, strix::FileHashPolicy::cached);
         session_pair->agree(std::as_bytes(std::span(sidecar.bytes)), "proposal checkpoint");

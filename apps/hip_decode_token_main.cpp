@@ -5292,12 +5292,25 @@ static int run_decode_entry(
                 policy.width_identities = std::move(width_identities);
                 if (policy.require_width_identity) {
                     policy.width_proof = mtp_width_proof;
+                    unsigned admitted_widths = 0;
                     for (const auto rows : row_set) if (rows == 4U || rows == 8U) {
                         const auto& width_identity = policy.width_identities[rows == 4U ? 0U : 1U];
+                        const bool admitted = strix::spec::mtp_verify_width_admitted(rows, width_identity, policy.width_proof);
+                        if (admitted) admitted_widths |= rows;
                         std::cerr << "mtp-verify-width rows=" << rows << " admission="
-                                  << (strix::spec::mtp_verify_width_admitted(rows, width_identity, policy.width_proof)
-                                          ? "identity-proven" : "proof-required") << '\n';
+                                  << (admitted ? "identity-proven" : "proof-required") << '\n';
                     }
+                    if (split_target)
+                        split_target->agree(std::as_bytes(std::span(&admitted_widths, 1)), "admitted verify widths");
+                }
+                if (split_target && row_set.size() > 1U) {
+                    // The gather trailer is at a width-dependent offset. Check
+                    // a fixed-size record before any layer can post that receive.
+                    policy.agree_window = [peer = split_target.get()](std::uint64_t position,
+                        std::uint32_t physical, std::uint32_t active) {
+                        const std::array<std::uint64_t, 3> shape{position, physical, active};
+                        peer->agree(std::as_bytes(std::span(shape)), "MTP verify position, width or active rows");
+                    };
                 }
                 auto verifier = std::make_shared<strix::HipMtpWindowVerifier>(std::move(target), std::move(owners),
                     request_parents->resources, request_parents, policy, generations);

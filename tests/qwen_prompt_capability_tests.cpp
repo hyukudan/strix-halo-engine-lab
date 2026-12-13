@@ -258,9 +258,35 @@ qwen_lever::Capability full_decode() {
     c.qsa_input_prefetch = c.qsa_output_wave8 = c.shared_expert_prefetch = true;
     return c;
 }
+
+void check_lockstep_schedule() {
+    Options window;
+    window.mtp.enabled = window.mtp.window_expert_union = window.mtp.window_prefix = true;
+    window.known_prefix_prefill_rows = 1024U;
+    window.mtp.window_rows = 8U;
+    window.mtp.window_rows_set = {2U, 4U, 8U};
+    window.mtp.spec_min_p = 0.7;
+    const auto fingerprint = [](const Options& o) { return lockstep_schedule(o, 10U, 20U, 30U); };
+    const auto plan = fingerprint(window);
+    auto other = window;
+    other.mtp.window_rows_set = {8U};
+    expect(plan != fingerprint(other), "equal maximum widths can have different verify owners");
+    other = window;
+    other.mtp.spec_min_p = 0.5;
+    expect(plan != fingerprint(other), "different confidence cuts can select different widths");
+    other = window;
+    other.known_prefix_tail_rows.push_back(16U);
+    expect(plan != fingerprint(other) && plan != lockstep_schedule(window, 10U, 20U, 31U) &&
+        plan != lockstep_schedule(window, 10U, 21U, 30U) && plan == fingerprint(window),
+        "the agreement covers prompt tails, arithmetic and schedule");
+    other = window;
+    other.known_prefix_prefill_rows = 0;
+    expect(plan != fingerprint(other), "independent prompt fallback cannot silently change one rank");
+}
 } // namespace
 
 int main() try {
+    check_lockstep_schedule();
     const auto fn = ModelContract::qwen38_flash_next();
     // The shipped Qwen4 receipt governs the prompt members of the explicit FAST column.
     const auto q4_gated = ModelContract::qwen4_35b_a3b();

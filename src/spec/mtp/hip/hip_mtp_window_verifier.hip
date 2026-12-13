@@ -162,6 +162,7 @@ struct HipMtpWindowVerifier::Impl {
     std::size_t external_first=SIZE_MAX;
     std::vector<double> external;
     bool timing_independent=false;
+    HipMtpWindowVerificationPolicy::WindowAgreement agree_window;
     std::vector<float> sampled_logits;
     struct DeviceAccept {
         HipMtpDeviceAccept* owner = nullptr;
@@ -376,7 +377,7 @@ struct HipMtpWindowVerifier::Impl {
          maximum_history_intervals(policy.capture.maximum_history_intervals),bounded(policy.bounded_window_rollback),
          require_width_identity(policy.require_width_identity),width_proof(std::move(policy.width_proof)),
          width_identities(std::move(policy.width_identities)),min_probability(policy.min_probability),
-         timing_independent(policy.timing_independent_schedule) {
+         timing_independent(policy.timing_independent_schedule),agree_window(std::move(policy.agree_window)) {
         require(target && resource_owner && resources.session_state_layout && !w.empty() &&
             resources.session_state_memory==&target->memory_owner()->state() &&
             resources.scratch==&target->memory_owner()->scratch() &&
@@ -1470,6 +1471,7 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
         ? std::min({requested, budget, static_cast<std::uint32_t>(candidates.size()+1U)}) : requested;
     out.physical_rows=rows;
     out.chosen_rows=active;
+    if(partitioned && i.agree_window) i.agree_window(session.next_position,rows,active);
     const auto calibrate=[&](std::size_t accepted,std::size_t verified) {
         // A policy-selected window calibrates too unless its selection refused a row.
         if((transaction && out.selection_failure) || probabilities.size()!=candidates.size()) return;

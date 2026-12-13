@@ -15,6 +15,7 @@
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/weight/rot_lut_family.hpp"
@@ -22,6 +23,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/family_unbound_levers.hpp"
+#include <bit>
 #include <iostream>
 #include "strix/serve/owner_admission.hpp"
 #include "hip_decode_options.hpp"
@@ -1102,6 +1104,33 @@ inline bool capability_prompt_candidate(const Options& o, const ModelContract& m
 // After the decode profile resolved (server, pair ranks): the capability profile applied and admitted the prompt rows.
 inline bool capability_prompt_resolved(const Options& o) noexcept {
     return o.prompt_capability && o.lever_capability_applied && o.prompt_rows_admitted;
+}
+
+// The maximum window in PairHello alone cannot distinguish a fixed R8
+// owner from 2/4/8, or a tiled prompt from a memory-induced fallback.
+// The link compares a fixed-size digest even if the lists have different lengths.
+inline std::vector<std::uint64_t> lockstep_schedule(const Options& o, std::uint64_t prompt_execution,
+    std::uint64_t prefill_identity, std::uint64_t schedule) {
+    const auto& m = o.mtp;
+    std::vector<std::uint64_t> words{
+        prompt_execution, prefill_identity, schedule, numerical_profile_pair_identity(numerical_profile_pair(o)),
+        static_cast<unsigned>(o.product_profile.profile), static_cast<unsigned>(o.attention_kv_storage),
+        o.known_prefix_prefill_rows, static_cast<unsigned>(o.known_prefix_output_policy),
+        m.enabled, m.window_rows, m.candidate_depth, m.window_prefix, m.window_expert_union,
+        m.window_hyper_mix, m.window_qsa_rows, m.decode_policy.require_width_identity,
+        m.draft_chain, m.draft_exact, m.draft_q4, static_cast<unsigned>(m.draft_head_iu4),
+        m.draft_context_vocab, m.ngram_draft, m.ngram_off, m.ngram_context, m.ngram_copy_edit,
+        m.ngram_lookup_first, m.ngram_wide_only, m.burst_depth, static_cast<unsigned>(m.history_copy),
+        static_cast<unsigned>(m.paged_lookup), m.confidence_depth.enabled(),
+        std::bit_cast<std::uint32_t>(m.confidence_depth.threshold()),
+        std::bit_cast<std::uint32_t>(m.enabled ? mtp_draft_min_probability(m) : 0.0F),
+        m.enabled ? spec::configured_mtp_depth_policy().fixed_depth : 0U};
+    for (const auto* rows : {&o.known_prefix_tail_rows, &o.known_prefix_ladder_tail_rows,
+                             &m.window_rows_set, &m.copy_wide_rows}) {
+        words.push_back(rows->size());
+        words.insert(words.end(), rows->begin(), rows->end());
+    }
+    return words;
 }
 
 inline bool automatic_prefill_runtime_admitted(const Options& o, const gguf::FileInfo& info,
