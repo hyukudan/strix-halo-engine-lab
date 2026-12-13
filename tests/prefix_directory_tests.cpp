@@ -71,6 +71,17 @@ void test_lookup_announce_publish() {
     expect(is(dir.lookup(kKey, b), e, 2853, false), "sealed match at the frontier");
     expect(is(dir.lookup(kKey, c), 0, 0, false), "sealed state is not usable below its frontier");
     const Tokens exact(a.begin(), a.begin() + 2853);
+    expect(is(dir.lookup_exact(kKey, exact), e, exact.size(), false), "unaligned sealed exact match");
+    expect(!dir.lookup_exact(kKey, a).entry, "a longer request cannot consume the leaf");
+    PrefixDirectory collision(64, 256, weak_hash);
+    const auto pending = collision.announce(kKey, a, 0);
+    expect(!collision.lookup_exact(kKey, a).entry, "in-flight has no leaf");
+    collision.publish(pending, a.size());
+    expect(!collision.lookup_exact(kKey, c).entry, "weak hash cannot bypass literal equality");
+    expect(collision.acquire(pending), "lease exact entry");
+    collision.withdraw(pending);
+    expect(!collision.lookup_exact(kKey, a).entry, "withdrawn generation stays hidden");
+    collision.release(pending);
     expect(is(dir.lookup(kKey, exact), 0, 0, false), "sealed frontier equal to the prompt has no suffix");
     dir.publish(e, 2853);
     expect(dir.status(e).state == PrefixState::sealed, "repeated publish at the same frontier is a no-op");
