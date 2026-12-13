@@ -764,8 +764,7 @@ public:
         const auto windows = sampled_windows_admission(tier, Backend::kBackendHip);
         device_cdf_windows_ = windows.enabled();
         device_rejection_windows_ = windows.rejection();
-        std::fprintf(stderr, "strix-sampled-windows/v1 engine=%s mode=%s reason=%s
-", Model::short_name,
+        std::fprintf(stderr, "strix-sampled-windows/v1 engine=%s mode=%s reason=%s\n", Model::short_name,
                      windows.name(), windows.reason);
     }
     [[nodiscard]] bool samples_windows_in_round() const noexcept { return device_cdf_windows_; }
