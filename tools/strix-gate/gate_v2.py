@@ -89,6 +89,37 @@ class GateError(Exception):
     """A defect of the evidence: no verdict (exit 2)."""
 
 
+def unsigned_trace(path):
+    """Read position or token IDs without rounding fractional labels to integers."""
+    words = pathlib.Path(path).read_bytes().split()
+    if not all(word.isdigit() for word in words):
+        raise GateError(f"{path}: expected unsigned decimal IDs")
+    try:
+        return np.asarray(words, dtype=np.int64)
+    except (ValueError, OverflowError) as e:
+        raise GateError(f"{path}: ID outside signed 64-bit range") from e
+
+
+def positioned_logits(path, vocab, positions=None):
+    """Validate a captured FP32 matrix against an explicit position trace and vocabulary."""
+    path = pathlib.Path(path)
+    sidecar = pathlib.Path(str(path) + ".pos")
+    if sidecar.exists():
+        pos = unsigned_trace(sidecar)
+        if positions is not None and not np.array_equal(pos, positions):
+            raise GateError(f"{path}: positions differ from the capture trace")
+    elif positions is not None:
+        pos = np.asarray(positions, dtype=np.int64)
+    else:
+        raise GateError(f"{path}: missing position trace")
+    if pos.ndim != 1 or (pos < 0).any() or vocab <= 0 or path.stat().st_size != pos.size * vocab * 4:
+        raise GateError(f"{path}: expected {pos.size} rows of {vocab} FP32 logits at nonnegative positions")
+    data = np.fromfile(path, "<f4").reshape(pos.size, vocab)
+    if not np.isfinite(data).all():
+        raise GateError(f"{path}: nonfinite logits")
+    return pos, data
+
+
 def mean_se(x):
     x = np.asarray(x, dtype=np.float64)
     if x.size == 0:
@@ -1442,10 +1473,10 @@ def _se_text(value):
     return "n/a" if value is None else f"{value:.5f}"
 
 
-def window_line(w, flips=None, limits=LIMITS):
+def window_line(w, flips=None, limits=LIMITS, *, flip_scope="free"):
     fl = ""
     if flips:
-        fl = (f"; flips free cand {flips['cand']['rate']:.3e} null {flips['null']['rate']:.3e} ratio "
+        fl = (f"; flips {flip_scope} cand {flips['cand']['rate']:.3e} null {flips['null']['rate']:.3e} ratio "
               f"{flip_ratio(flips['cand'], flips['null']):.2f}")
         if flips["cand"].get("max_abs_weight_delta") is not None:
             fl += (f"; max matched route weight delta cand {flips['cand']['max_abs_weight_delta']:.3e} "
@@ -1493,11 +1524,11 @@ def class_line(c, partition="class"):
             f"{c['dnll_pass']:+.5f}, fail > {c['dnll_limit']:+.5f}){spread_text(c)} -> {_state_text(c)}{flag}")
 
 
-def pooled_line(p, limits=LIMITS):
+def pooled_line(p, limits=LIMITS, *, flip_scope="free"):
     fl = ""
     if "flips" in p:
         f = p["flips"]
-        fl = (f"; route flips free cand {f['cand']['rate']:.3e} / null {f['null']['rate']:.3e} = {f['ratio']:.2f} "
+        fl = (f"; route flips {flip_scope} cand {f['cand']['rate']:.3e} / null {f['null']['rate']:.3e} = {f['ratio']:.2f} "
               f"(<= {limits['max_flip_ratio']:g})")
     bad = [k for k, ok in p["checks"].items() if not ok]
     why = {"FAIL": ",".join(bad), "UNRESOLVED": "classes " + ",".join(p.get("unresolved", [])) + " (provisional: opt-in there)",

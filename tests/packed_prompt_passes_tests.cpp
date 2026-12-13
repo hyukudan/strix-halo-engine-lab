@@ -47,6 +47,10 @@ struct Engine {
     void read_slot_logits(std::uint32_t, std::span<float> logits) const { std::fill(logits.begin(), logits.end(), 0.0F); }
 };
 
+struct NarrowWindows : Engine {
+    static constexpr std::uint32_t kMaxSlotWindow = 8U;
+};
+
 template <class F>
 bool throws(F&& f) {
     try {
@@ -374,6 +378,28 @@ void paged_wide_prefill_matches_packed() {
 }  // namespace
 
 int main() {
+    {
+        NarrowWindows e;
+        e.decode_rows = 16U;
+        sv::PackedSlotCohort cohort(e, 3U, 16U, 4096U);
+        CHECK(cohort.max_window(0U) == 8U && cohort.rows_per_forward() == 16U);
+        CHECK(cohort.forward_prompt_rows().piece(true) == 8U && cohort.forward_prompt_rows().piece(false) == 8U);
+        CHECK(cohort.prompt_group_capacity().member_rows == 8U && cohort.prompt_group_capacity().rows == 16U);
+        const std::vector<std::uint32_t> ids(9U, 3U);
+        std::vector<std::uint32_t> top(9U);
+        cohort.prefill(1U, ids, true);  // lone prompt has its own wider path
+        const sv::CohortPrompt over[] = {{1U, ids, true}, {0U, std::span(ids).first(1U), true}};
+        CHECK(throws([&] { cohort.prefill_group(over); }));
+        const sv::CohortPrompt rider[] = {{1U, std::span(ids).first(1U), true}};
+        const sv::CohortGroup too_long[] = {{.lane = 2U, .rows = 9U}};
+        CHECK(throws([&] { cohort.verify_with_prompts(rider, too_long, ids, top); }));
+        CHECK(e.book.committed(1U) == 9U && e.book.pending().empty() && cohort.prefill_top(1U) == pick(3U, 8U));
+        const sv::CohortGroup legal[] = {{.lane = 2U, .rows = 8U}, {.lane = 0U, .rows = 1U}};
+        cohort.verify(legal, ids, top);
+        CHECK(top[7] == pick(3U, 7U) && top[8] == pick(3U, 0U));
+        cohort.discard_verify();
+        CHECK(e.book.committed(2U) == 0U && e.book.pending().empty());
+    }
     Engine engine;
     sv::PackedSlotCohort<Engine> cohort(engine, 3, kRows, 4096);
     CHECK(cohort.forward_prompt_rows().enabled() && cohort.prompt_group_capacity().rows == kRows);

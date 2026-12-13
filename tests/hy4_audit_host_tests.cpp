@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#undef NDEBUG  // Exercise the contracts in release builds too.
+#endif
+
 #include "hy4/serve/session_service.hpp"
 #include "strix/pair/handshake.hpp"
 #include "strix/profile/split_phase_cost.hpp"
@@ -82,7 +86,9 @@ void test_http_tensor_options() {
     namespace hy = strix::hy4::serve;
     const auto tensor = hy::parse_options(std::vector<std::string>{"--tp2", "--rank", "1", "--transport", "tcp", "--peer", "host"});
     assert(tensor.tensor_pair && tensor.pair_rank == 1U && tensor.slots == 1U);
-    assert(tensor.profile.profile == strix::profile::Name::standard);
+    assert(tensor.profile.profile == strix::profile::Name::fast);
+    const auto exact = hy::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--profile", "exact"});
+    assert(exact.profile.profile == strix::profile::Name::standard && !exact.head_q8 && !exact.prompt_rows);
     const auto config = hy::effective_config(tensor, {}).dump();
     assert(config.find("\"placement\":{\"value\":\"tensor\"") != std::string::npos);
     const auto invalid = [](std::vector<std::string> args) {
@@ -93,8 +99,11 @@ void test_http_tensor_options() {
     assert(invalid({"--tp2", "--rank", "0", "--slots", "2"}));
     assert(invalid({"--tp2", "--rank", "0", "--pair-cut", "21"}));
     assert(invalid({"--tp2", "--rank", "1", "--transport", "tcp"}));
-    assert(invalid({"--tp2", "--rank", "0", "--head-q8", "1"}));
-    assert(invalid({"--tp2", "--rank", "0", "--prompt-rows", "1024"}));
+    const auto fast = hy::parse_options(std::vector<std::string>{
+        "--tp2", "--rank", "0", "--profile", "fast", "--head-q8", "1", "--prompt-rows", "1024"});
+    assert(fast.head_q8 == true && fast.prompt_rows == 1024U);
+    assert(invalid({"--tp2", "--rank", "0", "--profile", "quality"}));
+    assert(invalid({"--tp2", "--rank", "0", "--prefix-cache-mb", "64"}));
     assert(hy::parse_options(std::vector<std::string>{"--pair-cut", "21", "--slots", "2", "--rank", "0"}).pair_cut == 21U);
 }
 

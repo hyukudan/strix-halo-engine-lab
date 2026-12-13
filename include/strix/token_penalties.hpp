@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <optional>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -134,6 +135,13 @@ public:
     }
 
 private:
+    // Even an empty unordered_map can allocate on construction. Keep neutral
+    // requests allocation-free and share the read-only empty view.
+    struct History {
+        std::vector<std::uint32_t> prompt;
+        TokenCounts reply;
+    };
+    inline static const TokenCounts empty_reply_{};
     TokenPenalties penalties_{};
     std::vector<std::uint32_t> prompt_;
     // Some standard libraries allocate buckets and a sentinel even for an empty map.

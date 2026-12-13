@@ -784,35 +784,18 @@ int run(int argc, char** argv) {
         o.parts.assign(parts.begin(), parts.end());
     }
     if (deploy_check && deploy_file.empty()) throw std::invalid_argument("--deploy-check needs --deploy FILE|auto");
+    bool layer_pair = strix::envcfg::text("HY4_RANK") != nullptr;
+    std::optional<strix::deploy::Spec> deployment;
     if (!deploy_file.empty()) {
-        // Host-only admission on the shared planner before any device owner: the pack's tensor census and this plan's
-        // caches (strix/deploy/layer_pair.hpp). The Engram table stays in host pages and is not a device owner.
-        const auto cfg = strix::hy4::Config::from_gguf(o.parts.front());
-        std::vector<strix::gguf::FileInfo> infos;
-        for (const auto& part : o.parts) infos.push_back(strix::gguf::read_file(part));
-        std::vector<strix::hy4::hipbind::TensorSize> sizes;
-        for (const auto& info : infos)
-            for (const auto& tensor : info.tensors) sizes.push_back({tensor.name, tensor.byte_size});
-        auto dspec = strix::deploy::load_spec(deploy_file);
-        if (!strix::deploy::pinned(dspec, "context")) dspec.context = o.context;
-        if (dspec.topology == "auto") dspec.topology = tp_rank >= 0 ? "tp2" : "pipeline";
-        const auto* env_rank = strix::envcfg::text("HY4_RANK");
-        const unsigned rank = tp_rank >= 0 ? static_cast<unsigned>(tp_rank) : (env_rank && std::string_view(env_rank) == "1" ? 1U : 0U);
-        const auto* transport = strix::envcfg::text("HY4_TRANSPORT");
-        // Widest prompt window the pair picker uses when --prompt-rows is not given (receipts 1024..4096).
-        auto inv = strix::hy4::hipbind::deploy_inventory(cfg, sizes, o.prompt_rows ? o.prompt_rows : 4096U,
-            std::max(o.verify_rows, strix::hy4::hipbind::rows::kMaxVerifyRows), cut, transport ? transport : "usb4auto");
-        // The census covers the EXACT and FAST pack owners; the TURBO iu4 decode images are extra device owners.
-        for (int k = 1; k + 1 < argc; ++k)
-            if (std::string_view(argv[k]) == "--profile") inv.profile = argv[k + 1];
-        if (inv.profile == "turbo") throw std::invalid_argument("--deploy: Hy4 TURBO iu4 images are not in the pair census");
-        const auto plan = strix::deploy::resolve_layer_pair(dspec,
-            strix::deploy::inspection_devices(dspec, rank, strix::deploy::probe_device()), inv);
-        std::cout << plan.to_json() << '\n';
-        if (deploy_check) return plan.refused ? 1 : 0;
-        strix::deploy::require_plan(plan);
+        if (o.parts.empty()) throw std::invalid_argument("--deploy requires a GGUF pack");
+        if (!deploy_check && !layer_pair && tp_rank < 0)
+            throw std::invalid_argument("--deploy requires --rank or --tp-rank for pair execution");
+        deployment = strix::deploy::load_spec(deploy_file);
+        if (layer_pair && !pair_placement) {
+            if (deployment->topology == "pipeline") pair_placement = md::Form::layers;
+            if (deployment->topology == "tp2") pair_placement = md::Form::tensor;
+        }
     }
-    bool layer_pair = std::getenv("HY4_RANK") != nullptr;
     namespace hp = strix::hy4::profile;
     namespace hr = strix::hy4::hipbind::rows;
     hipDeviceProp_t prop{};
@@ -828,7 +811,7 @@ int run(int argc, char** argv) {
     // The route the argument list spells (hy4_speculation.hpp); the pack and the topology complete it.
     auto spec_run = strix::hy4::speculation_run_from_arguments(
         args, strix::envcfg::text(strix::session::speculation_environment), {!teacher.empty(), !dump_path.empty()});
-    if (!o.parts.empty() && (!print_config || (layer_pair && !pair_receipt.empty())))
+    if (!o.parts.empty() && (!print_config || deployment || (layer_pair && !pair_receipt.empty())))
         spec_run.block_in_pack = strix::hy4::Config::from_gguf(o.parts.front()).nextn > 0U;
     spec_run.whole_model = o.depth == 0U;
     const bool spec_room = prompt.size() + gen + hr::kMaxVerifyRows <= o.context;
@@ -837,7 +820,7 @@ int run(int argc, char** argv) {
     auto pair_vote = md::placement_vote(tp_rank >= 0 ? md::Form::tensor : md::Form::layers, {});
     if (layer_pair) {
         const auto rank = strix::pair::env_rank("HY4");
-        const auto* transport = std::getenv("HY4_TRANSPORT");
+        const auto* transport = strix::envcfg::text("HY4_TRANSPORT");
         const auto& topology = strix::device::process_topology(static_cast<int>(rank), transport ? transport : "usb4auto");
         const auto native = hp::resolve({arch, hp::Topology::one_node, prompt.size()}, inputs);
         const auto* width = native->find("prompt_rows");
@@ -861,8 +844,8 @@ int run(int argc, char** argv) {
         const auto decision = strix::hy4::resolve_pair_placement(description, q);
         placement_config = decision.json(policy, q);
         pair_vote = md::placement_vote(decision.form, decision.ladder_reference);
-        if (!print_config) std::cout << "pair placement " << placement_config->dump() << '\n';
-        if (decision.form == md::Form::tensor && !print_config) {
+        if (!print_config && !deploy_check) std::cout << "pair placement " << placement_config->dump() << '\n';
+        if (decision.form == md::Form::tensor && (!print_config || deployment)) {
             if (!stage_route || o.depth != 0 || rows == 0U)
                 throw std::invalid_argument("tensor placement needs a whole model, windows and no stage overrides");
             if (tp_rates.empty()) for (const auto& node : topology.nodes) tp_rates.push_back(node.memory_gbytes_ps);
@@ -918,6 +901,31 @@ int run(int argc, char** argv) {
                             promotion_execution, tp_rank >= 0};
     const auto resolved = hp::resolve(regime, inputs);
     const auto& profile = resolved->resolution;
+    const auto load_profile = strix::hy4::forward_profile(profile);
+    if (!rows_explicit) o.prompt_rows = load_profile.prompt_rows.value_or(o.prompt_rows);
+    if (deployment) {
+        // Check the final executor and its resolved prompt width before creating a device owner.
+        // Inspection without a rank can still request an explicit pair inventory.
+        if (profile.profile == strix::profile::Name::turbo)
+            throw std::invalid_argument("--deploy: Hy4 TURBO iu4 images are not in the pair census");
+        const auto cfg = strix::hy4::Config::from_gguf(o.parts.front());
+        std::vector<strix::gguf::FileInfo> infos;
+        for (const auto& part : o.parts) infos.push_back(strix::gguf::read_file(part));
+        std::vector<strix::hy4::hipbind::TensorSize> sizes;
+        for (const auto& info : infos)
+            for (const auto& tensor : info.tensors) sizes.push_back({tensor.name, tensor.byte_size});
+        const unsigned rank = tp_rank >= 0 ? static_cast<unsigned>(tp_rank) : layer_pair ? strix::pair::env_rank("HY4") : 0U;
+        const auto* transport = strix::envcfg::text("HY4_TRANSPORT");
+        const bool tensor = tp_rank >= 0 || (!layer_pair && deployment->topology == "tp2");
+        auto inv = strix::hy4::hipbind::deploy_inventory(cfg, sizes, o.prompt_rows ? o.prompt_rows : 4096U,
+            std::max(o.verify_rows, hr::kMaxVerifyRows), cut, tensor ? tp_spec : (transport ? transport : "usb4auto"));
+        inv.profile = profile.word();
+        const auto devices = strix::deploy::inspection_devices(*deployment, rank, strix::deploy::probe_device());
+        const auto plan = strix::deploy::resolve_bound_layer_pair(*deployment, devices, inv, tensor ? "tp2" : "pipeline", o.context);
+        std::cout << plan.to_json() << '\n';
+        if (deploy_check) return plan.refused ? 1 : 0;
+        strix::deploy::require_plan(plan);
+    }
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
     // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
     if (!print_config) {
@@ -927,7 +935,6 @@ int run(int argc, char** argv) {
     }
     // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
     if (!print_config) strix::hy4::require_unbound_levers(profile.profile, std::cerr);
-    const auto load_profile = strix::hy4::forward_profile(profile);
     o.prompt_q8_f16 = load_profile.prompt_q8_f16;
     o.prefill_expert_a8 = resolved->prefill_expert_a8;
     o.prefill_moe_w4a4 = resolved->prefill_moe_w4a4;
@@ -943,7 +950,6 @@ int run(int argc, char** argv) {
         std::cout << config.dump() << '\n';
         return 0;
     }
-    if (!rows_explicit) o.prompt_rows = load_profile.prompt_rows.value_or(o.prompt_rows);
     if (!head_explicit) o.head_q8 = load_profile.head_q8.value_or(o.head_q8);
     o.decode_iu4 = load_profile.decode_iu4;
     o.decode_q6 = load_profile.decode_q6;
@@ -1060,7 +1066,8 @@ int run(int argc, char** argv) {
             (strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true) ? 16U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) ? 32U : 0U) |
             (hr::expert_union_enabled() ? 64U : 0U) |
-            (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U) | (!dump_path.empty() ? 512U : 0U);
+            (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U) | (!dump_path.empty() ? 512U : 0U) |
+            (!verify_seeds.empty() ? 1024U : 0U);  // both ranks bypass the collective pricing probes together
         const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);
@@ -1250,15 +1257,7 @@ int run(int argc, char** argv) {
                 gather->exchange_control(mine, peer, strix::spec::pair_round::kMessageBytes, 0U);
             };
         }
-        // the Arbiter's verify seeds from this rank's plain step (best of two, each rewound: the rows bench's pattern)
-        double step_ms = 0.0;
-        for (int k = 0; k < 2; ++k) {
-            const auto s0 = clock::now();
-            (void)fwd.step_greedy(anchor);
-            const double ms = std::chrono::duration<double, std::milli>(clock::now() - s0).count();
-            fwd.rewind();
-            step_ms = k == 0 ? ms : std::min(step_ms, ms);
-        }
+        const auto step_ms = strix::spec::probe_verify_step(fwd, anchor, verify_seeds);
         if (tp_rank == 1) {  // rank 1: rank 0's rounds until its end message (position checked)
             const auto s0 = clock::now();
             const auto fr = mtp ? hr::spec_follow(fwd, pair_ex, *mtp) : hr::spec_follow(fwd, pair_ex);
@@ -1275,7 +1274,7 @@ int run(int argc, char** argv) {
         so.max_rows = o.verify_rows;
         // Arbiter seeds: the shared routed-MoE pass model over this topology's plain step (one node = moe_verify_seed_ms;
         // TP: every rank reads half of every weight, plus the pass's gathers at the measured trip)
-        hr::seed_spec_options(so, step_ms, tpg ? 2U : 1U, trip_ms, tpg ? fwd.tp_gathers_per_step() : 0U, verify_seeds);
+        hr::seed_spec_options(so, step_ms.value_or(0.0), tpg ? 2U : 1U, trip_ms, tpg ? fwd.tp_gathers_per_step() : 0U, verify_seeds);
         so.draft_tp = draft_tp;
         if (!verify_seeds.empty()) std::cout << "spec verify seeds explicit\n";
         const auto dso = hr::block_options(so);
@@ -1292,7 +1291,9 @@ int run(int argc, char** argv) {
                   << static_cast<double>(gen - 1U) / static_cast<double>(passes) << " proposed " << res.proposed << " accepted "
                   << res.accepted << " rows";
         for (std::size_t r = 1; r < res.rows_hist.size(); ++r) std::cout << " R" << r << ':' << res.rows_hist[r];
-        std::cout << std::setprecision(2) << "; plain step " << step_ms << " ms; block calls " << res.chain_calls << " drafts "
+        if (step_ms) std::cout << std::setprecision(2) << "; plain step " << *step_ms << " ms";
+        else std::cout << "; plain step skipped (--verify-ms)";
+        std::cout << "; block calls " << res.chain_calls << " drafts "
                   << res.chain_drafts << "; wall verify " << std::setprecision(1) << res.verify_ms << " draft " << res.chain_ms + res.dfly_ms
                   << " other " << res.wall_ms - res.verify_ms - res.chain_ms - res.dfly_ms << " ms" << (tpg ? (draft_tp ? " (tp, block tp)" : " (tp, block rank 0)") : "")
                   << "\nids";

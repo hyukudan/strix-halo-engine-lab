@@ -16,6 +16,7 @@ namespace strix::serve {
 struct Hy4ChatDialect {
     std::string suffix = ":opensource";
     std::vector<std::string> efforts = {"max", "high", "no_think"};
+    [[nodiscard]] std::string reasoning_end() const { return "</think" + suffix + ">"; }
 };
 // The dialect of a Hy4 chat_template.jinja text (its HYTK assignment and its reasoning_effort list); throws
 // std::invalid_argument for a template without them (an unknown template version is refused, never guessed).
