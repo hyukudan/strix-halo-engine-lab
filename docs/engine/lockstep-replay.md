@@ -120,8 +120,27 @@ fresh request. It excludes sampling, serving, restored sessions and custom
 rotary policies. Use `--lockstep-repeat N` to repeat generation with the
 loaded weights.
 
-* With `--no-mtp`, use the resident serial graph and device PLE gather.
-  For native verification, the compact chain can split its selector with
+* With `--no-mtp`, use `--execution-mode graph --residency copy` with the
+  four graph memory ceilings. On an eligible Qwen4 prompt, each rank runs
+  the one-device tiled prefill and its native suffix. Both ranks agree on
+  the prompt plan and the pending greedy token. The graph continues from
+  that token with the committed KV, recurrence and position history. The
+  prompt uses the mapped PLE table and the graph uses its resident copy.
+  `STRIX_KNOWN_PREFIX_WINDOW=0` keeps the serial graph prompt. Inspect
+  `lockstep_prompt` and `lockstep_decode` in `--print-effective-config`.
+  The tiled generation receipt counts prefill windows and serial tail rows.
+* EXACT, FAST and TURBO require a compatible executor. Target-only graph
+  decode requires BF16 KV and floating-point wave rows. MTP requires a
+  complete prefix window and expert union. FAST and TURBO may also use
+  Q4_K A8 gate/up with floating-point down. Split down and tile balancing
+  still require the floating-point union. Compare a prompt against the
+  same tier, tile schedule and arithmetic on one device.
+* Paired adaptive MTP chooses verify widths independently of local timings
+  and persisted cost tables. The peers check the admitted widths at setup
+  and exchange the position, physical width and active count before each
+  adaptive window. A mismatch stops the run before the first variable-size
+  receive. The local control keeps its ordinary timing policy.
+* For native verification, the compact chain can split its selector with
   `--lockstep-mtp-head`. For block verification, use the admitted DFlash2
   bundle and a fixed width. The pair exchanges ranked candidates before
   applying the local selector. `--lockstep-draft-tp off|ffn|all` controls

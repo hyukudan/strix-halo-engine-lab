@@ -60,8 +60,8 @@ const auto open_lockstep = [&](hipStream_t queue) {
     hello.executable_sha256 = strix::pair::executable_identity().bytes;
     if (bound) strix::pair::set_gpu_arch(hello, bound->visible.arch);
     hello.model_sha256 = mapped.file_sha256().bytes;
-    hello.profile = compiled.kernel_plan_identity;
-    hello.route = compiled.execution_identity;
+    hello.profile = decode_plan.kernel_plan_identity;
+    hello.route = decode_plan.execution_identity;
     hello.context = options.context_tokens;
     const auto prompt = std::as_bytes(std::span(options.tokens));
     const auto prompt_hash = strix::sha256_bytes(prompt);

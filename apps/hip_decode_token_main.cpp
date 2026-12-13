@@ -1773,7 +1773,21 @@ static int run_decode_entry(
     // peak admission and reserved host headroom; this early observation is insufficient.
     auto prompt_memory = strix::decode_cli::observe_prefill_memory(prompt_capabilities);
     prompt_memory.estimate = [&](const strix::decode_cli::Options& candidate) {
-        return strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes());
+        auto required = strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes());
+        if (lockstep.rank && options.execution.mode == strix::DecodeExecutionMode::graph &&
+            candidate.residency == strix::HipModelResidencyMode::resident_copy) {
+            strix::HipModelResidencyPolicy policy;
+            policy.mode = candidate.residency;
+            policy.promote_file_backed_candidates = true;
+            policy.coalesce_gap_bytes = candidate.coalesce_gap_bytes;
+            policy.keep_q8_planes4 = strix::qwen::profile::q8_layout(candidate.product_profile) ==
+                strix::q8_decode::Layout::planes4;
+            const auto backing = strix::plan_hip_model_residency_reservation(mapped, manifest, policy);
+            required.model_backing = backing.retained_reserved_bytes;
+            required.device_base = strix::decode_cli::prefill_checked_add(required.device_base, backing.copied_reserved_bytes);
+            required.organization["lockstep_resident_copy_bytes"] = backing.copied_reserved_bytes;
+        }
+        return required;
     };
     // Hash/map the sidecar and calibration once, before any HIP allocation.
     // Keep witnesses alive and revalidate at every candidate and runtime check.
@@ -1909,19 +1923,21 @@ static int run_decode_entry(
     // HTTP --pair-mode=disaggregate runs the same layer-split pair prefill as the CLI pair route: the same pair rules.
     auto effective = strix::decode_cli::resolve_effective_config(
         {options, requested_environment, !target_input_export,
-         strix::qwen_pp::pipe_enabled() || strix::decode_cli::disaggregate_http_requested(options)}, model, info, manifest,
+         strix::qwen_pp::pipe_enabled() || strix::decode_cli::disaggregate_http_requested(options),
+         lockstep.rank.has_value() && !target_input_export}, model, info, manifest,
         admitted_content, prompt_capabilities, prompt_memory);
-    if (lockstep.rank && effective.options.execution.mode == strix::DecodeExecutionMode::graph) {
-        auto& schedule = effective.options;
-        // The graph uses the graph aggregate status. Select only exact,
-        // device-input-safe operators from the shared capability profile.
-        schedule.prompt_capability = false;
-        effective.organization = strix::decode_cli::resolve_capability_profile(schedule, model, info, manifest,
-            strix::qwen_lever::Mode::exact, has_auto_a8_runtime, false);
-        schedule.deferred_moe_status = false;
-        if (!schedule.moe_wave_rows) throw std::invalid_argument("graph did not admit exact expert wave rows");
-    }
     options = effective.options;
+    const auto& decode_options = effective.graph_decode ? *effective.graph_decode : options;
+    const bool resident_graph = decode_options.execution.mode == strix::DecodeExecutionMode::graph;
+    if (lockstep.rank) {
+        strix::decode_cli::validate_lockstep_decode(decode_options, lockstep.graph,
+            lockstep.balance_tiles || lockstep.down_columns);
+        if (lockstep.mtp_head && (!options.mtp.enabled || !options.mtp.draft_chain ||
+            strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::speculation))
+            throw std::invalid_argument("--lockstep-mtp-head needs the native MTP chain");
+        if (effective.graph_decode && strix::serial_graph::host_prefix_enabled())
+            throw std::invalid_argument("tiled lockstep decode requires a whole device-input graph without a host prefix");
+    }
     if (pair_mtp_handoff && !strix::decode_cli::mtp_tiled_prompt(options))
         throw std::invalid_argument("pair handoff MTP requires a resolved tiled prompt");
     // Inspection leaves process switches alone. Execution binds pruning only
@@ -2125,6 +2141,12 @@ static int run_decode_entry(
             json.set("lockstep_rank", lockstep.paired() ? std::to_string(*lockstep.rank) : "\"local\"");
             json.set("lockstep_wire", "\"" + std::string(strix::dist::lockstep::wire_name(lockstep.wire)) + "\"");
             json.set("lockstep_graph", lockstep.graph ? "true" : "false");
+            json.set("lockstep_prompt", options.known_prefix_prefill_rows ? "\"tiled\"" :
+                resident_graph ? "\"serial-graph\"" : "\"serial\"");
+            json.set("lockstep_decode", resident_graph ? "\"bf16-wave-graph\"" :
+                options.q4k_a8g32_gate_up ? "\"mtp-q4k-a8-float-down\"" : "\"mtp-float\"");
+            if (resident_graph)
+                json.set("lockstep_graph_peak_bytes", std::to_string(strix::decode_cli::lockstep_graph_peak(decode_options.execution)));
             json.set("lockstep_draft_tp", std::to_string(unsigned(lockstep.trunk)));
             json.set("lockstep_pulse_us", std::to_string(lockstep.pulse_us));
             json.set("lockstep_columns", lockstep.columns ? "true" : "false");
@@ -2465,7 +2487,7 @@ static int run_decode_entry(
             << (q4k_a8_stats ? q4k_a8_stats->batched_activation_slots.load(std::memory_order_relaxed) : 0) << ",\n";
 
     };
-    strix::HipModelResidencyPolicy lane_chain_policy;lane_chain_policy.mode=options.residency;lane_chain_policy.coalesce_gap_bytes=options.coalesce_gap_bytes;lane_chain_policy.promote_file_backed_candidates=options.execution.mode==strix::DecodeExecutionMode::graph;
+    strix::HipModelResidencyPolicy lane_chain_policy;lane_chain_policy.mode=options.residency;lane_chain_policy.coalesce_gap_bytes=options.coalesce_gap_bytes;lane_chain_policy.promote_file_backed_candidates=resident_graph;
     lane_chain_policy.keep_q8_planes4 = strix::qwen::profile::q8_layout(options.product_profile) == strix::q8_decode::Layout::planes4;
     std::uint32_t lane_chain_total=0;
     const auto lane_chain_steps=options.lane_chain_hyper_output?strix::lane_chain_hyper_output_steps(model,manifest,lane_chain_policy,&lane_chain_total):std::vector<std::uint32_t>{};
@@ -2762,6 +2784,20 @@ static int run_decode_entry(
             binding_request,
             buffer_request,
             256);
+    std::optional<strix::CompiledSerialExecution> compiled_graph;
+    std::optional<strix::HipLauncherCatalogConfig> graph_catalog_config;
+    if (effective.graph_decode) {
+        auto plan = strix::decode_cli::prompt_compiler_requests(decode_options, model, manifest);
+        plan.catalog.wave_router_manifest_admission = wave_router_admission;
+        plan.catalog.shared_router_gate = shared_gate_binding;
+        plan.buffers.shared_router_gate = shared_router_gate;
+        plan.buffers.moe_route_validation = buffer_request.moe_route_validation;
+        strix::kernels::KernelRegistry graph_registry;
+        strix::register_complete_hip_kernel_catalog(model, plan.binding, plan.catalog, graph_registry);
+        compiled_graph.emplace(strix::compile_serial_execution(model, graph_registry, plan.binding, plan.buffers));
+        graph_catalog_config.emplace(std::move(plan.catalog));
+    }
+    const auto& decode_plan = compiled_graph ? *compiled_graph : compiled;
     if (hc_splitk_f32) {
         const auto mixer_count = strix::hc_tile::of(model).mixers();
         for (const auto& step : compiled.bindings.bindings)
@@ -3015,7 +3051,7 @@ static int run_decode_entry(
         options.coalesce_gap_bytes;
     // Graph mode explicitly opts into a completely resident model, including
     // its PLE table; registered/file-backed views cannot enter capture.
-    residency_policy.promote_file_backed_candidates = graph_mode;
+    residency_policy.promote_file_backed_candidates = resident_graph;
     residency_policy.copy_tier = options.model_copy_tier;
     residency_policy.keep_q8_planes4 = lane_chain_policy.keep_q8_planes4;
     residency_policy.copy_payload_bytes = options.model_copy_payload_bytes;
@@ -3436,12 +3472,12 @@ static int run_decode_entry(
             std::to_string(strix::ple_paged_cache_bytes) + ",\n";
     }
     const auto ple_reclaim_mode = options.ple_paged ? strix::ple_reclaim::Mode::off :
-        strix::decode_cli::ple_reclaim_mode(options, residency_policy, graph_mode);
+        strix::decode_cli::ple_reclaim_mode(options, residency_policy, resident_graph);
     const bool ple_reclaim_requested = ple_reclaim_mode != strix::ple_reclaim::Mode::off;
     if (!options.ple_paged && !ple_reclaim_requested && strix::ple_reclaim::requested() != strix::ple_reclaim::Mode::off) {
         const char* rolling = ::strix::levers::raw("STRIX_PLE_ROLLING"), *exact = ::strix::levers::raw("STRIX_CTX_EXACT_MEMORY");
         if ((!rolling || rolling[0] != '0') && (!exact || exact[0] != '0')) {
-            const auto witness = strix::decode_cli::ple_reclaim_inactive_witness(options, residency_policy, graph_mode);
+            const auto witness = strix::decode_cli::ple_reclaim_inactive_witness(options, residency_policy, resident_graph);
             std::fputs(witness.c_str(), stderr);
         }
     }
@@ -4034,6 +4070,19 @@ static int run_decode_entry(
 
     auto experiment_owner = std::make_shared<HipDecodeExperimentResources>(
         mapped_owner, model_owner, allocator_owner, memory_owner, manifest, tensor_access, state_layout);
+    if (compiled_graph) {
+        // The captured graph owns the resident view. The eager prompt reads
+        // the PLE table through the retained mapping of that very checkpoint.
+        auto& owner = *experiment_owner;
+        owner.graph_scratch = strix::graph_scratch_after_prompt(compiled, *compiled_graph, memory.scratch());
+        owner.resources.scratch = &*owner.graph_scratch;
+        owner.prompt_weights = strix::prompt_weights_with_mapped_ple(
+            owner.manifest, model_residency.binding(), mapped.build_runtime_binding(owner.manifest));
+        resources.model_weights = &*owner.prompt_weights;
+        resources.model_manifest = owner.resources.model_manifest;
+        resources.tensor_access = owner.resources.tensor_access;
+        resources.session_state_layout = owner.resources.session_state_layout;
+    }
     // STRIX_SERIAL_GRAPH_HOST_PREFIX=1: the graph owner also carries the host PLE lookup, so a PLE table without
     // a device gather runs as the eager prefix of the graph (strix/serial_graph_split.hpp) instead of refusing
     // the capture. Off: the graph owner carries no host lookup, as before.
@@ -4178,26 +4227,13 @@ static int run_decode_entry(
     // arm is bound to the MTP route's parents below. Without the option nothing is built and the serial steps keep
     // their dispatcher.
     std::unique_ptr<strix::dist::lockstep::LogitWitness> logit_witness;
-    std::unique_ptr<strix::HipSerialGraph> graph;
+    std::shared_ptr<strix::HipSerialGraph> graph;
     std::shared_ptr<const SharedWindowStream> lockstep_stream;
     std::unique_ptr<strix::dist::lockstep::TargetSession> split_target;
 #include "hip_qwen_lockstep.inc"
-    if (lockstep.rank) {
-        const bool quantized_window = options.product_profile.profile == strix::profile::Name::fast &&
-            options.mtp.enabled && options.q4k_a8g32_gate_up && !a8_down_q51 && !a8_down_q80;
-        if ((options.product_profile.profile != strix::profile::Name::standard && !quantized_window) ||
-            (options.mtp.enabled ? !options.mtp.window_expert_union || !options.mtp.window_prefix :
-                !graph_mode || !lockstep.graph))
-            throw std::invalid_argument("lockstep needs a full exact or FAST Q4_K MTP window, or a serial exact device graph");
-        if ((lockstep.balance_tiles || lockstep.down_columns) && quantized_window)
-            throw std::invalid_argument("split down and tile balancing require a floating-point expert union");
-        if (lockstep.mtp_head && (!options.mtp.enabled || !options.mtp.draft_chain ||
-            strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::speculation))
-            throw std::invalid_argument("--lockstep-mtp-head needs the native MTP chain");
-        if (lockstep.paired() && options.mtp.enabled) {
-            lockstep_stream = std::make_shared<const SharedWindowStream>(false);
-            split_target = open_lockstep(lockstep_stream->stream);
-        }
+    if (lockstep.paired() && options.mtp.enabled) {
+        lockstep_stream = std::make_shared<const SharedWindowStream>(false);
+        split_target = open_lockstep(lockstep_stream->stream);
     }
     std::unique_ptr<strix::qwen_dflash::Binding> dflash_binding;
     std::unique_ptr<strix::qwen_dflash::Speculation> dflash_speculation;
@@ -4216,13 +4252,15 @@ static int run_decode_entry(
         break;
     }
     strix::EagerExecutionDispatcher& dispatcher = dflash_binding ? dflash_binding->dispatcher() : target_dispatcher;
-    if (graph_mode) {
+    if (resident_graph) {
         strix::GraphMemoryRequest graph_memory;
-        graph_memory.workspace_bytes_per_instance = options.execution.graph_workspace_bytes;
-        graph_memory.executable_bytes_per_instance = options.execution.graph_executable_bytes;
-        graph_memory.capture_peak_bytes = options.execution.graph_capture_peak_bytes;
-        graph_memory.budget_bytes = options.execution.graph_budget_bytes;
-        graph = std::make_unique<strix::HipSerialGraph>(compiled, launcher_catalog, experiment_owner, graph_memory);
+        graph_memory.workspace_bytes_per_instance = decode_options.execution.graph_workspace_bytes;
+        graph_memory.executable_bytes_per_instance = decode_options.execution.graph_executable_bytes;
+        graph_memory.capture_peak_bytes = decode_options.execution.graph_capture_peak_bytes;
+        graph_memory.budget_bytes = decode_options.execution.graph_budget_bytes;
+        auto graph_catalog = graph_catalog_config
+            ? std::make_shared<strix::HipLauncherCatalog>(model, *graph_catalog_config, integer_bundle) : launcher_catalog;
+        graph = std::make_shared<strix::HipSerialGraph>(decode_plan, graph_catalog, experiment_owner, graph_memory);
         if (lockstep.paired()) split_target = open_lockstep(static_cast<hipStream_t>(graph->stream()));
     }
     // --image-rows: the images of the prompt for the whole run (shared image prompt hooks, Qwen spec binding).
@@ -4616,6 +4654,9 @@ static int run_decode_entry(
                 ? std::static_pointer_cast<const void>(deferred_moe) : std::static_pointer_cast<const void>(experiment_owner);
             reserve("D1-shadow-host-state", add(state_layout.host_total_bytes, state_layout.host_alignment - 1U), d1_owner);
             reserve("serial-D1-record", 8U, d1_owner);
+            if (compiled_graph)
+                reserve("lockstep-decode-graph", strix::decode_cli::lockstep_graph_growth(
+                    decode_options.execution, compiled.arena.total_bytes), graph);
             reserve("PLE-row-cache", requested_ple_cache_bytes, prefill_ple_owner);
             const auto multiply = [](std::uint64_t a, std::uint64_t b) {
                 if (b && a > UINT64_MAX / b) throw std::overflow_error("known prefill runtime payload overflow");
@@ -6648,7 +6689,7 @@ static int run_decode_entry(
         // (gfx1151 Q4_K EXACT C1 256: same ids on every arm, decode 0.55 % faster); STRIX_KNOWN_PREFIX_DEVICE_GREEDY=0
         // restores the host full-logits selection.
         static const bool device_greedy_requested = strix::envcfg::flag("STRIX_KNOWN_PREFIX_DEVICE_GREEDY", true);
-        const bool known_prefix_device_greedy = device_greedy_requested &&
+        const bool known_prefix_device_greedy = !lockstep.rank && device_greedy_requested &&
             strix::decode_cli::known_prefix_device_greedy(options) &&
             !raw_recording && !prefill_digest && !bitcalc.enabled() && !strix::mtp_step_logits_digest_enabled();
         if (options.gpu_greedy_token || known_prefix_device_greedy) {
@@ -6698,23 +6739,99 @@ static int run_decode_entry(
             generation_eos;
         bitcalc.prepare(model.vocab_size, options.tokens.size(), options.generate_tokens);
         request.emission_hook = bitcalc.hook();
+        // Both the ordinary continuation and lockstep consume precisely this
+        // cursor plan, down to packet admission, deferred work and tail owners.
+        const auto prompt_request = [&](std::span<const std::uint32_t> prompt) {
+            strix::KnownPromptChunkRequest paired;
+            paired.prompt_tokens = prompt;
+            paired.start_position = session.next_position;
+            paired.vocab_size = request.vocab_size; paired.context_capacity = request.context_capacity;
+            paired.max_new_tokens = request.max_new_tokens; paired.eos_token_id = request.eos_token_id;
+            paired.logical_rows = options.known_prefix_prefill_rows ? options.known_prefix_prefill_rows : options.known_prefix_rows;
+            paired.tiled_prefill = static_cast<bool>(known_prefill_plan);
+            paired.output_policy = options.known_prefix_output_policy;
+            // Teacher-forced: no headless block, and the serial suffix rows are scored like serial rows.
+            paired.all_row_heads = options.teacher_forced_score;
+            paired.score_prompt_schedule = options.teacher_prompt_route;
+            paired.schedule_extensions = true;
+            // A prefix-state cache with a defaulted schedule drops bit 2 (deferred blocks are no save/resume points).
+            paired.schedule_defer = strix::qpf2k::cli_sched_defers(static_cast<bool>(prefix_state));
+            paired.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
+            paired.prompt_packet = strix::prompt_packet_admitted(strix::decode_cli::numerical_profile_pair(options).fast_components);
+            paired.emission_hook = request.emission_hook;
+            return paired;
+        };
+        const bool generation_request_timing_enabled =
+            !raw_recording && !final_state_metadata && !options.teacher_forced_score;
+        const auto prepare_prompt = [&] {
+            // Both CLI prompt owners prepare the first block before starting
+            // their request timers. This reads no prompt and launches no kernel.
+            if (strix::qpf2k::startup_first_block_decline({.early_setup=options.early_setup,
+                    .tiled_owner=known_prefill_plan && known_prefix_owner, .mtp=options.mtp.enabled,
+                    .http_serve=options.http_serve, .session_cache=session_cache_enabled, .prefix_state=bool(prefix_state),
+                    .rtx_state=bool(rtx_state_session), .request_timing=generation_request_timing_enabled,
+                    .prompt_rows=options.tokens.size(), .tile_rows=known_prefill_plan ? known_prefill_plan->logical_rows : 0U,
+                    .next_position=session.next_position}).empty()) {
+                const auto setup_start=std::chrono::steady_clock::now();
+                // Use the existing sibling handoff on a copy; the live decode session and
+                // persistent state stay at their original frontier until the real block.
+                const bool prepared = strix::qpf2k::prepare_first_block_admission(true,
+                    strix::qpf2k::PrefillConstruction::startup,
+                    *known_prefix_owner,session,[&](auto& setup_session) {
+                    if(compiled_prefill)
+                        strix::hand_off_serial_session(setup_session,{&compiled,&resources},{&*compiled_prefill,&prefill_resources});
+                });
+                const char* timing=::strix::levers::raw("STRIX_PREFILL_TIMING");
+                if(prepared && timing && timing[0]=='1')
+                    std::fprintf(stderr,"prefill startup static-setup %.2f ms (outside generation request)\n",
+                        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-setup_start).count());
+            }
+        };
         if (lockstep.rank) {
-            if (!graph || request.emission_hook || known_prefix_backend || prefill_digest ||
-                strix::mtp_step_logits_digest_enabled())
-                throw std::invalid_argument("lockstep graph requires scalar greedy generation without logits observers");
+            if (!graph || request.emission_hook || prefill_digest || strix::mtp_step_logits_digest_enabled())
+                throw std::invalid_argument("lockstep graph requires greedy generation without logits observers");
+            if (bool(known_prefix_backend) != bool(compiled_graph) || (compiled_graph && !known_prefill_plan))
+                throw std::invalid_argument("lockstep graph requires its admitted tiled or serial prompt owner");
+            if (compiled_graph) prepare_prompt();
             const auto fresh = session;
-            strix::dist::lockstep::GreedyContinuation::Advance advance;
-            if (split_target) advance = [&](std::uint32_t token, std::uint64_t position) {
+            using Continuation = strix::dist::lockstep::GreedyContinuation;
+            Continuation::Prefill prefill;
+            if (compiled_graph) prefill = [&] {
+                strix::KnownPromptChunkCursor chunks(prompt_request(request.prefix_tokens), *known_prefix_backend, backend);
+                for (auto& tail : known_tail_backends) chunks.set_tail_backend(*tail);
+                strix::q6p::iu4::SuspendScope prompt_reference_rows;
+                while (chunks.advance()) {}
+                return Continuation::completed_prompt(chunks);
+            };
+            const auto ready = [&](std::uint32_t pending) {
+                if (session.next_position != request.prefix_tokens.size())
+                    throw std::logic_error("lockstep prompt position drift");
+                if (compiled_graph)
+                    strix::hand_off_prompt_to_graph(session, {&compiled, &resources}, {&decode_plan, &experiment_owner->resources});
+                if (split_target)
+                    split_target->agree(std::as_bytes(std::span(&pending, 1)), "prompt selection");
+            };
+            // The local control must read the graph's logits address even
+            // when the eager prompt used a different scratch layout.
+            HipSerialGreedyStepBackend local_graph(decode_plan, session, experiment_owner->resources, dispatcher,
+                *experiment_owner->resources.scratch, decode_plan.io.steps.back(), model.vocab_size, {}, {}, {},
+                [&](std::uint32_t token) {
+                    original_work_device->require_original();
+                    static_cast<void>(graph->execute(session, token));
+                    original_work_device->require_original();
+                });
+            const auto advance = [&](std::uint32_t token, std::uint64_t position) {
                 if (session.next_position != position) throw std::logic_error("lockstep position drift");
+                if (!split_target) return local_graph.execute_greedy(token, position, request.vocab_size);
                 const auto messages = model.hidden_layers *
                     (split_target->binding().routed_messages() + split_target->binding().attention_messages()) + 1U;
                 return graph->execute_greedy(session, token, split_target->binding(), messages);
             };
-            strix::dist::lockstep::GreedyContinuation continuation(backend, std::move(advance));
+            Continuation continuation(backend, advance, ready);
             continuation.run(request, lockstep.repeats, [&] {
                 strix::initialize_hip_fresh_runtime_memory(memory.scratch(), memory.state());
                 session = fresh;
-            }, std::cout);
+            }, std::cout, prefill);
             if (split_target) split_target->finish(std::cerr);
             if (logit_witness) logit_witness->finish(std::cerr);
             return 0;
@@ -7442,23 +7559,7 @@ static int run_decode_entry(
         }
         const auto run_known_prompt = [&](std::span<const std::uint32_t> prompt,
             std::span<const std::uint32_t> digest_history = {}) -> strix::SerialGreedyRequestResult {
-            strix::KnownPromptChunkRequest paired;
-            paired.prompt_tokens = prompt;
-            paired.start_position = session.next_position;
-            paired.vocab_size = request.vocab_size; paired.context_capacity = request.context_capacity;
-            paired.max_new_tokens = request.max_new_tokens; paired.eos_token_id = request.eos_token_id;
-            paired.logical_rows = options.known_prefix_prefill_rows ? options.known_prefix_prefill_rows : options.known_prefix_rows;
-            paired.tiled_prefill = static_cast<bool>(known_prefill_plan);
-            paired.output_policy = options.known_prefix_output_policy;
-            // Teacher-forced: no headless block, and the serial suffix rows are scored like serial rows.
-            paired.all_row_heads = options.teacher_forced_score;
-            paired.score_prompt_schedule = options.teacher_prompt_route;
-            paired.schedule_extensions = true;
-            // A prefix-state cache with a defaulted schedule drops bit 2 (deferred blocks are no save/resume points).
-            paired.schedule_defer = strix::qpf2k::cli_sched_defers(static_cast<bool>(prefix_state));
-            paired.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
-            paired.prompt_packet = strix::prompt_packet_admitted(strix::decode_cli::numerical_profile_pair(options).fast_components);
-            paired.emission_hook = request.emission_hook;
+            const auto paired = prompt_request(prompt);
             strix::KnownPromptChunkCursor chunks(paired, *known_prefix_backend,
                 options.teacher_forced_score ? *generation_backend : static_cast<strix::SerialGreedyStepBackend&>(backend));
             for (auto& tail : known_tail_backends) chunks.set_tail_backend(*tail);
@@ -7565,31 +7666,7 @@ static int run_decode_entry(
             total.steps_executed += known_prefix_result->consumed_prompt_tokens;
             return total;
         };
-        const bool generation_request_timing_enabled =
-            !raw_recording && !final_state_metadata && !options.teacher_forced_score;
-        // Plans, streams, arenas, prepared tensor maps and pool reservations above already
-        // precede this timer. Move only the remaining immutable first-block admission here;
-        // this is startup work, not removed work. No prompt is read or kernel launched.
-        if (strix::qpf2k::startup_first_block_decline({.early_setup=options.early_setup,
-                .tiled_owner=known_prefill_plan && known_prefix_owner, .mtp=options.mtp.enabled,
-                .http_serve=options.http_serve, .session_cache=session_cache_enabled, .prefix_state=bool(prefix_state),
-                .rtx_state=bool(rtx_state_session), .request_timing=generation_request_timing_enabled,
-                .prompt_rows=options.tokens.size(), .tile_rows=known_prefill_plan ? known_prefill_plan->logical_rows : 0U,
-                .next_position=session.next_position}).empty()) {
-            const auto setup_start=std::chrono::steady_clock::now();
-            // Use the existing sibling handoff on a copy; the live decode session and
-            // persistent state stay at their original frontier until the real block.
-            const bool prepared = strix::qpf2k::prepare_first_block_admission(true,
-                strix::qpf2k::PrefillConstruction::startup,
-                *known_prefix_owner,session,[&](auto& setup_session) {
-                if(compiled_prefill)
-                    strix::hand_off_serial_session(setup_session,{&compiled,&resources},{&*compiled_prefill,&prefill_resources});
-            });
-            const char* timing=::strix::levers::raw("STRIX_PREFILL_TIMING");
-            if(prepared && timing && timing[0]=='1')
-                std::fprintf(stderr,"prefill startup static-setup %.2f ms (outside generation request)\n",
-                    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-setup_start).count());
-        }
+        prepare_prompt();
         const auto generation_request_start = generation_request_timing_enabled
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
