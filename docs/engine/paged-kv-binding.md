@@ -1,8 +1,13 @@
 # Paged KV and paged lookup: engine binding
 
-Status: the binding layer and its switches exist; no launcher reads them yet. Every switch below is
+Status: the binding layer and its switches exist; no launcher reads the pool yet. Every switch below is
 opt-in and unset by default, so a run without them is the incumbent path, byte for byte. The host
 suite and the HIP fixture cover the binding with no model; no device receipt, gate or timing exists.
+
+The Qwen prefill attend reads the block-tiled page layout through its own switches, from a per-call
+image of the contiguous KV rather than from the pool: see
+[block-tiled KV source of the prefill attend](prefill/qsa-attend-kv-tiled.md). `STRIX_PAGED_KV_MODE`
+stays refused on that engine until its decode reads the pool.
 
 The model families that bind these switches, and what each route refuses or declines by name, are
 listed in [engine multipliers on the model families](family-multipliers.md).

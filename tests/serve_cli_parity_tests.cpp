@@ -774,6 +774,25 @@ void glm() {
                                                      rd::kMeasuredPrefillLayouts[0], long_scope);
     check(!continuation.pair_ready && !rd::select_prefill_wmma(c1_turbo, c1_turbo_config, none, continuation),
           "GLM served scope does not make a continuation eligible for whole-prompt prefill");
+    // The pair vote probes 8K at the admitted chunk before the HTTP request is
+    // known. A smaller arena must not disable later long or wider benchmark runs.
+    for (const char* profile : {"fast", "turbo"}) {
+        const auto shape_request = rd::scan(rd::serve_request_args({"--world","2","--profile",profile,"--allow-pending"},true));
+        const auto config = rd::resolve(shape_request,none,complete);
+        for (const auto chunk : {512U,4096U,8192U}) {
+            const auto probe = rd::serve_prefill_work(true,true,rd::kPrefillProbePrompt,65536,chunk,64,true);
+            const bool ready = rd::select_prefill_wmma(shape_request,config,none,probe);
+            for (const auto length : {16384U,32768U}) for (const auto lanes : {1U,2U,8U}) {
+                const auto served = rd::serve_prefill_work(ready,true,length,65536,chunk,64,true,
+                                                            rd::kMeasuredPrefillLayouts[0],{},lanes);
+                const rd::PrefillWork rank{ready,length,65536,chunk,lanes,64,true};
+                check(rd::select_prefill_wmma(shape_request,config,none,served) &&
+                          rd::select_prefill_wmma(shape_request,config,none,rank) &&
+                          rd::resolve_product(shape_request,none,false,served)->find("pf_wmma")->status == p::Status::unqualified,
+                      "GLM CLI and HTTP admit the same unqualified benchmark shape after the startup vote");
+            }
+        }
+    }
     // Scratch storage (full arena vs routed) is spelled in the execution key: the band row binds either (the gate and
     // the FAST timing ran on the full arena), the TURBO literal key names routed scratch only.
     verify_profile("fast", {true, 8192, 8448, 8192, 1, 64, false}, none, true);

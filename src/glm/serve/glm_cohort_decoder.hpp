@@ -63,10 +63,6 @@ using ::strix::serve::SlotRows;
 // experts once anyway (union of 8-of-288 routes), so grouping such prompts reads them once for all members.
 inline constexpr std::uint32_t kGroupShortRows = 257U;
 
-// Workload lanes of prefill_slot_first: one prompt prefilled alone (the lane count of the prefill receipt key, as
-// rank_defaults::single_lane_prefill). The slot capacity of the cohort is reserved storage, not a prefill lane.
-inline constexpr std::uint32_t kPromptPrefillLanes = 1U;
-
 // Verify rows of one spec_stage call: per row the merged greedy id and the non-finite flag (0 = finite).
 struct SpecStageOut {
     std::vector<std::uint32_t> id, flag;
@@ -210,17 +206,7 @@ public:
         if (end >= cfg_.capacity) throw std::invalid_argument("GLM cohort decoder: prompt exceeds the slot capacity");
         const std::uint64_t total = prompt_rows_ != 0U ? prompt_rows_ : end;
         if (end > total) throw std::logic_error("GLM cohort decoder: prompt piece past the prompt");
-        if (first) {
-            prefill_wmma_[slot] = false;
-            // This call prefills one prompt alone in its passes: one workload lane. The reserved slot capacity
-            // (cfg_.slots) is not a lane, and the grouped route (prefill_group_first) never asks.
-            if constexpr (requires { ops_.select_turbo_prefill(total, 0U, true, kPromptPrefillLanes, cfg_.prefill_chunk); }) {
-                const auto generated = static_cast<unsigned>(std::min<std::uint64_t>(
-                    prompt_positions_ > total ? prompt_positions_ - total : 0U, UINT32_MAX));
-                prefill_wmma_[slot] =
-                    ops_.select_turbo_prefill(total, generated, true, kPromptPrefillLanes, cfg_.prefill_chunk);
-            }
-        }
+        if (first) prefill_wmma_[slot] = select_wmma(total, prompt_positions_, kPromptPrefillLanes);
         const pf::wmma_x::ProfileScope arithmetic(prefill_wmma_[slot]);
         std::uint32_t next = 0;
         std::size_t at = 0;
@@ -243,14 +229,14 @@ public:
         return next;
     }
 
-    // Grouped whole prompts (FixedKvCohort's emits-first group route, serve::plan_prefill_group): one
-    // Ops::prefill_mtp_group over the members, each a whole prompt of at most one chunk (one prefill call when alone).
-    // Each member's state and first id equal its prefill_slot_first(slot, prompt, true); firsts[i] is member i's.
+    // A group shares one numerical policy. Resolve each whole prompt at the
+    // physical group width before resetting any slot. A mixed group runs as
+    // individual prompts so a short member cannot inherit another's policy.
     void prefill_group_first(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
                              std::span<std::uint32_t> firsts) {
         if constexpr (kOpsGroups) {
             settle_keeps();
-            if (slots.empty() || prompts.size() != slots.size() || firsts.size() != slots.size())
+            if (slots.empty() || slots.size() > cfg_.slots || prompts.size() != slots.size() || firsts.size() != slots.size())
                 throw std::invalid_argument("GLM cohort decoder: group members, prompts and firsts differ");
             if (!group_ready()) throw std::logic_error("GLM cohort decoder: grouped prompts need the MTP chunked bootstrap");
             const std::uint64_t member_rows = group_member_rows();
@@ -264,11 +250,26 @@ public:
                 rows += prompts[i].size();
             }
             if (rows > ops_.prefill_group_rows()) throw std::invalid_argument("GLM cohort decoder: group rows exceed the pass");
+            // The group wire sends whole prompt lengths, without generation
+            // budgets. Both ranks use that same prefill-only key.
+            const auto width = static_cast<unsigned>(slots.size());
+            unsigned selected = 0;
+            for (const auto prompt : prompts)
+                if (select_wmma(prompt.size(), 0U, width)) ++selected;
+            if (selected != 0U && selected != width) {
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    set_prompt_scope({prompts[i].size(), 0U});
+                    firsts[i] = prefill_slot_first(slots[i], prompts[i], true);
+                }
+                return;
+            }
             for (const auto slot : slots) {
                 if (draft_context_) draft_context_->drop(slot);
                 ops_.reset(slot);
                 pos_[slot] = 0U;
+                prefill_wmma_[slot] = selected != 0U;
             }
+            const pf::wmma_x::ProfileScope arithmetic(selected != 0U);
             ops_.prefill_mtp_group(slots, prompts, firsts);
             for (std::size_t i = 0; i < slots.size(); ++i) pos_[slots[i]] = prompts[i].size();
         } else {
@@ -292,7 +293,8 @@ public:
         c.reason = "glm-no-exact-chunked-mtp-bootstrap";
         return c;
     }
-    // One class: the engine keeps every member's solo route per row itself (xfer::group_pieces).
+    // Group membership is known only at dispatch. The engine keeps each
+    // member's solo pieces (xfer::group_pieces) within a common policy.
     [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows) const {
         (void)rows;
         return 0U;
@@ -746,6 +748,14 @@ private:
         { v.prefill_group_supported() } -> std::convertible_to<bool>;
         { v.prefill_group_rows() } -> std::convertible_to<std::uint64_t>;
     };
+    [[nodiscard]] bool select_wmma(std::uint64_t total, std::uint64_t positions, unsigned lanes) const {
+        if constexpr (requires { ops_.select_turbo_prefill(total, 0U, true, lanes, cfg_.prefill_chunk); }) {
+            const auto generated = static_cast<unsigned>(std::min<std::uint64_t>(
+                positions > total ? positions - total : 0U, UINT32_MAX));
+            return ops_.select_turbo_prefill(total, generated, true, lanes, cfg_.prefill_chunk);
+        }
+        return false;
+    }
     [[nodiscard]] bool group_ready() const {
         if constexpr (kOpsGroups) return cfg_.mtp && ops_.prefill_group_supported();
         else return false;

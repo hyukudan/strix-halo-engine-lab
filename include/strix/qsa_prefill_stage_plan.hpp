@@ -55,6 +55,27 @@ struct QsaPanelScoreTile {
         const unsigned n = strip_count(blocks), s = strips(blocks);
         return n / s + (n % s != 0U);
     }
+    // Pool-aware plan. The strip count above is the plan of the packed BF16 pool image: `strips` 64-key strips are
+    // the key chunk every CTA of one grid row reads (strips * 64 * 128 values). The FP32 pool container holds the same
+    // keys in twice the bytes, so one strip of it is the key chunk of two packed strips. The plan is a byte budget of
+    // that chunk: an FP32 pool takes half the packed strips (never below one), which keeps its chunk at the bytes
+    // the packed plan has at the same length. From 128 strips (8,129 blocks) the packed plan stages two strips per CTA;
+    // the FP32 pool then keeps the one-strip grid of the short calls up to 255 strips (P16384 of a 32K prompt: 8,192
+    // blocks, 128 chunks of one strip instead of 64 chunks of two) and takes two strips where packed takes four. Only
+    // the grid changes: every 16 x 16 tile, its K16 order and the head order are the same,
+    // so scores and maxima keep their bits for either pool image.
+    static constexpr unsigned key_value_bytes(bool packed) { return packed ? 2U : 4U; }
+    static constexpr unsigned strips(unsigned blocks, bool packed) {
+        return std::max(1U, strips(blocks) * key_value_bytes(true) / key_value_bytes(packed));
+    }
+    static constexpr unsigned chunks(unsigned blocks, bool packed) {
+        const unsigned n = strip_count(blocks), s = strips(blocks, packed);
+        return n / s + (n % s != 0U);
+    }
+    // Key bytes one CTA column re-reads per grid row (kDim values per key).
+    static constexpr unsigned chunk_key_bytes(unsigned blocks, bool packed, unsigned key_dim) {
+        return strips(blocks, packed) * strip_blocks * key_dim * key_value_bytes(packed);
+    }
 };
 
 // One ordered attend tile keeps four 16-column query groups on one KV head.

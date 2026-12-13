@@ -55,6 +55,9 @@ SITE_TIERS = {
     "STRIX_Q8_ROWS_SHORT_K": "exact",
     # docs/engine/prefill/index-score-wmma.md: the paired index-score schedule has the single schedule's bits.
     "STRIX_QSA_INDEX_PAIRED": "exact",
+    # docs/engine/prefill/qsa-attend-kv-tiled.md: the block-tiled BF16 attend image stages the row source's K and V tiles
+    # bit for bit (tests/selected_flash_kv_tiled_tests.cpp).
+    "STRIX_QSA_ATTEND_KV_TILED": "exact",
     # docs/engine/qsa-committed-pool.md: window maxima selection (select_row_body) and packed BF16 window-pool keys.
     "STRIX_QSA_WINDOW_SELECT": "exact",
     "STRIX_QSA_WINDOW_POOL_BF16": "exact",
