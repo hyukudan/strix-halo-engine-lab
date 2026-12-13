@@ -644,6 +644,51 @@ void test_cli() {
     }
 }
 
+void test_single_slot_prefill() {
+    const auto one = md::parse_cli("serve", {"M", "--transport", "usb4-auto", "--slots", "1", "--capacity", "36864"});
+    for (const char* tier : {"exact", "fast", "turbo"}) {
+        EnvMap env{{md::kProductProfileEnv, tier}};
+        const auto cfg = lines(md::effective_config(one, lookup(env)));
+        const auto before = md::prefill_identity(lookup(env));
+        const auto policy = md::prefill_policy(lookup(env));
+        check(cfg.count("serve.pfx_default=0") && cfg.count("serve.dspark_long=0") &&
+                  policy.exchange_fmt == strix::xport::ExchangeFormat::f32 && !policy.idx_wmma &&
+                  cfg.count(std::string("prefill.fast_profile=") + (std::string_view(tier) == "exact" ? "off" : "mm-fast-pf-v2")),
+              "one-slot prefill keeps communicator overlap and the tier's arithmetic");
+        env["STRIX_MM_SERVE_PFX"] = "1";
+        const auto module = lines(md::effective_config(one, lookup(env)));
+        check(module.count("serve.pfx_default=1") && module.count("serve.dspark_long=0"), "PFX opt-in alone");
+        env["STRIX_MM_SERVE_DSPARK_LONG"] = "1";
+        const auto streamed = lines(md::effective_config(one, lookup(env)));
+        check(streamed.count("serve.dspark_long=1") && md::prefill_identity(lookup(env)) == before,
+              "streaming and exchange scheduling leave the numerical profile intact");
+    }
+    const EnvMap fast{{md::kProductProfileEnv, "fast"}};
+    auto multi = one;
+    multi.slots = 2;
+    const auto cfg = lines(md::effective_config(multi, lookup(fast)));
+    check(cfg.count("serve.pfx_default=1") && cfg.count("serve.dspark_long=1"), "multi-slot USB4 defaults");
+    check(!md::serve_pfx_default(multi, lookup({{"STRIX_MM_SERVE_PFX", "0"}})) &&
+              !md::serve_pfx_default(multi, lookup({{"STRIX_BASELINE", "1"}})) &&
+              !md::serve_pfx_default(multi, lookup({{md::kBaselineEnv, "1"}})), "PFX opt-out and baselines");
+    multi.transport = "tcp-listen:1234";
+    check(!md::serve_pfx_default(multi, lookup(fast)), "TCP keeps the communicator default");
+    for (const char* key : {"STRIX_MINIMAX_XPORT_FMT", "STRIX_TP2_EXCHANGE_FMT"}) {
+        auto packed = fast;
+        packed[key] = "bf16";
+        check(md::serve_pfx_default(one, lookup(packed)), "explicit BF16 retains the required PFX route");
+        packed[key] = "f32";
+        check(!md::serve_pfx_default(one, lookup(packed)), "explicit FP32 is equivalent to unset");
+    }
+    for (const char* key : {"STRIX_MM_SERVE_PFX", "STRIX_MINIMAX_XPORT_FMT", "STRIX_TP2_EXCHANGE_FMT",
+                            "STRIX_BASELINE", "STRIX_MM_BASELINE"})
+        (void)::unsetenv(key);
+    check(!md::serve_pfx_default(one), "startup agrees with single-slot inspection");
+    (void)::setenv("STRIX_MM_SERVE_PFX", "1", 1);
+    check(md::serve_pfx_default(one), "startup honors the serving module override");
+    (void)::unsetenv("STRIX_MM_SERVE_PFX");
+}
+
 void test_serve_preflight() {
     const auto cli = md::parse_cli("serve", {"M"});
     const EnvMap none;
@@ -1647,6 +1692,7 @@ int main(int argc, char** argv) {
         test_host_receipt();
         test_cli();
         test_async_group();
+        test_single_slot_prefill();
         test_serve_preflight();
         test_session_inspection();
         test_session_defaults();
