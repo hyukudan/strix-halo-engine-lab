@@ -11,6 +11,7 @@
 #include "attn_core/paged_prepared_kv.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/session/kv_pages.hpp"
+#include "strix/lever.hpp"
 
 #include <atomic>
 #include <limits>
@@ -18,6 +19,7 @@
 #include <string>
 
 #include "common.cuh"
+#include "norms/row_math.cuh"
 #include "resident_tail.cuh"
 #include "prepared_kv_write.cuh"
 #include "attn_core/masks.hpp"
@@ -784,6 +786,121 @@ cudaError_t kv_store(const AttentionDims& d, const float* k, const float* v, __n
     if (rows == 0) return cudaErrorInvalidValue;
     const device::LaunchGeometry geometry = device::decode_geometry::row_groups(d.kv_heads, rows);
     return launch_pdl(rm.self ? kv_store_kernel<true> : kv_store_kernel<false>, geometry.grid<dim3>(), geometry.block<dim3>(), stream, d, k, v, k_cache, v_cache, pos0, rm);
+}
+
+namespace {
+
+// STRIX_CUDA_QK_ROPE_STORE: bitwise (q, k and both caches equal those of rmsnorm x2, rope_apply x2 and kv_store;
+// tests/cuda_core/qk_rope_store_test.cu); default ON. =0 restores the five launches.
+inline constexpr ::strix::lever::Decl qk_rope_store_lever{
+    .name = "cuda_qk_rope_store", .env = "STRIX_CUDA_QK_ROPE_STORE", .exactness = ::strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "tests/cuda_core/qk_rope_store_test.cu (bitwise vs rmsnorm + rope_apply + kv_store)"};
+int g_qk_rope_store_mode = -1;
+
+struct QkRopeStore {
+    AttentionDims d;
+    const float* q_src;
+    GroupedView q_src_view;
+    const float* q_gain;
+    float* q;
+    GroupedView q_view;
+    float* k;
+    const float* k_gain;
+    const float* v;
+    std::uint32_t half;
+    const float* cos_t;
+    const float* sin_t;
+    float eps;
+    __nv_bfloat16* kc;
+    __nv_bfloat16* vc;
+    const std::uint32_t* pos0;
+};
+
+// Block (h, r), 256 threads, thread t = element t of one head (head_dim <= 256). h < q_heads: q head h; else k head
+// h - q_heads, followed by its K/V cache row. Norm: norm_body.inc at NREG = 1 (p = 0 + x*x, padding lanes add +0, the
+// block_sum256 tree, the RN inverse, (x * inv) * gain). Rope: rope_kernel's rotate_pair of (i, i + half) for i < half on
+// the normalised values. Store: kv_store_kernel's RNE rounding of the roped k and of v.
+template <bool SELF>
+__global__ void __launch_bounds__(256) qk_rope_store_kernel(const QkRopeStore a, std::uint32_t q_heads, RowMap rm) {
+    __shared__ float red[8];
+    __shared__ float vals[256];
+    pdl_trigger();
+    pdl_wait();
+    const std::uint32_t r = blockIdx.y, n = a.d.head_dim, t = threadIdx.x;
+    const bool is_q = blockIdx.x < q_heads;
+    const std::uint32_t h = is_q ? blockIdx.x : blockIdx.x - q_heads;
+    const float* xp;
+    float* yp;
+    const float* gain;
+    if (is_q) {
+        xp = a.q_src + static_cast<std::size_t>(r) * a.q_src_view.rs() + static_cast<std::size_t>(h) * a.q_src_view.gs();
+        yp = a.q + static_cast<std::size_t>(r) * a.q_view.rs() + static_cast<std::size_t>(h) * a.q_view.gs();
+        gain = a.q_gain;
+    } else {
+        yp = a.k + (static_cast<std::size_t>(r) * a.d.kv_heads + h) * n;
+        xp = yp;
+        gain = a.k_gain;
+    }
+    const float x = t < n ? xp[t] : 0.0f;
+    const float g = (gain != nullptr && t < n) ? gain[t] : 1.0f;
+    const float p = __fadd_rn(0.0f, __fmul_rn(x, x));
+    const float ss = block_sum256<false>(p, red);
+    const float inv = STRIX_CUDA_RMS_INVERSE_RN(ss, static_cast<float>(n), a.eps);
+    float y = __fmul_rn(x, inv);
+    if (gain != nullptr) y = __fmul_rn(y, g);
+    vals[t] = y;
+    __syncthreads();
+    const std::uint32_t pos = rm.pos ? rm.pos[r] : *a.pos0 + r;
+    if (t < a.half) {
+        const std::size_t tb = static_cast<std::size_t>(pos) * a.half + t;
+        y = cuda::core::row_math::rotate_half(y, vals[t + a.half], a.cos_t[tb], a.sin_t[tb], false);
+    } else if (t < 2 * a.half) {
+        const std::size_t tb = static_cast<std::size_t>(pos) * a.half + (t - a.half);
+        y = cuda::core::row_math::rotate_half(y, vals[t - a.half], a.cos_t[tb], a.sin_t[tb], true);
+    }
+    if (t < n) yp[t] = y;
+    if (is_q) return;
+    const std::size_t so = rm.slot ? rm.slot[r] * rm.slot_stride : 0;
+    const std::uint32_t at = SELF ? rm.self[r] : pos;
+    const std::size_t dst = so + (static_cast<std::size_t>(h) * a.d.max_positions + at) * n;
+    if (t < n) {
+        a.kc[dst + t] = __float2bfloat16_rn(y);
+        a.vc[dst + t] = __float2bfloat16_rn(a.v[(static_cast<std::size_t>(r) * a.d.kv_heads + h) * n + t]);
+    }
+}
+
+}  // namespace
+
+bool qk_rope_store_enabled() {
+    if (g_qk_rope_store_mode >= 0) return g_qk_rope_store_mode == 1;
+    static const bool on = ::strix::lever::select(qk_rope_store_lever, {}).on;
+    return on;
+}
+void qk_rope_store_set(int mode) { g_qk_rope_store_mode = mode < 0 ? -1 : (mode ? 1 : 0); }
+
+cudaError_t qk_norm_rope_kv_store(const AttentionDims& d, const float* q_src, const GroupedView& q_src_view,
+                                  const float* q_gain, float* q, const GroupedView& q_view, float* k, const float* k_gain,
+                                  const float* v, std::uint32_t rotary_dim, const float* cos_table, const float* sin_table,
+                                  float eps, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, const std::uint32_t* pos0,
+                                  std::uint32_t rows, cudaStream_t stream, const RowMap& rm) {
+    if (!qk_rope_store_enabled() || d.head_dim == 0 || d.head_dim > device::decode_geometry::row_threads)
+        return cudaErrorNotSupported;
+    if (rows == 0 || rows > 65535U || d.kv_heads == 0 || !k || !v || !k_cache || !v_cache || !cos_table || !sin_table ||
+        rotary_dim == 0 || rotary_dim % 2 != 0 || rotary_dim > d.head_dim || (!rm.pos && !pos0))
+        return cudaErrorInvalidValue;
+    std::uint32_t q_heads = 0;
+    if (q_src != nullptr) {
+        // the views rmsnorm / rope_apply accept for q: same shape, head width = head_dim, rows = rows
+        if (!q || q_src_view.rows != rows || q_view.rows != rows || q_src_view.groups != q_view.groups ||
+            q_src_view.n != d.head_dim || q_view.n != d.head_dim)
+            return cudaErrorInvalidValue;
+        q_heads = q_view.groups;
+    }
+    const QkRopeStore a{d, q_src, q_src_view, q_gain, q, q_view, k, k_gain, v, rotary_dim / 2, cos_table, sin_table, eps,
+                        k_cache, v_cache, pos0};
+    const auto geometry = device::decode_geometry::row_groups(q_heads + d.kv_heads, rows);
+    return launch_pdl(rm.self ? qk_rope_store_kernel<true> : qk_rope_store_kernel<false>, geometry.grid<dim3>(),
+                      geometry.block<dim3>(), stream, a, q_heads, rm);
 }
 
 namespace {
