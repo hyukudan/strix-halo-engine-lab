@@ -37,6 +37,8 @@
 #else
 #define STRIX_SHA_NI_TARGET __attribute__((target("sha,sse4.1,ssse3")))
 #endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include "cpu/arch/neon/checksum.hpp"
 #endif
 #if defined(STRIX_USE_OPENSSL_SHA256)
 #include <openssl/evp.h>
@@ -667,7 +669,7 @@ namespace {
 
 #if defined(STRIX_SHA_NI)
 // `blocks` 64-byte blocks into state (the FIPS 180-4 compression, the rounds on SHA256RNDS2 / MSG1 / MSG2).
-STRIX_SHA_NI_TARGET void sha_ni_blocks(std::uint32_t state[8], const std::uint8_t* data, std::size_t blocks) noexcept {
+STRIX_SHA_NI_TARGET void accelerated_blocks(std::uint32_t state[8], const std::uint8_t* data, std::size_t blocks) noexcept {
     const __m128i bswap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
     __m128i tmp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state));         // DCBA
     __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state + 4));      // HGFE
@@ -703,14 +705,21 @@ STRIX_SHA_NI_TARGET void sha_ni_blocks(std::uint32_t state[8], const std::uint8_
     _mm_storeu_si128(reinterpret_cast<__m128i*>(state + 4), s1);
 }
 
-const bool kShaNi = cpu::caps().sha_ni;
+const bool kHardwareSha = cpu::caps().sha_ni;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+void accelerated_blocks(std::uint32_t state[8], const std::uint8_t* data, std::size_t blocks) noexcept {
+    cpu::arch::neon::sha256_blocks(state, data, blocks, k.data());
+}
+const bool kHardwareSha = cpu::caps().sha2;
 #endif
 
 }  // namespace
 
 const char* sha256_fast_provider() noexcept {
 #if defined(STRIX_SHA_NI)
-    if (kShaNi) return "sha-ni";
+    if (kHardwareSha) return "sha-ni";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (kHardwareSha) return "arm-sha2";
 #endif
     return "portable";
 }
@@ -728,10 +737,11 @@ Sha256Fast::~Sha256Fast() { delete impl_; }
 void Sha256Fast::update(std::span<const std::byte> bytes) {
     auto& m = *impl_;
     if (m.done) throw std::logic_error("SHA-256 update after finalize");
+    if (bytes.empty()) return;
     const auto* p = reinterpret_cast<const std::uint8_t*>(bytes.data());
     std::size_t n = bytes.size();
-#if defined(STRIX_SHA_NI)
-    if (kShaNi) {
+#if defined(STRIX_SHA_NI) || defined(__aarch64__) || defined(_M_ARM64)
+    if (kHardwareSha) {
         m.total += n;
         if (m.buf_n != 0U) {
             const std::size_t take = std::min(n, 64U - m.buf_n);
@@ -740,11 +750,11 @@ void Sha256Fast::update(std::span<const std::byte> bytes) {
             p += take;
             n -= take;
             if (m.buf_n < 64U) return;
-            sha_ni_blocks(m.state, m.buf, 1);
+            accelerated_blocks(m.state, m.buf, 1);
             m.buf_n = 0;
         }
         if (n >= 64U) {
-            sha_ni_blocks(m.state, p, n / 64U);
+            accelerated_blocks(m.state, p, n / 64U);
             p += n / 64U * 64U;
             n %= 64U;
         }
@@ -759,15 +769,15 @@ ModelContentIdentity Sha256Fast::finalize() {
     auto& m = *impl_;
     if (m.done) throw std::logic_error("SHA-256 finalize twice");
     m.done = true;
-#if defined(STRIX_SHA_NI)
-    if (kShaNi) {
+#if defined(STRIX_SHA_NI) || defined(__aarch64__) || defined(_M_ARM64)
+    if (kHardwareSha) {
         std::uint8_t tail[128] = {};
         std::memcpy(tail, m.buf, m.buf_n);
         tail[m.buf_n] = 0x80U;
         const std::size_t tail_blocks = m.buf_n + 9U <= 64U ? 1U : 2U;
         const std::uint64_t bits = m.total * 8U;
         for (unsigned i = 0; i < 8U; ++i) tail[tail_blocks * 64U - 1U - i] = static_cast<std::uint8_t>(bits >> (8U * i));
-        sha_ni_blocks(m.state, tail, tail_blocks);
+        accelerated_blocks(m.state, tail, tail_blocks);
         ModelContentIdentity id;
         for (std::size_t w = 0; w < 8U; ++w)
             for (std::size_t b = 0; b < 4U; ++b) id.bytes[w * 4U + b] = static_cast<std::uint8_t>(m.state[w] >> (24U - 8U * b));

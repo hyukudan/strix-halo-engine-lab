@@ -117,7 +117,7 @@ private:
         const TokenSamplingPolicy&);
     friend TokenDistribution make_token_distribution_from_probabilities(std::span<const std::uint32_t>,
         std::span<const double>);
-    friend TokenDistribution make_row_distribution(std::span<const float>,const TokenSamplingPolicy&);
+    friend struct TokenSamplingScratch;
     std::vector<std::uint32_t> tokens_;
     std::vector<double> probabilities_;
     std::vector<std::uint32_t> by_token_; // indices into tokens_, token id ascending
@@ -127,8 +127,8 @@ private:
 [[nodiscard]] TokenDistribution make_token_distribution(std::span<const float> logits,
     std::span<const std::uint32_t> ids,const TokenSamplingPolicy&);
 
-// Selects one token with the same normalized additions as make_token_distribution(...).sample(uniform); a whole
-// row of 65536 or more entries (no ids, top-k or top-p) is walked without building the distribution.
+// Selects one token with the same normalized additions as make_token_distribution(...).sample(uniform).
+// A direct draw reuses worker scratch and does not build a probability lookup index.
 [[nodiscard]] std::uint32_t sample_token_row(std::span<const float> logits,std::span<const std::uint32_t> ids,
     const TokenSamplingPolicy&,double uniform);
 

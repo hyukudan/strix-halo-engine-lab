@@ -1,7 +1,11 @@
-// CPU backend scaffold: the reference and the selected table against the existing host references.
+// CPU backend: the reference and the selected table against the existing host references.
 //  - quantize_a8 and gemv_q8_0_a8 against strix::ds41::quantize_a8 / product_q8_0 (bitwise)
 //  - rmsnorm through the shared strix::ops::norm::Norm<> interface against ops::norm::reference (bitwise)
 #include "cpu/core/backend.hpp"
+#include "core/sha256.hpp"
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include "cpu/arch/neon/checksum.hpp"
+#endif
 #include "ops/norm/reference.hpp"
 #include "strix/ds41_formats.hpp"
 
@@ -25,6 +29,33 @@ void expect(bool ok, const char* what, std::size_t i) {
     if (!ok && failures++ < 10) std::printf("FAIL %s at %zu\n", what, i);
 }
 bool same(float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); }
+
+void test_checksums() {
+    std::array<std::uint8_t, 8224> bytes{};
+    std::mt19937 rng(1701);
+    for (auto& b : bytes) b = static_cast<std::uint8_t>(rng());
+    for (unsigned offset = 0; offset < 16; ++offset) {
+        for (const unsigned n : {0U, 1U, 7U, 8U, 9U, 55U, 56U, 63U, 64U, 65U, 127U, 129U, 8193U}) {
+            const auto part = std::span(bytes).subspan(offset, n);
+            strix::core::Sha256 portable(true), selected;
+            portable.update(part.data(), n);
+            selected.update(part.data(), n / 3);
+            selected.update(part.data() + n / 3, n - n / 3);
+            expect(portable.finish() == selected.finish(), "SHA-256 block and padding boundaries", n);
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (strix::cpu::caps().crc32) {
+                std::uint32_t crc = 0xffffffffU;
+                for (auto b : part) {
+                    crc ^= b;
+                    for (unsigned j = 0; j < 8; ++j)
+                        crc = (crc >> 1) ^ ((crc & 1) ? 0x82f63b78U : 0U);
+                }
+                expect(strix::cpu::arch::neon::crc32c(std::as_bytes(part)) == ~crc, "ARM CRC32C", n);
+            }
+#endif
+        }
+    }
+}
 
 void test_retained_selection() {
     const bool owns_table = !std::is_reference_v<decltype(strix::cpu::select(strix::cpu::Caps{}))>;
@@ -224,18 +255,38 @@ void test_norm(const strix::cpu::Kernels& kernels, std::mt19937& rng, unsigned n
     for (auto& v : x) v = nd(rng);
     for (auto& v : w) v = 1.0F + 0.1F * nd(rng);
     const strix::cpu::Stream s{};
-    kernels.rmsnorm_f32(x.data(), w.data(), n, 1e-6F, y.data(), rows, s);
-    strix::ops::norm::reference<HostNormTraits>(x.data(), w.data(), 0, n, 1e-6F, ref.data(), rows);
+    kernels.rmsnorm_f32(x.data(), w.data(), n, HostNormTraits::epsilon, y.data(), rows, s);
+    strix::ops::norm::reference<HostNormTraits>(x.data(), w.data(), 0, n, HostNormTraits::epsilon, ref.data(), rows);
     for (std::size_t i = 0; i < y.size(); ++i) expect(same(y[i], ref[i]), "rmsnorm", i);
     auto in_place = x;
-    strix::cpu::Norm::run(in_place.data(), w.data(), 0, n, 1e-6F, in_place.data(), rows, &s);
+    strix::cpu::Norm::run(in_place.data(), w.data(), 0, n, HostNormTraits::epsilon, in_place.data(), rows, &s);
     for (std::size_t i = 0; i < y.size(); ++i) expect(same(in_place[i], ref[i]), "rmsnorm in place", i);
-    strix::cpu::Norm::run(x.data(), nullptr, 0, n, 1e-6F, y.data(), rows, &s);
-    strix::ops::norm::reference<HostNormTraits>(x.data(), nullptr, 0, n, 1e-6F, ref.data(), rows);
+    strix::cpu::Norm::run(x.data(), nullptr, 0, n, HostNormTraits::epsilon, y.data(), rows, &s);
+    strix::ops::norm::reference<HostNormTraits>(x.data(), nullptr, 0, n, HostNormTraits::epsilon, ref.data(), rows);
     for (std::size_t i = 0; i < y.size(); ++i) expect(same(y[i], ref[i]), "rmsnorm unscaled", i);
     in_place = x;
-    strix::cpu::Norm::run(in_place.data(), nullptr, 0, n, 1e-6F, in_place.data(), rows, &s);
+    strix::cpu::Norm::run(in_place.data(), nullptr, 0, n, HostNormTraits::epsilon, in_place.data(), rows, &s);
     for (std::size_t i = 0; i < y.size(); ++i) expect(same(in_place[i], ref[i]), "rmsnorm unscaled in place", i);
+}
+
+void test_signed_extremes(const strix::cpu::Kernels& k) {
+    // All four outputs in a tile and its tail. A signed-byte sign flip on -128 or
+    // saturating a pair of 16384s would both change these integers.
+    std::array<std::uint8_t, 1 + 5 * 35> weights{};
+    std::array<std::int8_t, 33> codes{};
+    codes.fill(-128);
+    for (std::size_t o = 0; o < 5; ++o) {
+        auto* b = weights.data() + 1 + o * 35;
+        b[1] = 0x3c;
+        for (std::size_t i = 0; i < 32; ++i) b[2 + i] = o % 2 ? 0xFF : 0x80;
+    }
+    const float delta = 1.0F;
+    std::array<float, 6> out{};
+    out.back() = 17.0F;
+    k.gemv_q8_0_a8({weights.data() + 1, codes.data() + 1, &delta, out.data(), 35, 32, 5, 1, 32, 6, 0}, {});
+    for (std::size_t o = 0; o < 5; ++o)
+        expect(same(out[o], o % 2 ? 4096.0F : 524288.0F), "full signed dot domain", o);
+    expect(same(out.back(), 17.0F), "signed dot untouched tail", 5);
 }
 
 void test_isa_dispatch() {
@@ -258,13 +309,23 @@ void test_isa_dispatch() {
         const auto kernels = select(fixture.caps);
         const auto index = static_cast<std::size_t>(fixture.selected);
         expect(kernels.isa == fixture.selected, "runtime ISA dispatch", index);
-        // Fake descriptors must never execute real vector instructions on this host.
-        const bool fallback = kernels.quantize_a8 == portable.quantize_a8 &&
-                              kernels.gemv_q8_0_a8 == portable.gemv_q8_0_a8 &&
-                              kernels.rmsnorm_f32 == portable.rmsnorm_f32;
-        expect(fallback, "every operator uses the portable implementation", index);
-        if (!fallback) continue;
+        // A simulated descriptor can restrict native features. It cannot grant an unavailable ISA.
+        const auto host = caps();
+        const bool bytes = fixture.caps.avx2 && host.avx2;
+        const bool wide = bytes && fixture.caps.avx512bw && host.avx512bw;
+        const bool neon = fixture.caps.neon && host.neon;
+        const auto expected = neon ? Isa::neon : wide ? Isa::avx512 : bytes ? Isa::avx2 : Isa::scalar;
+        expect(kernels.q8_isa == expected, "native Q8 body", index);
+        expect((kernels.gemv_q8_0_a8 == portable.gemv_q8_0_a8) == (expected == Isa::scalar), "Q8 pointer", index);
+        expect((kernels.rmsnorm_f32 != portable.rmsnorm_f32) == neon, "masked RMSNorm", index);
+        expect(!kernels.q8_dotprod || (neon && fixture.caps.dotprod && host.dotprod), "masked SDOT", index);
+        if (neon && fixture.caps.dotprod) {
+            const auto baseline = select(Caps{.neon = true});
+            expect((kernels.gemv_q8_0_a8 != baseline.gemv_q8_0_a8) == kernels.q8_dotprod, "separate SDOT body", index);
+        }
+        expect(kernels.quantize_a8 == portable.quantize_a8, "shared A8", index);
         std::mt19937 rng(351U);
+        test_signed_extremes(kernels);
         test_q8_0(kernels, rng, 64, 5, 2);
         test_invalid_widths(kernels);
         test_norm(kernels, rng, 513, 2);
@@ -273,21 +334,41 @@ void test_isa_dispatch() {
 }  // namespace
 
 int main() {
+    test_checksums();
     test_retained_selection();
     test_isa_dispatch();
     std::mt19937 rng(1112U);
     const auto host = strix::cpu::caps();
     const auto& selected = strix::cpu::select(host);
-    std::printf("cpu backend: capability level %s, portable operators (avx2=%d avx512f=%d vnni=%d amx=%d neon=%d sve=%d)\n",
-                strix::cpu::isa_name(selected.isa), host.avx2, host.avx512f, host.avx512vnni, host.amx_int8,
-                host.neon, host.sve);
+    std::printf("cpu backend: Q8=%s%s RMSNorm=%s A8=scalar (avx_vnni=%d avx512vnni=%d dotprod=%d)\n",
+                strix::cpu::isa_name(selected.q8_isa), selected.q8_dotprod ? "+dotprod" : "",
+                strix::cpu::isa_name(selected.norm_isa),
+                host.avx_vnni, host.avx512vnni, host.dotprod);
+    if ((host.avx2 && host.fma) || host.neon)
+        expect(selected.rmsnorm_f32 != strix::cpu::reference_kernels().rmsnorm_f32, "RMSNorm SIMD", 0);
     for (const auto* k : {&strix::cpu::reference_kernels(), &selected}) {
         test_invalid_widths(*k);
         test_product_order(*k);
+        test_signed_extremes(*k);
         test_padded_tiny_subnormal(*k);
         test_q8_0(*k, rng, 32, 5, 1);
         test_q8_0(*k, rng, 2048, 64, 3);
         test_q8_0(*k, rng, 7168 + 32, 17, 2);  // groups not a multiple of the lane count
+    }
+    for (const auto variant : {strix::cpu::Q8Variant::i8mm, strix::cpu::Q8Variant::sve}) {
+        expect(!strix::cpu::q8_variant({}, variant), "optional Q8 obeys empty mask", 0);
+        const auto fn = strix::cpu::q8_variant(host, variant);
+        if (!fn) continue;
+        const bool sve = variant == strix::cpu::Q8Variant::sve;
+        expect(sve ? host.sve && host.sve_bits : host.neon && host.i8mm, "optional Q8 hardware guard", 0);
+        expect(fn != selected.gemv_q8_0_a8, "optional Q8 is explicit", 0);
+        auto trial = selected;
+        trial.gemv_q8_0_a8 = fn;
+        test_invalid_widths(trial);
+        test_signed_extremes(trial);
+        test_padded_tiny_subnormal(trial);
+        for (const auto k : {32U, 1024U, 1056U, 7168U}) test_q8_0(trial, rng, k, 7, 5);
+        std::printf("explicit Q8 %s checked\n", sve ? "SVE" : "I8MM");
     }
     test_norm(selected, rng, 96, 3);
     for (const unsigned n : {1U, 127U, 128U, 129U, 511U, 512U, 513U}) test_norm(selected, rng, n, 2);

@@ -1,6 +1,8 @@
 // Scalar, exact reference of the CPU backend. It is the oracle every ISA specialisation must match
 // bit for bit; it is written for the declared operation order, not for speed.
 #include "cpu/core/backend.hpp"
+#include "cpu/core/rot_lut_product.hpp"
+#include "core/iu4r.hpp"
 #include "cpu/weight/source.hpp"
 #include "core/integer_math.hpp"
 #include "strix/core/a8g32.hpp"
@@ -88,9 +90,48 @@ void ref_rmsnorm_f32(const float* x, const float* w, unsigned n, float eps, floa
     }
 }
 
+struct ScalarLut {
+    const std::int8_t* levels;
+    explicit ScalarLut(const std::int8_t* table) : levels(table) {}
+    template <unsigned Bits>
+    auto load(const std::uint8_t* tile, unsigned g) const {
+        std::array<std::int8_t, weight::rot_lut::kGroup> group{};
+        for (unsigned i = 0; i < group.size(); ++i)
+            group[i] = levels[weight::rot_lut::Storage<Bits>::code(tile, g * weight::rot_lut::kGroup + i)];
+        return group;
+    }
+    static int dot(const auto& group, const std::int8_t* x) {
+        int sum = 0;
+        for (unsigned i = 0; i < group.size(); ++i) sum += group[i] * x[i];
+        return sum;
+    }
+};
+
 constexpr Kernels kReference{Isa::scalar, &ref_quantize_a8, &ref_gemv_q8_0_a8, &ref_rmsnorm_f32};
 
 }  // namespace
+
+void scalar_rot_lut(const weight::rot_lut::PackMatrix& w, const weight::rot_lut::ActivationPack& a,
+                    std::span<float> out) {
+    detail::rot_lut_product<ScalarLut>(w, a, out);
+}
+
+void prepare_rot_lut(std::span<const float> input, std::size_t width, weight::rot_lut::ActivationPack& pack) {
+    using namespace weight::rot_lut;
+    static_assert(kTile == core::iu4r::kBlock);
+    if (!admits(width) || input.size() % width || input.empty() || input.size() / width > 64)
+        throw std::invalid_argument("CPU rot-lut: invalid activation shape");
+    pack.codes.resize(input.size());
+    pack.scales.resize(input.size() / kTile);
+    pack.rows = input.size() / width;
+    pack.columns = width;
+    std::array<float, kTile> block;
+    for (std::size_t i = 0; i < input.size(); i += kTile) {
+        std::copy_n(input.data() + i, kTile, block.data());
+        core::iu4r::rotate256(block.data());
+        pack.scales[i / kTile] = pack_activation_block(block.data(), pack.codes.data() + i);
+    }
+}
 
 const Kernels& reference_kernels() noexcept { return kReference; }
 
