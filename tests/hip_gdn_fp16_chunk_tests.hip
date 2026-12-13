@@ -465,6 +465,72 @@ void case_b16(const std::string& name, const Problem& p, std::uint32_t split) {
     std::printf("%-34s BF16-row route == FP32-row route checked\n", name.c_str());
 }
 
+// The engine's projection tile epilogue (GdnInputConvTileSite: gdn_fp16_chunk::projection_conv_tile with the
+// projection's 128-row, 128-column, 256-thread tile) on the fixture's BF16 q | k | v rows: one tile of one head per
+// workgroup, staged into LDS as the projection stages its rounded accumulators (rows past the count are not staged).
+__global__ __launch_bounds__(256) void projection_tile_kernel(const std::uint16_t* x16, std::uint64_t x16_stride,
+    std::uint32_t count, gdn_fp16_chunk::Scratch scratch, std::uint16_t* edges, std::uint64_t edge_stride,
+    const void* weights, SmallWeightKind kind, std::uint32_t key_heads, float epsilon) {
+    namespace tile = gdn_fp16_chunk::projection_tile;
+    constexpr unsigned cols = gdn_fp16_chunk::kD;
+    __shared__ std::uint16_t image[tile::rows * cols];
+    const unsigned first = blockIdx.x * tile::rows, col0 = blockIdx.y * cols;
+    for (unsigned i = threadIdx.x; i < tile::rows * cols; i += 256U)
+        if (first + i / cols < count) image[i] = x16[std::uint64_t{first + i / cols} * x16_stride + col0 + i % cols];
+    __syncthreads();
+    gdn_fp16_chunk::projection_conv_tile<cols, 256U>(image, first, col0, count, scratch, edges, edge_stride, weights, kind,
+        key_heads, epsilon);
+}
+
+// STRIX_QPF2K_GDN_PROJECTION_CONV: the projection tile convolves every row past a tile's first three into the scratch
+// and publishes the tile edges; preparation convolves the first three rows of each tile from the edges (the preceding
+// tile's tail, or the saved history for the first tile), the scan reads z alone and the history commit reads the edges.
+// Bit for bit the BF16-row route (normed rows, state, conv history) at every tile border and tail. The scratch and the
+// edges are poisoned first, so a row neither side stores, or an edge read before it is written, cannot pass.
+void case_projected(const std::string& name, const Problem& p) {
+    namespace tile = gdn_fp16_chunk::projection_tile;
+    Device a(p), b(p);
+    a.make_x16(p);
+    a.run(p, 0U, p.count, true);
+    const std::uint64_t xw = p.g.conv + p.g.vw;
+    std::vector<std::uint16_t> qkv(std::size_t{p.count} * xw), z(std::size_t{p.count} * p.g.vw);
+    for (std::uint32_t r = 0; r < p.count; ++r)
+        for (std::uint64_t i = 0; i < xw; ++i) {
+            const auto bits = bf16_bits(p.rows[std::size_t{r} * p.g.stride + i]);
+            qkv[r * xw + i] = bits;
+            if (i >= p.g.conv) z[r * p.g.vw + (i - p.g.conv)] = bits;
+        }
+    std::uint16_t *qkv16 = nullptr, *z16 = nullptr, *edges = nullptr;
+    const std::uint64_t edge_elements = std::uint64_t{tile::count(p.count)} * tile::slots * p.g.conv;
+    ck(hipMalloc(&qkv16, qkv.size() * 2U), "projected rows"); ck(hipMalloc(&z16, z.size() * 2U), "projected z");
+    ck(hipMalloc(&edges, edge_elements * 2U), "projected edges");
+    ck(hipMemcpy(qkv16, qkv.data(), qkv.size() * 2U, hipMemcpyHostToDevice), "up projected rows");
+    ck(hipMemcpy(z16, z.data(), z.size() * 2U, hipMemcpyHostToDevice), "up projected z");
+    ck(hipMemset(edges, 0xff, edge_elements * 2U), "poison edges");
+    // The route's own scratch (persistent per stream and slot, as the engine's projection binds it).
+    const unsigned geometry = gdn_fp16_chunk::chunk_rows();
+    const auto bytes = gdn_fp16_chunk::scratch_bytes(p.count, p.g.kh, p.g.vh, geometry);
+    void* base = gdn_fp16_chunk::persistent_scratch(nullptr, bytes);
+    ck(hipMemset(base, 0xa5, bytes), "poison scratch");
+    const auto scratch = gdn_fp16_chunk::scratch_view(base, p.count, p.g.kh, p.g.vh, geometry);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, projection_tile_kernel, dim3(tile::count(p.count), 2U * p.g.kh + p.g.vh), dim3(256), 0, nullptr,
+        qkv16, xw, p.count, scratch, edges, p.g.conv, b.weights, SmallWeightKind::f32, p.g.kh, kEps);
+    ck(hipGetLastError(), "projection tile launch");
+    const auto go = [&]<GdnRecurrentStorage S>() {
+        launch_gdn_fp16_chunk_conv_fast<S, TestNorm>(b.view, p.count, b.state, b.history, b.weights, SmallWeightKind::f32,
+            p.g.kh, p.g.vh, kEps, nullptr, TestNorm{b.view, b.norm, kNormEps}, z16, p.g.vw, 0U, edges);
+    };
+    if (p.vk) go.template operator()<GdnRecurrentStorage::value_key>();
+    else go.template operator()<GdnRecurrentStorage::key_value>();
+    ck(hipDeviceSynchronize(), "projected route");
+    const auto oa = a.read(p), ob = b.read(p);
+    const auto same = [](const auto& x, const auto& y) { return std::memcmp(x.data(), y.data(), x.size() * sizeof(x[0])) == 0; };
+    expect_true(same(oa.rows, ob.rows) && same(oa.state, ob.state) && same(oa.history, ob.history),
+        name + " projection-tile convolution == BF16-row route");
+    (void)hipFree(qkv16); (void)hipFree(z16); (void)hipFree(edges);
+    std::printf("%-34s projection-tile convolution == BF16-row route checked\n", name.c_str());
+}
+
 // Geometry changes must preserve convolution operands and metadata exactly; only T/P may change in rev 3.
 void case_prep(const std::string& name, const Problem& p, bool b16, bool fallback = false) {
     Device d(p);
@@ -618,6 +684,9 @@ int main(int argc, char** argv) {
                 case_screen("c64 reset and tiny decay", p);
                 case_bitwise("c64 split", p, 128U);
                 case_b16("c64 BF16 input", p, 64U);
+                case_projected("c64 projected", p);
+                for (const std::uint32_t t : {1U, 3U, 4U, 5U, 128U, 131U, 132U, 255U, 385U})
+                    case_projected("c64 projected len " + std::to_string(t), make_problem(t, 2U, 4U, vk, 300U + t));
             }
             case_screen("c64 Qwen4 heads", make_problem(1000U, 16U, 32U, false, 89U));
             case_bf16_state(make_problem(137U, 4U, 12U, false, 27U));
@@ -638,6 +707,11 @@ int main(int argc, char** argv) {
         case_b16("b16 16/48 vk", make_problem(333U, 16U, 48U, true, 23U), 160U);
         case_b16("b16 4/12 kv", make_problem(97U, 4U, 12U, false, 24U), 64U);
         case_bf16_state(make_problem(97U, 4U, 12U, false, 27U));
+        // Tile borders (128 rows) and tails: a tile of 1 .. 6 rows, a full tile, carries into a tile of 1 .. 4 rows.
+        for (const bool vk : {false, true})
+            for (const std::uint32_t t : {1U, 2U, 3U, 4U, 6U, 33U, 127U, 128U, 129U, 130U, 131U, 132U, 256U, 291U, 385U})
+                case_projected(std::string("projected len ") + std::to_string(t) + (vk ? " 4/12 vk" : " 4/12 kv"),
+                    make_problem(t, 4U, 12U, vk, 400U + t, {0U, 127U, 128U}, {2U, 130U}));
         for (const bool vk : {false, true})
             for (const std::uint32_t cut : {1U, 15U, 31U, 33U, 47U, 64U, 100U, 255U})
                 case_open_tail(std::string("open tail 4/12") + (vk ? " vk" : " kv"), make_problem(300U, 4U, 12U, vk, 30U + cut), cut);

@@ -84,8 +84,20 @@ revision bound the image to the twelve-head form only: on a 16 / 2 model the def
 attend is the eight-head form, the request was silently ignored there, and a bitwise comparison
 of the two arms compared the row attend with itself.
 
-The eight-row ordered tile (`qsa_attend_tr8`), the FP16 shadow attend, int8 KV and the
-single-group launch (groups of fewer than 64 rows, an inactive attend batch) keep the row source.
+The eight-row ordered tile (`qsa_attend_tr8`, `strix::QsaAttendEightRowTile`) also takes the
+image: `attend_tiled_order_kernel<64, 8, 4, Kv>` is the eight-row row attend's body, grid
+(groups x 8 tiles x KV heads, always group-major) and 384 threads with the image loaders, so its
+bits are the `qsa-tr8-v1` bits (BF16 image) or their composition with `qsa-kvf16v-v1` (FP16 V). One
+chunk's K and V tiles then serve eight prompt rows instead of four. The plan's static LDS is
+41,540 bytes for four wave pairs (37,444 for two), against the 64 KiB limit; the image adds no LDS
+and the loaders hold the same registers as the row loaders. Both switches must be set:
+`STRIX_PREFILL_QSA_ATTEND_TR8=1` (eight-head batched route, mask bit 6, one split, no union cap)
+and `STRIX_QSA_ATTEND_KV_TILED=1`; `STRIX_QSA_ATTEND_KV_TILED=0` is the same tile on the rows.
+A tile height other than four or eight declines with `the attend tile height has no block-tiled
+loader form`.
+
+The FP16 shadow attend, int8 KV and the single-group launch (groups of fewer than 64 rows, an
+inactive attend batch) keep the row source.
 The active launch prints `qpf2k qsa attend kv source ... active (... grid, N query heads per
 workgroup)`. A batch that was asked for the image and runs a form that does not read it records
 one `strix-decline/v1 lever=STRIX_QSA_ATTEND_KV_TILED` (or `STRIX_PREFILL_QSA_KV_F16V`) line with
@@ -108,8 +120,15 @@ kv tiled launches` counts the batches that took the image and those that did not
   launch policy (requested source, memory admission, no fallback for the FP16-V identity);
 - dispatch: every model described in `include/strix/qsa_shape.hpp` takes the image on its default
   batched attend under the default `STRIX_QPF2K_QSA_MASK`; Qwen4-35B-A3B (16 / 2 x 256) resolves
-  two wave pairs, grid (16 tiles per group, 2 KV heads), 256 threads; the eight-row tile, the
-  shadow attend and a partial head group decline with a reason.
+  two wave pairs, grid (16 tiles per group, 2 KV heads), 256 threads; the shadow attend and a
+  partial head group decline with a reason;
+- eight-row tile: Qwen4 takes the image with four wave pairs, 384 threads, ys = KV heads and the
+  group-major grid under every mask; the eight-row tile on a non-eight-head model, other tile
+  heights, the shadow attend and malformed head counts decline by name; the LDS bytes per wave-pair
+  count; the grid runs every (group, tile, KV head) once and the wave pairs cover every (row, query
+  head) once; the loaders stage every K word and V task once; and the chunks of random eight-row
+  unions (tile visible prefix = the largest of the eight rows, padding past it) stage the row
+  source's tiles bit for bit (BF16) or differ only outside the binary16 normals (FP16 V).
 
 The host model of the loader conversion is round toward zero with saturation at 65504. The device
 equality of `tiled_bf16` rests on the same `bf16x2_to_f16x2` being applied to the same BF16 words;
@@ -118,8 +137,12 @@ it still needs the device comparison below.
 ## Device qualification (pending)
 
 1. Compile the launcher and `tests/qsa_flash_prod.inc` users for gfx1151; read the generated code
-   of `attend_tiled_multi_kernel`, `attend_tiled_order_kernel` (wave pairs 2 and 3) and
-   `kv_tile_kernel` (registers, spills, LDS) against `attend_multi_kernel`.
+   of `attend_tiled_multi_kernel`, `attend_tiled_order_kernel` (wave pairs 2 and 3, and the
+   eight-row `<64, 8, 4>` against `attend_order_kernel<64, 8, 4>`) and `kv_tile_kernel` (registers,
+   spills, LDS) against `attend_multi_kernel`.
+   Eight-row arm: `STRIX_PREFILL_QSA_ATTEND_TR8=1` with `STRIX_QSA_ATTEND_KV_TILED=1` against `=0`
+   must be bitwise and its log must carry `qpf2k qsa attend ordered TR=8 active (... kv source
+   block-tiled BF16 image ...)`.
 2. `STRIX_QSA_ATTEND_KV_TILED=1` against `0`: last-row logits and state digests bitwise at 32K,
    131K and 262K, on a run whose log carries the `... active` line. A comparison without that line
    is not evidence (the 16 / 2 comparison made before the eight-head binding was such a run).
