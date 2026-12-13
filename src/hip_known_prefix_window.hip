@@ -197,6 +197,7 @@ ExecutionBindingRequest binding_request(const HipLauncherCatalogConfig& config) 
     ExecutionBindingRequest request;
     request.minimum_qualification = kernels::QualificationStatus::experimental;
     request.device_graph_inputs = config.enable_device_graph_inputs;
+    request.moe_expansion = config.moe_expansion;
     request.prefetch_q8_lm_head = config.prefetch_q8_lm_head;
     request.wave8_q8_lm_head = config.wave8_q8_lm_head;
     request.wave8_q8_gdn_input = config.wave8_q8_gdn_input;
@@ -361,6 +362,9 @@ struct HipKnownPrefixWindow::Impl {
           allowed_folds(known_window_folds_for_route(serial_rows_required,{true,true,true})),
           config(std::move(config_source)), resources(serial_resources),
           scratch(memory), scope(native_scope), routed_workspace(std::move(union_workspace)) {
+        if (serial.moe_expansion != config.moe_expansion ||
+            window.geometry != KnownWindowGeometry::of(model, serial.moe_expansion))
+            throw std::invalid_argument("known-window target geometry or MoE expansion differs from its catalog");
         require_qwen_rotary_device_payload(model.rotary_identity(),model.qwen_rotary_table.get());
         if(model.qwen_rotary_table) validate_qwen_rotary_reader(*model.qwen_rotary_table,scope.stream);
         scope.gsq_model = resources.model_manifest && qpf2k::has_gsq_gate(*resources.model_manifest);
@@ -523,7 +527,7 @@ struct HipKnownPrefixWindow::Impl {
             throw std::invalid_argument("known prefill union rows must be a multiple of 8 within T");
         auto& slot = prefill_union_workspace[rows];
         if (slot.owner) return slot;
-        const auto bytes = q51_known_rows::prefill_scratch_bytes(rows, u32(model.num_experts), u32(model.num_experts_per_token));
+        const auto bytes = q51_known_rows::prefill_scratch_bytes(rows, routed_config.expert_count, routed_config.top_k);
         if (lazy_prefill_csr) {
             // Deferred summary copies precede the next block on scope.stream.
             // The view shares the slab but keeps the identity of an eager slot of these rows.
@@ -1642,7 +1646,7 @@ struct HipKnownPrefixWindow::Impl {
             routed_config.prompt_kquant_wmma);
         if(moe_rows == KnownPrefillMoeRows::a8_csr) {
             prefill_csr_bytes = q51_known_rows::prefill_scratch_bytes(prefill->logical_rows,
-                u32(model.num_experts), u32(model.num_experts_per_token));
+                routed_config.expert_count, routed_config.top_k);
             static const bool lazy = envcfg::flag("STRIX_HIP_PREFILL_CSR_ARENA", false, EnvFlagMatch::exact);
             lazy_prefill_csr = lazy;
             if (!lazy_prefill_csr) prepare_prefill_union();
@@ -1785,15 +1789,15 @@ struct HipKnownPrefixWindow::Impl {
             !config.q51_slot_parallel_down)) || !config.deferred_moe_status || !routed_workspace.owner ||
             workspace.execution_identity!=execution_identity() ||
             !workspace.arena_base || workspace.arena_base%256U || !workspace.allocation_generation ||
-            workspace.arena_bytes!=q51_known_rows::required_scratch_bytes(window.logical_rows,
-                u32(model.num_experts),u32(model.num_experts_per_token)) ||
+            workspace.arena_bytes!=window.routed_union_workspace_bytes() ||
             workspace.arena_bytes>std::numeric_limits<std::uintptr_t>::max()-workspace.arena_base)
             throw std::invalid_argument("known-window routed union requires its exact retained extra workspace and configured serial policy");
         status_disjoint(workspace.arena_base,workspace.arena_bytes);
         routed_config.hidden_size=u32(model.hidden_size);
         routed_config.intermediate_size=u32(model.moe_intermediate_size);
         routed_config.expert_count=u32(model.num_experts);
-        routed_config.top_k=u32(model.num_experts_per_token);
+        routed_config.top_k=u32(window.geometry.top_k);
+        routed_config.expansion=config.moe_expansion;
         routed_config.activation=config.activation;
         routed_config.q4k_a8g32_gate_up=config.q4k_a8g32_gate_up;
         routed_config.batched_slot_activation=config.batched_moe_activation;
@@ -2137,7 +2141,8 @@ struct HipKnownPrefixWindow::Impl {
     }
     void setup_router_elementwise_rows() {
         route_config.hidden_size=u32(model.hidden_size); route_config.expert_count=u32(model.num_experts);
-        route_config.top_k=u32(model.num_experts_per_token); route_config.activation=config.activation;
+        route_config.top_k=u32(window.geometry.top_k); route_config.activation=config.activation;
+        route_config.expansion=config.moe_expansion;
         route_config.normalize_selected=model.norm_topk_probability;
         route_config.parallel_projection=config.parallel_moe_router; route_config.staged_logits=config.staged_moe_router_logits;
         route_config.ranked_topk=config.ranked_moe_router_topk; route_config.wave_topk=config.wave_moe_router_topk;
@@ -2299,11 +2304,11 @@ struct HipKnownPrefixWindow::Impl {
         if(full_prefill_union()) {
             // One CSR over all T rows: histogram buckets saturate at 8, batches hold <= 64 assignments.
             const auto& s=pending_union_summary;
-            const auto assignments=prefill_rows_done*u32(model.num_experts_per_token);
+            const auto assignments=prefill_rows_done*routed_config.top_k;
             std::uint64_t experts=0,batches=0;
             for(std::uint32_t i=0;i<8U;++i){experts+=s.rows_per_expert_histogram[i];batches+=s.batch_size_histogram[i];}
             // RoutePrune plans the kept assignments only: at least the best one of every row, at most all of them.
-            const bool pruned=moe_core::route_prune_for_top_k(prefill_route_prune_active(),u32(model.num_experts_per_token)).active();
+            const bool pruned=moe_core::route_prune_for_top_k(prefill_route_prune_active(),routed_config.top_k).active();
             const bool planned=pruned ? s.assignments>=prefill_rows_done && s.assignments<=assignments : s.assignments==assignments;
             if(s.status || s.version!=1U || s.logical_rows!=prefill_rows_done || !planned ||
                 !s.touched || s.touched>assignments || s.touched>model.num_experts ||
@@ -2315,7 +2320,7 @@ struct HipKnownPrefixWindow::Impl {
         } else if(window.routed_expert_union_steps && !cohort_member) {
             const auto& s=pending_union_summary;
             const auto union_rows=active_rows?active_rows:window.logical_rows;
-            const auto assignments=union_rows*u32(model.num_experts_per_token);
+            const auto assignments=union_rows*routed_config.top_k;
             std::uint64_t experts=0,batches=0,batch_assignments=0,unique_row_assignments=0;
             for(std::uint32_t i=0;i<8U;++i) {
                 experts+=s.rows_per_expert_histogram[i];
@@ -2748,6 +2753,7 @@ struct HipKnownPrefixWindow::Impl {
     // first condition that keeps them per chunk owner (a step wider than one owner then runs them once per member).
     // The wide-step planner adds the grouped / listed-wide gate; the union of owner-width chunks does not need it.
     static const char* moe_union_gap(const HipMoeExpertsLauncherConfig& lead, const HipMoeExpertsLauncherConfig& c) {
+        if (lead.top_k != c.top_k || lead.expansion != c.expansion) return "moe: target width or scaling differs";
         const bool exact = known_window_exact_batch_enabled() && moe_exact_window_rows_profile(lead);
         if (exact) {
             if (!c.wave_rows || !moe_exact_window_rows_profile(c)) return "moe: exact union needs the wave rows profile";
@@ -3687,7 +3693,7 @@ struct HipKnownPrefixWindow::Impl {
                 } catch(...) {run.fail();throw;}
                 return run.publish();
             };
-            const bool graph=resident && spec::mtp_window_graph_enabled() && !hooks.before_step &&
+            const bool graph=resident && !config.moe_expansion.active() && spec::mtp_window_graph_enabled() && !hooks.before_step &&
                 !resources.qsa_committed_pool && !qsa_config.window_pool && !ple_window;
             const bool paired=pair_execution && capture && !prefill;
             auto result=(graph || paired) ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,

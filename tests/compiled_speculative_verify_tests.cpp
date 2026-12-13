@@ -14,6 +14,7 @@
 #include "strix/runtime_launchers.hpp"
 #include "strix/spec/verify/speculative_verify_runtime.hpp"
 #include "strix/known_prefix_prefill.hpp"
+#include "strix/q51_known_rows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -144,19 +145,22 @@ bool hyper_op(strix::SerialOp op) {
 // Routed experts of the union fixture: 0 = float profile with Q4_K/Q5_1 on every
 // layer, 1 = float profile id over the canonical census formats, 2 = A8 profile.
 unsigned routed_fixture_profile = 0U;
-// Down type of the exact grouped routed fixture: 14 (Q6_K, the UD pack) or 7 (Q5_1, the Q4_K file).
-std::uint32_t exact_grouped_fixture_down = 14U;
+struct ExactExpertTypes {
+    std::uint32_t gate_up = 12U, down = 14U;
+};
 KnownFixture make_known_fixture(const strix::ModelContract& model, std::uint32_t gate_type = 8U,
     bool routed_union = false, bool hyper = false, bool qsa = false, std::uint32_t indexer_type = 8U,
-    std::uint32_t head_type = 0xffffffffU, bool exact_grouped = false) {
+    std::uint32_t head_type = 0xffffffffU, bool exact_grouped = false, strix::moe::Expansion expansion = {},
+    ExactExpertTypes experts = {}) {
     KnownFixture fixture;
-    const auto geometry = strix::KnownWindowGeometry::of(model);
+    const auto geometry = strix::KnownWindowGeometry::of(model, expansion);
+    fixture.serial.moe_expansion = expansion;
     fixture.serial.execution = strix::build_serial_decode_execution_plan(model);
-    fixture.serial.io = strix::build_serial_execution_io_plan(fixture.serial.execution);
+    fixture.serial.io = strix::build_serial_execution_io_plan(fixture.serial.execution, expansion.active());
     strix::ExecutionBufferRequest buffers;
-    buffers.q4k_a8g32_gate_up = true;
-    buffers.grouped_exact_q51_down = true;
-    buffers.q51_slot_parallel_down = true;
+    buffers.moe_expansion = expansion;
+    buffers.parallel_moe_router = buffers.moe_route_validation = buffers.moe_wave_rows = expansion.active();
+    buffers.q4k_a8g32_gate_up = buffers.grouped_exact_q51_down = buffers.q51_slot_parallel_down = !expansion.active();
     fixture.serial.arena = strix::build_serial_execution_arena_plan(model, buffers,
         fixture.serial.execution, fixture.serial.io);
     fixture.serial.execution_identity = 0x51515231;
@@ -204,6 +208,10 @@ KnownFixture make_known_fixture(const strix::ModelContract& model, std::uint32_t
             tensor("ffn_up_shexp.weight", {geometry.hidden,geometry.shared_intermediate}, 8);
             tensor("ffn_down_shexp.weight", {geometry.shared_intermediate,geometry.hidden}, 8);
             tensor("ffn_gate_inp_shexp.weight", {geometry.hidden}, 0);
+        } else if(step.op==strix::SerialOp::moe_route && expansion.active()) {
+            binding.kernel_id = "hip.moe_route.bf16.h" + std::to_string(geometry.hidden) + ".e" +
+                std::to_string(geometry.experts) + ".k" + std::to_string(geometry.top_k) +
+                strix::moe::expansion_kernel_tag(expansion) + ".r1.c1.wave.parallel";
         } else if(step.op==strix::SerialOp::moe_experts && routed_union) {
             binding.kernel_id=exact_grouped ? geometry.moe_experts_base() + ".deferred-status-v1" :
                 routed_fixture_profile==2U ?
@@ -214,11 +222,11 @@ KnownFixture make_known_fixture(const strix::ModelContract& model, std::uint32_t
             const auto layer=step.layer.value_or(0U);
             const bool census=routed_fixture_profile!=0U;
             const bool q80=census && (layer==2U || layer==4U || layer==30U || layer==46U || layer==47U);
-            const std::uint32_t gate=census && layer==2U ? 13U : 12U;
+            const std::uint32_t gate=exact_grouped ? experts.gate_up : census && layer==2U ? 13U : 12U;
             tensor("ffn_gate_exps.weight",{geometry.hidden,geometry.moe_intermediate,geometry.experts},gate);
             tensor("ffn_up_exps.weight",{geometry.hidden,geometry.moe_intermediate,geometry.experts},gate);
             tensor("ffn_down_exps.weight",{geometry.moe_intermediate,geometry.hidden,geometry.experts},
-                exact_grouped ? exact_grouped_fixture_down : q80 ? 8U : 7U);
+                exact_grouped ? experts.down : q80 ? 8U : 7U);
         } else if (step.op == strix::SerialOp::gated_delta_net) {
             strix::HipGdnLauncherConfig gdn;
             gdn.model = model;
@@ -226,11 +234,11 @@ KnownFixture make_known_fixture(const strix::ModelContract& model, std::uint32_t
             gdn.wave8_q8_input_projections = gdn.wave8_q8_output_projection = true;
             gdn.virtual_q8_output_projection = true;
             binding.kernel_id = strix::hip_gdn_identity::kernel_id({}, gdn);
-            tensor("attn_qkv.weight", {2560,10240}, 8);
-            tensor("attn_gate.weight", {2560,6144}, 8);
-            tensor("ssm_beta.weight", {2560,48}, gate_type);
-            tensor("ssm_alpha.weight", {2560,48}, gate_type);
-            tensor("ssm_out.weight", {6144,2560}, 8);
+            tensor("attn_qkv.weight", {geometry.hidden, geometry.gdn_qkv_rows()}, 8);
+            tensor("attn_gate.weight", {geometry.hidden, geometry.gdn_value_width()}, 8);
+            tensor("ssm_beta.weight", {geometry.hidden, geometry.gdn_value_heads}, gate_type);
+            tensor("ssm_alpha.weight", {geometry.hidden, geometry.gdn_value_heads}, gate_type);
+            tensor("ssm_out.weight", {geometry.gdn_value_width(), geometry.hidden}, 8);
         } else if(step.op==strix::SerialOp::indexed_attention && qsa) {
             binding.kernel_id="hip.indexed_attention.bf16.h2560.q24x256.kv2.idx4x128.b2048.r1.c1.scalar"
                 ".wave8-q8-qsa-output-v1.prefetch8.virtual256.q8-qsa-in";
@@ -1813,6 +1821,52 @@ void known_window_trellis_profile_tests(const strix::ModelContract& model) {
     }
 }
 
+void expanded_moe_window_tests() {
+    const auto model = strix::ModelContract::qwen4_35b_a3b();
+    struct Case { std::uint32_t k; ExactExpertTypes experts; };
+    for (const auto& [k, experts] : {Case{10U, {13U, 14U}}, Case{12U, {12U, 7U}},
+                                     Case{12U, {12U, 12U}}, Case{16U, {8U, 8U}}}) {
+        const auto plan = strix::moe::resolve_expansion(model.num_experts_per_token, k, model.num_experts,
+                                                        strix::moe::NormScale::eq4);
+        const auto f = make_known_fixture(model, 0U, true, false, false, 8U, 0xffffffffU, true, plan, experts);
+        for (const auto rows : {2U, 4U, 8U}) {
+            strix::KnownWindowRequest request{true, true, true, rows, true};
+            request.router_rows = true;
+            request.deferred_gdn = request.rows_ple = true;
+            auto window = strix::compile_known_prefix_window(model, f.serial, f.manifest, f.access, request);
+            expect(window.geometry.top_k == k && window.geometry.expansion == plan &&
+                window.router_rows_steps == model.hidden_layers && window.routed_expert_union_steps == model.hidden_layers &&
+                window.routed_union_workspace_bytes() == strix::q51_known_rows::required_scratch_bytes(rows, 256U, k) &&
+                window.logit_row_indices.size() == rows && model.num_experts_per_token == 8U,
+                "expanded target windows promote the router and exact union at every layer");
+            for (const auto& row : window.row_plan)
+                expect(row.moe_expansion == plan, "each cloned target row keeps the serial policy");
+            const auto reject = [&] {
+                try { strix::validate_compiled_known_prefix_window(window, f.serial); }
+                catch (const std::invalid_argument&) { return true; }
+                return false;
+            };
+            window.row_plan.back().moe_expansion.scale = strix::moe::NormScale::none;
+            expect(reject(), "verify cannot commit a row with another scaling policy");
+            window.row_plan.back().moe_expansion = plan;
+            window.geometry.top_k = 8U;
+            expect(reject(), "verify cannot use a trained-width arena with expanded experts");
+        }
+        strix::KnownPrefillRequest request;
+        request.logical_rows = 48U;
+        request.r2_shared_expert = request.routed_expert_union = request.router_rows = request.exact_grouped_moe = true;
+        request.workspace_budget_bytes = request.host_metadata_payload_budget_bytes = 1ULL << 30U;
+        request.compact_prefill_storage_built = true;
+        const auto prompt = strix::compile_known_prefix_prefill(model, f.serial, f.manifest, f.access, request);
+        strix::validate_compiled_known_prefix_prefill(prompt, f.serial);
+        const strix::moe_core::ExactGroupedGeometry grouped{model.hidden_size, model.moe_intermediate_size, model.num_experts, k};
+        expect(prompt.tile8.geometry.expansion == plan && prompt.tile8.router_rows_steps == model.hidden_layers &&
+            prompt.tile8.routed_expert_union_steps == model.hidden_layers && !prompt.a8_envelope_union &&
+            prompt.exact_grouped_moe == grouped.fit(request.logical_rows, UINT64_MAX),
+            "tiled exact prompt reserves all expanded expert slots");
+    }
+}
+
 void grouped_moe_prefill_budget_tests() {
     const auto model = strix::ModelContract::qwen4_35b_a3b();
     const auto fixture = make_known_fixture(model, 0U, true, false, false, 8U, 0xffffffffU, true);
@@ -1850,9 +1904,7 @@ void grouped_moe_prefill_budget_tests() {
     expect(rejected, "grouped prefill rejects a budget with no space for one grouped row");
     // The Q4_K file (Q4_K gate/up, Q5_1 down): the exact grouped chain owns its union steps too (device-tested kind,
     // moe_exact_grouped_selftest down 7), so its prompt rows leave the per-token serial loop.
-    exact_grouped_fixture_down = 7U;
-    const auto q51_fixture = make_known_fixture(model, 0U, true, false, false, 8U, 0xffffffffU, true);
-    exact_grouped_fixture_down = 14U;
+    const auto q51_fixture = make_known_fixture(model, 0U, true, false, false, 8U, 0xffffffffU, true, {}, {12U, 7U});
     strix::KnownPrefillRequest q51 = request;
     q51.workspace_budget_bytes = 1ULL << 30U;
     q51.exact_grouped_moe = true;
@@ -2976,6 +3028,7 @@ int main() {
     known_window_routed_union_runtime_tests(model);
     known_window_hyper_rows_tests(model);
     known_prefill_issue758_tests(model);
+    expanded_moe_window_tests();
     grouped_moe_prefill_budget_tests();
     known_window_qsa_tests(model);
     known_window_trellis_profile_tests(model);

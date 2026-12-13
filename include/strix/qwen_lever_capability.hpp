@@ -16,6 +16,7 @@
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
+#include "strix/moe/expansion.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 #include "strix/q8_weight_projection_manifest.hpp"
@@ -393,7 +394,7 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
 
 // Trunk tensors only: the MTP layer (layer >= hidden_layers) has its own sidecar admission.
 [[nodiscard]] inline Capability capability(const ModelContract& model, const ModelManifest& manifest,
-    const gguf::FileInfo& info, bool has_a8_runtime, Extensions ext = {}) {
+    const gguf::FileInfo& info, bool has_a8_runtime, Extensions ext = {}, moe::Expansion expansion = {}) {
     Capability c;
     auto& miss = c.first_missing;
     if (const auto error = model.validate(); !error.empty()) {
@@ -461,15 +462,16 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         if (admitted == 0U) throw std::invalid_argument("routed kinds outside the wave set");
     }, miss, "moe-wave-rows");
     // Router: parallel bounds (E <= 512, K <= 16), then the wave contract.
+    const auto top_k = moe::execution_top_k(expansion, model.num_experts_per_token, model.num_experts);
     c.router_parallel = detail::admits([&] {
-        if (model.num_experts == 0 || model.num_experts > 512 || model.num_experts_per_token == 0 ||
-            model.num_experts_per_token > 16 || model.num_experts_per_token > model.num_experts)
+        if (model.num_experts == 0 || model.num_experts > 512 || top_k == 0 ||
+            top_k > moe::kMaxExpandedTopK || top_k > model.num_experts)
             throw std::invalid_argument("parallel router E 1..512, K 1..16");
     }, miss, "router-parallel");
     c.router_wave = c.router_parallel && detail::admits([&] {
         validate_wave_router_model_inputs(info);
         validate_wave_router_manifest(manifest);
-        validate_wave_router_selection_contract(model.num_experts, model.num_experts_per_token, true, false);
+        validate_wave_router_selection_contract(model.num_experts, top_k, true, false);
     }, miss, "router-wave");
     // Q8 projection views: the startup admissions of hip_decode_token_main (single Q8_0 head; >= 1 Q8_0 GDN input).
     c.lm_head_q8 = detail::admits([&] {
@@ -511,7 +513,9 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         miss, "shared-prefetch");
     // A8 routed identity: the runtime's own classification (paired Q4_K/Q5_K gate/up, >= 1 Q4_K layer, H/I/E/K
     // envelope), then the grouped Q5_1 down needs >= 1 Q4_K layer with Q5_1 down and the slot-parallel admission.
-    if (has_a8_runtime) {
+    if (expansion.active()) {
+        if (miss.empty()) miss = "a8-gate-up: expanded MoE requires reference expert arithmetic";
+    } else if (has_a8_runtime) {
         std::string a8_miss;
         moe_q4k_a8::RuntimeLayerClassification layers;
         c.a8_gate_up = detail::admits([&] { layers = moe_q4k_a8::classify_runtime_manifest(model, manifest); },
@@ -577,26 +581,77 @@ inline bool q8_weight_grid(const ManifestTensor* t, std::uint64_t width, std::ui
 inline void require(bool ok, const std::string& what) { if (!ok) throw std::invalid_argument(what); }
 } // namespace detail
 
-[[nodiscard]] inline bool kquant_prompt_triplets(const ModelContract& model, const ModelManifest& manifest) {
-    const auto g = KnownWindowGeometry::of(model);
-    if (g.hidden > moe_q4k_a8::max_hidden || model.moe_intermediate_size > moe_q4k_a8::c1_max_rows ||
-        model.num_experts > moe_q4k_a8::max_experts || model.num_experts_per_token > moe_q4k_a8::c1_max_top_k ||
-        !moe_q4k_a8::kquant_f16_geometry_supported({static_cast<unsigned>(g.hidden),
-            static_cast<unsigned>(model.moe_intermediate_size), static_cast<unsigned>(model.num_experts),
-            static_cast<unsigned>(model.num_experts_per_token)})) return false;
+// Expansion is defined for the trained single softmax plane only. Refuse
+// checkpoint overrides that would require another selector or mixture.
+inline void validate_expansion_inputs(const ModelContract& model, const gguf::FileInfo& info,
+                                      const ModelManifest& manifest) {
+    validate_wave_router_model_inputs(info);
+    validate_wave_router_manifest(manifest);
+    for (const auto& entry : info.metadata) {
+        const auto& key = entry.key;
+        if ((key.ends_with(".expert_weights_norm") && entry.boolean_value != true) ||
+            (key.ends_with(".expert_weights_scale") && entry.floating_value != 1.0) ||
+            (key.ends_with(".expert_gating_func") && entry.string_value != "softmax") ||
+            (key.ends_with(".expert_used_count") && entry.unsigned_value != model.num_experts_per_token) ||
+            (key.ends_with(".expert_count") && entry.unsigned_value != model.num_experts))
+            throw std::invalid_argument("--moe-topk requires the trained normalized softmax router at " + key);
+    }
+    for (const auto& t : manifest.tensors) {
+        if (t.layer && *t.layer >= model.hidden_layers) continue;
+        if ((t.role == TensorRole::moe_router && !t.name.ends_with(".ffn_gate_inp.weight")) ||
+            (t.role == TensorRole::moe_expert && !t.name.ends_with(".ffn_gate_exps.weight") &&
+             !t.name.ends_with(".ffn_up_exps.weight") && !t.name.ends_with(".ffn_down_exps.weight")))
+            throw std::invalid_argument("--moe-topk unsupported additional routing or expert tensor at " + t.name);
+    }
+}
+
+// The prompt envelope and expanded target rows inspect the same checkpoint
+// tensors. The prompt's packed WMMA format and width limits are specific to it.
+[[nodiscard]] inline bool routed_expert_triplets(const ModelContract& model, const ModelManifest& manifest,
+                                                moe::Expansion expansion, std::string* missing = nullptr) {
+    const auto top_k = moe::execution_top_k(expansion, model.num_experts_per_token, model.num_experts);
+    if (!expansion.active() && (model.hidden_size > moe_q4k_a8::max_hidden ||
+        model.moe_intermediate_size > moe_q4k_a8::c1_max_rows || model.num_experts > moe_q4k_a8::max_experts ||
+        top_k > moe_q4k_a8::c1_max_top_k || !moe_q4k_a8::kquant_f16_geometry_supported({
+            static_cast<unsigned>(model.hidden_size), static_cast<unsigned>(model.moe_intermediate_size),
+            static_cast<unsigned>(model.num_experts), static_cast<unsigned>(top_k)}))) return false;
     const detail::ManifestIndex index(manifest);
-    const std::vector<std::uint64_t> gate_shape{g.hidden, model.moe_intermediate_size, model.num_experts};
-    const std::vector<std::uint64_t> down_shape{model.moe_intermediate_size, g.hidden, model.num_experts};
+    const std::vector<std::uint64_t> gate_shape{model.hidden_size, model.moe_intermediate_size, model.num_experts};
+    const std::vector<std::uint64_t> down_shape{model.moe_intermediate_size, model.hidden_size, model.num_experts};
     for (std::uint64_t layer = 0; layer < model.hidden_layers; ++layer) {
         const auto prefix = "blk." + std::to_string(layer) + ".ffn_";
+        if (expansion.active()) {
+            const auto* router = index.find(prefix + "gate_inp.weight");
+            if (!detail::shaped(router, model.hidden_size, model.num_experts) || router->role != TensorRole::moe_router ||
+                (router->ggml_type != 0U && router->ggml_type != 1U && router->ggml_type != 8U && router->ggml_type != 30U)) {
+                if (missing) *missing = prefix + "gate_inp.weight";
+                return false;
+            }
+        }
         const auto* gate = index.find(prefix + "gate_exps.weight");
         const auto* up = index.find(prefix + "up_exps.weight");
         const auto* down = index.find(prefix + "down_exps.weight");
-        if (!gate || !up || !down || gate->dimensions != gate_shape || up->dimensions != gate_shape ||
-            down->dimensions != down_shape || !moe_q4k_a8::kquant_f16_weights_supported(gate->ggml_type, up->ggml_type, down->ggml_type))
+        const auto admitted = [&] {
+            if (!gate || !up || !down || gate->dimensions != gate_shape || up->dimensions != gate_shape ||
+                down->dimensions != down_shape) return false;
+            if (!expansion.active())
+                return moe_q4k_a8::kquant_f16_weights_supported(gate->ggml_type, up->ggml_type, down->ggml_type);
+            // The serial reference and wave-row implementation both handle
+            // Q8_0 or K-quant gate/up and Q5_1, Q8_0 or K-quant down.
+            return gate->role == TensorRole::moe_expert && up->role == TensorRole::moe_expert &&
+                down->role == TensorRole::moe_expert &&
+                moe_core::moe_expanded_triplet(gate->ggml_type, up->ggml_type, down->ggml_type);
+        };
+        if (!admitted()) {
+            if (missing) *missing = prefix + "experts";
             return false;
+        }
     }
     return model.hidden_layers != 0U;
+}
+
+[[nodiscard]] inline bool kquant_prompt_triplets(const ModelContract& model, const ModelManifest& manifest) {
+    return routed_expert_triplets(model, manifest, {});
 }
 
 [[nodiscard]] inline PromptCapability prompt_capability(const ModelContract& model, const ModelManifest& manifest,

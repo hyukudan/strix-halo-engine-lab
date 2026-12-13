@@ -203,12 +203,12 @@ __device__ __forceinline__ void fuse_merge_tail(const FuseArgs& fa,const Prefill
         const unsigned r=fuse_rows[k];
         const float* raw=at(view.rawdots,r);
         const float* w=at(view.route_weights,r);
-        float dots[10];
+        float dots[moe::kMaxExpandedTopK];
 #pragma unroll
-        for(unsigned slot=0;slot<10U;++slot)if(slot<fa.top_k)dots[slot]=fuse_load(raw+static_cast<std::size_t>(slot)*hidden+col);
+        for(unsigned slot=0;slot<moe::kMaxExpandedTopK;++slot)if(slot<fa.top_k)dots[slot]=fuse_load(raw+static_cast<std::size_t>(slot)*hidden+col);
         float current=0.0F;
 #pragma unroll
-        for(unsigned slot=0;slot<10U;++slot)if(slot<fa.top_k) {
+        for(unsigned slot=0;slot<moe::kMaxExpandedTopK;++slot)if(slot<fa.top_k) {
             const float weight=__builtin_bit_cast(float,__builtin_amdgcn_readfirstlane(__builtin_bit_cast(int,w[slot])));
             asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
         }

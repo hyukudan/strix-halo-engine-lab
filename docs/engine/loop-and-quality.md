@@ -59,7 +59,13 @@ run the same program as before, bit for bit.
 
 ## Profile `quality`
 
-`--profile quality` is a base tier plus a loop depth. A model opts in with a preset:
+[MoE top-k expansion](moe-topk-expansion.md) is a separate, explicit
+intervention. On Qwen4-35B-A3B it can supply the width intervention for
+`quality` without a depth schedule. `--loop off` governs depth and
+`--moe-topk off` restores the trained width.
+
+For a depth intervention, `--profile quality` combines a base tier with a loop
+schedule. The model declares a preset.
 
 ```toml
 [presets.quality]
@@ -69,7 +75,7 @@ loop = "auto"     # optional; auto (default) | off | N
 
 - The engine receives `--profile <levers>`. The launcher uses the word `quality` alone and never passes it to a
   native resolver, where some engines have an unrelated column with the same name.
-- `presets.default` can't select `quality`. Without `[presets.quality]` and `[loop]` the profile is refused.
+- `presets.default` can't select `quality`. A depth preset requires both `[presets.quality]` and `[loop]`.
 - Placement and `--all-on` use the base tier.
 - The speed ladder (TURBO >= FAST >= EXACT) doesn't apply. Quality trades speed for accuracy and is judged by a
   quality gate in its declared regime.

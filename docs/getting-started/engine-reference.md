@@ -100,6 +100,10 @@ ninja -C build strix-hip-decode-token
 
 ## Command line
 
+For the optional Qwen4 HIP routed-width experiment, see
+[MoE top-k expansion and Eq. 4 scaling](../engine/moe-topk-expansion.md).
+The default width comes from the model.
+
 EXACT is bit-exact to the engine reference. The omitted profile depends on the
 model, backend and launcher. See [profile defaults by model](../toggles.md#profiles-and-automatic-admission).
 Under `--profile turbo`, qualified TURBO levers turn on automatically in

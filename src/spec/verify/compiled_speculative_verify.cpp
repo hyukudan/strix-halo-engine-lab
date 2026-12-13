@@ -5,8 +5,10 @@
 #include "strix/qsa_input_prefetch.hpp"
 #include "strix/q8_weight_projection_organization.hpp"
 #include "strix/shared_expert_prefetch.hpp"
+#include "strix/moe/wave_rows.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/q51_known_rows.hpp"
 #include "strix/gsq_a8_groups.hpp"
 #include "../../hip/weight/gsq_plan.hpp"
 #include <cstdlib>
@@ -486,12 +488,13 @@ bool known_gdn_id(const KnownWindowGeometry& g, std::string_view id) {
 struct RoutedUnionProfile { bool a8 = false, q5k = false, q80 = false, exact = false; };
 std::optional<RoutedUnionProfile> routed_union_profile(const KnownWindowGeometry& g, std::string_view id) {
     const std::string base=g.moe_experts_base();
+    if(id==base+".deferred-status-v1" || id==base+".batched-slot-activation-v1.deferred-status-v1")
+        return RoutedUnionProfile{false,false,false,true};
+    if (g.expansion.active()) return std::nullopt;
     constexpr std::string_view suffix=".deferred-status-v1.q51-slot-parallel-v1"
         ".grouped-exact-q51-down-v1.q4k-a8g32-gateup-v2";
     if(id==std::string(base)+std::string(suffix) ||
        id==std::string(base)+".batched-slot-activation-v1"+std::string(suffix)) return RoutedUnionProfile{};
-    if(id==std::string(base)+".deferred-status-v1" || id==std::string(base)+".batched-slot-activation-v1.deferred-status-v1")
-        return RoutedUnionProfile{false,false,false,true};
     const auto prefix=std::string(base)+".batched-slot-activation-v1.deferred-status-v1";
     for(const bool q5k:{false,true}) for(const bool q80:{false,true}) {
         if(q5k && !q80) continue; // serial config: Q5_K requires the complete Q5_1/Q8_0 A8 down profile
@@ -579,7 +582,7 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
     const ExecutionStep& step, RoutedUnionProfile profile, bool exact_grouped_moe, bool h32_file = false,
     bool* h32_union = nullptr) {
     bool eligible=true,h32=true;
-    std::uint32_t gate_type=0;
+    std::uint32_t gate_type=0, up_type=0;
     for(const auto suffix:{"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"}) {
         const bool down=std::string_view(suffix)=="ffn_down_exps.weight";
         const auto width=down?g.moe_intermediate:g.hidden, outputs=down?g.hidden:g.moe_intermediate;
@@ -595,9 +598,14 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
             ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type));
         const bool h32_kind=h32_file && type==routed_h32_type && (!gate_type || gate_type==routed_h32_type);
         h32=h32 && h32_kind;
-        const bool admitted=profile.exact ? (exact_grouped_moe ? routed_exact_grouped_kind(type) || h32_kind : wave_kind) :
+        // All three weights of an expanded row must bind the same exact path
+        // as serial decode, including Q4_K down and all-Q8_0 checkpoints.
+        const bool admitted=g.expansion.active() ?
+            profile.exact && (!down || moe_core::moe_expanded_triplet(gate_type,up_type,type)) :
+            profile.exact ? (exact_grouped_moe ? routed_exact_grouped_kind(type) || h32_kind : wave_kind) :
             bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));
-        if(!down) gate_type=type;
+        if(std::string_view(suffix)=="ffn_gate_exps.weight") gate_type=type;
+        else if(!down) up_type=type;
         if(!admitted) {eligible=false;continue;}
         const auto geometry=gguf::tensor_type_geometry(tensor.ggml_type);
         window_require(geometry && geometry->block_elements && width%geometry->block_elements==0,
@@ -773,6 +781,9 @@ constexpr std::uint32_t known_qsa_launches_saved(std::uint32_t rows) { return 6U
 std::pair<std::uint64_t, std::uint64_t> known_window_identities(
     const CompiledKnownPrefixWindow& window, const CompiledSerialExecution& serial) {
     const auto& g = window.geometry;
+    window_require(g.expansion == serial.moe_expansion &&
+        (!g.expansion.active() || g.top_k == moe::execution_top_k(g.expansion, g.expansion.trained_k, g.experts)),
+        "known window MoE geometry differs from the serial target");
     window_require(window.mode.size() == serial.execution.steps.size() &&
         window.r2_variant.size() == window.mode.size(), "known window mode table is incomplete");
     window_require(window.logical_rows==2U || window.logical_rows==4U || window.logical_rows==8U,
@@ -804,6 +815,9 @@ std::pair<std::uint64_t, std::uint64_t> known_window_identities(
     for (std::size_t i = 0; i < window.mode.size(); ++i) {
         const auto& step = serial.execution.steps[i]; const auto& binding = serial.bindings.bindings[i];
         const auto mode = window.mode[i]; const auto variant = window.r2_variant[i];
+        if ((step.op == SerialOp::moe_route || step.op == SerialOp::moe_experts) && binding.kernel_id)
+            window_require(moe::expansion_kernel_matches(*binding.kernel_id, g.expansion),
+                "known window MoE kernel differs from the serial expansion policy");
         if (mode == KnownWindowStepMode::r1_row_loop) {
             window_require(variant == KnownWindowR2Variant::none, "row-loop step has a promoted variant");
             ++loops; if (binding.host_or_runtime_step) ++runtime;
@@ -924,6 +938,13 @@ std::pair<std::uint64_t, std::uint64_t> known_window_identities(
 }
 } // namespace
 
+std::uint64_t CompiledKnownPrefixWindow::routed_union_workspace_bytes() const {
+    if (geometry.experts > UINT32_MAX || geometry.top_k > UINT32_MAX)
+        throw std::invalid_argument("known window expert union geometry exceeds uint32");
+    return q51_known_rows::required_scratch_bytes(logical_rows, static_cast<std::uint32_t>(geometry.experts),
+        static_cast<std::uint32_t>(geometry.top_k));
+}
+
 CompiledKnownPrefixWindow compile_known_prefix_window(
     const ModelContract& model, const CompiledSerialExecution& serial,
     const ModelManifest& manifest, const ExecutionTensorAccessPlan& tensor_access,
@@ -937,6 +958,8 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
         model.gdn_value_heads % model.gdn_key_heads == 0 && model.head_dim == 256 &&
         model.bytes_bf16 == 2 && model.bytes_fp32 == 4,
         "known window requires a Qwen contract inside the row-kernel envelope");
+    window_require(!serial.moe_expansion.active() || model.norm_topk_probability,
+        "expanded windows require a normalized softmax target");
     // The serial limit follows the resolved rotary identity, independently of
     // the checkpoint's native maximum and the allocated session context.
     window_require(serial.execution_identity && serial.kernel_plan_identity && serial.logical_rows == 1 &&
@@ -969,7 +992,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
         "known window rows must be two, four or eight");
     CompiledKnownPrefixWindow output;
     output.logical_rows=request.logical_rows;
-    output.geometry=KnownWindowGeometry::of(model);
+    output.geometry=KnownWindowGeometry::of(model, serial.moe_expansion);
     output.exact_grouped_moe=request.exact_grouped_moe;
     const bool h32_file=request.exact_grouped_moe && manifest_all_h32_experts(manifest);
     const auto& g=output.geometry;
@@ -1149,6 +1172,7 @@ void validate_compiled_known_prefix_window(
         auto restored = window.row_plan[row]; restored.execution_identity = serial.execution_identity;
         restored.arena = serial.arena; restored.whole_plan_graph_safe = serial.whole_plan_graph_safe;
         window_require(!window.row_plan[row].whole_plan_graph_safe &&
+            window.row_plan[row].moe_expansion == serial.moe_expansion &&
             window.row_plan[row].execution_identity == window.window_execution_identity &&
             window_serial_fingerprint(restored) == window_serial_fingerprint(serial),
             "known window row clone changed serial topology, kernel IDs, IO or metadata");

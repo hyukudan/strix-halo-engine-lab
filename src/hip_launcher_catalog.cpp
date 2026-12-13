@@ -284,6 +284,9 @@ HipHyperMixLauncherConfig with_ext(HipHyperMixLauncherConfig hyper, const HipLau
     return hyper;
 }
 HipMoeExpertsLauncherConfig with_ext(HipMoeExpertsLauncherConfig experts, const HipLauncherCatalogConfig& catalog) {
+    experts.expansion = catalog.moe_expansion;
+    experts.top_k = checked_u32(moe::execution_top_k(experts.expansion, experts.top_k, experts.expert_count),
+                                "executed MoE top-k");
     experts.wave_rows = catalog.moe_wave_rows;
     experts.decode_bf16_dot2 = catalog.moe_decode_dot2;
     experts.wave_pair = catalog.moe_wave_rows && catalog.moe_wave_pair;
@@ -295,7 +298,8 @@ HipMoeRouteLauncherConfig
 moe_route_config(
     const ModelContract& model,
     HipActivationStorage activation, bool parallel = false, bool ranked = false, bool wave = false,
-    std::shared_ptr<const WaveRouterManifestAdmission> admission = {}, bool staged = false) {
+    std::shared_ptr<const WaveRouterManifestAdmission> admission = {}, bool staged = false,
+    moe::Expansion expansion = {}) {
     HipMoeRouteLauncherConfig config;
     config.hidden_size =
         checked_u32(
@@ -305,10 +309,9 @@ moe_route_config(
         checked_u32(
             model.num_experts,
             "num_experts");
-    config.top_k =
-        checked_u32(
-            model.num_experts_per_token,
-            "num_experts_per_token");
+    config.expansion = expansion;
+    config.top_k = checked_u32(moe::execution_top_k(expansion, model.num_experts_per_token, model.num_experts),
+                               "executed MoE top-k");
     config.activation =
         activation;
     config.normalize_selected =
@@ -391,6 +394,12 @@ void validate_residual_precision(const ModelContract& model, const HipLauncherCa
 }
 
 void validate_numerical_catalog_config(const ModelContract& model, const HipLauncherCatalogConfig& config) {
+    (void)moe::execution_top_k(config.moe_expansion, model.num_experts_per_token, model.num_experts);
+    if (config.moe_expansion.active() && (!model.norm_topk_probability ||
+        config.activation != HipActivationStorage::bf16 || !config.residual_precision.canonical(config.activation) ||
+        config.enable_device_graph_inputs || config.q4k_a8g32_gate_up || config.fast_prefill_components ||
+        config.moe_decode_dot2 || config.moe_h32_stage || config.request_scoped_moe_route_bf16))
+        throw std::invalid_argument("MoE expansion needs eager BF16 target rows and reference routed arithmetic");
     if (numerical_profile_name(config.numerical_profile).empty())
         throw std::invalid_argument("HIP catalog numerical profile is invalid");
     if (config.a8_down_q51 != numerical_profile_q51_a8_down(config.numerical_profile) ||
@@ -456,6 +465,8 @@ void register_complete_hip_kernel_catalog(
     kernels::KernelRegistry& registry,
     const integer_projection::RuntimeConfig* alternate_lm_head) {
     validate_numerical_catalog_config(model, config);
+    if (config.moe_expansion != request.moe_expansion)
+        throw std::invalid_argument("MoE expansion differs between catalog and execution binding");
     if (request.a8_down_q51 != config.a8_down_q51 || request.a8_down_q80 != config.a8_down_q80 ||
         request.q5k_a8g32_gate_up != config.q5k_a8g32_gate_up || request.dense_a8 != config.dense_a8 ||
         (config.numerical_profile != DecodeNumericalProfile::exact_v5 &&
@@ -648,7 +659,7 @@ void register_complete_hip_kernel_catalog(
     auto moe_route =
         moe_route_config(
             model,
-            router_input_storage(config), config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits);
+            router_input_storage(config), config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits, config.moe_expansion);
     moe_route.shared_router_gate = config.shared_router_gate;
     register_hip_moe_route_kernel_variant(
         model,
@@ -700,7 +711,8 @@ HipLauncherCatalog::HipLauncherCatalog(
     const ModelContract& model,
     HipLauncherCatalogConfig config,
     std::shared_ptr<integer_projection::HipIntegerProjectionRuntimeBundle> alternate_lm_head)
-    : device_graph_inputs_(config.enable_device_graph_inputs), deferred_moe_status_(config.deferred_moe_status), splitk_deferred_norm_(config.splitk_deferred_norm), hc_geometry_(hc_tile::of(model)), alternate_lm_head_(std::move(alternate_lm_head)), elementwise_(
+    : device_graph_inputs_(config.enable_device_graph_inputs), moe_expansion_(config.moe_expansion),
+      deferred_moe_status_(config.deferred_moe_status), splitk_deferred_norm_(config.splitk_deferred_norm), hc_geometry_(hc_tile::of(model)), alternate_lm_head_(std::move(alternate_lm_head)), elementwise_(
           with_residual_streams(elementwise_config(model, config.activation), config)),
       ple_(
           with_residual_streams(ple_config(model, config.activation, config.enable_device_graph_inputs), config)),
@@ -730,7 +742,7 @@ HipLauncherCatalog::HipLauncherCatalog(
       moe_route_(
           moe_route_config(
               model,
-              router_input_storage(config), config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits)),
+              router_input_storage(config), config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits, config.moe_expansion)),
       moe_experts_(with_ext(
           moe_experts_config(
               model,
@@ -792,6 +804,8 @@ register_for_compiled_execution(
         (gdn_config_.wave8_q8_input_projections != gdn_config_.wave8_q8_output_projection) ||
         !gdn_island_recurrent_layout_admitted(gdn_config_.recurrent_layout)))
         throw std::invalid_argument("GDN islands require eager floating execution with retained D1 resources");
+    if (compiled.moe_expansion != moe_expansion_)
+        throw std::invalid_argument("launcher catalog MoE expansion differs from compiled plan");
     if (compiled.device_graph_inputs != device_graph_inputs_)
         throw std::invalid_argument("launcher catalog graph mode differs from compiled plan");
     // Retain before publishing any borrowed island userdata, including partial registration failure.

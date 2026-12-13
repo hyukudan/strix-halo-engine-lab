@@ -162,6 +162,9 @@ struct CompiledKnownPrefixWindow {
     KnownWindowOutputPolicy output_policy = KnownWindowOutputPolicy::all_rows;
     // Compact result.logits entries correspond to these original source rows.
     std::vector<std::uint32_t> logit_row_indices;
+
+    // Same executed slot geometry for admission, allocation and launch.
+    [[nodiscard]] std::uint64_t routed_union_workspace_bytes() const;
 };
 
 [[nodiscard]] bool known_window_has_exact_routed_union(const CompiledKnownPrefixWindow&,

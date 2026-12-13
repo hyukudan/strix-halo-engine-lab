@@ -343,7 +343,15 @@ inline std::string batch_service_receipt(const BatchServiceStats& s) {
 using MtpServeRunner = std::function<MtpServeResult(const MtpServeRequest&)>;
 using MtpDecodeServe = std::function<void(const MtpServeRunner&,bool selection_mtp_available)>;
 class MtpBatchRunner;
-struct MtpBatchSlotSetup;
+// Complete the slot type before instantiating the target owner's vector.
+struct MtpDecodeTargetParents;
+using MtpDecodeWindowFactory=std::function<std::shared_ptr<HipMtpWindowVerifier>(std::shared_ptr<HipMtpTargetHidden>)>;
+struct MtpBatchSlotSetup {
+    std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
+    SerialSessionContext* session = nullptr;
+    DirectLaunchDispatcher* dispatcher = nullptr;
+    MtpDecodeWindowFactory make_window;
+};
 // Batched decoding (--http-batch, cohort requests on the tiled prompt): after the calibration replay the
 // bridge builds one slot per request it can hold and hands the runner to this hook.
 using MtpDecodeBatchServe = std::function<void(MtpBatchRunner&)>;
@@ -517,7 +525,6 @@ inline std::string mtp_sampling_receipt(const MtpCliOptions& m,const TokenSample
     out<<"}";
     return out.str();
 }
-using MtpDecodeWindowFactory=std::function<std::shared_ptr<HipMtpWindowVerifier>(std::shared_ptr<HipMtpTargetHidden>)>;
 struct MtpDecodeQualificationContext {
     const Options& options;
     std::shared_ptr<MtpDecodeTargetParents> parents;
@@ -1717,12 +1724,6 @@ struct MtpBatchRequest {
 struct MtpCacheConversation {
     std::string id;
     serve::CacheRetention retention=serve::CacheRetention::server_policy;
-};
-struct MtpBatchSlotSetup {
-    std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
-    SerialSessionContext* session = nullptr;
-    DirectLaunchDispatcher* dispatcher = nullptr;
-    MtpDecodeWindowFactory make_window;
 };
 // One single-request MTP cycle: the wide copy cycle when the caller admits it (`wide` non-null; the cycle may still
 // decline), else the greedy runtime's cycle. The single-request command, the batch runner's lone slot and the served
@@ -3662,8 +3663,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         return model.attention_kv_storage==AttentionKvStorage::bf16 ? identity :
             (identity^0x4b564938544f4b31ULL)*0x100000001b3ULL+static_cast<std::uint32_t>(model.attention_kv_storage);
     };
-    const auto prefill_profile_identity=kv_bound(numerical_profile_identity(pair.prefill));
-    const auto decode_profile_identity=kv_bound(numerical_profile_identity(pair.decode));
+    const auto expansion=options.product_profile.moe_expansion.plan;
+    const auto prefill_profile_identity=kv_bound(mtp_target_profile_identity(pair.prefill,expansion));
+    const auto decode_profile_identity=kv_bound(mtp_target_profile_identity(pair.decode,expansion));
     const bool split=pair.split();
     const bool tiled_prompt=parents && parents->tiled.blocks;
     // Under a split pair the serial MTP prompt runs every prompt row on the sibling prompt execution and
@@ -3703,12 +3705,12 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     validate_mtp_forward_golden_rotary(golden,model.rotary_identity(),options.context_tokens,
         prefill_profile_identity,golden_prefill_identity,decode_profile_identity);
     // A golden records the target prefill/decode pair whose prefill produced its prompt rows. A
-    // version-1 golden records none and is admitted only for a single-profile run, as before.
+    // version-1 golden records none and cannot identify an expanded target.
     if(golden.target_decode_profile_identity ?
            golden.target_prefill_profile_identity!=golden_prefill_identity || golden.target_decode_profile_identity!=decode_profile_identity :
-           serial_split || model.attention_kv_storage!=AttentionKvStorage::bf16)
+           serial_split || model.attention_kv_storage!=AttentionKvStorage::bf16 || expansion.active())
         throw std::invalid_argument("MTP golden was dumped under another target prefill/decode numerical profile pair "
-            "or KV identity (a version-1 golden records none and requires one profile for both and the BF16 KV); dump a golden with this pair");
+            "or KV or MoE identity (a version-1 golden requires one profile, BF16 KV and native width); dump a golden with this pair");
     if(tiled_prompt ? golden.rows.size()!=calibration_rows :
        golden.rows.size()+1U!=options.tokens.size())
         throw std::invalid_argument(tiled_prompt ? "MTP golden of a tiled prompt must cover exactly its calibration rows" :

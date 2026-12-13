@@ -824,7 +824,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto gdn = prefill_option_bit(PrefillOption::gdn_fp16_chunk);
         // Simulate an owner that admits every candidate. This fixture isolates
         // the size policy from pack, writer and GPU admission.
-        const auto admit = [gdn](Options& o) {
+        const auto admit = [](Options& o) {
             o.resolved_qsa_prefill_budget = request_prefill_default(o.product_profile, "qsa_budget") ? 1536U : 0U;
             o.resolved_prefill_option_mask = kPrefillOptionsReady |
                 (request_prefill_default(o.product_profile, "gdn_fp16_chunk") ? gdn : 0U);
@@ -4735,7 +4735,165 @@ void pair_mode_disaggregate_tests(const ModelContract& model, const gguf::FileIn
            "replica HTTP keeps its MTP requirement");
 }
 
+// A complete census of routed tensors, without allocating a checkpoint or
+// opening a device. Exercise both engine entry points and the real resolver.
+static void moe_expansion_route_tests() {
+    const auto model = ModelContract::qwen4_35b_a3b();
+    ModelManifest manifest;
+    manifest.architecture = "qwen3next";
+    for (std::uint32_t layer = 0; layer < model.hidden_layers; ++layer) {
+        ManifestTensor router;
+        router.name = "blk." + std::to_string(layer) + ".ffn_gate_inp.weight";
+        router.layer = layer;
+        router.role = TensorRole::moe_router;
+        router.ggml_type = 0U;
+        router.dimensions = {model.hidden_size, model.num_experts};
+        router.byte_size = model.hidden_size * model.num_experts * sizeof(float);
+        manifest.tensors.push_back(std::move(router));
+        for (const std::string_view role : {"gate", "up", "down"}) {
+            ManifestTensor tensor;
+            tensor.name = "blk." + std::to_string(layer) + ".ffn_" + std::string(role) + "_exps.weight";
+            tensor.layer = layer;
+            tensor.dimensions = {model.hidden_size, model.moe_intermediate_size, model.num_experts};
+            if (role == "down") std::swap(tensor.dimensions[0], tensor.dimensions[1]);
+            tensor.role = TensorRole::moe_expert;
+            tensor.ggml_type = role == "down" ? 7U : 12U;
+            manifest.tensors.push_back(std::move(tensor));
+        }
+    }
+    manifest.layout_identity = model_manifest_layout_identity(manifest);
+    gguf::FileInfo info;
+    const auto resolve = [&](const Options& options, const Environment& env = {}) {
+        return resolve_effective_config({options, env}, model, info, manifest, {}, {true, true, true}, {});
+    };
+    for (const char* tier : {"exact", "fast", "turbo", "quality"}) {
+        for (const char* scale : {"none", "eq4"}) {
+            const auto cli = parse({"decoder", "MODEL", "1", "2", "3", "--generate", "4", "--profile", tier,
+                                    "--no-mtp", "--moe-topk=16", "--moe-norm-scale", scale});
+            const auto http = parse({"decoder", "MODEL", "--http-serve", "--no-mtp", "--profile", tier,
+                                     "--moe-topk", "16", "--moe-norm-scale", scale});
+            const auto command = resolve(cli);
+            const auto server = resolve(http);
+            const auto& width = command.options.product_profile.moe_expansion;
+            expect(width.active() && width.mtp == false && width.trained_k == 8U && width.executed_k() == 16U &&
+                   (width.plan.scale == moe::NormScale::eq4) == (std::string_view(scale) == "eq4") &&
+                   width.json().dump() == server.options.product_profile.moe_expansion.json().dump(),
+                   "CLI and serving resolve the same serial target intervention");
+            for (const auto* config : {&command, &server}) {
+                const auto& o = config->options;
+                expect(o.product_profile.qualification() == "experimental-unqualified",
+                       "an expanded target never inherits the base tier's qualification");
+                expect(config->error.empty() && config->reason == "serial-moe-target" &&
+                       !o.known_prefix_window && !o.known_prefix_prefill_rows && !o.mtp.enabled && !o.http_batch &&
+                       !o.prefix_cache && !o.session_cache && !o.cache_activation->automatic_path &&
+                       !o.q4k_a8g32_gate_up && !o.moe_decode_dot2 && !o.qwen_decode_f32_residual,
+                       "all tiers keep the pilot on one uncached BF16 target");
+                const auto& workspace = o.product_profile.moe_expansion.workspace;
+                expect(!workspace.selector.empty() && workspace.weights == 16U * sizeof(float) &&
+                       workspace.indices == (o.parallel_moe_router ? 68U : 64U) &&
+                       workspace.router == (o.parallel_moe_router ? 1024U : 0U) && workspace.intermediate != 0U,
+                       "workspace reports FP32 slots and the parallel status word separately from the shared gate");
+                const auto receipt = serve::parse_json(effective_config_json(*config));
+                expect(receipt.find("moe_expansion") && receipt.find("moe_expansion")->dump() == width.json().dump(),
+                       "effective config records trained and executed widths, phase, scale and identity");
+            }
+        }
+    }
+    for (const auto slots : {8U, 10U, 12U, 16U}) {
+        const auto count = std::to_string(slots);
+        std::vector<std::string> command{"decoder", "MODEL"};
+        command.insert(command.end(), 33U, "42");
+        command.insert(command.end(), {"--generate", "32", "--no-mtp", "--profile", "exact", "--moe-topk", count,
+            "--moe-norm-scale", "eq4", "--known-prefix-window=0", "--known-prefix-prefill-rows=0"});
+        const auto cli = resolve(parse(command));
+        const auto http = resolve(parse({"decoder", "MODEL", "--http-serve", "--http-batch", "0", "--no-mtp",
+            "--profile", "exact", "--moe-topk", count, "--moe-norm-scale", "eq4"}));
+        const auto& policy = cli.options.product_profile.moe_expansion;
+        expect(cli.error.empty() && http.error.empty() && !cli.options.known_prefix_window &&
+               !http.options.known_prefix_window && !http.options.http_batch && !http.options.session_cache &&
+               policy.executed_k() == slots && policy.plan == http.options.product_profile.moe_expansion.plan &&
+               policy.active() == (slots != 8U), "serial comparison arms share one prompt and decode policy");
+        if (policy.active() && cli.options.parallel_moe_router)
+            expect(policy.workspace.indices == (slots <= 12U ? 52U : 68U),
+                   "parallel status is aligned after the executed IDs");
+    }
+    auto native = parse({"decoder","MODEL","1","--generate","4","--profile","exact","--no-mtp"});
+    const auto control = resolve(native);
+    expect(!serve::parse_json(effective_config_json(control)).find("moe_expansion"),
+           "no startup switches leave the inspection document unchanged");
+    native.moe_request.width = 8U;
+    native.moe_request.scale = moe::NormScale::eq4;
+    const auto bypass = resolve(native);
+    expect(!bypass.options.product_profile.moe_expansion.active() && bypass.reason == control.reason &&
+           bypass.options.product_profile.cache_namespace() == control.options.product_profile.cache_namespace() &&
+           bypass.organization.selected == control.organization.selected,
+           "explicit native width preserves organization and cache identity");
+    auto target = native;
+    target.moe_request.width = 12U;
+    const auto refuse = [&](const Options& options, const Environment& env, std::string_view needle) {
+        try { (void)resolve(options, env); }
+        catch (const std::invalid_argument& error) { return std::string_view(error.what()).find(needle) != std::string_view::npos; }
+        return false;
+    };
+    auto changed = target;
+    changed.target_only_requested = false;
+    const auto fallback = resolve(changed);
+    expect(!fallback.options.mtp.enabled && fallback.options.product_profile.moe_expansion.plan ==
+           resolve(target).options.product_profile.moe_expansion.plan, "no drafter keeps the expanded serial target");
+    changed = target;
+    changed.prompt_lookup = true;
+    expect(refuse(changed, {}, "native MTP"), "prompt lookup is a separate verification route");
+    changed = target;
+    changed.execution.mode = DecodeExecutionMode::graph;
+    expect(refuse(changed, {}, "eager"), "no captured graph reuse");
+    changed = target;
+    changed.prefix_cache_host_bytes = 16;
+    expect(refuse(changed, {}, "cache"), "no prefix restore");
+    expect(refuse(target, {{"STRIX_MOE_ROUTES_IN","routes"}}, "capture"), "no replay of native slots");
+    const auto read_stats = [](const char* name) -> const char* {
+        return std::string_view(name) == "STRIX_MOE_ROUTE_STATS" ? "1" : nullptr;
+    };
+    expect(!requested_prefill_environment(read_stats).contains("STRIX_MOE_ROUTE_STATS") &&
+           refuse(target, requested_prefill_environment(read_stats, {8,12,moe::NormScale::eq4}), "capture"),
+           "the expansion snapshot catches active statistics without changing native inspection");
+    auto inspected = resolve(target, {{"STRIX_MOE_ROUTE_STATS","0"}}).options;
+    expect(inspected.product_profile.moe_expansion.executed_k() == 12U, "inactive statistics permit expansion");
+    inspected.moe_request.width = 7U;
+    expect(refuse(inspected, {}, "reduction"), "a prior decision cannot admit a new request");
+    expect(refuse(target, {{"STRIX_QPF2K_MOE_ROUTE_PRUNE","1"}}, "reference"), "no pruned expansion");
+    gguf::MetadataEntry scale;
+    scale.key = "qwen3next.expert_weights_scale";
+    scale.floating_value = 2.0;
+    info.metadata.push_back(scale);
+    expect(refuse(target, {}, scale.key), "an additional expert gain would change the mixture");
+    info.metadata.clear();
+    manifest.tensors.front().name = "blk.0.exp_probs_b.bias";
+    expect(refuse(target, {}, "bias"), "selection bias is outside the intervention");
+    manifest.tensors.front().name = "blk.0.ffn_gate_inp.weight";
+    for (const auto& kinds : {std::pair{8U, 8U}, std::pair{12U, 14U}, std::pair{13U, 13U}}) {
+        for (auto& tensor : manifest.tensors)
+            if (tensor.role == TensorRole::moe_expert)
+                tensor.ggml_type = tensor.name.ends_with("down_exps.weight") ? kinds.second : kinds.first;
+        manifest.layout_identity = model_manifest_layout_identity(manifest);
+        expect(resolve(target).options.product_profile.moe_expansion.active(), "serial expert storage is admitted per layer");
+    }
+    manifest.tensors.front().dimensions[1] = 128;
+    expect(refuse(target, {}, "blk.0.ffn_gate_inp.weight"), "router geometry must agree before planning");
+    manifest.tensors.front().dimensions[1] = model.num_experts;
+    manifest.tensors[1].ggml_type = 20;
+    expect(refuse(target, {}, "blk.0.ffn_experts"), "incompatible gate and up formats are refused");
+    manifest.tensors[1].ggml_type = 13;
+    manifest.tensors.pop_back();
+    expect(refuse(target, {}, "blk.39."), "incomplete expansion identifies the failing layer");
+    expect(model.num_experts_per_token == 8U, "resolver never mutates the trained contract");
+}
+
 int main(int argc, char** arguments) {
+    if (argc == 1 || (argc == 2 && std::string_view(arguments[1]) == "--moe-expansion")) {
+        try { moe_expansion_route_tests(); }
+        catch (const std::exception& e) { ++failures; std::cerr << "MoE expansion tests failed: " << e.what() << '\n'; }
+        if (argc == 2) return failures ? 1 : 0;
+    }
     {
         Options cli;
         cli.mtp.enabled = cli.mtp.draft_chain = cli.mtp.window_prefix = true;
@@ -7676,7 +7834,7 @@ int main(int argc, char** arguments) {
         expect(!row.matches(CacheRunner::single_mtp,1,16384,8192,row.identity),"different tile declines");
         for(auto runner:{CacheRunner::cli,CacheRunner::target,CacheRunner::batch_mtp})
             expect(!row.matches(runner,1,16384,2048,row.identity),"batch N=1 and other runners cannot match single");
-        const auto candidate=[&](int http_batch=0) {
+        const auto candidate=[&](std::uint32_t http_batch=0) {
             Options o; o.http_serve=true; o.http_batch=http_batch; o.mtp.enabled=true;
             o.context_tokens=16384; o.known_prefix_prefill_rows=2048;
             o.mtp.enabled=true;
@@ -7866,7 +8024,7 @@ int main(int argc, char** arguments) {
         fit.F=gib_bytes;fit.E=16U<<20;fit.S=128U<<20;fit.checkpoint=gib_bytes;
         fit.device_unpaid=gib_bytes;fit.device_free=64*gib_bytes;fit.observation_id=1;
         fit.limits_consistent=fit.aliasing_known=true;fit.context_off=fit.context=16384;fit.slots_off=fit.slots=1;
-        for(int requested_batch:{0,-1}) {
+        for (const std::uint32_t requested_batch : {0U, UINT32_MAX}) {
             auto o=candidate(requested_batch);
             expect(!o.cache_activation->prefix && !o.prefix_cache_host_bytes,"identity match alone does not activate storage");
             expect(apply_automatic_cache_fit(o,fit)==row.qualified(),"explicit single and auto fallback activate only after fit");
