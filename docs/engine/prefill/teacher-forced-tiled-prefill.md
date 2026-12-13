@@ -308,8 +308,14 @@ preferring to retain all eligible step tables. When necessary, the
 last physical table serves several layers. Each of those layers repeats
 the same search before encoding. A smaller window down to one chunk
 can still run when the base window cannot fit. Only layers in the
-effective mask get storage. A mask change releases the old set after a
-stream wait.
+effective mask get storage. A change to either the layer mask or the
+down-only mask releases the old set after a stream wait.
+
+A layer with A8 down uses only gate/up codes and steps. The shared
+scratch fits the largest selected image. Each extra resident image is
+sized for its own layer. Full step tables come first in storage, then
+gate/up tables, so the last physical table can hold any remaining layer.
+The model still executes layers in order.
 
 If a dedicated full image cannot fit at the base window, a split
 sequence can lend the inactive residual buffer to the first expert
@@ -320,8 +326,9 @@ piece then reuses the previous piece's last range and re-encodes the
 others. This trades more encodes for lower memory use.
 
 Each range uses its own step slice and writes only its owned raw slots.
-The ordinary half sum runs once after all ranges. The current residual
-remains intact. The following FFN expansion overwrites the borrowed
+For A8 down the ranges write packed SwiGLU rows. After the last range
+the incumbent down reads them and writes the final slots. The ordinary
+half sum runs once after all ranges. The current residual remains intact. The following FFN expansion overwrites the borrowed
 storage on the same stream. A change to the range boundaries invalidates
 the step layout.
 
@@ -339,7 +346,8 @@ resident encoder matched the complete logits digest with two hits
 against `0`.
 
 For D1 the ranks vote the switch with the D1 fingerprint, agree on the
-layer mask and threshold and take the smaller window and cache cap.
+layer mask, down-only mask and threshold, and take the smaller window
+and cache cap.
 Each rank can use a different number of physical step tables and a
 different local image width. Before a second vote both ranks recheck
 memory and allocate required storage, including the joint inputs on

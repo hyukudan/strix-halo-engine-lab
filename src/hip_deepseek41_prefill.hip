@@ -1166,7 +1166,7 @@ struct DevicePrefill::Impl : LayerTemps {
         const auto bits = cache::layer_bits(mask);
         if (!bits) return "no eligible layers at this row threshold and A8 policy";
         if (!w4a4_routed) w4a4_routed = std::make_unique<w4a4::Routed>(expert_first, expert_end, model.config.num_hidden_layers);
-        w4a4_routed->select(bits, stream);
+        w4a4_routed->select(bits, cache::down_a8_bits(mask), stream);
         const auto widest = w4a4_capacity(prompt_rows);
         const auto steps = w4a4_routed->steps();
         const auto staging = pending_engram_bytes(prompt_rows);
@@ -1218,7 +1218,7 @@ struct DevicePrefill::Impl : LayerTemps {
                 ? ds41::prefill_joint_layout(moe->chunk_rows(), w4a4::kTopK, w4a4::kHidden).bytes : 0U);
             const auto cold = cache::MoeStorage{}.pending(chunk, w4a4::pass_bytes(chunk), expert_end - expert_first,
                 w4a4::kTopK, w4a4::kHidden, w4a4::kInter, distributed() && options.row_split);
-            const auto need = mem->reserve() + tight + steps.bytes + cold;
+            const auto need = mem->reserve() + tight + steps.cost(0U) + cold;
             const auto free = mem->host.ok ? std::min(mem->device_free, mem->host.available) : mem->device_free;
             if (need <= held || need - held <= free) {
                 check(hipStreamSynchronize(stream), "W4A4 release previous MoE workspace");
@@ -1227,7 +1227,7 @@ struct DevicePrefill::Impl : LayerTemps {
             }
         }
         window.staging = staging;
-        const auto minimum = pending(chunk) + (steps.held ? 0U : steps.bytes);
+        const auto minimum = pending(chunk) + (steps.held ? 0U : steps.cost(0U));
         std::fprintf(stderr, "ds41 w4a4 memory: device_free=%llu host_available=%llu reserve=%llu minimum_new=%llu full_image_min_new=%llu "
                              "host_staging=%llu eligible=%u tables=%u rows=%u stripe_experts=%u keep_tail=%u\n",
                      static_cast<unsigned long long>(mem->device_free),
@@ -1249,8 +1249,7 @@ struct DevicePrefill::Impl : LayerTemps {
     [[nodiscard]] std::string allocate_w4a4(const std::vector<std::uint8_t>& mask, ds41::w4a4_cache::Window window,
                                              unsigned cache_layers) {
         const auto rows = window.rows;
-        const auto steps = w4a4_routed->steps();
-        const auto fixed = w4a4_routed->missing_bytes(window.stripe, window.keep_tail) + (window.tables - steps.held) * steps.bytes;
+        const auto fixed = w4a4_routed->missing_bytes(window.stripe, window.keep_tail) + window.new_steps;
         // A fresh reading already reflects every successful allocation. Hold
         // back the projections, MoE storage and host work still outstanding.
         const auto fits = [&](std::uint64_t bytes) {
@@ -1263,7 +1262,7 @@ struct DevicePrefill::Impl : LayerTemps {
         };
         try {
             if (!fits_or_evict(fixed)) return "memory changed before W4A4 allocation";
-            w4a4_routed->allocate(mask, window, fits);
+            w4a4_routed->allocate(window, fits);
             if ((pending_shared_bytes() || pending_moe_bytes(rows)) && !fits_or_evict(0U))
                 return "memory changed before shared MoE allocation";
             reserve_shared_fast(sh_gate, sh_up, kSharedElements);

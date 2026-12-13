@@ -137,7 +137,7 @@ source = read("src/hip_ds41_prefill.hip")
 # Exercise the exact raw-slot addressing used by the bounded W4A4 launch loop.
 source = read("src/hip_deepseek41_prefill_w4a4.inc")
 (out / "w4a4_routed.inc").write_text(section(source, "namespace csr =", "// FAST / TURBO class") +
-                                     function("inline std::optional<std::uint64_t> extra_a8(") + "\n" +
+                                     function("inline std::optional<::strix::ds41::w4a4_cache::A8Override> extra_a8(") + "\n" +
                                      function("inline void decline_once(") + "\n" + function("class Routed {") + ";\n")
 (out / "w4a4_slices.inc").write_text(function("for (std::size_t row = 0; row < rows; row += window_)"))
 

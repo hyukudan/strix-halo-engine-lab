@@ -116,6 +116,15 @@ int main() {
     expect(cache::fit(mask, none, 64U, 3U, 100U) == 5U, "fit: every masked layer");
     expect(cache::fit(mask, std::vector<std::uint8_t>(3, 0), 64U, 1U, 100U) == 2U, "fit: shorter held vector bounds");
 
+    const std::vector<std::uint8_t> projected{2, 0, 1, 2, 1, 0};
+    expect(cache::fit(projected, none, 4U, 3U, 4U, 2U) == 1U &&
+           cache::fit(projected, none, 4U, 3U, 5U, 2U) == 2U &&
+           cache::fit(projected, held, 4U, 3U, 5U, 2U) == 3U, "fit: charge the selected projections only");
+    // Code placement follows execution order. Tables put full images
+    // first so any overflow into the last allocated table is safe.
+    static_assert(cache::step_index(0x1dU, 0x09U, 2U) == 0U && cache::step_index(0x1dU, 0x09U, 4U) == 1U &&
+                  cache::step_index(0x1dU, 0x09U, 0U) == 2U && cache::step_index(0x1dU, 0x09U, 3U) == 3U);
+
     // check_w4a4: need + headroom <= free, no wrap; a failure with held buffers is what evicts them before declining.
     static_assert(cache::fits(1U, 2U, 3U) && !cache::fits(2U, 2U, 3U) && !cache::fits(0U, 4U, 3U));
     static_assert(!cache::fits(~std::uint64_t{0}, 2U, 3U));
@@ -177,6 +186,8 @@ int main() {
     expect(!cache::plan_window(base, chunk, cap, ~std::uint64_t{0}, 0U, {}, pending).rows &&
            !cache::plan_window(base, chunk, cap, ~std::uint64_t{0}, 0U, {3U, 4U, 1U}, pending).rows,
            "empty or inconsistent residency refuses");
+    const auto tail = cache::plan_window(base, chunk, cap, 7U, 0U, {4U, 1U, 3U, 2U, 2U}, [](unsigned) { return 0U; });
+    expect(tail.tables == 4U && tail.new_steps == 7U && !tail.cache_budget, "mixed table growth and exact fit");
     const auto reused = cache::plan_window(base, chunk, cap, 0U, 0U, {16U, 16U, cold.bytes}, [](unsigned) { return 0U; });
     expect(reused.rows == cap && !uma(12U * kGiB, 3U * kGiB).above_floor() && !uma(2U * kGiB, 12U * kGiB).above_floor(),
            "warm hit is still subject to the live floor");

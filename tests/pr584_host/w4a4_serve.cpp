@@ -56,6 +56,14 @@ struct Memory {
         peak = attempts = fail = pressure_at = 0;
         query_error = unknown_device = false;
     }
+    bool contains(const void* p, std::size_t n) const {
+        const auto address = reinterpret_cast<std::uintptr_t>(p);
+        for (auto [base, bytes] : allocations) {
+            const auto start = reinterpret_cast<std::uintptr_t>(base);
+            if (n <= bytes && address >= start && address - start <= bytes - n) return true;
+        }
+        return false;
+    }
     std::uint64_t free(std::uint64_t limit) const { return limit > live ? limit - live : 0U; }
 } pool;
 
@@ -138,14 +146,18 @@ void commit_page(void* p) {
     (void)p;
 #endif
 }
-int enqueue_stream_gguf_steps(StoredExperts w, unsigned, unsigned, unsigned, bool, rot::WeightRule, rot::WeightRule,
-                              float* table, hipStream_t) {
+int enqueue_stream_gguf_steps(StoredExperts w, unsigned experts, unsigned hidden, unsigned inter, bool full,
+                              rot::WeightRule, rot::WeightRule, float* table, hipStream_t) {
+    require(pool.contains(table, step_table_floats(experts, hidden, inter, full) * sizeof(float)), "step table overflow");
     ++searches;
     commit_page(table);
     *table = *w.gate.base;
     return 0;
 }
-int enqueue_stream_gguf(StoredExperts w, unsigned, unsigned, unsigned, bool, const float* table, std::uint8_t* codes, hipStream_t) {
+int enqueue_stream_gguf(StoredExperts w, unsigned experts, unsigned hidden, unsigned inter, bool full, const float* table,
+                        std::uint8_t* codes, hipStream_t) {
+    require(pool.contains(codes, stream_layout(experts, hidden, inter, full).bytes) &&
+            pool.contains(table, step_table_floats(experts, hidden, inter, full) * sizeof(float)), "image overflow");
     require(*table == *w.gate.base && *w.gate.base == *w.up.base && *w.up.base == *w.down.base,
             "encoding with another image's steps or the wrong local weights");
     *codes = *w.gate.base;
@@ -155,9 +167,12 @@ int enqueue_stream_gguf(StoredExperts w, unsigned, unsigned, unsigned, bool, con
 namespace strix::moe_core::routed_iu4a4 {
 struct Buffers { unsigned* plan; std::uint8_t* workspace; float* slots; unsigned* status; };
 struct A8Rows { const std::int8_t* codes; const float* deltas; unsigned hidden; };
-template<unsigned E, unsigned K, class Act>
-int enqueue_owned(const unsigned* ids, unsigned n, unsigned cap, Owned owned, A8Rows, Act, csr::Image image, Buffers b, hipStream_t) {
+unsigned gate_only_passes = 0;
+template<unsigned E, unsigned K>
+int trace_pass(const unsigned* ids, unsigned n, unsigned cap, Owned owned, csr::Image image, Buffers b, bool full) {
     using S = Sizes<E, K>;
+    require((image.down_steps != nullptr) == full && (image.down_codes != nullptr) == full, "wrong projection image");
+    if (!full) ++gate_only_passes;
     csr::hip::ranges.emplace_back(owned.first, owned.end);
     require(owned.count() == image.experts, "wrong local image extent");
     if (std::exchange(csr::hip::fail_next, false)) *b.status |= kPlanFailed;
@@ -169,12 +184,20 @@ int enqueue_owned(const unsigned* ids, unsigned n, unsigned cap, Owned owned, A8
     if (csr::hip::traced_base) {
         for (std::size_t s = 0; s < std::size_t{n} * K; ++s) {
             if (!owned.holds(ids[s])) continue;
-            auto& marker = b.slots[s * image.hidden];
+            auto& marker = b.slots[s * (full ? image.hidden : image.intermediate)];
             require(marker == -1.0F, "raw slot written twice");
             marker = static_cast<float>(*image.gate_up_codes + owned.local(ids[s]));
         }
     }
     return 0;
+}
+template<unsigned E, unsigned K, class Act>
+int enqueue_owned(const unsigned* ids, unsigned n, unsigned cap, Owned owned, A8Rows, Act, csr::Image image, Buffers b, hipStream_t) {
+    return trace_pass<E, K>(ids, n, cap, owned, image, b, true);
+}
+template<unsigned E, unsigned K, class Act>
+int enqueue_owned_gate_up(const unsigned* ids, unsigned n, unsigned cap, Owned owned, A8Rows, Act, csr::Image image, Buffers b, hipStream_t) {
+    return trace_pass<E, K>(ids, n, cap, owned, image, b, false);
 }
 }
 namespace w4a4 {
@@ -215,7 +238,7 @@ struct Rank {
     bool moe_window_auto = true, moe_persist = true, expert_tp = false;
     unsigned split_min_rows = 0, expert_first = 0, expert_end = 192, cache_limit = 64;
     unsigned w4a4_pair_min_rows = 0;
-    std::uint64_t w4a4_pair_mask = 0;
+    std::uint64_t w4a4_pair_mask = 0, w4a4_pair_down = 0;
     hipStream_t stream = nullptr;
     std::array<std::uint8_t, 40> labels{};
     Dev<float> sh_gate, sh_up, streams[2];
@@ -233,7 +256,7 @@ struct Rank {
     }
 #include "w4a4_admission.inc"
 
-    Mask layers(std::uint64_t excluded = extra) const {
+    Mask layers(cache::A8Override excluded = extra) const {
         return cache::layer_mask(planned_layer_rows(prompt), threshold, excluded);
     }
 };
@@ -257,20 +280,23 @@ struct Admission {
     cache::Vote w4a4_vote;
     Exchange exchange;
 
-    explicit Admission(Rank& rank, std::uint64_t excluded = extra) : m(rank), mask(m.layers(excluded)) {
+    explicit Admission(Rank& rank, cache::A8Override excluded = extra) : m(rank), mask(m.layers(excluded)) {
         w4a4_memory = m.check_w4a4(mask, prompt, w4a4_window);
         if (w4a4_memory.empty()) w4a4_vote = {threshold, w4a4_window.rows, m.w4a4_cache_fit(mask, w4a4_window)};
     }
-    bool commit(cache::Vote other) {
+    bool commit(cache::Vote other, std::optional<std::uint64_t> peer_down = {}) {
         using Vote = cache::Vote;
         constexpr bool d1_w4a4 = true;
         constexpr auto w4a4_min = threshold;
         struct { Exchange* communicator; } o{&exchange};
         const auto bits = cache::layer_bits(mask);
-        const std::array<std::uint64_t, 4> mine{0, 0, w4a4_vote.word(), bits}, peer{0, 0, other.word(), bits};
+        const auto down = cache::down_a8_bits(mask);
+        const std::array<std::uint64_t, 6> mine{0, 0, w4a4_vote.word(), bits, 0, down},
+                                           peer{0, 0, other.word(), bits, 0, peer_down.value_or(down)};
         const auto& w4a4_mask = mask;
 #include "w4a4_vote.inc"
         require(m.w4a4_pair_mask == (w4a4_pair ? bits : 0U), "vote published the wrong execution mask");
+        require(m.w4a4_pair_down == (w4a4_pair ? down : 0U), "vote published the wrong projection mask");
         return w4a4_pair;
     }
     bool commit() { return commit(w4a4_vote); }
@@ -312,7 +338,7 @@ void fit() {
     }
     // Feed the two real offers to the opposite peers. Either reading
     // can limit the pair. Replay with and without the extra A8 list.
-    for (const auto excluded : {extra, std::uint64_t{0}}) {
+    for (const auto excluded : {extra, cache::A8Override{}}) {
         cache::Vote offers[2]{};
         for (bool commit : {false, true}) for (unsigned r = 0; r < 2; ++r) {
             pool.reset((r ? 20U : 32U) * kGiB, (r ? 32U : 12U) * kGiB);
@@ -328,7 +354,7 @@ void fit() {
             require(offers[0].rows < offers[1].rows && offers[0].codes < offers[1].codes &&
                     a.commit(offers[1U - r]) && rank.moe->chunk_rows() == offers[0].rows &&
                     !rank.w4a4_routed->cached_layers(a.mask) &&
-                    rank.w4a4_routed->steps().selected == (excluded ? 16U : 19U),
+                    rank.w4a4_routed->steps().selected == (excluded.all ? 16U : 19U),
                     "asymmetric pair did not allocate the smaller offer on both ranks");
         }
     }
@@ -346,12 +372,12 @@ void fit() {
         Admission a(rank);
         require(a.commit() && rank.w4a4_routed->cached_layers(a.mask) == cap, "explicit code cap");
     }
-    for (const auto excluded : {extra, std::uint64_t{0}}) {
+    for (const auto excluded : {extra, cache::A8Override{}}) {
         pool.reset(12U * kGiB, 12U * kGiB);
         Rank rank;
         rank.options.cone = false;
         Admission a(rank, excluded);
-        require(a.commit() && rank.w4a4_routed->steps().selected == (excluded ? 32U : 38U) &&
+        require(a.commit() && rank.w4a4_routed->steps().selected == (excluded.all ? 32U : 38U) &&
                 a.w4a4_window.tables == 19 && a.w4a4_vote.rows == 4096U && !a.w4a4_vote.codes,
                 "full-row run cannot fit with a shared tail");
     }
@@ -462,6 +488,7 @@ void run(Rank& rank, const Mask& mask, unsigned searches, unsigned hits) {
     auto& routed = *rank.w4a4_routed;
     w4a4::csr::hip::searches = 0;
     routed.begin_prompt();
+    w4a4::routed::gate_only_passes = 0;
     for (unsigned l = 0; l < mask.size(); ++l) {
         if (!mask[l]) continue;
         auto& label = rank.labels[l];
@@ -469,9 +496,10 @@ void run(Rank& rank, const Mask& mask, unsigned searches, unsigned hits) {
         std::int8_t x{};
         float scale{};
         for (int i = 0; i < 2; ++i)
-            routed.run(l, &label, &label, &label, &l, 1, &x, &scale, 10.0F, *rank.moe, nullptr);
+            routed.run(l, &label, &label, &label, &l, 1, &x, &scale, 10.0F, *rank.moe, nullptr, {}, mask[l] == cache::kRouteFull);
     }
     const auto t = routed.settle(nullptr);
+    require(w4a4::routed::gate_only_passes == 2U * routed.steps().gate_only, "lost gate/up-only routes");
     require(w4a4::csr::hip::searches == searches && t.cache_hits == hits && t.encodes + hits == routed.steps().selected,
             "wrong step searches, encodes or hit count");
 }
@@ -509,7 +537,7 @@ void reuse() {
     pool.reset(21U * kGiB, 21U * kGiB);
     {
         Rank rank;
-        Admission a(rank, 0U);
+        Admission a(rank, {});
         require(a.commit() && rank.w4a4_routed->steps().held == 19, "unmasked cone");
         run(rank, a.mask, 19, 0);
         Admission b(rank);
@@ -686,7 +714,11 @@ void startup() {
 // Offset-sensitive fake stored experts. Mark one byte per expert so the
 // actual address arithmetic, step layout, reuse order and slot ownership
 // are checked on both rank ranges without materialising the weight bank.
-void stripes() {
+void stripes(bool gate_only = false) {
+    const auto fallback = gate_only ? cache::a8_layers("1-3,36-38,4-19:down").value() : extra;
+    const auto stride = gate_only ? w4a4::kInter : w4a4::kHidden;
+    const auto width = gate_only ? 113U : 75U;
+    const auto parts = gate_only ? 2U : 3U;
     namespace csr = w4a4::csr;
     constexpr unsigned experts = 192, l = 4;
     constexpr auto gate_bytes = ds41::block_bytes(ds41::WeightFormat::iq2_xxs) *
@@ -710,8 +742,8 @@ void stripes() {
         }
         const auto initial = pool.live;
         pool.host = pool.device = pool.live + 5U * kGiB;
-        Admission a(rank);
-        require(a.commit({threshold, 16384U, 1U}) && a.w4a4_window.stripe == 75U && !a.w4a4_vote.codes,
+        Admission a(rank, fallback);
+        require(a.commit({threshold, 16384U, 1U}) && a.w4a4_window.stripe == width && !a.w4a4_vote.codes,
                 "tight pair must use the borrowed image and no resident codes");
         require(pool.peak + a.w4a4_window.staging <= initial + kGiB, "pressure image allocated extra storage");
         auto& routed = *rank.w4a4_routed;
@@ -726,15 +758,15 @@ void stripes() {
             csr::hip::traced_base = first;
             auto* slots = rank.moe->raw_slots();
             for (std::size_t s = 0; s < ids.size(); ++s) {
-                auto* marker = slots + s * w4a4::kHidden;
+                auto* marker = slots + s * stride;
                 csr::hip::commit_page(marker);
                 *marker = -1.0F;
             }
             routed.run(layer, gate.p, up.p, down.p, ids.data(), rows, x.data(), scale.data(), 10.0F, *rank.moe,
-                       nullptr, {spare.p, spare.n});
+                       nullptr, {spare.p, spare.n}, !gate_only);
             for (std::size_t s = 0; s < ids.size(); ++s) {
                 const auto mine = ids[s] >= first && ids[s] < first + experts;
-                require(slots[s * w4a4::kHidden] == (mine ? static_cast<float>(l + ids[s] - first) : -1.0F),
+                require(slots[s * stride] == (mine ? static_cast<float>(l + ids[s] - first) : -1.0F),
                         "expert stripe changed a raw slot or touched the peer's half");
             }
             auto& ranges = csr::hip::ranges;
@@ -750,23 +782,23 @@ void stripes() {
         };
         routed.begin_prompt();
         csr::hip::searches = 0;
-        pass(l, 3);
-        pass(l, 3);
-        require(csr::hip::searches == 3 && routed.settle(nullptr).encodes == 5,
+        pass(l, parts);
+        pass(l, parts);
+        require(csr::hip::searches == parts && routed.settle(nullptr).encodes == 2U * parts - 1U,
                 "next piece must reuse the final image and all step slices");
         // A plan error in an early piece must survive all subsequent encodes.
         routed.begin_prompt();
         csr::hip::fail_next = true;
-        pass(l, 3);
-        pass(l, 3);
+        pass(l, parts);
+        pass(l, parts);
         bool failed = false;
         try { (void)routed.settle(nullptr); } catch (const std::runtime_error&) { failed = true; }
         require(failed, "later stripe cleared an earlier failure");
-        // The intermediate plan covers 75 borrowed and 117 dedicated
-        // experts. It should encode each expert exactly once per layer.
-        pool.host = pool.device = pool.live + 7U * kGiB;
-        Admission two(rank);
-        require(two.commit() && two.w4a4_window.stripe == 75U && two.w4a4_window.keep_tail &&
+        // Each expert is encoded once per layer across the residual
+        // and the dedicated tail (75+117 full or 113+79 gate/up only).
+        pool.host = pool.device = pool.live + (gate_only ? 6U : 7U) * kGiB;
+        Admission two(rank, fallback);
+        require(two.commit() && two.w4a4_window.stripe == width && two.w4a4_window.keep_tail &&
                 pool.peak + two.w4a4_window.staging + 4U * kGiB <= pool.host, "missing or over-budget tail image");
         routed.begin_prompt();
         csr::hip::searches = 0;
@@ -774,7 +806,7 @@ void stripes() {
         require(routed.settle(nullptr).encodes == 2 && csr::hip::searches == 2,
                 "two-part layer rebuilt codes between pieces or reused incompatible steps");
         pool.host = pool.device = pool.live + 12U * kGiB;
-        Admission wide(rank);
+        Admission wide(rank, fallback);
         require(wide.commit() && !wide.w4a4_window.stripe, "failed to restore a full layer after pressure");
         routed.begin_prompt();
         csr::hip::searches = 0;
@@ -782,6 +814,67 @@ void stripes() {
         require(routed.settle(nullptr).encodes == 1 && csr::hip::searches == 1,
                 "full image reused steps laid out by stripe");
     }
+}
+
+void projections() {
+    // The same whole-layer bits with a different down mask change the
+    // resident image and table sizes and invalidate every prior key.
+    const auto gate = cache::a8_layers("1-3,36-38,4-19:down").value();
+    const auto mixed = cache::a8_layers("1-3,36-38,4:down,6-8:down").value();
+    constexpr auto small_step = 135U * kMiB + 256U, full_step = 405U * kMiB / 2U + 256U;
+    constexpr auto small_code = 2160U * kMiB + 512U, full_code = 3240U * kMiB + 512U;
+    for (const auto fallback : {gate, mixed}) {
+        for (unsigned g = 12; g <= 20; ++g) {
+            pool.reset(g * kGiB, g * kGiB);
+            Rank rank;
+            Admission a(rank, fallback);
+            require(a.commit() && a.w4a4_window.tables == 16U, "projection pressure decline");
+            const auto gates = fallback == gate ? 16U : 4U;
+            const auto& window = a.w4a4_window;
+            require(window.new_steps == gates * small_step + (16U - gates) * full_step, "projection table charge");
+            std::uint64_t codes = 0;
+            unsigned count = 0;
+            for (auto r : a.mask) {
+                if (!r) continue;
+                const auto bytes = r == cache::kRouteFull ? full_code : small_code;
+                if (bytes > window.cache_budget - codes) break;
+                codes += bytes;
+                ++count;
+            }
+            require(a.w4a4_vote.codes == count && pool.live + window.staging ==
+                    (g - 4U) * kGiB - window.cache_budget + codes, "resident code size differs from projection vote");
+            run(rank, a.mask, 16, 0);
+            run(rank, a.mask, 0, count);
+            Admission full(rank);
+            require(full.commit() && !rank.w4a4_pair_down, "failed to restore the full route");
+            run(rank, full.mask, 16, 0);
+        }
+    }
+    for (unsigned shortfall : {0U, 1U}) {
+        const auto room = 4U * kGiB + 2889538080ULL - shortfall;
+        pool.reset(room, room);
+        Rank rank;
+        Admission a(rank, gate);
+        require(a.commit() == !shortfall, "gate/up-only minimum");
+        if (!shortfall) require(pool.live + a.w4a4_window.staging + 4U * kGiB == room, "gate/up-only footprint");
+    }
+    // A gate-only first layer cannot dictate the width of a shared table
+    // that will later serve a full layer. Exercise both kinds of shared tail.
+    for (const auto room : {4U * kGiB + 4092779040ULL, 9ULL * kGiB}) {
+        pool.reset(room, room);
+        Rank rank;
+        Admission a(rank, cache::a8_layers("1-3,36-38,4:down,6-19:down").value());
+        require(a.commit() && a.w4a4_window.tables < 16U, "mixed shared tail was not exercised");
+        run(rank, a.mask, 16, 0);
+        run(rank, a.mask, 17U - a.w4a4_window.tables, 0);
+    }
+    pool.reset(16U * kGiB, 16U * kGiB);
+    {
+        Rank rank;
+        Admission a(rank, mixed);
+        require(!a.commit(a.w4a4_vote, 0U) && !pool.live && !a.exchange.votes, "different projections admitted");
+    }
+    stripes(true);
 }
 
 int main(int argc, char** argv) {
@@ -792,8 +885,9 @@ int main(int argc, char** argv) {
         else if (test == "reuse") reuse();
         else if (test == "startup") startup();
         else if (test == "stripes") stripes();
+        else if (test == "projections") projections();
         else if (test == "incumbent") policy(0U);
-        else throw std::invalid_argument("expected fit, pressure, reuse, startup, stripes or incumbent");
+        else throw std::invalid_argument("expected fit, pressure, reuse, startup, stripes, projections or incumbent");
         pool.reset(0, 0);
         return 0;
     } catch (const std::exception& e) {

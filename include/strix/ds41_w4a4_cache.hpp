@@ -9,6 +9,7 @@
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -164,16 +165,17 @@ struct Memory {
 };
 
 // How many of the first `want` layers of `mask` can hold codes when `budget` bytes may still be allocated, at
-// `per_layer` bytes per new buffer (`held[l]` != 0: the layer already holds one, free).
+// the cost of the selected projections only. A retained image is already in both memory readings.
 [[nodiscard]] inline unsigned fit(const std::vector<std::uint8_t>& mask, const std::vector<std::uint8_t>& held, unsigned want,
-                                  std::uint64_t per_layer, std::uint64_t budget) noexcept {
+                                  std::uint64_t per_layer, std::uint64_t budget, std::uint64_t gate_up_bytes = 0U) noexcept {
     unsigned n = 0;
     std::uint64_t need = 0;
     for (std::size_t l = 0; l < std::min(mask.size(), held.size()) && n < want; ++l) {
         if (mask[l] == 0U) continue;
         if (held[l] == 0U) {
-            if (per_layer > budget - need) break;
-            need += per_layer;
+            const auto bytes = mask[l] == kRouteGateUp && gate_up_bytes ? gate_up_bytes : per_layer;
+            if (bytes > budget - need) break;
+            need += bytes;
         }
         ++n;
     }
@@ -204,15 +206,30 @@ struct MoeStorage {
     }
 };
 
+// Full tables precede gate/up-only tables. Thus the last table is always
+// large enough to serve any remaining layers, even with interleaved routes.
+// Order within each class is by layer. The execution order is unchanged.
+[[nodiscard]] constexpr unsigned step_index(std::uint64_t layers, std::uint64_t down_a8, unsigned layer) noexcept {
+    const auto bit = std::uint64_t{1} << layer;
+    const auto full = layers & ~down_a8;
+    const auto before = down_a8 & bit ? full | (down_a8 & (bit - 1U)) : full & (bit - 1U);
+    return static_cast<unsigned>(std::popcount(before));
+}
+
 struct StepTables {
     unsigned selected = 0, held = 0;
     std::uint64_t bytes = 0;
+    unsigned gate_only = 0;
+    std::uint64_t gate_bytes = 0;
+    [[nodiscard]] constexpr bool full(unsigned i) const noexcept { return i < selected - gate_only; }
+    [[nodiscard]] constexpr std::uint64_t cost(unsigned i) const noexcept { return full(i) ? bytes : gate_bytes; }
 };
 
 struct Window {
     unsigned rows = 0;
     std::uint64_t cache_budget = 0;
     unsigned tables = 0;  // physical tables, including the shared last one if fewer than selected
+    std::uint64_t new_steps = 0;  // exact cost of the new physical tables
     std::uint64_t staging = 0;  // Engram host work still outstanding after the vote
     unsigned stripe = 0;  // experts in the borrowed image, zero for the dedicated full image
     bool keep_tail = false;  // a separate image for the remaining experts avoids repeated encodes
@@ -224,16 +241,22 @@ struct Window {
 template<class Pending>
 [[nodiscard]] Window plan_window(unsigned base, unsigned chunk, unsigned widest, std::uint64_t available,
                                  std::uint64_t fixed, StepTables steps, Pending pending) {
-    if (!base || !chunk || !widest || !steps.selected || !steps.bytes || steps.held > steps.selected || fixed > available)
+    if (!base || !chunk || !widest || !steps.selected || steps.selected > model::dims::layers || !steps.bytes ||
+        steps.held > steps.selected || steps.gate_only > steps.selected ||
+        (steps.gate_only && (!steps.gate_bytes || steps.gate_bytes > steps.bytes)) || fixed > available)
         return {};
     Window best;
     for (unsigned rows = widest; rows != 0U; rows = (rows - 1U) / chunk * chunk) {
         const auto later = pending(rows);
         if (!fits(fixed, later, available)) continue;
         const auto room = available - fixed - later;
-        const auto add = std::min<std::uint64_t>(steps.selected - steps.held, room / steps.bytes);
-        const auto tables = steps.held + static_cast<unsigned>(add);
-        if (tables > best.tables) best = {rows, room - add * steps.bytes, tables};
+        auto left = room;
+        auto tables = steps.held;
+        while (tables < steps.selected && steps.cost(tables) <= left) {
+            left -= steps.cost(tables);
+            ++tables;
+        }
+        if (tables > best.tables) best = {rows, left, tables, room - left};
         if (best.tables == steps.selected || (rows <= base && best.rows != 0U)) break;
     }
     return best;

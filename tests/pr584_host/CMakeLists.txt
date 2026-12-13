@@ -67,7 +67,7 @@ if(TARGET strix_exec)
 else()
     target_sources(ds41-w4a4-serve PRIVATE "${ROOT}/src/exec/arena.cpp")
 endif()
-foreach(case fit pressure reuse startup stripes incumbent)
+foreach(case fit pressure reuse startup stripes projections incumbent)
     add_test(NAME ds41-w4a4-serve-${case} COMMAND ds41-w4a4-serve ${case})
 endforeach()
 set_tests_properties(ds41-w4a4-serve-startup PROPERTIES ENVIRONMENT

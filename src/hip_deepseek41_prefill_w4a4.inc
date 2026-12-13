@@ -33,6 +33,7 @@
 namespace w4a4 {
 
 namespace csr = ::strix::moe_core::grouped_iu4a4_csr;
+namespace wc = ::strix::ds41::w4a4_cache;
 namespace routed = ::strix::moe_core::routed_iu4a4;
 
 inline constexpr unsigned kExperts = 384U, kTopK = 6U, kHidden = 5120U, kInter = 2304U;
@@ -114,31 +115,33 @@ public:
     Routed& operator=(const Routed&) = delete;
     // The mask defines the order of the private tables and of any shared tail.
     // Release a different set before sampling memory, including newly excluded layers.
-    void select(std::uint64_t mask, hipStream_t st) {
-        if (mask_ && mask_ != mask) release(st);
+    void select(std::uint64_t mask, std::uint64_t down_a8, hipStream_t st) {
+        if (mask_ && (mask_ != mask || down_a8_ != down_a8)) release(st);
         mask_ = mask;
+        down_a8_ = down_a8;
     }
-    [[nodiscard]] ::strix::ds41::w4a4_cache::StepTables steps() const {
-        return {static_cast<unsigned>(std::popcount(mask_)), tables_, table_floats() * sizeof(float) + 256U};
+    [[nodiscard]] wc::StepTables steps() const {
+        return {static_cast<unsigned>(std::popcount(mask_)), tables_, table_floats(true) * sizeof(float) + 256U,
+                static_cast<unsigned>(std::popcount(down_a8_)), table_floats(false) * sizeof(float) + 256U};
     }
     // A pressure-only image in the inactive residual. A whole expert's codes
     // are 256-aligned for these dimensions. Keep the same trailing slack.
     [[nodiscard]] unsigned stripe_width(std::size_t spare) const {
-        constexpr auto bytes = csr::stream_layout(1U, kHidden, kInter, true).bytes;
+        const auto bytes = csr::stream_layout(1U, kHidden, kInter, mask_ != down_a8_).bytes;
         return spare > 256U ? static_cast<unsigned>(std::min<std::size_t>((spare - 256U) / bytes, owned_.count())) : 0U;
     }
     [[nodiscard]] std::size_t missing_bytes(unsigned stripe = 0, bool keep_tail = false) const {
         const auto n = scratch_count(stripe, keep_tail);
         return (scratch_.n < n ? n + 256U : 0U) + (status_.n == 0U ? layers_.size() * sizeof(unsigned) + 256U : 0U);
     }
-    // Device bytes of one layer's resident codes (the layer scratch's size, with Dev's slack).
-    [[nodiscard]] std::size_t cache_bytes() const { return scratch_count(0U, false) + 256U; }
+    // A gate/up-only image has no down codes. Include the same slack as Dev.
+    [[nodiscard]] std::size_t cache_bytes(bool full = true) const { return image_count(owned_.count(), full) + 256U; }
     // How many of the first `want` layers of `mask` can hold resident codes when `budget` bytes may still be allocated
     // for them (layers that already hold a buffer cost nothing). Nothing is allocated.
     [[nodiscard]] unsigned cache_fit(const std::vector<std::uint8_t>& mask, unsigned want, std::size_t budget) const {
         std::vector<std::uint8_t> held(cache_.size(), std::uint8_t{0});
         for (std::size_t l = 0; l < cache_.size(); ++l) held[l] = cache_[l].n != 0U ? 1U : 0U;
-        return ::strix::ds41::w4a4_cache::fit(mask, held, want, cache_bytes(), budget);
+        return wc::fit(mask, held, want, cache_bytes(), budget, cache_bytes(false));
     }
     // Frees every resident code buffer (an admission short of memory: the cache never declines W4A4). Waits for the
     // stream first (passes already enqueued may still read them); the step tables and the scratch
@@ -160,12 +163,13 @@ public:
             if (mask[l] != 0U && cache_[l].n != 0U) ++n;
         return n;
     }
-    // All allocations precede dispatch. The first tables-1 layers always have
-    // private steps. If every layer fits the last table is also private.
+    // All allocations precede dispatch. Larger tables come first so the
+    // shared tail can hold either projection layout when necessary.
     template<class Fits>
-    void allocate(const std::vector<std::uint8_t>& mask, ::strix::ds41::w4a4_cache::Window window, Fits fits) {
+    void allocate(wc::Window window, Fits fits) {
         const auto tables = window.tables, stripe = window.stripe;
-        if (!tables || tables < tables_ || tables > steps().selected || !window.rows || stripe > owned_.count() ||
+        const auto plan = steps();
+        if (!tables || tables < tables_ || tables > plan.selected || !window.rows || stripe > owned_.count() ||
             (window.keep_tail && (!stripe || stripe == owned_.count())))
             throw std::logic_error("deepseek41 prefill: invalid W4A4 allocation plan");
         if (stripe != stripe_ || window.keep_tail != keep_tail_) {
@@ -182,18 +186,9 @@ public:
             status_ = Dev<unsigned>(layers_.size());
             check(hipMemset(status_.p, 0, layers_.size() * 4U), "w4a4 status init");
         }
-        unsigned assigned = 0;
-        last_table_ = layers_.size();
-        for (std::size_t l = 0; l < std::min(mask.size(), layers_.size()); ++l) {
-            if (!mask[l]) continue;
-            if (layers_[l].n == 0U) {
-                if (!fits(steps().bytes)) throw std::runtime_error("memory changed during W4A4 step allocation");
-                layers_[l] = Dev<float>(table_floats());
-            }
-            if (++assigned == tables) {
-                if (tables < steps().selected) last_table_ = l;
-                break;
-            }
+        for (auto i = tables_; i < tables; ++i) {
+            if (!fits(plan.cost(i))) throw std::runtime_error("memory changed during W4A4 step allocation");
+            layers_[i] = Dev<float>(table_floats(plan.full(i)));
         }
         tables_ = tables;
         window_ = window.rows;
@@ -209,12 +204,13 @@ public:
                 if (!cache_[l].n) {
                     // A code image is a whole expert bank. Recheck both
                     // counters between images even after the capacity vote.
-                    if (!fits(cache_bytes())) {
+                    const bool full = mask[l] == wc::kRouteFull;
+                    if (!fits(cache_bytes(full))) {
                         count = 0U;
                         continue;
                     }
                     try {
-                        cache_[l] = Dev<std::uint8_t>(scratch_count(0U, false));
+                        cache_[l] = Dev<std::uint8_t>(image_count(owned_.count(), full));
                     } catch (const std::runtime_error&) {
                         clear_allocation_error();
                         count = 0U;  // remaining layers use the shared code scratch
@@ -244,22 +240,20 @@ public:
         std::fill(built_.begin(), built_.end(), std::uint8_t{0});
         std::fill(used_.begin(), used_.end(), std::uint8_t{0});
         prepared_ = {};
-        mask_ = 0;
+        mask_ = down_a8_ = 0;
         tables_ = window_ = stripe_ = 0;
         keep_tail_ = false;
     }
     [[nodiscard]] unsigned window() const noexcept { return window_; }
     [[nodiscard]] bool holds(std::uint32_t layer) const noexcept {
-        return layer < layers_.size() && (mask_ & (std::uint64_t{1} << layer)) && table(layer) != nullptr;
+        return tables_ && layer < layers_.size() && (mask_ & (std::uint64_t{1} << layer));
     }
 
     // Dispatch the owned experts over bounded row slices. The first pass
     // searches missing steps. Each later piece reuses the full image or
     // the last stripe. Resident hits skip encoding across prompts.
-    // full = false (route kRouteGateUp, a ":down" A8 fallback): gate / up only. The raw slots take the activated
-    // rows h ([row * K + slot][kInter] FP32, held experts only) for the engine's incumbent A8 down
-    // (PrefillMoe::down_from_slots); only the gate / up codes are encoded. The step tables keep the full layout
-    // in both forms; the key carries the form, so a later full pass of the layer encodes again.
+    // In the gate/up form only these two projections have codes and steps.
+    // Commit every packed SwiGLU row before the caller runs A8 down.
     void run(std::uint32_t layer, const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down, const std::uint32_t* ids,
              unsigned rows, const std::int8_t* codes, const float* deltas, float limit, ds41::PrefillMoe& moe, hipStream_t st, std::span<float> spare = {}, bool full = true) {
         if (rows == 0U) return;
@@ -267,7 +261,11 @@ public:
         if (rows > moe.chunk_rows() || moe.slot_workspace_bytes() < pass_bytes(window_))
             throw std::logic_error("deepseek41 prefill: W4A4 pass exceeds shared MoE storage");
         mc_ = window_;
+        if (full != ((down_a8_ & (std::uint64_t{1} << layer)) == 0U))
+            throw std::logic_error("deepseek41 prefill: W4A4 projection differs from admitted layout");
         const Prepared key{layer, gate, up, down, full};
+        const auto index = std::min(wc::step_index(mask_, down_a8_, layer), tables_ - 1U);
+        const std::size_t unit = full ? kHidden : kInter;  // A8 down consumes packed SwiGLU rows
         const bool resident = cache_[layer].n != 0U;
         auto* const plan = reinterpret_cast<unsigned*>(moe.slot_workspace());
         auto* const workspace = moe.slot_workspace() + Sizes::plan(window_);
@@ -298,11 +296,10 @@ public:
             const bool tail = keep_tail_ && part == 1U;
             const auto count = tail ? owned_.count() - first : std::min(width, owned_.count() - first);
             const routed::Owned owned{owned_.first + first, owned_.first + first + count};
-            auto* steps = table(layer) + csr::step_table_floats(first, kHidden, kInter, true);
+            auto* steps = layers_[index].p + csr::step_table_floats(first, kHidden, kInter, full);
             auto* bytes = tail ? scratch_.p : image_codes;
             if (!hit || (!keep_tail_ && i != 0U)) encode(key, first, count, steps, bytes, search, st);
             const auto image = csr::stream_image(bytes, steps, count, kHidden, kInter, full);
-            const std::size_t unit = full ? kHidden : kInter;  // floats per slot row: down outputs, or h
             // A retained A8 slot buffer can be wider than this admission.
             for (std::size_t row = 0; row < rows; row += window_) {
                 const auto n = std::min(window_, rows - static_cast<unsigned>(row));
@@ -312,14 +309,13 @@ public:
                     check(routed::enqueue_owned<kExperts, kTopK>(ids + row * kTopK, n, window_, owned, input, Act{limit}, image, b, st),
                           "w4a4 owned routed pass");
                 else
-                    check(routed::enqueue_owned_gate_up<kExperts, kTopK>(ids + row * kTopK, n, window_, owned, input, Act{limit}, image, b,
-                                                                         st),
+                    check(routed::enqueue_owned_gate_up<kExperts, kTopK>(ids + row * kTopK, n, window_, owned, input, Act{limit}, image, b, st),
                           "w4a4 owned gate/up pass");
             }
             if (!resident) last_stripe_ = part;
         }
         if (search) {
-            built_[layer] = layer < last_table_ ? 1U : 0U;
+            built_[layer] = index + 1U < tables_ || tables_ == steps().selected ? 1U : 0U;
             ++built_now_;
         }
         if (!resident) {
@@ -351,8 +347,8 @@ public:
         timing.capacity = mc_;
         timing.cache_hits = hits_;
         if (built_now_ != 0U)
-            std::fprintf(stderr, "ds41 prefill: W4A4 step tables of %u layer(s) searched on the device (experts [%u, %u), %.0f MiB each)\n",
-                         built_now_, owned_.first, owned_.end, static_cast<double>(table_floats() * 4U) / 1048576.0);
+            std::fprintf(stderr, "ds41 prefill: W4A4 step tables of %u layer(s) searched on the device (experts [%u, %u), up to %.1f MiB each)\n",
+                         built_now_, owned_.first, owned_.end, static_cast<double>(table_floats(mask_ != down_a8_) * 4U) / 1048576.0);
         built_now_ = 0;
         if (std::find(used_.begin(), used_.end(), std::uint8_t{1}) == used_.end()) return timing;
         std::vector<unsigned> words(used_.size(), 0U);
@@ -388,11 +384,15 @@ private:
         bool full = true;  // down codes encoded too (false: gate / up only, route kRouteGateUp)
         bool operator==(const Prepared&) const = default;
     };
-    [[nodiscard]] std::size_t table_floats() const { return csr::step_table_floats(owned_.count(), kHidden, kInter, true); }
-    [[nodiscard]] float* table(std::size_t layer) const noexcept { return layers_[std::min(layer, last_table_)].p; }
+    [[nodiscard]] std::size_t table_floats(bool full) const {
+        return csr::step_table_floats(owned_.count(), kHidden, kInter, full);
+    }
+    [[nodiscard]] static std::size_t image_count(unsigned experts, bool full) {
+        return csr::stream_layout(experts, kHidden, kInter, full).bytes + 256U;
+    }
     [[nodiscard]] std::size_t scratch_count(unsigned stripe, bool keep_tail) const {
         if (stripe && !keep_tail) return 0U;
-        return csr::stream_layout(owned_.count() - stripe, kHidden, kInter, true).bytes + 256U;
+        return image_count(owned_.count() - stripe, mask_ != down_a8_);
     }
     static csr::hip::StoredExperts stored(const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down) {
         const std::size_t gate_row = ds41::block_bytes(ds41::WeightFormat::iq2_xxs) * (kHidden / ds41::super_block_elements);
@@ -421,7 +421,7 @@ private:
         const auto& ev = events_[timed_++];
         check(hipEventRecord(ev[0], st), "w4a4 timing");
         if (search)
-            check(csr::hip::enqueue_stream_gguf_steps(w, count, kHidden, kInter, true, csr::weight_rule(kPolicy.gate_up.weight),
+            check(csr::hip::enqueue_stream_gguf_steps(w, count, kHidden, kInter, key.full, csr::weight_rule(kPolicy.gate_up.weight),
                                                       csr::weight_rule(kPolicy.down.weight), steps, st),
                   "w4a4 step table");
         check(hipEventRecord(ev[1], st), "w4a4 timing");
@@ -435,8 +435,7 @@ private:
     std::vector<Dev<float>> layers_;
     Dev<std::uint8_t> scratch_;
     Dev<unsigned> status_;
-    std::uint64_t mask_ = 0;
-    std::size_t last_table_ = 0;  // layers_.size() when all tables are private
+    std::uint64_t mask_ = 0, down_a8_ = 0;
     std::vector<std::uint8_t> built_, used_;
     Prepared prepared_{};
     // Resident codes: per layer its buffer (empty: none), the key its bytes were encoded from (default: not encoded),
