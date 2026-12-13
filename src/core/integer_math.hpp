@@ -63,10 +63,10 @@ STRIX_INT_HD inline bool a4_reciprocal_safe(float step) {
 }
 template <int Lo = -7, unsigned N, class V>
 STRIX_INT_HD inline void a4_codes_f(const V& v, float step, int (&code)[N]) {
-    static_assert(Lo == -7 || Lo == -8, "A4 codes clamp at -7 (symmetric) or -8 (16-level weight codes)");
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    static_assert(Lo == -7 || Lo == -8, "A4 codes clamp at -7 (symmetric) or -8 (16-level weight codes)");
     bool exact = a4_reciprocal_safe(step);
     const float r = 1.0f / (exact ? step : 1.0f);
     for (unsigned j = 0; j < N; ++j) {
