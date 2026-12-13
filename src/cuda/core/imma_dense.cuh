@@ -220,7 +220,9 @@ constexpr int kT2Smem = 2 * kT2Stage;
 // launch_bounds(256, 2) and reloaded them each stage; one CTA per SM with 249 registers was measured faster than two
 // capped CTAs (2.267 vs 2.410 ms) and than a 4-stage ring with one barrier per stage (2.506 ms).
 template <auto S, int L, int NS, class Source, class Numeric, class Capture = NoCapture>   // L: 0 first loader, 1 remap, 2 aligned window; NS: ring stages (> 2: L == 2 only)
-__global__ __launch_bounds__(kThreads, L != 0 ? 1 : 2) void project_tile2_kernel(typename Numeric::Site site, std::uint32_t rows, const std::int8_t* codes,
+// Dynamic segment indexing must read the grid parameter in place. A
+// thread-private Site copy materializes the segment table in local memory.
+__global__ __launch_bounds__(kThreads, L != 0 ? 1 : 2) void project_tile2_kernel(const __grid_constant__ typename Numeric::Site site, std::uint32_t rows, const std::int8_t* codes,
                                                                     const float* deltas, std::uint32_t pitch) {
     static_assert(Source::kBlockBytes == 34U, "tile2 loader is laid out for 34-byte Q8_0 blocks");
     extern __shared__ __align__(16) unsigned char smem[];
@@ -439,7 +441,7 @@ struct TmaOperands {};
 #endif
 
 template <auto S, class Source, class Numeric, class Capture, bool Tma = false>
-__device__ __forceinline__ void project_tile4_body(typename Numeric::Site site, std::uint32_t rows, const std::int8_t* codes,
+__device__ __forceinline__ void project_tile4_body(const typename Numeric::Site& site, std::uint32_t rows, const std::int8_t* codes,
                                                    const float* deltas, std::uint32_t pitch, unsigned char* smem,
                                                    const TmaOperands* maps) {
     static_assert(Source::kBlockBytes == 34U, "tile4 loader is laid out for 34-byte Q8_0 blocks");
@@ -617,7 +619,7 @@ __device__ __forceinline__ void project_tile4_body(typename Numeric::Site site, 
 
 // ---------------------------------------------------------------------------------------------------------------------
 template <auto S, class Source, class Numeric, class Capture = NoCapture>
-__global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(typename Numeric::Site site, std::uint32_t rows,
+__global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(const __grid_constant__ typename Numeric::Site site, std::uint32_t rows,
                                                                     const std::int8_t* codes, const float* deltas, std::uint32_t pitch) {
     extern __shared__ __align__(16) unsigned char smem[];
     project_tile4_body<S, Source, Numeric, Capture>(site, rows, codes, deltas, pitch, smem, nullptr);
@@ -625,7 +627,7 @@ __global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(typename Num
 
 #if CUDART_VERSION >= 12050
 template <auto S, class Source, class Numeric, class Capture>
-__global__ __launch_bounds__(kThreads, 1) void project_tile4_tma_kernel(typename Numeric::Site site, std::uint32_t rows,
+__global__ __launch_bounds__(kThreads, 1) void project_tile4_tma_kernel(const __grid_constant__ typename Numeric::Site site, std::uint32_t rows,
         const std::int8_t* codes, const float* deltas, std::uint32_t pitch, const __grid_constant__ TmaOperands maps) {
     // nvcc coalesces same-name extern shared declarations across kernels. The ordinary
     // smem symbol has 16-byte alignment, so TMA needs its own symbol.
@@ -637,30 +639,77 @@ __global__ __launch_bounds__(kThreads, 1) void project_tile4_tma_kernel(typename
 #endif
 }
 
+template <class Fn>
+inline Fn driver_entry(const char* name) {
+    void* entry = nullptr;
+    cudaDriverEntryPointQueryResult query = cudaDriverEntryPointSymbolNotFound;
+    if (cudaGetDriverEntryPointByVersion(name, &entry, 12000, cudaEnableDefault, &query) != cudaSuccess ||
+        query != cudaDriverEntryPointSuccess) return nullptr;
+    return reinterpret_cast<Fn>(entry);
+}
+#endif
+
+// A device ordinal can outlive a reset or be shared by multiple contexts.
+// A missing driver query disables reuse, including on older toolkits.
+inline unsigned long long context_generation() {
+#if CUDART_VERSION >= 12050
+    static const auto current = driver_entry<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
+    static const auto identify = driver_entry<decltype(&cuCtxGetId)>("cuCtxGetId");
+    CUcontext context = nullptr;
+    unsigned long long generation = 0;
+    if (current && identify && current(&context) == CUDA_SUCCESS && context &&
+        identify(context, &generation) == CUDA_SUCCESS) return generation;
+#endif
+    return 0;
+}
+
+#if CUDART_VERSION >= 12050
 inline tma_plan::Decline make_tma_operands(TmaOperands& maps, const void* activations, const void* weights,
-                                          std::uint32_t width, std::uint32_t rows, std::uint32_t outputs) {
+                                          std::uint32_t width, std::uint32_t rows, std::uint32_t outputs,
+                                          std::uint32_t pitch, unsigned long long context) {
     using tma_plan::Decline;
     int device = 0, major = 0;
     if (cudaGetDevice(&device) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || major < 9)
         return Decline::architecture;
-    static const auto encode = []() -> decltype(&cuTensorMapEncodeTiled) {
-        void* entry = nullptr;
-        cudaDriverEntryPointQueryResult query = cudaDriverEntryPointSymbolNotFound;
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &entry, 12000, cudaEnableDefault, &query) != cudaSuccess ||
-            query != cudaDriverEntryPointSuccess)
-            return nullptr;
-        return reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(entry);
-    }();
+    static const auto encode = driver_entry<decltype(&cuTensorMapEncodeTiled)>("cuTensorMapEncodeTiled");
     if (!encode) return Decline::encoder;
+    static const auto attribute = driver_entry<decltype(&cuPointerGetAttribute)>("cuPointerGetAttribute");
+    // All entries here encode UINT8 with the same box, unit stride and
+    // swizzle. Buffer IDs distinguish allocations reusing a virtual address.
+    struct Entry {
+        unsigned long long context, allocation;
+        int device;
+        const void* address;
+        cuuint64_t bytes, count;
+        std::uint32_t pitch;
+        CUtensorMap descriptor;
+    };
+    static thread_local Entry recent[8]{};
+    static thread_local unsigned cursor = 0;
     const auto map = [&](CUtensorMap& out, const void* address, cuuint64_t row_bytes, cuuint64_t count) {
+        unsigned long long allocation = 0;
+        const bool cacheable = context && attribute &&
+            attribute(&allocation, CU_POINTER_ATTRIBUTE_BUFFER_ID, reinterpret_cast<CUdeviceptr>(address)) == CUDA_SUCCESS;
+        if (cacheable) {
+            for (const auto& entry : recent) {
+                if (entry.context == context && entry.device == device && entry.address == address &&
+                    entry.allocation == allocation && entry.bytes == row_bytes && entry.count == count && entry.pitch == pitch) {
+                    out = entry.descriptor;
+                    return true;
+                }
+            }
+        }
         // Encode the actual allocation extents. TMA zero-fills a partial M/N tile
         // and the unused 16 bytes after the final 128-byte activation stage.
         const cuuint64_t size[] = {row_bytes, count}, stride[] = {row_bytes};
         const cuuint32_t box[] = {tma_plan::shared_row_bytes, tma_plan::box_rows}, unit[] = {1, 1};
-        return encode(&out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(address), size, stride, box, unit,
+        const bool valid = encode(&out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(address), size, stride, box, unit,
                       CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
                       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+        if (valid && cacheable)
+            recent[cursor++ % 8U] = {context, allocation, device, address, row_bytes, count, pitch, out};
+        return valid;
     };
     if (!map(maps.activations, activations, width, rows)) return Decline::activation_map;
     if (!map(maps.weights, weights, tma_plan::weight_row_bytes(width), outputs)) return Decline::weight_map;
@@ -1067,20 +1116,27 @@ template <auto S, unsigned R, unsigned OUT, class Source, class Numeric, class C
     constexpr std::uint32_t kBudget = 99U * 1024U;
     const std::uint32_t nst = fixed + 3U * stage <= kBudget ? 3U : 2U;
     const std::uint32_t smem = fixed + nst * stage;
-    static std::once_flag once;
-    static cudaError_t attr = cudaSuccess;
-    std::call_once(once, [] {
-        attr = cudaFuncSetAttribute(project_rows_cp_kernel<S, R, RP, OUT, Source, Numeric, Capture>, cudaFuncAttributeMaxDynamicSharedMemorySize, 100 * 1024 - 1024);
-    });
-    if (attr != cudaSuccess) return attr;
-    int device = 0, sms = 0, per_sm = 0;
-    cudaGetDevice(&device);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, project_rows_cp_kernel<S, R, RP, OUT, Source, Numeric, Capture>, static_cast<int>(threads), smem);
-    cudaGetLastError();
-    if (per_sm < 1) per_sm = 1;
+    const auto kernel = project_rows_cp_kernel<S, R, RP, OUT, Source, Numeric, Capture>;
+    struct Occupancy {
+        unsigned long long context;
+        std::uint32_t threads, shared_bytes, blocks;
+    };
+    static thread_local Occupancy cached{};
+    const auto context = context_generation();
+    if (!context || cached.context != context || cached.threads != threads || cached.shared_bytes != smem) {
+        if (!context || cached.context != context) {
+            if (const auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kBudget);
+                e != cudaSuccess) return e;
+        }
+        int device = 0, sms = 0, per_sm = 0;
+        if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
+        if (const auto e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device); e != cudaSuccess) return e;
+        if (const auto e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, static_cast<int>(threads), smem);
+            e != cudaSuccess) return e;
+        cached = {context, threads, smem, static_cast<std::uint32_t>(sms * std::max(1, per_sm))};
+    }
     const std::uint32_t groups = (k.outputs + OUT - 1U) / OUT;
-    const std::uint32_t grid = std::min<std::uint32_t>(groups, static_cast<std::uint32_t>(sms * per_sm));
+    const std::uint32_t grid = std::min(groups, cached.blocks);
     project_rows_cp_kernel<S, R, RP, OUT, Source, Numeric, Capture><<<grid, threads, smem, stream>>>(k, codes, deltas, pitch, nst);
     return cudaGetLastError();
 }
@@ -1138,11 +1194,16 @@ template <auto S, class Source, class Numeric, class Capture = NoCapture> cudaEr
                 : Decline::segments;
             if (decline == Decline::none) {
                 TmaOperands maps{};
-                decline = make_tma_operands(maps, codes, k.seg[0].w, k.width, rows, k.outputs);
+                const auto context = context_generation();
+                decline = make_tma_operands(maps, codes, k.seg[0].w, k.width, rows, k.outputs, pitch, context);
                 if (decline == Decline::none) {
                     const auto kernel = project_tile4_tma_kernel<S, Source, Numeric, Capture>;
-                    if (auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kT4Smem);
-                        status != cudaSuccess) return status;
+                    static thread_local unsigned long long configured = 0;
+                    if (!context || configured != context) {
+                        if (auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kT4Smem);
+                            status != cudaSuccess) return status;
+                        configured = context;
+                    }
                     kernel<<<grid, kThreads, kT4Smem, stream>>>(k, rows, codes, deltas, pitch, maps);
                     return cudaGetLastError();
                 }

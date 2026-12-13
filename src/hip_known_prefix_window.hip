@@ -39,6 +39,7 @@
 
 #include "strix/deferred_moe_status.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
+#include "strix/hip_gdn_launcher.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/dispatch_resources.hpp"
@@ -3655,7 +3656,12 @@ HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixWindow window,
     : impl_(std::make_unique<Impl>(std::move(window), std::move(serial_snapshot), std::move(model),
           canonical_window_config(std::move(config)), serial_resources, window_scratch, scope, std::move(actual_owner),
           std::move(routed_union_workspace))) {}
-HipKnownPrefixWindow::~HipKnownPrefixWindow() = default;
+HipKnownPrefixWindow::~HipKnownPrefixWindow() {
+    // STRIX_QPF2K_GDN_OUT_PROLOGUE: the z side stream and events the GDN launcher created for this owner's stream are
+    // drained and released before the owner's scratch (which the side stream writes) is freed. A no-op when the route
+    // never ran on it; a later owner of the same stream creates its fork again on first use.
+    if (impl_ && impl_->scope.stream) gdn_out_prologue_release(impl_->scope.stream);
+}
 HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixPrefill prefill,
     CompiledSerialExecution serial,ModelContract model,HipLauncherCatalogConfig config,
     const ExecutionRuntimeResources& resources,ExecutionMemoryBinding memory,HipLaunchContext scope,

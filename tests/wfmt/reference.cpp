@@ -1,5 +1,6 @@
 #include "fixture.hpp"
 #include "cases.hpp"
+#include "strix/core/rot_lut325.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/q8_decode_layout.hpp"
 #include "strix/moe/h32.hpp"
@@ -56,6 +57,14 @@ WeightView fixture(const FormatDescriptor& format,std::uint32_t seed) {
  std::size_t size=static_cast<std::size_t>(rows*width/g.block_elements*g.block_bytes);
  if(name=="exl3.gemma.transport") size+=2*(rows+width);
  auto raw=seeded(size,seed);
+ if(format.id==kRotLut325WeightStorage) {
+  // One 1 x 2048 tile. Unit binary16 scale and a literal version/shape.
+  constexpr unsigned tag[]{2,5,2,3,5,3,1,0, 1,0,0,0,0,0,0,0, 0,0,8,0,0,0,0,0, 1,0,0,0,0,0,0,0};
+  for(unsigned i=0;i<32;++i) {
+   raw[768+2*i]=Byte(tag[i]);
+   raw[769+2*i]=Byte{0x78};
+  }
+ }
  if(name.starts_with("gguf.") || name.starts_with("image.")) {
   for(std::size_t offset=0;offset+1<raw.size();offset+=g.block_bytes) {
    raw[offset]=Byte{0}; raw[offset+1]=Byte{0x3c};
@@ -107,6 +116,29 @@ bool legacy_decode(const WeightView& view,std::vector<float>& out) {
  const auto rows=view.shape.dims[0],width=view.shape.dims[1]; out.resize(rows*width);
  const auto* bytes=reinterpret_cast<const std::uint8_t*>(raw.data());
  const auto type=gguf_type(view.storage);
+ if(view.storage==kRotLut325WeightStorage) {
+  // Independent byte addressing and explicit matrix product. The unit
+  // scale keeps every sum exact regardless of butterfly order.
+  namespace rl=core::rot_lut325;
+  for(unsigned g=0;g<32;++g) {
+   float values[64]{};
+   for(unsigned p=0;p<8;++p) for(unsigned j=0;j<4;++j) {
+    const auto plane=[&](unsigned i) {
+     const unsigned w=3*(p/4)+i;
+     return unsigned{bytes[(w<4 ? 16*g+4*w : 512+8*g+4*(w-4))+j]};
+    };
+    const auto c=p%4==3 ? (plane(0)>>6)+4*(plane(1)>>6)+16*(plane(2)>>6) : plane(p%4)&63U;
+    values[8*p+j]=rl::kX[c&15U]/64.F;
+    values[8*p+j+4]=rl::kY[c>>2U]/64.F;
+   }
+   for(unsigned j=0;j<64;++j) {
+    float sum=0;
+    for(unsigned k=0;k<64;++k) sum+=(std::popcount(j&k)&1)?-values[k]:values[k];
+    out[64*g+j]=(rl::negative(j)?-sum:sum)/8.F;
+   }
+  }
+  return true;
+ }
  if(view.storage==kQ8Planes4WeightStorage) {
   const auto blocks=width/32;
   std::vector<Byte> canonical(raw.size());
@@ -132,7 +164,7 @@ bool legacy_decode(const WeightView& view,std::vector<float>& out) {
   for(std::size_t base=0;base+h32::width<=out.size();base+=h32::width)
    for(unsigned j=0;j<h32::width;++j) {
     float sum=0.0F;
-    for(unsigned k=0;k<h32::width;++k) sum+=(std::popcount(j&k)&1U)?-packed[base+k]:packed[base+k];
+    for(unsigned k=0;k<h32::width;++k) sum+=(std::popcount(j&k)&1)?-packed[base+k]:packed[base+k];
     out[base+j]=(((h32::sign_mask>>j)&1U)?-1.0F:1.0F)*(sum*h32::norm);
    }
   return true;
@@ -177,7 +209,8 @@ bool legacy_decode(const WeightView& view,std::vector<float>& out) {
    std::array<std::uint8_t,34> q8{}; ds41::unpack_group(bytes+row*ds41::packed_row_bytes(choice.kind,width),width,g,choice,
        view.parameters.transform=="planar"?ds41::PackedLayout::planar:ds41::PackedLayout::interleaved,q8.data());
    ds41::decode_q8_0(q8,std::span<float,32>(out.data()+row*width+32*g,32));
-  } return true;
+  }
+  return true;
  }
  if(name=="block.e4m3-e8m0.32x32") {
   const auto scales=source_bytes(view.sidecars[0].data); std::vector<std::uint8_t> joined(raw.size()+scales.size());

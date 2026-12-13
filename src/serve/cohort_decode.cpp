@@ -5172,7 +5172,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                                 : max_positions - l.position - 1U;
         const bool score_window = samples_draft_window(&l) && (n == 1U ||
             (retain_mixed_scores && backend_.reads_mixed_window_rows()));
-        const bool one_row = (l.request.selection && (l.request.selection_reads_logits || batch_speculate)) ||
+        // A host policy owns its draw. Only the ordinary round supplies its draft ids and readable
+        // score rows. Keep final-row-only backends and the separate batch speculator on one row.
+        const bool selection_window = !batch_speculate &&
+            (!l.request.selection_reads_logits ||
+                (backend_.reads_host_window_rows() && (n == 1U || backend_.reads_mixed_window_rows()) &&
+                 (scored_rows == 0U || verify_budget <= scored_rows)));
+        const bool one_row = (l.request.selection && (!selection_window ||
+                                  (!config_.sampled_drafts && l.request.selection->sampled()))) ||
                              (l.sampler && (wide_round || !score_window));
         auto window = backend_.max_window(decode_ids[k]);
         if (co_forward && config_.unified_token_budget && fwd.unified_window_rows != 0U)
@@ -6250,21 +6257,25 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 keep[k] = std::max(can_abort ? 0U : 1U, static_cast<std::uint32_t>(chosen.size()));
             } else if (auto& selection = l.request.selection) {
                 try {
-                    if (l.request.selection_reads_logits) {
+                    if (l.request.selection_reads_logits && rows == 1U) {
                         chosen = {selection->select(backend_.read_final_logits(groups[k].lane))};
-                        receipts[k] = selection->seal();
                     } else {
                         const auto drafts = std::span(tokens).subspan(base + 1U, rows - 1U);
                         auto prefix = walk_mtp_selection(drafts, rows, demands[k].remaining_tokens, l.request.stop,
                             [&](std::size_t row) {
+                                if (l.request.selection_reads_logits)
+                                    return selection->select(backend_.read_row_logits(groups[k].lane,
+                                                                                     static_cast<std::uint32_t>(row)));
                                 if (const auto id = selection->select_known(top[base + row], 0U)) return *id;
                                 throw MtpSelectionError("greedy window: row " + std::to_string(row) +
                                     " needs host logits; this engine replies with each row's argmax only");
                             });
                         if (prefix.selection_failure) throw MtpSelectionError(*prefix.selection_failure);
                         chosen = std::move(prefix.selected_ids);
-                        receipts[k] = selection->seal();
                     }
+                    receipts[k] = selection->seal();
+                    // A staged backend needs the policy's successor, including a replacement on rejection.
+                    if (!chosen.empty()) top[base + chosen.size() - 1U] = chosen.back();
                 } catch (const MtpSelectionError& error) {
                     selection->discard();
                     picked.refused = std::string("selection: ") + error.what();

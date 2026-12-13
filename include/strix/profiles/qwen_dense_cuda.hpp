@@ -680,6 +680,7 @@ inline constexpr std::string_view kKvLevers[] = {"decode_attn8", "prefill_attn8"
 inline kvp::Resolution resolve_kv(std::optional<Name> profile, const kvp::Request& request, Route route, sp::Pairs& cli) {
     auto kv = kvp::resolve(profile.value_or(Name::standard), request, kKvCaps, kvp::TierDefault::resolved_by_levers);
     if (!request.given()) return kv;
+    kv.source = request.spelling == "--preset-kv" ? kvp::Source::preset : kvp::Source::explicit_option;
     for (const auto lever : kKvLevers) {
         for (const auto& [key, value] : cli)
             if (key == lever)

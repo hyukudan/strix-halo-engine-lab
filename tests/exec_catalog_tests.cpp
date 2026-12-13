@@ -115,6 +115,9 @@ void check_named_keys() {
     require(w4a16.size() == 1 && w4a16.front()->launcher->symbol == "strix::cuda_core::nvfp4_dense_rows_multi" &&
             !w4a16.front()->capturable, "CUDA NVFP4 W4A16 multi launcher and scratch guard");
     require(cuda.find(bf16, device::Capabilities{8, 9}).empty(), "unlisted CUDA arch");
+    require(cuda.find(nvfp4, device::Capabilities{12, 1}).size() == 1 &&
+            cuda.find(nvfp4, device::Capabilities{12, 2}).empty() &&
+            cuda.find(nvfp4, device::Capabilities{8, 9}).empty(), "CUDA 12.x family lookup");
     for (const auto& format : {weight::FormatId{"nvidia.nvfp4", 1},
                                weight::FormatId{"block.mxfp8.e4m3-e8m0.g32", 1}}) {
         const KernelKey tail{graph::Op::combine, "microscaled.packed_down_combine_tail.k8", format, f32_fma, r1};
@@ -148,6 +151,9 @@ void check_named_keys() {
     site.rows = 8;
     require(!gemv.front()->bind(site, arena) && fixture.calls == 1, "wrong row class must decline before binding");
     require(device::arch_mask("sm_120a") == device::ArchMask::sm120 &&
+            device::arch_mask("sm_121a") == device::ArchMask::sm120 &&
+            device::arch_mask("sm_121") == device::ArchMask::sm120 &&
+            device::arch_mask("sm_122") == device::ArchMask::none &&
             device::arch_mask("gfx0000") == device::ArchMask::none, "architecture mapping");
 }
 

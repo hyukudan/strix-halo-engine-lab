@@ -245,7 +245,8 @@ Options parse_options(std::span<const std::string> arguments) {
         else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
-    if (!o.slots_given && (o.pair.context > pair::kContextLimit || (o.pair_layout == "tensor" && o.world == 2U))) o.slots = 1U;
+    // Automatic lanes: the default resident row budget at any --ctx (auto_slots); the explicit tensor layout serves one.
+    if (!o.slots_given) o.slots = o.pair_layout == "tensor" && o.world == 2U ? 1U : auto_slots(o.pair.context);
     if (o.mixed_rounds.requested && (o.slots < 2U || o.pair.draft_depth == 0U || pair::draft_mode(o.pair) == "off"))
         o.lane_speculation = false;
     // Packed pair rounds are the default wherever they apply (the layer pair with two or more slots); both ranks
@@ -415,6 +416,8 @@ sv::Json effective_config(const Options& options) {
     values.set("draft", entry(sv::Json(draft.enabled ? options.pair.draft : "off"),
                               draft.enabled ? (options.pair.draft_given ? "cli" : "model") : draft.source.data()));
     values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
+    values.set("http_slots_rule", sv::Json(std::string(options.slots_given ? "--slots" :
+        options.pair_layout == "tensor" && options.world == 2U ? "tensor layout: one lane" : "resident row budget / ctx, 1..8")));
     values.set("pair_decode_batch", sv::Json(options.pair_decode_batch));
     values.set("pair_decode_shape", sv::Json(options.pair_decode_shape));
     values.set("pair_layout", entry(sv::Json(std::string(options.world == 1U ? "one-node" : options.tensor_pair ? "tensor" : "layer-cut")),
@@ -432,6 +435,7 @@ sv::Json effective_config(const Options& options) {
                                   std::to_string(pair::kContextMax) + "): both ranks size their attention caches by it at "
                                   "load; a prompt of this many tokens or more is refused as context"));
     limits.set("rows_per_window", sv::Json(std::uint64_t{pair::kMaxRows}));
+    limits.set("resident_row_budget", sv::Json(std::uint64_t{kResidentRowBudget}));
     limits.set("verify_round_rows", sv::Json(std::uint64_t{options.lane_speculation ? pair::serve_verify_rows(options.slots)
                                                                                   : pair::kVerifyRows}));
 
@@ -523,7 +527,8 @@ const char* usage() {
            "  --ctx N                   positions per request = cache size of both ranks (default 16384, at most 1048576)\n"
            "  --max-tokens N            default reply cap (default 64)\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
-           "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
+           "  --slots N                 resident pair lanes (1..8; auto keeps the 8 x 16K row budget: 8 through\n"
+           "                            16K, 4 at 32K, 2 at 64K, else 1; tensor layout 1); match both ranks\n"
            "  STRIX_ERNIE_LANE_SPEC=1   up to 32 slots with grouped verification on one node or both ranks\n"
            "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default on\n"
            "                            with --world 2 and two or more slots; off = one row per pass)\n"
