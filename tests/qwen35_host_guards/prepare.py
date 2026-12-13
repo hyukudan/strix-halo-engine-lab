@@ -154,6 +154,7 @@ parts = [engine_method(decode, "void CudaEngine::Impl::reset() {"),
          engine_method(decode, "void CudaEngine::Impl::window_prologue("),
          engine_method(decode, "RowsOut CudaEngine::Impl::forward("),
          engine_method(verify, "RowsOut CudaEngine::Impl::forward_fed("),
+         engine_method(decode, "RowsOut CudaEngine::Impl::forward_top_fed("),
          engine_method(decode, "RowsOut CudaEngine::Impl::run_rows("),
          engine_method(decode, "void CudaEngine::Impl::commit_rows("),
          body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "[[nodiscard]] bool q4_on()"),
@@ -165,9 +166,10 @@ parts += [body(eng, "[[nodiscard]] bool attn8_on()"),
           extract(prefill, "    if (attn8_on()) {\n        pf_shadow_init();", "    const std::uint32_t nslots") +
           extract(prefill, "    committed += n;", "    RowsOut o;") + "}"]
 code = "\n".join(parts)
-for view in ("Linear", "Tree", "FedRows"):
+# FedRows: forward_fed (MTP feed slots) and forward_top_fed (the previous window's argmax).
+for view, uses in (("Linear", 1), ("Tree", 1), ("FedRows", 2)):
     launch = f"si::enqueue(&d_step->step, si::{view}"
-    assert code.count(launch) == 1, launch
+    assert code.count(launch) == uses, launch
     code = code.replace(launch, f"mock_enqueue(&d_step->step, si::{view}")
 (out / "window.inc").write_text(r'''
     StepUpload step_storage{};

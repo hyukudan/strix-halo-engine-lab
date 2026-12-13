@@ -12,6 +12,7 @@ void CudaEngine::Impl::reset() {
     CK(cudaStreamSynchronize(s));
     committed = 0;
     last_rows = 0;
+    top_valid = 0;
     e4m3_valid_end = q4_valid_end = 0;
 }
 
@@ -41,7 +42,7 @@ void CudaEngine::Impl::multi(const cc::DenseWeight* ws, float* const* ys, int n,
 // kv_only: only the K/V cache write of these rows (k/v GEMVs, k norm, rope, kv_store: the same kernels and operands as the
 // full mixer, dense_rows_multi of {k, v} = the {q, k, v} launch bit for bit); no q path, attention or o_proj. For rows
 // whose output nobody reads (MTP catch-up chunks, strix/spec/mtp_chain.hpp MtpKvEngine).
-void CudaEngine::Impl::attn_mixer(const LayerW& w, const Bufs& b, std::uint32_t rows, bool kv_only) {
+bool CudaEngine::Impl::attn_mixer(const LayerW& w, const Bufs& b, std::uint32_t rows, bool kv_only, const float* post_gain) {
     const std::uint32_t D = c.head_dim;
     const std::uint32_t qgw = c.heads * D * 2;
     if (kv_only) {
@@ -52,7 +53,7 @@ void CudaEngine::Impl::attn_mixer(const LayerW& w, const Bufs& b, std::uint32_t 
         CK(cc::rmsnorm(k, kvv, w.kn, k, kvv, c.rms_eps, s));
         CK(cc::rope_apply(k, kvv, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
         CK(cc::kv_store(ad, k, v, b.kc, b.vc, b.pos, rows, s, b.rm));
-        return;
+        return false;
     }
     {
         const cc::DenseWeight ws[3] = {w.q, w.k, w.v};
@@ -68,14 +69,14 @@ void CudaEngine::Impl::attn_mixer(const LayerW& w, const Bufs& b, std::uint32_t 
     CK(cc::kv_store(ad, k, v, b.kc, b.vc, b.pos, rows, s, b.rm));
     if (b.sh4) CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh4, b.pos, rows, ao, scratch, s, b.rm));
     else CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh8, b.pos, rows, ao, scratch, s, b.rm));
-    window_project(w.o, attn_output_activation, b.trunk_projection, ao, b.x, rows, b.x);
+    return project_norm(w.o, attn_output_activation, b.trunk_projection, ao, b.x, rows, b.x, post_gain, b.xn);
 }
 
-void CudaEngine::Impl::mlp(const LayerW& w, const Bufs& b, std::uint32_t rows) {
+bool CudaEngine::Impl::mlp(const LayerW& w, const Bufs& b, std::uint32_t rows, bool normed, const float* next_gain) {
     const cc::GroupedView hv{rows, 1, c.hidden, c.hidden, c.hidden};
-    CK(cc::rmsnorm(b.x, hv, w.post_norm, b.xn, hv, c.rms_eps, s));
+    if (!normed) CK(cc::rmsnorm(b.x, hv, w.post_norm, b.xn, hv, c.rms_eps, s));
     CK(cc::dense_gate_up_silu_rows(w.ffn_gate, w.ffn_up, b.xn, hid, rows, s, opt.dense_arithmetic));
-    window_project(w.ffn_down, ffn_down_activation, b.trunk_projection, hid, b.x, rows, b.x);
+    return project_norm(w.ffn_down, ffn_down_activation, b.trunk_projection, hid, b.x, rows, b.x, next_gain, b.xn);
 }
 
 void CudaEngine::Impl::trunk(std::uint32_t rows, LogitRows want) {
@@ -83,9 +84,13 @@ void CudaEngine::Impl::trunk(std::uint32_t rows, LogitRows want) {
     const cc::GroupedView hv{rows, 1, H, H, H};
     CK(cc::embedding_rows(embd, d_ids.data(), x, rows, s));
     std::uint32_t gi = 0;
+    // Norm tails (project_norm): the residual projection that ends a mixer carries post_norm, the one that ends an MLP
+    // carries the next layer's attn_norm; each standalone rmsnorm runs only where its projection could not carry it.
+    bool normed = false;  // xn already holds attn_norm(x) of layer l
     for (std::uint32_t l = 0; l < c.layers; ++l) {
         const LayerW& w = L[l];
-        CK(cc::rmsnorm(x, hv, w.attn_norm, xn, hv, c.rms_eps, s));
+        if (!normed) CK(cc::rmsnorm(x, hv, w.attn_norm, xn, hv, c.rms_eps, s));
+        bool post = false;
         if (!w.attn) {
             {
                 const cc::DenseWeight ws[4] = {w.qkv, w.gate, w.beta, w.alpha};
@@ -94,14 +99,15 @@ void CudaEngine::Impl::trunk(std::uint32_t rows, LogitRows want) {
             }
             const auto& cl = commit_layers[gi++];
             CK(cc::gdn_row_span(gd, cl.layer, cl.state, cl.win, z, gout, rows, c.rms_eps, d_parity, s, tree_mode ? d_tree.data() : nullptr));
-            window_project(w.out, recur_output_activation, true, gout, x, rows, x);
+            post = project_norm(w.out, recur_output_activation, true, gout, x, rows, x, w.post_norm, xn);
         } else {
             Bufs ab{x, xn, d_pos, kc[l], vc[l], {}, decode8_on() ? &pf.sh[l] : nullptr, true};
             if (q4_on()) ab.sh4 = &q4[l];
             if (tree_mode) ab.rm = cc::RowMap{d_tree.data() + 1, nullptr, 0, d_tree.data() + si::kTreeSelfOffset};
-            attn_mixer(w, ab, rows);
+            post = attn_mixer(w, ab, rows, false, w.post_norm);
         }
-        mlp(w, Bufs{x, xn, d_pos, nullptr, nullptr, {}, nullptr, true}, rows);
+        normed = mlp(w, Bufs{x, xn, d_pos, nullptr, nullptr, {}, nullptr, true}, rows, post,
+                     l + 1 < c.layers ? L[l + 1].attn_norm : nullptr);
     }
     output_norm(x, hv, xn, hv, s);
     if (want == LogitRows::all) {
@@ -156,6 +162,36 @@ RowsOut CudaEngine::Impl::forward(const std::uint32_t* tokens, std::uint32_t row
     tree_mode = tree != nullptr;
     last_tree = tree_mode;
     return run_rows(rows, want);
+}
+
+// One-step-ahead greedy feed: the one-row linear window of forward(&id, 1, want) with id = d_top[src_row] gathered on the
+// device. The FedRows scatter writes the Linear view's bytes (ids, position and zero padding) with row 0's id taken from
+// the feed, so the trunk graph (same key) reads the same inputs as the host-fed window. Stream order: the previous
+// window's argmax (and its queued top copy) precede this scatter; this window's argmax overwrites d_top after it.
+RowsOut CudaEngine::Impl::forward_top_fed(std::uint32_t src_row, LogitRows want) {
+    if (src_row >= top_valid) throw std::runtime_error("forward_top_fed: the last window left no argmax at src_row");
+    window_prologue(1);
+    StepUpload in{};
+    in.step = linear_inputs(nullptr, 1, committed);
+    in.feed_indices[0] = src_row;
+    upload_step(d_step, in, offsetof(StepUpload, feed_indices) + sizeof(in.feed_indices[0]));
+    CK(si::enqueue(&d_step->step, si::FedRows{{d_pos, d_ids.data(), d_ids.size()}, {d_top, d_step->feed_indices}},
+                   in.step.h.rows, s));
+    tree_mode = false;
+    last_tree = false;
+    return run_rows(1, want);
+}
+
+void CudaEngine::Impl::read_top_async(const RowsOut& o, std::uint32_t rows, std::uint32_t stage) {
+    if (!o.top || rows == 0 || rows > RM || stage >= CudaEngine::kTopStages) throw std::runtime_error("read_top_async: bad rows / stage");
+    CK(cudaMemcpyAsync(h_top + std::size_t{stage} * RM, o.top, std::size_t{rows} * 4, cudaMemcpyDeviceToHost, s));
+    CK(cudaEventRecord(top_ev[stage].get(), s));
+}
+
+void CudaEngine::Impl::read_top_wait(std::uint32_t stage, std::uint32_t rows, std::uint32_t* host) {
+    if (rows == 0 || rows > RM || stage >= CudaEngine::kTopStages) throw std::runtime_error("read_top_wait: bad rows / stage");
+    CK(cudaEventSynchronize(top_ev[stage].get()));
+    std::copy(h_top + std::size_t{stage} * RM, h_top + std::size_t{stage} * RM + rows, host);
 }
 
 #ifdef STRIX_QWEN27_STEP_PROGRAM
@@ -234,6 +270,7 @@ RowsOut CudaEngine::Impl::forward_step_program(std::uint32_t token) {
     const auto stats = executor.graph_stats(program.key);
     last_nodes = stats.nodes;
     last_rows = 1;
+    top_valid = 1;
     tree_mode = last_tree = false;
     if (!receipt_emitted) {
         std::fprintf(stderr, "qwen27 step graph route=program captures=%llu nodes=%zu launches=%zu\n",
@@ -254,6 +291,7 @@ RowsOut CudaEngine::Impl::run_rows(std::uint32_t rows, LogitRows want) {
     if (!replay) enqueue();
     last_nodes = replay ? graphs.nodes([&](auto candidate) { return candidate == key; }) : 0U;
     last_rows = rows;
+    top_valid = want == LogitRows::all ? rows : want == LogitRows::last ? 1U : 0U;
     RowsOut o;
     o.logits = want == LogitRows::none ? nullptr : logits;
     o.top = want == LogitRows::none ? nullptr : d_top;
@@ -452,6 +490,7 @@ RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, cons
         }
     }
     set_step_width(in.step, rows);
+    top_valid = 0;  // slot windows reuse d_top under their own row order: no main-session feed across them
     upload_step(d_step, in, offsetof(StepUpload, groups) + sizeof(in.groups));
     CK(si::enqueue(&d_step->step, si::Slots{&d_step->groups, ss.dev.ids, ss.dev.pos, ss.dev.slot,
                                             ss.dev.g_row0, ss.dev.g_rows, ss.dev.g_slot, ss.book.max_rows()},
@@ -539,6 +578,9 @@ void CudaEngine::reset() { p_->reset(); }
 RowsOut CudaEngine::forward_rows(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want) {
     return p_->forward(tokens, rows, want);
 }
+RowsOut CudaEngine::forward_top_fed(std::uint32_t src_row, LogitRows want) { return p_->forward_top_fed(src_row, want); }
+void CudaEngine::read_top_async(const RowsOut& o, std::uint32_t rows, std::uint32_t stage) { p_->read_top_async(o, rows, stage); }
+void CudaEngine::read_top_wait(std::uint32_t stage, std::uint32_t rows, std::uint32_t* host) { p_->read_top_wait(stage, rows, host); }
 void CudaEngine::prepare_step_program() {
 #ifdef STRIX_QWEN27_STEP_PROGRAM
     p_->prepare_step_program();
