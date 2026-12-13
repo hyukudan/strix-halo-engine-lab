@@ -1055,8 +1055,9 @@ Unknown policies and unavailable execution return 400. Without these fields, gen
 The executing Qwen route uses the shared host selector on its resolved selection route. It resolves
 `</think>` from the loaded tokenizer, then encodes the template's following two newlines. Forced IDs become
 the actual target frontier, pass through target execution, and consume output/context capacity. They carry
-`forced_control` provenance in selection; no model-selected probability is claimed. This policy requires
-effective greedy selection and rejects nonempty stop strings and active tools. It composes with JSON output:
+`forced_control` provenance in selection. Forced IDs enter the penalty history and consume token positions
+without a sampler draw. Positive temperature requires `sampling.sampled_thinking_budget` in
+`/v1/capabilities`. Nonempty stop strings and active tools are refused. On a route that supports JSON output,
 the answer constraint starts only after the entire forced closure. Natural closure before the limit needs no
 injection. EOS during reasoning remains incomplete with reason `reasoning_eos`.
 
@@ -1161,9 +1162,10 @@ untransformed greedy output. Neutral values (0, 0, 1, empty bias) without a scor
 request retain the ordinary route. JSON constraints compose as transform, mask,
 greedy; scoring uses the resulting eligible row.
 
-A cohort session whose backend reads final logits executes a request whose only
-selection policy is its transform (penalties or `logit_bias`, without JSON, scoring
-or a thinking budget) through the shared transform selection. The lowest-ID maximum
+A cohort session whose backend reads final logits executes penalties and `logit_bias`
+through the shared row selection. Routes that bind thinking budgets can combine
+them with these transforms. JSON programs and scores require their own binding.
+The lowest-ID maximum
 at temperature 0 or the request's `sampling-v1` draw at the absolute token position
 decides each transformed row. A backend exposing every verified score row can
 check MTP and context proposals in order. Each row sees the earlier accepted IDs

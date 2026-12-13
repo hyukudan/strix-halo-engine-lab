@@ -181,6 +181,74 @@ void parity(const sv::LogitTransform& transform, bool sampled) {
     run(true, true, 7, true, false);
     run(true, true, 3, false, true);
 }
+
+// Start the closure in one window, finish it in another, then sample the answer. A dropped
+// attempt must not consume any of the budget, forced controls, penalty counts or sampler draws.
+void budget_window(bool penalized) {
+    const Ids prompt{0, 1, 0, 6, 5, 6, 0};
+    auto spec = std::make_shared<sv::ConstraintSpec>();
+    spec->starts_in_reasoning = true;
+    spec->end_thinking_id = 5U;
+    spec->eos_ids = {7};
+    spec->thinking = sv::ThinkingPolicy{3, 5, 3, {5, 6, 6}};
+    if (penalized) {
+        spec->transform = {1.5, 0.375, 1.25, {}};
+        spec->prompt_ids = prompt;
+    }
+    const sv::SamplingParameters sampling{0.7, 0.95, 4, 0.0, 1031U, true};
+    strix::TokenSamplerOptions options;
+    options.trace_rng = true;
+    const auto reference = sv::make_job_sampler(sampling, options);
+    const auto draws = sv::make_job_sampler(sampling, options);
+    sv::LogitTransformSelection selection(spec, prompt.size(), draws);
+    strix::TokenPenaltyHistory history(spec->transform.penalties(), prompt);
+    std::vector<Row> rows;
+    Ids expected;
+    for (std::size_t i = 0; i < 12; ++i) {
+        auto row = scores(i ? expected.back() : prompt.back(), prompt.size() + i);
+        if (i >= 6) { row[5] = 4.0F; row[6] = 4.0F; }
+        if (i == 11) row[7] = 100.0F;
+        rows.push_back(row);
+        history.apply(row);
+        const auto id = i >= 3 && i < 6 ? spec->thinking->closure_ids[i - 3]
+                                        : reference->decide(row, prompt.size() + i, nullptr).token;
+        expected.push_back(id);
+        history.accept(id);
+    }
+    const auto stage = [&](std::size_t begin, std::size_t end) {
+        selection.reset();
+        for (auto i = begin; i < end; ++i)
+            check(selection.select(rows[i]) == expected[i], "budgeted row differs from serial policy");
+        return selection.seal();
+    };
+    stage(0, 2)->publish();
+    auto dropped = stage(2, 6);
+    auto prefix = stage(2, 4);
+    dropped->publish();
+    const auto before = selection.verdict("cancelled", false);
+    check(before.reasoning_tokens == 2 && before.forced_ids.empty() && before.reason == "cancelled" &&
+          draws->stats().plain == 2 && selection.selected() == 2, "discarded closure became visible");
+    prefix->publish();
+    const auto halfway = selection.verdict("length", false);
+    check(halfway.reasoning_tokens == 3 && halfway.forced_ids == Ids{5} && halfway.phase == "reasoning" &&
+          !halfway.accepting && draws->stats().plain == 3, "partial closure ended reasoning early");
+    stage(4, rows.size())->publish();
+    const auto done = selection.verdict("stop", false, true);
+    check(done.status == "complete" && done.phase == "answer" && done.closure == "forced" &&
+          done.reasoning_tokens == 3 && done.forced_ids == spec->thinking->closure_ids, "incorrect budget verdict");
+    strix::TokenCounts counts;
+    for (const auto id : expected) ++counts[id];
+    check(selection.reply_counts() == counts && draws->stats().plain == 9, "forced control count or sampler mismatch");
+
+    // Trace an uninterrupted execution to check absolute positions, including controls that skip draws.
+    const auto traced = sv::make_job_sampler(sampling, options);
+    sv::LogitTransformSelection uninterrupted(spec, prompt.size(), traced);
+    uninterrupted.reset();
+    for (const auto& row : rows) (void)uninterrupted.select(row);
+    uninterrupted.seal()->publish();
+    check(reference->rng_digest().has_value() && traced->rng_digest() == reference->rng_digest(),
+          "thinking budget sampled at a different absolute position");
+}
 }  // namespace
 
 int main() try {
@@ -190,6 +258,8 @@ int main() try {
         parity({0, 0, 1.375, {}}, sampled);
         parity({1.5, 0.4375, 1.25, {{6, 3.25}, {2, -0.375}}}, sampled);
     }
+    budget_window(false);
+    budget_window(true);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';

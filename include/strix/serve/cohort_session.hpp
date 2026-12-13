@@ -95,6 +95,9 @@ struct CohortSessionHooks {
     // committed decisions and before the next admission, including at idle.
     std::function<bool()> ownership_pending{};
     std::function<void(std::uint32_t)> service_ownership{};
+    // Opt into the session's greedy and sampled thinking-budget-v1 selection, including transforms.
+    // The API checks the loaded tokenizer and stop tokens before advertising or accepting it.
+    bool shared_thinking_budget = false;
 };
 
 // The quiet window of a one-pass burst gather after `admitted` requests (the reference V1 scheduler takes every
@@ -177,10 +180,11 @@ private:
     struct Admitted {
         session::KvHandle handle;
         ReservedCompletion<GenerationStats> reserve;
-        std::shared_ptr<LogitTransformSelection> transform{};  // the shared transform selection of this request, if any
+        std::shared_ptr<LogitTransformSelection> selection{};  // shared row selection, if any
     };
-    // The session itself executes transform-only selections (the owner does not, the backend reads final logits).
+    // The session itself executes these policies when the backend reads final logits.
     [[nodiscard]] bool shared_logit_transforms() const;
+    [[nodiscard]] bool shared_thinking_budget() const;
     std::map<std::uint64_t, Admitted> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};

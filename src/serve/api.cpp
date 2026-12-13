@@ -697,6 +697,10 @@ struct ApiService::Impl {
 
     void build_capabilities() {
         Json out = Json::object();
+        // Admission also checks the tokenizer. Do not promise a budget whose closing control
+        // is missing or would end the request before the reserved answer.
+        const bool budgets = config.engine_thinking_budget && thinking_closure_usable(*tokenizer, config.stop_tokens) &&
+                             tokenizer->find("</think>") != tokenizer->eos_token();
         out.set("object", Json("strix.capabilities")); out.set("version", Json(1));
         out.set("model", Json(config.model_id)); out.set("context_tokens", Json(context_tokens));
         Json endpoints = Json::object();
@@ -708,7 +712,7 @@ struct ApiService::Impl {
         sampling.set("sampled_constraints", Json(sampled_constraints()));
         sampling.set("sampled_logprobs", Json(sampled_logprobs()));
         sampling.set("sampled_transforms", Json(sampled_transforms()));
-        sampling.set("sampled_thinking_budget", Json(sampled_thinking_budget()));
+        sampling.set("sampled_thinking_budget", Json(budgets && sampled_thinking_budget()));
         sampling.set("positive_temperature", Json(engine_samples ? "sample" : config.sampling_policy == "reject" ? "reject" : "downgrade"));
         Json filters = Json::object();
         const auto filter = [&](const char* field, Json range, bool supported) {
@@ -740,8 +744,8 @@ struct ApiService::Impl {
         out.set("prefill_progress", Json(config.engine_progress));
         out.set("loop_guard", Json::Object{{"policy", "repetition-guard-v1"}, {"default", "off"},
                                            {"modes", Json::Array{"off", "observe"}}, {"changes_tokens", false}});
-        out.set("thinking_budget", Json(config.engine_thinking_budget));
-        out.set("thinking_budget_policy", config.engine_thinking_budget ? Json("thinking-budget-v1") : Json());
+        out.set("thinking_budget", Json(budgets));
+        out.set("thinking_budget_policy", budgets ? Json("thinking-budget-v1") : Json());
         out.set("prompt_logprobs", Json(config.engine_prompt_logprobs));
         out.set("logprobs", Json(config.engine_logprobs)); out.set("penalties", Json(config.engine_logit_transforms)); out.set("logit_bias", Json(config.engine_logit_transforms));
         Json scoring = Json::object(); scoring.set("max_top_logprobs", Json(20)); scoring.set("basis", Json("target-row-log-softmax")); scoring.set("execution", Json(config.scoring_execution));

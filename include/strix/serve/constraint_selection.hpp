@@ -11,6 +11,7 @@
 #include "strix/serve/engine.hpp"
 #include "strix/serve/json_constraint.hpp"
 #include "strix/serve/logit_transform_selection.hpp"
+#include "strix/serve/thinking_budget.hpp"
 #include "strix/token_sampling.hpp"
 
 namespace strix::serve {
@@ -49,13 +50,9 @@ public:
     struct Frontier {
         std::shared_ptr<Frontier> parent;
     };
-    struct State {
+    struct State : ThinkingState {
         ReplyTokenCounts reply_counts;
-        bool reasoning;
         ConstraintCursor cursor;
-        bool terminal = false;
-        std::uint32_t reasoning_tokens = 0;
-        std::vector<std::uint32_t> forced_ids{};
         std::shared_ptr<Frontier> frontier = std::make_shared<Frontier>();
     };
     struct Prepared {
@@ -186,17 +183,6 @@ private:
     std::unique_ptr<ConstraintSelection::Staged> staged_;
     std::shared_ptr<ConstraintMaskAhead> ahead_;
 };
-
-// The end-thinking token a thinking budget forces: "</think>" as one control (or user-defined) token that is not a
-// stop token. One predicate for the API's policy check and for every engine that advertises thinking budgets
-// (`Tokenizer`: BpeTokenizer or the API's tokenizer view: find / vocab_size / token_bytes / type).
-template <class Tokenizer>
-[[nodiscard]] bool thinking_closure_usable(const Tokenizer& tokenizer, std::span<const std::uint32_t> stops) {
-    const auto id = tokenizer.find("</think>");
-    return id < tokenizer.vocab_size() && tokenizer.token_bytes(id) == "</think>" &&
-        (tokenizer.type(id) == BpeTokenizer::TokenType::control || tokenizer.type(id) == BpeTokenizer::TokenType::user_defined) &&
-        std::find(stops.begin(), stops.end(), id) == stops.end();
-}
 
 // Requests of a device-greedy engine (the host gets each verified row's argmax only; select_greedy_window in
 // strix/mtp_selection_transaction.hpp): argmax-first selections over one tokenizer-wide trie, built on first use.

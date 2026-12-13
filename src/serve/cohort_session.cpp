@@ -181,7 +181,7 @@ session::Capabilities CohortSession::caps() const {
     const bool samples = backend_.supports_final_logits() || backend_.samples_on_device();
     capability.temperature = capability.top_k = capability.top_p = capability.min_p = capability.seed = samples;
     capability.constraints = owner_.constraints;
-    capability.thinking_budget = owner_.thinking_budget;
+    capability.thinking_budget = owner_.thinking_budget || shared_thinking_budget();
     capability.logprobs = owner_.logprobs;
     capability.logit_transforms = owner_.logit_transforms || shared_logit_transforms();
     capability.embed_rows = owner_.embed_rows;
@@ -198,11 +198,16 @@ bool CohortSession::shared_logit_transforms() const {
     return !owner_.logit_transforms && backend_.supports_final_logits();
 }
 
+bool CohortSession::shared_thinking_budget() const {
+    return owner_.shared_thinking_budget && !owner_.thinking_budget && shared_logit_transforms();
+}
+
 void CohortSession::configure_api(ApiConfig& config) const {
     runtime_.configure_api(config);
     // The shared transform selection samples from the transformed row itself (LogitTransformSelection).
     if (shared_logit_transforms()) {
         config.engine_sampled_transforms = true;
+        if (shared_thinking_budget()) config.engine_sampled_thinking_budget = true;
         if (config.constraint_execution_routes.empty()) {
             if (cohort_.host_selection_windows()) config.constraint_execution_routes.emplace_back("mtp-host");
             config.constraint_execution_routes.emplace_back("serial-host");
@@ -492,18 +497,16 @@ void CohortSession::turn(SessionRuntime& owner) {
                 if (home_ && owner_.turn) request.turn = owner_.turn(job);
                 if (owner_.prepare) owner_.prepare(job, request);
                 if (job.constraint && !request.selection) {
-                    // No owner selection: only a transform-only policy is the session's own (the shared admission
-                    // refused the others unless the owner advertised them and then left them unbound).
+                    // JSON programs, scores and owner-specific policies still need an owner selection.
                     const auto& spec = *job.constraint;
-                    if (spec.program || spec.thinking || spec.logprobs || !spec.transform.active() ||
-                        !shared_logit_transforms())
+                    if (spec.program || spec.logprobs || !shared_logit_transforms() ||
+                        (spec.thinking ? !shared_thinking_budget() : !spec.transform.active()))
                         throw std::invalid_argument("selection: the engine did not bind this request's selection policy");
-                    auto transform = std::make_shared<LogitTransformSelection>(
-                        spec.transform, spec.prompt_ids, make_job_sampler(job.sampling, request.sampler_options));
-                    request.selection = transform;
+                    entry.mapped().selection = std::make_shared<LogitTransformSelection>(
+                        job.constraint, request.prompt.size(), make_job_sampler(job.sampling, request.sampler_options));
+                    request.selection = entry.mapped().selection;
                     request.selection_reads_logits = true;
                     request.sampling = {};  // the selection owns every draw, including on a drafted window
-                    entry.mapped().transform = std::move(transform);
                 }
                 handle = owner.activate(0, true).state;
             } catch (const std::invalid_argument& error) {
@@ -675,10 +678,10 @@ void CohortSession::turn(SessionRuntime& owner) {
             metrics.set("restored_reply_rows", Json(result.restored_reply));
             stats.engine_extra.emplace_back("cohort_scheduler", metrics.dump());
         }
-        if (const auto admitted = requests_.find(result.id); admitted != requests_.end() && admitted->second.transform) {
-            const auto& transform = *admitted->second.transform;
-            if (transform.sampled()) stats.sampling = "sampling-v1";
-            stats.constraint = transform.verdict(stats.finish, !result.error.empty(), result.drafted != 0U);
+        if (const auto admitted = requests_.find(result.id); admitted != requests_.end() && admitted->second.selection) {
+            const auto& selection = *admitted->second.selection;
+            if (selection.sampled()) stats.sampling = "sampling-v1";
+            stats.constraint = selection.verdict(stats.finish, !result.error.empty(), result.drafted != 0U);
         }
         if (owner_.annotate) owner_.annotate(job, result, stats);
     };
