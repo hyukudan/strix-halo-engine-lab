@@ -151,7 +151,7 @@ void TargetSession::finish(std::ostream& receipt) {
     const auto traps = s.target->divergence_traps() + (s.draft ? s.draft->divergence_traps() : 0U) +
         (s.selector ? s.selector->divergence_traps() : 0U);
     receipt << "lockstep-target-v1 rank=" << s.link.rank() << " wire=" << wire_name(s.options.wire)
-            << " wire_identity=" << wire_identity(s.options.wire, true)
+            << " wire_identity=" << s.options.identity()
             << " balance_tiles=" << unsigned(s.options.balance_tiles)
             << " down_columns=" << unsigned(s.options.down_columns)
             << " output_projection=" << (s.options.output_sum ? "partial_q8_sum@1" :
