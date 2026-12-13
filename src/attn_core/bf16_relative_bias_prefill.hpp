@@ -15,15 +15,19 @@
 // (default off). admit_tier refuses the switch outside --profile turbo.
 //
 // Register schedule (gfx1151 ISA; every item keeps the bits of the statement above):
-//   row max / row sum   the 16-lane reductions exchange lanes with register DPP (hip_wave32_dpp::xor32) in the same
-//                       pairing and order as the shuffle form they replace: no LDS-routed permute and no wait per level;
-//   near loop           the staging thread index and the K fragment column are opaque to the loop optimizer, so the
-//                       masked loop keeps one induction instead of one strength-reduced address chain per fragment
-//                       (the chains pushed the 3-head kernel over 256 registers and into scratch on every block);
+//   row max / row sum   the 16-lane reductions exchange lanes with register DPP (hip_wave32_dpp::xor32, DppExchange
+//                       named: the serving binaries build with STRIX_DPP_REDUCE=0) in the same pairing and order as
+//                       the shuffle form they replace: no LDS-routed permute and no wait per level;
+//   near loop           the staging thread index, the K fragment column and the lane values of the softmax rows
+//                       (column, half-wave, bias offset) are opaque to the loop optimizer, so the masked loop keeps
+//                       one induction instead of one strength-reduced address chain per fragment and forms the row
+//                       positions, bias offsets and P slots where a row uses them (held across the loop they pushed
+//                       the kernel over 256 registers and into scratch on every block);
 //   bias index          the per-lane part of the bias address is formed once per tile;
 //   rescale             the O rows are multiplied by alpha only when a row maximum moved (x * 1 == x).
-// The kernel-scratch records of the family follow (tools/kernel_scratch_known_models.txt). No device timing of this
-// schedule exists yet: the serving presets that pin the switch off keep doing so until a device A/B says otherwise.
+// With the ROCm 7.2.4 compiler the four (SlotKv | PagedKv) x (1 | 3 heads) instances of dim 128 hold no scratch
+// (243 to 252 registers). No device timing of this schedule exists yet: the serving presets that pin the switch off
+// keep doing so until a device A/B says otherwise.
 
 #include "attn_core/kv_head_group.hpp"
 #include "strix/env_flags.hpp"
@@ -215,17 +219,23 @@ __device__ __forceinline__ float bf16_hi(unsigned w) { return __builtin_bit_cast
 // (strix/hip_wave32_dpp.hpp): a register DPP instruction on gfx1151, the HIP shuffle elsewhere, the same bits either
 // way, so the tree and its order are the ones of the shuffle form. The shuffle form costs an LDS round trip
 // (ds_bpermute and its wait) per exchange: 64 per key block of the softmax, on a loop that holds 16 WMMAs.
+// The exchange names DppExchange: a target built with STRIX_DPP_REDUCE=0 (everything that links strix_hip_runtime,
+// so every serving binary) would otherwise compile the shuffle form here (128 ds_bpermute in the kernel, and one
+// more register spilled in each paged instance).
+template <unsigned D> __device__ __forceinline__ float lane_xor(float x) {
+    return hip_wave32_dpp::xor32<D, hip_wave32_dpp::DppExchange>(x);
+}
 __device__ __forceinline__ float row_max16(float x) {
-    x = fmaxf(x, hip_wave32_dpp::xor32<8>(x));
-    x = fmaxf(x, hip_wave32_dpp::xor32<4>(x));
-    x = fmaxf(x, hip_wave32_dpp::xor32<2>(x));
-    return fmaxf(x, hip_wave32_dpp::xor32<1>(x));
+    x = fmaxf(x, lane_xor<8>(x));
+    x = fmaxf(x, lane_xor<4>(x));
+    x = fmaxf(x, lane_xor<2>(x));
+    return fmaxf(x, lane_xor<1>(x));
 }
 __device__ __forceinline__ float row_sum16(float x) {
-    x += hip_wave32_dpp::xor32<8>(x);
-    x += hip_wave32_dpp::xor32<4>(x);
-    x += hip_wave32_dpp::xor32<2>(x);
-    return x + hip_wave32_dpp::xor32<1>(x);
+    x += lane_xor<8>(x);
+    x += lane_xor<4>(x);
+    x += lane_xor<2>(x);
+    return x + lane_xor<1>(x);
 }
 
 // Stage K (swizzled; WithKeys) and V^T of keys [key_begin, key_begin + 16); keys outside [lo, hi) read as zero.
@@ -325,18 +335,28 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
 #pragma unroll
         for (unsigned c = 0; c < chunks; ++c)
             s = tile::mma<tile::Operand::bf16>(qf[c], tile::frag_swz(sm.k, kcol, c, pieces), s);
-        const unsigned key = key_begin + col;
+        // The same for the row state of the softmax: from loop-invariant lane values the optimizer forms the eight
+        // row positions, the eight bias offsets and the eight P slots of the lane once and holds them across the key
+        // loop (24 registers beside the operands, the last of them in scratch). From per-block copies they are formed
+        // where a row uses them and die with it.
+        unsigned pcol = col, phalf = half, bias_at = bias_lane;
+        if constexpr (near) {
+            __asm__ volatile("" : "+v"(pcol));
+            __asm__ volatile("" : "+v"(phalf));
+            __asm__ volatile("" : "+v"(bias_at));
+        }
+        const unsigned key = key_begin + pcol;
         float alpha[8];
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e) {
             float x = s[e];
             unsigned edge = 0U;
             if constexpr (near) {
-                const unsigned qrow = row0 + 2U * e + half, pos = a.first_position + qrow;
+                const unsigned qrow = row0 + 2U * e + phalf, pos = a.first_position + qrow;
                 if (edges) edge = qrow < a.rows ? detail::edge_kind(pos, a.window, key_begin) : 0U;
                 const bool valid = qrow < a.rows && key < hi && key <= pos && (a.window == 0U || pos - key < a.window);
                 if (valid && a.bias && pos - key < a.extent)
-                    x += bias_tile[bias_lane + e * bias_step + (pos - key)] * kLog2e;
+                    x += bias_tile[bias_at + e * bias_step + (pos - key)] * kLog2e;
                 x = valid ? x : -INFINITY;
             }
             const float m_new = fmaxf(m[e], detail::row_max16(x));
@@ -346,13 +366,13 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
             l[e] = l[e] * alpha[e] + detail::row_sum16(p);
             m[e] = m_new;
             const std::uint16_t pb = tile::to_bf16(p);
-            const unsigned slot = (2U * e + half) * kBlockN + col;
+            const unsigned slot = (2U * e + phalf) * kBlockN + pcol;
             sm.p[wave][slot] = edge != 0U ? std::uint16_t{0} : pb;
             if (near && edges) {
                 if (edge == 1U) sm.pu[wave][slot] = pb;
                 if (edge == 2U) {
                     sm.pl[wave][slot] = pb;
-                    if (col == 0U) sm.ml[wave][2U * e + half] = m_ref;
+                    if (pcol == 0U) sm.ml[wave][2U * e + phalf] = m_ref;
                 }
             }
         }
@@ -371,10 +391,10 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
         __builtin_amdgcn_wave_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
-        const tile::Frag pf = tile::frag32(&sm.p[wave][col * kBlockN]);
+        const tile::Frag pf = tile::frag32(&sm.p[wave][pcol * kBlockN]);
 #pragma unroll
         for (unsigned c = 0; c < chunks; ++c)
-            o[c] = tile::mma<tile::Operand::bf16>(pf, tile::frag32(&sm.vt[(16U * c + col) * kBlockN]), o[c]);
+            o[c] = tile::mma<tile::Operand::bf16>(pf, tile::frag32(&sm.vt[(16U * c + pcol) * kBlockN]), o[c]);
     };
     using Far = std::false_type;
     using Near = std::true_type;
