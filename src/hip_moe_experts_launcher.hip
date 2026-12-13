@@ -5465,7 +5465,8 @@ static moe_q4k_a8::known_rows::KQuantPromptRows kquant_prompt_rows(const HipMoeE
     if (config.prompt_kquant_bf16_code)
         p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
     else if (config.prompt_kquant_bf16_activation)
-        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16Activation;
+        p.operand = config.prompt_kquant_bf16_activation_da16 ? moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16ActivationDa16
+                                                              : moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16Activation;
     return p;
 }
 // One decision for preflight and launch: the envelope runs only when its contract, the reservation made at window setup
